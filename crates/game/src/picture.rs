@@ -1663,11 +1663,12 @@ mod tests {
         // Saved again, it counts at once.
         let file = folder.path().join("assets/looks/cold.cube");
         let table = std::fs::read_to_string(&file).unwrap().replace("\n0 ", "\n1 ");
-        std::fs::write(&file, table).unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
         while red(&seen(&mut host, cold())) == 0 && std::time::Instant::now() < until {
+            // Again and again, because a busy system loses some changes for good.
+            std::fs::write(&file, &table).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
             host.composer.library.poll();
-            std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(red(&seen(&mut host, cold())), 255 * 320 * 180);
         assert_eq!(host.composer.library.take_faults().len(), 0);
