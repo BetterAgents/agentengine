@@ -376,7 +376,7 @@ impl Waters {
                 scene[one.node].transform = place;
             }
             one.owner = items.len();
-            items.push(Item { entity, place, bounds: bounds(water, half), flat: true });
+            items.push(Item::new(entity, place, bounds(water, half), true));
         }
     }
 

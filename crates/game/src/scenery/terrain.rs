@@ -335,7 +335,7 @@ impl Land {
         self.owner = items.len();
         let size = Vec3::new(field.size.x, field.high - field.low, field.size.y);
         let bounds = Aabb::new(Vec3::new(-size.x / 2., field.low, -size.z / 2.), size);
-        items.push(Item { entity: self.entity, place, bounds, flat: false });
+        items.push(Item::new(self.entity, place, bounds, false));
         if self.nodes.is_empty() {
             self.add(field, place, scene);
         } else if self.place != place {

@@ -173,7 +173,8 @@ struct Seen {
     look: Option<Look>,
     sway: Option<Sway>,
     parts: Arc<[Part]>,
-    bounds: Aabb,
+    /// Kept while it stays where it is: to turn eight corners of all things in each picture takes long.
+    item: Item,
     unseen: bool,
     fades: bool,
     apart: u32,
@@ -228,10 +229,15 @@ pub struct Item {
     pub bounds: Aabb,
     /// A plane, which is probably the ground.
     pub flat: bool,
+    around: Aabb,
 }
 impl Item {
+    pub fn new(entity: Entity, place: Transform3D, bounds: Aabb, flat: bool) -> Self {
+        Self { entity, place, bounds, flat, around: around(place, bounds) }
+    }
+    /// The box around it in the world.
     pub fn around(&self) -> Aabb {
-        around(self.place, self.bounds)
+        self.around
     }
 }
 
@@ -449,12 +455,15 @@ impl Stage {
                 parts.iter().for_each(|part| self.groups[part.group].users += 1);
                 let (mesh, material, look) = (mesh.clone(), material.cloned(), look.cloned());
                 let (unseen, fades, apart) = (self.is_unseen, self.is_fading, self.apart);
-                self.seen[index] =
-                    Some(Seen { entity, mesh, material, look, sway, parts, bounds, unseen, fades, apart });
+                let item = Item::new(entity, place, bounds, matches!(mesh, Mesh::Plane { .. }));
+                self.seen[index] = Some(Seen { entity, mesh, material, look, sway, parts, item, unseen, fades, apart });
             }
-            let Some(seen) = &self.seen[index] else { continue };
+            let Some(seen) = &mut self.seen[index] else { continue };
+            if seen.item.place != place {
+                seen.item = Item::new(entity, place, seen.item.bounds, seen.item.flat);
+            }
             let owner = self.items.len();
-            self.items.push(Item { entity, place, bounds: seen.bounds, flat: matches!(mesh, Mesh::Plane { .. }) });
+            self.items.push(seen.item);
             let flash = if flashes { flash(world, entity) } else { None };
             // The mesh around a lamp stands for its light, which goes on and off.
             let stands = probed && !world.has::<Light>(entity) && !scenery::is_mover(world, entity);
@@ -575,7 +584,7 @@ impl Stage {
     fn box_of(&mut self, entity: Entity, mesh: &Mesh, library: &Library) -> Aabb {
         let known = self.seen.get(entity.index()).and_then(Option::as_ref);
         if let Some(seen) = known.filter(|seen| seen.entity == entity && seen.mesh == *mesh) {
-            return seen.bounds;
+            return seen.item.bounds;
         }
         if let Mesh::Model { file, part } = mesh {
             let pieces = self.model(file, part, library);
@@ -675,7 +684,7 @@ impl Stage {
             self.flash(&mut dressed, if flashes { flash(world, *entity) } else { None }, library);
             let thin = self.thin.filter(|(ends, left)| *left < 0.995 && belongs(world, *entity, *ends));
             self.thin(&mut dressed, thin.map(|(_, left)| left), library);
-            self.items.push(Item { entity: *entity, place, bounds: dressed.figure.bounds(), flat: false });
+            self.items.push(Item::new(*entity, place, dressed.figure.bounds(), false));
             self.figures.insert(*entity, dressed);
         }
         for node in old.into_values().filter_map(|dressed| dressed.node) {
@@ -1828,4 +1837,39 @@ fn a_model_that_stands_still_shines_as_its_file_says() {
     assert_eq!(light(0), ([4., 1., 0.], Finish::Lit));
     assert_eq!(light(1), ([0., 0.5, 0.], Finish::Unshaded));
     assert_eq!(light(2).0, [0.; 3]);
+}
+
+#[test]
+fn the_box_around_a_thing_follows_it() {
+    use agentengine_world::Transform;
+    let mut world = World::new();
+    let (cart, load) = (world.spawn("cart"), world.spawn("load"));
+    world.with(cart, Transform::default()).with(load, Transform::at(Vec3::UP)).with(load, Mesh::cube(1.));
+    world.attach(load, Some(cart)).unwrap();
+    let library = Library::new(std::env::temp_dir().join("no such folder"));
+    let sync = |stage: &mut Stage, world: &World| {
+        stage.sync(world, &Places::default(), 1., &[], &library, false);
+        stage.items.iter().map(|item| (item.entity, item.place, item.around())).collect::<Vec<_>>()
+    };
+    let mut kept = Stage::default();
+    let mut check = |world: &World, center: Vec3, size: f32| {
+        let seen = sync(&mut kept, world);
+        assert_eq!(seen, sync(&mut Stage::default(), world));
+        let [(_, _, own)] = seen[..] else { panic!("one thing") };
+        assert!(own.get_center().distance_to(center) < 1e-4 && (own.size.x - size).abs() < 1e-3, "{own:?}");
+    };
+    check(&world, Vec3::UP, 1.);
+    check(&world, Vec3::UP, 1.);
+    world.get_mut::<Transform>(cart).unwrap().position.x = 3.;
+    check(&world, Vec3::new(3., 1., 0.), 1.);
+    world.with(load, Mesh::cube(3.));
+    check(&world, Vec3::new(3., 1., 0.), 3.);
+    world.get_mut::<Transform>(load).unwrap().scale = Vec3::splat(2.);
+    check(&world, Vec3::new(3., 1., 0.), 6.);
+    // Another one in the same place of the list.
+    world.despawn(load);
+    let next = world.spawn("next");
+    world.with(next, Mesh::cube(1.));
+    assert_eq!(next.index(), load.index());
+    check(&world, Vec3::ZERO, 1.);
 }

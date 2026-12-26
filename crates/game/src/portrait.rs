@@ -289,7 +289,7 @@ mod tests {
         let mirror = world.spawn("mirror");
         world.with(mirror, Transform::at(Vec3::UP)).with(mirror, Camera::fov(33.));
         let bounds = Aabb::new(Vec3::new(-0.25, -1., -0.25), Vec3::new(0.5, 2., 0.5));
-        let items = [Item { entity: post, place: world.global(post), bounds, flat: false }];
+        let items = [Item::new(post, world.global(post), bounds, false)];
         let (places, library) = (Places::default(), Library::new(std::env::temp_dir().join("no such folder")));
         let eye = |name: &str| eye((name, [256, 512]), &world, &places, 1., &items, &library);
         let seen = eye("face:post").unwrap();

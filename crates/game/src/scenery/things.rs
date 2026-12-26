@@ -228,7 +228,7 @@ impl Wood {
     pub fn sync(&mut self, now: &Now, scene: &mut Scene, items: &mut Vec<Item>, faults: &mut Vec<Fault>) {
         let place = now.place(self.entity) * self.offset;
         self.owner = items.len();
-        items.push(Item { entity: self.entity, place, bounds: self.bounds, flat: false });
+        items.push(Item::new(self.entity, place, self.bounds, false));
         self.place = place;
         if let Some(node) = self.node {
             if scene[node].transform != place {
