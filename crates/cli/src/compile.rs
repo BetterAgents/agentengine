@@ -323,10 +323,12 @@ fn diagnostic(message: &Value) -> Option<Diagnostic> {
 }
 
 /// The place in the code of the game, for an error inside of a macro.
+///
+/// The standard library is at `/rustc/...` on every system, and on Windows that path is not absolute.
 fn outermost(mut span: &Value) -> &Value {
     while let Some(outer) = span["expansion"].get("span") {
         let file = span["file_name"].as_str().unwrap_or_default();
-        if !(Path::new(file).is_absolute() || file.starts_with('<')) {
+        if !(Path::new(file).is_absolute() || file.starts_with(['/', '<'])) {
             break;
         }
         span = outer;
