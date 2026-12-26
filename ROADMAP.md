@@ -6,9 +6,9 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 ## First: what games run into soonest
 
 - **Windows.** All of it is type checked for it, but the newer crates (world, scene, physics, navigation,
-  land, animation, sprites, particles, widgets, the command line), tone, bloom, focus and air, and all pieces have
-  only run on macOS. The same steps should give the same bits on both. [docs/Windows.md](docs/Windows.md) has the one
-  command that proves it.
+  land, animation, sprites, particles, widgets, the command line), tone, bloom, focus, air and probes, and all
+  pieces have only run on macOS. The same steps should give the same bits on both. [docs/Windows.md](docs/Windows.md)
+  has the one command that proves it.
 - **Pictures.** Mist and clouds of air that cast a shadow. Smoke and other particles can.
 - **Ears and hands.** The sounds, the music and the feel of the pieces have been measured and played by bots, but
   nobody has listened to them or played with their own hands yet.
