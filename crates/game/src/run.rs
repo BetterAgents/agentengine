@@ -41,7 +41,7 @@ pub fn run_in<G: Game>(folder: impl Into<PathBuf>, prepare: fn()) {
 }
 
 /// The same for files that are made only of those in the folders `from`. While the game runs, `prepare` waits until
-/// something has changed there, so it can take a little longer. It always runs at the start, for `restart` and for
+/// something has changed there, or for some seconds, so it can take a little longer. It always runs at the start, for `restart` and for
 /// `reload`. It must not write into these folders.
 pub fn run_from<G: Game>(folder: impl Into<PathBuf>, from: Vec<PathBuf>, prepare: fn()) {
     program::<G>(Some(folder.into()), from, prepare);
@@ -257,7 +257,7 @@ mod socket {
     pub struct Socket {
         sim: SimPort,
         render: RenderPort,
-        _server: Server,
+        server: Server,
     }
 
     impl Socket {
@@ -271,7 +271,7 @@ mod socket {
             if hold {
                 sim.hold();
             }
-            Ok(Self { sim, render, _server: server })
+            Ok(Self { sim, render, server })
         }
         /// Answer everybody. `true` if the world has to stand still.
         pub fn serve<G: Game>(&mut self, host: &mut Host<G>) -> bool {
@@ -287,27 +287,26 @@ mod socket {
         }
     }
 
-    pub fn headless<G: Game>(mut host: Host<G>, args: &Args) -> Result<bool> {
-        let mut socket = Socket::open(&host, true)?;
-        // The tool that has started the game says itself when it ends.
-        let kept = std::env::var_os(agentengine_remote::KEEP).is_some();
-        host.warm_as(|name| std::env::var_os(name));
+    /// Play until somebody ends it, or until nobody has asked for anything and nobody was connected for as long as
+    /// `forgotten`.
+    fn alone<G: Game>(host: &mut Host<G>, speed: f64, forgotten: Option<Duration>) -> Result<()> {
+        let mut socket = Socket::open(host, true)?;
         let mut clock = Clock::default();
         let mut last = Instant::now();
         while !host.session.quit {
-            let held = socket.serve(&mut host);
+            let held = socket.serve(host);
             host.session.forget_told();
             host.menu.sounds.clear();
             if held {
                 (clock, last) = (Clock::default(), Instant::now());
-                if !kept && host.asked.get().elapsed() > FORGOTTEN {
-                    eprintln!("nobody asked for anything in two hours");
+                if forgotten.is_some_and(|limit| socket.server.idle() > limit) {
+                    eprintln!("the game ends: nobody has asked for anything for {} s", socket.server.idle().as_secs());
                     break;
                 }
                 continue;
             }
             let now = Instant::now();
-            let speed = args.speed * pace(&host.session.state.game);
+            let speed = speed * pace(&host.session.state.game);
             for _ in 0..clock.advance((now - last).mul_f64(speed)).steps {
                 host.step();
             }
@@ -315,8 +314,90 @@ mod socket {
             // Short, so that nobody waits long for an answer.
             std::thread::sleep(clock.wait().div_f64(speed).min(Duration::from_millis(2)));
         }
+        Ok(())
+    }
+
+    pub fn headless<G: Game>(mut host: Host<G>, args: &Args) -> Result<bool> {
+        host.warm_as(|name| std::env::var_os(name));
+        // The tool that has started the game says itself when it ends.
+        let kept = std::env::var_os(agentengine_remote::KEEP).is_some();
+        alone(&mut host, args.speed, (!kept).then_some(FORGOTTEN))?;
         // A panic was told to whoever has asked for the tick.
         Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::prelude::*;
+        use agentengine_remote::entries;
+
+        const LIMIT: Duration = Duration::from_millis(400);
+
+        #[derive(Clone, Reflect)]
+        struct Quiet;
+        impl Game for Quiet {
+            const NAME: &str = "quiet";
+            type Command = ();
+            fn new(_: &mut Start) -> agentengine_core::Result<Self> {
+                Ok(Self)
+            }
+            fn step(&mut self, _: &mut Step<()>) {}
+        }
+
+        /// Play the game alone while somebody else may talk to it. How long it took, and whether it was told to end.
+        fn play(forgotten: Option<Duration>, client: impl FnOnce(&Path) + Send) -> (Duration, bool) {
+            let folder = tempfile::tempdir().unwrap();
+            let mut host = Host::new(Session::<Quiet>::new(1, None, folder.path().into()).unwrap());
+            let began = Instant::now();
+            let time = std::thread::scope(|scope| {
+                scope.spawn(|| client(folder.path()));
+                alone(&mut host, 1., forgotten).unwrap();
+                began.elapsed()
+            });
+            (time, host.session.quit)
+        }
+        fn connect(root: &Path) -> agentengine_remote::Client {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                match entries(root).first().map(|entry| entry.connect()) {
+                    Some(Ok(Some(client))) => return client,
+                    _ if Instant::now() > until => panic!("there is no game"),
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+
+        #[test]
+        fn a_game_that_nobody_asks_ends_by_itself() {
+            let (time, told) = play(Some(LIMIT), |_| {});
+            assert!(time > LIMIT && !told, "{time:?}");
+        }
+
+        #[test]
+        fn whoever_asks_or_is_connected_keeps_the_game() {
+            let (time, told) = play(Some(LIMIT), |root| {
+                for _ in 0..8 {
+                    connect(root).call("hash", Value::Null).unwrap();
+                    std::thread::sleep(LIMIT / 4);
+                }
+                let _silent = connect(root);
+                std::thread::sleep(LIMIT * 2);
+            });
+            // It was there as long as the client.
+            assert!(time > LIMIT * 4 && !told, "{time:?}");
+        }
+
+        /// As with `agentengine run --keep forever`.
+        #[test]
+        fn a_game_that_is_kept_waits() {
+            let (_, told) = play(None, |root| {
+                connect(root).call("hash", Value::Null).unwrap();
+                std::thread::sleep(LIMIT * 2);
+                _ = connect(root).call("quit", Value::Null);
+            });
+            assert!(told);
+        }
     }
 }
 #[cfg(all(feature = "remote", not(feature = "packaged")))]

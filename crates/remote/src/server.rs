@@ -133,6 +133,17 @@ impl Server {
         }
         Ok((server, SimPort::new(sim_inbox, status), RenderPort::new(render_inbox)))
     }
+
+    /// How long nobody has asked for anything and nobody was connected.
+    pub fn idle(&self) -> Duration {
+        self.shared.idle()
+    }
+}
+
+impl Shared {
+    fn idle(&self) -> Duration {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
 }
 
 impl Drop for Server {
