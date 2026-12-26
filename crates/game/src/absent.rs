@@ -548,4 +548,19 @@ material = { color = \"red\", texture = \"bricks.png\" }
         let log = play.log().join("\n");
         assert!(log.contains("assets/animations/fighter.toml:1:") && log.contains("startt"), "{log}");
     }
+
+    #[test]
+    fn a_change_is_seen_before_the_next_tick_unless_nobody_looks() {
+        let seen = |how: fn(Play<Empty>) -> Play<Empty>| {
+            let folder = folder(&[("scenes/yard.toml", "[entities.a]\n")]);
+            let mut play = how(Play::<Empty>::at(folder.path().into(), 1, Some("yard")).unwrap());
+            play.step(1);
+            std::fs::write(folder.path().join("assets/scenes/yard.toml"), "[entities.a]\n[entities.other]\n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            play.step(1);
+            play.log().join("\n").contains("the scene files have changed the world")
+        };
+        assert!(seen(|play| play));
+        assert!(!seen(Play::still));
+    }
 }

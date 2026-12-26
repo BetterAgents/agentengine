@@ -58,7 +58,7 @@ pub fn demo<G: Game>(piece: &str) {
     let mut play = if crate::is_start(piece) {
         let folder = lay::folder_of_start(piece);
         lay::lay(&folder, &lay::of_start(kits, piece)).unwrap();
-        Play::<G>::in_folder(folder, 1, None)
+        Play::<G>::in_folder(folder, 1, None).map(Play::still)
     } else {
         Play::<G>::new(1)
     }
