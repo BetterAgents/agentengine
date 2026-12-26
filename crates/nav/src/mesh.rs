@@ -19,6 +19,7 @@ use agentengine_core::{Fault, Result, Vec3, jobs};
 use agentengine_reflect::{Reflect, StateHash};
 use piece::{BLOCKED, GROUND};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tile::{Part, Plan, Tile};
 use voxels::{Body, SIDES};
 
@@ -136,7 +137,8 @@ pub struct NavMesh {
     /// The tile at the lower corner, and how many there are in X and Z.
     low: (i32, i32),
     count: (i32, i32),
-    tiles: Vec<Tile>,
+    /// Most of the mesh, and it seldom changes. A copy shares them until one of the two does.
+    tiles: Arc<[Tile]>,
     /// The number of the first polygon of each tile. One more than there are tiles.
     first: Vec<u32>,
     /// The number of the first portal of each tile, in the same way.
@@ -168,7 +170,7 @@ impl Default for NavMesh {
             areas: vec![String::new(), GROUND.into()],
             low: (0, 0),
             count: (0, 0),
-            tiles: Vec::new(),
+            tiles: Arc::default(),
             first: vec![0],
             doors: vec![0],
             tile_of: Vec::new(),
@@ -352,11 +354,12 @@ impl NavMesh {
         if areas_before != self.areas {
             let number = |name: &String| self.areas.iter().position(|new| new == name).unwrap_or(0) as u8;
             let new: Vec<u8> = areas_before.iter().map(number).collect();
-            for poly in self.tiles.iter_mut().flat_map(|tile| &mut tile.polys) {
+            for poly in Arc::make_mut(&mut self.tiles).iter_mut().flat_map(|tile| &mut tile.polys) {
                 poly.area = new[poly.area as usize];
             }
         }
         let mut before = std::mem::take(&mut self.tiles);
+        let before = Arc::make_mut(&mut before);
         let place = |at: (i32, i32), low: (i32, i32), count: (i32, i32)| {
             let (x, z) = (at.0 - low.0, at.1 - low.1);
             ((0..count.0).contains(&x) && (0..count.1).contains(&z)).then(|| (z * count.0 + x) as usize)
@@ -370,7 +373,7 @@ impl NavMesh {
             }
         }
         let moved = (low, count) != (self.low, self.count);
-        (self.tiles, self.low, self.count) = (tiles, low, count);
+        (self.tiles, self.low, self.count) = (tiles.into(), low, count);
 
         let mut again = BTreeSet::new();
         for (from, to) in touched {
@@ -385,8 +388,9 @@ impl NavMesh {
         let parts = self.parts(&again);
         let work: Vec<(usize, &Vec<Part>)> = again.iter().copied().zip(&parts).collect();
         let built = jobs::map(&work, |(tile, parts)| Tile::build(&self.plan, self.tiles[*tile].at, parts));
+        let tiles = Arc::make_mut(&mut self.tiles);
         for (place, tile) in again.iter().zip(built) {
-            self.tiles[*place] = tile;
+            tiles[*place] = tile;
         }
         // The numbers of all tiles have changed when the mesh has grown.
         let near: BTreeSet<usize> = if moved {
@@ -509,8 +513,9 @@ impl NavMesh {
             let around = self.around(*tile).map(|other| other.map(|other| (other as u32, &self.tiles[other])));
             self.tiles[*tile].connect(*tile as u32, &self.plan, around)
         });
+        let own = Arc::make_mut(&mut self.tiles);
         for (tile, links) in tiles.iter().zip(links) {
-            self.tiles[*tile].take(links);
+            own[*tile].take(links);
         }
     }
 
@@ -587,7 +592,7 @@ impl NavMesh {
     fn thin_islands(&self) -> Vec<u32> {
         // Each tile has its own numbers. Put them one after the other.
         let mut starts = vec![0u32];
-        for tile in &self.tiles {
+        for tile in self.tiles.iter() {
             let highest = tile.thin.iter().map(|thin| thin.number).chain(tile.thin_of.iter().copied()).max();
             starts.push(starts[starts.len() - 1] + u32::from(highest.unwrap_or(0)) + 1);
         }

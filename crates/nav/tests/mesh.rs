@@ -281,6 +281,52 @@ fn a_changed_mesh_is_like_a_new_one() {
     }
 }
 
+/// Copies share their tiles. Each goes its own way next to one that was loaded and shares nothing.
+#[test]
+fn copies_never_see_the_changes_of_each_other() {
+    let mut random = Random::new(9);
+    let alone = |mesh: &NavMesh| load::<NavMesh>(&save(mesh)).unwrap().0;
+    let place = |random: &mut Random| v(random.range(0., 60.) as f32, 0., random.range(0., 50.) as f32);
+    for _ in 0..3 {
+        let pieces = level(&mut random, 0.2);
+        let first = NavMesh::build(NavSettings::default(), pieces.clone()).unwrap();
+        let mut all: Vec<_> = (0..4).map(|_| (first.clone(), alone(&first))).collect();
+        for _ in 0..24 {
+            let one = random.whole(0, 3) as usize;
+            let (kind, name) = (random.whole(0, 6), random.pick(&pieces[1..]).unwrap().0.clone());
+            // At times outside of what is there, which moves all tiles, and at times with new areas.
+            let (x, z) = (random.range(-20., 70.) as f32, random.range(-20., 60.) as f32);
+            let area = *random.pick(&["a", "ground", "z"]).unwrap();
+            let link = Link::new(place(&mut random), place(&mut random)).area(area);
+            let change = |mesh: &mut NavMesh| match kind {
+                0 => drop(mesh.remove(&name)),
+                1 | 2 => mesh.put(area, floor(x, z, x + 9., z + 12., 0.2).area(area)).unwrap(),
+                3 => mesh.put_link("link", link.clone()).unwrap(),
+                4 => drop(mesh.open_link("link", x > 20.)),
+                5 => mesh.set_area_cost(area, 1. + x.abs()),
+                _ => {}
+            };
+            change(&mut all[one].0);
+            change(&mut all[one].1);
+            if kind == 6 {
+                // Go back to what another one is now.
+                let other = all[random.whole(0, 3) as usize].0.clone();
+                all[one] = (other.clone(), alone(&other));
+            }
+            let ends = [(); 8].map(|()| (place(&mut random), place(&mut random)));
+            for (shared, alone) in &all {
+                assert_eq!(state_hash(shared), state_hash(alone));
+                assert_eq!((shared.polygon_count(), shared.shapes()), (alone.polygon_count(), alone.shapes()));
+                for (from, to) in ends {
+                    assert_eq!(shared.path(from, to), alone.path(from, to));
+                }
+            }
+        }
+        assert!(all.iter().all(|(shared, alone)| save(shared) == save(alone)));
+        assert_eq!(first.shapes(), NavMesh::build(NavSettings::default(), pieces).unwrap().shapes());
+    }
+}
+
 /// The mesh of a random level against a walk in small steps, and against the shortest way on a fine grid.
 #[test]
 fn paths_stay_on_the_ground_and_are_short() {
@@ -416,4 +462,17 @@ fn agents_see_a_mesh_without_its_triangles() {
         (find(&mesh, "links"), find(&mesh, "pieces/floor/triangles")),
         (agentengine_reflect::json!({}), 2.into())
     );
+}
+
+/// A new area moves the numbers of the others, but only in the copy that gets it.
+#[test]
+fn a_new_area_in_a_copy_changes_no_other() {
+    let mud = Piece::zone(Aabb::new(v(10., -1., 0.), v(10., 2., 24.)), "z");
+    let settings = NavSettings { areas: [("z".to_owned(), 5.)].into(), ..NavSettings::default() };
+    let first = NavMesh::build(settings, [("floor", floor(0., 0., 30., 30., 0.)), ("mud", mud)]).unwrap();
+    let way = |mesh: &NavMesh| mesh.path(v(5., 0., 12.), v(25., 0., 12.));
+    let before = way(&first);
+    let mut copy = first.clone();
+    copy.put("a", Piece::zone(Aabb::new(v(1., -1., 1.), v(1., 2., 1.)), "a")).unwrap();
+    assert_eq!((way(&first), way(&copy)), (before.clone(), before));
 }
