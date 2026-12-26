@@ -1153,6 +1153,100 @@ fn lost_tile(stream: bool) -> Result<()> {
     }
 }
 
+/// What has only empty slots draws nothing, and that is no reason to make the draw list again in every picture.
+#[test]
+fn an_assembly_without_parts_keeps_the_draw_list() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut r = renderer(&gpu)?;
+    let mut scene = Scene::new();
+    let paint = |color| Material::new(Standard { emission: color, emission_energy: 1., ..Default::default() });
+    let part = |color, x| -> Result<Part> {
+        let mut instance = Instance::default();
+        instance.transform.origin.x = x;
+        Ok(Part { mesh: triangle(&paint(color))?, instance })
+    };
+    let (red, blue) = (part(Color::RED, -0.8)?, part(Color::BLUE, 0.8)?);
+    scene.add(triangle(&paint(Color::rgb(0.1, 0.1, 0.1)))?);
+    let ship = scene.add(Assembly::new(vec![red.clone(), blue.clone(), red.clone()])?);
+    // Something after it in the list.
+    let last = scene.add(Assembly::new(vec![part(Color::GREEN, 0.)?])?);
+    let side = View {
+        camera: Pose::from(Transform3D { origin: Vec3::new(0.5, 0.2, 0.5), ..Transform3D::IDENTITY }),
+        ..Default::default()
+    };
+    let views = [View::default(), side, View::to(&Texture::target(40, 30)?)?];
+    views.iter().try_for_each(|view| r.load(&gpu, &scene, view))?;
+    r.finish_loading();
+    // Each view is as one that is made from nothing. Then nothing changes, or the camera's neighbour moves.
+    let mut check = |scene: &mut Scene, made: bool, what: &str| -> Result<Vec<u8>> {
+        let mut seen = Vec::new();
+        for (i, view) in views.iter().enumerate() {
+            let before = r.rebuilds();
+            r.draw(&gpu, &mut graph, scene, view)?.0.wait(&gpu)?;
+            // The first two are drawn from one list.
+            assert_eq!(r.rebuilds() - before, u64::from(made && i != 1), "{what}, view {i}");
+            for x in [0.1, 0.2] {
+                scene[last].transform.origin.x = x;
+                let before = r.rebuilds();
+                r.draw(&gpu, &mut graph, scene, view)?.0.wait(&gpu)?;
+                r.draw(&gpu, &mut graph, scene, view)?.0.wait(&gpu)?;
+                assert_eq!(r.rebuilds(), before, "{what}: a list was made again, view {i}");
+            }
+            let mut fresh = renderer(&gpu)?;
+            fresh.draw(&gpu, &mut graph, scene, view)?.0.wait(&gpu)?;
+            if i < 2 {
+                let picture = r.read_back(&gpu)?;
+                assert!(picture == fresh.read_back(&gpu)?, "{what}: another picture, view {i}");
+                seen.extend(picture);
+            }
+            scene[last].transform.origin.x = 0.;
+        }
+        Ok(seen)
+    };
+    let set = |scene: &mut Scene, slot: usize, part: Option<&Part>| {
+        let Content::Assembly(a) = &mut scene[ship].content else { unreachable!() };
+        a.set(slot, part.cloned())
+    };
+    let full = check(&mut scene, false, "full")?;
+    set(&mut scene, 0, None)?;
+    set(&mut scene, 1, None)?;
+    check(&mut scene, true, "one part")?;
+    set(&mut scene, 2, None)?;
+    let empty = check(&mut scene, true, "no part")?;
+    assert!(full != empty);
+    // It is empty in another way, and nobody knows that before he looks.
+    set(&mut scene, 1, None)?;
+    check(&mut scene, true, "no part again")?;
+    scene[ship].visible = false;
+    assert!(check(&mut scene, false, "empty and hidden")? == empty);
+    scene[ship].visible = true;
+    assert!(check(&mut scene, false, "empty and shown")? == empty);
+    set(&mut scene, 1, Some(&blue))?;
+    check(&mut scene, true, "another part")?;
+    set(&mut scene, 0, Some(&red))?;
+    set(&mut scene, 2, Some(&red))?;
+    assert!(check(&mut scene, true, "full again")? == full);
+    // Filled while nobody sees it.
+    let Content::Assembly(a) = &mut scene[ship].content else { unreachable!() };
+    a.vacate(&[true; 3]);
+    check(&mut scene, true, "all taken at once")?;
+    scene[ship].visible = false;
+    check(&mut scene, false, "hidden")?;
+    set(&mut scene, 1, Some(&blue))?;
+    assert!(check(&mut scene, false, "filled and hidden")? == empty);
+    scene[ship].visible = true;
+    assert!(check(&mut scene, true, "filled and shown")? != empty);
+    // Another one in its place that was never filled, and one without slots.
+    let mut other = Assembly::new(vec![red.clone()])?;
+    other.set(0, None)?;
+    scene[ship].content = Content::Assembly(other);
+    assert!(check(&mut scene, true, "another without parts")? == empty);
+    scene[ship].content = Content::Assembly(Assembly::default());
+    assert!(check(&mut scene, false, "without slots")? == empty);
+    Ok(())
+}
+
 /// A page shows one still picture of the world. The live view is there again when it closes.
 #[test]
 fn a_still_picture_leaves_the_live_view_alone() -> Result<()> {
