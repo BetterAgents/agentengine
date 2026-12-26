@@ -119,8 +119,12 @@ pub(super) struct Workspace {
 impl Clone for Physics {
     fn clone(&self) -> Self {
         Self {
+            gravity: self.gravity,
+            unit: self.unit,
+            iterations: self.iterations,
             state: self.state.clone(),
-            ..Self { gravity: self.gravity, unit: self.unit, iterations: self.iterations, ..Self::new() }
+            work: Workspace::default(),
+            colliders_seen: None,
         }
     }
 }
