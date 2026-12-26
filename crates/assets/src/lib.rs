@@ -16,6 +16,7 @@ mod gltf;
 mod levels;
 mod manifest;
 mod model;
+mod names;
 mod numbers;
 mod ogg;
 mod pattern;

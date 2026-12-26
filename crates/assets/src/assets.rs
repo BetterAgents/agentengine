@@ -110,6 +110,17 @@ impl Assets {
             .collect()
     }
 
+    /// The paths that a name can stand for, sorted. `fox`, `fox.glb`, `animals/fox` and `animals/fox.glb` stand for
+    /// `models/animals/fox.glb`, but a whole path stands only for itself.
+    pub fn named(&self, kind: Kind, name: &str) -> Vec<String> {
+        self.store().names(kind).find(name)
+    }
+
+    /// Another number whenever the assets have been read again. As long as it is the same, every answer is.
+    pub fn edition(&self) -> u64 {
+        self.store().edition
+    }
+
     fn store(&self) -> Arc<Store> {
         self.0.store.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
