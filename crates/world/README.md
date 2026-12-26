@@ -66,6 +66,8 @@ assert!(world.has::<Frozen>(player));
 - The hash counts handles too, so the same things after another history of spawning have another hash.
 - One `each` cannot name a type twice, and inside it the world is borrowed. Collect with `having` first
   when a system needs other entities.
+- `each::<AnyOf<(A, B)>>` visits each entity with either or both components once, in index order.
+  It gives `(Option<&A>, Option<&B>)`. Up to eight types fit in the tuple.
 - `version::<T>()` changes with every access that could change a component of this type. Another world never has the same
   one, but for a copy until somebody changes the type in it. It is only good to compare, and no part of the state.
 

@@ -6,7 +6,7 @@ use super::shape::{build, is_near, scaled};
 use super::{Body, Character, Collider, Joint, Shape};
 use crate::common::BodyKind;
 use agentengine_reflect::{Reflect, StateHash};
-use agentengine_world::{Entity, World};
+use agentengine_world::{AnyOf, Entity, World};
 use rapier::geometry::Collider as Solid;
 use std::collections::BTreeSet;
 
@@ -171,30 +171,30 @@ impl Physics {
 
     /// The entities that differ from how they were last seen, and the places of those that are gone.
     fn compare(&self, world: &mut World, careful: bool) -> (Vec<Entity>, Vec<usize>) {
-        type Parts<'a> =
-            (Option<&'a Place>, Option<&'a Body>, Option<&'a Collider>, Option<&'a Joint>, Option<&'a Character>);
+        type Parts<'a> = (Option<&'a Place>, AnyOf<(Body, Collider, Joint, Character)>);
         let links = &self.state.links;
         let (mut todo, mut gone, mut next) = (Vec::new(), Vec::new(), 0);
-        let there = |index: usize| links.get(index).is_some_and(Option::is_some);
-        world.each::<Parts>(|entity, (place, body, collider, joint, character)| {
+        // Merge the occupied component slots with the old links in index order. A gap can
+        // mean either a despawn or an entity that lost its last physics component.
+        let missing = |from: usize, to: usize| (from..to.min(links.len())).filter(|&i| links[i].is_some());
+        world.each::<Parts>(|entity, (place, (body, collider, joint, character))| {
             let index = entity.index();
-            // The indices that were left out have no entity.
-            gone.extend((next..index).filter(|index| there(*index)));
+            gone.extend(missing(next, index));
             next = index + 1;
-            let any = body.is_some() || collider.is_some() || joint.is_some() || character.is_some();
             let Some(link) = links.get(index).and_then(Option::as_deref) else {
-                return if any {
-                    todo.push(entity)
-                };
+                return todo.push(entity);
             };
-            if link.entity != entity.to_bits() || !any {
+            if link.entity != entity.to_bits() {
                 gone.push(index);
-                return if any {
-                    todo.push(entity)
-                };
+                return todo.push(entity);
             }
             let suits = |collider: &Collider| {
                 link.collider.as_ref().is_some_and(|outfit| {
+                    // The column version covers shape and material alike. A replacement
+                    // model can change the shape outside the world, so add_model clears glance.
+                    if !careful && outfit.glance != 0 {
+                        return true;
+                    }
                     outfit.glance == figure(&collider.shape, true)
                         && outfit.look == look(collider)
                         && (!careful || outfit.shape == self.full_figure(&collider.shape))
@@ -211,11 +211,13 @@ impl Physics {
                 todo.push(entity);
             }
         });
-        gone.extend((next..links.len()).filter(|index| there(*index)));
+        gone.extend(missing(next, links.len()));
         for link in links.iter().flatten().filter(|link| link.parent.is_none()) {
             let entity = Entity::from_bits(link.entity);
             let name = world.name(entity);
-            if world.parent(entity).is_some() || name.is_some_and(|name| name != link.name) {
+            if (world.parent(entity).is_some() || name.is_some_and(|name| name != link.name))
+                && gone.binary_search(&entity.index()).is_err()
+            {
                 todo.push(entity);
             }
         }
@@ -607,4 +609,51 @@ impl State {
             }
         }
     }
+}
+
+#[test]
+fn sync_follows_sparse_parts_and_old_links() {
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    let slots: Vec<_> = (0..257).map(|_| world.spawn_unnamed()).collect();
+    let [parent, shape, walker, joint, last] = [0, 63, 64, 128, 256].map(|i| slots[i]);
+    world.with(parent, Body::fixed()).with(shape, Collider::ball(1.));
+    world.with(walker, Character::default()).with(joint, Joint::default()).with(last, Body::dynamic());
+    physics.sync(&mut world);
+    assert!(world.has::<Place>(joint) && world.has::<Collider>(walker));
+    assert_eq!(physics.link(shape).unwrap().collider.as_ref().unwrap().carrier, None);
+    world.attach(shape, Some(parent)).unwrap();
+    world.rename(parent, "carrier");
+    world.remove::<Joint>(joint);
+    world.attach(joint, Some(parent)).unwrap();
+    world.despawn(last);
+    world.despawn(walker);
+    let next = world.spawn_unnamed();
+    assert_eq!(next.index(), walker.index());
+    world.insert(next, Body::fixed());
+    physics.sync(&mut world);
+    assert_eq!(physics.link(parent).unwrap().name, "carrier");
+    assert_eq!(physics.link(shape).unwrap().collider.as_ref().unwrap().carrier, Some(parent.to_bits()));
+    assert!(physics.link(joint).is_none() && physics.link(last).is_none() && physics.link(walker).is_none());
+    assert!(physics.link(next).unwrap().rigid.is_some() && !world.has::<Collider>(next));
+    world.attach(shape, None).unwrap();
+    physics.sync(&mut world);
+    assert_eq!(physics.link(shape).unwrap().collider.as_ref().unwrap().carrier, None);
+}
+
+#[test]
+fn sync_removes_the_last_part_even_when_the_whole_column_is_emptied() {
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    for _ in 0..129 {
+        let entity = world.spawn_unnamed();
+        world.with(entity, Body::fixed()).with(entity, Collider::ball(1.));
+    }
+    physics.sync(&mut world);
+    assert_eq!(physics.state.colliders.len(), 129);
+    for entity in world.having::<&Body>() {
+        world.remove::<Body>(entity);
+        world.remove::<Collider>(entity);
+    }
+    physics.step(&mut world);
+    assert!(physics.state.colliders.is_empty() && physics.state.bodies.is_empty());
+    assert!(physics.state.links.iter().all(Option::is_none));
 }

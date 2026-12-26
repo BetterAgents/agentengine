@@ -1,5 +1,6 @@
 //! How long the physics takes. Run it in release:
 //! `cargo run --release -p agentengine-physics --example physics_times`
+//! Repeat with `--features threads` and compare the hashes as well as the times.
 use agentengine_core::{Vec2, Vec3};
 use agentengine_physics::{Body, Character, Collider, Filter, Physics, Shape};
 use agentengine_reflect::{Reflect, StateHash};
@@ -66,6 +67,26 @@ fn once<T>(work: impl FnOnce() -> T) -> (f64, T) {
     (start.elapsed().as_secs_f64() * 1000., result)
 }
 
+/// Keep the same 100 colliders, but spread them over more and more entities with just a transform.
+fn sync_time(count: usize) {
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    let stride = count / 100;
+    for i in 1..=count {
+        let entity = world.spawn_unnamed();
+        world.insert(entity, Transform::at(Vec3::RIGHT * (i / stride) as f64));
+        if i.is_multiple_of(stride) {
+            world.insert(entity, Collider::ball(0.4));
+        }
+    }
+    physics.sync(&mut world);
+    let mut times = [0.; 101];
+    for time in &mut times {
+        *time = once(|| physics.sync(&mut world)).0;
+    }
+    times.sort_by(f64::total_cmp);
+    println!("  100 colliders among {count:5} entities: sync {:7.3} ms", times[50]);
+}
+
 fn main() {
     for (side, layers) in [(10, 10), (25, 8)] {
         let mut scene = Scene::on_hills();
@@ -115,9 +136,13 @@ fn main() {
         }
         crowd.time(60);
         println!("  100 characters among 300 boxes on {name}: {} ({})", crowd.time(120), crowd.counts());
+        println!("      hash after 180 steps: {:016x}", crowd.hash());
         for hero in crowd.world.having::<&Character>() {
             crowd.world.despawn(hero);
         }
         println!("      the same without them: {}", crowd.time(120));
+    }
+    for count in [100, 10_000, 50_000] {
+        sync_time(count);
     }
 }

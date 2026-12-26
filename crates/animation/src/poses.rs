@@ -15,13 +15,12 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct Poses(BTreeMap<Entity, Kept>);
 
-/// With fewer figures it takes longer to wake other threads than to do the work, and on a busy computer a picture waits
-/// for them many milliseconds.
-const FEW: usize = 16;
+/// With the mannequin, waking a busy pool can cost more than posing even 256 figures.
+const FEW: usize = 256;
 
 /// [`jobs::map`], but on this thread for a few.
 fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
-    if items.len() < FEW { items.iter().map(work).collect() } else { jobs::map(items, work) }
+    if items.len() <= FEW { items.iter().map(work).collect() } else { jobs::map(items, work) }
 }
 
 struct Kept {
@@ -30,20 +29,42 @@ struct Kept {
     now: Pose,
 }
 
+type Figure<'a> = (Entity, &'a Animator, Arc<Machine>, Own<'a>);
+
+fn prepare<'a>(world: &'a World, library: &Library) -> Vec<Figure<'a>> {
+    let mut figures: Vec<Figure> = Vec::new();
+    for (entity, animator) in world.all::<Animator>() {
+        // Neighbours often use the same graph. Resolve it before the jobs so they never
+        // contend for the library's lock.
+        let machine = match figures.last() {
+            Some((_, last, machine, _)) if last.model == animator.model && last.graph == animator.graph => {
+                machine.clone()
+            }
+            _ => match library.machine(&animator.model, &animator.graph) {
+                Ok(machine) => machine,
+                Err(_) => continue,
+            },
+        };
+        figures.push((entity, animator, machine, Own::of(world, entity)));
+    }
+    figures
+}
+
 impl Poses {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// What to draw at this step, without keeping a second copy for interpolation.
+    pub fn current(world: &World, library: &Library) -> Vec<(Entity, Shown)> {
+        map(&prepare(world, library), |(entity, animator, machine, own)| {
+            (*entity, machine.rig.show(&machine.pose(animator, own)))
+        })
+    }
+
     /// Take over the poses of this step. Many are computed on all threads.
     pub fn update(&mut self, world: &World, library: &Library) {
-        let figures: Vec<_> = world
-            .all::<Animator>()
-            .filter_map(|(entity, animator)| {
-                let machine = library.machine(&animator.model, &animator.graph).ok()?;
-                Some((entity, animator, machine, Own::of(world, entity)))
-            })
-            .collect();
+        let figures = prepare(world, library);
         let poses = map(&figures, |(_, animator, machine, own)| machine.pose(animator, own));
         let mut old = std::mem::take(&mut self.0);
         for ((entity, _, machine, ..), now) in figures.into_iter().zip(poses) {
@@ -81,9 +102,9 @@ impl Kept {
 #[test]
 fn a_few_figures_wake_no_other_thread() {
     let here = std::thread::current().id();
-    let few: Vec<usize> = (0..FEW - 1).collect();
+    let few: Vec<usize> = (0..FEW).collect();
     assert!(map(&few, |_| std::thread::current().id()).iter().all(|thread| *thread == here));
-    for count in [0, 1, FEW - 1, FEW, 10 * FEW] {
+    for count in [0, 1, FEW - 1, FEW, FEW + 1, 10 * FEW] {
         let items: Vec<usize> = (0..count).collect();
         assert_eq!(map(&items, |i| i * 3), items.iter().map(|i| i * 3).collect::<Vec<_>>());
     }

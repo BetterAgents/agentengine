@@ -27,6 +27,11 @@ make a small one in the test.
 7. A finished thing for games, such as a character, a camera or a system, is a piece in [kits](kits) and no
    crate. The README there has the rules.
 
+## Benchmarks
+
+Commit every final benchmark report for this repository in [docs/benchmarks](docs/benchmarks).
+Use a dated, descriptive filename and keep earlier reports so results can be compared over time.
+
 ## Before a commit
 
 ```sh

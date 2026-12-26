@@ -20,6 +20,17 @@ fn hills() -> (Scene, Entity) {
 }
 
 #[test]
+fn replacing_a_model_reaches_unchanged_colliders() {
+    let (mut scene, land) = hills();
+    scene.run(2);
+    let version = scene.world.version::<Collider>();
+    scene.physics.add_heights("hills", Vec2::splat(64.), 3, &[2.; 9]);
+    scene.physics.sync(&mut scene.world);
+    assert_eq!(scene.world.version::<Collider>(), version);
+    assert_eq!(scene.physics.heights(land).unwrap().heights, [2.; 9]);
+}
+
+#[test]
 fn heights_are_rows_from_north_to_south() {
     let (mut scene, land) = hills();
     scene.run(1);

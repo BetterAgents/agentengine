@@ -15,7 +15,7 @@ pub use any::AnyComponent;
 pub use entity::{Entity, Later, Names};
 pub use files::{Files, read_file};
 pub use maker::{Maker, Mistake, Part, Parts, Spot};
-pub use query::{Query, Without};
+pub use query::{AnyOf, Query, Without};
 pub use random::Random;
 pub use transform::{Transform, Transform2};
 pub use types::Types;
@@ -338,7 +338,8 @@ impl World {
     }
     /// The only one, or the first. For a player, a camera and the like.
     pub fn first<T: Component>(&self) -> Option<(Entity, &T)> {
-        self.all::<T>().next()
+        let (index, item) = self.column::<T>()?.first()?;
+        Some((self.at(index)?, item))
     }
     /// Another number after every change of a component of this type, so that whoever keeps something knows when it is old.
     /// Two worlds have the same one only if one is a copy of the other and nobody has changed that type since.
@@ -350,7 +351,8 @@ impl World {
     /// `world.each::<(&mut Transform, &Speed)>(|entity, (transform, speed)| ...)`.
     ///
     /// `Option<&T>` takes a component that may be missing, and `Without<T>` leaves out entities
-    /// that have it. To reach other entities meanwhile, use [`having`](Self::having).
+    /// that have it. `AnyOf<(A, B)>` takes those with at least one of the two.
+    /// To reach other entities meanwhile, use [`having`](Self::having).
     pub fn each<Q: Query>(&mut self, mut visit: impl FnMut(Entity, Q::Item<'_>)) {
         let words = self.slots.len().div_ceil(64);
         let Some(mut held) = Q::take(self) else { return };

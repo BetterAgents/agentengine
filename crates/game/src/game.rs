@@ -203,8 +203,8 @@ pub struct Settings {
     pub overlays: Vec<String>,
     /// `false` keeps shadows, glow, air and edges simple and leaves occlusion out, for a slow computer.
     pub fine: bool,
-    /// Draw large soft effects with half the pixels where many cover each other, as in the smoke of a large fight. That
-    /// takes about half the time, and the difference only shows in an enlarged picture. New games have it on.
+    /// Draw overlapping soft effects such as smoke at half width and height. This can save time but changes some
+    /// pixels. Off by default. The 3D template turns it on.
     pub quick_effects: bool,
     /// Stand still while the player looks at another window.
     pub pauses: bool,

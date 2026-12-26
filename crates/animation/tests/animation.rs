@@ -709,6 +709,42 @@ fn a_graph_tells_all_its_problems_with_lines() {
 }
 
 #[test]
+fn current_figures_keep_order_graphs_and_morphs() {
+    let (mut world, mut library, first) = stage(Animator::playing("mannequin", "run"));
+    let mut model = body(|_, place| place.origin *= 1.25);
+    model.morphs.push(agentengine_assets::Morph {
+        mesh: 0,
+        names: vec!["smile".into()],
+        weights: vec![0.25],
+        first: vec![],
+    });
+    library.add("large", &model).share_clips("moves", mannequin());
+    library.add_graph("shared", "shared.toml", "clips_from = 'moves'").unwrap();
+    for n in [3, 320] {
+        while world.len() < n {
+            let entity = world.spawn_unnamed();
+            let animator = match entity.index() {
+                1 => Animator::with_graph("mannequin", "missing"),
+                2 => Animator { graph: "shared".into(), ..Animator::playing("large", "walk") },
+                3 => Animator::new("missing"),
+                _ => Animator::playing("mannequin", "idle"),
+            };
+            world.insert(entity, animator);
+        }
+        animate(&mut world, &library, 0.25);
+        let mut poses = Poses::new();
+        poses.update(&world, &library);
+        let shown = Poses::current(&world, &library);
+        assert_eq!(shown, poses.figures(1.));
+        assert_eq!(shown.len(), if n == 3 { 2 } else { n - 2 });
+        assert_eq!(shown[0].0, first);
+        assert_eq!(shown[1].0.index(), 2);
+        assert_eq!(shown[1].1.morphs, [0.25]);
+        assert_eq!(shown[1].1, library.show(&world, shown[1].0).unwrap());
+    }
+}
+
+#[test]
 fn pictures_between_two_steps() {
     let (mut world, library, hero) = stage(Animator::playing("mannequin", "run"));
     let mut poses = Poses::new();

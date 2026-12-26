@@ -56,7 +56,8 @@ F1 has [sliders](../../docs/Tuning.md) for all values. `cargo run -- --export di
 - `camera.lens = 35`, in millimetres, or `fov`. `focus = "player"` and `aperture = 2.8` blur the rest. `shot --frame NAME`
   finds a place for it. `rig = { kind = "behind", target = "player" }` follows and stays out of walls, `rig.frame =
   "full"` finds how far away: `describe rig` has all kinds.
-- `solid = {}` is a collider in the form of what is drawn. `body`, `character`, `joint` need `step.physics` or `physics2`.
+- `solid = {}` follows the mesh. For `body`, `character` and `joint` call `step.physics` or `step.physics2`. With thousands
+  of active bodies try the feature `physics-threads` alongside `physics` or `physics-flat`. Small scenes can slow down.
 - A `walker` with a goal needs `step.navigate` before that, or `step.navigate2` in a flat world seen from above. It goes
   around whatever is solid, and around bodies that move. `link = { to = [0, 3, -1] }` is a ladder, a jump or a door, and
   `area = { size = [6, 2, 3], cost = 5 }` is mud, or a road below 1, or closed with `inf`. Flat worlds take no `link`.
@@ -88,7 +89,6 @@ for tests). Views of `shot` and `sheet`: `game`, `game+30`, `all`, `top`, `front
   rumble, the log and marks are told by a step and in no state. `--no-gpu` draws nothing. States and pages are equal.
 
 ## Speed
-
 | Apple M5 Pro, medians from outside, 1280 x 720. [`examples/pace.rs`](examples/pace.rs) finds what a change slows | |
 | --- | --- |
 | `examples/marble.rs` in release: start to the first answer, to the first picture | 9 ms, 86 ms |

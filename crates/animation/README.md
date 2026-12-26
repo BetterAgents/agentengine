@@ -25,7 +25,7 @@ animator.play_once_on("shoulder.r", "wave", 0.2); // Only this bone and those be
 animator.reach("hand.l", Vec3::new(-0.3, 1.2, -0.4)); // `release("hand.l")` lets go.
 animator.look_at("head", Vec3::new(2.0, 1.5, -5.0));
 
-let mut poses = Poses::new(); // Belongs to the picture.
+let mut poses = Poses::new(); // For the current step alone use Poses::current(&world, &library).
 poses.update(&world, &library); // After each step.
 let shown = poses.figure(player, 0.5).unwrap(); // Between the last two steps, for the renderer.
 assert_eq!(shown.matrices.len(), library.rig("mannequin").unwrap().show(&poses.pose(player, 1.0).unwrap()).matrices.len());

@@ -217,9 +217,26 @@ pub fn shown(world: &World, library: &Library, poses: &Poses, weight: f64) -> Ve
     if !kept.is_empty() {
         return kept.into_iter().filter(|(entity, _)| world.has::<Animator>(*entity)).collect();
     }
-    let mut now = Poses::new();
-    now.update(world, &library.figures());
-    now.figures(1.)
+    Poses::current(world, &library.figures())
+}
+
+#[test]
+fn exact_pictures_see_changes_since_the_last_kept_pose() {
+    let library = Library::new(Default::default());
+    let mut world = World::new();
+    let hero = world.spawn("hero");
+    world.insert(hero, Animator::playing("mannequin", "run"));
+    let mut poses = Poses::new();
+    for _ in 0..2 {
+        animation::animate(&mut world, &library.figures(), 0.1);
+        poses.update(&world, &library.figures());
+    }
+    animation::animate(&mut world, &library.figures(), 0.1);
+    let now = library.figures().show(&world, hero).unwrap();
+    assert_ne!(poses.figure(hero, 1.).unwrap(), now);
+    assert_eq!(shown(&world, &library, &poses, 0.5), poses.figures(0.5));
+    assert_eq!(shown(&world, &library, &Poses::new(), 0.5), [(hero, now.clone())]);
+    assert_eq!(shown(&world, &library, &poses, 1.), [(hero, now)]);
 }
 
 /// Do something with the model of a figure, such as its mesh.

@@ -70,6 +70,49 @@ fn an_old_handle_is_noticed() {
 }
 
 #[test]
+fn first_follows_the_occupied_slots_across_words_and_generations() {
+    let mut world = World::new();
+    let slots: Vec<_> = (0..130).map(|_| world.spawn_unnamed()).collect();
+    assert_eq!(world.first::<Health>(), None);
+    for i in [129, 64, 127, 63, 128] {
+        world.insert(slots[i], Health(i as i32));
+    }
+    for i in [63, 64, 127, 128, 129] {
+        assert_eq!(world.first::<Health>(), Some((slots[i], &Health(i as i32))));
+        if i == 64 {
+            world.despawn(slots[i]);
+            let next = world.spawn_unnamed();
+            assert_ne!(next, slots[i]);
+            assert_eq!(world.first::<Health>().unwrap().0, slots[127]);
+            world.insert(next, Health(1));
+            assert_eq!(world.first::<Health>(), Some((next, &Health(1))));
+            world.remove::<Health>(next);
+        } else {
+            world.remove::<Health>(slots[i]);
+        }
+    }
+    assert_eq!(world.first::<Health>(), None);
+}
+
+#[test]
+fn a_union_visits_each_match_once_and_respects_the_rest_of_the_query() {
+    let mut world = World::new();
+    let slots: Vec<_> = (0..130).map(|_| world.spawn_unnamed()).collect();
+    type Either = AnyOf<(Health, Dead)>;
+    assert!(world.having::<Either>().is_empty());
+    world.with(slots[128], Health(3)).with(slots[63], Health(1));
+    assert_eq!(world.having::<Either>(), [slots[63], slots[128]]);
+    world.with(slots[128], Dead).with(slots[64], Dead).with(slots[63], Transform::default());
+    let mut seen = Vec::new();
+    world.each::<Either>(|e, (health, dead)| seen.push((e.index(), health.map(|h| h.0), dead.is_some())));
+    assert_eq!(seen, [(63, Some(1), false), (64, None, true), (128, Some(3), true)]);
+    assert_eq!(world.having::<(&Transform, Either)>(), [slots[63]]);
+    world.despawn(slots[128]);
+    world.remove::<Dead>(slots[64]);
+    assert_eq!(world.having::<Either>(), [slots[63]]);
+}
+
+#[test]
 fn queries_take_what_they_name() {
     let mut world = sample();
     let mut seen = Vec::new();

@@ -65,6 +65,11 @@ impl<T: Component> Column<T> {
     pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
         self.items.iter().enumerate().filter_map(|(i, item)| Some((i as u32, item.as_ref()?)))
     }
+    pub fn first(&self) -> Option<(u32, &T)> {
+        let word = self.bits.iter().position(|bits| *bits != 0)?;
+        let index = (word * 64) as u32 + self.bits[word].trailing_zeros();
+        Some((index, self.get(index)?))
+    }
     pub fn word(&self, word: usize) -> u64 {
         self.bits.get(word).copied().unwrap_or(0)
     }
