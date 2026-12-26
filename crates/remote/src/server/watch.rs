@@ -193,9 +193,8 @@ pub fn remember(shared: &Shared, verb: &str, args: &Value) {
 /// End the game when nobody has asked for anything and nobody was connected for `keep`. An agent that is gone cannot do
 /// it.
 pub fn end_when_forgotten(shared: Arc<Shared>, keep: Duration) {
-    let since = |shared: &Shared| shared.heard.lock().map_or(Duration::ZERO, |heard| heard.elapsed());
     // Whoever starts and ends many games should not wait for this thread.
-    while since(&shared) < keep {
+    while shared.idle() < keep {
         thread::sleep(PULSE.min(keep));
         if shared.status.closing.load(Ordering::Acquire) {
             return;

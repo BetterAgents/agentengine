@@ -11,14 +11,13 @@ use agentengine_platform::Input as Event;
 use agentengine_reflect::{Reader, Reflect, Shapes, Value, find, meant, outline, write};
 use agentengine_remote::{Brief, Compare, Input, Meant, Picture, RenderSide, SimSide};
 use std::fs::File;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Starts the game again as it was at first. A scene of the game can take the name.
 const START: &str = "start";
 
 impl<G: Game> SimSide for Host<G> {
     fn tick(&self) -> Tick {
-        self.asked.set(Instant::now());
         self.session.tick
     }
     fn step(&mut self) {
@@ -149,7 +148,6 @@ impl<G: Game> SimSide for Host<G> {
 
 impl<G: Game> RenderSide for Host<G> {
     fn tick(&self) -> Tick {
-        self.asked.set(Instant::now());
         self.session.tick
     }
     fn shot(&mut self, file: &mut File, size: Option<[u32; 2]>) -> Result<()> {

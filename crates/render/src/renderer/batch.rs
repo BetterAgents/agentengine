@@ -374,7 +374,8 @@ impl Batch {
                 src.waiting = before.is_some();
             }
             if begin == i {
-                valid = false
+                // Without a part in any slot it draws nothing, and no list has it.
+                valid = matches!(&node.content, Content::Assembly(a) if self.assemblies.is_vacant(id, a));
             }
         });
         valid && i == self.instances.len() && lamps == self.lamps.len()

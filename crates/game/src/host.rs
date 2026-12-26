@@ -16,7 +16,6 @@ use agentengine_gpu::Gpu;
 #[cfg(not(feature = "packaged"))]
 use agentengine_reflect::variant;
 use agentengine_reflect::{Value, closest, json};
-use std::cell::Cell;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -65,8 +64,6 @@ pub struct Host<G: Game> {
     pub ear: Ear,
     /// How long the last picture took, on the processor and on the graphics card.
     pub spent: Vec<(String, Duration)>,
-    /// When somebody last got an answer.
-    pub asked: Cell<Instant>,
 }
 
 impl<G: Game> Host<G> {
@@ -93,7 +90,6 @@ impl<G: Game> Host<G> {
             framed: None,
             ear: Ear::Nowhere,
             spent: Vec::new(),
-            asked: Cell::new(Instant::now()),
         }
     }
 

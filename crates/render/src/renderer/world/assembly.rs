@@ -238,6 +238,10 @@ impl Assemblies {
     pub fn groups(&self, id: NodeId) -> impl Iterator<Item = &Group> {
         self.banks[&id].groups.iter().filter(|g| !g.slots.is_empty())
     }
+    /// Whether an assembly is known as it is now, and has no part that could be drawn.
+    pub fn is_vacant(&self, id: NodeId, a: &Assembly) -> bool {
+        self.banks.get(&id).is_some_and(|bank| bank.generation == a.generation) && self.groups(id).next().is_none()
+    }
     pub(super) fn buffers(&self, id: NodeId) -> &[Buffer; 2] {
         self.banks[&id].buffers.as_ref().expect("uploaded assembly")
     }

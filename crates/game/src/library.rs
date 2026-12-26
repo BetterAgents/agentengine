@@ -57,9 +57,8 @@ const OFTEN: Duration = Duration::from_millis(100);
 struct Stock {
     root: PathBuf,
     open: Mutex<(State, Option<Watcher>)>,
-    /// What somebody has asked for, by kind and name, with the content that it got. The watcher itself only knows
-    /// what is held, and nothing here holds the file once it is converted.
-    used: Mutex<BTreeMap<(String, String), (Kind, Option<String>)>>,
+    /// The watcher itself only knows what is held, and nothing here holds the file once it is converted.
+    used: Mutex<Used>,
     faults: Mutex<Vec<Fault>>,
     /// Texts that somebody tries out, in place of the files at these paths.
     drafts: Mutex<BTreeMap<String, String>>,
@@ -134,8 +133,7 @@ impl Stock {
     /// An asset by its path below `assets`, by the name of its file, or by that without the ending.
     fn find<T: Asset>(&self, name: &str) -> Result<(String, Arc<T>)> {
         let assets = self.assets().ok_or_else(|| self.missing(name))?;
-        let alike = alike(&assets, T::KIND, name);
-        self.note(&assets, T::KIND, name, &alike);
+        let alike = self.named(&assets, T::KIND, name);
         match &alike[..] {
             [path] => Ok((path.clone(), assets.get(path)?)),
             [] => {
@@ -150,36 +148,42 @@ impl Stock {
             }
         }
     }
-    fn note(&self, assets: &Assets, kind: Kind, name: &str, alike: &[String]) {
-        let key = (format!("{kind:?}"), name.to_owned());
-        lock(&self.used).insert(key, (kind, content(assets, alike)));
+    /// The paths that a name can stand for, and remember that somebody uses it.
+    fn named(&self, assets: &Assets, kind: Kind, name: &str) -> Vec<String> {
+        let edition = assets.edition();
+        let paths = assets.named(kind, name);
+        self.note(edition, kind, name, content(assets, &paths));
+        paths
+    }
+    /// `edition` is that of the assets before anybody looked at them, for they can change meanwhile.
+    fn note(&self, edition: u64, kind: Kind, name: &str, content: Option<String>) {
+        let mut used = lock(&self.used);
+        used.names.insert((kind, name.to_owned()), content);
+        used.checked = used.checked.filter(|checked| *checked == edition);
     }
     /// Whether something that was asked for is another file now, or is there at last.
     fn has_changed(&self) -> bool {
         let State::Open(assets) = &lock(&self.open).0 else { return false };
-        let used = lock(&self.used);
-        used.iter().any(|((_, name), (kind, old))| content(assets, &alike(assets, *kind, name)) != *old)
+        let (mut used, edition) = (lock(&self.used), assets.edition());
+        if used.checked == Some(edition) {
+            return false;
+        }
+        used.checked = Some(edition);
+        used.names.iter().any(|((kind, name), old)| content(assets, &assets.named(*kind, name)) != *old)
     }
 }
 
-/// The paths that a name can stand for.
-fn alike(assets: &Assets, kind: Kind, name: &str) -> Vec<String> {
-    let mut all = assets.list(kind, "");
-    if all.iter().any(|path| path == name) {
-        return vec![name.to_owned()];
-    }
-    all.retain(|path| is_named(path, name));
-    all
-}
-fn content(assets: &Assets, alike: &[String]) -> Option<String> {
-    if let [path] = alike { assets.blob(path) } else { None }
+/// What a game has asked for, by kind and name, with the content that it got.
+#[derive(Default)]
+struct Used {
+    names: BTreeMap<(Kind, String), Option<String>>,
+    /// The edition of the assets in which all of them are as they were given out.
+    checked: Option<u64>,
 }
 
-/// `fox`, `fox.glb`, `animals/fox` and `animals/fox.glb` stand for `models/animals/fox.glb`.
-fn is_named(path: &str, name: &str) -> bool {
-    let ends = |path: &str| path.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
-    let dot = path.rfind('.').filter(|dot| !path[*dot..].contains('/'));
-    !name.is_empty() && (ends(path) || dot.is_some_and(|dot| ends(&path[..dot])))
+/// The content behind a name, if it stands for one file.
+fn content(assets: &Assets, paths: &[String]) -> Option<String> {
+    if let [path] = paths { assets.blob(path) } else { None }
 }
 
 /// Images for sprites, with the sheets beside them.
@@ -197,9 +201,10 @@ impl Source for Sheets {
             return Ok(Some(draft.clone()));
         }
         let Some(assets) = self.0.assets() else { return Ok(own()) };
-        let found: Vec<String> = assets.contains(path).then(|| path.to_owned()).into_iter().collect();
-        self.0.note(&assets, Kind::Text, path, &found);
-        found.first().map_or_else(|| Ok(own()), |path| assets.get::<Text>(path).map(|text| Some(text.0.clone())))
+        let (edition, content) = (assets.edition(), assets.blob(path));
+        let is_there = content.is_some();
+        self.0.note(edition, Kind::Text, path, content);
+        if is_there { assets.get::<Text>(path).map(|text| Some(text.0.clone())) } else { Ok(own()) }
     }
 }
 
@@ -297,7 +302,7 @@ impl Library {
         self.forget();
     }
     fn forget(&self) {
-        lock(&self.0.stock.used).clear();
+        lock(&self.0.stock.used).names.clear();
         self.0.textures.borrow_mut().clear();
         *self.0.art.borrow_mut() = None;
         self.0.fonts.borrow_mut().clear();
@@ -322,16 +327,14 @@ impl Library {
     /// Whether a name stands for a file with a sound, or for several.
     pub fn is_sound(&self, name: &str) -> bool {
         let Some(assets) = self.0.stock.assets() else { return false };
-        let alike = alike(&assets, Kind::Sound, name);
-        self.0.stock.note(&assets, Kind::Sound, name, &alike);
-        !alike.is_empty()
+        !self.0.stock.named(&assets, Kind::Sound, name).is_empty()
     }
     /// Whether a name stands for a file that is decoded while it plays.
     pub fn is_stream(&self, name: &str) -> bool {
         self.0
             .stock
             .assets()
-            .is_some_and(|assets| matches!(&alike(&assets, Kind::Sound, name)[..], [path] if path.ends_with(".ogg")))
+            .is_some_and(|assets| matches!(&assets.named(Kind::Sound, name)[..], [path] if path.ends_with(".ogg")))
     }
     /// The files `hit-1.ogg`, `hit-2.ogg` and so on for `hit`, by their numbers. A folder in the name has to fit.
     pub fn takes(&self, name: &str) -> Rc<[String]> {
@@ -340,6 +343,7 @@ impl Library {
         }
         let mut found = Vec::new();
         if let Some(assets) = self.0.stock.assets().filter(|_| !name.is_empty() && !name.contains('.')) {
+            let edition = assets.edition();
             let number = |path: &str| {
                 let (stem, _) = path.rsplit_once('.')?;
                 let (own, number) = stem.rsplit_once('-')?;
@@ -350,7 +354,7 @@ impl Library {
             found.sort();
             // The files themselves are watched once somebody plays them. This one is not there yet.
             let next = format!("{name}-{}", found.last().map_or(1, |(number, _)| number + 1));
-            self.0.stock.note(&assets, Kind::Sound, &next, &[]);
+            self.0.stock.note(edition, Kind::Sound, &next, None);
         }
         let found: Rc<[String]> = found.into_iter().map(|(_, path)| path).collect();
         self.0.takes.borrow_mut().insert(name.into(), found.clone());
@@ -466,7 +470,7 @@ impl Library {
     }
     /// The path that a name stands for, if it is that of one file.
     pub(crate) fn path(&self, kind: Kind, name: &str) -> Option<String> {
-        let mut alike = alike(&self.0.stock.assets()?, kind, name);
+        let mut alike = self.0.stock.assets()?.named(kind, name);
         alike.pop().filter(|_| alike.is_empty())
     }
     pub(crate) fn assets(&self) -> Option<Assets> {
@@ -597,15 +601,58 @@ fn a_name_stands_for_all_its_numbers() {
     assert!(library.takes("b/hit").is_empty() && library.takes("hit.wav").is_empty() && library.takes("it").is_empty());
 }
 
+/// Texts, because they cook fast. `poll` answers as it does ten times a second.
 #[test]
-fn a_file_is_found_by_its_name() {
-    assert!(is_named("models/fox.glb", "fox") && is_named("models/fox.glb", "fox.glb") && is_named("fox.glb", "fox"));
-    assert!(!is_named("models/fox.glb", "models") && !is_named("models/red_fox.glb", "fox"));
-    let deep = "sounds/board/dice.ogg";
-    assert!(
-        ["dice", "dice.ogg", "board/dice", "board/dice.ogg", "sounds/board/dice"]
-            .iter()
-            .all(|name| is_named(deep, name))
-    );
-    assert!(["card/dice", "oard/dice", "board", "ogg", ""].iter().all(|name| !is_named(deep, name)));
+fn a_change_counts_only_for_a_name_that_means_something_else_now() {
+    let folder = tempfile::tempdir().unwrap();
+    let place = |file: &str| folder.path().join("assets").join(file);
+    let write = |file: &str, text: &str| {
+        std::fs::create_dir_all(place(file).parent().unwrap()).unwrap();
+        std::fs::write(place(file), text).unwrap();
+    };
+    write("a/fox.json", "1");
+    write("a/other.json", "1");
+    // Without the watcher, which on a busy computer takes its time.
+    let (roots, out) = (vec![Root::new("", folder.path().join("assets"))], folder.path().join("cooked"));
+    let make = || cook(&roots, &out).unwrap();
+    make();
+    let (library, assets) = (Library::new(folder.path().to_owned()), Assets::open(&out).unwrap());
+    lock(&library.0.stock.open).0 = State::Open(assets.clone());
+    let find = |name: &str| library.find::<Text>(name).map(|(path, text)| (path, text.0.clone()));
+    let poll = || {
+        library.0.looked.set(Instant::now() - OFTEN);
+        library.poll();
+        library.version()
+    };
+    let after = |change: &dyn Fn()| {
+        change();
+        make();
+        assets.refresh().unwrap();
+        poll()
+    };
+    assert_eq!(find("fox").unwrap(), ("a/fox.json".into(), "1".into()));
+    assert!(find("wolf").is_err());
+    assert_eq!(poll(), 0);
+    assert_eq!(lock(&library.0.stock.used).checked, Some(assets.edition()), "nobody looks at the names again");
+    // Nobody has asked for that one.
+    assert_eq!(after(&|| write("a/other.json", "22")), 0);
+    assert_eq!(after(&|| write("a/fox.json", "22")), 1);
+    assert_eq!((find("fox").unwrap().1, find("wolf").is_err()), ("22".into(), true));
+    // Missing, and then there.
+    assert_eq!(after(&|| write("b/wolf.json", "3")), 2);
+    assert_eq!((find("wolf").unwrap().0, find("fox").is_ok()), ("b/wolf.json".into(), true));
+    // One, and then two.
+    assert_eq!(after(&|| write("b/fox.json", "4")), 3);
+    let fault = find("fox").unwrap_err();
+    assert_eq!(fault.cause, "`fox` is the name of several files");
+    assert_eq!(fault.fix, "write the whole path of one of them: a/fox.json, b/fox.json");
+    assert_eq!(find("b/fox").unwrap().1, "4");
+    assert_eq!(after(&|| std::fs::remove_file(place("a/fox.json")).unwrap()), 4);
+    assert_eq!(find("fox").unwrap().0, "b/fox.json");
+    assert_eq!(after(&|| std::fs::remove_file(place("b/fox.json")).unwrap()), 5);
+    assert!(find("fox").is_err());
+    // A name that was asked for after the last look, with files that have changed since.
+    assert_eq!(after(&|| write("a/other.json", "333")), 5);
+    library.0.stock.note(assets.edition() - 1, Kind::Text, "other", None);
+    assert_eq!(poll(), 6);
 }

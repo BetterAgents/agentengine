@@ -7,14 +7,16 @@
 //! The name of a blob is the hash of its bytes. Checking it costs a fifth of the
 //! time to load everything. A folder is checked on every read, because tools and
 //! interrupted copies change it. A pack is checked as a whole when it is new.
-use crate::manifest::{Entry, Manifest};
+use crate::manifest::{Entry, Kind, Manifest};
+use crate::names::Names;
 use crate::sources::{self, hash};
 use agentengine_core::{Fault, Result, jobs};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const MAGIC: &[u8; 4] = b"ACP1";
 const PART: &str = ".part";
@@ -24,6 +26,10 @@ pub(crate) struct Store {
     source: Place,
     /// Compare every blob with its hash when it is read.
     check: bool,
+    /// No other one of this program has the same.
+    pub edition: u64,
+    /// By kind, for those that somebody has asked for.
+    names: [OnceLock<Names>; 6],
 }
 
 enum Place {
@@ -37,9 +43,19 @@ fn damaged_pack(path: &Path) -> Fault {
 }
 
 impl Store {
+    fn new(manifest: Manifest, source: Place) -> Self {
+        static EDITION: AtomicU64 = AtomicU64::new(1);
+        let edition = EDITION.fetch_add(1, Ordering::Relaxed);
+        Self { manifest, source, check: true, edition, names: Default::default() }
+    }
+
+    pub fn names(&self, kind: Kind) -> &Names {
+        self.names[kind as usize].get_or_init(|| Names::new(&self.manifest, kind))
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            return Ok(Self { manifest: read_manifest(path)?, source: Place::Folder(path.to_owned()), check: true });
+            return Ok(Self::new(read_manifest(path)?, Place::Folder(path.to_owned())));
         }
         Ok(Self::open_pack(path)?.0)
     }
@@ -87,7 +103,7 @@ impl Store {
         }
         let identity = format!("{} {at} {}", hash(&text), sources::nanoseconds(meta.modified().map_err(named)?));
         let source = Place::Pack(file, path.to_owned(), starts);
-        Ok((Self { manifest, source, check: true }, identity))
+        Ok((Self::new(manifest, source), identity))
     }
 
     pub fn read(&self, entry: &Entry) -> Result<Vec<u8>> {

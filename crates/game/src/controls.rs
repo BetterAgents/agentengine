@@ -5,6 +5,7 @@
 use agentengine_core::{Fault, Result, Vec2, Vec3};
 use agentengine_platform::{Input, KEYS};
 use agentengine_reflect::{Value, closest, json};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -112,14 +113,25 @@ pub(crate) fn sources() -> &'static BTreeMap<String, Source> {
     })
 }
 
+/// The name as [`sources`] has it.
+fn plain(name: &str) -> Cow<'static, str> {
+    let name = name.trim().to_lowercase();
+    let own = ALIASES.iter().find(|(other, _)| *other == name).map(|(_, own)| *own);
+    own.map_or(Cow::Owned(name), Cow::Borrowed)
+}
+
 impl Source {
     pub(crate) fn parse(name: &str) -> Result<Self> {
-        let name = name.trim().to_lowercase();
-        let name = ALIASES.iter().find(|(other, _)| *other == name).map_or(name.as_str(), |(_, own)| own);
-        sources().get(name).copied().ok_or_else(|| {
+        Self::find(name).ok_or_else(|| {
+            let name = plain(name);
             Fault::new(format!("there is no key or button `{name}`"))
-                .fix(closest(name, sources().keys().map(String::as_str)))
+                .fix(closest(&name, sources().keys().map(String::as_str)))
         })
+    }
+    /// The same for somebody who does not tell the mistake. To find the closest name takes long, and bots ask with the
+    /// names of actions in every tick.
+    pub(crate) fn find(name: &str) -> Option<Self> {
+        sources().get(&*plain(name)).copied()
     }
 
     pub(crate) fn name(self) -> String {
@@ -535,9 +547,9 @@ impl Controls {
     fn any(&self, action: &str, is: impl Fn(Source) -> bool) -> bool {
         match self.parsed.actions.get(action) {
             Some(sources) => sources.iter().any(|source| is(*source)),
-            None => match Source::parse(action) {
-                Ok(source) => is(source),
-                Err(_) => {
+            None => match Source::find(action) {
+                Some(source) => is(source),
+                None => {
                     self.asks.borrow_mut().unknown.insert(action.into());
                     false
                 }
@@ -745,7 +757,7 @@ impl Controls {
     /// Whether the game has a use for this key.
     /// Whether the game uses a key, by its name.
     pub(crate) fn has(&self, name: &str) -> bool {
-        matches!(Source::parse(name), Ok(Source::Key(code)) if self.uses(code))
+        matches!(Source::find(name), Some(Source::Key(code)) if self.uses(code))
     }
     pub(crate) fn uses(&self, code: u32) -> bool {
         let key = Source::Key(code);
@@ -779,11 +791,11 @@ impl Controls {
     }
     /// The same for the name of a key, a button or a stick. That of an action tells nothing.
     pub(crate) fn notice_name(&mut self, name: &str) {
-        self.device = match Source::parse(name) {
-            Ok(Source::Key(_) | Source::Mouse(_)) => Device::Keyboard,
-            Ok(Source::Pad(_) | Source::Trigger(_)) => Device::Pad,
-            Err(_) if name.starts_with("pad ") => Device::Pad,
-            Err(_) => return,
+        self.device = match Source::find(name) {
+            Some(Source::Key(_) | Source::Mouse(_)) => Device::Keyboard,
+            Some(Source::Pad(_) | Source::Trigger(_)) => Device::Pad,
+            None if name.starts_with("pad ") => Device::Pad,
+            None => return,
         }
     }
 
@@ -910,7 +922,7 @@ impl Controls {
         if self.parsed.actions.contains_key(name) {
             return Ok(None);
         }
-        if let Ok(source) = Source::parse(name) {
+        if let Some(source) = Source::find(name) {
             return Ok(Some(source));
         }
         if self.parsed.axes.contains_key(name) {
@@ -952,7 +964,7 @@ impl Controls {
     }
     /// What a key of [`fingers`](Self::fingers) is for, such as `jump (space)`.
     pub(crate) fn meaning(&self, finger: &str) -> String {
-        let is = |one: &str| one == finger || Source::parse(one).is_ok_and(|source| source.name() == finger);
+        let is = |one: &str| one == finger || Source::find(one).is_some_and(|source| source.name() == finger);
         // `a/d` are two keys of an axis.
         let has = |all: &Vec<String>| all.iter().any(|one| is(one) || one.split('/').any(is));
         let all = self.bindings.actions.iter().chain(&self.bindings.axes);

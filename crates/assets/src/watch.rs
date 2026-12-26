@@ -2,10 +2,12 @@
 use crate::assets::Assets;
 use crate::cook::{Root, cook};
 use agentengine_core::{Fault, Reload, Result};
-use notify::{EventKind, RecursiveMode, Watcher as _};
+use notify::{EventKind, PathOp, RecursiveMode, Watcher as _};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// News about one asset or table in use, or about the source files.
@@ -22,6 +24,53 @@ pub struct Change {
 pub struct Watcher {
     _notify: notify::RecommendedWatcher,
     changes: Receiver<Change>,
+}
+
+/// Whether something below some folders may be different, for somebody who then looks himself.
+pub struct Touched {
+    changed: Arc<AtomicBool>,
+    /// Nobody tells any more what happens there, so everything may have changed at any time.
+    blind: Arc<AtomicBool>,
+    /// Empty until it is ready, and for good if it cannot start. That is as if it were blind.
+    notify: Arc<OnceLock<notify::RecommendedWatcher>>,
+}
+
+impl Touched {
+    /// What happens in these folders and those below. The system can take seconds until it is ready to tell, so another
+    /// thread waits for that.
+    pub fn watch(folders: &[PathBuf]) -> Self {
+        let watch = Self { changed: Arc::default(), blind: Arc::default(), notify: Arc::default() };
+        let (changed, blind, notify) = (watch.changed.clone(), watch.blind.clone(), watch.notify.clone());
+        // All at once: each call starts anew for all folders.
+        let folders = folders.iter().map(PathOp::watch_recursive).collect();
+        let start = move || {
+            let seen = changed.clone();
+            let Ok(mut watcher) = notify::recommended_watcher(move |event| note(&event, &seen, &blind)) else { return };
+            if watcher.update_paths(folders).is_ok() {
+                // Something can have happened between the last look and now.
+                changed.store(true, Ordering::Release);
+                let _ = notify.set(watcher);
+            }
+        };
+        let _ = std::thread::Builder::new().name("file watcher".into()).spawn(start);
+        watch
+    }
+
+    /// Whether there was something since the last call. Ask before you look, and what comes meanwhile counts for the next
+    /// time.
+    pub fn take(&self) -> bool {
+        let blind = self.notify.get().is_none() || self.blind.load(Ordering::Acquire);
+        self.changed.swap(false, Ordering::AcqRel) || blind
+    }
+}
+
+fn note(event: &notify::Result<notify::Event>, changed: &AtomicBool, blind: &AtomicBool) {
+    match event {
+        // Reading a file is an event too on some systems. When too much happens at once, it is only told that.
+        Ok(event) if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan() => {}
+        Ok(_) => changed.store(true, Ordering::Release),
+        Err(_) => blind.store(true, Ordering::Release),
+    }
 }
 
 /// Editors write a file in several steps. Wait until it is quiet.
@@ -144,5 +193,44 @@ impl Tuning {
         }
         self.faults.clone_from(&faults);
         Some(Change { path: self.table.path().to_owned(), faults })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, Event, Flag, ModifyKind};
+
+    #[test]
+    fn what_a_watcher_tells_or_cannot_tell_counts_as_changed() {
+        let seen = |event: notify::Result<Event>| {
+            let (changed, blind) = (AtomicBool::new(false), AtomicBool::new(false));
+            note(&event, &changed, &blind);
+            (changed.into_inner(), blind.into_inner())
+        };
+        let read = Event::new(EventKind::Access(AccessKind::Any));
+        assert_eq!(seen(Ok(read.clone())), (false, false));
+        assert_eq!(seen(Ok(read.set_flag(Flag::Rescan))), (true, false), "there was too much to tell");
+        assert_eq!(seen(Ok(Event::new(EventKind::Modify(ModifyKind::Any)))), (true, false));
+        assert_eq!(seen(Err(notify::Error::generic("lost"))), (false, true));
+    }
+
+    #[test]
+    fn a_folder_is_watched_or_always_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let absent = Touched::watch(&[folder.path().to_owned(), folder.path().join("absent")]);
+        let there = Touched::watch(&[folder.path().to_owned()]);
+        // Long, because a busy system takes its time.
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        let wait = |changed: bool| {
+            while there.take() != changed {
+                assert!(std::time::Instant::now() < until, "changed is not {changed}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(false);
+        std::fs::write(folder.path().join("new"), "").unwrap();
+        wait(true);
+        assert!(absent.take() && absent.take());
     }
 }
