@@ -40,9 +40,9 @@ pub fn run_in<G: Game>(folder: impl Into<PathBuf>, prepare: fn()) {
     program::<G>(Some(folder.into()), Vec::new(), prepare);
 }
 
-/// The same for files that are made only of those in the folders `from`. While the game runs, `prepare` waits until
-/// something has changed there, or for some seconds, so it can take a little longer. It always runs at the start, for `restart` and for
-/// `reload`. It must not write into these folders.
+/// The same for files that are made only of those in the folders `from`. While the game runs, `prepare` only runs after
+/// something has changed there and every few seconds, so it can take a little longer. It always runs at the start, for
+/// `restart` and for `reload`. It must not write into these folders.
 pub fn run_from<G: Game>(folder: impl Into<PathBuf>, from: Vec<PathBuf>, prepare: fn()) {
     program::<G>(Some(folder.into()), from, prepare);
 }
