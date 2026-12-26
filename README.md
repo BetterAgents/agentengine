@@ -19,7 +19,7 @@ a [platformer in pixels](games/lantern) and a [board with cards](games/skirmish)
 Install Rust with [rustup](https://rustup.rs), and on a Mac the command line tools (`xcode-select --install`).
 
 ```sh
-cargo install --git https://github.com/alpheay/agentengine agentengine-cli   # from a checkout: --path crates/cli
+cargo install --git https://github.com/BetterAgents/agentengine agentengine-cli   # from a checkout: --path crates/cli
 agentengine kits start                       # the games above, one line each
 agentengine new hold --start action          # one of them, or a bare game: `new hike`, `new hike --flat`
 cd hold
