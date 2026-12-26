@@ -18,7 +18,7 @@ mod stage;
 mod tests;
 mod third_party;
 
-use agentengine_game::{Game, run_in};
+use agentengine_game::{Game, run_from};
 use reader::closest::closest;
 use reader::kit as file;
 use stage::Stage;
@@ -37,9 +37,10 @@ impl Work for Run {
     type Done = ();
     fn with<G: Game>(self, piece: &str) {
         if is_start(piece) {
-            run_in::<G>(lay::folder_of_start(piece), lay_start);
+            let from = START.get().map(|(_, sources)| lay::watched(sources)).unwrap_or_default();
+            run_from::<G>(lay::folder_of_start(piece), from, lay_start);
         } else {
-            run_in::<G>(lay::KITS, lay_all);
+            run_from::<G>(lay::KITS, lay::watched(&lay::of_all()), lay_all);
         }
     }
 }
@@ -92,7 +93,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let Some(piece) = chosen(&words) else {
-        run_in::<Stage>(lay::KITS, lay_all);
+        run_from::<Stage>(lay::KITS, lay::watched(&lay::of_all()), lay_all);
         return ExitCode::SUCCESS;
     };
     if is_start(&piece) {

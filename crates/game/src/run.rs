@@ -2,7 +2,7 @@
 use crate::args::{Args, HELP};
 use crate::base::Base;
 use crate::crash::{UNFINISHED, guard};
-use crate::files::Files;
+use crate::files::{Files, Made};
 use crate::game::{Game, Mouse, Settings};
 use crate::host::Host;
 use crate::picture::{Pixels, Shot};
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 /// It returns when the game ends well. A failure is printed and ends the program with the code 1, a wrong
 /// argument with 2.
 pub fn run<G: Game>() {
-    program::<G>(None, || ());
+    program::<G>(None, Vec::new(), || ());
 }
 
 /// The same for a game whose files, such as `assets`, are in `folder` and not beside its `Cargo.toml`. A program that
@@ -37,10 +37,17 @@ pub fn run<G: Game>() {
 /// for `reload`. It can bring `folder` up to date with the files that it is made of, and has to be quick when there is
 /// nothing to do.
 pub fn run_in<G: Game>(folder: impl Into<PathBuf>, prepare: fn()) {
-    program::<G>(Some(folder.into()), prepare);
+    program::<G>(Some(folder.into()), Vec::new(), prepare);
 }
 
-fn program<G: Game>(files: Option<PathBuf>, prepare: fn()) {
+/// The same for files that are made only of those in the folders `from`. While the game runs, `prepare` waits until
+/// something has changed there, so it can take a little longer. It always runs at the start, for `restart` and for
+/// `reload`. It must not write into these folders.
+pub fn run_from<G: Game>(folder: impl Into<PathBuf>, from: Vec<PathBuf>, prepare: fn()) {
+    program::<G>(Some(folder.into()), from, prepare);
+}
+
+fn program<G: Game>(files: Option<PathBuf>, from: Vec<PathBuf>, prepare: fn()) {
     let args = match Args::parse(std::env::args().skip(1)) {
         Ok(args) => Args { files, ..args },
         Err(fault) => {
@@ -53,7 +60,7 @@ fn program<G: Game>(files: Option<PathBuf>, prepare: fn()) {
         return;
     }
     // Everything is gone before the program ends, such as the file of the socket.
-    match start::<G>(&args, prepare) {
+    match start::<G>(&args, &from, prepare) {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(fault) => {
@@ -86,8 +93,16 @@ fn keys<G: Game>(folder: &Path) -> String {
 }
 
 /// `false` is a failure that was already told.
-fn start<G: Game>(args: &Args, prepare: fn()) -> Result<bool> {
-    prepare();
+fn start<G: Game>(args: &Args, from: &[PathBuf], prepare: fn()) -> Result<bool> {
+    let made = if from.is_empty() {
+        prepare();
+        None
+    } else {
+        let made = Arc::new(Made::new(from, &args.folder(), prepare));
+        // It ends with the program: to stop watching just before that can take a second.
+        std::mem::forget(made.clone());
+        Some(made)
+    };
     #[cfg(not(feature = "packaged"))]
     if let Some(out) = &args.export {
         println!("{}", crate::export::export::<G>(&args.folder(), &std::path::absolute(out)?)?);
@@ -124,7 +139,7 @@ fn start<G: Game>(args: &Args, prepare: fn()) -> Result<bool> {
     };
     let mut session = guard(|| Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player))
         .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
-    session.files.prepare = prepare;
+    (session.files.prepare, session.files.made) = (prepare, made);
     session.talk();
     if let Some(root) = root {
         session.write_to(root);

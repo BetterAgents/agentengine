@@ -1,6 +1,6 @@
 //! Brings the files of all pieces to the places that they would have in a game: `kits/assets` for the game that shows
 //! them, and a folder of its own for each starting point. The build does it, and the running game does it again
-//! whenever it looks for changes, so a file that was edited in a piece is seen at once.
+//! when something has changed, so a file that was edited in a piece is seen within seconds, and with `reload` at once.
 use crate::reader::kit::{Kit, START, files_in, with_needs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -103,6 +103,17 @@ pub fn code_of_start(name: &str) -> Result<PathBuf> {
         }
     }
     Ok(to)
+}
+
+/// Where something can change that these files are made of: the groups of the pieces, so that one can come or go, and of
+/// the starting points only those that take part.
+pub fn watched(sources: &[Source]) -> Vec<PathBuf> {
+    let of = |source: &Source| {
+        let mut parts = source.folder.strip_prefix(KITS).ok()?.components();
+        let group = Path::new(KITS).join(parts.next()?);
+        Some(if group.ends_with(START) { group.join(parts.next()?) } else { group })
+    };
+    sources.iter().filter_map(of).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// The demo scenes of a piece by the names that they have here.

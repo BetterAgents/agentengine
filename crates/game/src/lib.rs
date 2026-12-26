@@ -115,7 +115,7 @@ pub use player::Preferences;
 pub use probes::{Movable, Probes};
 pub use rig::{Gaze, Limits, Rig, RigHold, RigKind};
 pub use rumble::{Rumble, RumbleCurve};
-pub use run::{run, run_in};
+pub use run::{run, run_from, run_in};
 pub use saves::Saved;
 #[cfg(not(feature = "packaged"))]
 pub use session::Moment;
