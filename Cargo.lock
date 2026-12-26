@@ -241,6 +241,7 @@ name = "agentengine-platform"
 version = "0.1.0"
 dependencies = [
  "agentengine-core",
+ "agentengine-platform",
  "arboard",
  "block2 0.6.2",
  "dirs-sys",

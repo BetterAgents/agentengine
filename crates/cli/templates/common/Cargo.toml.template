@@ -32,6 +32,12 @@ lto = "off"
 debug = false
 codegen-units = 1
 
+# As fast as `--release`, with names and lines for `agentengine call hot`, and an edit is built in less time.
+[profile.measure]
+inherits = "release"
+debug = "line-tables-only"
+incremental = true
+
 # The engine draws text with its own build of FreeType. Cargo takes patches only from this file.
 [patch.crates-io]
 freetype-sys = { {{freetype}} }

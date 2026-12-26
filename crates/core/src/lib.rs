@@ -6,6 +6,7 @@ pub mod math;
 pub mod sheet;
 pub mod table;
 pub mod time;
+pub mod variants;
 
 pub use closest::closest;
 pub use fault::{Fault, Result};

@@ -25,6 +25,8 @@ mod findings;
 mod measured;
 #[cfg(not(feature = "packaged"))]
 mod passes;
+#[cfg(all(feature = "remote", not(feature = "packaged")))]
+pub mod reference;
 use agentengine_canvas::{Align, Canvas, Draw, Fonts, Image, StyleBox, Tessellator};
 use agentengine_core::{Aabb, Color, Fault, Rect2, Result, Transform2D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Coming, Gpu, Graph};
@@ -842,6 +844,9 @@ pub struct Painter {
     /// What the last picture of a scene was made of.
     drawn: Option<agentengine_render::Stats>,
     pending: Vec<agentengine_gpu::Frame>,
+    /// Work beside which the time of a picture is measured, while somebody does.
+    #[cfg(all(feature = "remote", not(feature = "packaged")))]
+    pub reference: Option<reference::Reference>,
     /// Not there before somebody asks for one.
     #[cfg(not(feature = "packaged"))]
     passes: Option<agentengine_render::Passes>,
@@ -873,6 +878,8 @@ impl Painter {
             timings: Vec::new(),
             drawn: None,
             pending: Vec::new(),
+            #[cfg(all(feature = "remote", not(feature = "packaged")))]
+            reference: None,
             #[cfg(not(feature = "packaged"))]
             passes: None,
             gpu,
@@ -924,6 +931,7 @@ impl Painter {
         }
         let size = picture.size;
         self.drawn = None;
+        self.refer();
         let (painted, view) = match (&picture.eye, &picture.lit) {
             (Some(eye), Some(lit)) => {
                 let target = self.target(size, window)?;
@@ -1018,6 +1026,7 @@ impl Painter {
             }
             self.pass.draw_layer(&mut pass, 1);
         }
+        self.refer();
         self.pending.push(self.graph.submit(&self.gpu)?);
         self.look_at_times()?;
         let Some(([x, y], size)) = picture.keep else { return Ok(painted) };
@@ -1030,6 +1039,12 @@ impl Painter {
         Ok(Painted::Flat)
     }
 
+    fn refer(&mut self) {
+        #[cfg(all(feature = "remote", not(feature = "packaged")))]
+        if let Some(reference) = &self.reference {
+            reference.record(&mut self.graph);
+        }
+    }
     /// The picture that does not belong to the renderer.
     fn flat(&mut self, size: [u32; 2]) -> Result<&wgpu::Texture> {
         if self.flat.as_ref().is_none_or(|(own, _)| *own != size) {
@@ -1239,11 +1254,20 @@ impl Painter {
     pub fn times(&mut self) -> Vec<(String, Duration)> {
         if let Some(frame) = self.pending.pop() {
             self.pending.clear();
-            if let Ok(Some(timings)) = frame.wait(&self.gpu) {
-                self.keep(timings);
+            match frame.wait(&self.gpu) {
+                Ok(Some(timings)) => self.keep(timings),
+                // Those of a picture before say nothing about this one.
+                _ => self.timings.clear(),
             }
         }
         self.timings.clone()
+    }
+
+    /// As a card that has no clock for its passes.
+    #[cfg(test)]
+    pub fn without_times(&mut self) {
+        self.graph = Graph::new(&self.gpu, 0).unwrap();
+        self.pending.clear();
     }
 
     /// Read the shaders again. After a fault the old ones stay.

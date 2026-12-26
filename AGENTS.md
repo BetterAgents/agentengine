@@ -43,6 +43,9 @@ turn --long -- cargo test -p agentengine-cli --test all -- --ignored   # before 
 cargo run --release -p agentengine-game --example pace -- --against FILE   # is it slower? `--write FILE` before the change
 ```
 
+To make something faster, follow [docs/Faster.md](docs/Faster.md): it profiles and counts without a person, also on a busy
+computer. The times of `pace --against` decide, never a count alone.
+
 Others may build on this computer too. In a [turn](crates/turns) all share its processors: `--long` for what takes
 minutes, and `turn -- cargo test -p NAME` for the rest, which never waits. Do not write loops that wait: run it in the
 background.

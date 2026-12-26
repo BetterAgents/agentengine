@@ -132,6 +132,16 @@ lto = "thin"
 codegen-units = 8
 debug = "line-tables-only"
 
+# To try out changes that shall make something faster, see docs/Faster.md: nearly the speed of `release`, and an edit
+# is built in seconds. Whoever is slower or faster by a few percent there has to show it in `release` too.
+[profile.measure]
+inherits = "release"
+# Not "off": that also stops the parts of one crate from being optimized together, and the program then runs 36 % more
+# instructions.
+lto = false
+incremental = true
+codegen-units = 16
+
 # FreeType with the options that text needs. An application must repeat this patch, because
 # Cargo reads patches only from the workspace that is built. See vendor/freetype-sys/README.md.
 [patch.crates-io]

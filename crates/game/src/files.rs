@@ -153,6 +153,11 @@ impl Files {
         }
     }
 
+    /// Whether changes shall be seen at all.
+    pub fn is_watching(&self) -> bool {
+        self.assets.is_some()
+    }
+
     /// Watch the files of these folders below `assets` too, with their endings. Somebody has just read them.
     pub fn watch(&mut self, folders: Vec<(&'static str, &'static str)>) {
         self.folders = folders;

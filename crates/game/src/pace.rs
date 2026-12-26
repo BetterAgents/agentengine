@@ -1,4 +1,4 @@
-//! Ticks and pictures in turns, and how long each took. `examples/pace.rs` compares two programs by it.
+//! Ticks and pictures in turns, and how long each took. `examples/pace` compares two programs by it.
 use crate::game::Game;
 use crate::host::{Host, known, size, whole};
 use crate::picture::Shot;

@@ -15,8 +15,10 @@ workspace = true
 # All that the tests and examples here need. A crate that asked itself for more under `dev-dependencies` would be built
 # twice for its tests, one after the other. A game says `default-features = false` and takes what it needs.
 default = ["remote", "physics", "physics-flat"]
-# The socket for agents.
-remote = ["dep:agentengine-remote"]
+# The socket for agents, and what counts and samples the work of a game for them.
+remote = ["dep:agentengine-remote", "agentengine-platform/counters"]
+# Lets `AGENTENGINE_VARIANTS` choose between the versions of `variant!`. Only for trying out what is faster.
+variants = ["agentengine-core/variants"]
 # Bodies and colliders in space and in the plane. Each takes some seconds of a clean build, so a game takes what it needs.
 physics = ["dep:agentengine-physics", "agentengine-physics/space"]
 physics-flat = ["dep:agentengine-physics", "agentengine-physics/flat"]

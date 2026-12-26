@@ -41,6 +41,8 @@ pub struct Host<G: Game> {
     pub panel: Panel,
     /// The session is a copy that looks into the future, or for another reason nothing may come of a look.
     ahead: bool,
+    /// What went wrong with files while a copy is measured. The game that comes back tells it, for nobody finds it twice.
+    pub(crate) aside: Option<Vec<Fault>>,
     /// Looks at how everything moves, see [`step`](Self::step).
     pub watch: Option<Box<crate::motion::Watch<G>>>,
     /// Keeps the moments of a strip of pictures, see [`Host::film`].
@@ -77,6 +79,7 @@ impl<G: Game> Host<G> {
             tune: Tune::default(),
             panel: Panel::default(),
             ahead: false,
+            aside: None,
             watch: None,
             film: None,
             tape: None,
@@ -161,6 +164,11 @@ impl<G: Game> Host<G> {
             _ => Err(Fault::new("there is no graphics card")),
         }
     }
+    /// The one that is open already.
+    #[cfg(all(feature = "remote", not(feature = "packaged")))]
+    pub(crate) fn opened(&mut self) -> Option<&mut Painter> {
+        if let Graphics::Open(painter) = &mut self.graphics { Some(painter) } else { None }
+    }
     /// The painter, and what it draws from.
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn studio(&mut self) -> Result<(&mut Painter, &mut Composer)> {
@@ -227,7 +235,11 @@ impl<G: Game> Host<G> {
     /// Tell what went wrong with files, once.
     pub(crate) fn tell(&mut self, faults: Vec<Fault>) {
         for fault in faults {
-            self.session.once(&fault);
+            match &mut self.aside {
+                Some(aside) if aside.contains(&fault) => {}
+                Some(aside) => aside.push(fault),
+                None => self.session.once(&fault),
+            }
         }
     }
 
@@ -533,6 +545,14 @@ impl<G: Game> Host<G> {
             "marks" => Ok(crate::brief::marks(&self.session.state.game, &self.session.base().types)),
             "particles" => self.particles(args),
             "pace" => self.pace_verb(args),
+            #[cfg(all(feature = "remote", not(feature = "packaged")))]
+            "work" => self.work_verb(args),
+            #[cfg(all(feature = "remote", not(feature = "packaged")))]
+            "card" => self.card_verb(args),
+            #[cfg(all(feature = "remote", not(feature = "packaged")))]
+            "hot" => self.hot_verb(args),
+            #[cfg(not(feature = "packaged"))]
+            "variants" => known(args, verb, &[]).and_then(|()| crate::versions::told()),
             "drawn" => known(args, verb, &[]).and_then(|()| match &self.graphics {
                 Graphics::Open(painter) => Ok(painter.drawn()),
                 _ => self.can_draw().and(Err(Fault::new("no picture was taken yet").fix("ask for `shot` first"))),

@@ -38,6 +38,8 @@ mod grip;
 mod ground;
 mod hints;
 mod host;
+#[cfg(all(feature = "remote", not(feature = "packaged")))]
+mod hot;
 mod inspect;
 mod last;
 mod library;
@@ -84,9 +86,13 @@ mod trail;
 mod tune;
 mod tuning;
 mod veil;
+#[cfg(not(feature = "packaged"))]
+mod versions;
 mod view;
 mod walking;
 mod water;
+#[cfg(all(feature = "remote", not(feature = "packaged")))]
+mod work;
 
 pub use args::{Args, HELP};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
