@@ -210,6 +210,8 @@ struct Node {
     pose: Pose,
     plain_normals: bool,
     moved: bool,
+    /// Of a [`MultiMesh`](crate::MultiMesh).
+    copies: bool,
     bounds: Bounds,
     /// Its own, times `lod_bias`.
     scale: f64,
@@ -544,7 +546,9 @@ impl World {
         }
         let parts: Vec<_> = parts.into_iter().flatten().collect();
 
-        let (mut nodes, mut items, mut draws) = (Vec::new(), Vec::new(), Vec::new());
+        let calls = scene.instances.iter().map(|source| source.materials.len()).sum();
+        let mut nodes = Vec::with_capacity(scene.instances.len());
+        let (mut items, mut draws) = (Vec::with_capacity(calls), Vec::with_capacity(calls));
         let visible: std::collections::HashSet<_> = previous
             .into_iter()
             .flat_map(|w| &w.nodes)
@@ -552,7 +556,7 @@ impl World {
             .map(|n| n.id)
             .collect();
         let moving: std::collections::HashSet<_> =
-            previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.moved).map(|n| n.id).collect();
+            previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.copies && n.moved).map(|n| n.id).collect();
         let mut builders: Vec<(crate::NodeId, compact::Builder)> = vec![];
         // Direct draws occupy a prefix. Compute writes compacted assembly instances
         // to the remaining space, so the CPU never creates a zeroed ship-sized copy.
@@ -659,6 +663,7 @@ impl World {
                 followup: source.pass != 0,
                 plain_normals: source.plain_normals,
                 moved,
+                copies: source.multimesh.is_some(),
                 bounds: Bounds::new(&pose, &source.aabb, source.extra_cull_margin),
                 scale: pose.largest_scale() * source.lod_bias,
                 lod_bias: source.lod_bias,
@@ -761,8 +766,7 @@ impl World {
             moved |= apart;
         }
         if moved && !self.lamps.is_empty() {
-            self.draws();
-            gpu.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.draws));
+            self.upload(gpu);
         }
     }
 
@@ -835,10 +839,7 @@ impl World {
         for (lamp_data, src) in self.lamps.iter_mut().zip(&batch.lamps) {
             *lamp_data = lamp(src)
         }
-        self.draws();
-        if !self.draws.is_empty() {
-            gpu.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.draws));
-        }
+        self.upload(gpu);
     }
     pub fn motion(&self, graph: &mut agentengine_gpu::Graph) {
         if let Some(motion) = &self.motion {
@@ -869,10 +870,7 @@ impl World {
             // Back from a picture that had more of them.
             self.strength.clear();
             self.lit = (0..self.lamps.len().min(LAMPS)).collect();
-            self.draws();
-            if !self.draws.is_empty() {
-                gpu.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.draws));
-            }
+            self.upload(gpu);
         }
         if self.lamps.len() <= LAMPS {
             return;
@@ -887,10 +885,7 @@ impl World {
         }
         if self.lit != next {
             self.lit = next;
-            self.draws();
-            if !self.draws.is_empty() {
-                gpu.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.draws));
-            }
+            self.upload(gpu);
         }
     }
 
@@ -898,35 +893,60 @@ impl World {
         let next = masks(env);
         if self.masks != next && !self.draws.is_empty() {
             self.masks = next;
-            self.draws();
-            gpu.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.draws));
+            self.upload(gpu);
         }
     }
-    /// The table of objects, with the lamps that reach each of them.
-    pub fn draws(&mut self) -> &[Draw] {
-        for (draw, item) in self.draws.iter_mut().zip(&self.items) {
-            let node = &self.nodes[item.node];
-            let mut left = [8, 8];
-            draw.mode = u32::from(node.moved)
-                | (u32::from(node.layers & self.masks[0] == 0) << 1)
-                | (u32::from(node.layers & self.masks[1] == 0) << 2)
-                | (u32::from(node.plain_normals) << 3);
-            draw.model = node.pose.rows();
-            draw.layers = node.layers;
-            draw.lights = 0;
-            // With a grid only shaders with an older loop of their own look at these bits.
-            for (i, lamp) in self.lit.iter().take(LAMPS).map(|&i| &self.lamps[i]).enumerate() {
-                let left = &mut left[usize::from(lamp.spot)];
-                if *left > 0 && lamp.mask & node.layers != 0 && lamp.bounds.touches(&node.bounds) {
-                    *left -= 1;
-                    draw.lights |= 1 << i;
-                }
+    /// Bring the table of objects up to date, with the lamps that reach each of them. Only rows that have changed go to
+    /// the graphics card, because mostly few things of many move.
+    pub fn upload(&mut self, gpu: &Gpu) {
+        /// So many equal rows between two others cost about as much as another write.
+        const GAP: usize = 512;
+        let write = |rows: Range<usize>, draws: &[Draw]| {
+            if !rows.is_empty() {
+                let start = rows.start * size_of::<Draw>();
+                gpu.queue.write_buffer(&self.table, start as u64, bytemuck::cast_slice(&draws[rows]));
+            }
+        };
+        let mut changed = 0..0;
+        for i in 0..self.items.len() {
+            let next = self.draw(i);
+            if bytemuck::bytes_of(&next) == bytemuck::bytes_of(&self.draws[i]) {
+                continue;
+            }
+            if i > changed.end + GAP {
+                write(changed, &self.draws);
+                changed = i..i;
+            }
+            self.draws[i] = next;
+            changed.end = i + 1;
+        }
+        write(changed, &self.draws);
+    }
+    fn draw(&self, item: usize) -> Draw {
+        let node = &self.nodes[self.items[item].node];
+        let mut left = [8, 8];
+        let mut lights = 0;
+        // With a grid only shaders with an older loop of their own look at these bits.
+        for (i, lamp) in self.lit.iter().take(LAMPS).map(|&i| &self.lamps[i]).enumerate() {
+            let left = &mut left[usize::from(lamp.spot)];
+            if *left > 0 && lamp.mask & node.layers != 0 && lamp.bounds.touches(&node.bounds) {
+                *left -= 1;
+                lights |= 1 << i;
             }
         }
-        &self.draws
+        Draw {
+            model: node.pose.rows(),
+            lights,
+            first_instance: self.draws[item].first_instance,
+            mode: u32::from(node.moved)
+                | (u32::from(node.layers & self.masks[0] == 0) << 1)
+                | (u32::from(node.layers & self.masks[1] == 0) << 2)
+                | (u32::from(node.plain_normals) << 3),
+            layers: node.layers,
+        }
     }
 
-    /// The lamps that reach a box, up to 8 of each kind as in `draws`. With a grid the shaders have a better list.
+    /// The lamps that reach a box, up to 8 of each kind as in `upload`. With a grid the shaders have a better list.
     pub fn reaching(&self, bounds: &Bounds) -> u32 {
         let mut left = [8, 8];
         self.lit.iter().take(LAMPS).map(|&i| &self.lamps[i]).enumerate().fold(0, |mask, (i, lamp)| {

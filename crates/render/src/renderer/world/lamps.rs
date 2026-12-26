@@ -93,10 +93,7 @@ impl World {
         }
         if self.lit != next || !self.grid {
             (self.lit, self.grid) = (next, true);
-            self.draws();
-            if !self.draws.is_empty() {
-                gpu.queue.write_buffer(&self.table, 0, bytemuck::cast_slice(&self.draws));
-            }
+            self.upload(gpu);
         }
     }
     /// Whether the light of a lamp reaches between these planes.

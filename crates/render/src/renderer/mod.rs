@@ -332,7 +332,7 @@ impl ScenePass {
         samplers: &[Sampler; 10],
         world: &mut World,
     ) -> [BindGroup; CAMERAS] {
-        gpu.queue.write_buffer(&world.table.clone(), 0, bytemuck::cast_slice(world.draws()));
+        world.upload(gpu);
         let stride = lamps::stride(&gpu.device);
         std::array::from_fn(|i| Self::group(&gpu.device, layout, frames, i * stride, lamps, samplers, world))
     }

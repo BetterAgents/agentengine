@@ -49,8 +49,8 @@ load such a view too. Textures can keep the blocks of `Format::Bc3`, `Bc5` and `
 
 ## Changing a live view
 
-Use `scene[id]` or `get_mut` to change a node. Motion uploads the draw
-table. Compute composes moving nodes from the persistent local transforms.
+Use `scene[id]` or `get_mut` to change a node. Motion uploads the rows
+of the draw table that have changed. Compute composes moving nodes from the persistent local transforms.
 An ordinary material edit writes one row. Each draw binds its own row as
 `materials[MATERIAL]`, which is always index 0. The compiler then works out
 once per draw what depends only on the material, instead of for each pixel.

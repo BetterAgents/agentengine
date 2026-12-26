@@ -244,7 +244,7 @@ impl Scenery {
             meadow.sync(place, scene);
             // Its ground tells more about where it is than the grass does.
             meadow.owner = items.len();
-            items.push(Item { entity, place, bounds: meadow.bounds(), flat: true });
+            items.push(Item::new(entity, place, meadow.bounds(), true));
             self.meadows.push(meadow);
         }
         for mut meadow in old {

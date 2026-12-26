@@ -338,7 +338,7 @@ impl Set {
         let materials =
             Materials::new(gpu, &batch, &cache.shaders, &cache.layouts, &quality, programs, textures, None)?;
         let mut world = World::new(gpu, &batch, &materials, &mut cache.pages, None, &cache.layouts)?;
-        gpu.queue.write_buffer(&world.table.clone(), 0, bytemuck::cast_slice(world.draws()));
+        world.upload(gpu);
         let mut graph = Graph::new(gpu, 0)?;
         world.motion(&mut graph);
         graph.submit(gpu)?;

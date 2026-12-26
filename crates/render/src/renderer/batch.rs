@@ -111,7 +111,9 @@ impl Batch {
             known.insert(o.id, o);
         }
         let origin = view.origin();
-        let mut result = Self { origin, environment: view.environment.clone(), ..Self::default() };
+        // One more thing or one less is what mostly makes a new list.
+        let instances = Vec::with_capacity(previous.map_or(0, |b| b.instances.len() + 8));
+        let mut result = Self { origin, environment: view.environment.clone(), instances, ..Self::default() };
         let mut meshes = HashMap::new();
         let mut materials = HashMap::new();
         let mut material = |m: &Material| {
