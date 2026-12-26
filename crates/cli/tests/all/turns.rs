@@ -65,3 +65,31 @@ fn who_waits_says_for_whom_and_comes_when_that_one_is_killed() {
     held[0].kill().unwrap();
     held[0].wait().unwrap();
 }
+
+/// Apple's python3 sets variables that the build scripts of C libraries watch.
+#[cfg(target_os = "macos")]
+#[test]
+fn cargo_does_not_see_through_whom_it_was_called() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = project();
+    let tell = "#!/bin/sh\necho \"$1: ${SDKROOT-none} ${CPATH-none} ${LIBRARY_PATH-none}\"\n";
+    for name in ["cargo", "other"] {
+        project.write(name, tell);
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(project.root.join(name), mode).unwrap();
+    }
+    let call = "import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)";
+    let said = |sdk: Option<&str>, name: &str| {
+        let ours = project.command(&["turn", "--", &project.root.join(name).to_string_lossy(), "a"]);
+        let mut command = std::process::Command::new("/usr/bin/python3");
+        command.args(["-c", call, env!("CARGO_BIN_EXE_agentengine")]).args(ours.get_args()).current_dir(&project.root);
+        command.envs(ours.get_envs().filter_map(|(key, value)| Some((key, value?))));
+        command.env_remove("SDKROOT").env_remove("CPATH").env_remove("LIBRARY_PATH");
+        command.envs(sdk.map(|sdk| ("SDKROOT", sdk)));
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(said(None, "cargo"), "a: none none none\n");
+    // Another program gets what the caller has, and so does cargo with an SDK that somebody has chosen.
+    says(&said(None, "other"), &["a: /", ".sdk /usr/local/include /usr/local/lib\n"]);
+    says(&said(Some("/there/is/none.sdk"), "cargo"), &["a: /there/is/none.sdk "]);
+}

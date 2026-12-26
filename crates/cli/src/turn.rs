@@ -1,10 +1,12 @@
 //! `turn`: any command in the line of this computer, such as `cargo test --workspace`. The line itself is the crate
 //! `agentengine-turns`.
 use crate::ahead;
+use crate::caller;
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use crate::words::Word;
 use agentengine_turns::{Job, Kind, Line, Places, State, Turn, inside};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
@@ -42,6 +44,9 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     // Others are told where it works.
     std::env::set_current_dir(&context.folder).map_err(|e| Problem::file(&context.folder, &e))?;
     let mut command = command(&words);
+    if Path::new(&program.text).file_stem().is_some_and(|name| name == "cargo") {
+        caller::forget(&mut command);
+    }
     let line = words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ");
     if kind != Kind::Spare {
         ahead::end(&context.folder);
