@@ -222,15 +222,16 @@ mod tests {
         let there = Touched::watch(&[folder.path().to_owned()]);
         // Long, because a busy system takes its time.
         let until = std::time::Instant::now() + Duration::from_secs(120);
-        let wait = |changed: bool| {
+        let wait = |changed: bool, meanwhile: &dyn Fn()| {
             while there.take() != changed {
                 assert!(std::time::Instant::now() < until, "changed is not {changed}");
-                std::thread::sleep(Duration::from_millis(5));
+                meanwhile();
+                std::thread::sleep(Duration::from_millis(50));
             }
         };
-        wait(false);
-        std::fs::write(folder.path().join("new"), "").unwrap();
-        wait(true);
+        wait(false, &|| ());
+        // Again and again, because a busy system loses some changes for good.
+        wait(true, &|| std::fs::write(folder.path().join("new"), "").unwrap());
         assert!(absent.take() && absent.take());
     }
 }

@@ -1,5 +1,6 @@
 //! A game in a test: a player with exact fingers and good eyes.
 use crate::controls::Controls;
+use crate::files::Files;
 use crate::game::{Game, Sound};
 use crate::host::Host;
 use crate::menu::act_of;
@@ -68,17 +69,19 @@ impl<G: Game> Play<G> {
         Self::start(seed, scene, Some(folder.as_ref()))
     }
     fn start(seed: u64, scene: Option<&str>, folder: Option<&Path>) -> Result<Self> {
-        let root = match folder {
-            Some(folder) => folder.to_owned(),
-            // Cargo starts tests in the folder of their crate. The folder `kits` of the engine has several games in one,
-            // the starting points, and lays the files of each together where only that one looks.
-            None => {
-                let here = std::env::current_dir()?;
-                let own = here.join(".x").join("start").join(G::NAME);
-                if own.join("assets").is_dir() { own } else { here }
-            }
-        };
-        Self::at(root, seed, scene)
+        if let Some(folder) = folder {
+            return Self::at(folder.to_owned(), seed, scene);
+        }
+        // Cargo starts tests in the folder of their crate. The folder `kits` of the engine has several games in one, the
+        // starting points, and lays the files of each together where only that one looks. Nobody edits such copies, and
+        // `assets` of that folder is one too.
+        let here = std::env::current_dir()?;
+        let copies = here.join(".x").join("start");
+        if !copies.is_dir() {
+            return Self::at(here, seed, scene);
+        }
+        let own = copies.join(G::NAME);
+        Ok(Self::at(if own.join("assets").is_dir() { own } else { here }, seed, scene)?.still())
     }
     pub(crate) fn at(root: std::path::PathBuf, seed: u64, scene: Option<&str>) -> Result<Self> {
         crate::tuning::keep_apart();
@@ -86,6 +89,14 @@ impl<G: Game> Play<G> {
         session.loud = true;
         session.saves = shared(Saves::memory());
         Ok(Self { host: Host::new(session), sounds: Vec::new(), rumbles: Vec::new() })
+    }
+
+    /// Do not look for changes in tables, keys, texts and scenes between the ticks, which takes longer than many a tick if
+    /// there are thousands of files. For a test whose files stay as they are.
+    #[must_use]
+    pub fn still(mut self) -> Self {
+        self.host.session.files = Files::none();
+        self
     }
 
     /// The game as it is now, to go [`back`](Self::back) to it. A search for a way through a level makes thousands.

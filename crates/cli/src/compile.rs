@@ -1,6 +1,7 @@
 //! Calls cargo, and makes its errors short enough to read.
 use crate::ahead;
 use crate::args::Args;
+use crate::caller;
 use crate::calls;
 use crate::first::Progress;
 use crate::games::prune_older;
@@ -156,6 +157,7 @@ pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
     let files = ["out", "err"].map(|end| folder.join(format!("{base}-{end}.{SAID}")));
     let open = |path: &PathBuf| File::create(path).map_err(|e| Problem::file(path, &e));
     let mut command = Command::new(program_of("cargo"));
+    caller::forget(&mut command);
     let at = args.iter().position(|arg| *arg == "--").unwrap_or(args.len());
     // `metadata` says all that it has to say in JSON anyway.
     let form = args.first().filter(|what| **what != "metadata").map(|_| "--message-format=json");

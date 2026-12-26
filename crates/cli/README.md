@@ -94,6 +94,6 @@ of `target`, 16 GB in 3 s for this repository, so far as cargo judges it there a
 - As a submodule the engine has to say the same in both games, to the last letter.
 - `worktree` copies on APFS, and on Linux with `cp --reflink`, which nobody has tried. It does not see a macro that asks
   for the place without `env!`, and small changes begin without their cache: that holds the place too.
-- A cargo typed by hand waits for the build that runs ahead, unless it is typed after `agentengine turn --`.
+- A cargo without `agentengine turn --` waits for the build that runs ahead. In a script, it sees what `caller.rs` removes.
 - On Windows it is only type checked: [docs/Windows.md](../../docs/Windows.md) has the way to prove it.
 - Where a stuck game is busy is only told on macOS with the developer mode (`DevToolsSecurity -status`).
