@@ -210,6 +210,8 @@ struct Node {
     pose: Pose,
     plain_normals: bool,
     moved: bool,
+    /// Of a [`MultiMesh`](crate::MultiMesh).
+    copies: bool,
     bounds: Bounds,
     /// Its own, times `lod_bias`.
     scale: f64,
@@ -544,7 +546,9 @@ impl World {
         }
         let parts: Vec<_> = parts.into_iter().flatten().collect();
 
-        let (mut nodes, mut items, mut draws) = (Vec::new(), Vec::new(), Vec::new());
+        let calls = scene.instances.iter().map(|source| source.materials.len()).sum();
+        let mut nodes = Vec::with_capacity(scene.instances.len());
+        let (mut items, mut draws) = (Vec::with_capacity(calls), Vec::with_capacity(calls));
         let visible: std::collections::HashSet<_> = previous
             .into_iter()
             .flat_map(|w| &w.nodes)
@@ -552,7 +556,7 @@ impl World {
             .map(|n| n.id)
             .collect();
         let moving: std::collections::HashSet<_> =
-            previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.moved).map(|n| n.id).collect();
+            previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.copies && n.moved).map(|n| n.id).collect();
         let mut builders: Vec<(crate::NodeId, compact::Builder)> = vec![];
         // Direct draws occupy a prefix. Compute writes compacted assembly instances
         // to the remaining space, so the CPU never creates a zeroed ship-sized copy.
@@ -659,6 +663,7 @@ impl World {
                 followup: source.pass != 0,
                 plain_normals: source.plain_normals,
                 moved,
+                copies: source.multimesh.is_some(),
                 bounds: Bounds::new(&pose, &source.aabb, source.extra_cull_margin),
                 scale: pose.largest_scale() * source.lod_bias,
                 lod_bias: source.lod_bias,
