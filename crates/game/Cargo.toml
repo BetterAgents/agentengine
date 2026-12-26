@@ -20,6 +20,8 @@ remote = ["dep:agentengine-remote"]
 # Bodies and colliders in space and in the plane. Each takes some seconds of a clean build, so a game takes what it needs.
 physics = ["dep:agentengine-physics", "agentengine-physics/space"]
 physics-flat = ["dep:agentengine-physics", "agentengine-physics/flat"]
+# For thousands of active bodies. Only affects dimensions the game already uses.
+physics-threads = ["agentengine-physics?/threads"]
 # A build for players. It has no socket even when `remote` is on, takes shaders only from the program and
 # keeps saves in the folder of the player.
 packaged = ["agentengine-gpu/packaged"]

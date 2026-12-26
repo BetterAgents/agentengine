@@ -4,7 +4,7 @@ use crate::{Component, World};
 use std::any::TypeId;
 use std::marker::PhantomData;
 
-/// `&T`, `&mut T`, `Option<&T>`, `Option<&mut T>`, `Without<T>`, or up to eight of them in a tuple.
+/// `&T`, `&mut T`, `Option<&T>`, `Option<&mut T>`, `Without<T>`, [`AnyOf`], or up to eight of them in a tuple.
 ///
 /// The columns leave the world while it is visited, which is why the borrow checker allows several
 /// `&mut` at once, and why one query cannot name a type twice.
@@ -24,6 +24,10 @@ pub trait Query {
 
 /// Leaves out the entities that have this component.
 pub struct Without<T>(PhantomData<T>);
+
+/// Visit each entity that has at least one of these components, once. `AnyOf<(A, B)>` gives
+/// `(Option<&A>, Option<&B>)`, in the same order as the types.
+pub struct AnyOf<T>(PhantomData<T>);
 
 /// A column on loan, with its place in the world.
 #[doc(hidden)]
@@ -150,6 +154,24 @@ macro_rules! tuples {
                 Some(($($q::item(&mut held.$n, index)?,)+))
             }
             fn give(held: Self::Held, world: &mut World) { $($q::give(held.$n, world);)+ }
+        }
+
+        impl<$($q: Component),+> Query for AnyOf<($($q,)+)> {
+            type Held = ($(Option<Loan<$q>>,)+);
+            type Item<'a> = ($(Option<&'a $q>,)+);
+            fn take(world: &mut World) -> Option<Self::Held> {
+                let held = ($(borrow::<$q>(world),)+);
+                ($(held.$n.is_some())||+).then_some(held)
+            }
+            fn narrow(held: &Self::Held, word: usize, bits: u64) -> u64 {
+                bits & (0 $(| held.$n.as_ref().map_or(0, |loan| loan.1.word(word)))+)
+            }
+            fn item(held: &mut Self::Held, index: u32) -> Option<Self::Item<'_>> {
+                Some(($(held.$n.as_ref().and_then(|loan| loan.1.get(index)),)+))
+            }
+            fn give(held: Self::Held, world: &mut World) {
+                $(if let Some(loan) = held.$n { give_back(loan, world); })+
+            }
         }
     )*};
 }

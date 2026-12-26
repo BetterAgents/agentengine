@@ -502,7 +502,7 @@ impl Stage {
         self.veil(faded, exact, library);
         self.waters.sync(world, places, weight, hides, &mut self.scene, &mut self.items);
         self.trails.sync(world, places, weight, self.unseen, &mut self.scene);
-        let lamp = self.shine(world, places, weight, hides);
+        let lamp = self.shine(world, places, weight, hides, probed);
         self.faults.extend(self.still.watch(world, changed.or(lamp)));
         let now = scenery::Now { world, places, weight, library, hides };
         let others = if painted { self.movers() } else { Vec::new() };
@@ -881,7 +881,7 @@ impl Stage {
     }
 
     /// Gives back a lamp that has gone elsewhere and shines on the probes, although they take it for one that stands still.
-    fn shine(&mut self, world: &World, places: &Places, weight: f64, hides: bool) -> Option<Entity> {
+    fn shine(&mut self, world: &World, places: &Places, weight: f64, hides: bool, probed: bool) -> Option<Entity> {
         let lamps: Vec<_> = world.all::<Light>().filter(|(entity, _)| !(hides && hidden(world, *entity))).collect();
         if !self.lights.iter().map(|(entity, ..)| *entity).eq(lamps.iter().map(|(entity, _)| *entity)) {
             for (_, node, _) in self.lights.drain(..) {
@@ -899,7 +899,7 @@ impl Stage {
             let place = places.global(world, *entity, weight).orthonormalized();
             let left = self.over.iter().filter(|(whole, _)| whole.has_point(place.origin)).map(|(_, left)| *left);
             let light = Light { energy: light.energy * left.fold(1., f32::min), ..**light };
-            let stands = world.first::<Probes>().is_some() && !scenery::is_mover(world, *entity);
+            let stands = probed && !scenery::is_mover(world, *entity);
             let now = Some((light, stands));
             if *known == now && self.scene[*node].transform == place {
                 continue;
@@ -1817,6 +1817,30 @@ fn tangents(points: &[Vec3], normals: &[Vec3], uv: &[Vec2], indices: &[u32]) -> 
         Vec4::new(flat.x, flat.y, flat.z, side)
     };
     normals.iter().zip(&sums).map(make).collect()
+}
+
+#[test]
+fn only_stationary_lamps_join_the_probe_layer_while_there_are_probes() {
+    let mut world = World::new();
+    let [still, moving, grid] = ["still", "moving", "grid"].map(|name| world.spawn(name));
+    for lamp in [still, moving] {
+        world.insert(lamp, Light::lamp(Color::WHITE, 1., 2.));
+    }
+    world.insert(moving, probes::Movable);
+    let mut stage = Stage::default();
+    let library = Library::new(Default::default());
+    for on in [false, true, false] {
+        if on {
+            world.insert(grid, Probes::default());
+        } else {
+            world.remove::<Probes>(grid);
+        }
+        stage.sync(&world, &Places::default(), 1., &[], &library, true);
+        assert_eq!(stage.lights.len(), 2);
+        for (entity, node, _) in &stage.lights {
+            assert_eq!(stage.scene[*node].layers & probes::LAYER != 0, on && *entity == still);
+        }
+    }
 }
 
 #[test]
