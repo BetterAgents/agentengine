@@ -42,6 +42,8 @@ The window, input and folders of a desktop game, and runs without a window.
 - `open_game` locks `name.lock` in the profile until the process ends, and fails
   if another game has it. `hold` does the same for an explicit profile. On a disk without
   locks the game runs, and `held` is false.
+- With the feature `counters`, which no packaged game has: `instructions`, `allocations` and `processor_time` count work,
+  and `sample` looks at a thread while it works. On a Mac with Apple silicon, elsewhere `None`.
 - `local_stamp` is the local time for the name of a file.
 - `Desktop::mouse_mode` cannot fail. If the system refuses, the window asks again before
   every picture.

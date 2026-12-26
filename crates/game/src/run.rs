@@ -94,6 +94,9 @@ fn keys<G: Game>(folder: &Path) -> String {
 
 /// `false` is a failure that was already told.
 fn start<G: Game>(args: &Args, from: &[PathBuf], prepare: fn()) -> Result<bool> {
+    // Before anything that could have several.
+    #[cfg(not(feature = "packaged"))]
+    crate::versions::choose()?;
     let made = if from.is_empty() {
         prepare();
         None

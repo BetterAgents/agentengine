@@ -1,0 +1,117 @@
+# Make it faster without a person
+
+Everything here works without a window, without a person, and while other programs keep the computer busy. The scene is
+the camp of `examples/pace`, which has what a normal game has. For a scene of a game see the end of this page.
+
+```sh
+pace() { cargo run --profile measure -p agentengine-game --example pace -- "$@"; }
+pace --count --write target/before.txt      # 1. what is, before anything is changed, with the program beside it
+pace --hot picture                          # 2. where the work goes, or `--hot tick`
+#                                             3. one idea, and the least code that tries it
+pace --count --against target/before.txt    # 4. does it less, and are states and pictures still equal?
+```
+
+`--profile measure` is `--release` without the optimisation over all crates. An edit is built in 7 to 15 seconds and not
+in a minute, and the program does about 2 % more instructions.
+
+## The loop
+
+1. **Profile.** `--hot` looks at the main thread every fifth of a millisecond for two seconds. It tells which crates and
+   functions work, for whom, and with all that they call. `pace --grow` plays growing numbers of seven kinds of things,
+   and flags what grows faster than its count.
+2. **One hypothesis.** Write down what should get less, and by how much, before the code changes.
+3. **Variants.** If a number or one of several ways is to be found, do not build each:
+
+   ```rust
+   let alone = agentengine_core::variant!("jobs: alone below", 0, 5, 16);
+   ```
+
+   ```sh
+   cargo run --profile measure -p agentengine-game --features variants --example pace -- --count --variants
+   ```
+
+   This plays every version, and `--variants NAME` those of one. A game or an example with this feature takes its choice
+   from `AGENTENGINE_VARIANTS="jobs: alone below=5"` when `agentengine_game::run` starts it. A test with `Play` does
+   not: it calls `agentengine_core::variants::choose("jobs: alone below=5")` before anything else.
+
+   In a normal build the first number is a constant, and the others are not there. While few poses still went to other
+   threads, this example cost the main thread 2 % more in a tick, and all threads 23 % less in a picture. Take
+   `variant!` out again when the answer is known.
+4. **Count.** `--count --against` compares the work of the same 100 ticks and 8 pictures from the same state.
+   `--card --against` does the same for the graphics card, if that is what the change is about.
+5. **Prove equality.** It ends with `EQUAL`, or with the code 1 and what is not equal: the state, or which picture.
+   Whether a picture may change is for a person to decide. Run the tests of the changed crates too.
+6. **Confirm in release.** Before the change `cargo run --release -p agentengine-game --example pace -- --write FILE`,
+   and after it the same with `--against FILE`. This compares times, and they decide.
+7. **Write down the result** in the commit or the pull request: the hypothesis, before and after, the command. Also what
+   did not work, with its numbers. Otherwise somebody tries it again.
+
+## What a count is worth
+
+**Counts find candidates. They never approve or reject a change alone.** An instruction may take a quarter of a cycle or
+wait 100 ns for memory, and the player waits for the slowest thread or the graphics card. To pose a few figures on the
+calling thread, for example, costs the main thread slightly more instructions than to give them to others. It is still a
+clear win, because nobody has to be woken up. What the counts are good for is that they are the same again:
+
+| | Two copies of the same program |
+| --- | --- |
+| Instructions of a tick, main thread | equal within 0.1 % |
+| Instructions of a picture, main thread | equal within 0.5 % |
+| Allocations, draw calls, triangles, pipelines | equal |
+| The graphics card, with `--card` | within 2 %, but up to 15 % while others draw all the time |
+| Instructions of all threads, a picture | within about 5 % |
+| Instructions of all threads, a tick; all times | 10 % and much more: only a hint |
+
+- The column `noise` tells how far five starts of one program are apart. What is not clearly more says nothing.
+- Work that goes from the main thread to others makes its count smaller, and nothing has become cheaper. So look at the
+  line of all threads too. `--grow` shows both, and says so where it happens.
+- Threads that wait for work turn around for a while before they sleep, and that is counted for all threads. How long
+  depends on what else runs, so ticks with little work for others are the least steady.
+- Pictures are counted halfway between two ticks and while the graphics card still draws, as in a window. But each one
+  waits for its light probes and draws the shadows of all lamps that need it, as a picture on its own does. A window
+  spreads that over several pictures. Those that are compared are exact ones, at half the size.
+- `--card` draws both programs in turns, and each picture between two passes of the same arithmetic. All of them get
+  slower when the clock of the card does, so equal programs are at most 2 % apart, and 12 % by milliseconds. What
+  mostly reads memory does not follow the clock as exactly. If other programs keep the card busy all the time, the noise
+  is large, and the report says that it is worth nothing.
+- The ticks are those of a game for players: nothing records the ticks for the case of a crash, as a normal build does.
+- What is loaded, and the first three ticks and pictures after it, are not in the counts.
+
+## What `--hot` can see
+
+- Only the main thread. The report says for how much of the time it ran, waited (for another thread, the graphics card
+  or a lock), and had no processor because of others. The shares are of what it ran.
+- Names always. A `file:line` stands beside all with `--release`, and with `--profile measure` only beside what is
+  built together with the program.
+- The instructions of each tick or picture are all that it ran, about as many as `--count` tells. The looks see most of
+  them, and the report says how many: what runs after the last look of a stretch is missing in the shares.
+- Shares are chance if there were few looks, and the report warns below 200. `agentengine call hot seconds=10` looks
+  longer. They end after 50,000, some 20 seconds of work, and the report says so if the work went on.
+- A function that was built into another one counts for that one.
+
+Counting and `--hot` need a Mac with Apple silicon, and no rights of an administrator. Elsewhere they are not available,
+and nothing stands in for it: the cycles of Windows are no instructions. Times, states and pictures are compared
+everywhere. A packaged game has none of all this.
+
+## For a scene of a game
+
+What is behind `pace` is there for each game that runs. It plays a copy from the moment of now, so the game goes on as
+if nothing had been: its player, saved games, recordings and held keys stay as they were. A changed file waits for the
+next tick of the game itself. A missing one that a picture of the copy meets first is told in the log of the game.
+
+Start it with `agentengine run --profile measure`: a dev build has its work elsewhere. Cargo takes profiles only from
+the `Cargo.toml` of the game itself. New games have this one, and an older one gets these lines:
+
+```toml
+[profile.measure]
+inherits = "release"
+debug = "line-tables-only"
+incremental = true
+```
+
+```sh
+agentengine call hot of=picture            # or of=tick
+agentengine call work ticks=100 pictures=8 # what one of each costs, the hash of the state, one of each picture
+agentengine call card pictures=8           # the time of the graphics card, against fixed work
+agentengine call variants                  # with `run --features agentengine-game/variants`
+```

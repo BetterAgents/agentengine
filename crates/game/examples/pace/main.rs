@@ -9,6 +9,19 @@
 //! pace --window --scene lamps       # look at it
 //! ```
 //!
+//! What may make something faster is found and compared by counting, which a busy computer does not disturb, see
+//! docs/Faster.md. Build with `--profile measure` in place of `--release` for these:
+//!
+//! ```sh
+//! pace --hot picture                       # where the work of a picture goes, or of a `tick`
+//! pace --count --write target/pace.txt     # what a tick and a picture do, and keep the program
+//! pace --count --against target/pace.txt   # what has changed, and whether states and pictures are equal. 1 if not
+//! pace --count --variants                  # all versions of each `variant!`; needs `--features variants`
+//! pace --card --against target/pace.txt    # the same for the graphics card, whatever its clock does
+//! pace --grow                              # what one more thing costs, and what grows faster than its count
+//! pace --count --scene lamps               # `--scene` goes with all of these, but not with `--grow`
+//! ```
+//!
 //! Other programs use the computer too, so no time is compared with one of yesterday: both programs play in turns, a
 //! tenth of a second each, and what seems slower is played again, up to three times as many rounds.
 use agentengine_game::{Focus, Probes, SkyAir, Solid, Tone, Turns, Water, land::Scatter};
@@ -17,6 +30,9 @@ use agentengine_remote::{Client, entries};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
+
+mod count;
+mod crowd;
 
 /// What can be added to the camp. It is off without `--with NAME`. One line each.
 const WITH: &[(&str, fn(&mut World))] = &[
@@ -53,6 +69,9 @@ struct Camp {
     physics: Physics,
     walkers: Vec<Entity>,
     camera: Entity,
+    /// What a scene with many moving things has.
+    #[reflect(added)]
+    moving: Vec<Entity>,
 }
 
 fn sky(world: &mut World) -> &mut Sky {
@@ -79,7 +98,7 @@ impl Game for Camp {
     type Command = ();
 
     fn scenes() -> Vec<String> {
-        WITH.iter().map(|(name, _)| (*name).to_owned()).collect()
+        WITH.iter().map(|(name, _)| (*name).to_owned()).chain(crowd::scenes()).collect()
     }
     fn new(start: &mut Start) -> Result<Self> {
         let world = &mut start.world();
@@ -119,13 +138,18 @@ impl Game for Camp {
         for (_, more) in WITH.iter().filter(|(name, _)| start.scene.as_deref() == Some(name)) {
             more(world);
         }
-        Ok(Self { world: std::mem::take(world), physics: Physics::new(), walkers, camera })
+        let moving = start.scene.as_deref().map(|scene| crowd::fill(world, scene)).unwrap_or_default();
+        Ok(Self { world: std::mem::take(world), physics: Physics::new(), walkers, camera, moving })
     }
     fn step(&mut self, step: &mut Step<()>) {
         for (i, walker) in self.walkers.iter().enumerate() {
             let way =
                 Quat::from_axis_angle(Vec3::UP, (step.time * 40. + i as f64 * 90.).to_radians()) * Vec3::FORWARD * 3.;
             self.world.get_mut::<Character>(*walker).into_iter().for_each(|one| one.walk = way);
+        }
+        for (i, one) in self.moving.iter().enumerate() {
+            let up = 0.4 + 0.2 * real::sin(step.time * 3. + i as f64);
+            self.world.get_mut::<Transform>(*one).into_iter().for_each(|place| place.position.y = up as f32);
         }
         step.physics(&mut self.world, &mut self.physics);
         // It moves, so that nothing can be kept from the picture before.
@@ -165,6 +189,22 @@ fn colors() -> String {
     let color = |i: usize| (side(i % 33), side(i / 33 % 33), side(i / 1089));
     let line = |(r, g, b): (f32, f32, f32)| format!("{:.5} {:.5} {:.5}\n", r.powf(0.95), g, b.powf(1.05));
     (0..33 * 1089).map(|i| line(color(i))).fold("LUT_3D_SIZE 33\n".into(), |all: String, line| all + &line)
+}
+
+/// The image of the sprites: a white disc.
+fn dot() -> Result<Vec<u8>> {
+    const SIDE: u32 = 16;
+    let mut file = Vec::new();
+    let mut image = png::Encoder::new(&mut file, SIDE, SIDE);
+    image.set_color(png::ColorType::Rgba);
+    let inside = |i: u32| {
+        let [x, y] = [i % SIDE, i / SIDE].map(|at| f64::from(at) - 7.5);
+        if x * x + y * y < 60. { [255; 4] } else { [0; 4] }
+    };
+    let pixels: Vec<u8> = (0..SIDE * SIDE).flat_map(inside).collect();
+    let written = image.write_header().and_then(|mut image| image.write_image_data(&pixels));
+    written.map_err(|e| Fault::new(format!("the image of the sprites: {e}")))?;
+    Ok(file)
 }
 
 /// Starts and plays of one half of a round, and rounds of a measurement. A round is short, so that both programs meet the
@@ -207,13 +247,44 @@ struct Counts {
     card: String,
 }
 
-/// A program, and what is added to its camp.
-type Program<'a> = (&'a Path, Option<&'a str>);
+/// A program, what is added to its camp, and which `variant!` it takes.
+#[derive(Clone, Copy)]
+struct Program<'a> {
+    path: &'a Path,
+    scene: Option<&'a str>,
+    variant: Option<&'a str>,
+}
+impl<'a> Program<'a> {
+    fn new(path: &'a Path, scene: Option<&'a str>) -> Self {
+        Self { path, scene, variant: None }
+    }
+}
+
+/// Copies of programs. One that runs already, as this one does, starts faster than one that lies there. New copies are
+/// equal, and they do not find the shaders of the folder where they were built.
+struct Copies {
+    all: Vec<PathBuf>,
+    _folder: tempfile::TempDir,
+}
+impl Copies {
+    fn of(programs: &[&Path]) -> Result<Self> {
+        let folder = tempfile::tempdir()?;
+        let mut all = Vec::new();
+        for (i, program) in programs.iter().enumerate() {
+            let copy = folder.path().join(format!("{i}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::copy(program, &copy).map_err(|e| Fault::from(e).at(program.display().to_string(), 0))?;
+            all.push(copy);
+        }
+        Ok(Self { all, _folder: folder })
+    }
+}
 
 struct Running {
     child: Child,
     client: Client,
     root: tempfile::TempDir,
+    /// When the program was started, and not when its files were written.
+    began: Instant,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -227,15 +298,21 @@ fn ms(began: Instant) -> f64 {
 }
 
 impl Running {
-    fn start((program, with): Program, times: &mut Times, counts: &mut Counts) -> Result<Self> {
+    fn open(Program { path: program, scene, variant }: Program) -> Result<Self> {
         let root = tempfile::tempdir()?;
-        if with == Some("film") {
-            std::fs::create_dir(root.path().join("assets"))?;
-            std::fs::write(root.path().join("assets/film.cube"), colors())?;
+        let assets = root.path().join("assets");
+        if scene == Some("film") {
+            std::fs::create_dir(&assets)?;
+            std::fs::write(assets.join("film.cube"), colors())?;
+        }
+        if scene.is_some_and(|name| name.starts_with("sprites")) {
+            std::fs::create_dir(&assets)?;
+            std::fs::write(assets.join(crowd::IMAGE), dot()?)?;
         }
         let mut process = Process::new(program);
         process.current_dir(root.path()).args(["--headless", "--mute", "--root", "."]).stdout(Stdio::null());
-        process.args(with.map(|name| format!("--scene={name}")));
+        process.args(scene.map(|name| format!("--scene={name}")));
+        process.envs(variant.map(|choice| ("AGENTENGINE_VARIANTS", choice)));
         // It ends also when this program is killed.
         process.env(agentengine_remote::KEEP, "10");
         let began = Instant::now();
@@ -254,7 +331,11 @@ impl Running {
             }
             std::thread::sleep(Duration::from_micros(100));
         };
-        let mut run = Self { child, client, root };
+        Ok(Self { child, client, root, began })
+    }
+    fn start(program: Program, times: &mut Times, counts: &mut Counts) -> Result<Self> {
+        let mut run = Self::open(program)?;
+        let began = run.began;
         counts.hash = run.ask("hash", json!({}))?.to_string();
         add_time(times, ANSWER, ms(began));
         let file = run.root.path().join("first.png");
@@ -308,15 +389,9 @@ impl Running {
 fn measure(programs: &[Program]) -> Result<Vec<(Vec<Times>, Counts)>> {
     let count = programs.len();
     let mut all = vec![(Vec::new(), Counts::default()); count];
-    // One that runs already, as this one does, starts faster than one that lies there. New copies are equal.
-    let folder = tempfile::tempdir()?;
-    let mut copies = Vec::new();
-    for (i, (program, _)) in programs.iter().enumerate() {
-        let copy = folder.path().join(format!("{i}{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(program, &copy).map_err(|e| Fault::from(e).at(program.display().to_string(), 0))?;
-        copies.push(copy);
-    }
-    let programs: Vec<Program> = copies.iter().zip(programs).map(|(copy, (_, with))| (copy.as_path(), *with)).collect();
+    let copies = Copies::of(&programs.iter().map(|program| program.path).collect::<Vec<_>>())?;
+    let programs: Vec<Program> =
+        copies.all.iter().zip(programs).map(|(path, program)| Program { path, ..*program }).collect();
     // The first time the system looks through a program, and compiles its shaders.
     for program in &programs {
         Running::start(*program, &mut Times::new(), &mut Counts::default())?;
@@ -467,15 +542,13 @@ fn table(rows: &[Row], old: Option<&Counts>, new: &Counts) -> String {
 
 /// What is wrong with the times of this program. It plays more rounds before it says so.
 fn against(file: &Path, me: &Path) -> Result<bool> {
-    let program = std::path::absolute(beside(file))?;
-    if !program.is_file() {
-        let fix = format!("in a build of the code from before: `pace --write {}`", file.display());
-        return Err(Fault::new(format!("there is no program {}", program.display())).fix(fix));
-    }
+    let program = program_of(file)?;
     let mut suspects: Option<Vec<String>> = None;
     let mut all = vec![(Vec::new(), Counts::default()); 2];
     for again in 0..3 {
-        for ((rounds, counts), (new, last)) in all.iter_mut().zip(measure(&[(&program, None), (me, None)])?) {
+        for ((rounds, counts), (new, last)) in
+            all.iter_mut().zip(measure(&[Program::new(&program, None), Program::new(me, None)])?)
+        {
             rounds.extend(new);
             *counts = last;
         }
@@ -512,13 +585,28 @@ fn against(file: &Path, me: &Path) -> Result<bool> {
 fn beside(file: &Path) -> PathBuf {
     file.with_extension("program")
 }
+fn program_of(file: &Path) -> Result<PathBuf> {
+    let program = std::path::absolute(beside(file))?;
+    if !program.is_file() {
+        let fix = format!("in a build of the code from before: `pace --write {}`", file.display());
+        return Err(Fault::new(format!("there is no program {}", program.display())).fix(fix));
+    }
+    Ok(program)
+}
+fn keep(file: &Path, me: &Path, text: &str) -> Result<()> {
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new("")))?;
+    std::fs::copy(me, beside(file))?;
+    std::fs::write(file, format!("{text}\n"))?;
+    println!("\nkept in {}, and the program in {}", file.display(), beside(file).display());
+    Ok(())
+}
 
 fn cost(name: &str, me: &Path) -> Result<()> {
     if !WITH.iter().any(|(own, _)| *own == name) {
         let names = WITH.iter().map(|(name, _)| *name);
         return Err(Fault::new(format!("nothing is called `{name}`")).fix(closest(name, names)));
     }
-    let all = measure(&[(me, None), (me, Some(name))])?;
+    let all = measure(&[Program::new(me, None), Program::new(me, Some(name))])?;
     let [(old, before), (new, now)] = &all[..] else { return Err(Fault::new("two programs were asked")) };
     let rows = rows(old, new);
     let more = |name: &str| rows.iter().find(|row| row.name == name).map_or(0., |row| row.more);
@@ -533,29 +621,64 @@ fn cost(name: &str, me: &Path) -> Result<()> {
     Ok(())
 }
 
+const COUNTING: &str = "`--count [--write FILE | --against FILE | --variants [NAME]]`, `--card --against FILE`, `--hot tick`, \
+                        `--hot picture`, each with `--scene NAME`, or `--grow [KIND]`";
+/// Before it is counted or looked at, the camp gets so many ticks to come to its usual work.
+const STATE: u64 = 60;
+
+/// What does not depend on how busy the computer is.
+fn counting(args: &[&str], me: &Path) -> Result<bool> {
+    let (args, scene) = match args {
+        [args @ .., "--scene", name] => (args, Some(*name)),
+        args => (args, None),
+    };
+    match *args {
+        ["--count"] => count::alone(me, scene, None),
+        ["--count", "--write", file] => count::alone(me, scene, Some(Path::new(file))),
+        ["--count", "--against", file] => count::against(Path::new(file), me, scene),
+        ["--count", "--variants"] => count::variants(me, scene, None),
+        ["--count", "--variants", name] => count::variants(me, scene, Some(name)),
+        ["--card", "--against", file] => count::card(Path::new(file), me, scene),
+        ["--hot", of @ ("tick" | "picture")] => {
+            let mut game = Running::open(Program::new(me, scene))?;
+            game.ask("step", json!({"count": STATE}))?;
+            let told = game.ask("hot", json!({"of": of, "size": [1920, 1080]}))?;
+            println!("{}", told.as_str().unwrap_or_default());
+            Ok(true)
+        }
+        ["--grow"] if scene.is_none() => crowd::grow(me, None),
+        ["--grow", kind] if scene.is_none() => match crowd::KINDS.iter().find(|own| own.name == kind) {
+            Some(_) => crowd::grow(me, Some(kind)),
+            None => {
+                let names = crowd::KINDS.iter().map(|own| own.name);
+                Err(Fault::new(format!("nothing that grows is called `{kind}`")).fix(closest(kind, names)))
+            }
+        },
+        _ => Err(Fault::new(format!("this is not understood: {}", args.join(" "))).fix(format!("use {COUNTING}"))),
+    }
+}
+
 fn work(args: &[String]) -> Result<bool> {
     let me = std::env::current_exe()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
+        ["--count" | "--card" | "--hot" | "--grow", ..] => return counting(&args, &me),
         ["--against", file] => return against(Path::new(file), &me),
         ["--with", name] => cost(name, &me)?,
         [] | ["--write", _] => {
-            let all = measure(&[(&me, None)])?;
+            let all = measure(&[Program::new(&me, None)])?;
             let (times, counts) = &all[0];
             let text = table(&rows(times, times), None, counts);
             println!("{text}");
             if let [_, file] = args[..] {
-                let file = Path::new(file);
-                std::fs::create_dir_all(file.parent().unwrap_or(Path::new("")))?;
-                std::fs::copy(&me, beside(file))?;
-                std::fs::write(file, text + "\n")?;
-                println!("\nkept in {}, and the program in {}", file.display(), beside(file).display());
+                keep(Path::new(file), &me, &text)?;
             }
         }
         _ => {
             let names: Vec<_> = WITH.iter().map(|(name, _)| *name).collect();
             return Err(Fault::new(format!("this is not understood: {}", args.join(" "))).fix(format!(
-                "nothing, `--write FILE`, `--against FILE`, `--with {}`, or `--window` to look at it",
+                "nothing, `--write FILE`, `--against FILE`, `--with {}`, `--window` to look at it, or one of those that \
+                 count: {COUNTING}",
                 names.join("|")
             )));
         }

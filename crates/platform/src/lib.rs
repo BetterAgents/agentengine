@@ -66,13 +66,21 @@ pub enum Input {
 
 mod beat;
 mod clock;
+#[cfg(feature = "counters")]
+mod counters;
 pub mod fonts;
 pub mod keys;
 pub mod profile;
+#[cfg(feature = "counters")]
+mod samples;
 pub use beat::Beat;
 pub use clock::local_stamp;
+#[cfg(feature = "counters")]
+pub use counters::{Counting, all_instructions, allocations, can_test, instructions, processor_time};
 pub use keys::*;
 pub use profile::*;
+#[cfg(feature = "counters")]
+pub use samples::{Own, Sample, Samples, Switch, sample};
 
 #[cfg(target_os = "macos")]
 mod macos;

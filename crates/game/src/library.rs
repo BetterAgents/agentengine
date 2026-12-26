@@ -18,7 +18,11 @@ use std::time::{Duration, Instant};
 
 /// A handle: all copies are the same shelf.
 #[derive(Clone)]
-pub struct Library(Rc<Shelf>);
+pub struct Library(Rc<Shelf>, #[cfg(feature = "physics")] Given);
+
+/// The models that the physics of a game has, and the version of the files at that time.
+#[cfg(feature = "physics")]
+type Given = Rc<RefCell<BTreeMap<String, u32>>>;
 
 struct Shelf {
     stock: Arc<Stock>,
@@ -34,9 +38,6 @@ struct Shelf {
     /// What a name of a sound stands for, as long as no file changes.
     takes: RefCell<HashMap<String, Rc<[String]>>>,
     figures: RefCell<Option<Figures>>,
-    /// The models that the physics has, and the version of the files at that time.
-    #[cfg(feature = "physics")]
-    given: RefCell<BTreeMap<String, u32>>,
     looked: Cell<Instant>,
     /// How many states were begun with it.
     began: Cell<u32>,
@@ -231,7 +232,7 @@ impl Library {
     }
     /// The files are only opened once, and land is only made once.
     pub fn with(Common { stock, land }: Common) -> Self {
-        Self(Rc::new(Shelf {
+        let shelf = Shelf {
             stock,
             textures: RefCell::default(),
             faults: RefCell::default(),
@@ -241,15 +242,27 @@ impl Library {
             saved: RefCell::default(),
             takes: RefCell::default(),
             figures: RefCell::default(),
-            #[cfg(feature = "physics")]
-            given: RefCell::default(),
             looked: Cell::new(Instant::now()),
             began: Cell::new(0),
             land: RefCell::new(land),
             heights: RefCell::default(),
             luts: RefCell::default(),
             materials: RefCell::default(),
-        }))
+        };
+        Self(
+            Rc::new(shelf),
+            #[cfg(feature = "physics")]
+            Given::default(),
+        )
+    }
+    /// The same shelf for a copy of the game. The copy has a physics of its own, so what that one gets is not what the
+    /// game has got.
+    pub(crate) fn for_copy(&self) -> Self {
+        Self(
+            self.0.clone(),
+            #[cfg(feature = "physics")]
+            Rc::new(RefCell::clone(&self.1)),
+        )
     }
     /// A game that starts, or that begins again in another level. The playtest asks how many there were, for everybody
     /// waits a little for a level.
@@ -265,11 +278,11 @@ impl Library {
     /// Whether the physics has got a model as it is now.
     #[cfg(feature = "physics")]
     pub fn gave(&self, model: &str) -> bool {
-        self.0.given.borrow().get(model) == Some(&self.version())
+        self.1.borrow().get(model) == Some(&self.version())
     }
     #[cfg(feature = "physics")]
     pub fn give(&self, model: &str) {
-        self.0.given.borrow_mut().insert(model.into(), self.version());
+        self.1.borrow_mut().insert(model.into(), self.version());
     }
     pub fn fault(&self, fault: Fault) {
         self.0.faults.borrow_mut().push(fault);
@@ -295,6 +308,15 @@ impl Library {
     /// The effects or graphs have changed, which are not cooked.
     pub fn refresh(&self) {
         self.forget();
+    }
+    /// What the watcher does when somebody has saved a file, at once. Whoever polls next takes the change over.
+    #[cfg(test)]
+    pub(crate) fn cook_now(&self) {
+        let stock = &self.0.stock;
+        cook(&[Root::new("", stock.root.join("assets"))], &stock.root.join(".x/assets")).unwrap();
+        let State::Open(assets) = &lock(&stock.open).0 else { panic!("nobody has asked for a file") };
+        assets.refresh().unwrap();
+        self.0.looked.set(Instant::now() - OFTEN);
     }
     /// Look at everything again.
     pub fn reload(&self) {

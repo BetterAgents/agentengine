@@ -11,6 +11,8 @@ mod land;
 mod layers;
 mod leaves;
 mod materials;
+#[cfg(feature = "remote")]
+mod measured;
 mod models;
 mod player;
 mod sounds;

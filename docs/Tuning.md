@@ -1,5 +1,7 @@
 # Tuning by hand
 
+This page is about how a game feels. How fast it runs is in [Faster.md](Faster.md).
+
 Whether a jump feels right is something that a person says best. Press F1 in the window of a game, or call
 `agentengine tune`: sliders appear over the game, which goes on. What is changed counts at once, and `Save` writes it to
 the place where it comes from.

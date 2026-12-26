@@ -16,6 +16,8 @@ workspace = true
 bytemuck = ["dep:bytemuck"]
 # Only for tests against the reference on a Mac. See src/math/real.rs.
 system-math = []
+# Lets whoever starts the program choose between the versions of `variant!`. Only for trying out what is faster.
+variants = []
 
 [dependencies]
 bytemuck = { workspace = true, optional = true }

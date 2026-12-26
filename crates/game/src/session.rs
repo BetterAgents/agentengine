@@ -589,9 +589,9 @@ impl<G: Game> Session<G> {
     }
 
     /// Models, sheets, effects and graphs that have changed. A recording needs the old ones: how long a clip lasts can
-    /// decide what comes next.
+    /// decide what comes next. A copy looks at none, for it has its files in common with the game that goes on.
     pub fn look_at_files(&mut self) {
-        if self.recording.is_some() || self.script.is_some() {
+        if !self.files.is_watching() || self.recording.is_some() || self.script.is_some() {
             return;
         }
         let library = &self.state.base.library;
@@ -1320,7 +1320,8 @@ impl<G: Game> Session<G> {
         self.again(|game, reader| agentengine_reflect::load_with(&agentengine_reflect::save(game), reader))
     }
     fn again(&self, make: impl FnOnce(&G, Reader) -> Result<(G, Vec<String>)>) -> Result<Self> {
-        let base = self.base().clone();
+        let mut base = self.base().clone();
+        base.library = base.library.for_copy();
         let (game, _) = make(&self.state.game, reader(&base.types))?;
         let mut state = Self::from_state(State::new(game, base, self.state.kept.clone()), self);
         state.queue.clone_from(&self.queue);

@@ -75,8 +75,8 @@ F1 has [sliders](../../docs/Tuning.md) for all values. `cargo run -- --export di
 All verbs of `agentengine-remote`, `ui` and `act`, `inspect` (what is seen and heard, where; `at = [x, y]` for a point),
 `press`, `hold`, `release`, `axis`, `point`, `controls`, `particles`, `player`, `restart`, `marks`, `motion`, `trace`
 (why no key works), `film` (or the `last` ticks), `back`, `critic` (`look`: limits of `lookdev.toml`), `drawn`
-(triangles, draw calls), `pace` (times of ticks and pictures), `passes` (what a picture is made of; `Play::measure` is
-for tests). Views of `shot` and `sheet`: `game`, `game+30`, `all`, `top`, `front`, `orbit`, …, `eye` and `target` or
+(triangles, draw calls), `pace` (times of ticks and pictures), `work`, `hot` and `variants` ([docs/Faster.md](../../docs/Faster.md)),
+`passes` (what a picture is made of; `Play::measure` is for tests). Views of `shot` and `sheet`: `game`, `game+30`, `all`, `top`, `front`, `orbit`, …, `eye` and `target` or
 `frame`, and `effect:fire`, `prefab:coin` alone. Overlays: `names bounds axes physics nav bones lights probes grid`, flat
 `cells collision`. In a window F3 shows them, F8 is slow, F9 stands still, F10 is a tick, F11 full size, F12 a picture.
 
@@ -89,7 +89,7 @@ for tests). Views of `shot` and `sheet`: `game`, `game+30`, `all`, `top`, `front
   rumble, the log and marks are told by a step and in no state. `--no-gpu` draws nothing. States and pages are equal.
 
 ## Speed
-| Apple M5 Pro, medians from outside, 1280 x 720. [`examples/pace.rs`](examples/pace.rs) finds what a change slows | |
+| Apple M5 Pro, medians from outside, 1280 x 720. [`examples/pace`](examples/pace/main.rs) tells what a change slows | |
 | --- | --- |
 | `examples/marble.rs` in release: start to the first answer, to the first picture | 9 ms, 86 ms |
 | one tick and its picture; ticks per second without pictures | 8.6 ms; 1.7 million |

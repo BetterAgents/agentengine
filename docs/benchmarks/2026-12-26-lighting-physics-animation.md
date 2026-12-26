@@ -17,7 +17,7 @@ The integrated code evaluates exact poses directly and runs batches of up to 256
 ### Whole scene at 1080p
 
 The times are medians in milliseconds unless marked otherwise. The paired change in time and noise come
-from the fastest tenth of each round in [`pace`](../../crates/game/examples/pace.rs). A negative change
+from the fastest tenth of each round in [`pace`](../../crates/game/examples/pace/main.rs). A negative change
 means less time. The benchmark separately measures a warm launch through the first 1280 × 720 PNG.
 
 | Work | Before | After | Paired time change | Noise |
