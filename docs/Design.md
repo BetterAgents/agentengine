@@ -73,8 +73,12 @@ picture: a click becomes a command, and only the command changes the state.
 - A system is a function that the step calls, with the world and what else it needs as arguments:
   `physics.step(&mut world)`. There is no scheduler, so the order can be read in the step.
 - Libraries offer `fn types(&mut Types)`, which adds their components.
-- Trigonometry comes from `core::math::real`. Collections have a fixed order. Threads only through
-  `core::jobs`, where the result does not depend on them.
+- Trigonometry comes from `core::math::real`. Collections have a fixed order.
+  The same commands from the same state give the same bits as the order written in the step, on any number of
+  threads. So a step uses threads only through `core::jobs` and the feature `threads` of the physics. For the physics
+  [`threads.rs`](../crates/physics/tests/threads.rs) proves it when run with the feature, so far on a Mac. On Windows
+  it is not proven until somebody follows [Windows.md](Windows.md) and runs that test there too: the steps on that
+  page do not turn the feature on.
 
 ## Files
 

@@ -241,6 +241,7 @@ dependencies = [
  "agentengine-world",
  "rapier2d",
  "rapier3d",
+ "rayon",
  "serde",
  "zstd",
 ]
