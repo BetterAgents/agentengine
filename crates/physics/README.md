@@ -96,4 +96,4 @@ Milliseconds on an Apple M5 Pro with one thread, from `cargo run --release -p ag
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 
-The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`.
+The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also with `--features threads`.

@@ -39,6 +39,7 @@ cargo fmt --all --check                    # for the code of pieces: rustfmt --e
 turn() { cargo run -q -p agentengine-cli -- turn "$@"; }    # on Windows an installed `agentengine turn`
 turn --long -- cargo clippy --workspace --all-targets -- -D warnings
 turn --long -- cargo test --workspace
+turn -- cargo test -p agentengine-physics --features threads   # threads change no bit: the workspace leaves them off
 turn --long -- cargo test -p agentengine-cli --test all -- --ignored   # before a merge: a game from every start
 cargo run --release -p agentengine-game --example pace -- --against FILE   # is it slower? `--write FILE` before the change
 ```
