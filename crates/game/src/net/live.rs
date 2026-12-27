@@ -29,6 +29,9 @@ const START: u8 = 31;
 const ROSTER: u8 = 32;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const LAST_TICK: u64 = u64::MAX / 2;
+const MAX_DELAY: u64 = 12;
+// The guest can see at most the current host tick, then add one step, transit time and its lead.
+const MAX_INPUT_OFFSET: u64 = 1 + MAX_DELAY + Timing::MAX_LEAD as u64;
 
 fn timed_out() -> Fault {
     Fault::new("the other player stopped responding").fix("check the connection and rejoin with a fresh invitation")
@@ -37,7 +40,17 @@ fn timing(rtt: Duration) -> Timing {
     Timing::new(rtt.as_millis().min(u128::from(u32::MAX)) as u32)
 }
 fn one_way(rtt: Duration) -> u64 {
-    (rtt.as_micros() * u128::from(Tick::RATE)).div_ceil(2_000_000).min(12) as u64
+    (rtt.as_micros() * u128::from(Tick::RATE)).div_ceil(2_000_000).min(u128::from(MAX_DELAY)) as u64
+}
+
+// Only for scheduling. The receiver still checks the whole packet before applying it.
+fn packet_tick(mut bytes: &[u8]) -> Result<u64> {
+    agentengine_net::take(&mut bytes, 2)?;
+    let tick = u64::read(&mut bytes)?;
+    if tick > LAST_TICK {
+        return Err(malformed());
+    }
+    Ok(tick)
 }
 
 /// A playing host is player 1. A dedicated host still assigns numbers from 2, without its own pawn.

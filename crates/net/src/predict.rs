@@ -157,15 +157,19 @@ pub struct Timing {
     degraded: bool,
 }
 impl Timing {
+    /// Maximum number of ticks to lead the estimated host time.
+    pub const MAX_LEAD: u8 = 12;
+
     pub fn new(rtt_ms: u32) -> Self {
         let estimate = (u64::from(rtt_ms) * u64::from(Tick::RATE)).div_ceil(2000) + 2;
-        Self { lead: estimate.min(12) as u8, early: 0, late: 0, last: None, degraded: estimate > 12 }
+        let limit = u64::from(Self::MAX_LEAD);
+        Self { lead: estimate.min(limit) as u8, early: 0, late: 0, last: None, degraded: estimate > limit }
     }
     pub fn lead(&self) -> u8 {
         self.lead
     }
     pub fn with_lead(lead: u8) -> Self {
-        Self { lead: lead.min(12), degraded: lead > 12, ..Self::new(0) }
+        Self { lead: lead.min(Self::MAX_LEAD), degraded: lead > Self::MAX_LEAD, ..Self::new(0) }
     }
     pub fn degraded(&self) -> bool {
         self.degraded
@@ -179,8 +183,8 @@ impl Timing {
             self.early = 0;
             self.late += 1;
             if self.late >= 3 {
-                self.degraded = self.lead == 12;
-                self.lead = (self.lead + 1).min(12);
+                self.degraded = self.lead == Self::MAX_LEAD;
+                self.lead = (self.lead + 1).min(Self::MAX_LEAD);
                 self.late = 0;
             }
         } else {

@@ -408,9 +408,9 @@ fn the_first_input_after_a_pause_uses_the_latest_owner_checkpoint() -> Result {
         }
     }
     assert_eq!(session.tick, Tick(62));
-    client.rebase(session, &authority.plan, Tick(1))?;
-    let packet = client.input(session, &authority.plan, Tick(66))?;
-    authority.receive(2, &packet)?;
+    assert!(client.try_rebase(session, &authority.plan, Tick(1))?);
+    // Drop this packet. Only the copy in the next batch can deliver the jump.
+    let _lost = client.input(session, &authority.plan, Tick(66))?;
     client.finish(session, &authority.plan, Tick(62), 0)?;
     let state = client.motion.stats();
     assert_eq!(state.confirmed, Some(Tick(60)));
@@ -427,7 +427,7 @@ fn the_first_input_after_a_pause_uses_the_latest_owner_checkpoint() -> Result {
     for packet in delayed {
         client.receive(session, &authority.plan, &packet)?;
     }
-    for _ in 63..=66 {
+    for tick in 63..=69 {
         authority.step(&mut host.host)?;
         let batch = authority.outgoing(&host.host.session, 2, false)?;
         for packet in batch.reliable {
@@ -436,9 +436,26 @@ fn the_first_input_after_a_pause_uses_the_latest_owner_checkpoint() -> Result {
         for packet in batch.datagrams {
             client.receive(session, &authority.plan, &packet)?;
         }
+        if tick == 64 {
+            // A second wave of snapshots and a spike in the RTT estimate. The host
+            // has yet to decide tick 66, so the owner still needs that input.
+            assert!(!client.try_rebase(session, &authority.plan, Tick(66))?);
+            let next = client.input(session, &authority.plan, Tick(67))?;
+            authority.receive(2, &next)?;
+            client.finish(session, &authority.plan, Tick(64), 0)?;
+            let motor = session.state.game.world.get::<Motor>(e).unwrap();
+            assert_eq!((motor.x, motor.jumps), (2, 1));
+            assert_eq!(client.motion.stats().predicted, Some(Tick(67)));
+            client.begin(session);
+        }
+        if tick == 67 {
+            assert!(!client.try_rebase(session, &authority.plan, Tick(67))?);
+        }
     }
-    client.finish(session, &authority.plan, Tick(66), 0)?;
-    assert_eq!(client.motion.stats().confirmed, Some(Tick(66)));
+    client.finish(session, &authority.plan, Tick(69), 0)?;
+    let game = host.game();
+    assert_eq!(game.world.get::<Motor>(game.world.find("pawn").unwrap()).unwrap().jumps, 1);
+    assert_eq!(client.motion.stats().confirmed, Some(Tick(69)));
     assert_eq!(client.motion.stats().corrections, 0);
     assert_eq!(session.state.game.cues, 1);
     Ok(())

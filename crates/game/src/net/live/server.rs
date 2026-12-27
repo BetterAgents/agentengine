@@ -7,12 +7,57 @@ struct Waiting {
     bytes: usize,
     catch_up: Vec<Vec<u8>>,
 }
+
+// A relay may give way to a much faster path. A legitimate input can then
+// arrive up to nine ticks before its slot opens. Keep the bytes outside the
+// simulation until then. Later arrivals for nearer ticks can pass them.
+struct EarlyInput {
+    grant: u32,
+    target: u64,
+    arrived: Tick,
+    packet: Vec<u8>,
+}
+
+fn read_inputs<G: Multiplayer>(
+    room: &mut Authority<G>,
+    id: PeerId,
+    early: &mut Vec<EarlyInput>,
+    mut read: impl FnMut() -> Option<Vec<u8>>,
+) -> Result<bool> {
+    let last = room.tick.0 + agentengine_net::WINDOW;
+    let grant = room.players.get(&id).filter(|p| p.active).map(|p| p.grant);
+    early.retain(|item| Some(item.grant) == grant);
+    let pending = early.len();
+    for item in early.extract_if(.., |item| item.target <= last) {
+        room.receive_at(id, &item.packet, item.arrived)?;
+    }
+    // Count both retained and fresh datagrams against the same per-peer budget.
+    let mut heard = false;
+    for _ in pending..messages::LIMIT {
+        let Some(packet) = read() else { break };
+        let target = packet_tick(&packet)?;
+        if target <= last {
+            room.receive(id, &packet)?;
+        } else if target <= room.tick.0 + MAX_INPUT_OFFSET {
+            let grant = grant.ok_or_else(|| absent(id))?;
+            early.push(EarlyInput { grant, target, arrived: room.tick.next(), packet });
+        } else {
+            let tick = room.tick.0;
+            return Err(Fault::new(format!("input of player {id} for tick {target} is too far ahead of tick {tick}"))
+                .fix(format!("target at most {MAX_INPUT_OFFSET} ticks beyond the last confirmed host tick")));
+        }
+        heard = true;
+    }
+    Ok(heard)
+}
+
 struct Member {
     pipe: Pipe,
     waiting: Option<Waiting>,
     heard: Instant,
     stats: RouteStats,
     roster: Vec<PeerId>,
+    early: Vec<EarlyInput>,
 }
 
 impl Member {
@@ -66,9 +111,7 @@ impl Member {
                 room.request(id, &packet)?;
             }
         }
-        for _ in 0..messages::LIMIT {
-            let Some(packet) = self.pipe.read_datagram() else { break };
-            room.receive(id, &packet)?;
+        if read_inputs(room, id, &mut self.early, || self.pipe.read_datagram())? {
             self.heard = Instant::now();
         }
         Ok(())
@@ -133,8 +176,14 @@ impl<G: Multiplayer> Server<G> {
             let Some(pipe) = node.poll()? else { break };
             let id = self.room.next();
             self.room.reserve(id)?;
-            let mut member =
-                Member { pipe, waiting: None, heard: Instant::now(), stats: RouteStats::default(), roster: Vec::new() };
+            let mut member = Member {
+                pipe,
+                waiting: None,
+                heard: Instant::now(),
+                stats: RouteStats::default(),
+                roster: Vec::new(),
+                early: Vec::new(),
+            };
             match member.baseline(id, &mut self.room, &host.session) {
                 Ok(()) => {
                     self.members.insert(id, member);
@@ -173,5 +222,76 @@ impl<G: Multiplayer> Server<G> {
         let plan = &self.room.plan;
         let host = self.room.players.get_mut(&HOST).filter(|p| p.active).ok_or_else(|| absent(HOST))?;
         self.room.requests.send(plan, host.grant, &value, |bytes| host.inbox.receive(plan, &bytes))
+    }
+}
+
+#[cfg(all(test, not(feature = "packaged")))]
+mod tests {
+    use super::*;
+    use crate::net::tests::{Drive, Line};
+    use agentengine_net::{History, Inputs, WINDOW};
+
+    fn packet(grant: u32, tick: u64, axis: i8) -> Result<Vec<u8>> {
+        History::new(grant).packet(Tick(tick), Drive { axis, edge: true })
+    }
+
+    #[test]
+    fn a_faster_route_can_deliver_a_later_move_first() -> Result {
+        let mut play = crate::Play::<Line>::new(7)?;
+        let mut room = Authority::new(&play.host.session)?;
+        room.admit(2, Tick(1))?;
+        let mut early = Vec::new();
+        let far = packet(2, MAX_INPUT_OFFSET, -1)?;
+        assert!(room.receive(2, &far).is_err());
+        let mut packets = [far.clone(), far, packet(2, 1, 1)?].into_iter();
+        assert!(read_inputs(&mut room, 2, &mut early, || packets.next())?);
+        assert_eq!(early.len(), 2);
+        assert_eq!(room.players[&2].inputs.stats().arrival.target, 1);
+        for tick in 1..=MAX_INPUT_OFFSET {
+            room.step(&mut play.host)?;
+            if tick == 1 {
+                assert_eq!(play.game().x[1], 1);
+            }
+            assert!(!read_inputs(&mut room, 2, &mut early, || None)?);
+            assert_eq!(early.is_empty(), tick + WINDOW >= MAX_INPUT_OFFSET);
+        }
+        let stats = room.players[&2].inputs.stats();
+        assert_eq!((stats.applied, stats.duplicate), (2, 1));
+        assert_eq!(stats.arrival.target, MAX_INPUT_OFFSET);
+        assert_eq!(stats.arrival.margin, (MAX_INPUT_OFFSET - 1) as i16);
+        assert_eq!(play.game().x[1], 3); // first move, three held steps and the reversal
+        assert_eq!(play.game().view_for(HOST).edges, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn early_input_cannot_bypass_admission_validation_or_a_change_of_control() -> Result {
+        let mut play = crate::Play::<Line>::new(7)?;
+        let mut room = Authority::new(&play.host.session)?;
+        room.reserve(2)?;
+        let mut early = Vec::new();
+        let mut send =
+            |room: &mut Authority<Line>, packet: Vec<u8>| read_inputs(room, 2, &mut early, || Some(packet.clone()));
+        assert!(send(&mut room, packet(2, WINDOW + 1, 1)?).is_err());
+        room.activate(2, Tick(1))?;
+        assert!(send(&mut room, packet(2, MAX_INPUT_OFFSET + 1, 1)?).is_err());
+        // Fill the budget with packets naming a grant that does not exist yet.
+        assert!(send(&mut room, packet(3, WINDOW + 1, 1)?)?);
+        assert_eq!(early.len(), messages::LIMIT);
+        assert!(!read_inputs(&mut room, 2, &mut early, || panic!("read past budget"))?);
+        room.step(&mut play.host)?;
+        let peer = room.players.get_mut(&2).unwrap();
+        peer.grant = 3;
+        peer.inputs = Inputs::new(3, Tick(2));
+        read_inputs(&mut room, 2, &mut early, || None)?;
+        assert!(early.is_empty());
+        assert_eq!(room.players[&2].inputs.stats(), InputStats::default());
+        let mut invalid = Some(packet(3, WINDOW + 2, 2)?);
+        read_inputs(&mut room, 2, &mut early, || invalid.take())?;
+        room.step(&mut play.host)?;
+        let fault = read_inputs(&mut room, 2, &mut early, || None).unwrap_err();
+        assert!(fault.cause.contains("bad axis"), "{fault}");
+        assert_eq!(room.players[&2].inputs.stats().arrival.target, 0);
+        Ok(())
     }
 }

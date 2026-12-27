@@ -347,3 +347,87 @@ hold the first predicted reversal took 10.4–91.3 ms in one batch and 9.4–69.
 In the last batch two of eight interrupted guests reset twice as the backlog arrived in stages.
 The 2D guest with no added delay first reversed in 9.4 ms but had no predicted motor at updates 107
 and 110. Prediction had returned by update 115. Time to the first reversal can understate a disruption.
+
+## Keeping inputs through a burst of snapshots
+
+Repeat the one-second interruption above at 0 and 23 ms per leg. Release the backlog at once,
+then repeat holding the final 50, 100, 150, 200 or 350 ms of traffic for 36 ms longer. That gives
+24 runs across both starters. Log every guest update from 105 through 137. A sustained reversal
+starts at the first update with a predicted motor and negative horizontal velocity that both persist
+through update 137. Time it from the scheduled end of the one-second hold. Use nearest rank for p95.
+
+On `31d176c`, with logging at each restart, the first reversal always came within 53 ms. In one
+run the guest had sent through tick 184, the latest host view was for 177 and the delay estimate
+moved the target to 195. Restarting there discarded seven pending inputs. With the same feedback
+the [guest](../../crates/game/src/net/live/guest.rs) now sends 185 and 186, preserving recent copies
+for retransmission. Starting over requires evidence that the host has advanced past the last target.
+A [test](../../crates/game/src/net/tests/prediction.rs) drops a jump packet and delivers its copy
+after the delay changes.
+
+| After the interruption | Before | With pending inputs retained |
+| --- | ---: | ---: |
+| Runs that lost the motor after first reversing | 8 / 24 | 0 / 24 |
+| Updates without the motor after first reversing | 44 | 0 |
+| Median time to sustained reversal | 42.5 ms | 29.0 ms |
+| p95 | 217.7 ms | 54.6 ms |
+| Maximum | 254.8 ms | 62.3 ms |
+| Restarts across all runs | 42 | 33 |
+| Host ticks verified offline | 8,520 | 8,534 |
+
+The table compares two complete runs of the 24 cases. The earlier guest could clear its history
+before comparing a prediction with the host. It reported zero corrections. The revised guest
+reported 11 corrections in total, at most four in one run. Every run in the table ended at rest
+with one point on both peers.
+
+## When the round trip changes
+
+During development a second experiment also stopped the guest for one second at update 102.
+On resuming it ran eight updates in a batch. It had a 589 ms round trip estimate and a view for tick 231.
+It started with tick 250, then sent tick 254 before the host had moved past 237. The host's queue
+covered ticks 238 through 253 and the connection closed. Simply clipping the target to 16 ticks
+after the latest view broke a steady 261 ms link. The guest made 32 corrections in 180 updates and
+never scored.
+
+The live guest now stops at the later of the desired target and the end of that window. Reducing the
+delay on all four legs to zero when the connection recovered still exposed an early arrival, tick 296
+when the host was about to step 276. The [live host](../../crates/game/src/net/live/server.rs)
+can now hold those bytes for up to nine ticks. A nearer input can pass them. The simulation still
+admits only 16 ticks, checks each input and plays at most one move per player per tick.
+
+Both starters repeated the combined interruption and pause with 350 ms of traffic held for that
+extra 36 ms. At 0, 10, 23, 48 and 64 ms per leg, all ten guests stayed connected, changed direction
+and saw one confirmed point. No guest needed more than 25 replay steps. The host recordings matched
+all 4,423 ticks offline. Repeating those ten cases with the added delay removed at the end of
+the network interruption gave another 4,358 matching ticks. None of the 20 guests disconnected
+during play or needed a correction.
+
+For a change of speed without a pause, remove the 64 ms delay from each leg at the same time
+as one of the four inputs, once per input per starter. The measured round trip was 261–277 ms at
+the change and 4–8 ms at the end. Each of the 32 inputs affected velocity on the next guest update.
+There were no corrections or restarts. All 2,605 ticks replayed. This changes timing on the same
+connection. The separate transport test above exercises the change from a relay to a direct path.
+
+In a separate attempt the test driver paused for 1.69 s after update 129. It then ran about 100
+updates back to back. The right press and release both fell in that burst and the guest missed the
+point. To check this with the engine's timing, use [Clock](../../crates/sim/src/clock.rs) and force
+a 1.69 s pause at that update. Repeat at 0 and 23 ms per leg, with either a single release of the
+network backlog or the last 200 ms delayed another 36 ms. The clock gave up 94 or 95 steps and ran
+eight. All eight guests reached the point and came to rest. The 3,590 host ticks matched offline.
+
+For a steady link, repeat the four changes of direction and speed above. With 0, 10, 23, 48, 58 and
+64 ms added per leg, the median round trip ranged from 3.8 to 263.0 ms. All 48 changes affected
+velocity on the next local update. All twelve runs ended with one point, zero corrections, zero resets
+and at most 20 replayed steps. The host recordings matched all 3,366 ticks offline. These tests still
+used encrypted traffic through the private relay on one Mac.
+
+With only the one-second network interruption at the original four delays, the eight guests first
+reversed in 5.4–71.2 ms. One restarted twice. All eight finished with one point and no corrections.
+All 2,984 ticks verified. The simultaneous eight-player sessions on one relay also passed, with
+all 16 guests including replacements moving on the first sample and 489 matching host ticks.
+
+The offline `pace` comparison against `4208a3e` passed. Medians were 9.565 → 9.688 ms to first answer,
+185.4 → 195.9 ms to first picture, 0.264 → 0.268 ms per tick between pictures, 7,808 → 7,682 ticks/s
+without pictures, 1.588 → 1.604 ms per picture on the processor and 6.935 → 6.516 ms on the graphics
+card. The paired estimate for the first picture was 5.8% slower with 7.9% noise. On a repeat, the first picture
+went from 140.0 to 142.6 ms. The noisiest comparison was 0.197 → 0.200 ms per tick between pictures
+with an 8.0% paired difference and 10.4% noise. Neither run flagged a consistent slowdown.

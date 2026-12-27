@@ -113,11 +113,22 @@ state in a fixed-size ring. Start with 128 slots, tagged with the full tick to d
 inputs available for retransmission. Never read live controls, a clock or a changing tuning table during replay.
 
 **At the host** map the authenticated connection to the controlled pawn. Accept one valid input per
-`(control epoch, target tick)` within a bounded future window, initially 16 ticks. Ignore identical duplicates.
+`(control epoch, target tick)` within a 16-tick window. Ignore identical duplicates.
 Reject conflicting replacements, stale ownership, late ticks, impossible magnitudes and excessive rates.
 Use only the input for this tick, even if ten packets arrived together. Hold the last valid axes for up to
 three missing ticks, then use neutral. Clear jump, drop, other edges and relative look deltas immediately.
 Prefer absolute aim with bounded change. Never run a second movement step to satisfy a late packet.
+
+On a live connection the [guest](../crates/game/src/net/live/guest.rs) targets the last confirmed tick
+plus one, estimated transit time and the input lead. Transit and lead are each capped at 12 ticks.
+If the same view lasts for several updates, stop at the later of that target and the end of the 16-tick
+window. This leaves room for a long round trip without adding another 16 inputs to a stale estimate.
+
+After a switch to a faster path, an input may reach the [host](../crates/game/src/net/live/server.rs)
+before its slot opens. Hold the packet for at most nine ticks outside the simulation. Other inputs can
+pass it. Check the whole packet when the slot opens and report the original arrival time. A change of
+control clears held packets. They count against the same budget of 32 datagrams per player per update.
+A target more than 25 ticks beyond the host tick is invalid.
 
 After the host has simulated tick `S`, its owner snapshot says **finalized through S**. Every slot up to that
 tick has been decided, including missing or refused input. The checkpoint must come from that same tick.
@@ -151,12 +162,18 @@ confirmed checkpoint falls more than 32 steps behind. A complete checkpoint can 
 replay the remaining inputs within that limit. A character without a supported collision context uses
 the sampled pose. An invalid baseline fails the join.
 
-A pause in the live guest's game loop leaves a gap with no sampled inputs. When the next target is
-more than eight ticks behind schedule, start a new input batch and cut the old display history. Use
-the newest checkpoint for the current grant and revision if it covers the last input sent and is
-within the current three-tick sample interval. Install it before sampling the first move after the
-pause. Otherwise keep sending input and wait for a fresh checkpoint. A late packet from before the gap
-cannot restart the motor. Loss of contact for ten seconds ends the session.
+A live guest can fall behind when it stops sampling input. A delay estimate can also jump when packets
+arrive in batches. Restart the input history only when the next target is more than eight ticks behind
+schedule **and** the host has confirmed a tick beyond the last target sent. Until then, keep the motor
+and the previous inputs for retransmission. For example, when the guest has sent through tick 184 and
+the host has confirmed 177, the next input still targets 185 even if the new estimate calls for 195.
+While more than eight ticks behind, sample up to two consecutive inputs per update. Otherwise adjust
+the rate every eighth update. A second sample takes the held direction without repeating a button edge.
+
+On a restart, cut the old display history. Use the newest checkpoint for the current grant and revision
+if it covers the last input sent and is within the current three-tick sample interval. Install it before
+sampling the first new move. Otherwise keep sending input and wait for a fresh checkpoint. A late packet
+from before the gap cannot restart the motor. Loss of contact for ten seconds ends the session.
 
 ## What can be replayed safely
 

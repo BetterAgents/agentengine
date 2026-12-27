@@ -71,9 +71,9 @@ impl<G: Multiplayer> Joining<G> {
             if !bytes.is_empty()
                 || now < session.tick.0
                 || now > LAST_TICK
-                || lead > 12
+                || lead > Timing::MAX_LEAD
                 || first <= now
-                || first - now > 32
+                || first - now > MAX_INPUT_OFFSET
             {
                 return Err(malformed());
             }
@@ -107,6 +107,22 @@ pub(super) struct Guest<G: Multiplayer> {
     next: u64,
     elapsed: u64,
     heard: Instant,
+}
+
+// Correct small clock differences gradually. During recovery, catch up one extra
+// tick at a time so a held axis continues and a button edge is sampled only once.
+fn samples(next: u64, confirmed: u64, wanted: u64, adjust: bool) -> u64 {
+    let count = if adjust && next + 1 < wanted {
+        2
+    } else if adjust && next > wanted + 1 {
+        0
+    } else {
+        1
+    };
+    // Reserve room for a long round trip, but never stack a full queue on top of
+    // a stale transit estimate when several guest updates run against one view.
+    let last = (confirmed + agentengine_net::WINDOW).max(wanted);
+    count.min((last + 1).saturating_sub(next))
 }
 
 impl<G: Multiplayer> Guest<G> {
@@ -153,40 +169,22 @@ impl<G: Multiplayer> Guest<G> {
         let previous = self.client.confirmed;
         for _ in 0..64 {
             let Some(packet) = self.pipe.read_datagram() else { break };
-            let mut bytes = packet.as_slice();
-            agentengine_net::take(&mut bytes, 2)?;
-            if u64::read(&mut bytes)? > LAST_TICK {
-                return Err(malformed());
-            }
+            packet_tick(&packet)?;
             self.client.receive(session, &self.plan, &packet)?;
         }
         if previous != self.client.confirmed {
             self.heard = Instant::now();
         }
-        // Keep targets consecutive. At most one extra sample or one hold lets the clocks converge.
-        // After a long stall discard the old prediction and rebase on an absolute checkpoint.
         let delay = one_way(self.stats.rtt);
         let confirmed = session.tick.0;
         let wanted = confirmed + 1 + delay + u64::from(self.client.timing.lead());
-        let mut samples = 1;
-        if self.next + 8 < wanted {
-            self.client.rebase(session, &self.plan, Tick(self.next - 1))?;
+        let behind = self.next + 8 < wanted;
+        if behind && self.client.try_rebase(session, &self.plan, Tick(self.next - 1))? {
             self.next = wanted;
             self.resets += 1;
-        } else if self.elapsed.is_multiple_of(8) && self.elapsed > 0 {
-            if self.next + 1 < wanted {
-                samples = 2;
-            }
-            if self.next > wanted + 1 {
-                samples = 0;
-            }
         }
-        // A stalled host cannot drain a long run of speculative targets.
-        let bound = confirmed + delay + agentengine_net::WINDOW - 1;
-        for _ in 0..samples {
-            if self.next > bound {
-                break;
-            }
+        let adjust = behind || self.elapsed > 0 && self.elapsed.is_multiple_of(8);
+        for _ in 0..samples(self.next, confirmed, wanted, adjust) {
             let bytes = self.client.input(session, &self.plan, Tick(self.next))?;
             self.pipe.datagram(bytes)?;
             self.next += 1;
@@ -198,4 +196,21 @@ impl<G: Multiplayer> Guest<G> {
     pub fn request<T: Wire>(&mut self, value: T) -> Result<u64> {
         self.client.requests.send(&self.plan, self.client.grant, &value, |bytes| self.pipe.control(bytes))
     }
+}
+
+#[test]
+fn repeated_updates_against_one_host_view_stop_at_the_last_permitted_target() {
+    assert_eq!(samples(185, 177, 195, true), 2);
+    assert_eq!(samples(191, 177, 195, false), 1);
+    assert_eq!(samples(192, 177, 190, true), 0);
+    // A one-second pause ends as the relay recovers. A stale RTT estimate
+    // puts the next input at 250. Eight updates share the same host view.
+    let mut next = 250;
+    for _ in 0..8 {
+        next += samples(next, 231, 250, false);
+    }
+    assert_eq!(next, 251);
+    assert_eq!(samples(next, 232, 251, false), 1);
+    assert_eq!(samples(247, 231, 235, false), 1);
+    assert_eq!(samples(248, 231, 235, false), 0);
 }
