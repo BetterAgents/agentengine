@@ -1,4 +1,6 @@
 //! A game in a test: a player with exact fingers and good eyes.
+#[cfg(not(feature = "packaged"))]
+use crate::blame;
 use crate::controls::Controls;
 use crate::files::Files;
 use crate::game::{Game, Sound};
@@ -459,28 +461,50 @@ impl<G: Game> Play<G> {
 
     /// Everything since the start gives the same result once more, and a saved state goes on in the same way.
     /// If this fails, the game has used something that is not in its state: a `static`, a clock, the order of a
-    /// `HashMap`, or a field with `#[reflect(skip)]`.
+    /// `HashMap`, or a field with `#[reflect(skip)]`. The fault names the first tick, the values that differ, and the
+    /// [`system`](crate::Step::system) that had begun before.
     pub fn check(&mut self) -> Result<()> {
         let Some(replay) = self.host.session.recorded() else { return Ok(()) };
         let result = check::<State<G>>(&replay)?;
         if let Some(difference) = result.difference {
-            return Err(Fault::new(format!(
+            let cause = format!(
                 "the same commands gave another state between tick {} and {}",
                 difference.agreed.unwrap_or(replay.from).0,
                 difference.tick.0
-            ))
-            .fix("look for what is not part of the state: a static, a clock, a HashMap, a skipped field"));
+            );
+            #[cfg(not(feature = "packaged"))]
+            if let Ok(Some(blame)) = blame::twice::<G>(&replay, difference.tick) {
+                let cause = format!("{cause}. Two more runs part {blame}");
+                return Err(Fault::new(cause).fix(blame.fix(blame::HIDDEN)));
+            }
+            return Err(Fault::new(cause)
+                .fix("look for what is not part of the state: a static, a clock, a HashMap, a skipped field"));
         }
-        let mut copy = self.host.session.copy()?;
-        // One that was saved and loaded twice, and one that goes on.
-        let mut same = self.host.session.saved()?;
-        same = same.saved()?;
-        for _ in 0..60 {
-            copy.step();
-            same.step();
-        }
-        if copy.hash() != same.hash() {
-            return Err(Fault::new("a loaded state goes on in another way")
+        // One that goes on, and one that was saved and loaded twice.
+        let pair = || -> Result<[Session<G>; 2]> {
+            let session = &self.host.session;
+            #[cfg_attr(feature = "packaged", expect(unused_mut))]
+            let mut copy = session.copy()?;
+            #[cfg(not(feature = "packaged"))]
+            {
+                // With what a save leaves out, for that is what the game goes on with.
+                copy.state = session.state.beside();
+            }
+            Ok([copy, session.saved()?.saved()?])
+        };
+        let mut both = pair()?;
+        (0..60).for_each(|_| both.iter_mut().for_each(Session::step));
+        if both[0].hash() != both[1].hash() {
+            let cause = "a loaded state goes on in another way";
+            #[cfg(not(feature = "packaged"))]
+            if let Ok(Some(blame)) = pair().map(|mut pair| {
+                let begun = blame::begun(&pair[0].state.game, &pair[1].state.game);
+                begun.or_else(|| (0..60).find_map(|_| blame::apart(&mut pair, |one| &mut one.state, Session::step)))
+            }) {
+                let cause = format!("{cause}: it parts from the one that was saved {blame}");
+                return Err(Fault::new(cause).fix(blame.fix(blame::UNSAVED)));
+            }
+            return Err(Fault::new(cause)
                 .fix("look for a field with `#[reflect(skip)]` or `#[reflect(transient)]` that a step reads"));
         }
         Ok(())

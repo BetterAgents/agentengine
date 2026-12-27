@@ -1,6 +1,8 @@
 //! From `main` to the end: arguments, the loops with and without a window, and what is left behind.
 use crate::args::{Args, HELP};
 use crate::base::Base;
+#[cfg(not(feature = "packaged"))]
+use crate::blame;
 use crate::crash::{UNFINISHED, guard};
 use crate::files::{Files, Made};
 use crate::game::{Game, Mouse, Settings};
@@ -187,6 +189,13 @@ fn read_replay(file: &Path) -> Result<Replay> {
     Replay::from_bytes(&bytes).map_err(named)
 }
 
+/// Two runs of a recording are the same, but not the one that was recorded. Both are of one program, so something that
+/// only changes from one start to the next would stay hidden.
+#[cfg(not(feature = "packaged"))]
+const SINCE: &str = "two runs are the same here, so the game, its files or the engine has changed since the recording, or \
+                     it was made on another computer. Only what is different at each start of the program would not show, \
+                     such as the environment";
+
 /// Play a recording as fast as possible and compare. One line of JSON tells the result.
 fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
     let base = Base::open::<G>(folder)?;
@@ -194,6 +203,7 @@ fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
     Files::new(folder, &Settings::of::<G>().tables).read(true);
     let began = Instant::now();
     let (played, course) = play::<G>(replay);
+    let seconds = began.elapsed().as_secs_f64();
     let ticks = replay.until.0 - replay.from.0;
     let mut out = json!({"game": G::NAME, "ticks": ticks, "from": replay.from.0, "until": replay.until.0});
     let mut ok = match played {
@@ -211,12 +221,29 @@ fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
             Some(difference) => {
                 out["same_until"] = json!(difference.agreed.map(|tick| tick.0));
                 out["differs_at"] = json!(difference.tick.0);
-                out["fix"] = if same_scenes(replay, &base) {
+                let as_then = same_scenes(replay, &base);
+                out["fix"] = if as_then {
                     "the game has changed since the recording, or its step uses something that is not in its state"
                 } else {
                     "the scene files have changed since the recording"
                 }
                 .into();
+                // Which of the two it is. If that cannot be found out, both stand there.
+                #[cfg(not(feature = "packaged"))]
+                match blame::twice::<G>(replay, difference.tick) {
+                    Ok(Some(blame)) => {
+                        out["same_twice"] = false.into();
+                        out["parts"] = blame.to_string().into();
+                        out["fix"] = blame.fix(blame::HIDDEN).into();
+                    }
+                    Ok(None) => {
+                        out["same_twice"] = true.into();
+                        if as_then {
+                            out["fix"] = SINCE.into();
+                        }
+                    }
+                    Err(_) => {}
+                }
                 false
             }
         },
@@ -227,7 +254,7 @@ fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
         ok &= course.is_won();
     }
     out["ok"] = ok.into();
-    out["seconds"] = json!(began.elapsed().as_secs_f64());
+    out["seconds"] = json!(seconds);
     println!("{out}");
     Ok(ok)
 }

@@ -8,6 +8,8 @@ mod alone;
 mod api;
 mod args;
 mod base;
+#[cfg(not(feature = "packaged"))]
+mod blame;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 mod bodies;
 mod bot;

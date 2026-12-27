@@ -280,7 +280,8 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
                 Ok(())
             } else {
                 let fix = suite::accept(&file.strip_prefix(&context.folder).unwrap_or(&file).display().to_string());
-                Err(Problem::no(format!("the recording does not agree: {said}")).fix(fix))
+                let problem = Problem::no(format!("the recording does not agree: {said}"));
+                Err(if told.unsteady { problem } else { problem.fix(fix) })
             }
         }
         "record" => record(context, args),

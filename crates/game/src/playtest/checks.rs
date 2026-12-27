@@ -5,10 +5,11 @@ use super::moves::Move;
 use super::policy::is_menu;
 use super::runner::{Moment, Runner};
 use super::{HashMap, HashSet};
+use crate::blame;
 use crate::crash::guard;
 use crate::game::Game;
 use agentengine_core::{Fault, Result, Tick, Vec3};
-use agentengine_reflect::{Kind, Reflect, Value, diff, state_hash, variant};
+use agentengine_reflect::{Kind, Reflect, state_hash, variant};
 use agentengine_sim::Simulation;
 use agentengine_world::World;
 use std::collections::BTreeMap;
@@ -494,15 +495,7 @@ pub fn same_again<G: Game>(explorer: &mut Explorer<G>, node: &Arc<Node<G>>, unti
     let begin = || Runner::<G>::begin(shared.base(), root.scene.as_deref(), root.seed);
     let (mut one, mut other) = (begin()?, begin()?);
     let differs = |one: &Runner<G>, other: &Runner<G>| state_hash(one.game()) != state_hash(other.game());
-    let told = |one: &Runner<G>, other: &Runner<G>| {
-        let changes = diff(&one.game().to_value(), &other.game().to_value());
-        let first: Vec<String> = changes
-            .iter()
-            .take(3)
-            .map(|change| format!("`{}` is {} and {}", change.path, brief(&change.before), brief(&change.after)))
-            .collect();
-        first.join("; ")
-    };
+    let told = |one: &Runner<G>, other: &Runner<G>| blame::told(one.game(), other.game());
     if differs(&one, &other) {
         let text = "`Game::new` gives another first state each time, for the same seed";
         let mut finding = Finding::new("not deterministic", true, text);
@@ -514,25 +507,35 @@ pub fn same_again<G: Game>(explorer: &mut Explorer<G>, node: &Arc<Node<G>>, unti
         if Instant::now() > until {
             return Ok(None);
         }
-        for tick in 0..step.ticks.max(1) {
+        let before = [one.moment(), other.moment()];
+        let ends = |runner: &mut Runner<G>, tick: u32| {
             // The hands do something in the first tick, and the rest only goes on.
             let part = if tick == 0 { Move { ticks: 1, ..step.clone() } } else { step.after() };
-            let ends = |runner: &mut Runner<G>| {
-                let played = runner.play(&part);
-                played.broken.is_some() || played.quit
-            };
-            if ends(&mut one) | ends(&mut other) {
+            let played = runner.play(&part);
+            played.broken.is_some() || played.quit
+        };
+        for tick in 0..step.ticks.max(1) {
+            if ends(&mut one, tick) | ends(&mut other, tick) {
                 return Ok(None);
             }
         }
         if differs(&one, &other) {
             let text = format!("the same commands lead to another state, seen at tick {}", one.tick());
             let mut finding = Finding::new("not deterministic", true, text);
-            finding.more.push(told(&one, &other));
-            finding.more.push(
-                "the step uses something that is not in the state: a clock, a `HashMap`, a `static` or another random number"
-                    .into(),
-            );
+            let values = told(&one, &other);
+            // Once more from before that move, and slower. There may be no time left for it.
+            let mut pair = [one, other];
+            pair.iter_mut().zip(&before).for_each(|(runner, moment)| runner.back_to(moment));
+            let mut ticks = (0..step.ticks.max(1)).take_while(|_| Instant::now() < until);
+            let blame = ticks.find_map(|tick| {
+                blame::apart(&mut pair, |runner| &mut runner.host.session.state, |runner| _ = ends(runner, tick))
+            });
+            let hidden = "the step uses something that is not in the state: a clock, a `HashMap`, a `static` or another \
+                          random number";
+            finding.more.extend(match blame {
+                Some(blame) => [format!("two games part {blame}"), blame.fix(blame::HIDDEN)],
+                None => [values, hidden.into()],
+            });
             finding.way = Some((node.root, moves[..=i].to_vec()));
             return Ok(Some(finding));
         }
@@ -550,19 +553,6 @@ pub fn same_again<G: Game>(explorer: &mut Explorer<G>, node: &Arc<Node<G>>, unti
         }
     }
     Ok(None)
-}
-
-pub fn brief(value: &Value) -> String {
-    let mut text = value.to_string();
-    if text.len() > 40 {
-        let mut end = 38;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        text += "..";
-    }
-    text
 }
 
 /// How many parts there are below each path. Entities and numbers in a list count as one kind.

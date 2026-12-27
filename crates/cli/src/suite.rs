@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 struct Case {
     name: String,
     failure: Option<String>,
+    /// It fails, and `record --again` can accept what the game does now.
+    acceptable: bool,
     /// How the game stands at the end of a recording, if it says so.
     end: Option<String>,
 }
@@ -35,7 +37,7 @@ pub fn run(context: &mut Context, start: &Start, filter: Option<&str>, jobs: Opt
     let unit_count = unit.passed + unit.failures.len();
     failures.extend(unit.failures);
     let files = files(&context.folder, filter);
-    let mut ends = Vec::new();
+    let (mut ends, mut changed) = (Vec::new(), None);
     if !files.is_empty() {
         let built = compile::build(context, &start.build)?;
         context.is_built();
@@ -47,6 +49,7 @@ pub fn run(context: &mut Context, start: &Start, filter: Option<&str>, jobs: Opt
             }
         }
         ends.extend(cases.iter().filter_map(|case| Some(format!("{}: {}", case.name, case.end.as_ref()?))));
+        changed = cases.iter().find(|case| case.acceptable).map(|case| case.name.clone());
         failures.extend(cases.into_iter().filter_map(|case| Some(format!("FAILED {}: {}", case.name, case.failure?))));
     }
     if let Some(name) = filter.filter(|_| unit_count == 0 && files.is_empty()) {
@@ -64,10 +67,8 @@ pub fn run(context: &mut Context, start: &Start, filter: Option<&str>, jobs: Opt
         "`--all` shows all, a name as argument runs only that",
     );
     let problem = Problem::no(format!("{} failed; {good}", failures.len()));
-    let recording =
-        failures.iter().find_map(|text| text.strip_prefix("FAILED ")?.split_once(": ")?.0.strip_suffix(".replay"));
-    Err(match recording {
-        Some(name) => problem.fix(accept(&format!("{name}.replay"))),
+    Err(match changed {
+        Some(name) => problem.fix(accept(&name)),
         None => problem,
     })
 }
@@ -176,18 +177,23 @@ pub fn files(folder: &Path, filter: Option<&str>) -> Vec<PathBuf> {
 /// Every file in a game of its own.
 fn all(context: &Context, built: &Built, start: &Start, files: &[PathBuf], jobs: Option<usize>) -> Vec<Case> {
     each(files, jobs, |file| {
-        let result = if file.extension().is_some_and(|e| e == "play") {
+        let is_script = file.extension().is_some_and(|e| e == "play");
+        let mut unsteady = false;
+        let result = if is_script {
             script(context, built, start, file).map(|()| None)
         } else {
-            recording(context, built, file)
-                .and_then(|told| if told.agrees { Ok(told.end) } else { Err(Problem::no(told.text)) })
+            recording(context, built, file).and_then(|told| {
+                unsteady = told.unsteady;
+                if told.agrees { Ok(told.end) } else { Err(Problem::no(told.text)) }
+            })
         };
         let name = file.strip_prefix(&context.folder).unwrap_or(file).display().to_string();
         let (end, failure) = match result {
             Ok(end) => (end, None),
             Err(problem) => (None, Some(problem.to_string().trim_start_matches("error: ").to_owned())),
         };
-        Case { name, failure, end }
+        let acceptable = failure.is_some() && !is_script && !unsteady;
+        Case { name, failure, acceptable, end }
     })
 }
 
@@ -263,6 +269,8 @@ fn script(context: &Context, built: &Built, start: &Start, file: &Path) -> Resul
 pub struct Told {
     /// The hashes are the same, and what was won is won.
     pub agrees: bool,
+    /// Not even two runs of the same program are the same, so nobody can accept what comes out.
+    pub unsteady: bool,
     pub text: String,
     /// `won at tick 812`, if the game says such things.
     pub end: Option<String>,
@@ -281,10 +289,11 @@ pub fn recording(context: &Context, built: &Built, file: &Path) -> Result<Told> 
     let (status, out, errors) = played(context, built, file, None)?;
     let answer = said(&out);
     let end = answer.as_ref().and_then(|answer| end(answer, answer["until"].as_u64()?));
+    let unsteady = answer.as_ref().is_some_and(|answer| answer["same_twice"] == false);
     let text = answer.map_or_else(|| out.trim().to_owned(), |answer| outcome(&answer));
     match status.code() {
-        Some(0) => Ok(Told { agrees: true, text, end }),
-        Some(1) => Ok(Told { agrees: false, text: format!("{text}{edited}"), end }),
+        Some(0) => Ok(Told { agrees: true, unsteady, text, end }),
+        Some(1) => Ok(Told { agrees: false, unsteady, text: format!("{text}{edited}"), end }),
         _ => Err(ended(status, &errors)),
     }
 }
@@ -311,7 +320,8 @@ fn outcome(answer: &Value) -> String {
     } else {
         end
     };
-    [Some(first), end, text("note"), text("fix")].into_iter().flatten().collect::<Vec<_>>().join("; ")
+    let parts = text("parts").map(|place| format!("two runs part {place}"));
+    [Some(first), parts, end, text("note"), text("fix")].into_iter().flatten().collect::<Vec<_>>().join("; ")
 }
 
 /// How it stands in the game when a recording ends: `won at tick 812`. A loss is loud, for who has recorded a way
@@ -421,6 +431,13 @@ mod tests {
         let mut bad = good.clone();
         (bad["same_until"], bad["differs_at"], bad["fix"]) = (10.into(), 70.into(), "it has changed".into());
         assert_eq!(outcome(&bad), "the state differs at tick 70 of 70, and not at tick 10; it has changed");
+        let mut hidden = bad.clone();
+        hidden["parts"] = "at tick 61, outside of the world: `score` is 1 and 2".into();
+        assert_eq!(
+            outcome(&hidden),
+            "the state differs at tick 70 of 70, and not at tick 10; two runs part at tick 61, outside of the world: \
+             `score` is 1 and 2; it has changed"
+        );
         (bad["end"], bad["end_since"]) = ("lost".into(), 41.into());
         let state = "the state differs at tick 70 of 70, and not at tick 10";
         assert_eq!(outcome(&bad), format!("{state}; LOST at tick 41; it has changed"));

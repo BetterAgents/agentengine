@@ -32,7 +32,8 @@ it is won. They read what it listens to, press that, click its buttons, and find
   `agentengine run` to see the same again. A crash also leaves the state right before it.
 - **Dead ends.** A place or a menu that nobody gets out of, a fall without an end, a thing that is needed and that no
   way leads to. A bot goes there again and tries for a while before it is told.
-- **A state that grows forever, runs that are not deterministic, slow ticks.**
+- **A state that grows forever, runs that are not deterministic, slow ticks.** Of two games that part it tells the tick,
+  the values, and the system that had begun before, see `step.system`.
 - **What nobody came to**: things of the scene, scenes, pages, commands without an effect. These are notes and no
   findings, because half a minute may not have been enough: `--time 2m`.
 

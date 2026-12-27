@@ -424,6 +424,11 @@ fn each_mistake_is_found() {
         // Each can be repeated, and a crash in a few steps.
         assert!(first["file"].is_string() || kind == "never won" || kind == "no effect", "{first}");
         assert!(kind != "crash" || first["more"][0].as_str().unwrap().starts_with("after "), "{first}");
+        let parted = first["more"][0].as_str().is_some_and(|more| more.starts_with("two games part at tick "));
+        assert!(
+            kind != "not deterministic" || parted && first["more"][0].to_string().contains("`noise` is "),
+            "{first}"
+        );
     }
 }
 
