@@ -87,6 +87,8 @@ impl Game for State {
         // `step.freeze(world, 4)` and the component `Flash` make a hit felt. `describe Animator` has the rest.
         // `step.fault(fault)` tells whoever makes the game that something is wrong, once. Where a rule says no,
         // `step.refuse("dash", "cooldown")` tells `agentengine trace` why.
+        // A function with a system of yours can say its place in its first line, and the log tells when it is wrong:
+        // `step.system(world, "ghosts").before(&["physics"]);`, see `describe Step`.
     }
     fn world(&self) -> Option<&World> {
         Some(&self.world)

@@ -13,6 +13,7 @@ use crate::game::{Ask, Game, Ran, Settings, Start, Step, Told};
 use crate::grip::{Gamepad, Grip};
 use crate::hints;
 use crate::look::Flash;
+use crate::order::Order;
 use crate::pages::Lent;
 use crate::places::Places;
 use crate::plane;
@@ -56,6 +57,7 @@ pub struct State<G: Game> {
     pub(crate) base: Base,
     /// What the game keeps for the player. It is not in the hash, but a step can depend on it, so it goes along.
     pub(crate) kept: Kept,
+    order: Order,
     /// Somebody wants to know what is refused.
     heeds: bool,
 }
@@ -66,7 +68,7 @@ pub(crate) fn reader(types: &Arc<Types>) -> Reader {
 
 impl<G: Game> State<G> {
     pub(crate) fn new(game: G, base: Base, kept: Kept) -> Self {
-        Self { game, told: Told::default(), ran: Ran::default(), base, kept, heeds: false }
+        Self { game, told: Told::default(), ran: Ran::default(), base, kept, order: Order::default(), heeds: false }
     }
 }
 
@@ -100,7 +102,9 @@ impl<G: Game> Simulation for State<G> {
             told: &mut self.told,
             base: &self.base,
             kept: &mut self.kept,
+            order: &mut self.order,
         });
+        self.order.look(&mut self.told.warnings);
         self.ran.add(self.told.ran);
         hints::look(&mut self.game, self.ran, tick.0, library, &mut self.told.warnings);
         let Some(world) = self.game.world_mut() else { return };

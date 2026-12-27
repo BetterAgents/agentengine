@@ -71,7 +71,9 @@ picture: a click becomes a command, and only the command changes the state.
   needs beside it, such as the body handle of a physics engine, belongs to the library and can be rebuilt
   from the components.
 - A system is a function that the step calls, with the world and what else it needs as arguments:
-  `physics.step(&mut world)`. There is no scheduler, so the order can be read in the step.
+  `physics.step(&mut world)`. There is no scheduler, so the order can be read in the step. A system may say in its
+  first line which others it has to come before or after, `step.system(world, "waves").before(&["enemy"])`. That
+  changes no order, and a warning tells when the written one is another.
 - Libraries offer `fn types(&mut Types)`, which adds their components.
 - Trigonometry comes from `core::math::real`. Collections have a fixed order.
   The same commands from the same state give the same bits as the order written in the step, on any number of
