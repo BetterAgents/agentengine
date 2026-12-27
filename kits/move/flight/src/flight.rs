@@ -395,7 +395,9 @@ impl Flight {
 }
 
 /// Once in each `step`, before `step.physics`: everything flies as it was told.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Vec<Event> {
+    step.system(world, "flight").before(&["physics"]);
     let mut events = Vec::new();
     if step.is_frozen(world) {
         return events;

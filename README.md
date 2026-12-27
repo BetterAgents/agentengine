@@ -26,6 +26,10 @@ cd hold
 agentengine run "step 60; shot"              # builds it, plays a second of it, and prints the path of a picture
 ```
 
+For a [multiplayer game](docs/Multiplayer.md), try `agentengine new glow --multiplayer` or add `--flat` for
+2D. Both starters include [predicted movement](docs/Prediction.md), a private room menu and a two-player
+test. Run `agentengine recipes multiplayer` for the first session.
+
 **Then read `AGENTS.md` of the new game.** It is the one page to begin with: where everything is, how a
 round goes, the lines that almost every game needs, and which command answers which question. An agent that starts in that
 folder has it before it, with the same commands as tools (MCP).

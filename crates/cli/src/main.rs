@@ -168,7 +168,15 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             let (flat, space) = (args.flag("--flat"), args.flag("--space"));
             let flat = (flat || space).then_some(flat);
             let waits = args.flag("--no-build");
-            let wish = new::Wish { flat, engine: args.text("--engine")?, start: args.text("--start")?, waits };
+            let mut start = args.text("--start")?;
+            if args.flag("--multiplayer") {
+                if start.is_some() {
+                    return Err(Problem::usage("`--multiplayer` already selects a starting point")
+                        .fix("choose either `--start NAME` or `--multiplayer` with optional `--flat`"));
+                }
+                start = Some(if flat == Some(true) { "beacons-flat" } else { "beacons" }.into());
+            }
+            let wish = new::Wish { flat, engine: args.text("--engine")?, start, waits };
             let name = args.need("a name")?.text;
             args.end()?;
             new::run(context, &name, &wish)

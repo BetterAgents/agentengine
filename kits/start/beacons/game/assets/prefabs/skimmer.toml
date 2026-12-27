@@ -1,0 +1,32 @@
+# A hovering courier. Its body and every part are local to this machine.
+spawned = true
+
+[parts.hull]
+at = [0, 0.52, 0]
+mesh.rounded_box = { size = [1.02, 0.78, 0.88], radius = 0.28 }
+material = { color = "#f2f6e9", roughness = 0.34 }
+
+[parts.glass]
+at = [0, 0.66, 0.23]
+mesh.rounded_box = { size = [0.81, 0.50, 0.56], radius = 0.18 }
+material = { color = "#0c2240", roughness = 0.2 }
+
+[parts.eye]
+at = [[-0.14, 0.78, 0.50], [0.14, 0.78, 0.50]]
+mesh.rounded_box = { size = [0.075, 0.17, 0.06], radius = 0.027 }
+material = { color = "#affff4", emission = "#53f9f0", energy = 2.5 }
+
+[parts.fin]
+at = [[-0.54, 0.52, -0.05], [0.54, 0.52, -0.05]]
+mesh.rounded_box = { size = [0.24, 0.40, 0.53], radius = 0.10 }
+material = { color = "#2bcbb8", roughness = 0.28 }
+
+[parts.coil]
+at = [0, 0.19, 0]
+mesh.torus = { radius = 0.44, thickness = 0.045 }
+material = { color = "#44e8d5", emission = "#44e8d5", energy = 2.0 }
+
+[parts.pin]
+at = [0, 1.04, -0.20]
+mesh.ball.radius = 0.12
+material = { color = "#ff965a", emission = "#ffa334", energy = 0.7 }

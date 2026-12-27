@@ -1,0 +1,235 @@
+//! The room menu runs between ticks. It owns the pending join and preserves the original,
+//! offline session while the window is showing the host or a guest.
+use super::{Args, Connection, HOST, Host, Invitation, Joining, Multiplayer, Room, Route};
+use crate::net::{Lobby, LobbyAction as Action, LobbyStage as Stage};
+use agentengine_core::{Fault, Result};
+use agentengine_net::peer::Path;
+use agentengine_ui::Ui;
+use std::path::PathBuf;
+use std::time::Duration;
+#[cfg(all(test, not(feature = "packaged")))]
+mod tests;
+
+type Draw = fn(&mut Ui, &Lobby) -> Option<Action>;
+
+/// Start a multiplayer game with a local menu. Supply the menu drawing function and, optionally,
+/// a trusted HTTPS relay URL. No network worker runs until a player chooses Host or Join.
+/// Use [`Ui::no_focus`] on in-game buttons that should leave movement keys to the player.
+/// The development CLI, scripted tests, replays and exports retain their normal entry points.
+pub fn lobby<G: Multiplayer>(relay: Option<&str>, draw: Draw) {
+    #[cfg(all(feature = "remote", not(feature = "packaged")))]
+    if crate::net::trial::program::<G>() {
+        return;
+    }
+    crate::run::program::<G>(
+        None,
+        Vec::new(),
+        || (),
+        move |mut host, args| {
+            if args.root.is_some()
+                || args.hold
+                || args.ticks.is_some()
+                || args.state.is_some()
+                || args.replay.is_some()
+                || args.proof.is_some()
+                || args.speed != 1.
+            {
+                return crate::run::play_window(host, args, None);
+            }
+            let mut driver = Driver::new(&mut host, args, routes(relay), draw);
+            crate::run::play_window(host, args, Some(Box::new(move |host| driver.tick(host, &mut Clipboard))))
+        },
+    );
+}
+
+fn routes(relay: Option<&str>) -> Vec<(String, Route)> {
+    let mut routes = vec![("This computer".into(), Route::local())];
+    for ip in Route::lan_addresses() {
+        routes.push((format!("LAN {ip}"), Route::Lan(ip)));
+    }
+    if let Some(relay) = relay.filter(|r| !r.is_empty()) {
+        for (name, relay_only) in [("Internet via relay", true), ("Internet with direct paths", false)] {
+            routes.push((name.into(), Route::Internet { relay: relay.into(), relay_only }));
+        }
+    }
+    routes
+}
+
+pub(crate) struct Page {
+    draw: Draw,
+    info: Lobby,
+    action: Option<Action>,
+}
+impl Page {
+    pub fn playing(&self) -> bool {
+        matches!(self.info.stage, Stage::Solo | Stage::Hosting | Stage::Guest)
+    }
+    pub fn frame(&mut self, ui: &mut Ui, live: bool) {
+        let action = (self.draw)(ui, &self.info);
+        // Layout may call the drawing function several times. Consume a click once.
+        if live && self.action.is_none() {
+            self.action = action;
+        }
+    }
+}
+
+trait Exchange {
+    fn paste(&mut self) -> Result<Invitation>;
+    fn copy(&mut self, pass: &Invitation) -> Result;
+}
+
+struct Clipboard;
+impl Exchange for Clipboard {
+    fn paste(&mut self) -> Result<Invitation> {
+        let text = agentengine_platform::Clipboard::new()?.text()?;
+        Invitation::parse(&text)
+    }
+    fn copy(&mut self, pass: &Invitation) -> Result {
+        agentengine_platform::Clipboard::new()?.set(pass.text())
+    }
+}
+
+enum Mode<G: Multiplayer> {
+    Menu,
+    Solo,
+    Joining(Box<Joining<G>>),
+    Online { connection: Box<Connection<G>>, saved: Box<Host<G>> },
+}
+
+struct Driver<G: Multiplayer> {
+    mode: Mode<G>,
+    choices: Vec<(String, Route)>,
+    route: usize,
+    folder: PathBuf,
+    scene: Option<String>,
+    seed: u64,
+}
+impl<G: Multiplayer> Driver<G> {
+    fn new(host: &mut Host<G>, args: &Args, choices: Vec<(String, Route)>, draw: Draw) -> Self {
+        let info = Lobby { route: choices[0].0.clone(), other_routes: choices.len() > 1, ..Lobby::default() };
+        host.menu.lobby = Some(Page { draw, info, action: None });
+        Self { mode: Mode::Menu, choices, route: 0, folder: args.folder(), scene: args.scene.clone(), seed: args.seed }
+    }
+    fn tick(&mut self, host: &mut Host<G>, exchange: &mut impl Exchange) -> Result {
+        let mut page = host.menu.lobby.take().expect("one local menu per window");
+        let info = &mut page.info;
+        if let Some(action) = page.action.take() {
+            info.notice.clear();
+            if let Err(fault) = self.action(host, action, exchange, info) {
+                info.notice = fault.to_string();
+            }
+        }
+        if !host.session.quit
+            && let Err(fault) = self.step(host)
+        {
+            self.leave(host)?;
+            info.notice = fault.to_string();
+        }
+        self.status(info);
+        host.menu.lobby = Some(page);
+        Ok(())
+    }
+    fn begin(&mut self, host: &mut Host<G>, room: Room<G>) {
+        let saved = Box::new(host.exchange(room.host));
+        self.mode = Mode::Online { connection: Box::new(room.connection), saved };
+    }
+    fn leave(&mut self, host: &mut Host<G>) -> Result {
+        match std::mem::replace(&mut self.mode, Mode::Menu) {
+            Mode::Online { saved, .. } => {
+                host.exchange(*saved);
+            }
+            Mode::Solo => host.session.restart(self.scene.as_deref())?,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn action(&mut self, host: &mut Host<G>, action: Action, exchange: &mut impl Exchange, info: &mut Lobby) -> Result {
+        let route = &self.choices[self.route].1;
+        match (&mut self.mode, action) {
+            (_, Action::Quit) => host.session.quit = true,
+            (_, Action::Leave) => self.leave(host)?,
+            (Mode::Menu, Action::NextRoute) => {
+                self.route = (self.route + 1) % self.choices.len();
+                info.route.clone_from(&self.choices[self.route].0);
+                info.shares_address = matches!(self.choices[self.route].1, Route::Internet { relay_only: false, .. });
+            }
+            (Mode::Solo | Mode::Online { .. }, Action::Controls) => {
+                info.controls = !info.controls;
+                host.session.controls.let_go();
+            }
+            (Mode::Menu, Action::Solo) => self.mode = Mode::Solo,
+            (Mode::Menu, Action::Host) => {
+                let room = Room::host_in(&self.folder, self.seed, self.scene.as_deref(), route.clone(), true)?;
+                self.begin(host, room);
+            }
+            (Mode::Menu, Action::Join) => {
+                let pass = exchange.paste()?;
+                self.mode =
+                    Mode::Joining(Box::new(Room::join_in(&self.folder, self.scene.as_deref(), route.clone(), &pass)?));
+            }
+            (Mode::Online { connection, .. }, Action::Copy) => {
+                let pass = connection.invite(Duration::from_secs(120))?;
+                exchange.copy(&pass)?;
+                info.notice = "Invite copied for one guest. Share privately within two minutes.".into();
+            }
+            (Mode::Online { connection, .. }, Action::Revoke) => {
+                connection.revoke()?;
+                info.notice = "Unused invitations cancelled.".into();
+            }
+            _ => {
+                return Err(
+                    Fault::new("this room action is unavailable").fix("choose an action for the current connection")
+                );
+            }
+        }
+        Ok(())
+    }
+    fn step(&mut self, host: &mut Host<G>) -> Result {
+        match &mut self.mode {
+            Mode::Menu => host.session.controls.end_tick(),
+            Mode::Solo => host.step(),
+            Mode::Joining(joining) => {
+                host.session.controls.end_tick();
+                if let Some(room) = joining.poll()? {
+                    self.begin(host, room);
+                }
+            }
+            Mode::Online { connection, .. } => {
+                connection.step(host)?;
+                if connection.leaving {
+                    self.leave(host)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn status(&self, info: &mut Lobby) {
+        info.players.clear();
+        info.local = None;
+        info.can_invite = false;
+        info.latency_ms = None;
+        info.relayed = false;
+        info.stage = match &self.mode {
+            Mode::Menu => {
+                info.controls = false;
+                Stage::Menu
+            }
+            Mode::Solo => Stage::Solo,
+            Mode::Joining(_) => Stage::Joining,
+            Mode::Online { connection, .. } => {
+                info.local = Some(connection.local());
+                info.players = connection.roster();
+                if connection.is_host() {
+                    info.can_invite = connection.can_invite() && info.players.len() < crate::net::PLAYERS;
+                    Stage::Hosting
+                } else {
+                    if let Ok(stats) = connection.stats(HOST) {
+                        info.latency_ms = Some(stats.route.rtt.as_millis() as u64);
+                        info.relayed = stats.route.path == Path::Relay;
+                    }
+                    Stage::Guest
+                }
+            }
+        };
+    }
+}

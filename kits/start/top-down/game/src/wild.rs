@@ -211,11 +211,8 @@ impl State {
         self.put(step, "pickup", "", at, json!({"pickup": {"what": what, "look": look, "height": 0.15}}));
     }
 
-    /// Once in each tick.
-    pub fn wild(&mut self, step: &mut Step<Command>) {
-        if step.is_frozen(&self.world) {
-            return;
-        }
+    /// Once in each tick, after the physics: what lies around and was taken.
+    pub fn gather(&mut self, step: &mut Step<Command>) {
         for taken in pickup::step(&mut self.world, step) {
             match taken.what.as_str() {
                 "wood" => self.run.wood += 2,
@@ -226,6 +223,13 @@ impl State {
                 }
                 _ => self.run.herbs = (self.run.herbs + 1).min(TUNE.get().ranger.most_herbs),
             }
+        }
+    }
+
+    /// Once in each tick, before the physics: chests, trees, the dog and the animals.
+    pub fn wild(&mut self, step: &mut Step<Command>) {
+        if step.is_frozen(&self.world) {
+            return;
         }
         for chest in self.world.having::<&Chest>() {
             let Some(own) = self.world.get_mut::<Chest>(chest).filter(|own| own.open > 0) else { continue };

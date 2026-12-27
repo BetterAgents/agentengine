@@ -66,6 +66,21 @@ fn texts(report: &Report) -> Vec<String> {
 }
 
 #[test]
+fn a_folder_with_only_cooking_rules_can_be_opened_and_packed() {
+    let studio = Studio { folder: tempfile::tempdir().unwrap() };
+    studio.write("assets.toml", "# All drawing is in code.\n");
+    assert!(studio.assets().list(Kind::Text, "").is_empty());
+    let pack = studio.folder.path().join("assets.pack");
+    write_pack(&studio.out(), &pack).unwrap();
+    assert!(Assets::open(&pack).unwrap().list(Kind::Text, "").is_empty());
+    let first = std::fs::read(&pack).unwrap();
+    std::fs::write(studio.out().join("manifest.json"), "{").unwrap();
+    assert!(studio.cook().faults.is_empty());
+    write_pack(&studio.out(), &pack).unwrap();
+    assert_eq!(first, std::fs::read(&pack).unwrap());
+}
+
+#[test]
 fn only_what_changed_is_cooked() {
     let studio = Studio::new();
     assert_eq!(studio.cook().cooked, ["hull.png", "icons/a.png", "icons/b.png"]);

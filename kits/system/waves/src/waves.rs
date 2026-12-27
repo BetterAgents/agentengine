@@ -351,8 +351,11 @@ pub fn stop(world: &mut World) {
     });
 }
 
-/// Once in each `step`. Who has just appeared is moved by `step.physics` in the same tick if this comes before it.
+/// Once in each `step`, before `enemy::step` and `step.physics`, or `enemy_flat::step` and `step.physics2`: who has
+/// just appeared thinks and moves in the same tick.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Event> {
+    step.system(world, "waves").before(&["enemy", "enemy_flat", "physics", "physics2"]);
     let mut events = Vec::new();
     if step.is_frozen(world) {
         return events;

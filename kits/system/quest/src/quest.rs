@@ -413,6 +413,7 @@ impl Quests {
     }
 
     /// Once in each step, behind [`Dialogue::step`] and with what it has told.
+    #[track_caller]
     pub fn step<C>(
         &mut self,
         world: &mut World,
@@ -420,6 +421,7 @@ impl Quests {
         dialogue: &mut Dialogue,
         told: &[Told],
     ) -> Vec<News> {
+        step.system(world, "quest").after(&["dialogue"]);
         let files = world.files::<Quest>();
         self.you = dialogue.player(world);
         let mut now = Now { files: &files, step, news: Vec::new() };

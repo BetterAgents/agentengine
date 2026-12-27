@@ -37,6 +37,17 @@ impl Route {
     pub fn local() -> Self {
         Self::Lan(Ipv4Addr::LOCALHOST.into())
     }
+    /// Private addresses on active interfaces for an explicit LAN choice. No peer discovery.
+    pub fn lan_addresses() -> Vec<IpAddr> {
+        let mut addresses = Vec::new();
+        for interface in netdev::get_interfaces().into_iter().filter(|i| i.is_up()) {
+            addresses.extend(interface.ipv4_addrs().into_iter().filter(|a| a.is_private()).map(IpAddr::V4));
+            addresses.extend(interface.ipv6_addrs().into_iter().filter(|a| a.is_unique_local()).map(IpAddr::V6));
+        }
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
+    }
     fn url(&self) -> Result<RelayUrl> {
         let Self::Internet { relay, .. } = self else { return Err(bad()) };
         let invalid = || {

@@ -65,8 +65,8 @@ game can lack any of them. `describe` with `about: commands` should return the c
 
 `new` writes `templates/common`, then `templates/flat` or `templates/space` over it: a file put there is in every new
 game. The ending `.template` is removed, and `{{name}}`, `{{engine}}` and others are filled in, see `src/new.rs`.
-`AGENTS.md` is the one page to begin with, at most 12,000 characters: what is general is in `common`, the map of the game
-in `map.md` or in the `AGENTS.md` of a starting point, and the lines are the recipes `ten-things`, which a test plays.
+`AGENTS.md` combines `common`, the game's map and tested recipes in at most 12,000 characters.
+Use `new NAME --multiplayer` for a working room and predicted movement, or add `--flat` for 2D.
 `kits`, `add`, `new --start` and `recipes` find their files beside the engine of the game, by `cargo metadata`.
 A folder keeps what a repository has at its beginning: names with a dot, texts, a license.
 [kits](../../kits) and [docs/recipes](../../docs/recipes) have the rules, and share `src/kit.rs` and `src/recipe.rs`.

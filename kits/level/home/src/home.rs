@@ -198,7 +198,9 @@ pub fn rise(world: &mut World, who: Entity) -> bool {
 
 /// Once in each `step`, after what moves the player and before `step.physics`: go to seats, sit and stand up, and turn
 /// lamps on and off.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) {
+    step.system(world, "home").before(&["physics"]).after(&["first_person", "third_person", "top_down"]);
     if step.is_frozen(world) {
         return;
     }

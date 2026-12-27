@@ -998,8 +998,11 @@ pub fn types(types: &mut Types) {
 
 // ---------------------------------------------------------------------------------------------------------- the step
 
-/// Once in each step, after `step.physics`. It is `pickup::step` too, so leave that out. Tells what has happened.
+/// Once in each step, after `step.physics` or `step.physics2`. It is `pickup::step` too, so leave that out. Tells what
+/// has happened.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Done> {
+    step.system(world, "inventory").after(&["physics", "physics2"]);
     let mut work = Work { items: items(world), paused: is_paused(world), step, done: Vec::new() };
     work.dress(world);
     if !work.paused {

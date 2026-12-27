@@ -321,7 +321,9 @@ pub struct Taken {
 }
 
 /// Once in each `step`, after what moves the player and before `step.physics`. It tells what has happened.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Done {
+    step.system(world, "platforms").before(&["physics"]).after(&["first_person", "third_person", "top_down"]);
     let mut done = Done::default();
     if step.is_frozen(world) {
         return done;

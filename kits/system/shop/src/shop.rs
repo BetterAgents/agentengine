@@ -267,8 +267,11 @@ pub fn sell(
 
 // ---------------------------------------------------------------------------------------------------------- the step
 
-/// Once in each step, before `inventory::step`. Tells what was bought and sold.
+/// Once in each step, after `step.physics` or `step.physics2` and before `inventory::step`. Tells what was bought
+/// and sold.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Done> {
+    step.system(world, "shop").before(&["inventory"]).after(&["physics", "physics2"]);
     let items = inventory::items(world);
     let mut done = Vec::new();
     let waits = is_paused(world) || step.is_frozen(world);

@@ -229,7 +229,9 @@ const CUT: f32 = 60.;
 
 /// Once in each `step`, before `car::step`: count laps, and let drivers decide what they want. Returns the laps that
 /// were finished in this tick.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Lap> {
+    step.system(world, "driver").before(&["car"]);
     let mut laps = Vec::new();
     if step.is_frozen(world) {
         return laps;

@@ -75,8 +75,12 @@ picture: a click becomes a command, and only the command changes the state.
   first line which others it has to come before or after, `step.system(world, "waves").before(&["enemy"])`. That
   changes no order, and a warning tells when the written one is another.
 - Libraries offer `fn types(&mut Types)`, which adds their components.
-- Trigonometry comes from `core::math::real`. Collections have a fixed order. Threads only through
-  `core::jobs`, where the result does not depend on them.
+- Trigonometry comes from `core::math::real`. Collections have a fixed order.
+  The same commands from the same state give the same bits as the order written in the step, on any number of
+  threads. So a step uses threads only through `core::jobs` and the feature `threads` of the physics. For the physics
+  [`threads.rs`](../crates/physics/tests/threads.rs) proves it when run with the feature, so far on a Mac. On Windows
+  it is not proven until somebody follows [Windows.md](Windows.md) and runs that test there too: the steps on that
+  page do not turn the feature on.
 
 ## Files
 

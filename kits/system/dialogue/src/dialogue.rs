@@ -375,9 +375,11 @@ impl Dialogue {
         near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(who, _)| who)
     }
 
-    /// Once in each step, after the physics. What comes back is for the rest of the game: things to give and to take,
-    /// tasks, and commands, see [`story::command`].
+    /// Once in each step, after `step.physics` or `step.physics2`. What comes back is for the rest of the game:
+    /// things to give and to take, tasks, and commands, see [`story::command`].
+    #[track_caller]
     pub fn step<C>(&mut self, world: &mut World, step: &mut Step<C>) -> Vec<Told> {
+        step.system(world, "dialogue").after(&["physics", "physics2"]);
         let mut told = Vec::new();
         for wish in std::mem::take(&mut self.wishes) {
             self.do_wish(world, step, wish, &mut told);

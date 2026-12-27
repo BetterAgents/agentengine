@@ -1,0 +1,141 @@
+use super::*;
+use crate::net::tests::{Line, live::wait};
+use crate::session::Session;
+
+#[derive(Default)]
+struct Memory {
+    pass: Option<Invitation>,
+    reads: usize,
+    copies: usize,
+}
+impl Exchange for Memory {
+    fn paste(&mut self) -> Result<Invitation> {
+        self.reads += 1;
+        self.pass.clone().ok_or_else(|| Fault::new("nothing to paste").fix("copy an invitation"))
+    }
+    fn copy(&mut self, pass: &Invitation) -> Result {
+        self.copies += 1;
+        self.pass = Some(pass.clone());
+        Ok(())
+    }
+}
+
+fn draw(ui: &mut Ui, room: &Lobby) -> Option<Action> {
+    if room.stage == Stage::Menu {
+        ui.button("Host").clicked().then_some(Action::Host)
+    } else {
+        ui.no_focus().button("Leave").clicked().then_some(Action::Leave)
+    }
+}
+struct Window {
+    host: Host<Line>,
+    driver: Driver<Line>,
+}
+impl Window {
+    fn new(folder: &std::path::Path) -> Result<Self> {
+        let args = Args { files: Some(folder.to_path_buf()), ..Args::default() };
+        let mut host = Host::new(Session::new(7, None, folder.to_owned())?);
+        let driver = Driver::new(&mut host, &args, vec![("Local".into(), Route::local())], draw);
+        Ok(Self { host, driver })
+    }
+    fn go(&mut self, action: Action, clip: &mut Memory) -> Result {
+        self.host.menu.lobby.as_mut().unwrap().action = Some(action);
+        self.tick(clip)
+    }
+    fn tick(&mut self, clip: &mut Memory) -> Result {
+        self.driver.tick(&mut self.host, clip)
+    }
+    fn info(&self) -> &Lobby {
+        &self.host.menu.lobby.as_ref().unwrap().info
+    }
+}
+
+#[test]
+fn an_idle_menu_opens_nothing_and_join_needs_a_private_invite() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut window = Window::new(folder.path())?;
+    let mut clip = Memory::default();
+    for _ in 0..10 {
+        window.tick(&mut clip)?;
+    }
+    assert!(matches!(window.driver.mode, Mode::Menu));
+    assert_eq!((clip.reads, clip.copies), (0, 0));
+    window.go(Action::Join, &mut clip)?;
+    assert_eq!(window.info().stage, Stage::Menu);
+    assert!(window.info().notice.contains("nothing to paste"));
+    assert_eq!((clip.reads, clip.copies), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn one_window_can_draw_a_room_and_then_its_original_menu() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut window = Window::new(folder.path())?;
+    let mut clip = Memory::default();
+    let shot = crate::picture::Shot::new([480, 270]);
+    window.host.take(&shot)?;
+    let card = std::ptr::from_mut(window.host.painter()?);
+    window.go(Action::Host, &mut clip)?;
+    assert_eq!(window.info().stage, Stage::Hosting);
+    window.host.take(&shot)?;
+    assert_eq!(std::ptr::from_mut(window.host.painter()?), card);
+    window.go(Action::Leave, &mut clip)?;
+    assert_eq!(window.info().stage, Stage::Menu);
+    window.host.take(&shot)?;
+    assert_eq!(std::ptr::from_mut(window.host.painter()?), card);
+    assert_eq!((clip.reads, clip.copies), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn the_menu_can_host_join_play_and_return_after_host_loss() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut a = Window::new(folder.path())?;
+    let mut b = Window::new(folder.path())?;
+    let mut clip = Memory::default();
+    a.host.act("host", agentengine_ui::Act::Click)?;
+    assert_eq!(a.host.menu.lobby.as_ref().unwrap().action, Some(Action::Host));
+    wait(|| {
+        a.tick(&mut clip)?;
+        assert_eq!(a.info().stage, Stage::Hosting, "{:?}", a.info());
+        Ok(a.info().can_invite.then_some(()))
+    })?;
+    assert_eq!(a.info().stage, Stage::Hosting);
+    assert_eq!(a.info().players, [1]);
+    assert!(clip.pass.is_none());
+    a.go(Action::Copy, &mut clip)?;
+    assert_eq!(clip.copies, 1);
+    assert!(!format!("{:?}", a.info()).contains(clip.pass.as_ref().unwrap().text()));
+    b.go(Action::Join, &mut clip)?;
+    assert_eq!(b.info().stage, Stage::Joining);
+    wait(|| {
+        a.tick(&mut clip)?;
+        b.tick(&mut clip)?;
+        assert_ne!(b.info().stage, Stage::Menu, "{:?}", b.info());
+        Ok((b.info().players == [1, 2]).then_some(()))
+    })?;
+    assert_eq!(b.info().stage, Stage::Guest);
+    assert_eq!(b.info().local, Some(2));
+    assert_eq!((clip.reads, clip.copies), (1, 1));
+    let received = b.host.key("right", true, None)?;
+    assert!(b.host.session.controls.held("right"), "{received}");
+    wait(|| {
+        b.tick(&mut clip)?;
+        a.tick(&mut clip)?;
+        assert_eq!(b.info().stage, Stage::Guest, "{:?}", b.info());
+        Ok((b.host.session.state.game.x[1] > 0).then_some(()))
+    })?;
+    a.host.act("leave", agentengine_ui::Act::Click)?;
+    a.tick(&mut clip)?;
+    wait(|| {
+        b.tick(&mut clip)?;
+        Ok((b.info().stage == Stage::Menu).then_some(()))
+    })?;
+    assert!(!b.info().notice.is_empty());
+    for w in [&a, &b] {
+        assert!(w.info().players.is_empty());
+        assert_eq!(w.host.session.tick.0, 0);
+        assert!(!w.host.session.controls.held("right"));
+    }
+    Ok(())
+}

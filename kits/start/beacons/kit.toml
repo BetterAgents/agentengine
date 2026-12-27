@@ -1,0 +1,15 @@
+about = "A 3D co-op game for one to eight players. Glide through eight beacons as a team on a floating station. Solo play, hosting, private invites, prediction and a repeatable test with simulated lag."
+tags = ["start", "game", "multiplayer", "prediction", "co-op", "p2p", "network", "host", "join", "3d"]
+world = "space"
+needs = ["move/glide", "ui/room"]
+features = ["p2p"]
+use = """
+agentengine new glow --multiplayer
+cd glow
+agentengine net test --rtt-ms 100 "step 24; peer 2 hold d; step 60; peer 2 release d; step 30; peer 2 expect score == 1; net check"
+# Run cargo run twice. Host a room on This computer and copy one invite. In the second window
+# choose Join from clipboard. Steer with WASD, arrows or a left stick. Reach each golden beacon.
+"""
+
+[picture]
+script = "hold d; step 40; release d; hold w; step 9; release w; step 6"

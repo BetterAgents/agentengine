@@ -257,6 +257,7 @@ dependencies = [
  "getrandom 0.4.4",
  "iroh",
  "iroh-relay",
+ "netdev",
  "tokio",
 ]
 
@@ -284,6 +285,7 @@ dependencies = [
  "agentengine-world",
  "rapier2d",
  "rapier3d",
+ "rayon",
  "serde",
  "zstd",
 ]

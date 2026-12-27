@@ -46,7 +46,7 @@ Command::Use => {
     let who = self.world.find("player");
     who.and_then(|who| pickup::touch(&mut self.world, who));
 }
-// After `step.physics(..)`, the shop before the bag:
+// After `step.physics(..)` or `step.physics2(..)`, the shop before the bag:
 for done in shop::step(&mut self.world, step) {
     step.log(json!({ "shop": format!("{:?} {} {} for {}", done.what, done.count, done.item, done.price) }));
 }

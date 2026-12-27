@@ -348,7 +348,9 @@ const PLAIN_DODGE: [u32; 4] = [0, 18, 20, 26];
 
 /// Once in each `step`, after `step.physics`: then the hands are where they are drawn. It returns every blow that
 /// something came of. Give them to `hit::show` and `numbers::show`.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Vec<Hit> {
+    step.system(world, "fight").after(&["physics"]);
     let mut hits = Vec::new();
     if step.is_frozen(world) || world.first::<Fighter>().is_none() {
         return hits;

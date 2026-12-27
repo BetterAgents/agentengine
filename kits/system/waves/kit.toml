@@ -39,7 +39,7 @@ waves = { file = "first", begins = 2 }      # `begins = null` waits for `waves::
 // In src/state.rs, at the top:
 use crate::kit::waves::{self, Event};
 
-// In `step`, before `enemy::step` and `step.physics`:
+// In `step`, before `enemy::step` and `step.physics`, or `enemy_flat::step` and `step.physics2`:
 for event in waves::step(&mut self.world, step) {
     match event {
         Event::Begins { special: true, .. } => step.stinger("found"),

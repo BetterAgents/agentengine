@@ -486,7 +486,9 @@ pub fn is_moving(world: &World) -> bool {
 }
 
 /// One tick of all pictures.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Event> {
+    step.system(world, "board");
     let mut told = Vec::new();
     if !step.is_frozen(world) {
         settle(world);

@@ -103,7 +103,9 @@ pub struct Taken {
 }
 
 /// Once in each `step`, before `step.physics`: turns the boxes, and tells who has taken one. What is in it is up to you.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Taken> {
+    step.system(world, "track").before(&["physics"]);
     let mut taken = Vec::new();
     if step.is_frozen(world) {
         return taken;

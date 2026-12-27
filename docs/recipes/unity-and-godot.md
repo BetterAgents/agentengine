@@ -97,7 +97,8 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Packages | Asset Store, Package Manager | Asset Library, addons | `agentengine kits`, `agentengine add NAME`: copied, and yours | `sword-fight` |
 | Give it to players | Build Settings | Export templates | `cargo run -- --export dist` | `export` |
 | Several players on one screen | `PlayerInputManager` | Input Map per player | Two axes and two entities; one gamepad only | `two-players` |
-| Several players over a network | Netcode, Mirror | `MultiplayerSpawner`, RPC | Not there | |
+| Several players over a network | Netcode, Mirror | `MultiplayerSpawner`, RPC | `net::Plan`, `request`, `event`, `net::lobby` | `multiplayer` |
+| Responsive network movement | Client anticipation | `MultiplayerSynchronizer`, prediction | `plan.predict`, `predict2`, `character`, `character2` | `prediction` |
 
 Unreal: a Blueprint class is a prefab with a component, `BeginPlay` is `fn new`, `Tick` is `step`, a Data Asset is
 `Tuning<T>`, the Game Instance is the state, an Event Dispatcher is a returned list, Enhanced Input is

@@ -5,7 +5,7 @@ pub const ALL: &str = "\
 agentengine: build, run, inspect and test a game. Call it in its folder. All about a command or step: help NAME
 A round is one call: agentengine restart \"until player/on_floor; send jump; step 20; state player; shot\"
 
-  new NAME [--start NAME]      a game that runs: a whole one (kits start shows which), or a bare one (or --flat)
+  new NAME [--start NAME]      a bare game, a whole game from kits start, or --multiplayer. Add --flat for 2D
   kits [WORDS]                 finished pieces for games: characters, cameras, levels, systems. Look here before
                                you make one. kits NAME tells all about it, kits --sheet shows their pictures
   add NAME ..                  copy pieces into the game with what they need; without a NAME bring them up to date
@@ -66,8 +66,9 @@ Exit codes: 0 good, 1 the answer is no (refused, failed, different), 2 wrong usa
 /// Details, by the name of a command or a step.
 const DETAILS: &[(&str, &str)] = &[
     ("new", "\
-new NAME [--flat | --space] [--start START] [--engine FROM] [--no-build]
+new NAME [--flat | --space] [--start START | --multiplayer] [--engine FROM] [--no-build]
   Makes the folder NAME with a game in two (--flat) or three dimensions, its AGENTS.md and a first test.
+  --multiplayer   co-op with predicted movement and a room menu (--start beacons or --start beacons-flat)
   --start START   begin with a finished small game of some kind: `agentengine kits start` lists them
   --engine FROM   where the engine comes from. Without it: the one in this repository, or else the one that
                   this program was built from.

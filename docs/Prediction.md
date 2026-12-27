@@ -9,6 +9,10 @@ for other players. This works for a guest with only a partial view of the game. 
 predicts other players' inputs and repeats a shared simulation. It is worth a separate mode for small games
 that can afford to restore the entire state, share it with every player and repeat every affected system.
 
+For a complete example, run `agentengine new glow --multiplayer` or add `--flat`. Both versions use
+[`move/glide`](../kits/move/glide/src/glide.rs). The [prediction recipe](recipes/prediction.md) compares
+the first sampled move with and without prediction and replays a lossy session.
+
 ## Add prediction to a game
 
 Register a root with a sampled transform. On the host add `net::Owner(peer)`, a motor and a transform.
