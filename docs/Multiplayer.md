@@ -300,8 +300,9 @@ so use separate processes when testing different tuning values. Bindings and pla
 single-use capability. A reserved player receives a bounded baseline on its own stream. The host
 queues at most 128 changes or 128 KiB during loading, then replaces a stale baseline at most twice.
 Only an acknowledgement for the latest baseline activates the player. The host drains at most
-32 requests and 32 input datagrams per guest per tick. A stalled connection times out after ten
-seconds. Malformed traffic ends that connection. The same host still runs the other players.
+32 requests and 32 input datagrams per guest per tick. [Early inputs](Prediction.md#the-tick-contract)
+after a route change share that datagram budget. A stalled connection times out after ten seconds.
+Malformed traffic ends that connection. The same host still runs the other players.
 
 `cargo test -p agentengine-game --features p2p --lib net::` exercises real processes and the simulated
 room. `cargo test -p agentengine-net --features relay-tests` starts a temporary TLS relay on loopback.

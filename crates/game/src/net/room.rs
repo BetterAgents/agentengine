@@ -146,12 +146,15 @@ impl<G: Multiplayer> Authority<G> {
         self.players.get_mut(&id).filter(|p| p.active).ok_or_else(|| absent(id))?.inbox.receive(&self.plan, packet)
     }
     pub fn receive(&mut self, id: PeerId, packet: &[u8]) -> Result {
+        self.receive_at(id, packet, self.tick.next())
+    }
+    pub fn receive_at(&mut self, id: PeerId, packet: &[u8], arrival: Tick) -> Result {
         self.players
             .get_mut(&id)
             .filter(|p| p.active)
             .ok_or_else(|| absent(id))?
             .inputs
-            .accept_at(self.tick.next(), packet, G::validate)
+            .accept_at(arrival, packet, G::validate)
             .map_err(|f| Fault { cause: format!("input of player {id}: {}", f.cause), ..f })
     }
     pub fn step(&mut self, host: &mut Host<G>) -> Result {
@@ -358,10 +361,14 @@ impl<G: Multiplayer> Client<G> {
         session.presented(session.tick);
         Ok(())
     }
-    /// A live guest stopped sampling while the host kept stepping. Start a fresh input
-    /// batch and install an available checkpoint before sampling the first new move.
+    /// Restart a live guest only if the host has decided a tick with no local sample.
+    /// A spike in the round trip can move the target forward while earlier inputs
+    /// are still in flight. Keep their copies and the predicted motor in that case.
     #[cfg(feature = "p2p")]
-    pub fn rebase(&mut self, session: &mut Session<G>, plan: &Plan<G>, last_sent: Tick) -> Result {
+    pub fn try_rebase(&mut self, session: &mut Session<G>, plan: &Plan<G>, last_sent: Tick) -> Result<bool> {
+        if session.tick <= last_sent {
+            return Ok(false);
+        }
         self.history = History::new(self.grant);
         self.replica.cuts = self.replica.local.values().copied().collect();
         session.places.cut(&self.replica.cuts);
@@ -371,7 +378,8 @@ impl<G: Multiplayer> Client<G> {
         }
         let earliest = Tick(session.tick.0.saturating_sub(agentengine_net::predict::INTERVAL - 1));
         self.motion.rebase(session.state.game.world_mut(), earliest.max(last_sent));
-        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)
+        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
+        Ok(true)
     }
     pub fn input(&mut self, session: &mut Session<G>, plan: &Plan<G>, target: Tick) -> Result<Vec<u8>> {
         let input = sample(session, self.id)?;
