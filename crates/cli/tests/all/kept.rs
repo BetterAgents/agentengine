@@ -44,7 +44,9 @@ fn cargo_does_not_compile_the_engine_for_a_second_game() {
             let ours = std::mem::replace(&mut command, std::process::Command::new(program));
             command.args(words).envs(ours.get_envs().filter_map(|(key, value)| Some((key, value?))));
         }
-        let out = command.env_remove("CARGO_BUILD_BUILD_DIR").current_dir(game).output().unwrap();
+        // Also for the cargo of this test, which gets what is set above but not what is taken away there.
+        command.env_remove("CARGO_BUILD_BUILD_DIR").env_remove("CARGO_TARGET_DIR");
+        let out = command.current_dir(game).output().unwrap();
         String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
     };
     let [one, two] = &games;

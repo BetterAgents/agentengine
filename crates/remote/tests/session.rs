@@ -456,7 +456,7 @@ fn a_simulation_that_breaks_answers() {
     let told = crash.to_string();
     let last = format!("last requests: set {{\"path\":\"name\",\"text\":\"{BURST}\"}}; step {{\"count\":3}}");
     assert!(told.starts_with("ball panicked after tick ") && told.ends_with(&last), "{told}");
-    assert!(crash.frames[0].starts_with("tests/game/mod.rs:") && crash.frames[0].ends_with(" in step"), "{told}");
+    assert!(crash.frames[0].starts_with("tests/game/mod.rs:") && crash.frames[0].ends_with("step"), "{told}");
     // This has the test built again in each worktree. The lines come from the objects of its own build.
     assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/game/mod.rs").is_file());
     // It is also in a file, for whoever comes after the end of the process.

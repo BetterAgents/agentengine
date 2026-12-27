@@ -47,7 +47,8 @@ fn note(info: &PanicHookInfo<'_>) {
         return;
     }
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
-    let place = info.location().map_or_else(String::new, |at| format!("{}:{}:{}", at.file(), at.line(), at.column()));
+    let place =
+        info.location().map_or_else(String::new, |at| format!("{}:{}:{}", forward(at.file()), at.line(), at.column()));
     let here = std::env::current_dir().map(|folder| forward(&folder.to_string_lossy())).unwrap_or_default() + "/";
     let frames = frames(&Backtrace::force_capture().to_string(), &place, file!(), &here);
     for shared in servers {

@@ -1,7 +1,7 @@
 //! What stays when a game panics: where it was, a recording that leads there, and the state before.
 use agentengine_core::Fault;
 use std::cell::{Cell, RefCell};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::sync::Once;
 
 /// The hash of a tick that never finished. A recording that ends with it was left by a panic.
@@ -10,6 +10,11 @@ pub const UNFINISHED: u64 = u64::from_le_bytes(*b"no end\0\0");
 thread_local! {
     static WATCHED: Cell<bool> = const { Cell::new(false) };
     static LAST: RefCell<Option<Fault>> = const { RefCell::new(None) };
+}
+
+/// The file of a place in the code. The compiler of Windows names it with backslashes.
+pub fn file(at: &Location<'_>) -> String {
+    at.file().replace('\\', "/")
 }
 
 /// Run a part of the game. A panic becomes a fault with its place.
@@ -26,7 +31,7 @@ pub fn guard<T>(work: impl FnOnce() -> T) -> Result<T, Fault> {
             let text = text.or_else(|| payload.downcast_ref::<String>().cloned());
             let fault =
                 Fault::new(format!("the game panicked: {}", text.unwrap_or_else(|| "without a message".into())));
-            let place = info.location().map_or((String::new(), 0), |l| (l.file().to_owned(), l.line()));
+            let place = info.location().map_or((String::new(), 0), |l| (file(l), l.line()));
             LAST.set(Some(fault.at(place.0, place.1)));
             // The backtrace, for those who ask for one with RUST_BACKTRACE.
             if std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0") {

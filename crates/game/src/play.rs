@@ -227,7 +227,7 @@ impl<G: Game> Play<G> {
         }
         let place = std::panic::Location::caller();
         Err(Fault::new(format!("it did not happen within {most} ticks, now at tick {}", self.tick().0))
-            .at(place.file(), place.line())
+            .at(crate::crash::file(place), place.line())
             .fix("look at the game there: `value` of a path, `ui` or `shot`"))
     }
 
