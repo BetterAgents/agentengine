@@ -29,8 +29,8 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 ## Later: reach
 
 - Linux and Vulkan, then the web, then consoles and phones.
-- [Multiplayer](docs/Multiplayer.md). Test two to eight players and replicate entities in memory. Next,
-  [predict movement](docs/Prediction.md) and connect the players over the internet.
+- [Multiplayer](docs/Multiplayer.md). Test two to eight players, replicate entities and [predict movement](docs/Prediction.md)
+  in memory. Next, connect the players over the internet.
 - Light that goes from wall to wall while the walls move. `probes` works it out for what stands still, and the air and
   particles still take the light from everywhere. Ray tracing, upscaling.
 - A visual editor.

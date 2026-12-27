@@ -232,8 +232,9 @@ impl Projection {
 pub(super) struct Replica {
     pub local: Local,
     pub revision: u64,
-    kinds: BTreeMap<NetId, u8>,
-    last: BTreeMap<NetId, Tick>,
+    pub kinds: BTreeMap<NetId, u8>,
+    pub cuts: Vec<Entity>,
+    pub last: BTreeMap<NetId, Tick>,
     changed: Option<Tick>,
 }
 
@@ -365,6 +366,10 @@ impl Replica {
             .ok_or_else(|| Fault::new("a network guest has no mutable world").fix("implement Game::world_mut"))? =
             world;
         session.places.cut(&cuts);
+        for &e in &cuts {
+            session.past.forget(e);
+        }
+        next.cuts = cuts;
         next.revision = revision;
         next.changed = Some(tick);
         *self = next;

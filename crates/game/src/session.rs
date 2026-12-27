@@ -199,6 +199,8 @@ pub(crate) struct Session<G: Game> {
     pub sounds: Vec<Cue>,
     #[cfg(feature = "multiplayer")]
     pub emitted: Vec<crate::net::Emitted>,
+    #[cfg(feature = "multiplayer")]
+    pub effects: Vec<crate::net::Effect>,
     /// Short sounds on the beat of the music.
     pub stingers: Vec<String>,
     /// New shakes of the gamepad.
@@ -334,6 +336,8 @@ impl<G: Game> Session<G> {
             sounds: Vec::new(),
             #[cfg(feature = "multiplayer")]
             emitted: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            effects: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
             gamepad: Gamepad::default(),
@@ -748,6 +752,7 @@ impl<G: Game> Session<G> {
         #[cfg(feature = "multiplayer")]
         {
             self.emitted = std::mem::take(&mut told.emitted);
+            self.effects = std::mem::take(&mut told.effects);
         }
         #[cfg(not(feature = "packaged"))]
         if let Some(heeded) = &mut self.heeded {
@@ -1406,6 +1411,8 @@ impl<G: Game> Session<G> {
             sounds: Vec::new(),
             #[cfg(feature = "multiplayer")]
             emitted: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            effects: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
             gamepad: other.gamepad,

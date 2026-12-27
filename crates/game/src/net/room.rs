@@ -1,6 +1,10 @@
 use super::messages::{self, Emitted, Inbox, Requests};
 use super::replicate::{Objects, Projection, Replica};
 use super::{HOST, Multiplayer, PLAYERS, PeerId, Plan, Wire};
+use super::{
+    motion::{self, OwnerMotion},
+    present::Presentation,
+};
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
@@ -8,6 +12,7 @@ use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode, stream::malform
 use std::collections::BTreeMap;
 
 const SAMPLE: u8 = 3;
+use agentengine_net::Arrival;
 
 pub(super) fn absent(id: PeerId) -> Fault {
     Fault::new(format!("no player {id} in the room")).fix("use a connected player number, starting at 1 for the host")
@@ -45,6 +50,7 @@ pub(super) struct Authority<G: Multiplayer> {
     pub requests: Requests,
     events: Vec<Emitted>,
     next: PeerId,
+    tick: Tick,
 }
 
 impl<G: Multiplayer> Authority<G> {
@@ -63,6 +69,7 @@ impl<G: Multiplayer> Authority<G> {
             requests: Requests::default(),
             events: Vec::new(),
             next: HOST,
+            tick: session.tick,
         };
         room.admit(HOST, session.tick.next())?;
         Ok(room)
@@ -111,7 +118,7 @@ impl<G: Multiplayer> Authority<G> {
             .get_mut(&id)
             .ok_or_else(|| absent(id))?
             .inputs
-            .accept(packet, G::validate)
+            .accept_at(self.tick.next(), packet, G::validate)
             .map_err(|f| Fault { cause: format!("input of player {id}: {}", f.cause), ..f })
     }
     pub fn step(&mut self, host: &mut Host<G>) -> Result {
@@ -134,6 +141,7 @@ impl<G: Multiplayer> Authority<G> {
             player.inbox.decide(game, peer, player.grant, &player.projection.names, &mut commands)?;
         }
         host.step_from(Some(commands));
+        self.tick = host.session.tick;
         if let Some(fault) = &host.session.broken {
             return Err(fault.clone());
         }
@@ -166,6 +174,7 @@ impl<G: Multiplayer> Authority<G> {
             out.reliable.push(packet);
             peer.changed = false;
         }
+        let before = view.revision;
         if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts)? {
             let mut packet = vec![messages::CHANGES];
             session.tick.0.write(&mut packet)?;
@@ -178,14 +187,26 @@ impl<G: Multiplayer> Authority<G> {
         }
         if !baseline {
             out.reliable.append(&mut peer.inbox.replies);
+            for cue in &session.effects {
+                if let Some(bytes) = cue.packet(&self.plan, &view.names, session.tick, peer.grant)? {
+                    out.reliable.push(bytes);
+                }
+            }
             for event in &self.events {
                 if let Some(bytes) = event.packet(&self.plan, id, &view.names)? {
                     out.reliable.push(bytes);
                 }
             }
         }
-        out.datagrams.push(snapshot(session, id, view.revision)?);
-        if !baseline && session.tick.0.is_multiple_of(3) {
+        out.datagrams.push(snapshot(session, id, view.revision, peer.inputs.stats().arrival)?);
+        let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
+        if (sample_now || baseline || before != view.revision)
+            && let Some(packet) =
+                self.plan.checkpoint(game, id, &view.names, session.tick, view.revision, peer.grant)?
+        {
+            out.datagrams.push(packet);
+        }
+        if !baseline && sample_now {
             for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick)? {
                 out.datagrams.push(encode(SAMPLE, session.tick, &Sample { revision: view.revision, bytes })?);
             }
@@ -196,20 +217,27 @@ impl<G: Multiplayer> Authority<G> {
 
 struct Snapshot<T> {
     revision: u64,
+    arrival: Arrival,
     view: T,
 }
 impl<T: Wire> Wire for Snapshot<T> {
     fn write(&self, out: &mut Vec<u8>) -> Result {
         self.revision.write(out)?;
+        self.arrival.write(out)?;
         self.view.write(out)
     }
     fn read(bytes: &mut &[u8]) -> Result<Self> {
-        Ok(Self { revision: u64::read(bytes)?, view: T::read(bytes)? })
+        Ok(Self { revision: u64::read(bytes)?, arrival: Arrival::read(bytes)?, view: T::read(bytes)? })
     }
 }
 
-pub(super) fn snapshot<G: Multiplayer>(session: &Session<G>, peer: PeerId, revision: u64) -> Result<Vec<u8>> {
-    encode(SNAPSHOT, session.tick, &Snapshot { revision, view: session.state.game.view_for(peer) })
+pub(super) fn snapshot<G: Multiplayer>(
+    session: &Session<G>,
+    peer: PeerId,
+    revision: u64,
+    arrival: Arrival,
+) -> Result<Vec<u8>> {
+    encode(SNAPSHOT, session.tick, &Snapshot { revision, arrival, view: session.state.game.view_for(peer) })
 }
 
 struct Sample {
@@ -231,8 +259,13 @@ pub(super) struct Client<G: Multiplayer> {
     pub id: PeerId,
     pub history: History<G::Input>,
     pub confirmed: Option<Tick>,
+    pub timing: super::Timing,
+    pub arrival: Arrival,
     pub obsolete: u64,
     pub replica: Replica,
+    pub motion: OwnerMotion<G::Input>,
+    pub vis: Presentation,
+    effects: super::cue::Effects,
     pub requests: Requests,
     pub grant: u32,
 }
@@ -243,14 +276,49 @@ impl<G: Multiplayer> Client<G> {
             id,
             history: History::new(id),
             confirmed: None,
+            timing: super::Timing::new(0),
+            arrival: Arrival::default(),
             obsolete: 0,
             replica: Replica::default(),
+            motion: OwnerMotion::default(),
+            vis: Presentation::default(),
+            effects: super::cue::Effects::default(),
             requests: Requests::default(),
             grant: id,
         }
     }
-    pub fn input(&mut self, session: &mut Session<G>, target: Tick) -> Result<Vec<u8>> {
+    pub fn begin(&mut self, session: &mut Session<G>) {
+        if let Some(world) = session.state.game.world() {
+            session.places.keep(Some(world));
+            session.past.remember(world);
+        }
+        self.replica.cuts.clear();
+    }
+    pub fn finish(&mut self, session: &mut Session<G>, plan: &Plan<G>, now: Tick, delay: u64) -> Result {
+        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
+        session.state.game.present(self.id);
+        if !plan.kinds.is_empty() {
+            self.vis.show(session, plan, &self.replica, self.motion.entity(), now, delay);
+        }
+        self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;
+        session.presented(session.tick);
+        Ok(())
+    }
+    pub fn input(&mut self, session: &mut Session<G>, plan: &Plan<G>, target: Tick) -> Result<Vec<u8>> {
         let input = sample(session, self.id)?;
+        if !plan.rules.is_empty() {
+            let mut encoded = Vec::new();
+            input.write(&mut encoded)?;
+            let canonical = motion::read::<G::Input>(&encoded)?;
+            G::validate(&canonical)?;
+            self.motion.input(target, &canonical)?;
+            if !plan.cues.is_empty()
+                && let Some(entity) = self.motion.entity()
+                && let Some((&id, _)) = self.replica.local.iter().find(|(_, e)| **e == entity)
+            {
+                self.effects.preview(plan, &mut session.state.game, id, self.grant, target, &canonical);
+            }
+        }
         let packet = self.history.packet(target, input)?;
         session.controls.end_tick();
         Ok(packet)
@@ -260,6 +328,7 @@ impl<G: Multiplayer> Client<G> {
             return Err(malformed());
         }
         match u8::read(&mut bytes)? {
+            super::cue::CUE => self.effects.receive(plan, &self.replica, bytes),
             messages::RECEIPT => self.requests.receive(bytes),
             messages::EVENT => messages::event(&mut session.state.game, plan, bytes),
             messages::GRANT => {
@@ -267,6 +336,7 @@ impl<G: Multiplayer> Client<G> {
                 if !bytes.is_empty() || self.grant.checked_add(1) != Some(grant) {
                     return Err(malformed());
                 }
+                self.motion.reset(session.state.game.world_mut());
                 self.history = History::new(grant);
                 self.grant = grant;
                 Ok(())
@@ -274,12 +344,25 @@ impl<G: Multiplayer> Client<G> {
             messages::CHANGES => {
                 let tick = Tick(u64::read(&mut bytes)?);
                 let revision = u64::read(&mut bytes)?;
-                self.replica.changes(session, plan, self.id, revision, tick, bytes)
+                self.replica.changes(session, plan, self.id, revision, tick, bytes)?;
+                if !self.replica.cuts.is_empty() {
+                    self.motion.cuts(tick, &self.replica.cuts, session.state.game.world_mut());
+                    for &entity in &self.replica.cuts {
+                        self.vis.forget(entity);
+                    }
+                }
+                Ok(())
             }
             _ => Err(malformed()),
         }
     }
     pub fn receive(&mut self, session: &mut Session<G>, plan: &Plan<G>, packet: &[u8]) -> Result {
+        if packet.get(1) == Some(&motion::OWNER) {
+            if !self.motion.receive(&self.replica, self.grant, packet)? {
+                self.obsolete += 1;
+            }
+            return Ok(());
+        }
         if packet.get(1) == Some(&SAMPLE) {
             let (tick, value) = decode::<Sample>(SAMPLE, packet)?;
             if self.replica.revision != value.revision
@@ -300,7 +383,11 @@ impl<G: Multiplayer> Client<G> {
             return Ok(());
         }
         session.state.game.apply(self.id, snapshot.view)?;
-        session.presented(tick);
+        self.arrival = snapshot.arrival;
+        if self.arrival.target != 0 {
+            self.timing.report(Tick(self.arrival.target), self.arrival.margin);
+        }
+        session.tick = tick;
         self.confirmed = Some(tick);
         Ok(())
     }

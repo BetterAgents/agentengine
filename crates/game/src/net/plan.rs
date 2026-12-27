@@ -148,11 +148,14 @@ pub struct Plan<G: Multiplayer> {
     pub(super) kinds: Vec<Prefab>,
     pub(super) requests: Vec<Request<G>>,
     pub(super) events: Vec<Event<G>>,
+    pub(super) rules: Vec<super::motion::Rule<G>>,
+    pub(super) cues: Vec<super::cue::Cue<G>>,
 }
 impl<G: Multiplayer> Plan<G> {
     /// Inspect the schema without starting a connection.
     pub fn of() -> Result<Self> {
-        let mut plan = Self { kinds: Vec::new(), requests: Vec::new(), events: Vec::new() };
+        let mut plan =
+            Self { kinds: Vec::new(), requests: Vec::new(), events: Vec::new(), rules: Vec::new(), cues: Vec::new() };
         G::network(&mut plan);
         let mut names = BTreeSet::new();
         for kind in &plan.kinds {
@@ -171,6 +174,14 @@ impl<G: Multiplayer> Plan<G> {
                 unique(&mut names, name, what)?;
             }
         }
+        let mut cues = BTreeSet::new();
+        for cue in &plan.cues {
+            if !cues.insert(&cue.schema) || cues.len() > u8::MAX as usize {
+                return Err(Fault::new(format!("repeated or excess cue `{}`", cue.schema))
+                    .fix("register up to 255 distinct cue types"));
+            }
+        }
+        plan.check_rules()?;
         Ok(plan)
     }
     pub(super) fn check(&self, session: &crate::session::Session<G>) -> Result {
@@ -264,11 +275,17 @@ impl<G: Multiplayer> Plan<G> {
                 ));
             }
         }
+        for rule in &self.rules {
+            lines.push(format!("predict {} with {} (owner), sample {} for others", rule.marker, rule.name, rule.pose));
+        }
         for request in &self.requests {
             lines.push(format!("request {}", request.schema));
         }
         for event in &self.events {
             lines.push(format!("event {}", event.schema));
+        }
+        for cue in &self.cues {
+            lines.push(format!("predicted cue {}", cue.schema));
         }
         lines.join("\n")
     }

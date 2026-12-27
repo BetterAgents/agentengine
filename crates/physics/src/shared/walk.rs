@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 /// What a character remembers from step to step beside its component.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Walker {
-    ground: Option<ColliderHandle>,
+    pub(super) ground: Option<ColliderHandle>,
     /// Away from the ground.
-    normal: Vector,
+    pub(super) normal: Vector,
     /// The one-way platform that it falls through.
-    through: Option<ColliderHandle>,
+    pub(super) through: Option<ColliderHandle>,
 }
 
 /// The place of something that is closest to a character, and in which direction that is away from it.
