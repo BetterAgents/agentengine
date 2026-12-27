@@ -20,7 +20,8 @@ pub(super) fn absent(id: PeerId) -> Fault {
 
 fn sample<G: Multiplayer>(session: &mut Session<G>, id: PeerId) -> Result<G::Input> {
     session.prepare_input()?;
-    let input = session.state.game.input(id, &session.controls);
+    let input =
+        if session.controls.focused() { session.state.game.input(id, &session.controls) } else { G::Input::default() };
     G::validate(&input)?;
     Ok(input)
 }
@@ -31,6 +32,7 @@ pub(super) struct Player<G: Multiplayer> {
     pub inbox: Inbox<G>,
     projection: Projection,
     changed: bool,
+    pub active: bool,
 }
 
 #[derive(Default)]
@@ -50,7 +52,7 @@ pub(super) struct Authority<G: Multiplayer> {
     pub requests: Requests,
     events: Vec<Emitted>,
     next: PeerId,
-    tick: Tick,
+    pub tick: Tick,
 }
 
 impl<G: Multiplayer> Authority<G> {
@@ -78,6 +80,11 @@ impl<G: Multiplayer> Authority<G> {
         self.next
     }
     pub fn admit(&mut self, id: PeerId, first: Tick) -> Result {
+        self.reserve(id)?;
+        self.activate(id, first)
+    }
+    /// A connection has an identity before the replica has a working copy of the world.
+    pub fn reserve(&mut self, id: PeerId) -> Result {
         if id != self.next || self.players.len() >= PLAYERS || self.next == PeerId::MAX {
             return Err(Fault::new(format!("cannot admit player {id}"))
                 .fix(format!("use a new player number and at most {PLAYERS} active players")));
@@ -85,23 +92,48 @@ impl<G: Multiplayer> Authority<G> {
         self.players.insert(
             id,
             Player {
-                inputs: Inputs::new(id, first),
+                inputs: Inputs::new(id, self.tick.next()),
+                active: false,
                 grant: id,
                 inbox: Inbox::new(),
                 projection: Projection::default(),
                 changed: false,
             },
         );
-        self.joining.push(id);
         self.next += 1;
         Ok(())
+    }
+    pub fn activate(&mut self, id: PeerId, first: Tick) -> Result {
+        let player = self.players.get_mut(&id).ok_or_else(|| absent(id))?;
+        if player.active || first <= self.tick {
+            return Err(malformed());
+        }
+        player.active = true;
+        player.inputs = Inputs::new(player.grant, first);
+        self.joining.push(id);
+        Ok(())
+    }
+    #[cfg(feature = "p2p")]
+    pub fn restart_baseline(&mut self, id: PeerId) -> Result {
+        let player = self.players.get_mut(&id).ok_or_else(|| absent(id))?;
+        if player.active {
+            return Err(malformed());
+        }
+        player.projection = Projection::default();
+        player.changed = false;
+        Ok(())
+    }
+    #[cfg(feature = "p2p")]
+    pub fn dedicated(&mut self) {
+        self.joining.retain(|&id| id != HOST);
+        self.players.get_mut(&HOST).expect("the host stays").active = false;
     }
     pub fn remove(&mut self, id: PeerId) -> Result {
         if id == HOST {
             return Err(Fault::new("the host cannot leave its own room").fix("end the room or remove a guest instead"));
         }
-        if self.players.remove(&id).is_none() {
-            return Err(absent(id));
+        if !self.players.remove(&id).ok_or_else(|| absent(id))?.active {
+            return Ok(());
         }
         if self.joining.contains(&id) {
             self.joining.retain(|p| *p != id);
@@ -111,11 +143,12 @@ impl<G: Multiplayer> Authority<G> {
         Ok(())
     }
     pub fn request(&mut self, id: PeerId, packet: &[u8]) -> Result {
-        self.players.get_mut(&id).ok_or_else(|| absent(id))?.inbox.receive(&self.plan, packet)
+        self.players.get_mut(&id).filter(|p| p.active).ok_or_else(|| absent(id))?.inbox.receive(&self.plan, packet)
     }
     pub fn receive(&mut self, id: PeerId, packet: &[u8]) -> Result {
         self.players
             .get_mut(&id)
+            .filter(|p| p.active)
             .ok_or_else(|| absent(id))?
             .inputs
             .accept_at(self.tick.next(), packet, G::validate)
@@ -123,17 +156,26 @@ impl<G: Multiplayer> Authority<G> {
     }
     pub fn step(&mut self, host: &mut Host<G>) -> Result {
         let tick = host.session.tick.next();
-        let packet = self.local.packet(tick, sample(&mut host.session, HOST)?)?;
-        self.receive(HOST, &packet)?;
+        if self.players[&HOST].active {
+            let packet = self.local.packet(tick, sample(&mut host.session, HOST)?)?;
+            self.receive(HOST, &packet)?;
+        }
+        self.joining.sort_unstable();
         self.leaving.sort_unstable();
         let mut commands: Vec<_> = self.leaving.drain(..).filter_map(G::left).collect();
         commands.extend(self.joining.drain(..).filter_map(G::joined));
         for (&peer, player) in &mut self.players {
+            if !player.active {
+                continue;
+            }
             if let Some(input) = player.inputs.resolve(tick, G::missing)? {
                 commands.push(G::command(peer, input));
             }
         }
         for (&peer, player) in &mut self.players {
+            if !player.active {
+                continue;
+            }
             let game = &host.session.state.game;
             if peer == HOST {
                 player.projection.names = self.objects.visible(game, &self.plan, peer);
@@ -150,7 +192,7 @@ impl<G: Multiplayer> Authority<G> {
             self.requests.receive(&reply[1..])?;
         }
         for peer in self.objects.sync(&host.session.state.game, &self.plan)? {
-            if let Some(player) = self.players.get_mut(&peer) {
+            if let Some(player) = self.players.get_mut(&peer).filter(|p| p.active) {
                 player.grant = player.grant.checked_add(1).ok_or_else(malformed)?;
                 player.inputs = Inputs::new(player.grant, tick.next());
                 player.changed = true;
@@ -185,7 +227,7 @@ impl<G: Multiplayer> Authority<G> {
             }
             out.reliable.push(packet);
         }
-        if !baseline {
+        if !baseline && peer.active {
             out.reliable.append(&mut peer.inbox.replies);
             for cue in &session.effects {
                 if let Some(bytes) = cue.packet(&self.plan, &view.names, session.tick, peer.grant)? {
@@ -197,6 +239,9 @@ impl<G: Multiplayer> Authority<G> {
                     out.reliable.push(bytes);
                 }
             }
+        }
+        if !baseline && !peer.active {
+            return Ok(out);
         }
         out.datagrams.push(snapshot(session, id, view.revision, peer.inputs.stats().arrival)?);
         let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);

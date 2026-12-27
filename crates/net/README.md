@@ -3,7 +3,7 @@
 The wire format, inputs and in-memory link for a game with peers. A game usually uses
 [`agentengine_game::net`](../game/src/net.rs) and [`NetPlay`](../../docs/Multiplayer.md).
 
-- All time comes in as [`Tick`](../core/src/time.rs). The same seed, link settings and sends deliver the same bytes.
+- In the protocol all time comes in as [`Tick`](../core/src/time.rs). The same seed, link settings and sends deliver the same bytes.
 - A peer is the player on the admitted connection. An input packet never says who sent it.
 - A packet carries the input of a tick and up to two preceding inputs. At most one input counts for a player in
   a tick. After a tick is finalized, even a packet that fills a gap is late.
@@ -18,4 +18,11 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
   canonical owner checkpoints. `Timing` adjusts the lead from the host's first arrival for each target.
 - The `world` feature adds fixed-width `Wire` formats for `Transform` and `Transform2`.
 
-`cargo test -p agentengine-net`. The tests need no sockets, graphics card or window.
+- Only the `p2p` feature has a clock or sockets. `peer::Node` runs one worker per room. A connection
+  gives the game a bounded control stream, separate one-way baseline stream and lossy datagrams.
+  Register a private interface or a configured HTTPS relay. An invitation is single-use and expires
+  in at most ten minutes. Never put its text in logs, arguments or the game state.
+
+`cargo test -p agentengine-net` needs no sockets, graphics card or window.
+`cargo test -p agentengine-net --features relay-tests` also runs authenticated loopback peers and
+a temporary local TLS relay. The test roots and the relay server are absent from ordinary peer builds.

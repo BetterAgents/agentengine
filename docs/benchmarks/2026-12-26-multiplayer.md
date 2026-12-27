@@ -77,3 +77,22 @@ interleaved runs against the original executable were 7.343 → 7.497 ms to firs
 to first picture, 0.198 → 0.200 ms per tick between pictures, 10,193 → 10,242 ticks/s without pictures,
 1.176 → 1.150 ms per picture on the processor and 6.496 → 6.218 ms on the graphics card. The benchmark
 compares paired runs and reports noise separately.
+
+## Live transport on loopback
+
+The private TLS relay test on macOS admitted seven guests with direct paths disabled. A further
+connection received a room-full response. Each guest sent 32 bytes at 60 Hz and received 1,000
+bytes at 20 Hz. In 60 ticks the host sent 140,000 application bytes and the guests sent 13,440
+combined. The corresponding increases in QUIC transport send counters were 153,426 and 31,117
+bytes. These counters include acknowledgements and protocol traffic. They exclude the outer
+relay protocol and are sampled over a short interval, so they cannot predict a provider bill.
+
+Reproduce with `cargo test -p agentengine-net --features relay-tests -- --nocapture`. The same
+test exercises a relay-assisted connection that selects a direct path. The local relay and its
+test certificate exist only in the test process. This does not measure real internet reachability.
+
+With the live adapter available behind `p2p`, the ordinary offline `pace` comparison against
+`4208a3e` found no slowdown above 5%. The medians went from 9.410 to 9.573 ms for the first
+answer, 174.8 to 169.5 ms for the first picture, 0.256 to 0.256 ms per tick between pictures,
+8,120 to 8,039 ticks/s without pictures, 1.589 to 1.585 ms per picture on the processor and
+6.036 to 5.925 ms on the graphics card.

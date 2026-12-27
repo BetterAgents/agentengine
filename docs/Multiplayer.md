@@ -127,6 +127,83 @@ net::message! { struct Used { times: u16 } }
   The host steps the join next. `room.leave(peer)?` clears that connection. A leave before the first step
   produces no membership commands. Run `room.check()?` after exercising either case.
 
+## Open a live room
+
+Enable `p2p` on `agentengine-game`. This includes `multiplayer`. Keep the game's normal `Game` and
+`Multiplayer` implementations. Only hosting and joining start network workers. Use `Route::local()`
+for two processes on this machine. Each LAN participant selects their own private interface with
+`Route::Lan(ip)`. Share a fresh invitation privately with each guest.
+
+```no_run
+# #[cfg(feature="p2p")]
+# mod example {
+use agentengine_game::prelude::*;
+use std::time::Duration;
+
+fn host<G: Multiplayer>(share: impl FnOnce(&str) -> Result) -> Result {
+    let room = net::Room::<G>::host(7, net::Route::local())?;
+    let mut send = Some(share);
+    room.headless(|room| {
+        if room.connection.can_invite() && let Some(send) = send.take() {
+            let invitation = room.connection.invite(Duration::from_secs(120))?;
+            send(invitation.text())?;
+        }
+        Ok(true)
+    })
+}
+
+fn guest<G: Multiplayer>(private_text: &str) -> Result<net::Joining<G>> {
+    let pass = net::Invitation::parse(private_text)?;
+    net::Room::<G>::join(net::Route::local(), &pass)
+}
+# }
+```
+
+- For a playing host use `room.window()?`. Use `Multiplayer::local` for menu actions such as copying an
+  invitation, requesting an action and leaving. It runs once per local update, receives the commands
+  from the UI and can call `connection.request(value)?`. The default refuses unregistered UI actions.
+  Keep this handle and the invitation out of the simulation, logs, command line, files and recordings.
+  Each invitation expires in at most ten minutes. `connection.revoke()?` cancels unused invitations.
+- For an unattended authority use `Room::host_in(folder, seed, scene, route, false)` and `headless`.
+  No local pawn is spawned. The host still occupies number 1. The callback can stop the loop by
+  returning `Ok(false)`. In a custom fixed-rate loop call `room.step()?` until it returns false.
+  On the host, `room.record()?` starts a recording and `room.finish()?` returns an ordinary offline replay.
+- While connecting call `joining.poll()?` once per update. When it returns `Some(room)`, use that room.
+  Dropping a pending join cancels it. The guest never starts its own authoritative game. The host
+  supplies the seed and assigns a new player number on every admission, including after a disconnect.
+  Use `Room::join_in` to specify the matching game folder and starting scene.
+- `connection.local()`, `roster()`, `change()`, `is_mine(world, entity)`, `id(entity)` and
+  `entity(number)` work without reading the wire. On a guest use `stats(net::HOST)?`, on a host
+  `stats(guest)?`. The counters separate application bytes from QUIC transport bytes. The latter
+  exclude external relay framing. Use `connection.leave()` to stop, or `room.close()` to wait
+  for the worker to shut down outside the tick. Host loss ends the match.
+- For internet play configure `Route::Internet { relay, relay_only }` with the same HTTPS relay on
+  both machines. **Direct connections expose peer addresses to one another.** Choose `relay_only: true`
+  to disable direct candidates on both ends. The relay operator can still see its clients. The
+  invitation carries a fingerprint of the configured route and cannot choose another provider.
+  There is no default public relay, discovery service or port mapping. A relay outage leaves local
+  play available. Arrange a managed or self-hosted relay before distributing an internet game.
+
+### What must match
+
+Use `Multiplayer::PROTOCOL` to version incompatible changes. Change `Multiplayer::RULES` when a
+movement function, permission check or other simulation rule changes. The engine also compares game
+name, tick rate, scene, registered wire schemas, movement settings, table contents and the names and
+content hashes of cooked assets. That includes models, collision data, animation and cosmetic files.
+The development build cooks into `.x/assets` for this check. The player build reads the pack.
+Bindings and player progress are local. A custom `Reload` table must provide `source()` for player builds.
+
+[The live adapter](../crates/net/src/peer.rs) authenticates the expected host before sending a
+single-use capability. A reserved player receives a bounded baseline on its own stream. The host
+queues at most 128 changes or 128 KiB during loading, then replaces a stale baseline at most twice.
+Only an acknowledgement for the latest baseline activates the player. The host drains at most
+32 requests and 32 input datagrams per guest per tick. A stalled connection times out after ten
+seconds. Malformed traffic ends that connection. The same host still runs the other players.
+
+`cargo test -p agentengine-game --features p2p --lib net::` exercises real processes and the simulated
+room. `cargo test -p agentengine-net --features relay-tests` starts a temporary TLS relay on loopback.
+The latter test checks relay-only privacy and a direct path after relay-assisted connection.
+
 ## Design and next steps
 
 See [movement prediction](Prediction.md) for the working motor API, tick algorithm and physics tests.
@@ -240,7 +317,7 @@ developer socket and `--ticks` can sprint.
 The [Godot ENet example][godot] explains how to forward a UDP port through a home router. For an agent
 making an internet game, reachability should be part of the provider. The game just hands out an invitation.
 
-Try [iroh][iroh] first. It provides authenticated peer connections, ordered QUIC streams, unreliable
+The optional adapter uses [iroh][iroh]. It provides authenticated peer connections, ordered QUIC streams, unreliable
 [datagrams][datagrams], relay-assisted connection establishment and direct path discovery. It can start
 relayed, upgrade to a direct path and stay relayed if UDP cannot get through. Keep the game protocol
 independent of those choices. Show the selected route, RTT and route changes in diagnostics.
@@ -376,7 +453,7 @@ distance, interpolation underruns and resyncs in `net stats`.
 [`--export`](../crates/game/src/export.rs) builds with `--no-default-features --features packaged`. The
 [template](../crates/cli/templates/common/Cargo.toml.template) should enable `p2p` on the game dependency
 for a networked game, independently of `agent`. Test offline, online, packaged offline and packaged online.
-Update the socket promise in the README when this ships. An offline build has no listener. An online build
+An offline build has no listener. An online build
 opens a gameplay endpoint only on explicit host or join and never exposes the developer protocol to players.
 
 [godot]: https://docs.godotengine.org/en/stable/tutorials/networking/high_level_multiplayer.html

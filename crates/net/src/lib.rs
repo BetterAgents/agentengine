@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 mod input;
 mod link;
+#[cfg(feature = "p2p")]
+pub mod peer;
 pub mod predict;
 mod space;
 pub mod stream;

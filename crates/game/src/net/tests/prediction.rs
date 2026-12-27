@@ -363,3 +363,35 @@ fn late_inputs_on_a_new_route_increase_the_lead_without_repeated_edges() -> Resu
     assert_eq!(room.peer(2)?.game().cues, 1);
     room.check()
 }
+
+#[cfg(feature = "p2p")]
+#[test]
+fn a_real_guest_moves_before_the_next_host_tick_and_confirms_one_jump() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut host = Room::<Track>::host_in(dir.path(), 8, None, Route::local(), true)?;
+    let mut guest = super::live::pair(&mut host, dir.path())?;
+    let pose = |room: &Room<Track>| {
+        let game = room.game();
+        let e = game.world.all::<Pawn>().next().unwrap().0;
+        let motor = game.world.get::<Motor>(e).unwrap();
+        (motor.x, motor.jumps)
+    };
+    guest.key("right", true)?;
+    guest.key("space", true)?;
+    guest.step()?;
+    assert_eq!(pose(&guest), (1, 1));
+    assert_eq!(guest.game().cues, 1);
+    assert_eq!(pose(&host), (0, 0));
+    guest.key("right", false)?;
+    guest.key("space", false)?;
+    super::live::wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((pose(&host) == (1, 1) && guest.connection.stats(HOST)?.prediction.confirmed.is_some_and(|t| t.0 >= 9))
+            .then_some(()))
+    })?;
+    assert_eq!(pose(&guest), pose(&host));
+    assert_eq!(guest.game().steps, 0);
+    assert_eq!(guest.game().cues, 1);
+    Ok(())
+}
