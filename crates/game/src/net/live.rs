@@ -120,6 +120,8 @@ impl<G: Multiplayer> Connection<G> {
     pub fn change(&mut self) -> Option<Change> {
         self.events.0.pop_front()
     }
+    /// False while the host is opening or its configured relay is unavailable.
+    /// A direct connection can stay open even when new invitations are paused.
     pub fn can_invite(&self) -> bool {
         self.is_host() && self.node.ready() && !self.leaving
     }

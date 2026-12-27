@@ -78,6 +78,8 @@ pub fn draw(ui: &mut Ui, room: &Lobby) -> Option<Action> {
         if let Some(ms) = room.latency_ms {
             let path = if room.relayed { "Relay" } else { "Direct" };
             ui.caption(format!("{path}   ·   {ms} ms"));
+        } else if room.stage == Stage::Hosting && !room.can_invite && room.players.len() < PLAYERS {
+            ui.max_width(320).caption("Waiting for the network before inviting players.");
         } else if !room.notice.is_empty() {
             ui.max_width(320).caption(&room.notice);
         }

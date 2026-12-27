@@ -121,7 +121,7 @@ are different games, measured while developing the starters, before the final me
 | Ordinary 3D | 92.40 s | 1.54 s | 62,679,976 |
 | Multiplayer 3D | 121.75 s | 2.55 s | 71,255,352 |
 
-On fresh games with the final pieces, `cargo run --locked -- --export dist` produced the following
+On fresh games at `cd09019`, `cargo run --locked -- --export dist` produced the following
 Mac applications. Each ran for 120 ticks with `--headless --ticks 120` and refused `--net-test`.
 
 | Generated game | Packaged executable, bytes | Asset pack, bytes |
@@ -161,7 +161,35 @@ all 3,720 ticks in each game. Both reported 16 late inputs, 78 substitutions, 54
 underruns, one resync and six corrections for guest 2. The largest error was 0.6 metres and the deepest
 replay eight ticks. The traces were 4,971,887 bytes in 3D and 4,886,556 bytes in 2D.
 
-The final offline `pace` comparison with `4208a3e` passed the 5% threshold. Medians were 9.338 → 9.443 ms
+The offline `pace` comparison with `4208a3e` passed the 5% threshold. Medians were 9.338 → 9.443 ms
 to first answer, 192.9 → 201.3 ms to first picture, 0.251 → 0.255 ms per tick between pictures, 8,282 →
 8,403 ticks/s without pictures, 1.504 → 1.531 ms per picture on the processor and 5.887 → 5.995 ms
 on the graphics card.
+
+## Route changes and full rooms
+
+The [private relay test](../../crates/net/src/peer/tests.rs) also stops the local TLS service after
+two endpoints have switched to a direct path. The host must stop issuing invitations, continue exchanging
+data with its guest, then issue a working invitation when the relay comes back. The next guest allows
+direct paths but has its UDP transports disabled in the test. That connection sends a baseline,
+control and datagrams via the relay. The original one remains direct and exchanges control messages.
+The check passed ten consecutive runs in isolation. A real firewall can behave differently.
+
+For each starter, two processes on this Mac selected the same active private address from
+`Route::lan_addresses()` and used `Route::Lan`. Both reported one point and the guest reported
+a direct path with zero corrections. This checks the interface and the bind on one computer.
+A pair of machines behind separate routers still needs testing.
+
+Each starter ran four times with one host process and seven guest processes on loopback, using
+the packaged features, exported assets and test entry points. The first seven guests waited for a
+full roster and their own motors, then held right for 66 local updates. Player 3 left after 115
+updates. A fresh invitation admitted player 9, who saw the existing score and moved for five updates.
+All 64 guests, including the eight late joiners, moved on the first input sample, observed one
+confirmed point and reported zero corrections. Each host recorded exactly one arrival and departure
+per guest. Offline replay matched all 1,510 ticks across the eight sessions (187–190 per recording).
+Real-time join order and tick counts can vary.
+
+With route recovery enabled on top of `fb90412`, `pace` passed the 5% threshold against `4208a3e`.
+Medians were 6.568 → 6.535 ms to first answer, 104.4 → 104.6 ms to first picture, 0.168 → 0.167 ms
+per tick between pictures, 11,183 → 11,088 ticks/s without pictures, 0.911 → 0.920 ms per picture on
+the processor and 7.089 → 7.119 ms on the graphics card.

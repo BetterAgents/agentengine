@@ -5,6 +5,7 @@ use crate::net::{Lobby, LobbyAction as Action, LobbyStage as Stage};
 use agentengine_core::{Fault, Result};
 use agentengine_net::peer::Path;
 use agentengine_ui::Ui;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 #[cfg(all(test, not(feature = "packaged")))]
@@ -36,15 +37,15 @@ pub fn lobby<G: Multiplayer>(relay: Option<&str>, draw: Draw) {
             {
                 return crate::run::play_window(host, args, None);
             }
-            let mut driver = Driver::new(&mut host, args, routes(relay), draw);
-            crate::run::play_window(host, args, Some(Box::new(move |host| driver.tick(host, &mut Clipboard))))
+            let mut driver = Driver::new(&mut host, args, relay, draw);
+            crate::run::play_window(host, args, Some(Box::new(move |host| driver.tick(host, &mut Desktop))))
         },
     );
 }
 
-fn routes(relay: Option<&str>) -> Vec<(String, Route)> {
+fn routes(relay: Option<&str>, addresses: Vec<IpAddr>) -> Vec<(String, Route)> {
     let mut routes = vec![("This computer".into(), Route::local())];
-    for ip in Route::lan_addresses() {
+    for ip in addresses {
         routes.push((format!("LAN {ip}"), Route::Lan(ip)));
     }
     if let Some(relay) = relay.filter(|r| !r.is_empty()) {
@@ -74,12 +75,16 @@ impl Page {
 }
 
 trait Exchange {
+    fn addresses(&mut self) -> Vec<IpAddr>;
     fn paste(&mut self) -> Result<Invitation>;
     fn copy(&mut self, pass: &Invitation) -> Result;
 }
 
-struct Clipboard;
-impl Exchange for Clipboard {
+struct Desktop;
+impl Exchange for Desktop {
+    fn addresses(&mut self) -> Vec<IpAddr> {
+        Route::lan_addresses()
+    }
     fn paste(&mut self) -> Result<Invitation> {
         let text = agentengine_platform::Clipboard::new()?.text()?;
         Invitation::parse(&text)
@@ -98,6 +103,7 @@ enum Mode<G: Multiplayer> {
 
 struct Driver<G: Multiplayer> {
     mode: Mode<G>,
+    relay: Option<String>,
     choices: Vec<(String, Route)>,
     route: usize,
     folder: PathBuf,
@@ -105,10 +111,19 @@ struct Driver<G: Multiplayer> {
     seed: u64,
 }
 impl<G: Multiplayer> Driver<G> {
-    fn new(host: &mut Host<G>, args: &Args, choices: Vec<(String, Route)>, draw: Draw) -> Self {
-        let info = Lobby { route: choices[0].0.clone(), other_routes: choices.len() > 1, ..Lobby::default() };
+    fn new(host: &mut Host<G>, args: &Args, relay: Option<&str>, draw: Draw) -> Self {
+        let choices = routes(None, Vec::new());
+        let info = Lobby { route: choices[0].0.clone(), other_routes: true, ..Lobby::default() };
         host.menu.lobby = Some(Page { draw, info, action: None });
-        Self { mode: Mode::Menu, choices, route: 0, folder: args.folder(), scene: args.scene.clone(), seed: args.seed }
+        Self {
+            mode: Mode::Menu,
+            relay: relay.map(str::to_owned),
+            choices,
+            route: 0,
+            folder: args.folder(),
+            scene: args.scene.clone(),
+            seed: args.seed,
+        }
     }
     fn tick(&mut self, host: &mut Host<G>, exchange: &mut impl Exchange) -> Result {
         let mut page = host.menu.lobby.take().expect("one local menu per window");
@@ -149,6 +164,16 @@ impl<G: Multiplayer> Driver<G> {
             (_, Action::Quit) => host.session.quit = true,
             (_, Action::Leave) => self.leave(host)?,
             (Mode::Menu, Action::NextRoute) => {
+                // Read interfaces only on a request to leave "This computer". A player
+                // can connect to Wi-Fi after opening the menu and try again.
+                if self.route == 0 {
+                    self.choices = routes(self.relay.as_deref(), exchange.addresses());
+                    if self.choices.len() == 1 {
+                        return Err(Fault::new("only this computer is available").fix(
+                            "connect to a private network and try again, or build the game with an internet relay",
+                        ));
+                    }
+                }
                 self.route = (self.route + 1) % self.choices.len();
                 info.route.clone_from(&self.choices[self.route].0);
                 info.shares_address = matches!(self.choices[self.route].1, Route::Internet { relay_only: false, .. });

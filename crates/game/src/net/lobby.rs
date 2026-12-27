@@ -17,6 +17,7 @@ pub struct Lobby {
     pub stage: LobbyStage,
     /// The local address or connection policy chosen at this machine.
     pub route: String,
+    /// The menu can look for another route, including a network that just appeared.
     pub other_routes: bool,
     /// An internet connection with direct paths can disclose the local address to the other peer.
     pub shares_address: bool,

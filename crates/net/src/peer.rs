@@ -2,6 +2,7 @@
 //! authenticated pipes at tick boundaries. Neither a clock nor an endpoint enters game state.
 mod invite;
 mod pipe;
+mod worker;
 pub use invite::Invitation;
 pub use pipe::{Path, Pipe, RouteStats};
 
@@ -13,10 +14,8 @@ use iroh::{
     endpoint::{Builder, presets},
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::time::timeout;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
 
 const PROTOCOL: &[u8] = b"agentengine/play/1";
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -142,7 +141,6 @@ fn rejected(code: u8) -> Fault {
 }
 
 enum Notice {
-    Bound(EndpointId, String),
     Connected(Box<Pipe>),
     Failed(Fault),
 }
@@ -150,7 +148,7 @@ enum Notice {
 pub struct Node {
     notices: mpsc::Receiver<Notice>,
     book: Option<Book>,
-    bound: Option<(EndpointId, String)>,
+    address: watch::Receiver<Option<(EndpointId, String)>>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -182,103 +180,30 @@ impl Node {
             .datagram_send_buffer_size(16 * crate::DATAGRAM)
             .build();
         let builder = configure(route.builder()?.transport_config(transport));
-        let book = target.is_none().then(Book::new).transpose()?;
-        let tickets = book.clone();
+        let (role, book) = if let Some((address, proof)) = target {
+            (worker::Role::Guest(address, proof), None)
+        } else {
+            let book = Book::new()?;
+            (worker::Role::Host(book.clone()), Some(book))
+        };
         let (send, notices) = mpsc::channel(16);
+        let (publish, address) = watch::channel(None);
         let (stop, stopped) = oneshot::channel();
-        let thread=std::thread::Builder::new().name("multiplayer".into()).spawn(move||{
-            let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build();
-            let Ok(runtime)=runtime else{let _=send.try_send(Notice::Failed(problem("cannot start the multiplayer runtime")));return;};
-            let result=runtime.block_on(async{
-                let bind=async{
-                    let endpoint=builder.bind().await.map_err(|_|problem("cannot open the multiplayer endpoint"))?;
-                    if matches!(route,Route::Internet{..}){endpoint.online().await;}
-                    Ok::<_,Fault>(endpoint)
-                };
-                tokio::pin!(stopped);
-                let endpoint=tokio::select!{
-                    _=&mut stopped=>return Ok(()),
-                    result=timeout(HANDSHAKE,bind)=>result.map_err(|_|problem("the configured relay did not become available"))??,
-                };
-                let run=async{
-                    if let Some((address,proof))=target{
-                        let dial=async{
-                            let host=address.id;
-                            let conn=endpoint.connect(address,PROTOCOL).await.map_err(|_|problem("the host is unreachable"))?;
-                            if conn.remote_id()!=host{return Err(bad());}
-                            let (mut write,mut read)=conn.open_bi().await.map_err(|_|pipe::gone())?;
-                            let mut hello=proof.to_vec();
-                            identity.write(&mut hello)?;
-                            pipe::write(&mut write,&hello).await?;
-                            let answer=pipe::read(&mut read,1).await?;
-                            if answer[0]!=0{return Err(rejected(answer[0]));}
-                            Ok(Pipe::open(conn,write,read,false))
-                        };
-                        let pipe=timeout(HANDSHAKE,dial).await.map_err(|_|problem("the host did not answer in time"))??;
-                        send.try_send(Notice::Connected(Box::new(pipe))).map_err(|_|pipe::gone())?;
-                        std::future::pending::<()>().await;
-                    }else{
-                        let hint=match &route{
-                            Route::Lan(ip)=>{
-                                let address=endpoint.addr().ip_addrs().copied().find(|a|a.ip()==*ip)
-                                    .ok_or_else(||problem("the LAN interface has no reachable address"))?;
-                                format!("lan:{address}")
-                            }
-                            Route::Internet{..}=>route.hint()?,
-                        };
-                        send.try_send(Notice::Bound(endpoint.id(),hint)).map_err(|_|pipe::gone())?;
-                        let slots=Arc::new(Semaphore::new(16));
-                        let members=Arc::new(Semaphore::new(crate::PLAYERS-1));
-                        let book=tickets.ok_or_else(bad)?;
-                        while let Some(incoming)=endpoint.accept().await{
-                            let Ok(slot)=slots.clone().try_acquire_owned()else{incoming.refuse();continue};
-                            let (book,deliver,members)=(book.clone(),send.clone(),members.clone());
-                            tokio::spawn(async move{
-                                let _slot=slot;
-                                let handshake=async{
-                                    let conn=incoming.await.map_err(|_|pipe::gone())?;
-                                    let (mut write,mut read)=conn.accept_bi().await.map_err(|_|pipe::gone())?;
-                                    let hello=pipe::read(&mut read,256).await?;
-                                    let mut bytes=hello.as_slice();
-                                    let proof=crate::take(&mut bytes,48)?;
-                                    let other=Identity::read(&mut bytes)?;
-                                    if !bytes.is_empty(){return Err(malformed());}
-                                    let member=members.try_acquire_owned();
-                                    let code=if !book.take(proof,Instant::now()){1}
-                                        else if member.is_err(){9}else{identity.compare(&other)};
-                                    pipe::write(&mut write,&[code]).await?;
-                                    if code!=0{
-                                        let _=write.finish();
-                                        let _=write.stopped().await;
-                                        return Ok(());
-                                    }
-                                    let mut pipe=Pipe::open(conn,write,read,true);
-                                    pipe.member=member.ok();
-                                    deliver.try_send(Notice::Connected(Box::new(pipe))).map_err(|_|pipe::gone())
-                                };
-                                let _=timeout(HANDSHAKE,handshake).await;
-                            });
-                        }
-                    }
-                    Ok(())
-                };
-                let result=tokio::select!{_=&mut stopped=>Ok(()),result=run=>result};
-                let _=timeout(Duration::from_secs(2),endpoint.close()).await;
-                result
-            });
-            if let Err(fault)=result{let _=send.try_send(Notice::Failed(fault));}
-        }).map_err(|_|problem("cannot start the multiplayer thread"))?;
-        Ok(Self { notices, book, bound: None, stop: Some(stop), thread: Some(thread) })
+        let worker = worker::Worker { route, identity, send, publish };
+        let thread = worker.spawn(builder, role, stopped)?;
+        Ok(Self { notices, book, address, stop: Some(stop), thread: Some(thread) })
     }
+    /// The host has an address for new guests. An internet host also needs its relay,
+    /// even when all existing guests have direct paths.
     pub fn ready(&self) -> bool {
-        self.bound.is_some()
+        self.address.borrow().is_some() && !self.notices.is_closed()
     }
     pub fn invite(&self, ttl: Duration) -> Result<Invitation> {
-        let (host, hint) = self
-            .bound
-            .as_ref()
-            .ok_or_else(|| Fault::new("the host is still opening").fix("poll the endpoint until it is ready"))?;
-        self.book.as_ref().ok_or_else(bad)?.issue(*host, hint, ttl)
+        let (host, hint) = self.address.borrow().clone().filter(|_| !self.notices.is_closed()).ok_or_else(|| {
+            Fault::new("the host is waiting for its network route")
+                .fix("wait for the local address or configured relay to become available and try again")
+        })?;
+        self.book.as_ref().ok_or_else(bad)?.issue(host, &hint, ttl)
     }
     pub fn revoke(&self) {
         if let Some(book) = &self.book {
@@ -286,14 +211,11 @@ impl Node {
         }
     }
     pub fn poll(&mut self) -> Result<Option<Pipe>> {
-        loop {
-            match self.notices.try_recv() {
-                Ok(Notice::Bound(host, hint)) => self.bound = Some((host, hint)),
-                Ok(Notice::Connected(pipe)) => return Ok(Some(*pipe)),
-                Ok(Notice::Failed(fault)) => return Err(fault),
-                Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
-                Err(mpsc::error::TryRecvError::Disconnected) => return Err(pipe::gone()),
-            }
+        match self.notices.try_recv() {
+            Ok(Notice::Connected(pipe)) => Ok(Some(*pipe)),
+            Ok(Notice::Failed(fault)) => Err(fault),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(pipe::gone()),
         }
     }
     /// Wait for this endpoint's shutdown only when leaving the room, outside the game tick.
