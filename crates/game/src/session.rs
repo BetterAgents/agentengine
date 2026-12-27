@@ -57,7 +57,7 @@ pub struct State<G: Game> {
     pub(crate) base: Base,
     /// What the game keeps for the player. It is not in the hash, but a step can depend on it, so it goes along.
     pub(crate) kept: Kept,
-    order: Order,
+    pub(crate) order: Order,
     /// Somebody wants to know what is refused.
     heeds: bool,
 }
@@ -69,6 +69,13 @@ pub(crate) fn reader(types: &Arc<Types>) -> Reader {
 impl<G: Game> State<G> {
     pub(crate) fn new(game: G, base: Base, kept: Kept) -> Self {
         Self { game, told: Told::default(), ran: Ran::default(), base, kept, order: Order::default(), heeds: false }
+    }
+    /// The same state for somebody else, with the fields that no save has. [`Session::copy`] leaves those out.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn beside(&self) -> Self {
+        let mut base = self.base.clone();
+        base.library = base.library.for_copy();
+        Self { ran: self.ran, ..Self::new(self.game.clone(), base, self.kept.clone()) }
     }
 }
 
@@ -93,6 +100,10 @@ impl<G: Game> Simulation for State<G> {
             }
             _ => Vec::new(),
         };
+        #[cfg(not(feature = "packaged"))]
+        if let Some(sight) = &mut self.order.sight {
+            sight.begin(tick, commands);
+        }
         self.game.step(&mut Step {
             commands,
             tick,
@@ -104,6 +115,10 @@ impl<G: Game> Simulation for State<G> {
             kept: &mut self.kept,
             order: &mut self.order,
         });
+        #[cfg(not(feature = "packaged"))]
+        if let Some(sight) = &mut self.order.sight {
+            sight.end(&self.game);
+        }
         self.order.look(&mut self.told.warnings);
         self.ran.add(self.told.ran);
         hints::look(&mut self.game, self.ran, tick.0, library, &mut self.told.warnings);
@@ -698,10 +713,10 @@ impl<G: Game> Session<G> {
         {
             script.differs = true;
             let agreed = at.checked_sub(1).map_or(0, |at| hashes[at].0.0);
-            self.fault(
-                &Fault::new(format!("the recording had another state here; they were the same at tick {agreed}"))
-                    .fix("the game has changed since, or its step uses something that is not in its state"),
-            );
+            let cause = format!("the recording had another state here; they were the same at tick {agreed}");
+            let fix = "`agentengine replay FILE` tells whether the game has changed since, or its step uses something \
+                       that is not in its state";
+            self.fault(&Fault::new(cause).fix(fix));
         }
         if self.script.as_ref().is_some_and(|script| script.replay.until <= self.tick) {
             self.script = None;

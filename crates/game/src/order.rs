@@ -1,6 +1,7 @@
 //! Which systems a tick has called, in which order, and what they say about it. The order is the one that is written in
 //! the step of the game. Nothing here changes it: this only compares.
 use agentengine_core::Fault;
+use agentengine_world::World;
 use std::panic::Location;
 
 /// A system that has begun, see [`Step::system`](crate::Step::system).
@@ -38,12 +39,20 @@ pub(crate) struct Order {
     calls: Vec<Call>,
     /// Those of the tick before. What was in order there still is.
     known: Vec<Call>,
+    /// Somebody wants to know what each system finds.
+    #[cfg(not(feature = "packaged"))]
+    pub sight: Option<crate::blame::Sight>,
 }
 
 impl Order {
-    pub fn call(&mut self, name: &'static str, at: &'static Location<'static>) -> System<'_> {
+    pub fn call(&mut self, name: &'static str, at: &'static Location<'static>, world: &World) -> System<'_> {
         if cfg!(feature = "packaged") {
+            _ = world;
             return System(None);
+        }
+        #[cfg(not(feature = "packaged"))]
+        if let Some(sight) = &mut self.sight {
+            sight.system(name, at, world);
         }
         self.calls.push(Call { name, at, before: &[], after: &[] });
         System(self.calls.last_mut())

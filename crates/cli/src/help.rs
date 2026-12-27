@@ -215,7 +215,9 @@ inspect [--view NAME | --frame NAME ..] [--at X,Y]
     ("replay", "\
 replay FILE
   Builds the game, plays the recording in it and compares the hashes: exit code 0 when all agree, or 1 and
-  the first tick that differs. So it tells whether a change of the code changed the behaviour."),
+  the first tick that differs. So it tells whether a change of the code changed the behaviour. When they do not
+  agree, the game plays it twice more: if these two part, something outside of the state decides, and the tick, the
+  system and the values are told."),
     ("compare", "\
 compare A B [--out FILE.png]
   Two recordings: the first tick whose hashes differ. Two PNG pictures: how many pixels differ, by how much

@@ -1,5 +1,6 @@
 use super::room::{Authority, Client, absent, snapshot};
 use super::{Conditions, HOST, InputStats, Multiplayer, PLAYERS, PeerId, Traffic};
+use crate::blame;
 use crate::session::Session;
 use crate::{Play, Settings, Start, State};
 use agentengine_core::{Fault, Result, Tick};
@@ -251,7 +252,12 @@ impl<G: Multiplayer> NetPlay<G> {
             return Err(Fault::new("the host recording ended before the room stopped").fix("record a shorter session"));
         }
         if let Some(diff) = agentengine_sim::check::<State<G>>(&replay)?.difference {
-            return Err(Fault::new(format!("host replay differs at tick {}", diff.tick.0))
+            let cause = format!("host replay differs at tick {}", diff.tick.0);
+            if let Ok(Some(blame)) = blame::twice::<G>(&replay, diff.tick) {
+                let cause = format!("{cause}. Two more runs part {blame}");
+                return Err(Fault::new(cause).fix(blame.fix(blame::HIDDEN)));
+            }
+            return Err(Fault::new(cause)
                 .fix("check for state changed outside Game::step, unsaved fields or non-deterministic commands"));
         }
         Ok(())

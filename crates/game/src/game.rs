@@ -526,11 +526,12 @@ impl<C> Step<'_, C> {
     /// systems of the same tick are compared, so a pause or a system that a game does not have is fine.
     /// [`physics`](Self::physics) and [`navigate`](Self::navigate) say their names themselves, and so do `physics2` and
     /// `navigate2`. With `#[track_caller]` on the function the log names the line in which the game calls it.
+    ///
+    /// When the same commands do not give the same state twice, `play.check()`, `agentengine test` and the playtest say
+    /// after which of these names it began, with the values that differ.
     #[track_caller]
     pub fn system(&mut self, world: &World, name: &'static str) -> System<'_> {
-        // Every system has it at hand. It is asked for so that somebody can look at what a system has found.
-        let _ = world;
-        self.order.call(name, Location::caller())
+        self.order.call(name, Location::caller(), world)
     }
 
     /// Make an entity from `assets/prefabs/<prefab>.toml`, for example

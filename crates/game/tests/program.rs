@@ -3,6 +3,7 @@ use agentengine_game::{Play, canvas::Image, prelude::*};
 use agentengine_remote::{Client, entries};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Counts, and breaks when it is told to.
@@ -43,6 +44,10 @@ impl Game for Trap {
                 Command::Break => self.armed = true,
                 Command::Save => step.save_with("one", json!({})),
             }
+        }
+        if std::env::var_os("HIDDEN").is_some() {
+            static STEPS: AtomicU32 = AtomicU32::new(1);
+            self.count += STEPS.fetch_add(1, Relaxed);
         }
         self.count += 1;
         assert!(!self.armed || self.count < 5, "the trap has closed");
@@ -278,6 +283,22 @@ fn a_recording_is_played_again_in_the_game_of_now(root: &Path) {
     let output = play(&old, false);
     assert!(output.status.success() && result(&output)["same"] == true, "{}", result(&output));
     assert!(!Path::new(&new).exists());
+    // Two runs tell whether the game has changed, or does not even do the same as itself.
+    let told = |key: &str| {
+        let output = game(root, &["--headless", "--replay", &old]).env(key, "1").output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        result(&output)
+    };
+    let changed = told("TWICE");
+    assert_eq!(
+        (&changed["same_twice"], &changed["differs_at"], &changed["parts"]),
+        (&json!(true), &json!(60), &Value::Null)
+    );
+    assert!(changed["fix"].as_str().unwrap().contains("has changed since the recording"), "{changed}");
+    let hidden = told("HIDDEN");
+    assert_eq!((&hidden["same_twice"], &hidden["differs_at"]), (&json!(false), &json!(60)));
+    assert!(hidden["parts"].as_str().unwrap().starts_with("at tick 1: `count` is "), "{hidden}");
+    assert!(hidden["fix"].as_str().unwrap().contains("a static, a clock"), "{hidden}");
     // The game has changed, and this is what it does now.
     let output = play(&old, true);
     let answer = result(&output);

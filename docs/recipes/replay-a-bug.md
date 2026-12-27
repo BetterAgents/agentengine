@@ -40,5 +40,14 @@ else than then, and `agentengine record --again` accepts a change that you wante
 place in the code and the last commands.
 
 When two runs differ although nothing changed, something outside of the state decided: a clock, a `HashMap` that is
-walked through, a `static`, `f32::sin`. `agentengine test` finds the tick, and `agentengine compare a.replay b.replay`
-two runs.
+walked through, a `static`, `f32::sin`. `agentengine test`, `agentengine replay` and `play.check()` then play it twice
+more and tell where the two part:
+
+```text
+at tick 71, after `shoot` (src/state.rs:173) began and before `fight` (src/state.rs:174):
+`world/player/health/now` is 41.5 and 41.75
+```
+
+The names are those that the systems say with `step.system(world, "shoot")`. If the two are the same, the game, its
+files or the engine has changed since the recording. `agentengine compare a.replay b.replay` finds the first tick in
+which two recordings differ.
