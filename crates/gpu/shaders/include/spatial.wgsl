@@ -101,6 +101,16 @@ fn load_instance(instance: u32) {
     }
 }
 
+// A mesh without tangents gets one for all its points, and where that lies along the normal nothing is across both. The
+// binormal is zero there: to normalize zero gives no number on Direct3D, and `apply_normal_map` would pass it on to the
+// normal even without a map.
+fn unit_or_zero(side: vec3f) -> vec3f {
+    if dot(side, side) > 0.0 {
+        return normalize(side);
+    }
+    return vec3f(0.0);
+}
+
 fn load_vertex(in: VertexIn) {
     load_instance(in.instance);
     VERTEX = in.position;
@@ -108,7 +118,7 @@ fn load_vertex(in: VertexIn) {
     // The sign of the second coordinate carries the side of the binormal.
     let tangent = in.tangent * 2.0 - 1.0;
     TANGENT = from_octahedron(vec2f(tangent.x, abs(tangent.y) * 2.0 - 1.0));
-    BINORMAL = normalize(cross(NORMAL, TANGENT) * sign(tangent.y));
+    BINORMAL = unit_or_zero(cross(NORMAL, TANGENT) * sign(tangent.y));
     UV = in.uv;
     UV2 = in.uv2;
     COLOR *= in.color;
@@ -121,7 +131,7 @@ fn place_vertex() {
     VERTEX = (MODELVIEW_MATRIX * vec4f(VERTEX, 1.0)).xyz;
     NORMAL = normalize(NORMAL_TO_VIEW * NORMAL);
     TANGENT = normalize(NORMAL_TO_VIEW * TANGENT);
-    BINORMAL = normalize(NORMAL_TO_VIEW * BINORMAL);
+    BINORMAL = unit_or_zero(NORMAL_TO_VIEW * BINORMAL);
 }
 
 fn clip_position() -> vec4f {
