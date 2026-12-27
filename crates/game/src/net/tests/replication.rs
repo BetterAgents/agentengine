@@ -164,6 +164,45 @@ fn game() -> Result<(tempfile::TempDir, Play<Board>)> {
     Ok((folder, game))
 }
 
+#[cfg(feature = "p2p")]
+#[test]
+fn private_components_and_requests_use_the_same_live_protocol() -> Result {
+    let (folder, _) = game()?;
+    let mut host = Room::<Board>::host_in(folder.path(), 8, None, Route::local(), true)?;
+    let mut guest = super::live::pair(&mut host, folder.path())?;
+    super::live::wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok(guest.game().token(2))
+    })?;
+    let first = guest.game().token(1).unwrap();
+    let second = guest.game().token(2).unwrap();
+    assert!(guest.game().world.get::<Private>(first).is_none());
+    assert!(guest.connection.is_mine(&guest.game().world, second));
+    assert_eq!(guest.game().world.get::<Private>(second).unwrap().code, SECRET + 2);
+    let target = guest.connection.id(second).unwrap();
+    let other = guest.connection.id(first).unwrap();
+    assert_eq!(host.connection.entity(target), host.game().token(2));
+    let yes = guest.connection.request(Use { target })?;
+    let no = guest.connection.request(Use { target: other })?;
+    super::live::wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((!guest.game().flashes.is_empty()).then_some(()))
+    })?;
+    assert_eq!(guest.connection.receipt(yes), Some(Receipt::Admitted));
+    assert_eq!(guest.connection.receipt(no), Some(Receipt::Refused));
+    assert_eq!(guest.game().flashes.len(), 1);
+    assert_eq!(guest.game().world.get::<Count>(second).unwrap().n, 1);
+    guest.close();
+    super::live::wait(|| {
+        host.step()?;
+        Ok(host.game().token(2).is_none().then_some(()))
+    })?;
+    assert_eq!(host.game().leaves, [2]);
+    Ok(())
+}
+
 #[test]
 fn join_gets_current_fields_and_local_handles_but_no_old_events() -> Result {
     let (_folder, host) = game()?;
@@ -376,4 +415,64 @@ fn requests_are_bounded_and_failures_do_not_spend_a_sequence_number() -> Result 
     assert_eq!(room.receipt(2, 129), Some(Receipt::Admitted));
     assert_eq!(room.receipt(2, 1), None);
     room.check()
+}
+
+#[cfg(feature = "p2p")]
+#[test]
+fn a_slow_join_restarts_from_a_recent_baseline_without_an_early_pawn() -> Result {
+    let (folder, _) = game()?;
+    let mut host = Room::<Board>::host_in(folder.path(), 8, None, Route::local(), true)?;
+    let invitation = super::live::ticket(&mut host)?;
+    let mut join = Room::<Board>::join_in(folder.path(), None, Route::local(), &invitation)?;
+    super::live::wait(|| {
+        host.step()?;
+        Ok(host.connection.stats(2).ok())
+    })?;
+    let target = host.connection.id(host.game().token(1).unwrap()).unwrap();
+    for _ in 0..140 {
+        host.connection.request(Use { target })?;
+        host.step()?;
+        assert_eq!(host.connection.roster(), [1]);
+        assert!(host.game().token(2).is_none());
+    }
+    let mut guest = super::live::wait(|| {
+        host.step()?;
+        join.poll()
+    })?;
+    super::live::wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok(guest.game().token(2))
+    })?;
+    let game = guest.game();
+    let e = game.token(1).unwrap();
+    assert_eq!(game.world.get::<Count>(e).unwrap().n, 140);
+    // A fresh baseline captures the current spawn-only value, which a catch-up never changes.
+    assert_eq!(game.world.get::<ValueAtSpawn>(e).unwrap().n, 42);
+    assert!(game.flashes.is_empty());
+    assert!(host.game().leaves.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "p2p")]
+#[test]
+fn a_guest_who_leaves_during_loading_never_joins() -> Result {
+    let (folder, _) = game()?;
+    let mut host = Room::<Board>::host_in(folder.path(), 8, None, Route::local(), true)?;
+    let invitation = super::live::ticket(&mut host)?;
+    let join = Room::<Board>::join_in(folder.path(), None, Route::local(), &invitation)?;
+    super::live::wait(|| {
+        host.step()?;
+        Ok(host.connection.stats(2).ok())
+    })?;
+    drop(join);
+    super::live::wait(|| {
+        host.step()?;
+        Ok(host.connection.stats(2).err())
+    })?;
+    assert_eq!(host.connection.roster(), [1]);
+    assert!(matches!(host.connection.change(), Some(Change::Cancelled { id: 2, .. })));
+    assert!(host.game().token(2).is_none());
+    assert!(host.game().leaves.is_empty());
+    Ok(())
 }

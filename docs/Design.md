@@ -59,7 +59,7 @@ picture: a click becomes a command, and only the command changes the state.
 | [`agentengine-assets`](../crates/assets) | Reads and packs images, sounds, glTF models and fonts |
 | [`agentengine-platform`](../crates/platform) | Window, keyboard, mouse, gamepads and their rumble, clipboard, player folders |
 | [`agentengine-remote`](../crates/remote) | The socket of a running game, and its client |
-| [`agentengine-net`](../crates/net) | Messages between players, ticked inputs and simulated links |
+| [`agentengine-net`](../crates/net) | Messages between players, ticked inputs, prediction and simulated or live links |
 | [`agentengine-turns`](../crates/turns) | Shares the processors between all builds and tests on a computer |
 | [`agentengine-video`](../crates/video) | Makes an mp4 of pictures with the encoder that the system has |
 | [`agentengine-testkit`](../crates/testkit) | Picture comparison, contact sheets, tests in a process of their own |

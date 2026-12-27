@@ -13,7 +13,15 @@ workspace = true
 
 [features]
 world = ["dep:agentengine-world"]
+p2p = ["dep:blake3", "dep:getrandom", "dep:iroh", "dep:tokio"]
+# Only for tests that run a private relay on this machine.
+relay-tests = ["p2p", "dep:iroh-relay"]
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+iroh = { workspace = true, optional = true }
+iroh-relay = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 agentengine-core.workspace = true
 agentengine-world = { workspace = true, optional = true }

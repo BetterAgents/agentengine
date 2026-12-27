@@ -17,6 +17,8 @@ workspace = true
 default = ["remote", "physics", "physics-flat", "multiplayer"]
 # The protocol and tests in one process. No sockets.
 multiplayer = ["dep:agentengine-net"]
+# Explicit host and join with an authenticated peer connection.
+p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3"]
 # The socket for agents, and what counts and samples the work of a game for them.
 remote = ["dep:agentengine-remote", "agentengine-platform/counters"]
 # Lets `AGENTENGINE_VARIANTS` choose between the versions of `variant!`. Only for trying out what is faster.
@@ -26,7 +28,7 @@ physics = ["dep:agentengine-physics", "agentengine-physics/space"]
 physics-flat = ["dep:agentengine-physics", "agentengine-physics/flat"]
 # For thousands of active bodies. Only affects dimensions the game already uses.
 physics-threads = ["agentengine-physics?/threads"]
-# A build for players. It has no socket even when `remote` is on, takes shaders only from the program and
+# A build for players. It has no development socket even when `remote` is on, takes shaders only from the program and
 # keeps saves in the folder of the player.
 packaged = ["agentengine-gpu/packaged"]
 
@@ -53,6 +55,7 @@ agentengine-land.workspace = true
 agentengine-physics = { path = "../physics", optional = true, default-features = false }
 agentengine-remote = { workspace = true, optional = true, features = ["server"] }
 agentengine-testkit.workspace = true
+blake3 = { workspace = true, optional = true }
 serde_json.workspace = true
 png.workspace = true
 toml.workspace = true

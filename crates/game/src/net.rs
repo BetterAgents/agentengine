@@ -7,6 +7,12 @@ pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic
 mod character;
 mod cue;
 pub(crate) use cue::Effect;
+#[cfg(feature = "p2p")]
+mod live;
+#[cfg(feature = "p2p")]
+pub use agentengine_net::peer::{Invitation, Path, Route, RouteStats};
+#[cfg(feature = "p2p")]
+pub use live::{Change, Connection, Joining, LiveStats, Room};
 mod messages;
 mod motion;
 pub(crate) mod present;
@@ -25,6 +31,21 @@ pub use play::{NetPlay, Network, Stats};
 /// What crosses the connection. Keep player identity out of `Input`. The host supplies it.
 /// Even the player at the host uses these methods instead of [`Game::controls`].
 pub trait Multiplayer: Game {
+    /// Increase for an incompatible change to a game protocol, including custom wire formats.
+    const PROTOCOL: u32 = 1;
+    /// Change this when the movement function or other simulation rules change.
+    const RULES: &'static str = "1";
+
+    /// Handle local menu actions and shortcuts before input sampling. Use a registered request
+    /// for a gameplay action. A local command is never a command for the host by itself.
+    #[cfg(feature = "p2p")]
+    fn local(&self, _controls: &Controls, actions: &[Self::Command], _room: &mut Connection<Self>) -> Result {
+        if actions.is_empty() {
+            return Ok(());
+        }
+        Err(agentengine_core::Fault::new("a local action has no sender in a network game")
+            .fix("handle the action in Multiplayer::local and send a registered request"))
+    }
     /// Register the roots and typed messages of this game once, before admitting players.
     fn network(_plan: &mut Plan<Self>) {}
     /// One sample per tick. Default is neutral input.
@@ -63,7 +84,7 @@ pub trait Multiplayer: Game {
     fn apply(&mut self, peer: PeerId, view: Self::View) -> Result;
 }
 
-#[cfg(not(feature = "packaged"))]
+#[cfg(any(not(feature = "packaged"), feature = "p2p"))]
 mod room;
 
 impl<C> crate::Step<'_, C> {

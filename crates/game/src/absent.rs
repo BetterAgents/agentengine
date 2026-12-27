@@ -43,6 +43,10 @@ pub(crate) struct Page {
 }
 
 /// What is wrong in the files, with what they and the code name and nobody has, and the warnings.
+#[cfg_attr(
+    feature = "packaged",
+    expect(clippy::extra_unused_type_parameters, reason = "only development builds check the game's lookdev rules")
+)]
 pub fn mistakes<G: Game>(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
     // Then no file is cooked, and each one would be missing that lies there.
     let rules = agentengine_assets::Rules::mistakes(&base.folder.join("assets"));
