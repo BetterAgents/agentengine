@@ -62,6 +62,7 @@ arboard = { version = "=3.7.0", default-features = false }
 blake3 = "=1.8.9"
 block2 = "=0.6.2"
 bytemuck = { version = "1.25", features = ["derive"] }
+concurrent-queue = "=2.5.0"
 cpal = "0.18"
 dirs-sys = "=0.5.0"
 freetype-rs = { version = "=0.39.0", features = ["bundled"] }

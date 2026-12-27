@@ -358,6 +358,21 @@ impl<G: Multiplayer> Client<G> {
         session.presented(session.tick);
         Ok(())
     }
+    /// A live guest stopped sampling while the host kept stepping. Start a fresh input
+    /// batch and install an available checkpoint before sampling the first new move.
+    #[cfg(feature = "p2p")]
+    pub fn rebase(&mut self, session: &mut Session<G>, plan: &Plan<G>, last_sent: Tick) -> Result {
+        self.history = History::new(self.grant);
+        self.replica.cuts = self.replica.local.values().copied().collect();
+        session.places.cut(&self.replica.cuts);
+        for &e in &self.replica.cuts {
+            session.past.forget(e);
+            self.vis.forget(e);
+        }
+        let earliest = Tick(session.tick.0.saturating_sub(agentengine_net::predict::INTERVAL - 1));
+        self.motion.rebase(session.state.game.world_mut(), earliest.max(last_sent));
+        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)
+    }
     pub fn input(&mut self, session: &mut Session<G>, plan: &Plan<G>, target: Tick) -> Result<Vec<u8>> {
         let input = sample(session, self.id)?;
         if !plan.rules.is_empty() {

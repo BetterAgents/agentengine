@@ -259,8 +259,11 @@ fn guest<G: Multiplayer>(private_text: &str) -> Result<net::Joining<G>> {
 - `connection.local()`, `roster()`, `change()`, `is_mine(world, entity)`, `id(entity)` and
   `entity(number)` work without reading the wire. On a guest use `stats(net::HOST)?`, on a host
   `stats(guest)?`. The counters separate application bytes from QUIC transport bytes. The latter
-  exclude external relay framing. Use `connection.leave()` to stop, or `room.close()` to wait
-  for the worker to shut down outside the tick. Host loss ends the match.
+  exclude external relay framing. Each connection keeps the 64 most recently arrived datagrams.
+  If a game pauses, `stats.route.dropped` counts evictions and `stats.resets` counts times the guest
+  had to [restart prediction](Prediction.md#the-tick-contract). Control and baselines use separate
+  reliable streams. Use `connection.leave()` to stop, or `room.close()` to wait for the worker to shut
+  down outside the tick. Host loss ends the match.
 - For internet play configure `Route::Internet { relay, relay_only }` with the same HTTPS relay on
   both machines. **Direct connections expose peer addresses to one another.** Choose `relay_only: true`
   to disable direct candidates on both ends. The relay operator can still see its clients. The

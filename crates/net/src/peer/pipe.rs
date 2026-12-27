@@ -6,6 +6,7 @@ use crate::{
     stream::{BACKLOG, FRAME, MESSAGES, full, malformed},
 };
 use agentengine_core::{Fault, Result};
+use concurrent_queue::ConcurrentQueue;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use std::sync::{
     Arc,
@@ -41,7 +42,32 @@ pub struct RouteStats {
     /// Application bytes, before transport framing or retries.
     pub sent: u64,
     pub received: u64,
+    /// Old datagrams evicted from the receive queue to admit fresher ones.
     pub dropped: u64,
+}
+
+// A receiver can pause while the network thread keeps running. Preserve arrival
+// order among the newest packets, so recovery doesn't start from a stale window.
+struct Datagrams {
+    queue: ConcurrentQueue<Vec<u8>>,
+    dropped: AtomicU64,
+}
+impl Datagrams {
+    fn new() -> Self {
+        Self { queue: ConcurrentQueue::bounded(FAST), dropped: AtomicU64::new(0) }
+    }
+    fn push(&self, bytes: &[u8]) -> Result {
+        if bytes.is_empty() || bytes.len() > DATAGRAM {
+            return Err(malformed());
+        }
+        if self.queue.force_push(bytes.to_vec()).map_err(|_| gone())?.is_some() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn pop(&self) -> Option<Vec<u8>> {
+        self.queue.pop().ok()
+    }
 }
 
 struct Frame {
@@ -93,14 +119,14 @@ pub struct Pipe {
     bulk_send: mpsc::Sender<Vec<u8>>,
     baselines: u32,
     bulk_recv: mpsc::Receiver<Vec<u8>>,
-    incoming: mpsc::Receiver<Vec<u8>>,
+    incoming: Arc<Datagrams>,
     space: Arc<Semaphore>,
     error: mpsc::Receiver<Fault>,
-    dropped: Arc<AtomicU64>,
     stats: RouteStats,
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
+        self.incoming.queue.close();
         self.conn.close(0u32.into(), b"left");
     }
 }
@@ -112,7 +138,8 @@ impl Pipe {
     pub(super) fn open(conn: Connection, mut send: SendStream, mut recv: RecvStream, host: bool) -> Self {
         let (tx, mut output) = mpsc::channel::<Frame>(MESSAGES);
         let (input, rx) = mpsc::channel(MESSAGES);
-        let (fast, incoming) = mpsc::channel(FAST);
+        let incoming = Arc::new(Datagrams::new());
+        let fast = incoming.clone();
         // A busy host may need both replacements before its worker runs again. The remote
         // side admits only one snapshot to the game queue at a time and can await space on
         // this independent stream without blocking input or control traffic.
@@ -120,8 +147,6 @@ impl Pipe {
         let (bulk_in, bulk_recv) = mpsc::channel(1);
         let (fail, error) = mpsc::channel(1);
         let worker = conn.clone();
-        let dropped = Arc::<AtomicU64>::default();
-        let skipped = dropped.clone();
         tokio::spawn(async move {
             let sending = async {
                 while let Some(frame) = output.recv().await {
@@ -160,16 +185,7 @@ impl Pipe {
             let packets = async {
                 loop {
                     let bytes = worker.read_datagram().await.map_err(|_| gone())?;
-                    if bytes.len() > DATAGRAM || bytes.is_empty() {
-                        return Err(malformed());
-                    }
-                    match fast.try_send(bytes.to_vec()) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => return Err(gone()),
-                    }
+                    fast.push(&bytes)?;
                 }
             };
             let result: Result = tokio::select! {
@@ -189,7 +205,6 @@ impl Pipe {
             bulk_send,
             baselines: 0,
             bulk_recv,
-            dropped,
             conn,
             send: tx,
             recv: rx,
@@ -241,7 +256,7 @@ impl Pipe {
         Some(frame.data)
     }
     pub fn read_datagram(&mut self) -> Option<Vec<u8>> {
-        let data = self.incoming.try_recv().ok()?;
+        let data = self.incoming.pop()?;
         self.stats.received += data.len() as u64;
         Some(data)
     }
@@ -272,9 +287,28 @@ impl Pipe {
         self.stats.transport_received = counters.udp_rx.bytes;
         self.stats.lost_packets = counters.lost_packets;
         self.stats.queued = BACKLOG - self.space.available_permits();
-        self.stats.dropped = self.dropped.load(Ordering::Relaxed);
+        self.stats.dropped = self.incoming.dropped.load(Ordering::Relaxed);
         Ok(self.stats)
     }
+}
+
+#[test]
+fn a_paused_receiver_keeps_the_latest_datagrams_in_arrival_order() -> Result {
+    let packets = Datagrams::new();
+    let total = 3 * FAST + 1;
+    for i in 0..total {
+        packets.push(&i.to_le_bytes())?;
+    }
+    assert!(packets.push(&[]).is_err());
+    assert!(packets.push(&[0; DATAGRAM + 1]).is_err());
+    assert_eq!(packets.dropped.load(Ordering::Relaxed), (total - FAST) as u64);
+    for i in total - FAST..total {
+        assert_eq!(packets.pop(), Some(i.to_le_bytes().to_vec()));
+    }
+    assert!(packets.pop().is_none());
+    packets.queue.close();
+    assert!(packets.push(&[1]).is_err());
+    Ok(())
 }
 
 #[test]
