@@ -434,6 +434,7 @@ impl Report {
         self.best.push(format!("Best game  {how}: {command}"));
         let Some(file) = &options.keep else { return };
         let shown = file.strip_prefix(self.out.ancestors().nth(2).unwrap_or(&self.out)).unwrap_or(file).display();
+        let shown = shown.to_string().replace('\\', "/");
         self.best.push(if !run.won {
             format!("           {shown} is not written, for no bot has won")
         } else {

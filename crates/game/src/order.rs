@@ -1,5 +1,6 @@
 //! Which systems a tick has called, in which order, and what they say about it. The order is the one that is written in
 //! the step of the game. Nothing here changes it: this only compares.
+use crate::crash::file;
 use agentengine_core::Fault;
 use agentengine_world::World;
 use std::panic::Location;
@@ -77,8 +78,13 @@ impl Order {
     }
 }
 
+/// A system and the line that calls it.
+pub fn called(name: &str, at: &Location<'_>) -> String {
+    format!("`{name}` ({}:{})", file(at), at.line())
+}
+
 fn broken(call: &Call, other: &Call, [is, has, way]: [&str; 3]) -> Fault {
-    let place = |call: &Call| format!("`{}` ({}:{})", call.name, call.at.file(), call.at.line());
+    let place = |call: &Call| called(call.name, call.at);
     Fault::new(format!("{} runs {is} {}, and has to come {has} it", place(call), place(other)))
         .fix(format!("move the call of `{}` {way}, or change what its `step.system(..)` says", call.name))
 }

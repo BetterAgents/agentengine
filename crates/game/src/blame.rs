@@ -5,6 +5,7 @@
 //! of the game or the physics, can only be compared after the step.
 use crate::crash::guard;
 use crate::game::Game;
+use crate::order::called;
 use crate::session::{EVERY, State};
 use agentengine_core::{Result, Tick};
 use agentengine_reflect::{Reflect, Value, brief, diff, state_hash};
@@ -55,7 +56,7 @@ struct Found {
 
 impl fmt::Display for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "`{}` ({}:{})", self.name, self.at.file(), self.at.line())
+        f.write_str(&called(self.name, self.at))
     }
 }
 

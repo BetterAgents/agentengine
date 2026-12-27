@@ -76,6 +76,9 @@ impl Project {
         command.args((words.first() == Some(&"new")).then_some("--no-build"));
         // Each game has its own program, and what it is built from lies in one place.
         command.env_remove("CARGO_TARGET_DIR").env("CARGO_NET_OFFLINE", "true").env_remove("AGENTENGINE_GAME");
+        // As cargo does it for its tests, for whoever starts this program without cargo.
+        let pinned = include_str!("../../../../rust-toolchain.toml").split('"').nth(1).unwrap();
+        command.env("RUSTUP_TOOLCHAIN", pinned);
         // Nothing of these tests belongs into the builds that the games on this computer share.
         command.env("AGENTENGINE_CACHE", self.root.with_file_name("kept"));
         command.env("CARGO_BUILD_BUILD_DIR", Path::new(env!("CARGO_TARGET_TMPDIR")).join(self.builds));
