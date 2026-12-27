@@ -1,0 +1,377 @@
+//! One endpoint per room. The transport can make progress between frames. Only the game thread
+//! creates replicas, samples input, admits members and advances the simulation.
+use super::{
+    HOST, InputStats, Multiplayer, NetId, PLAYERS, PeerId, Plan, PredictionStats, Receipt, Timing, Wire, messages,
+    room::{Authority, Client, Outgoing, absent},
+};
+use crate::{args::Args, files::Files, host::Host, session::Session};
+use agentengine_core::{Fault, Result, Tick};
+use agentengine_net::{
+    peer::{Invitation, Node, Pipe, Route, RouteStats},
+    stream::malformed,
+};
+use agentengine_world::{Entity, World};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+mod baseline;
+mod guest;
+mod identity;
+mod server;
+use guest::Guest;
+pub use guest::Joining;
+use server::Server;
+
+const READY: u8 = 30;
+const START: u8 = 31;
+const ROSTER: u8 = 32;
+const TIMEOUT: Duration = Duration::from_secs(10);
+const LAST_TICK: u64 = u64::MAX / 2;
+
+fn timed_out() -> Fault {
+    Fault::new("the other player stopped responding").fix("check the connection and rejoin with a fresh invitation")
+}
+fn timing(rtt: Duration) -> Timing {
+    Timing::new(rtt.as_millis().min(u128::from(u32::MAX)) as u32)
+}
+fn one_way(rtt: Duration) -> u64 {
+    (rtt.as_micros() * u128::from(Tick::RATE)).div_ceil(2_000_000).min(12) as u64
+}
+
+/// A playing host is player 1. A dedicated host still assigns numbers from 2, without its own pawn.
+#[derive(Clone, Debug)]
+pub enum Change {
+    Joined(PeerId),
+    Left {
+        id: PeerId,
+        reason: Option<Fault>,
+    },
+    /// A provisional slot was released before the game saw a join.
+    Cancelled {
+        id: PeerId,
+        reason: Option<Fault>,
+    },
+}
+#[derive(Default)]
+struct Events(VecDeque<Change>);
+impl Events {
+    fn push(&mut self, event: Change) {
+        if self.0.len() == 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back(event);
+    }
+}
+
+/// Transport activity is for the remote connection. Input counts come from the authority.
+/// Prediction counters describe only the local player.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveStats {
+    pub route: RouteStats,
+    pub input: InputStats,
+    pub prediction: PredictionStats,
+    pub confirmed: Tick,
+    pub obsolete: u64,
+    pub lead: u8,
+    pub degraded: bool,
+    pub underruns: u64,
+    pub resets: u64,
+    pub max_correction_milli: u64,
+    pub unsupported: bool,
+}
+
+enum Role<G: Multiplayer> {
+    Host(Box<Server<G>>),
+    Guest(Box<Guest<G>>),
+}
+
+/// Local menu actions and diagnostics. This handle is outside the game state and the recording.
+pub struct Connection<G: Multiplayer> {
+    node: Node,
+    role: Role<G>,
+    events: Events,
+    leaving: bool,
+}
+impl<G: Multiplayer> Connection<G> {
+    fn new(node: Node, role: Role<G>) -> Self {
+        Self { node, role, events: Events::default(), leaving: false }
+    }
+    pub fn local(&self) -> PeerId {
+        match &self.role {
+            Role::Host(_) => HOST,
+            Role::Guest(g) => g.client.id,
+        }
+    }
+    pub fn is_host(&self) -> bool {
+        matches!(self.role, Role::Host(_))
+    }
+    pub fn is_mine(&self, world: &World, entity: Entity) -> bool {
+        world.get::<super::Owner>(entity) == Some(&super::Owner(self.local()))
+    }
+    pub fn roster(&self) -> Vec<PeerId> {
+        match &self.role {
+            Role::Host(s) => s.roster(),
+            Role::Guest(g) => g.roster.clone(),
+        }
+    }
+    /// Take the oldest of up to 64 recent membership events.
+    pub fn change(&mut self) -> Option<Change> {
+        self.events.0.pop_front()
+    }
+    pub fn can_invite(&self) -> bool {
+        self.is_host() && self.node.ready() && !self.leaving
+    }
+    /// Issue a single-use invitation for at most ten minutes. Share its text privately.
+    pub fn invite(&self, lifetime: Duration) -> Result<Invitation> {
+        if !self.is_host() {
+            return Err(host_only());
+        }
+        self.node.invite(lifetime)
+    }
+    pub fn revoke(&self) -> Result {
+        if !self.is_host() {
+            return Err(host_only());
+        }
+        self.node.revoke();
+        Ok(())
+    }
+    pub fn remove(&mut self, id: PeerId) -> Result {
+        let Role::Host(s) = &mut self.role else { return Err(host_only()) };
+        s.disconnect(id, &mut self.events, None)
+    }
+    /// Close the window or stop the paced loop at this tick.
+    pub fn leave(&mut self) {
+        self.leaving = true;
+    }
+    pub fn request<T: Wire>(&mut self, value: T) -> Result<u64> {
+        match &mut self.role {
+            Role::Host(s) => s.request(value),
+            Role::Guest(g) => g.request(value),
+        }
+    }
+    pub fn receipt(&self, id: u64) -> Option<Receipt> {
+        match &self.role {
+            Role::Host(s) => s.room.requests.status(id),
+            Role::Guest(g) => g.client.requests.status(id),
+        }
+    }
+    pub fn id(&self, entity: Entity) -> Option<NetId> {
+        match &self.role {
+            Role::Host(s) => s.room.objects.id(entity),
+            Role::Guest(g) => g.client.replica.local.iter().find_map(|(&id, &e)| (e == entity).then_some(id)),
+        }
+    }
+    pub fn entity(&self, id: NetId) -> Option<Entity> {
+        match &self.role {
+            Role::Host(s) => s.room.objects.entity(id),
+            Role::Guest(g) => g.client.replica.local.get(&id).copied(),
+        }
+    }
+    /// Ask a host about one guest, or a guest about its connection to the host.
+    pub fn stats(&self, peer: PeerId) -> Result<LiveStats> {
+        match &self.role {
+            Role::Host(s) => {
+                let player = s.room.players.get(&peer).ok_or_else(|| absent(peer))?;
+                Ok(LiveStats {
+                    route: s.route(peer).unwrap_or_default(),
+                    input: player.inputs.stats(),
+                    confirmed: s.room.tick,
+                    ..Default::default()
+                })
+            }
+            Role::Guest(g) if peer == HOST || peer == g.client.id => {
+                let c = &g.client;
+                Ok(LiveStats {
+                    route: g.stats,
+                    confirmed: c.confirmed.unwrap_or_default(),
+                    obsolete: c.obsolete,
+                    lead: c.timing.lead(),
+                    degraded: c.timing.degraded(),
+                    prediction: c.motion.stats(),
+                    unsupported: c.motion.unsupported,
+                    resets: g.resets,
+                    underruns: c.vis.underruns,
+                    max_correction_milli: (c.vis.largest * 1000.).round() as u64,
+                    ..Default::default()
+                })
+            }
+            Role::Guest(_) => Err(absent(peer)),
+        }
+    }
+    fn step(&mut self, host: &mut Host<G>) -> Result {
+        let session = &mut host.session;
+        if let Some(fault) = &session.broken {
+            return Err(fault.clone());
+        }
+        let actions = session.local_actions();
+        session.state.game.local(&session.controls, &actions, self)?;
+        if self.leaving {
+            session.quit = true;
+            return Ok(());
+        }
+        match &mut self.role {
+            Role::Host(server) => server.step(host, &mut self.node, &mut self.events),
+            Role::Guest(guest) => guest.step(session, &mut self.events),
+        }
+    }
+}
+fn host_only() -> Fault {
+    Fault::new("only the host manages membership").fix("ask the host to invite or remove a player")
+}
+
+/// A live player or an unattended authority. For a deterministic test use NetPlay.
+pub struct Room<G: Multiplayer> {
+    host: Host<G>,
+    pub connection: Connection<G>,
+}
+impl<G: Multiplayer> Room<G> {
+    pub fn host(seed: u64, route: Route) -> Result<Self> {
+        Self::host_in(Args::default().folder(), seed, None, route, true)
+    }
+    /// Pass false for a dedicated authority with no local player.
+    pub fn host_in(
+        folder: impl AsRef<std::path::Path>,
+        seed: u64,
+        scene: Option<&str>,
+        route: Route,
+        play: bool,
+    ) -> Result<Self> {
+        let folder = folder.as_ref();
+        let mut session = Session::<G>::new(seed, scene, folder.to_owned())?;
+        if let Some(fault) = session.base().check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
+            return Err(fault);
+        }
+        session.files = Files::none();
+        let mut room = Authority::new(&session)?;
+        if !play {
+            room.dedicated();
+        }
+        let identity = identity::of(folder, scene, &room.plan, &session.settings)?;
+        let node = Node::listen(route, identity)?;
+        let connection = Connection::new(node, Role::Host(Box::new(Server::new(room))));
+        Ok(Self { host: Host::new(session), connection })
+    }
+    pub fn join(route: Route, pass: &Invitation) -> Result<Joining<G>> {
+        Self::join_in(Args::default().folder(), None, route, pass)
+    }
+    pub fn join_in(
+        folder: impl AsRef<std::path::Path>,
+        scene: Option<&str>,
+        route: Route,
+        pass: &Invitation,
+    ) -> Result<Joining<G>> {
+        Joining::new(folder.as_ref(), scene, route, pass)
+    }
+    pub fn game(&self) -> &G {
+        &self.host.session.state.game
+    }
+    pub fn tick(&self) -> Tick {
+        self.host.session.tick
+    }
+    pub fn key(&mut self, name: &str, down: bool) -> Result {
+        self.host.key(name, down, None)?;
+        Ok(())
+    }
+    /// Run one fixed update in an existing loop. False means the local player has quit.
+    pub fn step(&mut self) -> Result<bool> {
+        if self.host.session.quit {
+            return Ok(false);
+        }
+        if let Err(fault) = self.connection.step(&mut self.host) {
+            self.host.session.broken = Some(fault.clone());
+            return Err(fault);
+        }
+        Ok(!self.host.session.quit)
+    }
+    /// Record just the host's initial state and accepted commands. It plays back offline.
+    pub fn record(&mut self) -> Result {
+        if !self.connection.is_host() {
+            return Err(Fault::new("a guest has only a partial view").fix("record on the host"));
+        }
+        self.host.session.record()
+    }
+    pub fn finish(&mut self) -> Result<agentengine_sim::Replay> {
+        self.host.session.finish()
+    }
+    /// Use the engine's normal window, input, sound and renderer, with no development socket.
+    pub fn window(self) -> Result<bool> {
+        self.show(&Args::default())
+    }
+    pub(super) fn show(self, args: &Args) -> Result<bool> {
+        let Self { host, mut connection } = self;
+        crate::run::play_window(host, args, Some(Box::new(move |host| connection.step(host))))
+    }
+    /// Run at the simulation rate without a window, GPU or development socket. Stop when
+    /// the callback returns false. It can also issue invitations and drain membership events.
+    pub fn headless(mut self, mut keep: impl FnMut(&mut Self) -> Result<bool>) -> Result {
+        self.host.without_card();
+        let mut clock = agentengine_sim::Clock::default();
+        let mut last = Instant::now();
+        while keep(&mut self)? {
+            std::thread::sleep(clock.wait());
+            let now = Instant::now();
+            for _ in 0..clock.advance(now - last).steps {
+                if !self.step()? {
+                    return Ok(());
+                }
+            }
+            last = now;
+        }
+        Ok(())
+    }
+    /// Finish closing the endpoint outside the update loop.
+    pub fn close(self) {
+        let Connection { node, role, .. } = self.connection;
+        drop(role);
+        node.shutdown();
+    }
+}
+
+#[cfg(all(test, not(feature = "packaged")))]
+mod tests {
+    use super::*;
+    use crate::net::tests::Line;
+    use agentengine_platform::Input;
+
+    #[test]
+    fn losing_focus_releases_controls_without_pausing_or_reloading() -> Result {
+        let dir = tempfile::tempdir()?;
+        let mut room = Room::<Line>::host_in(dir.path(), 7, None, Route::local(), true)?;
+        assert!(!room.host.session.files.is_watching());
+        room.key("left", true)?;
+        room.step()?;
+        room.key("space", true)?;
+        room.host.session.controls.input(&Input::Focus(false));
+        for _ in 0..10 {
+            room.step()?;
+        }
+        assert_eq!(room.tick(), Tick(11));
+        assert_eq!(room.game().view_for(HOST).x[0], -1);
+        assert_eq!(room.game().view_for(HOST).edges, 0);
+        room.host.session.controls.input(&Input::Focus(true));
+        room.step()?;
+        assert_eq!(room.game().view_for(HOST).x[0], -1);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_baselines_and_data_before_readiness_never_reach_the_game() -> Result {
+        let dir = tempfile::tempdir()?;
+        let session = Session::<Line>::new(7, None, dir.path().to_owned())?;
+        let mut room = Authority::new(&session)?;
+        room.reserve(2)?;
+        assert!(room.receive(2, &[]).is_err());
+        assert!(room.request(2, &[]).is_err());
+        let view = room.outgoing(&session, 2, true)?;
+        let mut frame = baseline::encode(2, 1, session.seed, session.tick, view)?;
+        let open = |bytes: &[u8]| baseline::open(bytes, &room.plan, session.base(), None);
+        for n in 0..frame.len() {
+            assert!(open(&frame[..n]).is_err());
+        }
+        assert!(open(&frame).is_ok());
+        frame.push(1);
+        assert!(open(&frame).is_err());
+        room.remove(2)?;
+        assert!(room.activate(2, Tick(1)).is_err());
+        Ok(())
+    }
+}

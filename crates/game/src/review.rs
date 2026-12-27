@@ -26,10 +26,10 @@ pub fn warnings(base: &Base) -> Vec<Fault> {
         let places = shown.get(path).map_or(&[][..], |places| places);
         review.warning(path, |remedy| places.iter().any(|has| !has.contains(&remedy)))
     };
-    let mut all: Vec<Fault> = reviews.iter().filter_map(warning).collect();
+    let all = reviews.iter().filter_map(warning);
     #[cfg(feature = "physics")]
-    all.extend(heavy(base));
-    all
+    let all = all.chain(heavy(base));
+    all.collect()
 }
 
 /// The models that are `solid` with more triangles than a game wants to pay for, each where somebody says so first.

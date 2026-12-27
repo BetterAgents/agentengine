@@ -71,6 +71,10 @@ impl<T: DeserializeOwned + Send + Sync> Table<T> {
 pub trait Reload: Sync {
     /// Path from the repository root.
     fn path(&self) -> &'static str;
+    /// The compiled-in table, for comparing the content of two builds.
+    fn source(&self) -> Option<&'static str> {
+        None
+    }
     /// Everything wrong with the compiled-in file. For the test of a crate's tables.
     fn check(&self) -> Vec<Fault>;
     /// Check and take over new contents. Keeps the old ones on any fault, and returns all of them.
@@ -97,6 +101,9 @@ impl<T: DeserializeOwned + Send + Sync> Table<T> {
 }
 
 impl<T: DeserializeOwned + Send + Sync> Reload for Table<T> {
+    fn source(&self) -> Option<&'static str> {
+        Some(self.text)
+    }
     fn path(&self) -> &'static str {
         self.path
     }

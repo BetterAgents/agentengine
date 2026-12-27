@@ -1,0 +1,294 @@
+//! One long-lived ordered stream plus QUIC datagrams. Bounded queues in both directions.
+//! The game thread never waits for a write, an acknowledgement or the network runtime.
+use super::problem;
+use crate::{
+    DATAGRAM,
+    stream::{BACKLOG, FRAME, MESSAGES, full, malformed},
+};
+use agentengine_core::{Fault, Result};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::timeout;
+
+const FAST: usize = 64;
+const BASELINE: usize = 2 * FRAME;
+const DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Path {
+    #[default]
+    Connecting,
+    Direct,
+    Relay,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteStats {
+    pub path: Path,
+    pub changes: u64,
+    pub rtt: Duration,
+    /// Smoothed absolute change between successive RTT estimates on the same path.
+    pub jitter: Duration,
+    /// QUIC transport counters, including packets that do not carry game messages.
+    pub transport_sent: u64,
+    pub transport_received: u64,
+    pub lost_packets: u64,
+    pub queued: usize,
+    /// Application bytes, before transport framing or retries.
+    pub sent: u64,
+    pub received: u64,
+    pub dropped: u64,
+}
+
+struct Frame {
+    data: Vec<u8>,
+    _space: OwnedSemaphorePermit,
+}
+impl Frame {
+    fn new(data: Vec<u8>, space: &Arc<Semaphore>) -> Result<Self> {
+        if data.is_empty() || data.len() > FRAME {
+            return Err(malformed());
+        }
+        let permit = space.clone().try_acquire_many_owned(data.len() as u32).map_err(|_| full())?;
+        Ok(Self { data, _space: permit })
+    }
+}
+
+pub(super) async fn write(stream: &mut SendStream, bytes: &[u8]) -> Result {
+    if bytes.is_empty() || bytes.len() > BASELINE {
+        return Err(malformed());
+    }
+    let len = (bytes.len() as u32).to_le_bytes();
+    let send = async {
+        stream.write_all(&len).await?;
+        stream.write_all(bytes).await
+    };
+    timeout(DEADLINE, send).await.map_err(|_| full())?.map_err(|_| gone())
+}
+pub(super) async fn read(stream: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
+    let mut word = [0u8; 4];
+    stream.read_exact(&mut word).await.map_err(|_| gone())?;
+    let length = u32::from_le_bytes(word) as usize;
+    if length == 0 || length > limit {
+        return Err(malformed());
+    }
+    let mut bytes = vec![0; length];
+    timeout(DEADLINE, stream.read_exact(&mut bytes)).await.map_err(|_| full())?.map_err(|_| gone())?;
+    Ok(bytes)
+}
+pub(super) fn gone() -> Fault {
+    problem("the multiplayer connection closed")
+}
+
+/// One authenticated connection for a single membership. Dropping it closes both directions.
+pub struct Pipe {
+    pub(super) member: Option<OwnedSemaphorePermit>,
+    conn: Connection,
+    send: mpsc::Sender<Frame>,
+    recv: mpsc::Receiver<Frame>,
+    bulk_send: mpsc::Sender<Vec<u8>>,
+    baselines: u32,
+    bulk_recv: mpsc::Receiver<Vec<u8>>,
+    incoming: mpsc::Receiver<Vec<u8>>,
+    space: Arc<Semaphore>,
+    error: mpsc::Receiver<Fault>,
+    dropped: Arc<AtomicU64>,
+    stats: RouteStats,
+}
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"left");
+    }
+}
+impl Pipe {
+    #[cfg(all(test, feature = "relay-tests"))]
+    pub(super) fn has_direct_path(&self) -> bool {
+        self.conn.paths().iter().any(|p| p.is_ip())
+    }
+    pub(super) fn open(conn: Connection, mut send: SendStream, mut recv: RecvStream, host: bool) -> Self {
+        let (tx, mut output) = mpsc::channel::<Frame>(MESSAGES);
+        let (input, rx) = mpsc::channel(MESSAGES);
+        let (fast, incoming) = mpsc::channel(FAST);
+        // A busy host may need both replacements before its worker runs again. The remote
+        // side admits only one snapshot to the game queue at a time and can await space on
+        // this independent stream without blocking input or control traffic.
+        let (bulk_send, mut bulk_out) = mpsc::channel::<Vec<u8>>(super::BASELINES as usize);
+        let (bulk_in, bulk_recv) = mpsc::channel(1);
+        let (fail, error) = mpsc::channel(1);
+        let worker = conn.clone();
+        let dropped = Arc::<AtomicU64>::default();
+        let skipped = dropped.clone();
+        tokio::spawn(async move {
+            let sending = async {
+                while let Some(frame) = output.recv().await {
+                    write(&mut send, &frame.data).await?;
+                }
+                Err::<(), Fault>(gone())
+            };
+            let receiving = async {
+                let space = Arc::new(Semaphore::new(BACKLOG));
+                loop {
+                    let frame = Frame::new(read(&mut recv, FRAME).await?, &space)?;
+                    input.try_send(frame).map_err(|_| full())?;
+                }
+            };
+            // A separate one-way stream keeps admission traffic out of the control queue.
+            let baselines = async {
+                let mut received = 0;
+                loop {
+                    if host {
+                        let bytes = bulk_out.recv().await.ok_or_else(gone)?;
+                        let mut stream =
+                            timeout(DEADLINE, worker.open_uni()).await.map_err(|_| full())?.map_err(|_| gone())?;
+                        write(&mut stream, &bytes).await?;
+                        stream.finish().map_err(|_| gone())?;
+                    } else {
+                        let mut stream = worker.accept_uni().await.map_err(|_| gone())?;
+                        received += 1;
+                        if received > super::BASELINES {
+                            return Err(malformed());
+                        }
+                        let bytes = timeout(DEADLINE, read(&mut stream, BASELINE)).await.map_err(|_| full())??;
+                        bulk_in.send(bytes).await.map_err(|_| gone())?;
+                    }
+                }
+            };
+            let packets = async {
+                loop {
+                    let bytes = worker.read_datagram().await.map_err(|_| gone())?;
+                    if bytes.len() > DATAGRAM || bytes.is_empty() {
+                        return Err(malformed());
+                    }
+                    match fast.try_send(bytes.to_vec()) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => return Err(gone()),
+                    }
+                }
+            };
+            let result: Result = tokio::select! {
+                result=sending=>result,
+                result=receiving=>result,
+                result=packets=>result,
+                result=baselines=>result,
+                _=worker.closed()=>Err(gone()),
+            };
+            if let Err(fault) = result {
+                let _ = fail.try_send(fault);
+            }
+            worker.close(0u32.into(), b"end");
+        });
+        Self {
+            member: None,
+            bulk_send,
+            baselines: 0,
+            bulk_recv,
+            dropped,
+            conn,
+            send: tx,
+            recv: rx,
+            incoming,
+            space: Arc::new(Semaphore::new(BACKLOG)),
+            error,
+            stats: RouteStats::default(),
+        }
+    }
+    /// The host sends one baseline at a time. A guest can only receive it.
+    pub fn baseline(&mut self, data: Vec<u8>) -> Result {
+        if self.member.is_none() || data.is_empty() || data.len() > BASELINE {
+            return Err(malformed());
+        }
+        let size = data.len();
+        if self.baselines >= super::BASELINES {
+            return Err(full());
+        }
+        self.bulk_send.try_send(data).map_err(|_| full())?;
+        self.baselines += 1;
+        self.stats.sent += size as u64;
+        Ok(())
+    }
+    pub fn read_baseline(&mut self) -> Option<Vec<u8>> {
+        let data = self.bulk_recv.try_recv().ok()?;
+        self.stats.received += data.len() as u64;
+        Some(data)
+    }
+    pub fn control(&mut self, data: Vec<u8>) -> Result {
+        let size = data.len();
+        self.send.try_send(Frame::new(data, &self.space)?).map_err(|_| full())?;
+        self.stats.sent += size as u64;
+        Ok(())
+    }
+    pub fn datagram(&mut self, data: Vec<u8>) -> Result {
+        let limit = self.conn.max_datagram_size().unwrap_or(0).min(DATAGRAM);
+        if data.is_empty() || data.len() > limit {
+            return Err(Fault::new(format!("this path allows {limit} bytes for a datagram, got {}", data.len()))
+                .fix("send a smaller input, view or motor checkpoint"));
+        }
+        let size = data.len();
+        self.conn.send_datagram(data.into()).map_err(|_| gone())?;
+        self.stats.sent += size as u64;
+        Ok(())
+    }
+    pub fn read_control(&mut self) -> Option<Vec<u8>> {
+        let frame = self.recv.try_recv().ok()?;
+        self.stats.received += frame.data.len() as u64;
+        Some(frame.data)
+    }
+    pub fn read_datagram(&mut self) -> Option<Vec<u8>> {
+        let data = self.incoming.try_recv().ok()?;
+        self.stats.received += data.len() as u64;
+        Some(data)
+    }
+    /// Poll once per update, even with no messages, to observe closed connections and route changes.
+    pub fn poll(&mut self) -> Result<RouteStats> {
+        if let Ok(fault) = self.error.try_recv() {
+            return Err(fault);
+        }
+        if self.conn.close_reason().is_some() {
+            return Err(gone());
+        }
+        if let Some(path) = self.conn.paths().iter().find(|p| p.is_selected()) {
+            let route = if path.is_relay() { Path::Relay } else { Path::Direct };
+            if self.stats.path != Path::Connecting && self.stats.path != route {
+                self.stats.changes += 1;
+            }
+            let rtt = path.rtt();
+            self.stats.jitter = if self.stats.path == route {
+                (self.stats.jitter * 15 + rtt.abs_diff(self.stats.rtt)) / 16
+            } else {
+                Duration::ZERO
+            };
+            self.stats.path = route;
+            self.stats.rtt = rtt;
+        }
+        let counters = self.conn.stats();
+        self.stats.transport_sent = counters.udp_tx.bytes;
+        self.stats.transport_received = counters.udp_rx.bytes;
+        self.stats.lost_packets = counters.lost_packets;
+        self.stats.queued = BACKLOG - self.space.available_permits();
+        self.stats.dropped = self.dropped.load(Ordering::Relaxed);
+        Ok(self.stats)
+    }
+}
+
+#[test]
+fn a_stalled_stream_reserves_only_its_own_queue() -> Result {
+    let space = Arc::new(Semaphore::new(BACKLOG));
+    let mut waiting = Vec::new();
+    for _ in 0..BACKLOG / FRAME {
+        waiting.push(Frame::new(vec![1; FRAME], &space)?);
+    }
+    assert_eq!(space.available_permits(), 0);
+    assert!(Frame::new(vec![1], &space).is_err());
+    assert!(Frame::new(vec![1], &Arc::new(Semaphore::new(BACKLOG))).is_ok());
+    waiting.pop();
+    assert_eq!(space.available_permits(), FRAME);
+    assert!(Frame::new(vec![1; FRAME], &space).is_ok());
+    Ok(())
+}

@@ -66,10 +66,193 @@ room.check()?;
   verifies every host hash. The harness also checks each guest view when its packet arrives. This allows
   a delayed guest to trail the host without a false failure.
 
+## Run a room from the command line
+
+Start a game that implements `Multiplayer` with `agentengine_game::net::run::<State>()`. Keep the
+`remote` feature in the development build for the commands below. One short-lived process reads the
+test on standard input, with no development socket and no live network. The ordinary game commands
+still work. The Rust harness also works without `remote`.
+
+```sh
+agentengine describe net
+agentengine net test --players 2 --seed 7 --rtt-ms 100 --loss 0.05 \
+  "peer 2 hold right; step 60; peer 2 release right; step 30; net stats; net check"
+agentengine net test --seed 7 --jitter-ms 15 --duplicate 0.2 --trace .x/guest.net \
+  "step 30; peer 2 link --loss 1; step 60; peer 2 link --rtt-ms 100; step 30; net check"
+agentengine net replay .x/guest.net
+```
+
+`describe net` lists input and view types, ownership, delivery, limits, prefabs, fields, requests,
+events and prediction. A script can also be a file or `-` for stdin. Steps run in order and everyone
+stands still until `step` or `until`. Use `--json` for structured output.
+
+| Step | What happens |
+| --- | --- |
+| `step 60`, `back 10` | Advance everyone, or reconstruct the room just after an earlier tick. Later inputs and pending deliveries from the abandoned branch disappear. |
+| `peer 2 hold right`, `peer 2 release right`, `peer 2 press space`, `peer 2 axis walk 0.5` | Change just one player's controls. The host is peer 1. |
+| `peer 2 state x/1`, `peer 2 shot .x/guest.png` | Read state or render a guest's picture. A picture needs a graphics card. |
+| `peer 2 until x/1 >= 10 --max 120`, `peer 1 expect x/1 == 10` | Wait for a condition, or check it immediately. Use paths from your own game. |
+| `peer 2 predict off`, `peer 2 predict on` | Compare the same controller with and without local prediction. |
+| `peer 2 link --up-ms 30 --down-ms 70 --loss 0.01` | Replace conditions on this link. Unspecified values return to zero and queued packets keep their times. |
+| `peer 2 leave`, `join`, `join --rtt-ms 50` | Remove a peer or add one with a fresh id. A plain join takes the initial settings. |
+| `net stats`, `peer 2 stats` | Read the configured delay and jitter, traffic in both directions, queue sizes, substitutions, prediction, corrections and presentation. |
+| `net check`, `record .x/host.replay` | Verify the host against every recorded hash, or save the recording for `agentengine replay`. |
+| `peer 3 trace .x/third.net` | Save this guest from the beginning. The shorthand `--trace FILE.net` selects guest 2. |
+
+Output files must be new. A script allows 4,096 operations and 36,000 ticks including rewinds. Each
+delivered field is compared with its original bytes after decoding, before prediction and smoothing.
+A guest trace records the seed, setup and control changes followed by at most 8 MiB of tick records.
+Each includes the guest's input packet, scheduled and delivered packet hashes, losses, the host's input
+decision, confirmed and predicted times, visible field hashes and display offsets. In Rust use
+`room.trace(2)?` before stepping and read `room.frames()`. The CLI replay rebuilds from controls
+and reports the first different peer, tick and field when available. Only control changes are accepted
+from a recording. Replaying a guest never repeats screenshots or writes a host recording.
+
+With MCP, call `look` with `{"what":"describe","name":"net"}`. Call `test` with
+`{"net":"peer 2 hold right; step 60; net check","players":2,"seed":7,"rtt_ms":100,"loss":0.05}`
+or with `{"net_replay":".x/guest.net"}`. The same script and peer selectors work in either interface.
+
+## Replicate part of a world
+
+Register marker components in `Multiplayer::network`. When the host adds a marker to a root, every guest
+allowed to see it creates a local copy. `entity` starts with an empty entity. `prefab` fills it from a
+local prefab first. Give `Game` both world accessors. Build static scenery in `replica`, leaving creation
+of marked roots to the host. A game can use `type View = ();` if the fields below cover everything.
+
+```rust
+# use agentengine_game::prelude::*;
+#[derive(Clone, Default, Reflect, Component)]
+struct Pawn;
+net::message! {
+    #[derive(Clone, Reflect, Component)]
+    struct Health { points: u16 }
+}
+net::message! { struct Use { target: net::NetId } }
+net::message! { struct Used { times: u16 } }
+# #[derive(Clone, Reflect)] struct Round { shown: u16 }
+# #[derive(Clone, Reflect)] enum Command { Use(Entity), Wait }
+# impl Game for Round {
+#     const NAME: &str = "round";
+#     type Command = Command;
+#     fn new(_: &mut Start) -> Result<Self> { Ok(Self { shown: 0 }) }
+#     fn step(&mut self, _: &mut Step<Command>) {}
+# }
+# impl Multiplayer for Round {
+#   type Input = ();
+#   type View = ();
+#   fn input(&self, _: net::PeerId, _: &Controls) {}
+#   fn view_for(&self, _: net::PeerId) {}
+#   fn apply(&mut self, _: net::PeerId, _: ()) -> Result { Ok(()) }
+#   fn command(_: net::PeerId, _: ()) -> Command { Command::Wait }
+    fn network(plan: &mut net::Plan<Self>) {
+        plan.prefab::<Pawn>("pawn").on_change::<Health>().sample::<Transform>();
+        plan.request::<Use>(|_, sender, request| Ok(Command::Use(sender.owned(request.target)?)));
+        plan.event::<Used>(|game, cue| game.shown = cue.times);
+    }
+# }
+# fn main() -> Result { assert!(net::Plan::<Round>::of()?.describe().contains("health")); Ok(()) }
+```
+
+- Add `net::Owner(peer)` to a driven root. Its owner is sent automatically. A change of owner invalidates
+  buffered input and outstanding requests from the previous control grant. `visible` filters a whole root
+  before it is encoded. `owner_only` sends a field only to that owner and clears it on transfer.
+- `on_spawn` initializes a field once per visible lifetime. `on_change` sends reliable changes, including
+  removals. `sample` sends absolute values every third tick, within a budget of eight 1,000-byte packets per
+  guest. The owner comes first, then roots waiting longest. `step.cut(entity)` sends a discontinuity reliably.
+- Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. Hidden targets
+  become `None`. Cycles work because all visible roots are created before any references are resolved.
+  Use `room.id(host_entity)` for the network number and `room.entity(peer, number)` for a local handle.
+- `room.request(2, Use { target })?` gives the request number. `room.receipt(2, number)` reports pending,
+  admitted as a command, or refused. `sender.entity` requires visibility. `sender.owned` also checks control.
+  Check gameplay rules again in the step, after earlier commands. Use `step.event(net::Audience::Seeing(e),
+  Used { times: 1 })` for a confirmed effect on guests. `One(peer)` and `All` are also available.
+- A reliable frame holds at most 64 KiB, including a complete baseline of up to 256 visible roots. Requests
+  and events each carry up to 4 KiB, with 32 per tick. A simulated stream queues up to 256 frames or
+  256 KiB. Inspect the pending bytes with `room.stats(2)?` and the schema with `room.describe()`.
+- `room.join(net::Network::default())?` returns a fresh player number and applies a baseline immediately.
+  The host steps the join next. `room.leave(peer)?` clears that connection. A leave before the first step
+  produces no membership commands. Run `room.check()?` after exercising either case.
+
+## Open a live room
+
+Enable `p2p` on `agentengine-game`. This includes `multiplayer`. Keep the game's normal `Game` and
+`Multiplayer` implementations. Only hosting and joining start network workers. Use `Route::local()`
+for two processes on this machine. Each LAN participant selects their own private interface with
+`Route::Lan(ip)`. Share a fresh invitation privately with each guest.
+
+```no_run
+# #[cfg(feature="p2p")]
+# mod example {
+use agentengine_game::prelude::*;
+use std::time::Duration;
+
+fn host<G: Multiplayer>(share: impl FnOnce(&str) -> Result) -> Result {
+    let room = net::Room::<G>::host(7, net::Route::local())?;
+    let mut send = Some(share);
+    room.headless(|room| {
+        if room.connection.can_invite() && let Some(send) = send.take() {
+            let invitation = room.connection.invite(Duration::from_secs(120))?;
+            send(invitation.text())?;
+        }
+        Ok(true)
+    })
+}
+
+fn guest<G: Multiplayer>(private_text: &str) -> Result<net::Joining<G>> {
+    let pass = net::Invitation::parse(private_text)?;
+    net::Room::<G>::join(net::Route::local(), &pass)
+}
+# }
+```
+
+- For a playing host use `room.window()?`. Use `Multiplayer::local` for menu actions such as copying an
+  invitation, requesting an action and leaving. It runs once per local update, receives the commands
+  from the UI and can call `connection.request(value)?`. The default refuses unregistered UI actions.
+  Keep this handle and the invitation out of the simulation, logs, command line, files and recordings.
+  Each invitation expires in at most ten minutes. `connection.revoke()?` cancels unused invitations.
+- For an unattended authority use `Room::host_in(folder, seed, scene, route, false)` and `headless`.
+  No local pawn is spawned. The host still occupies number 1. The callback can stop the loop by
+  returning `Ok(false)`. In a custom fixed-rate loop call `room.step()?` until it returns false.
+  On the host, `room.record()?` starts a recording and `room.finish()?` returns an ordinary offline replay.
+- While connecting call `joining.poll()?` once per update. When it returns `Some(room)`, use that room.
+  Dropping a pending join cancels it. The guest never starts its own authoritative game. The host
+  supplies the seed and assigns a new player number on every admission, including after a disconnect.
+  Use `Room::join_in` to specify the matching game folder and starting scene.
+- `connection.local()`, `roster()`, `change()`, `is_mine(world, entity)`, `id(entity)` and
+  `entity(number)` work without reading the wire. On a guest use `stats(net::HOST)?`, on a host
+  `stats(guest)?`. The counters separate application bytes from QUIC transport bytes. The latter
+  exclude external relay framing. Use `connection.leave()` to stop, or `room.close()` to wait
+  for the worker to shut down outside the tick. Host loss ends the match.
+- For internet play configure `Route::Internet { relay, relay_only }` with the same HTTPS relay on
+  both machines. **Direct connections expose peer addresses to one another.** Choose `relay_only: true`
+  to disable direct candidates on both ends. The relay operator can still see its clients. The
+  invitation carries a fingerprint of the configured route and cannot choose another provider.
+  There is no default public relay, discovery service or port mapping. A relay outage leaves local
+  play available. Arrange a managed or self-hosted relay before distributing an internet game.
+
+### What must match
+
+Use `Multiplayer::PROTOCOL` to version incompatible changes. Change `Multiplayer::RULES` when a
+movement function, permission check or other simulation rule changes. The engine also compares game
+name, tick rate, scene, registered wire schemas, movement settings, table contents and the names and
+content hashes of cooked assets. That includes models, collision data, animation and cosmetic files.
+The development build cooks into `.x/assets` for this check. The player build reads the pack.
+Bindings and player progress are local. A custom `Reload` table must provide `source()` for player builds.
+
+[The live adapter](../crates/net/src/peer.rs) authenticates the expected host before sending a
+single-use capability. A reserved player receives a bounded baseline on its own stream. The host
+queues at most 128 changes or 128 KiB during loading, then replaces a stale baseline at most twice.
+Only an acknowledgement for the latest baseline activates the player. The host drains at most
+32 requests and 32 input datagrams per guest per tick. A stalled connection times out after ten
+seconds. Malformed traffic ends that connection. The same host still runs the other players.
+
+`cargo test -p agentengine-game --features p2p --lib net::` exercises real processes and the simulated
+room. `cargo test -p agentengine-net --features relay-tests` starts a temporary TLS relay on loopback.
+The latter test checks relay-only privacy and a direct path after relay-assisted connection.
+
 ## Design and next steps
 
-The API and CLI sketches below describe the next stages. See [movement prediction](Prediction.md) for
-the tick algorithm, the physics experiment and the tests for feel.
+See [movement prediction](Prediction.md) for the working motor API, tick algorithm and physics tests.
 
 Target **2–8 desktop players in a private room**, including the host. One player runs the authoritative game.
 Each guest connects to that player, sends input, predicts its own movement and sees the others a little in the
@@ -87,7 +270,7 @@ Host migration, shared authority, public matchmaking and full-world rollback can
 Keep [Godot's high-level workflow][godot] and give it the vocabulary of this engine. Godot itself treats the
 [wire protocol][scene-api] as internal. There is no interoperability goal.
 
-| In Godot | Proposed in Agent Engine |
+| In Godot | In Agent Engine |
 | --- | --- |
 | `MultiplayerAPI` with a replaceable `MultiplayerPeer` | One session with host, join, leave, local peer, roster and connection events. The same game can use an in-memory link or an internet link. |
 | Authority and `get_remote_sender_id()` | The host assigns a `PeerId` to an admitted connection. An owner may submit input for its pawn. The host owns its state. |
@@ -96,22 +279,8 @@ Keep [Godot's high-level workflow][godot] and give it the vocabulary of this eng
 | [MultiplayerSynchronizer][sync] and [SceneReplicationConfig][config] | Declare fields for spawn, reliable changes or frequent samples, with a visibility rule per peer. Add prediction only to the owner's movement. |
 
 Godot's [scene replication example][godot-input] separates player input from character authority. That maps
-well to `Game::controls` and `Game::step`. A game should write the movement rule once. A possible registration
-for a game with a `World` looks like this, with names open to change.
-
-```rust,ignore
-// Proposed, beside impl Game. Command is the game's existing reflected command enum.
-let mut room = net::Plan::<Round>::new();
-room.members(Command::Joined, Command::Left);
-room.input(Drive::sample, Drive::missing, |peer, drive| Command::Move { peer, drive });
-room.request::<Use>(|peer, target| Command::Use { peer, target });
-room.event::<Used>();
-room.prefab::<Pawn>("pawn")
-    .on_spawn::<Owner>()
-    .on_change::<Health>()
-    .movement::<Motor>(walk);
-net::run(room);
-```
+well to `Game::controls` and `Game::step`. A game should write the movement rule once. The registration above
+covers state and messages. Add a [predicted motor](Prediction.md#add-prediction-to-a-game) for responsive movement.
 
 - `Drive::sample` reads `Controls` once after UI capture. `Drive` contains bounded axes, aim and a jump edge.
   `Drive::missing` specifies how long to hold the axes and clears the edge. A standard input type can do both.
@@ -129,19 +298,6 @@ net::run(room);
   callback read status and `is_mine(entity)` to select a camera. Keep that handle outside `Game` and the
   recording. A kit supplies the lobby, controls and camera. An agent should be able to remove the page and
   keep the same network code.
-
-An agent's first test should work on one machine with no network access. This is the target for the CLI.
-
-```sh
-agentengine net test --players 2 --seed 7 --rtt-ms 100 --loss 0.05 \
-  "peer 2 hold right; step 60; peer 2 release right; step 30; net check"
-```
-
-One build, one process, a real host and guest with separate state, one simulated clock and one result. Make
-`step` advance the whole room. Give `state`, `shot`, `trace` and `until` a peer selector. Mirror this in Rust
-as `NetPlay` alongside [`Play`](../crates/game/src/play.rs) and expose the same operations through MCP.
-`describe net` should list messages, limits, owners, prefab fields, delivery and prediction rules. A bad
-registration should give a `Fault` naming the field, the closest valid name and how to fix it.
 
 For a new game, aim for `agentengine new NAME --multiplayer` with a working two-player test, also with
 `--flat`. To convert an existing game, first separate the local camera and menus, then replace the singleton
@@ -194,7 +350,7 @@ developer socket and `--ticks` can sprint.
 The [Godot ENet example][godot] explains how to forward a UDP port through a home router. For an agent
 making an internet game, reachability should be part of the provider. The game just hands out an invitation.
 
-Try [iroh][iroh] first. It provides authenticated peer connections, ordered QUIC streams, unreliable
+The optional adapter uses [iroh][iroh]. It provides authenticated peer connections, ordered QUIC streams, unreliable
 [datagrams][datagrams], relay-assisted connection establishment and direct path discovery. It can start
 relayed, upgrade to a direct path and stay relayed if UDP cannot get through. Keep the game protocol
 independent of those choices. Show the selected route, RTT and route changes in diagnostics.
@@ -307,8 +463,8 @@ Keep sockets, prefabs and prediction out of this first change.
 A small probe with [`sim::Recorder`](../crates/sim/src/replay.rs) confirmed the recording boundary. After
 resolving one command per player per tick, single delivery, duplicate delivery and reversed duplicate
 delivery gave byte-identical recordings. All 62 hashes agreed, including the start and the release tick.
-Changing one command at tick 31 made playback report tick 31. The remaining work is to support this in
-ordinary games through `NetPlay`.
+Changing one command at tick 31 made playback report tick 31. The in-memory tests now exercise that boundary
+in ordinary games through `NetPlay`.
 
 | Change | Evidence needed before moving on |
 | --- | --- |
@@ -330,7 +486,7 @@ distance, interpolation underruns and resyncs in `net stats`.
 [`--export`](../crates/game/src/export.rs) builds with `--no-default-features --features packaged`. The
 [template](../crates/cli/templates/common/Cargo.toml.template) should enable `p2p` on the game dependency
 for a networked game, independently of `agent`. Test offline, online, packaged offline and packaged online.
-Update the socket promise in the README when this ships. An offline build has no listener. An online build
+An offline build has no listener. An online build
 opens a gameplay endpoint only on explicit host or join and never exposes the developer protocol to players.
 
 [godot]: https://docs.godotengine.org/en/stable/tutorials/networking/high_level_multiplayer.html

@@ -3,15 +3,63 @@
 use crate::{Controls, Game, Start};
 use agentengine_core::Result;
 pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
+#[cfg(any(feature = "physics", feature = "physics-flat"))]
+mod character;
+mod cue;
+pub(crate) use cue::Effect;
+#[cfg(feature = "p2p")]
+mod live;
+#[cfg(feature = "p2p")]
+pub use agentengine_net::peer::{Invitation, Path, Route, RouteStats};
+#[cfg(feature = "p2p")]
+pub use live::{Change, Connection, Joining, LiveStats, Room};
+mod messages;
+mod motion;
+pub(crate) mod present;
+pub use agentengine_net::predict::{PredictionStats, Timing};
+mod plan;
+mod replicate;
+pub(crate) use messages::Emitted;
+pub use messages::{Audience, Receipt, Sender};
+pub use plan::{NetId, Owner, Plan, Prefab};
 
 #[cfg(not(feature = "packaged"))]
 mod play;
 #[cfg(not(feature = "packaged"))]
 pub use play::{NetPlay, Network, Stats};
+#[cfg(all(feature = "remote", not(feature = "packaged")))]
+mod trial;
+
+/// A multiplayer game's entry point. In development this also handles `agentengine net test`
+/// in a separate, short-lived process. It never starts a server for a test.
+pub fn run<G: Multiplayer>() {
+    #[cfg(all(feature = "remote", not(feature = "packaged")))]
+    if trial::program::<G>() {
+        return;
+    }
+    crate::run::<G>();
+}
 
 /// What crosses the connection. Keep player identity out of `Input`. The host supplies it.
 /// Even the player at the host uses these methods instead of [`Game::controls`].
 pub trait Multiplayer: Game {
+    /// Increase for an incompatible change to a game protocol, including custom wire formats.
+    const PROTOCOL: u32 = 1;
+    /// Change this when the movement function or other simulation rules change.
+    const RULES: &'static str = "1";
+
+    /// Handle local menu actions and shortcuts before input sampling. Use a registered request
+    /// for a gameplay action. A local command is never a command for the host by itself.
+    #[cfg(feature = "p2p")]
+    fn local(&self, _controls: &Controls, actions: &[Self::Command], _room: &mut Connection<Self>) -> Result {
+        if actions.is_empty() {
+            return Ok(());
+        }
+        Err(agentengine_core::Fault::new("a local action has no sender in a network game")
+            .fix("handle the action in Multiplayer::local and send a registered request"))
+    }
+    /// Register the roots and typed messages of this game once, before admitting players.
+    fn network(_plan: &mut Plan<Self>) {}
     /// One sample per tick. Default is neutral input.
     type Input: Wire + Default + Clone + PartialEq;
     /// The part of the game to send to one player. Never a save or the whole world.
@@ -32,18 +80,38 @@ pub trait Multiplayer: Game {
     fn joined(_peer: PeerId) -> Option<Self::Command> {
         None
     }
+    fn left(_peer: PeerId) -> Option<Self::Command> {
+        None
+    }
 
     /// Create a guest's local state. Override if the host creates private objects at startup.
     fn replica(start: &mut Start, _peer: PeerId) -> Result<Self> {
         Self::new(start)
     }
+    /// Once per guest update after corrections, including the initial baseline. Select a local
+    /// camera or update cosmetics here. Leave the registered fields to the host and motor.
+    fn present(&mut self, _peer: PeerId) {}
     fn view_for(&self, peer: PeerId) -> Self::View;
     /// Apply an absolute sample. A later sample must work even when an earlier one was lost.
     fn apply(&mut self, peer: PeerId, view: Self::View) -> Result;
 }
 
-#[cfg(not(feature = "packaged"))]
+#[cfg(any(not(feature = "packaged"), feature = "p2p"))]
 mod room;
+
+impl<C> crate::Step<'_, C> {
+    /// Deliver a confirmed cue once, including through packet loss. A later join never repeats it.
+    pub fn event<T: Wire>(&mut self, audience: Audience, value: T) {
+        if self.told.emitted.len() >= messages::LIMIT {
+            self.told.faults.push(agentengine_net::stream::full());
+            return;
+        }
+        match Emitted::new(audience, value) {
+            Ok(event) => self.told.emitted.push(event),
+            Err(fault) => self.told.faults.push(fault),
+        }
+    }
+}
 
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;

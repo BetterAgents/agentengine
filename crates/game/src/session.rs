@@ -201,6 +201,10 @@ pub(crate) struct Session<G: Game> {
     /// The view of the tick before.
     pub view: Option<View>,
     pub sounds: Vec<Cue>,
+    #[cfg(feature = "multiplayer")]
+    pub emitted: Vec<crate::net::Emitted>,
+    #[cfg(feature = "multiplayer")]
+    pub effects: Vec<crate::net::Effect>,
     /// Short sounds on the beat of the music.
     pub stingers: Vec<String>,
     /// New shakes of the gamepad.
@@ -334,6 +338,10 @@ impl<G: Game> Session<G> {
             previous: None,
             view: None,
             sounds: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            emitted: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            effects: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
             gamepad: Gamepad::default(),
@@ -452,6 +460,11 @@ impl<G: Game> Session<G> {
         self.queue.push(command);
     }
 
+    #[cfg(feature = "p2p")]
+    pub(crate) fn local_actions(&mut self) -> Vec<G::Command> {
+        std::mem::take(&mut self.queue)
+    }
+
     #[cfg(feature = "multiplayer")]
     pub(crate) fn prepare_input(&mut self) -> Result {
         if !self.queue.is_empty() {
@@ -539,7 +552,7 @@ impl<G: Game> Session<G> {
             recorder.record(tick, &commands, &self.state);
         }
         self.controls.end_tick();
-        self.listen();
+        self.listen(sample);
         self.aim();
         self.look_for_problems();
     }
@@ -743,8 +756,13 @@ impl<G: Game> Session<G> {
     }
 
     /// Take what the tick has told.
-    fn listen(&mut self) {
+    fn listen(&mut self, can_load: bool) {
         let mut told = std::mem::take(&mut self.state.told);
+        #[cfg(feature = "multiplayer")]
+        {
+            self.emitted = std::mem::take(&mut told.emitted);
+            self.effects = std::mem::take(&mut told.effects);
+        }
         #[cfg(not(feature = "packaged"))]
         if let Some(heeded) = &mut self.heeded {
             heeded.listen(&told, self.controls.asks.get_mut());
@@ -811,6 +829,8 @@ impl<G: Game> Session<G> {
                     Ok(())
                 }
                 Ask::Delete(name) => self.saves.borrow_mut().delete(&name),
+                Ask::Load(_) if !can_load => Err(Fault::new("a network game cannot load another state")
+                    .fix("leave the room before loading a saved game")),
                 Ask::Load(name) => match self.read_save(&name) {
                     Some(bytes) => {
                         let done = self.load(&bytes);
@@ -1400,6 +1420,10 @@ impl<G: Game> Session<G> {
             previous: None,
             view: None,
             sounds: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            emitted: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            effects: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
             gamepad: other.gamepad,
