@@ -6,7 +6,7 @@
 //! for their own. In text, `{{name}}` and the others are filled in.
 use crate::engine::{self, Game};
 use crate::kept::{Kept, real};
-use crate::kit::{self, FEATURES, Kit, START, World};
+use crate::kit::{self, Kit, PHYSICS, START, World};
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use crate::process::ask;
@@ -131,7 +131,15 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
     let kind = if flat { "flat" } else { "space" };
     // All of them in every game: then what one has built fits the next one, whatever its kind, and a piece that is added
     // later makes nobody wait for the whole engine once more. Compared with one of them it costs 8 % of the first build.
-    values.push(("physics", FEATURES.map(|one| format!("{one:?}")).join(", ")));
+    let mut features = PHYSICS.to_vec();
+    if let Some(start) = &start {
+        for &feature in &start.kit().features {
+            if !features.contains(&feature) {
+                features.push(feature);
+            }
+        }
+    }
+    values.push(("features", features.iter().map(|one| format!("{one:?}")).collect::<Vec<_>>().join(", ")));
     let begins = start.as_ref().map(|start| start.kit().game()).unwrap_or_default();
     // What is later replaces the first. A starting point with a state of its own needs no example.
     let example = !begins.iter().any(|file| file.to == "src/state.rs");
@@ -193,7 +201,7 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
     if let Some(start) = &start {
         let game = Game {
             root: folder.to_owned(),
-            features: FEATURES.map(str::to_owned).into(),
+            features: features.into_iter().map(str::to_owned).collect(),
             crates: vec![folder.join("src").join("main.rs")],
         };
         let own = std::slice::from_ref(&start.name);

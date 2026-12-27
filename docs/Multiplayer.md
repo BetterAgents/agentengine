@@ -1,5 +1,31 @@
 # Multiplayer over peer connections
 
+## Start with a game
+
+```sh
+agentengine new glow --multiplayer
+cd glow
+agentengine describe net
+agentengine net test --rtt-ms 100 "step 24; peer 2 hold d; step 60; peer 2 release d; step 30; peer 2 expect score == 1; net check"
+```
+
+The [3D](../kits/start/beacons/game/src/state.rs) and [2D](../kits/start/beacons-flat/game/src/state.rs)
+starters share a [movement function](../kits/move/glide/src/glide.rs) and [room menu](../kits/ui/room/src/room.rs).
+Use `--flat` for 2D. The guest can see its pilot move one tick after pressing a key. The point only counts
+when the host confirms the touch. Try the [prediction comparison](recipes/prediction.md) or follow the
+[conversion recipe](recipes/multiplayer.md) to add this to an existing game.
+
+Open two copies with `cargo run`. On **This computer**, choose **Host a room** in the first, **Copy invite**,
+then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
+**Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
+The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
+
+For LAN play each player chooses their private interface. For internet play set `AGENTENGINE_RELAY` at
+build time to the same trusted HTTPS iroh relay URL for all players. Choose the same route at both ends.
+**Internet via relay** hides addresses from the other player. **Internet with direct paths** lets the
+peers see one another's addresses. Read [the connection requirements](#open-a-live-room) before distributing
+a game. Use `cargo run -- --export dist` to keep gameplay networking and remove development commands.
+
 ## Test a room in one process
 
 Enable `multiplayer` on the `agentengine-game` dependency. In a test, `NetPlay` creates a host (player 1)
@@ -68,7 +94,7 @@ room.check()?;
 
 ## Run a room from the command line
 
-Start a game that implements `Multiplayer` with `agentengine_game::net::run::<State>()`. Keep the
+Start a game that implements `Multiplayer` with `net::run::<State>()` or `net::lobby::<State>(...)`. Keep the
 `remote` feature in the development build for the commands below. One short-lived process reads the
 test on standard input, with no development socket and no live network. The ordinary game commands
 still work. The Rust harness also works without `remote`.
@@ -175,6 +201,16 @@ net::message! { struct Used { times: u16 } }
 
 ## Open a live room
 
+For a standard window, add `ui/room` and call
+`agentengine_game::net::lobby::<state::State>(option_env!("AGENTENGINE_RELAY"), kit::room::draw)` from
+`main`. The optional relay address is read when Cargo builds the game. Keep invitations and relay credentials
+out of the executable.
+
+For a custom lobby, pass a function drawing `&net::Lobby` with `&mut Ui` and returning
+`Option<net::LobbyAction>`. Use `ui.no_focus()` for visible in-game controls so the game still gets movement
+keys. The engine owns the pending join, clipboard and sessions. For full control over connection management,
+use `Room` directly as below.
+
 Enable `p2p` on `agentengine-game`. This includes `multiplayer`. Keep the game's normal `Game` and
 `Multiplayer` implementations. Only hosting and joining start network workers. Use `Route::local()`
 for two processes on this machine. Each LAN participant selects their own private interface with
@@ -250,7 +286,7 @@ seconds. Malformed traffic ends that connection. The same host still runs the ot
 room. `cargo test -p agentengine-net --features relay-tests` starts a temporary TLS relay on loopback.
 The latter test checks relay-only privacy and a direct path after relay-assisted connection.
 
-## Design and next steps
+## Design
 
 See [movement prediction](Prediction.md) for the working motor API, tick algorithm and physics tests.
 
@@ -282,8 +318,8 @@ Godot's [scene replication example][godot-input] separates player input from cha
 well to `Game::controls` and `Game::step`. A game should write the movement rule once. The registration above
 covers state and messages. Add a [predicted motor](Prediction.md#add-prediction-to-a-game) for responsive movement.
 
-- `Drive::sample` reads `Controls` once after UI capture. `Drive` contains bounded axes, aim and a jump edge.
-  `Drive::missing` specifies how long to hold the axes and clears the edge. A standard input type can do both.
+- `Multiplayer::input` reads `Controls` once after UI capture. Include bounded axes, aim and a jump edge.
+  `Multiplayer::missing` specifies how long to hold the axes and clears the edge.
   A reliable `Use` carries a target ID. The host resolves it, and the game checks reach and permission in the
   step. If accepted, emit `Used` as a typed tick result like a sound in [`Told`](../crates/game/src/game.rs).
   After the step, the session delivers it to the peers who should hear it. Late joiners get the changed
@@ -294,15 +330,9 @@ covers state and messages. Add a [predicted motor](Prediction.md#add-prediction-
 - `Motor` is the small restorable state that determines the next move. The owner receives it in full. Others
   receive the pose needed for drawing. A game can register just a sampled pose, or use only requests and
   changes for a turn-based game. A game without a `World` can publish a typed view of its own state.
-- Give a local menu callback a session handle for `host`, `invite`, `join` and `leave`. Let a presentation
-  callback read status and `is_mine(entity)` to select a camera. Keep that handle outside `Game` and the
-  recording. A kit supplies the lobby, controls and camera. An agent should be able to remove the page and
-  keep the same network code.
-
-For a new game, aim for `agentengine new NAME --multiplayer` with a working two-player test, also with
-`--flat`. To convert an existing game, first separate the local camera and menus, then replace the singleton
-player lookup with a peer-to-pawn mapping. Register one prefab, add host and join, test it with prediction
-off, then opt its motor into prediction. Give agents a recipe for each step.
+- The lobby receives presentation data. A separate `Connection` handles membership and typed actions.
+  Use `Multiplayer::present` with the local peer ID to follow the right pawn. Keep the connection handle
+  outside the game state and the recording.
 
 ## Where it fits
 
@@ -324,10 +354,10 @@ Keep the [layer rules](Design.md). No new dependency for a game that stays offli
    controls, UI actions and test input through the same registered intent path. A network sampler replaces
    the corresponding `controls` work. Unregistered UI commands stay local or are refused. The host's own
    player enters the same validation and ordering path once, without waiting for a network trip.
-3. Apply membership changes first, invalidate old ownership, then resolve one input per active player and
-   bounded requests in a documented order, for example by phase, peer and sequence. Use an explicit game
-   rule for simultaneous claims. Convert the decisions, including substitutions for missing input, into
-   `G::Command`. Run the existing `State<G>::step(T, commands)` once. The host recorder sees exactly that list.
+3. [The authority](../crates/game/src/net/room.rs) orders commands by phase. Leaves come before joins,
+   then one resolved input per active player and finally accepted requests. Each phase visits peers in
+   ascending ID order. Requests from one peer keep their sequence. Check simultaneous claims and any
+   changed permissions when the commands take effect. The host runs one game step and records this list.
 4. After the step, extract the allowed view for each peer. Send lifecycle changes, confirmed events and
    periodic snapshots. Keep a snapshot's tick, finalized input and resulting state together.
 
@@ -363,7 +393,7 @@ independent of those choices. Show the selected route, RTT and route changes in 
 | [Steam Networking][steam] | A good optional provider for Steam distribution. Steam's identity, signaling and relay services do [not come with the open-source library][gns]. Keep the SDK out of the engine's default path. |
 
 Reuse the transport's delivery guarantees. [Renet][renet] provides message channels and reliability, which
-would overlap the proposed QUIC streams and datagrams. Reconsider it for a raw UDP provider. [Lightyear][lightyear]
+overlap the QUIC streams and datagrams. Reconsider it for a raw UDP provider. [Lightyear][lightyear]
 is a useful reference for input buffering and prediction, but its replication and scheduling use Bevy's ECS.
 Keep Agent Engine's existing world and tick order. Build only the parts that need to understand them.
 
@@ -451,43 +481,29 @@ Allow local play during a service outage. Give a failed internet join a specific
   truncation, invalid IDs, oversized data, wrong directions and slow consumers in local tests. An invalid
   message cannot partially mutate state, panic the game or block other peers.
 
-## What to build, in order
+## Verification and limits
 
-**First pull request.** Give a test game one integer position per participant, starting at zero. Each input
-moves one unit left, one right or stands still. Connect two sessions with bounded in-memory queues that carry
-encoded frames. Have the guest hold right and the host hold left for 60 ticks, then release both. Deliver
-each input twice before its deadline. Once the last input is finalized, both views must agree on +60 for
-the guest and −60 for the host. A recording of the host must produce the same answer with the guest gone.
-Keep sockets, prefabs and prediction out of this first change.
+The [measurements](benchmarks/2026-12-26-multiplayer.md) include the harness, repeated movement,
+eight players, a private TLS relay and the offline [pace](../crates/game/examples/pace/main.rs) comparison.
 
-A small probe with [`sim::Recorder`](../crates/sim/src/replay.rs) confirmed the recording boundary. After
-resolving one command per player per tick, single delivery, duplicate delivery and reversed duplicate
-delivery gave byte-identical recordings. All 62 hashes agreed, including the start and the release tick.
-Changing one command at tick 31 made playback report tick 31. The in-memory tests now exercise that boundary
-in ordinary games through `NetPlay`.
-
-| Change | Evidence needed before moving on |
+| Boundary | Repeatable check |
 | --- | --- |
-| 1. Two peers without sockets | One host and one guest exchange admitted, typed input in `NetPlay`. A synthetic pawn moves once per tick. Retry the same script, replay host commands offline and match every hash. Existing games build unchanged. |
-| 2. Spawn, sync and inspect | Add a second guest mid-match. Hide and show an entity, reuse its local slot, reorder, duplicate and lose packets, then reconnect. Each peer converges to its allowed view. No hidden data appears in its decoded traffic. |
-| 3. Responsive movement | Follow the [prediction gates](Prediction.md#release-tests) in order. Begin with a pure movement function. Then support characters on static ground in 3D and 2D. |
-| 4. Real connections | Plug in iroh without changing the game. Run two processes, then two machines on different networks, both roles on macOS and Windows. Test direct, forced relay, blocked UDP, path changes, expired invites, focus loss and host exit. |
-| 5. Make it easy to ship | A fresh game adds the piece, runs the script, exports, hosts and joins with no development socket. Measure build times, [pace](../crates/game/examples/pace/main.rs), replication cost, memory and bandwidth with eight players. Run the offline regression suite and [Windows proof](Windows.md). |
+| Two peers without sockets | [Opposite inputs](../crates/game/src/net/tests.rs) move once for 60 ticks. Duplicating delivery leaves both views and every byte of the recording unchanged. |
+| Spawn, sync and inspect | [Replication tests](../crates/game/src/net/tests/replication.rs) hide and show roots, reuse slots, lose and reorder messages, transfer ownership and admit another player mid-match. |
+| Responsive movement | [Prediction tests](../crates/game/src/net/tests/prediction.rs) cover input loss, rejected jumps, teleports and authority changes. [Release tests](Prediction.md#release-tests) include the display checks still needed on hardware. |
+| Live play | [Two processes](../crates/game/src/net/tests/live.rs) and [local relay tests](../crates/net/src/peer/tests.rs) exercise direct connections, forced relay, a path upgrade and recovery from host loss through a fresh room. |
+| Shipping | [CLI tests](../crates/cli/tests/all/new.rs) create the starters, run their own tests and replay a guest trace. `--export` builds with `--no-default-features --features packaged`. The gameplay transport is a dependency feature independent of the development-only [socket](../crates/remote). |
 
-**Record two different things.** The existing [replay](../crates/sim) should reproduce the host from the
-initial state and the final commands in tick order without sockets. A separate, bounded development trace
-should reproduce the guest's samples, delivery times, losses, decisions and corrections. Compare matching
-visible snapshots at the same confirmed tick. A predicted guest's whole-world hash can legitimately differ
-when the guest has a partial view. On failure show the first different tick, peer, object, field and a replay
-command. Report RTT, jitter, route, late and replaced inputs, bytes, queue depth, replay depth, correction
-distance, interpolation underruns and resyncs in `net stats`.
+Use `record` to reproduce the authoritative game offline, starting with its initial state and final commands
+in tick order. Use a separate bounded `.net` trace to reproduce the guest's samples, delivery times, losses,
+decisions and corrections. Compare only the visible fields at the same confirmed tick. A predicted guest's
+whole-world hash can legitimately differ. Inspect input, traffic and prediction counters with `net stats`.
 
-**Keep the shipping boundary.** [`agentengine-remote`](../crates/remote) stays local and development-only.
-[`--export`](../crates/game/src/export.rs) builds with `--no-default-features --features packaged`. The
-[template](../crates/cli/templates/common/Cargo.toml.template) should enable `p2p` on the game dependency
-for a networked game, independently of `agent`. Test offline, online, packaged offline and packaged online.
-An offline build has no listener. An online build
-opens a gameplay endpoint only on explicit host or join and never exposes the developer protocol to players.
+Local tests and Windows type checks do not establish real-world reachability. Before a public release,
+run both host roles on macOS and Windows across separate networks. Check blocked UDP, loss of a network
+interface, relay outage, focus loss, host exit and fresh invitations after reconnecting. Verify packaged
+games on those machines with the [Windows proof](Windows.md). Use an operator-approved relay, test its
+capacity with every player relayed and check which addresses a peer sees under each policy.
 
 [godot]: https://docs.godotengine.org/en/stable/tutorials/networking/high_level_multiplayer.html
 [scene-api]: https://docs.godotengine.org/en/stable/classes/class_scenemultiplayer.html

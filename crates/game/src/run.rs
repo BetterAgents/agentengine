@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 /// It returns when the game ends well. A failure is printed and ends the program with the code 1, a wrong
 /// argument with 2.
 pub fn run<G: Game>() {
-    program::<G>(None, Vec::new(), || ());
+    program::<G>(None, Vec::new(), || (), window);
 }
 
 /// The same for a game whose files, such as `assets`, are in `folder` and not beside its `Cargo.toml`. A program that
@@ -37,17 +37,22 @@ pub fn run<G: Game>() {
 /// for `reload`. It can bring `folder` up to date with the files that it is made of, and has to be quick when there is
 /// nothing to do.
 pub fn run_in<G: Game>(folder: impl Into<PathBuf>, prepare: fn()) {
-    program::<G>(Some(folder.into()), Vec::new(), prepare);
+    program::<G>(Some(folder.into()), Vec::new(), prepare, window);
 }
 
 /// The same for files that are made only of those in the folders `from`. While the game runs, `prepare` only runs after
 /// something has changed there and every few seconds, so it can take a little longer. It always runs at the start, for
 /// `restart` and for `reload`. It must not write into these folders.
 pub fn run_from<G: Game>(folder: impl Into<PathBuf>, from: Vec<PathBuf>, prepare: fn()) {
-    program::<G>(Some(folder.into()), from, prepare);
+    program::<G>(Some(folder.into()), from, prepare, window);
 }
 
-fn program<G: Game>(files: Option<PathBuf>, from: Vec<PathBuf>, prepare: fn()) {
+pub(crate) fn program<G: Game>(
+    files: Option<PathBuf>,
+    from: Vec<PathBuf>,
+    prepare: fn(),
+    show: impl FnOnce(Host<G>, &Args) -> Result<bool>,
+) {
     let args = match Args::parse(std::env::args().skip(1)) {
         Ok(args) => Args { files, ..args },
         Err(fault) => {
@@ -60,7 +65,7 @@ fn program<G: Game>(files: Option<PathBuf>, from: Vec<PathBuf>, prepare: fn()) {
         return;
     }
     // Everything is gone before the program ends, such as the file of the socket.
-    match start::<G>(&args, &from, prepare) {
+    match start::<G>(&args, &from, prepare, show) {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(fault) => {
@@ -93,7 +98,12 @@ fn keys<G: Game>(folder: &Path) -> String {
 }
 
 /// `false` is a failure that was already told.
-fn start<G: Game>(args: &Args, from: &[PathBuf], prepare: fn()) -> Result<bool> {
+fn start<G: Game>(
+    args: &Args,
+    from: &[PathBuf],
+    prepare: fn(),
+    show: impl FnOnce(Host<G>, &Args) -> Result<bool>,
+) -> Result<bool> {
     // Before anything that could have several.
     #[cfg(not(feature = "packaged"))]
     crate::versions::choose()?;
@@ -167,7 +177,7 @@ fn start<G: Game>(args: &Args, from: &[PathBuf], prepare: fn()) -> Result<bool> 
     match (args.headless, args.ticks) {
         (true, Some(ticks)) => Ok(sprint(host, ticks)),
         (true, None) => headless(host, args),
-        _ => window(host, args),
+        _ => show(host, args),
     }
 }
 

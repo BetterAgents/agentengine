@@ -1,6 +1,6 @@
 # Multiplayer checks on the Mac mini
 
-26 December 2026. Apple M5 Pro, macOS 27.2.1, Rust 1.100.1. Release builds. Other builds shared the
+26 December 2026. Apple M5 Pro, macOS 27.2.1, Rust 1.100.1. Release unless stated. Other builds shared the
 machine. Compare only the two programs in the same run. The load changes from run to run.
 
 ## In-memory rooms
@@ -108,3 +108,60 @@ With the development tools available, `pace` again reported no slowdown above 5%
 original executable. Medians were 9.782 → 9.804 ms to first answer, 187.1 → 176.9 ms to first picture,
 0.263 → 0.264 ms per tick between pictures, 7,531 → 7,717 ticks/s without pictures, 1.575 → 1.587 ms
 per picture on the processor and 6.725 → 6.181 ms on the graphics card.
+
+## Games from the multiplayer starters
+
+One development build of each 3D game with separate empty target directories, the registry already
+on disk and `cargo build --offline --locked`. For the second time, touch `src/state.rs` and run
+`cargo run --offline --locked -- --headless --ticks 1`. This includes starting the program. These
+are different games, measured while developing the starters, before the final menu and spawn changes.
+
+| Generated game | First build | Edit and run | Development executable, bytes |
+| --- | ---: | ---: | ---: |
+| Ordinary 3D | 92.40 s | 1.54 s | 62,679,976 |
+| Multiplayer 3D | 121.75 s | 2.55 s | 71,255,352 |
+
+On fresh games with the final pieces, `cargo run --locked -- --export dist` produced the following
+Mac applications. Each ran for 120 ticks with `--headless --ticks 120` and refused `--net-test`.
+
+| Generated game | Packaged executable, bytes | Asset pack, bytes |
+| --- | ---: | ---: |
+| Ordinary 3D | 42,014,848 | 2,340 |
+| Multiplayer 3D | 49,765,808 | 2,035 |
+| Multiplayer 2D | 49,760,656 | 30 |
+
+`cargo tree --no-default-features --features packaged -e normal` showed no `agentengine-remote` in any
+of the three. Only the two multiplayer games included `agentengine-net`, iroh and Tokio. In a separate
+ordinary project, `agentengine add move/glide ui/room` and the suggested `p2p` feature preserved the
+original tests and passed Clippy for both development and packaged builds.
+
+As a separate check, test entry points built with `--no-default-features --features packaged` loaded
+those packs and ran a host and guest in separate processes on loopback. The host sent a fresh invitation
+to the guest over a private pipe. In both dimensions, holding right for 60 ticks moved the guest on the
+next sample. Both sides saw one confirmed point with no corrections. No development socket was opened.
+
+The [prediction recipe](../recipes/prediction.md) on the two starters with seed 7, 100 ms round trip,
+±15 ms jitter and 5% loss reproduced all 114 ticks of the guest trace and verified the host replay.
+Guest 2 sent 2,388 bytes in either case and received 10,837 bytes in 3D and 9,277 in 2D. The deepest
+replay was nine ticks. In both eight-player tests, player 3 left, player 9 filled the open place and
+the host recording and delivered views verified through tick 232.
+
+In eight-player rooms at 0, 50, 100 and 200 ms round trips, capture the views of players 2 and 8 at
+tick 25. Do this once at rest, once after both held right at tick 24 and once after disabling prediction
+before the same input. In both dimensions the predicted pictures changed on the first tick. At all three
+nonzero delays the pictures without prediction were byte-identical to rest. This checks the rendered
+frame, without measuring input devices, window timing or display latency.
+
+For a longer run, use eight players, seed 235, 100 ms round trip, ±15 ms jitter, 5% loss and 10%
+duplicates. Guest 2 holds right at tick 24. Drop all its traffic from tick 56 to 116, changing from
+right to up at 71. Restore its link with 95 ms up and 5 ms down, keeping jitter, loss and duplicates.
+Release up at 178. From tick 240, players 2 and 8 repeat right, down, left, up seven times, holding each
+for 103 ticks and resting 17. Wait another 120 ticks. The host recording and guest 2 trace reproduced
+all 3,720 ticks in each game. Both reported 16 late inputs, 78 substitutions, 54 interpolation
+underruns, one resync and six corrections for guest 2. The largest error was 0.6 metres and the deepest
+replay eight ticks. The traces were 4,971,887 bytes in 3D and 4,886,556 bytes in 2D.
+
+The final offline `pace` comparison with `4208a3e` passed the 5% threshold. Medians were 9.338 → 9.443 ms
+to first answer, 192.9 → 201.3 ms to first picture, 0.251 → 0.255 ms per tick between pictures, 8,282 →
+8,403 ticks/s without pictures, 1.504 → 1.531 ms per picture on the processor and 5.887 → 5.995 ms
+on the graphics card.

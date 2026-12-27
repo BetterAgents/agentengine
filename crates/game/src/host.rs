@@ -96,6 +96,20 @@ impl<G: Game> Host<G> {
         }
     }
 
+    /// Change sessions in one window. Reuse the card and render surface, never pending input or a held key.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn exchange(&mut self, mut next: Self) -> Self {
+        std::mem::swap(&mut next.graphics, &mut self.graphics);
+        next.size = self.size;
+        next.session.smooth = self.session.smooth;
+        next.session.controls.resize(next.size, next.session.settings.canvas.into());
+        next.session.controls.input(&agentengine_platform::Input::Focus(false));
+        next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
+        next.session.controls.end_tick();
+        next.menu = Menu::default();
+        std::mem::replace(self, next)
+    }
+
     /// Begin to open the graphics card, and compile what the first picture will need.
     pub fn warm(&mut self) {
         let Graphics::Closed = self.graphics else { return };

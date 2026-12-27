@@ -10,8 +10,9 @@ use toml::{Table, Value};
 
 /// The group whose pieces are the beginning of a new game.
 pub const START: &str = "start";
-/// The features of `agentengine-game` that a piece can need.
-pub const FEATURES: [&str; 2] = ["physics", "physics-flat"];
+/// Physics in both worlds is on in a new game. A piece can ask for networking separately.
+pub const PHYSICS: [&str; 2] = ["physics", "physics-flat"];
+const FEATURES: [&str; 4] = [PHYSICS[0], PHYSICS[1], "multiplayer", "p2p"];
 /// What only `physics` knows, by its name in the files and in the code. What ends with a 2 belongs to `physics-flat`.
 const BODIES: [&str; 5] = ["body", "character", "collider", "joint", "turns"];
 const CODE: [&str; 7] = ["Body", "Character", "Collider", "Joint", "Physics", "Navigation", "Turns"];
@@ -428,7 +429,7 @@ impl Kit {
             space && (BODIES.iter().chain(&CODE).any(|name| has(false, name)) || solid && self.world == World::Space);
         let flat = flat && BODIES.iter().chain(&CODE).filter(|name| **name != "Navigation").any(|name| has(true, name))
             || solid && self.world == World::Flat;
-        FEATURES.into_iter().zip([space, flat]).filter(|(_, needed)| *needed).map(|(name, _)| name).collect()
+        PHYSICS.into_iter().zip([space, flat]).filter(|(_, needed)| *needed).map(|(name, _)| name).collect()
     }
 
     fn measured(&self, flaws: &mut Vec<Flaw>) -> Option<Cost> {

@@ -3,7 +3,7 @@ use std::io::{BufRead, Write};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
-pub(super) fn wait<T>(mut test: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+pub(in crate::net) fn wait<T>(mut test: impl FnMut() -> Result<Option<T>>) -> Result<T> {
     let limit = Instant::now() + Duration::from_secs(12);
     while Instant::now() < limit {
         if let Some(value) = test()? {

@@ -428,6 +428,7 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
             if action == "new" {
                 words.extend(text("name").map(|name| name.as_str().into()));
                 words.extend((args["flat"] == true).then(|| "--flat".into()));
+                words.extend((args["multiplayer"] == true).then(|| "--multiplayer".into()));
                 option(&mut words, "--start", text("start"));
             }
             words.extend(text("options").iter().flat_map(|options| options.split_whitespace()).map(Word::from));
@@ -707,6 +708,7 @@ fn tools(commands: &str) -> Value {
             "keep": text("run: when a forgotten game ends, such as 2h. 15m without it"),
             "name": text("new: the name of the game, which is also its folder"),
             "flat": flag("new: a game in two dimensions"),
+            "multiplayer": flag("new: start with a co-op game with predicted movement and an invitation menu"),
             "start": text("new: begin with a finished small game, a piece of the group `start` of `kits`"),
             "options": text("More options as on the command line, such as `--release --bin NAME`, or `--no-gpu` for many games at once that take no pictures"),
             "folder": folder,
@@ -949,6 +951,10 @@ mod tests {
         assert_eq!(
             line("game", json!({"action": "new", "name": "hold", "start": "shooter"})),
             "new|hold|--start|shooter"
+        );
+        assert_eq!(
+            line("game", json!({"action":"new","name":"glow","multiplayer":true,"flat":true})),
+            "new|glow|--flat|--multiplayer"
         );
         assert!(command("game", &json!({"action": "fly"})).is_err() && command("fly", &json!({})).is_err());
     }

@@ -7,9 +7,15 @@ what only a person can judge there.
 
 ```sh
 sh tools/check-windows.sh        # compiler errors and warnings of the whole workspace, for Windows, on a Mac: 1 minute
+sh tools/check-windows.sh --features agentengine/game,agentengine/p2p  # include the live transport and room menu
 ```
 
 It does not link and starts nothing. A mistake in C code shows only on Windows.
+
+For [multiplayer](Multiplayer.md), also run `cargo test -p agentengine-game --features p2p --lib net::` and
+`cargo test -p agentengine-net --features relay-tests` on each platform. These use local peers and a private
+test relay. The cross-machine check needs the same game build and route at both ends. Test each host role,
+host exit and rejoin with a fresh invitation. Check direct and relay-only routes on separate networks.
 
 ## On the PC
 

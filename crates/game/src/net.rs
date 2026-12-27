@@ -13,6 +13,12 @@ mod live;
 pub use agentengine_net::peer::{Invitation, Path, Route, RouteStats};
 #[cfg(feature = "p2p")]
 pub use live::{Change, Connection, Joining, LiveStats, Room};
+mod lobby;
+#[cfg(feature = "p2p")]
+pub(crate) use live::Page;
+#[cfg(feature = "p2p")]
+pub use live::lobby;
+pub use lobby::{Lobby, LobbyAction, LobbyStage};
 mod messages;
 mod motion;
 pub(crate) mod present;

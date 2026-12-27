@@ -1,0 +1,28 @@
+about = "Top-down movement in a rectangle with a short glide to a stop. Two bytes of input, one movement function for play, prediction and replay. In space or flat."
+tags = ["move", "top down", "multiplayer", "prediction", "co-op", "network", "input", "replay", "stick"]
+world = "any"
+features = ["multiplayer"]
+use = """
+// Add "multiplayer" or "p2p" to the features of agentengine-game. In src/state.rs:
+use crate::kit::glide::{self, Glide, Stick};
+// In Game::types call crate::kit::types(types). In Game::settings:
+glide::keys(&mut settings.bindings);
+// On the player root, beside its marker, net::Owner and Transform:
+let motor = Glide { at: Vec2::ZERO, velocity: Vec2::ZERO, speed: 6., edge: vec2(9., 4.) };
+world.with(player, motor).with(player, glide::space(&motor));
+// In Multiplayer use type Input = Stick, return Stick::read(controls) from input,
+// call input.check() in validate and put this in network:
+plan.entity::<Player>().sample::<Transform>();
+plan.predict::<Player, Glide>(glide::advance, glide::space);
+// In Game::step after looking up the player of each movement command:
+if let Some(motor) = self.world.get_mut::<Glide>(player) {
+    glide::advance(motor, input, step.tick);
+    let pose = glide::space(motor);
+    self.world.insert(player, pose);
+}
+// In two dimensions use Transform2, predict2 and glide::flat. Draw using frame.place or
+// frame.place2. For both working examples see agentengine kits start beacons.
+"""
+
+[picture]
+script = "hold right; step 55; hold up; step 24"
