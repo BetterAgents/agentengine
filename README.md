@@ -55,7 +55,8 @@ what is missing.
   the last good version.
 - **It feels right in the hand.** The window reads the mouse as late as it can, and a view turns evenly on every
   screen, between the steps of the game too.
-- **Players get none of it.** The build for players has no socket and nothing that listens.
+- **The development socket stays out of player builds.** Offline games have no listener.
+  [Multiplayer](docs/Multiplayer.md) opens a gameplay endpoint only when a player hosts or joins.
 
 [docs/Design.md](docs/Design.md) tells how it is made, and lists the crates. Pages for later:
 [calls in one program](docs/Interface.md), [sound](docs/Sound.md), [settings, keys and progress](docs/Player.md),

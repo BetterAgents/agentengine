@@ -352,6 +352,19 @@ fn checked(name: &str, args: &Value) -> Result<()> {
             }
         }
     }
+    if name == "test" {
+        if given(&args["net"]) {
+            clash("net", &["net_replay", "playtest", "name", "won", "accept", "compare"])?;
+        } else {
+            let for_net = ["players", "seed", "rtt_ms", "up_ms", "down_ms", "jitter_ms", "loss", "duplicate", "trace"];
+            if let Some(key) = for_net.iter().find(|k| given(&args[**k])) {
+                return Err(Problem::usage(format!("give a net test script with {key}")));
+            }
+            if given(&args["net_replay"]) {
+                clash("net_replay", &["playtest", "name", "won", "accept", "compare", "scene"])?;
+            }
+        }
+    }
     if args["motion"] == true {
         clash("motion", &["try", "record"])?;
     }
@@ -537,6 +550,33 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
             words.extend((args["types"] == true).then(|| "--types".into()));
             words.extend(text("model").into_iter().flat_map(|file| ["--model".into(), Word::from(file.as_str())]));
             "check".into()
+        }
+        "test" if text("net").is_some() || text("net_replay").is_some() => {
+            if let Some(file) = text("net_replay") {
+                if text("net").is_some() {
+                    return Err(Problem::usage("choose a net script or net_replay"));
+                }
+                words.extend(["replay".into(), Word { text: file, quoted: true }]);
+            } else {
+                words.push("test".into());
+                for key in [
+                    "players",
+                    "seed",
+                    "scene",
+                    "rtt_ms",
+                    "up_ms",
+                    "down_ms",
+                    "jitter_ms",
+                    "loss",
+                    "duplicate",
+                    "trace",
+                ] {
+                    option(&mut words, &format!("--{}", key.replace('_', "-")), text(key));
+                }
+                let script = text("net").unwrap_or_default() + "\n";
+                words.push(Word { text: script, quoted: true });
+            }
+            "net".into()
         }
         "test" if text("accept").is_some() => {
             words.push("--again".into());
@@ -732,7 +772,18 @@ fn tools(commands: &str) -> Value {
         tool("test", "Run the tests of cargo, the scripts tests/*.play and the recordings tests/*.replay. Or let bots play the game.".into(), false, &[], json!({
             "name": text("Only what contains this"),
             "playtest": number("Instead, bots play the game for so many seconds and tell crashes, traps, dead ends, what nobody comes to, and how hard it is. 30 is a good start"),
-            "scene": text("For playtest: begin only here"),
+            "scene": text("A scene to begin in for playtest or net"),
+            "net": text("Test a multiplayer game in memory. Try peer 2 hold right; step 60; peer 2 release right; step 30; net stats; net check. Also peer N state PATH, shot FILE.png, until PATH == VALUE, predict off, link --loss 1, trace FILE.net, leave. Use look describe net for the plan."),
+            "net_replay": text("Replay a guest .net trace and find the first difference"),
+            "players": number("For net, 2 through 8 including the host"),
+            "seed": number("Repeat a net test with this seed"),
+            "rtt_ms": number("For net, round trip in milliseconds"),
+            "up_ms": number("Override the one-way delay to the host"),
+            "down_ms": number("Override the one-way delay to the guest"),
+            "jitter_ms": number("For net, vary each delay by up to this many milliseconds"),
+            "loss": number("For net, probability to lose a packet, between 0 and 1"),
+            "duplicate": number("For net, probability to duplicate a packet"),
+            "trace": text("File for peer 2's .net trace"),
             "won": text("For playtest: when it is won, such as `page == Won`"),
             "compare": text("For playtest: other values of a table, such as `foe/harm=10,14`"),
             "accept": text("Instead, after a wanted change: a recording such as tests/jump.replay, or `all`. Tells what comes out differently, and takes that as right from now on"),
@@ -864,6 +915,13 @@ mod tests {
         assert_eq!(line("look", json!({"paths": ["a"], "full": true})), "state|--full|a");
         assert_eq!(line("test", json!({"accept": "tests/a.replay"})), "record|--again|tests/a.replay");
         assert_eq!(line("test", json!({"accept": "all"})), "record|--again");
+        let net = json!({"net":"step 60; net check","players":3,"rtt_ms":100,"loss":0.05});
+        assert!(checked("test", &net).is_ok());
+        assert_eq!(line("test", net), "net|test|--players|3|--rtt-ms|100|--loss|0.05|step 60; net check\n");
+        assert_eq!(line("look", json!({"what":"describe","name":"net"})), "describe|net");
+        assert_eq!(line("test", json!({"net_replay":"a.net"})), "net|replay|a.net");
+        assert!(checked("test", &json!({"net":"step","accept":"all"})).is_err());
+        assert!(checked("test", &json!({"rtt_ms":100})).is_err());
         assert_eq!(
             line("picture", json!({"eye": [0, 2, 5.5], "overlays": ["physics"]})),
             "shot|--eye|0,2,5.5|--size|1024x576|--overlay|physics"

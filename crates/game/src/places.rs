@@ -7,6 +7,8 @@ use std::cell::Cell;
 /// smooth on a screen of any speed. Without them everything is where the last tick has put it.
 #[derive(Default)]
 pub struct Places {
+    #[cfg(feature = "multiplayer")]
+    pub(crate) display: Option<Box<crate::net::present::Display>>,
     space: Vec<Option<(Entity, Transform)>>,
     flat: Vec<Option<(Entity, Transform2)>>,
     /// The camera that follows somebody, where it is in the picture that is made now. It knows more of the mouse than
@@ -34,6 +36,10 @@ impl Places {
     /// These did not move there but were put there.
     pub fn cut(&mut self, entities: &[Entity]) {
         for entity in entities {
+            #[cfg(feature = "multiplayer")]
+            if let Some(display) = &mut self.display {
+                display.cut(*entity);
+            }
             if let Some(one) = self.space.get_mut(entity.index()) {
                 *one = None;
             }
@@ -43,6 +49,10 @@ impl Places {
         }
     }
     pub fn forget(&mut self) {
+        #[cfg(feature = "multiplayer")]
+        {
+            self.display = None;
+        }
         self.space.clear();
         self.flat.clear();
     }
@@ -54,6 +64,10 @@ impl Places {
 
     /// Relative to the parent. `weight` goes from the tick before, 0, to the present one, 1.
     pub fn local(&self, world: &World, entity: Entity, weight: f64) -> Transform {
+        #[cfg(feature = "multiplayer")]
+        if let Some(place) = self.display.as_ref().and_then(|p| p.space(entity, weight)) {
+            return place;
+        }
         let now = world.get::<Transform>(entity).copied().unwrap_or_default();
         match Self::before(&self.space, entity) {
             Some(before) if weight < 1. && before != now => before.between(&now, weight),
@@ -61,6 +75,10 @@ impl Places {
         }
     }
     pub fn flat(&self, world: &World, entity: Entity, weight: f64) -> Transform2 {
+        #[cfg(feature = "multiplayer")]
+        if let Some(place) = self.display.as_ref().and_then(|p| p.flat(entity, weight)) {
+            return place;
+        }
         let now = world.get::<Transform2>(entity).copied().unwrap_or_default();
         match Self::before(&self.flat, entity) {
             Some(before) if weight < 1. && before != now => before.between(&now, weight),

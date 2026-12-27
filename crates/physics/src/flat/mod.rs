@@ -20,6 +20,8 @@ mod push;
 mod scenery;
 #[path = "../shared/shape.rs"]
 mod shape;
+#[path = "../shared/stride.rs"]
+mod stride;
 #[path = "../shared/sync.rs"]
 mod sync;
 #[path = "../shared/walk.rs"]
@@ -37,3 +39,4 @@ use parts::{
 pub use physics::Physics;
 pub use posts::Post;
 pub use scenery::{Block, Scenery, block, moving, scenery};
+pub use stride::{Stride, Walking};

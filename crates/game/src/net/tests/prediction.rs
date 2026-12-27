@@ -1,0 +1,431 @@
+use super::*;
+#[derive(Clone, Default, Reflect, Component)]
+struct Pawn;
+message! {
+    #[derive(Clone,Reflect,Component)]
+    struct Motor{x:i32,jumps:u32}
+}
+message! {
+    #[derive(Clone,Default,Reflect,PartialEq)]
+    struct Move{dx:i8,jump:bool,warp:bool,pass:bool}
+}
+fn walk(m: &mut Motor, input: &Move, _: Tick) {
+    m.x += i32::from(input.dx);
+    m.jumps += u32::from(input.jump);
+}
+fn pose(m: &Motor) -> Transform {
+    Transform::at(vec3(f64::from(m.x) * 0.1, 0., 0.))
+}
+#[derive(Clone, Reflect)]
+struct Track {
+    world: World,
+    steps: u32,
+    cues: u32,
+}
+#[derive(Clone, Reflect)]
+struct Order {
+    peer: PeerId,
+    input: Move,
+}
+impl Game for Track {
+    const NAME: &str = "track";
+    type Command = Order;
+    fn types(t: &mut Types) {
+        t.add::<Pawn>().add::<Motor>().add::<Owner>();
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let e = world.spawn("pawn");
+        world.with(e, Pawn).with(e, Owner(2)).with(e, Transform::default()).with(e, Motor { x: 0, jumps: 0 });
+        Ok(Self { world, steps: 0, cues: 0 })
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+    fn step(&mut self, step: &mut Step<Order>) {
+        self.steps += 1;
+        let e = self.world.find("pawn").unwrap();
+        let peer = self.world.get::<Owner>(e).unwrap().0;
+        for order in step.commands.iter().filter(|o| o.peer == peer) {
+            let motor = self.world.get_mut::<Motor>(e).unwrap();
+            walk(motor, &order.input, step.tick);
+            if order.input.jump {
+                step.cue(e, 1u8);
+            }
+            if order.input.warp {
+                motor.x = 500;
+                step.cut(e);
+            }
+            let t = pose(motor);
+            self.world.insert(e, t);
+            if order.input.pass {
+                self.world.insert(e, Owner(3));
+            }
+        }
+    }
+}
+impl Multiplayer for Track {
+    type Input = Move;
+    type View = ();
+    fn network(p: &mut Plan<Self>) {
+        p.entity::<Pawn>().sample::<Transform>();
+        p.predict::<Pawn, Motor>(walk, pose);
+        p.cue::<u8>(|m| m.jump.then_some(1), |g, n| g.cues += u32::from(n));
+    }
+    fn input(&self, _: PeerId, c: &Controls) -> Move {
+        Move {
+            dx: i8::from(c.held("right")) - i8::from(c.held("left")),
+            jump: c.pressed("space"),
+            warp: c.pressed("t"),
+            pass: c.pressed("p"),
+        }
+    }
+    fn missing(last: Option<&Move>, n: u32) -> Move {
+        Move { dx: last.filter(|_| n <= 3).map_or(0, |i| i.dx), ..Move::default() }
+    }
+    fn command(peer: PeerId, input: Move) -> Order {
+        Order { peer, input }
+    }
+    fn view_for(&self, _: PeerId) {}
+    fn apply(&mut self, _: PeerId, _: ()) -> Result {
+        Ok(())
+    }
+    fn replica(start: &mut Start, _: PeerId) -> Result<Self> {
+        Ok(Self { world: start.world(), steps: 0, cues: 0 })
+    }
+}
+
+fn pawn(room: &NetPlay<Track>, id: PeerId) -> Entity {
+    room.peer(id).unwrap().game().world.all::<Pawn>().next().unwrap().0
+}
+fn motor(room: &NetPlay<Track>, id: PeerId) -> &Motor {
+    room.peer(id).unwrap().game().world.get::<Motor>(pawn(room, id)).unwrap()
+}
+fn x(room: &NetPlay<Track>, peer: PeerId) -> f32 {
+    room.shown(peer, pawn(room, peer), 1.).unwrap().position.x
+}
+
+#[test]
+fn start_stop_reverse_and_jump_respond_on_the_next_sample() -> Result {
+    for ms in [0, 50, 100, 200] {
+        let mut room = NetPlay::<Track>::with(7, 3, Network::rtt(ms))?;
+        let e = pawn(&room, 2);
+        room.hold(2, "right")?.press(2, "space")?.step(1)?;
+        assert_eq!((motor(&room, 2).x, motor(&room, 2).jumps), (1, 1));
+        for hz in [60, 144] {
+            assert!(room.shown(2, e, 60. / f64::from(hz))?.position.x > 0.);
+        }
+        assert_eq!(x(&room, 3), 0.);
+        assert!(room.peer(3)?.game().world.get::<Motor>(pawn(&room, 3)).is_none());
+        room.release(2, "right")?.hold(2, "left")?.step(1)?;
+        assert_eq!(motor(&room, 2).x, 0);
+        room.release(2, "left")?.step(1)?;
+        assert_eq!(motor(&room, 2).x, 0);
+        room.hold(2, "right")?.step(50)?.release(2, "right")?.step(35)?;
+        for id in [1, 2, 3] {
+            assert_eq!(x(&room, id), 5.);
+        }
+        assert_eq!(room.peer(2)?.game().steps, 0);
+        assert_eq!(room.peer(2)?.game().cues, 1);
+        assert_eq!(room.peer(3)?.game().cues, 1);
+        assert_eq!(room.stats(2)?.prediction.corrections, 0);
+        room.check()?;
+        if ms != 0 {
+            let mut off = NetPlay::<Track>::with(7, 2, Network::rtt(ms))?;
+            off.predict(2, false)?.hold(2, "right")?.step(1)?;
+            assert_eq!(x(&off, 2), 0.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn two_lost_packets_recover_three_correct_exactly_eight_moves() -> Result {
+    for lost in 1..=3 {
+        let net = Network::rtt(100);
+        let mut room = NetPlay::<Track>::with(7, 2, net)?;
+        let blocked = Conditions { loss: 1., ..net.to_host };
+        room.link(2, blocked, net.to_guest)?.hold(2, "right")?.press(2, "space")?.step(lost)?;
+        room.link(2, net.to_host, net.to_guest)?.step(9 - lost)?;
+        assert_eq!(motor(&room, 2).x, if lost == 3 { 8 } else { 9 });
+        assert_eq!(motor(&room, 2).jumps, u32::from(lost != 3));
+        assert_eq!(room.peer(2)?.game().cues, 1);
+        let stats = room.stats(2)?;
+        assert_eq!(stats.prediction.corrections, u64::from(lost == 3));
+        if lost == 3 {
+            assert_eq!(stats.prediction.last_replay, 8);
+            assert!((x(&room, 2) - 0.9).abs() < 0.001);
+        }
+        room.release(2, "right")?.step(12)?;
+        assert_eq!(x(&room, 2), x(&room, 1));
+        room.check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn motion_is_bounded_through_an_outage_and_a_teleport_cuts_both_histories() -> Result {
+    let net = Network::rtt(100);
+    let mut room = NetPlay::<Track>::with(7, 3, net)?;
+    room.hold(2, "right")?.step(30)?;
+    let lost = Conditions { loss: 1., ..Default::default() };
+    room.link(2, lost, lost)?.step(60)?;
+    assert!(room.stats(2)?.prediction.waiting);
+    let frozen = x(&room, 2);
+    room.step(10)?;
+    assert_eq!(x(&room, 2), frozen);
+    room.link(2, net.to_host, net.to_guest)?.release(2, "right")?.step(30)?;
+    let p = room.stats(2)?.prediction;
+    assert!(!p.waiting && p.resyncs > 0 && p.deepest <= 32);
+    assert_eq!(x(&room, 1), x(&room, 2));
+    room.press(2, "t")?.step(9)?;
+    for id in [2, 3] {
+        assert_eq!(room.shown(id, pawn(&room, id), 0.5)?.position.x, 50.);
+    }
+    room.check()
+}
+
+#[test]
+fn convergence_with_asymmetric_delay_jitter_loss_and_duplication() -> Result {
+    for loss in [0.01, 0.05] {
+        let network = Network {
+            to_host: Conditions { delay_ms: 95, jitter_ms: 15, loss, duplicate: 0.1 },
+            to_guest: Conditions { delay_ms: 5, jitter_ms: 15, loss, duplicate: 0.1 },
+            lead: None,
+        };
+        for seed in 0..4 {
+            let mut room = NetPlay::<Track>::with(seed, 3, network)?;
+            for _ in 0..12 {
+                room.hold(2, "right")?.step(14)?.release(2, "right")?.hold(2, "left")?.step(11)?.release(2, "left")?;
+            }
+            room.step(50)?;
+            assert_eq!(x(&room, 2), x(&room, 1));
+            assert_eq!(x(&room, 3), x(&room, 1));
+            assert!(room.stats(2)?.prediction.deepest <= 32);
+            room.check()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "physics", feature = "physics-flat"))]
+macro_rules! static_ground {
+    ($p:ident,$c:ident,$col:ident,$t:ident,$method:ident,$step:ident,$shape:ident,$floor:expr,$size:expr,$start:expr,$right:expr) => {
+        #[derive(Clone, Reflect)]
+        struct Platform {
+            world: World,
+            physics: $p,
+        }
+        fn drive(c: &mut $c, m: &Move, _: Tick) {
+            c.walk = $right * (f64::from(m.dx) * 3.);
+            c.jump = if m.jump { 5. } else { 0. };
+        }
+        impl Game for Platform {
+            const NAME: &str = "platform";
+            type Command = Order;
+            fn types(t: &mut Types) {
+                t.add::<Pawn>().add::<Owner>();
+            }
+            fn new(start: &mut Start) -> Result<Self> {
+                let mut game = Self::replica(start, 1)?;
+                let e = game.world.spawn("walker");
+                game.world.with(e, Pawn).with(e, Owner(2)).with(e, $t::at($start)).with(e, $c::default());
+                for _ in 0..30 {
+                    game.physics.step(&mut game.world);
+                }
+                Ok(game)
+            }
+            fn world(&self) -> Option<&World> {
+                Some(&self.world)
+            }
+            fn world_mut(&mut self) -> Option<&mut World> {
+                Some(&mut self.world)
+            }
+            fn step(&mut self, step: &mut Step<Order>) {
+                let e = self.world.find("walker").unwrap();
+                for command in step.commands.iter().filter(|c| c.peer == 2) {
+                    drive(self.world.get_mut::<$c>(e).unwrap(), &command.input, step.tick);
+                }
+                step.$step(&mut self.world, &mut self.physics);
+            }
+        }
+        impl Multiplayer for Platform {
+            type Input = Move;
+            type View = ();
+            fn network(plan: &mut Plan<Self>) {
+                plan.entity::<Pawn>().sample::<$t>();
+                plan.$method::<Pawn>(|game| &game.physics, drive);
+            }
+            fn input(&self, _: PeerId, c: &Controls) -> Move {
+                Move { dx: i8::from(c.held("right")), jump: c.pressed("space"), ..Move::default() }
+            }
+            fn command(peer: PeerId, input: Move) -> Order {
+                Order { peer, input }
+            }
+            fn view_for(&self, _: PeerId) {}
+            fn apply(&mut self, _: PeerId, _: ()) -> Result {
+                Ok(())
+            }
+            fn replica(start: &mut Start, id: PeerId) -> Result<Self> {
+                let mut world = start.world();
+                if id != HOST {
+                    world.spawn("local");
+                }
+                let e = world.spawn("floor");
+                world.with(e, $t::at($floor)).with(e, $col::$shape($size));
+                Ok(Self { world, physics: $p::new() })
+            }
+        }
+        #[test]
+        fn a_refused_jump_then_a_real_jump_matches_the_host() -> Result {
+            let net = Network::rtt(100);
+            let mut room = NetPlay::<Platform>::with(7, 2, net)?;
+            let p = room.peer(2)?.game().world.all::<Pawn>().next().unwrap().0;
+            room.link(2, Conditions { loss: 1., ..net.to_host }, net.to_guest)?.press(2, "space")?.step(3)?;
+            assert!(room.peer(2)?.game().world.get::<$c>(p).unwrap().velocity.y > 0.);
+            room.link(2, net.to_host, net.to_guest)?.step(6)?;
+            assert!(room.peer(2)?.game().world.get::<$c>(p).unwrap().on_ground);
+            assert_eq!(room.stats(2)?.prediction.corrections, 1);
+            room.press(2, "space")?.hold(2, "right")?.step(1)?;
+            assert!((room.peer(2)?.game().world.get::<$c>(p).unwrap().velocity.y - 4.8365).abs() < 0.00001);
+            room.step(40)?.release(2, "right")?.step(80)?;
+            let host = &room.peer(1)?.game().world;
+            assert_eq!(room.peer(2)?.game().world.get::<$t>(p), host.get::<$t>(host.find("walker").unwrap()));
+            assert_eq!(room.stats(2)?.prediction.corrections, 1);
+            room.check()
+        }
+    };
+}
+#[cfg(feature = "physics")]
+mod space {
+    use super::*;
+    static_ground!(
+        Physics,
+        Character,
+        Collider,
+        Transform,
+        character,
+        physics,
+        cuboid,
+        vec3(0., -0.5, 0.),
+        vec3(30., 1., 10.),
+        vec3(0., 1., 0.),
+        Vec3::RIGHT
+    );
+}
+#[cfg(feature = "physics-flat")]
+mod flat {
+    use super::*;
+    static_ground!(
+        Physics2,
+        Character2,
+        Collider2,
+        Transform2,
+        character2,
+        physics2,
+        rect,
+        vec2(0., -0.5),
+        vec2(30., 1.),
+        vec2(0., 1.),
+        Vec2::RIGHT
+    );
+}
+
+#[test]
+fn transfer_discards_private_state_and_old_queued_movement() -> Result {
+    let mut room = NetPlay::<Track>::with(7, 3, Network::rtt(100))?;
+    room.hold(2, "right")?.step(5)?.press(2, "p")?.step(18)?;
+    let old = room.peer(2)?.game();
+    assert!(!old.world.has::<Motor>(pawn(&room, 2)));
+    assert_eq!(motor(&room, 1).x, 6);
+    assert_eq!(motor(&room, 3).x, 6);
+    room.hold(3, "left")?.step(1)?;
+    assert_eq!(motor(&room, 3).x, 5);
+    room.release(3, "left")?.step(24)?;
+    assert_eq!(x(&room, 1), x(&room, 2));
+    assert_eq!(x(&room, 1), x(&room, 3));
+    room.check()
+}
+
+#[test]
+fn late_inputs_on_a_new_route_increase_the_lead_without_repeated_edges() -> Result {
+    let net = Network::rtt(50);
+    let mut room = NetPlay::<Track>::with(9, 2, net)?;
+    let lead = room.stats(2)?.lead;
+    room.step(30)?.link(2, Conditions { delay_ms: 125, ..Default::default() }, net.to_guest)?.step(80)?;
+    assert!(room.stats(2)?.lead > lead);
+    room.press(2, "space")?.step(30)?;
+    assert_eq!(motor(&room, 1).jumps, 1);
+    assert_eq!(motor(&room, 2).jumps, 1);
+    assert_eq!(room.peer(2)?.game().cues, 1);
+    room.check()
+}
+
+#[cfg(feature = "p2p")]
+#[test]
+fn a_real_guest_moves_before_the_next_host_tick_and_confirms_one_jump() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut host = Room::<Track>::host_in(dir.path(), 8, None, Route::local(), true)?;
+    let mut guest = super::live::pair(&mut host, dir.path())?;
+    let pose = |room: &Room<Track>| {
+        let game = room.game();
+        let e = game.world.all::<Pawn>().next().unwrap().0;
+        let motor = game.world.get::<Motor>(e).unwrap();
+        (motor.x, motor.jumps)
+    };
+    guest.key("right", true)?;
+    guest.key("space", true)?;
+    guest.step()?;
+    assert_eq!(pose(&guest), (1, 1));
+    assert_eq!(guest.game().cues, 1);
+    assert_eq!(pose(&host), (0, 0));
+    guest.key("right", false)?;
+    guest.key("space", false)?;
+    super::live::wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((pose(&host) == (1, 1) && guest.connection.stats(HOST)?.prediction.confirmed.is_some_and(|t| t.0 >= 9))
+            .then_some(()))
+    })?;
+    assert_eq!(pose(&guest), pose(&host));
+    assert_eq!(guest.game().steps, 0);
+    assert_eq!(guest.game().cues, 1);
+    Ok(())
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn a_trace_finds_the_first_visible_field_that_changed() -> Result {
+    use crate::net::trial::trial;
+    use serde_json::{Value, json};
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("move.net");
+    let setup = json!({"seed":19,"players":3,"link":{"up":62,"down":38,"jitter":15,"loss":0.05,"duplicate":0.2}});
+    let steps = json!([
+        {"do":"hold","peer":2,"key":"right"},
+        {"do":"step","count":60},
+        {"do":"release","peer":2,"key":"right"},
+        {"do":"step","count":30},
+        {"do":"check"}
+    ]);
+    let task = json!({"test":{"setup":setup,"steps":steps,"trace":{"peer":2,"file":file}}});
+    trial::<Track>(folder.path(), &task.to_string())?;
+    let replay = || trial::<Track>(folder.path(), &json!({"replay":file}).to_string());
+    assert_eq!(replay()?["verified"], 90);
+    let text = std::fs::read_to_string(&file)?;
+    let mut rows = text.lines().map(str::to_owned).collect::<Vec<_>>();
+    for i in [7, 42] {
+        let mut row: Value = serde_json::from_str(&rows[i]).unwrap();
+        assert!(row["objects"]["1"]["fields"]["transform"].is_string(), "{row}");
+        row["objects"]["1"]["fields"]["transform"] = "different".into();
+        rows[i] = row.to_string();
+    }
+    std::fs::write(&file, rows.join("\n"))?;
+    let e = replay().unwrap_err();
+    assert!(e.cause.contains("peer 2 first differs at tick 7, object 1 field transform"), "{e}");
+    assert!(e.fix.contains("net replay"));
+    Ok(())
+}

@@ -1,6 +1,6 @@
 # Movement prediction
 
-**Proposal for [peer-hosted multiplayer](Multiplayer.md).** A player should see their own move on the next
+In [peer-hosted multiplayer](Multiplayer.md), a player can see their own move on the next
 local simulation step, even while a packet is in flight. The host still decides whether the move was legal.
 If they disagree, correct the movement state immediately and ease small visible errors out of the picture.
 
@@ -8,6 +8,56 @@ Use [client prediction and reconciliation][gambetta] for the local player and [s
 for other players. This works for a guest with only a partial view of the game. Full [rollback netcode][ggrs]
 predicts other players' inputs and repeats a shared simulation. It is worth a separate mode for small games
 that can afford to restore the entire state, share it with every player and repeat every affected system.
+
+## Add prediction to a game
+
+Register a root with a sampled transform. On the host add `net::Owner(peer)`, a motor and a transform.
+Put every value the next movement reads in the motor or the tick's input. In the game step, run `walk`
+once for each accepted move and set its transform from `pose`. Register those same functions for guests.
+
+```rust
+# use agentengine_game::prelude::*;
+#[derive(Clone, Default, Reflect, Component)]
+struct Pawn;
+net::message! {
+    #[derive(Clone, Reflect, Component)]
+    struct Motor { centimetres: i32 }
+}
+fn walk(m: &mut Motor, dx: &i8, _: Tick) {
+    m.centimetres = (m.centimetres + 10 * i32::from(*dx)).clamp(-500, 500);
+}
+fn pose(m: &Motor) -> Transform {
+    Transform::at(vec3(f64::from(m.centimetres) / 100., 0., 0.))
+}
+# fn network<G: Multiplayer<Input = i8>>(plan: &mut net::Plan<G>) {
+    plan.entity::<Pawn>().sample::<Transform>();
+    plan.predict::<Pawn, Motor>(walk, pose).smooth_below(0.75);
+# }
+```
+
+- For a flat game, use `Transform2` and `predict2`. For an engine character, use
+  `plan.character::<Pawn>(|g| &g.physics, drive)` or `character2`. The drive function takes a mutable
+  `Character` or `Character2`, the input and a tick, and sets movement intent. On the host use it before
+  `step.physics` or `step.physics2`. The [room tests](../crates/game/src/net/tests/prediction.rs) show both.
+- Predict one root per owner. Sample the pose for other players. The motor checkpoint is private.
+  Use a complete baseline, identical static geometry, units, gravity and collision layers. Give every
+  support collider a stable name, including a part attached to a larger object. The movement query
+  builds a local copy of the scenery once and reuses it. Make a cut when changing that scenery.
+- Characters use a capsule, box or ball. The host selects interpolation when a character could hit
+  another moving body, has a parent, uses a different shape or stands on an unnamed collider. Use
+  separate collision layers for independent players. Moving platforms, body pushing, root motion,
+  freeze and animation limits require a richer replay context. Use a sampled pose alone for those.
+- A teleport calls `step.cut(entity)`. Corrections smaller than the chosen distance ease out over
+  six ticks. Set the distance to zero where an offset can take the camera through a wall.
+  `Multiplayer::present` runs once per guest update to select a camera or change local cosmetics.
+- For a speculative cosmetic effect register `plan.cue::<Jump>(trigger, show)`. The trigger returns
+  an optional value from the live input. Confirm it with `step.cue(entity, jump)`. Only one cue per
+  root, type and tick counts. A refused jump can leave its immediate sound. Keep rewards and damage
+  in the host step. Confirmed remote cues wait for the displayed tick.
+- `room.predict(2, false)?` gives a comparison without prediction. `room.stats(2)?` includes the input
+  lead, late and missing input, corrections, deepest replay, resyncs, remote holds and whether a
+  character fell back to interpolation. `room.shown(2, entity, weight)?` and `shown2` sample the pose
+  for a picture. The weight runs from zero to one. The host recording omits those presentation choices.
 
 ## Three times on one guest
 
@@ -114,7 +164,7 @@ A local check on `bbbfa7b` reproduced this in both dimensions. Stand a default c
 character component with the host's. The world hashes now match. Request a 5 m/s jump on both at tick 122.
 The host's upward speed was **4.8365 m/s**. A guest with stale physics or freshly constructed physics stayed
 grounded at **0 m/s**. A copy of both the world and matching physics agreed with the host for all 60 checked
-steps. Make this a regression test. A matching world hash alone would have missed the error.
+steps. The [regression tests](../crates/physics/tests/stride.rs) now compare each result directly. A matching world hash alone would have missed the error.
 
 1. Prove prediction with an explicit motor and static bounds. Keep a full `World + Physics` clone as a small
    test oracle. Whole-game copies per tick are expensive even before sending anything. The [physics measurements](../crates/physics)
@@ -192,8 +242,12 @@ the requested pose was ahead of the latest available sample on **11.9%** of fram
 means extrapolating or holding. An extra 50 ms always makes the remote player that much older. Start in
 the middle and measure on real links.
 
-Neither model measures how the engine feels. The release tests still need the real controller, rendering,
-adverse networks and hands-on play.
+The [engine tests](../crates/game/src/net/tests/prediction.rs) now check the two- and three-packet loss
+cases, a static route at four round trips, 60 and 144 Hz frame weights, asymmetric delays, a route change,
+a sustained outage, ownership changes, teleports and offline replay. The physics tests compare the query with
+ordinary steps on stairs, slopes, ledges, ceilings and one-way floors. Run the [release benchmark](../crates/game/examples/peers.rs)
+with `cargo run --release -p agentengine-game --example peers`. Hands-on display and public network measurements
+still depend on the actual machines and route.
 
 [gambetta]: https://www.gabrielgambetta.com/client-side-prediction-server-reconciliation.html
 [fiedler]: https://gafferongames.com/post/snapshot_interpolation/

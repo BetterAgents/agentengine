@@ -17,7 +17,9 @@ pub use crash::{Crash, crashes};
 pub use distance::distance;
 pub use entry::{Entry, entries};
 #[cfg(feature = "server")]
-pub use server::{Brief, Flow, Input, Options, Picture, RenderPort, RenderSide, Server, SimPort, SimSide, works};
+pub use server::{
+    Brief, Flow, Input, Options, Picture, RenderPort, RenderSide, Server, SimPort, SimSide, Until, works,
+};
 
 /// Whoever starts a game for a while sets this variable to a number of seconds. When nobody has been
 /// connected for so long, the game ends. It is no field of `Options`, since the tool decides it.

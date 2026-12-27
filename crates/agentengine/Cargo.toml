@@ -15,6 +15,7 @@ workspace = true
 default = ["sim", "reflect", "world", "gpu", "render", "canvas", "audio", "platform", "assets"]
 sim = ["dep:agentengine-sim"]
 net = ["dep:agentengine-net", "agentengine-game?/multiplayer"]
+p2p = ["net", "agentengine-net/p2p", "agentengine-game?/p2p"]
 reflect = ["dep:agentengine-reflect"]
 world = ["reflect", "dep:agentengine-world"]
 physics = ["world", "dep:agentengine-physics", "agentengine-game?/physics", "agentengine-game?/physics-flat"]
