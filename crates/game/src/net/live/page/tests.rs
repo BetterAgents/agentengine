@@ -4,11 +4,17 @@ use crate::session::Session;
 
 #[derive(Default)]
 struct Memory {
+    scans: usize,
+    addresses: Vec<IpAddr>,
     pass: Option<Invitation>,
     reads: usize,
     copies: usize,
 }
 impl Exchange for Memory {
+    fn addresses(&mut self) -> Vec<IpAddr> {
+        self.scans += 1;
+        self.addresses.clone()
+    }
     fn paste(&mut self) -> Result<Invitation> {
         self.reads += 1;
         self.pass.clone().ok_or_else(|| Fault::new("nothing to paste").fix("copy an invitation"))
@@ -35,7 +41,7 @@ impl Window {
     fn new(folder: &std::path::Path) -> Result<Self> {
         let args = Args { files: Some(folder.to_path_buf()), ..Args::default() };
         let mut host = Host::new(Session::new(7, None, folder.to_owned())?);
-        let driver = Driver::new(&mut host, &args, vec![("Local".into(), Route::local())], draw);
+        let driver = Driver::new(&mut host, &args, None, draw);
         Ok(Self { host, driver })
     }
     fn go(&mut self, action: Action, clip: &mut Memory) -> Result {
@@ -64,6 +70,38 @@ fn an_idle_menu_opens_nothing_and_join_needs_a_private_invite() -> Result {
     assert_eq!(window.info().stage, Stage::Menu);
     assert!(window.info().notice.contains("nothing to paste"));
     assert_eq!((clip.reads, clip.copies), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn only_selecting_another_route_checks_for_new_interfaces() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut window = Window::new(folder.path())?;
+    let mut desktop = Memory::default();
+    window.tick(&mut desktop)?;
+    window.go(Action::Solo, &mut desktop)?;
+    window.go(Action::Leave, &mut desktop)?;
+    assert_eq!(desktop.scans, 0);
+
+    window.go(Action::NextRoute, &mut desktop)?;
+    assert_eq!(window.info().route, "This computer");
+    assert!(window.info().notice.contains("private network"));
+    desktop.addresses.push("192.168.1.2".parse().unwrap());
+    window.go(Action::NextRoute, &mut desktop)?;
+    assert_eq!(window.info().route, "LAN 192.168.1.2");
+    assert!(window.info().notice.is_empty());
+
+    desktop.addresses.clear();
+    window.driver.relay = Some("https://relay.example".into());
+    window.go(Action::NextRoute, &mut desktop)?;
+    assert_eq!(window.info().route, "This computer");
+    window.go(Action::NextRoute, &mut desktop)?;
+    assert_eq!(window.info().route, "Internet via relay");
+    assert!(!window.info().shares_address);
+    window.go(Action::NextRoute, &mut desktop)?;
+    assert!(window.info().shares_address);
+    assert_eq!((desktop.scans, desktop.copies, desktop.reads), (3, 0, 0));
+    assert!(matches!(window.driver.mode, Mode::Menu));
     Ok(())
 }
 

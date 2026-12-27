@@ -20,8 +20,10 @@ then **Join from clipboard** in the second. Each guest needs a fresh private inv
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
 
-For LAN play each player chooses their private interface. For internet play set `AGENTENGINE_RELAY` at
-build time to the same trusted HTTPS iroh relay URL for all players. Choose the same route at both ends.
+For LAN play each player chooses their private interface. Cycling from **This computer** checks the
+current interfaces, so you can connect to a LAN with the menu already open. For internet play set
+`AGENTENGINE_RELAY` at build time to the same trusted HTTPS iroh relay URL for all players.
+Choose the same route at both ends.
 **Internet via relay** hides addresses from the other player. **Internet with direct paths** lets the
 peers see one another's addresses. Read [the connection requirements](#open-a-live-room) before distributing
 a game. Use `cargo run -- --export dist` to keep gameplay networking and remove development commands.
@@ -263,8 +265,11 @@ fn guest<G: Multiplayer>(private_text: &str) -> Result<net::Joining<G>> {
   both machines. **Direct connections expose peer addresses to one another.** Choose `relay_only: true`
   to disable direct candidates on both ends. The relay operator can still see its clients. The
   invitation carries a fingerprint of the configured route and cannot choose another provider.
-  There is no default public relay, discovery service or port mapping. A relay outage leaves local
-  play available. Arrange a managed or self-hosted relay before distributing an internet game.
+  There is no default public relay, discovery service or port mapping. Arrange a managed or self-hosted
+  relay before distributing an internet game. During a relay outage, `connection.can_invite()` turns false
+  and the host menu disables **Copy invite**. Existing direct connections can continue. Relayed players
+  can time out and need a fresh invitation. Once the host reconnects to the relay, it can invite guests
+  into the same match. Local rooms are independent of the relay.
 
 ### What must match
 
@@ -285,6 +290,7 @@ seconds. Malformed traffic ends that connection. The same host still runs the ot
 `cargo test -p agentengine-game --features p2p --lib net::` exercises real processes and the simulated
 room. `cargo test -p agentengine-net --features relay-tests` starts a temporary TLS relay on loopback.
 The latter test checks relay-only privacy and a direct path after relay-assisted connection.
+After the relay restarts, the same room admits a guest without UDP while its first guest stays direct.
 
 ## Design
 
@@ -491,7 +497,7 @@ eight players, a private TLS relay and the offline [pace](../crates/game/example
 | Two peers without sockets | [Opposite inputs](../crates/game/src/net/tests.rs) move once for 60 ticks. Duplicating delivery leaves both views and every byte of the recording unchanged. |
 | Spawn, sync and inspect | [Replication tests](../crates/game/src/net/tests/replication.rs) hide and show roots, reuse slots, lose and reorder messages, transfer ownership and admit another player mid-match. |
 | Responsive movement | [Prediction tests](../crates/game/src/net/tests/prediction.rs) cover input loss, rejected jumps, teleports and authority changes. [Release tests](Prediction.md#release-tests) include the display checks still needed on hardware. |
-| Live play | [Two processes](../crates/game/src/net/tests/live.rs) and [local relay tests](../crates/net/src/peer/tests.rs) exercise direct connections, forced relay, a path upgrade and recovery from host loss through a fresh room. |
+| Live play | [Two processes](../crates/game/src/net/tests/live.rs) and [local relay tests](../crates/net/src/peer/tests.rs) exercise direct connections, forced relay, a path upgrade, relay loss and return, and a fresh room after host loss. |
 | Shipping | [CLI tests](../crates/cli/tests/all/new.rs) create the starters, run their own tests and replay a guest trace. `--export` builds with `--no-default-features --features packaged`. The gameplay transport is a dependency feature independent of the development-only [socket](../crates/remote). |
 
 Use `record` to reproduce the authoritative game offline, starting with its initial state and final commands

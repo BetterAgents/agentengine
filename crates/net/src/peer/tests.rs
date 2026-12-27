@@ -1,5 +1,6 @@
 use super::*;
 use crate::{DATAGRAM, stream::FRAME};
+use tokio::time::timeout;
 
 fn identity() -> Identity {
     Identity { game: [1; 32], protocol: 1, rate: 60, scene: [2; 32], schema: [3; 32], content: [4; 32], rules: [5; 32] }
@@ -116,13 +117,18 @@ async fn the_same_protocol_survives_a_relay_and_a_direct_upgrade()
     let (certs, server_config) = testing::self_signed_tls_certs_and_config();
     let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let url: RelayUrl = format!("https://{}", socket.local_addr()?).parse()?;
-    let mut relay = LocalRelay::new((Ipv4Addr::LOCALHOST, 0));
-    relay.tls = Some(TlsConfig::from_https_listener(socket, CertConfig::Manual { server_config })?);
-    relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
-    let mut config = ServerConfig::default();
-    config.relay = Some(relay);
-    let service = Server::spawn(config).await?;
+    // Keep the listener and certificate so the same service can return on the same port.
+    let settings = || -> std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> {
+        let mut relay = LocalRelay::new((Ipv4Addr::LOCALHOST, 0));
+        let tls = CertConfig::Manual { server_config: server_config.clone() };
+        relay.tls = Some(TlsConfig::from_https_listener(socket.try_clone()?, tls)?);
+        relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        Ok(config)
+    };
     for relay_only in [true, false] {
+        let service = Server::spawn(settings()?).await?;
         let route = Route::Internet { relay: url.to_string(), relay_only };
         let configure = |builder: Builder| {
             let builder = builder.ca_tls_config(CaTlsConfig::custom_roots(certs.clone()));
@@ -156,17 +162,43 @@ async fn the_same_protocol_survives_a_relay_and_a_direct_upgrade()
             drop(peers);
             extra.shutdown();
             host.shutdown();
+            service.shutdown().await?;
             continue;
-        } else {
-            until(|| Ok((second.poll()?.path == Path::Direct).then_some(()))).await?;
-            second.datagram(vec![13])?;
-            assert_eq!(until(|| Ok(first.read_datagram())).await?, vec![13]);
         }
-        drop((first, second));
+        until(|| Ok((second.poll()?.path == Path::Direct).then_some(()))).await?;
+        second.datagram(vec![13])?;
+        assert_eq!(until(|| Ok(first.read_datagram())).await?, vec![13]);
+
+        // Established direct paths do not need the relay, but new invitations do.
+        service.shutdown().await?;
+        until(|| {
+            assert!(host.poll()?.is_none());
+            Ok((!host.ready()).then_some(()))
+        })
+        .await?;
+        assert!(host.invite(Duration::from_secs(10)).is_err());
+        second.control(vec![14])?;
+        assert_eq!(until(|| Ok(first.read_control())).await?, vec![14]);
+
+        let service = Server::spawn(settings()?).await?;
+        let pass = invite(&mut host).await?;
+        // Both guests allow direct paths, but the newcomer has no UDP transport.
+        // A relayed arrival must not move the existing guest off its direct path.
+        let mut other = Node::start(route, identity(), Some(&pass), |b| configure(b).clear_ip_transports())?;
+        let mut third = until(|| host.poll()).await?;
+        let mut fourth = until(|| other.poll()).await?;
+        exchange(&mut third, &mut fourth).await?;
+        assert_eq!(third.poll()?.path, Path::Relay);
+        assert_eq!(fourth.poll()?.path, Path::Relay);
+        first.control(vec![15])?;
+        assert_eq!(until(|| Ok(second.read_control())).await?, vec![15]);
+        assert_eq!(second.poll()?.path, Path::Direct);
+        drop((first, second, third, fourth));
+        other.shutdown();
         guest.shutdown();
         host.shutdown();
+        service.shutdown().await?;
     }
-    service.shutdown().await?;
     Ok(())
 }
 
