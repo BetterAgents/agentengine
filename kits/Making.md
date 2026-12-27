@@ -49,7 +49,9 @@ changed = "fewer bones, one texture"
 ```
 
 Reading is strict: a key that nobody knows is a mistake with the closest name. Whether a game needs `physics` or
-`physics-flat` is seen in the files of the piece. `features = []` says it if that is wrong.
+`physics-flat` is seen in the files of the piece. `features = []` says it if that is wrong. Ask explicitly for
+`multiplayer` for the protocol alone or `p2p` for live rooms. A starting point puts these features on the game
+dependency in development and in the export. A piece added later tells the author which features to turn on.
 
 ### Scenes and code that show it
 

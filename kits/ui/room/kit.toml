@@ -1,0 +1,20 @@
+about = "A room menu for one to eight players. Start alone, host or paste a private invitation. Shows the local player, the number connected, the route and the round trip. Lets the host copy or revoke invitations."
+tags = ["multiplayer", "p2p", "lobby", "network", "invite", "lan", "co-op", "host", "join"]
+world = "any"
+features = ["p2p"]
+use = """
+// In Cargo.toml add "p2p" to the features of agentengine-game. Implement net::Multiplayer for
+// state::State (see agentengine recipes multiplayer). With mod kit and mod state in src/main.rs:
+fn main() {
+    agentengine_game::net::lobby::<state::State>(option_env!("AGENTENGINE_RELAY"), kit::room::draw);
+}
+
+// Run the game twice with cargo run. Host on This computer, copy an invitation, then join
+// from the clipboard in the other window. Each invitation admits one guest within two minutes.
+// To play over a LAN choose the LAN interface at each end. For internet play build both games
+// with AGENTENGINE_RELAY set to the same trusted HTTPS iroh relay URL. A direct path lets the
+// other player see your address. Choose the relay-only route on both computers to avoid that.
+"""
+
+[picture]
+script = "step 1"

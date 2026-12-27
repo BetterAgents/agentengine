@@ -283,11 +283,23 @@ pub fn copy(
     wire(game, &list, old_code.as_deref(), &mut done)?;
     credits(root, &list, kits, &mut done)?;
     let missing: Vec<&str> = {
-        // What fits both worlds needs only one of them.
-        let has_one = kit::FEATURES.iter().any(|feature| game.features.contains(*feature));
-        let kits = wanted.iter().filter(|kit| !(kit.world == kit::World::Any && has_one));
-        let needed: BTreeSet<&str> = kits.flat_map(|kit| kit.features.iter().copied()).collect();
-        needed.into_iter().filter(|feature| !game.features.contains(*feature)).collect()
+        // A piece for either world can use whichever physics is already available.
+        let has_one = kit::PHYSICS.iter().any(|feature| game.features.contains(*feature));
+        let mut needed = BTreeSet::new();
+        for kit in &wanted {
+            for &feature in &kit.features {
+                if kit.world == kit::World::Any && has_one && kit::PHYSICS.contains(&feature) {
+                    continue;
+                }
+                if !game.features.contains(feature) {
+                    needed.insert(feature);
+                }
+            }
+        }
+        if game.features.contains("p2p") || needed.contains("p2p") {
+            needed.remove("multiplayer");
+        }
+        needed.into_iter().collect()
     };
     if !missing.is_empty() {
         let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();

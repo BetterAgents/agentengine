@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "p2p")]
-mod live;
+pub(super) mod live;
 mod prediction;
 mod replication;
 use crate::prelude::*;
@@ -15,7 +15,7 @@ message! {
 
 #[derive(Clone, Default, Reflect)]
 pub(super) struct Line {
-    x: [i32; PLAYERS],
+    pub(super) x: [i32; PLAYERS],
     edges: u32,
     joined: Vec<PeerId>,
     steps: u32,

@@ -115,6 +115,31 @@ fn a_new_game_in_space_runs_at_once() {
     a_new_game_runs_at_once("--space", "send walk x=0 y=1");
 }
 
+#[test]
+fn only_multiplayer_games_include_a_transport() {
+    let place = Project::empty();
+    let engine = Path::new(CRATES).join("..");
+    let make = |name: &str, options: &[&str]| {
+        place.good(&[&["new", name, "--engine", &engine.to_string_lossy()][..], options].concat());
+        let path = place.root.join(name);
+        let read = |file| std::fs::read_to_string(path.join(file)).unwrap();
+        (read("Cargo.toml"), read("src/main.rs"), read("src/state.rs"))
+    };
+    for (name, world, pose) in [("waves", "--space", "Transform"), ("lights", "--flat", "Transform2")] {
+        let (manifest, entry, game) = make(name, &["--multiplayer", world]);
+        assert!(manifest.contains("\"p2p\""));
+        assert!(entry.contains("net::lobby") && game.contains(&format!("sample::<{pose}>")));
+        assert!(game.contains(&format!("const NAME: &str = \"{name}\";")));
+        let root = place.root.join(name);
+        assert!(root.join("src/kit/room.rs").is_file() && root.join("src/kit/glide.rs").is_file());
+    }
+    for (manifest, entry, _) in [make("plain", &[]), make("tiles", &["--start", "puzzle"])] {
+        assert!(!manifest.contains("\"p2p\"") && !manifest.contains("\"multiplayer\""));
+        assert!(!entry.contains("net::lobby"));
+    }
+    says(&place.bad(2, &["new", "both", "--multiplayer", "--start", "puzzle"]), &["already selects"]);
+}
+
 /// What `agentengine new --start` makes is a game of its own, that builds, runs and passes its tests.
 fn a_start_is_a_whole_game(place: &Project, start: &str, builds: &'static str) {
     let name = format!("my-{start}");
@@ -124,6 +149,12 @@ fn a_start_is_a_whole_game(place: &Project, start: &str, builds: &'static str) {
     game.root = place.root.join(&name);
     game.lock();
     game.builds = builds;
+    if matches!(start, "beacons" | "beacons-flat") {
+        let script = "step 24; peer 2 hold d; step 60; peer 2 release d; step 30; peer 2 expect score == 1; net check";
+        let test = ["net", "test", "--rtt-ms", "100", "--trace", "two.net", script, "--timeout", "600"];
+        says(&game.good(&test), &["verified the host replay", "tick 114"]);
+        says(&game.good(&["net", "replay", "two.net", "--timeout", "600"]), &["matched peer 2 for 114 ticks"]);
+    }
     says(&game.good(&["run", "step 60", "--timeout", "600"]), &[&name, " runs without a window", "tick 60"]);
     says(&game.good(&["test", "--timeout", "600"]), &["ok: "]);
     says(&game.good(&["check", "--timeout", "600"]), &["ok: the code compiles"]);

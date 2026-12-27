@@ -1,0 +1,5 @@
+start --seed 7
+step 1
+expect score == 0
+hold d; step 40; release d; step 30
+expect score == 1

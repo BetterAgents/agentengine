@@ -104,7 +104,9 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
     let blobs = out.join("blobs");
     std::fs::create_dir_all(&blobs).map_err(|e| Fault::from(e).at(blobs.display().to_string(), 0))?;
     let _lock = store::lock(out)?;
-    let old = store::read_manifest(out).unwrap_or_default();
+    let previous = store::read_manifest(out);
+    let publish = previous.is_err();
+    let old = previous.unwrap_or_default();
     let mut state: State = std::fs::read(out.join("state.json"))
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok())
@@ -170,7 +172,8 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
     let sizes: BTreeMap<&str, u64> = manifest.assets.values().map(|e| (e.blob.as_str(), e.bytes)).collect();
     report.bytes = sizes.values().sum();
 
-    if manifest != old {
+    // Even a game drawn entirely in code needs a readable manifest for export and admission.
+    if publish || manifest != old {
         store::write_manifest(out, &manifest)?;
     }
     let text = serde_json::to_vec(&state).map_err(|e| Fault::new(e.to_string()))?;

@@ -18,6 +18,8 @@ use std::ops::Range;
 
 #[derive(Default)]
 pub struct Menu {
+    #[cfg(feature = "p2p")]
+    pub(crate) lobby: Option<crate::net::Page>,
     ui: Option<Ui>,
     pub canvas: Canvas,
     /// Pixels for one unit of `canvas`.
@@ -96,7 +98,18 @@ impl Menu {
             ui.holds(if device == Grips::Pad { Device::Gamepad } else { Device::Keyboard });
         }
         let game = &session.state.game;
-        if let Err(fault) = guard(|| ui.frame(&screen, fonts, canvas, |ui| game.ui(ui, &mut sent))).flatten() {
+        let describe = |ui: &mut Ui| {
+            #[cfg(feature = "p2p")]
+            if let Some(page) = &mut self.lobby {
+                if page.playing() {
+                    game.ui(ui, &mut sent);
+                }
+                page.frame(ui, live);
+                return;
+            }
+            game.ui(ui, &mut sent);
+        };
+        if let Err(fault) = guard(|| ui.frame(&screen, fonts, canvas, describe)).flatten() {
             // It is half described.
             (self.ui, self.theme) = (None, None);
             return Err(Fault { cause: format!("{} in `Game::ui`", fault.cause), ..fault });

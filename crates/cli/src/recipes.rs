@@ -454,6 +454,8 @@ mod tests {
             ("PlayerPrefs", "high-scores"),
             ("the screen should shake when I hit somebody", "screen-shake"),
             ("two players on one keyboard", "two-players"),
+            ("host a multiplayer game", "multiplayer"),
+            ("movement prediction with packet loss", "prediction"),
             ("enemy drops random items", "loot-table"),
             ("undo the last move", "undo"),
             ("how can an enemy walk between two points and chase the player when it sees him", "patrol"),

@@ -42,5 +42,9 @@ can, and `agentengine check` finds a wrong name with the nearest right one.
 window: `state` for values, `shot` for a picture, `inspect` for what is in it, `log` for what happened, `trace` for why
 a key does nothing, `motion` for what trembles, `critic` for what players would say.
 
-What there is not: an editor, scripts that load while the game runs (a build takes seconds, and `restart` goes on
-where the game was), networking, split screen, and more than one gamepad.
+**Multiplayer.** The host turns each player's input into commands and takes one step. A guest can predict its
+own movement and receive the parts of the world it can see. Try `agentengine recipes multiplayer` or
+`agentengine new glow --multiplayer`.
+
+The engine still lacks an editor, split screen and support for several gamepads. A script change takes a build,
+then `restart` goes on where the game was.
