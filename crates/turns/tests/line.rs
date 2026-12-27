@@ -188,6 +188,8 @@ fn the_next_long_job_begins_when_there_is_nothing_to_do() {
     let folder = Folder::new("calm");
     let line = folder.line(8);
     let _held = [long(&line, "a"), long(&line, "b")];
+    // On Windows a build keeps the places that it found, so there it needs a computer with more of them.
+    let line = folder.line(if cfg!(windows) { 24 } else { 8 });
     let mut told = 0;
     let third = line.long("c", |before| {
         told = before.len();
