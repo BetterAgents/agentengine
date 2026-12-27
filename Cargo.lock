@@ -38,6 +38,7 @@ dependencies = [
  "agentengine-gpu",
  "agentengine-land",
  "agentengine-nav",
+ "agentengine-net",
  "agentengine-particles",
  "agentengine-physics",
  "agentengine-platform",
@@ -156,6 +157,7 @@ dependencies = [
  "agentengine-gpu",
  "agentengine-land",
  "agentengine-nav",
+ "agentengine-net",
  "agentengine-particles",
  "agentengine-physics",
  "agentengine-platform",
@@ -206,6 +208,13 @@ dependencies = [
  "agentengine-reflect",
  "agentengine-testkit",
  "agentengine-world",
+]
+
+[[package]]
+name = "agentengine-net"
+version = "0.1.0"
+dependencies = [
+ "agentengine-core",
 ]
 
 [[package]]

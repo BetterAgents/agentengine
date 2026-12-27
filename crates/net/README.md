@@ -1,0 +1,16 @@
+# agentengine-net
+
+The wire format, inputs and in-memory link for a game with peers. A game usually uses
+[`agentengine_game::net`](../game/src/net.rs) and [`NetPlay`](../../docs/Multiplayer.md).
+
+- All time comes in as [`Tick`](../core/src/time.rs). The same seed, link settings and sends deliver the same bytes.
+- A peer is the player on the admitted connection. An input packet never says who sent it.
+- A packet carries the input of a tick and up to two preceding inputs. At most one input counts for a player in
+  a tick. After a tick is finalized, even a packet that fills a gap is late.
+- Each datagram has a version, kind and tick, then one typed value in little endian. A single packet must fit
+  in 1,000 bytes. The receiver checks a whole packet before admitting any input.
+- Use `message!` to declare fixed fields, or implement `Wire` for a type of your own. Read only bounded data and
+  describe every part of the format in `schema`. Check the rules of the game again at the host.
+- `Link` has a bounded queue. Two links model independent delays, jitter, loss, reordering and duplication.
+
+`cargo test -p agentengine-net`. The tests need no sockets, graphics card or window.

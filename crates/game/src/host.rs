@@ -178,6 +178,9 @@ impl<G: Game> Host<G> {
     }
     /// One tick of the session, and all pictures up to the next one if somebody wants to know how things move.
     pub fn step(&mut self) {
+        self.step_from(None);
+    }
+    pub(crate) fn step_from(&mut self, commands: Option<Vec<G::Command>>) {
         #[cfg(not(feature = "packaged"))]
         {
             self.note_aside();
@@ -196,11 +199,11 @@ impl<G: Game> Host<G> {
         if let Some(mut watch) = self.watch.take() {
             watch.before(&mut self.session);
             let began = Instant::now();
-            self.session.step();
+            self.session.advance(commands);
             watch.after(self, began.elapsed());
             self.watch = Some(watch);
         } else {
-            self.session.step();
+            self.session.advance(commands);
         }
         self.tune.stepped(&mut self.session);
         self.film_now();

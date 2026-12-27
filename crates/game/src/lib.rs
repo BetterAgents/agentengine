@@ -48,6 +48,8 @@ mod materials;
 mod menu;
 pub mod motion;
 mod names;
+#[cfg(feature = "multiplayer")]
+pub mod net;
 mod pace;
 mod pages;
 #[cfg(test)]
@@ -113,6 +115,10 @@ pub use look::{
     Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, Light, Look, Mapping, Material, Mesh, Mood,
 };
 pub use look::{Sky, SkyAir, Smoothing, Tone, Vary, types};
+#[cfg(feature = "multiplayer")]
+pub use net::Multiplayer;
+#[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
+pub use net::NetPlay;
 pub use pages::{Pages, Preference};
 #[cfg(not(feature = "packaged"))]
 pub use picture::{Asked, Measured, Values};
@@ -171,6 +177,8 @@ pub use agentengine_world as world;
 
 /// What almost every file of a game needs: `use agentengine_game::prelude::*;`
 pub mod prelude {
+    #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
+    pub use crate::NetPlay;
     #[cfg(feature = "physics-flat")]
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
@@ -178,6 +186,8 @@ pub mod prelude {
         Mesh, Mood, Mouse, Music, Navigation2, Pages, Play, Preference, Preferences, Rig, RigKind, RumbleCurve,
         Settings, Sky, SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
     };
+    #[cfg(feature = "multiplayer")]
+    pub use crate::{Multiplayer, net};
     #[cfg(feature = "physics")]
     pub use crate::{
         Navigation,
@@ -204,3 +214,7 @@ pub mod prelude {
 #[doc = include_str!("../../../docs/Playtest.md")]
 #[doc = include_str!("../../../docs/Tuning.md")]
 mod interface {}
+
+#[cfg(all(doctest, feature = "multiplayer", not(feature = "packaged")))]
+#[doc = include_str!("../../../docs/Multiplayer.md")]
+mod multiplayer {}

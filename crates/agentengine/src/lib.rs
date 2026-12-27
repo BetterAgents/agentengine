@@ -18,6 +18,8 @@ pub use agentengine_gpu as gpu;
 pub use agentengine_land as land;
 #[cfg(feature = "nav")]
 pub use agentengine_nav as nav;
+#[cfg(feature = "net")]
+pub use agentengine_net as net;
 #[cfg(feature = "particles")]
 pub use agentengine_particles as particles;
 #[cfg(feature = "physics")]

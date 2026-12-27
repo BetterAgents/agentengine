@@ -1,0 +1,49 @@
+//! Multiplayer games. The host runs [`Game::step`] once. A guest sends only its own input and
+//! receives the view the host chose for it. [`NetPlay`] drives all of them from one test.
+use crate::{Controls, Game, Start};
+use agentengine_core::Result;
+pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
+
+#[cfg(not(feature = "packaged"))]
+mod play;
+#[cfg(not(feature = "packaged"))]
+pub use play::{NetPlay, Network, Stats};
+
+/// What crosses the connection. Keep player identity out of `Input`. The host supplies it.
+/// Even the player at the host uses these methods instead of [`Game::controls`].
+pub trait Multiplayer: Game {
+    /// One sample per tick. Default is neutral input.
+    type Input: Wire + Default + Clone + PartialEq;
+    /// The part of the game to send to one player. Never a save or the whole world.
+    type View: Wire;
+
+    fn input(&self, peer: PeerId, controls: &Controls) -> Self::Input;
+    /// Check axes, aim and other bounds before an input enters the queue.
+    /// Check permissions and collisions in [`Game::step`], where they take effect.
+    fn validate(_input: &Self::Input) -> Result {
+        Ok(())
+    }
+    /// How to fill a missing input. Clear edges and relative deltas even when holding a direction.
+    fn missing(_last: Option<&Self::Input>, _consecutive: u32) -> Self::Input {
+        Self::Input::default()
+    }
+    fn command(peer: PeerId, input: Self::Input) -> Self::Command;
+    /// Ordered before any movement on the first tick of membership.
+    fn joined(_peer: PeerId) -> Option<Self::Command> {
+        None
+    }
+
+    /// Create a guest's local state. Override if the host creates private objects at startup.
+    fn replica(start: &mut Start, _peer: PeerId) -> Result<Self> {
+        Self::new(start)
+    }
+    fn view_for(&self, peer: PeerId) -> Self::View;
+    /// Apply an absolute sample. A later sample must work even when an earlier one was lost.
+    fn apply(&mut self, peer: PeerId, view: Self::View) -> Result;
+}
+
+#[cfg(not(feature = "packaged"))]
+mod room;
+
+#[cfg(all(test, not(feature = "packaged")))]
+mod tests;
