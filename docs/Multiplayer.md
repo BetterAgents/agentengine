@@ -252,6 +252,10 @@ fn guest<G: Multiplayer>(private_text: &str) -> Result<net::Joining<G>> {
   No local pawn is spawned. The host still occupies number 1. The callback can stop the loop by
   returning `Ok(false)`. In a custom fixed-rate loop call `room.step()?` until it returns false.
   On the host, `room.record()?` starts a recording and `room.finish()?` returns an ordinary offline replay.
+- On a guest, `room.tick()` gives the last confirmed host tick. Two successive reads can give the same
+  number or skip several ticks. The `headless` callback can also run between batches of updates. To fire
+  an action once, check `room.tick().0 >= target` and remember when it fires. For exact local input timing,
+  count calls to `room.step()?` in your own fixed-rate loop.
 - While connecting call `joining.poll()?` once per update. When it returns `Some(room)`, use that room.
   Dropping a pending join cancels it. The guest never starts its own authoritative game. The host
   supplies the seed and assigns a new player number on every admission, including after a disconnect.
@@ -280,8 +284,17 @@ Use `Multiplayer::PROTOCOL` to version incompatible changes. Change `Multiplayer
 movement function, permission check or other simulation rule changes. The engine also compares game
 name, tick rate, scene, registered wire schemas, movement settings, table contents and the names and
 content hashes of cooked assets. That includes models, collision data, animation and cosmetic files.
-The development build cooks into `.x/assets` for this check. The player build reads the pack.
-Bindings and player progress are local. A custom `Reload` table must provide `source()` for player builds.
+The development build cooks into `.x/assets` once when opening a room. The player build reads its pack.
+Both peers keep the asset index they compared, including scenes, prefabs and sounds first used later.
+Playing a sound cannot start a file watcher during a tick. To use an asset edit, leave and open a new
+room with matching content. Ordinary development play keeps live reload.
+
+A development peer reads each table file once per admission. A table can refer to a name in a later
+file, or select another table. The engine retries pending references as tables load, derives the settings
+from the selected values and checks the final references before comparing peers. An invalid edit stops
+admission. Removing an override restores the compiled values when opening the next room.
+A custom `Reload` table must provide `source()` for player builds. Tables are shared within a process,
+so use separate processes when testing different tuning values. Bindings and player progress are local.
 
 [The live adapter](../crates/net/src/peer.rs) authenticates the expected host before sending a
 single-use capability. A reserved player receives a bounded baseline on its own stream. The host
@@ -345,7 +358,9 @@ covers state and messages. Add a [predicted motor](Prediction.md#add-prediction-
 
 ## Where it fits
 
-Keep the [layer rules](Design.md). No new dependency for a game that stays offline.
+Generated games select [features](../crates/game/Cargo.toml) explicitly. An offline starter omits
+`agentengine-net`. Using the default features of `agentengine-game` includes the in-memory harness.
+Only `p2p` adds the live transport. Keep the [layer rules](Design.md) when extending it.
 
 | Boundary | Work |
 | --- | --- |
@@ -381,8 +396,8 @@ Use the actual [window and headless loops](../crates/game/src/run.rs) and [`Host
 The game already owns its loop. Adding a second `sim::Worker` would give it two clocks. Live sessions run at
 normal speed. Focus loss clears input and keeps the host ticking. Guard pause, slow motion, `back`, `set`,
 `load`, restart, tuning and simulation reloads while connected. Let a test pause or rewind all peers together.
-An unattended authority needs its own paced, no-GPU loop. Today's indefinite `--headless` waits for the
-developer socket and `--ticks` can sprint.
+An unattended authority uses [`Room::headless`](../crates/game/src/net/live.rs) to pace the simulation
+without a GPU or a developer socket.
 
 ## Getting two players connected
 
@@ -501,6 +516,7 @@ eight players, a private TLS relay and the offline [pace](../crates/game/example
 | Spawn, sync and inspect | [Replication tests](../crates/game/src/net/tests/replication.rs) hide and show roots, reuse slots, lose and reorder messages, transfer ownership and admit another player mid-match. |
 | Responsive movement | [Prediction tests](../crates/game/src/net/tests/prediction.rs) cover input loss, rejected jumps, teleports and authority changes. [Release tests](Prediction.md#release-tests) include the display checks still needed on hardware. |
 | Live play | [Two processes](../crates/game/src/net/tests/live.rs) and [local relay tests](../crates/net/src/peer/tests.rs) exercise direct connections, forced relay, a path upgrade, relay loss and return, and a fresh room after host loss. |
+| Shared content | [Live room tests](../crates/game/src/net/live.rs) edit a file, delete a scene and rename a sound between admission and first use. Only a new room sees the edits. [Table tests](../crates/game/src/net/live/identity.rs) cover rejected and removed overrides. |
 | Shipping | [CLI tests](../crates/cli/tests/all/new.rs) create the starters, run their own tests and replay a guest trace. `--export` builds with `--no-default-features --features packaged`. The gameplay transport is a dependency feature independent of the development-only [socket](../crates/remote). |
 
 Use `record` to reproduce the authoritative game offline, starting with its initial state and final commands

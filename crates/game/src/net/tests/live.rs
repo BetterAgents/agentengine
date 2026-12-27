@@ -22,7 +22,7 @@ pub(super) fn ticket<G: Multiplayer>(host: &mut Room<G>) -> Result<Invitation> {
         Ok(None)
     })
 }
-pub(super) fn pair<G: Multiplayer>(host: &mut Room<G>, folder: &std::path::Path) -> Result<Room<G>> {
+pub(in crate::net) fn pair<G: Multiplayer>(host: &mut Room<G>, folder: &std::path::Path) -> Result<Room<G>> {
     let pass = ticket(host)?;
     let mut join = Room::join_in(folder, None, Route::local(), &pass)?;
     let mut guest = wait(|| {

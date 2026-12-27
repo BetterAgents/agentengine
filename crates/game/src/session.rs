@@ -280,21 +280,34 @@ impl<G: Game> Session<G> {
         Self::begin(seed, scene, folder, Player::default())
     }
     /// The same for a player who may be known.
-    pub fn begin(seed: u64, scene: Option<&str>, folder: PathBuf, mut player: Player) -> Result<Self> {
+    pub fn begin(seed: u64, scene: Option<&str>, folder: PathBuf, player: Player) -> Result<Self> {
         let mut settings = Settings::of::<G>();
         if crate::files::read_tables(&folder, &settings.tables) {
             // They can say which theme or keys there are, and a file can be newer than the program.
             settings = Settings::of::<G>();
         }
+        let mut files = Files::new(&folder, &settings.tables);
+        // A file can be newer than the program.
+        let faults = files.read(true);
+        let base = Base::open::<G>(&folder)?;
+        files.watch(base.types.folders().map(|folder| (folder, base.types.ending_of_files(folder))).collect());
+        Self::from_base(seed, scene, player, settings, base, files, faults)
+    }
+    /// A live host has already checked the files it will use and accepts no edits.
+    pub(crate) fn from_base(
+        seed: u64,
+        scene: Option<&str>,
+        mut player: Player,
+        settings: Settings,
+        base: Base,
+        files: Files,
+        mut faults: Vec<Fault>,
+    ) -> Result<Self> {
         let mut controls = Controls::new(settings.bindings.clone())
             .map_err(|f| Fault { cause: format!("{} in the settings of the game", f.cause), ..f })?;
         controls.resize(settings.size, settings.canvas.into());
-        let mut files = Files::new(&folder, &settings.tables);
-        // A file can be newer than the program.
-        let mut faults = files.read(true);
-        let base = Base::open::<G>(&folder)?;
+        let folder = base.folder.clone();
         faults.extend(base.check());
-        files.watch(base.types.folders().map(|folder| (folder, base.types.ending_of_files(folder))).collect());
         faults.append(&mut player.faults);
         let kept = player.kept();
         let (first, told) = first::<G>(seed, scene, &base, &kept).map_err(|fault| {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Settings, base::Base, files::Files};
+use crate::base::Base;
 
 /// Opening a guest. Poll from the lobby. Dropping this cancels the join, including a provisional slot.
 pub struct Joining<G: Multiplayer> {
@@ -13,19 +13,9 @@ pub struct Joining<G: Multiplayer> {
 }
 impl<G: Multiplayer> Joining<G> {
     pub(super) fn new(folder: &std::path::Path, scene: Option<&str>, route: Route, pass: &Invitation) -> Result<Self> {
-        let mut settings = Settings::of::<G>();
-        if crate::files::read_tables(folder, &settings.tables) {
-            settings = Settings::of::<G>();
-        }
-        if let Some(fault) = Files::new(folder, &settings.tables).read(true).into_iter().next() {
-            return Err(fault);
-        }
-        let base = Base::open::<G>(folder)?;
-        if let Some(fault) = base.check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
-            return Err(fault);
-        }
+        let identity::Setup { base, content, .. } = identity::open::<G>(folder)?;
         let plan = Plan::<G>::of()?;
-        let identity = identity::of(folder, scene, &plan, &settings)?;
+        let identity = identity::of(scene, &plan, content);
         let node = Node::join(route, identity, pass)?;
         Ok(Self {
             node: Some(node),

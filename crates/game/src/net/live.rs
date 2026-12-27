@@ -240,17 +240,14 @@ impl<G: Multiplayer> Room<G> {
         route: Route,
         play: bool,
     ) -> Result<Self> {
-        let folder = folder.as_ref();
-        let mut session = Session::<G>::new(seed, scene, folder.to_owned())?;
-        if let Some(fault) = session.base().check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
-            return Err(fault);
-        }
-        session.files = Files::none();
+        let identity::Setup { base, settings, content } = identity::open::<G>(folder.as_ref())?;
+        let session =
+            Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
         let mut room = Authority::new(&session)?;
         if !play {
             room.dedicated();
         }
-        let identity = identity::of(folder, scene, &room.plan, &session.settings)?;
+        let identity = identity::of(scene, &room.plan, content);
         let node = Node::listen(route, identity)?;
         let connection = Connection::new(node, Role::Host(Box::new(Server::new(room))));
         Ok(Self { host: Host::new(session), connection })
@@ -336,6 +333,60 @@ mod tests {
     use super::*;
     use crate::net::tests::Line;
     use agentengine_platform::Input;
+
+    #[test]
+    fn late_sound_and_text_lookups_use_the_files_that_both_peers_checked() -> Result {
+        let dir = tempfile::tempdir()?;
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(assets.join("tuning"))?;
+        let text = assets.join("tuning/points.toml");
+        let sound = assets.join("hit-1.wav");
+        let scene = assets.join("scenes/floor.toml");
+        std::fs::create_dir(assets.join("scenes"))?;
+        std::fs::write(&scene, "[entities.wall]\nat = [0, 0, 0]\n")?;
+        std::fs::write(&text, "points = 1")?;
+        std::fs::write(&sound, crate::sound::wav(8000, &[0; 80]))?;
+        let mut host = Room::<Line>::host_in(dir.path(), 7, None, Route::local(), true)?;
+        let guest = crate::net::tests::live::pair(&mut host, dir.path())?;
+
+        // A new room cooks an edit before either peer asks for the sound.
+        std::fs::write(&text, "points = 9")?;
+        std::fs::rename(sound, assets.join("hit-2.wav"))?;
+        std::fs::remove_file(scene)?;
+        let fresh = Room::<Line>::host_in(dir.path(), 8, None, Route::local(), true)?;
+        assert_eq!(fresh.host.session.base().scenes.scenes().count(), 0);
+        let next = &fresh.host.session.base().library;
+        assert_eq!(*next.takes("hit"), ["hit-2.wav"]);
+        assert_eq!(next.texts("tuning")?[0].2, "points = 9");
+        for room in [&host, &guest] {
+            let base = room.host.session.base();
+            assert_eq!(base.again::<Line>()?.scenes.scenes().collect::<Vec<_>>(), ["floor"]);
+            let library = &base.library;
+            assert_eq!(*library.takes("hit"), ["hit-1.wav"]);
+            library.sound("hit-1.wav")?;
+            assert_eq!(library.texts("tuning")?[0].2, "points = 1");
+            library.reload();
+            assert_eq!(*library.takes("hit"), ["hit-1.wav"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_room_without_assets_stays_empty_when_a_folder_appears() -> Result {
+        let dir = tempfile::tempdir()?;
+        let room = Room::<Line>::host_in(dir.path(), 7, None, Route::local(), true)?;
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(assets.join("tuning"))?;
+        std::fs::write(assets.join("tuning/points.toml"), "points = 1")?;
+        std::fs::create_dir(assets.join("scenes"))?;
+        std::fs::write(assets.join("scenes/late.toml"), "[entities.wall]\ntransform = {}")?;
+        let base = room.host.session.base();
+        assert_eq!(base.again::<Line>()?.scenes.scenes().count(), 0);
+        let library = &base.library;
+        assert!(library.assets().is_none());
+        assert!(library.texts("tuning")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn losing_focus_releases_controls_without_pausing_or_reloading() -> Result {
