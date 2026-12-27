@@ -168,12 +168,19 @@ pub fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// Paths on Windows have `\`, and the tests write all with `/`.
+pub fn slashes(text: &str) -> String {
+    if cfg!(windows) { text.replace('\\', "/") } else { text.to_owned() }
+}
+
 /// Every one of these parts is in the text, in this order.
 #[track_caller]
 pub fn says(text: &str, parts: &[&str]) {
-    let mut rest = text;
+    let all = slashes(text);
+    let mut rest = &all[..];
     for part in parts {
-        let Some(at) = rest.find(part) else { panic!("`{part}` is missing in\n{text}") };
+        let part = slashes(part);
+        let Some(at) = rest.find(&part) else { panic!("`{part}` is missing in\n{text}") };
         rest = &rest[at + part.len()..];
     }
 }

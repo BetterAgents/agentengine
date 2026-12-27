@@ -282,6 +282,10 @@ fn own_copy(built: &Built) -> Result<PathBuf> {
     prune(&folder, "exe", 3);
     let copy = folder.join(format!("{}-{}.exe", built.name, stamp()));
     std::fs::copy(&built.exe, &copy).map_err(|e| Problem::file(&copy, &e))?;
+    // The names of the functions, for what a crash tells. The program looks beside itself, for the name that the linker
+    // gave to the file. It runs without them too.
+    let names = built.exe.file_stem().unwrap_or_default().to_string_lossy().replace('-', "_") + ".pdb";
+    let _ = std::fs::copy(built.exe.with_file_name(&names), folder.join(&names));
     Ok(copy)
 }
 

@@ -76,8 +76,8 @@ fn note(info: &PanicHookInfo<'_>) {
 /// Rust and other libraries nor those of this engine. `own` is this file, as the compiler names it, and `here` the working
 /// folder, with a slash.
 fn frames(trace: &str, place: &str, own: &str, here: &str) -> Vec<String> {
-    const FOREIGN: [&str; 6] =
-        ["/rustc/", "/rustlib/", "/.cargo/", "/library/std/", "/library/core/", "/library/alloc/"];
+    const FOREIGN: [&str; 7] =
+        ["/rustc/", "/rustlib/", "/.cargo/", "/library/std/", "/library/core/", "/library/alloc/", "/vctools/crt/"];
     let (place, own) = (forward(place), forward(own));
     let mut all = Vec::new();
     let mut function = "";
@@ -89,11 +89,15 @@ fn frames(trace: &str, place: &str, own: &str, here: &str) -> Vec<String> {
         let full = at.strip_prefix("./").map_or_else(|| at.clone(), |rest| format!("{here}{rest}"));
         all.push((full, short(function)));
     }
-    // What comes before is the work of the panic itself.
-    let start = all.iter().position(|(full, _)| full.ends_with(&place)).unwrap_or(0);
+    // What comes before is the work of the panic itself. A backtrace of Windows has lines without columns.
+    let line = place.rsplit_once(':').map_or(&place[..], |(line, _)| line);
+    let start = all.iter().position(|(full, _)| full.ends_with(&place) || full.ends_with(line)).unwrap_or(0);
+    if let Some((full, _)) = all.get_mut(start).filter(|(full, _)| full.ends_with(line)) {
+        *full += &place[line.len()..];
+    }
     // A program that `agentengine worktree` has copied names the folder where it was built, and a fix belongs in this one.
     // So nothing here may be compiled in that names a folder.
-    let file = |full: &str| full.rsplitn(3, ':').last().unwrap_or_default().to_owned();
+    let file = |full: &str| full.trim_end_matches(|c: char| c == ':' || c.is_ascii_digit()).to_owned();
     let mut engine = own.clone();
     for known in [&file(&place), &own] {
         let built = all.iter().find_map(|(full, _)| Some(file(full).strip_suffix(known.as_str())?.to_owned()));
@@ -254,5 +258,25 @@ mod tests {
         assert_eq!(frames(&trace("/old/engine", "/old"), "src/ai.rs:55:9", &inside, &here), expected);
         // Only the game was built again.
         assert_eq!(frames(&trace("/old/engine", "."), "src/ai.rs:55:9", &inside, &here), expected);
+    }
+
+    #[test]
+    fn a_backtrace_of_windows_has_no_columns() {
+        let trace = r"   0: std::backtrace::Backtrace::create
+             at /rustc/20ddd/library/std\src\backtrace.rs:331
+   1: note
+             at C:\engine\crates\remote\src\server\watch.rs:3
+   2: ball::Ball::burst
+             at .\src\main.rs:55
+   3: agentengine_remote::sim_side::step
+             at C:\engine\crates\sim\src\sim.rs:3
+   4: ball::main
+             at C:\ball\src\main.rs:88
+   5: invoke_main
+             at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:78
+   6: BaseThreadInitThunk";
+        let own = r"C:\engine\crates\remote\src\server\watch.rs";
+        let expected = ["src/main.rs:55:9 in ball::Ball::burst", "src/main.rs:88 in ball::main"];
+        assert_eq!(frames(trace, r"src\main.rs:55:9", own, "C:/ball/"), expected);
     }
 }
