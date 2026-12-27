@@ -360,7 +360,9 @@ fn places(world: &World) -> Vec<(Entity, Place)> {
 }
 
 /// One tick of all cards.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Event> {
+    step.system(world, "cards");
     let mut told = Vec::new();
     if step.is_frozen(world) {
         return told;

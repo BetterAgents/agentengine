@@ -90,7 +90,9 @@ impl Bed {
 }
 
 /// Once in each `step`.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) {
+    step.system(world, "ambience");
     if step.is_frozen(world) {
         return;
     }

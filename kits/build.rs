@@ -106,6 +106,12 @@ fn modules(all: &[Kit]) -> String {
                 "    #[test]\n    fn {module}_demo() {{\n        crate::tests::demo::<crate::demos::{module}::Demo>({name:?});\n    }}"
             );
         }
+        if shown && kit.is_start() {
+            let _ = writeln!(
+                tests,
+                "    #[test]\n    fn {module}_levels() {{\n        crate::tests::levels::<crate::demos::{module}::Demo>({name:?});\n    }}"
+            );
+        }
     }
     let _ = write!(
         code,

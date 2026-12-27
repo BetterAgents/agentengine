@@ -390,7 +390,9 @@ impl Car {
 }
 
 /// Once in each `step`, before `step.physics`: every car does what it was told.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Vec<Event> {
+    step.system(world, "car").before(&["physics"]);
     let mut events = Vec::new();
     if step.is_frozen(world) {
         return events;

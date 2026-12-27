@@ -46,7 +46,7 @@ Command::Use => {
     let who = self.world.find("player");
     who.and_then(|who| pickup::touch(&mut self.world, who));
 }
-// After `step.physics(..)`. It does the work of `pickup::step` too:
+// After `step.physics(..)` or `step.physics2(..)`. It does the work of `pickup::step` too:
 health::step(&mut self.world);
 for done in inventory::step(&mut self.world, step) {
     step.log(json!({ "bag": format!("{:?} {}", done.what, done.item) }));       // Got, Wore, Used, Refused(Room) ..

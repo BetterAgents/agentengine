@@ -1,8 +1,11 @@
 //! What every piece has to pass. `build.rs` makes a test for each, so `cargo test -p kits health` runs one alone, with
 //! the tests in its `demo.rs`.
+use crate::reader::closest::closest;
 use crate::reader::kit::{self, Kit};
 use crate::stage::Stage;
 use crate::{Work, lay, third_party};
+use agentengine_game::physics::Physics;
+use agentengine_game::prelude::{Reflect, Start, Step, World};
 use agentengine_game::{Game, Play};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -66,6 +69,59 @@ pub fn demo<G: Game>(piece: &str) {
     play.step(TICKS);
     no_faults(&play, piece, piece);
     play.check().unwrap_or_else(|fault| panic!("{piece}: {fault}"));
+}
+
+/// What the log says about the order of systems.
+fn order<G: Game>(play: &Play<G>) -> Vec<String> {
+    play.log().into_iter().filter(|line| line.contains(", and has to come ")).collect()
+}
+
+/// Each level of a starting point plays for a second, and no system comes in a wrong order. `demo` sees only the title,
+/// behind which most systems rest.
+#[track_caller]
+pub fn levels<G: Game>(piece: &str) {
+    let folder = lay::folder_of_start(piece);
+    lay::lay(&folder, &lay::of_start(all(), piece)).unwrap();
+    // A start that makes its levels itself takes the names of its own files for `--scene`.
+    let kinds = ["levels", "battles", "duels", "scenes"].map(|kind| folder.join("assets").join(kind));
+    let files = kit::files_in(kinds.iter().find(|kind| kind.is_dir()).expect("a start has scenes"));
+    let mut told = Vec::new();
+    for name in files.iter().filter_map(|(file, _)| file.strip_suffix(".toml")) {
+        let play = Play::<G>::in_folder(&folder, 1, Some(name)).map(Play::still);
+        let mut play = play.unwrap_or_else(|fault| panic!("{piece} {name}: {fault}"));
+        // Where cards wait to be chosen, the key takes the first one. Nothing else moves until then.
+        play.step(20).press("1").step(40);
+        // On a page of the menus the systems rest, and this would find nothing.
+        assert!(name == "title" || play.get("menus/played").unwrap() > 0., "{piece} {name} is not played");
+        told.extend(order(&play).into_iter().map(|line| format!("{name}: {line}")));
+    }
+    assert!(told.is_empty(), "{piece}:\n{}", told.join("\n"));
+}
+
+/// `order` looks for words of the engine, so it has to find them where something is wrong.
+#[test]
+fn a_piece_in_a_wrong_order_is_told() {
+    #[derive(Clone, Default, Reflect)]
+    struct Late {
+        world: World,
+        physics: Physics,
+    }
+    impl Game for Late {
+        const NAME: &str = "late";
+        type Command = ();
+        fn new(_: &mut Start) -> agentengine_game::prelude::Result<Self> {
+            Ok(Self::default())
+        }
+        fn step(&mut self, step: &mut Step<()>) {
+            crate::kit::pickup::step(&mut self.world, step);
+            step.physics(&mut self.world, &mut self.physics);
+        }
+    }
+    let mut play = Play::<Late>::new(1).unwrap();
+    let told = order(play.step(2));
+    // The place is the line above and not one of the piece.
+    let is_here = |line: &String| line.contains("`pickup`") && line.matches("tests.rs:").count() == 2;
+    assert!(told.len() == 1 && is_here(&told[0]), "{:?}", play.log());
 }
 
 #[test]
@@ -163,6 +219,42 @@ fn the_code_of_every_piece_is_formatted() {
     let told = told.output().expect("`rustfmt` starts: `rustup component add rustfmt`");
     let text = [told.stdout, told.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
     assert!(told.status.success(), "run `rustfmt --edition 2024 kits/*/*/*/*.rs` for\n{text}");
+}
+
+/// What a piece says about its order is only as good as the names in it: one that nobody has is never told.
+#[test]
+fn every_piece_says_its_name_and_knows_those_around_it() {
+    let mut known: Vec<String> = ["physics", "physics2", "navigate", "navigate2"].map(String::from).into();
+    let mut said = Vec::new();
+    let mut told = Vec::new();
+    for kit in all() {
+        let Some(code) = kit.code().map(|file| std::fs::read_to_string(file).unwrap().replace("\r\n", "\n")) else {
+            continue;
+        };
+        let Some((above, step)) = code.split_once("pub fn step<") else { continue };
+        let (name, body) = (kit.module(), step.split_once("{\n").map_or("", |(_, body)| body.trim_start()));
+        let first = format!("step.system(world, \"{name}\")");
+        if !above.trim_end().ends_with("#[track_caller]") {
+            told.push(format!(
+                "{}: `step` needs `#[track_caller]`, so that the log names the line of the game",
+                kit.name
+            ));
+        }
+        match body.strip_prefix(&first) {
+            Some(rules) => said.push((&kit.name, rules.split(';').next().unwrap_or_default().to_owned())),
+            None => told.push(format!("{}: the first line of `step` has to be `{first}` with its rules", kit.name)),
+        }
+        known.push(name);
+    }
+    assert!(!said.is_empty(), "no piece has a `step` any more, or this test does not find it");
+    let known: Vec<&str> = known.iter().map(String::as_str).collect();
+    for (piece, rules) in &said {
+        // What stands between quotes.
+        for name in rules.split('"').skip(1).step_by(2).filter(|name| !known.contains(name)) {
+            told.push(format!("{piece}: there is no system `{name}`: {}", closest(name, &known)));
+        }
+    }
+    assert!(told.is_empty(), "{}", told.join("\n"));
 }
 
 /// Also the prefabs that no demo uses.

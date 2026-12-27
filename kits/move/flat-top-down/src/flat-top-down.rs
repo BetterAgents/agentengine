@@ -282,7 +282,9 @@ fn ticks(seconds: f32) -> u32 {
 }
 
 /// One tick for all of them and their pictures. Before `step.physics2(..)`.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Event> {
+    step.system(world, "flat_top_down").before(&["physics2"]);
     let mut told = Vec::new();
     if step.is_frozen(world) {
         return told;

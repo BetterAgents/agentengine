@@ -53,7 +53,7 @@ let history = History::new(&world, ());
 send.extend(Wish::read(&self.world, input).map(Command::Move));
 send.extend(input.pressed("undo").then_some(Command::Undo));
 
-// In `step`, with the other commands, and then once:
+// In `step`, with the other commands, and then once, before the physics if there is any:
 Command::Move(wish) => wish.give(&mut self.world),
 Command::Undo => {
     self.history.undo(&mut self.world);

@@ -511,9 +511,11 @@ struct Heard {
     sudden: bool,
 }
 
-/// Once in each `step`, before `step.navigate`. It writes what they want: `fighter.wish`, `gun.wish`, and the goals of
-/// their walkers.
+/// Once in each `step`, before `step.navigate` and `step.physics`. It writes what they want: `fighter.wish`,
+/// `gun.wish`, and the goals of their walkers.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Told {
+    step.system(world, "enemy").before(&["navigate", "physics"]);
     let mut told = Told::default();
     if step.is_frozen(world) || world.first::<Enemy>().is_none() {
         return told;

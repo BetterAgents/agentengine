@@ -550,8 +550,10 @@ impl OnGrid {
 const DT: f32 = Tick::DT as f32;
 
 /// One tick: the steps that somebody wishes for, as soon as the picture of the last one has arrived, and then all
-/// pictures. Before `step.physics(..)`, if there is any.
+/// pictures. Before `step.physics(..)` or `step.physics2(..)`, if there is any.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Event> {
+    step.system(world, "grid").before(&["physics", "physics2"]);
     let mut told = Vec::new();
     if step.is_frozen(world) {
         return told;

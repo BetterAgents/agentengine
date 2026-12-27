@@ -681,7 +681,9 @@ impl Menus {
 
     /// Once in each tick, after the commands. `true` when the world is another one now: a level from its beginning, or
     /// the scene behind the title. Then the game sets back whatever else it has, such as its physics and its points.
+    #[track_caller]
     pub fn step<C>(&mut self, world: &mut World, step: &mut Step<C>) -> bool {
+        step.system(world, "menus");
         self.look_for_loaded(step);
         self.time += step.seconds;
         if let Some(style) = self.style.or(Some(TABLE.style)) {

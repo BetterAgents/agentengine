@@ -125,8 +125,11 @@ impl Wish {
     }
 }
 
-/// Once in each `step`, before `step.physics`. It tells what has happened, for [`show`] and for the rules of the game.
+/// Once in each `step`, before `step.physics`, and with `clicks` after `step.navigate`. It tells what has happened, for
+/// [`show`] and for the rules of the game.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Told {
+    step.system(world, "top_down").before(&["physics"]).after(if clicks(world) { &["navigate"] } else { &[] });
     let mut told = Told::default();
     if step.is_frozen(world) {
         return told;
@@ -162,6 +165,10 @@ pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Told {
         }
     }
     told
+}
+
+fn clicks(world: &World) -> bool {
+    world.all::<TopDown>().any(|(_, own)| own.clicks)
 }
 
 /// The velocity on the way to where the player has clicked, or `None` if it is not on one.

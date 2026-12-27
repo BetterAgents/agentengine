@@ -726,7 +726,9 @@ impl Areas {
 }
 
 /// One tick for all of them, and for lifts, springs and ladders. Before `step.physics2(..)`.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Told {
+    step.system(world, "platformer").before(&["physics2"]);
     let mut told = Told::default();
     if step.is_frozen(world) {
         return told;

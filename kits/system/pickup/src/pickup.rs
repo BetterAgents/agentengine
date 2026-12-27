@@ -294,9 +294,11 @@ fn part(world: &World, thing: Entity, name: &str) -> Option<Entity> {
     world.children(thing).iter().find(is).copied()
 }
 
-/// Once in each step, after `step.physics`. Tells who has taken what. What there is no room for goes back with
-/// [`refuse`].
+/// Once in each step, after `step.physics` or `step.physics2`. Tells who has taken what. What there is no room for
+/// goes back with [`refuse`].
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Taken> {
+    step.system(world, "pickup").after(&["physics", "physics2"]);
     if step.is_frozen(world) {
         return Vec::new();
     }

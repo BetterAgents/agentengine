@@ -232,7 +232,9 @@ pub fn touch<C>(world: &mut World, step: &mut Step<C>, what: Entity, keys: &[&st
 
 /// Once in each `step`, before `step.physics`: move what opens and closes, hurt who stands in spikes, and take away
 /// what is broken. It tells what has happened.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Done {
+    step.system(world, "doors").before(&["physics"]);
     let mut done = Done::default();
     if step.is_frozen(world) {
         return done;

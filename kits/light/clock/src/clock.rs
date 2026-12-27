@@ -98,7 +98,9 @@ pub fn types(types: &mut Types) {
 }
 
 /// Once in each step. Returns the name of a light when half of the change to it is done, for example for other music.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Option<String> {
+    step.system(world, "clock");
     let (entity, mut clock) = world.first::<Clock>().map(|(entity, clock)| (entity, clock.clone()))?;
     let half = |clock: &Clock| Some(clock.now()?.2 >= 0.5);
     let before = half(&clock);
