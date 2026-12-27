@@ -4,6 +4,7 @@ use crate::bot::Bot;
 use crate::controls::{Bindings, Controls};
 use crate::cursor::Cursors;
 use crate::frame::{Frame, Marks};
+use crate::order::{Order, System};
 use crate::player::{Kept, Preferences};
 use crate::rig;
 use crate::rumble::{Rumble, RumbleCurve};
@@ -17,6 +18,7 @@ use agentengine_sprite::AnimationEvent;
 use agentengine_ui::{Theme, Ui};
 use agentengine_world::{Entity, Random, Types, World};
 use std::fmt::Display;
+use std::panic::Location;
 use std::path::Path;
 
 /// A game: its state, what may be asked of it, and how it is shown.
@@ -508,12 +510,27 @@ pub struct Step<'a, C> {
     pub(crate) told: &'a mut Told,
     pub(crate) base: &'a Base,
     pub(crate) kept: &'a mut Kept,
+    pub(crate) order: &'a mut Order,
 }
 
 impl<C> Step<'_, C> {
     /// To begin again: `*self = Self::new(&mut step.start(self.random.bits(), None))?`. The ticks go on counting.
     pub fn start(&self, seed: u64, scene: Option<&str>) -> Start {
         Start::new(seed, scene, self.base, self.kept)
+    }
+
+    /// The first line of a function that changes the world in each step: its name, and which others it has to come before
+    /// or after. `step.system(world, "waves").before(&["enemy", "physics"]);`
+    ///
+    /// The order stays the one that is written in the step. If it is not what a system says, the log tells it once. Only
+    /// systems of the same tick are compared, so a pause or a system that a game does not have is fine.
+    /// [`physics`](Self::physics) and [`navigate`](Self::navigate) say their names themselves, and so do `physics2` and
+    /// `navigate2`. With `#[track_caller]` on the function the log names the line in which the game calls it.
+    #[track_caller]
+    pub fn system(&mut self, world: &World, name: &'static str) -> System<'_> {
+        // Every system has it at hand. It is asked for so that somebody can look at what a system has found.
+        let _ = world;
+        self.order.call(name, Location::caller())
     }
 
     /// Make an entity from `assets/prefabs/<prefab>.toml`, for example
@@ -738,7 +755,9 @@ impl<C> Step<'_, C> {
     /// It is `physics.step(world)` and what belongs to it: [`Solid`](crate::Solid) entities get the collider of what is
     /// drawn, and colliders with the shape `model` the triangles of the file with that name.
     #[cfg(feature = "physics")]
+    #[track_caller]
     pub fn physics(&mut self, world: &mut World, physics: &mut crate::physics::Physics) {
+        self.system(world, "physics");
         self.told.ran.physics = true;
         if self.is_frozen(world) {
             return physics.rest();
@@ -758,7 +777,9 @@ impl<C> Step<'_, C> {
     }
     /// The same in the plane. A `collider2` on a tile map gets the shape of all tiles with the tag `solid`.
     #[cfg(feature = "physics-flat")]
+    #[track_caller]
     pub fn physics2(&mut self, world: &mut World, physics: &mut crate::physics::Physics2) {
+        self.system(world, "physics2");
         self.told.ran.physics2 = true;
         if self.is_frozen(world) {
             return physics.rest();
@@ -776,12 +797,14 @@ impl<C> Step<'_, C> {
     /// [`WalkArea`](crate::WalkArea) and [`WalkLink`](crate::WalkLink) of the world. Bodies that move and characters are
     /// in the way. Who has a [`Character`](crate::physics::Character) too walks with it, on slopes and stairs.
     #[cfg(feature = "physics")]
+    #[track_caller]
     pub fn navigate(
         &mut self,
         world: &mut World,
         navigation: &mut crate::Navigation,
         physics: &mut crate::physics::Physics,
     ) -> Vec<agentengine_nav::Event> {
+        self.system(world, "navigate").before(&["physics"]);
         self.told.ran.navigate = true;
         if self.is_frozen(world) {
             return Vec::new();
@@ -800,7 +823,9 @@ impl<C> Step<'_, C> {
         events
     }
     /// The same in a flat world seen from above: around the tiles with the tag `solid`, colliders and whatever moves.
+    #[track_caller]
     pub fn navigate2(&mut self, world: &mut World, navigation: &mut crate::Navigation2) -> Vec<agentengine_nav::Event> {
+        self.system(world, "navigate2").before(&["physics2"]);
         self.told.ran.navigate2 = true;
         if self.is_frozen(world) {
             return Vec::new();

@@ -50,6 +50,7 @@ pub mod motion;
 mod names;
 #[cfg(feature = "multiplayer")]
 pub mod net;
+mod order;
 mod pace;
 mod pages;
 #[cfg(test)]
@@ -119,6 +120,7 @@ pub use look::{Sky, SkyAir, Smoothing, Tone, Vary, types};
 pub use net::Multiplayer;
 #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
 pub use net::NetPlay;
+pub use order::System;
 pub use pages::{Pages, Preference};
 #[cfg(not(feature = "packaged"))]
 pub use picture::{Asked, Measured, Values};
