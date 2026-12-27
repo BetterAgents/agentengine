@@ -66,6 +66,52 @@ room.check()?;
   verifies every host hash. The harness also checks each guest view when its packet arrives. This allows
   a delayed guest to trail the host without a false failure.
 
+## Run a room from the command line
+
+Start a game that implements `Multiplayer` with `agentengine_game::net::run::<State>()`. Keep the
+`remote` feature in the development build for the commands below. One short-lived process reads the
+test on standard input, with no development socket and no live network. The ordinary game commands
+still work. The Rust harness also works without `remote`.
+
+```sh
+agentengine describe net
+agentengine net test --players 2 --seed 7 --rtt-ms 100 --loss 0.05 \
+  "peer 2 hold right; step 60; peer 2 release right; step 30; net stats; net check"
+agentengine net test --seed 7 --jitter-ms 15 --duplicate 0.2 --trace .x/guest.net \
+  "step 30; peer 2 link --loss 1; step 60; peer 2 link --rtt-ms 100; step 30; net check"
+agentengine net replay .x/guest.net
+```
+
+`describe net` lists input and view types, ownership, delivery, limits, prefabs, fields, requests,
+events and prediction. A script can also be a file or `-` for stdin. Steps run in order and everyone
+stands still until `step` or `until`. Use `--json` for structured output.
+
+| Step | What happens |
+| --- | --- |
+| `step 60`, `back 10` | Advance everyone, or reconstruct the room just after an earlier tick. Later inputs and pending deliveries from the abandoned branch disappear. |
+| `peer 2 hold right`, `peer 2 release right`, `peer 2 press space`, `peer 2 axis walk 0.5` | Change just one player's controls. The host is peer 1. |
+| `peer 2 state x/1`, `peer 2 shot .x/guest.png` | Read state or render a guest's picture. A picture needs a graphics card. |
+| `peer 2 until x/1 >= 10 --max 120`, `peer 1 expect x/1 == 10` | Wait for a condition, or check it immediately. Use paths from your own game. |
+| `peer 2 predict off`, `peer 2 predict on` | Compare the same controller with and without local prediction. |
+| `peer 2 link --up-ms 30 --down-ms 70 --loss 0.01` | Replace conditions on this link. Unspecified values return to zero and queued packets keep their times. |
+| `peer 2 leave`, `join`, `join --rtt-ms 50` | Remove a peer or add one with a fresh id. A plain join takes the initial settings. |
+| `net stats`, `peer 2 stats` | Read the configured delay and jitter, traffic in both directions, queue sizes, substitutions, prediction, corrections and presentation. |
+| `net check`, `record .x/host.replay` | Verify the host against every recorded hash, or save the recording for `agentengine replay`. |
+| `peer 3 trace .x/third.net` | Save this guest from the beginning. The shorthand `--trace FILE.net` selects guest 2. |
+
+Output files must be new. A script allows 4,096 operations and 36,000 ticks including rewinds. Each
+delivered field is compared with its original bytes after decoding, before prediction and smoothing.
+A guest trace records the seed, setup and control changes followed by at most 8 MiB of tick records.
+Each includes the guest's input packet, scheduled and delivered packet hashes, losses, the host's input
+decision, confirmed and predicted times, visible field hashes and display offsets. In Rust use
+`room.trace(2)?` before stepping and read `room.frames()`. The CLI replay rebuilds from controls
+and reports the first different peer, tick and field when available. Only control changes are accepted
+from a recording. Replaying a guest never repeats screenshots or writes a host recording.
+
+With MCP, call `look` with `{"what":"describe","name":"net"}`. Call `test` with
+`{"net":"peer 2 hold right; step 60; net check","players":2,"seed":7,"rtt_ms":100,"loss":0.05}`
+or with `{"net_replay":".x/guest.net"}`. The same script and peer selectors work in either interface.
+
 ## Replicate part of a world
 
 Register marker components in `Multiplayer::network`. When the host adds a marker to a root, every guest
@@ -252,19 +298,6 @@ covers state and messages. Add a [predicted motor](Prediction.md#add-prediction-
   callback read status and `is_mine(entity)` to select a camera. Keep that handle outside `Game` and the
   recording. A kit supplies the lobby, controls and camera. An agent should be able to remove the page and
   keep the same network code.
-
-An agent's first test should work on one machine with no network access. This is the target for the CLI.
-
-```sh
-agentengine net test --players 2 --seed 7 --rtt-ms 100 --loss 0.05 \
-  "peer 2 hold right; step 60; peer 2 release right; step 30; net check"
-```
-
-One build, one process, a real host and guest with separate state, one simulated clock and one result. Make
-`step` advance the whole room. Give `state`, `shot`, `trace` and `until` a peer selector. Mirror this in Rust
-as `NetPlay` alongside [`Play`](../crates/game/src/play.rs) and expose the same operations through MCP.
-`describe net` should list messages, limits, owners, prefab fields, delivery and prediction rules. A bad
-registration should give a `Fault` naming the field, the closest valid name and how to fix it.
 
 For a new game, aim for `agentengine new NAME --multiplayer` with a working two-player test, also with
 `--flat`. To convert an existing game, first separate the local camera and menus, then replace the singleton

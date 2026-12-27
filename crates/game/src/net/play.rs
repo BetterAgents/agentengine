@@ -9,6 +9,8 @@ use agentengine_net::{Link, WINDOW};
 use agentengine_world::Entity;
 use std::collections::BTreeMap;
 use std::path::Path;
+mod trace;
+use trace::Trace;
 
 /// Per-guest link settings. No traffic goes over the development socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -40,8 +42,10 @@ impl Network {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stats {
+    pub uplink: Conditions,
+    pub downlink: Conditions,
     pub to_host: Traffic,
     pub to_guest: Traffic,
     pub input: InputStats,
@@ -106,6 +110,7 @@ pub struct NetPlay<G: Multiplayer> {
     authority: Authority<G>,
     guests: BTreeMap<PeerId, Guest<G>>,
     stopped: Option<Fault>,
+    trace: Option<Trace>,
 }
 
 impl<G: Multiplayer> NetPlay<G> {
@@ -126,7 +131,7 @@ impl<G: Multiplayer> NetPlay<G> {
             return Err(Fault::new("the host has already stepped").fix("start the room before the first step"));
         }
         let authority = Authority::new(&host.host.session)?;
-        let mut room = Self { host: host.still(), authority, guests: BTreeMap::new(), stopped: None };
+        let mut room = Self { host: host.still(), authority, guests: BTreeMap::new(), stopped: None, trace: None };
         room.host.host.session.record_each_tick();
         for id in 2..=players as PeerId {
             room.connect(id, network)?;
@@ -157,6 +162,7 @@ impl<G: Multiplayer> NetPlay<G> {
             requests: Stream::new(!stream, network.to_host)?,
             changes: Stream::new(!stream ^ 1, network.to_guest)?,
         };
+        guest.client.replica.verify = Some(id);
         guest.client.timing = super::Timing::with_lead(lead as u8);
         self.authority.admit(id, Tick(host.tick.0 + lead + 1))?;
         let mut baseline = || -> Result {
@@ -232,7 +238,7 @@ impl<G: Multiplayer> NetPlay<G> {
         }
         self.guests.get(&id).map(|g| &g.play).ok_or_else(|| absent(id))
     }
-    fn player(&mut self, id: PeerId) -> Result<&mut Play<G>> {
+    pub(super) fn player(&mut self, id: PeerId) -> Result<&mut Play<G>> {
         if id == HOST {
             return Ok(&mut self.host);
         }
@@ -243,6 +249,8 @@ impl<G: Multiplayer> NetPlay<G> {
         let input = self.authority.players.get(&id).ok_or_else(|| absent(id))?.inputs.stats();
         let guest = self.guests.get(&id);
         Ok(Stats {
+            uplink: guest.map(|g| g.up.conditions()).unwrap_or_default(),
+            downlink: guest.map(|g| g.down.conditions()).unwrap_or_default(),
             to_host: guest.map(|g| g.up.traffic()).unwrap_or_default(),
             to_guest: guest.map(|g| g.down.traffic()).unwrap_or_default(),
             input,
@@ -339,28 +347,38 @@ impl<G: Multiplayer> NetPlay<G> {
             }
             for tick in first..=now.0 + guest.lead {
                 let packet = guest.client.input(&mut guest.play.host.session, &self.authority.plan, Tick(tick))?;
-                guest.up.send(now, packet)?;
+                Trace::send(&mut self.trace, id, &mut guest.up, now, packet, true)?;
             }
             while let Some(packet) = guest.up.receive(now) {
+                Trace::arrived(&mut self.trace, id, "input", &packet);
                 self.authority.receive(id, &packet)?;
             }
         }
-        self.authority.step(&mut self.host.host)?;
+        if let Some(trace) = &mut self.trace {
+            self.authority.step_with(&mut self.host.host, |id, input, missing| trace.decided(id, input, missing))?;
+        } else {
+            self.authority.step(&mut self.host.host)?;
+        }
         for (&id, guest) in &mut self.guests {
             let outgoing = self.authority.outgoing(&self.host.host.session, id, false)?;
             for packet in outgoing.reliable {
                 guest.changes.send(now, packet)?;
             }
             for packet in outgoing.datagrams {
-                guest.down.send(now, packet)?;
+                Trace::send(&mut self.trace, id, &mut guest.down, now, packet, false)?;
             }
             while let Some(packet) = guest.changes.receive(now) {
+                Trace::arrived(&mut self.trace, id, "reliable", &packet);
                 guest.client.control(&mut guest.play.host.session, &self.authority.plan, &packet)?;
             }
             while let Some(packet) = guest.down.receive(now) {
+                Trace::arrived(&mut self.trace, id, "snapshot", &packet);
                 guest.receive(&self.authority.plan, &packet)?;
             }
             guest.client.finish(&mut guest.play.host.session, &self.authority.plan, now, guest.delay)?;
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.finish(now, self.guests.get(&trace.peer), &self.authority.plan)?;
         }
         Ok(())
     }

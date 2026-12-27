@@ -11,7 +11,7 @@ mod wire;
 #[doc(hidden)]
 pub use agentengine_core::Result;
 pub use input::{Arrival, History, InputStats, Inputs, WINDOW};
-pub use link::{Conditions, Link, Traffic};
+pub use link::{Conditions, Delivery, Link, Traffic};
 pub use wire::{DATAGRAM, Wire, decode, encode, take};
 
 /// Assigned by the host for the lifetime of an admitted connection. Zero is unassigned.

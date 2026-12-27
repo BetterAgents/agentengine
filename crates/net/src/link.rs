@@ -47,6 +47,13 @@ pub struct Traffic {
     pub queued: usize,
 }
 
+/// What the simulated link did with one datagram. Zero copies means a loss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub at: Tick,
+    pub copies: u8,
+}
+
 /// One bounded, lossy datagram queue. Every send consumes the same number of random draws, so two
 /// settings can be compared with the same seed. Equal delivery ticks preserve send order.
 pub struct Link {
@@ -69,6 +76,9 @@ impl Link {
         self.conditions = conditions;
         Ok(())
     }
+    pub fn conditions(&self) -> Conditions {
+        self.conditions
+    }
     pub fn traffic(&self) -> Traffic {
         self.traffic
     }
@@ -87,6 +97,10 @@ impl Link {
         f64::from(self.draw()) < f64::from(self.conditions.loss) * 4294967296.
     }
     pub fn send(&mut self, now: Tick, packet: Vec<u8>) -> Result {
+        self.schedule(now, packet).map(|_| ())
+    }
+    /// Like send, also returning the exact decision for a test trace.
+    pub fn schedule(&mut self, now: Tick, packet: Vec<u8>) -> Result<Delivery> {
         if packet.len() > DATAGRAM {
             return Err(
                 Fault::new(format!("a datagram has {} bytes", packet.len())).fix(format!("fit it in {DATAGRAM} bytes"))
@@ -99,7 +113,7 @@ impl Link {
         self.traffic.bytes += packet.len() as u64;
         if dropped || self.traffic.queued + 1 + usize::from(duplicate) > CAPACITY {
             self.traffic.dropped += 1;
-            return Ok(());
+            return Ok(Delivery { at, copies: 0 });
         }
         let due = self.queue.entry(at).or_default();
         if duplicate {
@@ -109,7 +123,7 @@ impl Link {
         }
         due.push_back(packet);
         self.traffic.queued += 1;
-        Ok(())
+        Ok(Delivery { at, copies: 1 + u8::from(duplicate) })
     }
 
     pub fn receive(&mut self, now: Tick) -> Option<Vec<u8>> {

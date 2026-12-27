@@ -172,7 +172,9 @@ struct Job {
     soft: bool,
 }
 
-struct Until {
+/// A read-only condition. A short-lived test can check it in process using the same names
+/// and matching rules as a running game's `until`.
+pub struct Until {
     path: String,
     compare: Compare,
     text: String,
@@ -478,7 +480,7 @@ impl Job {
 impl Until {
     /// A wrong path or value should not cost all the ticks. A path with a star may still come into being, and so may what
     /// the client waits for, and what is in a part that is empty now.
-    fn read(args: &Value, game: &impl SimSide) -> Result<Self> {
+    pub fn read(args: &Value, game: &impl SimSide) -> Result<Self> {
         let word = |name: &str| args[name].as_str().ok_or_else(|| Fault::new(format!("`until` needs a text `{name}`")));
         let (path, compare) = (word("path")?, compare(word("compare")?)?);
         short(path)?;
@@ -502,7 +504,7 @@ impl Until {
     }
 
     /// The part that fits, if there is one now.
-    fn found(&self, game: &impl SimSide) -> Result<Option<(String, Value)>> {
+    pub fn found(&self, game: &impl SimSide) -> Result<Option<(String, Value)>> {
         // A part can disappear, and come back.
         let parts = game.state(&self.path).unwrap_or_default();
         if parts.is_empty() {

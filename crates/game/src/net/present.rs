@@ -158,7 +158,7 @@ impl Presentation {
             self.offset = None;
         }
     }
-    fn displacement(&self, e: Entity) -> Vec3 {
+    pub(super) fn displacement(&self, e: Entity) -> Vec3 {
         self.offset
             .filter(|(who, _, _)| *who == e)
             .map_or(Vec3::ZERO, |(_, amount, left)| amount * (f64::from(left) / 6.))

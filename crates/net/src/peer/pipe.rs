@@ -91,6 +91,7 @@ pub struct Pipe {
     send: mpsc::Sender<Frame>,
     recv: mpsc::Receiver<Frame>,
     bulk_send: mpsc::Sender<Vec<u8>>,
+    baselines: u32,
     bulk_recv: mpsc::Receiver<Vec<u8>>,
     incoming: mpsc::Receiver<Vec<u8>>,
     space: Arc<Semaphore>,
@@ -112,7 +113,10 @@ impl Pipe {
         let (tx, mut output) = mpsc::channel::<Frame>(MESSAGES);
         let (input, rx) = mpsc::channel(MESSAGES);
         let (fast, incoming) = mpsc::channel(FAST);
-        let (bulk_send, mut bulk_out) = mpsc::channel::<Vec<u8>>(1);
+        // A busy host may need both replacements before its worker runs again. The remote
+        // side admits only one snapshot to the game queue at a time and can await space on
+        // this independent stream without blocking input or control traffic.
+        let (bulk_send, mut bulk_out) = mpsc::channel::<Vec<u8>>(super::BASELINES as usize);
         let (bulk_in, bulk_recv) = mpsc::channel(1);
         let (fail, error) = mpsc::channel(1);
         let worker = conn.clone();
@@ -134,6 +138,7 @@ impl Pipe {
             };
             // A separate one-way stream keeps admission traffic out of the control queue.
             let baselines = async {
+                let mut received = 0;
                 loop {
                     if host {
                         let bytes = bulk_out.recv().await.ok_or_else(gone)?;
@@ -143,8 +148,12 @@ impl Pipe {
                         stream.finish().map_err(|_| gone())?;
                     } else {
                         let mut stream = worker.accept_uni().await.map_err(|_| gone())?;
+                        received += 1;
+                        if received > super::BASELINES {
+                            return Err(malformed());
+                        }
                         let bytes = timeout(DEADLINE, read(&mut stream, BASELINE)).await.map_err(|_| full())??;
-                        bulk_in.try_send(bytes).map_err(|_| full())?;
+                        bulk_in.send(bytes).await.map_err(|_| gone())?;
                     }
                 }
             };
@@ -178,6 +187,7 @@ impl Pipe {
         Self {
             member: None,
             bulk_send,
+            baselines: 0,
             bulk_recv,
             dropped,
             conn,
@@ -195,7 +205,11 @@ impl Pipe {
             return Err(malformed());
         }
         let size = data.len();
+        if self.baselines >= super::BASELINES {
+            return Err(full());
+        }
         self.bulk_send.try_send(data).map_err(|_| full())?;
+        self.baselines += 1;
         self.stats.sent += size as u64;
         Ok(())
     }

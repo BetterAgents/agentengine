@@ -96,3 +96,15 @@ With the live adapter available behind `p2p`, the ordinary offline `pace` compar
 answer, 174.8 to 169.5 ms for the first picture, 0.256 to 0.256 ms per tick between pictures,
 8,120 to 8,039 ticks/s without pictures, 1.589 to 1.585 ms per picture on the processor and
 6.036 to 5.925 ms on the graphics card.
+
+## Room tests from the CLI
+
+The example with two players, seed 7, 100 ms round trip and 5% packet loss moved the guest 60
+units in 90 ticks. Both peers read 60 at the end. The latest view was for tick 87. No input needed
+replacement. The guest sent 1,617 bytes and the host sent 3,240 bytes of application traffic.
+Replaying the guest trace matched all 90 frames. The separate host recording verified offline.
+
+With the development tools available, `pace` again reported no slowdown above 5% against the same
+original executable. Medians were 9.782 → 9.804 ms to first answer, 187.1 → 176.9 ms to first picture,
+0.263 → 0.264 ms per tick between pictures, 7,531 → 7,717 ticks/s without pictures, 1.575 → 1.587 ms
+per picture on the processor and 6.725 → 6.181 ms on the graphics card.

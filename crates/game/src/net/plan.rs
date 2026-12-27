@@ -255,6 +255,9 @@ impl<G: Multiplayer> Plan<G> {
     pub fn describe(&self) -> String {
         let mut lines = vec![
             format!("input {}\nview {}", G::Input::schema(), G::View::schema()),
+            "host 1 owns state, net_owner names the player supplying movement".into(),
+            "input and view use datagrams, requests to the host and events to guests are reliable".into(),
+            "Spawn and Change are ordered, Sample uses absolute datagrams every third tick".into(),
             format!(
                 "limits {} players, {} visible roots, {} bytes per datagram, {} per reliable frame",
                 agentengine_net::PLAYERS,
