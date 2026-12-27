@@ -25,6 +25,7 @@ mod kits;
 mod launch;
 mod mcp;
 mod names;
+mod net;
 mod new;
 mod out;
 mod pictures;
@@ -61,7 +62,7 @@ use words::Word;
 /// Every command that is not a step of a script.
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "critic", "test", "record", "replay", "compare", "playtest",
-    "watch", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp", "help",
+    "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp", "help",
 ];
 
 fn main() -> ExitCode {
@@ -152,6 +153,7 @@ fn settings(mut words: Vec<Word>) -> Result<(Context, String, Vec<Word>)> {
 
 /// Do what one command says.
 pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result<()> {
+    let describes_net = matches!(words.as_slice(), [one] if one.text == "net");
     let mut args = Args::new(command, words);
     if args.flag("--help") || args.flag("-h") {
         return help(context, command);
@@ -281,6 +283,8 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             args.end()?;
             compare::run(context, &a, &b, out.as_deref())
         }
+        "net" => net::run(context, &mut args),
+        "describe" if describes_net => net::run(context, &mut Args::new("net", vec!["describe".into()])),
         "playtest" => playtest::run(context, &mut args),
         "watch" => watch::run(context, &mut args),
         "worktree" => {

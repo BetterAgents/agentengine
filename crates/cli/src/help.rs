@@ -16,11 +16,11 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   try SCRIPT [--diff PATH]     the same, tell what changed that matters (--all: everything), put all back
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
-  record FILE SCRIPT           play a script and keep its commands and hashes; replay FILE checks them;
-                               record --again [FILE ..] tells what is different now, and accepts it
+  record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
   critic [SCRIPT | FILE]       before you call it finished: play it and tell what players would criticise, with
                                places and fixes. Then `motion` for what moves, playtest, and `tune` with a person
+  net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
@@ -429,6 +429,23 @@ trace --last 5s
   An action pressed by its name goes past the interface, and it says so when a page would take the key of a player.
   Only the last 24 inputs are looked at. --json has everything. In a test of cargo: `play.trace(|play| ..)?`, see
   `describe Trace`."),
+    ("net", "\
+net test [--players 2] [--seed N] [--scene NAME] [--rtt-ms N] [--jitter-ms N] [--loss P] [--duplicate P] SCRIPT
+net replay FILE.net
+describe net
+  One game process, no sockets. The host is 1. Give 2 to 8 players. A script is text, a file or - for stdin.
+  agentengine net test --rtt-ms 100 \"peer 2 hold right; step 60; peer 2 release right; step 30; net check\"
+  Delay is split equally unless --up-ms or --down-ms overrides a direction. P is between 0 and 1.
+  step N, back N                         advance all peers, or rebuild up to an earlier tick
+  peer N hold KEY | release KEY | press KEY | axis NAME VALUE
+  peer N state [PATH] | shot FILE.png | expect PATH == VALUE | until PATH >= VALUE [--max N]
+  peer N predict on|off | link --rtt-ms 50 --loss 0.01 | leave
+  join [link options]                    add a fresh guest with the original settings or the ones given
+  net stats | peer N stats               input, traffic, queues, corrections and presentation
+  net check | record FILE.replay         verify the host recording, or save it
+  peer N trace FILE.net                  save one guest from the start. --trace FILE.net selects peer 2.
+  Files must be new. A test can spend 36,000 ticks, including rewinds. A trace holds up to 8 MiB of frames.
+  Use a development build with Multiplayer and net::run. Only a shot needs graphics."),
     ("playtest", "\
 playtest [--time 30s] [--scene NAME] [--seed N] [--jobs N] [--check]
          [--won \"page == Won\"] [--lost RULE] [--deaths PATH] [--score PATH] [--progress PATH] [--limit 2m]

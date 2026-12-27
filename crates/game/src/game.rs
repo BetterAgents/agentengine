@@ -470,6 +470,10 @@ impl Ran {
 /// What a tick tells the outside. It is not part of the state, so a recording does not repeat it.
 #[derive(Clone, Default)]
 pub(crate) struct Told {
+    #[cfg(feature = "multiplayer")]
+    pub emitted: Vec<crate::net::Emitted>,
+    #[cfg(feature = "multiplayer")]
+    pub effects: Vec<crate::net::Effect>,
     pub sounds: Vec<Sound>,
     /// `Some(None)` stops the music.
     pub music: Option<Option<String>>,

@@ -192,13 +192,20 @@ pub fn follow_cuts(world: &mut World, seconds: f64, cuts: &[Entity]) -> Vec<Enti
 /// Call [`remember`](Self::remember) before each step and give it to [`Shot::between`](crate::Shot::between).
 #[derive(Clone, Debug, Default)]
 pub struct Past {
+    shown: std::collections::BTreeMap<Entity, [Transform2; 2]>,
     places: Vec<Option<(Entity, Transform2)>>,
     /// Those of the cameras, which a game can let glide from one room to the next.
     limits: Vec<(Entity, Rect2)>,
 }
 
 impl Past {
+    /// A presentation interval for one entity, independent of its simulation transform.
+    /// Lasts until the next remember or forget.
+    pub fn show(&mut self, entity: Entity, before: Transform2, after: Transform2) {
+        self.shown.insert(entity, [before, after]);
+    }
     pub fn remember(&mut self, world: &World) {
+        self.shown.clear();
         self.places.iter_mut().for_each(|place| *place = None);
         for (entity, transform) in world.all::<Transform2>() {
             if entity.index() >= self.places.len() {
@@ -211,6 +218,7 @@ impl Past {
     }
     /// For what jumps to another place: it shall not be seen on the way.
     pub fn forget(&mut self, entity: Entity) {
+        self.shown.remove(&entity);
         if let Some(place) = self.places.get_mut(entity.index()) {
             *place = None;
         }
@@ -229,6 +237,9 @@ impl Moment<'_> {
     pub fn global(&self, world: &World, entity: Entity) -> Transform2D {
         let Some((past, weight)) = self.0 else { return global2(world, entity) };
         global_from(world, entity, |entity| {
+            if let Some([before, after]) = past.shown.get(&entity) {
+                return Some(before.between(after, weight));
+            }
             let now = world.get::<Transform2>(entity)?;
             Some(past.get(entity).map_or(*now, |before| before.between(now, weight)))
         })

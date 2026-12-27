@@ -366,14 +366,32 @@ pub fn program(
     args: &[impl AsRef<OsStr>],
     what: &str,
 ) -> Result<(ExitStatus, String, String)> {
+    with_input(context, built, args, what, None)
+}
+
+pub fn with_input(
+    context: &Context,
+    built: &Built,
+    args: &[impl AsRef<OsStr>],
+    what: &str,
+    input: Option<String>,
+) -> Result<(ExitStatus, String, String)> {
     let mut command = Command::new(&built.exe);
     command.args(args).arg("--root").arg(&built.root).current_dir(&built.root);
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Problem::file(&built.exe, &e))?;
+    // Keep a large script out of the command line, including on Windows. A game that cannot
+    // read it can quit early, so neither a stalled reader nor a broken pipe can block our clock.
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(input.as_bytes());
+        });
+    }
     // A full pipe would stop the game, so somebody has to read all the time.
     let pipes = [child.stdout.take().map(reader), child.stderr.take().map(reader)];
     let until = Instant::now() + context.one(LONG);

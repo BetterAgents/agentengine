@@ -151,6 +151,9 @@ where
 }
 
 impl<T: Reflect> Reload for Tuning<T> {
+    fn source(&self) -> Option<&'static str> {
+        Some(self.text)
+    }
     fn path(&self) -> &'static str {
         self.path
     }

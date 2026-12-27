@@ -470,6 +470,19 @@ fn pace(game: &impl Game) -> f64 {
 }
 
 fn window<G: Game>(host: Host<G>, args: &Args) -> Result<bool> {
+    play_window(host, args, None)
+}
+
+type LiveStep<G> = Box<dyn FnMut(&mut Host<G>) -> Result>;
+
+/// A live room supplies the tick and keeps exclusive control of the simulation.
+pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<LiveStep<G>>) -> Result<bool> {
+    if live.is_some()
+        && (args.hold || args.speed != 1. || args.proof.is_some() || args.state.is_some() || args.replay.is_some())
+    {
+        return Err(Fault::new("an online game runs continuously at the fixed tick rate")
+            .fix("leave the room to pause, change speed, load or replay the game"));
+    }
     let settings = &host.session.settings;
     let [width, height] = settings.size.map(f64::from);
     // In points: twice as many pixels on a screen with a high density.
@@ -483,7 +496,8 @@ fn window<G: Game>(host: Host<G>, args: &Args) -> Result<bool> {
         attrs.with_window_icon(winit::window::Icon::from_resource(1, None).ok())
     };
     let mut screen = Screen {
-        socket: Socket::open(&host, args.hold)?,
+        socket: if live.is_none() { Some(Socket::open(&host, args.hold)?) } else { None },
+        live,
         speaker: (!args.mute).then(Speaker::new),
         host,
         shaker: Shaker::default(),
@@ -553,7 +567,8 @@ impl Output {
 /// picture, read the input, answer agents, compute the ticks that are due, draw. So a key that goes down is in the
 /// very next picture.
 struct Screen<G: Game> {
-    socket: Socket,
+    socket: Option<Socket>,
+    live: Option<LiveStep<G>>,
     speaker: Option<Speaker>,
     shaker: Shaker,
     host: Host<G>,
@@ -650,7 +665,7 @@ impl<G: Game> Screen<G> {
 
     fn input(&mut self, mut event: Input) {
         if let Input::Move { delta, .. } = &mut event
-            && self.socket.is_held()
+            && self.socket.as_ref().is_some_and(Socket::is_held)
         {
             // Or the view would jump when the game goes on.
             *delta = Default::default();
@@ -658,7 +673,7 @@ impl<G: Game> Screen<G> {
         let event = &event;
         self.host.session.controls.notice(event);
         // The panel for whoever makes the game comes first, then the interface. What the window is like concerns all.
-        let used = self.host.panel_window(event) || self.host.menu.window(event);
+        let used = (self.live.is_none() && self.host.panel_window(event)) || self.host.menu.window(event);
         if used && !matches!(event, Input::Focus(_) | Input::Resize { .. } | Input::Quit) {
             return;
         }
@@ -691,15 +706,16 @@ impl<G: Game> Screen<G> {
         if cfg!(feature = "packaged") {
             return;
         }
+        let Some(socket) = &mut self.socket else { return };
         match code {
             KEY_F3 => self.overlays = (self.overlays + 1) % (crate::picture::STAGES.len() + 1),
             KEY_F8 => self.slow = !self.slow,
             KEY_F9 => {
-                let held = self.socket.is_held();
-                self.socket.hold(!held);
+                let held = socket.is_held();
+                socket.hold(!held);
             }
             KEY_F10 => {
-                self.socket.hold(true);
+                socket.hold(true);
                 self.once = true;
             }
             KEY_F12 => self.photo = true,
@@ -708,12 +724,17 @@ impl<G: Game> Screen<G> {
     }
 
     fn draw(&mut self, desktop: &mut Desktop) -> Result<bool> {
-        if let Some(held) = self.host.panel.hold.take() {
-            self.socket.hold(held);
-        }
-        let held = self.socket.serve(&mut self.host);
-        self.host.panel.held = held;
-        self.host.tend();
+        let held = if let Some(socket) = &mut self.socket {
+            if let Some(held) = self.host.panel.hold.take() {
+                socket.hold(held);
+            }
+            let held = socket.serve(&mut self.host);
+            self.host.panel.held = held;
+            self.host.tend();
+            held
+        } else {
+            false
+        };
         // Pictures begin at uneven moments, and the screen shows them at even ones.
         let now = self.beat.picture(Instant::now());
         let elapsed = now.saturating_duration_since(std::mem::replace(&mut self.last, now));
@@ -727,9 +748,11 @@ impl<G: Game> Screen<G> {
                 self.host.session.broken = Some(fault);
             }
         }
-        self.advance(held, elapsed);
-        if std::mem::take(&mut self.host.session.played) {
-            self.socket.hold(true);
+        self.advance(held, elapsed)?;
+        if std::mem::take(&mut self.host.session.played)
+            && let Some(socket) = &mut self.socket
+        {
+            socket.hold(true);
         }
         let session = &mut self.host.session;
         let mut ends = session.quit;
@@ -789,10 +812,17 @@ impl<G: Game> Screen<G> {
     }
 
     /// The ticks that are due.
-    fn advance(&mut self, held: bool, elapsed: Duration) {
+    fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
         let host = &mut self.host;
         let waits = host.session.settings.pauses && !host.session.controls.focused();
-        if self.proof.is_some() {
+        if let Some(live) = &mut self.live {
+            for _ in 0..self.clock.advance(elapsed).steps {
+                if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
+                    break;
+                }
+                live(host)?;
+            }
+        } else if self.proof.is_some() {
             // The same picture all the time, whenever somebody looks.
             while self.end.is_some_and(|end| host.session.tick.0 < end) && host.session.broken.is_none() {
                 host.step();
@@ -820,13 +850,14 @@ impl<G: Game> Screen<G> {
             session.heard_from(self.host.ear, |around| speaker.play(sounds, around, library));
             speaker.music(session.now.tune.as_ref(), stingers, library);
         }
+        Ok(())
     }
 
     fn shot(&self, held: bool) -> Shot {
         let session = &self.host.session;
         let mut shot = Shot::new(self.host.size);
         shot.exact = false;
-        let waits = session.settings.pauses && !session.controls.focused();
+        let waits = self.live.is_none() && session.settings.pauses && !session.controls.focused();
         if !held && self.proof.is_none() {
             shot.weight = self.clock.fraction();
             if !waits && session.broken.is_none() && !session.is_played() {

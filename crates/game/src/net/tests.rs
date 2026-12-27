@@ -1,16 +1,20 @@
 use super::*;
+#[cfg(feature = "p2p")]
+mod live;
+mod prediction;
+mod replication;
 use crate::prelude::*;
 
 message! {
     #[derive(Clone, Default, PartialEq)]
-    struct Drive { axis:i8, edge:bool }
+    pub(super) struct Drive { axis:i8, edge:bool }
 }
 message! {
-    struct Positions { x:[i32; PLAYERS], edges:u32 }
+    pub(super) struct Positions { x:[i32; PLAYERS], edges:u32 }
 }
 
 #[derive(Clone, Default, Reflect)]
-struct Line {
+pub(super) struct Line {
     x: [i32; PLAYERS],
     edges: u32,
     joined: Vec<PeerId>,
@@ -19,7 +23,7 @@ struct Line {
 }
 
 #[derive(Clone, Reflect)]
-enum Command {
+pub(super) enum Command {
     Join(PeerId),
     Move { peer: PeerId, axis: i8, edge: bool },
 }

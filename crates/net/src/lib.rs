@@ -1,12 +1,17 @@
 #![doc = include_str!("../README.md")]
 mod input;
 mod link;
+#[cfg(feature = "p2p")]
+pub mod peer;
+pub mod predict;
+mod space;
+pub mod stream;
 mod wire;
 
 #[doc(hidden)]
 pub use agentengine_core::Result;
-pub use input::{History, InputStats, Inputs, WINDOW};
-pub use link::{Conditions, Link, Traffic};
+pub use input::{Arrival, History, InputStats, Inputs, WINDOW};
+pub use link::{Conditions, Delivery, Link, Traffic};
 pub use wire::{DATAGRAM, Wire, decode, encode, take};
 
 /// Assigned by the host for the lifetime of an admitted connection. Zero is unassigned.
