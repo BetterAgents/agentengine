@@ -138,6 +138,7 @@ impl Game for State {
         step.navigate(&mut self.world, &mut self.navigation, &mut self.physics);
         let walks = top_down::step(&mut self.world, step);
         step.physics(&mut self.world, &mut self.physics);
+        self.gather(step);
         top_down::show(&mut self.world, step, &walks);
         enemy::show(&mut self.world, step, &foes);
 

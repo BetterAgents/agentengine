@@ -78,6 +78,24 @@ template of a new game, and adds what it `needs`.
 - Its scenes, scripts and tests are in `game/assets`, `game/tests` and in its code, as in any game. Its state replaces
   the example of the template with all scenes. What is in `game` belongs to the new game, and `add` never updates it.
 
+### The order of systems
+
+A piece with a `step` says in its first line which others it has to come before and after. The log of a game tells then
+when they stand in another order, with the lines of both calls.
+
+```rust
+/// Once in each `step`, before `step.navigate` and `step.physics`.
+#[track_caller]                                             // So that the log names the line of the game.
+pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Told {
+    step.system(world, "enemy").before(&["navigate", "physics"]);
+```
+
+- The name is that of the module. The others are modules of pieces, or `physics`, `physics2`, `navigate`, `navigate2`.
+  Name whatever could stand there: a game without it hears nothing. Without any rule the name alone stands there.
+- The line moves nothing. `use` still says where to paste the call, and the comment above `step` too: all three say the
+  same.
+- Say only what goes wrong otherwise. Every start and demo here has to keep to it.
+
 ## Work on a piece
 
 The folder `kits` is a game itself, which holds all pieces at once. `build.rs` lays their files together in `assets` and
@@ -98,6 +116,7 @@ program does not know it yet: call it again.
 
 The tests want: every `kit.toml` is valid and what it needs exists, every file of others is named with its CC0 licence,
 no path is taken twice, the pictures are there and small, all together is below the limit, every scene and demo plays
-120 ticks without a fault and the same twice, every scene file and prefab passes the checks, and the code is formatted:
-`rustfmt --edition 2024 kits/*/*/*/*.rs`, because `cargo fmt` does not reach it. `feel/transition` is a small piece to
-look at first.
+120 ticks without a fault and the same twice, every level of a starting point plays a second with its systems in order,
+each `step` says its name and knows the names in its rules, every scene file and prefab passes the checks, and the code is
+formatted: `rustfmt --edition 2024 kits/*/*/*/*.rs`, because `cargo fmt` does not reach it. `feel/transition` is a small
+piece to look at first.

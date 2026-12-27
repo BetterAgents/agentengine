@@ -49,7 +49,7 @@ Fight(Wish),
 send.extend(Wish::read(&self.world, input).map(Command::Fight));
 // In `step`, with the other commands:
 Command::Fight(wish) => wish.give(&mut self.world),
-// Before `step.navigate(..)`:
+// Before `step.navigate(..)` and `step.physics(..)`:
 let told = enemy::step(&mut self.world, step, &self.physics);
 // After `step.physics(..)`:
 let mut hits = fight::step(&mut self.world, step, &self.physics);

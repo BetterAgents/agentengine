@@ -160,8 +160,10 @@ fn kind(name: &str) -> &'static Kind {
     KINDS.iter().find(|kind| kind.name == name).unwrap_or(&KINDS[0])
 }
 
-/// Once in each `step`, after everything has moved.
+/// Once in each `step`, after `step.physics`, when everything has moved.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) {
+    step.system(world, "engines").after(&["physics"]);
     if step.is_frozen(world) {
         return;
     }

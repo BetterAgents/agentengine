@@ -414,7 +414,9 @@ const LONG: f64 = 3.2;
 
 /// Once in each `step`, after `step.physics`: then the hands are where they are drawn. It returns every shot that something
 /// came of. Give them to `hit::show` and `numbers::show`.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Vec<Hit> {
+    step.system(world, "shoot").after(&["physics"]);
     let mut hits = Vec::new();
     if step.is_frozen(world) {
         return hits;

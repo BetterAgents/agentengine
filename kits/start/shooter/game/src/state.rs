@@ -163,10 +163,11 @@ impl Game for State {
         // What everybody wants.
         let legs = first_person::step(&mut self.world, step);
         let opened = doors::step(&mut self.world, step, &self.physics);
+        // Before the enemies, so that who has just come thinks in the same tick.
+        self.play_waves(step);
         let chief = boss::step(&mut self.world, step, &self.physics);
         let foes = enemy::step(&mut self.world, step, &self.physics);
         foes::step(&mut self.world, step, &self.physics, &self.navigation.mesh, player, &grade, &mut self.random);
-        self.play_waves(step);
         // What comes of it.
         step.navigate(&mut self.world, &mut self.navigation, &mut self.physics);
         step.physics(&mut self.world, &mut self.physics);

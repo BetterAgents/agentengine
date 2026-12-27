@@ -371,7 +371,9 @@ pub fn attack(world: &mut World, who: Entity, name: &str) {
 }
 
 /// Once in each `step`, right before `enemy::step`.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Told {
+    step.system(world, "boss").before(&["enemy"]);
     let mut told = Told::default();
     if step.is_frozen(world) {
         return told;

@@ -37,7 +37,7 @@ Command::Use => {
         self.menu = true;                                       // What happens then is for the game.
     }
 }
-// After `step.physics(..)`. Things are taken here, by foot or by hand:
+// After `step.physics(..)` or `step.physics2(..)`. Things are taken here, by foot or by hand:
 for taken in pickup::step(&mut self.world, step) {
     self.taken += taken.count;                                  // `taken.what` is "gem", `taken.who` the player.
 }

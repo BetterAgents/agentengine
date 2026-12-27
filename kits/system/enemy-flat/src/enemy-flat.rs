@@ -542,8 +542,10 @@ fn half_of_lift(world: &World, lift: Entity) -> Vec2 {
     }
 }
 
-/// Once in each `step`, before `step.physics2`.
+/// Once in each `step`, after `platformer::step` or `flat_top_down::step` and before `step.physics2`.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics2) -> Told {
+    step.system(world, "enemy_flat").before(&["physics2"]).after(&["platformer", "flat_top_down"]);
     let mut told = Told::default();
     if step.is_frozen(world) {
         return told;

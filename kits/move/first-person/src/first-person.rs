@@ -248,7 +248,9 @@ impl Wish {
 }
 
 /// Once in each `step`, before `step.physics`. It tells what has happened, for [`show`] and for the rules of the game.
+#[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Told {
+    step.system(world, "first_person").before(&["physics"]);
     let mut told = Told::default();
     if step.is_frozen(world) {
         return told;
