@@ -85,10 +85,13 @@ impl<G: Game> Play<G> {
     }
     pub(crate) fn at(root: std::path::PathBuf, seed: u64, scene: Option<&str>) -> Result<Self> {
         crate::tuning::keep_apart();
-        let mut session = Session::new(seed, scene, root)?;
+        let session = Session::new(seed, scene, root)?;
+        Ok(Self::from_session(session))
+    }
+    pub(crate) fn from_session(mut session: Session<G>) -> Self {
         session.loud = true;
         session.saves = shared(Saves::memory());
-        Ok(Self { host: Host::new(session), sounds: Vec::new(), rumbles: Vec::new() })
+        Self { host: Host::new(session), sounds: Vec::new(), rumbles: Vec::new() }
     }
 
     /// Do not look for changes in tables, keys, texts and scenes between the ticks, which takes longer than many a tick if

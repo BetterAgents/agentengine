@@ -448,8 +448,39 @@ impl<G: Game> Session<G> {
         self.queue.push(command);
     }
 
+    #[cfg(feature = "multiplayer")]
+    pub(crate) fn prepare_input(&mut self) -> Result {
+        if !self.queue.is_empty() {
+            self.queue.clear();
+            return Err(Fault::new("a local command has no sender in a network game")
+                .fix("send a registered input for the player instead"));
+        }
+        if self.controls.eye.is_none() {
+            self.aim();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "multiplayer")]
+    pub(crate) fn presented(&mut self, tick: Tick) {
+        self.tick = tick;
+        self.trail.keep(self.state.game.world(), tick);
+        self.pose();
+        self.aim();
+    }
+
+    #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
+    pub(crate) fn record_each_tick(&mut self) {
+        self.black_box = Some(Recorder::new(self.seed, self.tick, &self.state, 1));
+    }
+
     /// Compute one tick, if the game can go on.
     pub fn step(&mut self) {
+        self.advance(None);
+    }
+
+    /// A host has already sampled every player's controls and ordered their commands.
+    pub(crate) fn advance(&mut self, supplied: Option<Vec<G::Command>>) {
         if self.broken.is_some() {
             return;
         }
@@ -476,13 +507,14 @@ impl<G: Game> Session<G> {
             self.view = self.state.game.view();
         }
         let tick = self.tick.next();
-        let mut commands = std::mem::take(&mut self.queue);
+        let sample = supplied.is_none();
+        let mut commands = supplied.unwrap_or_else(|| std::mem::take(&mut self.queue));
         let began = Instant::now();
         let result = if self.loud {
-            self.compute(tick, &mut commands);
+            self.compute(tick, &mut commands, sample);
             Ok(())
         } else {
-            guard(|| self.compute(tick, &mut commands))
+            guard(|| self.compute(tick, &mut commands, sample))
         };
         if self.times.len() == TIMES {
             self.times.pop_front();
@@ -674,7 +706,7 @@ impl<G: Game> Session<G> {
         }
     }
 
-    fn compute(&mut self, tick: Tick, commands: &mut Vec<G::Command>) {
+    fn compute(&mut self, tick: Tick, commands: &mut Vec<G::Command>, sample: bool) {
         if self.controls.eye.is_none() {
             self.aim();
         }
@@ -691,7 +723,8 @@ impl<G: Game> Session<G> {
                     script.next += 1;
                 }
             }
-            None => self.state.game.controls(&self.controls, commands),
+            None if sample => self.state.game.controls(&self.controls, commands),
+            None => {}
         }
         #[cfg(not(feature = "packaged"))]
         if let Some(heeded) = &mut self.heeded {
