@@ -180,8 +180,7 @@ impl<G: Multiplayer> Guest<G> {
         let wanted = confirmed + 1 + delay + u64::from(self.client.timing.lead());
         let mut samples = 1;
         if self.next + 8 < wanted {
-            self.client.history = agentengine_net::History::new(self.client.grant);
-            self.client.motion.reset(session.state.game.world_mut());
+            self.client.rebase(session, &self.plan, Tick(self.next - 1))?;
             self.next = wanted;
             self.resets += 1;
         } else if self.elapsed.is_multiple_of(8) && self.elapsed > 0 {

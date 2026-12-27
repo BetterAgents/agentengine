@@ -193,3 +193,39 @@ With route recovery enabled on top of `fb90412`, `pace` passed the 5% threshold 
 Medians were 6.568 → 6.535 ms to first answer, 104.4 → 104.6 ms to first picture, 0.168 → 0.167 ms
 per tick between pictures, 11,183 → 11,088 ticks/s without pictures, 0.911 → 0.920 ms per picture on
 the processor and 7.089 → 7.119 ms on the graphics card.
+
+## Movement after a guest pause
+
+Two packaged processes on loopback ran each starter at 60 ticks/s, seed 7, using test entry points.
+After 18 local updates moving right, the guest stopped stepping. Its network worker and the host
+kept running. On resuming, the guest released right and pressed up for one update. Later it held
+right again for 44 updates. A successful run needs upward velocity on the first resumed update,
+a single reset, one confirmed point on both peers and a matching offline replay.
+
+Before the fix a one-second pause left both guests only 38 host ticks further along on their first
+update. The full receive queue had discarded 39 new arrivals. Both guests reset twice. Prediction
+returned on update three in 3D and four in 2D. Keeping the latest 64 datagrams reduced this to one
+reset, but the guest still discarded a usable motor checkpoint. Installing that checkpoint before
+sampling the new input restored prediction on the first update.
+
+| Pause | Host ticks advanced on first update, 3D / 2D | Older datagrams evicted, 3D / 2D |
+| --- | ---: | ---: |
+| 250 ms | 17 / 16 | 0 / 0 |
+| 500 ms | 31 / 32 | 0 / 0 |
+| 750 ms | 48 / 46 | 16 / 14 |
+| 1 s | 62 / 61 | 40 / 39 |
+| 2 s | 121 / 121 | 137 / 139 |
+| 4 s | 242 / 242 | 340 / 340 |
+
+All twelve runs passed with zero corrections, at most six steps of local replay and 2,566 matching
+host ticks. A [deterministic test](../../crates/game/src/net/tests/prediction.rs) also checks a jump
+on resuming. Without a recent checkpoint the guest waits for one.
+
+In two more runs with eight players, guest 4 stopped for 1.25 s after scoring. Player 3 left and a
+fresh invitation admitted player 9. Both guests saw the changed roster and moved up on their first
+resumed update, 76 host ticks later. They reset once. Both host recordings matched all 441 ticks.
+
+The offline `pace` comparison against `4208a3e` passed the 5% threshold. Medians were 7.507 → 7.361 ms
+to first answer, 128.0 → 125.3 ms to first picture, 0.214 → 0.219 ms per tick between pictures, 9,523 →
+9,985 ticks/s without pictures, 1.282 → 1.283 ms per picture on the processor and 7.044 → 7.058 ms on
+the graphics card.

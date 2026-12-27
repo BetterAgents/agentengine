@@ -57,16 +57,27 @@ impl<I: Default> Prediction<I> {
         self.frames.push_back(Frame { tick, input, after: None });
         Ok(())
     }
+    /// Start a new contiguous run after the local game stopped sampling input.
+    /// Keep the diagnostic totals, but never replay a move from the old run.
+    pub fn restart(&mut self) {
+        self.frames.clear();
+        self.first = None;
+        self.forget_pose();
+    }
     /// Drop old poses on a teleport or a new lifetime. Retain the inputs in flight after the cut.
     pub fn cut(&mut self, tick: Tick) {
         self.retire(tick);
+        self.forget_pose();
+        for frame in &mut self.frames {
+            frame.after = None;
+        }
+    }
+    fn forget_pose(&mut self) {
         self.current = None;
         self.stats.confirmed = None;
         self.stats.predicted = None;
         self.stats.waiting = false;
-        for frame in &mut self.frames {
-            frame.after = None;
-        }
+        self.stats.last_replay = 0;
     }
     fn retire(&mut self, tick: Tick) {
         while self.frames.front().is_some_and(|f| f.tick <= tick) {
@@ -235,6 +246,30 @@ mod tests {
         p.cut(Tick(498));
         p.update(Some((Tick(498), vec![1, 1])), walk)?;
         assert_eq!(p.current(), Some([3, 1].as_slice()));
+        Ok(())
+    }
+    #[test]
+    fn restarting_after_a_pause_keeps_totals_and_forgets_old_inputs() -> Result {
+        let mut p = Prediction::default();
+        p.update(Some((Tick(0), vec![0, 1])), walk)?;
+        for t in 1..=3 {
+            p.push(Tick(t), 5)?;
+            p.update(None, walk)?;
+        }
+        assert!(p.update(Some((Tick(1), vec![0, 1])), walk)?);
+        assert_eq!(p.stats().last_replay, 2);
+
+        p.restart();
+        assert_eq!(p.current(), None);
+        assert_eq!(p.stats().predicted, None);
+        assert_eq!(p.stats().last_replay, 0);
+        p.push(Tick(66), 1)?;
+        p.update(None, walk)?;
+        assert_eq!(p.current(), None);
+        p.update(Some((Tick(60), vec![4, 1])), walk)?;
+        assert_eq!(p.current(), Some([5, 1].as_slice()));
+        assert_eq!(p.stats().predicted, Some(Tick(66)));
+        assert_eq!((p.stats().corrections, p.stats().replayed, p.stats().deepest), (1, 2, 2));
         Ok(())
     }
     #[test]

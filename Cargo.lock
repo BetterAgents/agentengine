@@ -254,6 +254,7 @@ dependencies = [
  "agentengine-core",
  "agentengine-world",
  "blake3",
+ "concurrent-queue",
  "getrandom 0.4.4",
  "iroh",
  "iroh-relay",

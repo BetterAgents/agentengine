@@ -146,11 +146,17 @@ Start with lossless owner state. If it is quantized later, make both sides start
 round-tripped values. A visual threshold is safe only for drawing. See [prediction edge cases][edge-cases].
 Keep an independent acknowledged snapshot ID for any later delta compression.
 
-Limit replay to 32 steps per update initially. Stop extending the guess once the last confirmed tick falls
-more than 32 steps behind, even if silence continues. Do the same on a missing collision context, runaway
-drift or an invalid baseline. Request a fresh bounded baseline, show that play is catching up
-and resume on an agreed tick with a fresh control epoch. Clear obsolete history and speculative cues.
-Time out to a clean disconnect. Never stall the host, spend seconds replaying or quietly skip a gap.
+During packet loss the local game may still be sampling input. Stop extending the guess once the last
+confirmed checkpoint falls more than 32 steps behind. A complete checkpoint can restore the motor and
+replay the remaining inputs within that limit. A character without a supported collision context uses
+the sampled pose. An invalid baseline fails the join.
+
+A pause in the live guest's game loop leaves a gap with no sampled inputs. When the next target is
+more than eight ticks behind schedule, start a new input batch and cut the old display history. Use
+the newest checkpoint for the current grant and revision if it covers the last input sent and is
+within the current three-tick sample interval. Install it before sampling the first move after the
+pause. Otherwise keep sending input and wait for a fresh checkpoint. A late packet from before the gap
+cannot restart the motor. Loss of contact for ten seconds ends the session.
 
 ## What can be replayed safely
 

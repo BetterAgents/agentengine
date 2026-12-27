@@ -20,6 +20,8 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
 
 - Only the `p2p` feature has a clock or sockets. `peer::Node` runs one worker per room. A connection
   gives the game a bounded control stream, separate one-way baseline stream and lossy datagrams.
+  Each receive queue holds the last 64 datagrams in arrival order. Overflow evicts the oldest
+  and increments `RouteStats::dropped`, without touching the reliable streams.
   Register a private interface or a configured HTTPS relay. An invitation is single-use and expires
   in at most ten minutes. Never put its text in logs, arguments or the game state. If the configured
   relay disconnects, `Node::ready` goes false and new invitations pause until it reconnects.

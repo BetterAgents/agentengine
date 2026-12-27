@@ -366,6 +366,86 @@ fn late_inputs_on_a_new_route_increase_the_lead_without_repeated_edges() -> Resu
 
 #[cfg(feature = "p2p")]
 #[test]
+fn the_first_input_after_a_pause_uses_the_latest_owner_checkpoint() -> Result {
+    use crate::net::room::{Authority, Client};
+
+    let mut host = Play::<Track>::new(7)?;
+    let mut guest = Play::<Track>::new(7)?;
+    guest.game_mut().world = World::new();
+    let mut authority = Authority::new(&host.host.session)?;
+    authority.admit(2, Tick(1))?;
+    let mut client = Client::new(2);
+    let baseline = authority.outgoing(&host.host.session, 2, true)?;
+    let session = &mut guest.host.session;
+    for packet in baseline.reliable {
+        client.control(session, &authority.plan, &packet)?;
+    }
+    for packet in baseline.datagrams {
+        client.receive(session, &authority.plan, &packet)?;
+    }
+    client.finish(session, &authority.plan, Tick(0), 0)?;
+    guest.hold("right");
+    let first = client.input(&mut guest.host.session, &authority.plan, Tick(1))?;
+    authority.receive(2, &first)?;
+
+    // Only the host keeps stepping. Its hold policy moves right four times in all.
+    guest.release("right").hold("left").press("space");
+    let session = &mut guest.host.session;
+    client.begin(session);
+    let mut delayed = Vec::new();
+    for tick in 1..=62 {
+        authority.step(&mut host.host)?;
+        let batch = authority.outgoing(&host.host.session, 2, false)?;
+        for packet in batch.reliable {
+            client.control(session, &authority.plan, &packet)?;
+        }
+        for packet in batch.datagrams {
+            if tick == 57 {
+                delayed.push(packet);
+            } else {
+                client.receive(session, &authority.plan, &packet)?;
+            }
+        }
+    }
+    assert_eq!(session.tick, Tick(62));
+    client.rebase(session, &authority.plan, Tick(1))?;
+    let packet = client.input(session, &authority.plan, Tick(66))?;
+    authority.receive(2, &packet)?;
+    client.finish(session, &authority.plan, Tick(62), 0)?;
+    let state = client.motion.stats();
+    assert_eq!(state.confirmed, Some(Tick(60)));
+    assert_eq!(state.predicted, Some(Tick(66)));
+    assert_eq!(state.deepest, 0);
+    let e = session.state.game.world.all::<Pawn>().next().unwrap().0;
+    let motor = session.state.game.world.get::<Motor>(e).unwrap();
+    assert_eq!((motor.x, motor.jumps), (3, 1));
+    assert_eq!(session.state.game.cues, 1);
+    assert_eq!(session.state.game.steps, 0);
+
+    // The old input batch is gone. A delayed pose cannot rewind the new owner.
+    client.begin(session);
+    for packet in delayed {
+        client.receive(session, &authority.plan, &packet)?;
+    }
+    for _ in 63..=66 {
+        authority.step(&mut host.host)?;
+        let batch = authority.outgoing(&host.host.session, 2, false)?;
+        for packet in batch.reliable {
+            client.control(session, &authority.plan, &packet)?;
+        }
+        for packet in batch.datagrams {
+            client.receive(session, &authority.plan, &packet)?;
+        }
+    }
+    client.finish(session, &authority.plan, Tick(66), 0)?;
+    assert_eq!(client.motion.stats().confirmed, Some(Tick(66)));
+    assert_eq!(client.motion.stats().corrections, 0);
+    assert_eq!(session.state.game.cues, 1);
+    Ok(())
+}
+
+#[cfg(feature = "p2p")]
+#[test]
 fn a_real_guest_moves_before_the_next_host_tick_and_confirms_one_jump() -> Result {
     let dir = tempfile::tempdir()?;
     let mut host = Room::<Track>::host_in(dir.path(), 8, None, Route::local(), true)?;

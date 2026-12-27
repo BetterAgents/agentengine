@@ -226,6 +226,18 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         self.unmount(world);
         *self = Self { enabled: self.enabled, ..Self::default() };
     }
+    /// Keep an absolute checkpoint from this receive batch if it covers the
+    /// previous input history. Refuse older datagrams even when they arrive later.
+    #[cfg(feature = "p2p")]
+    pub fn rebase(&mut self, world: Option<&mut World>, earliest: Tick) {
+        self.prediction.restart();
+        let floor = earliest.0.checked_sub(1).map(Tick);
+        self.last = self.last.max(floor);
+        self.newest = self.newest.take().filter(|(tick, _)| *tick >= earliest);
+        if self.newest.is_none() {
+            self.unmount(world);
+        }
+    }
     pub fn cuts(&mut self, tick: Tick, entities: &[Entity], world: Option<&mut World>) {
         self.newest = None;
         if self.entity().is_some_and(|e| entities.contains(&e)) {
@@ -317,4 +329,21 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "p2p"))]
+#[test]
+fn stale_checkpoints_cannot_restart_a_paused_motor() -> Result {
+    let mut replica = Replica::default();
+    replica.local.insert(1, World::new().spawn("pawn"));
+    let mut owner = OwnerMotion::<i8>::default();
+    let packet = |tick| encode(OWNER, Tick(tick), &Checkpoint { revision: 0, grant: 2, id: 1, bytes: vec![1] });
+    assert!(owner.receive(&replica, 2, &packet(54)?)?);
+    owner.rebase(None, Tick(60));
+    assert!(owner.newest.is_none());
+    assert!(!owner.receive(&replica, 2, &packet(57)?)?);
+    assert!(!owner.receive(&replica, 3, &packet(60)?)?);
+    assert!(owner.receive(&replica, 2, &packet(60)?)?);
+    assert!(!owner.receive(&replica, 2, &packet(60)?)?);
+    Ok(())
 }
