@@ -18,7 +18,7 @@ struct Member {
 impl Member {
     fn baseline<G: Multiplayer>(&mut self, id: PeerId, room: &mut Authority<G>, session: &Session<G>) -> Result {
         let serial = self.waiting.as_ref().map_or(1, |w| w.serial + 1);
-        if serial > 3 {
+        if serial > agentengine_net::peer::BASELINES {
             return Err(agentengine_net::stream::full());
         }
         room.restart_baseline(id)?;

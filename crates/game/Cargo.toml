@@ -16,7 +16,7 @@ workspace = true
 # twice for its tests, one after the other. A game says `default-features = false` and takes what it needs.
 default = ["remote", "physics", "physics-flat", "multiplayer"]
 # The protocol and tests in one process. No sockets.
-multiplayer = ["dep:agentengine-net"]
+multiplayer = ["dep:agentengine-net", "dep:serde"]
 # Explicit host and join with an authenticated peer connection.
 p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3"]
 # The socket for agents, and what counts and samples the work of a game for them.
@@ -56,6 +56,7 @@ agentengine-physics = { path = "../physics", optional = true, default-features =
 agentengine-remote = { workspace = true, optional = true, features = ["server"] }
 agentengine-testkit.workspace = true
 blake3 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 png.workspace = true
 toml.workspace = true

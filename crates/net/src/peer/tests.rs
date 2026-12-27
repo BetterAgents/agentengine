@@ -33,6 +33,9 @@ async fn exchange(host: &mut Pipe, guest: &mut Pipe) -> Result {
     assert!(guest.control(vec![]).is_err());
     assert!(guest.baseline(vec![3]).is_err());
     host.baseline(vec![7; 2 * FRAME])?;
+    host.baseline(vec![8])?;
+    host.baseline(vec![9])?;
+    assert!(host.baseline(vec![10]).is_err());
     host.control(vec![3; FRAME])?;
     host.control(vec![4])?;
     guest.datagram(vec![5; 32])?;
@@ -42,7 +45,9 @@ async fn exchange(host: &mut Pipe, guest: &mut Pipe) -> Result {
     assert_eq!(until(|| Ok(guest.read_control())).await?, vec![3; FRAME]);
     assert_eq!(until(|| Ok(guest.read_control())).await?, vec![4]);
     assert_eq!(until(|| Ok(guest.read_baseline())).await?, vec![7; 2 * FRAME]);
-    assert_eq!(guest.poll()?.received, (3 * FRAME + DATAGRAM + 1) as u64);
+    assert_eq!(until(|| Ok(guest.read_baseline())).await?, vec![8]);
+    assert_eq!(until(|| Ok(guest.read_baseline())).await?, vec![9]);
+    assert_eq!(guest.poll()?.received, (3 * FRAME + DATAGRAM + 3) as u64);
     assert_eq!(host.poll()?.received, 32);
     Ok(())
 }

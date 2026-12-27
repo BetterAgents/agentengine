@@ -207,6 +207,7 @@ dependencies = [
  "agentengine-world",
  "blake3",
  "png",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",

@@ -395,3 +395,37 @@ fn a_real_guest_moves_before_the_next_host_tick_and_confirms_one_jump() -> Resul
     assert_eq!(guest.game().cues, 1);
     Ok(())
 }
+
+#[cfg(feature = "remote")]
+#[test]
+fn a_trace_finds_the_first_visible_field_that_changed() -> Result {
+    use crate::net::trial::trial;
+    use serde_json::{Value, json};
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("move.net");
+    let setup = json!({"seed":19,"players":3,"link":{"up":62,"down":38,"jitter":15,"loss":0.05,"duplicate":0.2}});
+    let steps = json!([
+        {"do":"hold","peer":2,"key":"right"},
+        {"do":"step","count":60},
+        {"do":"release","peer":2,"key":"right"},
+        {"do":"step","count":30},
+        {"do":"check"}
+    ]);
+    let task = json!({"test":{"setup":setup,"steps":steps,"trace":{"peer":2,"file":file}}});
+    trial::<Track>(folder.path(), &task.to_string())?;
+    let replay = || trial::<Track>(folder.path(), &json!({"replay":file}).to_string());
+    assert_eq!(replay()?["verified"], 90);
+    let text = std::fs::read_to_string(&file)?;
+    let mut rows = text.lines().map(str::to_owned).collect::<Vec<_>>();
+    for i in [7, 42] {
+        let mut row: Value = serde_json::from_str(&rows[i]).unwrap();
+        assert!(row["objects"]["1"]["fields"]["transform"].is_string(), "{row}");
+        row["objects"]["1"]["fields"]["transform"] = "different".into();
+        rows[i] = row.to_string();
+    }
+    std::fs::write(&file, rows.join("\n"))?;
+    let e = replay().unwrap_err();
+    assert!(e.cause.contains("peer 2 first differs at tick 7, object 1 field transform"), "{e}");
+    assert!(e.fix.contains("net replay"));
+    Ok(())
+}

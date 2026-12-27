@@ -429,7 +429,8 @@ fn a_slow_join_restarts_from_a_recent_baseline_without_an_early_pawn() -> Result
         Ok(host.connection.stats(2).ok())
     })?;
     let target = host.connection.id(host.game().token(1).unwrap()).unwrap();
-    for _ in 0..140 {
+    // Use both replacements without polling the guest in between.
+    for _ in 0..270 {
         host.connection.request(Use { target })?;
         host.step()?;
         assert_eq!(host.connection.roster(), [1]);
@@ -446,7 +447,7 @@ fn a_slow_join_restarts_from_a_recent_baseline_without_an_early_pawn() -> Result
     })?;
     let game = guest.game();
     let e = game.token(1).unwrap();
-    assert_eq!(game.world.get::<Count>(e).unwrap().n, 140);
+    assert_eq!(game.world.get::<Count>(e).unwrap().n, 270);
     // A fresh baseline captures the current spawn-only value, which a catch-up never changes.
     assert_eq!(game.world.get::<ValueAtSpawn>(e).unwrap().n, 42);
     assert!(game.flashes.is_empty());

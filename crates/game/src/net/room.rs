@@ -155,6 +155,13 @@ impl<G: Multiplayer> Authority<G> {
             .map_err(|f| Fault { cause: format!("input of player {id}: {}", f.cause), ..f })
     }
     pub fn step(&mut self, host: &mut Host<G>) -> Result {
+        self.step_with(host, |_, _, _| Ok(()))
+    }
+    pub fn step_with(
+        &mut self,
+        host: &mut Host<G>,
+        mut decided: impl FnMut(PeerId, &G::Input, bool) -> Result,
+    ) -> Result {
         let tick = host.session.tick.next();
         if self.players[&HOST].active {
             let packet = self.local.packet(tick, sample(&mut host.session, HOST)?)?;
@@ -168,7 +175,9 @@ impl<G: Multiplayer> Authority<G> {
             if !player.active {
                 continue;
             }
+            let missing = player.inputs.stats().missing;
             if let Some(input) = player.inputs.resolve(tick, G::missing)? {
+                decided(peer, &input, player.inputs.stats().missing != missing)?;
                 commands.push(G::command(peer, input));
             }
         }

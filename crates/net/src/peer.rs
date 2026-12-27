@@ -20,6 +20,8 @@ use tokio::time::timeout;
 
 const PROTOCOL: &[u8] = b"agentengine/play/1";
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// One initial admission snapshot and at most two replacements for a slow join.
+pub const BASELINES: u32 = 3;
 fn problem(what: &str) -> Fault {
     Fault::new(what).fix("check the route, obtain a fresh invitation and rejoin the room")
 }

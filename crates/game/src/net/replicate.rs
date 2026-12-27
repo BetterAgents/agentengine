@@ -230,6 +230,8 @@ impl Projection {
 
 #[derive(Clone, Default)]
 pub(super) struct Replica {
+    /// In NetPlay, compare every field to its own wire sample before prediction or presentation.
+    pub verify: Option<PeerId>,
     pub local: Local,
     pub revision: u64,
     pub kinds: BTreeMap<NetId, u8>,
@@ -245,7 +247,19 @@ enum Mode {
     Cut,
     Sample,
 }
-fn fields<G: Multiplayer>(plan: &Plan<G>, kind: u8, mut bytes: &[u8], mode: Mode, owner: bool) -> Result<Vec<Change>> {
+struct Update<'a> {
+    field: &'a super::plan::Field,
+    original: &'a [u8],
+    apply: Change,
+}
+
+fn fields<'a, G: Multiplayer>(
+    plan: &'a Plan<G>,
+    kind: u8,
+    mut bytes: &'a [u8],
+    mode: Mode,
+    owner: bool,
+) -> Result<Vec<Update<'a>>> {
     let kind = plan.kinds.get(kind as usize).ok_or_else(malformed)?;
     let mut seen = BTreeSet::new();
     let mut changes = Vec::new();
@@ -265,7 +279,7 @@ fn fields<G: Multiplayer>(plan: &Plan<G>, kind: u8, mut bytes: &[u8], mode: Mode
         if field.private && !owner && data != [0] {
             return Err(malformed());
         }
-        changes.push((field.decode)(data)?);
+        changes.push(Update { field, original: data, apply: (field.decode)(data)? });
     }
     for (index, field) in kind.fields.iter().enumerate() {
         let required = mode == Mode::Create || matches!(mode, Mode::Sample | Mode::Cut) && field.when == When::Sample;
@@ -277,6 +291,32 @@ fn fields<G: Multiplayer>(plan: &Plan<G>, kind: u8, mut bytes: &[u8], mode: Mode
 }
 
 impl Replica {
+    fn verification(&self) -> Option<(PeerId, Names)> {
+        self.verify.map(|peer| (peer, self.local.iter().map(|(&id, &e)| (e, id)).collect()))
+    }
+    fn install(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        tick: Tick,
+        updates: Vec<Update<'_>>,
+        verify: &Option<(PeerId, Names)>,
+    ) -> Result {
+        for Update { field, original, apply } in updates {
+            apply(world, entity, &self.local)?;
+            if let Some((peer, names)) = verify
+                && (field.encode)(world, entity, names)? != original
+            {
+                return Err(Fault::new(format!(
+                    "peer {peer} differs at tick {}, object {} field {}",
+                    tick.0, names[&entity], field.name
+                ))
+                .fix("restore the wire value when decoding the component or resolving the reference"));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate and stage one bounded control transaction. No partial spawn, despawn, field change or
     /// reference escapes on failure. Clone only for reliable changes, never for movement packets.
     pub fn changes<G: Multiplayer>(
@@ -354,10 +394,9 @@ impl Replica {
         if revision != expected {
             return Err(malformed());
         }
+        let verify = next.verification();
         for (entity, values) in changes {
-            for apply in values {
-                apply(&mut world, entity, &next.local)?;
-            }
+            next.install(&mut world, entity, tick, values, &verify)?;
         }
         *session
             .state
@@ -407,10 +446,9 @@ impl Replica {
         if changes.is_empty() {
             return Ok(false);
         }
+        let verify = self.verification();
         for (id, entity, updates) in changes {
-            for update in updates {
-                update(world, entity, &self.local)?;
-            }
+            self.install(world, entity, tick, updates, &verify)?;
             self.last.insert(id, tick);
         }
         Ok(true)

@@ -27,6 +27,18 @@ pub use plan::{NetId, Owner, Plan, Prefab};
 mod play;
 #[cfg(not(feature = "packaged"))]
 pub use play::{NetPlay, Network, Stats};
+#[cfg(all(feature = "remote", not(feature = "packaged")))]
+mod trial;
+
+/// A multiplayer game's entry point. In development this also handles `agentengine net test`
+/// in a separate, short-lived process. It never starts a server for a test.
+pub fn run<G: Multiplayer>() {
+    #[cfg(all(feature = "remote", not(feature = "packaged")))]
+    if trial::program::<G>() {
+        return;
+    }
+    crate::run::<G>();
+}
 
 /// What crosses the connection. Keep player identity out of `Input`. The host supplies it.
 /// Even the player at the host uses these methods instead of [`Game::controls`].
