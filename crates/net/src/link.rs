@@ -77,18 +77,24 @@ impl Link {
         self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.random >> 32) as u32
     }
+    pub(crate) fn arrival(&mut self, now: Tick) -> Tick {
+        let settings = self.conditions;
+        let jitter = self.draw() % (2 * settings.jitter_ms + 1);
+        let delay = (settings.delay_ms + jitter).saturating_sub(settings.jitter_ms);
+        Tick(now.0.saturating_add(ticks(delay)))
+    }
+    pub(crate) fn lost(&mut self) -> bool {
+        f64::from(self.draw()) < f64::from(self.conditions.loss) * 4294967296.
+    }
     pub fn send(&mut self, now: Tick, packet: Vec<u8>) -> Result {
         if packet.len() > DATAGRAM {
             return Err(
                 Fault::new(format!("a datagram has {} bytes", packet.len())).fix(format!("fit it in {DATAGRAM} bytes"))
             );
         }
-        let settings = self.conditions;
-        let jitter = self.draw() % (2 * settings.jitter_ms + 1);
-        let delay = (settings.delay_ms + jitter).saturating_sub(settings.jitter_ms);
-        let at = Tick(now.0.saturating_add(ticks(delay)));
-        let dropped = f64::from(self.draw()) < f64::from(settings.loss) * 4294967296.;
-        let duplicate = f64::from(self.draw()) < f64::from(settings.duplicate) * 4294967296.;
+        let at = self.arrival(now);
+        let dropped = self.lost();
+        let duplicate = f64::from(self.draw()) < f64::from(self.conditions.duplicate) * 4294967296.;
         self.traffic.sent += 1;
         self.traffic.bytes += packet.len() as u64;
         if dropped || self.traffic.queued + 1 + usize::from(duplicate) > CAPACITY {

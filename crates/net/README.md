@@ -13,4 +13,8 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
   describe every part of the format in `schema`. Check the rules of the game again at the host.
 - `Link` has a bounded queue. Two links model independent delays, jitter, loss, reordering and duplication.
 
+- `stream::Stream` preserves order through loss. It carries at most 256 frames of at most 64 KiB with a
+  combined limit of 256 KiB. The link may hold a later frame while it retries a missing one.
+- The `world` feature adds fixed-width `Wire` formats for `Transform` and `Transform2`.
+
 `cargo test -p agentengine-net`. The tests need no sockets, graphics card or window.

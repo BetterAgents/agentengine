@@ -1,47 +1,116 @@
-use super::{HOST, Multiplayer, PLAYERS, PeerId};
+use super::messages::{self, Emitted, Inbox, Requests};
+use super::replicate::{Objects, Projection, Replica};
+use super::{HOST, Multiplayer, PLAYERS, PeerId, Plan, Wire};
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
-use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode};
+use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode, stream::malformed};
 use std::collections::BTreeMap;
+
+const SAMPLE: u8 = 3;
 
 pub(super) fn absent(id: PeerId) -> Fault {
     Fault::new(format!("no player {id} in the room")).fix("use a connected player number, starting at 1 for the host")
 }
 
-pub(super) fn sample<G: Multiplayer>(session: &mut Session<G>, id: PeerId) -> Result<G::Input> {
+fn sample<G: Multiplayer>(session: &mut Session<G>, id: PeerId) -> Result<G::Input> {
     session.prepare_input()?;
     let input = session.state.game.input(id, &session.controls);
     G::validate(&input)?;
     Ok(input)
 }
 
+pub(super) struct Player<G: Multiplayer> {
+    pub inputs: Inputs<G::Input>,
+    pub grant: u32,
+    pub inbox: Inbox<G>,
+    projection: Projection,
+    changed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Outgoing {
+    pub reliable: Vec<Vec<u8>>,
+    pub datagrams: Vec<Vec<u8>>,
+}
+
 /// The only path to the simulation. Connections are identified before packets are inspected.
 pub(super) struct Authority<G: Multiplayer> {
-    pub inputs: BTreeMap<PeerId, Inputs<G::Input>>,
+    pub plan: Plan<G>,
+    pub players: BTreeMap<PeerId, Player<G>>,
+    pub objects: Objects,
     joining: Vec<PeerId>,
+    leaving: Vec<PeerId>,
     local: History<G::Input>,
+    pub requests: Requests,
+    events: Vec<Emitted>,
+    next: PeerId,
 }
 
 impl<G: Multiplayer> Authority<G> {
-    pub fn new() -> Result<Self> {
-        let mut room = Self { inputs: BTreeMap::new(), joining: Vec::new(), local: History::new(HOST) };
-        room.admit(HOST, Tick(1))?;
+    pub fn new(session: &Session<G>) -> Result<Self> {
+        let plan = Plan::of()?;
+        plan.check(session)?;
+        let mut objects = Objects::default();
+        objects.sync(&session.state.game, &plan)?;
+        let mut room = Self {
+            plan,
+            objects,
+            players: BTreeMap::new(),
+            joining: Vec::new(),
+            leaving: Vec::new(),
+            local: History::new(HOST),
+            requests: Requests::default(),
+            events: Vec::new(),
+            next: HOST,
+        };
+        room.admit(HOST, session.tick.next())?;
         Ok(room)
     }
+    pub fn next(&self) -> PeerId {
+        self.next
+    }
     pub fn admit(&mut self, id: PeerId, first: Tick) -> Result {
-        if id == 0 || self.inputs.contains_key(&id) || self.inputs.len() >= PLAYERS {
+        if id != self.next || self.players.len() >= PLAYERS || self.next == PeerId::MAX {
             return Err(Fault::new(format!("cannot admit player {id}"))
                 .fix(format!("use a new player number and at most {PLAYERS} active players")));
         }
-        self.inputs.insert(id, Inputs::new(id, first));
+        self.players.insert(
+            id,
+            Player {
+                inputs: Inputs::new(id, first),
+                grant: id,
+                inbox: Inbox::new(),
+                projection: Projection::default(),
+                changed: false,
+            },
+        );
         self.joining.push(id);
+        self.next += 1;
         Ok(())
     }
+    pub fn remove(&mut self, id: PeerId) -> Result {
+        if id == HOST {
+            return Err(Fault::new("the host cannot leave its own room").fix("end the room or remove a guest instead"));
+        }
+        if self.players.remove(&id).is_none() {
+            return Err(absent(id));
+        }
+        if self.joining.contains(&id) {
+            self.joining.retain(|p| *p != id);
+        } else {
+            self.leaving.push(id);
+        }
+        Ok(())
+    }
+    pub fn request(&mut self, id: PeerId, packet: &[u8]) -> Result {
+        self.players.get_mut(&id).ok_or_else(|| absent(id))?.inbox.receive(&self.plan, packet)
+    }
     pub fn receive(&mut self, id: PeerId, packet: &[u8]) -> Result {
-        self.inputs
+        self.players
             .get_mut(&id)
             .ok_or_else(|| absent(id))?
+            .inputs
             .accept(packet, G::validate)
             .map_err(|f| Fault { cause: format!("input of player {id}: {}", f.cause), ..f })
     }
@@ -49,23 +118,113 @@ impl<G: Multiplayer> Authority<G> {
         let tick = host.session.tick.next();
         let packet = self.local.packet(tick, sample(&mut host.session, HOST)?)?;
         self.receive(HOST, &packet)?;
-        self.joining.sort_unstable();
-        let mut commands: Vec<_> = self.joining.drain(..).filter_map(G::joined).collect();
-        for (&peer, queue) in &mut self.inputs {
-            if let Some(input) = queue.resolve(tick, G::missing)? {
+        self.leaving.sort_unstable();
+        let mut commands: Vec<_> = self.leaving.drain(..).filter_map(G::left).collect();
+        commands.extend(self.joining.drain(..).filter_map(G::joined));
+        for (&peer, player) in &mut self.players {
+            if let Some(input) = player.inputs.resolve(tick, G::missing)? {
                 commands.push(G::command(peer, input));
             }
+        }
+        for (&peer, player) in &mut self.players {
+            let game = &host.session.state.game;
+            if peer == HOST {
+                player.projection.names = self.objects.visible(game, &self.plan, peer);
+            }
+            player.inbox.decide(game, peer, player.grant, &player.projection.names, &mut commands)?;
         }
         host.step_from(Some(commands));
         if let Some(fault) = &host.session.broken {
             return Err(fault.clone());
         }
+        self.events = std::mem::take(&mut host.session.emitted);
+        for reply in self.players.get_mut(&HOST).expect("host stays").inbox.replies.drain(..) {
+            self.requests.receive(&reply[1..])?;
+        }
+        for peer in self.objects.sync(&host.session.state.game, &self.plan)? {
+            if let Some(player) = self.players.get_mut(&peer) {
+                player.grant = player.grant.checked_add(1).ok_or_else(malformed)?;
+                player.inputs = Inputs::new(player.grant, tick.next());
+                player.changed = true;
+                if peer == HOST {
+                    self.local = History::new(player.grant);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Reliable changes and independent absolute samples for just one admitted peer.
+    pub fn outgoing(&mut self, session: &Session<G>, id: PeerId, baseline: bool) -> Result<Outgoing> {
+        let peer = self.players.get_mut(&id).ok_or_else(|| absent(id))?;
+        let view = &mut peer.projection;
+        let game = &session.state.game;
+        let mut out = Outgoing::default();
+        if peer.changed {
+            let mut packet = vec![messages::GRANT];
+            peer.grant.write(&mut packet)?;
+            out.reliable.push(packet);
+            peer.changed = false;
+        }
+        if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts)? {
+            let mut packet = vec![messages::CHANGES];
+            session.tick.0.write(&mut packet)?;
+            view.revision.write(&mut packet)?;
+            packet.extend(ops);
+            if packet.len() > agentengine_net::stream::FRAME {
+                return Err(agentengine_net::stream::full());
+            }
+            out.reliable.push(packet);
+        }
+        if !baseline {
+            out.reliable.append(&mut peer.inbox.replies);
+            for event in &self.events {
+                if let Some(bytes) = event.packet(&self.plan, id, &view.names)? {
+                    out.reliable.push(bytes);
+                }
+            }
+        }
+        out.datagrams.push(snapshot(session, id, view.revision)?);
+        if !baseline && session.tick.0.is_multiple_of(3) {
+            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick)? {
+                out.datagrams.push(encode(SAMPLE, session.tick, &Sample { revision: view.revision, bytes })?);
+            }
+        }
+        Ok(out)
     }
 }
 
-pub(super) fn snapshot<G: Multiplayer>(session: &Session<G>, peer: PeerId) -> Result<Vec<u8>> {
-    encode(SNAPSHOT, session.tick, &session.state.game.view_for(peer))
+struct Snapshot<T> {
+    revision: u64,
+    view: T,
+}
+impl<T: Wire> Wire for Snapshot<T> {
+    fn write(&self, out: &mut Vec<u8>) -> Result {
+        self.revision.write(out)?;
+        self.view.write(out)
+    }
+    fn read(bytes: &mut &[u8]) -> Result<Self> {
+        Ok(Self { revision: u64::read(bytes)?, view: T::read(bytes)? })
+    }
+}
+
+pub(super) fn snapshot<G: Multiplayer>(session: &Session<G>, peer: PeerId, revision: u64) -> Result<Vec<u8>> {
+    encode(SNAPSHOT, session.tick, &Snapshot { revision, view: session.state.game.view_for(peer) })
+}
+
+struct Sample {
+    revision: u64,
+    bytes: Vec<u8>,
+}
+impl Wire for Sample {
+    fn write(&self, out: &mut Vec<u8>) -> Result {
+        self.revision.write(out)?;
+        out.extend(&self.bytes);
+        Ok(())
+    }
+    fn read(bytes: &mut &[u8]) -> Result<Self> {
+        Ok(Self { revision: u64::read(bytes)?, bytes: std::mem::take(bytes).to_vec() })
+    }
 }
 
 pub(super) struct Client<G: Multiplayer> {
@@ -73,11 +232,22 @@ pub(super) struct Client<G: Multiplayer> {
     pub history: History<G::Input>,
     pub confirmed: Option<Tick>,
     pub obsolete: u64,
+    pub replica: Replica,
+    pub requests: Requests,
+    pub grant: u32,
 }
 
 impl<G: Multiplayer> Client<G> {
     pub fn new(id: PeerId) -> Self {
-        Self { id, history: History::new(id), confirmed: None, obsolete: 0 }
+        Self {
+            id,
+            history: History::new(id),
+            confirmed: None,
+            obsolete: 0,
+            replica: Replica::default(),
+            requests: Requests::default(),
+            grant: id,
+        }
     }
     pub fn input(&mut self, session: &mut Session<G>, target: Tick) -> Result<Vec<u8>> {
         let input = sample(session, self.id)?;
@@ -85,13 +255,51 @@ impl<G: Multiplayer> Client<G> {
         session.controls.end_tick();
         Ok(packet)
     }
-    pub fn receive(&mut self, session: &mut Session<G>, packet: &[u8]) -> Result {
-        let (tick, view) = decode::<G::View>(SNAPSHOT, packet)?;
-        if self.confirmed.is_some_and(|old| old >= tick) {
+    pub fn control(&mut self, session: &mut Session<G>, plan: &Plan<G>, mut bytes: &[u8]) -> Result {
+        if bytes.len() > agentengine_net::stream::FRAME {
+            return Err(malformed());
+        }
+        match u8::read(&mut bytes)? {
+            messages::RECEIPT => self.requests.receive(bytes),
+            messages::EVENT => messages::event(&mut session.state.game, plan, bytes),
+            messages::GRANT => {
+                let grant = u32::read(&mut bytes)?;
+                if !bytes.is_empty() || self.grant.checked_add(1) != Some(grant) {
+                    return Err(malformed());
+                }
+                self.history = History::new(grant);
+                self.grant = grant;
+                Ok(())
+            }
+            messages::CHANGES => {
+                let tick = Tick(u64::read(&mut bytes)?);
+                let revision = u64::read(&mut bytes)?;
+                self.replica.changes(session, plan, self.id, revision, tick, bytes)
+            }
+            _ => Err(malformed()),
+        }
+    }
+    pub fn receive(&mut self, session: &mut Session<G>, plan: &Plan<G>, packet: &[u8]) -> Result {
+        if packet.get(1) == Some(&SAMPLE) {
+            let (tick, value) = decode::<Sample>(SAMPLE, packet)?;
+            if self.replica.revision != value.revision
+                || !self.replica.sample(
+                    session.state.game.world_mut().ok_or_else(malformed)?,
+                    plan,
+                    tick,
+                    &value.bytes,
+                )?
+            {
+                self.obsolete += 1;
+            }
+            return Ok(());
+        }
+        let (tick, snapshot) = decode::<Snapshot<G::View>>(SNAPSHOT, packet)?;
+        if snapshot.revision != self.replica.revision || self.confirmed.is_some_and(|old| old >= tick) {
             self.obsolete += 1;
             return Ok(());
         }
-        session.state.game.apply(self.id, view)?;
+        session.state.game.apply(self.id, snapshot.view)?;
         session.presented(tick);
         self.confirmed = Some(tick);
         Ok(())
