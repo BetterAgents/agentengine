@@ -57,12 +57,20 @@ const OFTEN: Duration = Duration::from_millis(100);
 /// The files themselves. Sheets are read from any thread.
 struct Stock {
     root: PathBuf,
+    origin: Origin,
     open: Mutex<(State, Option<Watcher>)>,
     /// The watcher itself only knows what is held, and nothing here holds the file once it is converted.
     used: Mutex<Used>,
     faults: Mutex<Vec<Fault>>,
     /// Texts that somebody tries out, in place of the files at these paths.
     drafts: Mutex<BTreeMap<String, String>>,
+}
+
+/// An ordinary game can see file edits. A live room keeps the same index it compared with the other peers.
+#[derive(Clone)]
+pub(crate) enum Origin {
+    Folder,
+    Cooked(Option<Assets>),
 }
 
 /// Opened when somebody asks for the first file, so a game without files does not wait for it.
@@ -77,6 +85,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Stock {
+    fn origin(&self) -> Result<Origin> {
+        match &self.origin {
+            Origin::Folder if cfg!(feature = "packaged") => pack().map(Origin::Cooked),
+            origin => Ok(origin.clone()),
+        }
+    }
     /// Files are cooked into `.x/assets`, or come from `assets.pack` beside a program for players.
     fn assets(&self) -> Option<Assets> {
         let mut open = lock(&self.open);
@@ -96,8 +110,8 @@ impl Stock {
         }
     }
     fn open(&self, watcher: &mut Option<Watcher>) -> Result<Option<Assets>> {
-        if cfg!(feature = "packaged") {
-            return pack();
+        if let Origin::Cooked(assets) = self.origin()? {
+            return Ok(assets);
         }
         let folder = self.root.join("assets");
         if !folder.is_dir() {
@@ -218,8 +232,12 @@ pub struct Common {
 
 impl Library {
     pub fn new(root: PathBuf) -> Self {
+        Self::from_origin(root, Origin::Folder)
+    }
+    pub(crate) fn from_origin(root: PathBuf, origin: Origin) -> Self {
         let stock = Stock {
             root,
+            origin,
             open: Mutex::new((State::Closed, None)),
             used: Mutex::default(),
             faults: Mutex::default(),
@@ -501,8 +519,11 @@ impl Library {
     pub(crate) fn list(&self, kind: Kind, prefix: &str) -> Vec<String> {
         self.0.stock.assets().map(|assets| assets.list(kind, prefix)).unwrap_or_default()
     }
+    pub(crate) fn origin(&self) -> Result<Origin> {
+        self.0.stock.origin()
+    }
     /// All TOML files in a folder below `assets`: the name without folder and ending, the path, and the text. They
-    /// are read directly, so that a change counts at once and a game with nothing else cooks nothing.
+    /// are read directly during development, except in a live room where the cooked contents must agree.
     pub fn texts(&self, folder: &str) -> Result<Vec<(String, String, String)>> {
         self.texts_with(folder, "toml")
     }
@@ -510,8 +531,8 @@ impl Library {
     pub fn texts_with(&self, folder: &str, ending: &str) -> Result<Vec<(String, String, String)>> {
         let ending = format!(".{ending}");
         let name = |path: &str| path[folder.len() + 1..].trim_end_matches(&ending).to_owned();
-        if cfg!(feature = "packaged") {
-            let Some(assets) = pack()? else { return Ok(Vec::new()) };
+        if let Origin::Cooked(assets) = self.origin()? {
+            let Some(assets) = assets else { return Ok(Vec::new()) };
             let all = assets.list(Kind::Text, &format!("{folder}/")).into_iter().filter(|path| path.ends_with(&ending));
             return all.map(|path| Ok((name(&path), path.clone(), assets.get::<Text>(&path)?.0.clone()))).collect();
         }
@@ -545,7 +566,7 @@ impl Library {
     /// The files below `assets` that [`draft`](Self::draft) can stand for: everything in TOML that is no scene.
     pub fn drafts(&self) -> Vec<String> {
         let mut found = Vec::new();
-        if cfg!(feature = "packaged") {
+        if cfg!(feature = "packaged") || matches!(self.0.stock.origin, Origin::Cooked(_)) {
             return found;
         }
         let assets = self.0.stock.root.join("assets");

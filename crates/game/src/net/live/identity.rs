@@ -1,9 +1,14 @@
 //! Match portable content, never executable bytes, local bindings or player progress.
 use super::{Multiplayer, Plan};
-use crate::Settings;
+use crate::{
+    Settings,
+    base::Base,
+    library::{Library, Origin},
+};
 use agentengine_assets::{Assets, Kind, Root, cook};
-use agentengine_core::{Fault, Result, Tick};
+use agentengine_core::{Fault, Reload, Result, Tick};
 use agentengine_net::peer::Identity;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::Path;
 
 #[derive(Default)]
@@ -16,6 +21,24 @@ impl Digest {
     fn finish(self) -> [u8; 32] {
         self.0.finalize().into()
     }
+}
+
+pub(super) struct Setup {
+    pub base: Base,
+    pub settings: Settings,
+    pub content: [u8; 32],
+}
+
+/// Prepare the content before starting the game. A later file edit can only enter a new room.
+pub(super) fn open<G: Multiplayer>(folder: &Path) -> Result<Setup> {
+    let assets = assets(folder)?;
+    let (settings, content) = configure(folder, assets.as_ref(), Settings::of::<G>)?;
+    let library = Library::from_origin(folder.to_owned(), Origin::Cooked(assets));
+    let base = Base::from_library::<G>(folder, library)?;
+    if let Some(fault) = base.check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
+        return Err(fault);
+    }
+    Ok(Setup { base, settings, content })
 }
 
 fn assets(folder: &Path) -> Result<Option<Assets>> {
@@ -35,9 +58,9 @@ fn assets(folder: &Path) -> Result<Option<Assets>> {
     Assets::open(out).map(Some)
 }
 
-fn content(folder: &Path, settings: &Settings) -> Result<[u8; 32]> {
+fn asset_digest(assets: Option<&Assets>) -> Result<Digest> {
     let mut sum = Digest::default();
-    if let Some(all) = assets(folder)? {
+    if let Some(all) = assets {
         for kind in [Kind::Text, Kind::Model, Kind::Numbers, Kind::Texture, Kind::Font, Kind::Sound] {
             for path in all.list(kind, "") {
                 let blob = all.blob(&path).ok_or_else(|| {
@@ -49,31 +72,80 @@ fn content(folder: &Path, settings: &Settings) -> Result<[u8; 32]> {
             }
         }
     }
-    for table in &settings.tables {
-        let path = folder.join(table.path());
-        let text = if !cfg!(feature = "packaged") && path.is_file() {
-            std::fs::read_to_string(path)?
-        } else {
-            table
-                .source()
-                .ok_or_else(|| {
-                    Fault::new(format!("no shared contents for table {}", table.path()))
-                        .fix("implement Reload::source with the text included in a player build")
-                })?
-                .to_owned()
-        };
+    Ok(sum)
+}
+
+/// A setting can select another table. Keep a single copy of each source through
+/// the first load, the final check against the other tables and the comparison.
+fn configure(
+    folder: &Path,
+    assets: Option<&Assets>,
+    mut make: impl FnMut() -> Settings,
+) -> Result<(Settings, [u8; 32])> {
+    let mut sum = asset_digest(assets)?;
+    let mut texts = BTreeMap::new();
+    let mut settings = make();
+    if !cfg!(feature = "packaged") {
+        // A table can refer to an entry that a later table adds, or select the next table.
+        // Retry only while another table succeeded. Check every reference again at the end.
+        let mut loaded: Vec<&dyn Reload> = Vec::new();
+        loop {
+            let before = loaded.len();
+            for &table in &settings.tables {
+                if !loaded.iter().any(|&other| std::ptr::eq(other, table))
+                    && table.replace(source(folder, table, &mut texts)?).is_ok()
+                {
+                    loaded.push(table);
+                }
+            }
+            if loaded.len() == before {
+                break;
+            }
+            settings = make();
+        }
+    }
+    for &table in &settings.tables {
+        let text = source(folder, table, &mut texts)?;
+        if !cfg!(feature = "packaged") {
+            table.reload(text)?;
+        }
         sum.add(table.path().as_bytes());
         sum.add(text.replace("\r\n", "\n").as_bytes());
     }
-    Ok(sum.finish())
+    Ok((settings, sum.finish()))
 }
 
-pub(super) fn of<G: Multiplayer>(
+fn source<'a>(
     folder: &Path,
-    scene: Option<&str>,
-    plan: &Plan<G>,
-    settings: &Settings,
-) -> Result<Identity> {
+    table: &dyn Reload,
+    texts: &'a mut BTreeMap<&'static str, Option<String>>,
+) -> Result<&'a str> {
+    let name = table.path();
+    if !cfg!(feature = "packaged") {
+        // Cache the absence of an override too. Two tables can have different built-in values.
+        let saved = match texts.entry(name) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(entry) => entry.insert(match std::fs::read_to_string(folder.join(name)) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(Fault::from(e)
+                        .at(name, 0)
+                        .fix("check the table is readable UTF-8 and reopen the room"));
+                }
+            }),
+        };
+        if let Some(text) = saved {
+            return Ok(text);
+        }
+    }
+    table.source().ok_or_else(|| {
+        Fault::new(format!("no shared contents for table {name}"))
+            .fix("implement Reload::source with the text included in a player build")
+    })
+}
+
+pub(super) fn of<G: Multiplayer>(scene: Option<&str>, plan: &Plan<G>, content: [u8; 32]) -> Identity {
     let digest = |name: &str| blake3::hash(name.as_bytes()).into();
     let mut rules = Digest::default();
     rules.add(G::RULES.as_bytes());
@@ -86,15 +158,15 @@ pub(super) fn of<G: Multiplayer>(
     if let Some(s) = scene {
         scene_id.add(s.as_bytes());
     }
-    Ok(Identity {
+    Identity {
         game: digest(G::NAME),
         rate: Tick::RATE,
         protocol: G::PROTOCOL,
         scene: scene_id.finish(),
         schema: digest(&plan.describe()),
-        content: content(folder, settings)?,
+        content,
         rules: rules.finish(),
-    })
+    }
 }
 
 #[cfg(all(test, not(feature = "packaged")))]
@@ -106,25 +178,128 @@ mod tests {
         let root = tempfile::tempdir()?;
         let folder = root.path();
         let plan = Plan::<Line>::of()?;
-        let mut settings = Settings::of::<Line>();
-        let initial = of(folder, None, &plan, &settings)?;
+        let current = |scene| -> Result<Identity> {
+            let (_, content) = configure(folder, assets(folder)?.as_ref(), Settings::of::<Line>)?;
+            Ok(of(scene, &plan, content))
+        };
+        let initial = current(None)?;
         std::fs::write(folder.join("input.toml"), "jump = [\"space\"]")?;
-        assert_eq!(initial, of(folder, None, &plan, &settings)?);
-        assert_ne!(initial.scene, of(folder, Some("start"), &plan, &settings)?.scene);
+        assert_eq!(initial, current(None)?);
+        assert_ne!(initial.scene, current(Some("start"))?.scene);
         std::fs::create_dir(folder.join("assets"))?;
         let path = folder.join("assets/ground.toml");
         std::fs::write(&path, "height = 1")?;
-        let ground = of(folder, None, &plan, &settings)?;
+        let ground = current(None)?;
         assert_ne!(initial.content, ground.content);
         std::fs::write(&path, "height = 2.0")?;
-        let high = of(folder, None, &plan, &settings)?;
+        let high = current(None)?;
         assert_ne!(ground.content, high.content);
+        Ok(())
+    }
+    #[test]
+    fn admission_uses_the_table_it_accepted_and_rejects_an_invalid_edit() -> Result {
         static TABLE: agentengine_core::Table<Vec<u8>> = agentengine_core::Table::new("tune.json", "[1]");
-        settings.tables.push(&TABLE);
-        let tuned = of(folder, None, &plan, &settings)?;
-        assert_ne!(high.content, tuned.content);
-        std::fs::write(folder.join("tune.json"), "[2]")?;
-        assert_ne!(tuned.content, of(folder, None, &plan, &settings)?.content);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tune.json");
+        let make = || {
+            let mut settings = Settings::of::<Line>();
+            settings.tables.push(&TABLE);
+            settings.title = format!("level {}", TABLE.get()[0]);
+            settings
+        };
+        let take = || {
+            let (settings, content) = configure(dir.path(), None, make)?;
+            assert_eq!(settings.title, format!("level {}", TABLE.get()[0]));
+            Ok::<_, Fault>(content)
+        };
+        let original = take()?;
+        std::fs::write(&path, "[2]")?;
+        let edited = take()?;
+        assert_ne!(original, edited);
+        assert_eq!(TABLE.get(), &[2]);
+        std::fs::write(&path, "[")?;
+        assert!(take().is_err());
+        assert_eq!(TABLE.get(), &[2]);
+        std::fs::remove_file(&path)?;
+        assert_eq!(take()?, original);
+        assert_eq!(TABLE.get(), &[1]);
+        Ok(())
+    }
+    #[test]
+    fn a_shared_override_path_does_not_hide_different_compiled_values() -> Result {
+        use agentengine_core::Table;
+        static A: Table<u8> = Table::new("level.json", "1");
+        static B: Table<u8> = Table::new("level.json", "2");
+        let dir = tempfile::tempdir()?;
+        let digest = |second: &'static dyn Reload| {
+            let (_, content) = configure(dir.path(), None, || {
+                let mut settings = Settings::of::<Line>();
+                settings.tables.push(&A);
+                settings.tables.push(second);
+                settings
+            })?;
+            Ok::<_, Fault>(content)
+        };
+        assert_ne!(digest(&A)?, digest(&B)?);
+        assert_eq!((*A.get(), *B.get()), (1, 2));
+        std::fs::write(dir.path().join("level.json"), "3")?;
+        assert_eq!(digest(&A)?, digest(&B)?);
+        assert_eq!((*A.get(), *B.get()), (3, 3));
+        Ok(())
+    }
+    #[test]
+    fn a_reference_can_name_a_value_added_in_a_later_table() -> Result {
+        use agentengine_core::Table;
+        static SPEED: Table<u8> = Table::new("speed.json", "4");
+        static NAMES: Table<Vec<String>> = Table::new("names.json", r#"["one"]"#);
+        static PICK: Table<String> = Table::new("pick.json", r#""one""#).checked(|pick, problems| {
+            problems.known("pick", pick, NAMES.get().contains(pick));
+        });
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("speed.json"), "7")?;
+        std::fs::write(dir.path().join("pick.json"), r#""two""#)?;
+        std::fs::write(dir.path().join("names.json"), r#"["one","two"]"#)?;
+        let make = || {
+            let mut settings = Settings::of::<Line>();
+            settings.tables.push(&PICK);
+            settings.tables.push(&NAMES);
+            if PICK.get() == "two" {
+                settings.tables.push(&SPEED);
+            }
+            settings.title = format!("{} at {}", PICK.get(), SPEED.get());
+            settings
+        };
+        let (selected, first) = configure(dir.path(), None, make)?;
+        assert_eq!(PICK.get(), "two");
+        assert_eq!(selected.title, "two at 7");
+        assert_eq!(configure(dir.path(), None, make)?.1, first);
+        std::fs::write(dir.path().join("names.json"), r#"["one"]"#)?;
+        assert!(configure(dir.path(), None, make).is_err());
+        Ok(())
+    }
+    #[test]
+    fn an_edit_while_selecting_settings_waits_until_the_next_room() -> Result {
+        static TABLE: agentengine_core::Table<Vec<u8>> = agentengine_core::Table::new("level.json", "[1]");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("level.json");
+        std::fs::write(&path, "[2]")?;
+        let make = || {
+            let mut settings = Settings::of::<Line>();
+            settings.tables.push(&TABLE);
+            settings
+        };
+        let (_, first) = configure(dir.path(), None, || {
+            if TABLE.get() == &[2] {
+                std::fs::write(&path, "[3]").unwrap();
+            }
+            make()
+        })?;
+        assert_eq!(TABLE.get(), &[2]);
+        let (_, next) = configure(dir.path(), None, make)?;
+        assert_eq!(TABLE.get(), &[3]);
+        assert_ne!(first, next);
+        std::fs::write(&path, [0xff])?;
+        assert_eq!(configure(dir.path(), None, make).err().unwrap().file, "level.json");
         Ok(())
     }
 }

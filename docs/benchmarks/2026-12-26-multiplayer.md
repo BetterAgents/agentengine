@@ -229,3 +229,121 @@ The offline `pace` comparison against `4208a3e` passed the 5% threshold. Medians
 to first answer, 128.0 → 125.3 ms to first picture, 0.214 → 0.219 ms per tick between pictures, 9,523 →
 9,985 ticks/s without pictures, 1.282 → 1.283 ms per picture on the processor and 7.044 → 7.058 ms on
 the graphics card.
+
+## Development and packaged peers in one room
+
+The 2D starter has an empty asset folder. In development, the first score used to start the asset
+watcher on the game thread during sound lookup. A timing probe caught a 5.428 s watcher startup
+on tick 142. In five of ten runs the packaged guest had yet to see the score when it checked
+after 122 updates. The host had stopped advancing. Prediction on the guest reached its limit.
+
+The room now keeps the cooked asset index that both peers checked. To repeat the test, build
+the same starter with development features and with `--no-default-features --features packaged`.
+Use the exported pack and the one-second pause procedure above, with one process of each kind.
+Both starters passed with either build hosting. All 801 host ticks replayed correctly offline.
+
+Another 20 runs used the 2D development host and a packaged guest. Each guest predicted the new
+direction on the first resumed update and saw one point with zero corrections. All 3,769 host ticks
+replayed offline. The interval from the last headless host callback before scoring to the first one
+with the new score covered one tick in every run. It took 15.805 ms at the median, 19.671 ms at p95
+(nearest rank) and 22.888 ms at most. This includes waiting for the next tick and scheduling by macOS.
+The time spent looking up the sound is only part of that interval.
+
+A variant of the 3D starter used a shared speed table with a compiled value of 6. An invalid speed
+stopped the development host before it listened. A speed of 4 prevented admission with either build
+hosting. Removing the override or supplying the compiled text with Windows line endings allowed all
+four matches. Changing the file to 3 after admission left both players at 6. Each guest moved on the
+first sample, scored one point and saw zero corrections. Each host verified its recording.
+
+Another variant had three tables. The first picked an entry added in the second. That entry selected
+the third table, whose speed enabled the movement keys. Development and packaged builds had different
+defaults. With either build hosting, both accepted matching files with LF or CRLF endings. The host and
+guest could both steer. All four attempts with the original defaults, before and after removing the
+overrides, failed before the guest received a pawn.
+
+In a separate packaged check, the guest test waited for exactly 60 confirmed ticks before releasing a
+key. A 45 ms pause made the count jump from 58 to 62, so the test kept pressing the key. With a single
+release at or after the target, each guest came to rest at the position predicted by its 63 movement
+samples. In ten more runs per starter without the pause, all 20 guests stopped within 0.001 metres of
+the position expected from the sampled inputs. Both sides saw one point in every run.
+
+The offline `pace` comparison with `4208a3e` passed the 5% threshold. Medians were 7.278 → 7.198 ms
+to first answer, 119.2 → 116.7 ms to first picture, 0.198 → 0.202 ms per tick between pictures, 10,142 →
+10,089 ticks/s without pictures, 1.160 → 1.131 ms per picture on the processor and 7.115 → 7.160 ms on
+the graphics card. The gate uses paired comparisons. Noise on time to first picture was 7.1%.
+
+## Rewinding through a membership change
+
+Repeat the eight-player test with seed 235 above through tick 240. At tick 72 during the interruption,
+take an extra branch in one run. Disable prediction on guest 2, restore a clean 50 ms link, remove
+guest 3, advance 10 ticks and admit guest 9. After another 24 ticks hold right on guest 9, advance 66
+and verify the branch. Use `back 100` to return to tick 72 and continue the original test.
+
+In both runs remove guest 3 at tick 240. Admit guest 9 ten ticks later with 200 ms round trip, ±15 ms
+jitter, 5% loss and 10% duplication. At tick 298 hold right on guest 9 and up on guest 8 for 45 ticks,
+then release both and wait 112 ticks. Save a host recording and a guest trace. Repeat for guests 2 and 9.
+
+For both starters, rewinding produced byte-identical recordings and traces to the run without that
+branch. All eight traces and their host recordings replayed through tick 455. Guest 2 reported six
+corrections and one resync. Guest 9 reported neither, with a maximum of 15 replayed steps.
+
+## Two full rooms on a private relay
+
+One test relay on loopback served a packaged 3D room and a packaged 2D room at the same time.
+The test entry points used `Route::Internet` with `relay_only: true`. A test copy of the transport
+trusted only the temporary relay certificate. The game code and wire protocol were unchanged.
+Both rooms reached eight players with 14 guest connections in total. This checks simultaneous
+rooms on one service. It does not estimate maximum capacity.
+
+Both rooms repeated the 1.25 s pause, departure and late join. All 16 guest processes, including
+the two replacements, moved on the first sample, saw the point and reported zero corrections.
+Neither host nor any guest observed a direct path. The two paused guests advanced 77 host ticks
+on the first update, saw the new rosters and changed direction. Offline replay matched 245 and
+246 ticks respectively.
+
+| Guest totals at exit, bytes | Game sent | Game received | QUIC sent | QUIC received |
+| --- | ---: | ---: | ---: | ---: |
+| 3D | 26,866 | 267,385 | 178,289 | 416,667 |
+| 2D | 26,824 | 196,226 | 177,317 | 343,118 |
+
+Each row sums eight guests over their different lifetimes. A guest that paused discarded some
+incoming datagrams before the game read them. The transport counts include the connection
+handshake and protocol traffic and exclude the outer relay framing.
+
+## Movement through a delayed relay
+
+The same packaged starters ran separately, two processes at a time. A loopback test put a fixed
+delay on each leg of the encrypted stream to the private relay. A round trip crosses four legs.
+The relay and both endpoints ran on this Mac. After the guest obtained its first motor, it pressed
+right at local update 24, reversed at 44 and 56, then released at 118. Measure the change in velocity
+on the guest. Read the smoothed RTT from `stats.route` at updates 16 through 180 inclusive.
+
+| Delay per leg | Median RTT, 3D / 2D | p95 RTT, 3D / 2D | Deepest replay, 3D / 2D |
+| --- | ---: | ---: | ---: |
+| 0 ms | 5.0 / 3.9 ms | 7.2 / 3.9 ms | 0 / 3 ticks |
+| 10 ms | 45.5 / 45.0 ms | 49.5 / 45.9 ms | 6 / 5 ticks |
+| 23 ms | 97.3 / 96.9 ms | 99.0 / 98.5 ms | 9 / 9 ticks |
+| 48 ms | 196.4 / 196.7 ms | 197.8 / 197.8 ms | 14 / 15 ticks |
+
+All 32 changes affected velocity on the next guest update. Every run ended at rest with one
+confirmed point, zero corrections and zero resets. All 2,021 host ticks replayed correctly.
+These are headless simulation measurements. The test adds no deliberate loss or jitter and
+does not measure a display, a public relay or the chance of reaching a peer across routers.
+
+For a second run at each delay, keep the guest stepping and hold the encrypted traffic in both
+directions for one second at update 45. The guest held right from 24, changed to left at 72 during
+the interruption, returned to right at 139 and released at 229. Its confirmed tick, predicted tick
+and position were the same at updates 90 and 102. The guest still saw zero points at update 134 after traffic resumed.
+
+Measure from the scheduled end of the hold until the guest again had a predicted motor with negative
+velocity after the reset. This took 16.0–68.2 ms across the eight runs. Each guest reset once. None
+predicted more than 23 ticks ahead of its latest confirmed view or replayed more than 23 steps.
+Every run ended with one confirmed point, and all 3,016 host ticks matched offline. The relay held
+bytes on an established connection. A provider disconnect or a change of network can behave differently.
+
+Two repeats of the two full rooms and the 16 delayed sessions matched another 5,504 and 5,503 host
+ticks offline. All 32 changes in each batch again affected the next guest update. After the one-second
+hold the first predicted reversal took 10.4–91.3 ms in one batch and 9.4–69.4 ms in the other.
+In the last batch two of eight interrupted guests reset twice as the backlog arrived in stages.
+The 2D guest with no added delay first reversed in 9.4 ms but had no predicted motor at updates 107
+and 110. Prediction had returned by update 115. Time to the first reversal can understate a disruption.

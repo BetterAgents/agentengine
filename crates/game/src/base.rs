@@ -40,14 +40,17 @@ thread_local! {
 
 impl Base {
     pub fn open<G: Game>(folder: &Path) -> Result<Self> {
+        Self::from_library::<G>(folder, Library::new(folder.to_owned()))
+    }
+    pub(crate) fn from_library<G: Game>(folder: &Path, library: Library) -> Result<Self> {
         let mut types = Types::new();
         crate::look::types(&mut types);
         G::types(&mut types);
         let base = Self {
             folder: folder.to_owned(),
             types: Arc::new(types),
-            scenes: Arc::new(read(folder)?),
-            library: Library::new(folder.to_owned()),
+            scenes: Arc::new(read(folder, &library)?),
+            library,
             title: Settings::of::<G>().title.into(),
             assets: folder.join("assets").is_dir(),
         };
@@ -103,7 +106,7 @@ impl Base {
     /// Read the scene files anew, for a state that is made anew.
     pub fn again<G: Game>(&self) -> Result<Self> {
         let assets = self.folder.join("assets").is_dir();
-        let base = Self { scenes: Arc::new(read(&self.folder)?), assets, ..self.clone() };
+        let base = Self { scenes: Arc::new(read(&self.folder, &self.library)?), assets, ..self.clone() };
         base.keep::<G>();
         Ok(base)
     }
@@ -185,11 +188,11 @@ pub(crate) fn shown(mut fault: Fault) -> Fault {
 }
 
 /// No files are no mistake: a small game has none.
-fn read(folder: &Path) -> Result<Scenes> {
-    if cfg!(feature = "packaged") {
+fn read(folder: &Path, library: &Library) -> Result<Scenes> {
+    if let library::Origin::Cooked(assets) = library.origin()? {
         let mut texts = Vec::new();
-        if let Some(assets) = crate::library::pack()? {
-            for path in assets.list(Kind::Text, "") {
+        if let Some(assets) = assets {
+            for path in assets.list(Kind::Text, "").into_iter().filter(|path| Scenes::owns(path)) {
                 let text = assets.get::<Text>(&path)?;
                 texts.push((path, text.0.clone()));
             }
