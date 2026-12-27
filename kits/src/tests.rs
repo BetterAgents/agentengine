@@ -77,22 +77,29 @@ fn order<G: Game>(play: &Play<G>) -> Vec<String> {
 }
 
 /// Each level of a starting point plays for a second, and no system comes in a wrong order. `demo` sees only the title,
-/// behind which most systems rest.
+/// behind which most systems rest. One without any files for that plays from its beginning.
 #[track_caller]
 pub fn levels<G: Game>(piece: &str) {
     let folder = lay::folder_of_start(piece);
     lay::lay(&folder, &lay::of_start(all(), piece)).unwrap();
     // A start that makes its levels itself takes the names of its own files for `--scene`.
     let kinds = ["levels", "battles", "duels", "scenes"].map(|kind| folder.join("assets").join(kind));
-    let files = kit::files_in(kinds.iter().find(|kind| kind.is_dir()).expect("a start has scenes"));
+    let files = kinds.iter().find(|kind| kind.is_dir()).map(|kind| kit::files_in(kind)).unwrap_or_default();
+    let mut names: Vec<_> = files.iter().filter_map(|(file, _)| file.strip_suffix(".toml")).map(Some).collect();
+    if names.is_empty() {
+        names.push(None);
+    }
+    let has_menus = all().iter().any(|kit| kit.name == piece && kit.needs.iter().any(|need| need == "system/menus"));
     let mut told = Vec::new();
-    for name in files.iter().filter_map(|(file, _)| file.strip_suffix(".toml")) {
-        let play = Play::<G>::in_folder(&folder, 1, Some(name)).map(Play::still);
+    for scene in names {
+        let name = scene.unwrap_or("the beginning");
+        let play = Play::<G>::in_folder(&folder, 1, scene).map(Play::still);
         let mut play = play.unwrap_or_else(|fault| panic!("{piece} {name}: {fault}"));
         // Where cards wait to be chosen, the key takes the first one. Nothing else moves until then.
         play.step(20).press("1").step(40);
         // On a page of the menus the systems rest, and this would find nothing.
-        assert!(name == "title" || play.get("menus/played").unwrap() > 0., "{piece} {name} is not played");
+        let is_played = !has_menus || name == "title" || play.get("menus/played").unwrap() > 0.;
+        assert!(is_played, "{piece} {name} is not played");
         told.extend(order(&play).into_iter().map(|line| format!("{name}: {line}")));
     }
     assert!(told.is_empty(), "{piece}:\n{}", told.join("\n"));
