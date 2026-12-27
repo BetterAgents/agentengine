@@ -71,7 +71,7 @@ physics.step(&mut world);
   entity above it moves. The scale counts for shapes. A round shape takes the largest one.
 - `Physics` is all that is needed to go on in the same way, so save it with the world. A save of another
   version of the format starts again from the components, with a note. Threads do not change the results.
-- Events are sorted: first what ended, then what began, by entity.
+- Events are sorted by entity, endings first. [Prediction](../../docs/Prediction.md) uses `stride` and `walking` on static ground.
 
 ## What goes wrong
 

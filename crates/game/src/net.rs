@@ -3,7 +3,14 @@
 use crate::{Controls, Game, Start};
 use agentengine_core::Result;
 pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
+#[cfg(any(feature = "physics", feature = "physics-flat"))]
+mod character;
+mod cue;
+pub(crate) use cue::Effect;
 mod messages;
+mod motion;
+pub(crate) mod present;
+pub use agentengine_net::predict::{PredictionStats, Timing};
 mod plan;
 mod replicate;
 pub(crate) use messages::Emitted;
@@ -48,6 +55,9 @@ pub trait Multiplayer: Game {
     fn replica(start: &mut Start, _peer: PeerId) -> Result<Self> {
         Self::new(start)
     }
+    /// Once per guest update after corrections, including the initial baseline. Select a local
+    /// camera or update cosmetics here. Leave the registered fields to the host and motor.
+    fn present(&mut self, _peer: PeerId) {}
     fn view_for(&self, peer: PeerId) -> Self::View;
     /// Apply an absolute sample. A later sample must work even when an earlier one was lost.
     fn apply(&mut self, peer: PeerId, view: Self::View) -> Result;

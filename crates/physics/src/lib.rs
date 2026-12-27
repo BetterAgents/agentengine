@@ -15,12 +15,12 @@ pub use common::{BodyKind, Layers, Motor, Problem};
 pub use flat::{
     Axis2, Block as Block2, Body2, Character2, Collider2, Event as Event2, Filter as Filter2, Hit as Hit2, Joint2,
     JointKind2, Line as Line2, Physics as Physics2, Piece2, Post as Post2, Scenery as Scenery2, Shape2, Show as Show2,
-    Touch as Touch2, block as block2, moving as moving2, scenery as scenery2,
+    Stride as Stride2, Touch as Touch2, Walking as Walking2, block as block2, moving as moving2, scenery as scenery2,
 };
 #[cfg(feature = "space")]
 pub use space::{
     Axis, Body, Character, Collider, Event, Filter, Heights, Hit, Joint, JointKind, Line, Physics, Piece, Post,
-    Scenery, Shape, Show, Surface, Touch,
+    Scenery, Shape, Show, Stride, Surface, Touch, Walking,
 };
 
 /// Register the components, so that scenes and agents can name them.

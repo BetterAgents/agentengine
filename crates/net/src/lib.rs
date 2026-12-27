@@ -1,13 +1,14 @@
 #![doc = include_str!("../README.md")]
 mod input;
 mod link;
+pub mod predict;
 mod space;
 pub mod stream;
 mod wire;
 
 #[doc(hidden)]
 pub use agentengine_core::Result;
-pub use input::{History, InputStats, Inputs, WINDOW};
+pub use input::{Arrival, History, InputStats, Inputs, WINDOW};
 pub use link::{Conditions, Link, Traffic};
 pub use wire::{DATAGRAM, Wire, decode, encode, take};
 

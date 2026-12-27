@@ -217,4 +217,5 @@ mod interface {}
 
 #[cfg(all(doctest, feature = "multiplayer", not(feature = "packaged")))]
 #[doc = include_str!("../../../docs/Multiplayer.md")]
+#[doc = include_str!("../../../docs/Prediction.md")]
 mod multiplayer {}

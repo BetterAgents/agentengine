@@ -73,6 +73,12 @@ pub struct InputStats {
     /// Packets whose newest input arrived after its tick.
     pub late: u64,
     pub stale_grant: u64,
+    /// Target of the newest valid input and how many ticks early its first copy arrived.
+    pub arrival: Arrival,
+}
+crate::message! {
+    #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+    pub struct Arrival { target:u64, margin:i16 }
 }
 
 /// Host input queue for one admitted player. Replace it on a change of ownership.
@@ -95,6 +101,9 @@ impl<I: Wire + Clone + PartialEq> Inputs<I> {
     }
     /// Validate the entire packet first. A bad trailing copy cannot let a fresh input through.
     pub fn accept(&mut self, packet: &[u8], validate: impl Fn(&I) -> Result) -> Result {
+        self.accept_at(self.next, packet, validate)
+    }
+    pub fn accept_at(&mut self, now: Tick, packet: &[u8], validate: impl Fn(&I) -> Result) -> Result {
         let (latest, batch) = decode::<Batch<I>>(INPUT, packet)?;
         if batch.grant != self.grant {
             self.stats.stale_grant += 1;
@@ -103,7 +112,17 @@ impl<I: Wire + Clone + PartialEq> Inputs<I> {
         if latest.0 < batch.newest_first.len() as u64 {
             return Err(fault("an input packet reaches before tick one"));
         }
+        let feedback = |stats: &mut InputStats| {
+            if stats.arrival.target < latest.0 {
+                let margin = i128::from(latest.0) - i128::from(now.0);
+                stats.arrival = Arrival {
+                    target: latest.0,
+                    margin: margin.clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16,
+                };
+            }
+        };
         if latest < self.next {
+            feedback(&mut self.stats);
             self.stats.late += 1;
             return Ok(());
         }
@@ -121,6 +140,7 @@ impl<I: Wire + Clone + PartialEq> Inputs<I> {
                 return Err(fault(format!("conflicting inputs for tick {}", tick.0)));
             }
         }
+        feedback(&mut self.stats);
         for (i, input) in batch.newest_first.into_iter().enumerate() {
             let tick = due(i);
             if tick < self.next {

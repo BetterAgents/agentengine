@@ -82,6 +82,10 @@ name = "pace"
 test = true
 required-features = ["remote", "physics"]
 
+[[example]]
+name = "peers"
+required-features = ["multiplayer", "physics", "physics-flat"]
+
 # The whole program, in a process of its own.
 [[test]]
 name = "program"

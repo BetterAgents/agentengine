@@ -39,3 +39,41 @@ The benchmark compares alternating runs. The medians below are from this compari
 In the room tests, 250 moving roots all received fresh poses within two sample intervals with a limit
 of eight packets per interval. A burst of 128 requests filled the receipt window. The next request
 succeeded after a tick freed space and all 129 confirmed effects arrived exactly once.
+
+## Prediction and remote poses
+
+Ran the [peers example](../../crates/game/examples/peers.rs) in release mode. Eight independent game
+instances, seed 7, 60 seconds of simulated time, a direction change every second, 100 ms round trip.
+The second run adds independent uniform ±15 ms jitter, 5% loss and 5% duplication per direction.
+Both recordings passed offline replay. There was no drawing, audio device or internet connection.
+
+| Entire room per tick, 3,600 samples | Median µs | p95 µs | p99 µs | Maximum µs |
+| --- | ---: | ---: | ---: | ---: |
+| Clean | 12.79 | 35.54 | 46.83 | 247.62 |
+| Jitter, loss and duplicates | 16.83 | 32.96 | 35.21 | 54.50 |
+
+On the clean link there were no missing inputs, corrections or remote holds. Under loss there were
+31 missing inputs, 31 corrections, seven guest updates that had to hold a pose, and at most nine steps
+of replay. Neither run recorded late input. Peak queue depth across all datagram links was 56 then 86.
+The host sent 80,640 application bytes/s and received 7,559 bytes/s across seven guests in each run.
+These counts exclude admission, simulated duplication and transport overhead. For the whole example
+`/usr/bin/time -l` reported 25,919,488 bytes maximum resident set and 12,714,560 bytes peak footprint.
+
+One character walking on a single named box, 500 trials from the same checkpoint per row.
+This times the static query, including restoring the support and extracting the next checkpoint.
+The scene is prepared once. Large levels need their own measurements.
+
+| Query | Median µs | p95 µs | p99 µs | Maximum µs |
+| --- | ---: | ---: | ---: | ---: |
+| 3D, one step | 2.83 | 2.92 | 2.96 | 13.46 |
+| 3D, eight steps | 20.88 | 21.17 | 21.96 | 24.29 |
+| 3D, 32 steps | 88.17 | 89.79 | 91.21 | 104.79 |
+| 2D, one step | 1.38 | 1.42 | 1.50 | 2.83 |
+| 2D, eight steps | 9.71 | 9.96 | 10.29 | 12.46 |
+| 2D, 32 steps | 41.58 | 42.79 | 44.21 | 53.00 |
+
+The offline `pace` comparison with prediction compiled in passed the 5% threshold. Medians in the
+interleaved runs against the original executable were 7.343 → 7.497 ms to first answer, 120.0 → 127.3 ms
+to first picture, 0.198 → 0.200 ms per tick between pictures, 10,193 → 10,242 ticks/s without pictures,
+1.176 → 1.150 ms per picture on the processor and 6.496 → 6.218 ms on the graphics card. The benchmark
+compares paired runs and reports noise separately.

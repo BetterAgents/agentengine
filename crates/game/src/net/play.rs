@@ -50,12 +50,21 @@ pub struct Stats {
     pub queued_reliable_bytes: usize,
     pub reliable_to_host: u64,
     pub reliable_to_guest: u64,
+    pub prediction: super::PredictionStats,
+    pub unsupported: bool,
+    pub remote_tick: Tick,
+    pub underruns: u64,
+    pub max_correction_milli: u64,
+    pub lead: u64,
+    pub degraded: bool,
 }
 
 struct Guest<G: Multiplayer> {
     play: Play<G>,
     client: Client<G>,
     lead: u64,
+    delay: u64,
+    adjust: bool,
     up: Link,
     down: Link,
     requests: Stream,
@@ -68,7 +77,7 @@ impl<G: Multiplayer> Guest<G> {
         let session = &mut self.play.host.session;
         self.client.receive(session, plan, packet)?;
         if self.client.confirmed != previous
-            && snapshot(session, self.client.id, self.client.replica.revision)? != packet
+            && snapshot(session, self.client.id, self.client.replica.revision, self.client.arrival)? != packet
         {
             return Err(Fault::new(format!(
                 "player {} applied a different view at tick {}",
@@ -141,11 +150,14 @@ impl<G: Multiplayer> NetPlay<G> {
             play: Play::from_session(session).still(),
             client: Client::new(id),
             lead,
+            delay: network.to_guest.ticks(),
+            adjust: network.lead.is_none() && !self.authority.plan.rules.is_empty(),
             up: Link::new(stream, network.to_host)?,
             down: Link::new(stream ^ 1, network.to_guest)?,
             requests: Stream::new(!stream, network.to_host)?,
             changes: Stream::new(!stream ^ 1, network.to_guest)?,
         };
+        guest.client.timing = super::Timing::with_lead(lead as u8);
         self.authority.admit(id, Tick(host.tick.0 + lead + 1))?;
         let mut baseline = || -> Result {
             let snapshot = self.authority.outgoing(host, id, true)?;
@@ -155,7 +167,7 @@ impl<G: Multiplayer> NetPlay<G> {
             for packet in snapshot.datagrams {
                 guest.receive(&self.authority.plan, &packet)?;
             }
-            Ok(())
+            guest.client.finish(&mut guest.play.host.session, &self.authority.plan, host.tick, guest.delay)
         };
         if let Err(fault) = baseline() {
             self.authority.remove(id)?;
@@ -239,7 +251,35 @@ impl<G: Multiplayer> NetPlay<G> {
             queued_reliable_bytes: guest.map_or(0, |g| g.requests.queued() + g.changes.queued()),
             reliable_to_host: guest.map_or(0, |g| g.requests.bytes()),
             reliable_to_guest: guest.map_or(0, |g| g.changes.bytes()),
+            lead: guest.map_or(0, |g| g.lead),
+            degraded: guest.is_some_and(|g| g.client.timing.degraded()),
+            prediction: guest.map(|g| g.client.motion.stats()).unwrap_or_default(),
+            unsupported: guest.is_some_and(|g| g.client.motion.unsupported),
+            remote_tick: guest.map_or(self.tick(), |g| Tick(g.client.vis.shown)),
+            underruns: guest.map_or(0, |g| g.client.vis.underruns),
+            max_correction_milli: guest.map_or(0, |g| (g.client.vis.largest * 1000.).round() as u64),
         })
+    }
+    /// Compare a guest with and without local movement prediction.
+    pub fn predict(&mut self, id: PeerId, enabled: bool) -> Result<&mut Self> {
+        let guest = self.guests.get_mut(&id).ok_or_else(|| absent(id))?;
+        if let Some(e) = guest.client.motion.entity() {
+            guest.client.vis.forget(e);
+        }
+        guest.client.motion.enabled = enabled;
+        guest.client.motion.reset(guest.play.host.session.state.game.world_mut());
+        Ok(self)
+    }
+    /// The drawn transform at a fraction of the last frame interval, including any correction.
+    pub fn shown(&self, id: PeerId, e: Entity, weight: f64) -> Result<agentengine_world::Transform> {
+        let session = &self.peer(id)?.host.session;
+        let world = session.world().ok_or_else(|| absent(id))?;
+        Ok(session.places.local(world, e, weight.clamp(0., 1.)))
+    }
+    pub fn shown2(&self, id: PeerId, e: Entity, weight: f64) -> Result<agentengine_world::Transform2> {
+        let session = &self.peer(id)?.host.session;
+        let world = session.world().ok_or_else(|| absent(id))?;
+        Ok(session.places.flat(world, e, weight.clamp(0., 1.)))
     }
     /// For an outage or a different route. Already queued packets keep their delivery tick.
     pub fn link(&mut self, id: PeerId, to_host: Conditions, to_guest: Conditions) -> Result<&mut Self> {
@@ -248,6 +288,7 @@ impl<G: Multiplayer> NetPlay<G> {
         let guest = self.guests.get_mut(&id).ok_or_else(|| absent(id))?;
         guest.up.set(to_host)?;
         guest.down.set(to_guest)?;
+        guest.delay = to_guest.ticks();
         guest.requests.set(to_host)?;
         guest.changes.set(to_guest)?;
         Ok(self)
@@ -290,8 +331,16 @@ impl<G: Multiplayer> NetPlay<G> {
                 let Some(packet) = guest.requests.receive(now) else { break };
                 self.authority.request(id, &packet)?;
             }
-            let packet = guest.client.input(&mut guest.play.host.session, Tick(now.0 + guest.lead))?;
-            guest.up.send(now, packet)?;
+            guest.client.begin(&mut guest.play.host.session);
+            let first = now.0 + guest.lead;
+            if guest.adjust && now.0.is_multiple_of(8) {
+                let wanted = u64::from(guest.client.timing.lead());
+                guest.lead = wanted.clamp(guest.lead.saturating_sub(1), guest.lead + 1);
+            }
+            for tick in first..=now.0 + guest.lead {
+                let packet = guest.client.input(&mut guest.play.host.session, &self.authority.plan, Tick(tick))?;
+                guest.up.send(now, packet)?;
+            }
             while let Some(packet) = guest.up.receive(now) {
                 self.authority.receive(id, &packet)?;
             }
@@ -311,6 +360,7 @@ impl<G: Multiplayer> NetPlay<G> {
             while let Some(packet) = guest.down.receive(now) {
                 guest.receive(&self.authority.plan, &packet)?;
             }
+            guest.client.finish(&mut guest.play.host.session, &self.authority.plan, now, guest.delay)?;
         }
         Ok(())
     }

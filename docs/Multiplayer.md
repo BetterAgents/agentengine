@@ -129,7 +129,7 @@ net::message! { struct Used { times: u16 } }
 
 ## Design and next steps
 
-See [movement prediction](Prediction.md) for the tick algorithm, physics experiment and tests for feel.
+See [movement prediction](Prediction.md) for the working motor API, tick algorithm and physics tests.
 
 Target **2–8 desktop players in a private room**, including the host. One player runs the authoritative game.
 Each guest connects to that player, sends input, predicts its own movement and sees the others a little in the
@@ -157,7 +157,7 @@ Keep [Godot's high-level workflow][godot] and give it the vocabulary of this eng
 
 Godot's [scene replication example][godot-input] separates player input from character authority. That maps
 well to `Game::controls` and `Game::step`. A game should write the movement rule once. The registration above
-covers state and messages. The next steps add the motor and a live session.
+covers state and messages. Add a [predicted motor](Prediction.md#add-prediction-to-a-game) for responsive movement.
 
 - `Drive::sample` reads `Controls` once after UI capture. `Drive` contains bounded axes, aim and a jump edge.
   `Drive::missing` specifies how long to hold the axes and clears the edge. A standard input type can do both.
