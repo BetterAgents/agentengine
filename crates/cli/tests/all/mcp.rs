@@ -151,7 +151,8 @@ fn a_session() {
     assert_eq!(client.tool("picture", json!({"eye": [3, 0, 0], "overlays": ["physics"]})).2, 1);
     assert_eq!(client.tool("picture", json!({"views": ["ball", "far"]})).2, 1);
     let (said, _, pictures) = client.tool("picture", json!({"files": [".x/shots/*.png"]}));
-    assert!(pictures == 1 && said.contains("/.x/shots/sheet.png ("), "{said}");
+    assert_eq!(pictures, 1, "{said}");
+    says(&said, &["/.x/shots/sheet.png ("]);
     says(&client.tool("test", json!({})).0, &["ok: 1 test of cargo, 1 script, 1 recording passed"]);
     says(&client.tool("check", json!({"types": true})).0, &["ok: the code compiles"]);
     let (said, failed, _) = client.tool("play", json!({"script": "step", "try": "yes"}));

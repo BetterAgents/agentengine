@@ -23,8 +23,9 @@ fn a_panic_is_told_with_its_reason() {
         &said,
         &[
             "error: step 3 of 4 (line 1) `step 5`: ball panicked after tick 30: the red ball burst\n  at src/main.rs:",
-            " in burst\n",
-            " in step\n",
+            // On Windows with the name of the module before them.
+            "burst\n",
+            "step\n",
             "last requests: step {\"count\":30}; send {\"command\":{\"push\":1}}; send {\"command\":\"burst\"}; step {\"count\":5}",
             "not run: state",
         ],
@@ -107,6 +108,10 @@ fn a_copy_of_the_folder_has_no_part_in_the_game() {
     says(&copy.good(&["list"]), &["no game runs"]);
     says(&copy.good(&["quit", "--all"]), &["no game runs"]);
     assert_eq!(game.good(&["step"]), "tick 6\n");
+    // Windows does not move a folder in which a program runs.
+    if cfg!(windows) {
+        return;
+    }
     // A folder that was moved keeps its game, so that somebody can end it.
     let moved = game.root.with_file_name("moved");
     std::fs::rename(&game.root, &moved).unwrap();
