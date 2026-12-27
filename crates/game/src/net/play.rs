@@ -1,9 +1,12 @@
 use super::room::{Authority, Client, absent, snapshot};
 use super::{Conditions, HOST, InputStats, Multiplayer, PLAYERS, PeerId, Traffic};
+use super::{NetId, Plan, Receipt, Wire};
 use crate::session::Session;
 use crate::{Play, Settings, Start, State};
 use agentengine_core::{Fault, Result, Tick};
+use agentengine_net::stream::Stream;
 use agentengine_net::{Link, WINDOW};
+use agentengine_world::Entity;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -44,6 +47,9 @@ pub struct Stats {
     pub input: InputStats,
     pub obsolete_snapshots: u64,
     pub confirmed: Tick,
+    pub queued_reliable_bytes: usize,
+    pub reliable_to_host: u64,
+    pub reliable_to_guest: u64,
 }
 
 struct Guest<G: Multiplayer> {
@@ -52,14 +58,18 @@ struct Guest<G: Multiplayer> {
     lead: u64,
     up: Link,
     down: Link,
+    requests: Stream,
+    changes: Stream,
 }
 
 impl<G: Multiplayer> Guest<G> {
-    fn receive(&mut self, packet: &[u8]) -> Result {
+    fn receive(&mut self, plan: &Plan<G>, packet: &[u8]) -> Result {
         let previous = self.client.confirmed;
         let session = &mut self.play.host.session;
-        self.client.receive(session, packet)?;
-        if self.client.confirmed != previous && snapshot(session, self.client.id)? != packet {
+        self.client.receive(session, plan, packet)?;
+        if self.client.confirmed != previous
+            && snapshot(session, self.client.id, self.client.replica.revision)? != packet
+        {
             return Err(Fault::new(format!(
                 "player {} applied a different view at tick {}",
                 self.client.id, session.tick.0
@@ -106,8 +116,8 @@ impl<G: Multiplayer> NetPlay<G> {
         if host.tick() != Tick(0) {
             return Err(Fault::new("the host has already stepped").fix("start the room before the first step"));
         }
-        let mut room =
-            Self { host: host.still(), authority: Authority::new()?, guests: BTreeMap::new(), stopped: None };
+        let authority = Authority::new(&host.host.session)?;
+        let mut room = Self { host: host.still(), authority, guests: BTreeMap::new(), stopped: None };
         room.host.host.session.record_each_tick();
         for id in 2..=players as PeerId {
             room.connect(id, network)?;
@@ -119,10 +129,11 @@ impl<G: Multiplayer> NetPlay<G> {
         let host = &self.host.host.session;
         let seed = host.seed;
         let mut start = Start::new(seed, host.scene().as_deref(), host.base(), &Default::default());
-        let game = G::replica(&mut start, id)?;
+        let mut game = G::replica(&mut start, id)?;
         if let Some(fault) = start.faults.into_iter().next() {
             return Err(fault);
         }
+        self.authority.plan.check_replica(&mut game)?;
         let mut session = Session::around(game, host.base().clone(), Settings::of::<G>())?;
         session.seed = seed;
         let stream = seed ^ (u64::from(id) << 1);
@@ -132,11 +143,73 @@ impl<G: Multiplayer> NetPlay<G> {
             lead,
             up: Link::new(stream, network.to_host)?,
             down: Link::new(stream ^ 1, network.to_guest)?,
+            requests: Stream::new(!stream, network.to_host)?,
+            changes: Stream::new(!stream ^ 1, network.to_guest)?,
         };
-        guest.receive(&snapshot(host, id)?)?;
         self.authority.admit(id, Tick(host.tick.0 + lead + 1))?;
+        let mut baseline = || -> Result {
+            let snapshot = self.authority.outgoing(host, id, true)?;
+            for bytes in snapshot.reliable {
+                guest.client.control(&mut guest.play.host.session, &self.authority.plan, &bytes)?;
+            }
+            for packet in snapshot.datagrams {
+                guest.receive(&self.authority.plan, &packet)?;
+            }
+            Ok(())
+        };
+        if let Err(fault) = baseline() {
+            self.authority.remove(id)?;
+            return Err(fault);
+        }
         self.guests.insert(id, guest);
         Ok(())
+    }
+    /// Join from the current authoritative view. The first command arrives on the next tick.
+    pub fn join(&mut self, network: Network) -> Result<PeerId> {
+        let id = self.authority.next();
+        self.connect(id, network)?;
+        Ok(id)
+    }
+    /// Discard this connection and all its pending messages. Rejoining gives a new identity.
+    pub fn leave(&mut self, id: PeerId) -> Result<&mut Self> {
+        self.authority.remove(id)?;
+        self.guests.remove(&id);
+        Ok(self)
+    }
+    pub fn peers(&self) -> impl Iterator<Item = PeerId> + '_ {
+        self.authority.players.keys().copied()
+    }
+    /// The current network id of a root on the host.
+    pub fn id(&self, entity: Entity) -> Option<NetId> {
+        self.authority.objects.id(entity)
+    }
+    /// The local handle of a visible root. May differ on every guest.
+    pub fn entity(&self, peer: PeerId, id: NetId) -> Option<Entity> {
+        if peer == HOST {
+            return self.authority.objects.entity(id);
+        }
+        self.guests.get(&peer)?.client.replica.local.get(&id).copied()
+    }
+    pub fn describe(&self) -> String {
+        self.authority.plan.describe()
+    }
+    /// Enqueue an ordered request. The returned number identifies its receipt on this connection.
+    pub fn request<T: Wire>(&mut self, id: PeerId, value: T) -> Result<u64> {
+        let now = self.tick().next();
+        let plan = &self.authority.plan;
+        if id == HOST {
+            let host = self.authority.players.get_mut(&HOST).expect("host stays");
+            return self.authority.requests.send(plan, host.grant, &value, |bytes| host.inbox.receive(plan, &bytes));
+        }
+        let guest = self.guests.get_mut(&id).ok_or_else(|| absent(id))?;
+        guest.client.requests.send(plan, guest.client.grant, &value, |bytes| guest.requests.send(now, bytes))
+    }
+    /// The status of one of the last 128 requests, or None if it is unknown.
+    pub fn receipt(&self, id: PeerId, request: u64) -> Option<Receipt> {
+        if id == HOST {
+            return self.authority.requests.status(request);
+        }
+        self.guests.get(&id)?.client.requests.status(request)
     }
     pub fn tick(&self) -> Tick {
         self.host.tick()
@@ -155,7 +228,7 @@ impl<G: Multiplayer> NetPlay<G> {
     }
     /// Connection statistics as seen by the host and the guest.
     pub fn stats(&self, id: PeerId) -> Result<Stats> {
-        let input = self.authority.inputs.get(&id).ok_or_else(|| absent(id))?.stats();
+        let input = self.authority.players.get(&id).ok_or_else(|| absent(id))?.inputs.stats();
         let guest = self.guests.get(&id);
         Ok(Stats {
             to_host: guest.map(|g| g.up.traffic()).unwrap_or_default(),
@@ -163,6 +236,9 @@ impl<G: Multiplayer> NetPlay<G> {
             input,
             obsolete_snapshots: guest.map_or(0, |g| g.client.obsolete),
             confirmed: self.peer(id)?.tick(),
+            queued_reliable_bytes: guest.map_or(0, |g| g.requests.queued() + g.changes.queued()),
+            reliable_to_host: guest.map_or(0, |g| g.requests.bytes()),
+            reliable_to_guest: guest.map_or(0, |g| g.changes.bytes()),
         })
     }
     /// For an outage or a different route. Already queued packets keep their delivery tick.
@@ -172,6 +248,8 @@ impl<G: Multiplayer> NetPlay<G> {
         let guest = self.guests.get_mut(&id).ok_or_else(|| absent(id))?;
         guest.up.set(to_host)?;
         guest.down.set(to_guest)?;
+        guest.requests.set(to_host)?;
+        guest.changes.set(to_guest)?;
         Ok(self)
     }
     pub fn hold(&mut self, id: PeerId, name: &str) -> Result<&mut Self> {
@@ -208,6 +286,10 @@ impl<G: Multiplayer> NetPlay<G> {
     fn once(&mut self) -> Result {
         let now = self.tick().next();
         for (&id, guest) in &mut self.guests {
+            for _ in 0..super::messages::LIMIT {
+                let Some(packet) = guest.requests.receive(now) else { break };
+                self.authority.request(id, &packet)?;
+            }
             let packet = guest.client.input(&mut guest.play.host.session, Tick(now.0 + guest.lead))?;
             guest.up.send(now, packet)?;
             while let Some(packet) = guest.up.receive(now) {
@@ -216,9 +298,18 @@ impl<G: Multiplayer> NetPlay<G> {
         }
         self.authority.step(&mut self.host.host)?;
         for (&id, guest) in &mut self.guests {
-            guest.down.send(now, snapshot(&self.host.host.session, id)?)?;
+            let outgoing = self.authority.outgoing(&self.host.host.session, id, false)?;
+            for packet in outgoing.reliable {
+                guest.changes.send(now, packet)?;
+            }
+            for packet in outgoing.datagrams {
+                guest.down.send(now, packet)?;
+            }
+            while let Some(packet) = guest.changes.receive(now) {
+                guest.client.control(&mut guest.play.host.session, &self.authority.plan, &packet)?;
+            }
             while let Some(packet) = guest.down.receive(now) {
-                guest.receive(&packet)?;
+                guest.receive(&self.authority.plan, &packet)?;
             }
         }
         Ok(())

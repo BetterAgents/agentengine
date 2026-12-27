@@ -197,6 +197,8 @@ pub(crate) struct Session<G: Game> {
     /// The view of the tick before.
     pub view: Option<View>,
     pub sounds: Vec<Cue>,
+    #[cfg(feature = "multiplayer")]
+    pub emitted: Vec<crate::net::Emitted>,
     /// Short sounds on the beat of the music.
     pub stingers: Vec<String>,
     /// New shakes of the gamepad.
@@ -330,6 +332,8 @@ impl<G: Game> Session<G> {
             previous: None,
             view: None,
             sounds: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            emitted: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
             gamepad: Gamepad::default(),
@@ -741,6 +745,10 @@ impl<G: Game> Session<G> {
     /// Take what the tick has told.
     fn listen(&mut self) {
         let mut told = std::mem::take(&mut self.state.told);
+        #[cfg(feature = "multiplayer")]
+        {
+            self.emitted = std::mem::take(&mut told.emitted);
+        }
         #[cfg(not(feature = "packaged"))]
         if let Some(heeded) = &mut self.heeded {
             heeded.listen(&told, self.controls.asks.get_mut());
@@ -1396,6 +1404,8 @@ impl<G: Game> Session<G> {
             previous: None,
             view: None,
             sounds: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            emitted: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
             gamepad: other.gamepad,

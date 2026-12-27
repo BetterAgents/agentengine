@@ -3,6 +3,12 @@
 use crate::{Controls, Game, Start};
 use agentengine_core::Result;
 pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
+mod messages;
+mod plan;
+mod replicate;
+pub(crate) use messages::Emitted;
+pub use messages::{Audience, Receipt, Sender};
+pub use plan::{NetId, Owner, Plan, Prefab};
 
 #[cfg(not(feature = "packaged"))]
 mod play;
@@ -12,6 +18,8 @@ pub use play::{NetPlay, Network, Stats};
 /// What crosses the connection. Keep player identity out of `Input`. The host supplies it.
 /// Even the player at the host uses these methods instead of [`Game::controls`].
 pub trait Multiplayer: Game {
+    /// Register the roots and typed messages of this game once, before admitting players.
+    fn network(_plan: &mut Plan<Self>) {}
     /// One sample per tick. Default is neutral input.
     type Input: Wire + Default + Clone + PartialEq;
     /// The part of the game to send to one player. Never a save or the whole world.
@@ -32,6 +40,9 @@ pub trait Multiplayer: Game {
     fn joined(_peer: PeerId) -> Option<Self::Command> {
         None
     }
+    fn left(_peer: PeerId) -> Option<Self::Command> {
+        None
+    }
 
     /// Create a guest's local state. Override if the host creates private objects at startup.
     fn replica(start: &mut Start, _peer: PeerId) -> Result<Self> {
@@ -44,6 +55,20 @@ pub trait Multiplayer: Game {
 
 #[cfg(not(feature = "packaged"))]
 mod room;
+
+impl<C> crate::Step<'_, C> {
+    /// Deliver a confirmed cue once, including through packet loss. A later join never repeats it.
+    pub fn event<T: Wire>(&mut self, audience: Audience, value: T) {
+        if self.told.emitted.len() >= messages::LIMIT {
+            self.told.faults.push(agentengine_net::stream::full());
+            return;
+        }
+        match Emitted::new(audience, value) {
+            Ok(event) => self.told.emitted.push(event),
+            Err(fault) => self.told.faults.push(fault),
+        }
+    }
+}
 
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;

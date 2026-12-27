@@ -11,5 +11,9 @@ description = "Ticked input, bounded packets and simulated connections between p
 [lints]
 workspace = true
 
+[features]
+world = ["dep:agentengine-world"]
+
 [dependencies]
 agentengine-core.workspace = true
+agentengine-world = { workspace = true, optional = true }

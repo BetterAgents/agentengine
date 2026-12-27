@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 mod input;
 mod link;
+mod space;
+pub mod stream;
 mod wire;
 
 #[doc(hidden)]

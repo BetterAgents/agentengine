@@ -35,7 +35,7 @@ agentengine-core.workspace = true
 agentengine-reflect.workspace = true
 agentengine-world.workspace = true
 agentengine-sim.workspace = true
-agentengine-net = { workspace = true, optional = true }
+agentengine-net = { workspace = true, optional = true, features = ["world"] }
 agentengine-gpu.workspace = true
 agentengine-render.workspace = true
 agentengine-canvas.workspace = true
