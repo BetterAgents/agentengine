@@ -86,6 +86,8 @@ jobs:
         with:
           key: ${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The tests build new games without the network.
+      - run: cargo fetch --locked
       - run: cargo test ${{ matrix.packages }} --no-run
       - run: cargo test ${{ matrix.packages }} --no-fail-fast
       - if: matrix.part == 'crates'
