@@ -144,15 +144,22 @@ impl Private {
                 && when.bytes().all(|byte| byte.is_ascii_digit())
         });
         let name = saved.strip_prefix(root).unwrap_or(&saved).display();
-        let mut retry = format!("agentengine replay --effect {name}");
+        let mut retry = format!("agentengine -C {} replay --effect {name}", quoted(&root.to_string_lossy()));
         for option in options {
-            if option.chars().all(|c| c.is_alphanumeric() || "-_.,/+@".contains(c)) {
-                retry += &format!(" {option}");
-            } else {
-                retry += &format!(" '{}'", option.replace('\'', "'\\''"));
-            }
+            retry += &format!(" {}", quoted(option));
         }
         Ok(format!("comparison took too long; `{retry}` checks these ticks"))
+    }
+}
+
+/// A retry can be pasted in a shell in any folder, including one above the game.
+fn quoted(word: &str) -> String {
+    if !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || "-_.,/+@".contains(c)) {
+        word.to_owned()
+    } else if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -205,6 +212,7 @@ fn run() -> Result<String> {
         return Err(failure.into());
     }
     drop(old);
+    context.go_on()?;
     // The caller can only take a complete input on timeout.
     let file = folder.join("last.replay");
     fs::hard_link(&pending, &file).map_err(|e| Problem::file(&file, &e))?;
@@ -215,6 +223,7 @@ fn run() -> Result<String> {
 
 /// Read-only even when somebody gives the name of a recording that is a test.
 pub fn retry(context: &mut Context, built: &Built, file: &Path) -> Result<()> {
+    again::unedited(file)?;
     let private = Private::new(&built.root)?;
     let message = compare(context, built, file, &private)?;
     context.answer(message.lines().map(str::to_owned).collect(), &json!({"effect": message}), "");
@@ -317,7 +326,8 @@ mod tests {
             fs::write(path.join("new.replay"), "changed").unwrap();
             let options = ["--bin", "test", "--features", "sound game"].map(str::to_owned);
             let message = Private(path).late(root.path(), &options).unwrap();
-            assert!(message.contains("replay --effect"), "{message}");
+            let command = format!("agentengine -C {} replay --effect", quoted(&root.path().to_string_lossy()));
+            assert!(message.contains(&command), "{message}");
             assert!(message.contains("--bin test --features 'sound game'"), "{message}");
         }
         for name in keep {
@@ -330,12 +340,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_retry_in_a_folder_with_an_apostrophe_and_spaces() {
+        let path = "test game's files";
+        let result = Command::new("sh").args(["-c", &format!("printf %s {}", quoted(path))]).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, path.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn refuse_a_symbolic_link_to_other_recordings() {
         let root = tempfile::tempdir().unwrap();
         let folder = games::folder(root.path(), "recordings").unwrap();
         std::os::unix::fs::symlink(&folder, root.path().join(".x/effect")).unwrap();
         assert!(Private::new(root.path()).is_err());
-        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        let file = folder.join("marked.replay");
+        let link = crate::play::edited(&file);
+        std::os::unix::fs::symlink("missing", link).unwrap();
+        assert!(again::unedited(&file).is_err());
     }
 
     #[test]

@@ -405,6 +405,11 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
     let built = compile::build(context, &record.build).map_err(goes_on)?;
     context.is_built();
     let time = took(began);
+    // A recording has no file until `record stop`. Older games may not know this question.
+    let recording = old.call(context, "record", json!({"action": "ask"}));
+    if recording.is_ok_and(|answer| answer.value["running"] == true) {
+        return Err(Problem::no("a recording is running, and restarting would lose it").fix("use `record stop` first"));
+    }
     let file = folder(&old.root, "saves")?.join(format!("restart-{}.state", record.pid));
     let was_held = old.client.held;
     old.call(context, "pause", Value::Null)?;

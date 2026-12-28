@@ -137,6 +137,7 @@ restart [SCRIPT] [--no-effect | --effect]
   For a change in the code without losing the situation: builds, saves the state of the running game,
   starts the new program with the options of `run` and this state, then ends the old one. When the build,
   the start or the loading fails, the old game goes on as it was. New fields get their defaults.
+  If you are recording, use `record stop` before restarting.
   Plays up to the last 5 s on the new build and tells the first different tick and up to eight changed values
   at the end. A `set`, `load` or changed scene files can prevent comparison. No recording is accepted.
   --no-effect skips comparison. --effect waits longer for it. If playback takes too long, `replay --effect FILE`
@@ -630,7 +631,7 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
 call VERB [name=value ..] | call VERB {name: value}
   Any verb of the socket or of the game itself, with its arguments.
 call effect file=last.replay
-  Write up to the last 5 s as a recording, with a hash at every tick. Name an unused file.
+  Write up to the last 5 s as a recording, with a hash at every tick. Stop any recording and name an unused file.
 call pace count=60 size=[1280,720] detail=true
   Advance and draw one picture per tick. With detail, clock gives elapsed time for each step, draw
   and wait in ms, including work outside the named passes. There is no presentation to a window here.

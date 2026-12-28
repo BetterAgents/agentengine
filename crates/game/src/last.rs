@@ -121,21 +121,70 @@ impl<G: Game> Host<G> {
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn effect_verb(&mut self, args: &Value) -> Result<Value> {
         use std::io::Write;
-        use std::path::Path;
-        use std::time::Duration;
+        use std::path::PathBuf;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::{Duration, Instant};
+
         known(args, "effect", &["file", "ms"])?;
+        if self.session.course().is_some() {
+            return Err(Fault::new("a recording is running").fix("use `record stop` before exporting the last ticks"));
+        }
         let name = args["file"]
             .as_str()
             .ok_or_else(|| Fault::new("`effect` needs a file").fix("name an unused file such as `file=last.replay`"))?;
-        let file = Path::new(name);
-        let budget = Duration::from_millis(whole(args, "ms", 900_000)?.min(900_000));
-        let replay =
-            self.recall(5 * u64::from(Tick::RATE), |host, tape, ticks| tape.record_last(&host.session, ticks, budget))?;
-        let bytes = replay.to_bytes();
-        let fault = |e: std::io::Error| Fault::from(e).at(name, 0).fix("name an unused file in a writable folder");
-        let mut output = std::fs::File::create_new(file).map_err(fault)?;
-        output.write_all(&bytes).map_err(fault)?;
-        Ok(json!({"file": name, "from": replay.from.0, "until": replay.until.0}))
+        let file = PathBuf::from(name);
+        let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from);
+        let until = Instant::now() + Duration::from_millis(whole(args, "ms", 900_000)?.min(900_000));
+        // The caller removes its private folder when the new game fails to start. Even if one
+        // step hangs, the live game must be free to resume or quit.
+        let check = move || {
+            if Instant::now() >= until {
+                return Err(Fault::new("the old game needs longer to record its last ticks")
+                    .fix("use `restart --effect` next time to wait for the recording"));
+            }
+            if let Some(folder) = &folder
+                && !folder.is_dir()
+            {
+                return Err(Fault::new("the folder for the last ticks is gone").fix("choose an existing folder"));
+            }
+            Ok(())
+        };
+        check()?;
+        let record = self.recall(5 * u64::from(Tick::RATE), |host, tape, ticks| {
+            tape.record_last(&host.session, ticks, check.clone())
+        })?;
+        let go_on = check.clone();
+        let write = move || {
+            let replay = record()?;
+            go_on()?;
+            let bytes = replay.to_bytes();
+            go_on()?;
+            let mut mark = file.as_os_str().to_owned();
+            mark.push(".edited");
+            if std::fs::symlink_metadata(&mark).is_ok() {
+                return Err(Fault::new("this file has an edit mark")
+                    .at(mark.to_string_lossy(), 0)
+                    .fix("name an unused file"));
+            }
+            let fault = |e: std::io::Error| {
+                Fault::from(e).at(file.to_string_lossy(), 0).fix("name an unused file in a writable folder")
+            };
+            let mut output = std::fs::File::create_new(&file).map_err(fault)?;
+            output.write_all(&bytes).map_err(fault)?;
+            Ok(json!({"file": file, "from": replay.from.0, "until": replay.until.0}))
+        };
+        let (send, receive) = channel();
+        std::thread::Builder::new().stack_size(agentengine_core::jobs::STACK).spawn(move || {
+            let _ = send.send(crate::crash::guard(write).and_then(|answer| answer));
+        })?;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match receive.recv_timeout(left.min(Duration::from_millis(5))) {
+                Ok(done) => return done,
+                Err(RecvTimeoutError::Timeout) => check()?,
+                Err(RecvTimeoutError::Disconnected) => return Err(Fault::new("recording the last ticks failed")),
+            }
+        }
     }
 
     /// A strip of the last ticks. `wish` is asked for in the game as it was before them. Returns also what the player
@@ -286,6 +335,13 @@ mod recordings {
             hashes.push((host.session.tick, host.session.hash()));
         }
         let args = json!({"file": file});
+        assert!(host.effect_verb(&args).unwrap_err().cause.contains("recording is running"));
+        assert!(!file.exists());
+        let record = host.recall(300, |host, tape, ticks| tape.record_last(&host.session, ticks, || Ok(()))).unwrap();
+        let replay = record().unwrap();
+        let live = host.session.finish().unwrap();
+        assert_eq!((live.from.0, live.until.0), (0, 730));
+        assert_eq!(live.commands, replay.commands);
         let answer = host.effect_verb(&args).unwrap();
         assert_eq!((answer["from"].as_u64(), answer["until"].as_u64()), (Some(430), Some(730)));
         let read = || std::fs::read(&file).unwrap();
@@ -293,8 +349,6 @@ mod recordings {
         let replay = Replay::from_bytes(&bytes).unwrap();
         assert_eq!(replay.hashes, hashes[429..]);
         assert!(crate::recording::play::<Counter>(&replay).0.unwrap().is_none());
-        let live = host.session.finish().unwrap();
-        assert_eq!((live.from.0, live.until.0), (0, 730));
         assert_eq!(live.commands, replay.commands);
         assert_eq!((host.session.tick, host.session.hash()), hashes[729]);
         assert!(host.effect_verb(&args).is_err());

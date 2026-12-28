@@ -54,8 +54,8 @@ A game can lack any of them. `describe` with `about: commands` should return the
 - `restart` compares the last 5 s. `--effect` waits longer, `--no-effect` skips it. Only `record --again` accepts changes.
 - Nothing is written outside of `.x`, the build folder and files that somebody names, except what cargo and calls
   say, in the folder for temporary files, the line of `turns` and the kept builds below. Git ignores `.x`.
-- `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs it
-  refuses, because the recording would prove nothing any more.
+- `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs,
+  `try`, `restart` and `call effect` ask for `record stop` first to keep the recording intact.
 - `mcp` writes nothing but messages to stdout, and refuses an argument that a tool does not know. The protocol, with
   `initialize` (2024-11-05 to 2025-11-25) and without (2026-07-28), is written by hand: a library is async.
 - Few dependencies: the program does not contain the engine. So `src/compare.rs` reads recordings by itself, and

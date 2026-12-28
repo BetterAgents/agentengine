@@ -9,7 +9,7 @@ use agentengine_game::prelude::*;
 #[reflect(default)]
 struct Hop { height: i32 }
 #[derive(Clone, Reflect)]
-enum Command { Jump, Land, Break, Slow }
+enum Command { Jump, Land, Break, Slow, Stall }
 impl Game for Hop {
     const NAME: &str = "hop";
     type Command = Command;
@@ -22,6 +22,11 @@ impl Game for Hop {
                 Command::Jump => self.height += JUMP,
                 Command::Land => self.height = 0,
                 Command::Break if checking => panic!("broken spring"),
+                Command::Stall if !checking && std::path::Path::new("bad-start").is_file() => {
+                    std::fs::write("capturing", "").unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                    std::fs::remove_file("capturing").unwrap();
+                }
                 Command::Slow if checking => {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     self.height += 1;
@@ -33,6 +38,7 @@ impl Game for Hop {
 }
 fn main() {
     if std::path::Path::new("bad-start").is_file() && std::env::args().any(|arg| arg == "--state") {
+        std::thread::sleep(std::time::Duration::from_millis(400));
         eprintln!("cannot read the old state");
         std::process::exit(1);
     }
@@ -51,6 +57,30 @@ fn restart_checks_the_old_commands_without_accepting_any_recordings() {
     game.lock();
     game.write("src/main.rs", GAME);
     game.good(&["run", "--no-gpu", "--timeout", "600"]);
+    game.good(&["record", "start", "live.replay"]);
+    game.good(&["step", "2"]);
+    let old = game.games();
+    says(&game.bad(1, &["call", "effect", "file=live.replay"]), &["recording is running", "record stop"]);
+    assert!(!game.root.join("live.replay").exists());
+    says(&game.bad(1, &["restart"]), &["recording is running", "record stop"]);
+    assert_eq!(game.games(), old);
+    game.good(&["record", "stop"]);
+    let live = fs::read(game.root.join("live.replay")).unwrap();
+    assert!(!live.is_empty());
+    game.write("stale.replay.edited", "set height at tick 1");
+    says(&game.bad(1, &["call", "effect", "file=stale.replay"]), &["stale.replay.edited", "unused file"]);
+    assert!(!game.root.join("stale.replay").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", game.root.join("link.replay.edited")).unwrap();
+        says(&game.bad(1, &["call", "effect", "file=link.replay"]), &["link.replay.edited", "unused file"]);
+        assert!(!game.root.join("link.replay").exists());
+    }
+    game.good(&["do", "record start edited.replay; step; set height 2; step; record stop"]);
+    let edited = fs::read(game.root.join("edited.replay")).unwrap();
+    says(&game.bad(1, &["replay", "--effect", "edited.replay"]), &["set height at tick 3", "no command"]);
+    assert_eq!(fs::read(game.root.join("edited.replay")).unwrap(), edited);
+    game.good(&["run", "--no-gpu"]);
     says(&game.good(&["restart", "--effect"]), &["comparison skipped", "nothing has happened"]);
     let disabled = game.good(&["restart", "--no-effect", "step 300"]);
     assert!(!disabled.contains("comparison") && !disabled.contains("play the same"), "{disabled}");
@@ -87,19 +117,32 @@ fn restart_checks_the_old_commands_without_accepting_any_recordings() {
     game.good(&["do", "send break; step"]);
     says(&game.good(&["restart", "--effect", "state rise"]), &["comparison skipped", "broken spring", "rise = 1"]);
     game.good(&["do", "step 298; send slow; step; send jump; step"]);
-    let late = game.good(&["restart"]);
-    says(&late, &["comparison took too long", "agentengine replay --effect "]);
-    let retry = late.split_once("agentengine replay --effect ").unwrap().1.split('`').next().unwrap();
-    says(&game.good(&["replay", "--effect", retry]), &["first differs at tick", "rise: 7 -> 8"]);
+    let mut sub = Project::empty();
+    sub.root = game.root.join("src");
+    sub.builds = game.builds;
+    let late = sub.good(&["restart"]);
+    says(&late, &["comparison took too long", "agentengine -C ", " replay --effect "]);
+    let retry = late.split_once("`agentengine -C ").unwrap().1.split('`').next().unwrap();
+    let (root, file) = retry.split_once(" replay --effect ").unwrap();
+    let root = root.trim_matches('\'');
+    assert_eq!(Path::new(root), game.root);
+    says(&sub.good(&["-C", root, "replay", "--effect", file]), &["first differs at tick", "rise: 7 -> 8"]);
+    assert_eq!(fs::read(game.root.join("live.replay")).unwrap(), live);
     assert_eq!(fs::read(&brief).unwrap(), original);
     assert_eq!(game.root.join(".x/effect").read_dir().unwrap().count(), 1);
     assert_eq!(game.games().len(), 1);
 
-    // A failed launch must still be able to resume the old game.
+    // The old game hits a slow step while replaying. It still has to resume on launch failure.
     let old = game.games();
-    game.good(&["resume"]);
+    game.good(&["do", "send stall; step; resume"]);
     game.write("bad-start", "");
-    says(&game.bad(4, &["restart"]), &["cannot read the old state", "the old game goes on"]);
+    says(&game.bad(4, &["restart", "--effect"]), &["cannot read the old state", "the old game goes on"]);
     assert_eq!(game.games(), old);
     says(&game.good(&["list"]), &["runs"]);
+    let before = game.good(&["hash"]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_ne!(game.good(&["hash"]), before);
+    // It advanced even while the worker was still inside the slow step.
+    assert!(game.root.join("capturing").is_file());
+    assert_eq!(game.root.join(".x/effect").read_dir().unwrap().count(), 1);
 }
