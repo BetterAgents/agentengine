@@ -156,6 +156,7 @@ pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
 
 /// A build on save has the same cargo, arguments and diagnostics, but yields to another call or edit.
 pub fn run(context: &Context, args: &[&str], spare: Option<&dyn Fn() -> bool>) -> Result<Output> {
+    let active = turn::active(&context.folder)?;
     static COUNT: AtomicU32 = AtomicU32::new(0);
     // Not `cargo`: the first versions of this program delete such files while others still need them.
     const SAID: &str = "cargo-said";
@@ -224,7 +225,7 @@ pub fn run(context: &Context, args: &[&str], spare: Option<&dyn Fn() -> bool>) -
         }
         if context.left().is_zero() {
             // Somebody has to take its end while this process lives, as in `mcp`.
-            std::thread::spawn(move || (child.wait(), turn));
+            std::thread::spawn(move || (child.wait(), turn, active));
             let how =
                 progress(&read(&files[1])).map_or_else(String::new, |(done, all)| format!(" ({done} of {all} crates)"));
             return Err(Problem::new(

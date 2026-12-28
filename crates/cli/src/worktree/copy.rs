@@ -18,12 +18,33 @@ pub(super) struct Copied {
     pub seconds: f64,
 }
 
-struct Stage(PathBuf);
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+/// An archive copy can preserve read-only directories with files still inside.
+/// Only restore owner access to directories in our private stage, never to a link.
+fn discard(stage: &Path) -> io::Result<()> {
+    let result = fs::remove_dir_all(stage);
+    #[cfg(unix)]
+    if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut open = vec![stage.to_owned()];
+        while let Some(path) = open.pop() {
+            let data = fs::symlink_metadata(&path)?;
+            if !data.is_dir() {
+                continue;
+            }
+            let mode = data.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))?;
+            }
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    open.push(entry.path());
+                }
+            }
+        }
+        return fs::remove_dir_all(stage);
     }
+    result
 }
 
 /// `free` in turns gives GiB. The copy cap, like the size reported to the caller, is decimal GB.
@@ -51,7 +72,27 @@ fn weight(folder: &Path) -> io::Result<u64> {
     })
 }
 
-pub(super) fn builds(here: &Path, place: &Path, targets: &[PathBuf], units: &[&Unit]) -> io::Result<Copied> {
+pub(super) fn builds(
+    here: &Path,
+    place: &Path,
+    targets: &[PathBuf],
+    units: &[&Unit],
+    notes: &mut Vec<String>,
+) -> io::Result<Copied> {
+    let stage = place.join(format!(".agentengine-copy-{}", std::process::id()));
+    fs::create_dir(&stage)?;
+    let result = install(here, place, targets, units, &stage);
+    if let Err(error) = discard(&stage) {
+        let left = format!("could not remove the temporary copy at {}: {error}", stage.display());
+        if let Err(first) = result {
+            return Err(io::Error::other(format!("{first}. {left}")));
+        }
+        notes.push(left);
+    }
+    result
+}
+
+fn install(here: &Path, place: &Path, targets: &[PathBuf], units: &[&Unit], stage: &Path) -> io::Result<Copied> {
     let start = Instant::now();
     let empty = |path: &Path| match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -66,11 +107,8 @@ pub(super) fn builds(here: &Path, place: &Path, targets: &[PathBuf], units: &[&U
         }
         empty(&to)?;
     }
-    let folder = place.join(format!(".agentengine-copy-{}", std::process::id()));
-    fs::create_dir(&folder)?;
-    let stage = Stage(folder);
     let Some(first) = targets.first() else { return Err(io::Error::other("no matching package")) };
-    let mode = probe(&here.join(first), &stage.0)?;
+    let mode = probe(&here.join(first), stage)?;
     let sizes = each(units, |unit| weight(&here.join(&unit.folder)));
     let bytes = sizes.into_iter().try_fold(0_u64, |sum, size| {
         sum.checked_add(size?).ok_or_else(|| io::Error::other("the build size overflows"))
@@ -80,12 +118,12 @@ pub(super) fn builds(here: &Path, place: &Path, targets: &[PathBuf], units: &[&U
     }
     let root = here.to_string_lossy();
     let one = |unit: &&Unit| -> io::Result<()> {
-        let to = stage.0.join(&unit.folder);
+        let to = stage.join(&unit.folder);
         fs::create_dir_all(to.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         copy(&here.join(&unit.folder), &to, mode)?;
         for file in unit.lists(here) {
             let source = here.join(&file);
-            let dest = stage.0.join(&file);
+            let dest = stage.join(&file);
             if !fs::symlink_metadata(&dest)?.is_file() || real(&dest).as_deref() != Some(&dest) {
                 return Err(io::Error::other(format!("{} is not an ordinary file", file.display())));
             }
@@ -97,9 +135,9 @@ pub(super) fn builds(here: &Path, place: &Path, targets: &[PathBuf], units: &[&U
         Ok(())
     };
     each(units, one).into_iter().collect::<io::Result<()>>()?;
-    let targets: Vec<_> = targets.iter().filter(|target| stage.0.join(target).is_dir()).collect();
+    let targets: Vec<_> = targets.iter().filter(|target| stage.join(target).is_dir()).collect();
     for target in &targets {
-        fs::write(stage.0.join(target).join("CACHEDIR.TAG"), kept::TAG)?;
+        fs::write(stage.join(target).join("CACHEDIR.TAG"), kept::TAG)?;
     }
     if mode == Mode::Plain {
         // File system overhead or another build can take more space than the measured files.
@@ -107,10 +145,10 @@ pub(super) fn builds(here: &Path, place: &Path, targets: &[PathBuf], units: &[&U
     }
     for (i, target) in targets.iter().enumerate() {
         let to = place.join(target);
-        if let Err(error) = empty(&to).and_then(|()| fs::rename(stage.0.join(target), &to)) {
+        if let Err(error) = empty(&to).and_then(|()| fs::rename(stage.join(target), &to)) {
             // Only take back folders we just published. Never remove a preexisting target.
             for done in &targets[..i] {
-                fs::rename(place.join(done), stage.0.join(done))?;
+                fs::rename(place.join(done), stage.join(done))?;
             }
             return Err(error);
         }
@@ -167,6 +205,29 @@ fn copy(from: &Path, to: &Path, _: Mode) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_only_repairs_directories_inside_its_own_stage() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("copy");
+        let part = stage.join("unit/partial");
+        let other = root.path().join("keep");
+        fs::create_dir_all(&part).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(part.join("incomplete"), b"partial").unwrap();
+        fs::write(other.join("data"), b"unchanged").unwrap();
+        symlink(&other, part.join("link")).unwrap();
+        for folder in [&part, &other] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        discard(&stage).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(other.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        assert_eq!(fs::read(other.join("data")).unwrap(), b"unchanged");
+        fs::set_permissions(other, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     #[test]
     fn plain_copy_needs_room_for_the_whole_build_and_fifteen_gib_left() {

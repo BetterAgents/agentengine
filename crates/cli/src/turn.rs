@@ -65,6 +65,7 @@ fn options(words: &mut Vec<Word>) -> Result<(Kind, Option<Duration>, bool)> {
 pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     let first = |words: &[Word]| words.first().map(|word| word.text.clone()).unwrap_or_default();
     if first(&words) == TESTS {
+        let _active = active(&context.folder)?;
         let program = words.split_off(1);
         return tests(&program);
     }
@@ -93,6 +94,7 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     }
     // Others are told where it works.
     std::env::set_current_dir(&context.folder).map_err(|e| Problem::file(&context.folder, &e))?;
+    let _active = active(&context.folder)?;
     let mut command = command(&words);
     if Path::new(&program.text).file_stem().is_some_and(|name| name == "cargo") {
         caller::forget(&mut command);
@@ -234,6 +236,14 @@ fn signal(status: ExitStatus) -> i32 {
 #[cfg(not(unix))]
 fn signal(_: ExitStatus) -> i32 {
     0
+}
+
+/// Keep this even when the job runs without a ticket, or goes on after quiet.
+pub fn active(folder: &Path) -> Result<Vec<std::fs::File>> {
+    agentengine_turns::using(folder).map_err(|e| {
+        Problem::no(format!("cannot keep the worktree build in use: {e}"))
+            .fix("wait for cleanup to finish and check that the worktree can be locked")
+    })
 }
 
 /// A turn in the line, or `None` when there is no line, or this process runs in a turn already.

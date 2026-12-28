@@ -107,6 +107,7 @@ fn a_check_waiting_for_the_lock_does_not_hold_back_a_measurement() {
     let root = tempdir().unwrap();
     let repo = root.path().join("repo");
     git(root.path(), "init --quiet --initial-branch=main repo");
+    git(&repo, "commit --quiet --allow-empty -m first");
     git(&repo, "remote add origin ../absent");
     let line = Line::at(&root.path().join("line"), 4).unwrap();
     for full in [false, true] {
@@ -145,4 +146,47 @@ fn a_check_waiting_for_the_lock_does_not_hold_back_a_measurement() {
         assert!(line.jobs().is_empty());
         lock.try_lock().unwrap();
     }
+}
+
+#[test]
+fn a_switch_during_quiet_does_not_change_the_commit_being_checked() {
+    use agentengine_turns::Line;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let repo = root.path().join("repo");
+    git(root.path(), "init --quiet --initial-branch=main repo");
+    git(&repo, "remote add origin .");
+    let change = |what: &str| {
+        fs::write(repo.join("notes"), what).unwrap();
+        git(&repo, "add notes");
+        git(&repo, "commit --quiet -m change");
+    };
+    change("base");
+    git(&repo, "branch topic");
+    change("main");
+    git(&repo, "switch --quiet topic");
+    change("topic");
+    let line = Line::at(&root.path().join("line"), 4).unwrap();
+    let quiet = line.quiet("measure", Duration::from_secs(30), |_| false).unwrap().unwrap();
+    let mut check = Command::new(env!("CARGO_BIN_EXE_agentengine-gate"))
+        .current_dir(&repo)
+        .arg("check")
+        .env("AGENTENGINE_TURNS", line.folder())
+        .env_remove("AGENTENGINE_TURN")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(check.stderr.take().unwrap()).lines();
+    assert!(said.next().unwrap().unwrap().contains("measures"));
+    git(&repo, "switch --quiet main");
+    drop(quiet);
+    // The requested topic conflicts with main. Checking the new HEAD would report success.
+    let result = check.wait_with_output().unwrap();
+    let error = said.collect::<std::io::Result<Vec<_>>>().unwrap().join("\n");
+    assert_eq!(result.status.code(), Some(2), "{result:?}, {error}");
+    assert!(error.contains("both sides changed notes"), "{error}");
 }

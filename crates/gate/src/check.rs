@@ -42,13 +42,14 @@ impl Drop for Tree {
 pub fn run(full: bool) -> Result<i32> {
     let began = Instant::now();
     let here = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
+    // Capture the requested commit before the gate lock or a quiet measurement can delay us.
+    let head = git(&here, &["rev-parse", "HEAD"])?;
+    let _active = agentengine_turns::using(&here)?;
     let common = PathBuf::from(git(&here, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
     let tree = Tree::take(&common, full)?;
     git(&here, &["fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"])
         .map_err(|fault| fault.fix("a check needs `main` of `origin`"))?;
     let main = git(&here, &["rev-parse", MAIN])?;
-    // Once, because the one who asks may commit or change to another branch meanwhile.
-    let head = git(&here, &["rev-parse", "HEAD"])?;
     let passed = git(&here, &["rev-parse", "--verify", "--quiet", PASSED]).ok();
     if full && passed.as_ref() == Some(&main) {
         println!("{} has passed the full check already", short(&main));
@@ -361,5 +362,10 @@ fn git(folder: &Path, words: &[&str]) -> Result<String> {
         let cause = cause.trim_start_matches("fatal: ").to_owned();
         return Err(Fault::new(if cause.is_empty() { format!("git {} has failed", words[0]) } else { cause }));
     }
-    Ok(said(&out.stdout))
+    let mut text = String::from_utf8(out.stdout)
+        .map_err(|_| Fault::new("git returned non-UTF-8 text").fix("check the repository and its path names"))?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(text)
 }

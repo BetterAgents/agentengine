@@ -87,6 +87,29 @@ pub fn snapshot(here: &Path) -> io::Result<Option<Vec<Job>>> {
     configured().map(|folder| jobs::scan(&here.join(folder).join("jobs"), false)).transpose()
 }
 
+/// Keep a linked checkout's build in use for the lifetime of a command, independent of
+/// its line and of any reservation that might expire first. Every linked worktree has a
+/// regular `.git` file of its own. A command in a submodule can use the outer build too.
+pub fn using(folder: &Path) -> io::Result<Vec<fs::File>> {
+    let mut locks = Vec::new();
+    for parent in folder.canonicalize()?.ancestors() {
+        let marker = parent.join(".git");
+        match fs::symlink_metadata(&marker) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(data) if data.is_file() => {}
+            _ => continue,
+        }
+        let file = fs::File::open(marker)?;
+        file.try_lock_shared().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => io::Error::other("the worktree is being cleaned"),
+            fs::TryLockError::Error(error) => error,
+        })?;
+        locks.push(file);
+    }
+    Ok(locks)
+}
+
 impl Line {
     /// `None` when it is switched off, or when its folder cannot be used: that must not keep anybody from working.
     pub fn here() -> Option<Self> {

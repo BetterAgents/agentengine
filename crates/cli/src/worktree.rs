@@ -76,6 +76,7 @@ impl Warm {
 
 pub fn make(context: &mut Context, name: &str, branch: Option<String>) -> Result<()> {
     let here = top(&context.folder)?;
+    let _active = crate::turn::active(&here)?;
     let place = meant(context, &here, name);
     if place.exists() {
         let is_one = all(&here)?.iter().skip(1).any(|one| is_at(&one.place, &place));
@@ -301,7 +302,13 @@ fn are(count: &str) -> String {
 }
 /// The output of a command of git.
 fn git(folder: &Path, words: &[&str]) -> Result<String> {
-    Ok(String::from_utf8_lossy(&git_bytes(folder, words)?).trim_end().to_owned())
+    let mut text = String::from_utf8(git_bytes(folder, words)?)
+        .map_err(|_| Problem::no("git returned non-UTF-8 text").fix("check the repository and its path names"))?;
+    // Git terminates a path with one newline. Every preceding byte belongs to the name.
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(text)
 }
 
 fn git_bytes(folder: &Path, words: &[&str]) -> Result<Vec<u8>> {
@@ -485,10 +492,10 @@ fn warm(
     });
     let steps: Vec<_> = all.iter().zip(ready).collect();
     let reusable: Vec<_> = steps.iter().filter_map(|(unit, ready)| ready.then_some(*unit)).collect();
-    let copied = match copy::builds(here, place, &targets, &reusable) {
+    let copied = match copy::builds(here, place, &targets, &reusable, notes) {
         Ok(copied) => copied,
         Err(e) => {
-            notes.push(format!("nothing was copied, and the first build is long: {e}"));
+            notes.push(format!("nothing was copied into target, and the first build is long: {e}"));
             return Ok(None);
         }
     };

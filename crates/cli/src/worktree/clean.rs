@@ -38,6 +38,20 @@ fn idle(place: &Path, jobs: &[Job]) -> Result<()> {
     Ok(())
 }
 
+/// Pairs with agentengine_turns::using. Do this after Git has finished reading
+/// the marker, since an exclusive file lock on Windows can prevent even reads.
+fn exclusive(place: &Path) -> Result<File> {
+    let marker = place.join(".git");
+    if !checked(&marker)?.is_file() {
+        return Err(Problem::no("the linked worktree has changed").fix("check the worktree list"));
+    }
+    let lock = File::open(&marker).map_err(|e| Problem::file(&marker, &e))?;
+    lock.try_lock().map_err(|_| {
+        Problem::no("a job still uses this worktree or it cannot be locked").fix("let the job finish first")
+    })?;
+    Ok(lock)
+}
+
 /// The branch is an ancestor, or a single squash on the first-parent history has its *complete*
 /// change. Raw records include both blob IDs, both modes and the exact path. A matching subject,
 /// a patch ID or one of several commits is not proof.
@@ -82,6 +96,57 @@ fn same_disk(a: &Path, b: &Path) -> bool {
     a.components().next() == b.components().next()
 }
 
+/// A bind mount can expose unrelated files without changing the device number.
+/// The fifth field is the mount point. Decode its escapes without losing any path bytes.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn mounted(target: &Path, table: &[u8]) -> Option<bool> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut saw_root = false;
+    for line in table.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let mut field = line.split(|b| *b == b' ').nth(4)?;
+        let mut name = Vec::with_capacity(field.len());
+        while let Some((&byte, rest)) = field.split_first() {
+            field = rest;
+            if byte == b'\\' {
+                name.push(match field.get(..3)? {
+                    b"040" => b' ',
+                    b"011" => b'\t',
+                    b"012" => b'\n',
+                    b"134" => b'\\',
+                    _ => return None,
+                });
+                field = &field[3..];
+            } else {
+                name.push(byte);
+            }
+        }
+        let point = Path::new(OsStr::from_bytes(&name));
+        if !point.is_absolute() {
+            return None;
+        }
+        saw_root |= point == Path::new("/");
+        if point.starts_with(target) {
+            return Some(true);
+        }
+    }
+    saw_root.then_some(false)
+}
+
+#[cfg(target_os = "linux")]
+fn no_mounts(target: &Path) -> Result<()> {
+    match fs::read("/proc/self/mountinfo").ok().and_then(|table| mounted(target, &table)) {
+        Some(false) => Ok(()),
+        Some(true) => Err(Problem::no("a file system is mounted in the build folder").fix("choose another build")),
+        None => Err(Problem::no("cannot check the mount points of the build").fix("check access to the mount table")),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_mounts(_: &Path) -> Result<()> {
+    Ok(())
+}
+
 fn linked(data: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -115,7 +180,17 @@ fn same_build(before: &Metadata, after: &Metadata) -> bool {
     after.is_dir() && before.modified().is_ok_and(|time| after.modified().ok() == Some(time))
 }
 
+fn old(path: &Path, data: &Metadata, now: SystemTime) -> Result<()> {
+    let modified = data.modified().map_err(|e| Problem::file(path, &e))?;
+    if !now.duration_since(modified).is_ok_and(|age| age >= DAY) {
+        return Err(Problem::no(format!("{} changed in the last 24 hours", path.display()))
+            .fix("leave the build until it has been idle for a day"));
+    }
+    Ok(())
+}
+
 fn old_build(target: &Path) -> Result<Build> {
+    no_mounts(target)?;
     let now = SystemTime::now();
     let mut build = Build::default();
     let mut open = vec![target.to_owned()];
@@ -123,10 +198,7 @@ fn old_build(target: &Path) -> Result<Build> {
     while let Some(path) = open.pop() {
         let fail = |e| Problem::file(&path, &e);
         let data = checked(&path)?;
-        if !now.duration_since(data.modified().map_err(fail)?).is_ok_and(|age| age >= DAY) {
-            return Err(Problem::no(format!("{} changed in the last 24 hours", path.display()))
-                .fix("leave the build until it has been idle for a day"));
-        }
+        old(&path, &data, now)?;
         if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(Problem::no(format!("{} belongs to a repository", path.display())).fix("choose another build"));
         }
@@ -157,7 +229,7 @@ fn old_build(target: &Path) -> Result<Build> {
     Ok(build)
 }
 
-fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<Build> {
+fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<()> {
     let place = &one.place;
     let other = "choose another finished worktree";
     if here.starts_with(place)
@@ -177,7 +249,7 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<Bu
         return Err(Problem::no("this is not a local build folder in a linked worktree").fix(other));
     }
     idle(place, jobs)?;
-    let build = old_build(&target)?;
+    old(&target, &checked(&target)?, SystemTime::now())?;
     let branch = format!("refs/heads/{}", one.branch.as_deref().unwrap_or_default());
     if top(place)? != *place
         || common(place).is_none_or(|git| Some(git) != common(here))
@@ -206,11 +278,14 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<Bu
     if !git_bytes(place, &status)?.is_empty() {
         return Err(Problem::no("this worktree has changes that are not committed").fix("check `git status` there"));
     }
-    Ok(build)
+    Ok(())
 }
 
 /// Explicitly remove the build alone. Hold all existing Cargo locks through the removal.
 pub fn clean(context: &mut Context, name: &str) -> Result<()> {
+    if std::env::args_os().any(|arg| arg.to_str().is_none()) {
+        return Err(Problem::usage("cleanup needs an unambiguous UTF-8 path").fix("check the worktree name"));
+    }
     let here = top(&context.folder)?;
     let trees = all(&here)?;
     let main = &trees[0].place;
@@ -224,9 +299,9 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
             }
         }
         let before = checked(&target)?;
-        let build = finished(&here, main, one, &line(&context.folder)?)?;
-        // The walk and git history can take time. Verify that this still names the same
-        // checkout, branch, commit and build before touching it.
+        finished(&here, main, one, &line(&context.folder)?)?;
+        // Git history can take time. Verify that this still names the same checkout,
+        // branch and commit before taking the exclusive lock and inspecting the build.
         let now = all(&here)?;
         if now[0].place != *main
             || resolve(context, &here, main, &now[1..], name, true)? != one
@@ -235,7 +310,14 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         {
             return Err(Problem::no("the worktree or build changed during the check").fix("try again when it is idle"));
         }
+        let lock = exclusive(&one.place)?;
+        let mut build = old_build(&target)?;
+        build.locks.push(lock);
         idle(&one.place, &line(&context.folder)?)?;
+        no_mounts(&target)?;
+        if real(&one.place).as_ref() != Some(&one.place) || !same_build(&before, &checked(&target)?) {
+            return Err(Problem::no("the build moved during the check").fix("try again when it is idle"));
+        }
         Ok(build)
     };
     let build = inspect().map_err(|mut problem: Problem| {
@@ -272,7 +354,10 @@ pub fn room(folder: &Path) -> String {
             {
                 continue;
             }
-            if let Ok(build) = finished(&here, &trees[0].place, one, &jobs) {
+            if finished(&here, &trees[0].place, one, &jobs).is_ok()
+                && exclusive(&one.place).is_ok()
+                && let Ok(build) = old_build(&one.place.join("target"))
+            {
                 found.push((build.bytes, name));
             }
         }
@@ -290,4 +375,21 @@ pub fn room(folder: &Path) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("target of finished worktrees: {sizes}. Free it with `agentengine worktree --clean {first}`")
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn bind_mounts_inside_a_build_are_boundaries_even_on_the_same_device() {
+    let target = Path::new("/repo space/target");
+    let root = b"1 0 8:1 / / rw - ext4 disk rw\n";
+    let table = |at: &str| {
+        let bind = format!("2 1 8:1 /other {at} rw - ext4 disk rw\n");
+        [root.as_slice(), bind.as_bytes()].concat()
+    };
+    assert_eq!(mounted(target, root), Some(false));
+    assert_eq!(mounted(target, &table(r"/repo\040space/target-old")), Some(false));
+    assert_eq!(mounted(target, &table(r"/repo\040space/target")), Some(true));
+    assert_eq!(mounted(target, &table(r"/repo\040space/target/debug/linked")), Some(true));
+    assert_eq!(mounted(target, b""), None);
+    assert_eq!(mounted(target, &table(r"/bad\escape")), None);
 }

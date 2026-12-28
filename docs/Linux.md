@@ -67,8 +67,10 @@ skips the copy and says why. You can still build in the new worktree when there 
    Save any logs you need from its `target`. The size shown can include blocks shared with other copies.
 3. From another checkout, `agentengine worktree --clean NAME` removes only that worktree's `target`.
    The branch must be merged and the worktree clean, with no job there, no busy Cargo lock and no
-   build activity in the last 24 hours. A squash counts when the whole change matches a commit on
-   `main`. The tool checks local history and leaves the build alone if it cannot establish the merge.
+   build activity in the last 24 hours. A command keeps its worktree lock even if its quiet time
+   runs out or it uses another line. Cleanup refuses links and mount points, including bind mounts.
+   A squash counts when the whole change matches a commit on `main`. The tool checks local history
+   and leaves the build alone if it cannot establish the merge.
 4. If cleanup was refused, choose another finished build. Check `df` again before retrying the job.
 
 Keep individual object files with their build for backtraces. `--remove` deletes the whole worktree,

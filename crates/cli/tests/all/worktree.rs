@@ -30,6 +30,13 @@ fn command(folder: &Path, program: &str, words: &[&str]) -> Command {
     }
     command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("CARGO_TERM_COLOR", "never").env("CARGO_NET_OFFLINE", "true");
     command.env("AGENTENGINE_TURNS", folder.with_file_name("line"));
+    #[cfg(target_os = "linux")]
+    if program == env!("CARGO_BIN_EXE_agentengine") && words.first() == Some(&"worktree") {
+        let tools = folder.with_file_name("fixture-tools");
+        let path = std::env::var_os("PATH").unwrap();
+        let path = [tools].into_iter().chain(std::env::split_paths(&path));
+        command.env("PATH", std::env::join_paths(path).unwrap());
+    }
     command.current_dir(folder).args(words);
     command
 }
@@ -84,6 +91,15 @@ impl Repository {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let root = real(folder.path()).join("one");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The real free space on a small ext4 runner may be below the reserve.
+            // Only these disposable, tiny builds get a synthetic 40 GiB.
+            let tools = root.with_file_name("fixture-tools");
+            write(&tools, "df", "#!/bin/sh\nprintf 'header\\ndisk 50000000 1000 41943040 10%% /\\n'\n");
+            fs::set_permissions(tools.join("df"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         write(&root, "Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"parts/*\"]\n");
         write(&root, ".gitignore", "target\nCargo.lock\n");
         write(&root, "note.txt", "note");
@@ -529,6 +545,83 @@ fn clean_needs_a_readable_line_and_counts_resting_jobs_too() {
 }
 
 #[test]
+fn a_command_owns_its_checkout_even_on_another_line_or_after_quiet_expires() {
+    let one = Repository::new();
+    let root = &one.root;
+    write(root, ".gitignore", "target\nCargo.lock\n.x\n");
+    commit(root);
+    let two = finished(root, "two");
+    let shared = root.with_file_name("line");
+    for setting in [Path::new(".x/line"), Path::new("off"), &shared] {
+        let quiet = setting == shared.as_path();
+        let mut words = vec!["turn"];
+        if quiet {
+            words.extend(["--quiet", "--for", "1ms"]);
+        }
+        words.extend(["--", "sh", "-c", "echo ready; read value || true"]);
+        let mut job = command(&two.join("parts/low"), env!("CARGO_BIN_EXE_agentengine"), &words)
+            .env_remove("AGENTENGINE_TURN")
+            .env("AGENTENGINE_TURNS", setting)
+            .env("AGENTENGINE_FREE_GB", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = BufReader::new(job.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+        assert_eq!(ready, "ready");
+        if quiet {
+            let line = agentengine_turns::Line::at(&shared, 4).unwrap();
+            crate::helper::wait_until("quiet has released its ticket", || line.jobs().is_empty());
+        }
+        says(&refused(root, CLEAN), &["kept", "still uses this worktree"]);
+        assert!(two.join("target/debug/deps/code.o").is_file());
+        drop(job.stdin.take());
+        assert!(job.wait().unwrap().success());
+    }
+    // A new job cannot slip in after the cleaner has its exclusive lock.
+    let marker = fs::File::open(two.join(".git")).unwrap();
+    marker.lock().unwrap();
+    let out = command(&two, env!("CARGO_BIN_EXE_agentengine"), &["turn", "--", "echo", "started"])
+        .env("AGENTENGINE_TURNS", "off")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    says(&String::from_utf8(out.stderr).unwrap(), &["worktree is being cleaned"]);
+    drop(marker);
+    says(&tool(root, CLEAN), &["removed", "target"]);
+}
+
+#[test]
+fn a_trailing_space_in_the_callers_repository_cannot_select_its_sibling() {
+    let one = Repository::new();
+    let root = &one.root;
+    let two = finished(root, "two");
+    let other = root.with_file_name("one ");
+    write(&other, "note", "other repository");
+    good(&other, "git", &["init", "-q", "-b", "main"]);
+    commit(&other);
+    says(&refused(&other, CLEAN), &["no worktree"]);
+    assert!(two.join("target/debug/deps/code.o").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_utf8_git_path_is_never_resolved_by_replacing_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+    let one = Repository::new();
+    let root = one.root.with_file_name("one\u{fffd}");
+    fs::rename(&one.root, &root).unwrap();
+    let two = finished(&root, "two");
+    let other = root.with_file_name(std::ffi::OsString::from_vec(b"one\xff".to_vec()));
+    fs::create_dir(&other).unwrap();
+    good(&other, "git", &["init", "-q", "-b", "main"]);
+    good(&other, "git", &["commit", "-q", "--allow-empty", "-m", "other"]);
+    says(&refused(&other, CLEAN), &["non-UTF-8"]);
+    assert!(two.join("target/debug/deps/code.o").is_file());
+}
+
+#[test]
 fn clean_checks_untracked_files_in_an_ignored_submodule() {
     let one = Repository::new();
     let inner = Repository::new();
@@ -686,6 +779,8 @@ if [ "$2" = --reflink=always ]; then
     else
         echo unit >> "$CALLS"
         mkdir -p "$5/partial"
+        echo incomplete > "$5/partial/output"
+        chmod 0555 "$5/partial"
         echo 'cp: first line: No space left on device' >&2
     fi
     exit 1
