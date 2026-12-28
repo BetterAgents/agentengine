@@ -11,6 +11,9 @@ use std::{
 };
 
 const RATE: u32 = 48000;
+// Give the top octave room above and below its 8 kHz centre, even if the
+// first device cannot reproduce it. A later device may have a higher rate.
+const SCENE_MIN_RATE: u32 = 32000;
 const SECONDS: usize = 6;
 const TAPS: usize = 24;
 
@@ -106,6 +109,8 @@ pub struct Bounce {
 /// An immutable stereo response. Clones share its spectra. Convolution adds
 /// one block of delay (512 response frames). Early taps keep their own delays.
 /// When the device rate differs, conversion adds 16 frames at the lower rate.
+/// Once active, the converter stays on for this play so a device change
+/// preserves sound already on its way through the filters.
 #[derive(Clone)]
 pub struct Response {
     pub(super) parts: Arc<convolve::Parts>,
@@ -168,13 +173,13 @@ fn check_scene(energy: &Energy, early: &[Bounce], rate: u32, seconds: f32) -> Re
     if energy.from.map(|v| i32::from(v).pow(2)).iter().sum::<i32>() > 128 * 128 {
         return Err(Fault::new(format!("invalid echo direction {:?}", energy.from)).fix("use a length of at most 127"));
     }
-    Ok(rate)
+    Ok(rate.max(SCENE_MIN_RATE))
 }
 
 impl Response {
     /// Prepare a response from an energy table and early reflections, up to six seconds.
-    /// Supply a rate from 8 to 192 kHz. The mixer processes the response at
-    /// up to 48 kHz and converts it to the current device rate.
+    /// Supply a rate from 8 to 192 kHz. Synthesis uses 32 to 48 kHz so all
+    /// four bands survive. The mixer converts to the current device rate.
     /// Use [`Self::prepare`] when preparing a room during play.
     pub fn from_energy(energy: &Energy, early: &[Bounce], rate: u32, seconds: f32) -> Result<Self> {
         let rate = check_scene(energy, early, rate, seconds)?;
@@ -322,9 +327,9 @@ fn noise(rate: u32) -> Arc<Noise> {
     noise
 }
 
-/// Five cycles of the lowest tone per window. Give each carrier its expected
-/// energy, and make the directions orthogonal so turning does not change the
-/// level of a diffuse reflection. All of this work is done once per rate.
+/// Make directions orthogonal in each 10 ms bin, since the next bin can
+/// have a different set of gains. For the stereo tail use a longer window
+/// of five cycles of the lowest tone. Keep filter state across all windows.
 fn carriers<const C: usize>(
     white: &mut impl FnMut() -> f32,
     [a, b, g]: [f32; 3],
@@ -333,7 +338,12 @@ fn carriers<const C: usize>(
 ) -> Vec<[f32; C]> {
     let mut noise = vec![[0.; C]; count];
     let (mut x1, mut x2, mut y1, mut y2) = ([0.; C], [0.; C], [0.; C], [0.; C]);
-    for window in noise.chunks_mut(rate.div_ceil(25)) {
+    let per_second = if C == 4 { 100 } else { 25 };
+    let mut start = 0;
+    for i in 1..=(count * per_second).div_ceil(rate) {
+        let end = count.min(i * rate / per_second);
+        let window = &mut noise[start..end];
+        start = end;
         for sample in &mut *window {
             let x = std::array::from_fn(|_| white());
             let y = std::array::from_fn(|i| g * (x[i] - x2[i]) + a * y1[i] + b * y2[i]);
@@ -370,7 +380,7 @@ impl Noise {
         let bands = BANDS.map(|hz| {
             // A band pass around the specified centre. The two ears get
             // independent samples. Amplitudes refer to 10 ms of reflected sound.
-            let turn = std::f32::consts::TAU * (hz / rate as f32).min(0.45);
+            let turn = std::f32::consts::TAU * (hz / rate as f32);
             let (s, c) = real::sincosf(turn);
             let alpha = s * 0.5;
             let coeff = [2. * c, alpha - 1., alpha].map(|x| x / (1. + alpha));
@@ -496,20 +506,45 @@ mod tests {
     #[test]
     fn the_same_table_has_the_same_bits_and_each_band_falls_in_two_seconds() {
         let table = decay([2.; 4]);
-        for rate in [48000, 44100, 96000] {
-            let response = Response::from_energy(&table, &[], rate, 3.).unwrap();
+        for source in [48000, 44100, 96000, 32000, 16000, 8000] {
+            let response = Response::from_energy(&table, &[], source, 3.).unwrap();
+            // A low-rate device cannot play all four bands. Listen to the
+            // same prepared response on a device that can, too.
+            let rate = if source < SCENE_MIN_RATE { RATE } else { source };
             let out = click(&response, rate, 3 * rate as usize + 2048, 512);
-            if rate == RATE {
+            if source == RATE {
                 let again = Response::from_energy(&table, &[], rate, 3.).unwrap();
                 assert_eq!(response, again);
                 assert_eq!(out, click(&again, rate, out.len(), 1));
             }
             let found = BANDS.map(|hz| falls_in(&band(&out, rate, hz), rate));
-            eprintln!("at {rate} Hz, seconds for 60 dB at {BANDS:?} Hz: {found:.4?}");
+            eprintln!("prepared for {source} Hz, played at {rate} Hz, seconds for 60 dB at {BANDS:?} Hz: {found:.4?}");
             assert!(found.iter().all(|&t| (t - 2.).abs() <= 0.1));
             let late = &out[rate as usize / 5 + 2048..];
             let both: f64 = late.iter().map(|f| f64::from(f[0]) * f64::from(f[1])).sum();
             assert!(2. * both.abs() / energy(late) < 0.1);
+            if source < SCENE_MIN_RATE {
+                let out = click(&response, source, 3 * source as usize + 1024, 121);
+                let audible = [BANDS[0], BANDS[1], BANDS[2]];
+                let found = audible.map(|hz| falls_in(&band(&out, source, hz), source));
+                eprintln!("played at {source} Hz, seconds for 60 dB at {audible:?} Hz: {found:.4?}");
+                assert!(found.iter().all(|&t| (t - 2.).abs() <= 0.1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_device_rate_does_not_move_the_top_band_down() {
+        let mut table = SILENT;
+        table.late[3].fill(200);
+        let reference = Response::from_energy(&table, &[], 32000, 1.).unwrap();
+        for rate in [8000, 16000] {
+            let response = Response::from_energy(&table, &[], rate, 1.).unwrap();
+            assert_eq!(response, reference);
+            let out = click(&response, 48000, 48000, 479);
+            let high = energy(&band(&out, 48000, 8000.));
+            let middle = energy(&band(&out, 48000, 3600.));
+            assert!(high > 2. * middle, "at {rate} Hz, high {high} middle {middle}");
         }
     }
 
@@ -541,20 +576,30 @@ mod tests {
 
     #[test]
     fn turning_does_not_change_the_power_of_a_diffuse_band() {
-        let mut table = SILENT;
-        table.early[0] = [[216; 4]; 20];
-        let place = Place::Response(Response::from_energy(&table, &[], RATE, 0.2).unwrap());
-        let mut input = [0.; 10240];
-        input[0] = 1.;
-        let powers = [0., 0.4, 1.1, 2.2, 3.7].map(|angle| {
-            let mut unit = Unit::new(&place, RATE);
-            let basis = Basis::from_axis_angle(Vec3::UP, angle);
-            unit.listen(Listener { basis, ..Default::default() }, RATE);
-            let mut out = [[0.; 2]; 10240];
-            unit.process(&input, &mut out);
-            energy(&out)
-        });
-        assert!(powers[0] > 0. && powers.iter().all(|p| (p / powers[0] - 1.).abs() < 1e-4), "{powers:?}");
+        fn check(table: &Energy, rate: u32) {
+            let place = Place::Response(Response::from_energy(table, &[], rate, 0.2).unwrap());
+            let mut input = [0.; 10240];
+            input[0] = 1.;
+            let powers = [0., 0.4, 1.1, 2.2, 3.7].map(|angle| {
+                let mut unit = Unit::new(&place, rate);
+                let basis = Basis::from_axis_angle(Vec3::UP, angle);
+                unit.listen(Listener { basis, ..Default::default() }, rate);
+                let mut out = [[0.; 2]; 10240];
+                unit.process(&input, &mut out);
+                energy(&out)
+            });
+            assert!(powers[0] > 0. && powers.iter().all(|p| (p / powers[0] - 1.).abs() < 1e-4), "{powers:?}");
+        }
+        let mut diffuse = SILENT;
+        diffuse.early[0] = [[216; 4]; 20];
+        check(&diffuse, RATE);
+        // A single 125 Hz bin with equal opposing directions. Include a
+        // rate where 10 ms is a fractional number of frames.
+        let mut single = SILENT;
+        single.early[0][17] = [216, 0, 216, 0];
+        for rate in [48000, 44117] {
+            check(&single, rate);
+        }
     }
 
     #[test]
@@ -693,7 +738,7 @@ mod tests {
     fn response_cost() {
         use std::{hint::black_box, time::Instant};
 
-        fn report(what: &str, mut us: Vec<f64>) {
+        fn report(what: &str, mut us: Vec<f64>) -> f64 {
             us.sort_by(f64::total_cmp);
             let n = us.len();
             let median = us[n / 2];
@@ -704,6 +749,26 @@ mod tests {
                 us[n * 99 / 100],
                 max / median
             );
+            median
+        }
+
+        fn report_blocks(what: &str, costs: Vec<f64>) {
+            // Warm-up ended on a whole eight-block cycle. Keep the raw peak
+            // and its position as well as the distribution at each phase.
+            let worst = costs.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0;
+            let phases: [[f64; 3]; 8] = std::array::from_fn(|i| {
+                let mut us: Vec<_> = costs.iter().skip(i).step_by(8).copied().collect();
+                us.sort_by(f64::total_cmp);
+                let n = us.len();
+                [us[n / 2], us[n * 99 / 100], us[n - 1]]
+            });
+            let median = report(what, costs);
+            let typical = phases.map(|p| p[0]);
+            let highest = typical.into_iter().fold(0., f64::max);
+            eprintln!("phase costs in us (0 forward, 1–5 sums, 6 left, 7 right)");
+            eprintln!("medians {typical:.2?}, highest {:.2}x block median", highest / median);
+            eprintln!("p99     {:.2?}", phases.map(|p| p[1]));
+            eprintln!("maxima  {:.2?}, raw peak at block {worst}, phase {}", phases.map(|p| p[2]), worst % 8);
         }
 
         let input: [f32; 512] = std::array::from_fn(|i| ((i * 71 % 257) as f32 - 128.) / 512.);
@@ -768,13 +833,7 @@ mod tests {
                     black_box(&output);
                     costs.push(start.elapsed().as_secs_f64() * 1e6);
                 }
-                let phases: [f64; 8] = std::array::from_fn(|i| {
-                    let mut us: Vec<_> = costs.iter().skip(i).step_by(8).copied().collect();
-                    us.sort_by(f64::total_cmp);
-                    us[us.len() / 2]
-                });
-                report(&format!("{seconds} s, {name}, 512 frames"), costs);
-                eprintln!("phase medians in us (forward, five sums, left, right) {phases:.2?}");
+                report_blocks(&format!("{seconds} s, {name}, 512 frames"), costs);
             }
         }
     }

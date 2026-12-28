@@ -499,12 +499,12 @@ impl Engine {
     }
 }
 
-// Band-limited conversion only when the device and the prepared response differ.
-// Eight zero crossings on either side, widened when reducing the sample rate.
-// The largest supported ratio (192 kHz to 8 kHz) needs 385 samples of history.
+// Eight zero crossings on either side, widened at lower device rates. Both
+// rings are on the response clock. At most 48/8 = 6 response samples per
+// device frame, plus one fractional frame and 2 * 8 * 6 filter samples.
 const RADIUS: f32 = 8.;
 const PHASES: f32 = 2048.;
-const HISTORY: usize = 512;
+const HISTORY: usize = 128;
 type Window = &'static [f32];
 
 fn window() -> Window {
@@ -523,17 +523,22 @@ fn window() -> Window {
 }
 
 #[inline]
-fn interpolate<const C: usize>(window: Window, scale: f32, at: f32, source: impl Fn(i32) -> [f32; C]) -> [f32; C] {
+fn weights(window: Window, scale: f32, at: f32, mut use_weight: impl FnMut(i32, f32)) {
     let radius = RADIUS / scale;
-    let mut sum = [0.; C];
     for i in (at - radius).ceil() as i32..=(at + radius).floor() as i32 {
         let phase = ((at - i as f32).abs() * scale * PHASES).round() as usize;
-        let weight = window[phase.min(window.len() - 1)];
-        let sample = source(i);
-        for channel in 0..C {
-            sum[channel] += sample[channel] * weight;
-        }
+        use_weight(i, window[phase.min(window.len() - 1)]);
     }
+}
+
+#[inline]
+fn interpolate(window: Window, scale: f32, at: f32, source: impl Fn(i32) -> Frame) -> Frame {
+    let mut sum = [0.; 2];
+    weights(window, scale, at, |i, weight| {
+        let sample = source(i);
+        sum[0] += sample[0] * weight;
+        sum[1] += sample[1] * weight;
+    });
     sum.map(|x| x * scale)
 }
 
@@ -553,32 +558,14 @@ pub(super) fn downsample(samples: &[Frame], rate: u32, peak: f32) -> Vec<Frame> 
         .collect()
 }
 
-struct History<const C: usize> {
-    samples: Box<[[f32; C]]>,
-    at: usize,
-}
-
-impl<const C: usize> History<C> {
-    fn new() -> Self {
-        Self { samples: vec![[0.; C]; HISTORY].into(), at: 0 }
-    }
-
-    fn push(&mut self, sample: [f32; C]) {
-        self.at = (self.at + 1) % HISTORY;
-        self.samples[self.at] = sample;
-    }
-
-    fn read(&self, window: Window, scale: f32, ago: f32) -> [f32; C] {
-        interpolate(window, scale, RADIUS / scale + ago, |i| self.samples[self.at.wrapping_sub(i as usize) % HISTORY])
-    }
-}
-
 pub(crate) struct Convolver {
     engine: Engine,
     device: u32,
     phase: u32,
-    input: History<1>,
-    output: History<2>,
+    delay: f32,
+    at: usize,
+    pending: Box<[f32; HISTORY]>,
+    output: Box<[Frame; HISTORY]>,
     window: Window,
 }
 
@@ -586,10 +573,12 @@ impl Convolver {
     pub fn new(response: &Response, rate: u32) -> Self {
         let mut this = Self {
             engine: Engine::new(response),
-            device: 0,
+            device: response.rate,
             phase: 0,
-            input: History::new(),
-            output: History::new(),
+            delay: 0.,
+            at: 0,
+            pending: Box::new([0.; HISTORY]),
+            output: Box::new([[0.; 2]; HISTORY]),
             window: window(),
         };
         this.listen(Listener::default(), rate);
@@ -600,18 +589,17 @@ impl Convolver {
         self.engine.turn(listener.basis.x());
         let device = rate.clamp(8000, 192000);
         if self.device != device {
-            // History belongs to the previous pair of clocks. The convolution
-            // itself stays at the response rate and keeps its full tail.
-            self.input.samples.fill([0.]);
-            self.output.samples.fill([0.; 2]);
-            self.phase = 0;
+            // Only the denominator of the fractional response frame changes.
+            self.phase = (u64::from(self.phase) * u64::from(device) / u64::from(self.device)) as u32;
             self.device = device;
         }
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut [Frame]) {
         let rate = self.engine.response.rate;
-        if rate == self.device {
+        // Once conversion has started, even a switch back to the native rate
+        // must play the samples still in flight on both sides of the FFT.
+        if rate == self.device && self.delay == 0. {
             for (&x, y) in input.iter().zip(out.iter_mut()) {
                 *y = self.engine.sample(clean(x));
             }
@@ -619,19 +607,38 @@ impl Convolver {
             return;
         }
         // An integer remainder keeps the two clocks together across any split.
-        let up = (rate as f32 / self.device as f32).min(1.);
-        let down = (self.device as f32 / rate as f32).min(1.);
+        let step = rate as f32 / self.device as f32;
+        let bandwidth = (self.device as f32 / rate as f32).min(1.);
+        let radius = RADIUS / bandwidth;
         for (&x, y) in input.iter().zip(out) {
-            self.input.push([clean(x)]);
+            // Move the centre gradually after a change of bandwidth. An
+            // instant change could skip or replay a whole stretch of sound.
+            if self.delay == 0. {
+                self.delay = radius;
+            }
+            self.delay += (radius - self.delay).clamp(-step / 64., step / 64.);
             self.phase += rate;
+            // Deposit this input's contributions now, at the rate at which
+            // it arrived. They survive even a switch before the next tick.
+            let centre = self.delay + self.phase as f32 / self.device as f32;
+            let value = clean(x) * step.min(1.);
+            weights(self.window, bandwidth, centre, |i, w| {
+                if i > 0 {
+                    self.pending[(self.at + i as usize) % HISTORY] += w * value;
+                }
+            });
             while self.phase >= self.device {
                 self.phase -= self.device;
-                let [sample] = self.input.read(self.window, up, self.phase as f32 / rate as f32);
+                self.at = (self.at + 1) % HISTORY;
+                let sample = std::mem::take(&mut self.pending[self.at]);
                 let mut wet = self.engine.sample(sample);
                 self.engine.early.apply(&[sample], std::slice::from_mut(&mut wet));
-                self.output.push(wet);
+                self.output[self.at] = wet;
             }
-            *y = self.output.read(self.window, down, -(self.phase as f32) / self.device as f32);
+            let ago = self.delay - self.phase as f32 / self.device as f32;
+            *y = interpolate(self.window, bandwidth, ago, |i| {
+                if i < 0 { [0.; 2] } else { self.output[self.at.wrapping_sub(i as usize) % HISTORY] }
+            });
         }
     }
 }
@@ -681,6 +688,37 @@ mod tests {
         let db = 10. * (error / energy(&out)).log10();
         eprintln!("continuous stereo error against direct convolution {db:.1} dB");
         assert!(db < -100.);
+    }
+
+    #[test]
+    fn each_tail_phase_does_only_its_share_even_at_ring_wrap() {
+        for seconds in [2, 6] {
+            let frames = seconds * 48000 - HEAD;
+            let mut ir = vec![[0.; 2]; frames + HEAD];
+            for part in ir[HEAD..].chunks_mut(LONG) {
+                part[0] = [1.; 2];
+            }
+            let parts = Parts::new(&ir, 48000);
+            let mut tail = Tail::new(frames);
+            let count = tail.level.history.len();
+            // Each unit of DC in the running total counts exactly one
+            // partition. The first push wraps newest from zero to the end.
+            for x in &mut tail.level.history {
+                x.re[0] = 1.;
+            }
+            tail.gather[0] = 1.;
+            let mut wet = [vec![0.; BLOCK], vec![0.; BLOCK]];
+            for phase in 0..8 {
+                tail.advance(&parts, false, &[0.; BLOCK], &mut wet);
+                assert_eq!(tail.level.newest, count - 1);
+                let expected = phase.min(5) * count / 5;
+                for ear in 0..2 {
+                    let summed = tail.level.sum[ear].re[0] * (2 * LONG) as f32;
+                    assert_eq!(summed, expected as f32, "{seconds} s, phase {phase}");
+                    assert_eq!(tail.next[ear][0] != 0., phase >= 6 + ear);
+                }
+            }
+        }
     }
 
     #[test]
@@ -737,6 +775,43 @@ mod tests {
         let at = out.iter().position(|y| y[1].abs() > 0.2).unwrap();
         assert!(at.abs_diff(2 * (7200 + BLOCK) + 16) <= 2, "arrival at {at}");
         assert!(out.iter().all(|y| y[0].abs() < 1e-5 && y[1].is_finite()));
+    }
+
+    #[test]
+    fn a_rate_switch_keeps_an_impulse_in_either_conversion_ring() {
+        let response = Response::from_samples(&[[1., 0.]], 48000).unwrap();
+        let mut input = [0.; 2 * (BLOCK + 48)];
+        input[0] = 1.;
+        let reference = render(&response, &input, 96000, 127);
+        // First, switch after just one device frame, before the input has
+        // reached the FFT. Then switch with the answer in the output filter.
+        for at in [1, 2 * (BLOCK + 9)] {
+            let mut unit = Convolver::new(&response, 96000);
+            let mut before = vec![[0.; 2]; at];
+            unit.process(&input[..at], &mut before);
+            assert_eq!(before, reference[..at]);
+            unit.listen(Listener::default(), 48000);
+            let mut after = vec![[0.; 2]; (input.len() - at) / 2];
+            unit.process(&input[at..at + after.len()], &mut after);
+            // The clocks line up on every other sample of the unbroken run.
+            assert!(after.iter().any(|y| y[0] > 0.1), "lost impulse at {at}");
+            assert!(after.iter().eq(reference[at + 1..].iter().step_by(2)), "misaligned at {at}");
+        }
+    }
+
+    #[test]
+    fn narrowing_the_converter_delay_does_not_skip_the_answer() {
+        let response = Response::from_samples(&[[1., 0.]], 48000).unwrap();
+        let mut unit = Convolver::new(&response, 8000);
+        // At six internal samples per device frame the output filter holds
+        // 48 samples of delay. The peak is already in it when the rate rises.
+        let mut input = [0.; 96];
+        input[0] = 1.;
+        unit.process(&input, &mut [[0.; 2]; 96]);
+        unit.listen(Listener::default(), 48000);
+        let mut after = [[0.; 2]; 128];
+        unit.process(&[0.; 128], &mut after);
+        assert!(after.iter().any(|frame| frame[0] > 0.4));
     }
 
     #[test]
@@ -813,8 +888,8 @@ mod tests {
                 + ir.directions.iter().map(|d| size_of_val(&*d.parts)).sum::<usize>()
                 + size_of_val(&*response.early);
             let local = size_of_val(&conv)
-                + size_of_val(&*conv.input.samples)
-                + size_of_val(&*conv.output.samples)
+                + size_of_val(&*conv.pending)
+                + size_of_val(&*conv.output)
                 + size_of_val(&*e.early.taps)
                 + size_of_val(&*e.early.ring)
                 + size_of_val(&*e.directions)
