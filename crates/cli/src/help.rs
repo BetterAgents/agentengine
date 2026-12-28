@@ -130,8 +130,10 @@ run [SCRIPT] [OPTIONS]
   The first build of a game compiles the engine. A call says after 12 s how far it is and ends with exit code 6.
   All of it goes on, script too, and `agentengine wait` brings the answer. So does any call that takes longer than
   its --timeout (100 s). After an edit there is nothing to wait for: the same call brings the answer.
+  While the game runs, saving source files starts a quiet build after 200 ms. AGENTENGINE_EAGER=off disables it.
+  The next build with the same options gets its result, including compiler errors, if the files still match.
   The output of the game is in .x/log, and `log` shows its end.
-  On macOS, unchanged builds start from the same copy in .x/bin to skip another check by the system."),
+  On macOS, builds start from a kept copy in .x/bin. A build on save runs a standard game once with --help."),
     ("restart", "\
 restart [SCRIPT]
   For a change in the code without losing the situation: builds, saves the state of the running game,

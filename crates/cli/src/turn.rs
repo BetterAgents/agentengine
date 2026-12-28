@@ -48,10 +48,11 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
         caller::forget(&mut command);
     }
     let line = words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ");
-    if kind != Kind::Spare {
-        ahead::end(&context.folder);
-    }
     let turn = take(&line, kind);
+    let front = (kind != Kind::Spare).then(|| ahead::end(&context.folder)).flatten();
+    if let Some(front) = &front {
+        front.cancel();
+    }
     if let Some(turn) = &turn {
         equip(turn, &mut command);
     }

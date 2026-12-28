@@ -266,12 +266,11 @@ impl Site {
     fn of(folder: &Path, root: &Path, words: &[&str]) -> Option<Self> {
         // The game itself or its workspace names the engine.
         let game = folder.ancestors().find(|folder| folder.join("Cargo.toml").is_file())?;
-        let (place, from) = [game, root].into_iter().find_map(|place| Some((place, engine(&manifest(place)?)?)))?;
+        let (place, from) = dependency(game, root)?;
         let text = |key: &str| from.get(key).and_then(toml::Value::as_str);
         let engine = match (text("path"), text("git")) {
             (Some(path), _) => {
-                // `crates/game` below the engine.
-                let folder = real(&place.join(path))?.ancestors().nth(2)?.to_owned();
+                let folder = local(place, path)?;
                 if folder == root {
                     // The games in the repository of the engine share a folder already.
                     return None;
@@ -307,6 +306,21 @@ impl Site {
 
 fn manifest(folder: &Path) -> Option<toml::Table> {
     fs::read_to_string(folder.join("Cargo.toml")).ok()?.parse().ok()
+}
+/// The folder to watch when the engine is next to the game or a submodule of it.
+pub fn local_engine(game: &Path) -> Option<PathBuf> {
+    let root = root(game)?;
+    let (place, from) = dependency(game, &root)?;
+    local(place, from.get("path")?.as_str()?)
+}
+
+fn local(place: &Path, path: &str) -> Option<PathBuf> {
+    // `crates/game` below the engine.
+    Some(real(&place.join(path))?.ancestors().nth(2)?.to_owned())
+}
+
+fn dependency<'a>(game: &'a Path, root: &'a Path) -> Option<(&'a Path, toml::Value)> {
+    [game, root].into_iter().find_map(|place| Some((place, engine(&manifest(place)?)?)))
 }
 /// The dependency on the engine that says where it is.
 fn engine(manifest: &toml::Table) -> Option<toml::Value> {

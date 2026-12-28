@@ -82,12 +82,12 @@ Apple M5 Pro, release, against `tests/ball`, whole processes from outside; start
 | build of this program from nothing; first game on a computer, from `new` to a picture | 7.7 s, 51 to 99 s |
 | the next ones, with the engine in a folder, from Git or as a submodule | 3.1 to 8.8 s |
 
-The last two are ranges, with 8 jobs beside other builds (load 8 to 38 on 18 cores). `src/kept.rs` copies what the first
-game has compiled to `~/Library/Caches/agentengine` (`%LOCALAPPDATA%`, `~/.cache`), and the next one begins with it,
-also when somebody types `cargo run`. `doctor` tells its size and place, `AGENTENGINE_CACHE` changes that. Every new
-game has the physics of both kinds, so one build fits all. After the first `run` of a new game `src/ahead.rs` builds
-what the first `check` and `test` need, with what no other build wants. Every later one ends it. `worktree` copies all
-of `target`, 16 GB in 3 s for this repository, so far as cargo judges it there as it would here: `src/worktree.rs`.
+The last two are ranges with 8 jobs beside other builds (load 8 to 38 on 18 cores). `src/kept.rs` copies builds
+to `~/Library/Caches/agentengine` (`%LOCALAPPDATA%`, `~/.cache`). `doctor` shows the size, `AGENTENGINE_CACHE` sets
+the folder. All starts use both kinds of physics so the same build fits. After a new game's first `run`, `ahead.rs`
+prepares `check` and `test`. While a game runs, `eager.rs` builds 200 ms after a source edit with spare processors.
+The next matching build uses the result if the files still match. `AGENTENGINE_EAGER=off` disables building on save.
+`worktree` copies all of `target` that cargo can still use, 16 GB in 3 s for this repository. See `src/worktree.rs`.
 
 ## Limits and tests
 

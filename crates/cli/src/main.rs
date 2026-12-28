@@ -14,6 +14,7 @@ mod compile;
 mod critic;
 mod digest;
 mod doctor;
+mod eager;
 mod engine;
 mod film;
 mod first;
@@ -71,7 +72,12 @@ const COMMANDS: &[&str] = &[
 fn main() -> ExitCode {
     process::keep_pipes();
     let mut own = std::env::args_os().skip(1);
-    if own.next().is_some_and(|word| word == calls::WORK) {
+    let first = own.next().unwrap_or_default();
+    if first == eager::WORK {
+        eager::work(own.next().and_then(|word| word.into_string().ok()));
+        return ExitCode::SUCCESS;
+    }
+    if first == calls::WORK {
         return calls::work(own.next().unwrap_or_default().into());
     }
     let words: Vec<Word> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().as_ref().into()).collect();
