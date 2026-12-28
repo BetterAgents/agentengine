@@ -11,6 +11,8 @@ pub enum Kind {
     Font,
     Numbers,
     Text,
+    Pieces,
+    PiecePage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

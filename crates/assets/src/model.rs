@@ -284,6 +284,11 @@ impl Model {
 
     /// Make sure that no later access can leave the streams.
     pub(crate) fn checked(self) -> Result<Self> {
+        self.check()?;
+        Ok(self)
+    }
+
+    fn check(&self) -> Result<()> {
         let bad = |what: String| Err(Fault::new(what).fix("export the model again"));
         if self.ranges()[7].end != self.data.len() {
             return bad(format!("{} bytes of vertices instead of {}", self.data.len(), self.ranges()[7].end));
@@ -313,8 +318,62 @@ impl Model {
                 }
             }
         }
-        self.check_figure()?;
-        Ok(self)
+        self.check_figure()
+    }
+
+    /// A caller may have edited the public fields of a model since it was read. Check the actual
+    /// corners too before using them to look up vertices, and the numbers used to measure distances.
+    pub(crate) fn check_geometry(&self) -> Result<()> {
+        self.check()?;
+        let bad = |what: String| Fault::new(what).fix("check the geometry and export the model again");
+        for node in &self.nodes {
+            if !node.transform.is_finite() {
+                return Err(bad(format!("the transform of {} is not finite", node.name)));
+            }
+        }
+        let valid_box = |b: Aabb| b.position.is_finite() && b.end().is_finite() && (0..3).all(|i| b.size[i] >= 0.);
+        let indices = self.index_data();
+        for mesh in &self.meshes {
+            if !valid_box(mesh.bounds) {
+                return Err(bad(format!("invalid bounds on mesh {}", mesh.name)));
+            }
+            for s in &mesh.surfaces {
+                // The ranges were checked above. Avoid allocating a copy of a whole index stream here.
+                let outside = |first: u32, count| {
+                    let range = first as usize..(first + count) as usize;
+                    if self.wide {
+                        indices.as_chunks::<4>().0[range].iter().any(|v| u32::from_le_bytes(*v) >= s.vertices)
+                    } else {
+                        indices.as_chunks::<2>().0[range]
+                            .iter()
+                            .any(|v| u32::from(u16::from_le_bytes(*v)) >= s.vertices)
+                    }
+                };
+                if !valid_box(s.bounds)
+                    || (s.indices != 0 && !s.bounds.has_surface())
+                    || outside(s.first_index, s.indices)
+                    || s.lods.iter().any(|l| !l.edge.is_finite() || l.edge < 0. || outside(l.first_index, l.indices))
+                {
+                    return Err(bad(format!("invalid bounds or corners in {}", mesh.name)));
+                }
+            }
+        }
+        for material in &self.materials {
+            if !material.color.to_array().into_iter().all(f32::is_finite)
+                || ![material.metallic, material.roughness, material.glow].into_iter().all(f32::is_finite)
+                || material.normal_map.as_ref().is_some_and(|(_, strength)| !strength.is_finite())
+            {
+                return Err(bad(format!("a value of material {} is not finite", material.name)));
+            }
+        }
+        let finite = |b: &[u8]| b.as_chunks::<4>().0.iter().all(|n| f32::from_le_bytes(*n).is_finite());
+        if !finite(self.positions())
+            || !self.attributes().chunks_exact(self.attribute_stride()).all(|row| finite(&row[4..]))
+            || !finite(self.offset_data())
+        {
+            return Err(bad("a position, texture coordinate or morph offset is not finite".into()));
+        }
+        Ok(())
     }
 }
 

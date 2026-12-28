@@ -17,7 +17,7 @@ use reader::Reader;
 use source::Document;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use surfaces::Streams;
+pub(crate) use surfaces::Streams;
 
 /// A model and the images that were inside its file.
 #[derive(Debug)]

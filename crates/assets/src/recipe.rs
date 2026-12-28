@@ -58,6 +58,8 @@ pub(crate) struct SoundRule {
 pub(crate) struct ModelRule {
     files: Patterns,
     lods: Option<bool>,
+    halves: Option<bool>,
+    pieces: Option<bool>,
     compress: Option<bool>,
 }
 
@@ -111,6 +113,10 @@ impl Default for SoundSettings {
 pub(crate) struct ModelSettings {
     /// Whether it gets coarser levels. Without an answer only a heavy one does.
     pub lods: Option<bool>,
+    /// For heavy files, make longer whole-surface chains by triangle count.
+    pub halves: bool,
+    /// Declares a static, solid model and asks for independently loadable pages.
+    pub pieces: bool,
     /// Keep the images inside it in blocks, if they are large and their sides allow it.
     pub compress: bool,
 }
@@ -157,6 +163,8 @@ impl RecipeFile {
     pub fn adjust_model(&self, name: &str, settings: &mut ModelSettings) {
         for rule in self.recipe.model.iter().filter(|r| self.covers(&r.files, name)) {
             settings.lods = rule.lods.or(settings.lods);
+            settings.halves = rule.halves.unwrap_or(settings.halves);
+            settings.pieces = rule.pieces.unwrap_or(settings.pieces);
             settings.compress = rule.compress.unwrap_or(settings.compress);
         }
     }

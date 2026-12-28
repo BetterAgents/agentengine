@@ -52,8 +52,8 @@ lods = false     # `true`: also for a file with fewer triangles
 compress = true  # Pictures inside it that are large in blocks. The game of `agentengine new` has it for all
 ```
 
-[Models](Models.md) has the rest: what is read and what is left out, `extras`, how the versions are made and what they
-save. `agentengine check --model FILE` tells how large a file is, where it looks, what it costs and what is wrong.
+[Models](Models.md) covers `extras`, `far_model`, [longer levels and pages](Models.md#large-models).
+`agentengine check --model FILE` tells where a file looks, what it costs and what is wrong.
 
 ## Loading
 
