@@ -119,7 +119,7 @@ impl Looker {
         let Some(world) = session.world() else { return Ok(look) };
         if picture.eye.is_some() {
             look.bodies = self.composer.stage.items.iter().map(|item| (item.entity, item.place)).collect();
-            look.figures = figures::shown(world, &self.composer.library, &session.poses, 1.);
+            look.figures = figures::shown(world, &self.composer.library, &session.poses, 1., session.tick);
             let skin = |entity: Entity| (entity, world.get(entity).cloned(), world.get(entity).copied());
             look.skins = look.bodies.keys().copied().chain(world.all::<Light>().map(|(e, _)| e)).map(skin).collect();
         }

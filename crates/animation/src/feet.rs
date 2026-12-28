@@ -147,8 +147,8 @@ pub fn plant_feet_on(
             continue;
         }
         // Where the feet would be on flat ground.
-        let own = Own { feet: None, ..Own::of(world, entity) };
-        let pose = machine.pose(animator, &own);
+        let own = Own { feet: None, ..Own::of(world, entity, library, 0) };
+        let pose = machine.body_pose(animator, &own);
         let (place, legs) = (own.place, own.build.map_or(1.0, |build| build.legs));
         let away = feet.soles().map(|sole| Vec3::new(sole.away.x, 0.0, sole.away.z));
         let reach = feet.reach.max(0.0);

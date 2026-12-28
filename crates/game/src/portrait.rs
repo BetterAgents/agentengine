@@ -271,7 +271,7 @@ mod tests {
         let mut seen = |down: f32| {
             let goal = world.get_mut::<Animator>(one).unwrap().look_at("spine", Vec3::new(3., 1. - down, -1.));
             goal.fade = 0.;
-            crate::figures::animate(&mut world, &library);
+            crate::figures::animate(&mut world, &library, agentengine_core::Tick(0));
             follow(eye, "face:one#102030", &world, &Poses::new(), 1., &library).place.origin - eye.place.origin
         };
         assert!(seen(0.).length() < 0.03);

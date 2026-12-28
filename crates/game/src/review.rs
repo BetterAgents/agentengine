@@ -5,7 +5,7 @@ use crate::look::Mesh;
 use crate::places::Places;
 #[cfg(feature = "physics")]
 use agentengine_animation::solid;
-use agentengine_animation::{Animator, Graph, Picture, Remedy, Review, review};
+use agentengine_animation::{Animator, Graph, Picture, Remedy, Review, review, review_text};
 use agentengine_assets::{Assets, Kind, Model, Root, Rules, Texture, cook, read_gltf};
 use agentengine_core::{Fault, Result, Vec3, jobs};
 use agentengine_world::{Entity, Transform, World};
@@ -18,7 +18,10 @@ use std::path::{Component, Path, PathBuf};
 pub fn warnings(base: &Base) -> Vec<Fault> {
     let Some(assets) = base.library.assets() else { return Vec::new() };
     let rules = rules(&base.folder.join("assets"));
-    let one = |path: &String| Some((path.clone(), look(&assets, &rules, path, &*assets.get::<Model>(path).ok()?)));
+    let one = |path: &String| {
+        let model = assets.get::<Model>(path).ok()?;
+        Some((path.clone(), review(path, &model, &pictures(&assets, &rules, path, &model))))
+    };
     let reviews: Vec<(String, Review)> = jobs::map(&assets.list(Kind::Model, ""), one).into_iter().flatten().collect();
     let is_asked = reviews.iter().flat_map(|(_, review)| &review.findings).any(|f| f.sure && f.remedy.is_some());
     let shown = if is_asked { shown(base) } else { BTreeMap::new() };
@@ -115,7 +118,7 @@ pub fn one(base: &Base, name: &str) -> Result<String> {
     let inside = inside.trim_start_matches("./").trim_start_matches("assets/");
     let (path, model) = base.library.find::<Model>(inside)?;
     let assets = base.library.assets().ok_or_else(|| Fault::new("the game has no assets"))?;
-    Ok(format!("assets/{path}\n{}", look(&assets, &rules(&folder), &path, &model).text()))
+    Ok(format!("assets/{path}\n{}", look(&assets, &rules(&folder), &path, &model)))
 }
 
 /// The path of a file below a folder, also when one of them is written with `..` or leads through a link.
@@ -133,13 +136,17 @@ fn rules(sources: &Path) -> Rules {
     Rules::read(sources).unwrap_or_default()
 }
 
-fn look(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> Review {
+fn look(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> String {
+    review_text(path, model, &pictures(assets, rules, path, model), None)
+}
+
+fn pictures(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> BTreeMap<String, Picture> {
     let asked = rules.compresses(path);
     let picture = |image: &&str| {
         let picture = Picture::from(&*assets.get::<Texture>(image).ok()?);
         Some(((*image).to_owned(), Picture { asked: asked && image.contains('#'), ..picture }))
     };
-    review(path, model, &model.images().iter().filter_map(picture).collect())
+    model.images().iter().filter_map(picture).collect()
 }
 
 /// A file that is not in the game yet, cooked as if it was.
@@ -182,7 +189,7 @@ fn outside(file: &Path, game: &Path) -> Result<String> {
         Ok(model) => look(&assets, &rules, &name, &model),
         Err(_) => look(&assets, &rules, &name, &gltf.model),
     };
-    Ok(format!("{shown}, not in the game yet\n{}", review.text()))
+    Ok(format!("{shown}, not in the game yet\n{review}"))
 }
 
 /// A folder that is gone afterwards.
