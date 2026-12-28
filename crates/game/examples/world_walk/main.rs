@@ -275,13 +275,12 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
             }
             let focus = options.geometry.focus.is_some();
             if options.picture(tick, i == leg.ticks) {
-                // Indirect counts are read after the timers stop. A geometry
-                // comparison needs them at every pose, without the CPU raster.
-                let frame = play.time_picture(focus, false)?;
+                // Read indirect counts after the timers stop. The ordinary
+                // timing run avoids the extra readback between pictures.
+                let capture = options.pictures.as_ref().filter(|_| options.detail.is_empty());
+                let frame = play.time_picture(focus || capture.is_some(), false)?;
                 println!("{}", json!({"tick":tick, "frame":frame}));
-                if options.detail.is_empty()
-                    && let Some(folder) = &options.pictures
-                {
+                if let Some(folder) = capture {
                     play.shot(folder.join(format!("{}-{tick:05}.png", options.kind.name())))?;
                 }
             }
@@ -364,7 +363,8 @@ fn main() -> Result {
     if std::env::args().nth(1).as_deref() == Some("--help") {
         println!(
             "{USAGE}\nAdvance every tick. Draw every second by default and at leg ends.\n\
-             Detail draws again for counts and a visibility estimate. --pictures saves those poses, or all samples.\n\
+             Detail draws again for counts and a visibility estimate.\n\
+             --pictures saves those poses, or all samples, with indirect triangle counts.\n\
              --rooms and --no-rooms mark the same interiors and switch room clipping on and off.\n\
              --no-depth disables the current camera's small occlusion map.\n\
              The first route tick is 1 after {SETTLE} setup ticks.\n\
