@@ -15,6 +15,8 @@ menu. Return to the lane keeps the bells lit. R starts a new round after the thi
   `0_-1.toml` covers X from 0 to 250 and Z from -250 to 0. The lower edges belong to this square.
   Keep the same grid and seed in `assets/prefabs/pasture.toml`. The road in `fields/0_0.toml`
   crosses several squares. The `doorstep` prefab levels the ground under each house.
+- A 2 m grid and 18 ticks of `ahead` kept waits under a tick on the headless route on an Apple M5 Pro.
+  These are starting values. Rerun the route on your machine after adding rocks, bushes or finer ground.
 - Move a house, its room and its destination together in `assets/values.toml`. If it changes
   squares, move the house block to the new square. Match its rotation in `assets/scenes/rooms`
   and, for the mill, on `blue.parts.sails` in `main.toml`. Set the initial balloon position there too.

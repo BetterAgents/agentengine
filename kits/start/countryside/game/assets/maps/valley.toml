@@ -1,7 +1,7 @@
 # Squares run from -2 through 1 on both axes, for 1 km from edge to edge.
 cell = 250
 near = 16                 # Metres to the nearest edge or opening.
-ahead = 12                # Ticks between requesting a square and beginning its arrival.
+ahead = 18                # Ticks between requesting a square and beginning its arrival.
 always = ["main"]
 cells = "fields/*"
 

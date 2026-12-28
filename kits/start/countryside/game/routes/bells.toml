@@ -90,3 +90,12 @@ name = "home"
 play = "send home; step 45"
 subjects = ["cottage.roof", "kitchen.room.stand.bell"]
 expect = ["rung == 3", "map/world/kitchen.room.stand.bell/material/energy > 1"]
+
+# Check the same view and live cells as look-back after bringing the cottage back.
+[[view]]
+name = "lane-again"
+play = "step 1"
+eye = [51, 6.5, 16]
+target = [12, 5.5, -5]
+subjects = ["mill.roof", "blue.sails.wheel", "cottage.roof"]
+expect = ["rung == 3", "map/world/kitchen there", "map/world/study there"]
