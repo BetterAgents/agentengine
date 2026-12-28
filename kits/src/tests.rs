@@ -83,7 +83,9 @@ pub fn levels<G: Game>(piece: &str) {
     let folder = lay::folder_of_start(piece);
     lay::lay(&folder, &lay::of_start(all(), piece)).unwrap();
     // A start that makes its levels itself takes the names of its own files for `--scene`.
-    let kinds = ["levels", "battles", "duels", "scenes"].map(|kind| folder.join("assets").join(kind));
+    // A map is one playable level. Its scenes also include cells and rooms
+    // that need the permanent scene and the map's links to be meaningful.
+    let kinds = ["levels", "battles", "duels", "maps", "scenes"].map(|kind| folder.join("assets").join(kind));
     let files = kinds.iter().find(|kind| kind.is_dir()).map(|kind| kit::files_in(kind)).unwrap_or_default();
     let mut names: Vec<_> = files.iter().filter_map(|(file, _)| file.strip_suffix(".toml")).map(Some).collect();
     if names.is_empty() {
