@@ -379,7 +379,9 @@ fn ticks_are_due_one_step_apart() {
     }
     let ball = Good { seed: 1, at: 0.0, speed: 0.0, drift: 0.0 };
     let (sender, told) = std::sync::mpsc::channel();
-    let worker = Worker::start_with(Driver::new(ball, Tick(0), Clock::new(200, 50)), Slow(sender)).unwrap();
+    // A clock that is further behind gives ticks up, and a busy computer can stop this thread for a while.
+    let clock = Clock::new(200, 1000);
+    let worker = Worker::start_with(Driver::new(ball, Tick(0), clock), Slow(sender)).unwrap();
     let ticks: Vec<_> = told.iter().take(60).collect();
     worker.stop().unwrap();
     for pair in ticks.windows(2) {

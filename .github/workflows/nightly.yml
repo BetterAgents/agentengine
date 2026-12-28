@@ -1,0 +1,67 @@
+# What is too slow for each pull request, and a Mac. Free for a public repository, see ci.yml.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/nightly.yml]
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  AGENTENGINE_TURNS: "off"
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  linux:
+    name: all of linux ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: crates
+            tests: --workspace --exclude agentengine-cli --exclude kits --exclude recipes --no-fail-fast
+          - part: kits
+            tests: -p kits -p recipes --no-fail-fast
+          # With a game from every start.
+          - part: cli
+            tests: -p agentengine-cli --test all --no-fail-fast -- --include-ignored
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      AGENTENGINE_GPU: software
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+      - run: rustup toolchain install
+      # The tests build new games without the network.
+      - run: cargo fetch --locked
+      - run: cargo test ${{ matrix.tests }}
+
+  # What needs no card. The virtual one of GitHub's Macs draws some pictures wrong.
+  macos:
+    name: all of macos
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: >
+          cargo test --workspace --no-fail-fast
+          --exclude agentengine --exclude agentengine-cli --exclude agentengine-game --exclude agentengine-particles
+          --exclude agentengine-render --exclude agentengine-sprite --exclude kits --exclude recipes
+          --exclude ember --exclude lantern --exclude skirmish --exclude valley
+      - run: cargo test -p agentengine-physics --features threads
