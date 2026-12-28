@@ -215,7 +215,9 @@ fn a_wet_model_keeps_its_separate_metal_and_roughness_map_above_the_line() {
     }));
     write(root, "models/panel.gltf", text);
     write(root, "models/square.bin", data);
-    let image = Pixels { width: 2, height: 2, rgba: [90, 45, 225, 255].repeat(4) };
+    // One half is rough stone, the other polished metal. Only porous material
+    // darkens appreciably in the damp band.
+    let image = Pixels { width: 2, height: 2, rgba: [90, 234, 0, 255, 90, 45, 225, 255].repeat(2) };
     image.write_png(root.join("assets/models/leaf.png")).unwrap();
     write(
         root,
@@ -243,6 +245,8 @@ water_optics = {}
     world.get_mut::<crate::Water>(pool).unwrap().contact = Some(true);
     let wet = host.take(&with(&[])).unwrap();
     assert_eq!(host.composer.stage.shaders_of(panel), ["soft_model_wet"]);
+    keep(&dry, "dry-panel");
+    keep(&wet, "wet-panel");
     // Ignore one code value of rounding between pipelines.
     let top = |p: &Pixels| {
         p.rgba
