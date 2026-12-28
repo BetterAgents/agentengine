@@ -46,8 +46,8 @@ jobs:
       # The tests build new games without the network.
       - run: cargo fetch --locked
       - run: cargo test ${{ matrix.tests }}
-      - if: always()
-        run: df -h . && du -sh target
+      - if: matrix.part == 'crates'
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   starts:
     runs-on: ubuntu-24.04
@@ -64,5 +64,3 @@ jobs:
       # The tests build new games without the network.
       - run: cargo fetch --locked
       - run: cargo test -p agentengine-cli --test all -- --ignored
-      - if: always()
-        run: df -h . && du -sh target

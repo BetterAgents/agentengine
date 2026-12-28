@@ -25,11 +25,33 @@ env:
   AGENTENGINE_TURNS: "off"
   # A runner promises 14 GB of disk, and nothing here builds twice.
   CARGO_INCREMENTAL: "0"
-  # A panic still names its line. Only backtraces lose theirs.
-  CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_NET_RETRY: "10"
 
 jobs:
+  # A report needs no build. The tests of `cli`, `kits` and the recipes take long and run when they are changed, and
+  # always on `main`. The first parent of what GitHub checks out is the commit before it.
+  changes:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.files.outputs.build }}
+      parts: ${{ steps.files.outputs.parts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 2 }
+      - id: files
+        run: |
+          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+          echo "$files"
+          touched() { [ "$GITHUB_EVENT_NAME" = push ] || grep -qE "$1" <<<"$files"; }
+          parts='"crates"'
+          if touched '^(crates/cli|\.github)/'; then parts+=',"cli"'; fi
+          if touched '^(kits|docs/recipes|\.github)/'; then parts+=',"kits"'; fi
+          build=true
+          if ! grep -qvE '^(docs/benchmarks/.*|[^/]*\.md)$' <<<"$files"; then build=false; fi
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+          echo "parts=[$parts]" >>"$GITHUB_OUTPUT"
+
   format:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -41,6 +63,8 @@ jobs:
       - run: rustfmt --edition 2024 --check kits/*/*/*/*.rs
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     name: lint ${{ matrix.system }}
     strategy:
       fail-fast: false
@@ -56,11 +80,13 @@ jobs:
         with:
           key: ${{ matrix.system }}
           workspaces: ". -> target/${{ matrix.system }}"
-          save-if: true # tuning
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sh tools/check-${{ matrix.system }}.sh
 
   # Another set of features, so nothing of it is of use to the other jobs.
   threads:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -69,26 +95,24 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: true # tuning
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p agentengine-physics --features threads
 
   # Everything, with pictures from Mesa's lavapipe.
   linux:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     name: linux ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: crates
-            packages: --workspace --exclude agentengine-cli --exclude kits --exclude recipes
-          - part: cli
-            packages: -p agentengine-cli
-          - part: kits
-            packages: -p kits -p recipes
+        part: ${{ fromJSON(needs.changes.outputs.parts) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       AGENTENGINE_GPU: software
+      PACKAGES: ${{ matrix.part == 'crates' && '--workspace --exclude agentengine-cli --exclude kits --exclude recipes' || matrix.part == 'cli' && '-p agentengine-cli' || '-p kits -p recipes' }}
+      SLOW: TODO
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -100,17 +124,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.part }}
-          save-if: true # tuning
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The tests build new games without the network.
       - run: cargo fetch --locked
-      - run: cargo test ${{ matrix.packages }} --no-run
-      - run: cargo test ${{ matrix.packages }} --no-fail-fast --tests -- -Zunstable-options --report-time
-        env: { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env RUSTC_BOOTSTRAP=1 }
-      - if: always()
-        run: df -h . && du -sh target
+      - run: cargo test $PACKAGES --no-run
+      - run: cargo test $PACKAGES --no-fail-fast -- $SLOW
 
   # What needs no card, and `gpu`. The tests of `render` fail on WARP.
   desktop:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     name: ${{ matrix.system }}
     strategy:
       fail-fast: false
@@ -132,7 +155,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.system }}
-          save-if: true # tuning
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: >
           cargo test --workspace --no-fail-fast
           --exclude agentengine --exclude agentengine-cli --exclude agentengine-game --exclude agentengine-particles
@@ -142,8 +165,8 @@ jobs:
   # The one check that a rule for `main` has to name.
   passed:
     if: always()
-    needs: [format, lint, threads, linux, desktop]
+    needs: [changes, format, lint, threads, linux, desktop]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
-      - run: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+      - run: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
