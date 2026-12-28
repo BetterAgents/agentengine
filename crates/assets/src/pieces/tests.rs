@@ -304,6 +304,35 @@ fn only_static_heavy_solid_models_without_authored_levels() {
 }
 
 #[test]
+fn cuts_across_a_narrow_wall_are_not_loose_geometry() {
+    // Five spatial pieces, each two columns wide. More than half the vertices of
+    // each piece lie on its outline, but most of those edges are cuts in one wall.
+    let mut streams = crate::gltf::Streams::default();
+    let mut model = Model { materials: original().materials, ..Model::default() };
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for y in 0..=500 {
+        for x in 0..=10 {
+            points.push(Vec3::new(x as f32, y as f32 / 500., 0.));
+            if y < 500 && x < 10 {
+                let a = y * 11 + x;
+                faces.extend([a, a + 11, a + 12, a, a + 12, a + 1]);
+            }
+        }
+    }
+    let n = points.len();
+    let surface = streams.rigid(0, points, vec![Vec3::BACK; n], vec![[255; 4]; n], vec![[0.; 2]; n], faces).unwrap();
+    model.meshes.push(crate::Mesh { name: "wall".into(), bounds: surface.bounds, surfaces: vec![surface] });
+    let (index, files) = make(&streams.finish(model).unwrap());
+    let mut full = Vec::new();
+    for (info, bytes) in index.pages.iter().zip(files) {
+        let page = info.read(&bytes).unwrap();
+        full.extend(page.pieces.iter().map(|piece| piece.levels[0].indices / 3));
+    }
+    assert_eq!(full, [2_000; 5]);
+}
+
+#[test]
 fn loose_leaves_without_an_alpha_mask_stay_whole() {
     let mut streams = crate::gltf::Streams::default();
     let mut model = Model { materials: original().materials, ..Model::default() };

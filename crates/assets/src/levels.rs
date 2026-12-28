@@ -120,7 +120,9 @@ impl Rings {
 
 /// A surface while it shrinks. A *place* is a point in space, and its *vertices* differ in the normal, the picture
 /// or something else.
-struct Shape {
+struct Shape<'a> {
+    /// The exact positions that a level will use, before rescaling the surface for the cost calculation.
+    original: &'a [[f32; 3]],
     /// Of each place, in sizes of the surface.
     at: Vec<P>,
     place: Vec<u32>,
@@ -166,7 +168,7 @@ struct Step {
 /// The place next to one, and in how many faces it comes after and before it.
 type Near = Vec<(u32, u32, u32)>;
 
-impl Shape {
+impl Shape<'_> {
     /// The corners of a face from the one at `place`.
     fn turned(&self, face: u32, place: u32) -> [u32; 3] {
         let [a, b, c] = self.faces[face as usize];
@@ -364,7 +366,10 @@ impl Shape {
             // Even when both ends are fixed, the last triangle along their edge could shrink away.
             return !(self.keep_seams && self.fixed[u as usize] && self.fixed[v as usize]);
         }
-        let (p, q, a, b) = (self.at[from as usize], self.at[to as usize], self.point(a), self.point(b));
+        // A common scale can round three collinear positions off their line. On the longer
+        // chains and joined surfaces, test the actual vertices that the index stream will draw.
+        let [p, q, a, b] = [from, to, u, v]
+            .map(|i| if self.keep_seams { self.original[i as usize].map(f64::from) } else { self.at[i as usize] });
         let (old, new) = (cross(sub(a, p), sub(b, p)), cross(sub(a, q), sub(b, q)));
         let lengths = dot(old, old).sqrt() * dot(new, new).sqrt();
         lengths > 0. && dot(old, new) > 0.25 * lengths
@@ -774,7 +779,14 @@ fn has_pictures(model: &Model, surface: &Surface) -> bool {
 }
 
 /// Everything about a surface that decides its levels, and its size in the units of the mesh.
-fn shape(model: &Model, mesh: u32, index: usize, surface: &Surface, welded: &Welded, fixed: Vec<bool>) -> (Shape, f64) {
+fn shape<'a>(
+    model: &Model,
+    mesh: u32,
+    index: usize,
+    surface: &Surface,
+    welded: &'a Welded,
+    fixed: Vec<bool>,
+) -> (Shape<'a>, f64) {
     let middle = surface.bounds.position + surface.bounds.size * 0.5;
     let sides = [surface.bounds.size.x, surface.bounds.size.y, surface.bounds.size.z].map(f64::from);
     let size = sides.into_iter().fold(0., larger);
@@ -826,6 +838,7 @@ fn shape(model: &Model, mesh: u32, index: usize, surface: &Surface, welded: &Wel
     let targets = offsets(model, mesh, index);
     let morph = |v: usize| targets.iter().map(move |target| times(target[v].map(sane), 1. / size));
     let shape = Shape {
+        original: &welded.points,
         values: (0..welded.source.len()).flat_map(|v| lists.iter().map(move |list| list[v])).collect(),
         each: lists.len(),
         slides: count,
@@ -849,7 +862,7 @@ fn shape(model: &Model, mesh: u32, index: usize, surface: &Surface, welded: &Wel
 }
 
 /// The levels of one surface: how far each is off, in the units of the mesh, and its corners.
-fn levels(shape: &mut Shape, size: f64, max_edge: Option<f32>) -> Vec<(f32, Vec<u32>)> {
+fn levels(shape: &mut Shape<'_>, size: f64, max_edge: Option<f32>) -> Vec<(f32, Vec<u32>)> {
     // Two small objects of one material can be a kilometre apart. Keep the steps within the requested
     // length even when the size of their joint box would put the very first step beyond it.
     let mut steps = STEPS;
@@ -894,7 +907,7 @@ fn levels(shape: &mut Shape, size: f64, max_edge: Option<f32>) -> Vec<(f32, Vec<
 
 /// With a triangle target instead of a distance budget, keep the same tests on every step.
 /// If no safe step remains, end the chain. Never thin out the surface just to reach the next count.
-fn halves(shape: &mut Shape, size: f64) -> Vec<(f32, Vec<u32>)> {
+fn halves(shape: &mut Shape<'_>, size: f64) -> Vec<(f32, Vec<u32>)> {
     let mut found = Vec::new();
     shape.keep_seams = true;
     shape.weigh();
@@ -926,25 +939,27 @@ pub(crate) fn piece(
     surface: &Surface,
     shared: impl Fn([u32; 3]) -> bool,
 ) -> Option<Vec<(f32, Vec<u32>)>> {
-    let welded = weld(model, 0, 0, surface);
-    let mut fixed = borders(&welded);
-    // The same test for loose geometry as in `reason`. A small trim of another material may
-    // have nothing but open edges, so keep such trims at their original resolution.
+    // A small trim of another material may have nothing but open edges. Keep it at full resolution.
     if surface.indices / 3 < WORTH[0] {
         return Some(Vec::new());
     }
-    if loose(&fixed) {
-        return None;
-    }
+    let welded = weld(model, 0, 0, surface);
+    let mut fixed = borders(&welded);
+    // A cut through a narrow wall can put most of a piece on its outline. Lock the cut
+    // in both pieces, but only count exposed vertices when looking for loose geometry.
+    let mut exposed = 0;
     for (fixed, p) in fixed.iter_mut().zip(&welded.points) {
-        *fixed |= shared(key(*p));
+        if shared(key(*p)) {
+            *fixed = true;
+        } else if *fixed {
+            exposed += 1;
+        }
+    }
+    if exposed * 2 > fixed.len() {
+        return None;
     }
     let (mut shape, size) = shape(model, 0, 0, surface, &welded, fixed);
     Some(halves(&mut shape, size))
-}
-
-fn loose(open: &[bool]) -> bool {
-    open.iter().filter(|open| **open).count() * 2 > open.len()
 }
 
 /// Why a large surface has no levels.
@@ -954,7 +969,7 @@ fn reason(welded: &Welded, open: &[bool]) -> &'static str {
     let split = corners.iter().filter(|count| **count > 2).count();
     if split * 2 > corners.len() {
         "most of its faces have corners of their own, as without smooth normals"
-    } else if loose(open) {
+    } else if open.iter().filter(|open| **open).count() * 2 > open.len() {
         "it is made of loose pieces, as leaves are"
     } else {
         "with fewer triangles it would look different"
@@ -1282,6 +1297,24 @@ mod tests {
             let (far, exact) = (far.fold(f64::MAX, f64::min), to_face(p, corners).sqrt());
             assert!(exact <= far + 1e-9 && far < exact + 0.03, "{p:?}: {exact} and not {far}");
         }
+    }
+
+    #[test]
+    fn normalizing_a_piece_cannot_give_area_to_a_collapsed_triangle() {
+        // At scale 1/5 the three points on x = y miss their line by a rounding error.
+        // Collapsing (1, 0) onto (0, 0) would leave exactly those points in the file.
+        let part = Part {
+            at: vec![[1., 0., 0.], [1., 1., 0.], [2., 2., 0.], [0., 0., 0.], [5., 0., 0.]],
+            faces: vec![[0, 1, 2], [0, 3, 1], [0, 2, 4]],
+            ..Part::default()
+        };
+        let model = file(&[part]);
+        let surface = &surfaces(&model)[0];
+        let welded = weld(&model, 0, 0, surface);
+        let (mut part, _) = shape(&model, 0, 0, surface, &welded, vec![false; welded.points.len()]);
+        part.keep_seams = true;
+        let at = |x| welded.points.iter().position(|p| *p == [x, 0., 0.]).unwrap() as u32;
+        assert!(!part.stays_up(0, at(1.), at(0.)));
     }
 
     #[test]
