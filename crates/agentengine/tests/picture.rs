@@ -198,7 +198,8 @@ impl Painter {
         for (name, text) in [("smoke", SMOKE), ("sparks", SPARKS), ("debris", DEBRIS)] {
             particles.read(&format!("show-{name}"), name, text).map_err(|mut faults| faults.remove(0))?;
         }
-        for samples in [1, 2, 4] {
+        // Prepare the counts the renderer will use for requests of 1, 2 and 4.
+        for &samples in &Quality::sample_counts(&gpu)[..3] {
             particles.for_scene(&gpu, &renderer, samples)?;
         }
         Ok(Self { graph: Graph::new(&gpu, 0)?, particles, renderer, gpu, quality })

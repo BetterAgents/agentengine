@@ -6,6 +6,7 @@ diagnostic(off, derivative_uniformity);
 override PLAIN: bool = false;
 // The target stores linear light, so the colours have to be made linear first.
 override LINEAR: bool = false;
+override VULKAN: bool = false;
 
 struct Frame {
     size: vec2f,
@@ -330,7 +331,11 @@ fn tile_at(map: u32, cell: vec2i) -> u32 {
     let chunk = cell >> vec2u(5u);
     var h = (u32(chunk.x) * 0x9e3779b1u) ^ (u32(chunk.y) * 0x85ebca77u);
     h ^= h >> 15u;
-    for (var i = 0u; i < 64u; i++) {
+    // No table is larger than the buffer. A constant bound here can crash
+    // lavapipe on arm64 when the pixel blends tiles from several rows.
+    var probes = 64u;
+    if VULKAN { probes = min(probes, arrayLength(&chunks)); }
+    for (var i = 0u; i < probes; i++) {
         let found = chunks[maps[map] + ((h + i) & maps[map + 1u])];
         if found.z < 0 { return 0u; }
         if all(found.xy == chunk) {
@@ -366,7 +371,10 @@ fn tiles(v: Point) -> Surface {
     let extra = extras[v.extra - 1u];
     let map = extra.colors.z;
     let place = v.at * extra.a.xy;
-    if any(place < vec2f(0)) || any(place >= extra.a.xy) { return Surface(); }
+    // Vulkan can give a pixel to a row but interpolate it just beyond the shared edge.
+    // Only the quads enlarged in quad() have extra pixels to throw away.
+    let enlarged = (v.flags & (TURNED | HARD)) == TURNED;
+    if (!VULKAN || enlarged) && (any(place < vec2f(0)) || any(place >= extra.a.xy)) { return Surface(); }
     let whole = vec2i(floor(place));
     let at = place - floor(place);
     let cell = vec2i(bitcast<i32>(extra.colors.x) + whole.x, bitcast<i32>(extra.colors.y) - 1 - whole.y);
