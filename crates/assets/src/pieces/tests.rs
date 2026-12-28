@@ -200,7 +200,7 @@ fn the_same_bytes_with_different_workers() {
     assert_eq!(index.encode().unwrap(), other.0.encode().unwrap());
     assert!(files == &other.1);
     let hash = sources::hash(&index.encode().unwrap());
-    assert_eq!(hash, "1662c9c6d44454786b4dc8c3fb945d5f");
+    assert_eq!(hash, "3cff49a0eefee08a8608eec90c19bf40");
 }
 
 #[test]
@@ -396,6 +396,20 @@ fn edited_source_ranges_and_nonfinite_data_give_faults() {
 #[test]
 fn a_directory_alone_rejects_impossible_stream_counts() {
     let mut directory = cooked().0.clone();
+    let first = &directory.pages[0];
+    for (pieces, original) in [
+        (0, first.original),
+        (PER_PAGE as u32 + 1, first.original),
+        (first.pieces, 0),
+        (first.pieces, first.indices + 3),
+        (first.pieces, first.original - 1),
+    ] {
+        let mut wrong = directory.clone();
+        wrong.pages[0].pieces = pieces;
+        wrong.pages[0].original = original;
+        assert!(wrong.encode().is_err());
+        assert!(Pieces::decode("", &blob::pack(&wrong, vec![]).unwrap()).is_err());
+    }
     for (vertices, indices) in [
         (0, 3),
         (2, 3),
