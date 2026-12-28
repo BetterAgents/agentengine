@@ -1,0 +1,62 @@
+# What is too slow for each pull request: all tests on a Mac, and a game from every start.
+# Free for a public repository, see ci.yml.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/nightly.yml]
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  AGENTENGINE_TURNS: "off"
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macos ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: crates
+            tests: --workspace --exclude agentengine-cli --exclude kits --exclude recipes --no-fail-fast
+          - part: cli
+            tests: -p agentengine-cli --no-fail-fast
+          - part: kits
+            tests: -p kits -p recipes --no-fail-fast
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - run: cargo test ${{ matrix.tests }}
+      - if: always()
+        run: df -h . && du -sh target
+
+  starts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      AGENTENGINE_GPU: software
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+      - run: rustup toolchain install
+      - run: cargo test -p agentengine-cli --test all -- --ignored
+      - if: always()
+        run: df -h . && du -sh target
