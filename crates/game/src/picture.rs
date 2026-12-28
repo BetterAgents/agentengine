@@ -578,6 +578,9 @@ impl Composer {
         let (fine, grain) = (session.settings.fine, shot.grain.then_some(session.tick));
         let mut lit = eye.as_ref().map(|eye| self.weather.light(&sky, eye, bounds, fine, grain, &self.library));
         if let (Some(lit), Some(world)) = (&mut lit, scene) {
+            if let Some(eye) = &eye {
+                self.stage.backdrop.haze(&sky, &mut lit.environment, far || eye.lens.ortho.is_some(), eye.lens.far);
+            }
             lit.environment.probes = probes::wanted(world, &session.places, shot.weight, &mut faults);
         }
         if let Some(lit) = &lit {

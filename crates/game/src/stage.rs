@@ -357,6 +357,7 @@ pub struct Stage {
     apart: u32,
     lamp_mask: Option<u32>,
     pub scenery: Scenery,
+    pub(crate) backdrop: scenery::backdrop::Backdrop,
     pub faults: Vec<Fault>,
     /// The first is so near to the camera that only its shadow is drawn, with all that belongs to it but the second.
     pub unseen: Option<[Entity; 2]>,
@@ -408,6 +409,7 @@ impl Default for Stage {
             apart: 0,
             lamp_mask: None,
             scenery: Scenery::default(),
+            backdrop: scenery::backdrop::Backdrop::default(),
             faults: Vec::new(),
             unseen: None,
             thin: None,
@@ -624,6 +626,7 @@ impl Stage {
         if water.is_some() {
             self.waters.shore(&now, &mut self.scene, self.scenery.stones(), &mut self.faults);
         }
+        self.backdrop.sync(&now, &self.items, self.scenery.terrain_items(), &mut self.scene, &mut self.faults);
     }
 
     /// The boxes around all parts of whatever has [`Fades`].
@@ -961,6 +964,7 @@ impl Stage {
                 self.waters.forget();
                 self.trails.forget();
                 self.scenery.forget_nodes();
+                self.backdrop.forget_nodes();
                 self.still.forget_nodes();
                 self.groups.iter_mut().for_each(|group| group.node = None);
                 self.figures.values_mut().for_each(|one| one.node = None);
@@ -1138,6 +1142,7 @@ impl Stage {
     /// Before each picture: what is drawn for this eye and this many pixels.
     pub fn look(&mut self, eye: &crate::view::Eye, size: [u32; 2]) {
         self.scenery.look(eye, size, &mut self.scene);
+        self.backdrop.look(eye, &mut self.scene);
     }
 
     /// Everything in the scene but large grounds, which would make the rest small.

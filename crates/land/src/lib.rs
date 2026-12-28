@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+pub mod backdrop;
 mod bank;
 mod decal;
 mod field;

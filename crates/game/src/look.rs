@@ -748,6 +748,12 @@ pub struct Sky {
     /// Where things vanish, in metres. 0 is no fog.
     #[reflect(min = 0)]
     pub fog: Option<f32>,
+    /// Raise distant ridges and a tree line beyond the playable ground.
+    #[reflect(added)]
+    pub backdrop: Option<bool>,
+    /// Choose another skyline without moving the playable ground.
+    #[reflect(added)]
+    pub backdrop_seed: u32,
     pub shadows: bool,
     /// How far from the camera there are shadows, in metres. Less is sharper.
     #[reflect(min = 1)]
@@ -1009,6 +1015,8 @@ impl Default for Sky {
             probe_suns: Vec::new(),
             color: None,
             fog: None,
+            backdrop: None,
+            backdrop_seed: 0,
             shadows: true,
             shadow_distance: None,
             cull_instances: false,

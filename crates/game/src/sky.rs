@@ -184,6 +184,7 @@ impl Sky {
         self.cull_instances = profile.cull_instances;
         self.fast_cutouts = profile.fast_cutouts;
         self.foliage = profile.foliage;
+        self.backdrop = profile.backdrop;
         self.local_probes = profile.local_probes;
         self.bounce = profile.bounce;
         self.probe_sky = profile.probe_sky;
@@ -301,6 +302,8 @@ impl Sky {
             probe_suns: near.probe_suns.clone(),
             color: color(from.color, to.color),
             fog: maybe(from.fog, to.fog),
+            backdrop: near.backdrop,
+            backdrop_seed: near.backdrop_seed,
             shadow_distance: maybe(from.shadow_distance, to.shadow_distance),
             cull_instances: near.cull_instances,
             fast_cutouts: near.fast_cutouts,
