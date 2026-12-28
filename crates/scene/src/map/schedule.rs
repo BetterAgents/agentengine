@@ -216,14 +216,27 @@ impl Map {
         // with the entity that uses it. A different amount denotes independent
         // work supplied by the caller, with its own index and batches.
         let indexed = self.state.work.contains_key(&cell) && colliders == source.colliders;
-        let solid = |id: Entity| {
-            let (source, at) = self.index.source(id);
-            source.piece(at).is_some_and(super::files::Source::collider)
+        // The common case has every entity in file order. A moved entity
+        // still gets its flag from its original file, even after a reload.
+        let reordered: Vec<bool>;
+        let solid = if !indexed {
+            &[][..]
+        } else if ids == source.ids {
+            &source.solid[..]
+        } else {
+            reordered = ids
+                .iter()
+                .map(|&id| {
+                    let (home, at) = self.index.source(id);
+                    home.solid[at]
+                })
+                .collect();
+            &reordered
         };
         let total = Budget {
             entities: ids.len() as u32,
             colliders: if indexed {
-                ids.iter().filter(|&&id| solid(id)).count() as u32
+                solid.iter().filter(|&&s| s).count() as u32
             } else {
                 colliders.saturating_sub(done.colliders)
             },
@@ -242,8 +255,8 @@ impl Map {
             if indexed && remaining.colliders > 0 {
                 let start = (total.entities - remaining.entities) as usize;
                 let mut used = 0;
-                for (i, &id) in ids[start..start + count.entities as usize].iter().enumerate() {
-                    if solid(id) {
+                for (i, &has_collider) in solid[start..start + count.entities as usize].iter().enumerate() {
+                    if has_collider {
                         if used == room.colliders {
                             count.entities = i as u32;
                             break;

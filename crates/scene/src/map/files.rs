@@ -146,6 +146,8 @@ pub(super) struct Source {
     pub template: Arc<Template>,
     pub hash: u64,
     pub colliders: u32,
+    /// One flag per handle, including the scene marker. Reused for both directions.
+    pub solid: Box<[bool]>,
     /// First the scene itself, then the entities in template order.
     pub ids: Vec<Entity>,
     pub job: Mutex<Weak<Job>>,
@@ -277,8 +279,12 @@ impl Index {
             let input = input.finish();
             hash.bytes(cell.text().as_bytes());
             hash.word(input);
-            let colliders = template.pieces.iter().filter(|piece| Source::collider(piece)).count() as u32;
-            sources.insert(cell, Source { template, hash: input, colliders, ids: Vec::new(), job: Mutex::default() });
+            let solid: Box<[_]> = std::iter::once(false).chain(template.pieces.iter().map(Source::collider)).collect();
+            let colliders = solid.iter().filter(|&&s| s).count() as u32;
+            sources.insert(
+                cell,
+                Source { template, hash: input, colliders, solid, ids: Vec::new(), job: Mutex::default() },
+            );
         }
         let mut index = Self {
             name: name.to_owned(),

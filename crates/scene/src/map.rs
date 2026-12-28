@@ -674,6 +674,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_moved_solid_keeps_its_collider_slot_in_the_new_cell() -> Result<()> {
+        #[derive(Clone, Component, Reflect)]
+        struct Solid;
+        let mut types = Types::new();
+        crate::types(&mut types);
+        types.add::<Solid>();
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\"\nbudget.colliders = 1"),
+            ("scenes/row/0_0.toml", "[entities.crate]\nsolid = {}"),
+            ("scenes/row/1_0.toml", "[entities.floor]\nsolid = {}"),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        let next = Cell::Grid(1, 0);
+        map.set_work(next.clone(), 1, 0)?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.step(Tick(0))?;
+        let item = map.world.find("crate").unwrap();
+        map.world.insert(item, Transform::at(Vec3::new(110., 0., 1.)));
+        map.step(Tick(1))?;
+        assert!(map.world.is_reserved(item));
+        map.hold(next)?;
+        map.step(Tick(2))?;
+        assert!(map.world.find("floor").is_some());
+        assert!(map.world.is_reserved(item));
+        map.step(Tick(3))?;
+        assert_eq!(map.world.find("crate"), Some(item));
+        Ok(())
+    }
+
+    #[test]
     fn strays_in_a_live_range_take_only_the_remaining_budget_in_handle_order() -> Result<()> {
         #[derive(Clone, Component, Reflect)]
         struct Solid;
