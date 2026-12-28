@@ -1,6 +1,7 @@
 //! Which clips a figure plays and when it changes between them, as data in a TOML file.
 use crate::condition::Condition;
 use crate::value::{Amount, Beginning, Names, Spot, Times};
+use crate::{correct, doll, face, matching, twist};
 use agentengine_core::Fault;
 use agentengine_core::table::{self, Problems};
 use agentengine_reflect::{Reader, Reflect, Value, closest};
@@ -26,9 +27,16 @@ pub struct Graph {
     /// their names, and all figures share one copy. Nothing else is needed in a graph to play them by their names.
     pub clips_from: Names,
     pub figure: Figure,
+    /// An empty table uses the limits learned from the clips.
+    #[reflect(added)]
+    pub doll: Option<doll::Rules>,
+    #[reflect(added)]
+    pub face: Option<face::Rules>,
+    #[reflect(added)]
+    pub correct: correct::Rules,
 }
 
-/// One clip, or several that are blended by parameters.
+/// One clip, several blended by parameters, or a set of movements to match.
 #[derive(Clone, Debug, PartialEq, Reflect)]
 #[reflect(default)]
 pub struct State {
@@ -58,6 +66,14 @@ pub struct State {
     /// Nothing leads out of it but a transition that names it in `from` and `animator.stand_up`: for death. Layers
     /// end, and whatever else the figure should play is ignored.
     pub stays: bool,
+    /// A set of movements to choose from instead of `clip` or `clips`.
+    #[reflect(added)]
+    pub r#match: String,
+    #[reflect(added)]
+    pub lead: matching::Lead,
+    /// Seconds into the clip at which the limbs take over.
+    #[reflect(added, min = 0)]
+    pub limp: Option<f64>,
 }
 
 impl Default for State {
@@ -75,6 +91,9 @@ impl Default for State {
             walk: 1.0,
             pitch: String::new(),
             stays: false,
+            r#match: String::new(),
+            lead: matching::Lead::default(),
+            limp: None,
         }
     }
 }
@@ -183,11 +202,19 @@ pub struct Figure {
     pub scale: f64,
     /// Degrees to the left. 180 for a model that faces +Z.
     pub turn: f64,
+    #[reflect(added)]
+    pub skin: twist::Skin,
+    /// How many joints can move one vertex, 4 or 8.
+    #[reflect(added)]
+    pub joints: u8,
+    /// Spread a twist over extra joints when drawing.
+    #[reflect(added)]
+    pub twist: bool,
 }
 
 impl Default for Figure {
     fn default() -> Self {
-        Self { scale: 1.0, turn: 0.0 }
+        Self { scale: 1.0, turn: 0.0, skin: twist::Skin::Linear, joints: 4, twist: false }
     }
 }
 
@@ -230,8 +257,31 @@ impl Graph {
         self.parameters.iter().filter(|(_, first)| **first == Beginning::Told).map(|(name, _)| name.as_str())
     }
 
+    /// Checks that need the bones and the clips of a particular model.
+    pub(crate) fn check_rig(&self, rig: &crate::Rig, problems: &mut Problems) {
+        let mut report = |key: &str, faults: Vec<Fault>| {
+            for fault in faults {
+                problems.at(key, fault.cause, fault.fix);
+            }
+        };
+        if let Some(rules) = &self.doll {
+            report("doll", doll::check(rules, rig));
+        }
+        if let Some(rules) = &self.face {
+            report("face", face::check(rules, rig));
+        }
+        report("correct", correct::check(&self.correct, rig));
+        report("figure", twist::check(&self.figure, rig));
+        for (name, state) in self.states.iter().filter(|(_, state)| !state.r#match.is_empty()) {
+            report(&format!("states.{name}.match"), matching::check(state, rig));
+        }
+    }
+
     /// Everything that can be wrong without knowing the model.
     fn check(&self, problems: &mut Problems) {
+        if !matches!(self.figure.joints, 4 | 8) {
+            problems.at("figure.joints", "a vertex needs 4 or 8 joints", "write `joints = 4` or `joints = 8`");
+        }
         let states = || self.states.keys().map(String::as_str);
         let state = |problems: &mut Problems, key: String, name: &str, layer: Option<&str>| match self.states.get(name)
         {
@@ -276,9 +326,11 @@ impl Graph {
             if name == NONE {
                 problems.at(format!("states.{name}"), "`none` stands for no state", "choose another name");
             }
-            if own.clip.is_empty() == own.clips.is_empty() {
-                let cause = "a state needs either `clip` or `clips`";
-                problems.at(format!("states.{name}"), cause, "write `clip = \"walk\"`, or `blend` with `clips`");
+            let sources = [!own.clip.is_empty(), !own.clips.is_empty(), !own.r#match.is_empty()];
+            if sources.into_iter().filter(|given| *given).count() != 1 {
+                let cause = "a state needs exactly one of `clip`, `clips` or `match`";
+                let fix = "write `clip = \"walk\"`, `blend` with `clips`, or `match = \"walks\"`";
+                problems.at(format!("states.{name}"), cause, fix);
             }
             if own.blend.is_empty() != own.clips.is_empty() {
                 problems.at(
@@ -352,3 +404,61 @@ impl Graph {
 
 /// In a file: no state.
 pub(crate) const NONE: &str = "none";
+
+#[test]
+fn figure_tables_belong_to_the_graph() {
+    let text = r#"
+[states.move]
+match = "walks"
+lead = "clip"
+[states.fall]
+clip = "fall"
+limp = 0.35
+[doll]
+leave_out = ["cape"]
+[doll.limits]
+head = { swing = 40, twist = [-60, 60] }
+[face.shapes]
+jawOpen = "Mouth_Open"
+[face.bones]
+jawOpen = { bone = "jaw", turn = [18, 0, 0] }
+[face.moods]
+glad = { mouthSmileLeft = 0.8 }
+[figure]
+skin = "mixed"
+joints = 8
+twist = true
+[correct.elbow_l]
+bone = "forearm.l"
+shape = "elbow_l_120"
+bend = [30, 120]
+"#;
+    let graph = Graph::parse("person.toml", text).unwrap();
+    assert_eq!(graph.states["move"].r#match, "walks");
+    assert_eq!(graph.states["move"].lead, matching::Lead::Clip);
+    assert_eq!(graph.states["fall"].limp, Some(0.35));
+    let doll = graph.doll.unwrap();
+    assert_eq!((doll.mass, doll.tone), (70., 20.));
+    assert_eq!(doll.leave_out.0, ["cape"]);
+    assert_eq!(doll.limits["head"].twist, Some([-60., 60.]));
+    let face = graph.face.unwrap();
+    assert_eq!(face.shapes["jawOpen"], "Mouth_Open");
+    assert_eq!(face.bones["jawOpen"].turn, [18., 0., 0.]);
+    assert_eq!(face.moods["glad"]["mouthSmileLeft"], 0.8);
+    assert_eq!(graph.correct["elbow_l"].bend, [30., 120.]);
+    assert_eq!((graph.figure.skin, graph.figure.joints, graph.figure.twist), (twist::Skin::Mixed, 8, true));
+    let plain = Graph::parse("plain.toml", "[states.move]\nmatch = 'walks'").unwrap();
+    assert_eq!(plain.states["move"].lead, matching::Lead::Game);
+    assert!(plain.doll.is_none() && plain.face.is_none() && plain.correct.is_empty());
+    assert_eq!((plain.figure.skin, plain.figure.joints, plain.figure.twist), (twist::Skin::Linear, 4, false));
+}
+
+#[test]
+fn a_state_has_one_source_and_a_figure_has_four_or_eight_joints() {
+    let text = "[states.move]\nclip = 'walk'\nmatch = 'walks'\n[figure]\njoints = 6";
+    let faults = Graph::parse("person.toml", text).unwrap_err();
+    assert!(faults.iter().any(|f| f.line == 1 && f.cause.contains("match")), "{faults:?}");
+    assert!(faults.iter().any(|f| f.line == 5 && f.fix.contains("joints = 8")), "{faults:?}");
+    let text = "[states.fall]\nclip = 'fall'\nlimp = -1";
+    assert_eq!(Graph::parse("person.toml", text).unwrap_err()[0].line, 3);
+}

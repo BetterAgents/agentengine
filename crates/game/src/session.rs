@@ -179,7 +179,8 @@ impl State<dyn AnyGame> {
         let Some(world) = self.game.world_mut() else { return };
         let still = !self.told.animated && freeze::left(world) > 0;
         if !still && !self.told.animated && figures::moves(world) {
-            figures::animate(world, library);
+            Step::empty(tick, sprite_events, &mut self.told, &self.base, &mut self.kept, &mut self.order)
+                .animate_figures(world);
         }
         freeze::pass(world, still);
         Flash::pass(world);
@@ -843,7 +844,7 @@ impl Session<dyn AnyGame> {
             if world.first::<Animator>().is_some() {
                 let library = &self.state.base.library;
                 library.prepare(world);
-                self.poses.update(world, &library.figures());
+                self.poses.update_at(world, &library.figures(), self.tick.0);
             } else if self.state.game.map().is_some() {
                 // Even the last figure can leave and return later with the same handle.
                 self.poses = Poses::new();

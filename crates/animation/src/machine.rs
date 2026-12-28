@@ -6,6 +6,7 @@ use crate::graph::{ClipRules, Figure, Graph, NONE, Root, State};
 use crate::rig::Rig;
 use crate::skeleton::Mask;
 use crate::value::{Amount, Beginning, Parameter};
+use crate::{Library, matching};
 use agentengine_core::table::Problems;
 use agentengine_core::{Quat, Vec3};
 use agentengine_reflect::closest;
@@ -15,8 +16,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub(crate) struct Machine {
     pub rig: Arc<Rig>,
-    pub figure: Figure,
-    pub parameters: BTreeMap<String, Beginning>,
+    pub graph: Arc<Graph>,
     /// Those of the graph, then one for each clip.
     pub states: Vec<Ready>,
     pub ways: Vec<Way>,
@@ -35,16 +35,18 @@ pub(crate) struct Ready {
     pub name: String,
     /// The clips and their places in the blend space.
     pub clips: Vec<(usize, [f64; 2])>,
-    pub blend: Option<String>,
-    pub blend_y: Option<String>,
+    pub blend: Option<Box<str>>,
+    pub blend_y: Option<Box<str>>,
     pub speed: f64,
     pub pace: Vec<String>,
     pub once: bool,
     pub then: Option<String>,
     pub layer: String,
     pub walk: f64,
-    pub pitch: Option<String>,
+    pub pitch: Option<Box<str>>,
     pub stays: bool,
+    pub limp: Option<f64>,
+    pub matching: Option<Box<matching::Matched>>,
 }
 
 /// How a figure moves over the ground, in metres per second and in the size of its model.
@@ -99,9 +101,10 @@ pub(crate) struct ClipFacts {
 
 impl Machine {
     /// The problems are about names that this model does not have. What they belong to is left out.
-    pub fn new(rig: Arc<Rig>, graph: Option<&Graph>, problems: &mut Problems) -> Self {
-        let none = Graph::default();
-        let graph = graph.unwrap_or(&none);
+    pub fn new(library: &Library, mut rig: Arc<Rig>, graph: Arc<Graph>, problems: &mut Problems) -> Self {
+        if graph.figure.twist {
+            crate::twist::prepare(&mut rig, &graph.figure);
+        }
         let clip_names = || rig.clips.iter().map(|clip| &*clip.name);
         let no_clip = |problems: &mut Problems, key: String, name: &str| {
             problems.at(key, format!("the model has no clip `{name}`"), closest(name, clip_names()));
@@ -132,14 +135,15 @@ impl Machine {
             for (clip, _) in own.iter().filter(|_| state.pace.0.len() == 2) {
                 clips[*clip].walk(&rig, *clip, rules.get(clip).copied(), &graph.figure);
             }
-            states.push(ready(name, state, own));
+            let matched = (!state.r#match.is_empty()).then(|| matching::compile(library, name, state, &rig, problems));
+            states.push(ready(name, state, own, matched));
         }
         let mut names: BTreeMap<String, usize> =
             states.iter().enumerate().map(|(i, state): (usize, &Ready)| (state.name.clone(), i)).collect();
         for (i, clip) in rig.clips.iter().enumerate() {
             names.entry(clip.name.clone()).or_insert_with(|| {
                 let state = State { once: clips[i].once, ..State::default() };
-                states.push(ready(&clip.name, &state, vec![(i, [0.0; 2])]));
+                states.push(ready(&clip.name, &state, vec![(i, [0.0; 2])], None));
                 states.len() - 1
             });
         }
@@ -167,12 +171,11 @@ impl Machine {
         let layers = layers.collect();
         let first = graph.states.iter().find(|(_, state)| state.layer.is_empty()).map(|(name, _)| name.clone());
         Self {
-            figure: graph.figure,
-            parameters: graph.parameters.clone(),
             ways,
             layers,
             parts: Parts::of(&rig.skeleton),
             start: if graph.start.is_empty() { first.unwrap_or_default() } else { graph.start.clone() },
+            graph,
             states,
             clips,
             names,
@@ -211,7 +214,7 @@ impl Machine {
     }
 
     pub fn parameter(&self, name: &str, given: &BTreeMap<String, Parameter>) -> f64 {
-        let first = || match self.parameters.get(name) {
+        let first = || match self.graph.parameters.get(name) {
             Some(Beginning::Value(value)) => value.number(),
             _ => 0.0,
         };
@@ -219,8 +222,8 @@ impl Machine {
     }
 }
 
-fn ready(name: &str, state: &State, clips: Vec<(usize, [f64; 2])>) -> Ready {
-    let some = |name: &String| (!name.is_empty()).then(|| name.clone());
+fn ready(name: &str, state: &State, clips: Vec<(usize, [f64; 2])>, matching: Option<matching::Matched>) -> Ready {
+    let some = |name: &str| (!name.is_empty()).then(|| Box::<str>::from(name));
     Ready {
         name: name.to_owned(),
         clips,
@@ -229,11 +232,13 @@ fn ready(name: &str, state: &State, clips: Vec<(usize, [f64; 2])>) -> Ready {
         speed: state.speed,
         pace: state.pace.0.iter().filter(|name| !name.is_empty()).cloned().collect(),
         once: state.once,
-        then: some(&state.then).map(|then| if then == NONE { String::new() } else { then }),
+        then: (!state.then.is_empty()).then(|| if state.then == NONE { String::new() } else { state.then.clone() }),
         layer: state.layer.clone(),
         walk: state.walk,
         pitch: some(&state.pitch),
         stays: state.stays,
+        limp: state.limp,
+        matching: matching.map(Box::new),
     }
 }
 

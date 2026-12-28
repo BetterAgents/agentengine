@@ -12,6 +12,8 @@ use std::sync::Arc;
 pub struct Rig {
     pub skeleton: Arc<Skeleton>,
     pub clips: Vec<Arc<Clip>>,
+    /// Names in the same order as the weights of a pose.
+    pub morphs: Arc<[String]>,
     pub(crate) facts: Vec<Facts>,
     /// The two ankles, left and right, if it has feet.
     pub(crate) feet: Option<[Foot; 2]>,
@@ -52,6 +54,7 @@ impl Rig {
     pub fn of(model: &Model) -> Self {
         let mut rig = Self {
             skeleton: Arc::new(Skeleton::of(model)),
+            morphs: model.morphs.iter().flat_map(|morph| morph.names.iter().cloned()).collect(),
             clips: Vec::new(),
             facts: Vec::new(),
             feet: None,
@@ -106,7 +109,9 @@ impl Rig {
     pub fn show(&self, pose: &Pose) -> Shown {
         let places = pose.places(&self.skeleton);
         let matrix = |joint: &Joint| join(&places[joint.node as usize], &joint.inverse_bind);
-        Shown { matrices: self.joints.iter().map(matrix).collect(), morphs: pose.morphs.clone() }
+        let mut shown = Shown { matrices: self.joints.iter().map(matrix).collect(), morphs: pose.morphs.clone() };
+        crate::twist::apply(self, pose, &places, &mut shown);
+        shown
     }
 
     pub(crate) fn learn(&self, clip: &Clip) -> Facts {

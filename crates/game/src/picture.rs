@@ -369,7 +369,7 @@ impl Composer {
         session.places.camera.set(follows.as_ref().map(|one| (one.camera, one.place)));
         let mut shown = Vec::new();
         if let Some(world) = scene {
-            shown = figures::shown(world, &self.library, &session.poses, shot.weight);
+            shown = figures::shown(world, &self.library, &session.poses, shot.weight, session.tick);
             self.stage.unseen = follows.as_ref().and_then(|one| Some([one.unseen?, one.camera]));
             self.stage.thin = follows.as_ref().and_then(|one| Some(([one.thin?.0, one.camera], one.thin?.1)));
             self.stage.fading = follows.as_ref().and_then(|one| {
@@ -462,7 +462,16 @@ impl Composer {
             marks = Marks::default();
             split = 0;
         }
-        let known = || session.settings.overlays.iter().map(String::as_str).chain(OVERLAYS).chain(plane::OVERLAYS);
+        let known = || {
+            session
+                .settings
+                .overlays
+                .iter()
+                .map(String::as_str)
+                .chain(OVERLAYS)
+                .chain(plane::OVERLAYS)
+                .chain(agentengine_animation::OVERLAYS)
+        };
         if let Some(name) = shot.overlays.iter().find(|name| !known().any(|own| own == *name)) {
             return Err(
                 Fault::new(format!("there is no overlay `{name}`")).fix(agentengine_reflect::closest(name, known()))
@@ -889,10 +898,16 @@ impl Composer {
         if has("bones") {
             let library = self.library.figures();
             for (entity, _) in world.all::<agentengine_animation::Animator>() {
-                if let Some(bones) = agentengine_animation::overlay(world, &library, entity, names) {
+                if let Some(bones) = agentengine_animation::overlay_at(world, &library, entity, names, session.tick.0) {
                     bones.lines.iter().for_each(|(from, to, color)| marks.line(*from, *to, *color));
                     bones.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
                 }
+            }
+        }
+        for name in agentengine_animation::OVERLAYS.into_iter().filter(|name| has(name)) {
+            if let Some(overlay) = agentengine_animation::overlay_named(world, &self.library.figures(), name) {
+                overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
+                overlay.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
             }
         }
         if has("lights") {

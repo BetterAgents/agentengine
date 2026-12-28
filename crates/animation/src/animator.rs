@@ -4,11 +4,13 @@ use crate::clip::{Travel, between_times};
 use crate::condition::Situation;
 use crate::graph::{FADE, Root};
 use crate::machine::{ClipFacts, Machine, Pace, Ready, weights};
+use crate::matching::{self, Cut};
 use crate::space::By;
 use crate::value::{Beginning, Parameter};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Transform3D, Vec3};
 use agentengine_reflect::{Component, Reflect, closest};
+use agentengine_world::Entity;
 use std::collections::BTreeMap;
 
 /// Moves the bones of a model. The model, its clips and the graph are in a [`crate::Library`].
@@ -106,6 +108,9 @@ pub struct Playing {
     /// How far the hips are turned to the left, in radians, so that the steps go where the figure goes.
     #[reflect(added)]
     pub warp: f64,
+    /// Frames chosen by a matching state, oldest first.
+    #[reflect(added)]
+    pub cuts: Vec<Cut>,
 }
 
 impl Default for Playing {
@@ -121,6 +126,7 @@ impl Default for Playing {
             at: [0.0; 2],
             weight: 0.0,
             warp: 0.0,
+            cuts: Vec::new(),
         }
     }
 }
@@ -375,10 +381,24 @@ impl Animator {
 const MOST: usize = 6;
 
 fn push(playing: &mut Vec<Playing>, next: Playing) {
-    playing.push(next);
-    if playing.len() > MOST {
+    if playing.capacity() == 0 {
+        // Room for two changes in a row. If more are needed, doubling it reaches MOST.
+        playing.reserve_exact(3);
+    }
+    if playing.len() >= MOST {
         playing.remove(0);
     }
+    playing.push(next);
+}
+
+#[test]
+fn rapid_changes_keep_the_newest_states_in_order() {
+    let mut animator = Animator::new("person");
+    for state in 0..10 {
+        animator.play(&state.to_string(), 0.2);
+    }
+    let kept: Vec<_> = animator.playing.iter().map(|playing| playing.state.as_str()).collect();
+    assert_eq!(kept, ["4", "5", "6", "7", "8", "9"]);
 }
 
 /// How visible an entry is above those before it.
@@ -480,7 +500,7 @@ struct Slot<'a> {
 impl Animator {
     /// Let `seconds` pass. Returns how far root motion moves the entity, in its own space. The steps of the figure are
     /// `size` times longer than those of its model.
-    pub(crate) fn step(&mut self, machine: &Machine, seconds: f64, size: f64) -> Travel {
+    pub(crate) fn step(&mut self, machine: &Machine, seconds: f64, size: f64, entity: Entity, tick: u64) -> Travel {
         self.fired.clear();
         self.problem.clear();
         if self.paused > 0 {
@@ -489,15 +509,15 @@ impl Animator {
             return Travel::default();
         }
         let mut problem = String::new();
-        for (name, first) in &machine.parameters {
+        for (name, first) in &machine.graph.parameters {
             if !self.parameters.contains_key(name) {
                 let value = if let Beginning::Value(value) = first { *value } else { Parameter::Switch(false) };
                 self.parameters.insert(name.clone(), value);
             }
         }
-        if !machine.parameters.is_empty() {
-            if let Some(name) = self.parameters.keys().find(|name| !machine.parameters.contains_key(*name)) {
-                let advice = closest(name, machine.parameters.keys().map(String::as_str));
+        if !machine.graph.parameters.is_empty() {
+            if let Some(name) = self.parameters.keys().find(|name| !machine.graph.parameters.contains_key(*name)) {
+                let advice = closest(name, machine.graph.parameters.keys().map(String::as_str));
                 problem = format!("the graph has no parameter `{name}`: {advice}");
             }
         }
@@ -517,7 +537,7 @@ impl Animator {
         let (fade, passed) = (self.fade, seconds * self.speed);
         let before = std::mem::take(&mut self.open);
         let mut told = Told { fired: &mut self.fired, open: &mut self.open, before: &before, problem: &mut problem };
-        let time = Passed { seconds, clip: passed, size };
+        let time = Passed { seconds, clip: passed, size, entity, tick };
         let given = &self.parameters;
         let mut slot = Slot { layer: "", state: &mut self.state, playing: &mut self.playing };
         let travel = slot.step(machine, given, fade, time, &mut told);
@@ -538,7 +558,7 @@ impl Animator {
         self.layers.retain(|name, track| {
             machine.layers.contains_key(name) || !(track.state.is_empty() && track.playing.len() <= 1)
         });
-        for (name, _) in machine.parameters.iter().filter(|(_, first)| **first == Beginning::Trigger) {
+        for (name, _) in machine.graph.parameters.iter().filter(|(_, first)| **first == Beginning::Trigger) {
             self.parameters.get_mut(name).into_iter().for_each(|trigger| *trigger = Parameter::Switch(false));
         }
 
@@ -566,20 +586,22 @@ impl Animator {
 
 /// How much time passes in a step.
 #[derive(Clone, Copy)]
-struct Passed {
-    seconds: f64,
+pub(crate) struct Passed {
+    pub seconds: f64,
     /// For the clips, which can run faster.
-    clip: f64,
-    size: f64,
+    pub clip: f64,
+    pub size: f64,
+    pub entity: Entity,
+    pub tick: u64,
 }
 
 /// What a step has to say.
-struct Told<'a> {
-    fired: &'a mut Vec<String>,
-    open: &'a mut Vec<String>,
+pub(crate) struct Told<'a> {
+    pub fired: &'a mut Vec<String>,
+    pub open: &'a mut Vec<String>,
     /// The windows that were open before.
-    before: &'a [String],
-    problem: &'a mut String,
+    pub before: &'a [String],
+    pub problem: &'a mut String,
 }
 
 impl Slot<'_> {
@@ -588,9 +610,10 @@ impl Slot<'_> {
         machine: &Machine,
         given: &BTreeMap<String, Parameter>,
         fade: f64,
-        Passed { seconds, clip: passed, size }: Passed,
+        time: Passed,
         told: &mut Told,
     ) -> Travel {
+        let Passed { seconds, clip: passed, size, .. } = time;
         // Somebody wrote the state.
         if self.playing.last().is_none_or(|last| last.state != *self.state) {
             let fade = if self.playing.is_empty() && self.layer.is_empty() { 0.0 } else { fade };
@@ -628,6 +651,11 @@ impl Slot<'_> {
             playing.weight = visible * own;
             visible *= 1.0 - own;
             let Some(state) = machine.find(&playing.state).map(|state| &machine.states[state]) else { continue };
+            if let Some(matched) = &state.matching {
+                let events = (i + 1 == count).then_some(&mut *told);
+                matching::step(machine, matched, playing, given, time, events, &mut travel);
+                continue;
+            }
             let target = playing.target(machine, state, given);
             if fresh {
                 playing.at = target;
@@ -681,13 +709,13 @@ impl Slot<'_> {
                     let (a, b) = (now(facts, from_time, from_phase), now(facts, playing.time, playing.phase));
                     let part = facts.travel.between(a, b, facts.length as f32);
                     let weight = (weight * playing.weight) as f32;
-                    travel.distance += part.distance.by(weight * machine.figure.scale as f32);
+                    travel.distance += part.distance.by(weight * machine.graph.figure.scale as f32);
                     travel.turn += part.turn * weight;
                 }
             }
         }
-        if machine.figure.turn != 0.0 {
-            let turn = Quat::from_axis_angle(Vec3::UP, machine.figure.turn.to_radians());
+        if machine.graph.figure.turn != 0.0 {
+            let turn = Quat::from_axis_angle(Vec3::UP, machine.graph.figure.turn.to_radians());
             travel.distance = crate::space::turn(turn, travel.distance);
         }
         // What is covered completely can go.
@@ -705,10 +733,14 @@ impl Slot<'_> {
         let (mut left, mut finished, mut once) = (f64::INFINITY, false, current.once);
         let mut then = current.then.clone();
         if let Some(state) = ready {
-            let mix = mix(machine, state, current.at, machine.pace(state, given, size));
-            let is_gait = mix.clips.iter().any(|(clip, _)| machine.clips[*clip].gait);
             once |= state.once;
-            left = if is_gait && once { (1.0 - current.phase) / mix.cycles } else { mix.length - current.time };
+            left = if let Some(matched) = &state.matching {
+                matching::left(matched, current)
+            } else {
+                let mix = mix(machine, state, current.at, machine.pace(state, given, size));
+                let is_gait = mix.clips.iter().any(|(clip, _)| machine.clips[*clip].gait);
+                if is_gait && once { (1.0 - current.phase) / mix.cycles } else { mix.length - current.time }
+            };
             finished = left <= 1e-9;
             then = then.or(state.then.clone());
         }

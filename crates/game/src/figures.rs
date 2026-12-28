@@ -76,10 +76,7 @@ impl Figures {
                 Err(fault) => library.fault(fault),
             }
         }
-        if graph.is_empty() {
-            return;
-        }
-        if self.graphs.insert(graph.into()) {
+        if !graph.is_empty() && self.graphs.insert(graph.into()) {
             let own = library.texts(FOLDER).map(|all| all.into_iter().find(|(name, ..)| name == graph));
             let found = match own {
                 Ok(Some((_, path, text))) => Some((format!("assets/{path}"), text)),
@@ -93,6 +90,10 @@ impl Figures {
                     }
                     self.shared(graph, &path, &text, library);
                     self.told(graph, &path, &text, library);
+                    if self.library.graph(graph).is_some() {
+                        crate::matching::load(library, &mut self.library, graph);
+                        crate::speak::load(library, &mut self.library, graph);
+                    }
                 }
                 None => library.fault(
                     Fault::new("there is no such graph")
@@ -101,11 +102,14 @@ impl Figures {
                 ),
             }
         }
-        if self.library.rig(model).is_some()
-            && self.library.graph(graph).is_some()
-            && let Err(faults) = self.library.check(model, graph)
-        {
-            faults.into_iter().for_each(|fault| library.fault(fault));
+        if self.library.rig(model).is_some() && (graph.is_empty() || self.library.graph(graph).is_some()) {
+            #[cfg(feature = "physics")]
+            crate::bodies::doll::load(library, &mut self.library, model, graph);
+            if !graph.is_empty()
+                && let Err(faults) = self.library.check(model, graph)
+            {
+                faults.into_iter().for_each(|fault| library.fault(fault));
+            }
         }
     }
 
@@ -191,12 +195,23 @@ pub fn moves(world: &World) -> bool {
     world.first::<Animator>().is_some() || world.first::<Attached>().is_some()
 }
 
+impl<C> crate::Step<'_, C> {
+    /// The same order whether the game asks during its step or the session finishes it afterwards.
+    pub(crate) fn animate_figures(&mut self, world: &mut World) {
+        self.base.library.prepare(world);
+        #[cfg(feature = "physics")]
+        crate::bodies::tell(world, &self.base.library.figures());
+        self.match_motions(world);
+        self.animate_speech(world);
+        animate(world, &self.base.library, self.tick);
+        #[cfg(feature = "physics")]
+        self.animate_dolls(world);
+    }
+}
+
 /// Let one tick pass for all figures.
-pub fn animate(world: &mut World, library: &Library) {
-    library.prepare(world);
-    #[cfg(feature = "physics")]
-    crate::bodies::tell(world, &library.figures());
-    animation::animate(world, &library.figures(), Tick::DT);
+pub fn animate(world: &mut World, library: &Library, tick: Tick) {
+    animation::animate_at(world, &library.figures(), Tick::DT, tick.0);
     // An arrow is only there while the hand holds it.
     for thing in world.having::<&Spans>() {
         let Some(own) = world.get::<Spans>(thing).filter(|own| own.rest.is_none()) else { continue };
@@ -209,7 +224,7 @@ pub fn animate(world: &mut World, library: &Library) {
 }
 
 /// What to draw: between the last two ticks, or exactly the last one.
-pub fn shown(world: &World, library: &Library, poses: &Poses, weight: f64) -> Vec<(Entity, Shown)> {
+pub fn shown(world: &World, library: &Library, poses: &Poses, weight: f64, tick: Tick) -> Vec<(Entity, Shown)> {
     if world.first::<Animator>().is_none() {
         return Vec::new();
     }
@@ -217,7 +232,26 @@ pub fn shown(world: &World, library: &Library, poses: &Poses, weight: f64) -> Ve
     if !kept.is_empty() {
         return kept.into_iter().filter(|(entity, _)| world.has::<Animator>(*entity)).collect();
     }
-    Poses::current(world, &library.figures())
+    Poses::current_at(world, &library.figures(), tick.0)
+}
+
+#[test]
+#[cfg(not(feature = "packaged"))]
+fn a_graph_file_supplies_the_figure_and_the_time_of_a_handover() {
+    let folder = tempfile::tempdir().unwrap();
+    let files = folder.path().join("assets/animations");
+    std::fs::create_dir_all(&files).unwrap();
+    let text = "[states.drop]\nclip = 'fall'\nlimp = 0.35\n[doll]\nmass = 55\n[figure]\njoints = 8";
+    std::fs::write(files.join("person.toml"), text).unwrap();
+    let library = Library::new(folder.path().to_owned());
+    let mut world = World::new();
+    let figure = world.spawn("figure");
+    world.insert(figure, Animator::with_graph("mannequin", "person"));
+    let figures = library.figures_of(&world);
+    let graph = figures.graph("person").unwrap();
+    assert_eq!(graph.figure.joints, 8);
+    assert_eq!(graph.doll.as_ref().unwrap().mass, 55.);
+    assert_eq!(figures.movement(world.get(figure).unwrap(), "drop").unwrap().limp, Some(0.35));
 }
 
 #[test]
@@ -234,9 +268,9 @@ fn exact_pictures_see_changes_since_the_last_kept_pose() {
     animation::animate(&mut world, &library.figures(), 0.1);
     let now = library.figures().show(&world, hero).unwrap();
     assert_ne!(poses.figure(hero, 1.).unwrap(), now);
-    assert_eq!(shown(&world, &library, &poses, 0.5), poses.figures(0.5));
-    assert_eq!(shown(&world, &library, &Poses::new(), 0.5), [(hero, now.clone())]);
-    assert_eq!(shown(&world, &library, &poses, 1.), [(hero, now)]);
+    assert_eq!(shown(&world, &library, &poses, 0.5, Tick(3)), poses.figures(0.5));
+    assert_eq!(shown(&world, &library, &Poses::new(), 0.5, Tick(3)), [(hero, now.clone())]);
+    assert_eq!(shown(&world, &library, &poses, 1., Tick(3)), [(hero, now)]);
 }
 
 /// Do something with the model of a figure, such as its mesh.

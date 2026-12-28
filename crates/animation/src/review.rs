@@ -73,7 +73,26 @@ const DENSE: f64 = 2048.;
 /// Look a model over. `file` is its path below `assets`, for the lines that go into a file, and `pictures` has what
 /// is there of the paths in [`Model::images`].
 pub fn review(file: &str, model: &Model, pictures: &BTreeMap<String, Picture>) -> Review {
+    review_rig(file, model, pictures, &Rig::of(model))
+}
+
+/// The report for one requested model. Extra tables follow the findings so none of them take their place.
+pub fn review_text(
+    file: &str,
+    model: &Model,
+    pictures: &BTreeMap<String, Picture>,
+    graph: Option<&crate::Graph>,
+) -> String {
     let rig = Rig::of(model);
+    let mut text = review_rig(file, model, pictures, &rig).text();
+    for line in crate::describe::tell(model, &rig, graph) {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    text
+}
+
+fn review_rig(file: &str, model: &Model, pictures: &BTreeMap<String, Picture>, rig: &Rig) -> Review {
     let points = points(model, &rig.show(&rig.skeleton.rest));
     let mut review = Review::default();
     if points.is_empty() {
@@ -83,7 +102,7 @@ pub fn review(file: &str, model: &Model, pictures: &BTreeMap<String, Picture>) -
     }
     let (low, high) = limits(&points);
     review.size(low, high, !model.skins.is_empty());
-    review.stand(low, high, &rig);
+    review.stand(low, high, rig);
     review.triangles(model);
     let all = surfaces(model).map(|surface| surface.indices as usize / 3).sum();
     if let Some((cause, fix)) = solid(all, low, high).filter(|_| model.skins.is_empty()) {
