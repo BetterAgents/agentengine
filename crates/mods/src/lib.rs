@@ -24,6 +24,11 @@ pub trait Instance: Send {
     fn log(&self) -> &str {
         ""
     }
+    /// Start accounting before the host checks a scheduled tick's inputs.
+    /// The subsequent [`Call::Tick`] uses this same budget.
+    fn prepare_tick(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Start an answer-only tick when a mod's tick interval skips this one.
     fn skip_tick(&mut self) -> Result<()> {
         Ok(())

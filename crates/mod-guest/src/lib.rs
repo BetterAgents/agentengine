@@ -2,12 +2,15 @@
 extern crate self as agentengine_mod;
 
 mod acts;
+mod finite;
 pub mod pack;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
 pub use acts::{Act, Acts, vec3};
 pub use agentengine_mod_derive::Keep;
+#[doc(hidden)]
+pub use finite::keep_field;
 pub use serde_json::{self, Map, Value, json};
 
 /// Version returned by the guest's `mod_abi` export.
@@ -29,9 +32,8 @@ pub enum Call {
 /// struct with named fields. New fields start with their default values.
 pub trait Keep {
     /// The value to keep after a successful tick or answer. Null clears it.
-    fn keep(&self) -> Result<Value, String> {
-        Ok(Value::Null)
-    }
+    /// An answer may be the first call after restoring a custom save.
+    fn keep(&self) -> Result<Value, String>;
 
     /// Restore a non-null value on a fresh mod, before [`Mod::begin`].
     fn restore(&mut self, _kept: Value) -> Result<(), String> {
@@ -65,7 +67,7 @@ impl Game {
         self.reads.get(path)
     }
 
-    /// All paths currently visible, including unchanged ones.
+    /// All visible paths, including unchanged ones, in lexical order.
     pub fn reads(&self) -> &Map<String, Value> {
         &self.reads
     }
@@ -91,6 +93,7 @@ pub struct Try<T> {
     program: T,
     game: Game,
     begun: bool,
+    new_paths: bool,
     explicit: Option<Value>,
 }
 
@@ -98,7 +101,7 @@ impl<T: Mod> Try<T> {
     /// Begin on the first tick or question, after setting up the test.
     pub fn new(program: T) -> Self {
         let game = Game { reads: Map::new(), settings: Value::Object(Map::new()) };
-        Self { program, game, begun: false, explicit: None }
+        Self { program, game, begun: false, new_paths: false, explicit: None }
     }
 
     /// Give the mod a path before play.
@@ -115,7 +118,7 @@ impl<T: Mod> Try<T> {
 
     /// Change one path between ticks.
     pub fn put(&mut self, path: &str, value: impl Into<Value>) {
-        self.game.reads.insert(path.to_owned(), value.into());
+        self.new_paths |= self.game.reads.insert(path.to_owned(), value.into()).is_none();
     }
 
     /// Remove one path, distinct from setting it to null.
@@ -124,6 +127,11 @@ impl<T: Mod> Try<T> {
     }
 
     fn begin(&mut self) {
+        // Sort once per batch of insertions. Replacing a value and removing
+        // with shift_remove both preserve the order of the remaining paths.
+        if std::mem::take(&mut self.new_paths) {
+            self.game.reads.sort_keys();
+        }
         if !self.begun {
             self.program.begin(&self.game);
             self.begun = true;

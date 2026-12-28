@@ -34,14 +34,17 @@ assert_eq!(test.answer("lights", Value::Null), 2);
 ```
 
 - `Game::get` sees only the permitted paths. A missing path differs from a path containing null.
+  `Game::reads()` lists them in lexical order. Objects inside a path retain their field order.
   `f32` falls back to zero. `setting` reads a count, defaulting to one. Use `settings()` for other types.
 - The [host](../mods) checks the reply. The game decides which commands, writes, spawns, removals,
   sounds and messages it permits. A question can return a value but cannot issue actions.
 - Memory lasts between ticks. `Keep` saves named fields with Serde after each successful tick or
   answer. Mark a temporary field `#[keep(skip)]`. On a new instance, missing fields keep their default
-  and removed fields are ignored. `begin` runs after restoration.
-- Implement `Keep` by hand for a custom format. `act.keep(value)` overrides the save until the next tick,
-  including any questions in between.
+  and removed fields are ignored. Nonfinite floats in a derived field fail the call.
+  `begin` runs after restoration.
+- For a [custom format](examples/manual.rs), implement `Keep::restore` and `Keep::keep`.
+  A question may run before the first tick after loading. `act.keep(value)` overrides the save
+  until the next tick in the same instance, including any questions in between.
   A null value clears the save. The independent packet must fit in 64 KiB.
 - `log(text)` writes UTF-8 to the current diagnostic log. Include a newline between messages.
   No file, network, clock or random source is available to the Wasm mod.

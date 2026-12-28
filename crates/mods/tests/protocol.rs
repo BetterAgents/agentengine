@@ -111,6 +111,105 @@ fn largest_allowed_keep_and_action_list_are_accepted() {
 }
 
 #[test]
+fn a_keep_must_fit_in_begin_with_the_settings_and_previous_scheduled_reads() {
+    let large = Value::Array(vec![Value::Null; 65_532]);
+    let packed = pack::encode(&large).unwrap();
+    assert_eq!(packed.len(), 65_536);
+    let wasm = fixed(&pack::encode(&json!([[], large])).unwrap());
+    let old = pack::encode(&json!(42)).unwrap();
+    let mut reads = Map::new();
+    reads.insert("score".into(), 11.into());
+    for engine in engines() {
+        // With no settings or paths the whole packet has exactly 65,536 nodes.
+        let mut allowed = open(engine, &wasm, &[]);
+        allowed.tick(&Map::new()).unwrap();
+        assert_eq!(allowed.kept(), packed);
+        let _ = open(engine, &wasm, allowed.kept());
+
+        let mut run = Running::open(engine, "test", &wasm, Limits::default(), &old, json!({"on":true})).unwrap();
+        let error = run.tick(&Map::new()).unwrap_err();
+        assert!(error.cause.contains("65536") && error.cause.contains("begin"), "{error}");
+        assert_eq!(run.kept(), old);
+        run.skip_tick().unwrap();
+
+        let mut run = open(engine, &wasm, &old);
+        assert!(run.tick(&reads).unwrap_err().cause.contains("65536"));
+        assert_eq!(run.kept(), old);
+        assert!(run.reads().is_empty());
+        run.tick(&Map::new()).unwrap();
+        assert_eq!(run.kept(), packed);
+
+        let mut run = Running::restore(engine, "test", &wasm, Limits::default(), &old, json!({}), &reads).unwrap();
+        run.skip_tick().unwrap();
+        assert!(run.answer("ask", Value::Null).unwrap_err().cause.contains("65536"));
+        assert_eq!(run.kept(), old);
+        assert_eq!(run.reads(), &reads);
+        run.skip_tick().unwrap();
+    }
+}
+
+#[test]
+fn recovery_has_room_for_a_fresh_dictionary_and_an_unchanged_tick() {
+    let wasm = fixed(&pack::encode(&json!([[], null])).unwrap());
+    let settings = json!({"s":"x".repeat(500_000)});
+    let sample = json!([null, settings, {"r":"y".repeat(300_000)}]);
+    let overhead = pack::encode(&sample).unwrap().len() - 300_000;
+    let size = pack::MAX_BYTES - overhead - 6;
+    let mut reads = Map::new();
+    reads.insert("r".into(), "y".repeat(size).into());
+    for engine in engines() {
+        let mut run = Running::open(engine, "test", &wasm, Limits::default(), &[], settings.clone()).unwrap();
+        run.tick(&reads).unwrap();
+        let mut extra = reads.clone();
+        extra.insert("r".into(), "y".repeat(size + 1).into());
+        assert!(run.tick(&extra).unwrap_err().cause.contains("begin and an empty tick"));
+        assert_eq!(run.reads(), &reads);
+        run.tick(&reads).unwrap();
+        let _ = Running::restore(engine, "test", &wasm, Limits::default(), run.kept(), settings.clone(), run.reads())
+            .unwrap();
+    }
+}
+
+#[test]
+fn dictionary_references_cannot_hide_too_much_expanded_text_in_begin() {
+    let wasm = fixed(&pack::encode(&json!([[], null])).unwrap());
+    let word = "x".repeat(128);
+    let settings = json!({"s": vec![&word; 8191]});
+    let mut reads = Map::new();
+    reads.insert("r".into(), word.into());
+    for engine in engines() {
+        let mut run = Running::open(engine, "test", &wasm, Limits::default(), &[], settings.clone()).unwrap();
+        assert!(run.tick(&reads).unwrap_err().cause.contains("expanded text"));
+        assert!(run.reads().is_empty());
+        assert!(Running::restore(engine, "test", &wasm, Limits::default(), &[], settings.clone(), &reads).is_err());
+    }
+}
+
+#[test]
+fn preflight_has_a_fresh_budget_except_for_recovery_work() {
+    let wasm = guest("i32.const 69 i32.const 8 call $log i64.const 0x4000000005", r"\08\02\08\00\00old tick");
+    let invalid: Map<_, _> = (0..10_001).map(|n| (n.to_string(), Value::Null)).collect();
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        let startup = run.spent().fuel;
+        assert!(startup > 0);
+        run.tick(&Map::new()).unwrap();
+        let tick = run.spent().fuel;
+        assert!(tick > 0);
+        assert_eq!(run.log(), "old tick");
+        let error = run.tick(&invalid).unwrap_err();
+        assert!(error.cause.contains("10000") && !error.cause.contains("old tick"), "{error}");
+        assert_eq!(run.spent().fuel, 0);
+        assert!(run.log().is_empty());
+        assert!(run.tick(&invalid).is_err());
+        assert_eq!(run.spent().fuel, startup);
+        run.tick(&Map::new()).unwrap();
+        assert_eq!(run.spent().fuel, startup + tick);
+        assert!(Running::restore(engine, "test", &wasm, Limits::default(), &[], json!({}), &invalid).is_err());
+    }
+}
+
+#[test]
 fn saves_settings_and_paths_are_bounded() {
     let wasm = fixed(&pack::encode(&json!([[], null])).unwrap());
     let mut reads: Map<_, _> = (0..10_000).map(|n| (n.to_string(), Value::from(n))).collect();

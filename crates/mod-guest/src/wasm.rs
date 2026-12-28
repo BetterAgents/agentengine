@@ -59,6 +59,7 @@ impl<T: Mod + Default> Guest<T> {
             }
             let mut running = Try::new(program);
             running.game = Game { reads, settings };
+            running.new_paths = true;
             running.begin();
             self.running = Some(running);
             return Ok(Value::Null);
@@ -72,7 +73,9 @@ impl<T: Mod + Default> Guest<T> {
             for path in removed {
                 running.remove(path.as_str().ok_or("expected a removed path")?);
             }
+            let before = running.game.reads.len();
             running.game.reads.extend(changes);
+            running.new_paths = running.game.reads.len() != before;
             Value::Array(running.tick().items.into_iter().map(Act::into_value).collect())
         } else if what == Call::Answer as i32 {
             running.answer(first.as_str().ok_or("expected a question name")?, second)

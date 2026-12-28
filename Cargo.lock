@@ -272,6 +272,7 @@ name = "agentengine-mod"
 version = "0.1.0"
 dependencies = [
  "agentengine-mod-derive",
+ "serde",
  "serde_json",
 ]
 

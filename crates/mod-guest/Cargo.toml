@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 agentengine-mod-derive = { path = "../mod-derive" }
+serde.workspace = true
 serde_json.workspace = true
 
 [[example]]
@@ -21,4 +22,8 @@ crate-type = ["cdylib"]
 
 [[example]]
 name = "empty"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "manual"
 crate-type = ["cdylib"]

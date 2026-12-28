@@ -67,7 +67,7 @@ fn rust_guest_keeps_its_memory_and_only_saves_its_fields() {
         assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
         assert!(run.spent().fuel > cost.fuel);
         assert_eq!(run.answer("answers", Value::Null).unwrap(), 2);
-        assert_eq!(pack::decode(run.kept()).unwrap(), json!({"made":1, "answers":2}));
+        assert_eq!(pack::decode(run.kept()).unwrap(), json!({"made":1, "answers":2, "sample":null}));
         let mut restored =
             Running::open(engine, "counter", &wasm, Limits::default(), run.kept(), settings.clone()).unwrap();
         let next = restored.tick(&reads).unwrap();
@@ -93,6 +93,84 @@ fn changes_preserve_signed_zero_and_object_order_inside_a_path() {
             let reply = run.answer("score", Value::Null).unwrap();
             assert_eq!(pack::encode(&reply).unwrap(), pack::encode(&value).unwrap());
         }
+    }
+}
+
+#[test]
+fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
+    let wasm = guest("counter");
+    for engine in engines() {
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({})).unwrap();
+        let mut reads = Map::new();
+        reads.insert("b".into(), 2.into());
+        run.tick(&reads).unwrap();
+        reads.insert("score".into(), 11.into());
+        reads.insert("a".into(), 1.into());
+        run.tick(&reads).unwrap();
+        assert_eq!(run.answer("paths", Value::Null).unwrap(), json!(["a", "b", "score"]));
+        reads.shift_remove("b");
+        reads.insert("B".into(), 3.into());
+        run.tick(&reads).unwrap();
+        let paths = json!(["B", "a", "score"]);
+        assert_eq!(run.answer("paths", Value::Null).unwrap(), paths);
+        assert_eq!(run.reads().keys().collect::<Vec<_>>(), ["B", "a", "score"]);
+        assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
+
+        // A save file may store the paths in a different order.
+        let mut loaded =
+            Running::restore(engine, "counter", &wasm, Limits::default(), run.kept(), json!({}), &reads).unwrap();
+        loaded.skip_tick().unwrap();
+        assert_eq!(loaded.answer("score", Value::Null).unwrap(), 11);
+        assert_eq!(loaded.answer("paths", Value::Null).unwrap(), paths);
+        assert!(loaded.reads().iter().eq(run.reads()));
+
+        reads.insert("fail".into(), true.into());
+        reads.insert("score".into(), 0.into());
+        assert!(loaded.tick(&reads).is_err());
+        assert!(loaded.reads().iter().eq(run.reads()));
+        loaded.skip_tick().unwrap();
+        assert_eq!(loaded.answer("paths", Value::Null).unwrap(), paths);
+        assert_eq!(loaded.answer("score", Value::Null).unwrap(), 11);
+    }
+}
+
+#[test]
+fn a_nonfinite_derived_field_discards_the_call_and_keeps_the_last_good_snapshot() {
+    let wasm = guest("counter");
+    for engine in engines() {
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({})).unwrap();
+        let mut reads = Map::new();
+        reads.insert("sample".into(), 4.into());
+        run.tick(&reads).unwrap();
+        let good = run.kept().to_vec();
+        assert_eq!(pack::decode(&good).unwrap()["sample"], 2.0);
+        reads.insert("sample".into(), (-1).into());
+        reads.insert("score".into(), 11.into());
+        let error = run.tick(&reads).unwrap_err();
+        assert!(error.cause.contains("cannot keep sample: expected a finite f32"), "{error}");
+        assert_eq!(run.kept(), good);
+        assert_eq!(run.reads()["sample"], 4);
+        assert!(!run.reads().contains_key("score"));
+        run.skip_tick().unwrap();
+        assert_eq!(run.answer("score", Value::Null).unwrap(), Value::Null);
+        assert_eq!(pack::decode(run.kept()).unwrap()["sample"], 2.0);
+    }
+}
+
+#[test]
+fn a_custom_integer_save_survives_an_answer_before_the_next_scheduled_tick() {
+    let wasm = guest("manual");
+    for engine in engines() {
+        let mut run = Running::open(engine, "manual", &wasm, Limits::default(), &[], json!({})).unwrap();
+        run.tick(&Map::new()).unwrap();
+        assert_eq!(pack::decode(run.kept()).unwrap(), 1);
+        let mut loaded =
+            Running::restore(engine, "manual", &wasm, Limits::default(), run.kept(), json!({}), run.reads()).unwrap();
+        loaded.skip_tick().unwrap();
+        assert_eq!(loaded.answer("unchanged", 42.into()).unwrap(), 42);
+        assert_eq!(loaded.kept(), run.kept());
+        loaded.tick(&Map::new()).unwrap();
+        assert_eq!(pack::decode(loaded.kept()).unwrap(), 2);
     }
 }
 

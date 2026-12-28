@@ -1,5 +1,5 @@
-use agentengine_mod::pack::{Decoder, Encoder, MAX_BYTES, decode, encode};
-use agentengine_mod::{Value, json};
+use agentengine_mod::pack::{BeginBudget, Decoder, Encoder, MAX_BYTES, decode, encode};
+use agentengine_mod::{Map, Value, json};
 
 #[test]
 fn every_tag_has_one_spelling() {
@@ -115,6 +115,29 @@ fn every_limit_applies_before_expansion() {
     let mut expansion = vec![8, 129, 64]; // 8193 copies of 128 bytes
     expansion.extend([7, 0].repeat(8193));
     assert!(receiver.decode(&expansion).is_err());
+}
+
+#[test]
+fn begin_counts_field_depth_and_bounds_all_wire_tags() {
+    let settings = json!({"names": ["", "", "short", "short"]});
+    let mut reads = Map::new();
+    reads.insert("short".into(), json!([true, false, null, i64::MIN, u64::MAX, -0.0, "x".repeat(129)]));
+    let settings_budget = BeginBudget::new(&settings).unwrap();
+    let snapshot = settings_budget.with_reads(&reads).unwrap();
+    let mut kept = json!({"long": "y".repeat(16_384)});
+    let packet = json!([kept, settings, reads]);
+    assert!(snapshot.with_keep(&kept).unwrap() >= encode(&packet).unwrap().len());
+
+    kept = Value::Null;
+    for _ in 0..63 {
+        kept = Value::Array(vec![kept]);
+    }
+    assert!(snapshot.with_keep(&kept).is_ok());
+    reads.insert("deep".into(), kept.clone());
+    assert!(settings_budget.with_reads(&reads).is_err());
+    let deeper = Value::Array(vec![kept]);
+    assert!(encode(&deeper).is_ok());
+    assert!(snapshot.with_keep(&deeper).is_err());
 }
 
 #[test]

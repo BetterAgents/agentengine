@@ -51,6 +51,7 @@ pub fn decode(bytes: &[u8]) -> Result<Value, Error> {
 
 // A short reference can stand for much more text than fits in the packet.
 // Count expanded bytes and nodes before allocating for either.
+#[derive(Clone, Copy)]
 struct Budget {
     nodes: usize,
     text: usize,
@@ -109,6 +110,38 @@ pub fn check_object(object: &Map<String, Value>) -> Result<(), Error> {
     let mut budget = Budget::new();
     budget.node(0)?;
     budget.object(object, 0)
+}
+
+/// Space left in a future Begin packet. The host can check settings once,
+/// the read snapshot once per scheduled tick and the save after each answer.
+#[derive(Clone, Copy)]
+pub struct BeginBudget(Budget);
+
+impl BeginBudget {
+    /// Count the outer array and its settings field.
+    pub fn new(settings: &Value) -> Result<Self, Error> {
+        let mut budget = Budget::new();
+        budget.node(0)?;
+        budget.value(settings, 1)?;
+        Ok(Self(budget))
+    }
+
+    /// Count the full snapshot at the depth where Begin will send it.
+    pub fn with_reads(mut self, reads: &Map<String, Value>) -> Result<Self, Error> {
+        self.0.node(1)?;
+        self.0.object(reads, 1)?;
+        Ok(self)
+    }
+
+    /// Check depth, expanded text and node counts with the proposed save.
+    /// If the returned upper bound exceeds the wire limit, pack the actual
+    /// packet with a fresh dictionary to find out whether it fits.
+    pub fn with_keep(mut self, kept: &Value) -> Result<usize, Error> {
+        self.0.value(kept, 1)?;
+        // At most one tag and ten LEB128 bytes (u64::MAX) per value or key,
+        // plus all literal text. This covers even references to empty strings.
+        Ok((MAX_NODES - self.0.nodes) * 11 + (MAX_BYTES - self.0.text))
+    }
 }
 
 /// The sender's dictionary. Only short strings are numbered.

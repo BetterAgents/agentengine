@@ -24,13 +24,16 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
 - Call `answer` for each permitted question, passing the previous answer along. On error,
   use the game's original value or the last successful answer. `spent` reports current linear
   memory and total fuel since the tick started, including all questions.
-- Copy `kept()` into saves. Pass those bytes to `open` when loading, rewinding or replacing
-  a module. An empty slice means no saved state. Settings are an object.
+- Save `kept()` and `reads()` together. On load, rewind or replacement, pass both to
+  `Running::restore` after removing any read paths no longer permitted. This lets questions
+  see the last scheduled snapshot even before the first tick. Paths iterate in lexical order.
+  `open` starts with empty reads. An empty byte slice means no saved state. Settings are an object.
 - A trap or malformed reply discards the whole call. The rest of that tick is blocked.
   On the next tick a fresh store starts with the last good save and read snapshot. This
   reuses the compiled module. After 60 consecutive failed ticks, `disabled()` is true.
   An idle tick with no questions leaves the failure count unchanged.
-  The fault names the mod, its functions and the last available log line.
+  The fault names the mod, its functions and the last log line of the tick, if available.
+  On disable it also reports an earlier line if the final tick logged nothing.
 - The lower-level `Sandbox` and `Instance` interfaces move bytes. `Running` owns the
   [ABI 1](../mod-guest#abi-1) dictionaries, checks decoded results and handles recovery.
 
@@ -46,9 +49,13 @@ No WASI, filesystem, network, clock, randomness, shared memory, threads or SIMD 
 - Default `Limits` allow one 16 MiB memory, 2,000,000 fuel per tick and 256 KiB per reply.
   Startup, including any start function, ABI check and begin, runs on fuel. Recovery shares
   the new tick's budget. Fuel units are specific to each engine.
+  A `memory.grow` beyond the Wasm32 address space or a `table.grow` beyond the 32-bit
+  table length returns -1. A representable size above the module or host limit traps.
 - Each tick allows 4 KiB of UTF-8 log text in up to 4096 writes, 258 calls including recovery, 1 MiB of
   requests and 1 MiB of replies in total. There are at most 10,000 read paths, 256 actions
-  and 64 KiB of independent saved state.
+  and 64 KiB of independent saved state. Before committing a call, the host checks that
+  the save, settings and reads fit in a fresh Begin packet, leaving six bytes for a tick
+  with no changes.
 
 ## Tests
 

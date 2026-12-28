@@ -5,6 +5,7 @@ use agentengine_mod::*;
 pub struct Counter {
     made: u32,
     answers: u32,
+    sample: Option<f32>,
     #[keep(skip)]
     ticks: u32,
 }
@@ -18,6 +19,9 @@ impl Mod for Counter {
 
     fn tick(&mut self, game: &Game, act: &mut Acts) {
         self.ticks += 1;
+        if game.get("sample").is_some() {
+            self.sample = Some(game.f32("sample").sqrt());
+        }
         if game.f32("score") > 10. && self.made < game.setting("count") {
             act.spawn("light", &format!("light-{}", self.made), vec3(self.made as f32, 1., 0.));
             self.made += 1;
@@ -40,6 +44,7 @@ impl Mod for Counter {
         self.answers += 1;
         match question {
             "score" => game.get("score").cloned().unwrap_or_default(),
+            "paths" => Value::Array(game.reads().keys().cloned().map(Value::String).collect()),
             "answers" => self.answers.into(),
             _ => asked,
         }

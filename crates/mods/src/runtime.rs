@@ -157,15 +157,22 @@ impl<M: Machine> Instance for Loaded<M> {
         &self.names
     }
 
-    fn skip_tick(&mut self) -> Result<()> {
+    fn prepare_tick(&mut self) -> Result<()> {
         if self.failed {
             return Err(stopped());
         }
-        if std::mem::take(&mut self.prepared) {
-            return Ok(()); // recovery already started this tick's budget
+        if !self.prepared {
+            self.budget = Budget::default();
+            self.live.as_mut().ok_or_else(stopped)?.reset(self.limits.fuel)?;
+            self.prepared = true;
         }
-        self.budget = Budget::default();
-        self.live.as_mut().ok_or_else(stopped)?.reset(self.limits.fuel)
+        Ok(())
+    }
+
+    fn skip_tick(&mut self) -> Result<()> {
+        self.prepare_tick()?;
+        self.prepared = false;
+        Ok(())
     }
 
     fn restart(&mut self) -> Result<()> {
@@ -182,7 +189,7 @@ impl<M: Machine> Instance for Loaded<M> {
 // Both engines expose these same typed store, linker and memory APIs. Keep
 // the limits, the one import and the order of metering in one place.
 macro_rules! adapter {
-    ($sandbox:ty, $instantiate:ident) => {
+    ($sandbox:ty, $instantiate:ident, $limiter:expr) => {
         impl Sandbox for $sandbox {
             fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>> {
                 let names = module::check(wasm, limits)?;
@@ -222,7 +229,7 @@ macro_rules! adapter {
                     .trap_on_grow_failure(true)
                     .build();
                 let mut store = vm::Store::new(engine, State { limits: resources, log: String::new(), writes: 0 });
-                store.limiter(|host| &mut host.limits);
+                store.limiter($limiter);
                 // Start functions execute during instantiation. Nothing, including
                 // mod_abi, mod_space or begin, runs before the limiter and fuel.
                 store.set_fuel(limits.fuel).map_err(|e| fault("startup fuel", e))?;
@@ -304,13 +311,53 @@ mod interpreter {
         vm::Error::new(message)
     }
 
-    adapter!(Wasmi, instantiate_and_start);
+    adapter!(Wasmi, instantiate_and_start, |host| &mut host.limits);
 }
 
 #[cfg(feature = "mods-fast")]
 mod compiled {
     use super::*;
     use wasmtime as vm;
+    use wasmtime::ResourceLimiter;
+
+    impl ResourceLimiter for Host {
+        fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> vm::Result<bool> {
+            // Wasmi returns -1 before asking its limiter when the resulting
+            // page count exceeds the Wasm32 address space. Wasmtime asks first.
+            if desired as u64 > 1_u64 << 32 {
+                return Ok(false);
+            }
+            self.limits.memory_growing(current, desired, maximum)
+        }
+
+        fn memory_grow_failed(&mut self, error: vm::Error) -> vm::Result<()> {
+            self.limits.memory_grow_failed(error)
+        }
+
+        fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> vm::Result<bool> {
+            // The table size itself must fit in the guest's u32 index type.
+            if u32::try_from(desired).is_err() {
+                return Ok(false);
+            }
+            self.limits.table_growing(current, desired, maximum)
+        }
+
+        fn table_grow_failed(&mut self, error: vm::Error) -> vm::Result<()> {
+            self.limits.table_grow_failed(error)
+        }
+
+        fn instances(&self) -> usize {
+            self.limits.instances()
+        }
+
+        fn tables(&self) -> usize {
+            self.limits.tables()
+        }
+
+        fn memories(&self) -> usize {
+            self.limits.memories()
+        }
+    }
 
     fn compile(wasm: &[u8], limits: Limits) -> Result<vm::Module> {
         let mut config = vm::Config::new();
@@ -336,5 +383,5 @@ mod compiled {
         vm::format_err!("{message}")
     }
 
-    adapter!(Wasmtime, instantiate);
+    adapter!(Wasmtime, instantiate, |host| host);
 }

@@ -219,6 +219,44 @@ fn valid_memory_growth_rechecks_the_output_slice_and_keeps_memory() {
 }
 
 #[test]
+fn impossible_wasm32_growth_returns_minus_one_but_a_limit_violation_traps() {
+    let module = wasm(&body("i32.const 0 local.get 1 i32.load memory.grow i32.store i64.const 4"));
+    let startup =
+        wasm(&insert("(func $start i32.const -1 memory.grow i32.const -1 i32.ne if unreachable end) (start $start)"));
+    let declared_maximum =
+        wasm(&body("i32.const 1 memory.grow drop i64.const 1").replace(r#""memory") 1"#, r#""memory") 1 1"#));
+    for engine in engines() {
+        let _ = engine.open(&startup, limits()).unwrap();
+        let mut declared = engine.open(&declared_maximum, limits()).unwrap();
+        assert!(declared.call(Call::Tick, &[0]).is_err());
+        assert_eq!(declared.spent().memory, 65_536);
+        let mut guest = engine.open(&module, limits()).unwrap();
+        for pages in [65_536, u32::MAX] {
+            assert_eq!(guest.call(Call::Tick, &pages.to_le_bytes()).unwrap(), (-1_i32).to_le_bytes());
+            assert_eq!(guest.spent().memory, 65_536);
+        }
+        assert_eq!(guest.call(Call::Tick, &1_u32.to_le_bytes()).unwrap(), 1_i32.to_le_bytes());
+        assert_eq!(guest.spent().memory, limits().memory);
+        assert_eq!(guest.call(Call::Tick, &65_535_u32.to_le_bytes()).unwrap(), (-1_i32).to_le_bytes());
+        // Exactly 65,536 pages is representable, so the host's hard cap applies.
+        assert!(guest.call(Call::Tick, &65_534_u32.to_le_bytes()).is_err());
+        assert_eq!(guest.spent().memory, limits().memory);
+    }
+}
+
+#[test]
+fn table_growth_distinguishes_an_unrepresentable_length_from_a_host_limit() {
+    let source = insert("(table 1 funcref)")
+        .replace("i64.const 1", "i32.const 0 ref.null func local.get 1 i32.load table.grow 0 i32.store i64.const 4");
+    for engine in engines() {
+        let mut guest = engine.open(&wasm(&source), limits()).unwrap();
+        assert_eq!(guest.call(Call::Tick, &u32::MAX.to_le_bytes()).unwrap(), (-1_i32).to_le_bytes());
+        assert_eq!(guest.call(Call::Tick, &0_u32.to_le_bytes()).unwrap(), 1_i32.to_le_bytes());
+        assert!(guest.call(Call::Tick, &16_384_u32.to_le_bytes()).is_err());
+    }
+}
+
+#[test]
 fn arithmetic_nans_are_canonical() {
     let module = wasm(&body(
         "i32.const 0 f64.const nan:0x1234 local.get 0 f64.convert_i32_s f64.add f64.store

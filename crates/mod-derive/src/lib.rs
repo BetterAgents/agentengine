@@ -38,14 +38,18 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     }
     let (parameters, arguments, constraints) = input.generics.split_for_impl();
     let methods = if fields.is_empty() {
-        quote! {}
+        quote! {
+            fn keep(&self) -> ::std::result::Result<::agentengine_mod::Value, ::std::string::String> {
+                Ok(::agentengine_mod::Value::Null)
+            }
+        }
     } else {
         quote! {
             fn keep(&self) -> ::std::result::Result<::agentengine_mod::Value, ::std::string::String> {
                 let mut saved = ::agentengine_mod::Map::new();
                 #(
                     saved.insert(stringify!(#fields).into(),
-                        ::agentengine_mod::serde_json::to_value(&self.#fields)
+                        ::agentengine_mod::keep_field(&self.#fields)
                             .map_err(|error| format!("cannot keep {}: {error}", stringify!(#fields)))?);
                 )*
                 Ok(::agentengine_mod::Value::Object(saved))

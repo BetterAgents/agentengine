@@ -8,6 +8,8 @@ const KEEP: usize = 64 * 1024;
 const READS: usize = 10_000;
 const ACTS: usize = 256;
 const STOP: u8 = 60;
+// A recovery shares its input budget with the tick. Leave room for [ {}, [] ].
+const BEGIN_BYTES: usize = pack::MAX_BYTES - 6;
 
 // A skipped tick with no questions does not break a run of failures.
 #[derive(PartialEq)]
@@ -23,8 +25,10 @@ pub struct Running {
     name: String,
     guest: Box<dyn Instance>,
     settings: Value,
+    settings_budget: pack::BeginBudget,
     kept: Vec<u8>,
     reads: Map<String, Value>,
+    snapshot_budget: pack::BeginBudget,
     send: pack::Encoder,
     receive: pack::Decoder,
     outcome: Outcome,
@@ -51,8 +55,28 @@ fn saved(bytes: &[u8]) -> Result<Value> {
     pack::decode(bytes).map_err(protocol)
 }
 
+fn snapshot(budget: pack::BeginBudget, reads: &Map<String, Value>) -> Result<pack::BeginBudget> {
+    if reads.len() > READS {
+        return Err(Fault::new("more than 10000 paths for one mod").fix("narrow the reads in mod.toml"));
+    }
+    budget.with_reads(reads).map_err(restore_error)
+}
+
+fn restore_error(reason: impl std::fmt::Display) -> Fault {
+    Fault::new(format!("cannot restore the mod in one begin packet: {reason}"))
+        .fix("reduce the saved fields, settings or permitted reads")
+}
+
+fn check_begin(bytes: usize) -> Result<()> {
+    if bytes > BEGIN_BYTES {
+        return Err(restore_error("begin and an empty tick exceed 1 MiB"));
+    }
+    Ok(())
+}
+
 impl Running {
-    /// Start a new mod or restore it after loading, rewinding or reloading.
+    /// Start a mod with no previous reads. Use [`Self::restore`] when a saved
+    /// snapshot may be needed before the next scheduled tick.
     /// Pass an empty slice for a new mod, and an object for settings.
     pub fn open(
         sandbox: &dyn Sandbox,
@@ -62,18 +86,38 @@ impl Running {
         kept: &[u8],
         settings: Value,
     ) -> Result<Self> {
+        Self::restore(sandbox, name, wasm, limits, kept, settings, &Map::new())
+    }
+
+    /// Restore the save and the permitted reads from the last scheduled tick.
+    /// Remove any paths the mod no longer has permission to read first.
+    pub fn restore(
+        sandbox: &dyn Sandbox,
+        name: &str,
+        wasm: &[u8],
+        limits: Limits,
+        kept: &[u8],
+        settings: Value,
+        reads: &Map<String, Value>,
+    ) -> Result<Self> {
         let previous = saved(kept).map_err(|e| named(name, e))?;
         if !settings.is_object() {
             return Err(named(name, protocol("expected an object of settings")));
         }
-        pack::check(&settings).map_err(|e| named(name, protocol(e)))?;
+        let settings_budget = pack::BeginBudget::new(&settings).map_err(|e| named(name, restore_error(e)))?;
+        let snapshot_budget = snapshot(settings_budget, reads).map_err(|e| named(name, e))?;
+        snapshot_budget.with_keep(&previous).map_err(|e| named(name, restore_error(e)))?;
+        let mut reads = reads.clone();
+        reads.sort_keys();
         let guest = sandbox.open(wasm, limits).map_err(|e| named(name, e))?;
         let mut running = Self {
             name: name.to_owned(),
             guest,
             settings,
+            settings_budget,
             kept: kept.to_vec(),
-            reads: Map::new(),
+            reads,
+            snapshot_budget,
             send: pack::Encoder::default(),
             receive: pack::Decoder::default(),
             outcome: Outcome::Idle,
@@ -120,10 +164,8 @@ impl Running {
 
     fn run_tick(&mut self, reads: &Map<String, Value>) -> Result<Vec<Act>> {
         self.next()?;
-        if reads.len() > READS {
-            return Err(Fault::new("more than 10000 paths for one mod").fix("narrow the reads in mod.toml"));
-        }
-        pack::check_object(reads).map_err(protocol)?;
+        self.guest.prepare_tick()?;
+        let budget = snapshot(self.settings_budget, reads)?;
         let changes = reads
             .iter()
             .filter(|(key, value)| self.reads.get(*key).is_none_or(|old| !same(old, value)))
@@ -144,11 +186,15 @@ impl Running {
         }
         let actions = actions.into_iter().map(action).collect::<Result<Vec<_>>>()?;
         let [Value::Object(changes), _] = pair(request)? else { return Err(protocol("expected changed paths")) };
-        self.commit(kept)?;
+        self.commit(kept, Some((reads, budget)))?;
         if has_removals {
             self.reads.retain(|path, _| reads.contains_key(path));
         }
+        let before = self.reads.len();
         self.reads.extend(changes);
+        if self.reads.len() != before {
+            self.reads.sort_keys();
+        }
         Ok(actions)
     }
 
@@ -175,27 +221,42 @@ impl Running {
         }
         let request = Value::Array(vec![question.into(), asked]);
         let [answer, kept] = pair(self.exchange(Call::Answer, &request)?)?;
-        self.commit(kept)?;
+        self.commit(kept, None)?;
         Ok(answer)
     }
 
     fn exchange(&mut self, what: Call, request: &Value) -> Result<Value> {
         let request = self.send.encode(request).map_err(protocol)?;
+        if what == Call::Begin {
+            check_begin(request.len())?;
+        }
         let reply = self.guest.call(what, &request)?;
         self.receive.decode(&reply).map_err(protocol)
     }
 
-    fn commit(&mut self, kept: Value) -> Result<()> {
-        if kept.is_null() {
-            self.kept.clear();
+    fn commit(&mut self, kept: Value, next: Option<(&Map<String, Value>, pack::BeginBudget)>) -> Result<()> {
+        let (reads, budget) = next.unwrap_or((&self.reads, self.snapshot_budget));
+        let upper_bound = budget.with_keep(&kept).map_err(restore_error)?;
+        let bytes = if kept.is_null() {
+            Vec::new()
         } else {
             // A save cannot refer to any earlier message's dictionary.
             let bytes = pack::encode(&kept).map_err(protocol)?;
             if bytes.len() > KEEP {
                 return Err(Fault::new("mod keep exceeds 64 KiB").fix("save fewer fields or mark caches #[keep(skip)]"));
             }
-            self.kept = bytes;
+            bytes
+        };
+        // Near the limit, count the actual bytes in the same key order and
+        // with the same empty dictionary a replacement instance will see.
+        if upper_bound > BEGIN_BYTES {
+            let mut reads = reads.clone();
+            reads.sort_keys();
+            let begin = Value::Array(vec![kept, self.settings.clone(), Value::Object(reads)]);
+            check_begin(pack::encode(&begin).map_err(restore_error)?.len())?;
         }
+        self.kept = bytes;
+        self.snapshot_budget = budget;
         self.outcome = Outcome::Ran;
         Ok(())
     }
@@ -205,9 +266,8 @@ impl Running {
         self.failures += 1;
         let mut cause = format!("{at} failed: {}; functions: {}", error.cause, self.guest.functions());
         if let Some(line) = self.guest.log().lines().next_back() {
-            self.last_log = line.to_owned();
-        }
-        if !self.last_log.is_empty() {
+            cause.push_str(&format!("; last log: {line}"));
+        } else if self.disabled() && !self.last_log.is_empty() {
             cause.push_str(&format!("; last log: {}", self.last_log));
         }
         if self.disabled() {
@@ -230,6 +290,12 @@ impl Running {
     /// Independent packed bytes for a save, or an empty slice for no state.
     pub fn kept(&self) -> &[u8] {
         &self.kept
+    }
+
+    /// The most recent successful scheduled snapshot in lexical path order.
+    /// Save it alongside [`Self::kept`] and pass it to [`Self::restore`].
+    pub fn reads(&self) -> &Map<String, Value> {
+        &self.reads
     }
 
     /// Cost of startup or the current tick, including all its answers.
