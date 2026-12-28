@@ -227,7 +227,7 @@ fn a_new_game_from_a_starting_point_passes_its_own_tests() {
 }
 
 #[test]
-#[ignore = "builds a game from every starting point, for minutes: see `Before a commit` in AGENTS.md"]
+#[ignore = "builds a game from every starting point. See `Before a merge` in AGENTS.md"]
 fn a_new_game_from_each_starting_point_passes_its_own_tests() {
     let place = Project::empty();
     let names = std::fs::read_dir(Path::new(CRATES).join("../kits/start")).unwrap().flatten();

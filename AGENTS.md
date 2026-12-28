@@ -27,35 +27,38 @@ make a small one in the test.
 7. A finished thing for games, such as a character, a camera or a system, is a piece in [kits](kits) and no
    crate. The README there has the rules.
 
+## While you work
+
+Run only the tests of the module or crate you changed. For example, use
+`turn -- cargo test -p agentengine-game --lib sky::` to skip the bots and pictures in other modules.
+
+Define `turn() { cargo run -q -p agentengine-cli -- turn "$@"; }` or use an installed `agentengine turn`.
+A [turn](crates/turns) shares the processors with others. Use `--long` for what takes minutes. Short turns
+never wait. Run a waiting command in the background. Do not write loops that wait.
+`agentengine worktree NAME` reuses what is already built here.
+
 ## Benchmarks
 
-Commit every final benchmark report for this repository in [docs/benchmarks](docs/benchmarks).
-Use a dated, descriptive filename and keep earlier reports so results can be compared over time.
+A pull request needs no benchmark or report. Benchmark only when the user asks or the change is meant
+to improve speed. Measure only what changed. One run is enough unless the result decides what to ship.
+See [docs/Faster.md](docs/Faster.md). For a timing comparison, use `--write FILE` before the change and
+`cargo run --release -p agentengine-game --example pace -- --against FILE` after it.
 
-## Before a commit
+When asked for a benchmark, commit the final report in [docs/benchmarks](docs/benchmarks) with a dated,
+descriptive filename. Keep earlier reports for comparison.
+
+## Before a merge
+
+Run the full checks once before merging. Individual commits do not need the full suite.
 
 ```sh
-cargo fmt --all --check                    # for the code of pieces: rustfmt --edition 2024 --check kits/*/*/*/*.rs
-turn() { cargo run -q -p agentengine-cli -- turn "$@"; }    # on Windows an installed `agentengine turn`
+cargo fmt --all --check
+rustfmt --edition 2024 --check kits/*/*/*/*.rs
 turn --long -- cargo clippy --workspace --all-targets -- -D warnings
 turn --long -- cargo test --workspace
-turn -- cargo test -p agentengine-physics --features threads   # threads change no bit: the workspace leaves them off
-turn --long -- cargo test -p agentengine-cli --test all -- --ignored   # before a merge: a game from every start
-cargo run --release -p agentengine-game --example pace -- --against FILE   # is it slower? `--write FILE` before the change
+turn -- cargo test -p agentengine-physics --features threads
+turn --long -- cargo test -p agentengine-cli --test all -- --ignored   # a game from every start
 ```
-
-To make something faster, follow [docs/Faster.md](docs/Faster.md): it profiles and counts without a person, also on a busy
-computer. The times of `pace --against` decide, never a count alone.
-
-Others may build on this computer too. In a [turn](crates/turns) all share its processors: `--long` for what takes
-minutes, and `turn -- cargo test -p NAME` for the rest, which never waits. Do not write loops that wait: run it in the
-background.
-
-For work beside other work, `agentengine worktree NAME` makes a git worktree with all that is built here: cargo compiles
-there only what is different.
-
-While you work on `crates/game`, name the module: `cargo test -p agentengine-game --lib sky::`. Without a name the bots of
-`playtest` and the pictures of `critic` take longer than the build.
 
 Type check the other platform when you touch `gpu`, `platform`, `audio` or `cli`: `sh tools/check-windows.sh` on a Mac.
 [docs/Windows.md](docs/Windows.md) proves the rest on a PC. The tests need a graphics card with Metal or Direct3D 12.

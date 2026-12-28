@@ -1,5 +1,8 @@
 # Make it faster without a person
 
+Use this guide for a speed improvement or a benchmark the user requested. A pull request on its own
+needs no benchmark. Choose the case that exercises the change. Repeat it only if the decision depends on it.
+
 The comparisons below work without a window or a person. The scene is the camp of `examples/pace`, which has what
 a normal game has. For a scene of a game and an optional check in a real window see the end of this page.
 
@@ -41,10 +44,11 @@ in a minute, and the program does about 2 % more instructions.
    `--card --against` does the same for the graphics card, if that is what the change is about.
 5. **Prove equality.** It ends with `EQUAL`, or with the code 1 and what is not equal: the state, or which picture.
    Whether a picture may change is for a person to decide. Run the tests of the changed crates too.
-6. **Confirm in release.** Before the change `cargo run --release -p agentengine-game --example pace -- --write FILE`,
-   and after it the same with `--against FILE`. This compares times, and they decide.
-7. **Write down the result** in the commit or the pull request: the hypothesis, before and after, the command. Also what
-   did not work, with its numbers. Otherwise somebody tries it again.
+6. **If timing decides the change**, compare release builds. Use
+   `cargo run --release -p agentengine-game --example pace -- --write FILE` before the change
+   and the same with `--against FILE` after it. A lower count alone does not prove a faster frame.
+7. **When asked for a benchmark**, record the question, command, results and failed attempts in
+   [docs/benchmarks](benchmarks). Follow the [report instructions](../AGENTS.md#benchmarks).
 
 ## What a count is worth
 
