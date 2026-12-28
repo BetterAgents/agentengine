@@ -247,6 +247,7 @@ fn entity(world: &World, name: &str) -> Result<Entity> {
 struct MapShaders {
     name: String,
     files: u64,
+    version: u32,
     names: Arc<[String]>,
     budget: agentengine_render::StreamBudget,
 }
@@ -328,10 +329,14 @@ impl Composer {
         }
         let (game, wanted) = (&session.state.game, session.preferences());
         if let Some(map) = game.map() {
-            if self.map.as_ref().is_none_or(|known| known.files != map.files_hash() || known.name != map.name()) {
+            let version = self.library.version();
+            if self.map.as_ref().is_none_or(|known| {
+                known.files != map.files_hash() || known.name != map.name() || known.version != version
+            }) {
                 self.map = Some(MapShaders {
                     name: map.name().to_owned(),
                     files: map.files_hash(),
+                    version,
                     names: crate::map_shaders::names(session.base(), map)?.into(),
                     budget: session.settings.streaming,
                 });
@@ -1078,18 +1083,21 @@ impl Painter {
                     let loading = self.map_shaders.is_none();
                     if loading {
                         renderer.load_cells(&self.gpu, map.budget)?;
+                        renderer.prepare_enlargement(&self.gpu)?;
                         for name in &*map.names {
                             renderer.anticipate(&self.gpu, name)?;
                         }
                     }
-                    let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).collect();
+                    let capture = waters.reflection(scene, Some((&view, scene_size)))?;
+                    let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
                     renderer.stream_cells(&self.gpu, scene, &views, !window || loading)?;
                     if loading {
+                        let mirrors = map.names.iter().any(|s| s == "water");
                         for camera in &views {
                             renderer.load(&self.gpu, scene, camera)?;
-                        }
-                        if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))? {
-                            renderer.load(&self.gpu, scene, &capture)?;
+                            if camera.environment.mirror.is_none() {
+                                renderer.load_cell_targets(&self.gpu, camera, mirrors)?;
+                            }
                         }
                         renderer.finish_loading();
                         self.map_shaders = Some(map.names.clone());

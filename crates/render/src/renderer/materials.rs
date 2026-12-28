@@ -1670,6 +1670,44 @@ impl Programs {
         }
         Ok(out)
     }
+    /// The player can change smoothing and a cell may be the first source of a
+    /// reflection. Prepare those targets from the current view's complete registry
+    /// without allocating a second set of view textures or model buffers.
+    pub(super) fn cell_targets(
+        &mut self,
+        gpu: &Gpu,
+        shaders: &Path,
+        layouts: &Layouts,
+        (main, env): (TargetKey, &crate::Environment),
+        multisample: u32,
+        mirror: bool,
+    ) -> Result<()> {
+        let loaded = self.loaded.get(&main).ok_or_else(|| {
+            Fault::new("The map has no loaded view").fix("Load the view before declaring its other targets")
+        })?;
+        let names: Vec<_> =
+            loaded.kinds.iter().filter(|k| k.base && k.constants.is_empty()).map(|k| k.name.clone()).collect();
+        let requested = names.iter().map(|n| (n.as_str(), vec![])).collect::<Vec<_>>();
+        self.smoothing(gpu, shaders)?;
+        if env.spread().is_some() {
+            self.bloom(gpu, shaders, &layouts.blur)?;
+        }
+        let (_, format, extra) = main;
+        for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
+            let key = (samples, format, Extra { holes, ..extra });
+            self.ensure(gpu, shaders, layouts, key, &requested)?;
+            self.shutter(gpu, shaders, key, env)?;
+            if env.focus.is_some() {
+                self.focus(gpu, shaders, layouts, key, None)?;
+            }
+        }
+        if mirror {
+            let key = (1, OUTPUT, Extra { sides: extra.sides, ..Default::default() });
+            self.ensure(gpu, shaders, layouts, key, &requested)?;
+        }
+        Ok(())
+    }
+
     fn ensure(
         &mut self,
         gpu: &Gpu,

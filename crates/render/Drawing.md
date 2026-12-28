@@ -68,7 +68,7 @@ Each scene, target and layer mask has its own view resources. Calling
 `load` retains them until the scene is dropped. Other views expire after
 60 unused recordings.
 
-After `finish_loading`, a plain mesh of at least 64 KiB is prepared on a
+Without a cell queue, after `finish_loading` a plain mesh of at least 64 KiB is prepared on a
 worker. The old mesh on that node stays visible until the replacement is
 ready. A new node appears once uploaded. A recorded view admits up to
 2 MiB of fresh plain meshes, or one larger mesh, using the uncompressed
@@ -76,6 +76,28 @@ size with both index lists. At most 16 meshes wait on workers. Use
 `load` before play for assemblies, MultiMeshes and textures. Their first
 uploads are synchronous. `mesh_bytes()` counts allocated geometry buffers,
 excluding driver overhead and resources held only by in-flight commands.
+
+### Cell uploads
+
+Use `scene.set_cell(node, Some(DrawCell { name, door }))` on each member.
+While loading, call `renderer.load_cells(&gpu, budget)?`, then `anticipate` for
+the material shaders of cells that are still away. Before the first `load`,
+call `renderer.stream_cells(&gpu, &scene, &[&view], true)?`. Load each view.
+Use `load_cell_targets(&gpu, &view, mirrors)?` to include the other smoothing
+modes and an optional planar reflection. Finish with `finish_loading()`.
+
+For each later picture, pass all views together to `stream_cells` after the
+last scene edit and before recording them. Use `true` for exact pictures and
+when opening a new view. With `false` the queue shares one copy allowance
+among meshes, assemblies, MultiMeshes and 2D material images. Doors go first,
+then the closest requests. An incomplete replacement keeps its last complete
+draw. Other cells can finish while a new one is still uploading.
+
+`streamed()` reports bytes once per resource, including a shared material
+image. The resident limit covers complete cell resources and the full
+allocation of each upload in progress. It excludes render targets, per-view
+draw buffers and worker scratch space. Pending commands pin their resources.
+On pressure the oldest unused data leaves first, including its idle views.
 
 The only lamp with a shadow, if it is a `Spot { shadow: true, .. }` without
 `Node::casts`, uses a dedicated 1024² depth map. All others share an atlas, see

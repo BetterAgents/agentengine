@@ -361,6 +361,14 @@ impl Renderer {
     pub fn streamed(&self) -> Option<&StreamReport> {
         self.cells.as_ref().map(|cells| &cells.report)
     }
+    /// After loading a map view, include one and four samples, smoothing and,
+    /// when requested, the single-sample target of a planar reflection.
+    pub fn load_cell_targets(&mut self, gpu: &Gpu, view: &View, mirrors: bool) -> Result<()> {
+        let key = materials::target(&self.quality, &view.environment);
+        let samples = self.supported(4);
+        let r = &mut self.resources;
+        r.programs.cell_targets(gpu, &r.shaders, &r.layouts, (key, &view.environment), samples, mirrors)
+    }
     /// Cumulative part slots uploaded, including edits.
     pub fn assembly_uploads(&self) -> u64 {
         self.uploads

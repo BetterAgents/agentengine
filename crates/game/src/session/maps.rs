@@ -200,6 +200,11 @@ mod raw {
         assert_eq!(host.painter()?.gpu.pipelines_made(), before);
         assert!(first == host.take(&shot)?);
         assert_eq!(host.painter()?.drawn()["stream"]["total"]["uploaded"], 0);
+        for mode in [crate::Smoothing::None, crate::Smoothing::Best, crate::Smoothing::Samples] {
+            host.session.player.profile.preferences.smoothing = Some(mode);
+            host.take(&shot)?;
+            assert_eq!(host.painter()?.gpu.pipelines_made(), before);
+        }
         Ok(())
     }
 
