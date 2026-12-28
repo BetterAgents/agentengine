@@ -67,7 +67,7 @@ A game can lack any of them. `describe` with `about: commands` should return the
 game. The ending `.template` is removed, and `{{name}}`, `{{engine}}` and others are filled in, see `src/new.rs`.
 `AGENTS.md` combines `common`, the game's map and tested recipes in at most 12,000 characters.
 Use `new NAME --multiplayer` for a working room and predicted movement, or add `--flat` for 2D.
-`kits`, `add`, `new --start` and `recipes` find their files beside the engine of the game, by `cargo metadata`.
+`kits`, `add`, `new --start` and `recipes` use `cargo metadata` for this platform to find the game's engine.
 A folder keeps what a repository has at its beginning: names with a dot, texts, a license.
 [kits](../../kits) and [docs/recipes](../../docs/recipes) have the rules, and share `src/kit.rs` and `src/recipe.rs`.
 

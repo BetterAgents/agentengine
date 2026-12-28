@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 /// The crate that every game depends on.
 const CRATE: &str = "agentengine-game";
 
+/// Ask for the dependencies a native build could have fetched. A preview must also work
+/// offline when the registry cache has no packages for other platforms.
+const METADATA: &[&str] = &["metadata", "--format-version", "1", "--filter-platform", env!("AGENTENGINE_TARGET")];
+
 pub struct Engine {
     pub folder: PathBuf,
 }
@@ -85,7 +89,8 @@ pub fn find(context: &Context) -> Result<(Engine, Result<Game>)> {
 /// only the revision Cargo has already selected can tell us which pieces belong to the game.
 pub fn for_add(context: &Context, preview: bool) -> Result<(Engine, Game)> {
     let locked = |simple: bool| -> Result<Value> {
-        let mut args = vec!["metadata", "--format-version", "1", "--locked", "--offline"];
+        let mut args = METADATA.to_vec();
+        args.extend(["--locked", "--offline"]);
         if simple {
             args.push("--no-deps");
         }
@@ -142,7 +147,7 @@ pub fn fetch(context: &Context, dependency: &str) -> Result<Engine> {
 }
 
 fn metadata(context: &Context) -> Result<Value> {
-    let ask = |more: &[&str]| compile::cargo(context, &[&["metadata", "--format-version", "1"], more].concat());
+    let ask = |more: &[&str]| compile::cargo(context, &[METADATA, more].concat());
     // Without a question to the network it takes a third of a second.
     let mut output = ask(&["--offline"])?;
     if !output.success {
@@ -252,4 +257,28 @@ fn features(known: &Value, package: &Value, need: &Value) -> BTreeSet<String> {
         found.insert(feature);
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looking_for_kits_leaves_out_dependencies_for_other_platforms() {
+        let folder = tempfile::tempdir().unwrap();
+        let project = |name: &str, more: &str| {
+            let root = folder.path().join(name);
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("lib.rs"), "").unwrap();
+            let text = format!(
+                "[package]\nname = {name:?}\nversion = '0.1.0'\nedition = '2024'\n[lib]\npath = 'lib.rs'\n{more}"
+            );
+            fs::write(root.join("Cargo.toml"), text).unwrap();
+            root
+        };
+        project("other", "");
+        let root = project("here", "[target.'cfg(any())'.dependencies]\nother = { path = '../other' }\n");
+        let all = metadata(&Context::new(root, None, crate::out::PATIENCE)).unwrap();
+        assert_eq!(packages(&all).map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(), ["here"]);
+    }
 }
