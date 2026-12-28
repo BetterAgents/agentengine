@@ -1833,3 +1833,58 @@ fn exact_cell_draws_evict_old_geometry_and_report_too_small_a_limit() -> Result<
     r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
     Ok(())
 }
+
+#[test]
+fn distant_cells_share_every_pixel_and_return_to_the_same_picture() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut renderer = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let mut add = |name: &str, emission| -> Result<()> {
+        let material =
+            Material::new(Standard { albedo: Color::BLACK, emission, emission_energy: 1., ..Default::default() });
+        let node = scene.add(triangle(&material)?);
+        scene.set_cell(node, Some(DrawCell { name: name.into(), door: false }));
+        Ok(())
+    };
+    add("near", Color::rgb(1., 0., 0.))?;
+    add("far", Color::rgb(0., 1., 0.))?;
+    add("block", Color::rgb(0., 0., 1.))?;
+    let level = |name: &str, error| DistantLevel { name: name.into(), corner: [0.; 2], side: 1., error };
+    scene.set_distant(vec![DistantBlock {
+        far: level("block", 0.1),
+        cells: vec![CellDetail { near: "near".into(), live: true, far: level("far", 0.9 / 64.) }],
+    }]);
+    renderer.load_cells(&gpu, StreamBudget::default())?;
+    let mut draw = |height| -> Result<Vec<u8>> {
+        let view = View { projection: Projection::Orthographic { height }, ..View::default() };
+        renderer.stream_cells(&gpu, &scene, &[&view], true)?;
+        renderer.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        renderer.finish_loading();
+        renderer.read_back(&gpu)
+    };
+    let near = draw(0.8)?;
+    let count = gpu.pipelines_made();
+    let far = draw(1.25)?;
+    let middle = draw(1.)?;
+    let more = draw(1.05)?;
+    assert_ne!(middle, more, "changing the lens updates even an unchanged pair of draw lists");
+    assert_eq!(draw(1.)?, middle);
+    assert_eq!(draw(0.8)?, near);
+    assert_eq!(gpu.pipelines_made(), count);
+    let mut from_near = 0;
+    for y in 28..36 {
+        for x in 28..36 {
+            let begin = (64 * y + x) * 4;
+            let pixel = begin..begin + 4;
+            assert_ne!(near[pixel.clone()], far[pixel.clone()]);
+            if middle[pixel.clone()] == near[pixel.clone()] {
+                from_near += 1;
+            } else {
+                assert_eq!(middle[pixel.clone()], far[pixel], "hole at {x} {y}");
+            }
+        }
+    }
+    assert_eq!(from_near, 32);
+    Ok(())
+}

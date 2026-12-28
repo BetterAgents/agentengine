@@ -328,6 +328,7 @@ struct Own {
 
 pub struct Stage {
     pub scene: Scene,
+    pub(crate) distant: Option<Box<crate::distant::Distant>>,
     cell: Option<render::DrawCell>,
     pub items: Vec<Item>,
     meshes: HashMap<Form, render::Mesh>,
@@ -387,6 +388,7 @@ impl Default for Stage {
     fn default() -> Self {
         Self {
             scene: Scene::new(),
+            distant: None,
             cell: None,
             items: Vec::new(),
             meshes: HashMap::new(),
@@ -981,7 +983,14 @@ impl Stage {
     /// Files have changed.
     fn forget(&mut self) {
         let faults = std::mem::take(&mut self.faults);
-        *self = Self { faults, ..Self::default() };
+        let distant = self.distant.take();
+        let scene = if let Some(layer) = &distant {
+            layer.retain(&mut self.scene);
+            std::mem::take(&mut self.scene)
+        } else {
+            Scene::new()
+        };
+        *self = Self { faults, distant, scene, ..Self::default() };
     }
 
     /// A file may be out of range for hours. Drop the copies and materials of its unused groups.

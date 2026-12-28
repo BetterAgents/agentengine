@@ -70,6 +70,33 @@ uploads. `lists` counts changed cell lists and `reused` counts retained objects.
 Export keeps `map-shaders.json` beside `assets.pack`. Keep them together so
 the player can prepare the materials of distant cells before they arrive.
 
+## Distant scenery
+
+Run `agentengine cook --far` to prepare the view beyond the live cells.
+Playing a map also fills the cache under `.x/far`. An export writes the
+`far` folder beside the pack. Ship those files together. Ordinary scene
+checks and edits do not have to build the cache.
+
+Each grid cell has a distant version. Groups of 4 by 4 have a coarser one.
+The cooker joins stationary, opaque surfaces by material and uses a small
+color atlas. Keep rooms in places. Put a visible upright door panel at a
+door entity or beneath it, with the closed opening along local X. An empty
+marker has no panel. The ground keeps a coarser grid with skirts, and
+scattered trees keep a subset of the same placements. The sky can supply
+its usual backdrop beyond the grid.
+
+The closest views keep the detail they need. Distant scenery comes from
+the files, so put a moving landmark that must stay visible in an always
+scene. In a window an edited cell can show its previous distant model with
+a warning while the new one cooks. An exact shot waits. The critic reports
+an out-of-date model before judging the picture.
+
+`drawn` tells which levels the renderer selected in `stream.coverage`. Each
+entry counts pixels out of sixteen before camera culling. For example,
+`far/cell_-1_0` represents the grid square immediately west of the origin,
+and `far/block_-1_0` represents its group. In the overlap the counts for a
+square, its group and the live scene add up to sixteen.
+
 The [walk example](examples/world_walk/main.rs) accepts `--map` for the same route over
 streamed cells. For a state comparison, add `--hashes FILE`. Each tick writes a little-endian
 64-bit hash, starting with the setup ticks. `--delay` varies the time available to workers

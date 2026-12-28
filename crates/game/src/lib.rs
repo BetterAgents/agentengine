@@ -24,6 +24,7 @@ mod cursor;
 mod describe;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod distance;
+mod distant;
 mod dye;
 mod effects;
 #[cfg(not(feature = "packaged"))]

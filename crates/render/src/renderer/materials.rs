@@ -111,10 +111,11 @@ struct Slot {
 }
 
 /// The constants that the renderer gives to pipelines. In a material a field with such a name is something else.
-const OWN: [&str; 12] = [
+const OWN: [&str; 13] = [
     "AFTER_CURVE",
     "AIR",
     "AT_CUBEMAP_PASS",
+    "CELL_FADE",
     "EARLY",
     "EVERY_LIGHT",
     "OCCLUDED",
@@ -128,6 +129,7 @@ const OWN: [&str; 12] = [
 /// One shader of the game.
 #[derive(Clone)]
 pub struct Kind {
+    cell_fade: bool,
     pub name: String,
     /// Differs from the name for further variants of the same shader.
     pub(super) label: String,
@@ -242,6 +244,7 @@ impl Kind {
             name: name.into(),
             label: name.into(),
             constants: Vec::new(),
+            cell_fade: false,
             state,
             module,
             number: READ.fetch_add(1, Ordering::Relaxed),
@@ -962,6 +965,7 @@ impl Materials {
                     constants.push((name.to_owned(), value));
                 }
             };
+            tell(kind.cell_fade, "CELL_FADE", 1.);
             tell(light, "SCENE_LIGHT", 1.);
             tell(extra.sides, "SKY_SIDES", 1.);
             tell(extra.smoke, "SMOKE", 1.);
@@ -1424,6 +1428,7 @@ fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureVie
 #[derive(Default)]
 pub(super) struct Programs {
     pub sealed: bool,
+    pub cell_fade: bool,
     sources: HashMap<String, Kind>,
     /// General pipelines for things that can appear after a view has loaded.
     anticipated: Vec<String>,
@@ -1473,6 +1478,7 @@ impl Programs {
     pub fn for_samples(&self, samples: u32) -> Self {
         Self {
             sealed: false,
+            cell_fade: self.cell_fade,
             occlusion: self.occlusion.clone(),
             air: self.air.clone(),
             smooth: self.smooth.clone(),
@@ -1641,7 +1647,7 @@ impl Programs {
         Ok(first.unwrap_or_default())
     }
     pub fn reload(&self, gpu: &Gpu, shaders: &Path, layouts: &Layouts) -> Result<Self> {
-        let mut out = Self::default();
+        let mut out = Self { cell_fade: self.cell_fade, ..Self::default() };
         for name in &self.anticipated {
             out.anticipate(gpu, shaders, name)?;
         }
@@ -1748,6 +1754,7 @@ impl Programs {
                     continue;
                 }
                 let mut kind = self.sources[name].clone();
+                kind.cell_fade = self.cell_fade;
                 kind.constants = constants.to_vec();
                 kind.label = format!("{} {:?}", name, constants);
                 missing.push(kind.clone());

@@ -245,6 +245,7 @@ pub struct Scene {
     roots: Vec<NodeId>,
     pub(crate) standby: Option<NodeId>,
     cells: Option<std::collections::HashMap<NodeId, DrawCell>>,
+    pub(crate) distant: Option<std::sync::Arc<[crate::DistantBlock]>>,
     revision: u64,
     topology: u64,
     /// Solid nodes that are drawn once more among what blends, at this priority. They cover what was painted on the
@@ -270,6 +271,7 @@ impl Scene {
         self.roots.clear();
         self.standby = None;
         self.cells = None;
+        self.distant = None;
         self.again.clear();
     }
     fn entry(&self, id: NodeId) -> Option<&Entry> {
@@ -379,6 +381,14 @@ impl Scene {
     }
     pub fn has_cells(&self) -> bool {
         self.cells.is_some()
+    }
+    /// The far and near names refer to the same groups as [Scene::set_cell].
+    /// Install new groups when the file changes or a live cell comes or goes.
+    pub fn set_distant(&mut self, blocks: Vec<crate::DistantBlock>) {
+        if self.distant.as_deref().unwrap_or_default() != blocks {
+            self.distant = (!blocks.is_empty()).then(|| blocks.into());
+            self.changed();
+        }
     }
     fn drop_cell(&mut self, id: NodeId) {
         if let Some(cells) = &mut self.cells {

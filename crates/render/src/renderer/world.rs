@@ -208,6 +208,7 @@ pub struct Item {
 #[derive(Clone)]
 struct Node {
     id: crate::NodeId,
+    coverage: u16,
     in_range: bool,
     margins: [f64; 2],
     followup: bool,
@@ -695,6 +696,7 @@ impl World {
             // For a retained cell the camera-relative bounds, scale and visibility
             // history are already known. Lighting that tracks individual casters
             // must still consider material edits and changes to the lamp atlas.
+            let coverage = scene.cells.as_ref().and_then(|f| f.coverage.get(&source.id)).copied().unwrap_or_default();
             if !tracks
                 && let Some(old) = previous.filter(|w| !w.tracks)
                 && let Some(index) = scene.lists.as_ref().and_then(|l| l.reused.get(&nodes.len()))
@@ -703,7 +705,7 @@ impl World {
                 && node.pose == pose
                 && node.moved == moved
             {
-                nodes.push(Node { items: first_item..items.len(), ..node.clone() });
+                nodes.push(Node { items: first_item..items.len(), coverage, ..node.clone() });
                 continue;
             }
             let looks = || items[first_item..].iter().map(|i: &Item| i.look.map(|l| &materials.kinds[l.0]));
@@ -716,6 +718,7 @@ impl World {
                 key: if tracks { lamps::key(source, &scene.meshes[source.mesh], scene, materials) } else { 0 },
                 items: first_item..items.len(),
                 id: source.id,
+                coverage,
                 in_range: visible.contains(&source.id),
                 margins: source.margins,
                 followup: source.pass != 0,
@@ -988,6 +991,15 @@ impl World {
         }
         write(changed, &self.draws);
     }
+    /// The camera can move within the overlap without a change to a single
+    /// transform. Only the draw records need updating.
+    pub(super) fn cover(&mut self, gpu: &Gpu, next: &cells::Frame) {
+        for node in &mut self.nodes {
+            node.coverage = next.coverage.get(&node.id).copied().unwrap_or_default();
+        }
+        self.upload(gpu);
+    }
+
     fn draw(&self, item: usize) -> Draw {
         let node = &self.nodes[self.items[item].node];
         let mut left = [8, 8];
@@ -1007,7 +1019,8 @@ impl World {
             mode: u32::from(node.moved)
                 | (u32::from(node.layers & self.masks[0] == 0) << 1)
                 | (u32::from(node.layers & self.masks[1] == 0) << 2)
-                | (u32::from(node.plain_normals) << 3),
+                | (u32::from(node.plain_normals) << 3)
+                | (u32::from(node.coverage) << 16),
             layers: node.lamp_mask,
         }
     }

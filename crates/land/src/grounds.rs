@@ -158,6 +158,14 @@ fn part_of(item: &dyn Reflect, more: &[u64]) -> u64 {
 }
 
 impl Store {
+    /// Use when parallel workers query overlapping regions, for example
+    /// a tile and its parent. Keep each field's rows on its current worker
+    /// so that a nested task cannot wait for the same field it interrupted.
+    pub fn on_worker<T>(work: impl FnOnce() -> T) -> T {
+        let _scope = Preparing(PREPARING.replace(true));
+        work()
+    }
+
     /// The terrains as they are now, with all stamps. See [Self::problems] for diagnostics.
     pub fn grounds(&mut self, world: &World, around: &dyn Around) -> Grounds {
         self.gather(world, around, &|_| true, None)

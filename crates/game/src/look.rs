@@ -5,6 +5,8 @@ use agentengine_reflect::{Also, Component, Reflect};
 use agentengine_world::{Types, World};
 use std::collections::BTreeMap;
 
+pub(crate) mod far;
+
 /// A shape at the [`Transform`](agentengine_world::Transform) of its entity, in metres. Its middle is at the
 /// position; a plane lies flat and faces up.
 #[derive(Clone, Debug, PartialEq, Reflect, Component)]

@@ -31,6 +31,9 @@ pub struct StreamReport {
     pub all: r::Bytes,
     pub by_kind: BTreeMap<r::Kind, r::Bytes>,
     pub by_cell: BTreeMap<Arc<str>, r::Bytes>,
+    /// Pixels out of sixteen assigned to each selected representation,
+    /// before frustum culling. Includes cells that share all their resources.
+    pub coverage: BTreeMap<Arc<str>, u32>,
     pub cached: r::Bytes,
     pub pending: usize,
     /// Cell lists made for newly visible or edited nodes in this picture.
@@ -60,13 +63,18 @@ pub(in crate::renderer) struct Frame {
     /// No view can bind a prefix of a cell. Other cells can still finish in order
     /// of priority, including when a large, more distant job is in progress.
     pub waiting: HashSet<Arc<str>>,
+    /// Resources stay available when another level represents this cell.
+    pub hidden: HashSet<Arc<str>>,
+    /// Only nodes in the overlap have a dither mask.
+    pub coverage: HashMap<NodeId, u16>,
     pub layers: u32,
     pub stamp: (u64, u64, u64),
 }
 
 impl Frame {
     pub fn waiting_for(&self, scene: &Scene, id: NodeId) -> bool {
-        !self.waiting.is_empty() && scene.cell(id).is_some_and(|c| self.waiting.contains(&c.name))
+        !(self.waiting.is_empty() && self.hidden.is_empty())
+            && scene.cell(id).is_some_and(|c| self.waiting.contains(&c.name) || self.hidden.contains(&c.name))
     }
 }
 
@@ -434,7 +442,7 @@ impl Cells {
         gpu: &Gpu,
         (pages, textures): (&mut Pages, &mut Textures),
         scene: &Scene,
-        views: &[&View],
+        (views, window): (&[&View], [u32; 2]),
         exact: bool,
         pins: impl Iterator<Item = r::Key>,
     ) -> Result<()> {
@@ -508,12 +516,30 @@ impl Cells {
                 }
             }
         }
+        let mut selected = BTreeMap::new();
+        if let Some(blocks) = &scene.distant {
+            let coverage = crate::distance::select(blocks, views, window, &frame.waiting, &mut frame.hidden);
+            for name in used {
+                if !frame.hidden.contains(&name) && !frame.waiting.contains(&name) {
+                    let pixels = coverage.get(&name).map_or(16, |m| m.count_ones());
+                    selected.insert(name, pixels);
+                }
+            }
+            if !coverage.is_empty() {
+                for &id in self.nodes.keys() {
+                    if let Some(mask) = scene.cell(id).and_then(|cell| coverage.get(&cell.name)) {
+                        frame.coverage.insert(id, *mask);
+                    }
+                }
+            }
+        }
         self.frame = Arc::new(frame);
         let totals = self.queue.totals();
         let mut report = StreamReport {
             all: totals.all,
             by_kind: totals.by_kind,
             pending: progress.pending,
+            coverage: selected,
             ..StreamReport::default()
         };
         report.cached = totals.by_cell.get(&None).copied().unwrap_or_default();

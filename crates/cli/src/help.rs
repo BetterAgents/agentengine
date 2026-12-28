@@ -4,7 +4,6 @@
 pub const ALL: &str = "\
 agentengine: build, run, inspect and test a game. Call it in its folder. All about a command or step: help NAME
 A round is one call: agentengine restart \"until player/on_floor; send jump; step 20; state player; shot\"
-
   new NAME [--start NAME]      a bare game, a whole game from kits start, or --multiplayer. Add --flat for 2D
   new NAME --style naturalistic  a coastal walk, or --start grove for forest. See help new for quality profiles
   kits [WORDS]                 find pieces before you build. kits NAME for details, kits --sheet for pictures
@@ -16,6 +15,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   try SCRIPT [--diff PATH]     the same, tell what changed that matters (--all: everything), put all back
   sweep KEY=VALUES SCRIPT      try each value in a copy. --measure PATH,.. for a table, --find for a threshold
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
+  cook --far                   build the game's cache of distant map geometry without opening a window
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
@@ -186,6 +186,10 @@ check [--types | --model FILE]
   A model that a scene shows a hundred times too large or on its back, or whose picture has no UVs, is told too.
   --model FILE  only one model, also a .glb that is not in the game yet. Ask before you use it: size, where it
                 looks, its origin, triangles near and far, draws, pictures and memory, mistakes with fixes."),
+    ("cook", "\
+cook --far [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
+  Builds the game and runs it once without a window to cache distant geometry in the project.
+  Reports maps, cells, groups and bytes. Use --json for the counts as one object."),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]
   Judges the game as somebody would who plays it for the first time. Without a script the game plays itself for
@@ -617,7 +621,7 @@ wait                      as a command: blocks until the call that was not done 
                           takes, and prints its whole answer, with its exit code. Let it run in the background, and
                           do something else. Nobody needs a loop. --timeout S says how far it is after that time
 wait 0.5s                 as a step: lets real time pass, for a game that runs in a window
-  run, restart, sweep, check, test, critic, playtest, replay, worktree and `record --again` can return exit code 6
+  run, restart, sweep, check, cook, test, critic, playtest, replay, worktree and `record --again` can return code 6
   during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("turn", "\
 turn [--long] -- COMMAND ..     run any command in the line of this computer, and pass its exit code on

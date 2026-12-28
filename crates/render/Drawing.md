@@ -99,6 +99,22 @@ allocation of each upload in progress. It excludes render targets, per-view
 draw buffers and worker scratch space. Pending commands pin their resources.
 On pressure the oldest unused data leaves first, including its idle views.
 
+### Distant cells
+
+Give the near nodes of a cell one common name, its distant nodes a second
+name and the coarser model of a group a third. Pass their `DistantBlock`s to
+`Scene::set_distant`. Each level gives its square on the ground and a measured
+error in metres. Set `CellDetail::live` when the whole near scene is present.
+The most demanding camera in `stream_cells` decides which levels to show.
+The distance to the square and the camera projection turn the error into pixels.
+Between 0.8 and 1 pixel the levels share a fixed 4 by 4 pattern. Each pixel
+belongs to one level, including all its samples. A shader for a cell should call
+`load_fragment` from the spatial include to receive this mask.
+
+Keep at least one complete representation of each square. A missing near
+upload leaves its distant model visible. If both are missing, the parent
+represents the whole block. Prepare the first view with an exact request.
+
 The only lamp with a shadow, if it is a `Spot { shadow: true, .. }` without
 `Node::casts`, uses a dedicated 1024² depth map. All others share an atlas, see
 [Lamps](Lamps.md). The directional light uses a separate two-split atlas. Without

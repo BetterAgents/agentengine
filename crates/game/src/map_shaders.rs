@@ -14,7 +14,7 @@ use std::path::Path;
 
 const FILE: &str = "map-shaders.json";
 // Change this when the choice of shaders changes, even if the file format stays the same.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 // A material can come from another file, a model can have several finishes, and a
 // neighbouring cell can wet a surface. Cover the family without opening any art.
@@ -77,6 +77,9 @@ fn collect(base: &Base, map: &Map) -> Result<(Vec<String>, Vec<String>)> {
                 }
                 if let Some(scatter) = component.get::<Scatter>() {
                     prefabs.extend(scatter.prefabs.iter().cloned());
+                    if !scatter.models.is_empty() {
+                        shaders.extend(["soft", "rich", "rich_cut"]);
+                    }
                 }
             })
             .map_err(shown)
@@ -94,6 +97,9 @@ fn collect(base: &Base, map: &Map) -> Result<(Vec<String>, Vec<String>)> {
         if kinds.contains(kind) {
             shaders.extend(family.iter().copied());
         }
+    }
+    if kinds.contains(Mesh::NAME) || kinds.contains(Terrain::NAME) {
+        shaders.insert("soft_model");
     }
     if !shaders.is_empty() {
         shaders.extend(VIEW.iter().copied());

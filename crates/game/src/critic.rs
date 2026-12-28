@@ -331,6 +331,11 @@ impl Critique {
 impl<G: Game> Host<G> {
     /// `critic`: write down what the player does, play by itself, or judge what was played.
     pub(crate) fn critic_verb(&mut self, args: &Value) -> Result<Value> {
+        if args["stop"] != true
+            && let Some(map) = self.session.state.game.map()
+        {
+            crate::distant::Distant::check(&mut self.composer.stage, self.session.base(), map)?;
+        }
         #[cfg(not(feature = "packaged"))]
         if !args["route"].is_null() {
             return self.route_verb(args);

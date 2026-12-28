@@ -1,7 +1,11 @@
 //! One model for distant scenery. All measurements are made after placement, in the space of the joined model.
+mod codec;
+
 use crate::{Material, Mesh, Model, Node, Texture, gltf::Streams, levels, texture};
-use agentengine_core::{Aabb, Color, Fault, Result, Transform3D, Vec3};
+use agentengine_core::{Aabb, Color, Fault, Result, Transform3D, Vec2i, Vec3};
 use std::collections::BTreeSet;
+
+const MAX_COLORS: usize = 4096;
 
 /// One stationary, opaque surface. Several placements can borrow the same triangles.
 #[derive(Clone, Copy, Debug)]
@@ -55,18 +59,8 @@ pub struct FarModel {
 /// # Ok::<_, agentengine_core::Fault>(())
 /// ```
 pub fn far_model(image: &str, surfaces: &[Stationary<'_>], max_edge: f32) -> Result<Option<FarModel>> {
-    if !max_edge.is_finite() || max_edge < 0. {
-        return Err(Fault::new(format!("invalid distance {max_edge} for a far model"))
-            .fix("give a finite error in metres, zero or more"));
-    }
-    if image.trim().is_empty()
-        || image.contains(['\\', ':'])
-        || image.contains(char::is_control)
-        || image.split('/').any(|part| matches!(part, "" | "." | ".."))
-    {
-        return Err(Fault::new(format!("invalid atlas path `{image}`"))
-            .fix("give a relative asset path with / between folders"));
-    }
+    check_edge(max_edge)?;
+    check_image(image)?;
     if surfaces.is_empty() {
         return Ok(None);
     }
@@ -76,6 +70,26 @@ pub fn far_model(image: &str, surfaces: &[Stationary<'_>], max_edge: f32) -> Res
     let mut model = join(&ordered, image, &atlas)?;
     let edge = if max_edge > 0. { select(&mut model, max_edge) } else { 0. };
     Ok(Some(FarModel { model: model.checked()?, atlas, edge }))
+}
+
+fn check_edge(edge: f32) -> Result {
+    if !edge.is_finite() || edge < 0. {
+        return Err(Fault::new(format!("invalid distance {edge} for a far model"))
+            .fix("give a finite error in metres, zero or more"));
+    }
+    Ok(())
+}
+
+fn check_image(image: &str) -> Result {
+    if image.trim().is_empty()
+        || image.contains(['\\', ':'])
+        || image.contains(char::is_control)
+        || image.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(Fault::new(format!("invalid atlas path `{image}`"))
+            .fix("give a relative asset path with / between folders"));
+    }
+    Ok(())
 }
 
 /// Check names and counts before building any vertex streams. One texel per color, with the packer's
@@ -94,7 +108,7 @@ fn palette(ordered: &[&Stationary<'_>]) -> Result<Texture> {
             return Err(s.fault("invalid color", "give finite sRGB components from 0 to 1"));
         }
         colors.insert(s.color.to_rgba32());
-        if colors.len() > 4096 {
+        if colors.len() > MAX_COLORS {
             return Err(s.fault("too many colors", "share at most 4096 colors, or put variations in the vertex colors"));
         }
         // At most one vertex per corner, including flat faces. All offsets are u32.
@@ -108,6 +122,10 @@ fn palette(ordered: &[&Stationary<'_>]) -> Result<Texture> {
     texture::atlas(colors.into_iter().map(swatch).collect::<Result<_>>()?)
 }
 
+fn center(atlas: &Texture, p: Vec2i) -> [f32; 2] {
+    [(p.x as f32 + 0.5) / atlas.width as f32, (p.y as f32 + 0.5) / atlas.height as f32]
+}
+
 fn join(ordered: &[&Stationary<'_>], image: &str, atlas: &Texture) -> Result<Model> {
     let mut streams = Streams::default();
     let mut model = Model::default();
@@ -116,11 +134,7 @@ fn join(ordered: &[&Stationary<'_>], image: &str, atlas: &Texture) -> Result<Mod
         let mut batch = Batch::default();
         for s in group {
             let rect = atlas.regions[&format!("{:08x}", s.color.to_rgba32())].rect;
-            let uv = [
-                (rect.position.x as f32 + 0.5) / atlas.width as f32,
-                (rect.position.y as f32 + 0.5) / atlas.height as f32,
-            ];
-            batch.add(s, uv)?;
+            batch.add(s, center(atlas, rect.position))?;
         }
         let surface = streams.rigid(
             model.materials.len() as u32,
