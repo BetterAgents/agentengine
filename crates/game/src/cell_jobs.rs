@@ -24,6 +24,7 @@ struct Cache {
     #[cfg(feature = "physics")]
     navigation: Option<agentengine_nav::NavSettings>,
     geometry: Mutex<BTreeMap<u64, Weak<Geometry>>>,
+    grids: crate::scenery::Grids,
 }
 
 /// Held by the worker closure for exactly as long as its input files.
@@ -86,6 +87,7 @@ impl Jobs {
                 #[cfg(feature = "physics")]
                 navigation: _settings.map_navigation.clone(),
                 geometry: Mutex::default(),
+                grids: crate::scenery::Grids::default(),
             })
         }))
     }
@@ -174,7 +176,7 @@ impl Layout {
             .grounds
             .0
             .iter()
-            .map(|ground| (ground.hash, Arc::new(crate::scenery::Maps::new(&ground.field))))
+            .map(|ground| (ground.hash, Arc::new(self.cache.grids.prepare(&ground.field))))
             .collect();
         #[cfg(feature = "physics")]
         let tiles = match (&self.navigation, grid(cell)) {

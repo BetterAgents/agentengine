@@ -16,8 +16,8 @@ use agentengine_world::{Entity, World};
 use decals::Decals;
 use grass::{Meadow, Plants};
 use std::sync::Arc;
-pub(crate) use terrain::Maps;
 use terrain::{Grains, Land};
+pub(crate) use terrain::{Grids, Maps};
 use things::Wood;
 pub(crate) use things::distant;
 

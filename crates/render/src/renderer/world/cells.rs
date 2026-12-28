@@ -88,6 +88,10 @@ enum Source {
     Image(usize),
     Assembly(u64, u64),
     Copies(NodeId, u64),
+    /// A single untinted copy at the local origin, e.g. one patch of a
+    /// repeated grid. Its bounds depend on the mesh and its row on the
+    /// custom values. The node supplies its own world transform at draw time.
+    Local(usize, [u32; 4]),
 }
 enum Data {
     // The strong references keep addresses valid until removal from the lookup table.
@@ -349,7 +353,15 @@ impl Gather<'_> {
                             (mesh.same(&m.mesh) && m.active() == rows.as_slice()).then_some(entry.source)
                         })
                     });
-                    let source = old.unwrap_or(Source::Copies(id, self.node.revision));
+                    let source = old.unwrap_or_else(|| match m.active() {
+                        [one]
+                            if one.color == agentengine_core::Color::WHITE
+                                && one.transform == agentengine_core::Transform3D::IDENTITY =>
+                        {
+                            Source::Local(m.mesh.key(), one.custom.map(f32::to_bits))
+                        }
+                        _ => Source::Copies(id, self.node.revision),
+                    });
                     self.add(source, r::Kind::MultiMesh, bytes, |_| {
                         let items = Arc::new(m.active().to_vec());
                         let upload = buffers::Upload::copies(m.mesh.clone(), items.clone());
@@ -555,9 +567,11 @@ impl Cells {
         // No priority can affect a complete queue. Keep the claims and renew
         // recency once per allocation. The next drain will request every owner
         // again in scene order, with that picture's cameras.
+        // Even when a cell arrived, advance the saved revisions of unchanged
+        // images once per material before requesting the affected nodes.
         let reuse = self.complete
-            && self.same_nodes(scene, layers)
             && self.same_images(gpu)
+            && self.same_nodes(scene, layers)
             && self.frame.keys.iter().all(|&key| self.queue.pin(key));
         let mut frame = if reuse {
             Frame {

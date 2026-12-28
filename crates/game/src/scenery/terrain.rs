@@ -14,7 +14,7 @@ use agentengine_world::Entity;
 use packed::{Channel, Packed};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 /// A cell is never smaller than this many pixels, see `ground_level` in `land.wgsl`.
 const GROUND_PIXELS: f64 = 6.;
@@ -75,8 +75,34 @@ pub struct Maps {
     /// Ordinary land uses cell centres. A bank uses corners. Only make what is drawn.
     paint: OnceLock<Texture>,
     corners: OnceLock<Texture>,
-    grid: render::Mesh,
+    grid: Arc<render::Mesh>,
     shell: Surface,
+}
+
+/// A tile gets its height and colour from its own textures. The geometry
+/// depends only on the spacing used to choose the detail levels.
+#[derive(Default)]
+pub(crate) struct Grids(Mutex<HashMap<u32, Weak<render::Mesh>>>);
+
+impl Grids {
+    pub(crate) fn prepare(&self, field: &Field) -> Maps {
+        let maps = Maps::with_grid(field, |cell| {
+            let mut grids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = cell.to_bits();
+            if let Some(found) = grids.get(&key).and_then(Weak::upgrade) {
+                return found;
+            }
+            grids.retain(|_, mesh| mesh.strong_count() > 0);
+            let mesh = Arc::new(grid(cell.into()));
+            grids.insert(key, Arc::downgrade(&mesh));
+            mesh
+        });
+        if field.tile_center().is_some() {
+            // Tiled surfaces always use corners, with or without a bank.
+            maps.mask(field, true);
+        }
+        maps
+    }
 }
 
 fn half(v: f32) -> u16 {
@@ -210,6 +236,10 @@ fn shell(field: &Field) -> Surface {
 
 impl Maps {
     pub fn new(field: &Field) -> Self {
+        Self::with_grid(field, |cell| Arc::new(grid(cell.into())))
+    }
+
+    fn with_grid(field: &Field, shared: impl FnOnce(f32) -> Arc<render::Mesh>) -> Self {
         let (columns, rows) = (field.columns as usize, field.rows as usize);
         let wide = columns + 1;
         let [along, down] = field.cell().map(|v| v as f32);
@@ -262,7 +292,7 @@ impl Maps {
             normals,
             paint: OnceLock::new(),
             corners: OnceLock::new(),
-            grid: grid(along.max(down).into()),
+            grid: shared(along.max(down)),
             shell: shell(field),
         }
     }
@@ -513,7 +543,7 @@ impl Land {
                         transform: place,
                         bounds: Some(Aabb::new(from, size)),
                         layers,
-                        ..Node::from(MultiMesh::new(self.maps.grid.clone(), vec![copy])).material(material.clone())
+                        ..Node::from(MultiMesh::new((*self.maps.grid).clone(), vec![copy])).material(material.clone())
                     }));
                 }
             }
@@ -563,6 +593,24 @@ mod tests {
     use agentengine_land::Terrain;
 
     #[test]
+    fn prepared_grids_share_only_the_same_spacing_and_leave_with_the_last_tile() {
+        let grids = Grids::default();
+        let make = |cell| {
+            let field = Field::new(&Terrain { size: Vec2::splat(32.), cell, ..Terrain::default() }, None).unwrap();
+            grids.prepare(&field)
+        };
+        let a = make(1.);
+        let b = make(1.);
+        let other = make(0.5);
+        assert!(a.grid.same(&b.grid));
+        assert!(!a.grid.same(&other.grid));
+        assert!(!a.heights.same(&b.heights));
+        let weak = Arc::downgrade(&a.grid);
+        drop((a, b));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn tiled_normals_and_paint_pack_the_same_bytes_on_both_sides() {
         use agentengine_land::{Store, TerrainTile};
         use agentengine_world::{Transform, World};
@@ -577,9 +625,12 @@ mod tests {
                 .with(id, TerrainTile::default());
         }
         let made = Store::default().prepare(&world, &library).unwrap();
+        let grids = Grids::default();
         let edge = |side: usize, column: usize| {
             let field = &made.grounds.0[side].field;
-            let maps = Maps::new(field);
+            let maps = grids.prepare(field);
+            assert!(maps.corners.get().is_some());
+            assert!(maps.paint.get().is_none());
             let take = |t: Texture, stride: usize| {
                 let (Texture::Image(image) | Texture::Mipmapped(image, _)) = t else { unreachable!() };
                 assert_eq!(image.size, [33, 33, 1]);

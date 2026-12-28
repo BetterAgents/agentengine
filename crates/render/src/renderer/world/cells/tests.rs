@@ -52,6 +52,45 @@ impl Pictures {
 }
 
 #[test]
+fn identical_local_rows_share_one_allocation_while_each_node_moves_and_leaves() -> Result<()> {
+    let mut p = Pictures::new(2048)?;
+    let mut scene = Scene::new();
+    let mesh = triangle()?;
+    let patch = Instance { custom: [1., 2., 0., 0.], ..Instance::default() };
+    let mut moved = patch;
+    moved.transform.origin.x = 2.;
+    let tint = Instance { color: agentengine_core::Color::RED, ..patch };
+    let other = Instance { custom: [2., 1., 0., 0.], ..patch };
+    let [a, b, c, d, e] = [patch, patch, moved, tint, other].map(|item| {
+        let id = scene.add(MultiMesh::new(mesh.clone(), vec![item]));
+        scene.set_cell(id, cell("right"));
+        id
+    });
+    scene.set_cell(a, cell("left"));
+    scene[b].transform.origin.x = 8.;
+    let views = [&View::default()];
+    p.draw(&scene, &views, true, &[])?;
+    let first = p.cells.frame.clone();
+    let rows = &first.rows;
+    assert_eq!(p.cells.report.by_kind[&r::Kind::MultiMesh].uploaded, 4 * 80);
+    assert!(Arc::ptr_eq(&rows[&a].1, &rows[&b].1));
+    for id in [c, d, e] {
+        assert!(!Arc::ptr_eq(&rows[&a].1, &rows[&id].1));
+    }
+    scene.remove(a);
+    p.draw(&scene, &views, true, &[])?;
+    assert_eq!(p.cells.report.all.uploaded, 0);
+    assert_eq!(p.cells.report.cached.resident, 0);
+    assert!(Arc::ptr_eq(&rows[&a].1, &p.cells.frame.rows[&b].1));
+    let Content::MultiMesh(copies) = &mut scene[b].content else { unreachable!() };
+    copies.instances[0] = other;
+    p.draw(&scene, &views, true, &[])?;
+    assert_eq!(p.cells.report.cached.resident, 80);
+    assert!(Arc::ptr_eq(&rows[&e].1, &p.cells.frame.rows[&b].1));
+    Ok(())
+}
+
+#[test]
 fn resident_rows_are_shared_but_all_current_views_choose_the_coverage() -> Result<()> {
     let mut p = Pictures::new(256)?;
     let mut scene = Scene::new();
