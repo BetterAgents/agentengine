@@ -96,7 +96,7 @@ fn keys<G: Game>(folder: &Path) -> String {
     if !commands.is_empty() {
         out += &format!("\ncommands:\n  {}\n", commands.iter().map(Value::to_string).collect::<Vec<_>>().join("\n  "));
     }
-    let scenes = Base::open::<G>(folder).map_or_else(|_| G::scenes(), |base| base.names::<G>());
+    let scenes = Base::open::<G>(folder).map_or_else(|_| G::scenes(), |base| base.names());
     if !scenes.is_empty() {
         out += &format!("\nscenes: {}\n", scenes.join(", "));
     }

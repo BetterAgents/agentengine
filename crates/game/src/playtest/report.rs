@@ -111,7 +111,7 @@ impl Report {
             seed: options.seed,
             jobs: options.bots(),
             scenes,
-            own_scenes: base.own_names::<G>(),
+            own_scenes: base.own_names(),
             included: base.included(),
             commands: G::Command::variant_names().to_vec(),
             findings: Vec::new(),

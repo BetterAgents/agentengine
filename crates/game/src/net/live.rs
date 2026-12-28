@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(next.texts("tuning")?[0].2, "points = 9");
         for room in [&host, &guest] {
             let base = room.host.session.base();
-            assert_eq!(base.again::<Line>()?.scenes.scenes().collect::<Vec<_>>(), ["floor"]);
+            assert_eq!(base.again()?.scenes.scenes().collect::<Vec<_>>(), ["floor"]);
             let library = &base.library;
             assert_eq!(*library.takes("hit"), ["hit-1.wav"]);
             library.sound("hit-1.wav")?;
@@ -394,7 +394,7 @@ mod tests {
         std::fs::create_dir(assets.join("scenes"))?;
         std::fs::write(assets.join("scenes/late.toml"), "[entities.wall]\ntransform = {}")?;
         let base = room.host.session.base();
-        assert_eq!(base.again::<Line>()?.scenes.scenes().count(), 0);
+        assert_eq!(base.again()?.scenes.scenes().count(), 0);
         let library = &base.library;
         assert!(library.assets().is_none());
         assert!(library.texts("tuning")?.is_empty());

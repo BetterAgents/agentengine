@@ -138,7 +138,7 @@ impl<G: Game> Shared<G> {
 
     /// For a game on this thread.
     pub fn base(&self) -> Base {
-        Base::with::<G>(self.common.clone())
+        Base::with(self.common.clone())
     }
 
     /// The number of the level that is played. A new one is measured.

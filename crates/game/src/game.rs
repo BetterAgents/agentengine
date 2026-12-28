@@ -1,4 +1,5 @@
 //! What a game is, and what it gets to work with.
+use crate::any::GameKind;
 use crate::base::{Base, shown};
 use crate::bot::Bot;
 use crate::controls::{Bindings, Controls};
@@ -253,7 +254,10 @@ pub struct Settings {
 
 impl Settings {
     pub(crate) fn of<G: Game>() -> Self {
-        let mut title: String = G::NAME.replace(['-', '_'], " ");
+        Self::by(GameKind::of::<G>())
+    }
+    pub(crate) fn by(kind: GameKind) -> Self {
+        let mut title: String = kind.name.replace(['-', '_'], " ");
         if let Some(first) = title.get_mut(0..1) {
             first.make_ascii_uppercase();
         }
@@ -281,7 +285,7 @@ impl Settings {
             tune_key: "f1".into(),
             tune_exported: false,
         };
-        G::settings(&mut settings);
+        (kind.settings)(&mut settings);
         settings.tables.extend(settings.theme.map(|theme| theme as &dyn Reload));
         settings.tables.extend(settings.cursors.map(|cursors| cursors as &dyn Reload));
         settings

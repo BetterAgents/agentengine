@@ -377,7 +377,8 @@ impl<G: Multiplayer> Client<G> {
         }
         self.scenery.present(session, self.id)?;
         self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;
-        session.presented(session.tick);
+        let tick = session.tick;
+        session.presented(tick);
         Ok(())
     }
     /// Restart a live guest only if the host has decided a tick with no local sample.

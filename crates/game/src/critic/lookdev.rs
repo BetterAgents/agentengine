@@ -193,7 +193,7 @@ pub(crate) fn read<G: Game>(base: &Base) -> Option<Result<Limits, Vec<Fault>>> {
             problems.at("", "it says nothing yet", "`agentengine describe lookdev` shows what can stand here");
         }
         limits.look(base, "", &mut problems);
-        let scenes = base.names::<G>();
+        let scenes = base.names();
         for (name, own) in &limits.scenes {
             let at = format!("scenes.{name}");
             if !scenes.contains(name) {

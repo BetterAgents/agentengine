@@ -1,6 +1,7 @@
 //! What a scene asks for and the code of the game does not do. Nothing breaks then, and nothing moves, which is hard to
 //! find for somebody who does not know the one line that is missing.
-use crate::game::{Game, Ran};
+use crate::any::AnyGame;
+use crate::game::Ran;
 use crate::library::Library;
 use crate::{Camera, Rig, RigKind, Trail};
 use agentengine_animation::{Animator, Attached, Spans};
@@ -17,7 +18,7 @@ use agentengine_world::{Component, Entity, Transform, Transform2, World};
 const OFTEN: u64 = 120;
 
 /// Called after each tick. `ran` is what this and the ticks before have called: a pause is no mistake.
-pub fn look<G: Game>(game: &mut G, ran: Ran, tick: u64, library: &Library, warnings: &mut Vec<Fault>) {
+pub fn look(game: &mut dyn AnyGame, ran: Ran, tick: u64, library: &Library, warnings: &mut Vec<Fault>) {
     // Not after the first tick, which can be about a button of the title alone.
     if cfg!(feature = "packaged") || tick % OFTEN != 2 {
         return;

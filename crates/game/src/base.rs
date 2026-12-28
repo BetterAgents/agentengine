@@ -1,4 +1,5 @@
 //! What a state is made with, beside itself: the folder of the game, the components and the scene files.
+use crate::any::{AnyGame, GameKind};
 use crate::game::{Game, Settings};
 use crate::library::{self, Library};
 use agentengine_assets::{Kind, Text};
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Base {
+    pub kind: GameKind,
     pub cells: crate::cell_jobs::Jobs,
     pub folder: PathBuf,
     pub types: Arc<Types>,
@@ -27,6 +29,7 @@ pub(crate) struct Base {
 /// What bases on several threads have in common.
 #[derive(Clone)]
 pub(crate) struct Common {
+    kind: GameKind,
     cells: crate::cell_jobs::Jobs,
     pub folder: PathBuf,
     types: Arc<Types>,
@@ -46,12 +49,16 @@ impl Base {
         Self::from_library::<G>(folder, Library::new(folder.to_owned()))
     }
     pub(crate) fn from_library<G: Game>(folder: &Path, library: Library) -> Result<Self> {
+        Self::of_kind(GameKind::of::<G>(), folder, library)
+    }
+    fn of_kind(kind: GameKind, folder: &Path, library: Library) -> Result<Self> {
         let scenes = read(folder, &library)?;
-        let settings = Settings::of::<G>();
+        let settings = Settings::by(kind);
         let base = Self {
+            kind,
             cells: crate::cell_jobs::Jobs::new(&settings, &scenes),
             folder: folder.to_owned(),
-            types: types::<G>(&scenes),
+            types: types(kind, &scenes),
             scenes: Arc::new(scenes),
             library,
             title: settings.title.into(),
@@ -59,7 +66,7 @@ impl Base {
         };
         // Whoever opens it asks for the mistakes with `check`.
         base.read_files();
-        base.keep::<G>();
+        base.keep();
         Ok(base)
     }
 
@@ -81,20 +88,20 @@ impl Base {
     }
 
     pub fn common(&self) -> Common {
-        let Self { folder, types, scenes, library, title, assets, cells } = self.clone();
-        Common { folder, types, scenes, library: library.common(), title, assets, cells }
+        let Self { kind, folder, types, scenes, library, title, assets, cells } = self.clone();
+        Common { kind, folder, types, scenes, library: library.common(), title, assets, cells }
     }
-    pub fn with<G: Game>(common: Common) -> Self {
-        let Common { folder, types, scenes, library, title, assets, cells } = common;
-        let base = Self { folder, types, scenes, library: Library::with(library), title, assets, cells };
-        base.keep::<G>();
+    pub fn with(common: Common) -> Self {
+        let Common { kind, folder, types, scenes, library, title, assets, cells } = common;
+        let base = Self { kind, folder, types, scenes, library: Library::with(library), title, assets, cells };
+        base.keep();
         base
     }
 
-    pub(crate) fn keep<G: Game>(&self) {
+    pub(crate) fn keep(&self) {
         KNOWN.with_borrow_mut(|known| {
-            known.retain(|(game, _)| *game != TypeId::of::<G>());
-            known.push((TypeId::of::<G>(), self.clone()));
+            known.retain(|(game, _)| *game != self.kind.id);
+            known.push((self.kind.id, self.clone()));
         });
     }
 
@@ -120,30 +127,30 @@ impl Base {
         reader
     }
 
-    fn take_scenes<G: Game>(&mut self, scenes: Scenes) {
+    fn take_scenes(&mut self, scenes: Scenes) {
         if self.scenes.maps().next().is_some() != scenes.maps().next().is_some() {
-            self.cells = crate::cell_jobs::Jobs::new(&Settings::of::<G>(), &scenes);
-            self.types = types::<G>(&scenes);
+            self.cells = crate::cell_jobs::Jobs::new(&Settings::by(self.kind), &scenes);
+            self.types = types(self.kind, &scenes);
             self.read_files();
         }
         self.scenes = Arc::new(scenes);
     }
 
     /// Read the scene files anew, for a state that is made anew.
-    pub fn again<G: Game>(&self) -> Result<Self> {
+    pub fn again(&self) -> Result<Self> {
         let assets = self.folder.join("assets").is_dir();
         let mut base = Self { assets, ..self.clone() };
-        base.take_scenes::<G>(read(&self.folder, &self.library)?);
+        base.take_scenes(read(&self.folder, &self.library)?);
         Ok(base)
     }
 
     /// Bring what has changed in the scene files into a world that lives. After a mistake everything is as before.
-    pub fn reload<G: Game>(&mut self, game: &mut G) -> Result<Vec<agentengine_scene::Change>, Vec<Fault>> {
+    pub fn reload(&mut self, game: &mut dyn AnyGame) -> Result<Vec<agentengine_scene::Change>, Vec<Fault>> {
         let one = |fault: Fault| vec![shown(fault)];
         if !self.assets && game.map().is_none() {
             // Nothing in the world can come from a file.
-            *self = self.again::<G>().map_err(one)?;
-            self.keep::<G>();
+            *self = self.again().map_err(one)?;
+            self.keep();
             return Ok(Vec::new());
         }
         let edits = self.scenes.edits().map_err(one)?;
@@ -165,8 +172,8 @@ impl Base {
             scenes.reload(world, &edits)
         };
         let changes = changes.map_err(|all| all.into_iter().map(shown).collect::<Vec<_>>())?;
-        self.take_scenes::<G>(scenes);
-        self.keep::<G>();
+        self.take_scenes(scenes);
+        self.keep();
         Ok(changes)
     }
 
@@ -182,8 +189,8 @@ impl Base {
     }
 
     /// The names that the game takes care of itself: those of its code and of its own kinds of files.
-    pub fn own_names<G: Game>(&self) -> Vec<String> {
-        let mut names = G::scenes();
+    pub fn own_names(&self) -> Vec<String> {
+        let mut names = (self.kind.scenes)();
         for file in self.types.scenes() {
             if !names.contains(&file) {
                 names.push(file);
@@ -193,8 +200,8 @@ impl Base {
     }
 
     /// The names that a game can start with: its own, then the scene files and maps.
-    pub fn names<G: Game>(&self) -> Vec<String> {
-        let mut names = self.own_names::<G>();
+    pub fn names(&self) -> Vec<String> {
+        let mut names = self.own_names();
         for file in self.scenes.scenes().chain(self.scenes.maps()) {
             if !names.iter().any(|name| name == file) {
                 names.push(file.to_owned());
@@ -217,14 +224,14 @@ impl Base {
     }
 }
 
-fn types<G: Game>(scenes: &Scenes) -> Arc<Types> {
+fn types(kind: GameKind, scenes: &Scenes) -> Arc<Types> {
     let mut types = Types::new();
     crate::look::types(&mut types);
     if scenes.maps().next().is_some() {
         // A tool can also load one scene of a map into an ordinary world.
         agentengine_scene::map::types(&mut types);
     }
-    G::types(&mut types);
+    (kind.types)(&mut types);
     Arc::new(types)
 }
 

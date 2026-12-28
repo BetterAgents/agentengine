@@ -5,6 +5,7 @@ mod absent;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod agent;
 mod alone;
+mod any;
 mod api;
 mod args;
 mod base;

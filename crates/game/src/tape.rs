@@ -266,7 +266,7 @@ impl<G: Game> Tape<G> {
         Ok(move || {
             go_on()?;
             crate::tuning::go_on_with(tables);
-            let base = crate::base::Base::with::<G>(common);
+            let base = crate::base::Base::with(common);
             let mut copy = Session::around(start.game.clone(), base, crate::game::Settings::of::<G>())?;
             copy.back_to(&start);
             copy.files = crate::files::Files::none();

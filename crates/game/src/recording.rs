@@ -1,4 +1,5 @@
 //! What a recording of a game holds beside its commands, and how these are played again in the game of now.
+use crate::any::AnyGame;
 use crate::base::Base;
 use crate::bot::Bot;
 use crate::brief;
@@ -87,7 +88,7 @@ pub(crate) enum Standing {
 
 impl Standing {
     /// `None` when the game says nothing of it.
-    pub fn of<G: Game>(game: &G) -> Option<Self> {
+    pub fn of(game: &dyn AnyGame) -> Option<Self> {
         let mut bot = Bot { acts: false, ..Bot::new(None, Random::new(1)) };
         // It is asked in every state here, also in those in which no bot has ever had to play. What was said before a
         // plan that fits none of them counts.
@@ -113,7 +114,7 @@ impl Standing {
 pub(crate) struct Course(Option<(Standing, Tick)>);
 
 impl Course {
-    pub fn look<G: Game>(&mut self, tick: Tick, game: &G) {
+    pub fn look(&mut self, tick: Tick, game: &dyn AnyGame) {
         let now = Standing::of(game);
         if now != self.0.map(|(standing, _)| standing) {
             self.0 = now.map(|standing| (standing, tick));

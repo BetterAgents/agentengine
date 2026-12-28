@@ -1,5 +1,5 @@
 //! Motion comes from the same two poses as interpolation, including for a shot exactly on a tick.
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::library::Library;
 use crate::picture::Shot;
 use crate::places::Places;
@@ -19,8 +19,8 @@ pub(crate) fn shutter_camera(world: &World) -> Option<Entity> {
     (sky.shutter() > 0.).then(|| rig::front(world).map(|(entity, _)| entity))?
 }
 
-pub(crate) fn motion<G: Game>(
-    session: &Session<G>,
+pub(crate) fn motion(
+    session: &Session<dyn AnyGame>,
     shot: &Shot,
     eye: &Eye,
     stage: &Stage,

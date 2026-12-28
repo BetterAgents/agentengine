@@ -348,7 +348,7 @@ fn a_game_has_kinds_of_files_of_its_own() {
     assert!(text.contains("How many can eat") && text.contains("lemon, small/plum"), "{text}");
 
     // Each of them is something to begin with, as `start.scene`.
-    assert_eq!(host.session.base().names::<Parts>(), ["lemon", "small/plum", "main"]);
+    assert_eq!(host.session.base().names(), ["lemon", "small/plum", "main"]);
     assert!(crate::session::first::<Parts>(1, Some("lemon"), host.session.base(), &Default::default()).is_ok());
 
     // A change counts in the running game, also with `reload`, and a mistake keeps the last good one.

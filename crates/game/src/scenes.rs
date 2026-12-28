@@ -34,7 +34,7 @@ impl<G: Game> Host<G> {
         let loaded = self.session.world().map(loaded).unwrap_or_default();
         let loaded: Vec<String> = loaded.into_iter().map(|(name, _)| name).collect();
         json!({
-            "scenes": base.names::<G>(), "now": self.session.scene(), "loaded": loaded, "prefabs": base.scenes.prefabs().collect::<Vec<_>>(),
+            "scenes": base.names(), "now": self.session.scene(), "loaded": loaded, "prefabs": base.scenes.prefabs().collect::<Vec<_>>(),
         })
     }
 
