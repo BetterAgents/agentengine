@@ -67,7 +67,7 @@ fn below(list: &str, root: u32) -> f64 {
 }
 
 /// `1-02:03:04`, `02:03:04` or `3:04.05`.
-fn time(text: &str) -> f64 {
+pub(crate) fn time(text: &str) -> f64 {
     let (days, rest) = text.split_once('-').unwrap_or(("0", text));
     let parts = rest.split(':').map(|part| part.parse::<f64>().unwrap_or_default());
     days.parse::<f64>().unwrap_or_default() * 86_400. + parts.fold(0., |sum, part| sum * 60. + part)
