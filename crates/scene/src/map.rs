@@ -27,6 +27,18 @@ pub struct Anchor;
 #[derive(Clone, Copy, Debug, Default, Component, Reflect)]
 pub struct Stays(pub bool);
 
+/// What would cause a request at the current positions. An earlier
+/// booking still runs to completion even after the anchors move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interest {
+    Always,
+    Held,
+    Near(Entity),
+    /// A live cell stays in the band just beyond the arrival radius.
+    Margin(Entity),
+    Away,
+}
+
 /// The address of a scene on a map. Grid coordinates are the lower X and Z corner in units of `cell`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Reflect)]
 pub enum Cell {
@@ -243,6 +255,42 @@ impl Map {
     pub fn cell_size(&self) -> f64 {
         self.index.settings.cell
     }
+    /// Arrival and departure distances in metres.
+    pub fn radii(&self) -> [f64; 2] {
+        let near = self.index.settings.near;
+        [near, near + 64.]
+    }
+    /// Ticks allowed for preparation before the first batch is due.
+    pub fn ahead(&self) -> u32 {
+        self.index.settings.ahead
+    }
+    /// Current demand, including one anchor that explains it when applicable.
+    pub fn interest(&self, cell: &Cell) -> Result<Interest> {
+        self.known(cell)?;
+        if matches!(cell, Cell::Always(_)) {
+            return Ok(Interest::Always);
+        }
+        if self.holds(cell) != 0 {
+            return Ok(Interest::Held);
+        }
+        let [near, far] = self.radii();
+        let mut why = Interest::Away;
+        for (id, _) in self.world.all::<Anchor>() {
+            let at = [self.world.global(id).origin];
+            if self.nearby(cell, &at, near) {
+                return Ok(Interest::Near(id));
+            }
+            if self.is_live(cell) && why == Interest::Away && self.nearby(cell, &at, far) {
+                why = Interest::Margin(id);
+            }
+        }
+        Ok(why)
+    }
+    /// Entities assigned to a cell, including reserved handles and moved roots.
+    pub fn assigned(&self, cell: &Cell) -> Result<Vec<Entity>> {
+        self.known(cell)?;
+        Ok(self.members(cell))
+    }
     pub fn scene(&self, cell: &Cell) -> Option<&str> {
         Some(crate::file::short(&self.index.sources.get(cell)?.template.file))
     }
@@ -252,11 +300,15 @@ impl Map {
     /// Entry markers for a place, in file order. A marker may be reserved
     /// while its own scene is away. Check that it is present before using it.
     pub fn entrances(&self, cell: &Cell) -> impl Iterator<Item = Entity> + '_ {
+        self.named_entrances(cell).map(|(_, id)| id)
+    }
+    /// The file name of an entrance stays available even when its handle is reserved.
+    pub fn named_entrances(&self, cell: &Cell) -> impl Iterator<Item = (&str, Entity)> + '_ {
         let place = match cell {
             Cell::Place(name) => self.index.settings.places.get(name),
             _ => None,
         };
-        place.into_iter().flat_map(|p| &p.doors).map(|name| self.index.names[name])
+        place.into_iter().flat_map(|p| &p.doors).map(|name| (name.as_str(), self.index.names[name]))
     }
     /// The cell that currently owns an entity, including a reserved handle in a cell that is away.
     pub fn owner(&self, id: Entity) -> Option<&Cell> {
@@ -309,6 +361,17 @@ impl Map {
         }
     }
 
+    /// Current position of an entrance, or its file position while its cell is away.
+    /// A destroyed entrance no longer attracts an anchor.
+    pub fn door_position(&self, id: Entity) -> Option<Vec3> {
+        let original = self.index.doors.get(&id)?;
+        if self.world.contains(id) {
+            Some(self.world.global(id).origin)
+        } else {
+            self.world.is_reserved(id).then_some(*original)
+        }
+    }
+
     fn nearby(&self, cell: &Cell, anchors: &[Vec3], distance: f64) -> bool {
         let near = |dx: f64, dz: f64| dx * dx + dz * dz <= distance * distance;
         match cell {
@@ -323,13 +386,7 @@ impl Map {
             }
             Cell::Place(name) => self.index.settings.places[name].doors.iter().any(|name| {
                 let id = self.index.names[name];
-                let at = if self.world.contains(id) {
-                    self.world.global(id).origin
-                } else if self.world.is_reserved(id) {
-                    self.index.doors[&id]
-                } else {
-                    return false;
-                };
+                let Some(at) = self.door_position(id) else { return false };
                 anchors.iter().any(|p| near(f64::from(p.x) - f64::from(at.x), f64::from(p.z) - f64::from(at.z)))
             }),
         }
@@ -420,7 +477,7 @@ impl Map {
             .filter(|cell| !self.deadlines.contains_key(cell))
             .filter_map(|cell| {
                 let live = self.is_live(cell);
-                let distance = self.index.settings.near + if live { 64. } else { 0. };
+                let distance = self.radii()[usize::from(live)];
                 let wanted = self.holds(cell) > 0 || self.nearby(cell, &anchors, distance);
                 (live != wanted).then(|| (cell.clone(), wanted))
             })

@@ -578,7 +578,7 @@ ui [WIDGET] | act WIDGET ACTION [VALUE]
   as Step, Frame, World or Physics. `describe Step sound` tells every word about one part, `--all` about each. A
   word that is no type, such as `jump`, finds the parts with that name. While no game runs, as during the first
   build, it answers from the source of the engine, the pieces and the game. Also pages: `describe code` (rarer
-  calls, as a program), `scenes`, `surfaces`, `assets`, `sheets`, `effects`, `keys`, `dials` and `playtest`."),
+  calls, as a program), `scenes`, `map`, `surfaces`, `assets`, `sheets`, `effects`, `keys`, `dials` and `playtest`."),
     ("save", "\
 save [NAME] | load [NAME]
   The whole state in .x/saves/NAME.state (`quick` without a name), or in a file when NAME is a path."),
@@ -654,6 +654,8 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
     ("call", "\
 call VERB [name=value ..] | call VERB {name: value}
   Any verb of the socket or of the game itself, with its arguments.
+call map [all=true | cell=0_-1]
+  Inspect live, scheduled and retained cells, their anchors, waits and cost. See `describe map`.
 call effect file=last.replay
   Write up to the last 5 s as a recording, with a hash at every tick. Stop any recording and name an unused file.
 call pace count=60 size=[1280,720] detail=true

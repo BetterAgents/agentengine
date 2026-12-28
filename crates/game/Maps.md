@@ -211,3 +211,12 @@ Saves refer to unchanged collider models and navigation tiles by their file
 inputs. Runtime replacements remain in the save. Loading also works before a
 cell has finished arriving. Use the same scene files, models and height pictures
 when loading a saved state or replaying a recording.
+
+## Inspecting the map
+
+Use `agentengine describe map` for the file format and the available maps.
+`agentengine call map` lists live, scheduled and retained cells. Use `all=true`
+for the whole index or `cell=0_-1` for one square. Each entry explains what
+keeps the cell nearby and shows the next batch, the completion tick, how
+much work is installed and the bytes used in the last picture. A far group
+can appear in several entries. Use `picture_bytes` for the total.

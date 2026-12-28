@@ -50,6 +50,11 @@ impl Tile {
     }
 }
 
+pub(crate) fn stream_names(x: i32, z: i32) -> [String; 2] {
+    let tile = Tile { x, z, block: false };
+    [tile, tile.block()].map(|t| format!("far/{}", t.name()))
+}
+
 struct Request {
     tile: Tile,
     cells: Vec<Cell>,

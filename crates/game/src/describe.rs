@@ -274,6 +274,11 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
     let types = &*base.types;
     match about {
         "scenes" => return Ok(agentengine_scene::describe(types)),
+        "map" => {
+            let files = base.scenes.maps().collect::<Vec<_>>();
+            let list = if files.is_empty() { "No map files yet.".to_owned() } else { files.join(", ") };
+            return Ok(format!("{list}\n\n{}", include_str!("describe/map.md")));
+        }
         "assets" => return Ok(crate::stock::all(&base.library)),
         "sheets" => return Ok(file::<agentengine_sprite::Sheet>(SHEETS)),
         "effects" => return Ok(file::<agentengine_particles::Effect>(EFFECTS)),
@@ -380,7 +385,8 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
             let _ = writeln!(out, "\n# Scenes\n\n{}", scenes.join(", "));
         }
         out.push_str(
-            "\n`describe scenes`: how scene files are written. `describe assets`: the names of sounds, effects, models,\n\
+            "\nUse `describe map` for streamed cells, anchors and doors.\n\
+             `describe scenes`: how scene files are written. `describe assets`: the names of sounds, effects, models,\n\
              tiles and textures. `describe sheets`: files of images with frames and tiles. `describe effects`: of particles.\n\
              `describe graphs`: when a figure plays which clip. `describe music`: of music in layers. `describe surfaces`:\n\
              skies, materials, wind and water. `describe land`: hills, forests and meadows. `describe decals`: marks on\n\

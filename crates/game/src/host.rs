@@ -1,4 +1,5 @@
 //! A session with everything around it that can show it. The window, the socket and the tests share it.
+mod map;
 use crate::alone::Alone;
 use crate::fine;
 use crate::game::{Game, Mouse};
@@ -570,6 +571,7 @@ impl<G: Game> Host<G> {
             "hot" => self.hot_verb(args),
             #[cfg(not(feature = "packaged"))]
             "variants" => known(args, verb, &[]).and_then(|()| crate::versions::told()),
+            "map" => self.map_verb(args),
             "drawn" => known(args, verb, &[]).and_then(|()| match &self.graphics {
                 Graphics::Open(painter) => painter.counted(),
                 _ => self.can_draw().and(Err(Fault::new("no picture was taken yet").fix("ask for `shot` first"))),
