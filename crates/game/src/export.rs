@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod icon;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mac;
 mod notices;
@@ -72,6 +74,8 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     // Mistakes in the files first: the build takes long.
     let base = Base::open::<G>(folder)?;
     let plan = Plan::of::<G>(folder)?;
+    #[cfg(target_os = "linux")]
+    linux::identifier(&plan.id)?;
     std::fs::create_dir_all(out)?;
     #[cfg(target_os = "macos")]
     let bundle = mac::Bundle::new(out, &plan.title)?;
@@ -101,6 +105,8 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
         fresh(&program, &place)?;
         place
     };
+    #[cfg(target_os = "linux")]
+    linux::desktop(&plan, &place)?;
     let mut line = format!("{}: the program has {:.1} MB", place.display(), size(&program));
     if let Some(pack) = pack {
         line += &format!(", its files {:.1} MB", size(&pack));
@@ -114,6 +120,10 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     line += &format!(". NOTICES.txt names the {packages} packages of others in it, and what is built into the engine");
     if credits {
         line += &format!("; {CREDITS} names who made its files");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        line += &format!(". {}.desktop starts the game from the applications menu", plan.id);
     }
     for (scene, boxes, fault) in undrawn {
         let got = if crate::probes::has_light(&boxes, &bakes) {
