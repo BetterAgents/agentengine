@@ -98,6 +98,55 @@ fn leaves() {
 }
 
 #[test]
+fn a_standalone_gate_protects_the_checkout_while_waiting_and_running_tests() {
+    use agentengine_turns::Line;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let linked = root.path().join("linked");
+    git(root.path(), "init --quiet --initial-branch=main repo");
+    git(&repo, "commit --quiet --allow-empty -m first");
+    git(&repo, "worktree add -q -b topic ../linked");
+    fs::write(linked.join("Cargo.toml"), "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n").unwrap();
+    fs::create_dir(linked.join("src")).unwrap();
+    fs::write(
+        linked.join("src/lib.rs"),
+        r#"#[test]
+fn held_after_cargo_exits() {
+    let marker = std::fs::File::open(".git").unwrap();
+    assert!(matches!(marker.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+}
+"#,
+    )
+    .unwrap();
+    let marker = fs::File::open(linked.join(".git")).unwrap();
+    let line = Line::at(&root.path().join("line"), 4).unwrap();
+    let quiet = line.quiet("measure", Duration::from_secs(30), |_| false).unwrap().unwrap();
+    let mut gate = Command::new(env!("CARGO_BIN_EXE_agentengine-gate"))
+        .current_dir(&linked)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("AGENTENGINE_TURNS", line.folder())
+        .env_remove("AGENTENGINE_TURN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(gate.stderr.take().unwrap()).lines();
+    let waiting = said.next().unwrap().unwrap();
+    let held = matches!(marker.try_lock(), Err(fs::TryLockError::WouldBlock));
+    drop(quiet);
+    let output = gate.wait_with_output().unwrap();
+    let error = said.collect::<std::io::Result<Vec<_>>>().unwrap().join("\n");
+    assert!(waiting.contains("measures") && held, "{waiting}, {error}");
+    assert!(output.status.success(), "{output:?}, {error}");
+    assert!(String::from_utf8(output.stdout).unwrap().contains("held_after_cargo_exits ... ok"));
+    marker.try_lock().unwrap();
+}
+
+#[test]
 fn a_check_waiting_for_the_lock_does_not_hold_back_a_measurement() {
     use agentengine_turns::{Kind, Line, State};
     use std::io::{BufRead, BufReader};

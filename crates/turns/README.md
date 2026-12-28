@@ -23,8 +23,8 @@ whom and who holds the gate locks. `AGENTENGINE_WHO` adds a label. With `--json`
 the process numbers it `waits_for`, and `gates` lists each lock with its holder and waiters. A check
 waiting for its lock takes no processors. Neither listing changes the line. See `snapshot(folder)`.
 
-The CLI keeps the files returned by `using(folder)` until the command finishes. These shared locks
-on linked worktrees keep cleanup out even on another line or when the quiet ticket has expired.
+The CLI and gate keep the files returned by `using(folder)` until the command finishes. These shared
+locks on linked worktrees keep `cleaning(folder)` out even on another line or after a quiet ticket expires.
 
 `free(folder)` reports available GiB when known. Below 15 GB the CLI warns for a short turn and refuses
 `--long`. `AGENTENGINE_FREE_GB=5` changes the limit to 5 GB. Zero disables this check. The gate keeps its

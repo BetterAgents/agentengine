@@ -44,6 +44,27 @@ fn long(line: &Line, what: &str) -> Turn {
 }
 
 #[test]
+fn cleanup_excludes_commands_but_git_can_still_read_the_marker() {
+    use agentengine_turns::{cleaning, using};
+    use std::fs;
+    let folder = Folder::new("checkout");
+    let nested = folder.0.join("src");
+    fs::create_dir_all(&nested).unwrap();
+    let marker = folder.0.join(".git");
+    fs::write(&marker, "gitdir: elsewhere\n").unwrap();
+    let first = using(&nested).unwrap();
+    let second = using(&folder.0).unwrap();
+    drop(first);
+    assert!(cleaning(&folder.0).is_err());
+    drop(second);
+    let lock = cleaning(&folder.0).unwrap();
+    assert_eq!(fs::read_to_string(marker).unwrap(), "gitdir: elsewhere\n");
+    assert!(using(&nested).is_err());
+    drop(lock);
+    assert!(!using(&nested).unwrap().is_empty());
+}
+
+#[test]
 fn long_jobs_run_two_at_a_time_and_nobody_is_overtaken() {
     let folder = Folder::new("order");
     let line = folder.line(4);

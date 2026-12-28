@@ -38,18 +38,15 @@ fn idle(place: &Path, jobs: &[Job]) -> Result<()> {
     Ok(())
 }
 
-/// Pairs with agentengine_turns::using. Do this after Git has finished reading
-/// the marker, since an exclusive file lock on Windows can prevent even reads.
+/// Pairs with agentengine_turns::using, even when the job uses another line.
 fn exclusive(place: &Path) -> Result<File> {
     let marker = place.join(".git");
     if !checked(&marker)?.is_file() {
         return Err(Problem::no("the linked worktree has changed").fix("check the worktree list"));
     }
-    let lock = File::open(&marker).map_err(|e| Problem::file(&marker, &e))?;
-    lock.try_lock().map_err(|_| {
+    agentengine_turns::cleaning(place).map_err(|_| {
         Problem::no("a job still uses this worktree or it cannot be locked").fix("let the job finish first")
-    })?;
-    Ok(lock)
+    })
 }
 
 /// The branch is an ancestor, or a single squash on the first-parent history has its *complete*
@@ -168,8 +165,8 @@ fn checked(path: &Path) -> Result<Metadata> {
     Ok(data)
 }
 
-/// A build can be moved aside while its lock files are still open.
-fn same_build(before: &Metadata, after: &Metadata) -> bool {
+/// A build or checkout marker can be replaced while its locks are still open.
+fn same_entry(before: &Metadata, after: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -177,7 +174,7 @@ fn same_build(before: &Metadata, after: &Metadata) -> bool {
             return false;
         }
     }
-    after.is_dir() && before.modified().is_ok_and(|time| after.modified().ok() == Some(time))
+    before.file_type() == after.file_type() && before.modified().is_ok_and(|time| after.modified().ok() == Some(time))
 }
 
 fn old(path: &Path, data: &Metadata, now: SystemTime) -> Result<()> {
@@ -258,7 +255,8 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<()
     {
         return Err(Problem::no("the repository, branch or commit changed").fix("check `git worktree list`"));
     }
-    if !git_bytes(place, &["ls-files", "-z", "--", "target"])?.is_empty() {
+    // On a case-insensitive disk Git's tracked Target can be Cargo's target.
+    if !git_bytes(place, &["--icase-pathspecs", "ls-files", "-z", "--", "target"])?.is_empty() {
         return Err(Problem::no("git tracks files in target").fix(other));
     }
     if !merged(place, &one.commit)? {
@@ -293,31 +291,37 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     let target = one.place.join("target");
     let inspect = || {
         let input = meant(context, &here, name);
-        if input.try_exists().unwrap_or(true) {
-            for ancestor in input.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-                checked(ancestor)?;
-            }
-        }
+        let marker = one.place.join(".git");
+        let original = checked(&marker)?;
         let before = checked(&target)?;
-        finished(&here, main, one, &line(&context.folder)?)?;
-        // Git history can take time. Verify that this still names the same checkout,
-        // branch and commit before taking the exclusive lock and inspecting the build.
-        let now = all(&here)?;
-        if now[0].place != *main
-            || resolve(context, &here, main, &now[1..], name, true)? != one
-            || real(&one.place).as_ref() != Some(&one.place)
-            || !same_build(&before, &checked(&target)?)
-        {
-            return Err(Problem::no("the worktree or build changed during the check").fix("try again when it is idle"));
-        }
+        let unchanged = || {
+            if input.try_exists().unwrap_or(true) {
+                for ancestor in input.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+                    checked(ancestor)?;
+                }
+            }
+            finished(&here, main, one, &line(&context.folder)?)?;
+            let now = all(&here)?;
+            if now[0].place != *main
+                || resolve(context, &here, main, &now[1..], name, true)? != one
+                || real(&one.place).as_ref() != Some(&one.place)
+                || !same_entry(&original, &checked(&marker)?)
+                || !same_entry(&before, &checked(&target)?)
+            {
+                return Err(
+                    Problem::no("the worktree or build changed during the check").fix("try again when it is idle")
+                );
+            }
+            Ok(())
+        };
+        unchanged()?;
         let lock = exclusive(&one.place)?;
         let mut build = old_build(&target)?;
         build.locks.push(lock);
+        // Git can still switch or lock this checkout while we walk a large build.
+        unchanged()?;
         idle(&one.place, &line(&context.folder)?)?;
         no_mounts(&target)?;
-        if real(&one.place).as_ref() != Some(&one.place) || !same_build(&before, &checked(&target)?) {
-            return Err(Problem::no("the build moved during the check").fix("try again when it is idle"));
-        }
         Ok(build)
     };
     let build = inspect().map_err(|mut problem: Problem| {

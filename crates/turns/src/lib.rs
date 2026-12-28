@@ -110,6 +110,27 @@ pub fn using(folder: &Path) -> io::Result<Vec<fs::File>> {
     Ok(locks)
 }
 
+/// Exclude commands using a linked worktree until the returned file is dropped.
+/// Git must still be able to read the marker for the final check before cleanup.
+pub fn cleaning(folder: &Path) -> io::Result<fs::File> {
+    let file = fs::File::open(folder.join(".git"))?;
+    #[cfg(not(windows))]
+    file.try_lock()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::LockFile;
+        // Windows enforces byte locks on reads. One byte at 4 GiB is beyond the
+        // marker but inside the whole-file shared lock taken by `using`.
+        // SAFETY: this is an open file handle, kept until cleanup finishes.
+        #[allow(unsafe_code)]
+        if unsafe { LockFile(file.as_raw_handle(), 0, 1, 1, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
 impl Line {
     /// `None` when it is switched off, or when its folder cannot be used: that must not keep anybody from working.
     pub fn here() -> Option<Self> {

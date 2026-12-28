@@ -405,6 +405,78 @@ fn finished(root: &Path, name: &str) -> PathBuf {
 const CLEAN: &[&str] = &["worktree", "--clean", "two"];
 
 #[test]
+fn clean_keeps_tracked_files_even_if_git_spells_target_differently() {
+    let one = Repository::new();
+    let root = &one.root;
+    write(root, "Target/keep", "tracked");
+    good(root, "git", &["add", "-f", "Target/keep"]);
+    good(root, "git", &["commit", "-qm", "keep"]);
+    let two = finished(root, "two");
+    assert!(good(&two, "git", &["status", "--porcelain"]).is_empty());
+    says(&refused(root, CLEAN), &["kept", "git tracks files in target"]);
+    assert_eq!(fs::read_to_string(two.join("Target/keep")).unwrap(), "tracked");
+    assert!(two.join("target/debug/deps/code.o").is_file());
+}
+
+#[test]
+fn clean_rechecks_the_checkout_after_inspecting_the_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let one = Repository::new();
+    let root = &one.root;
+    let two = finished(root, "two");
+    let tools = root.with_file_name("tools");
+    // Return the original list, then change the checkout just as the build walk
+    // starts. None of these changes touches the target folder.
+    write(
+        &tools,
+        "git",
+        r#"#!/bin/sh
+set -e
+PATH="$REAL_PATH"
+git "$@"
+if [ "$3 $4" = "worktree list" ]; then
+    if [ ! -f "$POINT" ]; then
+        echo listed > "$POINT"
+    elif [ "$(cat "$POINT")" = listed ]; then
+        case "$CHANGE" in
+            branch) git -C "$TREE" switch -qc other ;;
+            lock) git -C "$TREE" worktree lock . ;;
+            dirty) echo changed > "$TREE/note.txt" ;;
+            marker) cp "$TREE/.git" "$TREE/copy" && mv "$TREE/copy" "$TREE/.git" ;;
+        esac
+        echo changed > "$POINT"
+    fi
+fi
+"#,
+    );
+    fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let with_tools = std::env::join_paths([tools.clone()].into_iter().chain(std::env::split_paths(&path))).unwrap();
+    for change in ["branch", "lock", "dirty", "marker"] {
+        let point = tools.join(change);
+        let out = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN)
+            .env("PATH", &with_tools)
+            .env("REAL_PATH", &path)
+            .env("TREE", &two)
+            .env("CHANGE", change)
+            .env("POINT", &point)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_to_string(point).unwrap(), "changed\n");
+        assert_eq!(out.status.code(), Some(1), "{change}: {out:?}");
+        says(&String::from_utf8(out.stderr).unwrap(), &["kept"]);
+        assert!(two.join("target/debug/deps/code.o").is_file());
+        match change {
+            "branch" => good(&two, "git", &["switch", "-q", "two"]),
+            "lock" => good(&two, "git", &["worktree", "unlock", "."]),
+            "dirty" => good(&two, "git", &["restore", "note.txt"]),
+            _ => continue,
+        };
+    }
+    says(&tool(root, CLEAN), &["removed", "target"]);
+}
+
+#[test]
 fn clean_requires_the_complete_squash_and_keeps_the_worktree_and_branch() {
     let one = Repository::new();
     let root = &one.root;
