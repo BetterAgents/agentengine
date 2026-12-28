@@ -505,6 +505,7 @@ impl Engine {
 const RADIUS: f32 = 8.;
 const PHASES: f32 = 2048.;
 const HISTORY: usize = 128;
+const BRIDGE: usize = 64;
 type Window = &'static [f32];
 
 fn window() -> Window {
@@ -524,6 +525,12 @@ fn window() -> Window {
 
 #[inline]
 fn weights(window: Window, scale: f32, at: f32, mut use_weight: impl FnMut(i32, f32)) {
+    // At an exact sample time the other sinc weights are all zero. This
+    // keeps both filters to one tap when the clocks line up again.
+    if scale == 1. && at.fract() == 0. {
+        use_weight(at as i32, 1.);
+        return;
+    }
     let radius = RADIUS / scale;
     for i in (at - radius).ceil() as i32..=(at + radius).floor() as i32 {
         let phase = ((at - i as f32).abs() * scale * PHASES).round() as usize;
@@ -563,6 +570,8 @@ pub(crate) struct Convolver {
     device: u32,
     phase: u32,
     delay: f32,
+    bridge: usize,
+    partial: f32,
     at: usize,
     pending: Box<[f32; HISTORY]>,
     output: Box<[Frame; HISTORY]>,
@@ -576,6 +585,8 @@ impl Convolver {
             device: response.rate,
             phase: 0,
             delay: 0.,
+            bridge: 0,
+            partial: 0.,
             at: 0,
             pending: Box::new([0.; HISTORY]),
             output: Box::new([[0.; 2]; HISTORY]),
@@ -595,7 +606,30 @@ impl Convolver {
         }
     }
 
+    fn direct_share(&self) -> f32 {
+        self.bridge.min(BRIDGE) as f32 / BRIDGE as f32
+    }
+
+    fn bridge_output(&self, first: usize, out: &mut Frame) {
+        // Average all the ticks in this device frame. With no tick,
+        // hold the last completed frame instead.
+        let count = (self.at.wrapping_sub(first) % HISTORY).max(1);
+        let mut direct = self.output[self.at];
+        for i in 1..count {
+            let earlier = self.output[self.at.wrapping_sub(i) % HISTORY];
+            direct[0] += earlier[0];
+            direct[1] += earlier[1];
+        }
+        let share = self.direct_share();
+        for (sample, sum) in out.iter_mut().zip(direct) {
+            *sample = *sample * (1. - share) + sum * (share / count as f32);
+        }
+    }
+
     pub fn process(&mut self, input: &[f32], out: &mut [Frame]) {
+        if input.is_empty() || out.is_empty() {
+            return;
+        }
         let rate = self.engine.response.rate;
         // Once conversion has started, even a switch back to the native rate
         // must play the samples still in flight on both sides of the FFT.
@@ -604,33 +638,54 @@ impl Convolver {
                 *y = self.engine.sample(clean(x));
             }
             self.engine.early.apply(input, out);
+            // A faster device may ask for output before the next tick.
+            self.output[self.at] = out[input.len().min(out.len()) - 1];
             return;
         }
         // An integer remainder keeps the two clocks together across any split.
         let step = rate as f32 / self.device as f32;
         let bandwidth = (self.device as f32 / rate as f32).min(1.);
         let radius = RADIUS / bandwidth;
+        if self.delay == 0. {
+            self.delay = radius;
+            if !self.engine.first {
+                // Keep the undelayed path until both filters are full, then
+                // fade to their answers. Replaying a whole filter of past
+                // samples here would repeat attacks and jump back in phase.
+                self.bridge = (2. * radius).ceil() as usize + BRIDGE;
+            }
+        }
         for (&x, y) in input.iter().zip(out) {
             // Move the centre gradually after a change of bandwidth. An
             // instant change could skip or replay a whole stretch of sound.
-            if self.delay == 0. {
-                self.delay = radius;
-            }
             self.delay += (radius - self.delay).clamp(-step / 64., step / 64.);
             self.phase += rate;
             // Deposit this input's contributions now, at the rate at which
             // it arrived. They survive even a switch before the next tick.
             let centre = self.delay + self.phase as f32 / self.device as f32;
-            let value = clean(x) * step.min(1.);
+            let x = clean(x);
+            let value = x * step.min(1.);
             weights(self.window, bandwidth, centre, |i, w| {
                 if i > 0 {
                     self.pending[(self.at + i as usize) % HISTORY] += w * value;
                 }
             });
+            let mut left = step;
+            let first = self.at;
             while self.phase >= self.device {
                 self.phase -= self.device;
                 self.at = (self.at + 1) % HISTORY;
-                let sample = std::mem::take(&mut self.pending[self.at]);
+                let mut sample = std::mem::take(&mut self.pending[self.at]);
+                if self.bridge > 0 {
+                    // Sum the sends by their share of this response frame.
+                    // A whole send may fit between two response ticks.
+                    let rest = self.phase as f32 / self.device as f32;
+                    let direct = std::mem::take(&mut self.partial) + x * (left - rest);
+                    left = rest;
+                    let share = self.direct_share();
+                    sample = sample * (1. - share) + direct * share;
+                    self.bridge -= 1;
+                }
                 let mut wet = self.engine.sample(sample);
                 self.engine.early.apply(&[sample], std::slice::from_mut(&mut wet));
                 self.output[self.at] = wet;
@@ -639,6 +694,10 @@ impl Convolver {
             *y = interpolate(self.window, bandwidth, ago, |i| {
                 if i < 0 { [0.; 2] } else { self.output[self.at.wrapping_sub(i as usize) % HISTORY] }
             });
+            if self.bridge > 0 {
+                self.partial += x * left;
+                self.bridge_output(first, y);
+            }
         }
     }
 }
@@ -775,6 +834,103 @@ mod tests {
         let at = out.iter().position(|y| y[1].abs() > 0.2).unwrap();
         assert!(at.abs_diff(2 * (7200 + BLOCK) + 16) <= 2, "arrival at {at}");
         assert!(out.iter().all(|y| y[0].abs() < 1e-5 && y[1].is_finite()));
+    }
+
+    fn switch_from_native(device: u32, send: impl Fn(i32) -> f32) -> Vec<Frame> {
+        let response = Response::from_samples(&[[1., 0.]], 48000).unwrap();
+        let mut unit = Convolver::new(&response, 48000);
+        // Time is in half-native frames for the 48 to 96 kHz tests.
+        // End on a short callback and change clocks at time zero.
+        let input: Vec<_> = (-1028..=0).map(|i| send(i * 2)).collect();
+        let mut before = vec![[0.; 2]; input.len()];
+        for (x, y) in input.chunks(BLOCK).zip(before.chunks_mut(BLOCK)) {
+            unit.process(x, y);
+        }
+        assert_eq!(unit.delay, 0.);
+        assert!((before.last().unwrap()[0] - 0.5).abs() < 1e-5);
+        unit.listen(Listener::default(), device);
+        let input: Vec<_> = (1..=4 * (BLOCK + 64) as i32).map(send).collect();
+        let mut out = vec![[0.; 2]; input.len()];
+        for (x, y) in input.chunks(47).zip(out.chunks_mut(47)) {
+            unit.process(x, y);
+        }
+        out
+    }
+
+    #[test]
+    fn leaving_native_rate_keeps_a_steady_send_steady_on_both_sides_of_the_fft() {
+        for rate in [96000, 44100, 8000, 192000] {
+            let out = switch_from_native(rate, |_| 1.);
+            // A hole in the output filter is heard immediately. One in
+            // the input filter arrives about one block later.
+            let error = out.iter().map(|frame| (frame[0] - 0.5).abs()).max_by(f32::total_cmp).unwrap();
+            eprintln!("48 kHz to {rate} Hz, largest deviation from 0.5: {error:.7}");
+            assert!(error < 0.001);
+        }
+    }
+
+    #[test]
+    fn leaving_native_rate_keeps_the_order_of_alternating_samples() {
+        // At the old Nyquist frequency the new device has a zero between
+        // each pair of opposite samples. Check every original sample time.
+        let out = switch_from_native(96000, |i| [1., 0., -1., 0.][i.rem_euclid(4) as usize]);
+        for (i, frame) in out.iter().skip(1).step_by(2).enumerate() {
+            let sign = if i % 2 == 0 { -1. } else { 1. };
+            // Each pair averages to ±0.5. The sinc at its cutoff gives
+            // the same value. The change arrives after the FFT.
+            let level = if i < BLOCK + RADIUS as usize { 0.5 } else { 0.25 };
+            assert!((frame[0] - sign * level).abs() < 1e-5, "sample {i}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn leaving_native_rate_does_not_jump_back_half_a_wave() {
+        // At 3 kHz, adding the eight-frame delay in one step would turn
+        // a peak into a trough. Neither filter should add a larger step
+        // than the original tone has at 48 kHz.
+        let out = switch_from_native(96000, |i| (i as f32 * std::f32::consts::PI / 16.).cos());
+        let mut previous = 0.5;
+        for (i, [x, _]) in out.into_iter().enumerate() {
+            assert!((x - previous).abs() < 0.2, "frame {i}: {previous} to {x}");
+            previous = x;
+        }
+    }
+
+    #[test]
+    fn leaving_native_rate_does_not_repeat_the_last_impulse() {
+        let response = Response::from_samples(&[[1., 0.]], 48000).unwrap();
+        let mut unit = Convolver::new(&response, 48000);
+        unit.process(&[1.], &mut [[0.; 2]]);
+        unit.listen(Listener::default(), 96000);
+        let mut out = [[0.; 2]; 2 * (BLOCK + 32)];
+        unit.process(&[0.; 2 * (BLOCK + 32)], &mut out);
+        for (i, frame) in out.iter().skip(1).step_by(2).enumerate() {
+            let expected = if i + 1 == BLOCK + RADIUS as usize { 0.5 } else { 0. };
+            assert!((frame[0] - expected).abs() < 1e-5, "sample {i}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn the_bridge_keeps_impulses_between_ticks_in_both_directions() {
+        let response = Response::from_samples(&[[1., 0.]], 48000).unwrap();
+        // The first send on the new device ends before a response tick.
+        let mut unit = Convolver::new(&response, 48000);
+        unit.process(&[0.], &mut [[0.; 2]]);
+        unit.listen(Listener::default(), 96000);
+        let mut input = [0.; 2 * (BLOCK + 32)];
+        input[0] = 1.;
+        let mut out = [[0.; 2]; 2 * (BLOCK + 32)];
+        unit.process(&input[..1], &mut out[..1]);
+        unit.process(&input[1..], &mut out[1..]);
+        assert!((out[2 * (BLOCK + RADIUS as usize) + 1][0] - 0.25).abs() < 1e-5);
+
+        // In the opposite direction the first wet sample lands between
+        // device ticks. It must contribute to the first group of six.
+        let mut unit = Convolver::new(&response, 48000);
+        unit.process(&input[..BLOCK], &mut out[..BLOCK]);
+        unit.listen(Listener::default(), 8000);
+        unit.process(&[0.], &mut out[..1]);
+        assert!((out[0][0] - 0.5 / 6.).abs() < 1e-5);
     }
 
     #[test]
