@@ -258,7 +258,13 @@ mod tests {
             }
         });
         assert!(receive.try_recv().is_err());
-        assert_eq!((budget.running, budget.assigned, line.places().free()), (0, 0, 6));
+        assert_eq!((budget.running, budget.assigned), (0, 0));
+        // A process that another test starts just now has a copy of our locks for a moment.
+        let began = Instant::now();
+        while line.places().free() < 6 {
+            assert!(began.elapsed() < Duration::from_secs(10), "a place is lost");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
