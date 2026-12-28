@@ -8,10 +8,14 @@ const GAME: GameFolders = GameFolders { name: "Example", old: None };
 #[cfg(target_os = "linux")]
 #[test]
 fn relative_or_empty_xdg_data_home_falls_back_to_home() {
+    // The other test launches this binary again for each profile selection.
+    if env::var_os("AGENTENGINE_PROFILE_PROBE").is_some() {
+        return;
+    }
     if env::var_os("AGENTENGINE_XDG_PROBE").is_some() {
         let real = env::current_dir().unwrap().join(".local/share/Example");
         assert_eq!(GAME.real_folder().unwrap(), real);
-        assert!(GAME.at(&real).is_err());
+        assert!(std::panic::catch_unwind(|| GAME.at(&real)).is_err());
         assert!(!real.exists());
         return;
     }
