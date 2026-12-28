@@ -153,6 +153,14 @@ impl Job {
     }
 }
 
+/// Copies may ask for the same job on different ticks. Keep the start of
+/// this request with its map, outside the save and the state hash.
+#[derive(Clone)]
+struct Request {
+    requested: Tick,
+    job: Arc<Job>,
+}
+
 /// A live world together with the decisions and differences that bring its cells back.
 /// Use one field of this type in a reflected state. Supply both [`Types`] and [`Scenes`] to the save reader.
 #[derive(Clone)]
@@ -165,7 +173,7 @@ pub struct Map {
     linked: BTreeSet<Entity>,
     /// Only changed entities of cells that are away.
     away: BTreeMap<Entity, Arc<Patch>>,
-    jobs: BTreeMap<Cell, Arc<Job>>,
+    jobs: BTreeMap<Cell, Request>,
     worker: Option<Worker>,
     prepared: BTreeMap<Cell, Product>,
     /// Derived from the final batches. A step need only inspect the schedule for its own tick.
@@ -339,9 +347,9 @@ impl Map {
         home.chain(guests).copied().collect()
     }
 
-    fn launch(&mut self, cell: Cell, ids: Vec<Entity>) {
+    fn launch(&mut self, cell: Cell, ids: Vec<Entity>, requested: Tick) {
         let job = Job::start(&self.index, &cell, ids, &self.worker);
-        self.jobs.insert(cell, job);
+        self.jobs.insert(cell, Request { requested, job });
     }
 
     fn restart_jobs(&mut self) {
@@ -357,7 +365,7 @@ impl Map {
         }
         self.jobs.clear();
         for (cell, ids) in jobs {
-            self.launch(cell, ids);
+            self.launch(cell, ids, self.tick());
         }
     }
 
@@ -462,7 +470,19 @@ impl Map {
         &mut self,
         tick: Tick,
         visit: impl FnMut(&Batch),
-        waiting: impl FnMut(&Cell, bool),
+        mut waiting: impl FnMut(&Cell, bool),
+    ) -> Result<Vec<Event>> {
+        self.step_diagnosed(tick, visit, |cell, begin, _| waiting(cell, begin))
+    }
+
+    /// Like [Self::step_observed], also reporting how many ticks the job had
+    /// from its last request to collection. A batch may start later than
+    /// `ahead` allows, or a reload may have restarted the job more recently.
+    pub fn step_diagnosed(
+        &mut self,
+        tick: Tick,
+        visit: impl FnMut(&Batch),
+        waiting: impl FnMut(&Cell, bool, u64),
     ) -> Result<Vec<Event>> {
         self.advance(tick, None, visit, waiting)
     }
@@ -475,7 +495,7 @@ impl Map {
             return Err(Fault::new(format!("{} has no map anchor", self.world.label(anchor)))
                 .fix("use a present player with the Anchor component"));
         }
-        self.advance(tick, Some(anchor), visit, |_, _| {})
+        self.advance(tick, Some(anchor), visit, |_, _, _| {})
     }
 
     fn advance(
@@ -483,7 +503,7 @@ impl Map {
         tick: Tick,
         local: Option<Entity>,
         mut visit: impl FnMut(&Batch),
-        mut waiting: impl FnMut(&Cell, bool),
+        mut waiting: impl FnMut(&Cell, bool, u64),
     ) -> Result<Vec<Event>> {
         if self.state.tick.is_some_and(|last| tick <= last)
             || self.state.future.first_key_value().is_some_and(|(at, _)| *at < tick.0)
@@ -511,13 +531,14 @@ impl Map {
         }
         // Resolve all results due now before touching the world.
         for batch in self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving) {
-            let job = &self.jobs[&batch.cell];
+            let Request { job, requested } = &self.jobs[&batch.cell];
             if let Some(result) = job.result.get() {
                 result.as_ref().map_err(Clone::clone)?;
             } else {
-                waiting(&batch.cell, true);
+                let lead = tick.0.saturating_sub(requested.0);
+                waiting(&batch.cell, true, lead);
                 let result = job.collect();
-                waiting(&batch.cell, false);
+                waiting(&batch.cell, false, lead);
                 result?;
             }
         }
@@ -535,7 +556,7 @@ impl Map {
                 }
             }
             if batch.arriving {
-                let job = self.jobs[cell].clone();
+                let job = self.jobs[cell].job.clone();
                 let (ready, extra) = job.collect()?;
                 if let Some(data) = extra {
                     self.prepared.insert(cell.clone(), data.clone());
@@ -635,32 +656,32 @@ mod tests {
         let mut types = Types::new();
         crate::types(&mut types);
         let scenes = Scenes::from_texts([
-            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 1\ncells = \"row/*\""),
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 4\ncells = \"row/*\""),
             ("scenes/row/0_0.toml", "[entities.box]\nat = [2, 0, 2]"),
         ]);
         let cell = Cell::Grid(0, 0);
         let mut ready = scenes.map(&types, "test")?;
         let due = ready.hold(cell.clone())?;
+        ready.step(Tick(2))?;
         let mut late = ready.clone();
-        let job = &ready.jobs[&cell];
+        let job = &ready.jobs[&cell].job;
         job.collect()?;
-        // Deterministic even on an idle pool. Nobody has started the second job.
-        late.jobs.insert(
-            cell.clone(),
-            Arc::new(Job {
-                index: job.index.clone(),
-                ids: job.ids.clone(),
-                work: None,
-                started: AtomicBool::new(false),
-                result: OnceLock::new(),
-            }),
-        );
+        // Restart halfway through the lead time, as after reading a save.
+        // Give this copy an unclaimed job even on an idle pool.
+        late.restart_jobs();
+        late.jobs.get_mut(&cell).unwrap().job = Arc::new(Job {
+            index: job.index.clone(),
+            ids: job.ids.clone(),
+            work: None,
+            started: AtomicBool::new(false),
+            result: OnceLock::new(),
+        });
         let mut waits = Vec::new();
-        let mut observe = |at: &Cell, begin| waits.push((at.clone(), begin));
-        let a = ready.step_observed(due, |_| {}, &mut observe)?;
-        let b = late.step_observed(due, |_| {}, &mut observe)?;
+        let mut observe = |at: &Cell, begin, lead| waits.push((at.clone(), begin, lead));
+        let a = ready.step_diagnosed(due, |_| {}, &mut observe)?;
+        let b = late.step_diagnosed(due, |_| {}, &mut observe)?;
         assert_eq!(a, b);
-        assert_eq!(waits, [(cell.clone(), true), (cell, false)]);
+        assert_eq!(waits, [(cell.clone(), true, 2), (cell, false, 2)]);
         assert_eq!(agentengine_reflect::state_hash(&ready), agentengine_reflect::state_hash(&late));
         Ok(())
     }

@@ -588,21 +588,32 @@ impl Told {
         let attached = base.cells.attach(base, map)?;
         let mut cells = CellStep::default();
         let mut since = None;
-        cells.events = map.step_observed(
+        let mut waits = Vec::new();
+        let events = map.step_diagnosed(
             tick,
             |batch| cells.batches.push(batch.clone()),
-            |cell, waiting| {
+            |cell, waiting, lead| {
                 if waiting {
                     since = Some(std::time::Instant::now());
                 } else if let Some(start) = since.take() {
                     let ms = start.elapsed().as_secs_f64() * 1e3;
-                    self.log.push(serde_json::json!({
-                        "level": "info", "text": format!("waited {ms:.3} ms for {cell} at tick {}", tick.0),
-                        "cell": cell.to_string(), "wait_ms": ms, "tick": tick.0
-                    }));
+                    waits.push((cell.clone(), ms, lead));
                 }
             },
-        )?;
+        );
+        // Prepared data becomes visible only after applying the batches.
+        for (cell, ms, lead) in waits {
+            let prepare = if events.is_ok() { crate::cell_jobs::preparation_ms(map, &cell) } else { None };
+            let mut text = format!("waited {ms:.3} ms for {cell} at tick {} with {lead} ticks of lead", tick.0);
+            if let Some(time) = prepare {
+                text.push_str(&format!(" ({time:.3} ms preparing cell data)"));
+            }
+            self.log.push(serde_json::json!({
+                "level": "info", "text": text, "cell": cell.to_string(), "wait_ms": ms,
+                "tick": tick.0, "lead_ticks": lead, "prepare_ms": prepare
+            }));
+        }
+        cells.events = events?;
         #[cfg(feature = "physics")]
         {
             self.active = crate::cell_jobs::Active::new(map, &cells.batches, attached || tick.0 <= 1);

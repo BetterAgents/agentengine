@@ -197,11 +197,12 @@ impl Map {
             }
         }
         let ids = self.members(&cell);
-        self.schedule(first, cell, arriving, ids, Budget::ZERO)
+        self.schedule(tick, first, cell, arriving, ids, Budget::ZERO)
     }
 
     pub(super) fn schedule(
         &mut self,
+        requested: Tick,
         first: Tick,
         cell: Cell,
         arriving: bool,
@@ -275,7 +276,7 @@ impl Map {
         }
         self.deadlines.entry(cell.clone()).or_default()[usize::from(arriving)] = Some(at);
         if arriving {
-            self.launch(cell, ids);
+            self.launch(cell, ids, requested);
         }
         Ok(at)
     }

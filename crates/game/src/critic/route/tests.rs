@@ -145,7 +145,8 @@ fn a_route_reads_the_map_before_and_after_an_arrival_without_subjects() -> Resul
     write("scenes/row/1_0.toml", "[entities.marker]\nat = [72, 1, 4]")?;
     let mut host = Host::<Crossing>::new(Session::new(7, None, root.path().into())?);
     host.step();
-    host.session.remember(json!({"level":"info", "cell":"-1_0", "wait_ms":18.25, "tick":1}));
+    host.session.remember(json!({"level":"info", "cell":"-1_0", "wait_ms":18.25, "tick":1,
+        "lead_ticks":9, "prepare_ms":24.75}));
     host.session.fault(&Fault::new("warning: map field shows its previous distant scenery during a cook"));
     host.session.fault(&Fault::new("warning: unrelated edit"));
     let args = |name: &str| json!({"route":root.path().join(name),"size":[120,80]});
@@ -154,7 +155,7 @@ fn a_route_reads_the_map_before_and_after_an_arrival_without_subjects() -> Resul
     assert_eq!(info["name"], "field");
     assert_eq!(info["live"], json!(["always:base"]));
     assert_eq!(info["pending"], true);
-    assert_eq!(info["waits"], json!([{"tick":1,"cell":"-1_0","wait_ms":18.25}]));
+    assert_eq!(info["waits"], json!([{"tick":1,"cell":"-1_0","wait_ms":18.25,"lead_ticks":9,"prepare_ms":24.75}]));
     assert_eq!(info["stale"].as_array().unwrap().len(), 1);
     assert_eq!(info["coverage"], json!({"checked":1,"holes":[]}));
     assert_eq!(row["drawn"]["stream"]["coverage"]["far/cell_-1_0"], 16);

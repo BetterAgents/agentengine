@@ -31,7 +31,8 @@ fn cell_waits_belong_to_one_tick_and_a_retained_warning_is_reported_once() {
     let mut walk = map::Walk::default();
     let mut row = frame(5, "0_0", 12, 0);
     row["map"]["waits"] = json!([
-        {"tick":2,"cell":"1_0","wait_ms":10.},{"tick":2,"cell":"0_0","wait_ms":7.},
+        {"tick":2,"cell":"1_0","wait_ms":10.,"prepare_ms":25.2,"lead_ticks":12},
+        {"tick":2,"cell":"0_0","wait_ms":7.,"prepare_ms":30.7,"lead_ticks":14},
         {"tick":3,"cell":"2_0","wait_ms":8.}
     ]);
     row["map"]["stale"] = json!([{"tick":4,"text":"previous distant scenery"}]);
@@ -41,6 +42,12 @@ fn cell_waits_belong_to_one_tick_and_a_retained_warning_is_reported_once() {
     assert_eq!(waits["status"], "fail");
     assert_eq!(waits["detail"]["wait_ms"], 17.);
     assert_eq!(waits["detail"]["tick"], 2);
+    assert_eq!(waits["detail"]["cells"], json!(["1_0", "0_0"]));
+    let fix = waits["detail"]["fix"].as_str().unwrap();
+    assert!(fix.contains("1_0 (10.00 ms blocked, 25.20 ms preparing cell data, 12 ticks available)"));
+    assert!(fix.contains("0_0 (7.00 ms blocked, 30.70 ms preparing cell data, 14 ticks available)"));
+    assert!(!fix.contains("2_0"));
+    assert!(fix.contains("Increase ahead") && fix.contains("coarser") && fix.contains("fewer objects"));
     assert_eq!(finding(&first, "map distant scenery")["status"], "fail");
     assert_eq!(finding(&first, "map cell coverage")["status"], "fail");
     assert_eq!(finding(&first, "map cell coverage")["detail"]["cell"], "-1_0");
@@ -96,6 +103,26 @@ fn a_jump_needs_changed_streaming_and_comparable_pictures() {
     let mut checks = Vec::new();
     check::expectations(&jump, &mut checks);
     assert_eq!(checks[0]["status"], "pass");
+}
+
+#[test]
+fn changing_view_on_a_return_keeps_the_first_view_as_the_memory_reference() {
+    let mut walk = map::Walk::default();
+    let image = || gray([0; 4]);
+    let memory = "map memory after return";
+    capture(&mut walk, frame(1, "0_0", 100, 0), image());
+    capture(&mut walk, frame(2, "1_0", 80, 0), image());
+    // Near grass can require more patches from a lower camera, even
+    // when the same files and cells are live.
+    let mut lower = frame(3, "0_0", 200, 0);
+    lower["camera"]["position"] = json!([0, 0, 2]);
+    let row = capture(&mut walk, lower, image());
+    assert_eq!(row["map"]["active_bytes"], 200);
+    assert!(finding(&row, memory).is_null());
+    let back = capture(&mut walk, frame(4, "0_0", 130, 10), image());
+    assert_eq!(finding(&back, memory)["detail"]["tick"], 1);
+    assert_eq!(finding(&back, memory)["detail"]["growth_bytes"], 20);
+    assert_eq!(finding(&back, memory)["status"], "fail");
 }
 
 #[test]

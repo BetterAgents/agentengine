@@ -16,7 +16,8 @@ pub(super) fn snapshot(map: &Map, events: &[(Tick, Value)], scene: &Scene, strea
         if let Some(cell) = event["cell"].as_str()
             && let Some(ms) = event["wait_ms"].as_f64()
         {
-            waits.push(json!({"tick":tick.0, "cell":cell, "wait_ms":ms}));
+            waits.push(json!({"tick":tick.0, "cell":cell, "wait_ms":ms,
+                "lead_ticks":event["lead_ticks"], "prepare_ms":event["prepare_ms"]}));
         }
         if matches!(event["level"].as_str(), Some("warn" | "error"))
             && let Some(text) = event["text"].as_str()

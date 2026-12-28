@@ -222,7 +222,7 @@ impl Map {
                     request.first = request.first.max(Tick(end.0.checked_add(1).ok_or_else(super::changes::damaged)?));
                 }
             }
-            self.schedule(request.first, cell, arriving, request.ids, request.done)?;
+            self.schedule(self.tick(), request.first, cell, arriving, request.ids, request.done)?;
         }
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! ticks have different view names. Keep only one full-size picture.
 use super::{Picture, check::check};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const TICK_MS: f64 = 1000. * agentengine_core::Tick::DT;
 const MAX_JUMP: f64 = 12.;
@@ -11,7 +11,7 @@ const MAX_JUMP: f64 = 12.;
 pub(super) struct Walk {
     last: Option<Frame>,
     visit: usize,
-    seen: BTreeMap<Vec<String>, Sample>,
+    seen: HashMap<(Vec<String>, Value), Sample>,
 }
 
 struct Frame {
@@ -81,6 +81,10 @@ impl Walk {
             .and_then(|(all, cached)| all.checked_sub(cached));
         let settled = stream["pending"] == 0 && row["map"]["pending"] == false;
         let jump = row["metrics"]["jump"].as_f64();
+        // The same meadow builds a different number of instance rows for
+        // different eyes. Remember each view so a pan cannot replace the
+        // reference for a later return to the original camera.
+        let view = json!([row["camera"], row["size"]]);
         let map = &mut row["map"];
         if let Some(old) = &self.last {
             // An edit invalidates the old memory sample. The session can
@@ -118,7 +122,7 @@ impl Walk {
             map["active_bytes"] = active.into();
             let sample = Sample { visit: self.visit, tick, active };
             if settled
-                && let Some(before) = self.seen.insert(live, sample)
+                && let Some(before) = self.seen.insert((live, view), sample)
                 && before.visit != self.visit
             {
                 let growth = active.saturating_sub(before.active);
@@ -153,25 +157,42 @@ fn changes(old: &Frame, next: &Frame) -> Vec<String> {
     changed.into_iter().map(str::to_owned).collect()
 }
 
+fn describe_wait(wait: &Value) -> String {
+    let cell = wait["cell"].as_str().unwrap_or_default();
+    let mut costs = Vec::new();
+    if let Some(ms) = wait["wait_ms"].as_f64() {
+        costs.push(format!("{ms:.2} ms blocked"));
+    }
+    if let Some(ms) = wait["prepare_ms"].as_f64() {
+        costs.push(format!("{ms:.2} ms preparing cell data"));
+    }
+    if let Some(ticks) = wait["lead_ticks"].as_u64() {
+        costs.push(format!("{ticks} ticks available"));
+    }
+    format!("{cell} ({})", costs.join(", "))
+}
+
 fn evidence(map: &Value, checks: &mut Vec<Value>) {
     // Several jobs can hold up one tick. Do not sum waits on unrelated ticks.
-    let mut by_tick = BTreeMap::<u64, (f64, Vec<&str>)>::new();
+    let mut by_tick = BTreeMap::<u64, (f64, Vec<&Value>)>::new();
     for wait in map["waits"].as_array().into_iter().flatten() {
-        if let (Some(tick), Some(ms), Some(cell)) =
-            (wait["tick"].as_u64(), wait["wait_ms"].as_f64(), wait["cell"].as_str())
+        if let (Some(tick), Some(ms)) = (wait["tick"].as_u64(), wait["wait_ms"].as_f64())
+            && wait["cell"].is_string()
         {
-            let (sum, cells) = by_tick.entry(tick).or_default();
+            let (sum, waits) = by_tick.entry(tick).or_default();
             *sum += ms;
-            cells.push(cell);
+            waits.push(wait);
         }
     }
     let worst = by_tick.into_iter().max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
-    if let Some((tick, (ms, cells))) = worst {
+    if let Some((tick, (ms, waits))) = worst {
+        let cells: Vec<_> = waits.iter().map(|w| &w["cell"]).collect();
         let mut detail = json!({"tick":tick, "wait_ms":ms, "limit_ms":TICK_MS, "cells":cells});
         if ms > TICK_MS {
+            let costs = waits.into_iter().map(describe_wait).collect::<Vec<_>>().join(", ");
             detail["fix"] = json!(format!(
-                "tick {tick} waited {ms:.2} ms for {}. Increase ahead or split the cell work",
-                cells.join(", ")
+                "tick {tick} waited {ms:.2} ms for {costs}. Increase ahead, use a coarser terrain grid \
+                 or put fewer objects in each cell"
             ));
         }
         checks.push(check("map cell waits", Some(ms <= TICK_MS), detail));
