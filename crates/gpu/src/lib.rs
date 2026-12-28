@@ -32,6 +32,47 @@ pub struct Gpu {
 fn fault(e: impl std::fmt::Display) -> Fault {
     Fault::new(e.to_string()).fix("Check the graphics driver and device capabilities")
 }
+
+fn vulkan_fault(cause: impl Into<String>) -> Fault {
+    Fault::new(cause).fix(
+        "Install a Vulkan driver for your card, or libvulkan1 and mesa-vulkan-drivers for lavapipe on Debian or Ubuntu",
+    )
+}
+
+// Mesa reports the name of the CPU renderer underneath lavapipe.
+fn lavapipe(info: &AdapterInfo) -> bool {
+    info.device_type == DeviceType::Cpu
+        && [&info.driver, &info.name].iter().any(|name| name.starts_with("llvmpipe") || name.starts_with("lavapipe"))
+}
+
+fn adapter(instance: &Instance, surface: Option<&Surface<'_>>, software: bool) -> Result<Adapter> {
+    if cfg!(target_os = "linux") && software {
+        // force_fallback_adapter alone can pick a different software driver.
+        return block_on(instance.enumerate_adapters(Backends::VULKAN))
+            .into_iter()
+            .find(|a| lavapipe(&a.get_info()) && surface.is_none_or(|s| a.is_surface_supported(s)))
+            .ok_or_else(|| {
+                Fault::new("No compatible lavapipe Vulkan driver for AGENTENGINE_GPU=software")
+                    .fix("Install libvulkan1 and mesa-vulkan-drivers on Debian or Ubuntu, or unset AGENTENGINE_GPU")
+            });
+    }
+    block_on(instance.request_adapter(&RequestAdapterOptions {
+        compatible_surface: surface,
+        force_fallback_adapter: software,
+        power_preference: PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|e| {
+        if cfg!(target_os = "linux") {
+            vulkan_fault(format!("No compatible Vulkan driver: {e}"))
+        } else if software {
+            fault(e).fix("Install WARP on Windows or unset AGENTENGINE_GPU")
+        } else {
+            fault(e)
+        }
+    })
+}
+
 impl Gpu {
     /// Bytes currently allocated by Metal, including private texture storage.
     #[cfg(target_os = "macos")]
@@ -45,7 +86,8 @@ impl Gpu {
 
     pub fn instance() -> Instance {
         let mut descriptor = InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = Backends::METAL | Backends::DX12;
+        descriptor.backends =
+            if cfg!(target_os = "linux") { Backends::VULKAN } else { Backends::METAL | Backends::DX12 };
         #[cfg(windows)]
         {
             // WARP runs the shaders on the CPU. Match the player's shader optimizations
@@ -99,20 +141,19 @@ impl Gpu {
     }
     pub fn for_window<'a>(window: impl Into<SurfaceTarget<'a>>) -> Result<(Self, Surface<'a>)> {
         let instance = Self::instance();
-        let surface = instance.create_surface(window).map_err(fault)?;
+        // On X11 and Wayland the window supplies both handles here. Vulkan needs neither at instance creation.
+        let surface = instance.create_surface(window).map_err(|e| {
+            if cfg!(target_os = "linux") {
+                vulkan_fault(format!("Cannot open a Vulkan surface: {e}"))
+            } else {
+                fault(e)
+            }
+        })?;
         Ok((Self::open(instance, Some(&surface))?, surface))
     }
     pub fn open(instance: Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
         let software = std::env::var("AGENTENGINE_GPU").as_deref() == Ok("software");
-        let adapter = block_on(instance.request_adapter(&RequestAdapterOptions {
-            compatible_surface: surface,
-            force_fallback_adapter: software,
-            power_preference: PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| {
-            if software { fault(e).fix("Install WARP on Windows or unset AGENTENGINE_GPU") } else { fault(e) }
-        })?;
+        let adapter = adapter(&instance, surface, software)?;
         let wanted = Features::TIMESTAMP_QUERY
             | Features::INDIRECT_FIRST_INSTANCE
             | Features::TEXTURE_COMPRESSION_BC
@@ -604,6 +645,35 @@ fn compiler_has_to_be_an_explicit_dll() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_vulkan_recognizes_mesa_among_cpu_drivers() {
+        let mut info = AdapterInfo::new(DeviceType::Cpu, Backend::Vulkan);
+        info.name = "SwiftShader Device".into();
+        assert!(!lavapipe(&info));
+        info.name = "llvmpipe (LLVM 18.1.3, 128 bits)".into();
+        assert!(lavapipe(&info));
+        info.name.clear();
+        info.driver = "lavapipe".into();
+        assert!(lavapipe(&info));
+        info.device_type = DeviceType::DiscreteGpu;
+        assert!(!lavapipe(&info));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_a_vulkan_driver_the_fault_names_the_packages() {
+        let mut descriptor = InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = Backends::empty();
+        let instance = Instance::new(descriptor);
+        for software in [false, true] {
+            let error = adapter(&instance, None, software).unwrap_err();
+            assert!(error.cause.contains("Vulkan") && error.cause.contains("driver"), "{error}");
+            assert!(error.fix.contains("libvulkan1") && error.fix.contains("mesa-vulkan-drivers"), "{error}");
+            assert_eq!(error.fix.contains("unset AGENTENGINE_GPU"), software);
+        }
+    }
+
     #[test]
     fn submit_storage_and_msaa() -> Result<()> {
         let gpu = Gpu::headless()?;

@@ -1,9 +1,13 @@
 # agentengine-gpu
 
 Open `Gpu::headless()` or `Gpu::for_window(window)`. The latter also returns
-a compatible surface for the owner to configure. Backends are Metal on macOS
-and Direct3D 12 on Windows. `AGENTENGINE_GPU=software` requests a fallback adapter
-(WARP on Windows). Failures are `agentengine_core::Fault` values. Poll, submit
+a compatible surface for the owner to configure. Backends are Metal on macOS,
+Direct3D 12 on Windows and Vulkan on Linux. For X11 and Wayland pass the window
+with its display handle. A headless run needs neither.
+
+`AGENTENGINE_GPU=software` selects WARP on Windows or Mesa's lavapipe on Linux.
+On Debian and Ubuntu install `libvulkan1` and `mesa-vulkan-drivers` for the latter.
+Failures are `agentengine_core::Fault` values. Poll, submit
 and wait check uncaptured errors. Device loss persists with cause
 `DEVICE_LOST` until you recreate the device and all resources. When an upload or map
 fails before the next check, `gpu.failure(fallback)` polls for the device's
@@ -19,8 +23,8 @@ Declare named pipeline builders and WGSL paths on `Pipelines::default()` before
 Each `#include "file.wgsl"` is relative to its parent and expands once per
 module. Cycles fail. `declare_embedded` takes self-contained WGSL for the first
 load. `reload` reads from disk and replaces the pipelines as a unit. Keep
-explicit layouts stable across reloads. wgpu 31 exposes no application
-pipeline cache on Metal or Direct3D 12, so builders receive None.
+explicit layouts stable across reloads. Builders receive None for the
+pipeline cache on every backend.
 
 Pipelines of one file share its module. A shader of a scene holds all that a
 scene can ask for, behind `override` constants, and wgpu copies, checks and
@@ -38,7 +42,7 @@ libraries that hold equal functions only once. Without it every stage of every
 pipeline is a library of its own, and a first start on a Mac takes twice the
 processor time. Give it the module, constants and bind group entries of each
 stage, and use the returned entries without constants. It returns `None` on
-Windows, where wgpu compiles as before, and for compute shaders, `arrayLength`
+Windows and Linux, where wgpu compiles as before, and for compute shaders, `arrayLength`
 and names that start with `naga_`. Arrays of fixed length and textures are
 clamped as in wgpu, but an index into an array without a fixed length is not:
 the call is `unsafe` because the caller promises that it is inside the buffer.
@@ -63,4 +67,5 @@ counters. Passes may overlap. The span covers the earliest to latest sample.
 old contents and returns true to signal a binding change. Call
 `Uploads::finish` on the same encoder before submit to rotate staging belts.
 
-Run `cargo test -p agentengine-gpu` on a graphics-capable Mac or Windows machine.
+Run `cargo test -p agentengine-gpu`. On Linux without a card, run
+`AGENTENGINE_GPU=software cargo test -p agentengine-gpu`.
