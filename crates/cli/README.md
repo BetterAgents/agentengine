@@ -18,9 +18,9 @@ agentengine test && agentengine playtest            # its tests; bots play it, a
 
 ## As tools of an agent
 
-`agentengine mcp` exposes nine tools. Use `test` with a [net script](../../docs/Multiplayer.md) or `net_replay` for a
-room. Pictures come back directly. When the client leaves, the server closes the headless games it started.
-
+`agentengine mcp` has nine tools. Use `test` with a [net script](../../docs/Multiplayer.md) or `net_replay` for a room.
+For a repeated view, MCP can send just the changes. `shot --full` or `full` in `picture` sends it whole, as on disk.
+When the client leaves, the server forgets the pictures and closes the headless games it started.
 `new` writes `.mcp.json` (Claude Code), `.cursor/mcp.json` and `.codex/config.toml` (read in a folder that Codex trusts),
 and `agentengine mcp --setup` does it elsewhere, such as at the top of a larger repository. What others have written into
 them stays. They call `agentengine` by its name, or by its path when it is not in the PATH. `doctor` tells if it is gone.

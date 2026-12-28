@@ -273,10 +273,10 @@ impl<'a> Player<'a> {
             Action::Motion { steps, plot, rate, check, every_frame } => {
                 self.motion(steps, plot.as_deref(), *rate, *check, *every_frame)
             }
-            Action::Shot { file, size, view, overlays, part, passes } if passes.is_empty() => {
-                self.shot(file.as_deref(), size, view, overlays, part)
+            Action::Shot { file, full, size, view, overlays, part, passes } if passes.is_empty() => {
+                self.shot(file.as_deref(), *full, size, view, overlays, part)
             }
-            Action::Shot { file, size, view, overlays, part, passes } => {
+            Action::Shot { file, size, view, overlays, part, passes, .. } => {
                 let label = if let [one] = passes.as_slice()
                     && one != "all"
                 {
@@ -895,6 +895,7 @@ impl<'a> Player<'a> {
     fn shot(
         &mut self,
         file: Option<&str>,
+        full: bool,
         size: &Value,
         view: &Value,
         overlays: &[String],
@@ -903,17 +904,19 @@ impl<'a> Player<'a> {
         let label = view.as_str().or(view["frame"].as_str()).or(part.get("around").and_then(Value::as_str));
         let label = label.unwrap_or(if view.is_null() { "" } else { "view" });
         let file = self.picture(file, label)?;
-        let mut args = json!({"file": file, "size": size, "view": view});
+        let mut args = json!({"size": size, "view": view});
         // An older game does not know overlays, and does not need to when there are none.
         if !overlays.is_empty() {
             args["overlays"] = overlays.into();
         }
         part.iter().for_each(|(key, value)| args[key] = value.clone());
+        let view = json!([self.game.root, args]);
+        args["file"] = json!(file);
         let mut answer = self.call("shot", args)?;
         let tick = answer.tick;
         let plain = crate::pictures::plain(&file);
-        self.context.shots.push((shot_name(tick, &file, label), file.clone()));
-        let mut done = self.pictured(tick, file);
+        let mut done = self.pictured(tick, file.clone());
+        self.context.shots.push(crate::seen::Shot { name: shot_name(tick, &file, label), file, view, full });
         done.stands(&mut answer.value);
         // At its first tick a game with a title is often still black, and looks broken.
         if let Some(color) = plain {
@@ -1014,10 +1017,16 @@ impl<'a> Player<'a> {
 
     /// A picture that is finished: its path, how large it is, and what it costs to look at.
     pub fn pictured(&mut self, tick: u64, file: PathBuf) -> Done {
-        let text = vec![crate::pictures::named(&file)];
+        let mut text = vec![crate::pictures::named(&file)];
         let mut value = json!({"file": file});
         if let Some(size) = crate::pictures::size(&file) {
             (value["size"], value["tokens"]) = (json!(size), tokens(size).into());
+        }
+        // The same name twice in a script leaves only the last picture to send.
+        if self.context.pictures.contains(&file) {
+            text.push("this replaces an earlier picture of the script at the same path".into());
+            self.context.pictures.retain(|picture| *picture != file);
+            self.context.shots.retain(|shot| shot.file != file);
         }
         self.context.pictures.push(file);
         Done { tick, value, text, ..Done::default() }
@@ -1538,12 +1547,12 @@ pub fn sheet(context: &mut Context, root: &Path, file: &str) -> Result<()> {
             Problem::no("the script takes no picture").fix("`shot` in it takes one: `step 60; shot; step 60; shot`")
         );
     }
-    let named: Vec<(&str, PathBuf)> = shots.iter().map(|(name, file)| (name.as_str(), file.clone())).collect();
+    let named: Vec<(&str, PathBuf)> = shots.iter().map(|shot| (shot.name.as_str(), shot.file.clone())).collect();
     let file = sheets::place(&context.folder, root, if file.is_empty() { "sheet" } else { file })?;
     crate::pictures::sheet(&named, true)?.write(&file)?;
-    context.pictures.retain(|picture| !shots.iter().any(|(_, shot)| shot == picture));
+    context.pictures.retain(|picture| !shots.iter().any(|shot| shot.file == *picture));
     let text = vec![format!("{} in {}", crate::compile::many(shots.len(), "picture"), crate::pictures::named(&file))];
-    let value = json!({"sheet": file, "pictures": shots.iter().map(|(name, _)| name).collect::<Vec<_>>()});
+    let value = json!({"sheet": file, "pictures": shots.iter().map(|shot| &shot.name).collect::<Vec<_>>()});
     context.pictures.push(file);
     context.answer(text, &value, "");
     Ok(())

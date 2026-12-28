@@ -36,6 +36,7 @@ mod process;
 mod recipe;
 mod recipes;
 mod reel;
+mod seen;
 mod setup;
 mod sheets;
 mod show;
@@ -82,7 +83,13 @@ fn main() -> ExitCode {
             // Whatever the command answers is the answer.
             std::process::exit(turn::run(&context, args)?);
         }
-        calls::execute(&mut context, &command, args)
+        let result = calls::execute(&mut context, &command, args);
+        if !json && context.shots.len() > 1 {
+            for note in seen::notes(&context.shots) {
+                context.say(&note);
+            }
+        }
+        result
     });
     let Err(problem) = result else { return ExitCode::SUCCESS };
     if problem.is_told() {

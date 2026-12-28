@@ -137,6 +137,7 @@ pub enum Action {
     },
     Shot {
         file: Option<String>,
+        full: bool,
         size: Value,
         view: Value,
         overlays: Vec<String>,
@@ -461,6 +462,7 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
             let (overlays, view, size) = (overlays(args)?, view(args)?, args.text("--size")?);
             let part = crate::wish::part(args)?;
             Action::Shot {
+                full: name == "shot" && args.flag("--full"),
                 file: args.maybe()?.map(|word| word.text),
                 size: size.map_or(Ok(Value::Null), |s| side(&s))?,
                 view,
@@ -1141,7 +1143,8 @@ mod tests {
         let view = json!({"eye": [0.0, 2.0, 5.0], "target": [0.0, 0.0, 0.0]});
         let overlays = vec!["physics".to_owned(), "names".to_owned()];
         let (file, size) = (Some("a.png".into()), json!([640, 360]));
-        assert_eq!(shot, Action::Shot { file, size, view, overlays, part: Map::new(), passes: vec![] });
+        assert_eq!(shot, Action::Shot { file, full: false, size, view, overlays, part: Map::new(), passes: vec![] });
+        assert!(matches!(one("shot a.png --full"), Ok(Action::Shot { full: true, .. })));
         let passes = |text: &str| match one(text) {
             Ok(Action::Shot { passes, part, .. } | Action::Sheet { passes, part, .. }) => {
                 format!("{} {}", passes.join(","), Value::from(part))
