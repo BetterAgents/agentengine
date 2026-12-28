@@ -39,6 +39,11 @@ fn one_watcher_through_restarts_and_only_the_latest_edit_is_used() {
         r#"#!/bin/sh
 if [ "$1" = build ]; then
     echo "$AGENTENGINE_TURN $*" >> .x/builds
+    if [ -e .x/reply ]; then
+        if [ "$AGENTENGINE_TURN" = spare ]; then cat .x/reply; exit 0; fi
+        if [ -e .x/eager/job ]; then echo "error: checked while warming" >&2; fi
+        exit 1
+    fi
     if [ -e .x/slow ] && [ "$AGENTENGINE_TURN" = spare ]; then
         sleep 30 &
         echo $! > .x/started
@@ -150,9 +155,43 @@ exec "$REAL_CARGO" "$@"
     game.good(&["restart"]);
     assert_ne!(builds(), before, "different settings require a foreground build");
     wait_until("the watcher inherited those settings", || pid().is_some_and(|new| new != previous));
+    #[cfg(target_os = "macos")]
+    recheck_while_warming(&game);
     game.good(&["quit"]);
     wait_until("the watcher ended with the game", || pid().is_none());
     game.more.push(("AGENTENGINE_EAGER", "off".into()));
     game.good(&["run", "--no-gpu"]);
     assert!(!dir.join("game").exists() && pid().is_none());
+}
+
+/// Stand in for Cargo and a slow first launch. The matching foreground Cargo must run while the
+/// launch is still alive. Its failure must stop that launch and leave the game alone.
+#[cfg(target_os = "macos")]
+fn recheck_while_warming(game: &Project) {
+    use serde_json::json;
+    let root = &game.root;
+    let original = fs::read_to_string(root.join("src/main.rs")).unwrap();
+    game.write(".x/slow-start", "#!/bin/sh\necho \"$*\" >> .x/attempted\nexec sleep 30\n");
+    let exe = root.join(".x/slow-start");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let target = json!({"kind":["bin"], "name":"ball", "src_path":root.join("src/main.rs")});
+    let reply = format!(
+        r#"{{"reason":"compiler-artifact","target":{{"name":"agentengine_game"}}}}
+{{"reason":"compiler-artifact","target":{target},"executable":{},"manifest_path":{}}}
+"#,
+        json!(exe),
+        json!(root.join("Cargo.toml"))
+    );
+    game.write(".x/reply", &reply);
+    game.write("src/main.rs", include_str!("../../templates/common/src/main.rs"));
+    let attempted = root.join(".x/attempted");
+    wait_until("the first launch started", || attempted.metadata().is_ok_and(|m| m.len() > 0));
+    says(&game.bad(5, &["restart"]), &["checked while warming", "the old game goes on"]);
+    assert!(!root.join(".x/eager/job").exists());
+    wait_until("the failed check ended the launch", || {
+        fs::File::open(root.join(".x/eager/worker")).unwrap().try_lock().is_ok()
+    });
+    assert_eq!(fs::read_to_string(attempted).unwrap(), "--help --agentengine-warm\n");
+    fs::remove_file(root.join(".x/reply")).unwrap();
+    game.write("src/main.rs", &original);
 }

@@ -145,7 +145,13 @@ pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
     }
     // Only Cargo knows every build input. Let it recheck even a completed spare build, including
     // files from include_str!, build scripts and environment variables read by the program.
-    run(context, args, None)
+    let result = run(context, args, None);
+    if !result.as_ref().is_ok_and(|output| output.success)
+        && let Some(front) = &front
+    {
+        front.cancel();
+    }
+    result
 }
 
 /// A build on save has the same cargo, arguments and diagnostics, but yields to another call or edit.
