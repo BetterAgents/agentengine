@@ -143,6 +143,67 @@ fn a_check_finds_every_mistake_at_once() {
 }
 
 #[test]
+fn cook_checks_its_options_before_building() {
+    let project = Project::empty();
+    let help = project.good(&["help", "cook"]);
+    assert_eq!(project.good(&["cook", "--help"]), help);
+    says(&help, &["cook --far", "-p PACKAGE", "--bin NAME", "--json"]);
+    for words in [&["cook"][..], &["cook", "--far", "--far"]] {
+        says(&project.bad(2, words), &["`--far` exactly once", "agentengine cook --far"]);
+    }
+    for extra in ["--window", "extra", "--farr", "-"] {
+        let error = project.bad(2, &["cook", "--far", extra]);
+        says(&error, &[&format!("unexpected `{extra}`"), "cook --far", "agentengine help cook"]);
+    }
+    says(&project.bad(2, &["cook", "--far=yes"]), &["--far=yes", "cook --far"]);
+    says(&project.bad(2, &["cook", "--far", "--bin"]), &["`--bin` needs a value"]);
+    says(&project.bad(5, &["cook", "--far"]), &["could not find `Cargo.toml`"]);
+}
+
+#[test]
+fn cook_uses_the_selected_package_and_keeps_its_cache() {
+    let project = Project::empty();
+    project.write("Cargo.toml", "[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n");
+    std::fs::create_dir_all(project.root.join("member/src/bin")).unwrap();
+    project.write("member/Cargo.toml", "[package]\nname = \"cook-test\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    project.write("member/src/main.rs", "compile_error!(\"wrong binary\");");
+    project.write(
+        "member/src/bin/probe.rs",
+        r#"
+fn main() {
+    use std::{env, fs, path::Path};
+    let root = env!("CARGO_MANIFEST_DIR");
+    assert_eq!(env::current_dir().unwrap(), Path::new(root));
+    assert_eq!(env::args().skip(1).collect::<Vec<_>>(), ["--cook-far", "--root", root]);
+    let Ok(source) = fs::read_to_string("source") else {
+        eprintln!("map.toml:3: missing mesh (fix: name a mesh)");
+        std::process::exit(1);
+    };
+    if source.is_empty() {
+        eprintln!("there is no argument `--cook-far`");
+        std::process::exit(2);
+    }
+    fs::create_dir_all(".x/derived").unwrap();
+    fs::write(".x/derived/far", &source).unwrap();
+    println!("{source}");
+}
+"#,
+    );
+    let mut words = vec!["cook", "-p", "cook-test", "--far", "--bin", "probe"];
+    says(&project.bad(1, &words), &["map.toml:3: missing mesh", "fix: name a mesh"]);
+    project.write("member/source", "");
+    says(&project.bad(1, &words), &["--cook-far", "fix: build the game", "agentengine-game"]);
+    let counts = r#"{"maps":1,"cells":2,"groups":0,"bytes":4294967297}"#;
+    project.write("member/source", counts);
+    assert_eq!(project.good(&words), "cooked 1 map, 2 cells, 0 groups, 4294967297 bytes\n");
+    assert_eq!(std::fs::read_to_string(project.root.join("member/.x/derived/far")).unwrap(), counts);
+    words.push("--json");
+    assert_eq!(project.good(&words), format!("{counts}\n"));
+    project.write("member/source", r#"{"maps":1,"cells":2,"groups":0,"bytes":-1}"#);
+    says(&project.bad(4, &words), &["valid count for `bytes`", "--cook-far"]);
+}
+
+#[test]
 fn a_folder_without_a_game_says_so() {
     let game = Project::empty();
     says(&game.bad(5, &["run"]), &["could not find `Cargo.toml`", "`agentengine new NAME`"]);

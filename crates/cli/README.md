@@ -34,10 +34,10 @@ Clients may need approval. `help mcp` and `help hook` name the files. `doctor` c
 
 A program that serves `agentengine-remote` and knows these options: `--headless` (held at its first tick), `--no-gpu`,
 `--window`, `--hold`, `--seed N`, `--state FILE`, `--scene NAME`, `--speed X`, `--root FOLDER` for `.x/run`, and
-`--replay FILE`, which ends with 0 or 1 and a line of JSON, and with `--again NEW` writes what the same commands do
-now. `tests/ball` is a small one. Beyond the verbs of `remote` this program knows `ui`, `act`, `scenes`, `scene`,
-`reload_scenes`, `inspect`, `log` with `level`, `marks`, `controls`, `motion`, `trace`, `film`, `back`, `effect` and `critic`.
-A game can lack any of them. `describe` with `about: commands` should return the commands alone.
+`--replay FILE`, which exits 0 or 1 with a line of JSON. `--again NEW` writes what those commands do now. See `tests/ball`.
+For `cook --far`, `--cook-far` caches distant geometry in place and prints maps, cells, groups and bytes as JSON.
+Other optional verbs include `ui`, `act`, `scenes`, `scene`, `reload_scenes`, `inspect`, `log` with `level`, `marks`, `controls`,
+`motion`, `trace`, `film`, `back`, `effect` and `critic`. `describe` with `about: commands` should return only commands.
 
 ## Invariants
 

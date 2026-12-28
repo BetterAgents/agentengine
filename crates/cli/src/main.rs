@@ -11,6 +11,7 @@ mod clip;
 mod closest;
 mod compare;
 mod compile;
+mod cook;
 mod critic;
 mod digest;
 mod doctor;
@@ -65,7 +66,7 @@ use words::Word;
 
 /// Every command that is not a step of a script.
 const COMMANDS: &[&str] = &[
-    "new", "run", "restart", "do", "try", "check", "critic", "test", "record", "replay", "compare", "playtest",
+    "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
     "hook", "help",
 ];
@@ -284,6 +285,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
                 None => check::run(context, &start, types_only),
             }
         }
+        "cook" => cook::run(context, &mut args),
         "test" => {
             let jobs = args.number("--jobs")?;
             let start = Start::read(&mut args)?;
