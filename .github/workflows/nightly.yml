@@ -1,5 +1,4 @@
-# What is too slow for each pull request: all tests on a Mac, and a game from every start.
-# Free for a public repository, see ci.yml.
+# What is too slow for each pull request, and a Mac. Free for a public repository, see ci.yml.
 name: Nightly
 
 on:
@@ -22,34 +21,17 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
-  macos:
-    name: macos ${{ matrix.part }}
+  linux:
+    name: all of linux ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - part: crates
             tests: --workspace --exclude agentengine-cli --exclude kits --exclude recipes --no-fail-fast
+          # With a game from every start.
           - part: cli
-            tests: -p agentengine-cli --no-fail-fast
-          - part: kits
-            tests: -p kits -p recipes --no-fail-fast
-    runs-on: macos-26
-    timeout-minutes: 180
-    env:
-      # With all of Xcode, Apple's python3 does not start when SDKROOT names no SDK, as in a test of `turn`.
-      DEVELOPER_DIR: /Library/Developer/CommandLineTools
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-      - run: rustup toolchain install
-      # The tests build new games without the network.
-      - run: cargo fetch --locked
-      - run: cargo test ${{ matrix.tests }}
-      - if: matrix.part == 'crates'
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-  starts:
+            tests: -p agentengine-cli --test all --no-fail-fast -- --include-ignored
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -59,8 +41,25 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -qy --no-install-recommends libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
       - run: rustup toolchain install
       # The tests build new games without the network.
       - run: cargo fetch --locked
-      - run: cargo test -p agentengine-cli --test all -- --ignored
+      - run: cargo test ${{ matrix.tests }}
+
+  # What needs no card. The virtual one of GitHub's Macs draws some pictures wrong.
+  macos:
+    name: all of macos
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: >
+          cargo test --workspace --no-fail-fast
+          --exclude agentengine --exclude agentengine-cli --exclude agentengine-game --exclude agentengine-particles
+          --exclude agentengine-render --exclude agentengine-sprite --exclude kits --exclude recipes
+          --exclude ember --exclude lantern --exclude skirmish --exclude valley
+      - run: cargo test -p agentengine-physics --features threads

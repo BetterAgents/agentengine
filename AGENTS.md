@@ -56,9 +56,10 @@ repair. Add no further checks, and write no script around it.
 
 [The checks](.github/workflows/ci.yml) are the format, clippy for Linux and Windows, and the tests on Linux with pictures
 from lavapipe. A merge queue and `main` add the tests on Windows that need no card. The tests of `cli`, `kits` and the
-recipes run when a pull request changes them, and always on `main`. What is slow runs
-[every night](.github/workflows/nightly.yml): all tests on a Mac and a game from every start. So a mistake can reach
-`main` and show later. Then repair it in a new pull request, before other work.
+recipes run when a pull request changes them, and always on `main`. [Every night](.github/workflows/nightly.yml) come
+the slow ones, such as those of the critic, a game from every start and what needs no card on a Mac. So a mistake can
+reach `main` and show later. Then repair it in a new pull request, before other work. No Mac there draws, so look at
+pictures on a real one when you change `gpu` or `render`.
 
 [The gate](crates/gate) checks the same on this computer, for when GitHub cannot. Use it only then:
 

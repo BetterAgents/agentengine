@@ -26,10 +26,21 @@ env:
   # A runner promises 14 GB of disk, and nothing here builds twice.
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
-  # Every night they run on a Mac. The one about voices measures the speed of the computer.
+  # These run every night. Without a card each of them takes 20 seconds or up to 4 minutes, and the one about voices
+  # measures the speed of the computer.
   SLOW: >-
-    --skip sixty_four_voices_in_two_rooms
+    --skip critic::tests::
+    --skip critic::lookdev::tests::
+    --skip each_mistake_is_found
+    --skip a_new_shape_and_one_that_is_gone_have_their_own_light
+    --skip a_walk_under_trees_keeps_the_bake
+    --skip large_boxes_are_baked_as_they_were_promised
+    --skip no_light_comes_through_a_thin_wall
+    --skip seams_between_walls_are_no_dark_lines
+    --skip pictures_of_one_submission_do_not_touch_each_other
+    --skip what_is_kept_is_never_seen
     --skip restart_checks_the_old_commands_without_accepting_any_recordings
+    --skip sixty_four_voices_in_two_rooms
 
 jobs:
   # A report needs no build. The tests of `cli`, `kits` and the recipes take long and run when they are changed, and
