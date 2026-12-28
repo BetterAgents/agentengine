@@ -27,7 +27,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   wait                         blocks until a call that was not done yet has ended, and prints its answer
   list, log, quit [--all]      what runs here; what happened and was printed; end it
   turn [--long] -- COMMAND     cargo typed by hand, sharing the processors with all who build on this computer
-  worktree NAME, doctor, mcp   a git worktree with all that is built here; check this computer; server for MCP
+  worktree NAME, doctor, mcp, hook   reuse a build in git, check this computer, serve MCP, errors after an edit
 
 Steps, alone as commands or in a SCRIPT:
   step [N] [--watch PATH,..] [--every K] [--diff [PATH]]     let ticks pass (60 a second); table or changes
@@ -283,8 +283,14 @@ mcp [--setup]
   A server for the Model Context Protocol on stdin and stdout, for the game in this folder. `new` writes the
   files with which agents start it by themselves: .mcp.json for Claude Code, .cursor/mcp.json for Cursor and
   .codex/config.toml for Codex, which reads it only in a folder that it trusts. They may ask once.
-  --setup   write these files into this folder, or add the server to those that are there. A program that has
-            moved is named again"),
+  --setup   add the server and edit hooks to this folder, keeping other settings. See `help hook`.
+            A server that has moved is named again"),
+    ("hook", "\
+hook [codex | claude | cursor]
+  After an edit, wait up to a second for the running game's build on save. Print only current compiler errors.
+  Silent on success, timeout or uncertain inputs. Always exits 0. The client name selects its JSON format.
+  `new` and `mcp --setup` add project hooks in .codex/hooks.json (or existing hooks in .codex/config.toml),
+  .claude/settings.json and .cursor/hooks.json. Clients may need approval. AGENTENGINE_EAGER=off disables it."),
     ("step", "\
 step [N] [--watch PATH,..] [--every K] [--diff [PATH]]
   Computes N ticks (one without a number) as fast as it can and holds the world after them.

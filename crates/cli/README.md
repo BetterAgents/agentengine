@@ -21,9 +21,9 @@ For the smallest jump that clears a height, see `agentengine help sweep` and `--
 `agentengine mcp` offers `play` with `sweep`, `measure`, `find` and `within`. Use `test` with a [net script](../../docs/Multiplayer.md) or `net_replay`.
 For a repeated view, MCP can send just the changes. `shot --full` or `full` in `picture` sends it whole, as on disk.
 When the client leaves, the server forgets the pictures and closes the headless games it started.
-`new` writes `.mcp.json` (Claude Code), `.cursor/mcp.json` and `.codex/config.toml` (read in a folder that Codex trusts),
-and `agentengine mcp --setup` does it elsewhere, such as at the top of a larger repository. What others have written into
-them stays. They call `agentengine` by its name, or by its path when it is not in the PATH. `doctor` tells if it is gone.
+`new` and `mcp --setup` add the server and edit hooks for Claude Code, Cursor and Codex, keeping project settings.
+Clients may need approval. `help mcp` and `help hook` name the files. `doctor` checks the server.
+`hook` waits up to a second for compiler errors from the running game's watcher. Uncertain inputs mean silence.
 
 ## Exit codes
 

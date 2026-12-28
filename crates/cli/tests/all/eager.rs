@@ -6,6 +6,38 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+/// Execute the actual command from each project file. The shell and its client do not share
+/// the build's working directory or environment, and the game may have been started over MCP.
+fn edit_hooks(root: &Path, expected: &str) {
+    let cli = Path::new(env!("CARGO_BIN_EXE_agentengine")).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths([cli.to_owned()].into_iter().chain(std::env::split_paths(&path))).unwrap();
+    for file in [".codex/hooks.json", ".claude/settings.json", ".cursor/hooks.json"] {
+        let config: Value = serde_json::from_slice(&fs::read(root.join(file)).unwrap()).unwrap();
+        let cursor = file.starts_with(".cursor");
+        let hooks = &config["hooks"];
+        let handler = if cursor { &hooks["postToolUse"][0] } else { &hooks["PostToolUse"][0]["hooks"][0] };
+        let out = Command::new("sh")
+            .args(["-c", handler["command"].as_str().unwrap()])
+            .current_dir(if cursor { root.to_owned() } else { root.join("src") })
+            .env("PATH", &path)
+            .env("SHLVL", "27")
+            .env("CLAUDE_PROJECT_DIR", root)
+            .env("AGENTENGINE_EAGER", "on")
+            .env_remove("AGENTENGINE_GAME")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if cursor {
+            assert_eq!(value["additional_context"], expected);
+        } else {
+            assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+            assert_eq!(value["hookSpecificOutput"]["additionalContext"], expected);
+        }
+    }
+}
+
 #[test]
 fn one_watcher_through_restarts_and_only_the_latest_edit_is_used() {
     let mut game = Project::new();
@@ -60,6 +92,8 @@ exec "$REAL_CARGO" "$@"
     let pid = || read("pid").parse::<u32>().ok();
     let answer = || serde_json::from_str::<Value>(&read("answer")).unwrap_or_default();
     let builds = || fs::read_to_string(root.join(".x/builds")).unwrap();
+    game.good(&["mcp", "--setup"]);
+    assert!(game.good(&["hook"]).is_empty());
     game.good(&["run", "--bin", "ball", "--no-gpu"]);
     wait_until("the watcher is ready", || pid().is_some());
     let first = pid().unwrap();
@@ -87,6 +121,7 @@ exec "$REAL_CARGO" "$@"
         assert!(!root.join(".x/obsolete").exists(), "the obsolete build ran to completion");
     };
     let obsolete = slow(&game, "// one");
+    assert!(game.good(&["hook", "--timeout", "40ms"]).is_empty());
     assert!(builds().ends_with("spare build --bin ball --message-format=json\n"));
     let good = "const JUMP: f64 = 3.0";
     let bad = "const JUMP: f64 = \"x\"";
@@ -94,10 +129,17 @@ exec "$REAL_CARGO" "$@"
     wait_until("the error for the new edit", || answer()["success"] == false);
     was_cancelled(&obsolete);
     let before = builds();
+    let error = game.good(&["hook"]);
+    says(&error, &["1 error in the build", "error[E0308] src/main.rs:", "mismatched types"]);
+    edit_hooks(&root, error.trim());
+    assert!(game.good(&["hook", "--game", "another"]).is_empty());
+    assert!(game.good(&["hook", "--timeout", "0"]).is_empty());
+    assert_eq!(before, builds(), "an edit hook never starts or consumes a build");
     says(&game.bad(5, &["restart"]), &["E0308", "the old game goes on"]);
     assert_eq!(builds().lines().count(), before.lines().count() + 1, "Cargo checks the failure");
     let before = builds();
     game.edit("src/main.rs", bad, good);
+    assert!(game.good(&["hook", "claude", "--timeout", "50ms"]).is_empty());
     wait_until("the repair is building", || builds() != before);
     game.good(&["restart"]);
     assert_eq!(builds().lines().count(), before.lines().count() + 2, "one spare build and a Cargo check");
@@ -116,15 +158,36 @@ exec "$REAL_CARGO" "$@"
     };
     spare("// before a change in credits");
     assert_eq!(answer()["success"], true);
+    assert!(game.good(&["hook", "cursor"]).is_empty());
     game.write("CREDITS.md", "after");
     game.good(&["restart"]);
     assert_eq!(compiled(), "3 after first");
     game.write("choice.txt", "false");
     spare("// before a repair outside src");
     assert_eq!(answer()["success"], false);
+    says(&game.good(&["hook"]), &["error[E0308]", "choice.txt"]);
     game.write("choice.txt", "4");
+    assert!(game.good(&["hook"]).is_empty());
     game.good(&["restart"]);
     assert_eq!(compiled(), "4 after first");
+    // A new external include missed by both the last good .d and the file watcher.
+    game.edit("src/main.rs", "../choice.txt", "../../unseen.txt");
+    spare("// missing input");
+    assert_eq!(answer()["success"], false);
+    let unseen = root.parent().unwrap().join("unseen.txt");
+    fs::write(&unseen, "false").unwrap();
+    assert!(game.good(&["hook"]).is_empty());
+    // The compiler now sees the file and writes dep-info, but it was never stamped before this build.
+    spare("// new input");
+    assert_eq!(answer()["success"], false);
+    fs::write(&unseen, "4").unwrap();
+    assert!(game.good(&["hook"]).is_empty());
+    game.edit("src/main.rs", "../../unseen.txt", "../choice.txt");
+    game.edit("src/main.rs", good, "const JUMP: f64 = ");
+    spare("// syntax error");
+    says(&game.good(&["hook"]), &["src/main.rs", "expected expression"]);
+    game.edit("src/main.rs", "const JUMP: f64 = ;", &format!("{good};"));
+    assert!(game.good(&["hook", "codex", "--timeout", "50ms"]).is_empty());
     spare("// before an environment change");
     assert_eq!(answer()["success"], true);
     game.more.push(("AGENTENGINE_RELAY", "second".into()));

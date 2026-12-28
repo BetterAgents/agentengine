@@ -67,7 +67,7 @@ use words::Word;
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "help",
+    "hook", "help",
 ];
 
 fn main() -> ExitCode {
@@ -339,6 +339,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "list" => args.end().and_then(|()| doctor::list(context)),
         "doctor" => args.end().and_then(|()| doctor::doctor(context)),
+        "hook" => setup::hook(context, &mut args),
         "quit" => {
             let all = args.flag("--all");
             args.end()?;

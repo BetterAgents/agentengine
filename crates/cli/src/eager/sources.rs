@@ -104,11 +104,27 @@ fn stamp(path: &Path, hash: &mut DefaultHasher) -> io::Result<SystemTime> {
 /// inputs Cargo reported for the last good build, including files outside it. Save no file contents.
 /// If the list is missing or cannot be read, leave the answer to foreground Cargo.
 pub fn inputs(game: &Path, dependencies: &Path) -> Option<u64> {
+    let mut hash = DefaultHasher::new();
+    for path in paths(game, dependencies)? {
+        stamp(&path, &mut hash).ok()?;
+    }
+    Some(hash.finish())
+}
+
+pub(super) fn paths(game: &Path, dependencies: &Path) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     files(&kept::real(game)?, true, &mut BTreeSet::new(), &mut paths).ok()?;
     let list = fs::read_to_string(dependencies).ok()?;
-    let (_, inputs) = list.trim_end().split_once(": ")?;
-    // Cargo's dep-info is one makefile rule, with spaces escaped in paths.
+    paths.extend(rule(game, list.trim_end())?);
+    paths.sort_unstable();
+    paths.dedup();
+    Some(paths)
+}
+
+/// Cargo's dep-info is one makefile rule, with spaces escaped in paths.
+pub(super) fn rule(game: &Path, line: &str) -> Option<Vec<PathBuf>> {
+    let (_, inputs) = line.split_once(": ")?;
+    let mut paths = Vec::new();
     let mut path = String::new();
     for word in inputs.split(' ') {
         if let Some(part) = word.strip_suffix('\\') {
@@ -122,17 +138,16 @@ pub fn inputs(game: &Path, dependencies: &Path) -> Option<u64> {
     if !path.is_empty() || inputs.is_empty() {
         return None;
     }
-    paths.sort_unstable();
-    paths.dedup();
-    let mut hash = DefaultHasher::new();
-    for path in paths {
-        stamp(&path, &mut hash).ok()?;
-    }
-    Some(hash.finish())
+    Some(paths)
 }
 
 impl Sources {
     pub fn read(game: &Path) -> io::Result<Self> {
+        Self::for_build(game, environment())
+    }
+
+    /// A hook reads the watcher's result. Its own shell may have quite different variables.
+    pub fn for_build(game: &Path, settings: u64) -> io::Result<Self> {
         // A caller can reach the watcher's folder via a link or `-C ../game`.
         let real = kept::real(game).ok_or(io::ErrorKind::NotFound)?;
         let game = real.as_path();
@@ -185,7 +200,7 @@ impl Sources {
         inputs.sort_unstable();
         inputs.dedup();
         let mut hash = DefaultHasher::new();
-        environment().hash(&mut hash);
+        settings.hash(&mut hash);
         let mut newest = SystemTime::UNIX_EPOCH;
         for path in inputs {
             newest = newest.max(stamp(&path, &mut hash)?);

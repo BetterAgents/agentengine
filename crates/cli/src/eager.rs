@@ -1,13 +1,14 @@
 //! A save starts the next build, as long as a game is alive. Everything here is optional. A missing
 //! lock, a late notification or an interrupted process must leave the ordinary foreground build usable.
+mod errors;
 mod sources;
 #[cfg(target_os = "macos")]
 mod warm;
 
-use crate::compile::{self, Output};
+use crate::compile;
 use crate::games::{Game, Record};
 use crate::out::{Context, LONG};
-use crate::problem::{Problem, Result};
+use crate::problem::Result;
 use crate::{ahead, launch, process};
 use serde_json::{Value, json};
 use sources::Sources;
@@ -15,6 +16,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant, SystemTime};
+
+pub use errors::failure;
 
 pub const WORK: &str = "--eager";
 const QUIET: Duration = Duration::from_millis(200);
@@ -102,8 +105,12 @@ fn running(root: &Path, verify: bool) -> Option<Record> {
 }
 
 fn inputs(root: &Path) -> Option<u64> {
+    sources::inputs(root, &dependencies(root)?)
+}
+
+fn dependencies(root: &Path) -> Option<PathBuf> {
     let game = read(&root.join(FOLDER).join("game"))?;
-    sources::inputs(root, Path::new(game["dependencies"].as_str()?))
+    Some(game["dependencies"].as_str()?.into())
 }
 
 fn watch(root: &Path, replace: bool) -> Option<()> {
@@ -189,7 +196,8 @@ fn follow(root: &Path, dir: &Path) -> Option<()> {
         }
         ahead::end_first(root);
         let id = format!("{}-{}", std::process::id(), launch::stamp());
-        let request = json!({"id": id, "version": sources.version, "args": game.build, "inputs": files});
+        let request = json!({"id": id, "version": sources.version, "args": game.build, "inputs": files,
+            "pid":game.pid, "settings":sources::environment()});
         write(&job, &request)?;
         // Inherit the watcher's low priority and closed pipes. Calling nice again would lower it twice.
         let own = std::env::current_exe().ok()?;
@@ -221,6 +229,7 @@ fn build(root: &Path, id: &str) -> Option<()> {
     let context = Context::new(root.to_owned(), None, LONG);
     #[cfg(target_os = "macos")]
     let entry = warm::entry(root);
+    let began = SystemTime::now();
     let mut output = compile::run(&context, &args, Some(&active)).ok()?;
     if !active() || job["version"] != Sources::read(root).ok()?.version {
         return None;
@@ -229,6 +238,7 @@ fn build(root: &Path, id: &str) -> Option<()> {
     let program = warm::prepare(&output, entry.as_deref());
     let mut answer = json!({"id": id, "success": output.success});
     if !output.success {
+        answer["verified"] = errors::verified(root, &output.messages, began).into();
         output.messages.retain(|m| m["reason"] == "compiler-message");
         answer["messages"] = Value::Array(output.messages);
         answer["errors"] = Value::String(output.errors);
@@ -342,29 +352,6 @@ fn current(root: &Path, job: &Value) -> bool {
         && read(&dir.join("job")).as_ref() == Some(job)
 }
 
-/// A hook may ask for compiler errors without consuming the result or waiting for a build.
-#[allow(dead_code, reason = "Read by the edit hook")]
-pub fn failure(folder: &Path) -> Option<Problem> {
-    if enabled() { reported(folder) } else { None }
-}
-
-fn reported(folder: &Path) -> Option<Problem> {
-    let root = game_folder(folder)?;
-    let dir = root.join(FOLDER);
-    let job = read(&dir.join("job"))?;
-    let mut answer = read(&dir.join("answer"))?;
-    if answer["id"] != job["id"] || answer["success"] != false || !current(root, &job) {
-        return None;
-    }
-    let output = Output {
-        success: false,
-        messages: std::mem::take(answer["messages"].as_array_mut()?),
-        errors: answer["errors"].as_str()?.to_owned(),
-        text: String::new(),
-    };
-    Some(compile::failed(&output, &compile::diagnostics(&output.messages)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,11 +408,29 @@ mod tests {
         watcher.try_lock().unwrap();
         let version = Sources::read(root).unwrap().version;
         let files = inputs(root).unwrap();
-        write(&dir.join("job"), &json!({"id":"one", "version":version, "args":[], "inputs":files})).unwrap();
-        write(&dir.join("answer"), &json!({"id":"one", "success":false, "messages":[], "errors":"error: bad file"}))
-            .unwrap();
-        assert_eq!(reported(root).unwrap().cause, "bad file");
-        assert_eq!(failure(root).is_some(), enabled());
+        let job = json!({"id":"one", "version":version, "args":[], "inputs":files,
+            "pid":pid, "settings":sources::environment()});
+        write(&dir.join("job"), &job).unwrap();
+        let reported = |root: &Path| errors::reported(root, None, Instant::now() + Duration::from_millis(500));
+        let error = json!({"reason":"compiler-message", "message":{"level":"error","message":"bad file","spans":[]}});
+        let warning = json!({"reason":"compiler-message", "message":{"level":"warning","message":"unused","spans":[]}});
+        let mut answer =
+            json!({"id":"one", "success":false, "verified":true, "messages":[warning], "errors":"error: cargo"});
+        write(&dir.join("answer"), &answer).unwrap();
+        assert!(reported(root).is_none());
+        answer["messages"].as_array_mut().unwrap().push(error);
+        // The hook can arrive even before the watcher has posted the job for this edit.
+        fs::remove_file(dir.join("job")).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                write(&dir.join("answer"), &answer).unwrap();
+                write(&dir.join("job"), &job).unwrap();
+            });
+            assert_eq!(reported(root).unwrap().cause, "1 error in the build\nerror: bad file");
+        });
+        let context = Context::new(root.to_owned(), None, LONG);
+        assert_eq!(failure(&context).is_some(), enabled());
         fs::write(root.join("CREDITS.md"), "new").unwrap();
         assert!(reported(root).is_none());
         fs::remove_file(root.join("CREDITS.md")).unwrap();
@@ -445,7 +450,6 @@ mod tests {
         watcher.try_lock().unwrap();
         fs::write(root.join("src/main.rs"), "fixed").unwrap();
         assert!(reported(root).is_none());
-        let context = Context::new(root.to_owned(), None, LONG);
         foreground(root).unwrap().finish(&context, &["build"]).unwrap();
         assert!(!dir.join("job").exists());
     }
