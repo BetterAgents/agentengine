@@ -316,5 +316,12 @@ fn a_moving_subject_carries_its_coverage_over_transparent_black() -> Result<()> 
     assert_eq!(pixels[..4], [0; 4]);
     assert!(rgba.clone().any(|p| (8..248).contains(&p[3]) && p[0].abs_diff(p[3]) <= 1));
     assert!(rgba.all(|p| p[..3].iter().all(|&c| c <= p[3].saturating_add(1))));
+
+    // A glow can add light behind the subject without covering the background.
+    view.environment.background = Color::new(0., 0.25, 0., 0.);
+    stage.renderer.draw(&stage.gpu, &mut graph, &stage.scene, &view)?.0.wait(&stage.gpu)?;
+    let glow = stage.renderer.read_back(&stage.gpu)?;
+    let edge = glow.chunks_exact(4).find(|p| (8..96).contains(&p[3])).unwrap();
+    assert!(edge[1] > edge[0] + 8, "{edge:?}");
     Ok(())
 }

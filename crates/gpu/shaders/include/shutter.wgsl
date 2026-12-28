@@ -104,12 +104,18 @@ fn meter(@builtin(local_invocation_id) p: vec3u, @builtin(local_invocation_index
     }
 }
 
+// A display pixel can carry additive light even at zero alpha. As in
+// tone_held, use its brightness for the conversion but keep its real alpha.
+fn display_cover(color: vec4f) -> f32 {
+    return max(max(color.a, 1e-6), max(max(color.r, color.g), color.b));
+}
+
 fn exposed(color: vec4f, gain: f32) -> vec4f {
     if SCENE_LIGHT {
         return vec4f(min(color.rgb * gain, vec3f(MOST_LIGHT)), color.a);
     }
     // A display target has already lost its highlights. Keep what it has below white.
-    let peak = max(max(color.r, color.g), color.b) / max(color.a, 1e-6);
+    let peak = max(max(color.r, color.g), color.b) / display_cover(color);
     return vec4f(color.rgb * (gain / (1.0 + peak * max(gain - 1.0, 0.0))), color.a);
 }
 
@@ -230,7 +236,8 @@ fn illumination(held: vec4f) -> vec4f {
     if SCENE_LIGHT {
         return vec4f(clamp(held.rgb, vec3f(0.0), vec3f(MOST_LIGHT)), held.a);
     }
-    return vec4f(srgb_to_linear(held.rgb / max(held.a, 1e-6)) * held.a, held.a);
+    let cover = display_cover(held);
+    return vec4f(srgb_to_linear(held.rgb / cover) * cover, held.a);
 }
 
 fn sample_light(p: vec2f) -> vec4f {
@@ -364,7 +371,8 @@ fn streak(@builtin(position) at: vec4f) -> @location(0) vec4f {
         }
     }
     if !SCENE_LIGHT {
-        let rgb = linear_to_srgb(color.rgb / max(color.a, 1e-6)) * color.a;
+        let cover = display_cover(color);
+        let rgb = linear_to_srgb(color.rgb / cover) * cover;
         color = select(held, vec4f(rgb, color.a), changed);
     }
     return exposed(color, gain);
