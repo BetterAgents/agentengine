@@ -58,6 +58,144 @@ fn read<T: Pod>(gpu: &Gpu, buffer: &Buffer, skip: u32) -> Result<Vec<T>> {
     Ok(bytemuck::cast_slice(&bytes).to_vec())
 }
 
+fn copies_in_view(gpu: &Gpu, cache: &mut Option<Pipelines>, depth: &mut Depth) -> Result<(Compact, Buffer, View)> {
+    let surface = Surface { positions: vec![Vec3::ZERO, Vec3::RIGHT * 0.06, Vec3::UP * 0.08], ..Default::default() };
+    let part = upload_part(&gpu.device, load(&surface, false)?)?;
+    let bounds = [
+        [0f32, 0., -12., 0.1, 1., 0., 0., 0.],
+        [0., 0., -3., 0.1, 1., 0., 0., 0.],
+        [3., 0., -12., 0.1, 1., 0., 0., 0.],
+        [0., 0., -12., 0.1, 3., 0., 0., 0.],
+    ];
+    let source = [0, 1, 2, 3].map(|i| {
+        let [x, y, z, _, s, ..] = bounds[i];
+        let model = [[s, 0., 0., x], [0., s, 0., y], [0., 0., s, z]];
+        Instance { model, custom: [i as u32, 0], ..Default::default() }
+    });
+    let storage = |bytes: &[u8]| initialized(gpu, "copies", bytes, BufferUsages::STORAGE);
+    let data = [storage(bytemuck::cast_slice(&source))?, storage(bytemuck::cast_slice(&bounds))?];
+    let mut pose = Pose { origin: [2., 1., 0.], ..Pose::default() };
+    pose.axes[0][0] = 2.;
+    let table = storage(bytemuck::bytes_of(&Draw { model: pose.rows(), ..Default::default() }))?;
+    let visible = gpu.device.create_buffer(&BufferDescriptor {
+        label: Some("visible copies"),
+        size: size_of::<[Instance; 16]>() as u64,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let layouts = Layouts::new(&gpu.device);
+    Motion::new(gpu, cache, (&[], &Default::default(), None), &visible, &table, &layouts)?;
+    let mut builder = Builder::new(depth);
+    builder.add(&part, &Arc::new(vec![0, 1, 2, 3]), 0, false, 0, 0.1, 1.)?;
+    let id = Scene::new().add(crate::Node::default());
+    let bank = builder.finish(gpu, id, &data, None, &visible, &table, cache, &layouts)?;
+    let mut view = View::new(&crate::View::default(), [256, 144]);
+    view.pose.origin = pose.origin;
+    view.width = 1.;
+    view.height = 0.5;
+    view.shift = [0.25, -0.125];
+    Ok((bank, visible, view))
+}
+
+#[test]
+fn only_the_camera_loses_fully_blocked_copies() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let (bank, visible, view) = copies_in_view(&gpu, &mut None, &mut Depth::default())?;
+    let front = |d| vec![Plane { normal: [0., 0., 1.], d }];
+    let casters = [front(0.), vec![Plane { normal: [1., 0., 0.], d: 4. }], front(-6.)];
+    let frames = [Frame::default(); 4];
+    let run = |lamps: &Lamps| -> Result<_> {
+        let mut graph = Graph::new(&gpu, 0)?;
+        bank.prepare(&gpu, &mut graph.compute("copies"), &view, &casters, 256, &frames, 256, lamps);
+        graph.submit(&gpu)?.wait(&gpu)?;
+        let draws = read::<[u32; 5]>(&gpu, &bank.indirect, 0)?;
+        let instances = read::<Instance>(&gpu, &visible, 0)?;
+        let slots = instances[..draws[0][1] as usize].iter().map(|i| i.custom[0]).collect::<Vec<_>>();
+        Ok((draws, slots))
+    };
+    let made = gpu.pipelines_made();
+    let spot = Lamps::default();
+    let original = run(&spot)?;
+    assert_eq!(original.1, [0, 1, 2, 3]);
+    assert_eq!(original.0.iter().map(|d| d[1]).collect::<Vec<_>>(), [4, 4, 3, 3]);
+    let mut cells = vec![5.; 256 * 144];
+    bank.set_depth(&gpu, &view, Some(&cells));
+    let (draws, slots) = run(&spot)?;
+    assert_eq!(slots, [1]);
+    assert_eq!(draws[1..], original.0[1..]);
+    // The wide copy alone reaches this cell with its margin and both scales.
+    cells[54 * 256 + 108] = f32::INFINITY;
+    bank.set_depth(&gpu, &view, Some(&cells));
+    assert_eq!(run(&spot)?.1, [1, 3]);
+    cells[54 * 256 + 96] = f32::INFINITY;
+    bank.set_depth(&gpu, &view, Some(&cells));
+    assert_eq!(run(&spot)?.1, [0, 1, 3]);
+    bank.set_depth(&gpu, &view, None);
+    assert_eq!(run(&spot)?, original);
+
+    let lamps = Lamps { balls: vec![[2., 1., 0., 4.]], focal: 128. };
+    let lit = run(&lamps)?;
+    assert_eq!(lit.0[3][1], 1);
+    cells.fill(1.);
+    bank.set_depth(&gpu, &view, Some(&cells));
+    let (draws, slots) = run(&lamps)?;
+    assert!(slots.is_empty());
+    assert_eq!(draws[0], [3, 0, 0, 0, 0]);
+    assert_eq!(draws[1..], lit.0[1..]);
+    assert_eq!(run(&lamps)?, lit);
+    assert_eq!(gpu.pipelines_made(), made);
+    Ok(())
+}
+
+#[cfg(feature = "models")]
+#[test]
+fn one_upload_serves_every_assembly_and_the_piece_selector() -> Result<()> {
+    use agentengine_assets::{Lod, Piece};
+    use agentengine_core::Aabb;
+
+    let gpu = Gpu::headless()?;
+    let mut depth = Depth::default();
+    let mut pieces = segments::Builder::new(&mut depth);
+    let piece = Piece {
+        bounds: Aabb::new(Vec3::new(1., 0., -13.), Vec3::splat(2.)),
+        levels: vec![Lod { edge: 0., first_index: 0, indices: 3 }],
+        parent: None,
+    };
+    pieces.add(&[piece], 0, 0, 0, 0., 1.)?;
+    let draw = Draw { model: Pose::default().rows(), ..Default::default() };
+    let table = initialized(&gpu, "draws", bytemuck::bytes_of(&draw), BufferUsages::STORAGE)?;
+    let pieces = pieces.finish(&gpu, Some(&segments::load(&gpu)?), &table)?.unwrap();
+    let mut cache = None;
+    let (first, _, view) = copies_in_view(&gpu, &mut cache, &mut depth)?;
+    let (second, _, _) = copies_in_view(&gpu, &mut cache, &mut depth)?;
+    let run = || -> Result<_> {
+        let mut graph = Graph::new(&gpu, 0)?;
+        let casters = Default::default();
+        let frames = [Frame::default(); 4];
+        let lamps = Lamps::default();
+        {
+            let mut pass = graph.compute("copies");
+            for bank in [&first, &second] {
+                bank.prepare(&gpu, &mut pass, &view, &casters, 256, &frames, 256, &lamps);
+            }
+        }
+        pieces.prepare(&gpu, &mut graph.compute("pieces"), &view, &casters, 256, &frames, 256, &lamps);
+        graph.submit(&gpu)?.wait(&gpu)?;
+        let count = |buffer| read::<[u32; 5]>(&gpu, buffer, 0).map(|draws| draws[0][1]);
+        Ok([count(&first.indirect)?, count(&second.indirect)?, count(&pieces.indirect)?])
+    };
+    let cells = vec![5.; 256 * 144];
+    assert_eq!(run()?, [4, 4, 1]);
+    first.set_depth(&gpu, &view, Some(&cells));
+    assert_eq!(run()?, [1, 1, 0]);
+    first.set_depth(&gpu, &view, Some(&cells));
+    first.set_depth(&gpu, &view, None);
+    assert_eq!(run()?, [4, 4, 1]);
+    pieces.set_depth(&gpu, &view, Some(&cells));
+    assert_eq!(run()?, [1, 1, 0]);
+    Ok(())
+}
+
 #[test]
 fn mixed_chains_keep_slot_order_in_all_four_views_beyond_one_dispatch_row() -> Result<()> {
     let gpu = Gpu::headless()?;

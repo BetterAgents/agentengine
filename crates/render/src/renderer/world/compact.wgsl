@@ -94,6 +94,15 @@ fn classify(@builtin(workgroup_id) group:vec3u, @builtin(num_workgroups) grid:ve
                 if dot(center,plane.xyz)>plane.w+radius*scale {inside=false; break;}
             }
         }
+        if group.y==0u && depth_camera.near>0. && inside && mesh.margin>=0. {
+            // The slot gives only the longest local column. Even with shear
+            // its largest stretch is at most sqrt(3) times that length.
+            let rows=vec3f(length(r[0].xyz),length(r[1].xyz),length(r[2].xyz));
+            let stretch=max(rows*1.732051,vec3f(scale))*b.scale;
+            let extent=b.radius*stretch+mesh.margin*max(vec3f(1.),stretch);
+            let rounding=vec3f(dot(abs(r[0]),abs(pos)),dot(abs(r[1]),abs(pos)),dot(abs(r[2]),abs(pos)))*2e-6;
+            inside=!behind_blockers(center,extent+rounding);
+        }
         if inside {
             let v=views[group.y];
             let away=select(length(v.eye-center)-radius*scale,near,v.parallel==2u);

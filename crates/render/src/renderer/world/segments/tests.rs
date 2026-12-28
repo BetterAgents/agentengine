@@ -69,6 +69,121 @@ fn at_detail(
 }
 
 #[test]
+fn depth_checks_the_whole_shifted_box_in_camera_space() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let view = View {
+        pose: Pose { axes: [[0., 0., -1.], [0., 1., 0.], [1., 0., 0.]], origin: [100., 2., -20.] },
+        height: 0.5,
+        shift: [0.25, -0.125],
+        ..camera()
+    };
+    let stretched = Pose { axes: [[2., 0., 0.], [0.5, 1., 0.], [0., 0., 1.]], origin: [4., 1., -10.] };
+    let draws = [view.pose, view.pose.mul(&stretched)].map(|pose| Draw {
+        model: pose.rows(),
+        first_instance: 17,
+        ..Default::default()
+    });
+    let table = initialized(&gpu, "draws", bytemuck::cast_slice(&draws), BufferUsages::STORAGE)?;
+    let mut builder = Builder::new(&mut Depth::default());
+    let page = [piece([4., 1., -10.], 0), piece([0., 0., -3.], 93), piece([0., 0., -1.05], 186)];
+    builder.add(&page, 0, 0, 0, 0., 1.)?;
+    builder.add(&[piece([0.; 3], 279)], 0, 0, 1, 0.5, 1.)?;
+    let selection = builder.finish(&gpu, Some(&load(&gpu)?), &table)?.unwrap();
+    let mut frames = [Frame::default(); 4];
+    frames[0].camera = view.pose.origin.map(|x| x as f32);
+    frames[1].clip[1][1] = 0.5;
+    frames[2].clip[1][1] = 0.125;
+    frames[3].clip[1][1] = 0.25;
+    let side = |d| vec![Plane { normal: [1., 0., 0.], d }];
+    let casters = [side(100.), side(93.), side(97.)];
+    let run = |lamps| commands(&gpu, &selection, &view, &casters, &frames, lamps);
+    let spot = Lamps::default();
+    let original = run(&spot)?;
+    assert!(original[..4].iter().all(|d| d[1] == 1));
+    let made = gpu.pipelines_made();
+    let check = |cells: &[f32], expected: [u32; 4]| -> Result<()> {
+        selection.set_depth(&gpu, &view, Some(cells));
+        let all = run(&spot)?;
+        assert_eq!(all[4..], original[4..]);
+        for (i, count) in expected.into_iter().enumerate() {
+            assert_eq!(all[i][1], count, "piece {i}");
+            if count != 0 {
+                assert_eq!(all[i], original[i]);
+            }
+        }
+        Ok(())
+    };
+    let mut cells = vec![5.; 256 * 144];
+    check(&cells, [0, 1, 1, 0])?;
+    // At x = 3..5 and depth = 9..11, the far face reaches column 130
+    // and the near one reaches 167. Row 30 is above the centre of the image.
+    for (x, y) in [(130, 30), (167, 30), (150, 23), (145, 53)] {
+        let i = y * 256 + x;
+        cells[i] = f32::INFINITY;
+        check(&cells, [1; 4])?;
+        cells[i] = 5.;
+    }
+    // Only the sheared box with its extra half metre reaches this cell.
+    cells[30 * 256 + 199] = f32::INFINITY;
+    check(&cells, [0, 1, 1, 1])?;
+    // The ordinary box begins at nine metres, the wider one at 8.5.
+    cells.fill(9.);
+    check(&cells, [1; 4])?;
+    cells.fill(8.75);
+    check(&cells, [0, 1, 1, 1])?;
+    // Even a very close blocker must leave the near-plane crossing alone.
+    cells.fill(0.2);
+    check(&cells, [0, 0, 1, 0])?;
+    selection.set_depth(&gpu, &view, None);
+    assert_eq!(run(&spot)?, original);
+    check(&cells[..cells.len() - 1], [1; 4])?;
+
+    let lamps = Lamps { focal: 128., balls: vec![[90., 3., -24., 2.]] };
+    let lit = run(&lamps)?;
+    assert_eq!(lit[12..].iter().map(|d| d[1]).collect::<Vec<_>>(), [1, 0, 0, 1]);
+    selection.set_depth(&gpu, &view, Some(&cells));
+    let hidden = run(&lamps)?;
+    assert_eq!(hidden[0][1], 0);
+    assert_eq!(hidden[4..], lit[4..]);
+    assert_eq!(run(&lamps)?, lit);
+    assert_eq!(gpu.pipelines_made(), made);
+    Ok(())
+}
+
+#[test]
+fn edge_cells_and_invalid_depths_keep_visible_pieces() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let draw = Draw { model: Pose::default().rows(), ..Default::default() };
+    let table = initialized(&gpu, "draws", bytemuck::bytes_of(&draw), BufferUsages::STORAGE)?;
+    let mut builder = Builder::default();
+    let page = [piece([-10., 10., -10.], 0), piece([10., -10., -10.], 93), piece([0., 0., -10.], 186)];
+    builder.add(&page, 0, 0, 0, 0., 1.)?;
+    let selection = builder.finish(&gpu, Some(&load(&gpu)?), &table)?.unwrap();
+    let run = |view: &View, cells: &[f32]| -> Result<_> {
+        selection.set_depth(&gpu, view, Some(cells));
+        let all = commands(&gpu, &selection, view, &Default::default(), &[Frame::default(); 4], &Lamps::default())?;
+        Ok([all[0][1], all[1][1], all[2][1]])
+    };
+    let mut cells = vec![5.; 256 * 144];
+    assert_eq!(run(&camera(), &cells)?, [0; 3]);
+    cells[0] = f32::INFINITY;
+    assert_eq!(run(&camera(), &cells)?, [1, 0, 0]);
+    cells[0] = 5.;
+    cells[256 * 144 - 1] = 9.;
+    assert_eq!(run(&camera(), &cells)?, [0, 1, 0]);
+    cells.fill(5.);
+    for invalid in [0., -1., f32::NAN, f32::NEG_INFINITY] {
+        cells[72 * 256 + 128] = invalid;
+        assert_eq!(run(&camera(), &cells)?, [0, 0, 1]);
+    }
+    cells.fill(5.);
+    let parallel = View { parallel: true, width: 15., height: 15., ..camera() };
+    assert_eq!(run(&parallel, &cells)?, [1; 3]);
+    assert_eq!(run(&View { mirror: Some(-20.), ..camera() }, &cells)?, [1; 3]);
+    Ok(())
+}
+
+#[test]
 fn four_lists_keep_page_order_and_draw_rows() -> Result<()> {
     let gpu = Gpu::headless()?;
     let draws =

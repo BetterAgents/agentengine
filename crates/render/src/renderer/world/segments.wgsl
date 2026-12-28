@@ -72,7 +72,10 @@ fn select_pieces(@builtin(global_invocation_id) id: vec3u) {
     let scale = sqrt(max(sums.x, max(sums.y, sums.z))) * piece.bias;
     let full = levels[piece.first];
     for (var v = 0u; v < 4u; v++) {
-        let distance = visible_distance(v, center, extent, rounding);
+        var distance = visible_distance(v, center, extent, rounding);
+        if v == 0u && depth_camera.near > 0. && distance >= 0. && behind_blockers(center, extent + rounding) {
+            distance = -1.;
+        }
         var chosen = full;
         let errors = views[v].errors;
         if distance > 0. && errors.x > 0. {
