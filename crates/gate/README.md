@@ -1,6 +1,27 @@
 # agentengine-gate
 
-Run this repository's test programs side by side, with the same tests as `cargo test --workspace`.
+Check a pull request before the merge, and all of `main` after several of them.
+
+```sh
+target/debug/agentengine-gate check          # the last commit of this branch, joined with `main`
+target/debug/agentengine-gate check --full   # all of `main`
+```
+
+- **What a file reaches** is in [plan.rs](src/plan.rs). A changed crate brings the tests of all that use it. What
+  reaches `game` runs one fixed set, so cargo does not build the libraries again for each other set of features.
+  `cli`, `kits` and the recipes only run when they are changed. A document runs the examples of the crates that include
+  it. Clippy compiles the whole workspace whenever code changes.
+- **The commit, not the folder, is checked.** It lies in a worktree beside the main one, `NAME-check` or `NAME-full`, which
+  the program makes and keeps. One check at a time uses it. What it has built stays warm for the next one.
+- **A small check takes a short turn** and begins at once. A full one takes a long turn.
+- **Format, build with tests, and each other system run at the same time.** Each goes on until its first failure. The logs
+  are in `target/check` of your worktree.
+- **A full check** needs 50 GB free, starts from nothing and deletes what it has built. `refs/agentengine/full` keeps the last
+  commit that has passed. After a failure it lists what was merged since then.
+
+## The tests of the workspace
+
+It runs the test programs side by side, with the same tests as `cargo test --workspace`.
 Run these commands from the workspace root with [turn](../turns) as in [AGENTS.md](../../AGENTS.md).
 
 ```sh
@@ -15,10 +36,8 @@ turn --long -- target/debug/agentengine-gate --list
   argument still runs. The list includes ignored tests and doc tests.
 - The times on stderr are in order of completion. The programs' full output follows in Cargo's order.
   All programs run even after a failure. The first failure in Cargo's order sets the exit code.
-- Before merging, the full run without options can replace the workspace test in [AGENTS.md](../../AGENTS.md).
-  Keep all the other checks, including the separate run of a game from every start.
 
-## How it works
+## How the tests run
 
 1. `cargo test --workspace --no-run` builds the programs. A second Cargo invocation with `--tests` starts
    a runner in place of each program. It tells the gate the command, folder and environment through a pipe.
@@ -34,6 +53,7 @@ turn --long -- target/debug/agentengine-gate --list
 
 ## Tests
 
-`turn -- cargo test -p agentengine-gate` checks scheduling, the program lists, the environment and the
-exit codes. It also compares a small temporary workspace with plain Cargo, including a test in an example,
-a doc test and two custom test programs that fail in the opposite order to the one Cargo reports.
+`turn -- cargo test -p agentengine-gate` checks scheduling, the program lists, the environment, the exit codes
+and what a check runs for which files. It tries `check` in a small repository. It also compares a small temporary
+workspace with plain Cargo, including a test in an example, a doc test and two custom test programs that fail in
+the opposite order to the one Cargo reports.

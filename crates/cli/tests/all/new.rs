@@ -108,10 +108,12 @@ fn the_look_is_measured_where_the_file_says(game: &Project) {
 }
 
 #[test]
+#[ignore = "builds whole games. Part of `agentengine-gate check --full`"]
 fn a_new_flat_game_runs_at_once() {
     a_new_game_runs_at_once("--flat", "send walk 1");
 }
 #[test]
+#[ignore = "builds whole games. Part of `agentengine-gate check --full`"]
 fn a_new_game_in_space_runs_at_once() {
     a_new_game_runs_at_once("--space", "send walk x=0 y=1");
 }
@@ -224,12 +226,13 @@ fn a_start_is_a_whole_game(place: &Project, start: &str, builds: &'static str) {
 
 /// The smallest of them. The tests of the package `kits` hold the code of all of them.
 #[test]
+#[ignore = "builds whole games. Part of `agentengine-gate check --full`"]
 fn a_new_game_from_a_starting_point_passes_its_own_tests() {
     a_start_is_a_whole_game(&Project::empty(), "puzzle", "new-games");
 }
 
 #[test]
-#[ignore = "builds a game from every starting point. See `Before a merge` in AGENTS.md"]
+#[ignore = "builds whole games. Part of `agentengine-gate check --full`"]
 fn a_new_game_from_each_starting_point_passes_its_own_tests() {
     let place = Project::empty();
     let names = std::fs::read_dir(Path::new(CRATES).join("../kits/start")).unwrap().flatten();

@@ -408,6 +408,7 @@ fn the_pieces_are_those_of_the_engine_at_an_address() {
 
 /// The whole engine, once more for each way to have it: a folder, a submodule and an address of Git.
 #[test]
+#[ignore = "builds whole games. Part of `agentengine-gate check --full`"]
 fn a_piece_compiles_however_a_game_has_the_engine() {
     let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kits");
     // Always at the same place, because cargo tells builds apart by it.
