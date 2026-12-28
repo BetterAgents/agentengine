@@ -159,6 +159,7 @@ fn one_upload_serves_every_assembly_and_the_piece_selector() -> Result<()> {
     let piece = Piece {
         bounds: Aabb::new(Vec3::new(1., 0., -13.), Vec3::splat(2.)),
         levels: vec![Lod { edge: 0., first_index: 0, indices: 3 }],
+        normal_errors: vec![0.],
         parent: None,
     };
     pieces.add(&[piece], 0, 0, 0, 0., 1.)?;
@@ -179,7 +180,17 @@ fn one_upload_serves_every_assembly_and_the_piece_selector() -> Result<()> {
                 bank.prepare(&gpu, &mut pass, &view, &casters, 256, &frames, 256, &lamps);
             }
         }
-        pieces.prepare(&gpu, &mut graph.compute("pieces"), &view, &casters, 256, &frames, 256, &lamps);
+        pieces.prepare(
+            &gpu,
+            &mut graph.compute("pieces"),
+            &view,
+            &casters,
+            256,
+            &frames,
+            256,
+            &lamps,
+            Default::default(),
+        );
         graph.submit(&gpu)?.wait(&gpu)?;
         let count = |buffer| read::<[u32; 5]>(&gpu, buffer, 0).map(|draws| draws[0][1]);
         Ok([count(&first.indirect)?, count(&second.indirect)?, count(&pieces.indirect)?])
