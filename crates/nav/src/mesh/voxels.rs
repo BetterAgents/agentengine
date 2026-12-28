@@ -142,6 +142,14 @@ impl Solid {
         }
         let up = normal.y / length;
         let walkable = if two_sided { up.abs() } else { up } >= self.body.upright;
+        // Horizontal surfaces give the same height and floor in every
+        // column. Keep negative zero on the full clipping path.
+        let level = (a.y.to_bits() != (-0.0f32).to_bits()
+            && a.y.to_bits() == b.y.to_bits()
+            && a.y.to_bits() == c.y.to_bits()
+            && normal.y != 0.
+            && length.is_finite())
+        .then_some(Span { low: a.y, high: a.y, floor: a.y, area: if walkable { area } else { 0 }, next: NONE });
         let local = |v: Vec3| [(v.x - self.corner.0) / self.cell, v.y, (v.z - self.corner.1) / self.cell];
         let mut rest = Cut { count: 3, points: [[0.; 3]; 12] };
         for (point, vertex) in rest.points.iter_mut().zip(triangle) {
@@ -166,7 +174,22 @@ impl Solid {
             }
             let first = low.floor().max(0.);
             strip = strip.split(0, first).1;
-            for column in first as usize..=high.floor().min(last) as usize {
+            let end = high.floor().min(last);
+            // A convex strip that crosses an interior boundary gives at
+            // least three points on either side. A strip that merely touches
+            // its final column needs the usual clipping and count test.
+            if let Some(span) = level
+                && strip.count >= 3
+                && high > end
+                && end > first
+                && strip.points[..strip.count].iter().any(|p| p[0] < first + 1.)
+            {
+                for column in first as usize..=end as usize {
+                    found(self, row * self.width + column, span);
+                }
+                continue;
+            }
+            for column in first as usize..=end as usize {
                 let (piece, after) = strip.split(0, column as f32 + 1.);
                 strip = after;
                 if piece.count < 3 {
@@ -370,6 +393,32 @@ impl Places {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_strips_visit_the_same_columns_as_full_clipping() {
+        let body = Body { radius: 0.25, height: 1., step: 0.25, upright: 0.8 };
+        let mut solid = Solid::new((0., 0.), 1., 12, body);
+        let edges = [-20., -0.25, 0., 0.125, 3., 3.001, 5.75, 11., 11.999, 12., 13., 25.];
+        for x in edges {
+            for z in edges {
+                for right in edges {
+                    let footprint = [(x, z), (right, 0.25), (2., 12.)];
+                    // Changing just the height cannot change the XZ footprint.
+                    // Signed zero uses the full clipper even on level triangles.
+                    let mut columns = |y: f32| {
+                        let mut touched = Vec::new();
+                        let triangle = footprint.map(|(x, z)| Vec3::new(x, y, z));
+                        solid.cut(triangle, 7, true, |_, column, span| {
+                            assert_eq!((span.low, span.high, span.floor, span.area), (y, y, y, 7));
+                            touched.push(column);
+                        });
+                        touched
+                    };
+                    assert_eq!(columns(2.), columns(-0.), "{footprint:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn filled_bodies_only_join_columns_of_the_same_body() {
