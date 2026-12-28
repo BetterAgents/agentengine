@@ -100,8 +100,31 @@ impl Cargo {
 #[cfg(unix)]
 #[test]
 fn a_build_gets_what_others_leave_and_gives_it_back() {
-    let folder = Folder::new("share");
-    let line = folder.line(6);
+    // This line simulates six processors. A lower limit from the outer build would leave the
+    // reader waiting forever for tokens that can never be issued. Bound the wait even if the
+    // token count regresses, without changing the environment of any other test.
+    let Some(folder) = std::env::var_os("TURNS_TEST_SHARE") else {
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let folder = Folder::new("share");
+        let mut test = Command::new(std::env::current_exe().unwrap());
+        test.args(["--exact", stringify!(a_build_gets_what_others_leave_and_gives_it_back), "--nocapture"])
+            .env_remove("CARGO_BUILD_JOBS")
+            .env("TURNS_TEST_SHARE", &folder.0)
+            .stdout(Stdio::null());
+        let mut child = Running(test.spawn().unwrap());
+        wait_until("the simulated builds finish", || child.0.try_wait().unwrap().is_some());
+        assert!(child.0.wait().unwrap().success());
+        assert!(folder.0.join("jobs").is_dir(), "the child did not run the test");
+        return;
+    };
+    let folder = PathBuf::from(folder);
+    let line = Line::at(&folder, 6).unwrap();
     let (first, second) = (long(&line, "a"), long(&line, "b"));
     let (mut a, mut b) = (Cargo::new(&first), Cargo::new(&second));
     // Of six processors one is kept, and each of the two has one for its first job. So three are left.
@@ -122,7 +145,7 @@ fn a_build_gets_what_others_leave_and_gives_it_back() {
     wait_until("the tokens are back", || free() >= 3);
     drop((first, second));
     assert_eq!(free(), 6);
-    assert!(std::fs::read_dir(folder.0.join("jobs")).unwrap().next().is_none());
+    assert!(std::fs::read_dir(folder.join("jobs")).unwrap().next().is_none());
 }
 
 /// Not a test: the process that the next one kills.
