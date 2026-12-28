@@ -2,6 +2,7 @@
 pub mod backdrop;
 mod bank;
 mod decal;
+pub mod distant;
 mod field;
 mod grounds;
 mod looks;
