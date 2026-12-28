@@ -295,11 +295,11 @@ impl Map {
         let [near, far] = self.radii();
         let mut why = Interest::Away;
         for (id, _) in self.world.all::<Anchor>() {
-            let at = [self.world.global(id).origin];
-            if self.nearby(cell, &at, near) {
+            let squared = self.distance_squared(cell, &[self.world.global(id).origin]);
+            if squared <= near * near {
                 return Ok(Interest::Near(id));
             }
-            if self.is_live(cell) && why == Interest::Away && self.nearby(cell, &at, far) {
+            if self.is_live(cell) && why == Interest::Away && squared <= far * far {
                 why = Interest::Margin(id);
             }
         }
@@ -391,23 +391,28 @@ impl Map {
         }
     }
 
-    fn nearby(&self, cell: &Cell, anchors: &[Vec3], distance: f64) -> bool {
-        let near = |dx: f64, dz: f64| dx * dx + dz * dz <= distance * distance;
+    fn distance_squared(&self, cell: &Cell, anchors: &[Vec3]) -> f64 {
+        let squared = |dx: f64, dz: f64| dx * dx + dz * dz;
         match cell {
-            Cell::Always(_) => true,
+            Cell::Always(_) => 0.,
             Cell::Grid(x, z) => {
                 let side = self.cell_size();
                 let gap = |position: f32, number: i32| {
                     let offset = f64::from(position) - f64::from(number) * side;
                     offset - offset.clamp(0., side)
                 };
-                anchors.iter().any(|at| near(gap(at.x, *x), gap(at.z, *z)))
+                anchors.iter().map(|at| squared(gap(at.x, *x), gap(at.z, *z))).fold(f64::INFINITY, f64::min)
             }
-            Cell::Place(name) => self.index.settings.places[name].doors.iter().any(|name| {
-                let id = self.index.names[name];
-                let Some(at) = self.door_position(id) else { return false };
-                anchors.iter().any(|p| near(f64::from(p.x) - f64::from(at.x), f64::from(p.z) - f64::from(at.z)))
-            }),
+            Cell::Place(name) => self.index.settings.places[name]
+                .doors
+                .iter()
+                .filter_map(|name| self.door_position(self.index.names[name]))
+                .flat_map(|at| {
+                    anchors
+                        .iter()
+                        .map(move |p| squared(f64::from(p.x) - f64::from(at.x), f64::from(p.z) - f64::from(at.z)))
+                })
+                .fold(f64::INFINITY, f64::min),
         }
     }
 
@@ -537,17 +542,22 @@ impl Map {
             Some(id) => vec![self.world.global(id).origin],
             None => self.world.all::<Anchor>().map(|(id, _)| self.world.global(id).origin).collect(),
         };
-        let decisions: Vec<_> = self
+        let mut decisions: Vec<_> = self
             .cells()
             .filter(|cell| !self.deadlines.contains_key(cell))
             .filter_map(|cell| {
                 let live = self.is_live(cell);
                 let distance = self.radii()[usize::from(live)];
-                let wanted = self.holds(cell) > 0 || self.nearby(cell, &anchors, distance);
-                (live != wanted).then(|| (cell.clone(), wanted))
+                let squared = self.distance_squared(cell, &anchors);
+                let wanted = self.holds(cell) > 0 || squared <= distance * distance;
+                (live != wanted).then(|| (cell.clone(), wanted, if wanted { squared } else { f64::INFINITY }))
             })
             .collect();
-        for (cell, arriving) in decisions {
+        // Reserve the nearest ground before spending its tile slots on
+        // departures. Already promised batches keep their place. The step
+        // still applies everything due together in coordinate order.
+        decisions.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        for (cell, arriving, _) in decisions {
             self.book(tick, cell, arriving)?;
         }
         // Resolve all results due now before touching the world.

@@ -251,6 +251,13 @@ impl Map {
             for batch in self.state.future.get(&at.0).into_iter().flatten() {
                 room = room.less(batch.count);
             }
+            // The first batch collects the entire worker result. Starting
+            // entities without room for even one tile would make all the
+            // ground around a new anchor due at once.
+            if arriving && plan.is_empty() && done == Budget::ZERO && total.tiles > 0 && room.tiles == 0 {
+                at = later(at, 1)?;
+                continue;
+            }
             let mut count = remaining.portion(room);
             if indexed && remaining.colliders > 0 {
                 let start = (total.entities - remaining.entities) as usize;

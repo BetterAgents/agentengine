@@ -753,6 +753,44 @@ fn a_marker_on_a_game_spawn_keeps_its_parent_until_release() {
 }
 
 #[test]
+fn a_busy_map_starts_each_cell_with_its_tiles_nearest_first() {
+    let scenes = files(&MAP.replace("near = 8", "near = 70\nbudget.tiles = 2"));
+    let mut map = begin(&scenes);
+    let west = Cell::Grid(-2, 0);
+    for cell in [A, B, west.clone()] {
+        map.set_work(cell, 0, 4).unwrap();
+    }
+    eye(&mut map, 150.);
+    step(&mut map, 0);
+    let first =
+        |map: &Map, cell: &Cell| map.pending().find(|batch| batch.arriving && &batch.cell == cell).unwrap().tick;
+    assert_eq!(first(&map, &B), Tick(2));
+    assert_eq!(first(&map, &A), Tick(4));
+    assert_eq!(map.arrival(&B), Some(Tick(3)));
+    assert_eq!(map.arrival(&A), Some(Tick(5)));
+    let mut restored = again(&map, &scenes);
+    for map in [&mut map, &mut restored] {
+        for tick in 1..=5 {
+            step(map, tick);
+            assert_eq!(map.world.find("lamp").is_some(), tick >= 2);
+            assert_eq!(map.world.find("cart").is_some(), tick >= 4);
+        }
+        // The two departing cells could otherwise fill the next four ticks.
+        eye(map, -150.);
+        step(map, 6);
+        assert_eq!(first(map, &west), Tick(8));
+        for tick in 7..=11 {
+            let mut tiles = 0;
+            map.step_with(Tick(tick), |batch| tiles += batch.count.tiles).unwrap();
+            assert!(tiles <= 2);
+        }
+        assert!(map.is_live(&west));
+        assert!(!map.is_live(&A) && !map.is_live(&B));
+    }
+    assert_eq!(state_hash(&map), state_hash(&restored));
+}
+
+#[test]
 fn a_worker_uses_file_handles_and_only_publishes_at_the_scheduled_tick() {
     let scenes = files(&MAP.replace("ahead = 2", "ahead = 2\nbudget.tiles = 3"));
     let mut map = begin(&scenes);

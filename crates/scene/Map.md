@@ -47,6 +47,9 @@ map.release(&cell)?;
 - Step once per tick. A decision at tick T schedules the first arrival work at T + `ahead` or the next
   available tick. A departure can begin at T. Each step takes at most the counts in `budget`, shared
   by all cells. The example gives the defaults. Each scene has one extra entity for its origin.
+- New arrivals reserve work nearest to an anchor first, breaking ties by cell, before new departures.
+  A cell with tiles starts when at least one of its tiles fits. Previously promised batches stay put.
+  The step applies batches due together in coordinate order.
 - `pending()` lists all scheduled batches in tick and coordinate order. A worker resolves the entities
   in advance. The step waits for any unfinished work when due. `step_with` also reports the batches.
   Supply extra work with `set_work` before requesting the cell. Its counts replace the inferred count
