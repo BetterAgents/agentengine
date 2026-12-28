@@ -120,7 +120,7 @@ fn buffer(device: &Device, source: &PageRange, mapped: bool) -> Buffer {
     device.create_buffer(&BufferDescriptor {
         label: Some("geometry pages"),
         size: source.bytes(),
-        usage: BufferUsages::VERTEX | BufferUsages::INDEX | BufferUsages::COPY_DST,
+        usage: BufferUsages::VERTEX | BufferUsages::INDEX | BufferUsages::COPY_DST | BufferUsages::STORAGE,
         mapped_at_creation: mapped,
     })
 }

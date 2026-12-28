@@ -160,6 +160,8 @@ pub(super) struct Pages {
     pub place_copies: Option<ComputePipeline>,
     #[cfg(feature = "models")]
     pub select_pieces: Option<ComputePipeline>,
+    #[cfg(feature = "models")]
+    pub combine: Option<coalesce::Programs>,
     pub skins: super::skin::Skins,
 }
 impl Pages {
@@ -307,6 +309,8 @@ pub struct World {
     pub compact: Vec<compact::Compact>,
     #[cfg(feature = "models")]
     pub pieces: Option<segments::Selection>,
+    #[cfg(feature = "models")]
+    pub combined: Vec<(u32, coalesce::Joined)>,
     motion: Option<compact::Motion>,
 
     /// Empties a shadow map of a lamp.
@@ -571,6 +575,20 @@ impl World {
             return;
         }
         self.compact[call.bank].issued.push(call.commands.clone());
+    }
+
+    #[cfg(feature = "models")]
+    pub fn draw_combined(&self, pass: &mut RenderPass, call: &Call) -> bool {
+        if call.bank != PIECES || self.combined.is_empty() {
+            return false;
+        }
+        let stride = self.pieces.as_ref().expect("piece commands").commands;
+        let first = call.commands.start % stride;
+        let i = self.combined.binary_search_by_key(&first, |(k, _)| *k).expect("piece range");
+        let joined = &self.combined[i].1;
+        pass.set_index_buffer(joined.indices.slice(..), IndexFormat::Uint32);
+        pass.draw_indexed_indirect(&joined.indirect, u64::from(call.commands.start / stride) * 20);
+        true
     }
 
     pub fn new(
@@ -885,11 +903,34 @@ impl World {
         )?;
         let clear = pages.compute.as_ref().expect("loaded").get("clear lamp")?;
         let agentengine_gpu::Pipeline::Render(clear) = clear else { unreachable!() };
+        #[cfg(feature = "models")]
+        let pieces = pieces.finish(gpu, pages.select_pieces.as_ref(), &table)?;
+        #[cfg(feature = "models")]
+        let combined = {
+            let mut runs = Vec::new();
+            if let (Some(selection), Some(programs)) = (&pieces, &pages.combine) {
+                for item in items.iter().filter(|item| item.bank == PIECES) {
+                    let part = &parts[item.part];
+                    let input = coalesce::Input {
+                        commands: &selection.indirect,
+                        stride: selection.commands,
+                        range: item.commands.clone(),
+                        geometry: &part.geometry,
+                        index_word: (part.indices / 4) as u32,
+                        capacity: part.sections.iter().flat_map(|s| &s.pieces).map(|p| p.levels[0].indices).sum(),
+                    };
+                    runs.push((item.commands.start, coalesce::Joined::new(gpu, programs, input)?));
+                }
+            }
+            runs
+        };
         Ok(Self {
             clear: clear.clone(),
             motion,
             #[cfg(feature = "models")]
-            pieces: pieces.finish(gpu, pages.select_pieces.as_ref(), &table)?,
+            pieces,
+            #[cfg(feature = "models")]
+            combined,
             compact: builders
                 .into_iter()
                 .map(|(id, builder)| {

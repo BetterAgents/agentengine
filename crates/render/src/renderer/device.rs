@@ -326,6 +326,9 @@ impl Renderer {
             return Err(Fault::new("Model pieces were not prepared").fix("Call load_pieces before finish_loading"));
         }
         self.resources.pages.select_pieces = Some(super::world::segments::load(gpu)?);
+        if std::env::var_os("AGENTENGINE_JOIN_PIECES").is_some() {
+            self.resources.pages.combine = Some(super::world::coalesce::load(gpu)?);
+        }
         Ok(())
     }
     /// A scene with independent cell resources needs one extra compute entry for

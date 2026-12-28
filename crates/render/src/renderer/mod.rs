@@ -1085,6 +1085,9 @@ impl ScenePass {
                 let mut pass = graph.compute("piece visibility");
                 pieces.issued.clear();
                 pieces.prepare(gpu, &mut pass, view, &casters, self.width, &frames, lines, &lamps.reach);
+                for (_, list) in &self.world.combined {
+                    list.prepare(&mut pass);
+                }
             }
             // Each lamp face can issue the same commands. Count each use when a capture
             // requests the GPU's triangle totals. Ordinary frames never read a buffer back.
@@ -1563,6 +1566,10 @@ impl ScenePass {
     }
     fn issue(&self, pass: &mut RenderPass, call: &Call) {
         if !call.commands.is_empty() {
+            #[cfg(feature = "models")]
+            if self.world.draw_combined(pass, call) {
+                return;
+            }
             let (indirect, _) = self.world.bank(call.bank);
             pass.multi_draw_indexed_indirect(indirect, u64::from(call.commands.start) * 20, call.commands.len() as u32);
         } else {
