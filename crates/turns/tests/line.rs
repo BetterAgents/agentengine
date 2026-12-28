@@ -154,7 +154,11 @@ fn a_holder() {
     let Some(folder) = std::env::var_os("TURNS_TEST") else { return };
     let line = Line::at(folder.as_ref(), 6).unwrap();
     let mut places = line.places();
-    let _turns = [long(&line, "a"), long(&line, "b")];
+    let _turns = if std::env::var_os("TURNS_TEST_QUIET").is_some() {
+        vec![quiet(&line, "alone")]
+    } else {
+        vec![long(&line, "a"), long(&line, "b")]
+    };
     println!("\nholds {}", places.take(9, true, 0));
     std::thread::sleep(Duration::from_secs(60));
 }
@@ -219,4 +223,138 @@ fn the_next_long_job_begins_when_there_is_nothing_to_do() {
         true
     });
     assert!(third.unwrap().is_some() && told == 2);
+}
+
+fn quiet(line: &Line, what: &str) -> Turn {
+    line.quiet(what, Duration::from_secs(10), |_| true).unwrap().unwrap()
+}
+
+#[test]
+fn quiet_waits_for_running_jobs_and_holds_back_all_new_work() {
+    let folder = Folder::new("quiet");
+    let line = folder.line(6);
+    let (send, ready) = channel();
+    let next = || ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::scope(|scope| {
+        let running = [long(&line, "build"), line.short("test").unwrap(), line.spare("ahead").unwrap()];
+        scope.spawn(|| send.send(("measure", quiet(&line, "measure"))).unwrap());
+        wait_until("first in line", || {
+            line.jobs().iter().any(|job| job.what == "measure" && job.state == State::Waits && job.until.is_some())
+        });
+        scope.spawn(|| send.send(("short", line.short("short").unwrap())).unwrap());
+        scope.spawn(|| send.send(("spare", line.spare("spare").unwrap())).unwrap());
+        scope.spawn(|| send.send(("long", long(&line, "long"))).unwrap());
+        wait_until("all wait", || line.jobs().iter().filter(|job| job.state == State::Waits).count() == 4);
+        assert!(ready.try_recv().is_err());
+        drop(running);
+        let (name, measure) = next();
+        assert_eq!(name, "measure");
+        assert_eq!(line.places().free(), 0);
+        let jobs = line.jobs();
+        let active: Vec<_> = jobs.iter().filter(|job| job.state == State::Runs).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!((active[0].kind, active[0].places), (Kind::Quiet, 6));
+        assert!(ready.try_recv().is_err());
+        drop(measure);
+        let mut names = [next().0, next().0, next().0];
+        names.sort();
+        assert_eq!(names, ["long", "short", "spare"]);
+    });
+    assert!(line.jobs().is_empty());
+}
+
+#[test]
+fn quiet_turns_observe_the_long_queue_and_each_other() {
+    let folder = Folder::new("queue");
+    let line = folder.line(4);
+    let (send, ready) = channel();
+    std::thread::scope(|scope| {
+        let mut held = vec![long(&line, "a"), long(&line, "b")];
+        let mut busy = line.places();
+        busy.take(4, true, 0);
+        scope.spawn(|| send.send(("earlier", long(&line, "earlier"))).unwrap());
+        wait_until("an earlier long job waits", || line.jobs().iter().any(|job| job.what == "earlier"));
+        for name in ["first", "second"] {
+            let (line, send) = (&line, &send);
+            scope.spawn(move || send.send((name, quiet(line, name))).unwrap());
+            wait_until("in the queue", || line.jobs().iter().any(|job| job.what == name));
+        }
+        // Until the earlier long job starts, short jobs can still come and go.
+        drop(line.short("can still start").unwrap());
+        assert!(ready.try_recv().is_err());
+        drop((held.pop(), busy));
+        let (name, earlier) = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(name, "earlier");
+        drop((earlier, held));
+        for name in ["first", "second"] {
+            let (came, turn) = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(came, name);
+            assert!(ready.try_recv().is_err());
+            drop(turn);
+        }
+    });
+}
+
+#[test]
+fn the_quiet_expires_even_if_the_owner_goes_on() {
+    let folder = Folder::new("expires");
+    let line = folder.line(6);
+    let turn = line.quiet("slow", Duration::from_millis(200), |_| true).unwrap().unwrap();
+    assert!(line.long("later", |_| false).unwrap().is_none());
+    assert!(line.quiet("other", Duration::from_secs(1), |_| false).unwrap().is_none());
+    wait_until("the deadline frees the ticket and places", || line.jobs().is_empty() && line.places().free() == 6);
+    let _next = line.short("now").unwrap();
+    drop(turn);
+}
+
+#[test]
+fn a_killed_quiet_holder_frees_the_whole_line() {
+    let folder = Folder::new("killed-quiet");
+    let line = folder.line(6);
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_holder", "--nocapture"])
+        .env("TURNS_TEST", &folder.0)
+        .env("TURNS_TEST_QUIET", "yes")
+        .env_remove("AGENTENGINE_TURN")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = BufReader::new(holder.stdout.take().unwrap()).lines().map(Result::unwrap);
+    assert!(said.into_iter().any(|line| line.starts_with("holds 0")));
+    assert_eq!(line.places().free(), 0);
+    assert!(line.long("later", |_| false).unwrap().is_none());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert_eq!(line.places().free(), 6);
+    assert!(line.jobs().is_empty());
+    drop(quiet(&line, "again"));
+}
+
+#[test]
+fn a_turn_inside_quiet_keeps_the_outer_reservation() {
+    if std::env::var_os("TURNS_INSIDE_QUIET").is_some() {
+        assert_eq!(std::env::var("AGENTENGINE_TURN").unwrap(), "quiet");
+        let line = Line::here().unwrap();
+        let nested = [
+            line.short("short").unwrap(),
+            line.spare("spare").unwrap(),
+            line.long("long", |_| panic!("waited for itself")).unwrap().unwrap(),
+            line.quiet("quiet", Duration::from_secs(1), |_| panic!("waited for itself")).unwrap().unwrap(),
+        ];
+        assert!(nested.iter().all(|turn| turn.deadline().is_none()));
+        assert_eq!(line.jobs().len(), 1);
+        return;
+    }
+    let folder = Folder::new("reentry");
+    let line = folder.line(6);
+    let turn = quiet(&line, "outside");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", stringify!(a_turn_inside_quiet_keeps_the_outer_reservation)])
+        .env("AGENTENGINE_TURNS", &folder.0)
+        .env("TURNS_INSIDE_QUIET", "yes");
+    turn.equip(&mut command);
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(line.places().free(), 0);
 }

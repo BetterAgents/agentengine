@@ -5,20 +5,25 @@
 //!
 //! - All jobs together are about as many as there are processors. Cargo gets its jobs as tokens, and this process adds
 //!   some while others leave room, and takes back what cargo does not need.
-//! - A short job never waits. A few processors are kept for those that have just begun.
+//! - A short job waits only for a quiet turn. A few processors are kept for those that have just begun.
 //! - Long jobs run two at a time, in the order in which they came. The next one also begins when those before it leave
 //!   half of the processors free.
+//! - A quiet turn measures alone for a bounded time, after earlier jobs finish.
 //! - What nobody waits for, such as a build ahead of its time, only gets what all of these leave.
 //!
 //! There is no process in the background. The state is a folder of locked files, and the system unlocks those of a
 //! process that ends, in whatever way.
+mod disk;
 mod jobs;
+mod load;
 mod places;
 mod rest;
 mod tokens;
 
+pub use disk::free;
 use jobs::{BEAT, Ticket};
 pub use jobs::{Job, Kind, State};
+pub use load::{Load, outside};
 pub use places::Places;
 use std::fs;
 use std::io;
@@ -26,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokens::Tokens;
 
 /// `off`, or the folder of another line.
@@ -45,6 +50,11 @@ const READY: usize = 2;
 const PATIENCE: u32 = 10;
 /// Processors that are free for so long are free for another long job.
 const CALM: Duration = Duration::from_secs(2);
+
+/// At the head of the line a measurement may hold up new work for this long while other jobs finish.
+const DRAIN: Duration = Duration::from_secs(120);
+/// The longest time a single measurement may have the processors to itself.
+pub const MAX_QUIET: Duration = Duration::from_secs(600);
 
 /// The line of this computer.
 #[derive(Clone)]
@@ -99,36 +109,103 @@ impl Line {
         Places::new(&self.folder.join("places"), self.all)
     }
 
-    /// Begin at once.
+    /// Begin at once unless a measurement has the line.
     pub fn short(&self, what: &str) -> io::Result<Turn> {
-        Turn::new(self, Ticket::new(&self.folder.join("jobs"), what, Kind::Short)?)
+        self.begin(what, Kind::Short)
     }
-    /// Begin at once, and only use what nobody else wants. No place is taken for it, so nobody has to wait until it
-    /// gives one back, and a long job begins beside it.
+    /// As for a short job, but only use what nobody else wants. No place is taken for it.
     pub fn spare(&self, what: &str) -> io::Result<Turn> {
-        Turn::new(self, Ticket::new(&self.folder.join("jobs"), what, Kind::Spare)?)
+        self.begin(what, Kind::Spare)
+    }
+    fn begin(&self, what: &str, kind: Kind) -> io::Result<Turn> {
+        Ok(self.take(what, kind, Duration::ZERO, DRAIN, |_| true)?.expect("the callback always waits"))
     }
     /// Begin when it is the turn of this one. Until then `wait` is called several times a second with those who
     /// came before, and can give up with `false`.
-    pub fn long(&self, what: &str, mut wait: impl FnMut(&[Job]) -> bool) -> io::Result<Option<Turn>> {
-        let mut ticket = Ticket::new(&self.folder.join("jobs"), what, Kind::Long)?;
-        let (mut beat, mut waited) = (Instant::now(), false);
-        // Since when half of the processors have nothing to do.
+    pub fn long(&self, what: &str, wait: impl FnMut(&[Job]) -> bool) -> io::Result<Option<Turn>> {
+        self.take(what, Kind::Long, Duration::ZERO, DRAIN, wait)
+    }
+    /// Wait in the long line to measure alone for up to `most`, at most ten minutes. As in [Self::long],
+    /// `wait` may give up. Once first, allow two minutes for running jobs to finish before returning a timeout.
+    /// The turn ends on drop or at the limit, even when the command goes on.
+    pub fn quiet(&self, what: &str, most: Duration, wait: impl FnMut(&[Job]) -> bool) -> io::Result<Option<Turn>> {
+        if most.is_zero() || most > MAX_QUIET {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "quiet needs a positive time of at most 10 minutes",
+            ));
+        }
+        self.take(what, Kind::Quiet, most, DRAIN, wait)
+    }
+
+    fn take(
+        &self,
+        what: &str,
+        kind: Kind,
+        most: Duration,
+        drain: Duration,
+        mut wait: impl FnMut(&[Job]) -> bool,
+    ) -> io::Result<Option<Turn>> {
+        if self.has_turn && std::env::var_os(INSIDE).is_some_and(|kind| kind == Kind::Quiet.name()) {
+            // Keep the outer deadline and environment, even for a spare job.
+            return Ok(Some(Turn::inherited()));
+        }
+        if self.has_turn && kind == Kind::Quiet {
+            return Err(io::Error::other("a quiet turn cannot start inside an ordinary turn"));
+        }
+        // Publish the decision before another job decides. Otherwise a short job and a measurement can
+        // each see the other waiting and both start. Never hold this lock over a callback, sleep or command.
+        let order = places::open(&self.folder.join("order"))?;
+        jobs::enter(&order)?;
+        let mut ticket = Ticket::new(&self.folder.join("jobs"), what, kind)?;
+        let (mut beat, mut told) = (Instant::now(), None);
         let (mut places, mut calm) = (self.places(), Instant::now());
-        while let Some(before) = ticket.before(calm.elapsed() > CALM).filter(|_| !self.has_turn) {
-            if places.free() < self.all.div_ceil(2) {
-                calm = Instant::now();
+        let mut clearing = None;
+        while !self.has_turn
+            && let Some(before) = ticket.before(calm.elapsed() > CALM)
+        {
+            if kind == Kind::Quiet && before.iter().all(|job| job.state == State::Runs && job.kind != Kind::Quiet) {
+                // Time in the queue does not use up the two minutes at its head.
+                let began = clearing.get_or_insert_with(Instant::now);
+                if began.elapsed() >= drain {
+                    let running = before.iter().map(Job::to_string).collect::<Vec<_>>().join(", ");
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("no quiet after {} s, still running: {running}", drain.as_secs()),
+                    ));
+                }
+                if ticket.job.until.is_none() {
+                    ticket.job.until = Some(SystemTime::now() + drain);
+                    ticket.tell()?;
+                }
+            }
+            if beat.elapsed() >= BEAT {
+                ticket.tell()?;
+                beat = Instant::now();
+            }
+            order.unlock()?;
+            if let Some(quiet) = before.iter().find(|job| job.kind == Kind::Quiet && job.until.is_some()) {
+                let now = (quiet.name.clone(), quiet.state);
+                if told.as_ref() != Some(&now) {
+                    eprintln!("{}", quiet.notice());
+                    told = Some(now);
+                }
             }
             if !wait(&before) {
                 return Ok(None);
             }
-            if !waited || beat.elapsed() > BEAT {
-                (beat, waited, ticket.job.state) = (Instant::now(), true, State::Waits);
-                ticket.tell();
+            if kind == Kind::Long && places.free() < self.all.div_ceil(2) {
+                calm = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(100));
+            jobs::enter(&order)?;
         }
         ticket.job.state = State::Runs;
+        if kind == Kind::Quiet {
+            return Turn::quiet(self, ticket, most).map(Some);
+        }
+        ticket.tell()?;
+        drop(order);
         Turn::new(self, ticket).map(Some)
     }
 }
@@ -153,14 +230,60 @@ pub struct Turn {
     /// How many jobs it may have at the start.
     jobs: usize,
     kind: Kind,
+    deadline: Option<Instant>,
     end: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Turn {
-    fn new(line: &Line, ticket: Ticket) -> io::Result<Self> {
+    fn limit(line: &Line) -> usize {
         let limit = std::env::var("CARGO_BUILD_JOBS").ok().and_then(|text| text.parse::<usize>().ok());
-        let limit = limit.filter(|limit| *limit > 0).unwrap_or(line.all).min(line.all);
+        limit.filter(|limit| *limit > 0).unwrap_or(line.all).min(line.all).max(1)
+    }
+
+    fn inherited() -> Self {
+        Self { flags: None, jobs: 0, kind: Kind::Quiet, deadline: None, end: None, thread: None }
+    }
+
+    /// End of the reservation made by [Line::quiet]. An inherited turn makes no new reservation.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn quiet(line: &Line, mut ticket: Ticket, most: Duration) -> io::Result<Self> {
+        // No pipe: after the deadline cargo must be able to finish without our token thread.
+        let mut places = line.places();
+        let all = line.all;
+        places.take(all, true, 0);
+        let deadline = Instant::now() + most;
+        ticket.job.until = Some(SystemTime::now() + most);
+        ticket.job.places = places.held();
+        ticket.tell()?;
+        let (end, ends) = channel();
+        let thread = std::thread::Builder::new().name("quiet".into()).spawn(move || {
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                if ends.recv_timeout(BEAT.min(left)) != Err(RecvTimeoutError::Timeout) || left <= BEAT {
+                    break;
+                }
+                // A resting job may have released more places. The measurement itself never goes to rest.
+                places.take(all - places.held(), true, 0);
+                ticket.job.places = places.held();
+                let _ = ticket.tell();
+            }
+            drop(places);
+        })?;
+        Ok(Self {
+            flags: None,
+            jobs: Self::limit(line),
+            kind: Kind::Quiet,
+            deadline: Some(deadline),
+            end: Some(end),
+            thread: Some(thread),
+        })
+    }
+
+    fn new(line: &Line, ticket: Ticket) -> io::Result<Self> {
+        let limit = Self::limit(line);
         let tokens = Tokens::new(ticket.path("jobs"));
         let (flags, kind) = (tokens.as_ref().map(Tokens::flags), ticket.job.kind);
         let mut share =
@@ -176,11 +299,14 @@ impl Turn {
         }
         let (end, ends) = channel();
         let thread = std::thread::Builder::new().name("turn".into()).spawn(move || share.tend(&ends))?;
-        Ok(Self { flags, jobs: jobs.max(1), kind, end: Some(end), thread: Some(thread) })
+        Ok(Self { flags, jobs: jobs.max(1), kind, deadline: None, end: Some(end), thread: Some(thread) })
     }
 
     /// Tell a program, such as cargo, how much it may do at once.
     pub fn equip(&self, command: &mut Command) {
+        if self.thread.is_none() {
+            return;
+        }
         command.env(INSIDE, self.kind.name()).env("CARGO_BUILD_JOBS", self.jobs.to_string());
         if let Some(flags) = &self.flags {
             command.env("CARGO_MAKEFLAGS", flags);
@@ -198,8 +324,9 @@ impl Drop for Turn {
 /// What the thread of a turn knows.
 struct Share {
     line: Line,
-    ticket: Ticket,
+    // Release the places before the ticket, so the next measurement can take them all.
     places: Places,
+    ticket: Ticket,
     tokens: Option<Tokens>,
     /// The most jobs that it may have.
     limit: usize,
@@ -250,12 +377,12 @@ impl Share {
                 let sleeps = |job: &Job| job.state == State::Rests && job.process != self.ticket.job.process;
                 let jobs = self.line.jobs();
                 self.more = jobs.iter().filter(|job| sleeps(job)).map(|job| job.places).sum();
-                self.spare = jobs.iter().filter(|job| job.kind == Kind::Spare).count();
-                let state = if !is_spare && rest.is_long() { State::Rests } else { State::Runs };
+                self.spare = jobs.iter().filter(|job| job.kind == Kind::Spare && job.state == State::Runs).count();
+                let state = if rest.is_long() { State::Rests } else { State::Runs };
                 if told != self.places.held() || state != self.ticket.job.state || beat.elapsed() > BEAT {
                     (beat, told) = (Instant::now(), self.places.held());
                     (self.ticket.job.places, self.ticket.job.state) = (told, state);
-                    self.ticket.tell();
+                    let _ = self.ticket.tell();
                 }
             }
             if is_spare {
@@ -294,10 +421,41 @@ impl Share {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn quiet_times_out_only_at_the_front_and_names_only_running_jobs() {
+        let folder = std::env::temp_dir().join(format!("agentengine-turns-timeout-{}", std::process::id()));
+        let line = Line::at(&folder, 4).unwrap();
+        let jobs = folder.join("jobs");
+        let mut earlier = Some(Ticket::new(&jobs, "earlier", Kind::Long).unwrap());
+        let waiting = Ticket::new(&jobs, "waiting", Kind::Spare).unwrap();
+        let mut idle = Ticket::new(&jobs, "resting", Kind::Long).unwrap();
+        idle.job.state = State::Rests;
+        idle.tell().unwrap();
+        let active = line.short("running build").unwrap();
+        let mut seen = Vec::new();
+        let result = line.take("measure", Kind::Quiet, BEAT, Duration::from_millis(20), |before| {
+            seen.push(before[0].what.clone());
+            drop(earlier.take());
+            true
+        });
+        let error = result.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(seen, ["earlier", "running build"]);
+        let message = error.to_string();
+        assert!(message.contains("running build") && !message.contains("resting") && !message.contains("waiting"));
+        assert!(!line.jobs().iter().any(|job| job.kind == Kind::Quiet));
+        drop(active);
+        // Neither the sleeper nor the waiting spare is in the way.
+        let turn = line.quiet("retry", BEAT, |_| false).unwrap().unwrap();
+        drop((turn, idle, waiting));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn one_that_nobody_waits_for_gets_what_others_leave() {
         let folder = std::env::temp_dir().join(format!("agentengine-turns-spare-{}", std::process::id()));

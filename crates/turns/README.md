@@ -5,19 +5,32 @@ there are processors. All of them get slow, and what is short waits longest. Her
 all folders and programs of one user.
 
 ```rust
-let line = Line::here();                                    // None: switched off, or its folder cannot be locked
-let turn = line.short("cargo build")?;                      // begins at once
-let turn = line.long("cargo test --workspace", |before| {   // when it is its turn; `before` are those it waits for
-    true                                                    // false gives up
-})?;
-let turn = line.spare("cargo build --all-targets")?;        // at once, with what nobody else wants
-turn.equip(&mut cargo);                                     // the environment that tells cargo its share
-cargo.status()?;                                            // while `turn` lives, a thread changes the share
+let Some(line) = Line::here() else { return Ok(()) };        // switched off or no locks
+let wait = |_: &[Job]| true;                                 // false gives up
+let turn = match kind {
+    Kind::Short => line.short("cargo build")?,               // only waits for quiet
+    Kind::Spare => line.spare("cargo build --all-targets")?, // what nobody else wants
+    Kind::Long => line.long("cargo test --workspace", wait)?.unwrap(),
+    Kind::Quiet => line.quiet("measure", Duration::from_secs(180), wait)?.unwrap(),
+};
+turn.equip(&mut command);                                    // the environment that tells cargo its share
+command.status()?;                                           // keep the turn until this returns
 ```
 
-`agentengine turn [--long | --spare] -- COMMAND` does this for any command, and `agentengine turn` alone shows who
+`agentengine turn [--long | --spare | --quiet] -- COMMAND` does this for any command, and `agentengine turn` alone shows who
 works and who waits. `Line::places` is for a program that does several things at once by itself: it takes a place for
-each.
+each. `free(folder)` tells how many GB are free on its disk, where `df` can tell.
+
+## Quiet turns
+
+Use [a quiet turn](../../docs/Faster.md) for a timing. It joins the long queue. Once first, it holds back all
+new jobs and gives running ones two minutes to finish. It ignores those that rest or only wait. If the time runs
+out it names the running jobs and gives up. A short file lock covers each decision to start or wait. Each job
+publishes updates by renaming a complete file, so a reader cannot miss a running job during its heartbeat.
+
+A quiet turn holds all places for three minutes by default, ten at most. Its timer releases the ticket and places
+even if the command continues. It uses no token pipe that the command could need later. A turn inside it shares
+the reservation. Start the outer quiet turn outside other turns. Older versions of the tool ignore quiet jobs.
 
 ## How it works
 
@@ -30,7 +43,7 @@ one keeps it locked. The system gives the locks of a process back when it ends, 
   and puts as many tokens in, and when tokens lie there it takes them out and frees the places. So a build that
   links has one processor, and the others have the rest. A pipe for all builds would lose the tokens of every
   process that is killed.
-- **A short job never waits.** It has its first job in any case, and a sixth of the places is only for jobs that
+- **A short job waits only for quiet.** It has its first job in any case, and a sixth of the places is only for jobs that
   began less than 10 s ago.
 - **Long jobs run two at a time**, in the order in which they came. The next one begins too when half of the
   processors have been free for 2 s, up to four.
@@ -59,4 +72,4 @@ one keeps it locked. The system gives the locks of a process back when it ends, 
 ## Tests
 
 `cargo test -p agentengine-turns`: the order, sharing, a holder that is killed, one that rests or only waits, one that
-gets what is left.
+gets what is left. Quiet turns also cover the queue, expiry, a timeout, reentry and the load outside a command.
