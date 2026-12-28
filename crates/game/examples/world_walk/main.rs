@@ -384,6 +384,13 @@ fn run<G: Route>(folder: &Path, legs: &[Leg], options: &Options) -> Result {
     check(&play)?;
     let warm = play.time_picture(true, false)?;
     println!("{}", json!({"warm":warm, "rss":rss()}));
+    if options.geometry.focus.is_some() && options.pictures.is_none() {
+        // Bring the device up to sustained speed after cooking. Picture
+        // comparisons run separately, with no timing decisions from them.
+        for _ in 0..120 {
+            play.time_picture(false, false)?;
+        }
+    }
     walk(&mut play, legs, options)
 }
 
