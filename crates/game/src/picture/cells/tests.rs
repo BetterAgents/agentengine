@@ -87,6 +87,9 @@ fn an_unloaded_grid_fits_from_above_even_without_a_camera() -> Result {
             assert!(names.contains(name), "{name} missing at {size:?} from {names}");
         }
         assert!(!names.contains("-1_0"), "a hole became a cell");
+        if size[0] == 960 {
+            assert!(names.contains("hatch / room"), "missing the reserved entrance in {names}");
+        }
     }
     let map = &host.session.state.game.map;
     assert_eq!(map.live().count(), 1);

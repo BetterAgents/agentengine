@@ -364,6 +364,8 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   player from above without their ceilings (`plan:door` around another), or in a flat game a part of it,
   --view '{\"center\": [40, 8], \"height\": 20}', which shows a level well with `--size 1600x400`. An overlay
   draws on top what is else invisible, such as `physics` or `names`.
+  `--view map` shows the grid from above with anchors, doors and cell states. Use `--overlay cells3`
+  for the same marks over another view. See `describe map`.
   A part of the picture is drawn anew as large as it is useful, or N times, and not blown up: `--around hero` is
   an entity with all that hangs on it, `--crop 400,200,320,180` a rectangle in the pixels of the whole picture, as
   `inspect` gives them in `rect`. Such a part has hardly any `occlusion`: judge that with `--size 2560x1440`.

@@ -5,7 +5,6 @@ mod tests;
 use super::{Align, Camera, Canvas, Eye, Fonts, caption, fonts};
 use agentengine_core::{Color, Rect2, Tick, Vec2, Vec3};
 use agentengine_scene::{Anchor, Cell, Map};
-use agentengine_world::Entity;
 use std::collections::BTreeMap;
 
 const AWAY: Color = Color::hex(0xafc5dcff);
@@ -23,13 +22,13 @@ fn square(cell: &Cell, side: f64) -> Option<Rect2> {
 }
 
 /// A door belongs to the place it leads to, even when its entity lives in a different cell.
-fn markers(map: &Map) -> impl Iterator<Item = (Entity, Vec3, Option<&Cell>)> {
+fn markers(map: &Map) -> impl Iterator<Item = (String, Vec3, Option<&Cell>)> {
     let world = &map.world;
-    let anchors = world.all::<Anchor>().map(|(id, _)| (id, world.global(id).origin, None));
+    let anchors = world.all::<Anchor>().map(|(id, _)| (world.label(id), world.global(id).origin, None));
     let doors = map.cells().flat_map(move |place| {
-        map.entrances(place).filter_map(move |door| {
-            let position = world.contains(door).then(|| world.global(door).origin);
-            Some((door, position?, Some(place)))
+        map.named_entrances(place).filter_map(move |(name, door)| {
+            let position = map.door_position(door)?;
+            Some((world.name(door).unwrap_or(name).to_owned(), position, Some(place)))
         })
     });
     anchors.chain(doors).filter(|(_, at, _)| at.is_finite())
@@ -249,9 +248,8 @@ pub(super) fn draw(
     } else {
         labels.key(map, "", Color::WHITE);
     }
-    for (id, at, place) in markers(map) {
+    for (mut text, at, place) in markers(map) {
         let Some(at) = project(if overview { Vec3::new(at.x, 0., at.z) } else { at }) else { continue };
-        let mut text = map.world.label(id);
         if let Some(Cell::Place(name)) = place {
             text = format!("{text} / {name}");
         }

@@ -43,3 +43,15 @@ The scene marker counts as an entity. `present` includes retained objects.
 pixels. Count a shared block once. `picture_bytes` gives the total. Before
 the first draw these numbers are unavailable. `recent_waits` comes from
 the session log. Inspection does not advance the clock or request a cell.
+
+Use `agentengine shot --view map` to see all squares from above, including
+unloaded ones. X increases to the right and Z down the picture. Add
+`--overlay cells3` to any other view for the same marks. Mint means live,
+slate away, gold arriving and red leaving. A violet inset marks a hold.
+The ticks after `in` and `out` give completion times. Cyan circles locate
+anchors and white squares show entrances, including ones in unloaded cells.
+
+`agentengine critic --route` checks waits, stale scenery, coverage and
+memory on return. Include two adjacent ticks with the same view and lighting
+to check for a jump at a transition. In `Game::playtest` give the bot a player
+and call `bot.plan(Bot::visit_cells)` to walk to random squares and back.
