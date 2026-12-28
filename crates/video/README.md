@@ -20,7 +20,7 @@ it also starts to play while it is loaded. It has no sound.
 | System | Encoder |
 |---|---|
 | macOS | The one of the system (AVFoundation), which uses the media part of the processor. Nothing to install |
-| Others, or if that fails | `ffmpeg` with `libx264`, if it is in the path. Otherwise a `Failure` that says so |
+| Linux, Windows or if that fails | `ffmpeg` with `libx264` in the path. Otherwise a `Failure` that says so |
 
 Only `agentengine` uses this, for `film --clip`. A game sends its pictures to the tool, so no game is built with an
 encoder. There is no code in C, and the bindings to macOS are declarations only.

@@ -8,6 +8,11 @@ use crate::process::ask;
 use crate::{setup, show, turn};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{graphics, tools};
+
 /// Less free space than this ends a build of the engine.
 const SPACE: f64 = 5.0;
 
@@ -121,6 +126,7 @@ fn rust(folder: &std::path::Path) -> Vec<Check> {
     vec![get("rustc"), get("cargo")]
 }
 
+#[cfg(not(target_os = "linux"))]
 fn tools() -> Vec<Check> {
     if !cfg!(target_os = "macos") {
         // The build itself says when the linker is missing.
@@ -132,6 +138,7 @@ fn tools() -> Vec<Check> {
     }]
 }
 
+#[cfg(not(target_os = "linux"))]
 fn graphics() -> Vec<Check> {
     let (found, api) = if cfg!(target_os = "macos") {
         let text = ask("system_profiler", &["SPDisplaysDataType", "-detailLevel", "mini"]).unwrap_or_default();
@@ -142,7 +149,7 @@ fn graphics() -> Vec<Check> {
         let text = ask("powershell", &["-NoProfile", "-Command", query]).unwrap_or_default();
         (text.lines().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect(), "Direct3D 12")
     } else {
-        return vec![check("graphics", "this system is not supported", "use macOS or Windows")];
+        return vec![check("graphics", "this system is not supported", "use Linux, macOS or Windows")];
     };
     if found.is_empty() {
         let fix = "pictures need a card; on Windows `AGENTENGINE_GPU=software` draws without one";

@@ -25,6 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(all(target_os = "linux", feature = "packaged"))]
+mod linux;
+
 /// The whole program of a game. `--help` lists the arguments, see also [`Args`].
 ///
 /// It returns when the game ends well. A failure is printed and ends the program with the code 1, a wrong
@@ -512,6 +515,8 @@ pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Live
         use winit::platform::windows::IconExtWindows;
         attrs.with_window_icon(winit::window::Icon::from_resource(1, None).ok())
     };
+    #[cfg(all(target_os = "linux", feature = "packaged"))]
+    let attrs = linux::window(attrs, &args.folder());
     let mut screen = Screen {
         socket: if live.is_none() { Some(Socket::open(&host, args.hold)?) } else { None },
         live,

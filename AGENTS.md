@@ -72,8 +72,8 @@ Use the full run without `-p` or `--list`. The other checks still apply.
 
 When you touch `gpu`, `platform`, `audio` or `cli`, type check both targets on a Mac with
 `turn --long -- sh tools/check-windows.sh` and `turn --long -- sh tools/check-linux.sh`.
-[docs/Windows.md](docs/Windows.md) proves the rest on a PC. The tests need a graphics card with Metal or Direct3D 12.
-`AGENTENGINE_GPU=software` uses WARP on Windows.
+[docs/Windows.md](docs/Windows.md) and [docs/Linux.md](docs/Linux.md) have the commands for each system.
+Pictures use Metal, Direct3D 12 or Vulkan. `AGENTENGINE_GPU=software` uses WARP on Windows and lavapipe on Linux.
 
 The version of Rust is pinned in `rust-toolchain.toml`. Keep a crate README below 100 lines.
 

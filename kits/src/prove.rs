@@ -277,5 +277,10 @@ fn program(dist: &Path) -> Option<PathBuf> {
         let app = files(dist).into_iter().find(|path| path.extension().is_some_and(|kind| kind == "app"))?;
         return files(&app.join("Contents").join("MacOS")).into_iter().next();
     }
+    if cfg!(target_os = "linux") {
+        // The executable of a generated game has the name of its folder, without an extension.
+        let game = dist.join(dist.parent()?.file_name()?);
+        return game.is_file().then_some(game);
+    }
     files(dist).into_iter().find(|path| path.extension().is_some_and(|kind| kind == "exe"))
 }

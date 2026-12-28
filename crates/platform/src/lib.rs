@@ -155,7 +155,13 @@ impl Headless {
 pub struct Clipboard(arboard::Clipboard);
 impl Clipboard {
     pub fn new() -> Result<Self> {
-        arboard::Clipboard::new().map(Self).map_err(fault)
+        arboard::Clipboard::new().map(Self).map_err(|e| {
+            if cfg!(target_os = "linux") {
+                fault(e).fix("Use a Wayland compositor with data control, XWayland or X11")
+            } else {
+                fault(e)
+            }
+        })
     }
     pub fn text(&mut self) -> Result<String> {
         self.0.get_text().map_err(fault)

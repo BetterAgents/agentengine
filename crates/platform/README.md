@@ -30,6 +30,9 @@ The window, input and folders of a desktop game, and runs without a window.
   axis numbers, with positive Y down. Pads share the menu input stream.
   `Clipboard` supports text. `Desktop::rumble(strong, weak)` moves the motors of all
   pads until the next call. `can_rumble()` is false on macOS. There is no file dialog.
+- On Linux the window uses Wayland or X11. Clipboard text needs Wayland data control or an X server.
+  Keep the owner alive on X11. The window does this for the menus. Fontconfig supplies system fonts
+  through `fc-match`. See [Linux.md](../../docs/Linux.md) for the packages and virtual desktop check.
 - `GameFolders { name, old }` names a game and the folders of its players. `NAME` below is
   its name in capitals. `Profile::open`, `Profile::for_run` and `Headless::new` use a disposable
   directory or the launcher's explicit `NAME_PROFILE`. Empty overrides fail.
@@ -39,6 +42,7 @@ The window, input and folders of a desktop game, and runs without a window.
   panic. `old` is where an older version kept its files. It offers read-only import
   operations. Overrides are checked against both profile
   trees, including filesystem aliases and the Unix login account home.
+  On Linux the data folder is `$XDG_DATA_HOME` when absolute, otherwise `$HOME/.local/share`.
 - `open_game` locks `name.lock` in the profile until the process ends, and fails
   if another game has it. `hold` does the same for an explicit profile. On a disk without
   locks the game runs, and `held` is false.

@@ -2,6 +2,8 @@
 //! results and keeps the file bytes alive for its own shaping library.
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
@@ -14,11 +16,13 @@ pub fn system_font(ch: char) -> Option<(PathBuf, u32)> {
     KNOWN.lock().unwrap_or_else(|e| e.into_inner()).entry(ch).or_insert_with(|| lookup(ch)).clone()
 }
 fn lookup(ch: char) -> Option<(PathBuf, u32)> {
+    #[cfg(target_os = "linux")]
+    return linux::lookup(ch);
     #[cfg(target_os = "macos")]
     return mac::lookup(ch);
     #[cfg(windows)]
     return win::lookup(ch);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = ch;
         None

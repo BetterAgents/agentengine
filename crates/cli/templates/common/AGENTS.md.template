@@ -4,7 +4,8 @@
 
 ## One round
 
-Commands play without a window. Only steps advance time. `step 60` is one game second.
+No window needed. Only steps advance time. `step 60` takes one game second.
+Linux without a GPU uses lavapipe (`AGENTENGINE_GPU=software`).
 MCP tools use `.mcp.json`, `.cursor/mcp.json` or `.codex/config.toml`.
 
     agentengine run "step 60; state world/player; shot"          # from the beginning. `shot` prints the path of a picture: look
