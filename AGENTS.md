@@ -60,7 +60,8 @@ turn -- cargo test -p agentengine-physics --features threads
 turn --long -- cargo test -p agentengine-cli --test all -- --ignored   # a game from every start
 ```
 
-Type check the other platform when you touch `gpu`, `platform`, `audio` or `cli`: `sh tools/check-windows.sh` on a Mac.
+When you touch `gpu`, `platform`, `audio` or `cli`, type check both targets on a Mac with
+`turn --long -- sh tools/check-windows.sh` and `turn --long -- sh tools/check-linux.sh`.
 [docs/Windows.md](docs/Windows.md) proves the rest on a PC. The tests need a graphics card with Metal or Direct3D 12.
 `AGENTENGINE_GPU=software` uses WARP on Windows.
 
