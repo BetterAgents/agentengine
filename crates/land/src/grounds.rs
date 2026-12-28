@@ -338,8 +338,8 @@ impl Store {
         let own = (scatter.radius, scatter.area, &scatter.limits, scatter.seed);
         // A change of appearance must not replace colliders or bring back removed prefabs.
         let placement;
-        let key = if scatter.blend.is_some() {
-            placement = Scatter { blend: None, ..scatter.clone() };
+        let key = if scatter.blend.is_some() || scatter.natural.is_some() {
+            placement = Scatter { blend: None, natural: None, ..scatter.clone() };
             &placement
         } else {
             scatter

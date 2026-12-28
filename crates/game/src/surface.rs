@@ -530,7 +530,9 @@ mod tests {
         let look = Material { normal_strength: 0.8, ..Material::default() };
         world.with(stone, Mesh::cube(2.)).with(stone, look).with(stone, Transform::at(Vec3::new(0., 0., -2.)));
         let (mut stage, files) = (Stage::default(), Library::new(Default::default()));
-        let sync = |stage: &mut Stage, world: &World| stage.sync(world, &Places::default(), 1., &[], &files, true);
+        let sync = |stage: &mut Stage, world: &World| {
+            stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &[], &files, true)
+        };
         let appearances = [None, Some(([stone, stone], 0.65))];
         for thin in appearances {
             stage.thin = thin;

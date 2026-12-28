@@ -237,6 +237,8 @@ A landscape from a few numbers. Every key has a default, `describe terrain` and 
 `kind` is one of flat, hills, mountains, islands, canyon, plateaus, dunes, or `picture = \"heights/map.png\"` has the
 heights. `stamps` change the land in their order: raise, dig, flatten, path, paint. A `stamp` on an entity does the
 same where that entity is. Terrain is solid, walkers go around what is too steep, and so are trees and rocks.
+`scatter = { plant = \"tree\", natural = true }` grows a crown with individual sprays of leaves. This works for
+`\"bush\"` too. Set `sky.foliage = true` for both throughout the scene or `natural = false` for simpler shapes.
 `scatter` also works on a `mesh.plane` or a `mesh.box`. `wind` moves all plants. `step.ground` tells the code how high
 the land is.
 ";

@@ -105,6 +105,7 @@ library![
     "bank.wgsl",
     "bloom.wgsl",
     "blur.wgsl",
+    "canopy.wgsl",
     "contact.wgsl",
     "copy_depth.wgsl",
     "decal.wgsl",

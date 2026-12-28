@@ -1,7 +1,8 @@
-//! Trees, bushes and rocks made in code: large soft shapes with few corners, darker below and lighter above.
+//! Plants and rocks from a few numbers, with simpler forms for the distance.
+mod canopy;
 use crate::noise::{layers, mix, step, unit};
 use agentengine_core::math::real;
-use agentengine_core::{Color, Vec3};
+use agentengine_core::{Color, Vec2, Vec3};
 use agentengine_reflect::Reflect;
 use std::collections::BTreeMap;
 
@@ -93,6 +94,10 @@ pub struct Form {
     pub normals: Vec<Vec3>,
     /// The alpha is how much of the wind it feels: 0 is stiff.
     pub colors: Vec<Color>,
+    /// Only for a natural tree or bush. Around and along the bark, or into a sheet of leaf clusters.
+    pub uv: Vec<Vec2>,
+    /// For each such corner, exposure to the sky (-1 for wood) and distance up a leaf cluster.
+    pub leaves: Vec<Vec2>,
     /// From fine to coarse.
     pub levels: Vec<Vec<u32>>,
     /// How far the triangles of each level are from the first, in metres.

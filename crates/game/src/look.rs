@@ -761,6 +761,9 @@ pub struct Sky {
     /// dense leaves. Inspect very slanted cards in motion. Doesn't change the surface maps.
     #[reflect(added)]
     pub fast_cutouts: bool,
+    /// Grow detailed crowns on generated trees and bushes. A scatter can override this with `natural`.
+    #[reflect(added)]
+    pub foliage: Option<bool>,
     /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. Try 0.5 on
     /// detailed models. Zero uses the same mesh as the camera. Does not simplify cutout shadows.
     #[reflect(added, min = 0, max = 2)]
@@ -1010,6 +1013,7 @@ impl Default for Sky {
             shadow_distance: None,
             cull_instances: false,
             fast_cutouts: false,
+            foliage: None,
             shadow_error: 0.,
             shadow_quality: ShadowQuality::Original,
             anisotropy: 4,

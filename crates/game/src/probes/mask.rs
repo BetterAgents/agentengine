@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub(crate) struct Mask {
     picture: Option<Arc<Pixels>>,
     threshold: f32,
+    canopy: bool,
     /// Imported models can place the texture and give each vertex an alpha.
     model: Option<[[f32; 4]; 2]>,
 }
@@ -13,7 +14,8 @@ pub(crate) struct Mask {
 impl Mask {
     /// Read the resolved surface. A cutout can come from a model file, a named material or the entity.
     pub(crate) fn new(material: &Material) -> Option<Arc<Self>> {
-        if !material.shader().contains("_cut") {
+        let canopy = material.shader() == "canopy";
+        if !canopy && !material.shader().contains("_cut") {
             return None;
         }
         let mut picture = None;
@@ -31,10 +33,14 @@ impl Mask {
                 _ => {}
             }
         }
-        (cut > 0.).then(|| Arc::new(Self { picture, threshold: cut * 255. / alpha.max(f32::EPSILON), model }))
+        (cut > 0.).then(|| Arc::new(Self { picture, canopy, threshold: cut * 255. / alpha.max(f32::EPSILON), model }))
     }
 
-    pub(crate) fn covers(&self, uv: Vec2, alpha: f32) -> bool {
+    pub(crate) fn covers(&self, uv: Vec2, alpha: f32, uv2: Option<Vec2>) -> bool {
+        // Branches share a material with the leaves. Only the leaf cards use its alpha.
+        if self.canopy && uv2.is_some_and(|v| v.x <= -0.5) {
+            return true;
+        }
         let (uv, alpha) = match self.model {
             Some(rows) => (Vec2::from(rows.map(|[x, y, offset, _]| x * uv.x + y * uv.y + offset)), alpha),
             None => (uv, 1.),
@@ -73,7 +79,7 @@ fn model_leaves_place_the_texture_and_multiply_both_alphas() {
         ..Default::default()
     });
     let mask = Mask::new(&material).unwrap();
-    assert!(mask.covers(Vec2::new(0.25, 0.), 1.));
-    assert!(!mask.covers(Vec2::new(0.25, 0.), 0.6));
-    assert!(!mask.covers(Vec2::new(0.75, 0.), 1.));
+    assert!(mask.covers(Vec2::new(0.25, 0.), 1., None));
+    assert!(!mask.covers(Vec2::new(0.25, 0.), 0.6, None));
+    assert!(!mask.covers(Vec2::new(0.75, 0.), 1., None));
 }

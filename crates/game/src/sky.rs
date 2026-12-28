@@ -183,6 +183,7 @@ impl Sky {
         self.shadows = profile.shadows;
         self.cull_instances = profile.cull_instances;
         self.fast_cutouts = profile.fast_cutouts;
+        self.foliage = profile.foliage;
         self.local_probes = profile.local_probes;
         self.bounce = profile.bounce;
         self.probe_sky = profile.probe_sky;
@@ -303,6 +304,7 @@ impl Sky {
             shadow_distance: maybe(from.shadow_distance, to.shadow_distance),
             cull_instances: near.cull_instances,
             fast_cutouts: near.fast_cutouts,
+            foliage: near.foliage,
             shadow_error: near.shadow_error,
             shadow_quality: near.shadow_quality,
             anisotropy: near.anisotropy,

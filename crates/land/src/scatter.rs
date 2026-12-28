@@ -160,6 +160,9 @@ pub struct Scatter {
     /// Check the support around a prop before spacing it, then apply `sink`.
     #[reflect(added)]
     pub support: Option<Footprint>,
+    /// Forked trunks and clusters of cutout leaves for trees and bushes. Overrides `sky.foliage`.
+    #[reflect(added)]
+    pub natural: Option<bool>,
 }
 
 impl Default for Scatter {
@@ -192,6 +195,7 @@ impl Default for Scatter {
             through: None,
             ages: 0.,
             support: None,
+            natural: None,
         }
     }
 }

@@ -249,7 +249,7 @@ impl Scenery {
             let Some(grown) = now.library.land().things(now.world, entity, grounds, now.library) else { continue };
             let mut wood = match old.iter().position(|wood| wood.fits(entity, scatter, &grown, now)) {
                 Some(known) => old.remove(known),
-                None => Wood::new(entity, scatter, &grown, now, faults),
+                None => Wood::new(entity, scatter, &grown, &old, now, faults),
             };
             wood.sync(now, scene, items, faults);
             if let Some(id) = *wood.node() {

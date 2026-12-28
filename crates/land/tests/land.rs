@@ -228,6 +228,7 @@ fn entities_stand_on_the_land_and_prefabs_grow_once() {
     world.despawn(trees[0]);
     assert_eq!(plant(&mut world, &mut store), trees[1..]);
     world.get_mut::<Scatter>(grove).unwrap().blend = Some(true);
+    world.get_mut::<Scatter>(grove).unwrap().natural = Some(true);
     assert_eq!(plant(&mut world, &mut store), trees[1..]);
     world.get_mut::<Scatter>(grove).unwrap().prefabs.clear();
     assert!(plant(&mut world, &mut store).is_empty());

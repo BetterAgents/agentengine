@@ -82,6 +82,7 @@ struct Shape<'a> {
     points: Cow<'a, [Vec3]>,
     indices: &'a [u32],
     uv: &'a [Vec2],
+    uv2: &'a [Vec2],
     colors: &'a [Color],
     /// The stage gives one box for a whole scatter. Index the actual copies for short rays.
     bounds: Option<Aabb>,
@@ -268,6 +269,7 @@ impl<'a> Walls<'a> {
                     points: shell.points,
                     indices: &shell.surface.indices,
                     uv: &shell.surface.uv,
+                    uv2: &shell.surface.uv2,
                     colors: &shell.surface.colors,
                     bounds,
                     tree: OnceCell::new(),
@@ -339,7 +341,7 @@ impl<'a> Walls<'a> {
                         let (u, v) = if item.mirrored { (v, u) } else { (u, v) };
                         let uv = a + (b - a) * u + (c - a) * v;
                         let alpha = x + (y - x) * u as f32 + (z - x) * v as f32;
-                        if !mask.covers(uv, alpha) {
+                        if !mask.covers(uv, alpha, shape.uv2.get(indices[0]).copied()) {
                             return;
                         }
                     }

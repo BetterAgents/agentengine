@@ -1,4 +1,4 @@
-# Ferns, sedges, grass and wind
+# Trees, bushes, ferns, sedges, grass and wind
 
 Try this in a scene. A broad strip of damp ground crosses a path. Sedges grow along
 the strip and ferns mix into the grass on either side. The bank sets the dampness.
@@ -83,3 +83,37 @@ For a model with its own leaf cutouts use `sway.through = 0.4` on the mesh
 entity to keep the pictures in the file. See [Surfaces](../game/Surfaces.md).
 
 Omit `blade`, `habitat`, `ages` and `through` for the original controls.
+
+## Trees and bushes up close
+
+On a terrain, or on a child of it, one line grows broadleaf trees with exposed roots,
+forking trunks and clusters of leaves. Give a second child the bushes.
+
+```toml
+[entities.trees]
+parent = "field"
+scatter = { plant = "tree", natural = true, seed = 39, density = 7, spacing = 3 }
+
+[entities.bushes]
+parent = "field"
+scatter = { plant = "bush", natural = true, seed = 51, density = 14, spacing = 1.2 }
+```
+
+To turn this on for all generated trees and bushes, set `sky.foliage = true` and omit
+`natural`. An explicit `scatter.natural` wins in either direction. Other species, models
+and prefabs keep their own shapes. The choice changes no placement, collision or path.
+Where the ground slopes, the base follows its tangent plane. The roots can still show
+beside a sharp drop. Use `scatter.limits.slope` to keep trees away from cliffs.
+
+- `seed` picks both the places and four shared shapes. A path edit moves only the trees
+  it affects. Keep the seed to try different colours. `color` sets the inner leaves and
+  `tops` the sunlit ones. `through` defaults to 0.35. Zero stops the backlight.
+- Close up, the cutout follows the curl of each shoot. Two simpler levels and a far
+  version keep the main branches and outer sprays. The camera and each shadow map
+  choose independently. At the near edge of the plant's bounding sphere, trees switch
+  below 108, 39 and 12 pixels per local metre. Bushes switch below 235, 85 and 27.
+  Try `sky.smoothing = "best"` for thin leaves.
+- The picture and shadows use the same tick time, including the fraction between ticks.
+  `wind.toward`, `strength` and `gusts` move the canopy. `scatter.sway = 0` holds it
+  still. Only a positive `scatter.distance` makes a plant shrink as the eye moves away.
+  Time, wind and the eye never grow new meshes.

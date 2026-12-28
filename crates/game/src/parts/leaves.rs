@@ -255,3 +255,45 @@ water_optics = {}
     assert!(top(&dry).iter().zip(top(&wet)).all(|(a, b)| a.abs_diff(b) <= 1));
     assert!(differ(&wet, &dry) > 10);
 }
+
+#[test]
+fn the_crown_takes_the_sky_setting_unless_the_scatter_decides() {
+    let (_folder, mut host) = game(
+        r#"
+[entities.sun]
+sky = { mood = "day", sun = [22, 5], fog = 0, smoothing = "best" }
+wind = { strength = 0.75 }
+[entities.eye]
+at = [0, 3, 7]
+camera.fov = 55
+[entities.tree]
+at = [0, 0, 0]
+scatter = { plant = "tree", seed = 39, area = [1, 1], density = 100, size = [1, 1] }
+"#,
+    );
+    let world = &host.session.state.game.world;
+    let tree = world.find("tree").unwrap();
+    let sun = world.find("sun").unwrap();
+    let see = |host: &mut Host<Parts>, sky, natural, through| {
+        let world = &mut host.session.state.game.world;
+        world.get_mut::<Sky>(sun).unwrap().foliage = sky;
+        let scatter = world.get_mut::<crate::land::Scatter>(tree).unwrap();
+        scatter.natural = natural;
+        scatter.through = through;
+        host.take(&Shot::new([256, 192])).unwrap()
+    };
+    step(&mut host, 1);
+    let old = see(&mut host, None, None, None);
+    assert_eq!(host.composer.stage.shaders_of(tree), ["foliage"]);
+    let new = see(&mut host, Some(true), None, None);
+    assert_eq!(host.composer.stage.shaders_of(tree), ["canopy"]);
+    assert!(differ(&old, &new) > 1000);
+    assert_eq!(differ(&old, &see(&mut host, Some(true), Some(false), None)), 0);
+    assert_eq!(differ(&new, &see(&mut host, Some(false), Some(true), None)), 0);
+    let opaque = see(&mut host, Some(true), None, Some(0.));
+    let green = |image: &Pixels| image.rgba.chunks_exact(4).map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(green(&new) > green(&opaque));
+    step(&mut host, 21);
+    assert!(differ(&new, &see(&mut host, Some(true), None, None)) > 100);
+    assert_eq!(faults(&host), Vec::<String>::new());
+}
