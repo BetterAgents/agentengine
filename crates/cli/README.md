@@ -5,16 +5,16 @@
 ```sh
 cargo install --path crates/cli      # or: cargo install --git <address of this repository> agentengine-cli
 agentengine new comet --flat && cd comet
-agentengine run "until player/on_floor; send jump; step 20; state player; shot"
-agentengine restart "step 20; state player; shot"   # compare the last 5 s and go on from the present state
-agentengine sweep player/jump=2..4/0.25 "send jump; step 120" --measure player/on_floor,player/position
+agentengine run "until world/player/character2/on_ground; state world/player/transform2/position; shot"
+agentengine restart "step 20; shot"                 # compare the last 5 s and go on from the present state
+agentengine sweep player/player/jump=2..4/0.25 "send jump --for 15" --measure world/player/transform2/position/y
 agentengine film "send jump; step 60"               # what moves, large, as one strip of pictures
 agentengine film --last 10s --clip                  # what has just happened, whoever played, and a video of it
 agentengine trace "press space; step 30"            # why a key does nothing: menu, binding, command or rule
 agentengine test && agentengine playtest            # its tests; bots play it, and `watch` tells how one has fared
 ```
 
-`agentengine help sweep` explains grids and `--find "player/cleared == true" --within 0.01` for a numeric range.
+For the smallest jump that clears a height, see `agentengine help sweep` and `--find "world/player/transform2/position/y > 5"`.
 
 ## As tools of an agent
 

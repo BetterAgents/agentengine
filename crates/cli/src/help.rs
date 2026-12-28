@@ -159,8 +159,9 @@ try SCRIPT [--diff PATH]
     ("sweep", "\
 sweep KEY=VALUES [KEY=VALUES] SCRIPT [--measure PATH,..] [--jobs N] [--many]
 sweep KEY=LOW..HIGH SCRIPT --find \"PATH OP VALUE\" --within X [--measure PATH,..] [--jobs N] [--many]
-  agentengine sweep player/jump=2..4/0.25 \"send jump; step 120\" --measure player/on_floor,player/position
-  agentengine sweep player/jump=2..4 \"send jump; step 120\" --find \"player/cleared == true\" --within 0.01
+  In a game from `new --flat`, with the player on the ground, compare heights after 15 ticks.
+  sweep player/player/jump=2..4/0.25 \"send jump --for 15\" --measure world/player/transform2/position/y
+  sweep player/player/jump=2..4 \"send jump --for 15\" --find \"world/player/transform2/position/y > 5\" --within 0.01
   Saves the running game once. A fresh copy of that build starts there for each value, without a window or
   the player's file. A key is a path for `set` or, when the state has no such path, for `tune PATH VALUE`.
   Give a list like wind=low,high or a range like tune.toml/speed=2..4/0.5 including 4. Two keys try every
