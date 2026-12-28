@@ -140,6 +140,34 @@ With MCP, call `look` with `{"what":"describe","name":"net"}`. Call `test` with
 `{"net":"peer 2 hold right; step 60; net check","players":2,"seed":7,"rtt_ms":100,"loss":0.05}`
 or with `{"net_replay":".x/guest.net"}`. The same script and peer selectors work in either interface.
 
+## Stream a map for each player
+
+Open the [same map](../crates/game/Maps.md) in `Game::new` and
+`Multiplayer::replica`. Both return it through `Game::map` and
+`Game::map_mut`. The initial view checks the map's file hash. Files,
+cell schedules and changes to scenery stay on each machine.
+
+Give each player a root with `agentengine_game::scene::Anchor` and
+`net::Owner(peer)` on joining. Remove it on leaving. The host advances
+the map before every game step, so a new player starts requesting cells
+on the tick after joining. A guest follows only its own player, even if
+other visible players also carry anchors. Explicit holds still apply.
+
+With replicated roots, give the player an anchor in the local prefab or
+in `Multiplayer::present`. With a custom absolute view, update a local
+marker from that view and return it from `Multiplayer::map_anchor`.
+On joining, the guest finishes the first set of local cells as soon as
+the marker is available. Later updates advance one local map tick per
+presentation, even across dropped snapshots. Guest scenery never runs
+`Game::step` or replays the history of the host.
+
+Keep file scenery static. A network marker on a file entity would create
+two copies, so the room rejects it. Spawn changing objects separately on
+the host and replicate just the fields the player may see. Use an absolute
+view for small changes such as whether a door is open. Streaming edited
+files, saved worlds or arbitrary cell changes over the connection is
+unsupported.
+
 ## Replicate part of a world
 
 Register marker components in `Multiplayer::network`. When the host adds a marker to a root, every guest

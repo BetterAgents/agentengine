@@ -461,6 +461,27 @@ impl Map {
     pub fn step_observed(
         &mut self,
         tick: Tick,
+        visit: impl FnMut(&Batch),
+        waiting: impl FnMut(&Cell, bool),
+    ) -> Result<Vec<Event>> {
+        self.advance(tick, None, visit, waiting)
+    }
+
+    /// Advance a local presentation copy around one player. Other players may still
+    /// carry anchors for drawing, but only this one requests cells. Explicit holds
+    /// still apply. An authoritative simulation uses [`step`](Self::step) instead.
+    pub fn step_for(&mut self, tick: Tick, anchor: Entity, visit: impl FnMut(&Batch)) -> Result<Vec<Event>> {
+        if self.world.get::<Anchor>(anchor).is_none() {
+            return Err(Fault::new(format!("{} has no map anchor", self.world.label(anchor)))
+                .fix("use a present player with the Anchor component"));
+        }
+        self.advance(tick, Some(anchor), visit, |_, _| {})
+    }
+
+    fn advance(
+        &mut self,
+        tick: Tick,
+        local: Option<Entity>,
         mut visit: impl FnMut(&Batch),
         mut waiting: impl FnMut(&Cell, bool),
     ) -> Result<Vec<Event>> {
@@ -471,7 +492,10 @@ impl Map {
                 .fix("step the map once per tick, in order"));
         }
         let kept = self.ownership();
-        let anchors: Vec<_> = self.world.all::<Anchor>().map(|(id, _)| self.world.global(id).origin).collect();
+        let anchors: Vec<_> = match local {
+            Some(id) => vec![self.world.global(id).origin],
+            None => self.world.all::<Anchor>().map(|(id, _)| self.world.global(id).origin).collect(),
+        };
         let decisions: Vec<_> = self
             .cells()
             .filter(|cell| !self.deadlines.contains_key(cell))

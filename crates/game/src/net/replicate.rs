@@ -36,6 +36,14 @@ impl Objects {
         if let Some(world) = game.world() {
             for (index, kind) in plan.kinds.iter().enumerate() {
                 for entity in (kind.collect)(world) {
+                    if let Some(cell) = game.map().and_then(|map| map.owner(entity)) {
+                        return Err(Fault::new(format!(
+                            "{} belongs to map cell `{cell}` and has network marker `{}`",
+                            world.label(entity),
+                            kind.marker
+                        ))
+                        .fix("keep file scenery local and spawn a separate dynamic root on the host"));
+                    }
                     let previous = self.roots.get(&entity);
                     let owner = world.get::<Owner>(entity).map_or(0, |o| o.0);
                     let id = if let Some(old) = previous.filter(|old| old.kind as usize == index) {

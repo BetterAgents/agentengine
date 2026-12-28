@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 const SAMPLE: u8 = 3;
 use agentengine_net::Arrival;
 
+mod scenery;
+
 pub(super) fn absent(id: PeerId) -> Fault {
     Fault::new(format!("no player {id} in the room")).fix("use a connected player number, starting at 1 for the host")
 }
@@ -37,6 +39,7 @@ pub(super) struct Player<G: Multiplayer> {
 
 #[derive(Default)]
 pub(super) struct Outgoing {
+    pub map: Option<u64>,
     pub reliable: Vec<Vec<u8>>,
     pub datagrams: Vec<Vec<u8>>,
 }
@@ -199,6 +202,13 @@ impl<G: Multiplayer> Authority<G> {
         if let Some(fault) = &host.session.broken {
             return Err(fault.clone());
         }
+        if host.session.state.game.map().is_some() {
+            for (&peer, player) in &self.players {
+                if player.active {
+                    scenery::anchor(&host.session.state.game, peer)?;
+                }
+            }
+        }
         self.events = std::mem::take(&mut host.session.emitted);
         for reply in self.players.get_mut(&HOST).expect("host stays").inbox.replies.drain(..) {
             self.requests.receive(&reply[1..])?;
@@ -222,6 +232,9 @@ impl<G: Multiplayer> Authority<G> {
         let view = &mut peer.projection;
         let game = &session.state.game;
         let mut out = Outgoing::default();
+        if baseline {
+            out.map = game.map().map(|map| map.files_hash());
+        }
         if peer.changed {
             let mut packet = vec![messages::GRANT];
             peer.grant.write(&mut packet)?;
@@ -322,6 +335,7 @@ pub(super) struct Client<G: Multiplayer> {
     pub replica: Replica,
     pub motion: OwnerMotion<G::Input>,
     pub vis: Presentation,
+    scenery: scenery::Scenery,
     effects: super::cue::Effects,
     pub requests: Requests,
     pub grant: u32,
@@ -339,6 +353,7 @@ impl<G: Multiplayer> Client<G> {
             replica: Replica::default(),
             motion: OwnerMotion::default(),
             vis: Presentation::default(),
+            scenery: scenery::Scenery::default(),
             effects: super::cue::Effects::default(),
             requests: Requests::default(),
             grant: id,
@@ -351,12 +366,16 @@ impl<G: Multiplayer> Client<G> {
         }
         self.replica.cuts.clear();
     }
+    pub fn check_map(&mut self, session: &Session<G>, expected: Option<u64>) -> Result {
+        self.scenery.check(session, expected)
+    }
     pub fn finish(&mut self, session: &mut Session<G>, plan: &Plan<G>, now: Tick, delay: u64) -> Result {
         self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
         session.state.game.present(self.id);
         if !plan.kinds.is_empty() {
             self.vis.show(session, plan, &self.replica, self.motion.entity(), now, delay);
         }
+        self.scenery.present(session, self.id)?;
         self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;
         session.presented(session.tick);
         Ok(())
