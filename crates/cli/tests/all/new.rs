@@ -264,6 +264,12 @@ fn a_game_in_a_repository_gives_agents_its_tools() {
     let place = Project::empty();
     place.write("README.md", "Mine.\n");
     place.write(".mcp.json", "{\"mcpServers\": {\"docs\": {\"url\": \"https://example.com\"}}}");
+    std::fs::create_dir(place.root.join(".claude")).unwrap();
+    place.write(
+        ".claude/settings.json",
+        r#"{"model":"mine","hooks":{"PostToolUse":[
+        {"matcher":"Write","hooks":[{"type":"command","command":"another","timeout":5}]}]}}"#,
+    );
     let said = place.good(&["new", ".", "--engine", "https://example.com/engine#12"]);
     says(&said, &["made ball, ", ".mcp.json, .cursor/mcp.json, .codex/config.toml", "next: agentengine run"]);
     let read = |file: &str| std::fs::read_to_string(place.root.join(file)).unwrap();
@@ -272,12 +278,47 @@ fn a_game_in_a_repository_gives_agents_its_tools() {
     assert_eq!(servers["mcpServers"]["docs"]["url"], "https://example.com");
     // By its name, because these tests have it in the PATH.
     assert_eq!(servers["mcpServers"]["agentengine"]["command"], "agentengine");
+    let files = [".codex/hooks.json", ".claude/settings.json", ".cursor/hooks.json"];
+    let hooks = files.map(read);
+    let [codex, claude, cursor] = hooks.each_ref().map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap());
+    let group = &codex["hooks"]["PostToolUse"][0];
+    assert_eq!(group["matcher"], "^apply_patch$");
+    assert_eq!(group["hooks"][0]["command"], "agentengine hook codex");
+    assert_eq!(claude["model"], "mine");
+    let groups = &claude["hooks"]["PostToolUse"];
+    assert_eq!(groups[0]["hooks"][0]["command"], "another");
+    assert_eq!(groups[0]["hooks"][0]["timeout"], 5);
+    assert_eq!(groups[1]["matcher"], "Edit|Write");
+    assert_eq!(groups[1]["hooks"][0]["command"], "agentengine hook claude");
+    assert_eq!(cursor["version"], 1);
+    assert_eq!(cursor["hooks"]["postToolUse"][0]["matcher"], "Write|Delete");
+    assert_eq!(cursor["hooks"]["postToolUse"][0]["command"], "agentengine hook cursor");
 
     // One that is gone is told, and named again.
     place.edit(".mcp.json", "\"agentengine\",", "\"/no/agentengine\",");
     says(&place.call(&["doctor"], "").1, &["BAD  mcp: .mcp.json: `/no/agentengine` is not there", "mcp --setup"]);
     says(&place.good(&["mcp", "--setup"]), &[".mcp.json, "]);
+    assert_eq!(files.map(read), hooks);
     says(&place.call(&["doctor"], "").1, &["ok   mcp: .mcp.json, .cursor/mcp.json, .codex/config.toml"]);
+}
+
+#[test]
+fn malformed_hook_files_stay_untouched() {
+    let place = Project::empty();
+    place.good(&["mcp", "--setup"]);
+    let files = [
+        (".codex/hooks.json", "not JSON"),
+        (".claude/settings.json", r#"{"hooks":{"PostToolUse":{}}}"#),
+        (".cursor/hooks.json", r#"{"version":2,"hooks":{}}"#),
+    ];
+    for (name, old) in files {
+        place.write(name, old);
+    }
+    let error = place.bad(1, &["mcp", "--setup"]);
+    for (name, old) in files {
+        assert!(error.contains(name));
+        assert_eq!(std::fs::read_to_string(place.root.join(name)).unwrap(), old);
+    }
 }
 
 #[test]

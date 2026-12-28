@@ -5,25 +5,25 @@
 ```sh
 cargo install --path crates/cli      # or: cargo install --git <address of this repository> agentengine-cli
 agentengine new comet --flat && cd comet
-agentengine run "until player/on_floor; send jump; step 20; state player; shot"
-agentengine restart "step 20; state player; shot"   # compare the last 5 s and go on from the present state
-agentengine sweep player/jump=2..4/0.25 "send jump; step 120" --measure player/on_floor,player/position
+agentengine run "until world/player/character2/on_ground; state world/player/transform2/position; shot"
+agentengine restart "step 20; shot"                 # compare the last 5 s and go on from the present state
+agentengine sweep player/player/jump=2..4/0.25 "send jump --for 15" --measure world/player/transform2/position/y
 agentengine film "send jump; step 60"               # what moves, large, as one strip of pictures
 agentengine film --last 10s --clip                  # what has just happened, whoever played, and a video of it
 agentengine trace "press space; step 30"            # why a key does nothing: menu, binding, command or rule
 agentengine test && agentengine playtest            # its tests; bots play it, and `watch` tells how one has fared
 ```
 
-`agentengine help` lists commands and steps. `help sweep` shows how to try a grid of values in private copies.
+For the smallest jump that clears a height, see `agentengine help sweep` and `--find "world/player/transform2/position/y > 5"`.
 
 ## As tools of an agent
 
-`agentengine mcp` has `play` with `sweep` and `measure`, and `test` with a [net script](../../docs/Multiplayer.md) or `net_replay`.
+`agentengine mcp` offers `play` with `sweep`, `measure`, `find` and `within`. Use `test` with a [net script](../../docs/Multiplayer.md) or `net_replay`.
 For a repeated view, MCP can send just the changes. `shot --full` or `full` in `picture` sends it whole, as on disk.
 When the client leaves, the server forgets the pictures and closes the headless games it started.
-`new` writes `.mcp.json` (Claude Code), `.cursor/mcp.json` and `.codex/config.toml` (read in a folder that Codex trusts),
-and `agentengine mcp --setup` does it elsewhere, such as at the top of a larger repository. What others have written into
-them stays. They call `agentengine` by its name, or by its path when it is not in the PATH. `doctor` tells if it is gone.
+`new` and `mcp --setup` add the server and edit hooks for Claude Code, Cursor and Codex, keeping project settings.
+Clients may need approval. `help mcp` and `help hook` name the files. `doctor` checks the server.
+`hook` waits up to a second for compiler errors from the running game's watcher. Uncertain inputs mean silence.
 
 ## Exit codes
 
@@ -67,7 +67,7 @@ A game can lack any of them. `describe` with `about: commands` should return the
 game. The ending `.template` is removed, and `{{name}}`, `{{engine}}` and others are filled in, see `src/new.rs`.
 `AGENTS.md` combines `common`, the game's map and tested recipes in at most 12,000 characters.
 Use `new NAME --multiplayer` for a working room and predicted movement, or add `--flat` for 2D.
-`kits`, `add`, `new --start` and `recipes` find their files beside the engine of the game, by `cargo metadata`.
+`kits`, `add`, `new --start` and `recipes` use `cargo metadata` for this platform to find the game's engine.
 A folder keeps what a repository has at its beginning: names with a dot, texts, a license.
 [kits](../../kits) and [docs/recipes](../../docs/recipes) have the rules, and share `src/kit.rs` and `src/recipe.rs`.
 
@@ -82,12 +82,12 @@ Apple M5 Pro, release, against `tests/ball`, whole processes from outside; start
 | build of this program from nothing; first game on a computer, from `new` to a picture | 7.7 s, 51 to 99 s |
 | the next ones, with the engine in a folder, from Git or as a submodule | 3.1 to 8.8 s |
 
-The last two are ranges, with 8 jobs beside other builds (load 8 to 38 on 18 cores). `src/kept.rs` copies what the first
-game has compiled to `~/Library/Caches/agentengine` (`%LOCALAPPDATA%`, `~/.cache`), and the next one begins with it,
-also when somebody types `cargo run`. `doctor` tells its size and place, `AGENTENGINE_CACHE` changes that. Every new
-game has the physics of both kinds, so one build fits all. After the first `run` of a new game `src/ahead.rs` builds
-what the first `check` and `test` need, with what no other build wants. Every later one ends it. `worktree` copies all
-of `target`, 16 GB in 3 s for this repository, so far as cargo judges it there as it would here: `src/worktree.rs`.
+The last two are ranges with 8 jobs beside other builds (load 8 to 38 on 18 cores). `src/kept.rs` copies builds
+to `~/Library/Caches/agentengine` (`%LOCALAPPDATA%`, `~/.cache`). `doctor` shows the size, `AGENTENGINE_CACHE` sets
+the folder. All starts use both kinds of physics so the same build fits. After a new game's first `run`, `ahead.rs`
+prepares `check` and `test`. While a game runs, `eager.rs` builds 200 ms after a source edit with spare processors.
+Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGER=off` disables building on save.
+`worktree` copies all of `target` that cargo can still use, 16 GB in 3 s for this repository. See `src/worktree.rs`.
 
 ## Limits and tests
 

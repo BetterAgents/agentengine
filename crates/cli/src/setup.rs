@@ -1,11 +1,15 @@
-//! The files in the folder of a game that tell Claude Code, Cursor and Codex to start `agentengine mcp`.
+//! The project files that tell Claude Code, Cursor and Codex to start `agentengine mcp` and `agentengine hook`.
 //!
 //! `new` writes them, so that nobody has to set up anything, and `mcp --setup` does it in an older game. What somebody
 //! else has written into them stays.
+mod hooks;
+pub use hooks::run as hook;
+
 use crate::out::Context;
 use crate::problem::{Kind, Problem, Result};
 use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The name of the server, and of the program that it is.
@@ -28,7 +32,7 @@ pub fn run(context: &mut Context) -> Result<()> {
     let value = json!({"said": done.text, "problems": done.problems.iter().map(Problem::to_value).collect::<Vec<_>>()});
     let bad = done.problems.len();
     context.answer(done.said(), &value, "");
-    if bad == 0 { Ok(()) } else { Err(Problem::no("not every client will find the server")) }
+    if bad == 0 { Ok(()) } else { Err(Problem::no("could not set up every client")) }
 }
 
 impl Done {
@@ -37,31 +41,76 @@ impl Done {
     }
 }
 
-/// Write the three files, or add the server to those that are there.
+/// A project setting may be a link into the user's own settings. Never write through one.
+fn read(folder: &Path, name: &str) -> Result<Option<String>> {
+    let file = folder.join(name);
+    if file.is_symlink() || file.parent().is_some_and(|parent| parent != folder && parent.is_symlink()) {
+        return Err(Problem::no(format!("{name} stays as it is because it uses a symbolic link"))
+            .fix("add the project settings by hand"));
+    }
+    match fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(text) if name.ends_with(".json") && text.trim().is_empty() => {
+            Err(Problem::no(format!("{name} stays as it is because it is empty"))
+                .fix("put {} in it for empty settings"))
+        }
+        Ok(text) => Ok(Some(text)),
+        Err(e) => Err(Problem::file(&file, &e)),
+    }
+}
+
+/// Publish only a complete file. A failed write, including a full disk, must leave the settings usable.
+fn update(folder: &Path, name: &str, old: Option<&str>, new: &str) -> Result<()> {
+    if Some(new) == old {
+        return Ok(());
+    }
+    let file = folder.join(name);
+    let problem = |e| Problem::file(&file, &e);
+    fs::create_dir_all(file.parent().unwrap_or(folder)).map_err(problem)?;
+    let next = file.with_extension(format!("{}.{}.tmp", std::process::id(), crate::launch::stamp()));
+    let mut staged = fs::File::create_new(&next).map_err(problem)?;
+    let done = (|| {
+        if old.is_some() {
+            let permissions = fs::metadata(&file).map_err(problem)?.permissions();
+            if permissions.readonly() {
+                return Err(Problem::no(format!("{name} is read-only")).fix("add the project settings by hand"));
+            }
+            staged.set_permissions(permissions).map_err(problem)?;
+        }
+        staged.write_all(new.as_bytes()).and_then(|()| staged.sync_all()).map_err(problem)?;
+        drop(staged);
+        if read(folder, name)?.as_deref() != old {
+            return Err(Problem::no(format!("{name} changed during setup")).fix("run `agentengine mcp --setup` again"));
+        }
+        // A new file must not replace one that another writer created meanwhile.
+        if old.is_some() { fs::rename(&next, &file) } else { fs::hard_link(&next, &file) }.map_err(problem)
+    })();
+    if done.is_err() || old.is_none() {
+        let _ = fs::remove_file(&next);
+    }
+    done
+}
+
+/// Add the server and hooks to the files that are there.
 pub fn write(folder: &Path) -> Done {
     let command = command();
     let (mut ready, mut problems) = (Vec::new(), Vec::new());
     for name in [CLAUDE, CURSOR, CODEX] {
-        let file = folder.join(name);
-        let old = match fs::read_to_string(&file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let old = match read(folder, name) {
             Ok(text) => text,
             Err(e) => {
-                problems.push(Problem::file(&file, &e));
+                problems.push(e);
                 continue;
             }
         };
-        let new = if name == CODEX { codex(&old, &command) } else { client(&old, name, &command) };
+        let old = old.as_deref();
+        let contents = old.unwrap_or_default();
+        let new = if name == CODEX { codex(contents, &command) } else { client(contents, name, &command) };
         match new {
-            Ok(new) => {
-                let folder = file.parent().unwrap_or(folder);
-                let done =
-                    if new == old { Ok(()) } else { fs::create_dir_all(folder).and_then(|()| fs::write(&file, new)) };
-                match done {
-                    Ok(()) => ready.push(name),
-                    Err(e) => problems.push(Problem::file(&file, &e)),
-                }
-            }
+            Ok(new) => match update(folder, name, old, &new) {
+                Ok(()) => ready.push(name),
+                Err(e) => problems.push(e),
+            },
             Err(why) => {
                 let lines = if name == CODEX { table(&command) } else { entry(name, &command).to_string() };
                 problems.push(
@@ -81,6 +130,7 @@ pub fn write(folder: &Path) -> Done {
             text.push(format!("`{NAME}` is not in the PATH, so they name {command}, which only this computer has"));
         }
     }
+    hooks::install(folder, &command, &mut text, &mut problems);
     Done { text, problems }
 }
 

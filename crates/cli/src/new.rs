@@ -174,7 +174,8 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
     for file in begins.into_iter().filter(|file| file.to != PAGE) {
         let mut content = fs::read(&file.from).map_err(|e| Problem::file(&file.from, &e))?;
         if file.to.ends_with(".rs") {
-            content = called(&String::from_utf8_lossy(&content), value("name"), value("title")).into_bytes();
+            let code = called(&String::from_utf8_lossy(&content), value("name"), value("title"));
+            content = if file.to == "src/main.rs" { entry(code) } else { code }.into_bytes();
         } else if file.to == "assets/menus.toml" {
             content = titled(&String::from_utf8_lossy(&content), value("title")).into_bytes();
         } else if style.is_some() && file.to == "assets/scenes/main.toml" {
@@ -510,6 +511,18 @@ fn fill(text: &str, values: &[(&str, String)]) -> String {
     values.iter().fold(text.to_owned(), |text, (key, value)| text.replace(&format!("{{{{{key}}}}}"), value))
 }
 
+/// A starting point can replace the modules of the template but use its ordinary entry point.
+/// Only when creating that game, give it the current entry point. Leave custom programs alone.
+pub const MAIN: &str = include_str!("../templates/common/src/main.rs");
+
+fn entry(code: String) -> String {
+    const SIMPLE: &str = "fn main() {\n    agentengine_game::run::<state::State>();\n}\n";
+    match (code.strip_suffix(SIMPLE), MAIN.split_once("\n\n")) {
+        (Some(modules), Some((_, main))) if modules.is_empty() || modules.ends_with('\n') => format!("{modules}{main}"),
+        _ => code,
+    }
+}
+
 /// The code of a starting point is a game with a name of its own, where the new game puts its name.
 fn called(code: &str, name: &str, title: &str) -> String {
     let line = |line: &str| {
@@ -634,6 +647,18 @@ mod tests {
             let twice = page.lines().filter(|line| line.starts_with("## One round")).count();
             assert_eq!(twice, 1, "{name}: the map says only what is special about this game");
         }
+    }
+
+    #[test]
+    fn only_a_standard_start_gets_the_current_entry_point() {
+        let modules = "mod extra;\nmod state;\n\n";
+        let simple = format!("{modules}fn main() {{\n    agentengine_game::run::<state::State>();\n}}\n");
+        let game = entry(simple.clone());
+        assert!(game.starts_with(modules));
+        assert!(game.contains("--agentengine-warm"));
+        assert_eq!(entry(game.clone()), game);
+        let custom = simple.replace("agentengine_game::", "custom();\n    agentengine_game::");
+        assert_eq!(entry(custom.clone()), custom);
     }
 
     #[test]

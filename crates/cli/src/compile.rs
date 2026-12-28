@@ -85,7 +85,7 @@ pub fn build(context: &Context, target: &[String]) -> Result<Built> {
     }
 }
 
-fn program(message: &Value) -> Option<Built> {
+pub fn program(message: &Value) -> Option<Built> {
     let kinds = message["target"]["kind"].as_array()?;
     let starts = kinds.iter().any(|kind| kind == "bin" || kind == "example");
     let exe = message["executable"].as_str().filter(|_| starts)?;
@@ -138,6 +138,24 @@ pub fn program_of(name: &str) -> PathBuf {
 /// Run cargo until it is done or the time is over. In that case it goes on alone, and the next call
 /// finds what it has built by then.
 pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
+    // Metadata waits for no build.
+    let front = args.first().filter(|what| **what != "metadata").and_then(|_| ahead::end(&context.folder));
+    if let Some(front) = &front {
+        front.finish(context, args)?;
+    }
+    // Only Cargo knows every build input. Let it recheck even a completed spare build, including
+    // files from include_str!, build scripts and environment variables read by the program.
+    let result = run(context, args, None);
+    if !result.as_ref().is_ok_and(|output| output.success)
+        && let Some(front) = &front
+    {
+        front.cancel();
+    }
+    result
+}
+
+/// A build on save has the same cargo, arguments and diagnostics, but yields to another call or edit.
+pub fn run(context: &Context, args: &[&str], spare: Option<&dyn Fn() -> bool>) -> Result<Output> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     // Not `cargo`: the first versions of this program delete such files while others still need them.
     const SAID: &str = "cargo-said";
@@ -149,10 +167,6 @@ pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
         kept.plant(&context.folder, args);
     }
     let first = kept::is_first(&context.folder, args);
-    // `metadata` waits for no build.
-    if args.first().is_some_and(|what| *what != "metadata") {
-        ahead::end(&context.folder);
-    }
     let base = format!("{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let files = ["out", "err"].map(|end| folder.join(format!("{base}-{end}.{SAID}")));
     let open = |path: &PathBuf| File::create(path).map_err(|e| Problem::file(path, &e));
@@ -170,9 +184,13 @@ pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
         command.env("RUST_TEST_THREADS", "8");
     }
     // All who build on this computer share its processors. It is no work to ask for the names of the crates.
-    let turn = form.and_then(|_| {
-        turn::take(format!("cargo {}", args.join(" ")).trim_end_matches(" --"), agentengine_turns::Kind::Short)
-    });
+    let kind = if spare.is_some() {
+        crate::process::detach(&mut command);
+        agentengine_turns::Kind::Spare
+    } else {
+        agentengine_turns::Kind::Short
+    };
+    let turn = form.and_then(|_| turn::take(format!("cargo {}", args.join(" ")).trim_end_matches(" --"), kind));
     if let Some(turn) = &turn {
         turn::equip(turn, &mut command);
     }
@@ -186,6 +204,14 @@ pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| Problem::new(Kind::Build, format!("cargo: {e}")))? {
             break status;
+        }
+        if spare.is_some_and(|current| !current() || context.left().is_zero()) {
+            // This is our own child, still unreaped, so its process number cannot have been reused.
+            crate::process::end_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            files.iter().for_each(|file| drop(fs::remove_file(file)));
+            return Err(Problem::new(Kind::Late, "superseded build"));
         }
         if let Err(problem) = context.go_on() {
             let _ = child.kill();

@@ -14,6 +14,7 @@ mod compile;
 mod critic;
 mod digest;
 mod doctor;
+mod eager;
 mod effect;
 mod engine;
 mod film;
@@ -66,7 +67,7 @@ use words::Word;
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "help",
+    "hook", "help",
 ];
 
 fn main() -> ExitCode {
@@ -74,6 +75,10 @@ fn main() -> ExitCode {
     let mut own = std::env::args_os().skip(1);
     match own.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some(calls::WORK) => return calls::work(own.next().unwrap_or_default().into()),
+        Some(eager::WORK) => {
+            eager::work(own.next().and_then(|word| word.into_string().ok()));
+            return ExitCode::SUCCESS;
+        }
         Some(effect::WORK) => return effect::work(),
         _ => {}
     }
@@ -334,6 +339,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "list" => args.end().and_then(|()| doctor::list(context)),
         "doctor" => args.end().and_then(|()| doctor::doctor(context)),
+        "hook" => setup::hook(context, &mut args),
         "quit" => {
             let all = args.flag("--all");
             args.end()?;

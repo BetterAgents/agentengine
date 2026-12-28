@@ -14,7 +14,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   restart [SCRIPT]             build again, go on from here and compare the last 5 s. --no-effect skips this
   do SCRIPT | FILE | -         steps separated by ; or lines, up to the first that fails. --sheet: all shots in one
   try SCRIPT [--diff PATH]     the same, tell what changed that matters (--all: everything), put all back
-  sweep KEY=VALUES SCRIPT      try each value from here in a copy. --measure PATH,.. for a table, shot for a sheet
+  sweep KEY=VALUES SCRIPT      try each value in a copy. --measure PATH,.. for a table, --find for a threshold
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
@@ -27,7 +27,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   wait                         blocks until a call that was not done yet has ended, and prints its answer
   list, log, quit [--all]      what runs here; what happened and was printed; end it
   turn [--long] -- COMMAND     cargo typed by hand, sharing the processors with all who build on this computer
-  worktree NAME, doctor, mcp   a git worktree with all that is built here; check this computer; server for MCP
+  worktree NAME, doctor, mcp, hook   reuse a build in git, check this computer, serve MCP, errors after an edit
 
 Steps, alone as commands or in a SCRIPT:
   step [N] [--watch PATH,..] [--every K] [--diff [PATH]]     let ticks pass (60 a second); table or changes
@@ -130,8 +130,10 @@ run [SCRIPT] [OPTIONS]
   The first build of a game compiles the engine. A call says after 12 s how far it is and ends with exit code 6.
   All of it goes on, script too, and `agentengine wait` brings the answer. So does any call that takes longer than
   its --timeout (100 s). After an edit there is nothing to wait for: the same call brings the answer.
+  While the game runs, saving source files starts a quiet build after 200 ms. AGENTENGINE_EAGER=off disables it.
+  The next matching build waits for it. Cargo checks the files again and reports any errors.
   The output of the game is in .x/log, and `log` shows its end.
-  On macOS, unchanged builds start from the same copy in .x/bin to skip another check by the system."),
+  On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks."),
     ("restart", "\
 restart [SCRIPT] [--no-effect | --effect]
   For a change in the code without losing the situation: builds, saves the state of the running game,
@@ -156,17 +158,26 @@ try SCRIPT [--diff PATH]
   too small to matter and what the engine notes for itself are named in the last line; --all shows them."),
     ("sweep", "\
 sweep KEY=VALUES [KEY=VALUES] SCRIPT [--measure PATH,..] [--jobs N] [--many]
-  agentengine sweep player/jump=2..4/0.25 \"send jump; step 120\" --measure player/on_floor,player/position
+sweep KEY=LOW..HIGH SCRIPT --find \"PATH OP VALUE\" --within X [--measure PATH,..] [--jobs N] [--many]
+  In a game from `new --flat`, with the player on the ground, compare heights after 15 ticks.
+  sweep player/player/jump=2..4/0.25 \"send jump --for 15\" --measure world/player/transform2/position/y
+  sweep player/player/jump=2..4 \"send jump --for 15\" --find \"world/player/transform2/position/y > 5\" --within 0.01
   Saves the running game once. A fresh copy of that build starts there for each value, without a window or
   the player's file. A key is a path for `set` or, when the state has no such path, for `tune PATH VALUE`.
   Give a list like wind=low,high or a range like tune.toml/speed=2..4/0.5 including 4. Two keys try every
   pair. More than 64 runs need --many. --jobs limits how many run at once.
   SCRIPT works as in `do`, also from a file or stdin (-). Each row gives the final tick and the state paths
   in --measure. An error ends that row only. The command exits with 1 if any row failed.
+  --find tests one condition as in `expect` after the script, for one numeric range. It tries five points
+  including both ends. If the answer changes once, it halves the gap between pass and fail until it is at
+  most --within X in units of the key. Give a positive X or use the range step as X. It reports the smallest
+  passing value tried. With no pass, more than one change or a failed run, it gives the table and exits 1.
+  Whole bounds and a whole X keep trials at integers if at least five fit. This search assumes a single
+  change. A narrow stretch between samples can be missed.
   Pictures come in one sheet under .x/shots. Other outputs, including saves and recordings, go away with the
   copy. Use relative names without .. and built-in steps. File-writing raw calls and `tune --save` are refused.
   Copies use their own assets and TOML files. Custom game code that writes to fixed paths can still write there.
-  Over MCP use `play` with `script`, `sweep` (a list of KEY=VALUES) and `measure` (a list of paths)."),
+  Over MCP use `play` with `script`, `sweep` (a list of KEY=VALUES), `measure` (paths), `find` and `within`."),
     ("check", "\
 check [--types | --model FILE]
   Compiles everything including tests and shows errors and warnings, parses every .toml file, then starts
@@ -272,8 +283,14 @@ mcp [--setup]
   A server for the Model Context Protocol on stdin and stdout, for the game in this folder. `new` writes the
   files with which agents start it by themselves: .mcp.json for Claude Code, .cursor/mcp.json for Cursor and
   .codex/config.toml for Codex, which reads it only in a folder that it trusts. They may ask once.
-  --setup   write these files into this folder, or add the server to those that are there. A program that has
-            moved is named again"),
+  --setup   add the server and edit hooks to this folder, keeping other settings. See `help hook`.
+            A server that has moved is named again"),
+    ("hook", "\
+hook [codex | claude | cursor]
+  After an edit, wait up to a second for the running game's build on save. Print only current compiler errors.
+  Silent on success, timeout or uncertain inputs. Always exits 0. The client name selects its JSON format.
+  `new` and `mcp --setup` add project hooks in .codex/hooks.json (or existing hooks in .codex/config.toml),
+  .claude/settings.json and .cursor/hooks.json. Clients may need approval. AGENTENGINE_EAGER=off disables it."),
     ("step", "\
 step [N] [--watch PATH,..] [--every K] [--diff [PATH]]
   Computes N ticks (one without a number) as fast as it can and holds the world after them.

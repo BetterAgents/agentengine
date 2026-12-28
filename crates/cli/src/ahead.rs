@@ -35,8 +35,15 @@ pub fn begin(folder: &Path) {
     };
 }
 
-/// Before every other build in this folder.
-pub fn end(folder: &Path) {
+/// Before a foreground command. Keep the guard until it is done, so a save cannot start a competing build.
+pub fn end(folder: &Path) -> Option<crate::eager::Foreground> {
+    let front = crate::eager::foreground(folder);
+    end_first(folder);
+    front
+}
+
+/// Before the next build, even one on save.
+pub fn end_first(folder: &Path) {
     let Some(note) = note(folder) else { return };
     let Some(pid) = fs::read_to_string(&note).ok().and_then(|text| text.trim().parse().ok()) else { return };
     end_behind(pid, &["agentengine", WORDS[1]]);
