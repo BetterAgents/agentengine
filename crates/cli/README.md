@@ -1,24 +1,24 @@
 # agentengine-cli
 
-`agentengine` makes, builds, runs, inspects and tests a game. It is made for coding agents: a whole round is
-one call, answers are short and exact, and an error says what to do about it.
+`agentengine` makes, builds, runs, inspects and tests a game. A coding agent can play a whole round in one call.
 
 ```sh
 cargo install --path crates/cli      # or: cargo install --git <address of this repository> agentengine-cli
 agentengine new comet --flat && cd comet
 agentengine run "until player/on_floor; send jump; step 20; state player; shot"
 agentengine restart "step 20; state player; shot"   # after a change of the code: the same situation again
+agentengine sweep player/jump=2..4/0.25 "send jump; step 120" --measure player/on_floor,player/position
 agentengine film "send jump; step 60"               # what moves, large, as one strip of pictures
 agentengine film --last 10s --clip                  # what has just happened, whoever played, and a video of it
 agentengine trace "press space; step 30"            # why a key does nothing: menu, binding, command or rule
 agentengine test && agentengine playtest            # its tests; bots play it, and `watch` tells how one has fared
 ```
 
-`agentengine help` is the page to read, and `help NAME` has the details. A step such as `step 60` is a command too.
+`agentengine help` lists commands and steps. `help sweep` shows how to try a grid of values in private copies.
 
 ## As tools of an agent
 
-`agentengine mcp` has nine tools. Use `test` with a [net script](../../docs/Multiplayer.md) or `net_replay` for a room.
+`agentengine mcp` has `play` with `sweep` and `measure`, and `test` with a [net script](../../docs/Multiplayer.md) or `net_replay`.
 For a repeated view, MCP can send just the changes. `shot --full` or `full` in `picture` sends it whole, as on disk.
 When the client leaves, the server forgets the pictures and closes the headless games it started.
 `new` writes `.mcp.json` (Claude Code), `.cursor/mcp.json` and `.codex/config.toml` (read in a folder that Codex trusts),

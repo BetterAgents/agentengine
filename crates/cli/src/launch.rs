@@ -264,7 +264,7 @@ impl Drop for Aside {
 /// that draws in any case.
 pub fn aside(context: &Context, built: &Built, args: &[String], script: Option<&[Step]>) -> Result<Aside> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let program = program(built)?;
+    let program = for_aside(built)?;
     let own =
         folder(&built.root, "aside")?.join(format!("{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&own).map_err(|e| Problem::file(&own, &e))?;
@@ -288,6 +288,17 @@ pub fn aside(context: &Context, built: &Built, args: &[String], script: Option<&
             Err(problem)
         }
     }
+}
+
+fn for_aside(built: &Built) -> Result<Program> {
+    // A sweep already has the program of the running game, even when its files are in another folder.
+    #[cfg(target_os = "macos")]
+    if copies::parts(&built.exe).is_some() {
+        let held = File::open(&built.exe).map_err(|e| Problem::file(&built.exe, &e))?;
+        held.try_lock_shared().map_err(|e| Problem::file(&built.exe, &e.into()))?;
+        return Ok(Program { path: built.exe.clone(), _held: Some(held) });
+    }
+    program(built)
 }
 
 /// Keep this until the game has a record on disk, or ends.
