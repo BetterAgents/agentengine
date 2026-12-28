@@ -8,7 +8,7 @@ use crate::model::Model;
 use crate::recipe::{self, Compress, ModelSettings, RecipeFile, SoundSettings, TextureSettings};
 use crate::sources::{self, Source, Stamps, hash, stamp};
 use crate::texture::Texture;
-use crate::{cube, font, gltf, levels, numbers, sound, store, text, texture};
+use crate::{Pieces, cook_pieces, cube, font, gltf, levels, numbers, sound, store, text, texture};
 use agentengine_core::{Fault, Result, jobs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +57,10 @@ struct Done {
     /// The hash of all that went into it.
     inputs: String,
     blob: String,
+    /// Turning pages on or off leaves the ordinary model blob unchanged. Remember the directory
+    /// as well, so a cook interrupted between writing the manifest and the state is noticed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pieces: Option<String>,
 }
 
 enum Recipe {
@@ -90,7 +94,7 @@ struct Made {
     inputs: String,
     /// Made just now, not taken from the last run.
     fresh: bool,
-    /// The images inside a model, if it was made just now.
+    /// The images and geometry pages of a model, if it was made just now.
     inside: Vec<(String, Entry)>,
 }
 
@@ -123,8 +127,9 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
         let inputs = job.inputs(|file| hashes.get(&*file.name).copied());
         let known = old.assets.get(&job.path).filter(|entry| {
             let done = state.done.get(&job.path);
-            done.is_some_and(|done| done.inputs == inputs && done.blob == entry.blob)
-                && store::is_intact(&blobs, &entry.blob)
+            done.is_some_and(|done| {
+                done.inputs == inputs && done.blob == entry.blob && done.pieces.as_deref() == job.directory(&old)
+            }) && store::is_intact(&blobs, &entry.blob)
                 && entry
                     .uses
                     .iter()
@@ -149,7 +154,8 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
                 } else {
                     report.unchanged += 1;
                 }
-                state.done.insert(job.path.clone(), Done { inputs, blob: entry.blob.clone() });
+                let pieces = job.directory(if fresh { &manifest } else { &old }).map(str::to_owned);
+                state.done.insert(job.path.clone(), Done { inputs, blob: entry.blob.clone(), pieces });
                 manifest.assets.insert(job.path.clone(), entry);
             }
             Err(faults) => {
@@ -224,9 +230,9 @@ fn hold_back(jobs: &[Job], made: Vec<Result<Made, Vec<Fault>>>, old: &Manifest) 
     jobs.iter().zip(made).map(check).collect()
 }
 
-/// Whether an image is inside the file of a model and has no source of its own.
-fn is_inside(image: &str, model: &str) -> bool {
-    image.strip_prefix(model).is_some_and(|rest| rest.starts_with('#'))
+/// Whether an asset belongs to a model and has no source of its own.
+fn is_inside(asset: &str, model: &str) -> bool {
+    asset.strip_prefix(model).is_some_and(|rest| rest.starts_with('#'))
 }
 
 /// All source files by asset path, and the recipe of each root that has one.
@@ -388,6 +394,13 @@ fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], faults: &mut Vec<Fault>
 }
 
 impl Job<'_> {
+    fn directory<'a>(&self, manifest: &'a Manifest) -> Option<&'a str> {
+        if !matches!(self.recipe, Recipe::Model(_)) {
+            return None;
+        }
+        manifest.assets.get(&Pieces::path(&self.path)).map(|e| e.blob.as_str())
+    }
+
     fn kind(&self) -> Kind {
         match self.recipe {
             Recipe::Texture(_) | Recipe::Sheet { .. } => Kind::Texture,
@@ -436,9 +449,8 @@ impl Job<'_> {
             if store::is_intact(blobs, &entry.blob) { Ok(()) } else { store::replace(&blobs.join(&entry.blob), &bytes) }
         };
         keep(bytes, &mut entry)?;
-        let store = |(path, bytes)| {
-            let mut entry =
-                Entry { kind: Kind::Texture, blob: String::new(), bytes: 0, uses: Vec::new(), shaders: Vec::new() };
+        let store = |(path, kind, bytes)| {
+            let mut entry = Entry { kind, blob: String::new(), bytes: 0, uses: Vec::new(), shaders: Vec::new() };
             keep(bytes, &mut entry)?;
             Ok((path, entry))
         };
@@ -446,9 +458,13 @@ impl Job<'_> {
         Ok(Made { entry, inputs, fresh: true, inside })
     }
 
-    /// The blob for the contents of the files. Notes in `entry` what it names, and puts the images inside a
-    /// model into `inside`.
-    fn cook(&self, contents: Vec<Vec<u8>>, entry: &mut Entry, inside: &mut Vec<(String, Vec<u8>)>) -> Result<Vec<u8>> {
+    /// The blob for the contents of the files, and any assets that belong to it.
+    fn cook(
+        &self,
+        contents: Vec<Vec<u8>>,
+        entry: &mut Entry,
+        inside: &mut Vec<(String, Kind, Vec<u8>)>,
+    ) -> Result<Vec<u8>> {
         let name = &self.path;
         if let Recipe::Sheet { atlas, settings } = &self.recipe {
             let load = |((file, settings), bytes): ((&&Source, _), Vec<u8>)| -> Result<(String, Texture)> {
@@ -468,15 +484,33 @@ impl Job<'_> {
                 let data: BTreeMap<&str, Vec<u8>> =
                     self.files.iter().skip(1).map(|file| &*file.name).zip(contents).collect();
                 let (mut model, images) = gltf::read(name, &first, &|path| data.get(path).cloned())?;
-                levels::make(&mut model, settings.lods);
+                if settings.pieces {
+                    let save = |info: &crate::PageInfo, bytes| {
+                        inside.push((info.path(name), Kind::PiecePage, bytes));
+                        Ok(())
+                    };
+                    if let Some(index) = cook_pieces(&model, save)? {
+                        inside.push((Pieces::path(name), Kind::Pieces, index.encode()?));
+                    }
+                }
+                if settings.halves && settings.lods != Some(false) && levels::heavy(&model) {
+                    levels::whole_levels(&mut model)?;
+                } else {
+                    levels::make(&mut model, settings.lods);
+                }
                 let made = jobs::map(&images, |(path, bytes)| {
                     let compress = if settings.compress { blocks_for(&model, path) } else { Compress::None };
                     let image = texture::embedded(bytes, compress)
                         .map_err(|fault| Fault { cause: format!("the image {path}: {}", fault.cause), ..fault })?;
-                    Ok((path.clone(), image.encode()?))
+                    Ok((path.clone(), Kind::Texture, image.encode()?))
                 });
-                inside.extend(made.into_iter().collect::<Result<Vec<_>>>()?);
                 entry.uses = model.images().into_iter().map(str::to_owned).collect();
+                if !inside.is_empty() {
+                    entry.uses.extend(inside.iter().map(|(path, _, _)| path.clone()));
+                    entry.uses.sort();
+                    entry.uses.dedup();
+                }
+                inside.extend(made.into_iter().collect::<Result<Vec<_>>>()?);
                 let shaders = model.materials.iter().filter_map(|m| m.shader.clone());
                 entry.shaders = shaders.collect::<BTreeSet<_>>().into_iter().collect();
                 model.encode()
@@ -527,6 +561,8 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("model.rs"),
         include_str!("numbers.rs"),
         include_str!("ogg.rs"),
+        include_str!("pieces.rs"),
+        include_str!("pieces/build.rs"),
         include_str!("qoa.rs"),
         include_str!("sound.rs"),
         include_str!("svg.rs"),

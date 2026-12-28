@@ -52,8 +52,8 @@ lods = false     # `true`: also for a file with fewer triangles
 compress = true  # Pictures inside it that are large in blocks. The game of `agentengine new` has it for all
 ```
 
-[Models](Models.md) covers `extras`, levels and [joining stationary geometry](Models.md#distant-scenery) with
-`far_model`. `agentengine check --model FILE` tells where a file looks, what it costs and what is wrong.
+[Models](Models.md) covers `extras`, `far_model`, [longer levels and pages](Models.md#large-models).
+`agentengine check --model FILE` tells where a file looks, what it costs and what is wrong.
 
 ## Loading
 

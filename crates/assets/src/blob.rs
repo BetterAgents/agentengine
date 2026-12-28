@@ -29,9 +29,14 @@ pub(crate) fn pack(header: &impl Serialize, mut data: Vec<u8>) -> Result<Vec<u8>
 }
 
 pub(crate) fn unpack<H: DeserializeOwned>(bytes: &[u8]) -> Result<(H, Vec<u8>)> {
+    unpack_with_limit(bytes, LIMIT)
+}
+
+/// Some formats, such as a page of geometry, have a much smaller upper bound.
+pub(crate) fn unpack_with_limit<H: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<(H, Vec<u8>)> {
     let damaged = || Fault::new("damaged cooked file").fix("cook the assets again");
     let frame = bytes.strip_prefix(MAGIC).ok_or_else(damaged)?;
-    let size = zstd::bulk::Decompressor::upper_bound(frame).filter(|n| *n <= LIMIT).ok_or_else(damaged)?;
+    let size = zstd::bulk::Decompressor::upper_bound(frame).filter(|n| *n <= limit).ok_or_else(damaged)?;
     let mut data = zstd::bulk::decompress(frame, size).map_err(|_| damaged())?;
     let (rest, length) = data.split_last_chunk::<4>().ok_or_else(damaged)?;
     let start = rest.len().checked_sub(u32::from_le_bytes(*length) as usize).ok_or_else(damaged)?;

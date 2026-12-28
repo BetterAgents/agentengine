@@ -9,7 +9,7 @@
 //! joins two of them, so every computer makes the same levels. Keep it so: no `mul_add`, no `powi`, nothing of
 //! `libm`, and no result that depends on how many threads there are.
 use crate::model::{Lod, Model, Surface};
-use agentengine_core::{Basis, Transform3D, Vec3, jobs};
+use agentengine_core::{Basis, Fault, Result, Transform3D, Vec3, jobs};
 use std::collections::HashMap;
 
 /// A file with fewer triangles than this is drawn as it is.
@@ -159,6 +159,8 @@ struct Step {
     cost: f64,
     from: u32,
     to: u32,
+    /// The faces along the edge. Independent steps remove disjoint sets of faces.
+    removed: usize,
 }
 
 /// The place next to one, and in how many faces it comes after and before it.
@@ -335,12 +337,12 @@ impl Shape {
             }
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let fits = |(_, to, shared): &&(f64, u32, u32)| {
+        let fits = |(_, to, shared): &(f64, u32, u32)| {
             // Places next to both ends are those of the faces that go, or the surface would be pinched.
             let both = self.near(rings, *to).iter().filter(|n| near.iter().any(|m| m.0 == n.0)).count();
             both as u32 == *shared && ring.iter().all(|face| self.stays_up(*face, from, *to))
         };
-        found.iter().find(fits).map(|(cost, to, _)| Step { cost: *cost, from, to: *to })
+        found.into_iter().find(fits).map(|(cost, to, shared)| Step { cost, from, to, removed: shared as usize })
     }
 
     /// The squared length by which all vertices of a place are off after a step.
@@ -368,10 +370,10 @@ impl Shape {
         lengths > 0. && dot(old, new) > 0.25 * lengths
     }
 
-    /// Shrink until every step costs more than `most`, a squared length.
-    fn shrink(&mut self, most: f64) {
+    /// Shrink until every step costs more than `most`, a squared length, or we reach `target` faces.
+    fn shrink(&mut self, most: f64, target: usize) {
         let parts: Vec<u32> = (0..self.at.len().div_ceil(PART) as u32).collect();
-        loop {
+        while self.faces.len() > target {
             let rings = Rings::new(&self.faces, &self.place, self.at.len());
             let part = |part: &u32| -> Vec<Step> {
                 let first = *part as usize * PART;
@@ -385,7 +387,7 @@ impl Shape {
             let mut busy = vec![false; self.at.len()];
             let mut into: Vec<u32> = (0..self.place.len() as u32).collect();
             let mut moved: Vec<u32> = (0..self.at.len() as u32).collect();
-            let (mut pairs, mut count) = (Vec::new(), 0);
+            let (mut pairs, mut count, mut left) = (Vec::new(), 0, self.faces.len());
             for step in steps.iter().take_while(|step| step.cost <= goal) {
                 if busy[step.from as usize] || busy[step.to as usize] {
                     continue;
@@ -400,6 +402,10 @@ impl Shape {
                 self.planes[step.to as usize].add(&planes);
                 moved[step.from as usize] = step.to;
                 count += 1;
+                left -= step.removed;
+                if left <= target {
+                    break;
+                }
             }
             for face in &mut self.faces {
                 *face = face.map(|v| into[v as usize]);
@@ -490,19 +496,19 @@ impl Shape {
     }
 
     /// The largest distance between this and the `whole` surface, both ways, as it is and with bent joints.
-    fn distance(&mut self, whole: &[[u32; 3]]) -> f64 {
-        let far = self.distance_here(whole);
+    fn distance(&mut self, whole: &[[u32; 3]], centres: bool) -> f64 {
+        let far = self.distance_here(whole, centres);
         if self.bent.is_empty() {
             return far;
         }
         std::mem::swap(&mut self.at, &mut self.bent);
-        let more = self.distance_here(whole);
+        let more = self.distance_here(whole, centres);
         std::mem::swap(&mut self.at, &mut self.bent);
         // So bent it is about as far off as an elbow at 55 degrees, as the corners between two bones shrink together.
         larger(far, more)
     }
 
-    fn distance_here(&self, whole: &[[u32; 3]]) -> f64 {
+    fn distance_here(&self, whole: &[[u32; 3]], centres: bool) -> f64 {
         let own = Rings::new(&self.faces, &self.place, self.at.len());
         let first = Rings::new(whole, &self.place, self.at.len());
         let places: Vec<u32> = (0..self.at.len() as u32).collect();
@@ -523,17 +529,69 @@ impl Shape {
         };
         let there = jobs::map(&places.chunks(PART).collect::<Vec<_>>(), there).into_iter().fold(0., larger);
         let back = jobs::map(&self.faces.chunks(PART).collect::<Vec<_>>(), back).into_iter().fold(0., larger);
-        larger(there, back).sqrt()
+        let mut worst = larger(there, back);
+        if centres {
+            // A long chain may bridge a hollow between samples on the edges. Check the interior
+            // of every triangle on both surfaces, including the shade interpolated across it.
+            let from =
+                |part: &&[[u32; 3]]| part.iter().map(|f| self.centre(*f, &self.faces, &own, true)).fold(0., larger);
+            let to = |part: &&[[u32; 3]]| part.iter().map(|f| self.centre(*f, whole, &first, false)).fold(0., larger);
+            worst = jobs::map(&whole.chunks(PART).collect::<Vec<_>>(), from).into_iter().fold(worst, larger);
+            worst = jobs::map(&self.faces.chunks(PART).collect::<Vec<_>>(), to).into_iter().fold(worst, larger);
+        }
+        worst.sqrt()
+    }
+
+    /// Measure at a face centre against the other surface. UV differences are already lengths.
+    /// As in `miss`, a shade difference counts over the area on which it can be seen.
+    fn centre(&self, face: [u32; 3], faces: &[[u32; 3]], rings: &Rings, coarse: bool) -> f64 {
+        let [a, b, c] = face.map(|v| self.point(v));
+        let p = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
+        let normal = self.normal(face);
+        let area = dot(normal, normal).sqrt() * 0.5;
+        let start = face.map(|v| {
+            let place = self.place[v as usize];
+            if coarse { self.home[place as usize] } else { place }
+        });
+        let at = |v: u32| v as usize * self.each;
+        let [a, b, c] = face.map(at);
+        self.nearest(&start, faces, rings, f64::INFINITY, |other, best| {
+            let (gap, weights) = projection(p, other.map(|v| self.point(v)));
+            if gap >= best {
+                return gap;
+            }
+            let [u, v, w] = other.map(at);
+            let values = &self.values;
+            let mut shade = 0.;
+            for k in 0..self.each {
+                let sample = (values[a + k] + values[b + k] + values[c + k]) / 3.;
+                let there = dot(weights, [values[u + k], values[v + k], values[w + k]]);
+                let delta = sample - there;
+                shade += delta * delta * if k < self.slides { 1. } else { area };
+            }
+            larger(gap, shade)
+        })
     }
 
     /// The squared distance from a point to a surface, or a bit more: walk from face to face while it gets nearer.
     fn walk(&self, point: P, start: &[u32], faces: &[[u32; 3]], rings: &Rings) -> f64 {
         let direct = sub(point, self.at[start[0] as usize]);
-        let (mut best, mut at) = (dot(direct, direct), None);
+        self.nearest(start, faces, rings, dot(direct, direct), |face, _| to_face(point, face.map(|v| self.point(v))))
+    }
+
+    fn nearest(
+        &self,
+        start: &[u32],
+        faces: &[[u32; 3]],
+        rings: &Rings,
+        mut best: f64,
+        measure: impl Fn([u32; 3], f64) -> f64,
+    ) -> f64 {
+        let mut at = None;
         let look = |places: &[u32], best: &mut f64, at: &mut Option<u32>| {
             let mut nearer = false;
             for face in places.iter().flat_map(|place| rings.of(*place)) {
-                let far = to_face(point, faces[*face as usize].map(|v| self.point(v)));
+                let far = measure(faces[*face as usize], *best);
                 if far < *best {
                     (*best, *at, nearer) = (far, Some(*face), true);
                 }
@@ -550,45 +608,55 @@ impl Shape {
 }
 
 /// The squared distance from a point to a triangle, by the region that the point lies in.
-fn to_face(p: P, [a, b, c]: [P; 3]) -> f64 {
+fn to_face(p: P, face: [P; 3]) -> f64 {
+    projection(p, face).0
+}
+
+/// Squared distance and barycentric coordinates of the nearest point.
+fn projection(p: P, [a, b, c]: [P; 3]) -> (f64, P) {
     let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
     let square = |d: P| dot(d, d);
     let along = |from: P, edge: P, by: f64| square(sub(sub(p, from), times(edge, by)));
     let (d1, d2) = (dot(ab, ap), dot(ac, ap));
     if d1 <= 0. && d2 <= 0. {
-        return square(ap);
+        return (square(ap), [1., 0., 0.]);
     }
     let bp = sub(p, b);
     let (d3, d4) = (dot(ab, bp), dot(ac, bp));
     if d3 >= 0. && d4 <= d3 {
-        return square(bp);
+        return (square(bp), [0., 1., 0.]);
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0. && d1 >= 0. && d3 <= 0. {
-        return if d1 > d3 { along(a, ab, d1 / (d1 - d3)) } else { square(ap) };
+        let t = if d1 > d3 { d1 / (d1 - d3) } else { 0. };
+        return (along(a, ab, t), [1. - t, t, 0.]);
     }
     let cp = sub(p, c);
     let (d5, d6) = (dot(ab, cp), dot(ac, cp));
     if d6 >= 0. && d5 <= d6 {
-        return square(cp);
+        return (square(cp), [0., 0., 1.]);
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0. && d2 >= 0. && d6 <= 0. {
-        return if d2 > d6 { along(a, ac, d2 / (d2 - d6)) } else { square(ap) };
+        let t = if d2 > d6 { d2 / (d2 - d6) } else { 0. };
+        return (along(a, ac, t), [1. - t, 0., t]);
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0. && d4 - d3 >= 0. && d5 - d6 >= 0. {
         let whole = (d4 - d3) + (d5 - d6);
-        return if whole > 0. { along(b, sub(c, b), (d4 - d3) / whole) } else { square(bp) };
+        let t = if whole > 0. { (d4 - d3) / whole } else { 0. };
+        return (along(b, sub(c, b), t), [0., 1. - t, t]);
     }
     let whole = va + vb + vc;
-    if whole > 0. { square(sub(sub(ap, times(ab, vb / whole)), times(ac, vc / whole))) } else { larger(0., square(ap)) }
+    if whole > 0. {
+        let (u, v) = (vb / whole, vc / whole);
+        (square(sub(sub(ap, times(ab, u)), times(ac, v))), [1. - u - v, u, v])
+    } else {
+        (larger(0., square(ap)), [1., 0., 0.])
+    }
 }
 
-/// How many surfaces have an own border at a point.
-type Shared = HashMap<[u32; 3], u32>;
-
-fn key(point: [f32; 3]) -> [u32; 3] {
+pub(crate) fn key(point: [f32; 3]) -> [u32; 3] {
     // The two zeros are one place.
     point.map(|n| if n == 0. { 0 } else { n.to_bits() })
 }
@@ -797,7 +865,7 @@ fn levels(shape: &mut Shape, size: f64, max_edge: Option<f32>) -> Vec<(f32, Vec<
     let mut found: Vec<(f32, Vec<u32>)> = Vec::new();
     let mut before = whole.len();
     for step in steps {
-        shape.shrink(step * step);
+        shape.shrink(step * step, 0);
         shape.sweep(step, &mut spare);
         let count = shape.faces.len();
         if count == 0 || shape.area() < THIN * area {
@@ -806,7 +874,7 @@ fn levels(shape: &mut Shape, size: f64, max_edge: Option<f32>) -> Vec<(f32, Vec<
         if count as f64 > GAIN * before as f64 {
             continue;
         }
-        let far = larger(shape.distance(&whole), shape.worst.sqrt());
+        let far = larger(shape.distance(&whole, false), shape.worst.sqrt());
         // Not less than the one before, and never nothing: near it is the file that counts.
         let far = larger(far, step * 0.1) * size;
         let edge = larger(far, found.last().map_or(0., |level| f64::from(level.0) * 1.01)) as f32;
@@ -824,6 +892,61 @@ fn levels(shape: &mut Shape, size: f64, max_edge: Option<f32>) -> Vec<(f32, Vec<
     found
 }
 
+/// With a triangle target instead of a distance budget, keep the same tests on every step.
+/// If no safe step remains, end the chain. Never thin out the surface just to reach the next count.
+fn halves(shape: &mut Shape, size: f64) -> Vec<(f32, Vec<u32>)> {
+    let mut found = Vec::new();
+    shape.keep_seams = true;
+    shape.weigh();
+    let whole = shape.faces.clone();
+    let area = shape.area();
+    let mut edge = f32::EPSILON * size as f32;
+    while shape.faces.len() > 1 && area > 0. {
+        let target = shape.faces.len().div_ceil(2);
+        shape.shrink(f64::MAX, target);
+        if shape.faces.is_empty() || shape.faces.len() > target || shape.area() < THIN * area {
+            break;
+        }
+        let measured = larger(shape.distance(&whole, true), shape.worst.sqrt()) * size;
+        // Round outwards even when two consecutive versions of a flat surface have the same error.
+        edge = edge.max(measured as f32).next_up();
+        if !measured.is_finite() || !edge.is_finite() {
+            break;
+        }
+        let corners = shape.faces.iter().flatten().map(|v| shape.source[*v as usize]).collect();
+        found.push((edge, corners));
+    }
+    found
+}
+
+/// A small rigid surface with local corners. Lock its outline and every place another piece uses,
+/// even where a split normal or a material change has given that place a different vertex.
+pub(crate) fn piece(
+    model: &Model,
+    surface: &Surface,
+    shared: impl Fn([u32; 3]) -> bool,
+) -> Option<Vec<(f32, Vec<u32>)>> {
+    let welded = weld(model, 0, 0, surface);
+    let mut fixed = borders(&welded);
+    // The same test for loose geometry as in `reason`. A small trim of another material may
+    // have nothing but open edges, so keep such trims at their original resolution.
+    if surface.indices / 3 < WORTH[0] {
+        return Some(Vec::new());
+    }
+    if loose(&fixed) {
+        return None;
+    }
+    for (fixed, p) in fixed.iter_mut().zip(&welded.points) {
+        *fixed |= shared(key(*p));
+    }
+    let (mut shape, size) = shape(model, 0, 0, surface, &welded, fixed);
+    Some(halves(&mut shape, size))
+}
+
+fn loose(open: &[bool]) -> bool {
+    open.iter().filter(|open| **open).count() * 2 > open.len()
+}
+
 /// Why a large surface has no levels.
 fn reason(welded: &Welded, open: &[bool]) -> &'static str {
     let mut corners = vec![0; welded.points.len()];
@@ -831,7 +954,7 @@ fn reason(welded: &Welded, open: &[bool]) -> &'static str {
     let split = corners.iter().filter(|count| **count > 2).count();
     if split * 2 > corners.len() {
         "most of its faces have corners of their own, as without smooth normals"
-    } else if open.iter().filter(|open| **open).count() * 2 > open.len() {
+    } else if loose(open) {
         "it is made of loose pieces, as leaves are"
     } else {
         "with fewer triangles it would look different"
@@ -841,15 +964,41 @@ fn reason(welded: &Welded, open: &[bool]) -> &'static str {
 /// Give the surfaces of a heavy model up to three coarser levels. With `asked` it does so for any model, or for none.
 /// A file that brings levels keeps them and gets no others.
 pub(crate) fn make(model: &mut Model, asked: Option<bool>) {
-    let surfaces = || model.meshes.iter().flat_map(|mesh| &mesh.surfaces);
-    let heavy = surfaces().map(|surface| surface.indices / 3).fold(0, u32::saturating_add) >= LIMIT;
-    if !asked.unwrap_or(heavy) || surfaces().any(|surface| !surface.lods.is_empty()) {
+    if !asked.unwrap_or_else(|| heavy(model)) || authored(model) {
         return;
     }
     let worth = WORTH[usize::from(asked == Some(true))];
+    append(model, versions(model, worth, Goal::Standard));
+}
+
+pub(crate) fn heavy(model: &Model) -> bool {
+    let surfaces = model.meshes.iter().flat_map(|mesh| &mesh.surfaces);
+    surfaces.map(|surface| surface.indices / 3).fold(0, u32::saturating_add) >= LIMIT
+}
+
+pub(crate) fn authored(model: &Model) -> bool {
+    model.meshes.iter().flat_map(|mesh| &mesh.surfaces).any(|surface| !surface.lods.is_empty())
+}
+
+/// Give a heavy model whole-surface versions by halves, for viewing it from outside. Call this on the
+/// original model from [`crate::read_gltf`]. A model that already has levels keeps them unchanged.
+pub fn whole_levels(model: &mut Model) -> Result<()> {
+    model.check_geometry()?;
+    if heavy(model) && !authored(model) {
+        let made = versions(model, WORTH[0], Goal::Halves);
+        let extra: usize = made.iter().flat_map(|v| &v.levels).map(|(_, corners)| corners.len()).sum();
+        if extra > (u32::MAX - model.indices) as usize {
+            return Err(Fault::new("too many corners for whole-model levels").fix("split the model into smaller files"));
+        }
+        append(model, made);
+    }
+    Ok(())
+}
+
+fn append(model: &mut Model, versions: Vec<Versions>) {
     let start = model.indices;
     let mut corners = Vec::new();
-    for made in versions(model, worth, None) {
+    for made in versions {
         let mesh = &mut model.meshes[made.mesh as usize];
         let surface = &mut mesh.surfaces[made.index];
         if let Some(reason) = made.reason {
@@ -867,7 +1016,7 @@ pub(crate) fn make(model: &mut Model, asked: Option<bool>) {
 /// A joined model has a single mesh and keeps just one version of each surface.
 pub(crate) fn far(model: &Model, max_edge: f32) -> Vec<Option<(f32, Vec<u32>)>> {
     let mut chosen = vec![None; model.meshes[0].surfaces.len()];
-    for mut made in versions(model, WORTH[1], Some(max_edge)) {
+    for mut made in versions(model, WORTH[1], Goal::Far(max_edge)) {
         chosen[made.index] = made.levels.pop();
     }
     chosen
@@ -880,7 +1029,14 @@ struct Versions {
     reason: Option<&'static str>,
 }
 
-fn versions(model: &Model, worth: u32, max_edge: Option<f32>) -> Vec<Versions> {
+#[derive(Clone, Copy)]
+enum Goal {
+    Standard,
+    Halves,
+    Far(f32),
+}
+
+fn versions(model: &Model, worth: u32, goal: Goal) -> Vec<Versions> {
     let mut list: Vec<(u32, usize)> = Vec::new();
     for (m, mesh) in model.meshes.iter().enumerate() {
         let worthy = mesh.surfaces.iter().enumerate().filter(|(_, surface)| surface.indices / 3 >= worth);
@@ -893,24 +1049,36 @@ fn versions(model: &Model, worth: u32, max_edge: Option<f32>) -> Vec<Versions> {
         (welded, open)
     });
     // Where two surfaces meet, both keep the edge, since each picks its level alone.
-    let mut shared = Shared::new();
-    for (welded, open) in &welded {
-        let edge = welded.points.iter().zip(open).filter(|(_, open)| **open);
-        edge.for_each(|(point, _)| *shared.entry(key(*point)).or_default() += 1);
+    // The original cooker compares open borders across the file. Longer chains lock all shared
+    // places, even on non-manifold seams, but only within the same local coordinate system.
+    let long = matches!(goal, Goal::Halves);
+    let location = |m: u32, p| (if long { m } else { 0 }, key(p));
+    let mut shared = HashMap::new();
+    for ((m, _), (welded, open)) in list.iter().zip(&welded) {
+        if long && model.meshes[*m as usize].surfaces.len() == 1 {
+            continue;
+        }
+        let edge = welded.points.iter().zip(open).filter(|(_, open)| long || **open);
+        edge.for_each(|(point, _)| *shared.entry(location(*m, *point)).or_insert(0u32) += 1);
     }
-    let small = model.meshes.iter().flat_map(|mesh| &mesh.surfaces).filter(|surface| surface.indices / 3 < worth);
-    for surface in small {
-        let points = model.points(surface);
-        points.iter().for_each(|p| *shared.entry(key([p.x, p.y, p.z])).or_default() += 1);
+    for (m, mesh) in model.meshes.iter().enumerate() {
+        for surface in mesh.surfaces.iter().filter(|s| s.indices / 3 < worth) {
+            let points = model.points(surface);
+            points.iter().for_each(|p| *shared.entry(location(m as u32, (*p).into())).or_default() += 1);
+        }
     }
     let work: Vec<_> = list.iter().zip(&welded).collect();
     jobs::map(&work, |(id, (welded, open))| {
-        let meets = |p: &[f32; 3]| shared.get(&key(*p)).is_some_and(|count| *count > 1);
-        let fixed = welded.points.iter().zip(open).map(|(p, open)| *open && meets(p)).collect();
+        let meets = |p: &[f32; 3]| shared.get(&location(id.0, *p)).is_some_and(|count| *count > 1);
+        let fixed = welded.points.iter().zip(open).map(|(p, open)| (long || *open) && meets(p)).collect();
         let surface = of(**id);
         let (mut shape, size) = shape(model, id.0, id.1, surface, welded, fixed);
-        let levels = levels(&mut shape, size, max_edge);
-        let why = max_edge.is_none() && levels.is_empty() && surface.indices / 3 >= NOTED;
+        let levels = match goal {
+            Goal::Standard => levels(&mut shape, size, None),
+            Goal::Far(limit) => levels(&mut shape, size, Some(limit)),
+            Goal::Halves => halves(&mut shape, size),
+        };
+        let why = !matches!(goal, Goal::Far(_)) && levels.is_empty() && surface.indices / 3 >= NOTED;
         Versions { mesh: id.0, index: id.1, levels, reason: why.then(|| reason(welded, open)) }
     })
 }
@@ -1233,6 +1401,31 @@ mod tests {
         assert_eq!((made.positions(), made.attributes()), (heavy.positions(), heavy.attributes()));
         assert!(made.index_data().starts_with(heavy.index_data()));
         assert_eq!(after(&made, Some(true)), made);
+    }
+
+    #[test]
+    fn whole_levels_continue_past_three_without_changing_the_fine_model() {
+        let mut model = file(&[ball(29)]);
+        let original = model.clone();
+        whole_levels(&mut model).unwrap();
+        let surface = &surfaces(&model)[0];
+        assert!(surface.lods.len() > 3, "{:?}", surface.lods);
+        let (mut before, mut edge) = (surface.indices / 3, 0.);
+        for lod in &surface.lods {
+            let count = lod.indices / 3;
+            assert!(count.abs_diff(before.div_ceil(2)) <= 1);
+            assert!(lod.edge > edge && lod.edge.is_finite());
+            (before, edge) = (count, lod.edge);
+        }
+        assert_eq!(model.positions(), original.positions());
+        assert!(model.index_data().starts_with(original.index_data()));
+        let once = model.clone();
+        whole_levels(&mut model).unwrap();
+        assert_eq!(once, model);
+        let mut small = file(&[ball(3)]);
+        let before = small.clone();
+        whole_levels(&mut small).unwrap();
+        assert_eq!(small, before);
     }
 
     #[test]

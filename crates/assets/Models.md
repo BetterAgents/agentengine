@@ -2,8 +2,8 @@
 
 - What has no place in the engine is a plain sentence in `Model::notes`. A fault is only what would make the picture
   wrong: a damaged file, compressed vertices, an extension the file requires.
-- Vertices keep their 4 strongest joints. Surfaces without normals become flat, as glTF demands. Tangents
-  that are missing are computed by `Model::tangents_of`, not while cooking.
+- Vertices keep their 4 strongest joints. Surfaces without normals become flat, as glTF demands.
+  `Model::tangents_of` computes missing tangents when needed.
 - Colours of materials and vertices are sRGB numbers here. Vertex colours stored as bytes are taken as they
   are, others are converted from linear. Every texture repeats, whatever its sampler says.
 - `extras` add what glTF lacks: `id` and `visible` of a node, `lods` of a surface, `shader`, `color`, `glow`
@@ -43,6 +43,41 @@ the cooker does not.
 **The same bytes everywhere.** `src/levels.rs` uses only `+ - * /`, square roots and comparisons, which IEEE 754 defines
 to the last bit, no `mul_add`, nothing of `libm`, and nothing that depends on the number of threads. Tests hold the
 hashes. They are equal on ARM and, in an emulated processor, for x86-64. A real Windows computer has not run them yet.
+
+## Large models
+
+Two independent options in a `[[model]]` rule apply from 10,000 triangles on. Both are off by default.
+Models that supply their own levels keep them and get neither addition.
+
+- `halves = true` gives a model seen from outside a longer chain of whole-surface levels. Each has about
+  half the triangles of the one before it. The chain ends where a safe reduction is no longer possible.
+  `lods = false` still disables whole-surface levels. In code use `whole_levels(&mut model)` on the original
+  model from `read_gltf`. Consumers must support more than four levels including the original.
+- `pieces = true` declares stationary, solid geometry that can fill the view. It adds a directory and pages
+  alongside the ordinary model. Leave it off for moving objects, foliage and terrain. The cooker skips the
+  entire file for animation, skinning, morphs, custom shaders, lenses, transparency, cutouts, two-sided
+  materials or large patches of loose geometry. In code call `cook_pieces` before `whole_levels`.
+
+The cooker groups triangles by mesh and material, then cuts along the longest span of triangle centres
+until each piece has about 2,000 triangles. All levels keep the outline and every position used by another
+piece, even across materials and split vertices. Both options use the same simplifier and measured errors
+as above. They also sample geometry and interpolated shading at face centres in both directions.
+If a piece cannot shrink it keeps its original triangles.
+
+```rust
+let directory = assets.get::<Pieces>(&Pieces::path(path))?;
+let held: Vec<_> = directory.pages.iter()
+    .filter(|info| needed(info.mesh, info.bounds))
+    .map(|info| assets.load::<PiecePage>(&info.path(path)))
+    .collect();
+```
+
+The directory keeps the node transforms, mesh names and boxes, materials, finishes and lights without
+the geometry. Each page has one mesh and material and up to four pieces. Boxes and errors are in mesh
+space. `piece.levels[0]` has error zero. All ranges count from the start of `page.streams.index_data()`
+in indices, with `u16` corners that address the page's vertex streams directly. There is no surface per
+piece. For normal maps the cooker fills missing tangents from the uncut surface, so they agree across
+page boundaries. Pages have their own content addresses and can be dropped independently of their neighbours.
 
 ## Distant scenery
 
