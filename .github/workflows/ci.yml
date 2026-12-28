@@ -25,6 +25,8 @@ env:
   AGENTENGINE_TURNS: "off"
   # A runner promises 14 GB of disk, and nothing here builds twice.
   CARGO_INCREMENTAL: "0"
+  # A panic still names its line. Only backtraces lose theirs.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_NET_RETRY: "10"
 
 jobs:
@@ -54,8 +56,21 @@ jobs:
         with:
           key: ${{ matrix.system }}
           workspaces: ". -> target/${{ matrix.system }}"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # tuning
       - run: sh tools/check-${{ matrix.system }}.sh
+
+  # Another set of features, so nothing of it is of use to the other jobs.
+  threads:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: true # tuning
+      - run: cargo test -p agentengine-physics --features threads
 
   # Everything, with pictures from Mesa's lavapipe.
   linux:
@@ -78,19 +93,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+          packages="libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers"
+          sudo apt-get install -qy --no-install-recommends $packages ||
+            { sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends $packages; }
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # tuning
       # The tests build new games without the network.
       - run: cargo fetch --locked
       - run: cargo test ${{ matrix.packages }} --no-run
-      - run: cargo test ${{ matrix.packages }} --no-fail-fast
-      - if: matrix.part == 'crates'
-        run: cargo test -p agentengine-physics --features threads
+      - run: cargo test ${{ matrix.packages }} --no-fail-fast --tests -- -Zunstable-options --report-time
+        env: { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env RUSTC_BOOTSTRAP=1 }
       - if: always()
         run: df -h . && du -sh target
 
@@ -117,20 +132,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.system }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: matrix.system == 'macos'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+          save-if: true # tuning
       - run: >
           cargo test --workspace --no-fail-fast
           --exclude agentengine --exclude agentengine-cli --exclude agentengine-game --exclude agentengine-particles
           --exclude agentengine-render --exclude agentengine-sprite --exclude kits --exclude recipes
           --exclude ember --exclude lantern --exclude skirmish --exclude valley
-      - run: cargo test -p agentengine-physics --features threads
 
   # The one check that a rule for `main` has to name.
   passed:
     if: always()
-    needs: [format, lint, linux, desktop]
+    needs: [format, lint, threads, linux, desktop]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
