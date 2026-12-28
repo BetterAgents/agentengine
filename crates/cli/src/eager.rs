@@ -90,6 +90,9 @@ fn running(root: &Path, verify: bool) -> Option<Record> {
     }
     let preferred = note["pid"].as_u64()?;
     let mut entries = agentengine_remote::entries(root);
+    // With --beside, a killed game can leave the preferred record behind. The watcher and its
+    // worker must agree on which surviving game's build arguments to use.
+    let verify = verify || entries.len() > 1;
     entries.sort_by_key(|entry| (u64::from(entry.pid) == preferred, entry.started));
     entries
         .into_iter()
@@ -366,27 +369,47 @@ fn reported(folder: &Path) -> Option<Problem> {
 mod tests {
     use super::*;
 
+    fn register(root: &Path, game: &Record) {
+        game.write(root).unwrap();
+        write(
+            &root.join(format!(".x/run/{}.json", game.pid)),
+            &json!({"pid":game.pid, "name":"test", "port":1, "token":"", "started":0, "build":""}),
+        )
+        .unwrap();
+    }
+
+    fn running_game(root: &Path) -> Record {
+        for path in [FOLDER, ".x/run", ".x/tool", "src"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        let live = Record {
+            pid: std::process::id(),
+            exe: std::env::current_exe().unwrap(),
+            log: root.join(".x/log/test.log"),
+            ..Record::default()
+        };
+        register(root, &live);
+        live
+    }
+
+    #[test]
+    fn a_dead_preferred_game_does_not_hide_the_build_of_a_game_beside_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let live = running_game(root);
+        let old = Record { pid: live.pid + 1, exe: root.join("gone"), build: vec!["--release".into()], ..live.clone() };
+        register(root, &old);
+        write(&root.join(FOLDER).join("game"), &json!({"pid":old.pid, "settings":sources::environment()})).unwrap();
+        assert_eq!(running(root, true).unwrap(), live);
+        assert_eq!(running(root, false).unwrap(), live);
+    }
+
     #[test]
     fn an_edit_or_a_dead_watcher_puts_the_error_out_of_date_immediately() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
         let dir = root.join(FOLDER);
-        for path in [".x/eager", ".x/run", ".x/tool", "src"] {
-            fs::create_dir_all(root.join(path)).unwrap();
-        }
-        let pid = std::process::id();
-        let record = Record {
-            pid,
-            exe: std::env::current_exe().unwrap(),
-            log: root.join(".x/log/test.log"),
-            ..Record::default()
-        };
-        record.write(root).unwrap();
-        write(
-            &root.join(".x/run/test.json"),
-            &json!({"pid":pid, "name":"test", "port":1, "token":"", "started":0, "build":""}),
-        )
-        .unwrap();
+        let pid = running_game(root).pid;
         let nested = root.join("nested");
         fs::create_dir(&nested).unwrap();
         fs::write(nested.join("Cargo.toml"), "").unwrap();
