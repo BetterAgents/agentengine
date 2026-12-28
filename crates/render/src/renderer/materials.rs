@@ -1302,106 +1302,11 @@ impl Draft {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Textures {
-    pub(super) views: Vec<TextureView>,
-    images: Vec<(Image, TextureViewDimension)>,
-    warming: std::collections::VecDeque<Chain>,
-}
-// A chain becomes visible only when all its rows are initialized. A view
-// that gets here early finishes the outstanding rows before its first draw.
-struct Chain {
-    image: Image,
-    texture: Option<Texture>,
-    level: u32,
-    row: u32,
-    offset: usize,
-}
-impl Chain {
-    fn write(&mut self, gpu: &Gpu, bytes: &mut usize) -> Result<bool> {
-        let Image::Mipmapped(p, levels) = &self.image else { unreachable!() };
-        let [w, h, _] = p.size;
-        let texture = self.texture.get_or_insert_with(|| {
-            gpu.device.create_texture(&TextureDescriptor {
-                label: Some("streamed material"),
-                size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: *levels,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: format_of(p.format),
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        });
-        while self.level < *levels {
-            let width = (w >> self.level).max(1);
-            let height = (h >> self.level).max(1);
-            let pitch = width as usize * p.format.bytes();
-            let count = (*bytes / pitch).min((height - self.row) as usize);
-            if count == 0 {
-                break;
-            }
-            let end = self.offset + count * pitch;
-            gpu.queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture,
-                    mip_level: self.level,
-                    origin: Origin3d { x: 0, y: self.row, z: 0 },
-                    aspect: TextureAspect::All,
-                },
-                &p.bytes[self.offset..end],
-                TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch as u32), rows_per_image: None },
-                Extent3d { width, height: count as u32, depth_or_array_layers: 1 },
-            );
-            *bytes -= count * pitch;
-            self.offset = end;
-            self.row += count as u32;
-            if self.row == height {
-                self.row = 0;
-                self.level += 1;
-            }
-        }
-        gpu.check()?;
-        Ok(self.level == *levels)
-    }
-}
-impl Textures {
-    pub(super) fn warm(&mut self, image: &Image) {
-        if matches!(image,Image::Mipmapped(p,_) if p.kind==TextureKind::D2 && p.format.block() == 1)
-            && !self.images.iter().any(|(i, _)| i.same(image))
-            && !self.warming.iter().any(|chain| chain.image.same(image))
-        {
-            self.warming.push_back(Chain { image: image.clone(), texture: None, level: 0, row: 0, offset: 0 });
-        }
-    }
-    pub(super) fn advance(&mut self, gpu: &Gpu, mut bytes: usize) -> Result<()> {
-        if let Some(chain) = self.warming.front_mut()
-            && chain.write(gpu, &mut bytes)?
-        {
-            let chain = self.warming.pop_front().unwrap();
-            self.views.push(chain.texture.unwrap().create_view(&Default::default()));
-            self.images.push((chain.image, TextureViewDimension::D2));
-        }
-        Ok(())
-    }
-    pub(super) fn bind(&mut self, gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<usize> {
-        if let Some(i) = self.images.iter().position(|(image, d)| image.same(t) && *d == view) {
-            return Ok(i);
-        }
-        if view == TextureViewDimension::D2
-            && let Some(i) = self.warming.iter().position(|c| c.image.same(t))
-        {
-            self.warming.swap(0, i);
-            self.advance(gpu, usize::MAX)?;
-            return Ok(self.views.len() - 1);
-        }
-        let v = upload(gpu, t, view)?;
-        let i = self.views.len();
-        self.views.push(v);
-        self.images.push((t.clone(), view));
-        Ok(i)
-    }
+mod uploads;
+pub(super) use uploads::Textures;
+
+fn needs_decode(gpu: &Gpu, format: Format) -> bool {
+    format.block() > 1 && !gpu.features.contains(Features::TEXTURE_COMPRESSION_BC)
 }
 fn format_of(format: Format) -> TextureFormat {
     match format {
@@ -1483,7 +1388,10 @@ fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureVie
             if expected != view {
                 return Err(Fault::new("Incompatible texture dimension"));
             }
-            if p.format.block() > 1 && !gpu.features.contains(Features::TEXTURE_COMPRESSION_BC) {
+            if p.kind == TextureKind::D2 {
+                Textures::bytes(gpu, t)?;
+            }
+            if needs_decode(gpu, p.format) {
                 plain = unblocked(p, levels)?;
                 (p.size, TextureFormat::Rgba8Unorm, plain.as_slice())
             } else {
@@ -1876,22 +1784,6 @@ impl Programs {
             old.early.extend(next.early);
         } else {
             self.loaded.insert(key, next);
-        }
-    }
-}
-impl Textures {
-    pub(super) fn collect(&mut self) {
-        use std::sync::Arc;
-        for i in (0..self.images.len()).rev() {
-            let unused = match &self.images[i].0 {
-                Image::White | Image::Black => false,
-                Image::Image(p) | Image::Mipmapped(p, _) => Arc::strong_count(p) == 1,
-                Image::Target(p) => Arc::strong_count(p) == 1,
-            };
-            if unused {
-                self.images.swap_remove(i);
-                self.views.swap_remove(i);
-            }
         }
     }
 }
