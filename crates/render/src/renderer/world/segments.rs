@@ -266,7 +266,7 @@ impl Selection {
             let camera = &mut data[i];
             camera.eye = frames[i].camera;
             camera.errors = match detail {
-                PieceDetail::Shaded => [1., 1., 0., 0.],
+                PieceDetail::Shaded => [1., 0.5, 0., 0.],
                 PieceDetail::Pixel => [1., 0., 0., 0.],
                 PieceDetail::HalfPixel => [2., 0., 0., 0.],
                 PieceDetail::Original => [0.; 4],

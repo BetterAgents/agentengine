@@ -206,7 +206,7 @@ pub enum Smoothing {
 /// Whole models keep their own rules.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PieceDetail {
-    /// Keep both the local error and the combined change of normals below one pixel.
+    /// Limit local error to one pixel and combined normal error to two pixels.
     #[default]
     Shaded,
     /// Allow up to one pixel of local error without the combined normal check.

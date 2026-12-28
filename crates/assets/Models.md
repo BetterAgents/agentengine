@@ -70,7 +70,8 @@ It takes the square root of the larger sum over the two directions, in mesh unit
 in `piece.normal_errors` keeps a coarser level from hiding an earlier loss. The first error is zero.
 
 Set `Settings::piece_detail` in a game or `Quality::piece_detail` in the renderer. The default,
-`PieceDetail::Shaded`, limits both the local error and the combined normal error to one projected pixel.
+`PieceDetail::Shaded`, limits local error to one projected pixel and the combined normal error to
+two. See the [comparison of detail settings](../../docs/benchmarks/2026-12-28-model-shading.md).
 `Pixel` and `HalfPixel` use just the local error with the indicated limit. `Original` keeps full detail.
 These limits describe the surface. Lighting can still amplify a small change in a normal.
 

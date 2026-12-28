@@ -8,6 +8,10 @@ of 235 MB more mesh memory than the default. The uneven surface went from
 9.63 to 6.66 ms and used 2 MB less. The default reproduced the full-detail
 images exactly. Pieces introduced more visible error on the uneven surface.
 
+The piece runs below used one pixel of local error (`--piece-detail pixel`). That
+made the small bumps on the uneven surface look flat. The [shading comparison](2026-12-28-model-shading.md)
+measures the stricter default and the difference during a slow approach.
+
 ## What was measured
 
 The two models are from the [town walk](2026-12-28-world-walks.md). Each run
@@ -111,8 +115,8 @@ Run each combination of `hall` or `scan` and `full`, `default`, `halves` or
 
 ```sh
 cargo build --release -p agentengine-game --example world_walk
-target/release/examples/world_walk town --map --focus hall --hall pieces
-target/release/examples/world_walk town --map --focus scan --scan pieces
+target/release/examples/world_walk town --map --focus hall --hall pieces --piece-detail pixel
+target/release/examples/world_walk town --map --focus scan --scan pieces --piece-detail pixel
 ```
 
 Add `--pictures FOLDER` to save images in a separate run. Use a different

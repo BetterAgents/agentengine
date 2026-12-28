@@ -207,20 +207,23 @@ fn a_change_of_normals_can_keep_detail_on_just_one_piece() -> Result<()> {
     let table = initialized(&gpu, "draws", bytemuck::bytes_of(&draw), BufferUsages::STORAGE)?;
     let mut builder = Builder::default();
     let smooth = piece([0., 0., -10.], 0);
-    let mut rough = piece([0., 0., -10.], 93);
-    rough.normal_errors[1..].fill(0.1);
-    builder.add(&[smooth, rough], 0, 0, 0, 0., 1.)?;
+    let mut fine = piece([0., 0., -10.], 93);
+    let mut rough = piece([0., 0., -10.], 186);
+    // At 9 metres the first change projects to 1.42 pixels and the next to 2.84.
+    fine.normal_errors[1..].copy_from_slice(&[0.1, 0.2, 0.2, 0.2]);
+    rough.normal_errors[1..].fill(0.2);
+    builder.add(&[smooth, fine, rough], 0, 0, 0, 0., 1.)?;
     let selection = builder.finish(&gpu, Some(&load(&gpu)?), &table)?.unwrap();
     let read = |detail| -> Result<_> {
         let lamps = Lamps { focal: 128., balls: vec![[0., 0., 0., 20.]] };
         let all = at_detail(&gpu, &selection, &camera(), &Default::default(), &[Frame::default(); 4], &lamps, detail)?;
-        assert_eq!(&all[6..], &all[..2]);
-        Ok([all[0][0], all[1][0]])
+        assert_eq!(&all[9..], &all[..3]);
+        Ok([all[0][0], all[1][0], all[2][0]])
     };
-    assert_eq!(read(PieceDetail::Pixel)?, [6, 6]);
-    assert_eq!(read(PieceDetail::HalfPixel)?, [12, 12]);
-    assert_eq!(read(PieceDetail::default())?, [6, 48]);
-    assert_eq!(read(PieceDetail::Original)?, [48, 48]);
+    assert_eq!(read(PieceDetail::Pixel)?, [6, 6, 6]);
+    assert_eq!(read(PieceDetail::HalfPixel)?, [12, 12, 12]);
+    assert_eq!(read(PieceDetail::default())?, [6, 24, 48]);
+    assert_eq!(read(PieceDetail::Original)?, [48, 48, 48]);
     Ok(())
 }
 
