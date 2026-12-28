@@ -519,6 +519,12 @@ pub fn run(attrs: WindowAttributes, app: impl App) -> Result<()> {
         error: None,
         next: Next::Wait,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(pads) = &mut runner.pads {
+        for id in pads.gamepads().map(|(id, _)| id).collect::<Vec<_>>() {
+            prepare_triggers(pads, id);
+        }
+    }
     events.run_app(&mut runner).map_err(fault)?;
     runner.error.map_or(Ok(()), Err)
 }
@@ -622,6 +628,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
         }
         if let Some(pads) = &mut self.pads {
             while let Some(event) = pads.next_event() {
+                #[cfg(target_os = "linux")]
+                if event.event == EventType::Connected {
+                    prepare_triggers(pads, event.id);
+                }
                 if let Some(input) = pad_event(event.event) {
                     if let Some(desktop) = &mut self.desktop {
                         desktop.gamepad = pads.gamepad(event.id).vendor_id();
@@ -926,6 +936,18 @@ fn pad_axis(axis: Axis, value: f32) -> Option<Input> {
         _ => return None,
     };
     Some(Input::PadAxis { axis, value })
+}
+
+// On Linux a trigger can arrive as ButtonPressed followed by ButtonChanged. With no previous
+// value gilrs sets it to 1 on the press and filters out the first full squeeze as a duplicate.
+// Start at rest in the filter, without sending the game any input.
+#[cfg(target_os = "linux")]
+fn prepare_triggers(pads: &mut Gilrs, id: gilrs::GamepadId) {
+    for button in [Button::LeftTrigger2, Button::RightTrigger2] {
+        if let Some(code) = pads.gamepad(id).button_code(button) {
+            pads.update(&gilrs::Event::new(id, EventType::ButtonChanged(button, 0., code)));
+        }
+    }
 }
 
 fn pad_event(event: EventType) -> Option<Input> {
