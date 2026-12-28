@@ -63,12 +63,12 @@ pub(crate) struct Host<G: ?Sized> {
     /// It is a [`Tape`](crate::tape::Tape) too.
     pub history: Held,
     /// Writes down what the hands do, to tell what came of it.
-    #[cfg(not(feature = "packaged"))]
     /// A [`Tracing`](crate::trace::Tracing).
+    #[cfg(not(feature = "packaged"))]
     pub trace: Held,
     /// The bot that plays for a while when a script says so.
-    #[cfg(not(feature = "packaged"))]
     /// A [`Guest`](crate::playtest::guest::Guest).
+    #[cfg(not(feature = "packaged"))]
     pub guest: Held,
     graphics: Graphics,
     /// Of the window, or of a picture that names no size.
