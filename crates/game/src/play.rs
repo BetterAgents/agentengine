@@ -104,6 +104,20 @@ impl<G: Game> Play<G> {
         self
     }
 
+    /// For timing a route. Keep the previous poses as in a window, with no file watching
+    /// or automatic recording for a crash. Call before the first tick.
+    #[must_use]
+    pub fn as_player(mut self) -> Self {
+        self.host.session.keeps = false;
+        self.host.session.smooth = true;
+        self.still()
+    }
+
+    /// The complete bytes for `--state`, including the tick and what the player kept.
+    pub fn save_bytes(&self) -> Vec<u8> {
+        self.host.session.save()
+    }
+
     /// The game as it is now, to go [`back`](Self::back) to it. A search for a way through a level makes thousands.
     #[cfg(not(feature = "packaged"))]
     pub fn copy(&self) -> Moment<G> {

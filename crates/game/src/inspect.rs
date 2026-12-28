@@ -125,6 +125,17 @@ impl Lens<'_> {
 
 /// How much of each item of the stage can be seen, and how many cells the picture has.
 pub fn look(stage: &Stage, eye: &Eye, size: [u32; 2]) -> (Vec<Seen>, usize) {
+    projected(stage, eye, size, f32::NEG_INFINITY)
+}
+
+/// Estimate what is covered inside the camera's depth range. Inspection also names things
+/// beyond the far plane, but they must not contribute to the estimate of hidden work.
+pub fn coverage(stage: &Stage, eye: &Eye, size: [u32; 2]) -> (Vec<Seen>, usize) {
+    let far = eye.lens.far.max(eye.lens.near.max(1e-4) * 2.);
+    projected(stage, eye, size, if eye.lens.ortho.is_some() { -far } else { 1. / far })
+}
+
+fn projected(stage: &Stage, eye: &Eye, size: [u32; 2], least: f32) -> (Vec<Seen>, usize) {
     let mut grid = Grid::new(size);
     let (width, height) = (grid.width, grid.height);
     let lens = Lens { eye, into: eye.place.orthonormalized().inverse(), grid: Vec2::new(width as f32, height as f32) };
@@ -148,7 +159,7 @@ pub fn look(stage: &Stage, eye: &Eye, size: [u32; 2]) -> (Vec<Seen>, usize) {
             }
             if !part.glass {
                 Grid::fill(triangle, width, height, |cell, depth| {
-                    if depth > grid.depth[cell] {
+                    if depth >= least && depth > grid.depth[cell] {
                         (grid.depth[cell], grid.owner[cell]) = (depth, part.owner as u32);
                     }
                 });
@@ -161,6 +172,9 @@ pub fn look(stage: &Stage, eye: &Eye, size: [u32; 2]) -> (Vec<Seen>, usize) {
         let seen = &mut all[part.owner];
         lens.triangles(part, |triangle| {
             Grid::fill(triangle, width, height, |cell, depth| {
+                if depth < least {
+                    return;
+                }
                 let shows = grid.owner[cell] == name || part.glass && depth > grid.depth[cell];
                 let first = counted[cell].0 != name;
                 if first {

@@ -98,3 +98,8 @@ required-features = ["remote"]
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "world_walk"
+test = true
+required-features = ["physics"]
