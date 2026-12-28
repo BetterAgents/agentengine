@@ -39,7 +39,22 @@ fn a_restart_keeps_the_situation() {
     );
     assert!(game.games().len() == 1 && game.games() != first);
     // And again, with the options of the first start.
+    let second = game.games();
+    #[cfg(target_os = "macos")]
+    let kept = |pid| {
+        use std::os::unix::fs::MetadataExt;
+        let file = game.root.join(format!(".x/tool/{pid}.json"));
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let path = std::path::Path::new(record["exe"].as_str().unwrap());
+        assert_eq!(path.parent().unwrap(), game.root.join(".x/bin"));
+        path.metadata().unwrap().ino()
+    };
+    #[cfg(target_os = "macos")]
+    let before = kept(second[0]);
     says(&game.good(&["restart", "state seed"]), &["tick 36", "seed = 7"]);
+    assert!(game.games().len() == 1 && game.games() != second);
+    #[cfg(target_os = "macos")]
+    assert_eq!(kept(game.games()[0]), before);
 
     // One that never draws stays so.
     says(

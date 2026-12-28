@@ -376,14 +376,15 @@ pub fn with_input(
     what: &str,
     input: Option<String>,
 ) -> Result<(ExitStatus, String, String)> {
-    let mut command = Command::new(&built.exe);
+    let program = launch::program(built)?;
+    let mut command = Command::new(&program.path);
     command.args(args).arg("--root").arg(&built.root).current_dir(&built.root);
     let mut child = command
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| Problem::file(&built.exe, &e))?;
+        .map_err(|e| Problem::file(&program.path, &e))?;
     // Keep a large script out of the command line, including on Windows. A game that cannot
     // read it can quit early, so neither a stalled reader nor a broken pipe can block our clock.
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
@@ -396,7 +397,7 @@ pub fn with_input(
     let pipes = [child.stdout.take().map(reader), child.stderr.take().map(reader)];
     let until = Instant::now() + context.one(LONG);
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| Problem::file(&built.exe, &e))? {
+        if let Some(status) = child.try_wait().map_err(|e| Problem::file(&program.path, &e))? {
             break status;
         }
         if Instant::now() > until || context.go_on().is_err() {

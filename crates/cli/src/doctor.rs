@@ -17,7 +17,7 @@ pub fn list(context: &mut Context) -> Result<()> {
     let mut values: Vec<Value> = found.iter_mut().map(|game| row(context, game)).collect();
     for root in games::roots(&context.folder) {
         let starting = games::unanswered(&root, true).into_iter().map(|record| {
-            let name = record.exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let name = crate::launch::program_name(&record.exe).to_string_lossy();
             json!({"game": name, "process": record.pid, "state": "has never answered"})
         });
         values.extend(starting);

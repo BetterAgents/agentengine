@@ -1,4 +1,9 @@
 //! Starts, restarts and ends games.
+#[cfg(target_os = "macos")]
+mod copies;
+#[cfg(target_os = "macos")]
+pub use copies::program;
+
 use crate::args::{Args, duration};
 use crate::compile::{self, Built, many, took};
 pub use crate::games::last_words as words;
@@ -98,7 +103,7 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     let old = if start.beside { Vec::new() } else { same(&built) };
     let mut start = start.clone();
     absolute(&mut start.args, &context.folder);
-    let mut game = launch(context, &built, &start).map_err(stays)?;
+    let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
     let (ours, others): (Vec<Game>, Vec<Game>) = old.into_iter().partition(|game| game.record.is_some());
     let mut note = String::new();
     for old in ours {
@@ -127,14 +132,23 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
 fn same(built: &Built) -> Vec<Game> {
     let (games, _) = games::all(&built.root);
     let ours = |game: &Game| match &game.record {
-        Some(record) => record.exe.file_stem() == built.exe.file_stem() || copied(&record.exe, built),
+        Some(record) => {
+            let name = program_name(&record.exe);
+            name == built.exe.file_stem().unwrap_or_default()
+                || !cfg!(target_os = "macos") && name.to_string_lossy().starts_with(&format!("{}-", built.name))
+        }
         None => game.entry.name == built.name,
     };
     games.into_iter().filter(|game| game.root == built.root && ours(game)).collect()
 }
 
-fn copied(exe: &Path, built: &Built) -> bool {
-    exe.file_stem().is_some_and(|stem| stem.to_string_lossy().starts_with(&format!("{}-", built.name)))
+/// A kept copy of `ship-room` must never be mistaken for a copy of `ship`.
+pub fn program_name(exe: &Path) -> &std::ffi::OsStr {
+    #[cfg(target_os = "macos")]
+    if let Some((name, _)) = copies::parts(exe) {
+        return name.as_ref();
+    }
+    exe.file_stem().unwrap_or_default()
 }
 
 /// The game has another working folder than whoever typed the path.
@@ -183,8 +197,8 @@ fn greet(
     Ok(())
 }
 
-/// Start the program and wait until it answers.
-pub fn launch(context: &Context, built: &Built, start: &Start) -> Result<Game> {
+/// Start the program and wait until it answers. The last arguments are for this start alone.
+fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> Result<Game> {
     let root = &built.root;
     for name in ["tool", "run"] {
         folder(root, name)?;
@@ -195,14 +209,14 @@ pub fn launch(context: &Context, built: &Built, start: &Start) -> Result<Game> {
     let logs = folder(root, "log")?;
     prune(&logs, "log", 20);
     let log = logs.join(format!("{}-{}.log", built.name, stamp()));
-    let exe = own_copy(built)?;
-    let mut command = Command::new(&exe);
-    command.args(&start.args).arg("--root").arg(root).current_dir(root);
+    let program = own_copy(built)?;
+    let mut command = Command::new(&program.path);
+    command.args(&start.args).args(once).arg("--root").arg(root).current_dir(root);
     process::detach(&mut command);
     let mut child = spawn(&mut command, &log, start.keep)?;
     let record = Record {
         pid: child.id(),
-        exe,
+        exe: program.path,
         build: start.build.clone(),
         start: start.args.clone(),
         log,
@@ -210,6 +224,7 @@ pub fn launch(context: &Context, built: &Built, start: &Start) -> Result<Game> {
         keep: start.keep,
         starter: std::process::id(),
     };
+    // The rest of `program` protects the copy until this record is there. Cleanup can then rely on it.
     let game = record.write(root).and_then(|()| wait(context, &mut child, root, &record));
     if game.is_err() {
         // It is a child of this process, so its number belongs to nobody else.
@@ -232,6 +247,8 @@ pub struct Aside {
     pub game: Game,
     child: Child,
     folder: PathBuf,
+    // An aside game has no record on disk to protect its program.
+    _program: Program,
 }
 
 impl Drop for Aside {
@@ -247,11 +264,12 @@ impl Drop for Aside {
 /// that draws in any case.
 pub fn aside(context: &Context, built: &Built, args: &[String], script: Option<&[Step]>) -> Result<Aside> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
+    let program = program(built)?;
     let own =
         folder(&built.root, "aside")?.join(format!("{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&own).map_err(|e| Problem::file(&own, &e))?;
     let log = own.join("output.log");
-    let mut command = Command::new(&built.exe);
+    let mut command = Command::new(&program.path);
     command.args(args).arg("--root").arg(&own).current_dir(&built.root);
     if script.is_some_and(|steps| !step::draw(steps)) {
         // When a picture is wanted all the same, the game opens the card then.
@@ -260,9 +278,9 @@ pub fn aside(context: &Context, built: &Built, args: &[String], script: Option<&
     // It stays in the group of this process, so Ctrl-C ends it too. If all else fails, it ends by itself.
     let started = spawn(&mut command, &log, ASIDE);
     let mut child = started.inspect_err(|_| drop(std::fs::remove_dir_all(&own)))?;
-    let record = Record { pid: child.id(), exe: built.exe.clone(), log, ..Record::default() };
+    let record = Record { pid: child.id(), exe: program.path.clone(), log, ..Record::default() };
     match wait(context, &mut child, &own, &record) {
-        Ok(game) => Ok(Aside { game, child, folder: own }),
+        Ok(game) => Ok(Aside { game, child, folder: own, _program: program }),
         Err(problem) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -272,10 +290,21 @@ pub fn aside(context: &Context, built: &Built, args: &[String], script: Option<&
     }
 }
 
-/// Windows does not let cargo replace a program that runs.
-fn own_copy(built: &Built) -> Result<PathBuf> {
+/// Keep this until the game has a record on disk, or ends.
+pub struct Program {
+    pub path: PathBuf,
+    _held: Option<File>,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn program(built: &Built) -> Result<Program> {
+    Ok(Program { path: built.exe.clone(), _held: None })
+}
+
+/// On Windows a game that outlives the call needs a copy too: cargo cannot replace a program that runs.
+fn own_copy(built: &Built) -> Result<Program> {
     if !cfg!(windows) {
-        return Ok(built.exe.clone());
+        return program(built);
     }
     let folder = folder(&built.root, "bin")?;
     // Those that still run cannot be removed, and stay.
@@ -286,7 +315,7 @@ fn own_copy(built: &Built) -> Result<PathBuf> {
     // gave to the file. It runs without them too.
     let names = built.exe.file_stem().unwrap_or_default().to_string_lossy().replace('-', "_") + ".pdb";
     let _ = std::fs::copy(built.exe.with_file_name(&names), folder.join(&names));
-    Ok(copy)
+    Ok(Program { path: copy, _held: None })
 }
 
 pub fn spawn(command: &mut Command, log: &Path, keep: u64) -> Result<Child> {
@@ -378,13 +407,13 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool) -> Result<G
             start.args.drain(at..(at + 2).min(start.args.len()));
         }
     }
-    let args = start.args.clone();
-    start.args.extend(["--state".into(), file.to_string_lossy().into_owned()]);
+    // Keep the temporary state out of the record, so it never has to be rewritten while others read it.
+    let mut once = vec!["--state".into(), file.to_string_lossy().into_owned()];
     // Without a window it is always held at first.
     if was_held && !window && start.window && !start.args.iter().any(|arg| arg == "--hold") {
-        start.args.push("--hold".into());
+        once.push("--hold".into());
     }
-    let new = saved.and_then(|_| launch(context, &built, &start));
+    let new = saved.and_then(|_| launch(context, &built, &start, &once));
     let mut game = match new {
         Ok(game) => game,
         Err(problem) => {
@@ -401,11 +430,6 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool) -> Result<G
             return Err(goes_on(problem.fix(fresh.trim_start())));
         }
     };
-    // The next restart starts with what `run` was told, not with this file.
-    if let Some(record) = &mut game.record {
-        record.start = args;
-        record.write(&game.root)?;
-    }
     end(old)?;
     let _ = std::fs::remove_file(&file);
     let note = notes(&game);
@@ -489,7 +513,7 @@ pub fn quit(context: &mut Context, all: bool) -> Result<()> {
     let meant = |name: &str, pid: u32| wanted.as_ref().is_none_or(|game| name == game || pid.to_string() == *game);
     for root in games::roots(&context.folder) {
         for left in games::unanswered(&root, true) {
-            let name = left.exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let name = program_name(&left.exe).to_string_lossy();
             if !meant(&name, left.pid) {
                 continue;
             }
