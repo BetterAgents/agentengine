@@ -222,22 +222,22 @@ fn build(root: &Path, id: &str) -> Option<()> {
     if !active() || job["version"] != Sources::read(root).ok()?.version {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    let program = warm::prepare(&output, entry.as_deref());
     let mut answer = json!({"id": id, "success": output.success});
-    if output.success {
-        #[cfg(target_os = "macos")]
-        {
-            let programs: Vec<_> = output.messages.iter().filter_map(compile::program).collect();
-            if let [built] = &programs[..] {
-                warm::prepare(built, &output, entry.as_deref(), &active);
-            }
-        }
-    } else {
+    if !output.success {
         output.messages.retain(|m| m["reason"] == "compiler-message");
         answer["messages"] = Value::Array(output.messages);
         answer["errors"] = Value::String(output.errors);
     }
-    if active() {
-        write(&dir.join("answer"), &answer)?;
+    if !active() {
+        return None;
+    }
+    // Cargo is done and the kept copy is pinned. The first launch can block in spawn itself.
+    write(&dir.join("answer"), &answer)?;
+    #[cfg(target_os = "macos")]
+    if let Some(program) = program {
+        warm::start(root, program, &active);
     }
     Some(())
 }
@@ -288,25 +288,33 @@ impl Foreground {
         };
         let result = match job.filter(same) {
             Some(job) => self.wait(context, &dir, &job),
-            None => Ok(()),
+            None => Ok(false),
         };
-        self.cancel();
-        result
+        if matches!(result, Ok(true)) {
+            let _ = self.held.set_modified(SystemTime::now());
+        } else {
+            self.cancel();
+        }
+        result.map(|_| ())
     }
 
-    fn wait(&self, context: &Context, dir: &Path, job: &Value) -> Result<()> {
+    /// Only a matching, current warm launch may continue while foreground Cargo rechecks the build.
+    fn wait(&self, context: &Context, dir: &Path, job: &Value) -> Result<bool> {
         let began = Instant::now();
         let mut checked = None;
         loop {
             context.go_on()?;
-            if read(&dir.join("answer")).is_some_and(|answer| answer["id"] == job["id"]) {
-                return Ok(());
+            if let Some(answer) = read(&dir.join("answer")).filter(|answer| answer["id"] == job["id"]) {
+                return Ok(cfg!(target_os = "macos")
+                    && answer["success"] == true
+                    && busy(&dir.join("worker"))
+                    && current(&self.root, job));
             }
             // Check before the first wait, then rely on the watcher to cancel for an edit. Look
             // again every second in case the notification was lost.
             if checked.is_none_or(|time: Instant| time.elapsed() >= Duration::from_secs(1)) {
                 if !current(&self.root, job) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 checked = Some(Instant::now());
             }
@@ -315,7 +323,7 @@ impl Foreground {
                 || context.left().is_zero()
                 || began.elapsed() > Duration::from_secs(1) && !busy(&dir.join("worker"))
             {
-                return Ok(());
+                return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(15));
         }

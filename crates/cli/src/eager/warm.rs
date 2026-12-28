@@ -55,19 +55,32 @@ pub fn entry(root: &Path) -> Option<PathBuf> {
     body.eq(standard.lines().map(str::trim).filter(code)).then_some(main)
 }
 
-pub fn prepare(built: &compile::Built, output: &Output, entry: Option<&Path>, active: &dyn Fn() -> bool) {
-    let Ok(program) = launch::program(built) else { return };
-    let Some(main) = entry else { return };
+/// Pin the exact copy before telling a foreground Cargo that it can replace the file in target.
+pub fn prepare(output: &Output, entry: Option<&Path>) -> Option<launch::Program> {
+    if !output.success {
+        return None;
+    }
+    let mut programs = output.messages.iter().filter_map(compile::program);
+    let built = programs.next()?;
+    if programs.next().is_some() {
+        return None;
+    }
+    let program = launch::program(&built).ok()?;
+    let main = entry?;
     let engine = output.messages.iter().any(|m| m["target"]["name"] == "agentengine_game");
     let target = output
         .messages
         .iter()
         .any(|m| m["executable"].as_str() == built.exe.to_str() && m["target"]["src_path"].as_str() == main.to_str());
-    if !engine || !target || !active() {
+    (engine && target && main == built.root.join("src/main.rs")).then_some(program)
+}
+
+pub fn start(root: &Path, program: launch::Program, active: &dyn Fn() -> bool) {
+    if !active() {
         return;
     }
     let mut command = Command::new(&program.path);
-    command.args(["--help", "--agentengine-warm"]).current_dir(&built.root).env_remove("CARGO_MANIFEST_DIR");
+    command.args(["--help", "--agentengine-warm"]).current_dir(root).env_remove("CARGO_MANIFEST_DIR");
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     process::detach(&mut command);
     let began = Instant::now();
@@ -112,27 +125,32 @@ mod tests {
         fs::create_dir(root.join("src")).unwrap();
         fs::write(&exe, "#!/bin/sh\necho \"$0 $*\" > called\n").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-        let built = compile::Built { exe, root: root.into(), name: "test".into(), warnings: 0 };
         let mut output = Output {
             success: true,
-            messages: vec![json!({"executable":built.exe, "target":{"src_path":main}})],
+            messages: vec![json!({
+                "executable":exe, "manifest_path":root.join("Cargo.toml"),
+                "target":{"name":"test", "kind":["bin"], "src_path":main}
+            })],
             errors: String::new(),
             text: String::new(),
         };
         fs::write(&main, MAIN).unwrap();
-        prepare(&built, &output, entry(root).as_deref(), &|| true);
-        assert!(!root.join("called").exists());
+        assert!(prepare(&output, entry(root).as_deref()).is_none());
         output.messages.push(json!({"target":{"name":"agentengine_game"}}));
         fs::write(&main, "fn main() {\n    custom();\n    agentengine_game::run::<state::State>();\n}").unwrap();
-        prepare(&built, &output, entry(root).as_deref(), &|| true);
-        assert!(!root.join("called").exists());
+        assert!(prepare(&output, entry(root).as_deref()).is_none());
         fs::write(&main, "fn main() {\n    agentengine_game::run::<state::State>();\n}").unwrap();
         let old = entry(root);
         fs::write(&main, MAIN.replace("fn main() {", "fn main() {\n    eprintln!(\"hi\");")).unwrap();
-        prepare(&built, &output, old.as_deref(), &|| true);
+        assert!(prepare(&output, old.as_deref()).is_none());
+        start(root, prepare(&output, entry(root).as_deref()).unwrap(), &|| false);
         assert!(!root.join("called").exists());
-        prepare(&built, &output, entry(root).as_deref(), &|| true);
+        let program = prepare(&output, entry(root).as_deref()).unwrap();
+        let path = program.path.clone();
+        // Foreground Cargo may replace its program as soon as this copy is ready.
+        fs::write(&exe, "#!/bin/sh\necho wrong > called\n").unwrap();
+        start(root, program, &|| true);
         let called = fs::read_to_string(root.join("called")).unwrap();
-        assert_eq!(called, format!("{} --help --agentengine-warm\n", launch::program(&built).unwrap().path.display()));
+        assert_eq!(called, format!("{} --help --agentengine-warm\n", path.display()));
     }
 }
