@@ -14,7 +14,12 @@ impl Scenes {
     pub fn reload_map(&mut self, map: &mut Map, edits: &Edits) -> Result<Vec<Change>, Vec<Fault>> {
         let new = self.with(edits.0.clone());
         let types = map.world.types();
-        let mut faults: Vec<_> = new.check(types).into_iter().filter(|fault| !is_warning(fault)).collect();
+        let mut faults: Vec<_> = new.check_files(types, false).into_iter().filter(|fault| !is_warning(fault)).collect();
+        for name in new.maps().filter(|&name| name != map.name()) {
+            if let Err(other) = Index::read(&new, types, name) {
+                faults.extend(other);
+            }
+        }
         let path = crate::Kind::Map.path(map.name());
         for source in map.index.sources.values() {
             let file = &source.template.file;
@@ -26,16 +31,30 @@ impl Scenes {
                 );
             }
         }
+        let index = Index::read(&new, types, map.name());
+        if let Err(other) = &index {
+            faults.extend(other.iter().cloned());
+        }
         if !faults.is_empty() {
+            faults.sort_by(|a, b| (&a.file, a.line, &a.cause).cmp(&(&b.file, b.line, &b.cause)));
+            faults.dedup_by(|a, b| (&a.file, a.line, &a.cause) == (&b.file, b.line, &b.cause));
             return Err(faults);
         }
-        let index = Index::read(&new, types, map.name())?;
+        let index = index?;
         if map.files_hash() == index.hash {
             *self = new;
             return Ok(Vec::new());
         }
         let mut changes = Vec::new();
         let mut changed = BTreeSet::new();
+        if let (Some(before), Some(after)) = (self.files.get(&path), new.files.get(&path))
+            && !Arc::ptr_eq(before, after)
+        {
+            let (before, after) = (before.root.value(), after.root.value());
+            if before != after {
+                changes.push(Change { path: path.clone(), before, after });
+            }
+        }
         for (cell, source) in &index.sources {
             if let Some(old) = map.index.sources.get(cell) {
                 if old.hash == source.hash {
@@ -71,6 +90,10 @@ impl Scenes {
             });
             changed.insert(cell.clone());
         }
+        if changes.is_empty() {
+            // The order of declarations can change the file hash even if every field compares equal.
+            changes.push(Change { path, before: map.files_hash().into(), after: index.hash.into() });
+        }
         let mut staged = map.clone();
         staged.replace(index, &changed).map_err(|fault| vec![fault])?;
         *map = staged;
@@ -81,18 +104,23 @@ impl Scenes {
 
 impl Map {
     fn replace(&mut self, mut index: Index, changed: &BTreeSet<Cell>) -> Result<()> {
-        index.assign(|name| self.index.names.get(name).copied().unwrap_or_else(|| self.world.reserve()));
+        index.assign(|name| self.index.names.get(name).copied().or_else(|| Some(self.world.reserve())))?;
         index.locate_doors();
         let old = self.index.clone();
         let mut updated = BTreeSet::new();
         let mut added = BTreeSet::new();
+        let mut structural = self.budget() != index.settings.budget;
         for cell in changed {
             if let Some(source) = old.sources.get(cell) {
+                structural |= index.sources.get(cell).is_none_or(|next| {
+                    (source.colliders != next.colliders && !self.state.work.contains_key(cell))
+                        || source.ids.iter().any(|id| !index.by_id.contains_key(id))
+                });
                 updated.extend(source.ids.iter().copied());
             }
             if let Some(source) = index.sources.get(cell) {
                 for &id in &source.ids {
-                    if !old.by_id.contains_key(&id) {
+                    if old.by_id.get(&id).is_none_or(|(home, _)| home != cell) {
                         added.insert(id);
                     }
                     updated.insert(id);
@@ -103,23 +131,29 @@ impl Map {
         self.state.live.retain(|cell| index.sources.contains_key(cell));
         self.state.left.retain(|cell, _| index.sources.contains_key(cell));
         self.state.work.retain(|cell, _| index.sources.contains_key(cell));
+        for (cell, &(colliders, tiles)) in &self.state.work {
+            index.settings.budget.check_work(cell, colliders, tiles)?;
+        }
         self.state.moved.retain(|id, cell| index.sources.contains_key(cell) && index.by_id.contains_key(id));
         for cell in index.sources.keys().filter(|cell| matches!(cell, Cell::Always(_))) {
             self.state.live.insert(cell.clone());
         }
-        let budget_changed = self.budget() != index.settings.budget;
-        let mut structural = budget_changed || !added.is_empty();
+        structural |= !added.is_empty();
         self.index = Arc::new(index);
         for id in updated {
             let live = self.world.contains(id);
             if !live && !self.world.is_reserved(id) {
+                // A file is allowed to remove a name already despawned by the game.
+                self.active.remove(&id);
+                self.linked.remove(&id);
+                self.state.hidden.remove(&id);
+                self.state.waiting.remove(&id);
                 continue;
-            } // Removed by the game.
+            }
             if live {
                 self.suspend(id);
             }
             let Some((home, _)) = self.index.by_id.get(&id) else {
-                structural = true;
                 self.away.remove(&id);
                 self.world.resume(id);
                 self.world.despawn(id);
@@ -165,7 +199,7 @@ impl Map {
                 done: batch.from,
                 ids: Vec::new(),
             });
-            request.ids.extend(batch.entities().filter(|id| self.index.by_id.contains_key(id)));
+            request.ids.extend(batch.entities().filter(|id| self.index.by_id.contains_key(id) && !added.contains(id)));
         }
         self.jobs.clear();
         self.deadlines.clear();

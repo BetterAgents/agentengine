@@ -122,7 +122,14 @@ impl World {
         if !self.contains(entity) {
             return Vec::new();
         }
-        let has = |column: &&dyn AnyColumn| column.item(entity.index).is_some();
-        self.sorted().into_iter().filter(has).map(|column| column.name()).collect()
+        let mut names: Vec<_> = self
+            .columns
+            .iter()
+            .flatten()
+            .filter(|column| column.item(entity.index).is_some())
+            .map(|column| column.name())
+            .collect();
+        names.sort_unstable();
+        names
     }
 }

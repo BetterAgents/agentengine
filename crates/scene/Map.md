@@ -50,7 +50,8 @@ map.release(&cell)?;
 - `pending()` lists all scheduled batches in tick and coordinate order. A worker resolves the entities
   in advance. The step waits for any unfinished work when due. `step_with` also reports the batches.
   Supply extra work with `set_work` before requesting the cell. Its counts replace the inferred count
-  of `solid` and `collider` entities and the default of zero tiles.
+  of `solid` and `collider` entities and the default of zero tiles. Counts requiring more than a million
+  ticks for one cell are rejected before allocation.
 - Read the live entities in `map.world`. A large arrival can be partly present. `is_live` changes and
   the event fires when the last batch finishes. The first arrival gives zero ticks away. The game
   decides what an absence means.

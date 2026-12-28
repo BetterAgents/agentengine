@@ -548,13 +548,17 @@ fn an_empty_entry_of_a_collection_and_a_missing_one_are_different_edits() {
     struct Notes(BTreeMap<String, Option<u32>>);
     let mut types = types();
     types.add::<Notes>();
-    let scenes = files(MAP);
+    let scenes = Scenes::from_texts([
+        ("maps/main.toml", "cell = 100\nnear = 8\nahead = 2\nalways = [\"sky\"]\ncells = \"fields/*\""),
+        ("scenes/sky.toml", "[entities.eye]\nanchor = {}\nat = [50,0,50]"),
+        ("scenes/fields/0_0.toml", "[entities.cart]\nnotes = {earlier = 1}"),
+    ]);
     let mut map = scenes.map(&types, "main").unwrap();
     for tick in 0..=2 {
         step(&mut map, tick);
     }
     let cart = map.world.find("cart").unwrap();
-    map.world.insert(cart, Notes(BTreeMap::from([("later".into(), None)])));
+    map.world.get_mut::<Notes>(cart).unwrap().0.insert("later".into(), None);
     eye(&mut map, 300.);
     step(&mut map, 3);
     eye(&mut map, 50.);
@@ -562,4 +566,100 @@ fn an_empty_entry_of_a_collection_and_a_missing_one_are_different_edits() {
         step(&mut map, tick);
     }
     assert_eq!(map.world.get::<Notes>(cart).unwrap().0.get("later"), Some(&None));
+}
+
+#[test]
+fn changing_the_number_of_solids_or_the_budget_replans_only_unfinished_work() {
+    let mut scenes = files(&format!("budget = {{ colliders = 1 }}\n{MAP}"));
+    let mut map = begin(&scenes);
+    assert!(map.set_work(A, u32::MAX, u32::MAX).is_err());
+    step(&mut map, 0);
+    assert_eq!(map.arrival(&A), Some(Tick(2)));
+    let extra = WEST
+        .replace("health.now = 50", "health.now = 50\nsolid = {}")
+        .replace("[entities.tree]", "[entities.tree]\nsolid = {}");
+    scenes.reload_map(&mut map, &Edits::new().write("scenes/fields/0_0.toml", &extra)).unwrap();
+    assert_eq!(map.arrival(&A), Some(Tick(4)));
+    for tick in 1..=2 {
+        step(&mut map, tick);
+    }
+    let cart = map.world.find("cart").unwrap();
+    let new = format!("budget = {{ colliders = 2 }}\n{MAP}");
+    let changes = scenes.reload_map(&mut map, &Edits::new().write("maps/main.toml", new)).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(map.arrival(&A), Some(Tick(3)));
+    let mut map = again(&map, &scenes);
+    let batch = map.pending().next().unwrap();
+    assert_eq!((batch.from.colliders, batch.count.colliders), (1, 2));
+    assert_eq!(batch.count.entities, 0);
+    assert_eq!(step(&mut map, 3), [Event::Came { cell: A, ticks_away: 0 }]);
+    assert_eq!(map.world.find("cart"), Some(cart));
+}
+
+#[test]
+fn moving_a_name_between_files_preserves_its_handle_and_game_edits() {
+    let mut scenes = files(MAP);
+    let mut map = begin(&scenes);
+    for tick in 0..=2 {
+        step(&mut map, tick);
+    }
+    let tree = map.world.find("tree").unwrap();
+    map.world.insert(tree, Health { now: 18, most: 30 });
+    eye(&mut map, 150.);
+    for tick in 3..=5 {
+        step(&mut map, tick);
+    }
+    eye(&mut map, 190.);
+    step(&mut map, 6);
+    assert!(!map.is_live(&A));
+    let west = WEST.replace("[entities.tree]\nat = [40, 0, 50]", "");
+    let east = format!("{EAST}\n[entities.tree]\nat = [180,0,50]");
+    let edits = Edits::new().write("scenes/fields/0_0.toml", west).write("scenes/fields/1_0.toml", east);
+    scenes.reload_map(&mut map, &edits).unwrap();
+    assert_eq!(map.world.find("tree"), Some(tree));
+    assert_eq!(map.owner(tree), Some(&B));
+    assert_eq!(map.world.get::<Health>(tree).unwrap().now, 18);
+    assert_eq!(place(&map.world, "tree")[0], 180.);
+    again(&map, &scenes);
+}
+
+#[test]
+fn bad_parent_chains_and_non_optional_crossings_name_the_offending_field() {
+    let scenes = Scenes::from_texts([
+        ("maps/fields.toml", "cell = 10\nnear = 4\nahead = 10\ncells = \"fields/*\""),
+        ("scenes/fields/0_0.toml", "[entities.one]\nparent = \"two\"\nhunts = \"two\""),
+        ("scenes/fields/1_0.toml", "[entities.two]\nparent = \"one\"\ngun.owner = \"onee\""),
+    ]);
+    let faults = scenes.check(&types());
+    assert!(faults.iter().any(|fault| fault.cause.contains("lead back")));
+    assert!(faults.iter().any(|fault| fault.cause.contains("one.hunts") && fault.fix.contains("Option<Entity>")));
+    let missing = faults.iter().find(|fault| fault.cause.contains("onee")).unwrap();
+    assert_eq!(missing.line, 3);
+    assert!(missing.fix.contains("one"));
+}
+
+#[test]
+fn a_marker_on_a_game_spawn_keeps_its_parent_until_release() {
+    let scenes = files(MAP);
+    let mut map = begin(&scenes);
+    for tick in 0..=2 {
+        step(&mut map, tick);
+    }
+    let cart = map.world.find("cart").unwrap();
+    let rider = map.world.spawn("rider");
+    map.world.attach(rider, Some(cart)).unwrap();
+    map.world.insert(rider, Stays(true));
+    eye(&mut map, 300.);
+    step(&mut map, 3);
+    assert_eq!(map.world.parent(rider), Some(cart));
+    map.world.remove::<Stays>(rider);
+    step(&mut map, 4);
+    assert!(!map.world.contains(cart));
+    assert_eq!(map.world.parent(rider), None);
+    let mut map = again(&map, &scenes);
+    eye(&mut map, 50.);
+    for tick in 5..=7 {
+        step(&mut map, tick);
+    }
+    assert_eq!(map.world.parent(rider), Some(cart));
 }

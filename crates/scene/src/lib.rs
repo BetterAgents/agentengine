@@ -199,6 +199,15 @@ impl Scenes {
     pub fn check(&self, types: &Types) -> Vec<Fault> {
         let extended = self.with_map_types(types);
         let types = extended.as_ref();
+        let mut faults = self.check_files(types, true);
+        faults.extend(self.check_maps(types));
+        faults.sort_by(|a, b| (&a.file, a.line, &a.cause).cmp(&(&b.file, b.line, &b.cause)));
+        faults.dedup_by(|a, b| (&a.file, a.line, &a.cause) == (&b.file, b.line, &b.cause));
+        faults
+    }
+
+    /// A reload keeps the types and needs only errors. The cache already excludes changed inputs.
+    fn check_files(&self, types: &Types, advise: bool) -> Vec<Fault> {
         let mut faults = Vec::new();
         for word in WORDS.iter().chain(&PREFAB_WORDS).filter(|word| types.contains(word)) {
             let cause = format!("the component `{word}` has the name of a word in scene files");
@@ -212,6 +221,10 @@ impl Scenes {
             // A circle is only noticed in the first round through it.
             faults.extend(self.cache().get(&file.path).into_iter().flat_map(|ready| ready.template.faults.clone()));
             if !file.is_broken && matches!(file.kind, Kind::Scene | Kind::Prefab) {
+                if !advise && let Some(template) = self.template_in(types, &file.path, &[]) {
+                    templates.push(template);
+                    continue;
+                }
                 let template = Arc::new(self.build(types, file, &[], true));
                 self.cache().insert(file.path.clone(), Ready { template: template.clone(), clean: false });
                 templates.push(template);
@@ -226,10 +239,9 @@ impl Scenes {
                 faults.extend(self.lost_names(types, file, template, &everywhere));
             }
         }
-        faults.extend(self.unused(&templates));
-        faults.extend(self.check_maps(types));
-        faults.sort_by(|a, b| (&a.file, a.line, &a.cause).cmp(&(&b.file, b.line, &b.cause)));
-        faults.dedup_by(|a, b| (&a.file, a.line, &a.cause) == (&b.file, b.line, &b.cause));
+        if advise {
+            faults.extend(self.unused(&templates));
+        }
         faults
     }
 

@@ -25,6 +25,14 @@ impl Budget {
     pub(super) fn valid(self) -> bool {
         self.entities > 0 && self.colliders > 0 && self.tiles > 0
     }
+    /// These counts can come from a save. A handful of bytes must not allocate billions of batches.
+    pub(super) fn check_work(self, cell: &Cell, colliders: u32, tiles: u32) -> Result<()> {
+        if colliders.div_ceil(self.colliders).max(tiles.div_ceil(self.tiles)) > 1_000_000 {
+            return Err(Fault::new(format!("preparing {cell} would take over a million ticks"))
+                .fix("check the collider and tile counts, divide the cell or increase the budget"));
+        }
+        Ok(())
+    }
     fn portion(self, room: Self) -> Self {
         Self {
             entities: self.entities.min(room.entities),
@@ -135,6 +143,7 @@ impl Map {
     /// Supply exact amounts of extra work from an index before the cell is requested.
     pub fn set_work(&mut self, cell: Cell, colliders: u32, tiles: u32) -> Result<()> {
         self.known(&cell)?;
+        self.budget().check_work(&cell, colliders, tiles)?;
         if self.is_live(&cell) || self.deadlines.contains_key(&cell) {
             return Err(
                 Fault::new(format!("the work for {cell} is already planned")).fix("set it before requesting the cell")
@@ -200,15 +209,8 @@ impl Map {
         done: Budget,
     ) -> Result<Tick> {
         let source = &self.index.sources[&cell];
-        let (colliders, tiles) = self.state.work.get(&cell).copied().unwrap_or_else(|| {
-            let colliders = source
-                .template
-                .pieces
-                .iter()
-                .filter(|piece| piece.get("solid").is_some() || piece.get("collider").is_some())
-                .count();
-            (colliders as u32, 0)
-        });
+        let (colliders, tiles) = self.state.work.get(&cell).copied().unwrap_or((source.colliders, 0));
+        self.budget().check_work(&cell, colliders, tiles)?;
         let total = Budget {
             entities: ids.len() as u32,
             colliders: colliders.saturating_sub(done.colliders),
@@ -228,7 +230,7 @@ impl Map {
                 let mut from = total.less(remaining);
                 let start = from.entities as usize;
                 let members = Run::of(ids[start..start + count.entities as usize].iter().copied());
-                from.entities += done.entities;
+                from.entities = from.entities.checked_add(done.entities).ok_or_else(super::changes::damaged)?;
                 from.colliders += done.colliders;
                 from.tiles += done.tiles;
                 remaining = remaining.less(count);

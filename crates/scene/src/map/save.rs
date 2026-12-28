@@ -52,6 +52,15 @@ impl Index {
             return Err(damaged());
         }
         let limit = self.settings.budget;
+        for (cell, &(colliders, tiles)) in &state.work {
+            limit.check_work(cell, colliders, tiles)?;
+        }
+        for (&id, hidden) in &state.hidden {
+            let Some(&last) = hidden.last() else { return Err(damaged()) };
+            if !self.by_id.contains_key(&id) || last >= self.original(id)?.links.len() {
+                return Err(damaged());
+            }
+        }
         let mut finished = BTreeSet::new();
         let mut seen = BTreeSet::new();
         for (&at, batches) in &state.future {
@@ -64,7 +73,13 @@ impl Index {
             let mut room = limit;
             for batch in batches {
                 let key = (&batch.cell, batch.arriving);
-                if batch.tick.0 != at || !self.sources.contains_key(&batch.cell) || finished.contains(&key) {
+                if batch.tick.0 != at
+                    || !self.sources.contains_key(&batch.cell)
+                    || finished.contains(&key)
+                    || batch.from.entities.checked_add(batch.count.entities).is_none()
+                    || batch.from.colliders.checked_add(batch.count.colliders).is_none()
+                    || batch.from.tiles.checked_add(batch.count.tiles).is_none()
+                {
                     return Err(damaged());
                 }
                 seen.insert(key);
@@ -140,16 +155,18 @@ impl Map {
                 return Err(damaged());
             }
             let mut ids = layout.into_iter();
-            index.assign(|_| ids.next().expect("one handle per name"));
+            index.assign(|_| ids.next())?;
             index.locate_doors();
         }
         index.validate(&saved.state)?;
-        let present: BTreeSet<_> = expand(&saved.present, count)?.into_iter().collect();
+        let occupied = expand(&saved.present, count)?;
+        let present: BTreeSet<_> = occupied.iter().copied().collect();
         if present
             .iter()
             .chain(saved.removed.iter())
             .chain(saved.changes.keys())
             .any(|id| !index.by_id.contains_key(id))
+            || occupied.len() != present.len()
             || !present.is_disjoint(&saved.removed)
             || saved.removed.iter().any(|id| saved.changes.contains_key(id))
         {

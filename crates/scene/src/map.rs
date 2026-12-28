@@ -215,6 +215,9 @@ impl Map {
     }
     /// A grid cell contains its lower X and Z edges. A gap in the grid gives `None`.
     pub fn at(&self, position: Vec3) -> Option<Cell> {
+        if !position.x.is_finite() || !position.z.is_finite() {
+            return None;
+        }
         let coordinate = |v: f32| (f64::from(v) / self.cell_size()).floor() as i32;
         let cell = Cell::Grid(coordinate(position.x), coordinate(position.z));
         self.index.sources.contains_key(&cell).then_some(cell)

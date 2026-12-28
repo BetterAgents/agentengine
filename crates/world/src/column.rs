@@ -101,6 +101,7 @@ impl<T: Component> Column<T> {
             return item.as_mut();
         }
         let page = self.pages.as_mut()?.get_mut(place / 64)?.as_mut()?;
+        page[place % 64].as_ref()?;
         Arc::make_mut(page)[place % 64].as_mut()
     }
     pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {

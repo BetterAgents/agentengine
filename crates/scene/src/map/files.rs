@@ -1,10 +1,10 @@
 //! Read a map and check names across all scenes before the first arrival.
 use super::{Budget, Cell, Job, schedule::Run};
-use crate::build::{Piece, Template};
+use crate::build::{Builder, Piece, Template, join_path};
 use crate::file::{File, Kind, short};
 use crate::links::Target;
 use crate::{Scenes, layers};
-use agentengine_core::{Fault, Transform3D, Vec3};
+use agentengine_core::{Fault, Result, Transform3D, Vec3};
 use agentengine_reflect::{Key, Reader, Reflect, StateHash, Value, closest};
 use agentengine_world::{Entity, Types};
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,6 +145,7 @@ impl Settings {
 pub(super) struct Source {
     pub template: Arc<Template>,
     pub hash: u64,
+    pub colliders: u32,
     /// First the scene itself, then the entities in template order.
     pub ids: Vec<Entity>,
     pub job: Mutex<Weak<Job>>,
@@ -273,7 +274,12 @@ impl Index {
             let input = input.finish();
             hash.bytes(cell.text().as_bytes());
             hash.word(input);
-            sources.insert(cell, Source { template, hash: input, ids: Vec::new(), job: Mutex::default() });
+            let colliders = template
+                .pieces
+                .iter()
+                .filter(|piece| piece.get("solid").is_some() || piece.get("collider").is_some())
+                .count() as u32;
+            sources.insert(cell, Source { template, hash: input, colliders, ids: Vec::new(), job: Mutex::default() });
         }
         let mut index = Self {
             name: name.to_owned(),
@@ -285,21 +291,13 @@ impl Index {
             doors: BTreeMap::new(),
             layout: Vec::new(),
         };
-        let mut next = 0;
-        let mut names = BTreeSet::new();
-        index.assign(|name| {
-            if !names.insert(name.to_owned()) {
-                faults.push(file.fault(
-                    0,
-                    format!("two cells have an entity `{name}`"),
-                    "give every entity of this map its own name",
-                ));
-            }
-            let id = Entity::from_bits(next);
-            next += 1;
-            id
-        });
-        index.check(scenes, file, &mut faults);
+        let mut next = 0..=u32::MAX;
+        faults.extend(
+            index
+                .assign(|_| next.next().map(|slot| Entity::from_bits(u64::from(slot))))
+                .map_err(|fault| vec![fault])?,
+        );
+        index.check(scenes, types, file, &mut faults);
         if !faults.is_empty() {
             return Err(faults);
         }
@@ -307,14 +305,25 @@ impl Index {
         Ok(index)
     }
 
-    pub fn assign(&mut self, mut id: impl FnMut(&str) -> Entity) {
+    pub fn assign(&mut self, mut id: impl FnMut(&str) -> Option<Entity>) -> Result<Vec<Fault>> {
+        let mut duplicates = Vec::new();
         self.names.clear();
         self.by_id.clear();
         for (cell, source) in &mut self.sources {
             source.ids.clear();
             for at in 0..=source.template.pieces.len() {
                 let name = source.name(at);
-                let entity = id(&name);
+                let entity = id(&name).ok_or_else(|| {
+                    Fault::new("the map has more names than handles").fix("check the map size and use a complete save")
+                })?;
+                if let Some(first) = self.names.get(&name) {
+                    let other = &self.by_id[first].0;
+                    duplicates.push(
+                        Fault::new(format!("two cells, {other} and {cell}, have an entity `{name}`"))
+                            .at(&source.template.file, 0)
+                            .fix("give every entity of this map its own name"),
+                    );
+                }
                 self.names.insert(name, entity);
                 self.by_id.insert(entity, (cell.clone(), at));
                 source.ids.push(entity);
@@ -324,6 +333,7 @@ impl Index {
         if matches!(self.layout.as_slice(), [run] if run.first.to_bits() == 0) {
             self.layout.clear();
         }
+        Ok(duplicates)
     }
 
     pub fn source(&self, entity: Entity) -> (&Source, usize) {
@@ -331,7 +341,7 @@ impl Index {
         (&self.sources[cell], *at)
     }
 
-    fn check(&self, scenes: &Scenes, file: &File, faults: &mut Vec<Fault>) {
+    fn check(&self, scenes: &Scenes, types: &Types, file: &File, faults: &mut Vec<Fault>) {
         let advice = |name: &str| {
             let close = closest(name, self.names.keys().map(String::as_str));
             if close.is_empty() { "give an entity of this map".to_owned() } else { close }
@@ -349,6 +359,21 @@ impl Index {
             let own = &scenes.files[&template.file];
             for name in &template.needs {
                 if !self.names.contains_key(absolute(name)) {
+                    let refers = |target: &Target| matches!(target, Target::Outside(other) if other == name);
+                    let at = template.pieces.iter().find_map(|piece| {
+                        if piece.parent.as_ref().is_some_and(|(_, target)| refers(target)) {
+                            return Some((&piece.name, "parent".to_owned()));
+                        }
+                        let link =
+                            piece.links.iter().find(|link| link.targets.iter().any(|(_, target)| refers(target)))?;
+                        Some((&piece.name, join_path(&[link.component, &link.path.join("/")])))
+                    });
+                    if let Some((entity, path)) = at {
+                        let mut builder = Builder::new(scenes, types, &template.file, &[], false);
+                        builder.unknown_entity(own, entity, &path, name);
+                        faults.extend(builder.out.faults.into_iter().map(|fault| fault.fix(advice(absolute(name)))));
+                        continue;
+                    }
                     faults.push(own.fault(
                         own.root.below("needs").at,
                         format!("no cell has an entity `{name}`"),
