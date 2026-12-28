@@ -179,7 +179,7 @@ struct Look {
 }
 
 /// The limits of the game. `None` without a file, and all that is wrong with it at once.
-pub(crate) fn read<G: Game>(base: &Base) -> Option<Result<Limits, Vec<Fault>>> {
+pub(crate) fn read(base: &Base) -> Option<Result<Limits, Vec<Fault>>> {
     let text = match std::fs::read_to_string(base.folder.join(FILE)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -231,8 +231,8 @@ pub(crate) fn read<G: Game>(base: &Base) -> Option<Result<Limits, Vec<Fault>>> {
 }
 
 /// What is wrong in the file, for `agentengine check`.
-pub(crate) fn mistakes<G: Game>(base: &Base) -> Vec<Fault> {
-    read::<G>(base).and_then(Result::err).unwrap_or_default()
+pub(crate) fn mistakes(base: &Base) -> Vec<Fault> {
+    read(base).and_then(Result::err).unwrap_or_default()
 }
 
 /// Pictures in the same folder, for whoever has mistyped one.
@@ -611,7 +611,7 @@ impl<G: Game> Host<G> {
             return Ok(json!({"text": self.lookdev_from(Path::new(still), name, script)?}));
         }
         if args["limits"] == true {
-            let limits = read::<G>(self.session.base());
+            let limits = read(self.session.base());
             let scene = self.session.seen().unwrap_or_default();
             return Ok(match limits {
                 None => json!({"file": false}),
@@ -630,7 +630,7 @@ impl<G: Game> Host<G> {
 
     /// Measure the game as it is now, and draw it beside the stills.
     pub(crate) fn lookdev(&mut self, file: Option<&Path>) -> Result<Lookdev> {
-        let limits = read::<G>(self.session.base()).ok_or_else(|| {
+        let limits = read(self.session.base()).ok_or_else(|| {
             Fault::new(format!("there is no {FILE}"))
                 .fix("`agentengine critic --look --from PICTURE.png` writes one from a picture that looks right")
         })?;

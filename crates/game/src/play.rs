@@ -297,7 +297,7 @@ impl<G: Game> Play<G> {
     /// All that is wrong in the scene files and prefabs, and everything that they name and nobody has, such as a model, a
     /// graph, a material or a sound: what `agentengine check` tells. It makes each scene once, which takes a moment.
     pub fn mistakes(&self) -> Vec<Fault> {
-        crate::absent::mistakes::<G>(self.host.session.base()).0
+        crate::absent::mistakes(self.host.session.base()).0
     }
     /// What `step.log` has told, and the faults, as text.
     pub fn log(&self) -> Vec<String> {

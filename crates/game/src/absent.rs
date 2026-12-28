@@ -2,7 +2,7 @@
 //! The game goes on without it, so somebody who plays another scene never hears of it.
 use crate::alone::{Stand, advance};
 use crate::base::{Base, shown};
-use crate::game::{Game, Settings};
+use crate::game::Settings;
 use crate::library::Library;
 use crate::picture::{self, Composer, Shot};
 use crate::session::Session;
@@ -47,7 +47,7 @@ pub(crate) struct Page {
     feature = "packaged",
     expect(clippy::extra_unused_type_parameters, reason = "only development builds check the game's lookdev rules")
 )]
-pub fn mistakes<G: Game>(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
+pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
     // Then no file is cooked, and each one would be missing that lies there.
     let rules = agentengine_assets::Rules::mistakes(&base.folder.join("assets"));
     if !rules.is_empty() {
@@ -62,7 +62,7 @@ pub fn mistakes<G: Game>(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
     let all = base.check().into_iter().chain(named).chain(look(base));
     let (warnings, mut errors): (Vec<Fault>, Vec<Fault>) = all.partition(is_warning);
     #[cfg(not(feature = "packaged"))]
-    errors.extend(crate::critic::lookdev::mistakes::<G>(base));
+    errors.extend(crate::critic::lookdev::mistakes(base));
     // What a scene shows is told there already.
     let told: BTreeSet<(String, u32)> = errors.iter().map(|fault| (fault.file.clone(), fault.line)).collect();
     errors.extend(files(base).into_iter().filter(|fault| !told.contains(&(fault.file.clone(), fault.line))));
@@ -413,7 +413,7 @@ material = { color = \"red\", texture = \"bricks.png\" }
             ("animations/cat.toml", "startt = \"idle\"\n"),
         ]);
         let base = Base::open::<Empty>(folder.path()).unwrap();
-        let all: Vec<String> = mistakes::<Empty>(&base).0.iter().map(ToString::to_string).collect();
+        let all: Vec<String> = mistakes(&base).0.iter().map(ToString::to_string).collect();
         for (place, cause) in [
             ("materials/moss.toml:2", "moss.png"),
             ("materials/silt.toml:1", "mud.png"),
@@ -446,7 +446,7 @@ material = { color = \"red\", texture = \"bricks.png\" }
             one.write_png(folder.path().join(format!("assets/{name}.png"))).unwrap();
         }
         let base = Base::open::<Empty>(folder.path()).unwrap();
-        let all = mistakes::<Empty>(&base).0;
+        let all = mistakes(&base).0;
         assert_eq!(all.len(), 1, "{all:?}");
         let issue = &all[0];
         assert!(issue.file.ends_with("materials/iron.toml") && issue.line == 2);
@@ -464,7 +464,7 @@ material = { color = \"red\", texture = \"bricks.png\" }
             ("assets.toml", "[[model]]\nfiles = [\"**/*.glb\"]\nlod = false\n"),
         ]);
         let base = Base::open::<Empty>(folder.path()).unwrap();
-        let all: Vec<String> = mistakes::<Empty>(&base).0.iter().map(ToString::to_string).collect();
+        let all: Vec<String> = mistakes(&base).0.iter().map(ToString::to_string).collect();
         assert!(all.len() == 2 && all[1].contains("mehs"), "{}", all.join("\n"));
         assert!(all[0].starts_with("assets/assets.toml:3: unknown field `lod`"), "{}", all[0]);
         assert!(all[0].contains("did you mean `lods`?"), "{}", all[0]);
@@ -474,7 +474,7 @@ material = { color = \"red\", texture = \"bricks.png\" }
     fn a_game_of_code_alone_has_no_mistakes() {
         let folder = tempfile::tempdir().unwrap();
         let base = Base::open::<Empty>(folder.path()).unwrap();
-        assert_eq!(mistakes::<Empty>(&base), (Vec::new(), Vec::new()));
+        assert_eq!(mistakes(&base), (Vec::new(), Vec::new()));
     }
 
     /// Many components have a field that others have with one letter more.
@@ -488,7 +488,7 @@ material = { color = \"red\", texture = \"bricks.png\" }
         ] {
             let folder = folder(&[("scenes/yard.toml", &format!("[entities.a]\n{line}\n"))]);
             let base = Base::open::<Empty>(folder.path()).unwrap();
-            let all = mistakes::<Empty>(&base).0;
+            let all = mistakes(&base).0;
             assert!(all[0].fix.starts_with(&format!("did you mean `{near}`? `")), "{line}: {}", all[0]);
         }
     }
@@ -502,7 +502,7 @@ material = { color = \"red\", texture = \"bricks.png\" }
         ] {
             let folder = folder(&[("scenes/yard.toml", &format!("[entities.a]\n{line}\n"))]);
             let base = Base::open::<Empty>(folder.path()).unwrap();
-            let all = mistakes::<Empty>(&base).0;
+            let all = mistakes(&base).0;
             assert!(all[0].fix.starts_with(fix), "{line}: {}", all[0]);
         }
     }
@@ -514,7 +514,7 @@ material = { color = \"red\", texture = \"bricks.png\" }
         let warned = |files: &[(&str, &str)]| {
             let folder = folder(files);
             let base = Base::open::<Empty>(folder.path()).unwrap();
-            let (errors, warnings) = mistakes::<Empty>(&base);
+            let (errors, warnings) = mistakes(&base);
             assert!(errors.is_empty(), "{errors:?}");
             warnings.iter().map(ToString::to_string).collect::<Vec<_>>()
         };
