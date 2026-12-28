@@ -13,7 +13,7 @@ use wgpu::naga::{
 /// not if all pipelines agree by chance: a graphics compiler can round the last bit of a color in another way as soon as
 /// code goes that never ran. So the text of a shader must not depend on what else is loaded, and what surfaces had before
 /// these parts stays as it was.
-const PARTS: [&str; 5] = ["AIR", "PROBES", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
+const PARTS: [&str; 8] = ["AIR", "COVER", "POLISH", "PROBES", "ROOMS", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
 
 struct Known<'a> {
     overrides: HashMap<Handle<Override>, f64>,
@@ -33,6 +33,7 @@ impl Known<'_> {
             E::Binary { op, left, right } => {
                 let (a, b) = (self.value(all, left)?, self.value(all, right)?);
                 f64::from(match op {
+                    Op::LogicalOr => a != 0. || b != 0.,
                     Op::Equal => a == b,
                     Op::NotEqual => a != b,
                     Op::Less => a < b,
@@ -244,8 +245,16 @@ mod tests {
     /// its name in [`PARTS`] and a line here.
     #[test]
     fn a_shader_of_the_engine_has_nothing_that_is_off() -> Result<()> {
-        let parts =
-            [("AIR", "air"), ("PROBES", "probes"), ("SMOKE", "smoke"), ("SMOKE", "smoke_map"), ("SCENE_LIGHT", "tone")];
+        let parts = [
+            ("AIR", "air"),
+            ("PROBES", "probes"),
+            ("SMOKE", "smoke"),
+            ("SMOKE", "smoke_map"),
+            ("SCENE_LIGHT", "tone"),
+            ("COVER", "cover"),
+            ("ROOMS", "rooms"),
+            ("POLISH", "polish"),
+        ];
         // `air.wgsl` is what makes the air.
         for (shader, _) in LIBRARY.iter().filter(|(name, _)| !name.contains('/') && *name != "air.wgsl") {
             let whole = reflect(shader)?.module;

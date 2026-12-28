@@ -14,12 +14,12 @@ pub(super) fn keep<'a>(name: &str, scene: &Batch, pass: &'a ScenePass, revisions
         .iter()
         .enumerate()
         .filter(|(_, m)| m.shader() == name)
-        .map(|(i, m)| ((m.key(), m.priority), i))
+        .map(|(i, m)| ((m.key(), m.priority, m.polish), i))
         .collect();
     let mut used = HashMap::new();
     let mut matches = vec![];
     for (i, m) in scene.materials.iter().enumerate().filter(|(_, m)| m.shader() == name) {
-        let Some(&j) = old.get(&(m.key(), m.priority)) else { continue };
+        let Some(&j) = old.get(&(m.key(), m.priority, m.polish)) else { continue };
         if revisions[j] != m.revision() {
             continue;
         }

@@ -2,8 +2,9 @@
 // the solid things, with half of the texels along each side, and are soft by themselves: one look is enough.
 #include "frame.wgsl"
 #include "smoke_map.wgsl"
+#include "cover.wgsl"
 
-// Only the pipelines of a picture with `Environment::guest_shadows` look for it.
+// Prepared for guest shadows or cloud shadows.
 override SMOKE: bool = false;
 
 @group(2) @binding(6) var sun_smoke: texture_2d<f32>;
@@ -16,6 +17,16 @@ fn sun_smoke_in(place: mat4x4f, point: vec3f) -> f32 {
 }
 // How much of the sun gets through to a point in view space.
 fn sun_through(point: vec3f) -> f32 {
+    var light = 1.0;
+    if SMOKE {
+        light = smoke_through(point);
+    }
+    if COVER {
+        light *= cover_through(point);
+    }
+    return light;
+}
+fn smoke_through(point: vec3f) -> f32 {
     let depth = -point.z;
     if (frame.smoke & 1u) == 0u || depth >= frame.shadow_split.y {
         return 1.0;

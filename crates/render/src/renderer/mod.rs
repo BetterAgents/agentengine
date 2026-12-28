@@ -17,16 +17,23 @@ pub use world::residency::{Bytes as StreamBytes, Kind as StreamKind};
 mod halo;
 mod lamps;
 mod materials;
+mod mirrors;
+mod motion;
 mod occlusion;
 mod packing;
 mod passes;
+mod polish;
 mod probes;
 pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
 mod range;
+mod rays;
+mod rows;
 mod skin;
 mod smoke;
 mod smooth;
+mod steps;
+mod temporal;
 #[doc(hidden)]
 pub mod reference {
     pub use super::packing::{color, half, normal, tangent};
@@ -37,6 +44,7 @@ use self::{
     batch::Batch,
     lamps::{Drawn, Lamps},
     materials::{DEPTH, HALF, Layouts, Materials, OUTPUT, SHADOW},
+    rows::Rows,
     world::{Call, Frame, Plan, View, World, linear, triangles},
 };
 use crate::{Directional, Shadows, pose::*};
@@ -307,6 +315,9 @@ struct ScenePass {
     layouts: [BindGroupLayout; 2],
     frame_groups: [BindGroup; CAMERAS],
     light_group: BindGroup,
+    /// Only surface and sky passes that see room mirrors or cloud cover need this layout.
+    mapped_light: Option<(BindGroupLayout, BindGroup)>,
+    light_maps: steps::LightMaps,
     cube: TextureView,
     compare: Sampler,
     behind_group: BindGroup,
@@ -370,7 +381,7 @@ impl ScenePass {
         samplers: &[Sampler; 10],
         world: &World,
     ) -> BindGroup {
-        let mut entries: Vec<_> = [uniforms, &lamps.lights, &world.table, &world.instances]
+        let mut entries: Vec<_> = [uniforms, &lamps.lights, &world.table, world.rows()]
             .iter()
             .enumerate()
             .map(|(b, buffer)| BindGroupEntry { binding: b as u32, resource: buffer.as_entire_binding() })
@@ -427,6 +438,7 @@ impl ScenePass {
         compare: &Sampler,
         [shadow, cube, lamp, seen, air, sun_smoke, lamp_smoke]: [&TextureView; 7],
         around: &probes::Shown,
+        maps: &steps::LightMaps,
     ) -> BindGroup {
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("light"),
@@ -445,6 +457,9 @@ impl ScenePass {
                 at(10, &around.lights),
                 BindGroupEntry { binding: 11, resource: around.homes.as_entire_binding() },
                 at(12, &around.parts),
+                at(13, &maps.room_mirrors),
+                BindGroupEntry { binding: 14, resource: maps.rooms.as_entire_binding() },
+                at(15, &maps.cover_tile),
             ],
         })
     }
@@ -455,13 +470,21 @@ impl ScenePass {
             self.air.as_ref().map_or(&self.no_air, |room| &room.seen),
         ]
     }
+    fn surface_light(&self) -> &BindGroup {
+        self.mapped_light.as_ref().map_or(&self.light_group, |(_, group)| group)
+    }
     /// Bind the same pictures again, after one of them has changed.
     fn relight(&mut self) {
         let lamp = self.spot.as_ref().or(self.lamps.atlas.as_ref()).unwrap_or(&self.shadow);
         let [seen, air] = self.seen();
         let [sun_smoke, lamp_smoke] = self.smoke.or(&self.white);
         let views = [&self.shadow, &self.cube, lamp, seen, air, sun_smoke, lamp_smoke];
-        self.light_group = Self::light_group(&self.device, &self.layouts[1], &self.compare, views, self.around());
+        let bind =
+            |layout| Self::light_group(&self.device, layout, &self.compare, views, self.around(), &self.light_maps);
+        let plain = bind(&self.layouts[1]);
+        let mapped = self.mapped_light.as_ref().map(|(layout, _)| (layout.clone(), bind(layout)));
+        self.light_group = plain;
+        self.mapped_light = mapped;
         self.stale_air();
     }
     /// Replace scene tables while keeping the view targets and samplers,
@@ -624,11 +647,18 @@ impl ScenePass {
         let white = cache.textures.views[white].clone();
         let spot = Self::lamp_map(device, batch.spot().is_some());
         let no_air = air::nothing(device);
-        let air_tools = cache.programs.air[usize::from(batch.environment.guest_shadows)].clone();
+        let fog = air::variant(batch.environment.smoke(), batch.environment.cover.is_some());
+        let air_tools = cache.programs.air[fog].clone();
         let lamp = spot.as_ref().unwrap_or(&shadow);
         let nothing = probes::Shown::new(gpu, None, &white);
         let views = [&shadow, &reflection_cube, lamp, &white, &no_air, &white, &white];
-        let light_group = Self::light_group(device, &layouts.light, &compare, views, &nothing);
+        let light_maps = steps::LightMaps::empty(gpu, &mut cache.textures, &white)?;
+        let light_group = Self::light_group(device, &layouts.light, &compare, views, &nothing, &light_maps);
+        let extra = materials::target(&quality, &batch.environment).2;
+        let mapped_light = (extra.rooms || extra.cover).then(|| {
+            let layout = layouts.light(extra);
+            (layout.clone(), Self::light_group(device, layout, &compare, views, &nothing, &light_maps))
+        });
         let smooth = smooth::Smooth::new(gpu, &mut cache.programs, shaders, quality)?;
         let behind_group = bind("behind", &layouts.scene, &[View(&behind), View(&behind_depth)]);
         // The first lens pass needs only the pyramid. Bind its base level
@@ -725,6 +755,8 @@ impl ScenePass {
             layouts: [layouts.frame.clone(), layouts.light.clone()],
             frame_groups,
             light_group,
+            mapped_light,
+            light_maps,
             compare,
             cube: reflection_cube,
             behind_group,
@@ -776,7 +808,7 @@ impl ScenePass {
         let center = frustum.center();
         // Move in steps of whole texels so that shadow edges do not crawl. Two of them, because with two maps they are
         // twice as high as wide, and those of smoke are larger.
-        let guests = self.batch.environment.guest_shadows;
+        let guests = self.batch.environment.smoke();
         let step = if guests { f64::from(2 * smoke::COARSE).min(0.5 * size) } else { 2.0 };
         let radius = frustum.corners.iter().map(|c| length(sub(*c, center))).fold(0.0, f64::max) * size / (size - step);
         let unit = radius * (2.0 * step) / size;
@@ -1161,6 +1193,7 @@ impl ScenePass {
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), image.as_image_copy(), image.size());
         }
         self.record(graph, &plan, &lamps, &visit, merge);
+        self.world.finish_rows();
         let shadows = || plan.shadow.iter().chain(&lamps.calls);
         let sun_triangles = [0, 1].map(|i| triangles(&plan.shadow[i]));
         let stats = Stats {
@@ -1260,6 +1293,7 @@ impl ScenePass {
         visit: &guest::Visit,
         merge: Option<&halves::Merge>,
     ) {
+        self.step_rays(graph);
         if let Some(map) = &self.spot {
             let mut pass = graph.render("suit lamp", &[], Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)));
             pass.set_bind_group(0, &self.frame_groups[3], &[]);
@@ -1292,6 +1326,7 @@ impl ScenePass {
         }
         self.occlude(graph, plan);
         self.fill_air(graph);
+        self.step_mirrors(graph);
         let is_early = |c: &&Call| self.early(c.kind).is_some();
         if plan.opaque.iter().any(|c| is_early(&c)) {
             let targets =
@@ -1314,7 +1349,8 @@ impl ScenePass {
         let apart = plan.transparent.iter().any(|c| {
             let kind = self.materials.kinds.get(c.kind);
             kind.is_some_and(|k| k.state.reads_scene || k.state.half)
-        }) || visit.apart();
+        }) || visit.apart()
+            || plan.opaque.iter().any(|call| call.polish);
         {
             let env = &self.batch.environment;
             let mut background = env.background.to_array();
@@ -1357,6 +1393,8 @@ impl ScenePass {
             self.lens(graph, &self.output());
             return;
         }
+        self.step_motion(graph);
+        self.step_temporal(graph);
         self.take_picture(graph);
         self.blur_by_distance(graph, plan, visit);
         for (view, group) in self.screen[1..].iter().zip(&self.blur_groups) {
@@ -1422,6 +1460,7 @@ impl ScenePass {
             pass.set_bind_group(0, &self.depth_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        self.step_polish(graph);
         if let Some(call) = self.single_half(&plan.transparent)
             && let Some(pipeline) = &self.materials.half[call.kind]
         {
@@ -1515,7 +1554,7 @@ impl ScenePass {
         if let Some((_, (group, row))) = self.full_screen(material) {
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             pass.set_bind_group(1, group, row);
-            pass.set_bind_group(2, &self.light_group, &[]);
+            pass.set_bind_group(2, self.surface_light(), &[]);
             if !faces.is_empty() {
                 pass.draw(0..3, faces);
             }
@@ -1524,7 +1563,7 @@ impl ScenePass {
 
     fn shared(&self, pass: &mut RenderPass) {
         pass.set_bind_group(0, &self.frame_groups[0], &[]);
-        pass.set_bind_group(2, &self.light_group, &[]);
+        pass.set_bind_group(2, self.surface_light(), &[]);
     }
     fn material(&self, pass: &mut RenderPass, call: &Call) {
         pass.set_bind_group(1, &self.materials.groups[call.group], call.row.as_slice());

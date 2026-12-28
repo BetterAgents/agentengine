@@ -688,6 +688,22 @@ fn moving_a_sun_between_prepared_directions_only_changes_the_sum() -> Result<()>
 }
 
 #[test]
+fn baking_in_air_uses_the_sky_that_was_loaded() -> Result<()> {
+    let own = rooms(true, 0.)?;
+    let mut view = view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., probes(1.));
+    view.environment.sky = Some(Material::new(library::GradientSky::default()));
+    view.environment.air = Some(Air::default());
+    let mut stage = Stage::new()?;
+    stage.renderer.load(&stage.gpu, &own.scene, &view)?;
+    stage.renderer.finish_loading();
+    let made = stage.gpu.pipelines_made();
+    stage.draw(&own.scene, &view)?;
+    assert_eq!(stage.report().bakes, 1);
+    assert_eq!(stage.gpu.pipelines_made(), made);
+    Ok(())
+}
+
+#[test]
 fn a_loaded_renderer_makes_no_pipeline_for_probes_in_play() -> Result<()> {
     let own = rooms(true, 0.)?;
     let view = view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., probes(1.));

@@ -63,6 +63,7 @@ mod names;
 #[cfg(feature = "multiplayer")]
 pub mod net;
 mod order;
+mod overlays;
 mod pace;
 mod pages;
 #[cfg(test)]
@@ -130,6 +131,7 @@ pub use look::{
     Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, LayerField, Light, LightChannels, Look, Mapping,
     Material, MaterialField, Mesh, Mood, NoReflection,
 };
+pub use look::{BlocksLight, Cover, MirrorRoom, Rays, Reflections, Upscale};
 pub use look::{ShadowQuality, Sky, SkyAir, SkyField, Smoothing, Style, Tone, Vary, Weathering, types};
 #[cfg(feature = "multiplayer")]
 pub use net::Multiplayer;

@@ -291,7 +291,7 @@ fn sun_here() -> f32 {
             seen = mix(seen, sun_in(frame.shadow_far), over);
         }
     }
-    if SMOKE {
+    if SMOKE || COVER {
         seen *= sun_through(VERTEX);
     }
     seen = mix(seen, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));

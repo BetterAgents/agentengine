@@ -139,6 +139,10 @@ fn water_environment(ray: vec3f) -> vec3f {
     if PROBES != 0u {
         light = mix(sky, MIRRORED, mirrors_around());
     }
+    if ROOMS {
+        let a = arrive_room(VERTEX, ray, ROUGHNESS);
+        light = mix(light, a.light, a.sure);
+    }
     return light * frame.reflection;
 }
 

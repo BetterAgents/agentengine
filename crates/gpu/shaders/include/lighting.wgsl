@@ -83,7 +83,7 @@ fn sun_shadow(normal: vec3f) -> f32 {
         let near = (frame.shadow_near * vec4f(VERTEX + lift * frame.shadow_normal_bias.x, 1.0)).xyz;
         shadow = mix(shadow_tap(near), shadow, smoothstep(0.0, frame.shadow_split.x, depth));
     }
-    if SMOKE {
+    if SMOKE || COVER {
         shadow *= sun_through(VERTEX);
     }
     shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
@@ -221,6 +221,8 @@ fn add_lamps(lit: ptr<function, Lit>, s: Surface, front_normal: vec3f) {
 
 // The part of specular from sky and mirrors. A surface can replace it and keep the lamps and sun.
 var<private> ENV_SPECULAR: vec3f;
+// How much of the sky and probe reflection is left for the extra light of metal in soft_surface.
+var<private> MIRROR_LEFT: f32 = 1.0;
 
 // All that `lit()` finds out about this pixel.
 fn lit_surface() -> SurfaceLight {
@@ -258,6 +260,22 @@ fn lit_surface() -> SurfaceLight {
     base.specular *= max(min((1.0 - s.roughness) * METALLIC * open * 10.0, 1.0), open);
     if PROBES != 0u {
         base.specular = mix(base.specular, MIRRORED * frame.reflection, own_mirror);
+    }
+    if ROOMS || POLISH {
+        MIRROR_LEFT = 1.0;
+    }
+    if ROOMS {
+        let a = arrive_room(VERTEX, reflect(-s.view, s.normal), s.roughness);
+        base.specular = mix(base.specular, a.light * frame.reflection, a.sure);
+        MIRROR_LEFT = 1.0 - a.sure;
+    }
+    if POLISH {
+        let a = arrive_screen(VERTEX, reflect(-s.view, s.normal), s.roughness);
+        if a.sure <= 0.0 {
+            discard;
+        }
+        base.specular = mix(base.specular, a.light * frame.reflection, a.sure);
+        MIRROR_LEFT *= 1.0 - a.sure;
     }
     ambient *= albedo;
 

@@ -117,7 +117,7 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
     let wrap = select(0.6, 0.0, hard);
     let facing = max((dot(normal, frame.sun) + wrap) / (1.0 + wrap), 0.0);
     var fill = max((dot(normal, frame.fill) + wrap) / (1.0 + wrap), 0.0);
-    if SMOKE {
+    if SMOKE || COVER {
         fill *= fill_through(point, radius);
     }
     let thin = select(exp(-1.1 * inside), 1.0, hard);
@@ -125,7 +125,7 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
     var base = (frame.ambient + frame.fill_color * (fill / PI) + lamps) * albedo;
     var reach = 0.0;
     // In a soft scene the sun has no light of its own, so there is nothing to look up.
-    if !SMOKE || any(frame.sun_color > vec3f(0.0)) {
+    if !(SMOKE || COVER) || any(frame.sun_color > vec3f(0.0)) {
         reach = sun_reaches_ball(point, radius);
     }
     var sun = frame.sun_color * (facing * thin * reach / PI) * albedo;
