@@ -240,6 +240,7 @@ fn dense_rows_cover_each_piece_once_even_across_the_dispatch_limit() -> Result<(
     let detailed = [piece([0., 0., -10.], 0)];
     let mut original = detailed.clone();
     original[0].levels.truncate(1);
+    original[0].normal_errors.truncate(1);
     for i in 0u32..129 {
         let page = if i.is_multiple_of(2) { &detailed } else { &original };
         assert_eq!(builder.add(page, i * 93, 3, 0, 0., 1.)?, i..i + 1);
