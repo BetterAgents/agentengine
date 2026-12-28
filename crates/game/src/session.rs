@@ -591,10 +591,12 @@ impl Session<dyn AnyGame> {
     /// Ask what somebody hears from a place: `ask` gets the world with its walls and rooms.
     pub fn heard_from<R>(&self, ear: Ear, ask: impl FnOnce(&Around) -> R) -> R {
         let game = &self.state.game;
+        let world = game.world();
+        self.now.refresh_followers(world);
         let walls = |from, to, flat| sound::wall_in(game, from, to, flat);
         let hits = |from, way, most, flat| sound::hit_in(game, from, way, most, flat);
         ask(&Around {
-            world: game.world(),
+            world,
             ear,
             walls: &walls,
             hits: &hits,
@@ -959,6 +961,9 @@ impl Session<dyn AnyGame> {
     /// Take what the tick has told.
     fn listen(&mut self, can_load: bool) {
         let mut told = std::mem::take(&mut self.state.told);
+        if told.cut_all {
+            self.now.leave_world();
+        }
         told.sounds.retain(|sound| {
             if let Some(fault) = sound.problem() {
                 told.faults.push(fault);
@@ -994,9 +999,6 @@ impl Session<dyn AnyGame> {
         }
         let world = self.state.game.world();
         let library = &self.state.base.library;
-        if told.cut_all {
-            self.now.leave_world();
-        }
         let asked = Asked { music: told.music.as_ref(), heat: told.heat, stingers: &told.stingers };
         let sounds = std::mem::take(&mut told.sounds);
         let (cues, heard) = self.now.hear(world, self.tick, sounds, asked, library);

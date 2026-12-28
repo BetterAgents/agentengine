@@ -57,6 +57,13 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
 /// Shared by inspection, queued sounds and the loudspeaker. The mixer only gets the value.
 pub(super) type Following = Rc<Cell<Place>>;
 
+fn follow(world: Option<&World>, entity: Entity, place: &Weak<Cell<Place>>) -> bool {
+    let Some(place) = place.upgrade() else { return false };
+    let Some(world) = world.filter(|world| world.contains(entity)) else { return false };
+    place.set(place_of(world, entity));
+    true
+}
+
 /// A short sound that begins, for the loudspeaker.
 #[derive(Clone, Debug)]
 pub struct Cue {
@@ -102,6 +109,13 @@ pub struct Now {
 }
 
 impl Now {
+    /// Edits can move entities even while the game is paused.
+    pub fn refresh_followers(&self, world: Option<&World>) {
+        for (entity, place) in &self.followers {
+            follow(world, *entity, place);
+        }
+    }
+
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
         self.followers.clear();
@@ -167,12 +181,7 @@ impl Now {
         }
         // Several ticks can pass before the next picture, and a voice can outlast `recent`.
         if !self.followers.is_empty() {
-            self.followers.retain(|entity, place| {
-                let Some(place) = place.upgrade() else { return false };
-                let Some(world) = world.filter(|world| world.contains(*entity)) else { return false };
-                place.set(place_of(world, *entity));
-                true
-            });
+            self.followers.retain(|entity, place| follow(world, *entity, place));
         }
         let mut cues = Vec::with_capacity(sounds.len());
         for mut sound in sounds {

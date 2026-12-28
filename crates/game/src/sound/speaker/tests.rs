@@ -231,6 +231,10 @@ fn a_camera_cut_keeps_followers_and_replacing_the_world_detaches_them() -> Resul
                 step.cut(self.world.spawn("camera"));
             }
             if step.tick.0 == 3 {
+                let old = step.sound("win", Vec3::new(-9., 0., 0.));
+                old.by = Some(self.who);
+                old.follows = true;
+                step.sound("click", ()).follows = true;
                 self.world = World::new();
                 self.who = self.world.spawn("other");
                 self.world.with(self.who, Transform::at(Vec3::new(6., 0., 0.)));
@@ -246,32 +250,47 @@ fn a_camera_cut_keeps_followers_and_replacing_the_world_detaches_them() -> Resul
     let start = play.save_bytes();
     let who = play.game().who;
     let mut stage = Stage::new();
+    let ear = Ear::Space(Transform3D::IDENTITY);
     let picture = |stage: &mut Stage, play: &Play<Visit>, cues| {
-        stage.world = play.game().world.clone();
-        stage.begin(cues);
-        stage.listen(1);
+        play.host.session.heard_from(ear, |around| {
+            stage.speaker.play(cues, around, &stage.library);
+            stage.speaker.listen(around, &stage.wanted, &stage.library, 1. / 60.);
+        });
+        stage.room.advance(PICTURE);
         stage.speaker.short.iter().map(|one| one.sound.place).collect::<Vec<_>>()
     };
     let at = |x| Place::At(Vec3::new(x, 0., 0.));
     play.host.step();
     let first = std::mem::take(&mut play.host.session.sounds);
     assert_eq!(picture(&mut stage, &play, first), [at(-6.)]);
+    // An edit while paused reaches either reader, even with no tick in between.
+    play.game_mut().world.get_mut::<Transform>(who).unwrap().position.x = 4.;
+    let session = &play.host.session;
+    let heard = session.heard_from(ear, |around| session.now.list(around, session.tick, &stage.library, [1.; 4], 1));
+    assert_eq!(heard[0]["side"], "right");
+    play.game_mut().world.get_mut::<Transform>(who).unwrap().position.x = -2.;
+    assert_eq!(picture(&mut stage, &play, vec![]), [at(-2.)]);
     play.host.step();
     assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.)]);
     // The sound from the second tick is still queued when the world changes.
+    play.host.session.settings.hearing = Some(Hearing { late: true, ..Hearing::default() });
     play.host.step();
     assert_eq!(play.game().who, who);
     let queued = std::mem::take(&mut play.host.session.sounds);
-    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(6.)]);
+    assert_eq!(queued.len(), 3);
+    assert_eq!(queued[1].sound.place, at(-9.));
+    assert!(queued[1].following.is_none());
+    assert!(play.log().iter().any(|line| line.contains("click") && line.contains("`by`")));
+    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(-9.), at(6.)]);
 
     play.load_bytes(&start)?;
     play.host.step();
-    assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.), at(-3.), at(6.)]);
+    assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.), at(-3.), at(-9.), at(6.)]);
     let queued = std::mem::take(&mut play.host.session.sounds);
     play.step(1);
     play.restart()?;
     play.host.step();
-    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(6.), at(-3.)]);
+    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(-9.), at(6.), at(-3.)]);
     Ok(())
 }
 
@@ -292,6 +311,27 @@ fn the_other_room_follows_a_sound_in_the_first_picture() {
     stage.tick(Vec::new());
     stage.listen(1);
     assert_eq!(rooms(&stage), [Some(Whose::Room(here)), Some(Whose::Room(there))]);
+}
+
+#[test]
+fn a_fixed_sound_keeps_its_room_for_the_picture_in_which_it_finishes() {
+    let mut stage = Stage::new();
+    stage.file("short.wav", wav(RATE, &tone(0.005, 480., 0.2)));
+    let here = stage.at(0., 0., 0.);
+    let first = stage.at(6., 0., 0.);
+    let next = stage.at(-6., 0., 0.);
+    for (entity, kind) in [(here, Echo::SmallRoom), (first, Echo::Hall), (next, Echo::Underwater)] {
+        stage.world.with(entity, Room { kind, size: Some(Vec3::new(4., 4., 4.)), edge: 0., ..Room::default() });
+    }
+    stage.listen(1);
+    stage.play(Sound::new("short.wav", Vec3::new(6., 0., 0.)));
+    stage.listen(1);
+    assert!(!stage.speaker.short[0].play.playing());
+    stage.play(Sound::new("win", Vec3::new(-6., 0., 0.)));
+    stage.listen(1);
+    assert_eq!(stage.speaker.space.slots[1].unwrap().answer.whose, Whose::Room(first));
+    stage.listen(1);
+    assert_eq!(stage.speaker.space.slots[1].unwrap().answer.whose, Whose::Room(next));
 }
 
 #[test]

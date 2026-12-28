@@ -1187,6 +1187,13 @@ impl<C> Step<'_, C> {
     /// This also discards the previous world's particles. For a camera jump within one world, cut the camera alone.
     pub fn cut_all(&mut self) {
         self.told.cut_all = true;
+        // Earlier sounds belong to the old world. Keep their supplied place, and let a missing `by` be reported.
+        for sound in &mut self.told.sounds {
+            if sound.follows && sound.by.is_some() {
+                sound.follows = false;
+                sound.by = None;
+            }
+        }
     }
 
     /// Keep something for the player that no saved game takes back, such as the levels that are open or the best time:

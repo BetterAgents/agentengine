@@ -230,7 +230,6 @@ impl Speaker {
                 self.buses[bus] = level;
             }
         }
-        self.update_short();
         let rooms = self.enter(around, seconds);
         self.go_on(around, &rooms, library, seconds);
         self.walls(around, &rooms, seconds);
@@ -348,7 +347,11 @@ impl Speaker {
 
     /// The room of the loudest sound that is in another one than the ear.
     fn elsewhere(&self, around: &Around, rooms: &[Box3], own: Whose) -> Option<Answer> {
-        let short = self.short.iter().map(|one| (one.sound.place, 0.5));
+        // Fixed sounds still contribute their last picture. Moving ones use the place of this picture.
+        let short = self.short.iter().filter_map(|one| match &one.following {
+            Some(place) => one.play.playing().then(|| (place.get(), 0.5)),
+            None => Some((one.sound.place, 0.5)),
+        });
         let going = self.going.iter().map(|one| (one.sound.place, self.ear.hears(&one.sound).loud));
         let mut best: Option<(f64, Answer)> = None;
         for (place, loud) in short.chain(going).filter(|(_, loud)| *loud > QUIET) {
@@ -362,8 +365,8 @@ impl Speaker {
         best.map(|(_, answer)| answer)
     }
 
-    /// The room of a moving sound and what reaches the ear must use the same place.
-    fn update_short(&mut self) {
+    /// Send some rays for the walls, and tell the mixer what the place does to each sound.
+    fn walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32) {
         // Following works also without hearing or rooms. Updates never seek or start the voice again.
         self.short.retain_mut(|one| {
             if !one.play.playing() {
@@ -376,10 +379,6 @@ impl Speaker {
             }
             true
         });
-    }
-
-    /// Send some rays for the walls, and tell the mixer what the place does to each sound.
-    fn walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32) {
         if !self.space.used {
             return;
         }
