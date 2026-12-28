@@ -9,22 +9,22 @@ use agentengine_world::World;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-type Key = (u64, [u32; Vector::ZERO.to_array().len()]);
+pub(super) type Key = (u64, [u32; Vector::ZERO.to_array().len()]);
 
 /// The expensive part of making colliders. Clones share it. Only [`Physics::sync_prepared`]
 /// gives anything a handle or learns a layer, in the same order as [`Physics::sync`].
 #[derive(Clone, Debug, Default)]
 pub struct PreparedColliders {
-    shapes: BTreeMap<Key, Arc<Prepared>>,
+    pub(super) shapes: BTreeMap<Key, Arc<Prepared>>,
     /// The last version of each name, in the order that the caller combined the cells.
-    models: Models<Point>,
+    pub(super) models: Models<Point>,
 }
 
 #[derive(Debug)]
-struct Prepared {
+pub(super) struct Prepared {
     source: Shape,
-    models: Models<Point>,
-    made: SharedShape,
+    pub(super) models: Models<Point>,
+    pub(super) made: SharedShape,
 }
 
 impl Physics {

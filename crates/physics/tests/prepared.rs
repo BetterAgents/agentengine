@@ -146,3 +146,289 @@ fn bad_models_and_compound_parts_are_reported_before_installation() {
     worker.sync(&mut world);
     assert!(worker.problems().iter().any(|problem| problem.cause.contains("width")));
 }
+
+#[test]
+fn ordinary_models_keep_the_original_format() {
+    use agentengine_reflect::Reflect;
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    ground(&mut physics, 0.5);
+    for collider in pieces() {
+        let entity = world.spawn_unnamed();
+        world.with(entity, collider);
+    }
+    physics.sync(&mut world);
+    let saved = physics.to_save();
+    assert_eq!(saved["state"]["format"], "1, rapier 0.36.1");
+    assert_eq!(saved["state"]["sum"], "f55bf77e89d9ec8d");
+    assert_eq!(state_hash(&physics), 0x1530_379b_4155_2b83);
+    let (loaded, notes) = load::<Physics>(&save(&physics)).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(saved, loaded.to_save());
+    assert_eq!(state_hash(&loaded), state_hash(&physics));
+}
+
+mod saved {
+    use super::*;
+    use agentengine_core::{Fault, Result};
+    use agentengine_physics::{ColliderResolver, PreparedColliders};
+    use agentengine_reflect::{Reader, Reflect, copy_with, load_with};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn batch(y: f32, scale: Vec3) -> PreparedColliders {
+        let (mut worker, mut ready) = (Physics::new(), PreparedColliders::default());
+        ground(&mut worker, y);
+        for collider in pieces() {
+            ready.add(&worker, &collider, scale).unwrap();
+        }
+        ready
+    }
+
+    fn grid() -> PreparedColliders {
+        let (mut worker, mut ready) = (Physics::new(), PreparedColliders::default());
+        let point = |i: u32| Vec3::new((i % 17) as f32 - 8., 0., (i / 17) as f32 - 8.);
+        let corners = |i| [[i, i + 17, i + 1], [i + 1, i + 17, i + 18]];
+        let triangles = (0..16 * 17).filter(|i| i % 17 < 16).flat_map(corners).collect();
+        worker.add_model("a mesh", (0..17 * 17).map(point).collect(), triangles);
+        ready.add(&worker, &Collider::model("a mesh"), Vec3::ONE).unwrap();
+        ready
+    }
+
+    fn resolve(key: &str) -> Result<PreparedColliders> {
+        match key {
+            "a" | "also" => Ok(batch(0., Vec3::ONE)),
+            "high" => Ok(batch(1., Vec3::ONE)),
+            "b" => Ok(grid()),
+            _ => Err(Fault::new("unknown input").fix("use the matching files")),
+        }
+    }
+
+    fn reader(f: impl Fn(&str) -> Result<PreparedColliders> + Send + Sync + 'static) -> Reader {
+        Reader::tolerant().give(Arc::new(ColliderResolver::new(f)))
+    }
+
+    fn again(physics: &Physics, keys: usize) -> Physics {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let read = reader(move |key| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            resolve(key)
+        });
+        let bytes = save(physics);
+        let (loaded, notes) = load_with::<Physics>(&bytes, read).unwrap();
+        assert_eq!(notes, [""; 0]);
+        assert_eq!(count.load(Ordering::Relaxed), keys);
+        assert_eq!(state_hash(&loaded), state_hash(physics));
+        assert_eq!(save(&loaded), bytes);
+        loaded
+    }
+
+    #[test]
+    fn only_geometry_leaves_a_save_with_warm_contacts_and_pending_removals() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let [hole, field, prop, mesh, second, body, other, sensor] =
+            ["hole", "field", "prop", "grid", "copy", "box", "ball", "sensor"].map(|name| world.spawn(name));
+        let at = |x, y| Transform::at(Vec3::new(x, y, 0.));
+        world.with(hole, at(-20., 5.)).with(hole, Body::dynamic()).with(hole, Collider::ball(0.5));
+        world.with(field, pieces()[0].clone().one_way());
+        world.with(prop, at(7., 0.)).with(prop, pieces()[1].clone());
+        world.with(mesh, at(30., 0.)).with(mesh, Collider::model("a mesh"));
+        world.with(second, at(50., 0.)).with(second, Collider::model("a mesh"));
+        world.with(body, at(0., 0.5)).with(body, Body::dynamic()).with(body, Collider::cuboid(Vec3::ONE));
+        world.with(other, at(30., 0.5)).with(other, Body::dynamic()).with(other, Collider::ball(0.5));
+        world.with(sensor, at(0., 1.)).with(sensor, Collider::ball(1.).sensor());
+
+        let mut plain = Physics::new();
+        {
+            let mut combined = resolve("b").unwrap();
+            combined.install_models_from(&mut physics, "b");
+            let first = resolve("a").unwrap();
+            first.install_models_from(&mut physics, "a");
+            combined.extend(&first);
+            physics.sync_prepared(&mut world, &combined);
+            combined.install_models(&mut plain);
+            plain.sync_prepared(&mut world.clone(), &combined);
+            assert!(save(&physics).len() * 8 < save(&plain).len());
+            let before = save(&physics);
+            first.install_models_from(&mut physics, "a");
+            assert_eq!(save(&physics), before);
+        }
+        assert_eq!(physics.scenery(), plain.scenery());
+        drop(plain);
+        for _ in 0..20 {
+            physics.step(&mut world);
+        }
+        let contacts = physics.contacts();
+        assert!(contacts.iter().any(|touch| (touch.a, touch.b) == (field, body)));
+        assert!(contacts.iter().any(|touch| (touch.a, touch.b) == (mesh, other)));
+        assert!(contacts.iter().any(|touch| touch.sensor));
+        assert_eq!(physics.problems(), []);
+        world.despawn(hole);
+        physics.sync(&mut world);
+        physics.hit(body, Vec3::new(0., 6., 0.));
+        let mut loaded = again(&physics, 2);
+        assert_eq!(physics.contacts(), loaded.contacts());
+        assert_eq!(physics.surface(prop), loaded.surface(prop));
+        assert_eq!(physics.surface(mesh), loaded.surface(mesh));
+        let (mut copy, notes) = copy_with(&physics, Reader::tolerant()).unwrap();
+        assert!(notes.is_empty());
+        assert_eq!(save(&copy), save(&physics));
+        let (mut after, mut fork) = (world.clone(), world.clone());
+        for tick in 0..80 {
+            for (sim, scene) in [(&mut physics, &mut world), (&mut loaded, &mut after), (&mut copy, &mut fork)] {
+                if tick == 2 {
+                    let new = scene.spawn("new");
+                    scene.with(new, at(-1., 2.)).with(new, Collider::ball(0.3)).with(new, Body::dynamic());
+                }
+                if tick == 30 {
+                    scene.despawn(mesh);
+                    scene.despawn(second);
+                    sim.release_models_from("b");
+                }
+                sim.step(scene);
+            }
+            for (sim, scene) in [(&loaded, &after), (&copy, &fork)] {
+                assert_eq!(state_hash(scene), state_hash(&world), "world at {tick}");
+                assert_eq!(state_hash(sim), state_hash(&physics), "physics at {tick}");
+                assert_eq!(sim.events(), physics.events(), "events at {tick}");
+            }
+        }
+        assert!(!again(&physics, 1).has_model("a mesh"));
+    }
+
+    #[test]
+    fn runtime_edits_and_unprepared_scales_are_saved_in_full() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let [field, stone] = ["field", "stone"].map(|name| world.spawn(name));
+        world.with(field, pieces()[0].clone());
+        world.with(stone, pieces()[1].clone()).with(stone, Transform::default().scaled(Vec3::splat(2.)));
+        let ready = resolve("a").unwrap();
+        ready.install_models_from(&mut physics, "a");
+        physics.sync_prepared(&mut world, &ready);
+        let original = physics.clone();
+        physics.add_heights("field", Vec2::splat(30.), 3, &[4.; 9]);
+        ready.install_models_from(&mut physics, "a");
+        // The new heights are installed, but the collider is still the old one.
+        let mut loaded = again(&physics, 1);
+        assert_eq!(loaded.heights(field).unwrap().heights, [0.; 289]);
+        assert_eq!(loaded.surface(stone), original.surface(stone));
+        ready.install_models_from(&mut loaded, "a");
+        loaded.sync(&mut world.clone());
+        physics.sync(&mut world);
+        assert_eq!(state_hash(&physics), state_hash(&loaded));
+        assert_eq!(again(&loaded, 1).heights(field).unwrap().heights, [4.; 9]);
+        physics.release_models_from("a");
+        assert!(physics.has_model("field") && !physics.has_model("stone"));
+        assert!(original.has_model("field") && original.has_model("stone"));
+        assert_eq!(original.heights(field).unwrap().heights, [0.; 289]);
+        assert_eq!(again(&physics, 0).surface(stone), original.surface(stone));
+        assert!(load::<Physics>(&save(&physics)).is_ok());
+        assert!(load::<Physics>(&save(&original)).is_err());
+    }
+
+    #[test]
+    fn a_new_source_takes_over_on_the_next_sync_even_across_a_save() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let floor = world.spawn("floor");
+        world.with(floor, Collider::model("field"));
+        let first = resolve("a").unwrap();
+        let next = resolve("high").unwrap();
+        first.install_models_from(&mut physics, "a");
+        let mut changed = Physics::new();
+        next.install_models_from(&mut changed, "a");
+        // The model digest matters even before the physics has any colliders.
+        assert_ne!(state_hash(&physics), state_hash(&changed));
+        physics.sync_prepared(&mut world, &first);
+        next.install_models_from(&mut physics, "high");
+        first.install_models_from(&mut physics, "a");
+        let mut loaded = again(&physics, 2);
+        assert_eq!(loaded.heights(floor).unwrap().heights, [0.; 289]);
+        for sim in [&mut physics, &mut loaded] {
+            sim.release_models_from("a");
+            sim.sync_prepared(&mut world.clone(), &next);
+            assert_eq!(sim.heights(floor).unwrap().heights, [1.; 289]);
+            assert!(sim.has_model("stone"));
+        }
+        assert_eq!(state_hash(&physics), state_hash(&loaded));
+        assert_eq!(again(&loaded, 1).heights(floor), physics.heights(floor));
+    }
+
+    #[test]
+    fn an_edited_batch_stays_active_until_released_even_across_a_load() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let field = world.spawn("floor");
+        world.with(field, Collider::model("field"));
+        let ready = batch(0., Vec3::ONE);
+        ready.install_models_from(&mut physics, "a");
+        physics.keep_models(|name| name == "field");
+        physics.add_heights("field", Vec2::ONE, 2, &[7.; 4]);
+        let mut restored = again(&physics, 0);
+        assert_eq!(restored.model_sources().collect::<Vec<_>>(), ["a"]);
+        ready.install_models_from(&mut restored, "a");
+        restored.sync_prepared(&mut world, &ready);
+        assert_eq!(restored.heights(field).unwrap().heights, [7.; 4]);
+        assert!(!restored.has_model("stone"));
+        restored.release_models_from("a");
+        assert!(restored.model_sources().next().is_none());
+        assert!(restored.has_model("field"));
+        ready.install_models_from(&mut restored, "a");
+        restored.sync_prepared(&mut world, &ready);
+        assert_eq!(restored.heights(field).unwrap().heights[0], 0.);
+    }
+
+    #[test]
+    fn shared_models_last_until_the_final_key_leaves() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let floor = world.spawn("floor");
+        world.with(floor, Collider::model("field"));
+        for key in ["also", "a", "also"] {
+            resolve(key).unwrap().install_models_from(&mut physics, key);
+        }
+        physics.sync(&mut world);
+        assert_eq!(physics.model_sources().collect::<Vec<_>>(), ["a", "also"]);
+        let both = again(&physics, 2);
+        for (first, last) in [("a", "also"), ("also", "a")] {
+            let mut world = world.clone();
+            let mut one = both.clone();
+            one.release_models_from(first);
+            one.release_models_from(first);
+            assert_eq!(one.model_sources().collect::<Vec<_>>(), [last]);
+            let mut one = again(&one, 1);
+            assert!(one.has_model("field") && one.has_model("stone"));
+            assert_eq!(one.heights(floor), physics.heights(floor));
+            world.despawn(floor);
+            one.release_models_from(last);
+            one.sync(&mut world);
+            assert!(!one.has_model("field") && !one.has_model("stone"));
+            assert!(one.model_sources().next().is_none());
+            assert!(load::<Physics>(&save(&one)).unwrap().1.is_empty());
+        }
+        physics.keep_models(|_| false);
+        assert!(physics.model_sources().next().is_none());
+    }
+
+    #[test]
+    fn changed_absent_or_damaged_inputs_do_not_silently_reset_physics() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let field = world.spawn("floor");
+        world.with(field, pieces()[0].clone());
+        resolve("a").unwrap().install_models_from(&mut physics, "a");
+        physics.sync(&mut world);
+        let saved = save(&physics);
+        let check = |reader, why: &str| {
+            let fault = load_with::<Physics>(&saved, reader).err().unwrap();
+            assert!(fault.cause.contains(why) && !fault.fix.is_empty(), "{fault}");
+        };
+        check(Reader::tolerant(), "ColliderResolver");
+        check(reader(|_| Err(Fault::new("gone").fix("restore it"))), "gone");
+        check(reader(|_| Ok(PreparedColliders::default())), "field");
+        check(reader(|_| Ok(batch(1., Vec3::ONE))), "changed");
+        check(reader(|_| Ok(batch(0., Vec3::splat(2.)))), "scale");
+        for key in ["format", "sum", "data", "sources"] {
+            let mut bad = physics.to_save();
+            bad["state"][key] = "broken".into();
+            let fault = load_with::<Physics>(bad.to_string().as_bytes(), reader(resolve)).err().unwrap();
+            assert!(fault.cause.contains("damaged") && !fault.fix.is_empty(), "{fault}");
+        }
+    }
+}

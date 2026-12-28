@@ -2,8 +2,8 @@
 use super::dim::*;
 use super::events::{Event, Listener, Rules};
 use super::push::Push;
-use super::{Body, Joint};
-use crate::common::{BodyKind, LayerTable, Layers, Model, Models, Problem};
+use super::{Body, Joint, ModelTable};
+use crate::common::{BodyKind, LayerTable, Layers, Model, Problem};
 use agentengine_core::Tick;
 use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, World};
@@ -44,7 +44,7 @@ pub(super) struct State {
     /// Joints to the world need a body there.
     pub world: Option<RigidBodyHandle>,
     pub layers: LayerTable,
-    pub models: Models<Point>,
+    pub models: ModelTable,
     pub pushes: Vec<Push>,
     /// Pairs that touch, and whether one is a sensor.
     pub touching: BTreeMap<(u64, u64), (u64, u64, bool)>,

@@ -44,3 +44,6 @@ pub use prepared::PreparedColliders;
 pub use scenery::{Block, Scenery, block, moving, scenery};
 pub use shape::ModelShapes;
 pub use stride::{Stride, Walking};
+
+type ModelTable = crate::common::Models<dim::Point>;
+impl look::Packed for physics::State {}

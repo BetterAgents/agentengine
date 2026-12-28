@@ -1,7 +1,7 @@
 # agentengine-physics
 
 Bodies, colliders, joints and characters are components of a [`World`](../world). Save, hash and replay
-`Physics` with it. The same steps give the same bits in space and in the plane.
+`Physics` with it. The same steps give the same bits in space and in the plane, also with several threads.
 
 ```rust
 use agentengine_core::{Vec2, Vec3};
@@ -62,14 +62,15 @@ physics.step(&mut world);
 ## Rules
 
 - Each step reads component changes and writes places and velocities back. `sync` takes changes over without a step.
-- On a worker, `physics.prepare_colliders(&world)` builds shapes from a local world and its models. Combine
-  batches with `PreparedColliders::extend`. On the chosen tick, put components in place, call
-  `batch.install_models(&mut physics)` if needed, then `physics.sync_prepared(&mut world, &batch)`.
-  It assigns handles as in `sync` and rebuilds missing or changed shapes. Copies share the prepared shapes.
+- On a worker, `physics.prepare_colliders(&world)` builds shapes from a local world and its models. Combine batches
+  with `PreparedColliders::extend`. Install components and `batch.install_models(&mut physics)` on the chosen tick.
+  `physics.sync_prepared(&mut world, &batch)` assigns handles as in `sync` and rebuilds missing or changed shapes.
+- For small 3D saves, use `batch.install_models_from(&mut physics, key)` as the install step before combining.
+  Load with `reader.give(Arc::new(ColliderResolver::new(resolve)))`. Rebuild the same batch per key or return a fault.
+  Repeating an active key preserves edits. List keys with `model_sources()` and free them with `release_models_from(key)`.
 - A collider attached below a body belongs to it, however deep. A body stays where it is in the world when an
   entity above it moves. The scale counts for shapes. A round shape takes the largest one.
-- `Physics` is all that is needed to go on in the same way, so save it with the world. A save of another
-  version of the format starts again from the components, with a note. Threads do not change the results.
+- Copies share prepared shapes. Ordinary saves of another version restart from components with a note.
 - Events are sorted by entity, endings first. [Prediction](../../docs/Prediction.md) uses `stride` and `walking` on static ground.
 
 ## What goes wrong

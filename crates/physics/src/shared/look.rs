@@ -5,16 +5,33 @@ use super::overlay::Show;
 use super::physics::{Link, Physics, State};
 use crate::codec;
 use crate::common::{BodyKind, Problem};
-use agentengine_core::{Color, Vec3};
+use agentengine_core::{Color, Fault, Vec3};
 use agentengine_reflect::{Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value, Wall, json, whole};
 use agentengine_world::Entity;
 use std::collections::BTreeMap;
 
 /// What the packed state is made for. Another version of Rapier has another state.
 const FORMAT: &str = "1, rapier 0.36.1";
+const PREPARED: &str = "1, rapier 0.36.1, prepared models";
 const FIELDS: [&str; 4] = ["gravity", "unit", "iterations", "state"];
 /// The first one is long, so it is only there for those who ask for it.
 const VIEWS: [&str; 6] = ["bodies", "counts", "layers", "contacts", "events", "problems"];
+
+/// Only in space can a save refer to the inputs of a worker.
+pub(super) trait Packed: Sized {
+    fn prepared(&self) -> Option<(usize, Vec<u8>)> {
+        None
+    }
+    fn resolve(_: usize, _: &[u8], _: &Reader) -> agentengine_core::Result<Self> {
+        Err(Fault::new("the saved colliders are for space").fix("load them into a 3D Physics"))
+    }
+    fn hash_models(&self, _: &mut StateHash) {}
+}
+
+pub(super) fn damaged() -> Fault {
+    Fault::new("the physics save with prepared models is damaged")
+        .fix("restore an intact save with the same version of the physics")
+}
 
 /// How much there is of everything.
 #[derive(Reflect)]
@@ -133,22 +150,41 @@ impl Physics {
         true
     }
 
-    fn restore(&mut self, value: &Value, reader: &mut Reader) {
+    fn restore(&mut self, value: &Value, reader: &mut Reader) -> Option<()> {
         let again =
             "the bodies start again from their components: joints from where they are now, and nothing touches yet";
-        let old = value.get("format").and_then(Value::as_str) != Some(FORMAT);
+        let format = value.get("format").and_then(Value::as_str);
         let read = || {
             let bytes = codec::unpack(value.get("data")?.as_str()?)?;
             let sum = value.get("sum")?.as_str()?;
-            (sum == checksum(&bytes)).then(|| codec::decode::<State>(&bytes).ok()).flatten()
+            (sum == checksum(&bytes)).then_some(bytes)
         };
-        let state = if old { None } else { read() };
-        if state.is_none() {
-            let why = if old { "was saved by another version" } else { "is damaged" };
-            reader.note(format!("the state of the physics {why}, so {again}"));
-        }
-        *self.state = state.unwrap_or_default();
+        *self.state = if format == Some(PREPARED) || value.get("sources").is_some() {
+            // Rebuilding from components without the named models would lose the ground.
+            let restore = || {
+                if format != Some(PREPARED) {
+                    return Err(damaged());
+                }
+                let count = value
+                    .get("sources")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(damaged)?;
+                State::resolve(count, &read().ok_or_else(damaged)?, reader)
+            };
+            restore().map_err(|fault| reader.problem(fault.cause, fault.fix)).ok()?
+        } else {
+            let old = format != Some(FORMAT);
+            let state = if old { None } else { read().and_then(|bytes| codec::decode::<State>(&bytes).ok()) };
+            if state.is_none() {
+                let why = if old { "was saved by another version" } else { "is damaged" };
+                reader.note(format!("the state of the physics {why}, so {again}"));
+            }
+            state.unwrap_or_default()
+        };
         self.colliders_seen = None;
+        Some(())
     }
 }
 
@@ -171,8 +207,12 @@ impl Reflect for Physics {
         whole(self, false)
     }
     fn to_save(&self) -> Value {
-        let bytes = codec::encode(&*self.state);
-        let state = json!({ "format": FORMAT, "sum": checksum(&bytes), "data": codec::pack(&bytes) });
+        let state = if let Some((sources, bytes)) = self.state.prepared() {
+            json!({ "format": PREPARED, "sources": sources, "sum": checksum(&bytes), "data": codec::pack(&bytes) })
+        } else {
+            let bytes = codec::encode(&*self.state);
+            json!({ "format": FORMAT, "sum": checksum(&bytes), "data": codec::pack(&bytes) })
+        };
         json!({
             "gravity": self.gravity.to_save(),
             "unit": self.unit.to_save(),
@@ -185,6 +225,7 @@ impl Reflect for Physics {
         self.unit.hash_state(hash);
         self.iterations.hash_state(hash);
         codec::hash(&*self.state, hash);
+        self.state.hash_models(hash);
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         let mut part = |key, item: &dyn Reflect, saved| visit(Part { key, item, saved });
@@ -223,7 +264,9 @@ impl Reflect for Physics {
                     reader.range(&self.unit, Some(1e-3), Some(1e6));
                 }
                 "iterations" => self.iterations.set_at(rest, value, reader),
-                "state" => self.restore(value, reader),
+                "state" => {
+                    self.restore(value, reader);
+                }
                 key if VIEWS.contains(&key) => {
                     let fix =
                         "change the components in the world instead; only gravity, unit and iterations can be set";
@@ -242,7 +285,7 @@ impl Reflect for Physics {
         new.gravity = reader.field(&map, "gravity", &[], || Some(gravity))?;
         new.iterations = reader.field(&map, "iterations", &[], || Some(new.iterations))?;
         if let Some(state) = map.get("state") {
-            reader.within("state", |reader| new.restore(state, reader));
+            reader.within("state", |reader| new.restore(state, reader))?;
         }
         Some(new)
     }
