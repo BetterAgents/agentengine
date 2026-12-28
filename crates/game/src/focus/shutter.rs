@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// Only this setting needs the tick before in a game without a window.
 pub(crate) fn shutter_camera(world: &World) -> Option<Entity> {
     let (_, sky) = world.first::<Sky>()?;
-    (sky.motion_blur? > 0.).then(|| rig::front(world).map(|(entity, _)| entity))?
+    (sky.shutter() > 0.).then(|| rig::front(world).map(|(entity, _)| entity))?
 }
 
 pub(crate) fn motion<G: Game>(

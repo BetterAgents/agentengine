@@ -366,7 +366,8 @@ pub fn scenes(base: &Base) -> Vec<(String, String)> {
         let mut world = World::with_types((*base.types).clone());
         // What is wrong in a scene was told before.
         let _ = base.scenes.load(&mut world, scene);
-        let outdoor = world.first::<crate::Sky>().is_some_and(|(_, sky)| sky.bounce == Some(true));
+        let outdoor =
+            world.first::<crate::Sky>().is_some_and(|(_, sky)| sky.bounce.unwrap_or_else(|| sky.naturalistic()));
         let boxes = if world.first::<Probes>().is_none() && outdoor {
             base.library.prepare(&world);
             let stage = crate::geometry::stage(&world, &base.library).ok()?;

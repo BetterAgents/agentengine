@@ -217,7 +217,7 @@ fn light(picture: &Composed) -> Value {
         }
     };
     let lamp = |one: Directional| json!({"axes":one.pose.axes,"energy":one.energy,"color":one.color.to_array()});
-    json!({"exposure":exposure, "tone": tone, "lens":env.lens.as_ref().map(|m| m.shader()),
+    json!({"exposure":exposure, "auto_exposure":env.auto_exposure, "tone": tone, "lens":env.lens.as_ref().map(|m| m.shader()),
         "ambient":env.ambient.to_array(), "ambient_energy": env.ambient_energy,
         "sun": env.sun.map(lamp), "fill":env.fill.map(lamp),
         "shadows":env.shadows.map(|s| json!({"distance":s.distance,"split":s.split,"bias":s.bias,

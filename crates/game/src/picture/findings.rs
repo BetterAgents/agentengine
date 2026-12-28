@@ -388,12 +388,12 @@ fn hex(linear: [f32; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-fn brightness([r, g, b]: [f32; 3]) -> f64 {
+pub(crate) fn brightness([r, g, b]: [f32; 3]) -> f64 {
     f64::from(r) * 0.2126 + f64::from(g) * 0.7152 + f64::from(b) * 0.0722
 }
 
 /// How bright a lamp makes a white surface, as `include/lighting.wgsl` does it.
-pub(super) fn arrives(light: &Light, to: Vec3, normal: Vec3, forward: Vec3) -> f64 {
+pub(crate) fn arrives(light: &Light, to: Vec3, normal: Vec3, forward: Vec3) -> f64 {
     let distance = to.length();
     let near = (distance / f64::from(light.range)).powi(2);
     let near = (1. - near * near).max(0.);

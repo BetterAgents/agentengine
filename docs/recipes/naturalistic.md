@@ -1,8 +1,85 @@
 # How do I start a realistic outdoor scene and keep it looking good while I walk?
 
 <!-- world: space -->
-<!-- words: naturalistic, realism, natural, realistic, photoreal, cinematic, landscape, first person, water, daylight, vegetation, dusk, materials, scenery, starter, visual benchmark, shader, anisotropy, quality, lighting, compare, forest, grove, waterfall, woods -->
+<!-- words: naturalistic, realism, natural, realistic, photoreal, cinematic, landscape, first person, water, daylight, vegetation, dusk, materials, scenery, starter, visual benchmark, shader, anisotropy, quality, lighting, compare, forest, grove, waterfall, woods, style, appearance, backdrop, occlusion, autofocus, motion blur, exposure, bounce, lamps -->
 
+For a 3D level, put `sky.style = "naturalistic"` on the first sky. Try this pond in a bare
+space game. Stand on the bank, approach the stone with W, then look past it to the trees.
+
+```toml
+# In `assets/scenes/pond.toml`:
+[entities.day]
+sky.style = "naturalistic"
+[entities.player]
+at = [0.12, 0, 7.5]
+on_ground = { offset = 0.05 }
+character = {}
+player = { speed = 3, jump = 1 }
+[entities.eye]
+camera.fov = 60
+rig = { kind = "eyes", target = "player", yaw = 0, pitch = -5 }
+
+[entities.bank]
+terrain = { kind = "flat", size = [42, 42], cell = 0.25, height = 0, rough = 0, stamps = [
+  { flatten = { at = [0, 0], radius = 2.5, height = -0.8, soft = 1.5 } },
+] }
+terrain_look.theme = "meadow"
+[entities.grove]
+parent = "bank"
+scatter = { plant = "tree", seed = 17, density = 9, spacing = 2.4 }
+
+[entities.pond]
+at = [0, -0.14, 0]
+clearing.radius = 8
+water.size = [8, 8]
+water.round = true
+
+[entities.stone]
+at = [-0.8, -0.3, 2.8]
+mesh.rounded_box = { size = [1.2, 1.3, 0.85], radius = 0.16 }
+material.color = "#978c77"
+material.weather = "moss"
+solid = {}
+
+[entities.lantern]
+at = [-0.8, 0.51, 2.8]
+mesh.cylinder = { radius = 0.1, height = 0.32 }
+material = { emission = "#ffba64", energy = 5 }
+light.color = "#ffba64"
+light.range = 5
+```
+
+```sh
+agentengine run --scene pond "step 20; hold w; step 20; release w; expect world/day/sky/style == naturalistic; expect world/player/transform/position/z < 7; shot; expect world/player/character/on_ground"
+```
+
+In the running game, `agentengine call appearance` shows the sky the picture uses, the view and
+lines that undo the style's choices. `agentengine state world/day/sky` shows what you wrote.
+`agentengine describe appearance` lists the overrides. Keep dotted keys together. If your sky is
+inline, put the fields inside the braces, as in `sky = { mood = "dusk", style = "naturalistic" }`.
+
+- The style fills in daylight, bounce, lamp energy and up to two nearby lamp shadows.
+  Inspect the grids and lights with `agentengine call probes`. Use `light.automatic = false`
+  for a lamp that should keep its own settings.
+- Check the damp stone at eye level with `agentengine call contacts`. A water sheet can set
+  `water.contact = false`. On a named material with `material.like`, use `material.reset = ["waterline"]`
+  to keep that one mesh dry. For clean stone replace the moss with `material.weather = "off"`.
+- Look through the leaves at the [distant ridges](../../crates/land/Backdrop.md).
+  For your own horizon use `sky.backdrop = false`. For plain trees put `natural = false` in `scatter`.
+- The lens meters the current view, follows focus and exposes for 0.35 of a tick. To keep a
+  fixed subject, set `camera.focus = "stone"`. Stop blur from motion with `sky.motion_blur = 0`.
+  To keep an ordinary default that the style fills in, list its name in `sky.reset`.
+  For example, `sky.reset = ["air", "bloom", "occlusion"]` keeps all three off.
+
+Try `agentengine critic --scene pond "step 60"` after edits. A weak lamp note estimates the
+lamp's largest share of the light on visible surfaces. A dry edge note names a mesh cutting the
+water. Without ambient occlusion, contact shading can take an extra pass. The note then suggests
+`sky.occlusion = 0.75`. Try the suggested line on the named entity and check the picture again.
+
+## Start with a walk
+
+The outdoor starts have their own hand-tuned light and quality profiles. The style flag on
+`new` selects a start. The field on the sky controls one scene.
 For a new first-person game try the following from a folder outside the engine.
 
 ```text
@@ -33,6 +110,8 @@ agentengine do "press 3; step 95; shot"
 
 Use `--compare-art` when an edit deliberately changes game state. Review the changed hashes and run
 `agentengine test`. For an exact replay leave the flag out. Tick, inputs, camera and exposure must still match.
+On a metered sky set `sky.auto_exposure = false` before capturing either side of a comparison.
+Equal exposure corrections can give different brightness when the view changes.
 
 Use `--quality economy` on `new` for shorter shadows, simpler edges and no water mirror. Balanced is the default
 for this style. High costs more for ambient occlusion, mist and grazing texture detail. Pick a different one in
@@ -55,7 +134,7 @@ the shares of the named passes, floored at zero. It is null without timers. A la
 a gap between passes. It does not identify its cause. Card work can overlap drawing on the processor.
 Do not add it to the elapsed time.
 
-For a stone or post at the water's edge, keep its own surface and add
+For an authored wet edge, keep the stone or post's own surface and add
 [`material.waterline`](../../crates/game/Surfaces.md#natural-surfaces). Copy the world's resting
 water level, centre and size and the damp distance from the [bank](../../crates/land/Bank.md).
 Check that the wet band crosses the seam when you walk around the model. Move the water, bank
@@ -112,7 +191,7 @@ prefab = "rill-valley"
 For a custom sky, try `sky.shadow_quality = "medium"` before shortening the shadow range. It takes six samples
 to find blockers per pixel and twelve on the soft edge. Low takes four and eight, high ten and twenty. Four
 neighbouring pixels share results. Each setting keeps back-facing ridges from brightening a shaded neighbour.
-Omit this field to keep the original ten-sample filter and its averaging on existing skies. Check a sunlit
+On skies without a style, omit this field to keep the original ten-sample filter. Check a sunlit
 leaf and an oblique shadow edge in motion. `sky.shadow_error = 0.5` allows simpler solid casters where a mesh
 has levels of detail.
 `sky.cull_instances = true` skips copies outside the camera and sun maps when their bounds enclose all motion.

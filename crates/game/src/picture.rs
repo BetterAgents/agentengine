@@ -43,6 +43,8 @@ use std::time::Duration;
 #[cfg(not(feature = "packaged"))]
 pub use agentengine_render::{Asked, Values};
 #[cfg(not(feature = "packaged"))]
+pub(crate) use findings::{arrives, brightness};
+#[cfg(not(feature = "packaged"))]
 pub use measured::Measured;
 
 /// The format of every picture of the renderer.
@@ -392,6 +394,7 @@ impl Composer {
             mut canvas, eye, mut sky, background, mut marks, images, mut flat, mut split, cursors, cursor, ..
         } = frame;
         let told = frame.faults;
+        sky = sky.with_style();
         // Game::draw may have supplied another sky. The geometry and lights must use
         // the very same settings as the sky that appears in the picture.
         if let Some(world) = scene {

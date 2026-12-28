@@ -59,6 +59,10 @@ draws one extra view of solid objects for the first eligible sheet. Inspect `cal
 triangle count. Give fine grass or pebbles `no_reflection = {}` only if you can do without their reflection.
 For the visible part alone, `water.mirror = true` traces the screen. The sky fills gaps.
 
+For a wet edge on the pole, put `contact = true` inside the pool's `water` table. Inspect the
+crossings with `agentengine call contacts`. The [naturalistic style](naturalistic.md) supplies
+this for all sheets and joins adjacent levels where water falls.
+
 For a waterfall, `agentengine add level/cascade` gives you the prefab `rill`. Its pools meet without
 overlapping. They have distinct heights for wading. The drops between them are meshes. Use
 `water_flow.attached = true` for current centres and headings measured in a moving or rotated pool.

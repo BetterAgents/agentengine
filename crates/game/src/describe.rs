@@ -308,6 +308,7 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
         "playtest" => return Ok(include_str!("../../../docs/Playtest.md").to_owned()),
         "dials" => return Ok(include_str!("../../../docs/Tuning.md").to_owned()),
         "surfaces" => return Ok(include_str!("../Surfaces.md").to_owned()),
+        "appearance" | "naturalistic" => return Ok(crate::style::GUIDE.to_owned()),
         _ => {}
     }
     if types.folders().any(|folder| folder == about) {
@@ -387,6 +388,7 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
              the ground and on walls. `describe materials`: surfaces with a name. `describe keys`: the names of keys.\n\
              `describe profile`: settings and progress of the player, a page for the keys, and rumble. `describe dials`:\n\
              sliders for a person who tries out values. `describe probes`: light that goes from wall to wall.\n\
+             `describe appearance` shows how `sky.style` sets the outdoor light, surfaces, water and lens.\n\
              `describe playtest`: what a game tells the bots that play it. `describe lookdev`: limits for how the\n\
              game looks.\n",
         );

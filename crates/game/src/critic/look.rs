@@ -154,6 +154,8 @@ impl<G: Game> Host<G> {
         let length = tape.len();
         let (mut events, mut eyes) = (Events::default(), Eyes::default());
         let mut art = Art::new(self.size);
+        #[cfg(not(feature = "packaged"))]
+        let mut advice = super::advice::Advice::default();
         let (mut grounds, mut texts, mut light) = (Grounds::default(), Texts::default(), Light::default());
         let mut who: Option<Entity> = None;
         let mut names: BTreeMap<String, u64> = BTreeMap::new();
@@ -196,6 +198,10 @@ impl<G: Game> Host<G> {
                     let (seen, _) = crate::inspect::look(stage, eye, shot.size);
                     art.look(world, &stage.items, &seen, who, moment.tick);
                     let solids = Solids::of(stage);
+                    #[cfg(not(feature = "packaged"))]
+                    if only.is_none() {
+                        advice.scene(host, &picture, &solids, &seen, flaws);
+                    }
                     eyes.stands((stage, &solids), world, eye, moment.tick, every, flaws);
                     if let Some(who) = who {
                         let falls = eyes.falls(world, stage, who, moment.tick, every, flaws);
@@ -224,6 +230,10 @@ impl<G: Game> Host<G> {
             light.look(&pixels, moment.tick, has_scene, menu > 0, flaws);
             host.judge_texts(&mut texts, &shot, &pixels, &written, sources, false, flaws)?;
             host.judge_page(&mut texts, &written, sources, false, flaws)?;
+            #[cfg(not(feature = "packaged"))]
+            if has_scene && only.is_none() {
+                advice.lamps(host, flaws);
+            }
             // At the start, in the middle and near the end.
             if has_scene && [2, 4 + looked / 2].contains(&looked) || has_scene && moment.left < every as usize {
                 grounds.flickers(host, &shot, flaws)?;

@@ -40,7 +40,7 @@ fn clip(half: Vec2, round: bool, a: Vec2, b: Vec2) -> Option<[Vec2; 2]> {
 }
 
 /// Use a half-open rule for vertices exactly on the plane. Coplanar faces do not make foam.
-pub(crate) fn section(half: Vec2, round: bool, [a, b, c]: [Vec3; 3]) -> Option<[Vec2; 2]> {
+fn section(half: Vec2, round: bool, [a, b, c]: [Vec3; 3]) -> Option<[Vec2; 2]> {
     let above = [a, b, c].map(|p| p.y >= 0.);
     let [first, second, third] = match above {
         [x, y, z] if x == y && x == z => return None,
@@ -59,27 +59,35 @@ pub(crate) fn section(half: Vec2, round: bool, [a, b, c]: [Vec3; 3]) -> Option<[
 /// A caller looking for a wet line can stop at the first cut. The map takes every segment.
 pub(super) fn cut(level: Level, mesh: &Mesh, place: Transform3D, mut take: impl FnMut(Vec2, Vec2) -> bool) -> bool {
     let local = level.place.affine_inverse() * place;
-    for surface in mesh.surfaces() {
-        let points = &surface.positions;
-        let mut triangle = |indices: [u32; 3]| {
-            let vertices = indices.map(|index| local * points[index as usize]);
-            section(level.half, level.round, vertices).is_some_and(|[a, b]| take(a, b))
-        };
-        let step = match surface.primitive {
-            Primitive::Triangles => 3,
-            Primitive::TriangleStrip => 1,
-            _ => continue,
-        };
-        let indices = &surface.indices;
-        let count = if indices.is_empty() { points.len() } else { indices.len() };
-        for first in (0..count.saturating_sub(2)).step_by(step) {
-            let face = [first, first + 1, first + 2].map(|i| indices.get(i).copied().unwrap_or(i as u32));
-            if triangle(face) {
-                return true;
-            }
-        }
-    }
-    false
+    mesh.surfaces()
+        .iter()
+        .any(|surface| sections(level.half, level.round, local, surface, &surface.positions, &mut take))
+}
+
+/// Also used by the critic, with the positions of the visible shell.
+pub(crate) fn sections(
+    half: Vec2,
+    round: bool,
+    local: Transform3D,
+    surface: &agentengine_render::Surface,
+    points: &[Vec3],
+    mut take: impl FnMut(Vec2, Vec2) -> bool,
+) -> bool {
+    let step = match surface.primitive {
+        Primitive::Triangles => 3,
+        Primitive::TriangleStrip => 1,
+        _ => return false,
+    };
+    let indices = &surface.indices;
+    let count = if indices.is_empty() { points.len() } else { indices.len() };
+    (0..count.saturating_sub(2)).step_by(step).any(|first| {
+        let vertices = [first, first + 1, first + 2].map(|i| {
+            let index = indices.get(i).map_or(i, |index| *index as usize);
+            points.get(index).map(|p| local * *p)
+        });
+        let [Some(a), Some(b), Some(c)] = vertices else { return false };
+        section(half, round, [a, b, c]).is_some_and(|[a, b]| take(a, b))
+    })
 }
 
 #[derive(Clone, Copy)]

@@ -4,6 +4,8 @@
 //! While the game is played, only what the player does is written down. Afterwards the same ticks are computed once
 //! more, and each judge looks at them in peace. So a judge can take its time, draw a picture twice, or try what another
 //! key would have done, and nothing of it changes the game.
+#[cfg(not(feature = "packaged"))]
+mod advice;
 pub(crate) mod alone;
 mod art;
 mod ask;

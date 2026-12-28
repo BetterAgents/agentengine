@@ -20,7 +20,7 @@ const BATCH: usize = 16;
 
 pub(super) fn stage(world: &World, library: &Library) -> Result<Stage> {
     let mut stage = Stage::default();
-    let sky = world.first::<crate::Sky>().map_or_else(crate::Sky::default, |(_, sky)| sky.clone());
+    let sky = world.first::<crate::Sky>().map_or_else(crate::Sky::default, |(_, sky)| sky.styled());
     stage.sync((world, &sky), &Places::default(), 1., &[], library, true);
     stage.faults.pop().map_or(Ok(stage), Err)
 }

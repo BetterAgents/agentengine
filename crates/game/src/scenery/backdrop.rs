@@ -169,6 +169,11 @@ impl Backdrop {
         horizon.layout = layout;
     }
 
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn chosen(&self) -> Option<(u32, Layout)> {
+        self.horizon.as_ref().filter(|h| !h.overview).map(|h| (h.seed, h.layout))
+    }
+
     pub(crate) fn forget_nodes(&mut self) {
         if let Some(horizon) = &mut self.horizon {
             horizon.node = None;

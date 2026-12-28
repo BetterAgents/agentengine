@@ -15,6 +15,8 @@ during play to restart. Follow the path under the arch and wade into the spring.
   the log, the view through the arch, the pool, the return and dusk. For a comparison save the first review
   with `--out .x/first`, edit, then run with `--against .x/first`. Add `--compare-art` for intentional
   changes to state and review those separately. The scripts in `tests` exercise the walk, pause and recovery.
+- Inspect this profile with `agentengine call appearance`. For a new level try `sky.style = "naturalistic"`.
+  See `agentengine recipes naturalistic` for a short scene and overrides.
 - Esc also chooses the 3D resolution. Game follows `sky.render_height` in the quality prefab.
   Economy caps the scene at 1080p, balanced at 1296p and high uses the window size. Native removes
   the ceiling. Check `scene_size` in `call drawn` when timing a large window. The menu stays sharp.

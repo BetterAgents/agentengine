@@ -676,11 +676,39 @@ pub enum Mood {
     Space,
 }
 
+/// A set of defaults for a scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub enum Style {
+    Naturalistic,
+}
+
+/// Picture settings a style can supply when the scene leaves them at their defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub enum SkyField {
+    Mood,
+    Tone,
+    Occlusion,
+    Bloom,
+    Air,
+    Smoothing,
+    ShadowQuality,
+    Contrast,
+    Saturation,
+    Vignette,
+}
+
 /// Put it on one entity. The first one counts. Whatever is `null` comes from the mood, or from the picture if there
 /// is one.
 #[derive(Clone, Debug, PartialEq, Reflect, Component)]
 #[reflect(default)]
 pub struct Sky {
+    /// For an outdoor scene try `sky.style = "naturalistic"`. Inspect the choices with
+    /// `call appearance`. `describe appearance` lists overrides and the critic's checks.
+    #[reflect(added)]
+    pub style: Option<Style>,
+    /// Leave these settings at their ordinary values even when using a style.
+    #[reflect(added)]
+    pub reset: Option<Vec<SkyField>>,
     pub mood: Mood,
     /// A picture of everything around, below `assets`: equirectangular, twice as wide as high, with the north (-Z) in
     /// its middle. Sun, ambient light, haze and what metal mirrors follow from it, and the mood keeps contrast and
@@ -1004,6 +1032,8 @@ pub enum Smoothing {
 impl Default for Sky {
     fn default() -> Self {
         Self {
+            style: None,
+            reset: None,
             mood: Mood::Studio,
             picture: None,
             next: None,

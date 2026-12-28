@@ -26,6 +26,8 @@ pub(crate) use band::{Band, Wet, Wettable};
 pub(crate) use contact::contacts;
 pub(crate) use contact::dry;
 pub(crate) use fall::Falls;
+#[cfg(not(feature = "packaged"))]
+pub(crate) use field::sections;
 pub use flow::{WaterCurrent, WaterFlow, WaterWake};
 use optics::{Contacted, Optical};
 pub use optics::{WaterMirror, WaterOptics, WaterView};
@@ -118,7 +120,7 @@ struct Wave {
 
 /// Sound and inspection have no drawn frame, so they use the scene's sky.
 fn default_contact(world: &World) -> bool {
-    world.first::<crate::Sky>().is_some_and(|(_, sky)| sky.water_contact == Some(true))
+    world.first::<crate::Sky>().is_some_and(|(_, sky)| sky.water_contact.unwrap_or_else(|| sky.naturalistic()))
 }
 
 impl Water {

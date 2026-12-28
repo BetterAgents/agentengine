@@ -177,6 +177,7 @@ impl Sky {
     /// Keep a player's drawing settings across a change of weather or time. Mist needs to be enabled
     /// in both skies. Its density, hue and height still come from this sky.
     pub fn use_quality_of(&mut self, profile: &Self) {
+        let profile = &*profile.resolved();
         self.shadow_distance = profile.shadow_distance;
         self.shadow_error = profile.shadow_error;
         self.shadow_quality = profile.shadow_quality;
@@ -232,6 +233,10 @@ impl Sky {
         if by == 0. || by == 1. {
             return if by == 0. { from.clone() } else { to.clone() };
         }
+        // Resolve the endpoints before mixing. Otherwise the ordinary mood would fill
+        // in contrast, glow and vignette before a style got a chance to supply them.
+        let from = &*from.resolved();
+        let to = &*to.resolved();
         let mix = |a: f32, b: f32| a + (b - a) * by;
         let maybe = |a: Option<f32>, b: Option<f32>| Some(mix(a.or(b)?, b.or(a)?));
         let color = |a: Option<Color>, b: Option<Color>| {
@@ -276,6 +281,8 @@ impl Sky {
         let exposure = mix(from.exposure * stops(from), to.exposure * stops(to)) / stops(near);
         let both = from.picture.is_some() && to.picture.is_some() && from.picture != to.picture;
         Self {
+            style: near.style,
+            reset: near.reset.clone(),
             picture: if both { from.picture.clone() } else { near.picture.clone() },
             next: if both { to.picture.clone() } else { None },
             prepare: near.prepare.clone(),

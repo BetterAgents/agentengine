@@ -110,8 +110,15 @@ fn matches(old: &Value, row: &Value, checks: &mut Vec<Value>, compare_art: bool)
     }
     let locked = |row: &Value| json!([row["light"]["tone"], row["light"]["exposure"]]);
     let tested = old["light"]["exposure"].is_number() && row["light"]["exposure"].is_number();
-    let exposure = tested.then(|| locked(old) == locked(row));
-    checks.push(check("locked exposure", exposure, json!({"before":locked(old),"now":locked(row)})));
+    // With metering, the authored number is a correction in stops. Equal corrections
+    // say nothing about the actual exposure of two different pictures.
+    let auto = old["light"]["auto_exposure"] == true || row["light"]["auto_exposure"] == true;
+    let exposure = tested.then(|| !auto && locked(old) == locked(row));
+    let mut detail = json!({"before":locked(old),"now":locked(row)});
+    if auto {
+        detail["fix"] = "set `sky.auto_exposure = false` before capturing both views".into();
+    }
+    checks.push(check("locked exposure", exposure, detail));
     if !compare_art {
         checks.push(check("same state", Some(row["state"] == old["state"]), old["state"].clone()));
     }
