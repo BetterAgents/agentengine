@@ -54,11 +54,11 @@ so run no full check here. Wait with `gh pr checks --watch --fail-fast` in the b
 also if `main` has moved meanwhile. After a failure read `gh run view --log-failed`, run that one test here and push the
 repair. Add no further checks, and write no script around it.
 
-[The checks](.github/workflows/ci.yml) are the format, clippy for Linux and Windows, the tests on Linux with pictures from
-lavapipe, and what needs no card on Windows and a Mac. The tests of `cli`, `kits` and the recipes run in a pull request
-only when it changes them, and always on `main`. What is slow runs [every night](.github/workflows/nightly.yml): all tests
-on a Mac and a game from every start. So a mistake can reach `main` and show later. Then repair it in a new pull
-request, before other work.
+[The checks](.github/workflows/ci.yml) are the format, clippy for Linux and Windows, and the tests on Linux with pictures
+from lavapipe. A merge queue and `main` add the tests on Windows that need no card. The tests of `cli`, `kits` and the
+recipes run when a pull request changes them, and always on `main`. What is slow runs
+[every night](.github/workflows/nightly.yml): all tests on a Mac and a game from every start. So a mistake can reach
+`main` and show later. Then repair it in a new pull request, before other work.
 
 [The gate](crates/gate) checks the same on this computer, for when GitHub cannot. Use it only then:
 
