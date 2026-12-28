@@ -20,7 +20,6 @@ env:
   AGENTENGINE_TURNS: "off"
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
-  CARGO_TERM_COLOR: always
 
 jobs:
   macos:
@@ -37,6 +36,9 @@ jobs:
             tests: -p kits -p recipes --no-fail-fast
     runs-on: macos-26
     timeout-minutes: 180
+    env:
+      # With all of Xcode, Apple's python3 does not start when SDKROOT names no SDK, as in a test of `turn`.
+      DEVELOPER_DIR: /Library/Developer/CommandLineTools
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }

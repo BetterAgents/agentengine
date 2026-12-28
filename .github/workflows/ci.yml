@@ -26,7 +26,6 @@ env:
   # A runner promises 14 GB of disk, and nothing here builds twice.
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
-  CARGO_TERM_COLOR: always
 
 jobs:
   format:
