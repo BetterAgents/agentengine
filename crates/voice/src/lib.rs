@@ -3,9 +3,13 @@
 mod listen;
 mod talk;
 
+mod clean;
+mod mic;
+
 use agentengine_audio::Tap;
 use agentengine_core::{Fault, Result};
 pub use listen::Listener;
+pub use mic::{Cpal, File, Tone};
 use std::sync::Arc;
 pub use talk::Talker;
 
@@ -31,8 +35,16 @@ pub struct Packet {
 
 /// Input from a device or a sample source.
 pub trait Mic: Send {
-    /// Return the number of samples supplied at [`RATE`].
+    /// Return the number of samples supplied at [`RATE`], without waiting for more.
     fn read(&mut self, mono: &mut [f32]) -> Result<usize>;
+
+    /// Local name for the input meter. This must not start capture.
+    fn device(&self) -> &str {
+        "microphone"
+    }
+
+    /// Stop live capture and discard queued samples before the next press.
+    fn close(&mut self) {}
 }
 
 /// The game's transport. Both directions are nonblocking.

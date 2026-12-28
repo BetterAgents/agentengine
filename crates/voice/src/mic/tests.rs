@@ -1,0 +1,362 @@
+use super::*;
+use std::sync::atomic::AtomicUsize;
+
+fn prepared(name: &str, active: Arc<AtomicUsize>, failed: Arc<AtomicU8>, rate: u32) -> Input {
+    let (mut send, receive) = RingBuffer::new(rate as usize);
+    write(&mut send, &vec![16384i16; rate as usize / 100], 1);
+    let convert = Resample::new(rate).unwrap();
+    Input {
+        name: name.into(),
+        id: format!("{name} (one)"),
+        play: Box::new(move || {
+            active.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+        read: Box::new(reader(receive, 1, convert)),
+        failed,
+    }
+}
+
+fn ready(input: Result<Input, Error>) -> Result<Opening> {
+    let (send, receive) = mpsc::sync_channel(1);
+    assert!(send.send(input).is_ok());
+    Ok(receive)
+}
+
+fn unexpected(_: Option<&str>) -> Result<Opening> {
+    panic!("unexpected device request")
+}
+
+#[test]
+fn talk_named_inputs_are_unambiguous_even_when_one_disconnects() {
+    let input = |device| Choice { name: "headset".into(), id: format!("headset ({device})"), device };
+    let pair = || vec![input(1), input(2)];
+    let list = pair();
+    assert_eq!(list[0].label(&list), "headset (1)");
+    let error = Choice::select(pair(), "headset").unwrap_err();
+    assert!(error.to_string().contains("headset (1)"));
+    assert_eq!(Choice::select(pair(), "headset (2)").unwrap().device, 2);
+    assert_eq!(Choice::select(vec![input(2)], "headset (2)").unwrap().device, 2);
+    assert!(Choice::select(vec![input(1)], "headset (2)").is_err());
+    let error = Choice::select(vec![input(1)], "hedset").unwrap_err();
+    assert!(error.to_string().contains("did you mean `headset`"));
+}
+
+#[test]
+fn talk_does_not_start_a_late_or_denied_microphone() {
+    let mut mic = Cpal::default();
+    let mut block = [0.; 480];
+    let (send, receive) = mpsc::sync_channel(1);
+    let starts = Arc::new(AtomicUsize::new(0));
+    assert_eq!(mic.device(), "default microphone");
+    assert!(matches!(mic.state, DeviceState::Off));
+    assert_eq!(mic.read_with(&mut [], unexpected).unwrap(), 0);
+    assert_eq!(
+        mic.read_with(&mut block, |name| {
+            assert!(name.is_none());
+            Ok(receive)
+        })
+        .unwrap(),
+        0
+    );
+    assert_eq!(mic.read_with(&mut block, unexpected).unwrap(), 0);
+    mic.close();
+    assert!(send.send(Ok(prepared("input", starts.clone(), Arc::default(), RATE))).is_err());
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+
+    let error = mic.read_with(&mut block, |_| ready(Err(ErrorKind::PermissionDenied.into()))).unwrap_err();
+    assert!(error.fix.contains("privacy") && error.cause.contains("microphone"));
+    mic.close();
+    assert_eq!(mic.read_with(&mut block, unexpected).unwrap(), 0);
+    assert!(matches!(mic.state, DeviceState::Denied));
+}
+
+#[test]
+fn talk_startup_failure_backs_off_and_revocation_discards_queued_samples() {
+    let mut mic = Cpal::default();
+    let mut mono = [0.; 480];
+    assert!(mic.read_with(&mut mono, |_| Err(Fault::new("cannot start input").fix("free system resources"))).is_err());
+    assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
+    let DeviceState::Retry(next) = &mut mic.state else { panic!() };
+    *next = Instant::now();
+    let failed = Arc::new(AtomicU8::new(0));
+    let input = prepared("microphone", Arc::default(), failed.clone(), RATE);
+    assert_eq!(mic.read_with(&mut mono[..1], |_| ready(Ok(input))).unwrap(), 1);
+    stream_error(&failed, ErrorKind::PermissionDenied);
+    stream_error(&failed, ErrorKind::DeviceNotAvailable);
+    mono.fill(0.);
+    assert!(mic.read_with(&mut mono, unexpected).unwrap_err().fix.contains("privacy"));
+    assert_eq!(mono, [0.; 480]);
+    assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
+}
+
+#[test]
+fn talk_reopens_the_same_device_after_loss_and_resets_the_rate() {
+    let mut mic = Cpal::named("input");
+    let mut block = [0.; 480];
+    let starts = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicU8::new(0));
+    let n = mic
+        .read_with(&mut block, |name| {
+            assert_eq!(name, Some("input"));
+            ready(Ok(prepared("input", starts.clone(), failed.clone(), 44100)))
+        })
+        .unwrap();
+    assert_eq!(n, 480);
+    assert!(block.iter().all(|&v| v == 0.5));
+    stream_error(&failed, ErrorKind::Xrun);
+    stream_error(&failed, ErrorKind::RealtimeDenied);
+    assert_eq!(mic.read_with(&mut block, unexpected).unwrap(), 0);
+    stream_error(&failed, ErrorKind::DeviceNotAvailable);
+    let error = mic.read_with(&mut block, unexpected).unwrap_err();
+    assert!(error.cause.contains("input") && error.fix.contains("reconnect"));
+    mic.close();
+    assert_eq!(mic.read_with(&mut block, unexpected).unwrap(), 0);
+    let DeviceState::Retry(when) = &mut mic.state else { panic!() };
+    *when = Instant::now();
+    let n = mic
+        .read_with(&mut block, |name| {
+            assert_eq!(name, Some("input (one)"));
+            ready(Ok(prepared("input", starts.clone(), Arc::default(), 96000)))
+        })
+        .unwrap();
+    assert_eq!(n, 480);
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    let DeviceState::Live(_, last) = &mut mic.state else { panic!() };
+    *last -= Duration::from_secs(2);
+    assert!(mic.read_with(&mut block, unexpected).is_err());
+}
+
+#[test]
+fn talk_complete_frames_survive_wrap_and_overflow() {
+    let (mut tx, mut rx) = RingBuffer::new(6);
+    let mut rate = Resample::new(RATE).unwrap();
+    let mut out = [0.; 4];
+    write(&mut tx, &[0i16, 32767, 16384, 16384, 123], 2);
+    assert_eq!(read(&mut rx, 2, &mut rate, &mut out[..1]), 1);
+    assert!((out[0] - 0.5).abs() < 0.0001);
+    write(&mut tx, &[0, -32768, -16384, 16384, 1, 2], 2);
+    assert_eq!(read(&mut rx, 2, &mut rate, &mut out), 3);
+    assert_eq!(out[..3], [0.5, -0.5, 0.]);
+    assert_eq!(read(&mut rx, 2, &mut rate, &mut out), 0);
+    let (mut tx, mut rx) = RingBuffer::new(4);
+    write(&mut tx, &[f32::NAN, f32::INFINITY, 50., -100.], 1);
+    assert_eq!(read(&mut rx, 1, &mut rate, &mut out), 4);
+    assert_eq!(out, [0., 0., 1., -1.]);
+}
+
+#[test]
+fn talk_partial_callbacks_form_one_contiguous_capture_block() {
+    let (mut tx, rx) = RingBuffer::new(1024);
+    let mut next = reader(rx, 2, Resample::new(44_100).unwrap());
+    let mut mono = [0.; 480];
+    write(&mut tx, &[8192i16; 640], 2);
+    assert_eq!(next(&mut mono), 0);
+    write(&mut tx, &[-8192; 242], 2);
+    assert_eq!(next(&mut mono), 480);
+    assert_eq!(mono[0], 0.25);
+    assert_eq!(mono[479], -0.25);
+    assert_eq!(mono.windows(2).filter(|p| p[0] >= 0. && p[1] < 0.).count(), 1);
+    assert_eq!(next(&mut mono), 0);
+}
+
+#[test]
+fn talk_rate_conversion_is_exact_across_callback_and_worker_splits() {
+    for rate in [8000, 11025, 16000, 22050, 44100, 47995, 48000, 48005, 88200, 96000, 192000] {
+        let samples = (0..rate).map(|i| (TAU * 440. * i as f32 / rate as f32).sin()).collect::<Vec<_>>();
+        let mut one = vec![0.; RATE as usize + 1];
+        let mut source = samples.iter().copied();
+        let n = Resample::new(rate).unwrap().read(&mut one, || source.next());
+        assert_eq!(n, RATE as usize, "{rate}");
+        let (mut tx, mut rx) = RingBuffer::new(337);
+        let mut convert = Resample::new(rate).unwrap();
+        let mut many = Vec::new();
+        let mut out = [0.; 113];
+        for chunk in samples.chunks(139) {
+            write(&mut tx, chunk, 1);
+            loop {
+                let n = read(&mut rx, 1, &mut convert, &mut out);
+                many.extend_from_slice(&out[..n]);
+                if n < out.len() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(many.len(), n, "{rate}");
+        assert_eq!(many, one[..n]);
+        // At rates above 48 kHz, the first output already lies on the positive slope.
+        let rises =
+            std::iter::once(0.).chain(many.iter().copied()).zip(&many).filter(|(a, b)| *a <= 0. && **b > 0.).count();
+        assert_eq!(rises, 440, "{rate}");
+    }
+    assert!(Resample::new(0).is_err() && Resample::new(u32::MAX).is_err());
+}
+
+pub(crate) fn wav(rate: u32, channels: u16, kind: u16, bits: u16, bytes: &[u8]) -> Vec<u8> {
+    let stride = channels * bits / 8;
+    let mut wav = b"RIFF....WAVEJUNK\x01\0\0\0x\0fmt \x10\0\0\0".to_vec();
+    wav.extend(kind.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * stride as u32).to_le_bytes());
+    wav.extend(stride.to_le_bytes());
+    wav.extend(bits.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((bytes.len() as u32).to_le_bytes());
+    wav.extend(bytes);
+    if !bytes.len().is_multiple_of(2) {
+        wav.push(0);
+    }
+    let len = (wav.len() - 8) as u32;
+    wav[4..8].copy_from_slice(&len.to_le_bytes());
+    wav
+}
+
+#[test]
+fn talk_wav_supports_pcm_and_float_and_checks_all_lengths() {
+    for (kind, bits, sample) in [
+        (1, 8, vec![192]),
+        (1, 16, vec![0, 64]),
+        (1, 24, vec![0, 0, 64]),
+        (1, 32, vec![0, 0, 0, 64]),
+        (3, 32, 0.5f32.to_le_bytes().to_vec()),
+    ] {
+        let mut bytes = wav(24000, 1, kind, bits, &sample);
+        let mut file = File::wav(&bytes).unwrap();
+        let mut out = [0.; 3];
+        assert_eq!(file.read(&mut out).unwrap(), 2);
+        assert_eq!(out, [0.5, 0.5, 0.]);
+        assert_eq!(file.read(&mut out).unwrap(), 0);
+        for n in 0..bytes.len() {
+            if n >= 8 {
+                bytes[4..8].copy_from_slice(&((n - 8) as u32).to_le_bytes());
+            }
+            let unpadded = bits % 16 == 8 && n + 1 == bytes.len();
+            assert_eq!(File::wav(&bytes[..n]).is_ok(), unpadded, "{n}");
+        }
+    }
+    let stereo = wav(48000, 2, 1, 16, &[0, 64, 0, 0]);
+    let mut out = [0.];
+    assert_eq!(File::wav(&stereo).unwrap().read(&mut out).unwrap(), 1);
+    assert_eq!(out, [0.25]);
+    assert!(File::wav(&wav(0, 1, 1, 16, &[0; 2])).is_err());
+    assert!(File::wav(&wav(44100, 2, 1, 16, &[0; 3])).is_err());
+    assert!(File::wav(&wav(44100, 1, 3, 32, &f32::NAN.to_le_bytes())).is_err());
+    assert!(File::wav(&wav(44100, 1, 1, 0, &[0; 4])).is_err());
+    let mut bad = stereo;
+    bad[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(File::wav(&bad).is_err());
+}
+
+#[test]
+fn talk_tone_checks_range_and_keeps_phase() {
+    assert!(Tone::new(24000., 0.5).is_err());
+    assert!(Tone::new(f32::NAN, 0.5).is_err());
+    assert!(Tone::new(300., -1.).is_err());
+    assert!(Tone::new(300., f32::NAN).is_err());
+    let mut a = Tone::new(1234., 0.5).unwrap();
+    let mut b = Tone::new(1234., 0.5).unwrap();
+    let mut one = [0.; 480];
+    let mut many = [0.; 480];
+    a.read(&mut one).unwrap();
+    for chunk in many.chunks_mut(31) {
+        b.read(chunk).unwrap();
+    }
+    assert_eq!(one, many);
+    assert!(one.iter().all(|s| s.abs() <= 0.5));
+}
+
+#[allow(unsafe_code, reason = "test-only counter delegates all allocation and deallocation to System")]
+mod allocation {
+    use super::*;
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    thread_local! {
+        static OPS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[global_allocator]
+    static CHECK: Count = Count;
+    struct Count;
+
+    // SAFETY: The arguments pass unchanged to the system allocator. The
+    // counter is local to this test thread and uses no heap memory.
+    unsafe impl GlobalAlloc for Count {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = OPS.try_with(|n| n.set(n.get().map(|i| i + 1)));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = OPS.try_with(|n| n.set(n.get().map(|i| i + 1)));
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn talk_callback_neither_allocates_nor_frees() {
+        let (mut tx, mut rx) = RingBuffer::new(2048);
+        let failed = AtomicU8::new(0);
+        let data = [1f32; 1400];
+        for _ in 0..50 {
+            OPS.set(Some(0));
+            write(&mut tx, &data, 2);
+            write(&mut tx, &data, 2);
+            write(&mut tx, &data, 2);
+            stream_error(&failed, ErrorKind::DeviceNotAvailable);
+            let count = OPS.replace(None);
+            assert_eq!(count, Some(0));
+            assert_eq!(rx.slots(), 2048);
+            rx.read_chunk(1102).unwrap().commit_all();
+        }
+        assert_eq!(failed.load(Ordering::Acquire), DISCONNECTED);
+    }
+}
+
+#[test]
+fn talk_high_rate_input_does_not_fold_ultrasound_into_speech() {
+    let rms = |hz: f32| {
+        let mut source = (0..9600).map(|i| (TAU * hz * i as f32 / 96000.).sin());
+        let mut mono = [0.; 4800];
+        assert_eq!(Resample::new(96000).unwrap().read(&mut mono, || source.next()), 4800);
+        crate::clean::level(&mono[100..])
+    };
+    assert!(rms(4000.) > 0.69);
+    assert!(rms(40000.) < 0.005);
+}
+
+#[test]
+fn talk_extensible_wav_checks_the_subtype_and_byte_rate() {
+    let mut data = wav(48000, 1, 0xfffe, 32, &0.25f32.to_le_bytes());
+    let extension = [22, 0, 32, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+    data.splice(46..46, extension);
+    data[26..30].copy_from_slice(&40u32.to_le_bytes());
+    let size = (data.len() - 8) as u32;
+    data[4..8].copy_from_slice(&size.to_le_bytes());
+    let mut out = [0.; 1];
+    assert_eq!(File::wav(&data).unwrap().read(&mut out).unwrap(), 1);
+    assert_eq!(out, [0.25]);
+    data[69] ^= 1;
+    assert!(File::wav(&data).is_err());
+    data[69] ^= 1;
+    data[38] ^= 1;
+    assert!(File::wav(&data).is_err());
+}
+
+#[test]
+fn talk_render_and_capture_blocks_keep_the_fractional_source_frame() {
+    for rate in [8000, 11025, 44100, 47995, 48000, 48005, 96000] {
+        let mut convert = Resample::new(rate).unwrap();
+        let mut consumed = 0;
+        for _ in 0..100 {
+            let n = convert.needed(480);
+            let mut source = std::iter::repeat_n(0.1, n);
+            assert_eq!(convert.read(&mut [0.; 480], || source.next()), 480);
+            assert_eq!(source.len(), 0);
+            consumed += n;
+        }
+        assert_eq!(consumed, rate as usize);
+    }
+}
