@@ -5,6 +5,35 @@ use agentengine_core::{Fault, Result};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
+
+// The build system may have a newer libc than the program needs. Ask the linked file instead.
+// An export also works with a toolchain that does not include GNU binutils.
+pub(super) fn glibc(player: &Path) -> Option<String> {
+    let info = Command::new("readelf")
+        .env("LC_ALL", "C")
+        .args(["--wide", "--version-info"])
+        .arg(std::path::absolute(player).ok()?)
+        .output()
+        .ok()?;
+    if !info.status.success() {
+        return None;
+    }
+    highest(std::str::from_utf8(&info.stdout).ok()?).map(str::to_owned)
+}
+
+fn highest(info: &str) -> Option<&str> {
+    let (_, needs) = info.split_once("Version needs section")?;
+    needs
+        .lines()
+        .filter_map(|line| {
+            let version = line.split_once("Name: GLIBC_")?.1.split_whitespace().next()?;
+            let parts = version.split('.').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>, _>>().ok()?;
+            (parts.len() > 1).then_some((parts, version))
+        })
+        .max()
+        .map(|(_, version)| version)
+}
 
 // A desktop can pass the name of the file as %k. Others leave it out, including `gio launch`.
 // Then follow the link in the applications menu. The shell receives both names as arguments.
@@ -100,7 +129,14 @@ mod tests {
     use super::*;
     use crate::picture::Pixels;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::process::Command;
+
+    #[test]
+    fn the_highest_version_comes_from_required_symbols_in_numeric_order() {
+        let symbols = "Version definition section\n  Name: GLIBC_9.99\nVersion needs section\n  Name: GLIBC_PRIVATE";
+        assert_eq!(highest(symbols), None);
+        let info = format!("{symbols}\n  Name: GLIBC_2.10.1  Flags: none\n  Name: GLIBC_2.10\n  Name: GLIBC_2.9");
+        assert_eq!(highest(&info), Some("2.10.1"));
+    }
 
     fn plan() -> Plan {
         Plan {

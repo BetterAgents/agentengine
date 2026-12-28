@@ -124,6 +124,9 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     #[cfg(target_os = "linux")]
     {
         line += &format!(". {}.desktop starts the game from the applications menu", plan.id);
+        if let Some(version) = linux::glibc(&place) {
+            line += &format!(". This build needs glibc {version} or newer");
+        }
     }
     for (scene, boxes, fault) in undrawn {
         let got = if crate::probes::has_light(&boxes, &bakes) {
