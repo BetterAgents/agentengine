@@ -45,7 +45,7 @@ fn read(path: &Path) -> Option<Value> {
 
 /// A replacement is ready before the previous game ends. Prefer the newest successful start when
 /// several games share a folder. The lock, unlike a process number, cannot outlive a killed watcher.
-pub fn begin(game: &Game) {
+pub fn begin(game: &Game, exe: &Path) {
     let dir = game.root.join(FOLDER);
     if !enabled() {
         let _ = fs::remove_file(dir.join("game"));
@@ -55,7 +55,7 @@ pub fn begin(game: &Game) {
     let settings = sources::environment();
     let active = busy(&dir.join("watch"));
     let same = read(&target).is_some_and(|old| old["settings"] == settings);
-    let game_note = json!({"pid":game.entry.pid, "settings":settings});
+    let game_note = json!({"pid":game.entry.pid, "settings":settings, "dependencies":exe.with_extension("d")});
     if fs::create_dir_all(&dir).is_err() || write(&target, &game_note).is_none() || active && same {
         return;
     }
@@ -96,6 +96,11 @@ fn running(root: &Path, verify: bool) -> Option<Record> {
         .rev()
         .filter_map(|entry| Record::read(root, entry.pid))
         .find(|game| !verify || process::is_program(game.pid, &game.exe))
+}
+
+fn inputs(root: &Path) -> Option<u64> {
+    let game = read(&root.join(FOLDER).join("game"))?;
+    sources::inputs(root, Path::new(game["dependencies"].as_str()?))
 }
 
 fn watch(root: &Path, replace: bool) -> Option<()> {
@@ -166,6 +171,7 @@ fn follow(root: &Path, dir: &Path) -> Option<()> {
         }
         let _ = fs::remove_file(&job);
         let _ = fs::remove_file(dir.join("answer"));
+        let files = inputs(root);
         let guard = lock(&front)?;
         let building = busy(&dir.join("worker"));
         if guard.try_lock().is_err() || building {
@@ -180,7 +186,7 @@ fn follow(root: &Path, dir: &Path) -> Option<()> {
         }
         ahead::end_first(root);
         let id = format!("{}-{}", std::process::id(), launch::stamp());
-        let request = json!({"id": id, "version": sources.version, "args": game.build});
+        let request = json!({"id": id, "version": sources.version, "args": game.build, "inputs": files});
         write(&job, &request)?;
         // Inherit the watcher's low priority and closed pipes. Calling nice again would lower it twice.
         let own = std::env::current_exe().ok()?;
@@ -210,22 +216,27 @@ fn build(root: &Path, id: &str) -> Option<()> {
     let mut args = vec!["build"];
     args.extend(game.build.iter().map(String::as_str));
     let context = Context::new(root.to_owned(), None, LONG);
+    #[cfg(target_os = "macos")]
+    let entry = warm::entry(root);
     let mut output = compile::run(&context, &args, Some(&active)).ok()?;
     if !active() || job["version"] != Sources::read(root).ok()?.version {
         return None;
     }
-    let mut exe = None;
+    let mut answer = json!({"id": id, "success": output.success});
     if output.success {
-        let programs: Vec<_> = output.messages.iter().filter_map(compile::program).collect();
-        let [built] = &programs[..] else { return None };
-        exe = Some(sources::executable(&built.exe)?);
         #[cfg(target_os = "macos")]
-        warm::prepare(built, &output, &active);
+        {
+            let programs: Vec<_> = output.messages.iter().filter_map(compile::program).collect();
+            if let [built] = &programs[..] {
+                warm::prepare(built, &output, entry.as_deref(), &active);
+            }
+        }
+    } else {
+        output.messages.retain(|m| m["reason"] == "compiler-message");
+        answer["messages"] = Value::Array(output.messages);
+        answer["errors"] = Value::String(output.errors);
     }
-    // Cargo lists every crate. Only the program and the diagnostics belong to the answer.
-    output.messages.retain(|m| m["reason"] == "compiler-message" || compile::program(m).is_some());
     if active() {
-        let answer = json!({"id": id, "success": output.success, "messages": output.messages, "errors": output.errors, "exe": exe});
         write(&dir.join("answer"), &answer)?;
     }
     Some(())
@@ -266,7 +277,7 @@ impl Foreground {
         let _ = fs::remove_file(self.root.join(FOLDER).join("job"));
     }
 
-    pub fn take(&self, context: &Context, args: &[&str]) -> Result<Option<Output>> {
+    pub fn finish(&self, context: &Context, args: &[&str]) -> Result<()> {
         let dir = self.root.join(FOLDER);
         let job = read(&dir.join("job"));
         let same = |job: &Value| {
@@ -275,30 +286,27 @@ impl Foreground {
                 && args.first() == Some(&"build")
                 && job["args"] == json!(&args[1..])
         };
-        let output = match job.filter(same) {
+        let result = match job.filter(same) {
             Some(job) => self.wait(context, &dir, &job),
-            None => Ok(None),
+            None => Ok(()),
         };
         self.cancel();
-        output
+        result
     }
 
-    fn wait(&self, context: &Context, dir: &Path, job: &Value) -> Result<Option<Output>> {
+    fn wait(&self, context: &Context, dir: &Path, job: &Value) -> Result<()> {
         let began = Instant::now();
         let mut checked = None;
         loop {
             context.go_on()?;
-            if let Some(output) = answer(dir, job) {
-                if output.success {
-                    return Ok(current(&self.root, job).then_some(output));
-                }
-                return failure(&self.root).map_or(Ok(None), Err);
+            if read(&dir.join("answer")).is_some_and(|answer| answer["id"] == job["id"]) {
+                return Ok(());
             }
             // Check before the first wait, then rely on the watcher to cancel for an edit. Look
-            // again every second in case the notification was lost, and always before returning.
+            // again every second in case the notification was lost.
             if checked.is_none_or(|time: Instant| time.elapsed() >= Duration::from_secs(1)) {
                 if !current(&self.root, job) {
-                    return Ok(None);
+                    return Ok(());
                 }
                 checked = Some(Instant::now());
             }
@@ -307,7 +315,7 @@ impl Foreground {
                 || context.left().is_zero()
                 || began.elapsed() > Duration::from_secs(1) && !busy(&dir.join("worker"))
             {
-                return Ok(None);
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -319,35 +327,30 @@ fn current(root: &Path, job: &Value) -> bool {
     busy(&dir.join("watch"))
         && running(root, false).is_some_and(|game| job["args"] == json!(game.build))
         && Sources::read(root).is_ok_and(|now| job["version"] == now.version)
+        && inputs(root).is_some_and(|files| job["inputs"] == files)
         && read(&dir.join("job")).as_ref() == Some(job)
 }
 
-fn answer(dir: &Path, job: &Value) -> Option<Output> {
-    let mut value = read(&dir.join("answer"))?;
-    if value["id"] != job["id"] {
-        return None;
-    }
-    let success = value["success"].as_bool()?;
-    let messages = std::mem::take(value["messages"].as_array_mut()?);
-    if success {
-        let program = messages.iter().find_map(compile::program)?;
-        if value["exe"] != sources::executable(&program.exe)? {
-            return None;
-        }
-    }
-    Some(Output { success, messages, errors: value["errors"].as_str()?.to_owned(), text: String::new() })
+/// A hook may ask for compiler errors without consuming the result or waiting for a build.
+#[allow(dead_code, reason = "Read by the edit hook")]
+pub fn failure(folder: &Path) -> Option<Problem> {
+    if enabled() { reported(folder) } else { None }
 }
 
-/// The compiler errors for this edit, if the watcher has them already. A hook may ask without
-/// consuming the result that the next build will use.
-pub fn failure(folder: &Path) -> Option<Problem> {
+fn reported(folder: &Path) -> Option<Problem> {
     let root = game_folder(folder)?;
     let dir = root.join(FOLDER);
     let job = read(&dir.join("job"))?;
-    let output = answer(&dir, &job)?;
-    if !enabled() || output.success || !current(root, &job) {
+    let mut answer = read(&dir.join("answer"))?;
+    if answer["id"] != job["id"] || answer["success"] != false || !current(root, &job) {
         return None;
     }
+    let output = Output {
+        success: false,
+        messages: std::mem::take(answer["messages"].as_array_mut()?),
+        errors: answer["errors"].as_str()?.to_owned(),
+        text: String::new(),
+    };
     Some(compile::failed(&output, &compile::diagnostics(&output.messages)))
 }
 
@@ -376,28 +379,43 @@ mod tests {
             &json!({"pid":pid, "name":"test", "port":1, "token":"", "started":0, "build":""}),
         )
         .unwrap();
-        write(&dir.join("game"), &json!({"pid":pid, "settings":sources::environment()})).unwrap();
-        let watcher = lock(&dir.join("watch")).unwrap();
-        watcher.try_lock().unwrap();
-        let version = Sources::read(root).unwrap().version;
-        write(&dir.join("job"), &json!({"id":"one", "version":version, "args":[]})).unwrap();
-        write(&dir.join("answer"), &json!({"id":"one", "success":false, "messages":[], "errors":"error: bad file"}))
-            .unwrap();
-        assert_eq!(failure(root).unwrap().cause, "bad file");
         let nested = root.join("nested");
         fs::create_dir(&nested).unwrap();
         fs::write(nested.join("Cargo.toml"), "").unwrap();
+        let deps = dir.join("game.d");
+        fs::write(&deps, "game: src/main.rs\n").unwrap();
+        fs::write(root.join("src/main.rs"), "bad").unwrap();
+        write(&dir.join("game"), &json!({"pid":pid, "settings":sources::environment(), "dependencies":deps})).unwrap();
+        let watcher = lock(&dir.join("watch")).unwrap();
+        watcher.try_lock().unwrap();
+        let version = Sources::read(root).unwrap().version;
+        let files = inputs(root).unwrap();
+        write(&dir.join("job"), &json!({"id":"one", "version":version, "args":[], "inputs":files})).unwrap();
+        write(&dir.join("answer"), &json!({"id":"one", "success":false, "messages":[], "errors":"error: bad file"}))
+            .unwrap();
+        assert_eq!(reported(root).unwrap().cause, "bad file");
+        assert_eq!(failure(root).is_some(), enabled());
+        fs::write(root.join("CREDITS.md"), "new").unwrap();
+        assert!(reported(root).is_none());
+        fs::remove_file(root.join("CREDITS.md")).unwrap();
+        assert!(reported(root).is_some());
+        let mut game = read(&dir.join("game")).unwrap();
+        game["settings"] = json!(sources::environment().wrapping_add(1));
+        write(&dir.join("game"), &game).unwrap();
+        assert!(reported(root).is_none());
+        game["settings"] = json!(sources::environment());
+        write(&dir.join("game"), &game).unwrap();
         assert!(foreground(&nested).is_none());
-        assert!(failure(&nested).is_none());
-        assert!(failure(root).is_some());
+        assert!(reported(&nested).is_none());
+        assert!(reported(root).is_some());
         // Another test can fork while this file is open. Release the lock even before that child execs.
         watcher.unlock().unwrap();
-        assert!(failure(root).is_none());
+        assert!(reported(root).is_none());
         watcher.try_lock().unwrap();
         fs::write(root.join("src/main.rs"), "fixed").unwrap();
-        assert!(failure(root).is_none());
+        assert!(reported(root).is_none());
         let context = Context::new(root.to_owned(), None, LONG);
-        assert!(foreground(root).unwrap().take(&context, &["build"]).unwrap().is_none());
+        foreground(root).unwrap().finish(&context, &["build"]).unwrap();
         assert!(!dir.join("job").exists());
     }
 }

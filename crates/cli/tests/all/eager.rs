@@ -18,12 +18,27 @@ fn one_watcher_through_restarts_and_only_the_latest_edit_is_used() {
         ("PATH", std::env::join_paths(paths).unwrap().to_string_lossy().into_owned()),
         ("REAL_CARGO", cargo.to_string_lossy().into_owned()),
         ("AGENTENGINE_EAGER", "on".into()),
+        ("AGENTENGINE_TURNS", root.with_file_name("line").display().to_string()),
+        ("AGENTENGINE_RELAY", "first".into()),
     ]);
+    fs::create_dir_all(root.join(".x")).unwrap();
+    game.write("CREDITS.md", "before");
+    game.write("choice.txt", "3");
+    game.edit(
+        "src/main.rs",
+        "fn main() -> ExitCode {",
+        r#"fn main() -> ExitCode {
+    let choice: u8 = include!("../choice.txt");
+    let credits = include_str!("../CREDITS.md");
+    let relay = option_env!("AGENTENGINE_RELAY").unwrap();
+    std::fs::write(".x/compiled", format!("{choice} {credits} {relay}")).unwrap();"#,
+    );
+    let compiled = || fs::read_to_string(root.join(".x/compiled")).unwrap();
     game.write(
         "cargo",
         r#"#!/bin/sh
 if [ "$1" = build ]; then
-    echo "$AGENTENGINE_TURN $*" >> builds
+    echo "$AGENTENGINE_TURN $*" >> .x/builds
     if [ -e .x/slow ] && [ "$AGENTENGINE_TURN" = spare ]; then
         sleep 30 &
         echo $! > .x/started
@@ -39,17 +54,21 @@ exec "$REAL_CARGO" "$@"
     let read = |file| fs::read_to_string(dir.join(file)).unwrap_or_default();
     let pid = || read("pid").parse::<u32>().ok();
     let answer = || serde_json::from_str::<Value>(&read("answer")).unwrap_or_default();
-    let builds = || fs::read_to_string(root.join("builds")).unwrap();
+    let builds = || fs::read_to_string(root.join(".x/builds")).unwrap();
     game.good(&["run", "--bin", "ball", "--no-gpu"]);
     wait_until("the watcher is ready", || pid().is_some());
     let first = pid().unwrap();
+    assert_eq!(compiled(), "3 before first");
     game.good(&["restart"]);
     assert_eq!(pid(), Some(first));
-    let slow = |text| {
+    let slow = |game: &Project, text: &str| {
         game.write(".x/slow", "");
         game.write("src/extra.rs", text);
         let file = root.join(".x/started");
-        wait_until("the spare build started", || file.metadata().is_ok_and(|m| m.len() > 0));
+        wait_until("the spare build started despite unrelated writes", || {
+            game.write("events.log", "another line");
+            file.metadata().is_ok_and(|m| m.len() > 0)
+        });
         let pid = fs::read_to_string(&file).unwrap();
         fs::remove_file(file).unwrap();
         fs::remove_file(root.join(".x/slow")).unwrap();
@@ -62,7 +81,7 @@ exec "$REAL_CARGO" "$@"
         });
         assert!(!root.join(".x/obsolete").exists(), "the obsolete build ran to completion");
     };
-    let obsolete = slow("// one");
+    let obsolete = slow(&game, "// one");
     assert!(builds().ends_with("spare build --bin ball --message-format=json\n"));
     let good = "const JUMP: f64 = 3.0";
     let bad = "const JUMP: f64 = \"x\"";
@@ -71,17 +90,48 @@ exec "$REAL_CARGO" "$@"
     was_cancelled(&obsolete);
     let before = builds();
     says(&game.bad(5, &["restart"]), &["E0308", "the old game goes on"]);
-    assert_eq!(builds(), before, "the error was ready");
+    assert_eq!(builds().lines().count(), before.lines().count() + 1, "Cargo checks the failure");
+    let before = builds();
     game.edit("src/main.rs", bad, good);
     wait_until("the repair is building", || builds() != before);
     game.good(&["restart"]);
-    assert_eq!(builds().lines().count(), before.lines().count() + 1, "waited for exactly one build");
+    assert_eq!(builds().lines().count(), before.lines().count() + 2, "one spare build and a Cargo check");
+    assert_eq!(answer()["success"], true, "the spare build finished before restart");
     assert_eq!(pid(), Some(first));
-    let obsolete = slow("// two");
+
+    // Neither of these files is in src. Cargo must notice a change after a successful build,
+    // and a repair after a compiler error, even if there was no new notification.
+    let spare = |text: &str| {
+        let previous = answer()["id"].clone();
+        game.write("src/extra.rs", text);
+        wait_until("the next answer", || {
+            let now = answer();
+            now["id"].is_string() && now["id"] != previous
+        });
+    };
+    spare("// before a change in credits");
+    assert_eq!(answer()["success"], true);
+    game.write("CREDITS.md", "after");
+    game.good(&["restart"]);
+    assert_eq!(compiled(), "3 after first");
+    game.write("choice.txt", "false");
+    spare("// before a repair outside src");
+    assert_eq!(answer()["success"], false);
+    game.write("choice.txt", "4");
+    game.good(&["restart"]);
+    assert_eq!(compiled(), "4 after first");
+    spare("// before an environment change");
+    assert_eq!(answer()["success"], true);
+    game.more.push(("AGENTENGINE_RELAY", "second".into()));
+    game.good(&["restart"]);
+    assert_eq!(compiled(), "4 after second");
+    wait_until("the watcher took the new environment", || pid().is_some_and(|id| id != first));
+    let first = pid().unwrap();
+    let obsolete = slow(&game, "// two");
     game.good(&["run", "--no-gpu"]);
     was_cancelled(&obsolete);
     // The record of an interrupted watcher can stay. Its lock cannot.
-    let obsolete = slow("// three");
+    let obsolete = slow(&game, "// three");
     let process = first.to_string();
     let line = Command::new("ps").args(["-ww", "-o", "command=", "-p", &process]).output().unwrap();
     assert!(String::from_utf8_lossy(&line.stdout).contains("agentengine --eager"));
