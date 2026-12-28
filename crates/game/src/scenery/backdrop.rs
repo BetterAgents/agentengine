@@ -149,7 +149,7 @@ impl Backdrop {
                     let sky = now
                         .world
                         .first::<Sky>()
-                        .map_or_else(|| "sky".to_owned(), |(entity, _)| now.world.label(entity).to_owned());
+                        .map_or_else(|| "sky".to_owned(), |(entity, _)| now.world.label(entity));
                     let cause = format!("cannot make the backdrop of `{sky}`: {}", fault.cause);
                     faults.push(Fault::new(cause).fix("try a different `backdrop_seed` or set `backdrop = false`"));
                     return;

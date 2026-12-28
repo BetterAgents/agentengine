@@ -194,6 +194,9 @@ impl Sky {
         self.occlusion_quality = profile.occlusion_quality;
         self.smoothing = profile.smoothing;
         self.water_contact = profile.water_contact;
+        self.auto_exposure = profile.auto_exposure;
+        self.autofocus = profile.autofocus;
+        self.motion_blur = profile.motion_blur;
         self.render_height = profile.render_height;
         self.lamps = profile.lamps;
         self.anisotropy = profile.anisotropy;
@@ -356,6 +359,9 @@ impl Sky {
             },
             smoothing: near.smoothing,
             water_contact: near.water_contact,
+            auto_exposure: near.auto_exposure,
+            autofocus: near.autofocus,
+            motion_blur: near.motion_blur,
             render_height: near.render_height,
             lamps: near.lamps,
         }

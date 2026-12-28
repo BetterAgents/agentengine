@@ -621,11 +621,13 @@ pub struct Camera {
     pub far: f32,
     /// The camera with the highest number is used, and of equal ones the first.
     pub priority: i32,
-    /// What it is sharp at: metres along the view, or the name of an entity, such as `"player"`. What is nearer or
-    /// further away gets blurred, and lights become discs. All is sharp with `null`, and while the entity is not in
-    /// front of the camera.
+    /// Focus in metres along the view or on a named entity such as `"player"`. Out-of-focus lights become
+    /// discs. Clear manual focus with `null`. To keep everything sharp, also set `autofocus = false`.
     #[reflect(min = 0.01, added)]
     pub focus: Option<Focus>,
+    /// Focus on what the eye looks at. Overrides the sky. A written `focus` always wins.
+    #[reflect(added)]
+    pub autofocus: Option<bool>,
     /// The f-number, with a `focus`. A small one blurs much: 1.4 with a `lens` of 85 shows somebody before a street of
     /// soft lights, and with one of 24 hardly blurs anything that is more than 3 metres away. 16 is almost sharp.
     #[reflect(min = 0.05, max = 64, added)]
@@ -634,7 +636,7 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { fov: 50., ortho: None, near: 0.05, far: 2000., priority: 0, focus: None, aperture: 2.8 }
+        Self { fov: 50., ortho: None, near: 0.05, far: 2000., priority: 0, focus: None, autofocus: None, aperture: 2.8 }
     }
 }
 
@@ -860,6 +862,15 @@ pub struct Sky {
     /// Derive wet edges, diverted currents and drops where water meets stone or another pool.
     #[reflect(added)]
     pub water_contact: Option<bool>,
+    /// Meter the current picture. Explicit exposure remains a correction in stops.
+    #[reflect(added)]
+    pub auto_exposure: Option<bool>,
+    /// Focus the camera on what is in front of it unless the camera chooses its own focus.
+    #[reflect(added)]
+    pub autofocus: Option<bool>,
+    /// How much of a tick the shutter stays open. Zero freezes all motion.
+    #[reflect(added, min = 0, max = 1)]
+    pub motion_blur: Option<f32>,
     /// Maximum height in pixels of the main 3D view. Zero draws at display size. The
     /// interface stays sharp. Crops and fine reference pictures always use the requested size.
     #[reflect(added, max = 16384)]
@@ -1045,6 +1056,9 @@ impl Default for Sky {
             air: None,
             smoothing: None,
             water_contact: None,
+            auto_exposure: None,
+            autofocus: None,
+            motion_blur: None,
             render_height: 0,
             lamps: 32,
         }

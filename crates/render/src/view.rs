@@ -6,6 +6,8 @@ pub(crate) const PROBE_SUNS: usize = 16;
 
 mod mirror;
 pub use mirror::Mirror;
+mod shutter;
+pub use shutter::{Motion, Mover};
 
 /// The shadows of the sun, in two maps or in one.
 #[derive(Clone, Copy, Debug)]
@@ -338,6 +340,12 @@ pub struct Environment {
     pub bloom: Option<Bloom>,
     /// `None` costs nothing.
     pub focus: Option<Focus>,
+    /// Use the visible depth at the centre instead of the distance of `focus`.
+    pub autofocus: bool,
+    /// Meter the light of this picture before applying the authored exposure offset.
+    pub auto_exposure: bool,
+    /// The two simulation samples of the eye and moving subjects. `None` costs nothing.
+    pub motion: Option<Arc<Motion>>,
 }
 impl Default for Environment {
     fn default() -> Self {
@@ -370,6 +378,9 @@ impl Default for Environment {
             halo: false,
             bloom: None,
             focus: None,
+            autofocus: false,
+            auto_exposure: false,
+            motion: None,
         }
     }
 }
@@ -560,6 +571,9 @@ impl View {
         {
             return Err(Fault::new(format!("A focus at {distance} m with an opening of {opening} m and part {part}"))
                 .fix("Give a distance above 0, an opening of a few centimetres and a part from 0 to 1"));
+        }
+        if let Some(motion) = &self.environment.motion {
+            motion.check()?;
         }
         if let Some(air) = &self.environment.air {
             let numbers = [air.density, air.height, air.floor, air.scatter, air.lamps];

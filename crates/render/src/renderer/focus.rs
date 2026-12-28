@@ -2,6 +2,9 @@
 //!
 //! The picture is taken apart at half the size into what is behind the focus and what is before it. Both are blurred and
 //! laid over the sharp picture. So this comes after everything of the scene and before its light spreads as bloom.
+mod shutter;
+pub(super) use shutter::Shutter;
+
 use super::{
     Gpu, Graph, Plan, Result, ScenePass, View, at, depth,
     guest::Visit,
@@ -157,6 +160,7 @@ impl Tools {
 /// What the views with a focus needed so far.
 #[derive(Clone, Default)]
 pub struct Made {
+    shutter: shutter::Made,
     tools: Vec<(Needed, Arc<Tools>)>,
     /// For the kinds of `Materials` with this target that blend, see [`depth_of`].
     depths: HashMap<TargetKey, Depths>,
@@ -180,7 +184,11 @@ impl Made {
     }
     pub fn for_samples(&self, samples: u32) -> Self {
         let depths = self.depths.iter().filter(|((count, ..), _)| *count == samples);
-        Self { tools: self.tools.clone(), depths: depths.map(|(key, all)| (*key, all.clone())).collect() }
+        Self {
+            shutter: self.shutter.clone(),
+            tools: self.tools.clone(),
+            depths: depths.map(|(key, all)| (*key, all.clone())).collect(),
+        }
     }
     pub fn install(&mut self, compiled: Self) {
         for one in compiled.tools {
@@ -189,9 +197,12 @@ impl Made {
             }
         }
         self.depths.extend(compiled.depths);
+        self.shutter.install(compiled.shutter);
     }
     pub fn count(&self) -> usize {
-        7 * self.tools.len() + self.depths.values().map(|all| all.values().flatten().count()).sum::<usize>()
+        self.shutter.count()
+            + 7 * self.tools.len()
+            + self.depths.values().map(|all| all.values().flatten().count()).sum::<usize>()
     }
 }
 

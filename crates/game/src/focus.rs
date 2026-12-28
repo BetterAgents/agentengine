@@ -1,4 +1,7 @@
 //! What a [`Camera`](crate::Camera) is sharp at: `focus` and `aperture`.
+mod shutter;
+pub(crate) use shutter::{motion, shutter_camera};
+
 use crate::Camera;
 use crate::places::Places;
 use crate::portrait::boxes;
@@ -61,11 +64,25 @@ impl Reflect for Focus {
 }
 
 /// What this camera says without a use.
-pub fn idle(lens: &Camera) -> Option<Fault> {
-    (lens.focus.is_none() && lens.aperture != Camera::default().aperture).then(|| {
+pub fn idle(lens: &Camera, sky: Option<bool>) -> Option<Fault> {
+    (lens.focus.is_none() && !automatic(lens, sky) && lens.aperture != Camera::default().aperture).then(|| {
         Fault::new("warning: `aperture` of the `Camera` does nothing without a `focus`")
-            .fix("write `focus = \"player\"`, or a distance in metres, beside it")
+            .fix("write `focus = \"player\"`, a distance in metres or `autofocus = true` beside it")
     })
+}
+
+fn automatic(lens: &Camera, sky: Option<bool>) -> bool {
+    lens.focus.is_none() && lens.ortho.is_none() && lens.autofocus.or(sky) == Some(true)
+}
+
+/// Auto and manual focus use the same lens. The card sets the distance from what this eye actually sees.
+pub(crate) fn autofocus(lens: &Camera, sky: Option<bool>) -> Option<agentengine_render::Focus> {
+    automatic(lens, sky).then(|| at(lens, lens.far))
+}
+
+fn at(lens: &Camera, distance: f32) -> agentengine_render::Focus {
+    let opening = lens.millimetres() / 1000. / lens.aperture.max(0.01);
+    agentengine_render::Focus { distance, opening, part: 1. }
 }
 
 /// The lens of this eye for the renderer, if it blurs anything. It depends on this state alone, so a cut to somebody
@@ -78,7 +95,7 @@ pub(crate) fn of(
     items: &[Item],
     unseen: Option<[Entity; 2]>,
 ) -> Result<Option<agentengine_render::Focus>> {
-    let Camera { focus: Some(focus), aperture, ortho, near, .. } = eye.lens else { return Ok(None) };
+    let Camera { focus: Some(focus), ortho, near, .. } = eye.lens else { return Ok(None) };
     if ortho.is_some() {
         return Err(Fault::new("a camera with `ortho` is sharp everywhere, and its `focus` does nothing")
             .fix("leave out one of the two"));
@@ -96,8 +113,7 @@ pub(crate) fn of(
                 .fix("set it to somebody who is there, to metres or to null"));
         }
     };
-    let opening = eye.lens.millimetres() / 1000. / aperture.max(0.01);
-    Ok(Some(agentengine_render::Focus { distance, opening, part: 1. }))
+    Ok(Some(at(&eye.lens, distance)))
 }
 
 /// How far away the middle of somebody is as one sees it. Their middle itself is inside of them, so it is where the way
@@ -249,6 +265,42 @@ at = [0, 1, 0]
         host.session.state.game.world.with(camera, Camera { focus: Some(Focus::At(3.)), ..Camera::ortho(4.) });
         let (focus, faults) = seen(&mut host);
         assert!(focus.is_none() && faults.iter().any(|fault| fault.contains("`ortho`")), "{faults:?}");
+    }
+
+    #[test]
+    fn focus_follows_the_centre_until_the_camera_chooses() -> Result<()> {
+        let mut host =
+            follow("lens = 50, aperture = 1.4", "[entities.sky]\nsky.autofocus = true\nsky.auto_exposure = true")?;
+        let world = &mut host.session.state.game.world;
+        let [eye, near, around] = ["camera", "near", "around"].map(|name| world.find(name).unwrap());
+        world.despawn(around);
+        let shot = Shot::new([480, 270]);
+        let env = host.compose(&shot)?.lit.unwrap().environment;
+        assert!(env.autofocus && env.focus.is_some());
+        let automatic = host.take(&shot)?;
+        // The part looks away from the near post and would meter a different distance and light.
+        let part = crate::picture::Part { corner: [328, 92], size: [128, 98], zoom: 1. };
+        let crop = host.take(&Shot { part: Some(part), ..shot.clone() })?;
+        let expected = automatic.rgba.chunks_exact(480 * 4).skip(92).take(98).flat_map(|r| &r[328 * 4..456 * 4]);
+        assert!(crop.rgba.iter().eq(expected));
+        let set = |host: &mut Host<Set>, focus, autofocus| {
+            let lens = host.session.state.game.world.get_mut::<Camera>(eye).unwrap();
+            (lens.focus, lens.autofocus) = (focus, autofocus);
+        };
+        set(&mut host, Some(Focus::At(2.5)), None);
+        assert!(!host.compose(&shot)?.lit.unwrap().environment.autofocus);
+        assert!(automatic.mismatches(&host.take(&shot)?)? < 50);
+        set(&mut host, Some(Focus::At(9.)), Some(true));
+        assert!(!host.compose(&shot)?.lit.unwrap().environment.autofocus);
+        assert!(automatic.mismatches(&host.take(&shot)?)? > 500);
+        set(&mut host, None, Some(false));
+        assert_eq!(seen(&mut host).0, None);
+        set(&mut host, None, Some(true));
+        host.session.state.game.world.get_mut::<Transform>(near).unwrap().position.x = -0.8;
+        let far = host.take(&shot)?;
+        set(&mut host, Some(Focus::At(2000.)), None);
+        assert!(far.mismatches(&host.take(&shot)?)? < 50);
+        Ok(())
     }
 
     #[test]
