@@ -28,6 +28,10 @@ tempfile.workspace = true
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
+xkbcommon-dl = { version = "0.4", features = ["x11"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"
 dirs-sys.workspace = true

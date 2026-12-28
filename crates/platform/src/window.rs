@@ -480,9 +480,34 @@ pub fn run_with_simulation<C: Send, A: App>(
     })
 }
 
+// winit loads these at runtime and assumes the X11 keyboard library is there.
+#[cfg(target_os = "linux")]
+fn keyboard() -> Result<()> {
+    let set = |key| std::env::var(key).is_ok_and(|value| !value.is_empty());
+    let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
+    if !wayland && !set("DISPLAY") {
+        return Err(Fault::new("No Wayland or X11 display")
+            .fix("Start on a Linux desktop, or use `agentengine run` without `--window`"));
+    }
+    if xkbcommon_dl::xkbcommon_option().is_none() || xkbcommon_dl::xkbcommon_compose_option().is_none() {
+        return Err(Fault::new("No libxkbcommon keyboard support").fix("Install libxkbcommon0 on Debian or Ubuntu"));
+    }
+    if !wayland && xkbcommon_dl::x11::xkbcommon_x11_option().is_none() {
+        return Err(
+            Fault::new("No libxkbcommon-x11 keyboard support").fix("Install libxkbcommon-x11-0 on Debian or Ubuntu")
+        );
+    }
+    Ok(())
+}
+
 /// Call exactly once on the process main thread.
 pub fn run(attrs: WindowAttributes, app: impl App) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    keyboard()?;
     let events = EventLoop::builder().build().map_err(fault)?;
+    // X11 keeps the selection in its owner. A copy made by a menu must outlive that call.
+    #[cfg(target_os = "linux")]
+    let _selection = Clipboard::new().ok();
     #[cfg(target_os = "macos")]
     let _hooks = crate::macos::AppHooks::install(events.create_proxy())?;
     let mut runner = Runner {

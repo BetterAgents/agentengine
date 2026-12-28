@@ -5,6 +5,30 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 const GAME: GameFolders = GameFolders { name: "Example", old: None };
 
+#[cfg(target_os = "linux")]
+#[test]
+fn relative_or_empty_xdg_data_home_falls_back_to_home() {
+    if env::var_os("AGENTENGINE_XDG_PROBE").is_some() {
+        let real = env::current_dir().unwrap().join(".local/share/Example");
+        assert_eq!(GAME.real_folder().unwrap(), real);
+        assert!(GAME.at(&real).is_err());
+        assert!(!real.exists());
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    for xdg in [None, Some(""), Some("relative")] {
+        let mut child = Command::new(env::current_exe().unwrap());
+        child.current_dir(home.path()).env("HOME", home.path()).env("AGENTENGINE_XDG_PROBE", "1");
+        child.env_remove("EXAMPLE_TESTING").env_remove("XDG_DATA_HOME");
+        if let Some(value) = xdg {
+            child.env("XDG_DATA_HOME", value);
+        }
+        assert!(
+            child.args(["--exact", "relative_or_empty_xdg_data_home_falls_back_to_home"]).status().unwrap().success()
+        );
+    }
+}
+
 #[test]
 fn profile_selection() {
     if let Some(mode) = env::var_os("AGENTENGINE_PROFILE_PROBE") {
