@@ -11,6 +11,7 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   has the one command that proves it.
 - **Linux.** Try [the Vulkan checks](docs/Linux.md) on AMD, Intel and NVIDIA cards and on a Steam Deck.
   Compare the native export with the Windows one under Proton.
+- **Builds.** A release build of `kits` uses too much memory. It puts every piece and start in one program.
 - **Pictures.** Mist and clouds of air that cast a shadow. Smoke and other particles can.
 - **Ears and hands.** The sounds, the music and the feel of the pieces have been measured and played by bots, but
   nobody has listened to them or played with their own hands yet.

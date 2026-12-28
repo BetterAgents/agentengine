@@ -72,9 +72,7 @@ On a Mac at the same commit, with nothing changed, run
 CARGO_TARGET_DIR="$PWD/target" agentengine turn --long -- cargo run --release -p kits -- --prove ../mac
 ```
 
-Copy `mac` without `games` to Linux. With little memory, build the test programs first with
-`CARGO_BUILD_JOBS=1 agentengine turn --long -- cargo test --workspace --no-run`.
-From the Linux checkout run
+Copy `mac` without `games` to Linux. From the Linux checkout run
 
 ```sh
 CARGO_TARGET_DIR="$PWD/target" agentengine turn --long -- cargo run --release -p kits -- --prove ../linux ../mac
@@ -83,6 +81,27 @@ CARGO_TARGET_DIR="$PWD/target" agentengine turn --long -- cargo run --release -p
 Leave out `../mac` to check Linux alone. On a server, install `xvfb xauth` and the X11 libraries above and
 put `xvfb-run -a -s '-screen 0 1600x1000x24'` before `cargo`. Only the exported players need a screen.
 The shared target folder lets the new games reuse each other's builds.
+
+The test that checks build reuse needs **more than 10.5 GiB free** on the file system for temporary
+files, even after the other builds. If necessary, set `TMPDIR` to a private folder on a larger file
+system that allows running programs.
+
+Building `kits` for this proof takes much more memory than building one game. On Ubuntu ARM64 with
+28 GiB and no swap, Linux killed the compiler at 26.8 GiB of resident memory in the usual release build.
+On an ARM64 Mac the same build finished. A sample during the build showed 37 GiB for the compiler alone.
+
+To fit the build in 28 GiB, compile the test programs one job at a time. Then build `kits` with two
+jobs and a lower optimisation level. The compiler peaked at 24.5 GiB with these settings. The engine
+and exported games keep their usual settings.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target" CARGO_INCREMENTAL=0 RUST_TEST_THREADS=2
+CARGO_BUILD_JOBS=1 agentengine turn --long -- cargo test --workspace --no-run
+option=profile.release.package.kits.opt-level=1
+CARGO_BUILD_JOBS=2 agentengine turn --long -- cargo --config "$option" build --release --locked -p kits
+agentengine turn --long -- env -u CARGO_BUILD_JOBS \
+  cargo --config "$option" run --release -p kits -- --prove ../linux ../mac
+```
 
 Read `linux/report.txt` and the output of any `BAD` step in `linux/outputs`. Every state in `hashes.txt`
 must agree to the last bit and each recording from the Mac must play to its end. To find a difference, save
@@ -148,6 +167,14 @@ and `AGENTENGINE_GPU=software` chose lavapipe. With the driver hidden, both name
 Without a display the workspace tests, physics with threads and the separate test of all starts passed.
 For each of the 16 starts a new game stepped 60 ticks, showed its state, drew a picture, recorded 30 ticks,
 played them back, ran its tests and produced an export.
+
+On ARM64 macOS and Ubuntu the 2,088 state hashes matched byte for byte. That covers 261 games and
+scenes at eight ticks each, through tick 600. Linux replayed all four Mac recordings to the end.
+All 16 exported players opened on a virtual X11 display and stayed open for eight seconds.
+
+Of the 20 pairs of pictures, three looked the same to `agentengine compare`. The other 17 had pixels
+that differed by more than 3 in at least one channel. Ground textures looked softer on lavapipe, and
+some 3D surfaces showed dark speckles along the edges of triangles.
 
 On virtual screens, X11 with Openbox and native Wayland with Sway both resized, changed scale, went full
 screen and back, took and lost focus, captured and released the mouse, and closed. Clipboard text passed
