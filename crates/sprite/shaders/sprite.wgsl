@@ -331,7 +331,11 @@ fn tile_at(map: u32, cell: vec2i) -> u32 {
     let chunk = cell >> vec2u(5u);
     var h = (u32(chunk.x) * 0x9e3779b1u) ^ (u32(chunk.y) * 0x85ebca77u);
     h ^= h >> 15u;
-    for (var i = 0u; i < 64u; i++) {
+    // No table is larger than the buffer. A constant bound here can crash
+    // lavapipe on arm64 when the pixel blends tiles from several rows.
+    var probes = 64u;
+    if VULKAN { probes = min(probes, arrayLength(&chunks)); }
+    for (var i = 0u; i < probes; i++) {
         let found = chunks[maps[map] + ((h + i) & maps[map + 1u])];
         if found.z < 0 { return 0u; }
         if all(found.xy == chunk) {
