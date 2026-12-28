@@ -246,15 +246,20 @@ impl Port {
     fn drop_one(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
+    // Hold the writer guard. QUIC may drain the queue, but only the writers can
+    // add packets. Game evictions leave no transmission count, so either writer
+    // must discard their descriptors when it first sees an empty queue.
+    fn send_state(&self, submitted: &mut u64) -> (usize, u64) {
+        let free = self.conn.datagram_send_buffer_space();
+        let sent = self.conn.stats().frame_tx.datagram;
+        if free == self.empty_space {
+            *submitted = sent;
+        }
+        (free, sent)
+    }
     fn send(&self, bytes: &[u8]) -> bool {
         let accepted = self.sending.try_lock().is_ok_and(|mut submitted| {
-            let free = self.conn.datagram_send_buffer_space();
-            let sent = self.conn.stats().frame_tx.datagram;
-            // Only the driver can drain the queue while we hold this guard. Game
-            // evictions can overstate the count until the queue next drains.
-            if free == self.empty_space {
-                *submitted = sent;
-            }
+            let (free, sent) = self.send_state(&mut submitted);
             let Some(queued) = submitted.checked_sub(sent) else { return false };
             let data = bytes.to_vec().into();
             // A queued noq Datagram holds one Bytes handle.
@@ -600,7 +605,9 @@ impl Channel {
     }
 
     pub(super) fn game_send(&self) -> MutexGuard<'_, u64> {
-        self.port.sending.lock().unwrap_or_else(|e| e.into_inner())
+        let mut submitted = self.port.sending.lock().unwrap_or_else(|e| e.into_inner());
+        self.port.send_state(&mut submitted);
+        submitted
     }
 
     // Poll without contending with the receive worker's try_lock.

@@ -509,7 +509,7 @@ mod chat {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn congested_quic_keeps_an_earlier_input_and_four_later_snapshots()
+    async fn speech_recovers_after_game_evictions_and_keeps_an_earlier_input_and_four_later_snapshots()
     -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Use one runtime for both endpoints. Between awaits the QUIC driver
         // cannot drain the queue, so we can check its exact contents by byte count.
@@ -536,6 +536,28 @@ mod chat {
         let frame = packet(1, 1);
         let empty = conn.datagram_send_buffer_space();
         let descriptor = capacity - empty;
+
+        // Force enough game evictions that stale descriptors alone would fill
+        // the buffer, then let QUIC send the surviving snapshots.
+        let burst = 512;
+        for _ in 0..burst {
+            pipe.datagram(snapshot.clone())?;
+        }
+        let survivors = (empty - conn.datagram_send_buffer_space()) / snapshot.len();
+        assert!(survivors > 0 && (burst - survivors) * descriptor > capacity);
+        assert_eq!(conn.stats().frame_tx.datagram, 0);
+        assert!(!speech.send(&frame));
+        timeout(HANDSHAKE, async {
+            for _ in 0..survivors {
+                assert_eq!(receiver.read_datagram().await.unwrap().as_ref(), snapshot);
+            }
+        })
+        .await?;
+        assert_eq!(conn.datagram_send_buffer_space(), empty);
+        assert_eq!(conn.stats().frame_tx.datagram, survivors as u64);
+
+        // The game writer alone sees the empty queue. Speech must recover
+        // behind that fresh input and still leave four full packets free.
         pipe.datagram(input.clone())?;
         let accepted = (0..512).filter(|_| speech.send(&frame)).count();
         let reserved = 4 * (DATAGRAM + descriptor);
@@ -545,7 +567,7 @@ mod chat {
         for _ in 0..4 {
             pipe.datagram(snapshot.clone())?;
         }
-        assert_eq!(conn.stats().frame_tx.datagram, 0);
+        assert_eq!(conn.stats().frame_tx.datagram, survivors as u64);
         let queued = empty - conn.datagram_send_buffer_space();
         assert_eq!(queued, input.len() + accepted * frame.len() + 4 * DATAGRAM);
         // Resume the driver and check what really crossed the connection.
