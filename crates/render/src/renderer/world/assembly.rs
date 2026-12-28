@@ -3,11 +3,29 @@
 use super::*;
 use crate::{Assembly, Content, Mesh, NodeId, Scene};
 
-/// Copies share their buffers. An update always writes the newest parts, a view is brought up to
-/// date before it draws, and two views that share are never recorded for one submission.
+mod upload;
+pub(in crate::renderer) use upload::Upload;
+
+/// Copies share their buffers. Views that share editable buffers are brought
+/// up to date before drawing and never recorded for the same submission.
 #[derive(Clone, Default)]
 pub(in crate::renderer) struct Assemblies {
-    banks: HashMap<NodeId, Bank>,
+    banks: HashMap<NodeId, Source>,
+}
+/// A streamed version can still be the fallback of another view. Only the
+/// ordinary, editable banks take changes in place and keep hidden geometry.
+#[derive(Clone)]
+enum Source {
+    Local(Bank),
+    Streamed(Arc<Bank>),
+}
+impl Source {
+    fn bank(&self) -> &Bank {
+        match self {
+            Self::Local(bank) => bank,
+            Self::Streamed(bank) => bank,
+        }
+    }
 }
 #[derive(Clone, Default)]
 struct Bank {
@@ -20,6 +38,15 @@ struct Bank {
     by_mesh: HashMap<usize, usize>,
     membership: Vec<Option<usize>>,
     groups: Vec<Group>,
+}
+struct Packed {
+    source: Vec<Instance>,
+    bounds: Vec<[f32; 8]>,
+}
+impl Packed {
+    fn arrays(&self) -> [&[u8]; 2] {
+        [bytemuck::cast_slice(&self.source), bytemuck::cast_slice(&self.bounds)]
+    }
 }
 #[derive(Clone)]
 pub(in crate::renderer) struct Group {
@@ -38,31 +65,46 @@ impl Group {
 }
 
 impl Bank {
-    fn prepare(gpu: &Gpu, a: &Assembly) -> Result<Self> {
-        let parts = a.slots();
-        let capacity = parts.len().max(1).next_power_of_two().min(Assembly::MAX);
-        if (capacity * size_of::<Instance>()) as u64 > gpu.device.limits().max_storage_buffer_binding_size {
-            return Err(Fault::new("Assembly source exceeds device capacity"));
-        }
-        let mut bank = Bank {
+    fn new(a: &Assembly, capacity: usize) -> Self {
+        Self {
             identity: a.identity.0,
             revision: a.revision(),
             generation: a.generation,
             capacity,
-            membership: vec![None; capacity],
             ..Default::default()
-        };
-        let mut source = vec![Instance::default(); capacity];
-        let mut bounds = vec![[0.; 8]; capacity];
-        for (slot, p) in parts.iter().enumerate() {
-            bank.assign(slot, p.as_ref());
-            (source[slot], bounds[slot]) = bank.pack(slot, p.as_ref());
         }
+    }
+    fn check(&self, gpu: &Gpu) -> Result<()> {
+        let limits = gpu.device.limits();
+        if (self.capacity * size_of::<Instance>()) as u64
+            > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
+        {
+            return Err(
+                Fault::new("Assembly source exceeds device capacity").fix("Split the parts across smaller assemblies")
+            );
+        }
+        Ok(())
+    }
+    fn fill(&mut self, parts: &[Option<crate::Part>]) -> Packed {
+        self.membership = vec![None; self.capacity];
+        let mut source = vec![Instance::default(); self.capacity];
+        let mut bounds = vec![[0.; 8]; self.capacity];
+        for (slot, p) in parts.iter().enumerate() {
+            self.assign(slot, p.as_ref());
+            (source[slot], bounds[slot]) = self.pack(slot, p.as_ref());
+        }
+        Packed { source, bounds }
+    }
+    fn prepare(gpu: &Gpu, a: &Assembly) -> Result<Self> {
+        let parts = a.slots();
+        let mut bank = Self::new(a, parts.len().max(1).next_power_of_two().min(Assembly::MAX));
+        bank.check(gpu)?;
+        let packed = bank.fill(parts);
+        let [source, bounds] = packed.arrays();
         let init = |name, bytes| {
             agentengine_gpu::initialized(gpu, name, bytes, BufferUsages::STORAGE | BufferUsages::COPY_DST)
         };
-        bank.buffers =
-            Some([init("assembly", bytemuck::cast_slice(&source))?, init("bounds", bytemuck::cast_slice(&bounds))?]);
+        bank.buffers = Some([init("assembly", source)?, init("bounds", bounds)?]);
         Ok(bank)
     }
     fn update(&mut self, gpu: &Gpu, a: &Assembly, edits: &[(u64, usize)], uploaded: &mut u64) {
@@ -235,26 +277,38 @@ impl Bank {
 }
 
 impl Assemblies {
+    /// Publish both arrays and the slots of the same version together, in any number of views.
+    pub fn adopt(&mut self, id: NodeId, upload: &Upload) -> Result<()> {
+        let bank = upload.resident().ok_or_else(|| {
+            Fault::new(format!("Assembly {id:?} has not finished uploading"))
+                .fix("Write all source and bounds bytes before switching the view")
+        })?;
+        self.banks.insert(id, Source::Streamed(bank.clone()));
+        Ok(())
+    }
     pub fn groups(&self, id: NodeId) -> impl Iterator<Item = &Group> {
-        self.banks[&id].groups.iter().filter(|g| !g.slots.is_empty())
+        self.banks[&id].bank().groups.iter().filter(|g| !g.slots.is_empty())
     }
     /// Whether an assembly is known as it is now, and has no part that could be drawn.
     pub fn is_vacant(&self, id: NodeId, a: &Assembly) -> bool {
-        self.banks.get(&id).is_some_and(|bank| bank.generation == a.generation) && self.groups(id).next().is_none()
+        self.banks.get(&id).is_some_and(|source| source.bank().generation == a.generation)
+            && self.groups(id).next().is_none()
     }
     pub(super) fn buffers(&self, id: NodeId) -> &[Buffer; 2] {
-        self.banks[&id].buffers.as_ref().expect("uploaded assembly")
+        self.banks[&id].bank().buffers.as_ref().expect("uploaded assembly")
     }
-    // Keep geometry alive along with the source arrays while a ship is hidden.
+    // Local banks keep hidden geometry. Streamed geometry is held by the
+    // draw list and the queue entry for that mesh, independently of this bank.
     pub(super) fn retain_geometry(&self, id: NodeId, mesh: &Mesh, parts: &[Arc<Part>]) {
-        let bank = &self.banks[&id];
+        let Source::Local(bank) = &self.banks[&id] else { return };
         bank.groups[bank.by_mesh[&mesh.key()]].resident.get_or_init(|| parts.to_vec());
     }
     /// A stable draw list may still need fresh colours or custom data. Which assemblies got them, or
     /// `None` if the list has to be made again.
     pub fn patch(&mut self, gpu: &Gpu, scene: &Scene, uploaded: &mut u64) -> Option<Vec<NodeId>> {
         let mut patched = vec![];
-        for (&id, bank) in &mut self.banks {
+        for (&id, source) in &mut self.banks {
+            let Source::Local(bank) = source else { continue };
             let Some(Content::Assembly(a)) = scene.get(id).map(|n| &n.content) else { continue };
             if bank.generation == a.generation && bank.revision != a.revision() {
                 bank.update(gpu, a, a.changes_since(bank.revision)?, uploaded);
@@ -264,12 +318,28 @@ impl Assemblies {
         Some(patched)
     }
     pub fn sync(&mut self, gpu: &Gpu, scene: &Scene, layers: u32, uploaded: &mut u64) -> Result<()> {
-        self.banks.retain(|&id,bank| {
-            matches!(scene.get(id).map(|n|&n.content),Some(Content::Assembly(a)) if a.identity.0==bank.identity)
+        self.sync_filtered(gpu, scene, layers, uploaded, |_| false)
+    }
+    /// The queue replaces a streamed node's bank through `adopt`. Until then
+    /// its previous version can still draw, even across an assembly replacement.
+    pub fn sync_filtered(
+        &mut self,
+        gpu: &Gpu,
+        scene: &Scene,
+        layers: u32,
+        uploaded: &mut u64,
+        streamed: impl Fn(NodeId) -> bool,
+    ) -> Result<()> {
+        self.banks.retain(|&id, source| {
+            let Some(Content::Assembly(a)) = scene.get(id).map(|n| &n.content) else { return false };
+            match source {
+                Source::Local(bank) => a.identity.0 == bank.identity && !streamed(id),
+                Source::Streamed(_) => streamed(id),
+            }
         });
         let mut ids = vec![];
         scene.visit(layers, |id, n, _| {
-            if matches!(n.content, Content::Assembly(_)) {
+            if matches!(n.content, Content::Assembly(_)) && !streamed(id) {
                 ids.push(id)
             }
         });
@@ -277,7 +347,7 @@ impl Assemblies {
         for id in ids {
             let Content::Assembly(a) = &scene[id].content else { unreachable!() };
             let parts = a.slots();
-            if let Some(bank) = self.banks.get_mut(&id)
+            if let Some(Source::Local(bank)) = self.banks.get_mut(&id)
                 && bank.capacity >= parts.len()
                 && let Some(edits) = a.changes_since(bank.revision)
             {
@@ -298,6 +368,7 @@ impl Assemblies {
                     if let Content::Assembly(a) = &scene[id].content
                         && !scene[id].visible
                         && !self.banks.contains_key(&id)
+                        && !streamed(id)
                     {
                         cold.push((id, a));
                     }
@@ -308,7 +379,7 @@ impl Assemblies {
         let made = if large { jobs::map(&cold, build) } else { cold.iter().map(build).collect() };
         for ((id, a), bank) in cold.into_iter().zip(made) {
             *uploaded += a.slots().len() as u64;
-            self.banks.insert(id, bank?);
+            self.banks.insert(id, Source::Local(bank?));
         }
         Ok(())
     }
