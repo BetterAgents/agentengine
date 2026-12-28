@@ -51,6 +51,7 @@ fn the_dry_path_reports_the_pose_support_and_the_prop_that_lost_its_footing() {
     let before = host.session.hash();
     let row = host.critic_verb(&args).unwrap();
     assert_eq!(host.session.hash(), before);
+    assert!(row.get("map").is_none());
     assert_eq!(row["seed"], 7);
     assert_eq!(row["tick"], 1);
     assert_eq!(row["camera"]["position"][2], 5.);
@@ -107,4 +108,78 @@ fn the_pool_keeps_its_own_material_and_never_supports_a_prop() {
     assert!(row["subjects"]["marker"]["gaps_m"][0].as_f64().unwrap() > 0.19);
     assert!(row["drawn"]["triangles"].as_u64().unwrap() > 0);
     assert!(row["timing"]["cpu_ms"]["record"].is_number());
+}
+
+#[derive(Clone, Reflect)]
+struct Crossing {
+    map: agentengine_scene::Map,
+}
+
+impl Game for Crossing {
+    const NAME: &str = "crossing";
+    type Command = ();
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { map: start.map("field")? })
+    }
+    fn map(&self) -> Option<&agentengine_scene::Map> {
+        Some(&self.map)
+    }
+    fn map_mut(&mut self) -> Option<&mut agentengine_scene::Map> {
+        Some(&mut self.map)
+    }
+    fn step(&mut self, _: &mut Step<()>) {}
+}
+
+#[test]
+fn a_route_reads_the_map_before_and_after_an_arrival_without_subjects() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let write = |name: &str, text: &str| -> Result<()> {
+        let path = root.path().join("assets").join(name);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+        Ok(())
+    };
+    write("maps/field.toml", "cell = 64\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'row/*'")?;
+    write("scenes/base.toml", "[entities.eye]\nat = [-4, 1, 8]\ncamera = {}\nanchor = {}\nsky = {}")?;
+    write("scenes/row/-1_0.toml", "[entities.wall]\nat = [-4, 1, 4]\nmesh = 'box'")?;
+    write("scenes/row/1_0.toml", "[entities.marker]\nat = [72, 1, 4]")?;
+    let mut host = Host::<Crossing>::new(Session::new(7, None, root.path().into())?);
+    host.step();
+    host.session.remember(json!({"level":"warn", "cell":"-1_0", "wait_ms":18.25, "tick":1}));
+    host.session.fault(&Fault::new("warning: map field shows its previous distant scenery during a cook"));
+    host.session.fault(&Fault::new("warning: unrelated edit"));
+    let args = |name: &str| json!({"route":root.path().join(name),"size":[120,80]});
+    let row = host.critic_verb(&args("before.png"))?;
+    let info = &row["map"];
+    assert_eq!(info["name"], "field");
+    assert_eq!(info["live"], json!(["always:base"]));
+    assert_eq!(info["pending"], true);
+    assert_eq!(info["waits"], json!([{"tick":1,"cell":"-1_0","wait_ms":18.25}]));
+    assert_eq!(info["stale"].as_array().unwrap().len(), 1);
+    assert_eq!(info["coverage"], json!({"checked":1,"holes":[]}));
+    assert_eq!(row["drawn"]["stream"]["coverage"]["far/cell_-1_0"], 16);
+    host.step();
+    let before = host.session.hash();
+    let row = host.critic_verb(&args("after.png"))?;
+    assert_eq!(host.session.hash(), before);
+    assert_eq!(row["map"]["pending"], false);
+    assert_eq!(row["map"]["live"], json!(["always:base", "-1_0"]));
+    assert_eq!(row["map"]["coverage"], info["coverage"]);
+    assert_eq!(row["drawn"]["stream"]["coverage"]["-1_0"], 16);
+
+    let inspect = |coverage| {
+        let stream = json!({"coverage":coverage,"cells":{}});
+        map::snapshot(&host.session.state.game.map, &[], &host.composer.stage.scene, &stream)
+    };
+    let overlap = inspect(json!({"-1_0":5,"far/cell_-1_0":4,"far/block_-1_0":7}));
+    assert_eq!(overlap["coverage"], info["coverage"]);
+    let missing = inspect(json!({"-1_0":5,"far/cell_-1_0":4,"far/block_0_0":7}));
+    assert_eq!(
+        missing["coverage"]["holes"],
+        json!([{
+            "cell":"-1_0","near":5,"far":4,"block":0,"group":"far/block_-1_0"
+        }])
+    );
+    assert_eq!(inspect(json!({}))["coverage"]["holes"][0]["cell"], "-1_0");
+    Ok(())
 }

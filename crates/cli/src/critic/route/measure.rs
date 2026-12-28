@@ -35,6 +35,7 @@ pub(super) fn measure(
     image: &Picture,
     reference: Option<&Picture>,
     baseline: Option<&Picture>,
+    transition: Option<&Picture>,
     previous: &mut Vec<i16>,
 ) -> Result<Value> {
     let [left, top, width, height] = view.crop;
@@ -42,6 +43,7 @@ pub(super) fn measure(
     let rgb = |x: u32, y: u32| (y as usize * image.width + x as usize) * 3;
     let mut hist = [0u64; 256];
     let (mut count, mut difference, mut error, mut crawl) = (0u64, 0u64, 0u64, 0u64);
+    let mut jump = 0u64;
     let mut gradient = Gradient::default();
     let mut residual = Vec::new();
     for y in top..top + height {
@@ -58,6 +60,9 @@ pub(super) fn measure(
                 let value = image.pixels[c];
                 if let Some(old) = baseline {
                     difference += u64::from(value.abs_diff(old.pixels[c]));
+                }
+                if let Some(old) = transition {
+                    jump += u64::from(value.abs_diff(old.pixels[c]));
                 }
                 if let Some(fine) = reference {
                     let signed = i16::from(value) - i16::from(fine.pixels[c]);
@@ -101,6 +106,9 @@ pub(super) fn measure(
         "contrast":high-low,"gradient":mean(gradient.image,gradient.channels)});
     if baseline.is_some() {
         report["difference"] = json!(mean(difference, count * 3));
+    }
+    if transition.is_some() {
+        report["jump"] = json!(mean(jump, count * 3));
     }
     if reference.is_some() {
         report["error"] = json!(mean(error, count * 3));

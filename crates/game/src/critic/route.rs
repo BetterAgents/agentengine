@@ -11,6 +11,7 @@ use agentengine_scene::Origin;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod map;
 #[cfg(test)]
 mod tests;
 
@@ -101,6 +102,9 @@ impl<G: Game> Host<G> {
         });
         if let Some(duration) = session.times().last() {
             row["timing"]["last_tick_ms"] = json!(duration.as_secs_f64() * 1000.);
+        }
+        if let Some(map) = session.state.game.map() {
+            row["map"] = map::snapshot(map, &events, &self.composer.stage.scene, &row["drawn"]["stream"]);
         }
         if subjects.is_empty() {
             return Ok(row);

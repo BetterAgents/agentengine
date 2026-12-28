@@ -111,6 +111,26 @@ pub(super) fn write(
         many(results.len(), "frame"),
         many(checks.len(), "check")
     )];
+    let mut timings = times(&results);
+    if results.iter().any(|row| row["map"].is_object()) {
+        let waits = results.iter().filter_map(|row| row["map"]["waits"].as_array()).map(Vec::len).sum::<usize>();
+        let stale = results.iter().filter_map(|row| row["map"]["stale"].as_array()).map(Vec::len).sum::<usize>();
+        let holes =
+            results.iter().filter_map(|row| row["map"]["coverage"]["holes"].as_array()).map(Vec::len).sum::<usize>();
+        let worst = checks.iter().filter_map(|c| c["detail"]["wait_ms"].as_f64()).max_by(f64::total_cmp);
+        let jumps: Vec<_> = results.iter().filter_map(|row| row["metrics"]["jump"].as_f64()).collect();
+        let growth: Vec<_> = checks.iter().filter_map(|c| c["detail"]["growth_bytes"].as_u64()).collect();
+        let peak = results.iter().filter_map(|row| row["map"]["active_bytes"].as_u64()).max();
+        let delay = worst.map_or(String::new(), |ms| format!(" (up to {ms:.2} ms in one tick)"));
+        lines.push(format!(
+            "Map recorded {}{delay}, {} at cell changes and {}.",
+            many(waits, "cell wait"),
+            many(jumps.len(), "picture comparison"),
+            many(growth.len(), "settled return")
+        ));
+        timings["map"] = json!({"waits":waits, "worst_tick_wait_ms":worst, "stale":stale, "holes":holes, "jump":distribution(jumps),
+            "peak_active_bytes":peak,"returns":growth.len(),"max_growth_bytes":growth.iter().max()});
+    }
     let state_changes = review
         .against
         .as_ref()
@@ -149,7 +169,6 @@ pub(super) fn write(
             }
         }
     }
-    let timings = times(&results);
     lines.push(format!("{}  {}", pictures::named(&sheet), took(began)));
     lines.push(format!("All frames and measurements in {}", manifest.display()));
     let report = json!({"manifest":manifest,"sheet":sheet,"startup_ms":startup,"failed":failed,"unknown":unknown,

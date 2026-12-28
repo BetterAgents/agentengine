@@ -1,5 +1,7 @@
 use super::*;
 
+mod maps;
+
 #[test]
 fn the_documented_walk_plays_in_order() {
     let guide = include_str!("../../../../../docs/Routes.md");
@@ -8,6 +10,11 @@ fn the_documented_walk_plays_in_order() {
     assert_eq!(route.views.iter().map(|v| v.frames).sum::<u32>(), 9);
     assert_eq!(route.views[1].every, 2);
     assert_eq!(route.views[2].pan, Some([0.04, 0., 0.]));
+    let crossing = guide.split_once("## Check streaming on a map").unwrap().1;
+    let crossing = crossing.split_once("```toml\n").unwrap().1.split_once("```").unwrap().0;
+    let route = Route::parse(crossing, Path::new(".")).unwrap();
+    assert_eq!(route.views[0].every, 1);
+    assert_eq!(route.views[0].sight(0), route.views[0].sight(1));
     let mirror = guide.rsplit_once("```toml\n").unwrap().1.split_once("```").unwrap().0;
     let route = Route::parse(mirror, Path::new(".")).unwrap();
     assert_eq!(route.views[1].min_contrast, Some(100.));
@@ -101,7 +108,7 @@ fn a_lost_reflection_breaks_a_declared_limit_and_dark_or_moving_regions_do_not()
     let reflected = gray([4, 128, 4, 0]);
     let moving = gray([4, 128, 4, 255]);
     let lost = gray([4, 4, 4, 255]);
-    let report = |img: &Picture| measure::measure(&view, img, None, Some(&reflected), &mut Vec::new()).unwrap();
+    let report = |img: &Picture| measure::measure(&view, img, None, Some(&reflected), None, &mut Vec::new()).unwrap();
     let check = |view: &View, metrics: Value| {
         let mut checks = Vec::new();
         judge(view, &json!({"metrics":metrics}), &mut checks);
@@ -119,7 +126,7 @@ fn shimmer_is_change_of_signed_error_not_motion_or_just_blur() {
     let view = tiny("frames=3\neye=[0,1,4]\ntarget=[0,1,0]\npan=[1,0,0]\nfine=4\nmax_crawl=12").unwrap();
     let mut previous = Vec::new();
     let mut next =
-        |img: &Picture, fine: &Picture| measure::measure(&view, img, Some(fine), None, &mut previous).unwrap();
+        |img: &Picture, fine: &Picture| measure::measure(&view, img, Some(fine), None, None, &mut previous).unwrap();
     let reference = gray([25, 175, 25, 175]);
     let shifted = gray([175, 25, 175, 25]);
     assert!(next(&reference, &reference)["crawl"].is_null());
@@ -247,4 +254,5 @@ fn art_changes_are_visible_in_the_summary_and_both_hashes_reach_the_report() {
     assert_eq!(report["gameplay"], "unknown");
     assert_eq!(report["frames"][1]["state"], "def");
     assert_eq!(report["frames"][1]["baseline"]["state"], "abc");
+    assert!(report["capture"].get("map").is_none());
 }

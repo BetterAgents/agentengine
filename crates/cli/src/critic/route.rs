@@ -1,6 +1,7 @@
 //! `critic --route` takes the same views after the same inputs, in a single held
-//! game of its own. Only the route selects what to test. See docs/Routes.md.
+//! game of its own. See docs/Routes.md for the checks and map measurements.
 mod check;
+mod map;
 mod measure;
 mod read;
 mod report;
@@ -206,6 +207,7 @@ pub(super) fn run(context: &mut Context, mut args: Args, name: String, began: In
     let mut game = launch::aside(context, &built, &options, None)?;
     let startup = start.elapsed().as_secs_f64() * 1000.;
     let mut results = Vec::new();
+    let mut walk = map::Walk::default();
     let mut input = revision::START;
     let mut index = 0;
     for view in &route.views {
@@ -262,13 +264,21 @@ pub(super) fn run(context: &mut Context, mut args: Args, name: String, began: In
                     baseline = Some(read_png(&dir.join(&image), route.size)?);
                 }
             }
-            row["metrics"] = measure::measure(view, &now, reference.as_ref(), baseline.as_ref(), &mut previous)?;
+            row["metrics"] = measure::measure(
+                view,
+                &now,
+                reference.as_ref(),
+                baseline.as_ref(),
+                walk.transition(&row),
+                &mut previous,
+            )?;
             if view.crop != [0, 0, route.size[0], route.size[1]] {
                 let file = path.with_extension("crop.png");
                 measure::crop(&now, view.crop).write(&file)?;
                 row["crop_image"] = json!(file.file_name().and_then(|s| s.to_str()));
             }
             judge(view, &row, &mut checks);
+            walk.record(&mut row, now, &mut checks);
             if review.compare_art
                 && let Some(earlier) = &before
             {
@@ -277,9 +287,13 @@ pub(super) fn run(context: &mut Context, mut args: Args, name: String, began: In
             row["checks"] = json!(checks);
             row["review"] = json!("unknown");
             writeln!(rows, "{row}").map_err(|e| Problem::file(&partial, &e))?;
-            results.push(json!({"name":view.name,"frame":frame,"image":image,"tick":row["tick"],"checks":checks,
+            let mut result = json!({"name":view.name,"frame":frame,"image":image,"tick":row["tick"],"checks":checks,
                 "state":row["state"],"baseline":row["baseline"],
-                "metrics":row["metrics"],"timing":row["timing"]}));
+                "metrics":row["metrics"],"timing":row["timing"]});
+            if let Some(map) = row.get("map") {
+                result["map"] = map.clone();
+            }
+            results.push(result);
             index += 1;
         }
     }
