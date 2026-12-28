@@ -807,8 +807,21 @@ impl<'a> Player<'a> {
         })
     }
 
-    fn expect(&mut self, path: &str, compare: Compare, value: &str, within: Option<f64>) -> Result<Done> {
-        let wanted = format!("{path} {} {value}", sign(compare)).trim_end().to_owned();
+    /// Like `expect`, every match must fit. A sweep needs a false answer separately from an error.
+    pub fn matches(&mut self, (path, compare, value): &Condition) -> Result<(u64, bool)> {
+        let value = self.filled(value)?;
+        let (tick, fits, _) = self.checked(path, *compare, &value, None)?;
+        Ok((tick, fits))
+    }
+
+    /// Give the parts to show: all on success, otherwise just those that did not fit.
+    fn checked(
+        &mut self,
+        path: &str,
+        compare: Compare,
+        value: &str,
+        within: Option<f64>,
+    ) -> Result<(u64, bool, Vec<(String, Value)>)> {
         let (tick, parts) = match self.look(&[path.to_owned()]) {
             Ok(found) => found,
             // A part that is gone cannot be looked up.
@@ -828,11 +841,18 @@ impl<'a> Player<'a> {
                 wrong.push((path.clone(), found.clone()));
             }
         }
-        if !wrong.is_empty() || (parts.is_empty() && compare != Compare::Gone) {
+        let fits = wrong.is_empty() && (!parts.is_empty() || compare == Compare::Gone);
+        Ok((tick, fits, if fits { parts } else { wrong }))
+    }
+
+    fn expect(&mut self, path: &str, compare: Compare, value: &str, within: Option<f64>) -> Result<Done> {
+        let (tick, fits, parts) = self.checked(path, compare, value, within)?;
+        if !fits {
+            let wanted = format!("{path} {} {value}", sign(compare)).trim_end().to_owned();
             let within = within.map_or_else(String::new, |within| format!(" within {within}"));
             return Err(Problem::no(format!(
                 "expected `{wanted}`{within}, but at tick {tick} {}",
-                found(path, &wrong)
+                found(path, &parts)
             )));
         }
         self.held += 1;

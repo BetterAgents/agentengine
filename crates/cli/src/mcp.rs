@@ -388,8 +388,16 @@ fn checked(name: &str, args: &Value) -> Result<()> {
                 "sweep",
                 &["try", "motion", "every_frame", "trace", "film", "clip", "last", "record", "replace", "won"],
             )?;
-        } else if let Some(key) = ["measure", "jobs", "many"].into_iter().find(|key| given(&args[*key])) {
+        } else if let Some(key) =
+            ["measure", "jobs", "many", "find", "within"].into_iter().find(|key| given(&args[*key]))
+        {
             return Err(Problem::usage(format!("`{key}` needs `sweep`")).fix("give the key and its values in `sweep`"));
+        }
+        if !args["find"].is_null() && args["find"].as_str().is_none_or(|text| text.trim().is_empty()) {
+            return Err(Problem::usage("`find` needs a condition").fix("such as `player/cleared == true`"));
+        }
+        if !args["within"].is_null() && !args["within"].is_number() {
+            return Err(Problem::usage("`within` needs a number").fix("give a positive gap such as 0.01"));
         }
     }
     if args["motion"] == true {
@@ -485,6 +493,8 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
             words.extend(list("sweep").into_iter().map(|text| Word { text, quoted: true }));
             words.push(Word { text: script + "\n", quoted: true });
             option(&mut words, "--measure", numbers("measure").filter(|paths| !paths.is_empty()));
+            option(&mut words, "--find", text("find"));
+            option(&mut words, "--within", text("within"));
             option(&mut words, "--jobs", text("jobs"));
             words.extend((args["many"] == true).then(|| "--many".into()));
             "sweep".into()
@@ -792,6 +802,8 @@ fn tools(commands: &str) -> Value {
             "try": flag("Put everything back afterwards, and tell what the script has changed"),
             "sweep": list("string", "Play the script from here in a fresh copy per value. One or two state or tuning keys, such as player/jump=2..4/0.25 and wind=0,3. Returns a table and one sheet of shots"),
             "measure": list("string", "For sweep, state paths to read at the end of each run"),
+            "find": text("With one numeric sweep range such as player/jump=2..4, find the smallest value meeting this condition after the script, such as player/cleared == true. Checks five samples, then bisects a single change"),
+            "within": number("For find, largest gap between passing and failing values. Give a positive number or include a step in the range"),
             "jobs": number("For sweep, how many games can run at once"),
             "many": flag("For sweep, allow more than 64 runs"),
             "film": flag("Show what happens meanwhile as one strip of pictures with their ticks: the moments that differ most, and only where something moves. The step `film` has options"),
