@@ -203,6 +203,64 @@ pub enum Mouse {
     Captured,
 }
 
+/// Which files and actions a game allows mods to supply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    /// Load files from enabled mods.
+    pub files: bool,
+    /// Let enabled mods run code.
+    pub code: bool,
+    /// State paths they can read.
+    pub reads: &'static [&'static str],
+    /// Commands they can send.
+    pub sends: &'static [&'static str],
+    /// Actions they can request, such as `play` or `spawn:lamp`.
+    pub does: &'static [&'static str],
+    /// Names of questions they can answer in [`Step::ask`].
+    pub answers: &'static [&'static str],
+}
+
+impl Mods {
+    /// No files, code or permissions.
+    pub fn off() -> Self {
+        Self::default()
+    }
+}
+
+/// Voice between players. Off unless explicitly enabled by the game.
+pub struct Voice {
+    /// Allow voice in this game.
+    pub on: bool,
+    /// Key to hold to talk.
+    pub talk: &'static str,
+    /// Detect speech automatically.
+    pub open: bool,
+    /// Farthest distance in metres at which a placed voice is heard.
+    pub range: f32,
+    /// A source of the game's own, opened only when voice is requested.
+    #[cfg(feature = "voice")]
+    pub from: Option<fn() -> Result<Box<dyn agentengine_voice::Mic>>>,
+    /// A transport of the game's own.
+    #[cfg(feature = "voice")]
+    pub line: Option<std::sync::Arc<dyn agentengine_voice::Line>>,
+}
+
+impl Voice {
+    /// No device or connection. Hold V to talk if turned on.
+    pub const fn off() -> Self {
+        Self {
+            on: false,
+            talk: "v",
+            open: false,
+            range: 20.,
+            #[cfg(feature = "voice")]
+            from: None,
+            #[cfg(feature = "voice")]
+            line: None,
+        }
+    }
+}
+
 /// How a game presents itself. The defaults are usable.
 pub struct Settings {
     /// Of the window.
@@ -245,6 +303,10 @@ pub struct Settings {
     pub ui_sounds: bool,
     /// Walls and rooms change what is heard, in all scenes that do not say it themselves.
     pub hearing: Option<Hearing>,
+    /// Voice between players, off by default.
+    pub voice: Voice,
+    /// Permissions for mods, empty by default.
+    pub mods: Mods,
     /// The key that opens the panel with sliders for the values of the game, for whoever makes it. A game that uses this
     /// key itself keeps it. Empty switches the panel off, also for both sticks of a gamepad pressed together.
     pub tune_key: String,
@@ -282,6 +344,8 @@ impl Settings {
             cursors: None,
             ui_sounds: true,
             hearing: None,
+            voice: Voice::off(),
+            mods: Mods::off(),
             tune_key: "f1".into(),
             tune_exported: false,
         };
@@ -485,14 +549,44 @@ pub struct Sound {
     /// Farther away than this it is not heard. Without it 40 metres, or one and a half times the height of a flat
     /// picture.
     pub range: Option<f32>,
-    /// Whose sound it is. Only the log and `inspect` tell it.
+    /// Whose sound it is, for the log, `inspect` and `follows`.
     pub by: Option<Entity>,
+    /// Seconds into the recording at which to begin. At or past its end there is silence.
+    pub from: f64,
+    /// Move with the entity named by `by`. If it goes away, finish at its last place.
+    pub follows: bool,
     /// Somebody speaks. The music makes room for it, and players can set its volume, see [`Preferences::speech`].
     pub speech: bool,
 }
 impl Sound {
     pub fn new(name: impl Into<String>, place: impl Into<Place>) -> Self {
-        Self { name: name.into(), place: place.into(), volume: 1., pitch: 1., range: None, by: None, speech: false }
+        Self {
+            name: name.into(),
+            place: place.into(),
+            volume: 1.,
+            pitch: 1.,
+            range: None,
+            by: None,
+            from: 0.,
+            follows: false,
+            speech: false,
+        }
+    }
+
+    pub(crate) fn problem(&self) -> Option<Fault> {
+        if self.follows && self.by.is_none() {
+            return Some(
+                Fault::new(format!("sound `{}` has `follows` set but no `by`", self.name))
+                    .fix("set `by` to Some(entity) or leave `follows` false"),
+            );
+        }
+        if self.from < 0. || !self.from.is_finite() {
+            return Some(
+                Fault::new(format!("sound `{}` has an invalid `from` of {}", self.name, self.from))
+                    .fix("give a finite number of seconds from 0 onwards"),
+            );
+        }
+        None
     }
 }
 
@@ -668,6 +762,11 @@ impl<'a> Step<'a, ()> {
 }
 
 impl<C> Step<'_, C> {
+    /// Ask enabled mods a question. Without an answer the original value comes back unchanged.
+    pub fn ask<T: Reflect>(&mut self, _name: &str, asked: T) -> T {
+        asked
+    }
+
     /// Completed cell arrivals and departures in the order they happened at the start of this tick.
     pub fn cells(&self) -> &[Event] {
         self.told.cells.as_ref().map_or(&[], |cells| &cells.events)

@@ -1,9 +1,9 @@
 //! The loudspeaker without a device: what comes out is measured.
 use super::super::parts::{Echo, Hearing, Music, Room};
-use super::super::wav;
+use super::super::{Asked, Now, wav};
 use super::*;
 use agentengine_audio::{Frame, Offline};
-use agentengine_core::Transform3D;
+use agentengine_core::{Tick, Transform3D};
 use agentengine_physics::{Collider, Physics};
 use agentengine_reflect::Reflect;
 use agentengine_world::{Transform, World};
@@ -15,6 +15,8 @@ struct Stage {
     folder: tempfile::TempDir,
     library: Library,
     speaker: Speaker,
+    now: Now,
+    tick: Tick,
     room: Offline,
     world: World,
     physics: Physics,
@@ -29,6 +31,8 @@ impl Stage {
             library: Library::new(folder.path().to_owned()),
             folder,
             speaker: Speaker::with(controller, Device::Opening(None)),
+            now: Now::default(),
+            tick: Tick(0),
             room: Offline::new(mixer),
             world: World::new(),
             physics: Physics::new(),
@@ -50,14 +54,28 @@ impl Stage {
         let entity = self.at(place[0], place[1], place[2]);
         self.world.with(entity, Collider::cuboid(Vec3::new(size[0], size[1], size[2])));
     }
-    fn around<R>(&mut self, ask: impl FnOnce(&mut Speaker, &Around, &Preferences, &Library) -> R) -> R {
-        let Self { speaker, physics, world, ear, library, wanted, .. } = self;
+    fn around<R>(&mut self, ask: impl FnOnce(&mut Speaker, &Around, &Preferences, &Library, &Now) -> R) -> R {
+        let Self { speaker, physics, world, ear, library, wanted, now, .. } = self;
         let walls = |from, to, flat| physics.wall_between(from, to, flat);
+        let hits = |from, way, most, flat| physics.first_hit(from, way, most, flat);
         let ear = Ear::Space(Transform3D { origin: *ear, ..Transform3D::IDENTITY });
-        ask(speaker, &Around { world: Some(world), ear, walls: &walls, usual: None }, wanted, library)
+        let around = Around { world: Some(world), ear, walls: &walls, hits: &hits, motion: None, usual: None };
+        ask(speaker, &around, wanted, library, now)
+    }
+    fn tick(&mut self, sounds: Vec<Sound>) -> Vec<Cue> {
+        self.tick = self.tick.next();
+        self.now.hear(Some(&self.world), self.tick, sounds, Asked::default(), &self.library).0
+    }
+    fn begin(&mut self, cues: Vec<Cue>) {
+        self.around(|speaker, around, _, library, _| speaker.play(cues, around, library));
     }
     fn play(&mut self, sound: Sound) {
-        self.around(|speaker, around, _, library| speaker.play(vec![Cue::plain(sound, library)], around, library));
+        let cues = self.tick(vec![sound]);
+        self.begin(cues);
+    }
+    fn inspect(&mut self) -> Vec<agentengine_reflect::Value> {
+        let tick = self.tick;
+        self.around(|_, around, _, library, now| now.list(around, tick, library, [1.; 4], 100))
     }
     fn tune(&mut self, tune: Option<&Tune>, stingers: &[&str]) {
         let stingers = stingers.iter().map(|name| (*name).to_owned()).collect();
@@ -66,7 +84,7 @@ impl Stage {
     /// What is heard in the next pictures.
     fn listen(&mut self, pictures: usize) -> Vec<Frame> {
         for _ in 0..pictures {
-            self.around(|speaker, around, wanted, library| speaker.listen(around, wanted, library, 1. / 60.));
+            self.around(|speaker, around, wanted, library, _| speaker.listen(around, wanted, library, 1. / 60.));
             self.room.advance(PICTURE);
         }
         std::mem::take(&mut self.room.frames)
@@ -96,6 +114,238 @@ fn jump(heard: &[Frame]) -> f32 {
 fn tone(seconds: f32, hertz: f32, loud: f32) -> Vec<i16> {
     let wave = |i: usize| (i as f32 / 48000. * hertz * std::f32::consts::TAU).sin() * loud * 32767.;
     (0..(seconds * 48000.) as usize).map(|i| wave(i).round() as i16).collect()
+}
+
+#[test]
+fn from_moves_a_click_by_the_requested_samples_and_stops_at_the_end() {
+    let mut stage = Stage::new();
+    // Keep the silent samples exactly zero, including the ones before the click.
+    stage.file("assets.toml", r#"sound = [{ files = ["offset.wav"], compress = false }]"#);
+    let mut samples = vec![0; 3 * PICTURE];
+    samples[2 * PICTURE] = 16000;
+    samples[3 * PICTURE - 1] = 16000;
+    stage.file("offset.wav", wav(RATE, &samples));
+    let mut click = |from: usize| {
+        let from = from as f64 / f64::from(RATE);
+        stage.play(Sound { from, ..Sound::new("offset.wav", ()) });
+        stage.listen(4).iter().position(|frame| *frame != [0., 0.])
+    };
+    let first = click(0).unwrap();
+    assert!(first >= 2 * PICTURE);
+    // 27 / 48000, converted back to samples, is just below 27.
+    for skip in [1, 27, 501, PICTURE, 2 * PICTURE] {
+        assert_eq!(click(skip), Some(first - skip), "skip {skip}");
+    }
+    assert_eq!(click(samples.len()), None);
+    assert_eq!(click(samples.len() + 1), None);
+}
+
+#[test]
+fn only_takes_with_samples_left_are_heard_or_counted() {
+    let mut stage = Stage::new();
+    stage.file("bell-1.wav", wav(RATE, &tone(0.1, 480., 0.2)));
+    stage.file("bell-2.wav", wav(RATE, &tone(0.2, 480., 0.2)));
+    let bell = Sound { from: 0.1, ..Sound::new("bell", ()) };
+    let ended = Sound { from: 0.06, ..Sound::new("click", ()) };
+    let cues = stage.tick(vec![bell.clone(), bell, ended.clone()]);
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].file, "bell-2.wav");
+    let heard = stage.inspect();
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0]["sound"], "bell");
+
+    // Even a cue that reaches the speaker at its end must leave a slot for the next one.
+    let mut batch = vec![Cue::plain(ended, &stage.library); AT_ONCE];
+    let who = stage.at(6., 0., 0.);
+    let live = Sound { by: Some(who), follows: true, ..Sound::new("bell-2.wav", ()) };
+    batch.extend(stage.tick(vec![live; AT_ONCE + 1]));
+    stage.begin(batch);
+    assert_eq!(stage.speaker.short.len(), AT_ONCE);
+    assert!(loud(&stage.listen(2)) > 0.01);
+}
+
+#[test]
+fn missing_files_and_a_full_queue_still_bound_work_in_one_picture() {
+    let mut stage = Stage::new();
+    for file in ["missing.wav", "click"] {
+        if file == "click" {
+            // Without advancing the mixer, fill its command queue.
+            assert!((0..10_000).any(|_| stage.speaker.controller.stop(0).is_err()));
+        }
+        let mut cues = vec![Cue::plain(Sound::new(file, ()), &stage.library); AT_ONCE];
+        cues.push(Cue::plain(Sound::new("win", ()), &stage.library));
+        stage.begin(cues);
+        assert!(stage.speaker.clips.contains_key(file));
+        assert!(!stage.speaker.clips.contains_key("win"));
+    }
+}
+
+#[test]
+fn a_move_and_a_despawn_between_pictures_reach_queued_and_playing_sounds() {
+    let mut stage = Stage::new();
+    stage.file("moving.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+    let who = stage.at(-6., 0., 0.);
+    let sound = Sound { by: Some(who), follows: true, ..Sound::new("moving.wav", ()) };
+    stage.play(sound.clone());
+    let first = stage.listen(3);
+    assert!(side(&first, 0) > side(&first, 1));
+    let queued = stage.tick(vec![sound]);
+    stage.world.get_mut::<Transform>(who).unwrap().position.x = 6.;
+    stage.tick(Vec::new());
+    stage.world.despawn(who);
+    stage.tick(Vec::new());
+    let heard = stage.inspect();
+    assert_eq!(heard.len(), 2);
+    assert!(heard.iter().all(|one| one["side"] == "right"));
+    stage.begin(queued);
+    let last = stage.listen(4).split_off(2 * PICTURE);
+    assert!(side(&last, 1) > 0.01 && side(&last, 1) > side(&last, 0) * 1.5);
+    assert_eq!(stage.speaker.short.len(), 2);
+    assert!(stage.speaker.short.iter().all(|one| one.sound.place == Place::At(Vec3::new(6., 0., 0.))));
+}
+
+#[test]
+fn a_camera_cut_keeps_followers_and_replacing_the_world_detaches_them() -> Result<()> {
+    use crate::prelude::{Game, Play, Start, Step};
+
+    #[derive(Clone, Reflect)]
+    struct Visit {
+        world: World,
+        who: Entity,
+    }
+    impl Game for Visit {
+        const NAME: &str = "visit";
+        type Command = ();
+        fn new(start: &mut Start) -> Result<Self> {
+            let mut world = start.world();
+            let who = world.spawn("runner");
+            world.with(who, Transform::at(Vec3::new(-6., 0., 0.)));
+            Ok(Self { world, who })
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn step(&mut self, step: &mut Step<()>) {
+            if step.tick.0 == 2 {
+                self.world.get_mut::<Transform>(self.who).unwrap().position.x = -3.;
+                step.cut(self.world.spawn("camera"));
+            }
+            if step.tick.0 == 3 {
+                self.world = World::new();
+                self.who = self.world.spawn("other");
+                self.world.with(self.who, Transform::at(Vec3::new(6., 0., 0.)));
+                step.cut_all();
+            }
+            let sound = step.sound("win", ());
+            sound.by = Some(self.who);
+            sound.follows = true;
+        }
+    }
+
+    let mut play = Play::<Visit>::new(1)?;
+    let start = play.save_bytes();
+    let who = play.game().who;
+    let mut stage = Stage::new();
+    let picture = |stage: &mut Stage, play: &Play<Visit>, cues| {
+        stage.world = play.game().world.clone();
+        stage.begin(cues);
+        stage.listen(1);
+        stage.speaker.short.iter().map(|one| one.sound.place).collect::<Vec<_>>()
+    };
+    let at = |x| Place::At(Vec3::new(x, 0., 0.));
+    play.host.step();
+    let first = std::mem::take(&mut play.host.session.sounds);
+    assert_eq!(picture(&mut stage, &play, first), [at(-6.)]);
+    play.host.step();
+    assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.)]);
+    // The sound from the second tick is still queued when the world changes.
+    play.host.step();
+    assert_eq!(play.game().who, who);
+    let queued = std::mem::take(&mut play.host.session.sounds);
+    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(6.)]);
+
+    play.load_bytes(&start)?;
+    play.host.step();
+    assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.), at(-3.), at(6.)]);
+    let queued = std::mem::take(&mut play.host.session.sounds);
+    play.step(1);
+    play.restart()?;
+    play.host.step();
+    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(6.), at(-3.)]);
+    Ok(())
+}
+
+#[test]
+fn the_other_room_follows_a_sound_in_the_first_picture() {
+    let mut stage = Stage::new();
+    let here = stage.at(0., 0., 0.);
+    let there = stage.at(6., 0., 0.);
+    for entity in [here, there] {
+        stage.world.with(entity, Room { size: Some(Vec3::new(4., 4., 4.)), edge: 0., ..Room::default() });
+    }
+    let who = stage.at(0., 0., 0.);
+    stage.play(Sound { by: Some(who), follows: true, ..Sound::new("win", ()) });
+    stage.listen(1);
+    let rooms = |stage: &Stage| stage.speaker.space.slots.map(|slot| slot.map(|own| own.answer.whose));
+    assert_eq!(rooms(&stage), [Some(Whose::Room(here)), None]);
+    stage.world.get_mut::<Transform>(who).unwrap().position.x = 6.;
+    stage.tick(Vec::new());
+    stage.listen(1);
+    assert_eq!(rooms(&stage), [Some(Whose::Room(here)), Some(Whose::Room(there))]);
+}
+
+#[test]
+fn a_short_sound_follows_then_finishes_where_its_entity_went_away() {
+    let mut stage = Stage::new();
+    stage.file("moving.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+    let who = stage.at(-6., 0., 0.);
+    stage.play(Sound { by: Some(who), follows: true, from: 0.1, ..Sound::new("moving.wav", ()) });
+    let sides = |stage: &mut Stage| {
+        stage.tick(Vec::new());
+        let heard = stage.listen(4).split_off(2 * PICTURE);
+        [side(&heard, 0), side(&heard, 1)]
+    };
+    let [left, right] = sides(&mut stage);
+    assert!(left > 0.01 && left > right * 1.5, "{left} {right}");
+    stage.world.get_mut::<Transform>(who).unwrap().position.x = 6.;
+    let [left, right] = sides(&mut stage);
+    assert!(right > 0.01 && right > left * 1.5, "{left} {right}");
+    stage.world.despawn(who);
+    stage.at(-6., 0., 0.);
+    let [left, right] = sides(&mut stage);
+    assert!(right > 0.01 && right > left * 1.5, "{left} {right}");
+    // Twelve pictures left after the offset and twelve pictures of listening.
+    stage.listen(13);
+    assert_eq!(sides(&mut stage), [0.; 2]);
+    assert!(stage.speaker.short.is_empty());
+}
+
+#[test]
+fn two_followers_and_a_fixed_sound_of_one_file_move_independently_without_hearing() {
+    let mut stage = Stage::new();
+    stage.file("pair.wav", wav(RATE, &tone(1., 480., 0.1)));
+    let a = stage.at(-6., 0., 0.);
+    let b = stage.at(-6., 0., 0.);
+    stage.listen(1);
+    for entity in [a, b] {
+        stage.play(Sound { by: Some(entity), follows: true, ..Sound::new("pair.wav", ()) });
+    }
+    stage.play(Sound { by: Some(a), ..Sound::new("pair.wav", Vec3::new(6., 0., 0.)) });
+    assert_eq!(stage.speaker.short.len(), 2);
+    let listen = |stage: &mut Stage, x, y| {
+        stage.world.get_mut::<Transform>(a).unwrap().position.x = x;
+        stage.world.get_mut::<Transform>(b).unwrap().position.x = y;
+        stage.tick(Vec::new());
+        let heard = stage.listen(5).split_off(3 * PICTURE);
+        [side(&heard, 0), side(&heard, 1)]
+    };
+    let [left, right] = listen(&mut stage, -6., -6.);
+    assert!(left > right * 1.1 && right > 0.01, "{left} {right}");
+    // With one on each side and the fixed voice still on the right, the two levels trade places.
+    for [a, b] in [[6., -6.], [-6., 6.]] {
+        let [l, r] = listen(&mut stage, a, b);
+        assert!((l - right).abs() < 1e-4 && (r - left).abs() < 1e-4, "{left} {right} -> {l} {r}");
+    }
 }
 
 #[test]
@@ -209,7 +459,9 @@ fn what_is_left_over_of_the_rays_waits_for_the_next_picture() {
             physics.wall_between(from, to, flat)
         };
         let ear = Ear::Space(Transform3D::IDENTITY);
-        speaker.listen(&Around { world: Some(world), ear, walls: &walls, usual: None }, wanted, library, 1. / 60.);
+        let hits = |from, way, most, flat| physics.first_hit(from, way, most, flat);
+        let around = Around { world: Some(world), ear, walls: &walls, hits: &hits, motion: None, usual: None };
+        speaker.listen(&around, wanted, library, 1. / 60.);
         // One that was begun is asked to the end.
         assert!(count.get() - before < 30 + 48, "{} rays", count.get() - before);
     }

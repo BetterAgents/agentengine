@@ -34,14 +34,15 @@ Run only the tests of the module or crate you changed. For example, use
 
 Define `turn() { cargo run -q -p agentengine-cli -- turn "$@"; }` or use an installed `agentengine turn`.
 A [turn](crates/turns) shares the processors with others. Use `--long` for what takes minutes. Short turns
-never wait. Run a waiting command in the background. Do not write loops that wait.
+wait only for a quiet measurement. Run a waiting command in the background. Do not write loops that wait.
 `agentengine worktree NAME` reuses what is already built here.
 
 ## Benchmarks
 
 A pull request needs no benchmark or report. Benchmark only when the user asks or the change is meant
 to improve speed. Measure only what changed. One run is enough unless the result decides what to ship.
-See [docs/Faster.md](docs/Faster.md). For a timing comparison, use `--write FILE` before the change and
+Build first and time the programs together in `turn --quiet -- COMMAND`. See [docs/Faster.md](docs/Faster.md).
+For a timing comparison, use `--write FILE` before the change and
 `cargo run --release -p agentengine-game --example pace -- --against FILE` after it.
 
 When asked for a benchmark, commit the final report in [docs/benchmarks](docs/benchmarks) with a dated,

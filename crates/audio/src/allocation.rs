@@ -61,17 +61,17 @@ fn callback_neither_allocates_nor_frees() {
         let duck = Duck { by: 3, ..Duck::default() };
         c.bus(2, Bus { filter: Some(Default::default()), duck: [Some(duck), None], ..Default::default() }).unwrap();
         if round % 9 == 0 {
-            c.room((round / 9) as usize % 2, places[round as usize / 27 % 4]).unwrap();
+            c.room((round / 9) as usize % 2, places[round as usize / 27 % 4].map(Place::Network)).unwrap();
         }
         if round % 10 == 5 {
             let at = Some(Moment { id: 1000, seconds: f64::from(round) * 0.01 });
-            let air = Air { wall: 0.2, rooms: [1., 0.5] };
+            let air = Air { rooms: [1., 0.5], ..Air::behind(0.2) };
             let player = Player { id: 2000 + round, at, air, glide: 0.1, bus: 3, ..Default::default() };
             plays.push(c.play(player, clip.clone()).unwrap());
             c.stop_at(&[2000 + round], at, 0.02).unwrap();
         }
         for play in &plays {
-            play.set_air(Air { wall: (round % 7) as f32 / 7., rooms: [0.5, 1.] });
+            play.set_air(Air { rooms: [0.5, 1.], ..Air::behind((round % 7) as f32 / 7.) });
         }
         COUNT.set(Some((0, 0)));
         mixer.mix(&mut samples);

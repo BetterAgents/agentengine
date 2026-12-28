@@ -1,0 +1,19 @@
+[package]
+name = "agentengine-voice"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Speech between microphones, packets and the mixer"
+
+[lints]
+workspace = true
+
+[dependencies]
+agentengine-core.workspace = true
+agentengine-audio.workspace = true
+cpal.workspace = true
+opus-pure.workspace = true
+sonora.workspace = true
