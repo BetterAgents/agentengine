@@ -14,6 +14,10 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   Measure the cost of computing both sun shadow filters before `select` on drivers that show
   [dark speckles](docs/Linux.md#dark-speckles-in-sunlight).
 - **Builds.** A release build of `kits` uses too much memory. It puts every piece and start in one program.
+- [Map and startup timings](docs/benchmarks/2026-12-28-streamed-walks.md) on the M5 Pro
+  - **Plain pictures.** Inspect command recording first. Picture work at p95 took 19.85 ms against 16.6 ms.
+  - **Town steps.** Profile the step applying one arrival. Cell changes added 5.93 ms at p99 against 4 ms.
+  - **First response without a map.** Separate process startup from connection time. The 2.4% rise exceeded 1.4% noise.
 - **Pictures.** Mist and clouds of air that cast a shadow. Smoke and other particles can.
 - **Ears and hands.** The sounds, the music and the feel of the pieces have been measured and played by bots, but
   nobody has listened to them or played with their own hands yet.
