@@ -178,13 +178,21 @@ impl Line {
                 None if kind == Kind::Quiet => {
                     // A test runner can own places directly, without a ticket of its own.
                     // As for ordinary builds, replace places held by sleeping jobs.
-                    let more = self
-                        .jobs()
-                        .iter()
-                        .filter(|j| j.state == State::Rests && j.kind != Kind::Quiet)
-                        .fold(0_usize, |n, j| n.saturating_add(j.places))
-                        .min(self.all);
-                    if places.take(self.all, true, more) == self.all {
+                    let free = places.take(self.all, true, 0);
+                    if free == self.all {
+                        break;
+                    }
+                    // A suspended measurement can still hold its locks after its deadline.
+                    let replacements = || {
+                        self.jobs()
+                            .iter()
+                            .filter(|j| j.state == State::Rests)
+                            .map(|j| j.places.min(self.all))
+                            .sum::<usize>()
+                    };
+                    let need = self.all - free;
+                    let more = replacements();
+                    if more >= need && places.take(need, true, more) == need && replacements() >= need {
                         break;
                     }
                     places.give(places.held());
@@ -404,6 +412,9 @@ impl Share {
                 self.more = jobs.iter().filter(|job| sleeps(job)).map(|job| job.places).sum();
                 self.spare = jobs.iter().filter(|job| job.kind == Kind::Spare && job.state == State::Runs).count();
                 let state = if rest.is_long() { State::Rests } else { State::Runs };
+                if state == State::Rests && !is_spare {
+                    self.rest();
+                }
                 if told != self.places.held() || state != self.ticket.job.state || beat.elapsed() > BEAT {
                     (beat, told) = (Instant::now(), self.places.held());
                     (self.ticket.job.places, self.ticket.job.state) = (told, state);
@@ -414,15 +425,14 @@ impl Share {
                 self.tend_spare();
                 continue;
             }
+            if self.ticket.job.state == State::Rests {
+                self.rest();
+                continue;
+            }
             let Some(tokens) = &self.tokens else { continue };
             let idle = tokens.take();
             // The place of its first job, unless none was free.
             let own = self.places.held() - self.given;
-            if self.ticket.job.state == State::Rests {
-                self.given -= idle;
-                self.places.give(idle + own);
-                continue;
-            }
             let ready = if self.is_young() { READY } else { 1 };
             if idle == 0 {
                 (idle_for, pause) = (0, u32::saturating_sub(pause, 1));
@@ -444,11 +454,43 @@ impl Share {
             self.places.give(back);
         }
     }
+
+    fn rest(&mut self) {
+        let Some(tokens) = &self.tokens else { return };
+        self.given -= tokens.take();
+        let back = self.places.held() - self.given;
+        if back == 0 {
+            return;
+        }
+        // Never leave an inflated count that could let a measurement replace somebody
+        // else's lock. Publish the smaller count before making these places available.
+        if self.ticket.job.state == State::Rests {
+            self.ticket.job.places = self.given;
+            let _ = self.ticket.tell();
+        }
+        self.places.give(back);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_suspended_measurement_cannot_hold_the_next_one_past_its_deadline() {
+        let folder = std::env::temp_dir().join(format!("agentengine-turns-suspended-{}", std::process::id()));
+        let line = Line::at(&folder, 4).unwrap();
+        let mut held = line.places();
+        let mut previous = Ticket::new(&folder.join("jobs"), "previous", Kind::Quiet).unwrap();
+        previous.job.state = State::Runs;
+        previous.job.places = held.take(4, true, 0);
+        previous.job.until = Some(SystemTime::UNIX_EPOCH);
+        previous.tell().unwrap();
+        let next = line.quiet("next", BEAT, |_| false).unwrap().unwrap();
+        assert_eq!(line.jobs().iter().find(|job| job.what == "next").unwrap().places, 4);
+        drop((next, held, previous));
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_blocker_vanishing_after_the_deadline_cannot_start_a_measurement() {
