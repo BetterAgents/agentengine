@@ -46,12 +46,14 @@ pub fn run(full: bool) -> Result<i32> {
     git(&here, &["fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"])
         .map_err(|fault| fault.fix("a check needs `main` of `origin`"))?;
     let main = git(&here, &["rev-parse", MAIN])?;
+    // Once, because the one who asks may commit or change to another branch meanwhile.
+    let head = git(&here, &["rev-parse", "HEAD"])?;
     let passed = git(&here, &["rev-parse", "--verify", "--quiet", PASSED]).ok();
     if full && passed.as_ref() == Some(&main) {
         println!("{} has passed the full check already", short(&main));
         return Ok(0);
     }
-    let commit = if full { main.clone() } else { joined(&here, &main)? };
+    let commit = if full { main.clone() } else { joined(&here, &main, &head)? };
     let changed = git(&here, &["diff", "--name-only", "--no-renames", &main, &commit])?;
     let changed: Vec<String> = changed.lines().map(str::to_owned).collect();
     if !full {
@@ -99,7 +101,6 @@ pub fn run(full: bool) -> Result<i32> {
         git(&here, &["update-ref", PASSED, &main])?;
         println!("`main` at {} passed the full check in {seconds} s", short(&main));
     } else {
-        let head = git(&here, &["rev-parse", "HEAD"])?;
         println!("{} on `main` at {} passed in {seconds} s", short(&head), short(&main));
         if let Some(passed) = &passed {
             let count = git(&here, &["rev-list", "--count", "--first-parent", &format!("{passed}..{main}")])?;
@@ -173,8 +174,8 @@ impl Tree {
 }
 
 /// The branch and `main` in one commit, without touching a file.
-fn joined(here: &Path, main: &str) -> Result<String> {
-    let tree = git(here, &["merge-tree", "--write-tree", "--name-only", "--no-messages", main, "HEAD"]);
+fn joined(here: &Path, main: &str, head: &str) -> Result<String> {
+    let tree = git(here, &["merge-tree", "--write-tree", "--name-only", "--no-messages", main, head]);
     let tree = tree.map_err(|fault| {
         // The name of the tree, and then the files with a conflict.
         let files = fault.cause.lines().skip(1).collect::<Vec<_>>().join(", ");
