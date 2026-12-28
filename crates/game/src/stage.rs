@@ -1,5 +1,6 @@
 //! Keeps the scene of the renderer like the world. Needs no graphics card.
 mod pages;
+mod rooms;
 use crate::dye;
 use crate::figures;
 use crate::library::Library;
@@ -21,6 +22,7 @@ use agentengine_render::{
     Surface, Texture, models, params,
 };
 use agentengine_world::{Entity, World};
+pub use rooms::Opening;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -463,12 +465,12 @@ impl Stage {
         library: &Library,
         exact: bool,
     ) {
-        self.sync_map((world, sky, None), places, weight, figures, library, exact);
+        self.sync_map((world, sky, None, true), places, weight, figures, library, exact);
     }
 
     pub(crate) fn sync_map(
         &mut self,
-        (world, sky, map): (&World, &crate::Sky, Option<&agentengine_scene::Map>),
+        (world, sky, map, cull_rooms): (&World, &crate::Sky, Option<&agentengine_scene::Map>, bool),
         places: &Places,
         weight: f64,
         figures: &[(Entity, Shown)],
@@ -656,6 +658,8 @@ impl Stage {
             }
         }
         self.commit(exact, library, (world, map), selective, channels);
+        let rooms = cull_rooms.then(|| self.rooms(world, map, places, weight)).flatten();
+        self.scene.set_rooms(rooms);
         let mut changed = None;
         if probed {
             changed = self.still.commit(&mut self.scene).or(self.still.moved(world, places, weight));

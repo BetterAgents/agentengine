@@ -1153,6 +1153,7 @@ pub fn types(types: &mut Types) {
     // What came later leaves its name to a component of the game.
     types.offer::<Look>().offer::<Flash>().offer::<crate::Freeze>().offer::<crate::Rig>();
     types.offer::<crate::Room>().offer::<crate::Hearing>().offer::<crate::Surface>().offer::<crate::Music>();
+    types.offer::<crate::Opening>();
     types.add::<Mesh>().add::<Material>().add::<Light>().add::<Camera>().add::<Sky>().add::<Hidden>();
     types.offer::<NoReflection>().offer::<LightChannels>();
     // Games may have had their own before.

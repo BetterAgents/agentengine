@@ -1236,7 +1236,15 @@ impl World {
                 return None;
             }
             let sight = rooms::Sight::new(view, &layout.boxes, &layout.openings);
-            Some((layout, sight))
+            let mut missing = vec![false; layout.boxes.len()];
+            if let Some(frame) = &b.cells {
+                for (room, wall) in &layout.walls {
+                    if frame.hidden.contains(wall) || frame.waiting.contains(wall) || frame.fading.contains(wall) {
+                        *missing.get_mut(*room)? = true;
+                    }
+                }
+            }
+            Some((layout, sight, missing))
         });
         if let Some(level) = view.mirror {
             // Reject submerged boxes before building the draw lists. The oblique projection
@@ -1247,27 +1255,29 @@ impl World {
         let mut plan = Plan::default();
         let mut transparent: Vec<(i32, f64, &Item, Call)> = Vec::new();
         // Which passes see a node: the camera, then the two shadow maps.
-        let seen: Vec<[bool; 4]> = self
-            .nodes
-            .iter()
-            .map(|n| {
-                if n.range != [0., f64::INFINITY] && !n.in_range {
-                    return [false; 4];
-                }
-                let casts = !n.followup && n.cast_shadow != Shadow::Off;
-                let sun = casts && self.masks[0] & n.layers != 0;
-                [
-                    n.cast_shadow != Shadow::Only
-                        && n.bounds.inside(&frustum.planes)
-                        && rooms.as_ref().is_none_or(|(layout, sight)| {
-                            layout.members.get(&n.id).is_none_or(|&room| sight.allows(room, &n.bounds))
-                        }),
-                    sun && !casters[0].is_empty() && n.bounds.inside(&casters[0]),
-                    sun && !casters[1].is_empty() && n.bounds.inside(&casters[1]),
-                    casts && !casters[2].is_empty() && n.bounds.inside(&casters[2]),
-                ]
-            })
-            .collect();
+        let seen: Vec<[bool; 4]> =
+            self.nodes
+                .iter()
+                .map(|n| {
+                    if n.range != [0., f64::INFINITY] && !n.in_range {
+                        return [false; 4];
+                    }
+                    let casts = !n.followup && n.cast_shadow != Shadow::Off;
+                    let sun = casts && self.masks[0] & n.layers != 0;
+                    [
+                        n.cast_shadow != Shadow::Only
+                            && n.bounds.inside(&frustum.planes)
+                            && rooms.as_ref().is_none_or(|(layout, sight, missing)| {
+                                layout.members.get(&n.id).is_none_or(|&room| {
+                                    missing.get(room) != Some(&false) || sight.allows(room, &n.bounds)
+                                })
+                            }),
+                        sun && !casters[0].is_empty() && n.bounds.inside(&casters[0]),
+                        sun && !casters[1].is_empty() && n.bounds.inside(&casters[1]),
+                        casts && !casters[2].is_empty() && n.bounds.inside(&casters[2]),
+                    ]
+                })
+                .collect();
         for (item, draw) in self.items.iter().zip(&self.draws) {
             let seen = seen[item.node];
             if seen == [false; 4] {

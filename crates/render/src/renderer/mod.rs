@@ -33,7 +33,6 @@ pub mod reference {
 }
 mod weld;
 mod world;
-pub use world::rooms::{Opening, RoomBox};
 use self::{
     batch::Batch,
     lamps::{Drawn, Lamps},
@@ -44,6 +43,7 @@ use crate::{Directional, Shadows, pose::*};
 use agentengine_core::Result;
 use agentengine_gpu::{Coming, Frame as Submitted, Gpu, Graph, wgpu::*};
 use bytemuck::{Pod, Zeroable};
+pub use world::rooms::{Opening, RoomBox};
 
 use std::{ops::Range, sync::Arc};
 

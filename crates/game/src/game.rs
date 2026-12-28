@@ -226,6 +226,8 @@ pub struct Settings {
     pub streaming: agentengine_render::StreamBudget,
     /// The projected error budget for stationary models cooked in pieces.
     pub piece_detail: crate::PieceDetail,
+    /// Clip enclosed room contents to the openings marked with [`crate::Opening`].
+    pub cull_rooms: bool,
     /// Prepare walker tiles on the cell workers. Use the same settings as Navigation.
     #[cfg(feature = "physics")]
     pub map_navigation: Option<agentengine_nav::NavSettings>,
@@ -265,6 +267,7 @@ impl Settings {
             quick_effects: false,
             streaming: Default::default(),
             piece_detail: Default::default(),
+            cull_rooms: true,
             #[cfg(feature = "physics")]
             map_navigation: None,
             pauses: false,
