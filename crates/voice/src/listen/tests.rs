@@ -1,0 +1,445 @@
+use super::*;
+use crate::tests::{Wire, packets};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Tape {
+    audio: [Vec<f32>; 8],
+    joins: [f32; 8],
+}
+
+impl Ear for Tape {
+    fn push(&mut self, speaker: u8, mono: &[f32]) {
+        let s = usize::from(speaker);
+        assert!(mono.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.));
+        if let Some(&end) = self.audio[s].last() {
+            self.joins[s] = self.joins[s].max((end - mono[0]).abs());
+        }
+        self.audio[s].extend_from_slice(mono);
+    }
+    fn waiting(&self, _: u8) -> usize {
+        0
+    }
+    fn clear(&mut self, speaker: u8) {
+        self.audio[usize::from(speaker)].clear();
+    }
+}
+
+fn steps(listener: &mut Listener, wire: &Wire, ear: &mut dyn Ear, count: usize) {
+    for _ in 0..count {
+        listener.step(wire, ear);
+    }
+}
+
+fn play(input: &[Packet], omit: Option<usize>) -> (Speaker, Vec<f32>) {
+    let wire = Wire::default();
+    let mut ear = Tape::default();
+    let mut listener = Listener::new();
+    for (n, packet) in input.iter().enumerate() {
+        if omit != Some(n) {
+            wire.offer(packet.clone());
+        }
+        steps(&mut listener, &wire, &mut ear, 2);
+    }
+    steps(&mut listener, &wire, &mut ear, 30);
+    assert!(listener.fault().is_none(), "{:?}", listener.fault());
+    (listener.state()[0], std::mem::take(&mut ear.audio[0]))
+}
+
+#[test]
+fn repair_uses_the_next_packet_twice_and_concealment_is_counted_separately() {
+    let input = packets(40, true);
+    let next = (3..input.len() - 2).find(|&i| redundancy(&input[i].data)).expect("fixture carries in-band FEC");
+    let gap = next - 1;
+    let (report, audio) = play(&input, Some(gap));
+    assert_eq!((report.lost, report.repaired, report.filled), (1, 1, 0));
+    assert_eq!(report.decoded as usize, input.len() - 1);
+    assert_eq!(audio.len(), FRAME * input.len());
+
+    let mut decoder = OpusDecoder::new(RATE as i32, 1).unwrap();
+    let mut pcm = [0.; FRAME];
+    for (index, packet) in input.iter().take(next + 1).enumerate() {
+        if index == gap {
+            decoder.decode_fec(&input[next].data, FRAME, &mut pcm).unwrap();
+        } else {
+            decoder.decode(&packet.data, FRAME, &mut pcm).unwrap();
+        }
+        if index >= gap {
+            let at = index * FRAME;
+            assert_eq!(audio[at..at + FRAME], pcm.map(|v| v.clamp(-1., 1.)));
+        }
+    }
+    let (report, _) = play(&packets(10, false), Some(4));
+    assert_eq!((report.lost, report.repaired, report.filled), (1, 0, 1));
+}
+
+#[test]
+fn one_hundred_ms_of_fading_concealment_then_silence() {
+    let input = packets(6, false);
+    let (report, audio) = play(&input[..5], None);
+    assert_eq!((report.lost, report.repaired, report.filled), (5, 0, 5));
+    assert_eq!(report.level, 0.);
+    assert_eq!(audio.len(), 10 * FRAME);
+    assert_eq!(*audio.last().unwrap(), 0.);
+    assert!(audio[..5 * FRAME].iter().any(|v| v.abs() > 0.1));
+}
+
+#[test]
+fn an_end_packet_stops_filling_and_the_next_talkspurt_has_its_own_deadline() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let mut one = packets(1, false).pop().unwrap();
+    wire.offer(one.clone());
+    steps(&mut listener, &wire, &mut ear, 100);
+    assert_eq!(ear.audio[0].len(), FRAME);
+    assert_eq!(listener.state()[0].level, 0.);
+    assert_eq!(listener.state()[0].lost, 0);
+    one.number = 50;
+    wire.offer(one);
+    steps(&mut listener, &wire, &mut ear, 2);
+    assert_eq!(ear.audio[0].len(), FRAME);
+    listener.step(&wire, &mut ear);
+    assert_eq!(ear.audio[0].len(), 2 * FRAME);
+    assert_eq!(ear.audio[0][..FRAME], ear.audio[0][FRAME..]);
+    assert_eq!(listener.state()[0].lost, 0);
+    assert_eq!(ear.audio[0][FRAME - 1], 0.);
+}
+
+#[test]
+fn reorder_across_wrap_with_duplicates_and_a_late_first_arrival_never_rewinds() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let mut input = packets(7, false);
+    for p in &mut input {
+        p.number = p.number.wrapping_sub(2);
+    }
+    wire.offer(input[1].clone());
+    wire.offer(input[0].clone());
+    wire.offer(input[1].clone());
+    steps(&mut listener, &wire, &mut ear, 2);
+    for packet in &input[2..] {
+        wire.offer(packet.clone());
+        steps(&mut listener, &wire, &mut ear, 2);
+    }
+    steps(&mut listener, &wire, &mut ear, 8);
+    let (_, ordered) = play(&input, None);
+    assert_eq!(ear.audio[0], ordered);
+    assert_eq!(listener.state()[0].duplicates, 1);
+    assert_eq!(listener.state()[0].decoded, 7);
+    let mut late = input[0].clone();
+    late.number = late.number.wrapping_sub(1);
+    wire.offer(late);
+    steps(&mut listener, &wire, &mut ear, 8);
+    assert_eq!(listener.state()[0].late, 1);
+    assert_eq!(ear.audio[0], ordered);
+}
+
+#[test]
+fn a_large_jump_discards_decoder_history_and_pending_audio() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let mut input = packets(3, false);
+    wire.offer(input[0].clone());
+    steps(&mut listener, &wire, &mut ear, 3);
+    assert_eq!(ear.audio[0].len(), FRAME);
+    input[2].number = 300;
+    wire.offer(input[2].clone());
+    listener.step(&wire, &mut ear);
+    assert!(ear.audio[0].is_empty());
+    steps(&mut listener, &wire, &mut ear, 10);
+    let (_, fresh) = play(&input[2..], None);
+    assert_eq!(ear.audio[0], fresh);
+    assert_eq!(listener.state()[0].lost, 0);
+}
+
+#[test]
+fn mute_leave_and_immediate_reuse_flush_the_line_decoder_and_ear_only_for_that_slot() {
+    for leave in [false, true] {
+        let wire = Wire::default();
+        let mut listener = Listener::new();
+        let mut ear = Tape::default();
+        let old = packets(5, true);
+        wire.offer(old[0].clone());
+        steps(&mut listener, &wire, &mut ear, 2);
+        wire.offer(old[1].clone());
+        wire.offer(old[2].clone());
+        listener.step(&wire, &mut ear);
+        assert!(!ear.audio[0].is_empty());
+        assert!(listener.state()[0].level > 0.);
+        assert!(!listener.slots[0].packets.is_empty());
+        wire.offer(old[3].clone());
+        wire.offer(Packet { speaker: 7, ..old[4].clone() });
+        if leave {
+            listener.reset(0);
+        } else {
+            listener.set(0, 0.);
+        }
+        assert_eq!(listener.state()[0], Speaker::default());
+        listener.set(0, 1.);
+        steps(&mut listener, &wire, &mut ear, 6);
+        assert_eq!(listener.state()[0], Speaker::default());
+        assert!(ear.audio[0].is_empty());
+        assert!(!ear.audio[7].is_empty());
+        let new = packets(1, false);
+        wire.offer(new[0].clone());
+        steps(&mut listener, &wire, &mut ear, 6);
+        assert_eq!(ear.audio[0], play(&new, None).1);
+        assert_eq!(listener.state()[0].decoded, 1);
+        assert_eq!(listener.state()[0].filled, 0);
+
+        listener.set(0, f32::NAN);
+        listener.set(8, 1.);
+        listener.reset(255);
+        steps(&mut listener, &wire, &mut ear, 1);
+        wire.offer(old[4].clone());
+        steps(&mut listener, &wire, &mut ear, 6);
+        assert!(ear.audio[0].is_empty());
+    }
+}
+
+#[test]
+fn gain_and_speaking_meter_come_from_the_samples_not_the_packet_level() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let packet = packets(1, false).pop().unwrap();
+    for (speaker, level) in [(0, 0), (1, 15)] {
+        wire.offer(Packet { speaker, level, ..packet.clone() });
+    }
+    listener.set(1, 0.5);
+    steps(&mut listener, &wire, &mut ear, 3);
+    assert!(listener.state()[0].level > 0.01);
+    assert_eq!(listener.state()[1].level, listener.state()[0].level * 0.5);
+    assert!(ear.audio[0].iter().zip(&ear.audio[1]).all(|(a, b)| a * 0.5 == *b));
+}
+
+#[test]
+fn malformed_metadata_and_bad_opus_are_silent_and_name_the_slot() {
+    let good = packets(1, false).pop().unwrap();
+    for bad in [
+        Packet { speaker: 255, ..good.clone() },
+        Packet { level: 16, ..good.clone() },
+        Packet { data: vec![], ..good.clone() },
+        Packet { data: vec![0; 251], ..good.clone() },
+        Packet { data: vec![0], ..good.clone() },             // 10 ms
+        Packet { data: vec![12, 1], ..good.clone() },         // stereo
+        Packet { data: vec![11, 0x41, 255], ..good.clone() }, // 20 ms, impossible padding
+    ] {
+        let wire = Wire::default();
+        let mut listener = Listener::new();
+        let mut ear = Tape::default();
+        let speaker = bad.speaker;
+        wire.offer(bad);
+        steps(&mut listener, &wire, &mut ear, 8);
+        let fault = listener.fault().unwrap();
+        assert!(fault.cause.contains(&format!("slot {speaker}")) && !fault.fix.is_empty());
+        assert!(ear.audio.iter().all(Vec::is_empty));
+        if speaker < 8 {
+            assert_eq!(listener.state()[usize::from(speaker)].invalid, 1);
+        }
+        wire.offer(Packet { speaker: 1, ..good.clone() });
+        steps(&mut listener, &wire, &mut ear, 4);
+        assert!(ear.audio[1].iter().any(|v| v.abs() > 0.01));
+    }
+}
+
+struct Random(u32);
+
+impl Random {
+    fn below(&mut self, limit: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 8) % limit
+    }
+}
+
+#[test]
+fn seeded_jitter_reordering_duplicates_and_bursts_stay_inside_the_delay_budget() {
+    let input = packets(1500, true);
+    for (loss, bursts) in [(0, false), (5, false), (12, false), (5, true)] {
+        let mut rng = Random(9);
+        let mut bad = false;
+        let mut arrivals = vec![Vec::new(); input.len() * 2 + 40];
+        for (i, packet) in input.iter().enumerate() {
+            let at = i * 2 + rng.below(9) as usize; // 0 through 80 ms
+            bad = i > 0 && !packet.last && rng.below(100) < if bursts && bad { 50 } else { loss };
+            if !bad {
+                arrivals[at].push(packet.clone());
+                if rng.below(10) == 0 {
+                    arrivals[at + rng.below(5) as usize].push(packet.clone());
+                }
+            }
+        }
+
+        let mut listener = Listener::new();
+        let mut ear = Tape::default();
+        let wire = Wire::default();
+        let mut peak = 0;
+        let mut previous = None;
+        let mut reordered = false;
+        let mut highest = 0;
+        for batch in arrivals {
+            for packet in batch {
+                reordered |= packet.number < highest;
+                highest = highest.max(packet.number);
+                wire.offer(packet);
+            }
+            listener.step(&wire, &mut ear);
+            let cursor = listener.slots[0].played;
+            assert!(cursor >= previous);
+            previous = cursor;
+            peak = peak.max(listener.state()[0].delay_ms);
+        }
+        let report = listener.state()[0];
+        assert!(listener.fault().is_none(), "{:?}", listener.fault());
+        assert!(reordered && report.duplicates > 50);
+        assert_eq!(previous, Some(input.len() as i64 - 1));
+        assert_eq!(report.target_ms, 100);
+        assert!(peak <= 80 + 40, "peak {peak} ms for {report:?}");
+        assert_eq!(report.dropped, 0);
+        assert_eq!(report.lost, report.repaired + report.filled);
+        if loss == 0 {
+            assert!(report.filled * 100 < input.len() as u64, "{report:?}");
+            assert_eq!(report.received + report.late, input.len() as u64);
+        } else {
+            assert!(report.lost > 30 && report.repaired > 0 && report.filled > 0, "{report:?}");
+        }
+        assert!(ear.joins[0] < 0.16, "step {} with loss {loss} and bursts {bursts}", ear.joins[0]);
+    }
+}
+
+#[derive(Default)]
+struct Clock {
+    queued: usize,
+    sent: usize,
+}
+
+impl Ear for Clock {
+    fn push(&mut self, _: u8, mono: &[f32]) {
+        self.queued += mono.len();
+        self.sent += mono.len();
+    }
+    fn waiting(&self, _: u8) -> usize {
+        self.queued
+    }
+    fn clear(&mut self, _: u8) {
+        self.queued = 0;
+    }
+}
+
+#[test]
+fn faster_and_slower_ears_and_senders_do_not_run_away_from_the_playout_clock() {
+    let input = packets(2400, false);
+    // Longer packet intervals and a faster output both need extra samples.
+    for (interval, device) in [(1000, 1001), (1000, 999), (1001, 1000), (999, 1000)] {
+        let wire = Wire::default();
+        let mut listener = Listener::new();
+        let mut ear = Clock::default();
+        let mut next = 0;
+        let mut peak = 0;
+        let mut elapsed = 0;
+        for tick in 0..(input.len() * 2 + 40) {
+            let played = tick * STEP as usize * device / 1000;
+            ear.queued = ear.queued.saturating_sub(played - elapsed);
+            elapsed = played;
+            if next < input.len() && (next * 2 * interval + 500) / 1000 == tick {
+                wire.offer(input[next].clone());
+                next += 1;
+            }
+            listener.step(&wire, &mut ear);
+            assert!(ear.queued <= 3 * FRAME);
+            peak = peak.max(listener.state()[0].delay_ms);
+        }
+        let report = listener.state()[0];
+        assert_eq!(report.lost, 0, "interval {interval}, ear {device}, {report:?}");
+        assert_eq!(report.decoded as usize, input.len());
+        assert!(peak < 80, "{peak} ms at interval {interval}, ear {device}");
+        if device * interval > 1_000_000 {
+            assert!(ear.sent > FRAME * input.len());
+        } else {
+            assert!(ear.sent < FRAME * input.len());
+        }
+    }
+}
+
+struct Flood {
+    packet: Packet,
+    reads: AtomicUsize,
+}
+
+impl Line for Flood {
+    fn send(&self, _: &Packet) -> bool {
+        false
+    }
+    fn next(&self) -> Option<Packet> {
+        let number = self.reads.fetch_add(1, Ordering::Relaxed) as u16;
+        Some(Packet { number, ..self.packet.clone() })
+    }
+    fn loss(&self) -> f32 {
+        0.
+    }
+}
+
+#[test]
+fn an_infinite_line_and_a_stalled_ear_have_bounded_work_and_storage() {
+    let line = Flood { packet: packets(2, false)[0].clone(), reads: AtomicUsize::default() };
+    let mut listener = Listener::new();
+    let mut ear = Clock { queued: usize::MAX, sent: 0 };
+    for n in 1..=40 {
+        listener.step(&line, &mut ear);
+        assert_eq!(line.reads.load(Ordering::Relaxed), n * INPUT);
+        assert_eq!(listener.slots[0].packets.len(), QUEUE);
+    }
+    assert_eq!(listener.state()[0].decoded, 0);
+    assert!(listener.state()[0].dropped > 0);
+    ear.queued = 0;
+    listener.step(&line, &mut ear);
+    assert_eq!(listener.state()[0].decoded, 1);
+    assert_eq!(ear.sent, FRAME);
+}
+
+struct Sink;
+
+impl Ear for Sink {
+    fn waiting(&self, _: u8) -> usize {
+        0
+    }
+    fn push(&mut self, _: u8, mono: &[f32]) {
+        assert!(mono.len() <= 2 * FRAME);
+        assert!(mono.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.));
+    }
+}
+
+#[test]
+#[ignore = "exercise the decoder with random packets for 60 seconds"]
+fn random_decode_for_sixty_seconds() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut rng = Random(0x5931_a8e7);
+    let mut n = 0u64;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        let size = rng.below(254) as usize;
+        let mut data: Vec<_> = (0..size).map(|_| rng.below(256) as u8).collect();
+        if !data.is_empty() && n.is_multiple_of(2) {
+            // Exercise valid mono 20 ms SILK, hybrid and CELT framing as well
+            // as the unconstrained random bytes which mostly fail validation.
+            const TOC: [u8; 9] = [8, 40, 72, 104, 120, 152, 184, 216, 248];
+            data[0] = TOC[rng.below(TOC.len() as u32) as usize];
+        }
+        wire.offer(Packet { speaker: 0, number: n as u16, last: rng.below(40) == 0, level: 9, data });
+        steps(&mut listener, &wire, &mut Sink, 2);
+        if let Some(fault) = listener.fault() {
+            assert!(!fault.cause.contains("panic"), "{fault} after packet {n}");
+        }
+        n += 1;
+    }
+    let report = listener.state()[0];
+    assert!(report.decoded > 0 && report.invalid > 0);
+    eprintln!("{n} generated packets, {report:?}");
+}
