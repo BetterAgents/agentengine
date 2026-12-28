@@ -6,6 +6,7 @@
 //! tuning tables of [`agentengine_core::Table`] too.
 mod assets;
 mod blob;
+mod blockers;
 mod blocks;
 mod cook;
 mod cube;
@@ -33,6 +34,7 @@ mod texture;
 mod watch;
 
 pub use assets::{Asset, Assets, Handle};
+pub use blockers::blocker_boxes;
 pub use blocks::decode;
 pub use cook::{Report, Root, Rules, cook};
 pub use far::{FarModel, Stationary, far_model};
