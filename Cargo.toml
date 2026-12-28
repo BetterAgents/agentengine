@@ -123,12 +123,14 @@ opt-level = 3
 opt-level = 0
 debug = false
 
-# All pieces and starting points in one program. The engine below is what counts for its speed. With level 1 it takes
-# 190 s to build and not 60, and the tests of eleven starts 30 s and not 115. For bots that think ahead, many times:
-# `cargo test -p kits --config profile.dev.package.kits.opt-level=1 -- start_NAME`.
+# All pieces and starts in one program. Keep the build short when editing a piece.
 [profile.dev.package.kits]
 opt-level = 0
 debug = false
+
+# The tests play every demo twice. Level 1 cuts the time spent playing them.
+[profile.test.package.kits]
+opt-level = 1
 
 [profile.dev.build-override]
 opt-level = 0

@@ -1,4 +1,5 @@
 //! A new game builds, runs and passes its own test.
+use crate::folders;
 use crate::helper::{CRATES, Project, says};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -18,7 +19,7 @@ fn a_new_game_runs_at_once(kind: &str, walk: &str) {
     game.builds = "new-games";
     // The first build takes in the whole engine: the call says so in time, and the next one waits for the rest.
     let script = format!("until world/player/*/on_ground; {walk} --for 60; state taken; shot a.png; describe commands");
-    let said = game.good(&["run", &script, "--timeout", "600"]);
+    let said = folders::first(|| game.good(&["run", &script, "--timeout", "600"]));
     let runs = format!("{name} runs without a window, held at tick 0");
     let parts = [&*runs, "taken = 1", "a.png", "Walk during this tick"];
     says(&said, &parts);
@@ -72,12 +73,12 @@ fn a_new_game_runs_at_once(kind: &str, walk: &str) {
     game.good(&["quit"]);
 
     // The build for players has no server in it, and compiles.
-    let builds = Path::new(env!("CARGO_TARGET_TMPDIR")).join(game.builds);
     let cargo = |what: &[&str], features: &[&str]| {
         // Not the path of the one that built this test: without `rustup` in front, a package of another author chooses
         // the version of Rust that lies beside it.
         let mut cargo = std::process::Command::new("cargo");
-        cargo.env_remove("CARGO_TARGET_DIR").env("CARGO_BUILD_BUILD_DIR", &builds).args(what).arg("--offline");
+        folders::build_in(&mut cargo, game.builds);
+        cargo.args(what).arg("--offline");
         let out = cargo.args(features).current_dir(&game.root).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
@@ -215,7 +216,8 @@ fn a_start_is_a_whole_game(place: &Project, start: &str, builds: &'static str) {
         says(&game.good(&test), &["verified the host replay", "tick 114"]);
         says(&game.good(&["net", "replay", "two.net", "--timeout", "600"]), &["matched peer 2 for 114 ticks"]);
     }
-    says(&game.good(&["run", "step 60", "--timeout", "600"]), &[&name, " runs without a window", "tick 60"]);
+    let said = folders::first(|| game.good(&["run", "step 60", "--timeout", "600"]));
+    says(&said, &[&name, " runs without a window", "tick 60"]);
     says(&game.good(&["test", "--timeout", "600"]), &["ok: "]);
     says(&game.good(&["check", "--timeout", "600"]), &["ok: the code compiles"]);
 }
@@ -237,10 +239,7 @@ fn a_new_game_from_each_starting_point_passes_its_own_tests() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let copy = |lane: &str| {
         let _ = std::fs::remove_dir_all(folder.join(lane));
-        // Where a copy costs time and space there is one lane.
-        let mut cp = std::process::Command::new("cp");
-        cp.arg("-cRp").arg(folder.join("new-games")).arg(folder.join(lane));
-        cfg!(target_os = "macos") && cp.status().is_ok_and(|status| status.success())
+        folders::copy(lane)
     };
     let next = AtomicUsize::new(1);
     let work = |lane| {

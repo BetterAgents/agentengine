@@ -12,18 +12,31 @@ struct Repository {
     root: PathBuf,
 }
 
-/// The exit code and all that it said.
-fn call(folder: &Path, program: &str, words: &[&str]) -> (i32, String) {
+/// Each worktree has its own target folder. The command that waits for the build lock must see it too.
+fn command(folder: &Path, program: &str, words: &[&str]) -> Command {
     let mut command = Command::new(program);
-    // The settings of whoever runs this test change nothing, and builds stay in the folder of each worktree.
-    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "RUSTC_WRAPPER", "RUSTFLAGS", "GIT_DIR"] {
+    for name in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_BUILD_TARGET",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "GIT_DIR",
+    ] {
         command.env_remove(name);
     }
     for who in ["AUTHOR", "COMMITTER"] {
         command.env(format!("GIT_{who}_NAME"), "test").env(format!("GIT_{who}_EMAIL"), "test@localhost");
     }
     command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("CARGO_TERM_COLOR", "never").env("CARGO_NET_OFFLINE", "true");
-    let out = command.current_dir(folder).args(words).output().unwrap();
+    command.current_dir(folder).args(words);
+    command
+}
+
+/// The exit code and all that it said.
+fn call(folder: &Path, program: &str, words: &[&str]) -> (i32, String) {
+    let out = command(folder, program, words).output().unwrap();
     let text = [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap()).concat();
     (out.status.code().unwrap_or(-1), text)
 }
@@ -138,8 +151,10 @@ fn a_new_worktree_compiles_only_what_is_different() {
     // A copy of a copy, while a build runs there: it waits for the end of that.
     let build = fs::File::open(three.join("target/debug/.cargo-build-lock")).unwrap();
     build.lock().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_agentengine"));
-    let mut four = command.args(["worktree", "three-b"]).current_dir(&three).stderr(Stdio::piped()).spawn().unwrap();
+    let mut four = command(&three, env!("CARGO_BIN_EXE_agentengine"), &["worktree", "three-b"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut line = String::new();
     BufReader::new(four.stderr.take().unwrap()).read_line(&mut line).unwrap();
     says(&line, &["waits for the build that runs in", "three"]);

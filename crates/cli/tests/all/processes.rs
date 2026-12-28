@@ -15,8 +15,20 @@ fn runs(pid: u32) -> bool {
 }
 
 #[test]
+fn copies_of_one_program_read_their_own_scenes() {
+    let one = Project::unchanged();
+    let two = Project::unchanged();
+    two.edit("scenes/arena.toml", "4.0", "8.0");
+    for (game, height) in [(&one, "4"), (&two, "8")] {
+        let said = game.good(&["-C", "src", "run", "--scene", "arena", "state ball/height"]);
+        says(&said, &[&format!("ball/height = {height}\n")]);
+    }
+    says(&one.good(&["state", "ball/height"]), &["ball/height = 4\n"]);
+}
+
+#[test]
 fn a_panic_is_told_with_its_reason() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run", "step 30"]);
     let said = game.bad(4, &["do", "send push 1; send burst; step 5; state"]);
     says(
@@ -51,7 +63,7 @@ fn a_panic_is_told_with_its_reason() {
 
 #[test]
 fn a_stuck_game_is_told_from_a_slow_one() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     says(&game.bad(6, &["--timeout", "1", "do", "repeat 9 { send nap ms=300; step 1 }"]), &["the time is over: "]);
     says(&game.good(&["hash"]), &["tick "]);
@@ -74,7 +86,7 @@ fn a_stuck_game_is_told_from_a_slow_one() {
 
 #[test]
 fn two_games_need_a_name() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     game.good(&["run", "--beside", "step 5"]);
     let games = game.games();
@@ -99,7 +111,7 @@ fn two_games_need_a_name() {
 /// Such as `cp -R` to try something out: `.x` comes along, and with it the way to the game.
 #[test]
 fn a_copy_of_the_folder_has_no_part_in_the_game() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run", "step 5"]);
     let copy = Project::empty();
     crate::helper::copy(&game.root.join(".x"), &copy.root.join(".x"));
@@ -123,7 +135,7 @@ fn a_copy_of_the_folder_has_no_part_in_the_game() {
 
 #[test]
 fn a_forgotten_game_ends() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run", "--keep", "1s"]);
     let pid = game.games()[0];
     wait_until("it ends", || !runs(pid));
@@ -132,7 +144,7 @@ fn a_forgotten_game_ends() {
 
 #[test]
 fn only_own_games_are_ended_by_force() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     let pid = game.games()[0];
     let file = game.root.join(format!(".x/run/ball-{pid}.json"));
@@ -178,7 +190,7 @@ fn only_own_games_are_ended_by_force() {
 #[test]
 fn ctrl_c_leaves_nothing_behind() {
     use crate::helper::finish;
-    let game = Project::new();
+    let game = Project::unchanged();
     let interrupt = |words: &[&str], after: &mut dyn FnMut() -> bool| {
         let child = game.command(words).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         wait_until("it works", after);

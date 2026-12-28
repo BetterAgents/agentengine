@@ -1,5 +1,7 @@
-//! The program as an agent uses it: every test starts real processes, in a copy of the game in `tests/ball`.
+//! The program as an agent uses it, with real processes. `Project::unchanged` shares the build of `tests/ball`,
+//! with a folder of its own for each game. Use `Project::new` for a test that changes the code or how it builds.
 mod builds;
+mod folders;
 mod helper;
 mod kept;
 mod kits;
