@@ -90,6 +90,16 @@ exec "$REAL_CARGO" "$@"
     was_cancelled(&obsolete);
     game.good(&["restart"]);
     wait_until("another watcher took over", || pid().is_some_and(|id| id != first));
+    // The next caller needs a different build environment. Its watcher must inherit that environment too.
+    let previous = pid().unwrap();
+    let before = builds();
+    game.write("src/extra.rs", "// new options");
+    wait_until("a build with the old settings", || builds() != before);
+    let before = builds();
+    game.more.push(("CARGO_TARGET_DIR", root.join("target").to_string_lossy().into_owned()));
+    game.good(&["restart"]);
+    assert_ne!(builds(), before, "different settings require a foreground build");
+    wait_until("the watcher inherited those settings", || pid().is_some_and(|new| new != previous));
     game.good(&["quit"]);
     wait_until("the watcher ended with the game", || pid().is_none());
     game.more.push(("AGENTENGINE_EAGER", "off".into()));

@@ -51,12 +51,18 @@ pub fn begin(game: &Game) {
         let _ = fs::remove_file(dir.join("game"));
         return;
     }
-    if fs::create_dir_all(&dir).is_err() || write(&dir.join("game"), &json!(game.entry.pid)).is_none() {
+    let target = dir.join("game");
+    let settings = sources::environment();
+    let active = busy(&dir.join("watch"));
+    let same = read(&target).is_some_and(|old| old["settings"] == settings);
+    let game_note = json!({"pid":game.entry.pid, "settings":settings});
+    if fs::create_dir_all(&dir).is_err() || write(&target, &game_note).is_none() || active && same {
         return;
     }
-    if !busy(&dir.join("watch"))
-        && let Ok(own) = std::env::current_exe()
-        && let Some(mut child) = process::behind(&own, &[WORK], &game.root)
+    // A watcher inherits its environment. Hand over when the user changes how to build.
+    let words: &[&str] = if active { &[WORK, "replace"] } else { &[WORK] };
+    if let Ok(own) = std::env::current_exe()
+        && let Some(mut child) = process::behind(&own, words, &game.root)
     {
         std::thread::spawn(move || child.wait());
     }
@@ -68,16 +74,21 @@ pub fn work(job: Option<String>) {
     if enabled()
         && let Ok(root) = std::env::current_dir()
     {
-        match job {
-            None => watch(&root),
-            Some(id) => build(&root, &id),
+        match job.as_deref() {
+            None => watch(&root, false),
+            Some("replace") => watch(&root, true),
+            Some(id) => build(&root, id),
         };
     }
 }
 
 /// Never connect to a game to check that it is there. That would keep it alive forever.
 fn running(root: &Path, verify: bool) -> Option<Record> {
-    let preferred = read(&root.join(FOLDER).join("game"))?.as_u64()?;
+    let note = read(&root.join(FOLDER).join("game"))?;
+    if note["settings"] != sources::environment() {
+        return None;
+    }
+    let preferred = note["pid"].as_u64()?;
     let mut entries = agentengine_remote::entries(root);
     entries.sort_by_key(|entry| (u64::from(entry.pid) == preferred, entry.started));
     entries
@@ -87,10 +98,16 @@ fn running(root: &Path, verify: bool) -> Option<Record> {
         .find(|game| !verify || process::is_program(game.pid, &game.exe))
 }
 
-fn watch(root: &Path) -> Option<()> {
+fn watch(root: &Path, replace: bool) -> Option<()> {
     let dir = root.join(FOLDER);
     let watcher = lock(&dir.join("watch"))?;
-    watcher.try_lock().ok()?;
+    let began = Instant::now();
+    while let Err(error) = watcher.try_lock() {
+        if !replace || began.elapsed() > Duration::from_secs(5) || !matches!(error, fs::TryLockError::WouldBlock) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // Forget interrupted work before this watcher can say anything about it.
     let clear = || {
         for name in ["job", "pid", "answer"] {
@@ -220,8 +237,14 @@ pub struct Foreground {
     held: File,
 }
 
+/// Do not let another Cargo package below the game use its program or interrupt its work.
+fn game_folder(folder: &Path) -> Option<&Path> {
+    let root = folder.ancestors().find(|dir| dir.join("Cargo.toml").is_file() || dir.join(FOLDER).is_dir())?;
+    root.join(FOLDER).is_dir().then_some(root)
+}
+
 pub fn foreground(folder: &Path) -> Option<Foreground> {
-    let root = folder.ancestors().find(|folder| folder.join(FOLDER).is_dir())?.to_owned();
+    let root = game_folder(folder)?.to_owned();
     let dir = root.join(FOLDER);
     if !enabled() {
         let _ = fs::remove_file(dir.join("game"));
@@ -246,7 +269,12 @@ impl Foreground {
     pub fn take(&self, context: &Context, args: &[&str]) -> Result<Option<Output>> {
         let dir = self.root.join(FOLDER);
         let job = read(&dir.join("job"));
-        let same = |job: &Value| enabled() && args.first() == Some(&"build") && job["args"] == json!(&args[1..]);
+        let same = |job: &Value| {
+            enabled()
+                && context.folder == self.root
+                && args.first() == Some(&"build")
+                && job["args"] == json!(&args[1..])
+        };
         let output = match job.filter(same) {
             Some(job) => self.wait(context, &dir, &job),
             None => Ok(None),
@@ -313,7 +341,7 @@ fn answer(dir: &Path, job: &Value) -> Option<Output> {
 /// The compiler errors for this edit, if the watcher has them already. A hook may ask without
 /// consuming the result that the next build will use.
 pub fn failure(folder: &Path) -> Option<Problem> {
-    let root = folder.ancestors().find(|folder| folder.join(FOLDER).is_dir())?;
+    let root = game_folder(folder)?;
     let dir = root.join(FOLDER);
     let job = read(&dir.join("job"))?;
     let output = answer(&dir, &job)?;
@@ -348,7 +376,7 @@ mod tests {
             &json!({"pid":pid, "name":"test", "port":1, "token":"", "started":0, "build":""}),
         )
         .unwrap();
-        write(&dir.join("game"), &json!(pid)).unwrap();
+        write(&dir.join("game"), &json!({"pid":pid, "settings":sources::environment()})).unwrap();
         let watcher = lock(&dir.join("watch")).unwrap();
         watcher.try_lock().unwrap();
         let version = Sources::read(root).unwrap().version;
@@ -356,6 +384,12 @@ mod tests {
         write(&dir.join("answer"), &json!({"id":"one", "success":false, "messages":[], "errors":"error: bad file"}))
             .unwrap();
         assert_eq!(failure(root).unwrap().cause, "bad file");
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("Cargo.toml"), "").unwrap();
+        assert!(foreground(&nested).is_none());
+        assert!(failure(&nested).is_none());
+        assert!(failure(root).is_some());
         // Another test can fork while this file is open. Release the lock even before that child execs.
         watcher.unlock().unwrap();
         assert!(failure(root).is_none());

@@ -2,6 +2,7 @@
 use crate::kept;
 use notify::{Config, Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
@@ -15,9 +16,38 @@ pub struct Sources {
     folders: BTreeSet<PathBuf>,
 }
 
+/// Keep build settings private. Compare only a hash, ignoring how processors are shared between jobs.
+pub fn environment() -> u64 {
+    static SETTINGS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SETTINGS.get_or_init(|| build_settings(std::env::vars_os()))
+}
+
+fn build_settings(vars: impl Iterator<Item = (OsString, OsString)>) -> u64 {
+    let matters = |(key, _): &(OsString, OsString)| {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if matches!(name.as_str(), "CARGO_MAKEFLAGS" | "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS") {
+            return false;
+        }
+        ["CARGO", "RUST", "PKG_CONFIG", "CC", "CXX", "CFLAGS", "CMAKE", "LDFLAGS"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || matches!(
+                name.as_str(),
+                "PATH" | "HOME" | "AR" | "SDKROOT" | "CPATH" | "LIBRARY_PATH" | "MACOSX_DEPLOYMENT_TARGET"
+            )
+    };
+    let mut values: Vec<_> = vars.filter(matters).collect();
+    values.sort_unstable();
+    let mut hash = DefaultHasher::new();
+    values.hash(&mut hash);
+    hash.finish()
+}
+
 fn source(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == "Cargo.toml")
-        || path.extension().is_some_and(|ext| matches!(ext.to_str(), Some("rs" | "wgsl" | "c" | "h")))
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml")
+    ) || path.extension().is_some_and(|ext| matches!(ext.to_str(), Some("rs" | "wgsl" | "c" | "h")))
 }
 
 fn ignored(path: &Path) -> bool {
@@ -90,8 +120,31 @@ impl Sources {
         if let Some(engine) = kept::local_engine(game) {
             collect(&engine, &["crates", "vendor"])?;
         }
+        // Cargo reads configuration above the project and in its home. Check those at handoff,
+        // without watching unrelated folders such as the registry.
+        let home = std::env::var_os("CARGO_HOME")
+            .map(|dir| game.join(dir))
+            .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")));
+        for dir in game.ancestors().map(|parent| parent.join(".cargo")).chain(home) {
+            for name in ["config.toml", "config"] {
+                let path = dir.join(name);
+                if path.try_exists()? {
+                    inputs.push(path);
+                }
+            }
+        }
+        for dir in game.ancestors().skip(1) {
+            for name in ["rust-toolchain.toml", "rust-toolchain"] {
+                let path = dir.join(name);
+                if path.try_exists()? {
+                    inputs.push(path);
+                }
+            }
+        }
         inputs.sort_unstable();
+        inputs.dedup();
         let mut hash = DefaultHasher::new();
+        environment().hash(&mut hash);
         let mut newest = SystemTime::UNIX_EPOCH;
         for path in inputs {
             newest = newest.max(stamp(&path, &mut hash)?);
@@ -137,9 +190,18 @@ mod tests {
         fs::write(game.join("Cargo.toml"), "[dependencies]\nagentengine-game = { path='../engine/crates/game' }")
             .unwrap();
         let version = || Sources::read(&game).unwrap().version;
+        fs::create_dir(game.join(".cargo")).unwrap();
         let mut seen = version();
         assert_eq!(seen, Sources::read(&game.join("../test")).unwrap().version);
-        for file in ["test/src/main.rs", "test/build.rs", "engine/Cargo.toml", "engine/crates/game/src/lib.rs"] {
+        for file in [
+            "test/src/main.rs",
+            "test/build.rs",
+            "test/Cargo.lock",
+            "test/rust-toolchain.toml",
+            "test/.cargo/config.toml",
+            "engine/Cargo.toml",
+            "engine/crates/game/src/lib.rs",
+        ] {
             fs::write(root.join(file), "one").unwrap();
             let now = version();
             assert_ne!(seen, now, "{file}");
@@ -154,5 +216,17 @@ mod tests {
         let seen = version();
         fs::remove_file(game.join("build.rs")).unwrap();
         assert_ne!(seen, version());
+    }
+
+    #[test]
+    fn cargo_options_change_the_build_but_a_turn_does_not() {
+        let key = |name: &str| build_settings(std::iter::once((name.into(), "x".into())));
+        let none = build_settings(std::iter::empty());
+        for name in ["RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_PROFILE_DEV_DEBUG", "RUSTUP_TOOLCHAIN"] {
+            assert_ne!(none, key(name));
+        }
+        for name in ["AGENTENGINE_TURN", "CARGO_MAKEFLAGS", "CARGO_BUILD_JOBS"] {
+            assert_eq!(none, key(name));
+        }
     }
 }
