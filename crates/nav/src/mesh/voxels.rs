@@ -40,6 +40,8 @@ pub(crate) struct Solid {
     width: usize,
     columns: Vec<u32>,
     spans: Vec<Span>,
+    /// Reused between filled bodies. Most props touch just a few rows.
+    whole: Vec<Option<Span>>,
     body: Body,
 }
 
@@ -61,7 +63,8 @@ impl Cut {
             part.count += 1;
         };
         for i in 0..self.count {
-            let (a, b) = (self.points[i], self.points[(i + 1) % self.count]);
+            let next = if i + 1 == self.count { 0 } else { i + 1 };
+            let (a, b) = (self.points[i], self.points[next]);
             let (da, db) = (a[axis] - at, b[axis] - at);
             if da <= 0. {
                 push(false, a);
@@ -87,37 +90,50 @@ impl Cut {
 
 impl Solid {
     pub fn new(corner: (f32, f32), cell: f32, width: usize, body: Body) -> Self {
-        Self { corner, cell, width, columns: vec![NONE; width * width], spans: Vec::new(), body }
+        Self { corner, cell, width, columns: vec![NONE; width * width], spans: Vec::new(), whole: Vec::new(), body }
     }
 
     /// Add a surface. A `filled` one is a convex body without a hollow inside. It may be open at the bottom.
     pub fn add(&mut self, triangles: impl Iterator<Item = [Vec3; 3]>, area: u8, two_sided: bool, filled: bool) {
+        if !filled {
+            for triangle in triangles {
+                self.cut(triangle, area, two_sided, Self::insert);
+            }
+            return;
+        }
         // Of a body only the lowest and the highest point in each column matter.
-        let mut whole: Vec<Option<Span>> = if filled { vec![None; self.width * self.width] } else { Vec::new() };
+        let mut whole = std::mem::take(&mut self.whole);
+        whole.resize(self.columns.len(), None);
+        let (mut first, mut end) = (whole.len(), 0);
         for triangle in triangles {
-            self.cut(triangle, area, two_sided, &mut |solid, column, span| match whole.get_mut(column) {
-                Some(Some(all)) => {
+            self.cut(triangle, area, two_sided, |solid, column, span| match &mut whole[column] {
+                Some(all) => {
                     let (low, top) = (all.low.min(span.low), if solid.is_top(&span, all) { span } else { *all });
                     *all = Span { low, ..top };
                 }
-                Some(empty) => *empty = Some(span),
-                None => solid.insert(column, span),
+                empty => {
+                    first = first.min(column);
+                    end = end.max(column + 1);
+                    *empty = Some(span);
+                }
             });
         }
-        let bottom = whole.iter().flatten().fold(f32::INFINITY, |low, span| low.min(span.low));
-        for (column, span) in whole.into_iter().enumerate() {
-            if let Some(mut span) = span {
+        let touched = &mut whole[first.min(end)..end];
+        let bottom = touched.iter().flatten().fold(f32::INFINITY, |low, span| low.min(span.low));
+        for (i, slot) in touched.iter_mut().enumerate() {
+            if let Some(mut span) = slot.take() {
                 // Models often have no face where they stand on the ground.
                 if span.high - span.low < EPSILON {
                     span.low = bottom;
                 }
-                self.insert(column, span);
+                self.insert(first + i, span);
             }
         }
+        self.whole = whole;
     }
 
     /// Cut a triangle into columns.
-    fn cut(&mut self, triangle: [Vec3; 3], area: u8, two_sided: bool, found: &mut dyn FnMut(&mut Self, usize, Span)) {
+    fn cut(&mut self, triangle: [Vec3; 3], area: u8, two_sided: bool, mut found: impl FnMut(&mut Self, usize, Span)) {
         let [a, b, c] = triangle;
         let normal = (b - a).cross(c - a);
         let length = normal.length() as f32;
@@ -349,5 +365,42 @@ impl Places {
             }
         }
         self.close();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filled_bodies_only_join_columns_of_the_same_body() {
+        let body = Body { radius: 0.25, height: 1., step: 0.25, upright: 0.8 };
+        let new = || Solid::new((0., 0.), 1., 16, body);
+        let mut solid = new();
+        let mut reference = new();
+        let mut floor = |x: f32, z: f32, side: f32, y: f32, area| {
+            let top = [Vec3::new(x, y, z), Vec3::new(x, y, z + side), Vec3::new(x + side, y, z)];
+            let bottom = top.map(|point| point - Vec3::UP);
+            let triangles = [top, bottom];
+            solid.add(triangles.into_iter(), area, true, true);
+            // Add the same body with a fresh set of columns, in row order.
+            let mut separate = new();
+            separate.add(triangles.into_iter(), area, true, true);
+            for (column, &at) in separate.columns.iter().enumerate() {
+                if at != NONE {
+                    reference.insert(column, separate.spans[at as usize]);
+                }
+            }
+            assert_eq!(solid.columns, reference.columns);
+            assert_eq!(solid.spans.len(), reference.spans.len());
+            for (a, b) in solid.spans.iter().zip(&reference.spans) {
+                assert_eq!((a.low, a.high, a.floor, a.area, a.next), (b.low, b.high, b.floor, b.area, b.next));
+            }
+        };
+        floor(-1., -1., 35., 0., 1);
+        floor(10.2, 10.5, 2., 2., 2);
+        floor(-8., -7., 1., 4., 3);
+        floor(0., 0., 0.3, 3., 4);
+        floor(10., 10., 3., 2.5, 5);
+        floor(15.5, 15.5, 1., 7., 6);
     }
 }
