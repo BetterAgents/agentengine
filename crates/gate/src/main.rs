@@ -1,12 +1,18 @@
 //! Run Cargo's test programs side by side. Only for this repository.
 mod cargo;
+mod check;
+mod plan;
 mod run;
 
 use agentengine_core::{Fault, Result, closest};
 use agentengine_turns::{Line, inside};
 use std::process::ExitStatus;
 
-const HELP: &str = "agentengine-gate [--list] [-p PACKAGE]...
+const HELP: &str = "agentengine-gate check [--full]
+  Before a merge: check the last commit of this branch together with `main`, as far as its files reach.
+  --full checks all of `main` and remembers that it passed. One for several merges is enough.
+
+agentengine-gate [--list] [-p PACKAGE]...
   From the workspace root, run the tests of the workspace or the named packages.
   Cargo builds them first and runs the documentation tests last.
   --list passes --list to the same programs, as in cargo test --workspace -- --list.";
@@ -44,9 +50,16 @@ fn gate() -> Result<i32> {
                     .push(name.ok_or_else(|| Fault::new("missing package").fix("try -p agentengine-gate"))?);
             }
             Some("--list") => options.list = true,
+            Some("check") => {
+                return match words.next().as_ref().map(|word| word.to_string_lossy()) {
+                    None => check::run(false),
+                    Some(word) if word == "--full" => check::run(true),
+                    Some(word) => Err(Fault::new(format!("`check` has no option `{word}`")).fix("try `check --full`")),
+                };
+            }
             _ => {
                 let word = word.to_string_lossy();
-                let fix = closest(&word, ["--list", "--help", "--package", "-p"].into_iter());
+                let fix = closest(&word, ["check", "--list", "--help", "--package", "-p"].into_iter());
                 return Err(Fault::new(format!("no option `{word}`")).fix(fix));
             }
         }
