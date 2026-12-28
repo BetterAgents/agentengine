@@ -1,5 +1,5 @@
 //! A recording from the old build beside a real restart. No pictures.
-use crate::helper::{CRATES, Project, says};
+use crate::helper::{CRATES, Project, says, wait_until};
 use std::fs;
 use std::path::Path;
 
@@ -9,24 +9,28 @@ use agentengine_game::prelude::*;
 #[reflect(default)]
 struct Hop { height: i32 }
 #[derive(Clone, Reflect)]
-enum Command { Jump, Land, Break, Slow, Stall }
+enum Command { Jump, Land, Break, Slow }
 impl Game for Hop {
     const NAME: &str = "hop";
     type Command = Command;
     fn new(_: &mut Start) -> Result<Self> { Ok(Self::default()) }
     fn step(&mut self, step: &mut Step<Command>) {
         const JUMP: i32 = 3;
+        // A long build can run the live game past any particular command on the tape.
+        // Stall the recording worker on its first step, however much time has passed.
+        static LIVE: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+        let here = std::thread::current().id();
+        if *LIVE.get_or_init(|| here) != here && std::path::Path::new("bad-start").is_file() {
+            std::fs::write("capturing", "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            std::fs::remove_file("capturing").unwrap();
+        }
         for command in step.commands {
             let checking = std::env::args().any(|arg| arg == "--replay");
             match command {
                 Command::Jump => self.height += JUMP,
                 Command::Land => self.height = 0,
                 Command::Break if checking => panic!("broken spring"),
-                Command::Stall if !checking && std::path::Path::new("bad-start").is_file() => {
-                    std::fs::write("capturing", "").unwrap();
-                    std::thread::sleep(std::time::Duration::from_secs(15));
-                    std::fs::remove_file("capturing").unwrap();
-                }
                 Command::Slow if checking => {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     self.height += 1;
@@ -134,14 +138,13 @@ fn restart_checks_the_old_commands_without_accepting_any_recordings() {
 
     // The old game hits a slow step while replaying. It still has to resume on launch failure.
     let old = game.games();
-    game.good(&["do", "send stall; step; resume"]);
+    game.good(&["do", "step; resume"]);
     game.write("bad-start", "");
     says(&game.bad(4, &["restart", "--effect"]), &["cannot read the old state", "the old game goes on"]);
     assert_eq!(game.games(), old);
     says(&game.good(&["list"]), &["runs"]);
     let before = game.good(&["hash"]);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_ne!(game.good(&["hash"]), before);
+    wait_until("the old game advances", || game.good(&["hash"]) != before);
     // It advanced even while the worker was still inside the slow step.
     assert!(game.root.join("capturing").is_file());
     assert_eq!(game.root.join(".x/effect").read_dir().unwrap().count(), 1);
