@@ -173,8 +173,9 @@ impl Game {
     }
 }
 
-fn scenes() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("scenes")
+fn scenes() -> &'static Path {
+    // The CLI starts each copy in the folder of its own manifest, also for an aside game with another `--root`.
+    Path::new("scenes")
 }
 
 fn scene(path: &Path) -> Result<State> {
@@ -326,7 +327,7 @@ fn main() -> ExitCode {
 fn play() -> Result<ExitCode> {
     let screen = Arc::new(Mutex::new((Tick(0), State::default())));
     let driver = Driver::new(State::default(), Tick(0), Clock::default());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::current_dir()?;
     let mut game = Game { driver, screen: screen.clone(), log: Vec::new(), times: Vec::new(), root, over: false };
     let (mut held, mut ticks, mut speed) = (false, u64::MAX, 1.0);
     let mut args = std::env::args().skip(1);

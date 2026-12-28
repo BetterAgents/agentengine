@@ -1,9 +1,11 @@
 //! A copy of the game for each test, and calls that cannot hang.
+use crate::folders;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
 /// Far beyond what a slow and busy computer needs.
@@ -28,14 +30,26 @@ pub struct Project {
 }
 
 impl Project {
-    /// A copy of the game, whose dependencies all tests share.
+    /// A game whose code this test can change.
     pub fn new() -> Self {
-        let project = Self::empty();
-        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ball"), &project.root);
-        project.edit("Cargo.toml", "../../..", &real(CRATES).to_string_lossy().replace('\\', "/"));
+        let project = Self::ball(None);
         // Cargo tells the programs of all copies apart only by the name of their package.
         let test = std::thread::current().name().unwrap_or_default().replace("::", "-");
         project.edit("Cargo.toml", "name = \"ball\"\nversion", &format!("name = \"ball-{test}\"\nversion"));
+        project
+    }
+
+    /// Only for tests that leave the code alone. The same package and source times let cargo build it once
+    /// and put the program in each game's own target folder. A new test run always gets a fresh build.
+    pub fn unchanged() -> Self {
+        static COPIED: OnceLock<SystemTime> = OnceLock::new();
+        Self::ball(Some(*COPIED.get_or_init(SystemTime::now)))
+    }
+
+    fn ball(time: Option<SystemTime>) -> Self {
+        let project = Self::empty();
+        copy_at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ball"), &project.root, time);
+        project.edit("Cargo.toml", "../../..", &real(CRATES).to_string_lossy().replace('\\', "/"));
         project.lock();
         project
     }
@@ -75,13 +89,13 @@ impl Project {
         // Nobody would wait for its end, and its folder goes away.
         command.args((words.first() == Some(&"new")).then_some("--no-build"));
         // Each game has its own program, and what it is built from lies in one place.
-        command.env_remove("CARGO_TARGET_DIR").env("CARGO_NET_OFFLINE", "true").env_remove("AGENTENGINE_GAME");
+        folders::build_in(&mut command, self.builds);
+        command.env("CARGO_NET_OFFLINE", "true").env_remove("AGENTENGINE_GAME");
         // As cargo does it for its tests, for whoever starts this program without cargo.
         let pinned = include_str!("../../../../rust-toolchain.toml").split('"').nth(1).unwrap();
         command.env("RUSTUP_TOOLCHAIN", pinned);
         // Nothing of these tests belongs into the builds that the games on this computer share.
         command.env("AGENTENGINE_CACHE", self.root.with_file_name("kept"));
-        command.env("CARGO_BUILD_BUILD_DIR", Path::new(env!("CARGO_TARGET_TMPDIR")).join(self.builds));
         command.envs(self.more.iter().cloned());
         command
     }
@@ -157,16 +171,24 @@ pub fn wait_until(what: &str, mut so: impl FnMut() -> bool) {
 }
 
 pub fn copy(from: &Path, to: &Path) {
+    copy_at(from, to, None);
+}
+
+fn copy_at(from: &Path, to: &Path, time: Option<SystemTime>) {
     fs::create_dir_all(to).unwrap();
     for item in fs::read_dir(from).unwrap().flatten() {
         let (path, name) = (item.path(), item.file_name());
         if path.is_dir() {
             if name != "target" && name != ".x" {
-                copy(&path, &to.join(name));
+                copy_at(&path, &to.join(name), time);
             }
         } else {
             // Not `fs::copy`: the file has to be newer than what the last run of this test has built.
-            fs::write(to.join(name), fs::read(path).unwrap()).unwrap();
+            let mut file = fs::File::create(to.join(name)).unwrap();
+            file.write_all(&fs::read(path).unwrap()).unwrap();
+            if let Some(time) = time {
+                file.set_modified(time).unwrap();
+            }
         }
     }
 }

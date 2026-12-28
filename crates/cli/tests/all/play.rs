@@ -4,7 +4,7 @@ use std::process::Stdio;
 
 #[test]
 fn a_round_is_one_call() {
-    let game = Project::new();
+    let game = Project::unchanged();
     let said = game.good(&["run", "until ball/on_floor; send jump; step 20; state ball/height ball/rise; shot"]);
     says(
         &said,
@@ -71,7 +71,7 @@ fn a_round_is_one_call() {
 
 #[test]
 fn a_mistake_says_where_it_is() {
-    let game = Project::new();
+    let game = Project::unchanged();
     says(&game.bad(3, &["state"]), &["no game runs in", "fix: `agentengine run`"]);
     game.good(&["run"]);
     let said = game.bad(1, &["do", "step 5; expect ball/height > 100; shot; state; step; step; step"]);
@@ -108,7 +108,7 @@ fn a_mistake_says_where_it_is() {
 
 #[test]
 fn names_are_compared_as_people_write_them() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     let said = game.good(&["do", "expect pushed_by == Nobody; send push 1; until pushed_by == You; expect pushed_by != TheWind; expect pushed_by in [YOU, theWind]"]);
     says(&said, &["tick 1 after 1 step: pushed_by = you\n", "3 expectations hold"]);
@@ -122,7 +122,7 @@ fn names_are_compared_as_people_write_them() {
 
 #[test]
 fn a_script_decides_by_what_is_there() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     // It jumps whenever it lies on the floor, until it has come far enough.
     let script = "send push 1\nwhile ball/at < 0.4 --max 50 {\n  if ball/on_floor { send jump } else { step 3 }\n  step\n}\nexpect coins/near there";
@@ -148,7 +148,7 @@ fn a_script_decides_by_what_is_there() {
 /// This one has a frame of its own around the engine, and knows only how to draw one picture.
 #[test]
 fn a_game_that_takes_no_films_is_filmed_all_the_same() {
-    let game = Project::new();
+    let game = Project::unchanged();
     let said = game.good(&["run", "film a.png { until ball/on_floor --max 100; step 40 }; hash"]);
     says(&said, &["/a.png (", "12 of ", "the whole picture"]);
     says(&game.good(&["film", "step 9", "--every", "4"]), &["3 of 10 ticks"]);
@@ -167,7 +167,7 @@ fn a_game_that_takes_no_films_is_filmed_all_the_same() {
 
 #[test]
 fn a_bot_plays_as_a_step_of_a_script() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     // It answers in parts, and is no reason to say nothing of the others.
     let said = game.good(&["do", "repeat 2 { bot 10s --skill good }; state ball/at"]);
@@ -178,7 +178,7 @@ fn a_bot_plays_as_a_step_of_a_script() {
 /// As in `agentengine do SCRIPT | head -1`.
 #[test]
 fn a_script_goes_on_when_nobody_reads_it() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     let unread = |script: &str| {
         let mut command = game.command(&["do", script]);
@@ -193,7 +193,7 @@ fn a_script_goes_on_when_nobody_reads_it() {
 
 #[test]
 fn a_block_without_steps_ends_too() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run"]);
     let said = game.bad(6, &["--timeout", "1", "do", "repeat 100000000 { let x = ball/at }; step"]);
     says(&said, &["the time is over: ", " of 100000000 rounds are done", "not run: step", "`--timeout 600`"]);
@@ -201,7 +201,7 @@ fn a_block_without_steps_ends_too() {
 
 #[test]
 fn a_try_that_cannot_be_leaves_the_game_alone() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run", "step 30; resume"]);
     let runs = || {
         says(&game.good(&["list"]), &["runs"]);
@@ -224,7 +224,7 @@ fn a_try_that_cannot_be_leaves_the_game_alone() {
 
 #[test]
 fn a_try_changes_nothing() {
-    let game = Project::new();
+    let game = Project::unchanged();
     game.good(&["run", "step 30"]);
     let hash = game.good(&["hash"]);
     let said = game.good(&["try", "send jump; step 10"]);
@@ -240,7 +240,7 @@ fn a_try_changes_nothing() {
 
 #[test]
 fn pictures_can_be_compared() {
-    let game = Project::new();
+    let game = Project::unchanged();
     let said = game.good(&[
         "run",
         "shot a.png --size 640x360; shot b.png --size 640x360 --overlay physics; shot c --eye 3,0,0; sheet ball,far",

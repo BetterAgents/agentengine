@@ -1,4 +1,5 @@
 //! Pieces of the folder `kits` in a game: found, copied, changed and brought up to date.
+use crate::folders;
 use crate::helper::{CRATES, Project, copy, says};
 use crate::mcp::Client;
 use serde_json::json;
@@ -326,15 +327,6 @@ fn agents_see_the_pieces_and_their_pictures() {
 
 /// Git at an address on this computer, as the program and cargo call it.
 fn local(game: &mut Project, home: &Path) {
-    // Cargo keeps what it fetches from there apart from what belongs to whoever runs the tests.
-    let _ = fs::remove_dir_all(home.join("git"));
-    fs::create_dir_all(home).unwrap();
-    let real = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-    let real = real.or_else(|| Some(std::env::home_dir()?.join(".cargo"))).unwrap().join("registry");
-    #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(real, home.join("registry"));
-    #[cfg(windows)]
-    let _ = std::os::windows::fs::symlink_dir(real, home.join("registry"));
     for (name, value) in [
         ("CARGO_HOME", &*home.to_string_lossy()),
         // The address has to be asked once, and nothing else has to be.
@@ -376,6 +368,7 @@ fn the_pieces_are_those_of_the_engine_at_an_address() {
     let (mut place, engine) = engine();
     let (first, address) = (commit(&engine), address(&engine));
     let home = place.root.join("home");
+    folders::registry(&home);
     local(&mut place, &home);
     // Nobody has fetched it before `--start` looks for the piece.
     let from = format!("{address}#{first}");
@@ -421,21 +414,22 @@ fn a_piece_compiles_however_a_game_has_the_engine() {
         fs::write(revs, known + &rev + "\n").unwrap();
     }
     let address = address(&engine);
-    let here = here.to_string_lossy().into_owned();
-    for (name, from, builds) in [
-        ("by-folder", here, "new-games"),
-        ("by-submodule", format!("submodule={address}"), "kits/builds"),
-        ("by-address", format!("{address}#{rev}"), "kits/builds"),
-    ] {
+    // Only the game with the address asks cargo to fetch the engine. Start without any earlier checkout.
+    let home = folders::home();
+    let git = home.join("git");
+    if git.try_exists().unwrap() {
+        fs::remove_dir_all(git).unwrap();
+    }
+    let compiles = |name: &str, from: &str, builds| {
         let mut game = Project::empty();
         game.root.clone_from(&place);
         // The repository of this engine is not that of the game.
         game.more.push(("GIT_CEILING_DIRECTORIES", place.to_string_lossy().into_owned()));
         if name != "by-folder" {
-            local(&mut game, &place.join("home"));
+            local(&mut game, home);
         }
         let _ = fs::remove_dir_all(place.join(name));
-        game.good(&["new", name, "--engine", &from]);
+        game.good(&["new", name, "--engine", from]);
         game.root.push(name);
         game.builds = builds;
         game.lock();
@@ -466,5 +460,23 @@ fn a_piece_compiles_however_a_game_has_the_engine() {
         game.write("src/kit/transition.rs", &own);
         says(&game.good(&["add"]), &["left alone, ", "src/kit/transition.rs"]);
         assert_eq!(read(&game, "src/kit/transition.rs"), own);
+    };
+    // The engines differ, but cargo can use the same crates from the registry. Keep each build for the next run.
+    let (module, git) = ("kits/builds/module", "kits/builds/git");
+    let ready = |lane| Path::new(env!("CARGO_TARGET_TMPDIR")).join(lane).is_dir() || folders::copy(lane);
+    let apart = folders::first(|| {
+        compiles("by-folder", &here.to_string_lossy(), "new-games");
+        ready(module) && ready(git)
+    });
+    let submodule = |lane| compiles("by-submodule", &format!("submodule={address}"), lane);
+    let fetched = |lane| compiles("by-address", &format!("{address}#{rev}"), lane);
+    if apart {
+        std::thread::scope(|scope| {
+            scope.spawn(|| submodule(module));
+            fetched(git);
+        });
+    } else {
+        submodule("kits/builds");
+        fetched("kits/builds");
     }
 }
