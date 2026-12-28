@@ -19,14 +19,24 @@ impl<G: Game> Host<G> {
             .session
             .world()
             .ok_or_else(|| Fault::new("there is no world to inspect").fix("return the world from `Game::world`"))?;
-        let (entity, sky) = world.first::<Sky>().ok_or_else(|| {
-            Fault::new("the scene has no sky").fix("add `sky.style = \"naturalistic\"` to an entity in the scene")
-        })?;
-        let name = world.label(entity);
-        let mut out = settings(sky, super::inside(self, world, &name, "sky"));
-        out["entity"] = name.into();
+        let fallback = Sky::default();
+        let scene = world.first::<Sky>();
+        let name = scene.map(|(id, _)| world.label(id));
+        let sky = scene.map_or(&fallback, |(_, sky)| sky);
+        let inside = name.as_ref().is_some_and(|name| super::inside(self, world, name, "sky"));
         // Compose with the camera and preferences of this tick, without touching the controls or menus.
         let mut picture = self.composer.compose(&self.session, &Shot::new(self.size), &[])?;
+        let mut out = settings(sky, inside);
+        out["entity"] = name.into();
+        if picture.lit.is_some()
+            && let Some(drawn) = self.composer.weather.known.as_ref()
+            && drawn != &*sky.resolved()
+        {
+            // Keep the file edits with the scene they apply to. The game might
+            // have replaced that sky altogether.
+            let current = settings(drawn, false);
+            out = json!({"source":"Game::draw", "sky":current["sky"], "style":current["style"], "scene":out});
+        }
         self.tell(std::mem::take(&mut picture.faults));
         if let Some(lit) = &picture.lit {
             let env = &lit.environment;

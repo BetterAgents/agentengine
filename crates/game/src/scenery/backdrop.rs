@@ -12,7 +12,12 @@ use agentengine_world::World;
 
 /// Use the terrain's whole relief, including stamps. In a modelled scene prefer
 /// the top of the widest floor to the middle of the buildings that stand on it.
-fn layout(world: &World, items: &[Item], terrain: impl Iterator<Item = usize>) -> Option<Layout> {
+fn layout(
+    world: &World,
+    items: &[Item],
+    terrain: impl Iterator<Item = usize>,
+    scatter: std::ops::Range<usize>,
+) -> Option<Layout> {
     let still = |item: &Item| item.around().is_finite() && !is_mover(world, item.entity);
     // Use the actual terrain items. A scatter may be on that same entity.
     let mut floor = None;
@@ -34,7 +39,13 @@ fn layout(world: &World, items: &[Item], terrain: impl Iterator<Item = usize>) -
                     }
                     Some(area)
                 };
-                items.iter().filter_map(ground).reduce(Aabb::merge)
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !scatter.contains(i))
+                    .map(|(_, item)| item)
+                    .filter_map(ground)
+                    .reduce(Aabb::merge)
             },
         )?;
     let ground = floor.unwrap_or(area.position.y + area.size.y * 0.25);
@@ -120,7 +131,7 @@ impl Backdrop {
         &mut self,
         now: &Now,
         items: &[Item],
-        terrain: impl Iterator<Item = usize>,
+        scenery: &super::Scenery,
         scene: &mut Scene,
         faults: &mut Vec<Fault>,
     ) {
@@ -128,7 +139,7 @@ impl Backdrop {
             .sky
             .backdrop
             .unwrap_or(false)
-            .then(|| layout(now.world, items, terrain))
+            .then(|| layout(now.world, items, scenery.terrain_items(), scenery.scatter_items()))
             .flatten()
             .map(|layout| (now.sky.backdrop_seed, layout));
         let mut materials = None;

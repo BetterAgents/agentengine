@@ -29,7 +29,12 @@ fn trees_on_the_same_entity_and_distant_props_do_not_move_the_field() {
         Item::new(ground, place, trees, false),
         Item::new(rock, place, prop, false),
     ];
-    let area = layout(&world, &items, [0].into_iter()).unwrap();
+    let area = layout(&world, &items, [0].into_iter(), 1..2).unwrap();
+    // The fallback for a modelled floor must ignore its trees too.
+    world.with(ground, Mesh::plane(60., 80.));
+    let floor = layout(&world, &items[..2], std::iter::empty(), 1..2).unwrap();
+    assert_eq!(floor.scale, area.scale);
+    assert_eq!(floor.center.y, place.origin.y + 6.);
     assert_eq!(area.center, place.origin);
     assert_eq!(area.scale, 50.);
 }

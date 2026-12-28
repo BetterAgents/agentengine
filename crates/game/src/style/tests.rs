@@ -75,7 +75,31 @@ fn the_same_style_keeps_its_grade_through_a_change_of_sky() {
         assert_eq!(mix(&sky, &sky, 0.), sky);
         assert_eq!(mix(&sky, &sky, 1.), sky);
         let half = mix(&sky, &sky, 0.5).styled();
+        let from = Sky { saturation: 0.75, ..sky.clone() };
+        let to = Sky { saturation: 1.25, ..sky.clone() };
+        for by in [0.49, 0.5, 0.51] {
+            assert!((mix(&from, &to, by).styled().saturation - (0.75 + 0.5 * by)).abs() < 1e-6);
+        }
         assert_eq!(half.mood, shown.mood);
         assert_eq!((half.bloom, half.contrast, half.vignette), (shown.bloom, shown.contrast, shown.vignette));
     }
+}
+
+#[test]
+fn a_change_of_weather_keeps_quality_even_when_the_style_supplied_the_mist() {
+    let mut sky = Sky { style: Some(Style::Naturalistic), ..Sky::default() };
+    let air = sky.styled().air.unwrap();
+    let profile = Sky { air: Some(SkyAir { quality: crate::Detail::Low, ..SkyAir::default() }), ..sky.clone() };
+    sky.use_quality_of(&profile);
+    assert_eq!(sky.styled().air, Some(SkyAir { quality: crate::Detail::Low, ..air }));
+    let profile = Sky {
+        reset: Some(vec![SkyField::Air, SkyField::Smoothing, SkyField::ShadowQuality]),
+        style: Some(Style::Naturalistic),
+        ..Sky::default()
+    };
+    sky.use_quality_of(&profile);
+    let shown = sky.styled();
+    assert_eq!((shown.air, shown.smoothing, shown.shadow_quality), (None, None, ShadowQuality::Original));
+    sky.use_quality_of(&profile);
+    assert_eq!(sky.styled(), shown);
 }

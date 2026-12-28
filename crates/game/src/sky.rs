@@ -1,6 +1,6 @@
 //! The light and the background of a scene, from a mood.
 use crate::library::Library;
-use crate::look::{Air, Detail, Mood, ShadowQuality, Sky, SkyAir, Tone};
+use crate::look::{Air, Detail, Mood, ShadowQuality, Sky, SkyAir, SkyField, Tone};
 use crate::places::Places;
 use crate::skies::{Light, Skies, brightness};
 use crate::stage::hidden;
@@ -174,9 +174,21 @@ impl Sky {
         self.ground_light.unwrap_or_else(|| if self.haze.is_some_and(|value| value <= 0.5) { 1. } else { 0. })
     }
 
+    // A resolved value can land back on the ordinary default. Preserve it the
+    // next time the style fills in unwritten fields, including after a save.
+    fn keep_default(&mut self, field: SkyField) {
+        if self.naturalistic() {
+            let reset = self.reset.get_or_insert_with(Vec::new);
+            if !reset.contains(&field) {
+                reset.push(field);
+            }
+        }
+    }
+
     /// Keep a player's drawing settings across a change of weather or time. Mist needs to be enabled
     /// in both skies. Its density, hue and height still come from this sky.
     pub fn use_quality_of(&mut self, profile: &Self) {
+        let air = self.resolved().air;
         let profile = &*profile.resolved();
         self.shadow_distance = profile.shadow_distance;
         self.shadow_error = profile.shadow_error;
@@ -202,10 +214,19 @@ impl Sky {
         self.lamps = profile.lamps;
         self.anisotropy = profile.anisotropy;
         self.weathering = profile.weathering;
-        self.air = self.air.zip(profile.air).map(|(mut air, selected)| {
+        self.air = air.zip(profile.air).map(|(mut air, selected)| {
             air.quality = selected.quality;
             air
         });
+        if self.air.is_none() {
+            self.keep_default(SkyField::Air);
+        }
+        if self.smoothing.is_none() {
+            self.keep_default(SkyField::Smoothing);
+        }
+        if self.shadow_quality == ShadowQuality::Original {
+            self.keep_default(SkyField::ShadowQuality);
+        }
     }
 
     /// Like [Self::between], but let the sun travel through an arc longer than 45 degrees,
@@ -280,7 +301,7 @@ impl Sky {
         let stops = |sky: &Self| if sky.tone.is_some() { 1. } else { 2. };
         let exposure = mix(from.exposure * stops(from), to.exposure * stops(to)) / stops(near);
         let both = from.picture.is_some() && to.picture.is_some() && from.picture != to.picture;
-        Self {
+        let mut sky = Self {
             style: near.style,
             reset: near.reset.clone(),
             picture: if both { from.picture.clone() } else { near.picture.clone() },
@@ -371,7 +392,11 @@ impl Sky {
             motion_blur: near.motion_blur,
             render_height: near.render_height,
             lamps: near.lamps,
+        };
+        if sky.saturation == 1. {
+            sky.keep_default(SkyField::Saturation);
         }
+        sky
     }
 }
 

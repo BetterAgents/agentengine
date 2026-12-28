@@ -626,7 +626,7 @@ impl Stage {
         if water.is_some() {
             self.waters.shore(&now, &mut self.scene, self.scenery.stones(), &mut self.faults);
         }
-        self.backdrop.sync(&now, &self.items, self.scenery.terrain_items(), &mut self.scene, &mut self.faults);
+        self.backdrop.sync(&now, &self.items, &self.scenery, &mut self.scene, &mut self.faults);
     }
 
     /// The boxes around all parts of whatever has [`Fades`].

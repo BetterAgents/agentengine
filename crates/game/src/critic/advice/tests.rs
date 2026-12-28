@@ -15,6 +15,18 @@ impl Game for Pond {
         Ok(Self { world: start.load("main")? })
     }
     fn step(&mut self, _: &mut Step<()>) {}
+    fn draw(&self, frame: &mut crate::Frame) {
+        if self.world.find("override").is_some() {
+            frame.sky.style = Some(crate::Style::Naturalistic);
+        }
+        if self.world.find("turn").is_some()
+            && frame.tick.0 < 2
+            && let Some(eye) = &mut frame.eye
+        {
+            let at = eye.place.origin;
+            *eye = crate::Eye::looking(at, at - Vec3::FORWARD, eye.lens);
+        }
+    }
     fn world(&self) -> Option<&World> {
         Some(&self.world)
     }
@@ -83,6 +95,8 @@ fn a_dry_post_and_a_weak_lamp_get_notes_and_edits_in_their_own_tables() {
         );
     }
     assert!(notes.iter().filter(|f| f.fault != "contact pass").all(|f| f.at.is_some()));
+    let turned = judge(&mut pond(&(POND.to_owned() + "\n[entities.turn]\nat = [0, 0, 0]\n")));
+    assert!(turned.iter().any(|f| f.fault == "weak lamp" && f.tick >= 2), "{turned:#?}");
     let inherited = pond(&POND.replace(r#"sky.mood = "day""#, r#"prefab = "light""#));
     let host = &inherited.host;
     let fix = edit(host, host.session.world().unwrap(), "morning", "sky", "occlusion", "0.75");
@@ -144,4 +158,26 @@ fn a_style_explains_itself_without_changing_the_state() {
     let reset = pond(&POND.replace("sky.mood", &format!("{overrides}\nsky.style = \"naturalistic\"\nsky.mood")));
     let lit = reset.game().world.first::<Sky>().unwrap().1.styled();
     assert_eq!((lit.occlusion, lit.tone, lit.water_contact), (0., None, Some(false)));
+}
+
+#[test]
+fn appearance_follows_a_lone_camera_and_a_sky_supplied_by_the_game() {
+    let bare =
+        POND.replace("[entities.morning]\nsky.mood = \"day\"", "").replace("camera = {}", "camera.autofocus = true");
+    let lens = pond(&bare).host.appearance_verb(&json!({})).unwrap();
+    assert!(lens["entity"].is_null());
+    assert_eq!(lens["view"]["autofocus"], true);
+    let mut game = pond(&(POND.to_owned() + "\n[entities.override]\nat = [0, 0, 0]\n"));
+    let info = game.host.appearance_verb(&json!({})).unwrap();
+    assert_eq!(info["source"], "Game::draw");
+    assert_eq!(info["style"], "naturalistic");
+    assert_eq!(info["sky"]["water_contact"], true);
+    assert_eq!(info["scene"]["entity"], "morning");
+    assert!(info["scene"]["style"].is_null());
+    let report = game
+        .critic_of(&[Part::Look], |p| {
+            p.step(2);
+        })
+        .unwrap();
+    assert!(!report.flaws.iter().any(|f| f.fault == "dry edge"));
 }

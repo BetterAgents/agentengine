@@ -15,6 +15,7 @@ pub(super) struct Advice {
     sky: bool,
     water: bool,
     lamps: bool,
+    try_lamps: bool,
 }
 
 impl Advice {
@@ -29,6 +30,23 @@ impl Advice {
         let Some(world) = host.session.world() else { return };
         let tick = host.session.tick.0;
         let sky = world.first::<Sky>();
+        let drawn = host.composer.weather.known.as_ref();
+        let stage = &host.composer.stage;
+        // Spend the single small lighting pass on a view of a lamp's reach.
+        // Turning away at the beginning of a walk must not lose the later view.
+        self.try_lamps = !self.lamps
+            && picture.eye.is_some_and(|eye| {
+                stage.lamps().filter(|(entity, lamp)| eligible(world, *entity, lamp, drawn)).take(32).any(
+                    |(entity, lamp)| {
+                        let at = host.session.places.global(world, entity, 1.).origin;
+                        let reach = f64::from(lamp.range) * 0.6;
+                        eye.local(at).z < 0.
+                            && stage.items.iter().zip(seen).any(|(item, shown)| {
+                                shown.visible >= 12 && item.entity != entity && item.around().grow(reach).has_point(at)
+                            })
+                    },
+                )
+            });
         if !self.sky
             && let Some((entity, sky)) = sky
         {
@@ -36,6 +54,7 @@ impl Advice {
             let name = world.label(entity);
             // A player can turn both kinds of shading off. Check the pass the picture actually took.
             if picture.lit.as_ref().is_some_and(|lit| lit.contact[1] > 0.)
+                && drawn.is_none_or(|shown| shown == &*sky.resolved())
                 && !sky.reset.as_deref().unwrap_or_default().contains(&SkyField::Occlusion)
                 && let Edit { written: false, fix } = edit(host, world, &name, "sky", "occlusion", "0.75")
             {
@@ -48,7 +67,7 @@ impl Advice {
                 );
             }
         }
-        if self.water || sky.is_some_and(|(_, sky)| sky.water_contact.is_some() || sky.naturalistic()) {
+        if self.water || drawn.is_some_and(|sky| sky.water_contact.is_some()) {
             return;
         }
         for (pool, water) in world.all::<Water>() {
@@ -104,11 +123,7 @@ impl Advice {
 
     /// One small lighting pass for all eligible lamps. No extra draw for a game without them.
     pub(super) fn lamps<G: Game>(&mut self, host: &mut Host<G>, flaws: &mut Flaws) {
-        if self.lamps {
-            return;
-        }
-        let Some(world) = host.session.world() else { return };
-        if !host.composer.stage.lamps().any(|(entity, lamp)| eligible(world, entity, lamp)) {
+        if !self.try_lamps {
             return;
         }
         self.lamps = true;
@@ -121,7 +136,8 @@ impl Advice {
         let values = &measured.values;
         let channels = world.first::<crate::LightChannels>().is_some();
         let mask = |entity| crate::stage::lamp_mask(world, entity, channels).unwrap_or(u32::MAX);
-        let lamps = host.composer.stage.lamps().filter(|(entity, lamp)| eligible(world, *entity, lamp));
+        let drawn = host.composer.weather.known.as_ref();
+        let lamps = host.composer.stage.lamps().filter(|(entity, lamp)| eligible(world, *entity, lamp, drawn));
         for (entity, lamp) in lamps.take(32) {
             let place = host.session.places.global(world, entity, shot.weight).orthonormalized();
             let forward = place.basis * Vec3::FORWARD;
@@ -185,11 +201,11 @@ impl Advice {
     }
 }
 
-fn eligible(world: &World, entity: Entity, lamp: &Light) -> bool {
+fn eligible(world: &World, entity: Entity, lamp: &Light, drawn: Option<&Sky>) -> bool {
     lamp.energy > 0.
         && lamp.range > 0.
         && !crate::scenery::is_mover(world, entity)
-        && lamp.automatic.or_else(|| world.first::<Sky>().and_then(|(_, sky)| sky.auto_lamps)) != Some(false)
+        && lamp.automatic.or_else(|| drawn.and_then(|sky| sky.auto_lamps)) != Some(false)
 }
 
 struct Edit {
