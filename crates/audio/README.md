@@ -44,6 +44,8 @@ listener transforms. The simulation has no audio dependency.
   services `Cpal`. Call it every presentation frame even with a live stream.
   CPAL uses the default device rate, retries after loss and advances silently
   without a device. Tests select silence without probing the hardware.
+  On Linux CPAL uses ALSA. For PipeWire install its ALSA plugin, `pipewire-alsa`
+  on Ubuntu. See [Linux.md](../../docs/Linux.md) for the build packages.
 - The callback receives preallocated voices over a wait-free SPSC queue.
   Every accepted play reserves a return slot for deferred destruction.
   Call `Controller::collect` periodically if sending no commands. Filter

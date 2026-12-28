@@ -78,9 +78,8 @@ picture: a click becomes a command, and only the command changes the state.
 - Trigonometry comes from `core::math::real`. Collections have a fixed order.
   The same commands from the same state give the same bits as the order written in the step, on any number of
   threads. So a step uses threads only through `core::jobs` and the feature `threads` of the physics. For the physics
-  [`threads.rs`](../crates/physics/tests/threads.rs) proves it when run with the feature, so far on a Mac. On Windows
-  it is not proven until somebody follows [Windows.md](Windows.md) and runs that test there too: the steps on that
-  page do not turn the feature on.
+  [`threads.rs`](../crates/physics/tests/threads.rs) proves it with the feature on macOS and [Linux](Linux.md)
+  on ARM64. On Windows run that test with `--features threads` as well as the steps in [Windows.md](Windows.md).
 
 ## Files
 
