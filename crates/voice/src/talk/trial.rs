@@ -1,5 +1,5 @@
-//! Optional checks with two independent speech WAVs. Use clips with at least
-//! two seconds of speech each. Thresholds are for the original trial pair.
+//! Synthetic room test and optional checks with two independent speech WAVs.
+//! Use clips with at least two seconds of speech each for the optional checks.
 use super::tests::{Wire, encode, file};
 use super::*;
 use crate::{File, Mic};
@@ -27,6 +27,14 @@ fn recording(var: &str) -> Vec<f32> {
 
 fn db(samples: &[f32]) -> f32 {
     10. * (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32 + 1e-12).log10()
+}
+
+// Include the cold start, then check that the cancellation is still
+// effective at the end of the first second.
+fn convergence(mic: &[f32], out: &[f32]) -> (f32, f32) {
+    let first = db(&mic[..SECOND]) - db(&out[..SECOND]);
+    let end = (4 * SECOND / 5)..SECOND;
+    (first, db(&mic[end.clone()]) - db(&out[end]))
 }
 
 fn lag(original: &[f32], result: &[f32]) -> usize {
@@ -132,6 +140,26 @@ fn process(mic: &[f32], reference: Option<&[f32]>, speech_start: usize) -> (Vec<
     (out, false_opens, true_opens)
 }
 
+#[test]
+fn talk_converges_during_the_first_second_of_far_speech() {
+    let far = super::tests::syllables(1);
+    let mut random = Random(3);
+    let response = room(&far, &mut random);
+    for ms in [60, 180] {
+        let mic = (0..SECOND)
+            .map(|i| {
+                let echo = i.checked_sub(ms * 48).map_or(0., |j| response[j]);
+                (echo + (random.next() - 0.5) * 0.004).clamp(-1., 1.)
+            })
+            .collect::<Vec<_>>();
+        let (out, wrong, _) = process(&mic, Some(&far), SECOND);
+        let (first, converged) = convergence(&mic, &out);
+        println!("synthetic room, {ms} ms delay, first second reduction {first:.1} dB, last 200 ms {converged:.1} dB");
+        assert_eq!(wrong, 0);
+        assert!(first >= 43. && converged >= 55., "{ms} ms, first second {first:.1} dB, last 200 ms {converged:.1} dB");
+    }
+}
+
 fn baseline(near: &[f32]) -> f32 {
     let mut enc = OpusEncoder::new(RATE as i32, 1, Application::Voip).unwrap();
     enc.bitrate_bps = 24000;
@@ -226,6 +254,11 @@ fn talk_trial() {
     assert!(spoken > quiet.len() / BLOCK / 3 && db(&boost) > db(&quiet) + 6.);
 
     let far = far.iter().copied().cycle().take(END + SECOND).map(|v| v * 0.8).collect::<Vec<_>>();
+    // With headphones the render tap contains strong playback but the mic
+    // has none of it. Quiet near speech must still get through.
+    let (boost, _, spoken) = process(&quiet, Some(&far), 0);
+    println!("quiet speech with playback {:.1} dB -> {:.1} dB, {spoken} active blocks", db(&quiet), db(&boost));
+    assert!(spoken > quiet.len() / BLOCK / 4 && db(&boost) > db(&quiet) + 3.);
     let silent = vec![0.; near.len()];
     for (name, reference) in [("headphones", &far[..]), ("silent reference", &silent[..])] {
         let (out, _, spoken) = process(&near, Some(reference), 0);
@@ -261,6 +294,8 @@ fn talk_trial() {
         let speech = &out[START..];
         let score = distance(&near, &speech[lag(&near, speech)..]);
         let reduction = level - db(&out[6 * SECOND..START]);
+        let (first, converged) = convergence(&input, &out);
+        println!("{ms} ms {ppm} ppm, first second reduction {first:.1} dB, last 200 ms {converged:.1} dB");
         let mut talk = Talker::new(Box::new(file(&input)), None, How { open: true }).unwrap();
         let wire = Wire { loss: 0.10, ..Wire::default() };
         for (i, reference) in far[..END].chunks_exact(BLOCK).enumerate() {
@@ -282,7 +317,8 @@ fn talk_trial() {
         );
         assert_eq!((wrong, echoes), (0, 0));
         assert!(spoken > near.len() / BLOCK / 3 && !packets.is_empty());
-        assert!(reduction >= 43. && score < 11.);
+        assert!(first >= 55. && converged >= 55., "first second {first:.1} dB, last 200 ms {converged:.1} dB");
+        assert!(reduction >= 55. && score < 11.);
     }
 }
 

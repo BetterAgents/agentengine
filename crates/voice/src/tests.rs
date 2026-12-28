@@ -93,6 +93,11 @@ fn devices() -> (Arc<Wire>, Receiver<Instant>, Box<dyn Ear>, Receiver<(u8, Vec<f
     (Arc::new(Wire { ticks: Some(clock), ..Wire::default() }), ticks, Box::new(Output(output)), samples)
 }
 
+pub(super) fn manual(ear: Box<dyn Ear>) -> Voice {
+    let input = Input { mic: None, tap: None, how: How::default() };
+    Voice { controls: Arc::new(Mutex::new(Controls::new(input, ear))), worker: None }
+}
+
 #[test]
 fn starting_needs_no_device() -> Result {
     assert_eq!(FRAME * 50, RATE as usize);
@@ -202,18 +207,11 @@ fn mute_and_leave_stay_silent_as_packets_keep_arriving() -> Result {
 #[test]
 fn a_control_change_during_codec_work_discards_the_old_output_in_both_directions() {
     let (wire, _, ear, samples) = devices();
-    let controls = Arc::new(Mutex::new(Controls {
-        input: None,
-        held: true,
-        volume: [1.; 8],
-        clear: 0,
-        stop: false,
-        state: State::default(),
-        ear,
-    }));
     // Hold the worker between taking the commands and handing off its results.
-    let voice = Voice { controls: controls.clone(), worker: None };
-    let mut ports = Ports { controls: &controls, line: wire.as_ref() };
+    let voice = manual(ear);
+    voice.controls.lock().unwrap().input = None;
+    voice.talk(true);
+    let mut ports = Ports { controls: &voice.controls, line: wire.as_ref() };
     voice.set(1, 0.);
     voice.set(1, 1.);
     ports.push(1, &[0.75]);
@@ -241,4 +239,188 @@ fn rapid_start_and_drop_joins_each_worker_without_arming_capture() -> Result {
         assert_eq!(Arc::strong_count(&wire), 1);
     }
     Ok(())
+}
+
+#[test]
+fn disabling_input_while_the_listener_is_busy_cancels_the_first_read() {
+    struct Paused {
+        entered: Sender<()>,
+        resume: Mutex<Option<Receiver<()>>>,
+    }
+    impl Line for Paused {
+        fn send(&self, _: &Packet) -> bool {
+            false
+        }
+        fn loss(&self) -> f32 {
+            0.
+        }
+        fn next(&self) -> Option<Packet> {
+            if let Some(ready) = self.resume.lock().unwrap().take() {
+                self.entered.send(()).unwrap();
+                ready.recv_timeout(TIMEOUT).unwrap();
+            }
+            None
+        }
+    }
+
+    let (_, _, ear, _) = devices();
+    let (mic, read, gone) = source(false);
+    let mut voice = manual(ear);
+    voice.input(Some(mic), None, How::default());
+    voice.talk(true);
+    let controls = voice.controls.clone();
+    let (entered, paused) = mpsc::channel();
+    let (resume, ready) = mpsc::channel();
+    let line = Paused { entered, resume: Mutex::new(Some(ready)) };
+    voice.worker = Some(thread::spawn(move || run(&controls, &line)));
+    paused.recv_timeout(TIMEOUT).unwrap();
+    voice.input(None, None, How::default());
+    resume.send(()).unwrap();
+    gone.recv_timeout(TIMEOUT).unwrap();
+    assert!(read.try_recv().is_err());
+}
+
+#[test]
+fn a_release_deadline_expires_even_when_the_worker_has_not_stepped() {
+    let (wire, _, ear, _) = devices();
+    let voice = manual(ear);
+    let (mic, read, _) = source(false);
+    voice.input(Some(mic), None, How::default());
+    let ports = Ports { controls: &voice.controls, line: wire.as_ref() };
+    let mut sender = CaptureWorker::default();
+    voice.talk(true);
+    sender.step(&ports, 0);
+    read.try_recv().unwrap();
+    let released = Instant::now() - TAIL;
+    {
+        let mut controls = voice.controls.lock().unwrap();
+        controls.talk(false, released);
+        controls.talk(false, released + STEP);
+        assert!(controls.authorized(released + TAIL - STEP));
+        assert!(!controls.authorized(released + TAIL));
+    }
+    assert!(!ports.send(&packets(1, false)[0]));
+    sender.step(&ports, 0);
+    assert!(read.try_recv().is_err());
+    assert_eq!(sender.talker.as_ref().unwrap().state().level, 0.);
+    assert_eq!(wire.sent.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_press_after_a_missed_release_discards_the_old_input_first() {
+    struct Logged(Sender<&'static str>);
+    impl Mic for Logged {
+        fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
+            self.0.send("read").unwrap();
+            mono.fill(0.2);
+            Ok(mono.len())
+        }
+        fn close(&mut self) {
+            let _ = self.0.send("close");
+        }
+    }
+    let (wire, _, ear, _) = devices();
+    let voice = manual(ear);
+    let (events, log) = mpsc::channel();
+    voice.input(Some(Box::new(Logged(events))), None, How::default());
+    let ports = Ports { controls: &voice.controls, line: wire.as_ref() };
+    let mut sender = CaptureWorker::default();
+    voice.talk(true);
+    sender.step(&ports, 0);
+    voice.controls.lock().unwrap().talk(false, Instant::now() - TAIL);
+    voice.talk(true);
+    sender.step(&ports, 24);
+    assert_eq!(log.try_iter().collect::<Vec<_>>(), ["read", "close", "read"]);
+}
+
+#[test]
+fn packet_time_survives_replacement_silence_and_missed_deadlines() {
+    struct Log(Mutex<Vec<Packet>>);
+    impl Line for Log {
+        fn send(&self, packet: &Packet) -> bool {
+            self.0.lock().unwrap().push(packet.clone());
+            true
+        }
+        fn next(&self) -> Option<Packet> {
+            None
+        }
+        fn loss(&self) -> f32 {
+            0.
+        }
+    }
+    let (wire, _, ear, _) = devices();
+    let voice = manual(ear);
+    let log = Log(Mutex::default());
+    let ports = Ports { controls: &voice.controls, line: &log };
+    let mut sender = CaptureWorker::default();
+    let change = |hz| {
+        voice.input(Some(Box::new(Tone::new(hz, 0.25).unwrap())), None, How::default());
+        voice.talk(true);
+    };
+    change(440.);
+    for _ in 0..200 {
+        sender.step(&ports, 0);
+    }
+    change(520.);
+    sender.step(&ports, 0);
+    sender.step(&ports, 0);
+    sender.step(&ports, 8);
+    sender.step(&ports, 0);
+    voice.input(None, None, How::default());
+    sender.step(&ports, 3);
+    change(700.);
+    sender.step(&ports, 0);
+    sender.step(&ports, 0);
+    let packets = log.0.into_inner().unwrap();
+    assert_eq!(packets.len(), 103);
+    assert_eq!(packets[99..].iter().map(|p| p.number).collect::<Vec<_>>(), [99, 100, 105, 108]);
+    // The receiver must accept the very first new packet, including after
+    // more than 64 packets of history from the previous microphone.
+    let mut listener = Listener::new();
+    let mut ear = Output(mpsc::channel().0);
+    for p in &packets[..101] {
+        wire.offer(p.clone());
+        listener.step(wire.as_ref(), &mut ear);
+        listener.step(wire.as_ref(), &mut ear);
+    }
+    assert_eq!(listener.state()[0].received, 101);
+    let start = Instant::now();
+    let mut next = start;
+    assert_eq!(due(&mut next, start), 1);
+    assert_eq!(due(&mut next, start + Duration::from_millis(87)), 8);
+    assert_eq!(next, start + Duration::from_millis(90));
+    assert_eq!(due(&mut next, start + Duration::from_millis(89)), 0);
+}
+
+#[test]
+fn a_quick_mute_flushes_both_adapters_without_marking_a_slot_as_reused() {
+    let (wire, _, ear, _) = devices();
+    let voice = manual(ear);
+    voice.set(2, 0.);
+    voice.set(2, 0.75);
+    voice.reset(3);
+    voice.set(3, 1.);
+    let mut listener = Listener::new();
+    {
+        let controls = voice.controls.lock().unwrap();
+        assert_eq!(controls.clear, 0b1100);
+        assert_eq!(controls.reset, 0b1000);
+        apply_volume(&mut listener, controls.volume, controls.clear, controls.reset);
+    }
+    let mut p = packets(1, false).pop().unwrap();
+    for slot in [2, 3] {
+        p.speaker = slot;
+        wire.offer(p.clone());
+    }
+    let mut ear = Output(mpsc::channel().0);
+    listener.step(wire.as_ref(), &mut ear);
+    for slot in [2, 3] {
+        assert_eq!(listener.state()[slot].received, 0);
+        p.speaker = slot as u8;
+        wire.offer(p.clone());
+    }
+    listener.step(wire.as_ref(), &mut ear);
+    for slot in [2, 3] {
+        assert_eq!(listener.state()[slot].received, 1);
+    }
 }

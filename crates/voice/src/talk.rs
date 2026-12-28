@@ -1,12 +1,30 @@
 use crate::{
-    FRAME, How, Line, Mic, Packet, RATE,
+    Controls, FRAME, How, Line, Mic, Packet, Ports, RATE, STEP,
     clean::{BLOCK, Block, Clean, Reference, level},
 };
 use agentengine_audio::Tap;
 use agentengine_core::{Fault, Result};
 use opus_pure::{Application, OpusEncoder};
+use std::{sync::MutexGuard, time::Instant};
 
-const TAIL: u8 = 20; // 200 ms in capture steps.
+const TAIL: u8 = (crate::TAIL.as_millis() / STEP.as_millis()) as u8;
+
+// The timeline belongs to the room, including steps with no microphone.
+// A standalone Talker drives an identical clock from its caller's steps.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PacketClock {
+    steps: u32,
+    ended_early: bool,
+}
+
+impl PacketClock {
+    pub fn skip(&mut self, steps: u32) {
+        self.steps = self.steps.wrapping_add(steps);
+        if steps != 0 {
+            self.ended_early = false;
+        }
+    }
+}
 
 /// Local microphone diagnostics. Never sent to the line.
 #[derive(Clone, Debug, Default)]
@@ -38,9 +56,8 @@ pub struct Talker {
     tail: u8,
     retry: u8,
     zeros: usize,
-    steps: u32,
+    clock: PacketClock,
     frame: [f32; FRAME],
-    ended_early: bool,
 }
 
 impl Talker {
@@ -59,9 +76,8 @@ impl Talker {
             tail: 0,
             retry: 0,
             zeros: 0,
-            steps: 0,
+            clock: PacketClock::default(),
             frame: [0.; FRAME],
-            ended_early: false,
         })
     }
 
@@ -70,7 +86,7 @@ impl Talker {
     /// Keep stepping through silence, line drops and device failures.
     pub fn step(&mut self, held: bool, line: &dyn Line) -> Result<()> {
         // Keep the render tap current even when the microphone is off.
-        let reference = self.reference.as_mut().map(Reference::read).transpose();
+        let reference = self.render(false);
         self.advance(held, line, reference)
     }
 
@@ -79,24 +95,69 @@ impl Talker {
         &self.state
     }
 
+    fn render(&mut self, skipped: bool) -> Result<Option<Block>> {
+        let recent = self.clean.is_none() || skipped;
+        self.reference.as_mut().map(|tap| tap.read(recent)).transpose()
+    }
+
     fn advance(&mut self, held: bool, line: &dyn Line, reference: Result<Option<Block>>) -> Result<()> {
-        let tick = self.steps;
-        self.steps = self.steps.wrapping_add(1);
+        let mut clock = self.clock;
+        let result = self.drive(&mut clock, held, line, reference, None);
+        self.clock = clock;
+        result
+    }
+
+    pub(super) fn live(&mut self, clock: &mut PacketClock, ports: &Ports<'_>, missed: u32) -> Result<()> {
+        if missed != 0 {
+            // Never join halves separated by a worker stall.
+            self.frame.fill(0.);
+            self.encoder = None;
+            let skipped = missed.min(u8::MAX.into()) as u8;
+            self.retry = self.retry.saturating_sub(skipped);
+            if self.automatic {
+                self.tail = self.tail.saturating_sub(skipped);
+            }
+        }
+        let reference = self.render(missed != 0);
+        let controls = ports.controls.lock().unwrap();
+        let now = Instant::now();
+        if !controls.authorized(now) {
+            drop(controls);
+            clock.skip(1);
+            self.retry = self.retry.saturating_sub(1);
+            self.close();
+            return Ok(());
+        }
+        if let Some(end) = controls.until {
+            let remaining = (end - now).as_nanos().div_ceil(STEP.as_nanos());
+            self.tail = self.tail.min(remaining as u8);
+        }
+        self.drive(clock, controls.held, ports, reference, Some(controls))
+    }
+
+    fn drive(
+        &mut self,
+        clock: &mut PacketClock,
+        held: bool,
+        line: &dyn Line,
+        reference: Result<Option<Block>>,
+        permission: Option<MutexGuard<'_, Controls>>,
+    ) -> Result<()> {
         self.armed |= self.automatic && held;
-        let sent = std::mem::take(&mut self.ended_early);
         if self.retry != 0 {
+            clock.skip(1);
             self.retry -= 1;
             return Ok(());
         }
         if !self.armed && !held && self.tail == 0 {
+            drop(permission);
+            clock.skip(1);
             self.close();
             return Ok(());
         }
-        if tick.is_multiple_of(2) {
-            self.frame.fill(0.);
-        }
 
-        let result = reference.and_then(|block| self.capture(held, line, block.as_ref(), tick, sent));
+        let result = reference.and_then(|block| self.capture(held, line, block.as_ref(), clock, permission));
+        clock.steps = clock.steps.wrapping_add(1);
         if result.is_err() {
             // Drop the whole partial frame and all processor history. Never
             // keep trying a disconnected device on every worker step.
@@ -106,10 +167,25 @@ impl Talker {
         result
     }
 
-    fn capture(&mut self, held: bool, line: &dyn Line, reference: Option<&Block>, tick: u32, sent: bool) -> Result<()> {
-        let clean = self.clean.get_or_insert_with(|| Clean::new(reference.is_some()));
+    fn capture(
+        &mut self,
+        held: bool,
+        line: &dyn Line,
+        reference: Option<&Block>,
+        clock: &mut PacketClock,
+        permission: Option<MutexGuard<'_, Controls>>,
+    ) -> Result<()> {
         let mut raw = [0.; BLOCK];
+        // Serialize the nonblocking read with input changes. Release the
+        // lock before processing. Ports rechecks permission at handoff.
         let read = self.mic.read(&mut raw);
+        drop(permission);
+        let tick = clock.steps;
+        let sent = std::mem::take(&mut clock.ended_early);
+        if tick.is_multiple_of(2) {
+            self.frame.fill(0.);
+        }
+        let clean = self.clean.get_or_insert_with(|| Clean::new(reference.is_some()));
         if self.state.device != self.mic.device() {
             self.mic.device().clone_into(&mut self.state.device);
         }
@@ -145,7 +221,7 @@ impl Talker {
         // already sent with zero padding when the previous tail expired.
         if (second || closing) && !sent {
             let encoded = self.send((tick / 2) as u16, closing, line)?;
-            self.ended_early = encoded && !second;
+            clock.ended_early = encoded && !second;
         }
         if closing && !self.automatic {
             self.close();
@@ -185,7 +261,7 @@ impl Talker {
         Ok(true)
     }
 
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         if self.clean.is_some() {
             self.mic.close();
             self.clean = None;

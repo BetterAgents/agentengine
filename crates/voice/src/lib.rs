@@ -23,6 +23,9 @@ pub const RATE: u32 = 48_000;
 /// One packet carries 20 ms of speech.
 pub const FRAME: usize = 960;
 
+const STEP: Duration = Duration::from_millis(10);
+const TAIL: Duration = Duration::from_millis(200);
+
 fn gain(volume: f32) -> f32 {
     if volume.is_finite() { volume.clamp(0., 2.) } else { 0. }
 }
@@ -122,14 +125,51 @@ struct Input {
 struct Controls {
     input: Option<Input>,
     held: bool,
+    open: bool,
+    until: Option<Instant>,
+    discard: bool,
     volume: [f32; 8],
     clear: u8,
+    reset: u8,
     stop: bool,
     state: State,
     ear: Box<dyn Ear>,
 }
 
 impl Controls {
+    fn new(input: Input, ear: Box<dyn Ear>) -> Self {
+        Self {
+            open: input.how.open,
+            input: Some(input),
+            held: false,
+            until: None,
+            discard: false,
+            volume: [1.; 8],
+            clear: 0,
+            reset: 0,
+            stop: false,
+            state: State::default(),
+            ear,
+        }
+    }
+
+    fn talk(&mut self, on: bool, now: Instant) {
+        if on {
+            // A stall may hide the entire interval between a release and
+            // another press. Discard audio recorded during the closed gate.
+            self.discard |= self.until.is_some_and(|end| now >= end);
+            self.until = None;
+            self.held = true;
+        } else if self.held && !self.open {
+            self.held = false;
+            self.until = Some(now + TAIL);
+        }
+    }
+
+    fn authorized(&self, now: Instant) -> bool {
+        !self.stop && self.input.is_none() && !self.discard && (self.held || self.until.is_some_and(|end| now < end))
+    }
+
     fn clear(&mut self, speaker: u8) {
         self.clear |= 1 << speaker;
         self.state.speakers[usize::from(speaker)] = Speaker::default();
@@ -154,15 +194,7 @@ impl Voice {
         tap: Option<Tap>,
         how: How,
     ) -> Result<Self> {
-        let controls = Arc::new(Mutex::new(Controls {
-            input: Some(Input { mic, tap, how }),
-            held: false,
-            volume: [1.; 8],
-            clear: 0,
-            stop: false,
-            state: State::default(),
-            ear,
-        }));
+        let controls = Arc::new(Mutex::new(Controls::new(Input { mic, tap, how }, ear)));
         let shared = controls.clone();
         let worker = thread::Builder::new().name("voice".into()).spawn(move || run(&shared, line.as_ref())).map_err(
             |error| {
@@ -175,7 +207,8 @@ impl Voice {
 
     /// Whether the talk key is held. The first press also arms open-mic mode.
     pub fn talk(&self, on: bool) {
-        self.controls.lock().unwrap().held = on;
+        let now = Instant::now();
+        self.controls.lock().unwrap().talk(on, now);
     }
 
     /// Replace or disable capture, discarding its gate and pending speech
@@ -183,6 +216,9 @@ impl Voice {
     pub fn input(&self, mic: Option<Box<dyn Mic>>, tap: Option<Tap>, how: How) {
         let mut controls = self.controls.lock().unwrap();
         controls.held = false;
+        controls.open = how.open;
+        controls.until = None;
+        controls.discard = false;
         controls.state.level = 0.;
         controls.state.capture = Capture::default();
         controls.state.fault = None;
@@ -207,6 +243,7 @@ impl Voice {
         if speaker < 8 {
             let mut controls = self.controls.lock().unwrap();
             controls.volume[usize::from(speaker)] = 0.;
+            controls.reset |= 1 << speaker;
             controls.clear(speaker);
         }
     }
@@ -237,7 +274,7 @@ struct Ports<'a> {
 impl Line for Ports<'_> {
     fn send(&self, packet: &Packet) -> bool {
         let controls = self.controls.lock().unwrap();
-        !controls.stop && controls.input.is_none() && self.line.send(packet)
+        controls.authorized(Instant::now()) && self.line.send(packet)
     }
     fn next(&self) -> Option<Packet> {
         self.line.next()
@@ -262,13 +299,74 @@ impl Ear for Ports<'_> {
     }
 }
 
+#[derive(Default)]
+struct CaptureWorker {
+    clock: talk::PacketClock,
+    talker: Option<Talker>,
+    fault: Option<Fault>,
+}
+
+impl CaptureWorker {
+    fn step(&mut self, ports: &Ports<'_>, missed: u32) {
+        // Decoding can take time. Consume the latest input command only now.
+        let (input, discard) = {
+            let mut controls = ports.controls.lock().unwrap();
+            (controls.input.take(), std::mem::take(&mut controls.discard))
+        };
+        if let Some(input) = input {
+            self.talker = None;
+            self.fault = None;
+            if let Some(mic) = input.mic {
+                // Construction leaves the device closed. The render tap
+                // must nevertheless be consumed before the first press.
+                match Talker::new(mic, input.tap, input.how) {
+                    Ok(sender) => self.talker = Some(sender),
+                    Err(problem) => self.fault = Some(problem),
+                }
+            }
+        }
+        self.clock.skip(missed);
+        if let Some(sender) = &mut self.talker {
+            if discard {
+                sender.close();
+            }
+            if let Err(problem) = sender.live(&mut self.clock, ports, missed) {
+                // The sender owns device backoff. Never rebuild it on every tick.
+                self.fault = Some(problem);
+            }
+        } else {
+            self.clock.skip(1);
+        }
+    }
+}
+
+fn apply_volume(listener: &mut Listener, volume: [f32; 8], clear: u8, reset: u8) {
+    for (index, gain) in volume.into_iter().enumerate() {
+        let slot = index as u8;
+        if reset & (1 << index) != 0 {
+            listener.reset(slot);
+        } else if clear & (1 << index) != 0 {
+            // Preserve the sequence watermark even if a mute and unmute
+            // arrived together. Only reset means a different occupant.
+            listener.set(slot, 0.);
+        }
+        listener.set(slot, gain);
+    }
+}
+
+// Count every elapsed deadline exactly once, keeping the original cadence.
+fn due(next: &mut Instant, now: Instant) -> u32 {
+    let Some(elapsed) = now.checked_duration_since(*next) else { return 0 };
+    let ticks = elapsed.as_nanos() / STEP.as_nanos();
+    let remainder = elapsed.as_nanos() % STEP.as_nanos();
+    *next = now + STEP - Duration::from_nanos(remainder as u64);
+    (ticks + 1).min(u32::MAX.into()) as u32
+}
+
 fn run(shared: &Mutex<Controls>, line: &dyn Line) {
-    const STEP: Duration = Duration::from_millis(10);
     let mut ports = Ports { controls: shared, line };
     let mut listener = Listener::new();
-    let mut source = None;
-    let mut talker = None;
-    let mut fault = None;
+    let mut sender = CaptureWorker::default();
     let mut next = Instant::now();
     loop {
         let mut controls = shared.lock().unwrap();
@@ -283,49 +381,25 @@ fn run(shared: &Mutex<Controls>, line: &dyn Line) {
         }
         // Keep intervals independent of processing cost. After a stall skip
         // missed deadlines instead of running a burst of capture calls.
-        let missed = (now - next).as_millis() / STEP.as_millis();
-        if missed > 0 {
-            listener.skip(missed as i64);
-            next = now;
-        }
-        next += STEP;
+        let missed = due(&mut next, now) - 1;
+        listener.skip(i64::from(missed));
         let clear = std::mem::take(&mut controls.clear);
+        let reset = std::mem::take(&mut controls.reset);
         let volume = controls.volume;
-        let held = controls.held;
-        let input = controls.input.take();
         drop(controls);
 
-        for (index, gain) in volume.into_iter().enumerate() {
-            if clear & (1 << index) != 0 {
-                listener.reset(index as u8);
-            }
-            listener.set(index as u8, gain);
-        }
+        apply_volume(&mut listener, volume, clear, reset);
         listener.step(line, &mut ports);
-        if let Some(input) = input {
-            talker = None;
-            fault = None;
-            source = input.mic.map(|mic| (mic, input.tap, input.how));
-        }
-        if held && let Some((mic, tap, how)) = source.take() {
-            match Talker::new(mic, tap, how) {
-                Ok(sender) => talker = Some(sender),
-                Err(problem) => fault = Some(problem),
-            }
-        }
-        if let Some(sender) = &mut talker
-            && let Err(problem) = sender.step(held, &ports)
-        {
-            // The sender owns device backoff. Never rebuild it on every tick.
-            fault = Some(problem);
-        }
+        let late = due(&mut next, Instant::now());
+        listener.skip(i64::from(late));
+        sender.step(&ports, missed.wrapping_add(late));
         let mut controls = shared.lock().unwrap();
         if controls.input.is_none() {
-            if let Some(sender) = &talker {
-                controls.state.capture.clone_from(sender.state());
+            if let Some(talker) = &sender.talker {
+                controls.state.capture.clone_from(talker.state());
                 controls.state.level = controls.state.capture.level;
             }
-            controls.state.fault = fault.as_ref().or_else(|| listener.fault()).cloned();
+            controls.state.fault = sender.fault.as_ref().or_else(|| listener.fault()).cloned();
         }
         for (index, &report) in listener.state().iter().enumerate() {
             if controls.clear & (1 << index) == 0 {

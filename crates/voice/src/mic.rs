@@ -10,7 +10,7 @@ use std::{
     f32::consts::TAU,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
@@ -266,7 +266,11 @@ impl Cpal {
         Ok(list.iter().map(|d| d.label(&list).to_owned()).collect())
     }
 
-    fn read_with(&mut self, mono: &mut [f32], open: impl FnOnce(Option<&str>) -> Result<Opening>) -> Result<usize> {
+    fn read_with(
+        &mut self,
+        mono: &mut [f32],
+        open: impl FnOnce(Option<&str>) -> Result<Option<Opening>>,
+    ) -> Result<usize> {
         if mono.is_empty() {
             return Ok(0);
         }
@@ -274,9 +278,12 @@ impl Cpal {
             DeviceState::Denied => return Ok(0),
             DeviceState::Retry(next) if Instant::now() < next => return Ok(0),
             DeviceState::Off | DeviceState::Retry(_) => {
-                let pending = open(self.selected.as_deref()).inspect_err(|_| {
+                let Some(pending) = open(self.selected.as_deref()).inspect_err(|_| {
                     self.state = DeviceState::Retry(Instant::now() + Duration::from_secs(1));
-                })?;
+                })?
+                else {
+                    return Ok(0);
+                };
                 self.state = DeviceState::Opening(pending);
             }
             _ => {}
@@ -348,18 +355,43 @@ fn device_fault(name: &str, error: Error) -> Fault {
     Fault::new(format!("cannot capture from {name}: {error}")).fix(fix)
 }
 
-fn begin(selected: Option<&str>) -> Result<Opening> {
-    let name = selected.map(str::to_owned);
-    let (tx, rx) = mpsc::sync_channel(1);
-    thread::Builder::new()
-        .name("open microphone".into())
-        .spawn(move || {
-            let _ = tx.send(open_input(name.as_deref()));
-        })
-        .map_err(|e| {
-            Fault::new(format!("cannot start microphone setup: {e}")).fix("free system resources and re-enable voice")
-        })?;
-    Ok(rx)
+// A platform permission request can outlive both a press and the Cpal
+// itself. Let the opener own this slot until it returns, including when
+// close() drops the receiver and a new microphone has been installed.
+struct Setup(&'static AtomicBool);
+
+impl Setup {
+    fn start(busy: &'static AtomicBool, open: impl FnOnce(Self) -> Result<Opening>) -> Result<Option<Opening>> {
+        if busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return Ok(None);
+        }
+        open(Self(busy)).map(Some)
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn begin(selected: Option<&str>) -> Result<Option<Opening>> {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    Setup::start(&BUSY, |slot| {
+        let name = selected.map(str::to_owned);
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("open microphone".into())
+            .spawn(move || {
+                let _slot = slot;
+                let _ = tx.send(open_input(name.as_deref()));
+            })
+            .map_err(|e| {
+                Fault::new(format!("cannot start microphone setup: {e}"))
+                    .fix("free system resources and re-enable voice")
+            })?;
+        Ok(rx)
+    })
 }
 
 #[derive(Debug)]

@@ -191,7 +191,7 @@ fn clips_are_metered_and_invalid_samples_fault_without_sending() {
 }
 
 // A pulse train with a moving fundamental and two changing formants.
-fn syllables(seconds: usize) -> Vec<f32> {
+pub(super) fn syllables(seconds: usize) -> Vec<f32> {
     let mut phase = 0.;
     (0..seconds * RATE as usize)
         .map(|i| {
@@ -449,4 +449,49 @@ fn background_noise_is_reduced_without_opening_the_gate() {
     assert_eq!(trigger, 0);
     let ratio = level(&output[after..]) / level(&input[after..]);
     assert!(ratio < 0.6, "remaining RMS {ratio}");
+}
+
+#[test]
+#[ignore = "requires the mixer output tap"]
+fn talk_first_press_has_current_render_after_three_seconds_of_idle_playback() {
+    use agentengine_audio::{Clip, Mixer, Player};
+    struct Sink;
+    impl crate::Ear for Sink {
+        fn push(&mut self, _: u8, _: &[f32]) {}
+        fn waiting(&self, _: u8) -> usize {
+            0
+        }
+    }
+    let (mut control, mut mixer) = Mixer::new(RATE);
+    let mut frames = vec![[0.25; 2]; 3 * RATE as usize];
+    frames.extend([[-0.5; 2]; 4 * BLOCK]);
+    let tap = control.tap();
+    control.play(Player::default(), Clip::generated(RATE, frames).unwrap()).unwrap();
+    let voice = crate::tests::manual(Box::new(Sink));
+    let counts = Arc::new(Mutex::new(Counts::default()));
+    let mic = Counting { counts: counts.clone(), sample: 0., fail: None };
+    voice.input(Some(Box::new(mic)), Some(tap), How::default());
+    let wire = Wire::default();
+    let ports = Ports { controls: &voice.controls, line: &wire };
+    let mut sender = crate::CaptureWorker::default();
+    let mut block = [[0.; 2]; BLOCK];
+    for _ in 0..300 {
+        mixer.mix(&mut block);
+        sender.step(&ports, 0);
+    }
+    assert_eq!(counts.lock().unwrap().reads, 0);
+    // Interrupt the worker for two more blocks before arming.
+    for _ in 0..2 {
+        mixer.mix(&mut block);
+    }
+    let newest = sender.talker.as_mut().unwrap().render(false).unwrap().unwrap();
+    assert!(level(&newest) > 0.1);
+    for (reference, frame) in newest.iter().zip(block) {
+        assert!((reference - (frame[0] + frame[1]) * 0.5).abs() < 1e-5);
+    }
+    voice.talk(true);
+    mixer.mix(&mut block);
+    sender.step(&ports, 0);
+    assert_eq!(counts.lock().unwrap().reads, 1);
+    assert!(wire.packets.lock().unwrap().is_empty());
 }

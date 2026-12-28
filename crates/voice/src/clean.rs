@@ -27,25 +27,62 @@ impl Reference {
         Ok(Self { tap, convert, scratch: Vec::new(), filled: 0 })
     }
 
-    pub fn read(&mut self) -> Result<Block> {
+    pub fn read(&mut self, recent: bool) -> Result<Block> {
+        self.read_with(recent, Tap::read)
+    }
+
+    fn read_with(&mut self, recent: bool, mut pull: impl FnMut(&mut Tap, &mut [f32]) -> usize) -> Result<Block> {
         let rate = self.tap.rate();
         if self.convert.rate != rate {
             self.convert = Resample::new(rate)?;
             self.filled = 0;
         }
-        self.scratch.resize(self.convert.needed(BLOCK), 0.);
-        // The output callback may split a 10 ms block anywhere. Preserve a
-        // partial block until the rest arrives, just as on the capture side.
-        self.filled += self.tap.read(&mut self.scratch[self.filled..]);
-        if self.filled < self.scratch.len() {
-            return Ok([0.; BLOCK]);
-        }
-        self.filled = 0;
-        let mut src = self.scratch.iter().copied();
         let mut out = [0.; BLOCK];
-        self.convert.read(&mut out, || src.next());
+        // Before arming and after a stall, take the newest complete block.
+        // A full 16384-frame tap holds 205 blocks at 8 kHz. Bound the
+        // drain even if the mixer is producing faster than real time.
+        let limit = if recent { 256 } else { 1 };
+        for _ in 0..limit {
+            self.scratch.resize(self.convert.needed(BLOCK), 0.);
+            // The output callback may split a 10 ms block anywhere.
+            self.filled += pull(&mut self.tap, &mut self.scratch[self.filled..]);
+            if self.filled < self.scratch.len() {
+                break;
+            }
+            self.filled = 0;
+            let mut src = self.scratch.iter().copied();
+            self.convert.read(&mut out, || src.next());
+        }
         Ok(out)
     }
+}
+
+#[test]
+fn talk_catches_up_the_render_reference_and_keeps_the_partial_block() {
+    let (mut control, _mixer) = agentengine_audio::Mixer::new(RATE);
+    let mut tap = Reference::new(control.tap()).unwrap();
+    let mut backlog = vec![0.125; 33 * BLOCK];
+    backlog.extend([0.25; BLOCK]);
+    backlog.extend([0.5; BLOCK / 2]);
+    let mut queued = &backlog[..];
+    let out = tap
+        .read_with(true, |_, dst| {
+            let n = dst.len().min(queued.len());
+            dst[..n].copy_from_slice(&queued[..n]);
+            queued = &queued[n..];
+            n
+        })
+        .unwrap();
+    assert_eq!(out, [0.25; BLOCK]);
+    assert!(queued.is_empty());
+    let next = tap
+        .read_with(false, |_, dst| {
+            dst.fill(0.75);
+            dst.len()
+        })
+        .unwrap();
+    assert_eq!(next[..BLOCK / 2], [0.5; BLOCK / 2]);
+    assert_eq!(next[BLOCK / 2..], [0.75; BLOCK / 2]);
 }
 
 pub(crate) fn level(samples: &[f32]) -> f32 {
@@ -70,10 +107,12 @@ fn remove_loopback(mic: &mut Block, render: &Block) {
 pub(crate) struct Clean {
     audio: AudioProcessing,
     detector: VoiceActivityDetectorWrapper,
-    noise: i8,
+    noise: u8,
     render: u8,
     voice: u8,
     input: f32,
+    near: u8,
+    gain: f32,
 }
 
 impl Clean {
@@ -114,7 +153,7 @@ impl Clean {
             .echo_canceller3_config(aec)
             .build();
         let detector = VoiceActivityDetectorWrapper::new(sonora_simd::detect_backend(), RATE as i32);
-        Self { audio, detector, noise: 0, render: 0, voice: 0, input: 0. }
+        Self { audio, detector, noise: 0, render: 0, voice: 0, input: 0., near: 0, gain: 1. }
     }
 
     pub fn process(&mut self, mut mic: Block, reference: Option<&Block>, out: &mut Block) -> Result<bool> {
@@ -143,20 +182,40 @@ impl Clean {
         // levels (the canceller adds delay) while the speakers are active.
         // Raise the floor from -55 to -45 dBFS for 250 ms after playback.
         self.input = level(&mic).max(self.input * 0.9);
-        let threshold = if self.render > 0 { 0.00562_f32.max(0.316 * self.input) } else { 0.00178 };
+        let relative = 0.316 * self.input;
+        let threshold = if self.render > 0 { 0.00562_f32.max(relative) } else { 0.00178 };
         self.voice = if probability > 0.7 && rms > threshold { self.voice.saturating_add(1) } else { 0 };
+        self.near = if self.voice >= 2 { 70 } else { self.near.saturating_sub(1) };
+
+        // During adaptation a faint copy of a loud speaker can remain.
+        // Expand only this quiet residual, leaving a 700 ms margin around
+        // near speech. Pass speech within 10 dB of its original level and
+        // anything above -26 dBFS.
+        let floor = relative.min(0.05);
+        let gain = if self.render > 0 && self.near == 0 && rms < floor { (rms / floor).powi(3).max(0.05) } else { 1. };
+        if self.gain != 1. || gain != 1. {
+            // Ramp across one millisecond to avoid a click at a block boundary.
+            let (ramp, rest) = out.split_at_mut(RATE as usize / 1000);
+            let delta = (gain - self.gain) / ramp.len() as f32;
+            for (i, sample) in ramp.iter_mut().enumerate() {
+                *sample *= self.gain + delta * i as f32;
+            }
+            for sample in rest {
+                *sample *= gain;
+            }
+            self.gain = gain;
+        }
 
         // Start gently so a voice present at the first press doesn't become
         // part of the noise estimate. Switch once, after 300 ms of background
         // sound. During double talk allow an extra 700 ms for pauses in speech.
         if self.noise < 30 {
-            self.noise = if self.voice >= 2 && reference.is_some() {
-                -70
-            } else if self.noise < 0 || (probability < 0.4 && (rms >= 0.001 || self.render > 0)) {
-                self.noise + 1
-            } else {
-                0
-            };
+            self.noise =
+                if (self.near == 0 || reference.is_none()) && probability < 0.4 && (rms >= 0.001 || self.render > 0) {
+                    self.noise + 1
+                } else {
+                    0
+                };
             if self.noise == 30 {
                 let mut config = self.audio.config().clone();
                 config.noise_suppression = Some(NoiseSuppression::default());

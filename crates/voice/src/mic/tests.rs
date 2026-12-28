@@ -17,13 +17,13 @@ fn prepared(name: &str, active: Arc<AtomicUsize>, failed: Arc<AtomicU8>, rate: u
     }
 }
 
-fn ready(input: Result<Input, Error>) -> Result<Opening> {
+fn ready(input: Result<Input, Error>) -> Result<Option<Opening>> {
     let (send, receive) = mpsc::sync_channel(1);
     assert!(send.send(input).is_ok());
-    Ok(receive)
+    Ok(Some(receive))
 }
 
-fn unexpected(_: Option<&str>) -> Result<Opening> {
+fn unexpected(_: Option<&str>) -> Result<Option<Opening>> {
     panic!("unexpected device request")
 }
 
@@ -54,7 +54,7 @@ fn talk_does_not_start_a_late_or_denied_microphone() {
     assert_eq!(
         mic.read_with(&mut block, |name| {
             assert!(name.is_none());
-            Ok(receive)
+            Ok(Some(receive))
         })
         .unwrap(),
         0
@@ -69,6 +69,49 @@ fn talk_does_not_start_a_late_or_denied_microphone() {
     mic.close();
     assert_eq!(mic.read_with(&mut block, unexpected).unwrap(), 0);
     assert!(matches!(mic.state, DeviceState::Denied));
+}
+
+#[test]
+fn talk_cancelling_a_blocked_setup_never_opens_a_second_one_or_plays_the_first() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let mut mic = Cpal::default();
+    let mut mono = [0.; 480];
+    let active = Arc::new(AtomicUsize::new(0));
+    let (send, receive) = mpsc::sync_channel(1);
+    let mut outstanding = None;
+    let pending = mic
+        .read_with(&mut mono, |_| {
+            Setup::start(&BUSY, |slot| {
+                outstanding = Some(slot);
+                Ok(receive)
+            })
+        })
+        .unwrap();
+    assert_eq!(pending, 0);
+    mic.close();
+    for i in 0..100 {
+        if i == 50 {
+            mic = Cpal::named("another");
+        }
+        let n = mic.read_with(&mut mono, |_| Setup::start(&BUSY, |_| panic!("second setup"))).unwrap();
+        assert_eq!(n, 0);
+        mic.close();
+    }
+    assert!(send.send(Ok(prepared("original", active.clone(), Arc::default(), RATE))).is_err());
+    drop(outstanding);
+    assert_eq!(active.load(Ordering::Relaxed), 0);
+    let n = mic
+        .read_with(&mut mono, |name| {
+            Setup::start(&BUSY, |_| {
+                assert_eq!(name, Some("another"));
+                let (send, receive) = mpsc::sync_channel(1);
+                assert!(send.send(Ok(prepared("another", active.clone(), Arc::default(), RATE))).is_ok());
+                Ok(receive)
+            })
+        })
+        .unwrap();
+    assert_eq!(n, 480);
+    assert_eq!(active.load(Ordering::Relaxed), 1);
 }
 
 #[test]
