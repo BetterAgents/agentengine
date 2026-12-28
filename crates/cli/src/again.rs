@@ -72,23 +72,28 @@ struct Done {
     kept: Option<PathBuf>,
 }
 
-fn again(context: &Context, built: &Built, file: &Path) -> Result<Done> {
-    if let Ok(how) = std::fs::read_to_string(play::edited(file)) {
-        let cause = format!("`{}` has changed the state in the middle of it, and that was no command", how.trim());
-        return Err(Problem::no(cause).fix("record it anew, and steer the game only with `send`, `press` and `input`"));
+/// A state edit has no command to replay, so this cannot be compared on another build.
+pub fn unedited(file: &Path) -> Result<()> {
+    let mark = play::edited(file);
+    match mark.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Problem::file(&mark, &e)),
+        Ok(data) if !data.is_file() => {
+            return Err(Problem::no(format!("{} is not an ordinary edit mark", mark.display()))
+                .fix("choose an unedited recording"));
+        }
+        _ => {}
     }
+    let how = std::fs::read_to_string(&mark).map_err(|e| Problem::file(&mark, &e))?;
+    let cause = format!("`{}` has changed the state in the middle of it, and that was no command", how.trim());
+    Err(Problem::no(cause).fix("record it anew, and steer the game only with `send`, `press` and `input`"))
+}
+
+fn again(context: &Context, built: &Built, file: &Path) -> Result<Done> {
+    unedited(file)?;
     // Beside it, so that it can take its place in one step.
     let new = play::beside(file, play::NEW);
-    let (status, out, errors) = suite::played(context, built, file, Some(&new)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&new);
-    })?;
-    let answer = suite::said(&out).unwrap_or_default();
-    if let Some(fault) = answer["fault"].as_str() {
-        return Err(Problem::no(fault).fix("the recording is as it was; repair the game, or record it anew"));
-    }
-    if !status.success() || !answer.is_object() {
-        return Err(suite::ended(status, &errors));
-    }
+    let answer = play_into(context, built, file, &new)?;
     let mut kept = None;
     if new.is_file() {
         let problem = |e: std::io::Error| Problem::file(file, &e);
@@ -103,6 +108,21 @@ fn again(context: &Context, built: &Built, file: &Path) -> Result<Done> {
         std::fs::rename(&new, file).map_err(problem)?;
     }
     Ok(Done { answer, kept })
+}
+
+/// Play into a separate file. Only `record --again` takes the result as right.
+pub fn play_into(context: &Context, built: &Built, file: &Path, new: &Path) -> Result<Value> {
+    let (status, out, errors) = suite::played(context, built, file, Some(new)).inspect_err(|_| {
+        let _ = std::fs::remove_file(new);
+    })?;
+    let answer = suite::said(&out).unwrap_or_default();
+    if let Some(fault) = answer["fault"].as_str() {
+        return Err(Problem::no(fault).fix("the recording is as it was; repair the game, or record it anew"));
+    }
+    if !status.success() || !answer.is_object() {
+        return Err(suite::ended(status, &errors));
+    }
+    Ok(answer)
 }
 
 /// What is different at the end. Nothing when nobody knows.

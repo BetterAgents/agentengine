@@ -375,6 +375,8 @@ pub fn with_input(
     input: Option<String>,
 ) -> Result<(ExitStatus, String, String)> {
     let program = launch::program(built)?;
+    // A private comparison can have been cancelled while another launch held the folder.
+    context.go_on()?;
     let mut command = Command::new(&program.path);
     command.args(args).arg("--root").arg(&built.root).current_dir(&built.root);
     let mut child = command

@@ -232,6 +232,77 @@ impl<G: Game> Tape<G> {
     pub fn is_up_to(&self, session: &Session<G>) -> bool {
         self.edits == session.edits && session.broken.is_none()
     }
+    /// Take the inputs and the state at either end of one uninterrupted stretch. The work that can
+    /// take time, including comparing the states and hashing each tick, runs on another thread.
+    #[cfg(not(feature = "packaged"))]
+    pub fn record_last<F>(
+        &self,
+        live: &Session<G>,
+        ticks: usize,
+        go_on: F,
+    ) -> Result<impl FnOnce() -> Result<agentengine_sim::Replay> + Send + use<G, F>>
+    where
+        F: Fn() -> Result<()> + Send + 'static,
+    {
+        use agentengine_core::Fault;
+        if !self.is_up_to(live) || self.lost() > 0 || !self.changes(ticks).is_empty() {
+            return Err(Fault::new("a `set`, `load`, tuning or changed scene files interrupted the last ticks")
+                .fix("play five seconds without changing the state from outside"));
+        }
+        let (first, mut left) = self.run_of(ticks);
+        let start = &self.runs.get(first).ok_or_else(|| Fault::new("these ticks are gone"))?.start;
+        let (common, start) = (start.base().common(), start.moment());
+        let runs = self.runs.iter().skip(first);
+        let ends = runs.clone().skip(1).map(|run| &run.start).chain([live]);
+        let mut parts = Vec::new();
+        for (run, end) in runs.zip(ends) {
+            // Only owned copies can leave this thread. A large one may use up the time by itself.
+            go_on()?;
+            let hands = run.hands.clone();
+            go_on()?;
+            parts.push((hands, end.tick, end.state.game.clone()));
+        }
+        let tables = crate::tuning::apart();
+        Ok(move || {
+            go_on()?;
+            crate::tuning::go_on_with(tables);
+            let base = crate::base::Base::with::<G>(common);
+            let mut copy = Session::around(start.game.clone(), base, crate::game::Settings::of::<G>())?;
+            copy.back_to(&start);
+            copy.files = crate::files::Files::none();
+            // Catch a panic here, without leaving a crash recording for the live game.
+            copy.loud = true;
+            let mut hashes = Vec::with_capacity(ticks + 1);
+            for (hands, tick, end) in parts {
+                for (controls, commands) in hands {
+                    go_on()?;
+                    if left == ticks {
+                        copy.record()?;
+                        hashes.push((copy.tick, copy.hash()));
+                    }
+                    copy.take_over(controls, commands);
+                    copy.step();
+                    if left <= ticks {
+                        hashes.push((copy.tick, copy.hash()));
+                    }
+                    left -= 1;
+                }
+                go_on()?;
+                if copy.tick != tick || copy.hash() != agentengine_reflect::state_hash(&end) {
+                    return Err(Fault::new(format!(
+                        "the old build no longer reaches the recorded state at tick {}",
+                        tick.0
+                    ))
+                    .fix("check for changed files or tables and play these seconds anew"));
+                }
+            }
+            let mut replay = copy.finish()?;
+            replay.hashes = hashes;
+            replay.verify()?;
+            Ok(replay)
+        })
+    }
+
     /// The game goes on from before the last ticks.
     pub fn cut(&mut self, ticks: usize, session: &Session<G>) {
         let (run, left) = self.run_of(ticks);

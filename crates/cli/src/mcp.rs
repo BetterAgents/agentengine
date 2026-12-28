@@ -784,7 +784,7 @@ fn tools(commands: &str) -> Value {
             "start": text("new: begin with a finished small game, a piece of the group `start` of `kits`"),
             "style": text("new: a visual style with a playable starting scene, such as naturalistic. Leave start empty to choose by style"),
             "quality": text("new: economy, balanced (default) or high on a start with quality profiles"),
-            "options": text("More options as on the command line, such as `--release --bin NAME`, or `--no-gpu` for many games at once that take no pictures"),
+            "options": text("More options as on the command line, such as `--release --bin NAME`, `--no-gpu` to skip pictures, or on restart `--no-effect` to skip comparing the last 5 s and `--effect` to wait longer"),
             "folder": folder,
         })),
         tool("play", format!("Run steps in the game, separated by ; or lines, up to the first that fails. Pictures of `shot` come back too.\n{steps}{known}"), false, &[], json!({
