@@ -89,7 +89,7 @@ modes and an optional planar reflection. Finish with `finish_loading()`.
 For each later picture, pass all views together to `stream_cells` after the
 last scene edit and before recording them. Use `true` for exact pictures and
 when opening a new view. With `false` the queue shares one copy allowance
-among meshes, assemblies, MultiMeshes and 2D material images. Doors go first,
+among meshes, model pages, assemblies, MultiMeshes and 2D material images. Doors go first,
 then the closest requests. An incomplete replacement keeps its last complete
 draw. Other cells can finish while a new one is still uploading.
 
@@ -98,6 +98,24 @@ image. The resident limit covers complete cell resources and the full
 allocation of each upload in progress. It excludes render targets, per-view
 draw buffers and worker scratch space. Pending commands pin their resources.
 On pressure the oldest unused data leaves first, including its idle views.
+
+### Stationary model pieces
+
+With the `models` feature, call `renderer.load_pieces(&gpu)?` during loading.
+Open the [directory](../assets/Models.md#large-models) of a stationary,
+solid model. Give `Mesh::from_pages(&assets, path, &directory, first..end)?`
+a nonempty run of one mesh and material. Set the material on the node and
+apply the model node's transform. Each range is one independently resident
+buffer. It can cover just one page. The single surface is a material slot,
+and `models::page_surface` reads the full triangles for a CPU query.
+
+The selector tests each piece against each view, chooses a level by its
+measured error and writes an indirect command in directory order. A hidden
+piece has zero instances. The two sun maps get separate lists. Lamp faces
+sharing a list keep the detail needed by the closest lamp. A shader moving
+vertices must declare a conservative `extra_cull_margin` in world metres.
+Use ordinary meshes for skinning, foliage, cutouts, alpha blending and
+instancing. Both pieces and assemblies need `INDIRECT_FIRST_INSTANCE`.
 
 ### Distant cells
 
@@ -121,9 +139,9 @@ The only lamp with a shadow, if it is a `Spot { shadow: true, .. }` without
 an atlas and with room for up to 32 lamps, an object has the first eight omni and
 the first eight spot lights that reach it.
 
-Assemblies need `INDIRECT_FIRST_INSTANCE`. The compute passes test bounds,
-select up to four levels of detail and compact in stable slot order for
-each surface and level. Statistics exclude indirect primitives until
+Assembly compute passes test bounds, select a level of detail and compact
+in stable slot order for each surface and level. Longer chains use an extra
+mask for every four levels. Statistics exclude indirect primitives until
 `assembly_triangles(&gpu)?` reads the camera, near and far counts after
 submission. For totals with the indirect draws included, call
 `counts_with_assemblies(&gpu, main, mirror)?` with the statistics of the last

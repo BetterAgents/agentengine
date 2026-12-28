@@ -2,6 +2,7 @@
 //! Use the same seed and tick numbers to compare changes at identical camera poses.
 #[path = "../../../scene/examples/worlds/fixture/mod.rs"]
 mod fixture;
+mod geometry;
 
 use agentengine_game::prelude::*;
 use fixture::{Action, HZ, Kind, Leg};
@@ -122,10 +123,11 @@ fn advance(
     step.physics(world, physics);
 }
 
-const USAGE: &str = "world_walk plain|town [--map] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]]";
+const USAGE: &str = "world_walk plain|town [--map] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan]";
 
 struct Options {
     kind: Kind,
+    geometry: geometry::Study,
     map: bool,
     hashes: Option<PathBuf>,
     delay: bool,
@@ -146,6 +148,7 @@ impl Options {
         };
         let mut options = Self {
             kind,
+            geometry: geometry::Study::default(),
             map: false,
             hashes: None,
             delay: false,
@@ -165,12 +168,22 @@ impl Options {
             }
             let value = args.next().ok_or_else(bad)?;
             match flag.as_str() {
+                "--hall" => options.geometry.hall = value.parse()?,
+                "--scan" => options.geometry.scan = value.parse()?,
+                "--focus" => options.geometry.focus = Some(value.parse()?),
                 "--hashes" => options.hashes = Some(PathBuf::from(value)),
                 "--every" => options.every = number(&value)?,
                 "--detail" => options.detail = value.split(',').map(number).collect::<Result<Vec<_>>>()?,
                 "--pictures" => options.pictures = Some(PathBuf::from(value)),
                 "--until" => options.until = number(&value)?,
                 _ => return Err(bad()),
+            }
+        }
+        options.geometry.check(options.kind, options.map)?;
+        if options.geometry.focus.is_some() {
+            options.every = 1;
+            if options.pictures.is_some() && options.detail.is_empty() {
+                options.detail = (1..=100.min(options.until)).collect();
             }
         }
         if options.pictures.is_some() && options.detail.is_empty() {
@@ -232,13 +245,18 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
                     json!({"tick":tick, "scheduled_ms":step_ms, "arrivals":arrivals,"departures":departures})
                 );
             }
+            let focus = options.geometry.focus.is_some();
             if options.picture(tick, i == leg.ticks) {
-                let frame = play.time_picture(false, false)?;
+                // Indirect counts are read after the timers stop. A geometry
+                // comparison needs them at every pose, without the CPU raster.
+                let frame = play.time_picture(focus, false)?;
                 println!("{}", json!({"tick":tick, "frame":frame}));
             }
             if options.detail.contains(&tick) {
-                let detail = play.time_picture(true, true)?;
-                println!("{}", json!({"tick":tick, "detail":detail}));
+                if !focus {
+                    let detail = play.time_picture(true, true)?;
+                    println!("{}", json!({"tick":tick, "detail":detail}));
+                }
                 if let Some(folder) = &options.pictures {
                     play.shot(folder.join(format!("{}-{tick:05}.png", options.kind.name())))?;
                 }
@@ -316,12 +334,15 @@ fn main() -> Result {
              Detail draws again for counts and a visibility estimate. Use --pictures to save those poses as PNGs.\n\
              The first route tick is 1 after {SETTLE} setup ticks.\n\
              Use --map to stream, or --hashes to write one little-endian u64 per tick without drawing.\n\
-             --delay adds variable sleeps to the worker pool during a state trace."
+             --delay adds variable sleeps to the worker pool during a state trace.\n\
+             Town models take --hall and --scan with full, default, halves or pieces (pieces needs --map).\n\
+             --focus keeps only one model and its ground for 100 measured views on a map."
         );
         return Ok(());
     }
     let options = Options::parse(std::env::args().skip(1))?;
-    let fixture = fixture::generate(options.kind, SEED, !options.map);
+    let mut fixture = fixture::generate(options.kind, SEED, !options.map);
+    options.geometry.prepare(&mut fixture);
     let total: u32 = fixture.walk.iter().map(|leg| leg.ticks).sum();
     if options.detail.iter().any(|t| *t > total.min(options.until)) {
         return Err(Fault::new("detail tick lies outside the walk").fix("choose a tick on the measured route"));
@@ -348,6 +369,7 @@ fn run<G: Route>(folder: &Path, legs: &[Leg], options: &Options) -> Result {
         "{}",
         json!({
             "world":name, "map":options.map, "seed":SEED, "hz":HZ, "size":SIZE, "every":options.every,
+            "models": options.geometry.description(),
             "load_ms":load, "entities":play.game().world().map(World::len), "rss":rss()
         })
     );
@@ -422,5 +444,24 @@ mesh.box.size = [2, 2, 1]
             }
             assert_eq!((tick, visits, cuts), (ticks, 20, 1));
         }
+    }
+
+    #[test]
+    fn each_comparison_keeps_just_the_selected_cell_and_its_hundred_poses() -> Result {
+        for name in ["hall", "scan"] {
+            let rule = format!("--{name}");
+            let options =
+                Options::parse(["town", "--map", "--focus", name, &rule, "pieces"].map(str::to_owned).into_iter())?;
+            let mut fixtures = fixture::generate(Kind::Town, SEED, false);
+            options.geometry.prepare(&mut fixtures);
+            assert_eq!(fixtures.walk.len(), 1);
+            assert_eq!(fixtures.walk[0].ticks, 100);
+            assert_eq!(fixtures.models.len(), 1);
+            assert_eq!(fixtures.models[0].file(), format!("models/{name}.glb"));
+            assert!(fixtures.assets["assets.toml"].contains("pieces = true"));
+            assert_eq!(fixtures.assets.keys().filter(|k| k.starts_with("scenes/town/")).count(), 1);
+            assert!((1..=100).all(|t| options.picture(t, false)));
+        }
+        Ok(())
     }
 }

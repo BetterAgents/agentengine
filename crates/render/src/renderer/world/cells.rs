@@ -88,6 +88,8 @@ enum Source {
 enum Data {
     // The strong references keep addresses valid until removal from the lookup table.
     Mesh(Mesh, buffers::Upload),
+    #[cfg(feature = "models")]
+    Pages(Box<super::pages::Upload>),
     Copies(Mesh, Arc<Vec<crate::Instance>>, buffers::Upload),
     Image(Texture),
     Assembly(Box<assembly::Upload>),
@@ -105,6 +107,8 @@ impl Entry {
         match &mut self.data {
             Data::Mesh(_, upload) | Data::Copies(_, _, upload) => upload.finish(gpu, exact),
             Data::Assembly(upload) => upload.finish(gpu, exact),
+            #[cfg(feature = "models")]
+            Data::Pages(upload) => upload.finish(exact),
             Data::Image(image) if textures.finish(image, exact)? => {
                 Ok(Textures::bytes(gpu, image)?.map(|(bytes, _)| bytes))
             }
@@ -149,7 +153,10 @@ impl Table {
         pages: &mut Pages,
         textures: &mut Textures,
         action: r::Action,
+        exact: bool,
     ) -> Result<Option<(u64, bool)>> {
+        #[cfg(not(feature = "models"))]
+        let _ = exact;
         let r::Action::Upload { job, range, bytes } = action else {
             let r::Action::Evict(key) = action else { unreachable!() };
             self.release(key, textures);
@@ -176,6 +183,14 @@ impl Table {
                 }
             }
             Data::Copies(_, _, upload) => upload.write(gpu, range, bytes as usize)?,
+            #[cfg(feature = "models")]
+            Data::Pages(upload) => {
+                let done = upload.write(gpu, available as usize, exact)?;
+                if let Some(part) = &upload.geometry {
+                    pages.surfaces.insert((upload.mesh.key(), 0, true), Arc::downgrade(part));
+                }
+                return Ok(Some(done));
+            }
             Data::Assembly(upload) => upload.write(gpu, range)?,
             Data::Image(_) => unreachable!(),
         }
@@ -264,7 +279,14 @@ impl Gather<'_> {
     }
     fn mesh(&mut self, node: &Node, mesh: &Mesh) -> Result<()> {
         for (i, s) in mesh.surfaces().iter().enumerate() {
-            if mesh.bent().is_none() {
+            #[cfg(feature = "models")]
+            if let Some(source) = mesh.pages() {
+                let gpu = self.gpu;
+                self.add(Source::Mesh(mesh.key(), i), r::Kind::Page, source.bytes() as usize, |_| {
+                    Ok(Data::Pages(Box::new(super::pages::Upload::new(mesh.clone(), gpu)?)))
+                })?;
+            }
+            if !mesh.is_paged() && mesh.bent().is_none() {
                 let bytes = 40 * s.positions.len()
                     + 8 * (s.indices.len() + s.lods.iter().map(|l| l.indices.len()).sum::<usize>());
                 self.add(Source::Mesh(mesh.key(), i), r::Kind::Mesh, bytes, |_| {
@@ -485,7 +507,7 @@ impl Cells {
                 r::Action::Upload { job, .. } => Some(job),
                 r::Action::Evict(_) => None,
             };
-            self.table.copy(gpu, pages, textures, action).inspect_err(|_| failed = job)
+            self.table.copy(gpu, pages, textures, action, exact).inspect_err(|_| failed = job)
         });
         if let Some(job) = failed {
             self.abandon(job, textures);

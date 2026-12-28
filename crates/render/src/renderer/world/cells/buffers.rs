@@ -121,6 +121,8 @@ impl Upload {
                         base_vertex: 0,
                         triangles: m.full,
                         lods: m.lods,
+                        #[cfg(feature = "models")]
+                        sections: Vec::new(),
                         figure: None,
                     }));
                 }

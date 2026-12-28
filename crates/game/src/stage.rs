@@ -1,4 +1,5 @@
 //! Keeps the scene of the renderer like the world. Needs no graphics card.
+mod pages;
 use crate::dye;
 use crate::figures;
 use crate::library::Library;
@@ -67,6 +68,8 @@ enum Form {
     Piece(String, u32, u32),
     /// The same with all that its own material can ask for.
     Whole(String, u32, u32),
+    /// A range in the cooked page directory, once for each model node.
+    Pages(String, usize, usize),
     /// In place of a missing model.
     Missing,
 }
@@ -168,6 +171,8 @@ struct Group {
     /// How a flash is mixed into its copies.
     flash: Mix,
     mesh: render::Mesh,
+    /// Only CPU inspection needs unpacked pages. Release them with this group.
+    inspected: Option<Box<std::sync::OnceLock<agentengine_core::Result<Surface>>>>,
     /// It is of a file and has coarser versions, which are chosen by how large the node is.
     levels: bool,
     material: render::Material,
@@ -220,6 +225,7 @@ type Faded = ((usize, usize), (Arc<surface::Fading>, Left, render::Mesh, usize, 
 
 struct Seen {
     cell: Option<render::DrawCell>,
+    stationary: bool,
     entity: Entity,
     contact: Option<u64>,
     mesh: Mesh,
@@ -335,6 +341,7 @@ pub struct Stage {
     weather: crate::materials::Weather,
     skins: HashMap<Skin, render::Material>,
     models: HashMap<(String, String), Arc<Vec<Piece>>>,
+    paged: pages::Models,
     groups: Vec<Group>,
     keys: HashMap<Key, usize>,
     /// Groups with a rich material that nobody uses at the moment.
@@ -395,6 +402,7 @@ impl Default for Stage {
             weather: crate::materials::Weather::default(),
             skins: HashMap::new(),
             models: HashMap::new(),
+            paged: pages::Models::default(),
             groups: Vec::new(),
             keys: HashMap::new(),
             spare: Vec::new(),
@@ -538,9 +546,16 @@ impl Stage {
             self.cell = map
                 .and_then(|map| map.owner(entity))
                 .map(|cell| labels.entry(cell).or_insert_with(|| scenery::cell(cell)).clone());
+            let stationary = self.cell.is_some()
+                && matches!(mesh, Mesh::Model { .. })
+                && !scenery::is_mover(world, entity)
+                && !marked::<agentengine_nav::Walker>(world, entity)
+                && !marked::<agentengine_animation::Attached>(world, entity)
+                && !world.has::<crate::Water>(entity);
             let known = self.seen[index].as_mut().is_some_and(|seen| {
                 seen.entity == entity
                     && seen.cell == self.cell
+                    && seen.stationary == stationary
                     && seen.weathering == climate.automatic
                     && climate.unchanged(seen.weather.as_deref_mut(), entity, seen.item.place.origin, place.origin)
                     && seen.contact == contact
@@ -569,14 +584,21 @@ impl Stage {
                 let bank = bank().cloned().map(Box::new);
                 self.weather.current = climate.on(entity, place.origin, material, sway.as_ref(), library);
                 self.waters.wet = contact.is_some() && bank.is_none() && !crate::water::dry(material, library);
-                let (parts, bounds) =
-                    self.arrange(entity, mesh, material, (look, sway.as_ref(), bank.as_deref()), place, library);
+                let (parts, bounds) = self.arrange(
+                    (entity, stationary),
+                    mesh,
+                    material,
+                    (look, sway.as_ref(), bank.as_deref()),
+                    place,
+                    library,
+                );
                 parts.iter().for_each(|part| self.groups[part.group].users += 1);
                 let (mesh, material, look) = (mesh.clone(), material.cloned(), look.cloned());
                 let (unseen, fades, apart) = (self.is_unseen, self.is_fading, self.apart);
                 let item = Item::new(entity, place, bounds, matches!(mesh, Mesh::Plane { .. }));
                 self.seen[index] = Some(Seen {
                     cell: self.cell.clone(),
+                    stationary,
                     entity,
                     contact,
                     mesh,
@@ -1325,8 +1347,19 @@ impl Stage {
     fn shells(&self, at: Vec3, still: bool) -> Vec<Shell<'_>> {
         let mut all = Vec::new();
         for group in self.groups.iter().filter(|group| still || !group.unseen) {
+            if group.owners.is_empty() {
+                continue;
+            }
+            let surfaces = match &group.inspected {
+                Some(cache) => match cache.get_or_init(|| models::page_surface(&group.mesh)) {
+                    Ok(surface) => std::slice::from_ref(surface),
+                    // The renderer reports the same missing or damaged page on upload.
+                    Err(_) => continue,
+                },
+                None => group.mesh.surfaces(),
+            };
             for (owner, copy) in group.owners.iter().zip(&group.next) {
-                all.extend(group.mesh.surfaces().iter().map(|surface| Shell {
+                all.extend(surfaces.iter().map(|surface| Shell {
                     owner: *owner,
                     place: copy.transform,
                     points: Cow::Borrowed(&surface.positions),
@@ -1385,7 +1418,7 @@ impl Stage {
     /// Which meshes an entity consists of, with its bounds.
     fn arrange(
         &mut self,
-        entity: Entity,
+        (entity, stationary): (Entity, bool),
         mesh: &Mesh,
         material: Option<&Material>,
         (look, sway, bank): (Option<&Look>, Option<&Sway>, Option<&TerrainLook>),
@@ -1417,7 +1450,18 @@ impl Stage {
             skin
         });
         if let Mesh::Model { file, part } = mesh {
-            let pieces = self.model(file, part, library);
+            let eligible = stationary
+                && !self.is_fading
+                && !self.waters.wet
+                && sway.is_none()
+                && bank.is_none()
+                && look.is_none()
+                && !own.finish.transparent()
+                && own.cut == 0.
+                && own.color.a == 1.
+                && place.basis.determinant() > 0.;
+            let pieces = if eligible { self.paged_model(file, part, library) } else { None }
+                .unwrap_or_else(|| self.model(file, part, library));
             let worn = look.filter(|_| material.is_none()).and_then(|look| self.wear(file, look, library));
             let mut all: Option<Aabb> = None;
             let whole = pieces.iter().map(|piece| around(piece.place, piece.bounds)).reduce(|a, b| a.merge(b));
@@ -1586,7 +1630,10 @@ impl Stage {
     ) -> usize {
         let mirrored = (place * offset).basis.determinant() < 0.;
         let (shadow, unseen) = (shadow && !glass, self.is_unseen);
-        let heavy = self.meshes.get(&form).is_some_and(|mesh| has_levels(&form, mesh) && triangles(mesh) >= HEAVY);
+        let heavy = self
+            .meshes
+            .get(&form)
+            .is_some_and(|mesh| mesh.is_paged() || has_levels(&form, mesh) && triangles(mesh) >= HEAVY);
         let alone = (glass || mirrored || heavy).then_some(entity.index());
         let key = Key {
             cell: self.cell.clone(),
@@ -1647,6 +1694,7 @@ impl Stage {
             users: 0,
             glass,
             flash,
+            inspected: mesh.is_paged().then(Box::default),
             mesh,
             levels,
             material,
@@ -2203,7 +2251,9 @@ fn triangles(mesh: &render::Mesh) -> usize {
 }
 
 fn has_levels(form: &Form, mesh: &render::Mesh) -> bool {
-    matches!(form, Form::Piece(..) | Form::Whole(..)) && mesh.surfaces().iter().any(|surface| !surface.lods.is_empty())
+    mesh.is_paged()
+        || matches!(form, Form::Piece(..) | Form::Whole(..))
+            && mesh.surfaces().iter().any(|surface| !surface.lods.is_empty())
 }
 
 pub fn surface_mesh(

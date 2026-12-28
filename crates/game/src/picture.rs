@@ -249,6 +249,7 @@ struct MapShaders {
     files: u64,
     version: u32,
     names: Arc<[String]>,
+    pieces: bool,
     budget: agentengine_render::StreamBudget,
 }
 
@@ -338,6 +339,7 @@ impl Composer {
                     files: map.files_hash(),
                     version,
                     names: crate::map_shaders::names(session.base(), map)?.into(),
+                    pieces: !session.base().library.list(agentengine_assets::Kind::Pieces, "").is_empty(),
                     budget: session.settings.streaming,
                 });
             }
@@ -924,7 +926,7 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<Arc<[String]>>,
+    map_shaders: Option<(Arc<[String]>, bool)>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1056,10 +1058,11 @@ impl Painter {
                 let quality = self.quality(scene_size, picture.smoothing);
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
-                if let Some(loaded) = &self.map_shaders
+                if let Some((loaded, pieces)) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
-                        !Arc::ptr_eq(loaded, &map.names)
-                            && map.names.iter().any(|name| loaded.binary_search(name).is_err())
+                        (map.pieces && !pieces)
+                            || (!Arc::ptr_eq(loaded, &map.names)
+                                && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
                     })
                 {
                     self.renderer = None;
@@ -1093,6 +1096,9 @@ impl Painter {
                     let loading = self.map_shaders.is_none();
                     if loading {
                         renderer.load_cells(&self.gpu, map.budget)?;
+                        if map.pieces {
+                            renderer.load_pieces(&self.gpu)?;
+                        }
                         renderer.prepare_enlargement(&self.gpu)?;
                         for name in &*map.names {
                             renderer.anticipate(&self.gpu, name)?;
@@ -1110,7 +1116,7 @@ impl Painter {
                             }
                         }
                         renderer.finish_loading();
-                        self.map_shaders = Some(map.names.clone());
+                        self.map_shaders = Some((map.names.clone(), map.pieces));
                     }
                 }
                 if !inside.is_empty() {

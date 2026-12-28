@@ -29,7 +29,7 @@ pub(crate) struct Store {
     /// No other one of this program has the same.
     pub edition: u64,
     /// By kind, for those that somebody has asked for.
-    names: [OnceLock<Names>; 6],
+    names: [OnceLock<Names>; Kind::PiecePage as usize + 1],
 }
 
 enum Place {

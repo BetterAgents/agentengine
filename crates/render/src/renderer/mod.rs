@@ -1071,19 +1071,27 @@ impl ScenePass {
         }
         self.world.motion(graph);
         self.world.bend(gpu, graph, &plan, &lamps.calls)?;
-        if !self.world.compact.is_empty() {
+        if self.world.banks().next().is_some() {
             let lines = self.shadow_lines();
-            let mut pass = graph.compute("assembly visibility");
-            for c in &mut self.world.compact {
-                c.issued.clear();
-                c.prepare(gpu, &mut pass, view, &casters, self.width, &frames, lines, &lamps.reach);
+            if !self.world.compact.is_empty() {
+                let mut pass = graph.compute("assembly visibility");
+                for c in &mut self.world.compact {
+                    c.issued.clear();
+                    c.prepare(gpu, &mut pass, view, &casters, self.width, &frames, lines, &lamps.reach);
+                }
+            }
+            #[cfg(feature = "models")]
+            if let Some(pieces) = &mut self.world.pieces {
+                let mut pass = graph.compute("piece visibility");
+                pieces.issued.clear();
+                pieces.prepare(gpu, &mut pass, view, &casters, self.width, &frames, lines, &lamps.reach);
             }
             // Each lamp face can issue the same commands. Count each use when a capture
             // requests the GPU's triangle totals. Ordinary frames never read a buffer back.
             let shadows = plan.shadow.iter().chain(&lamps.calls).flatten();
             for cmd in plan.opaque.iter().chain(&plan.transparent).chain(shadows) {
                 if !cmd.commands.is_empty() {
-                    self.world.compact[cmd.bank].issued.push(cmd.commands.clone());
+                    self.world.issued(cmd);
                 }
             }
         }
@@ -1555,12 +1563,8 @@ impl ScenePass {
     }
     fn issue(&self, pass: &mut RenderPass, call: &Call) {
         if !call.commands.is_empty() {
-            let c = &self.world.compact[call.bank];
-            pass.multi_draw_indexed_indirect(
-                &c.indirect,
-                u64::from(call.commands.start) * 20,
-                call.commands.len() as u32,
-            );
+            let (indirect, _) = self.world.bank(call.bank);
+            pass.multi_draw_indexed_indirect(indirect, u64::from(call.commands.start) * 20, call.commands.len() as u32);
         } else {
             pass.draw_indexed(call.indices.clone(), call.base_vertex, call.instances.clone());
         }
@@ -1569,34 +1573,34 @@ impl ScenePass {
     /// Exact counts after a completed frame. Ordinary stats skip indirect
     /// triangles so drawing never has to wait for the visibility pass.
     fn indirect(&self, gpu: &Gpu) -> Result<[u64; 4]> {
-        let size = self.world.compact.iter().map(|c| c.indirect.size()).sum::<u64>();
+        let size = self.world.banks().map(|(buffer, _, _)| buffer.size()).sum::<u64>();
         if size == 0 {
             return Ok([0; 4]);
         }
         let read = gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("assembly counts"),
+            label: Some("indirect counts"),
             size,
             usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut offset = 0;
-        for c in &self.world.compact {
-            encoder.copy_buffer_to_buffer(&c.indirect, 0, &read, offset, c.indirect.size());
-            offset += c.indirect.size();
+        for (buffer, _, _) in self.world.banks() {
+            encoder.copy_buffer_to_buffer(buffer, 0, &read, offset, buffer.size());
+            offset += buffer.size();
         }
         let data = gpu.map_read(&read, gpu.submit(encoder)?)?;
         let draws: &[[u32; 5]] = bytemuck::cast_slice(&data);
         let mut totals = [0; 4];
         let mut first = 0;
-        for c in &self.world.compact {
-            for range in &c.issued {
+        for (_, commands, issued) in self.world.banks() {
+            for range in issued {
                 for i in range.clone() {
                     let d = draws[first + i as usize];
-                    totals[(i / c.commands) as usize] += u64::from(d[0] / 3) * u64::from(d[1]);
+                    totals[(i / commands) as usize] += u64::from(d[0] / 3) * u64::from(d[1]);
                 }
             }
-            first += 4 * c.commands as usize;
+            first += 4 * commands as usize;
         }
         Ok(totals)
     }

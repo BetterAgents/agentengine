@@ -164,6 +164,9 @@ fn a_pack_supplies_the_map_its_components_and_the_files_for_restores() -> Result
 }
 
 #[cfg(not(feature = "packaged"))]
+mod pages;
+
+#[cfg(not(feature = "packaged"))]
 mod raw {
     use super::*;
     use crate::host::Host;
