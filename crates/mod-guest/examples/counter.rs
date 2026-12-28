@@ -8,10 +8,13 @@ pub struct Counter {
     sample: Option<f32>,
     #[keep(skip)]
     ticks: u32,
+    #[keep(skip)]
+    initial_score: Value,
 }
 
 impl Mod for Counter {
     fn begin(&mut self, game: &Game) {
+        self.initial_score = game.get("score").cloned().unwrap_or_default();
         if let Some(label) = game.settings()["label"].as_str() {
             log(label);
         }
@@ -44,6 +47,7 @@ impl Mod for Counter {
         self.answers += 1;
         match question {
             "score" => game.get("score").cloned().unwrap_or_default(),
+            "initial_score" => self.initial_score.clone(),
             "paths" => Value::Array(game.reads().keys().cloned().map(Value::String).collect()),
             "answers" => self.answers.into(),
             _ => asked,

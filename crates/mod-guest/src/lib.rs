@@ -93,18 +93,18 @@ pub struct Try<T> {
     program: T,
     game: Game,
     begun: bool,
-    new_paths: bool,
-    explicit: Option<Value>,
+    staged: Option<Map<String, Value>>,
+    explicit: Option<Result<Value, String>>,
 }
 
 impl<T: Mod> Try<T> {
     /// Begin on the first tick or question, after setting up the test.
     pub fn new(program: T) -> Self {
         let game = Game { reads: Map::new(), settings: Value::Object(Map::new()) };
-        Self { program, game, begun: false, new_paths: false, explicit: None }
+        Self { program, game, begun: false, staged: None, explicit: None }
     }
 
-    /// Give the mod a path before play.
+    /// Stage a path for the first scheduled tick. Begin sees no initial reads.
     pub fn set(mut self, path: &str, value: impl Into<Value>) -> Self {
         self.put(path, value);
         self
@@ -116,22 +116,21 @@ impl<T: Mod> Try<T> {
         self
     }
 
-    /// Change one path between ticks.
-    pub fn put(&mut self, path: &str, value: impl Into<Value>) {
-        self.new_paths |= self.game.reads.insert(path.to_owned(), value.into()).is_none();
+    fn staged(&mut self) -> &mut Map<String, Value> {
+        self.staged.get_or_insert_with(|| self.game.reads.clone())
     }
 
-    /// Remove one path, distinct from setting it to null.
+    /// Change one path for the next scheduled tick.
+    pub fn put(&mut self, path: &str, value: impl Into<Value>) {
+        self.staged().insert(path.to_owned(), value.into());
+    }
+
+    /// Remove a path at the next scheduled tick, distinct from setting it to null.
     pub fn remove(&mut self, path: &str) {
-        self.game.reads.shift_remove(path);
+        self.staged().shift_remove(path);
     }
 
     fn begin(&mut self) {
-        // Sort once per batch of insertions. Replacing a value and removing
-        // with shift_remove both preserve the order of the remaining paths.
-        if std::mem::take(&mut self.new_paths) {
-            self.game.reads.sort_keys();
-        }
         if !self.begun {
             self.program.begin(&self.game);
             self.begun = true;
@@ -141,6 +140,10 @@ impl<T: Mod> Try<T> {
     /// Run a tick and inspect what the mod asked for.
     pub fn tick(&mut self) -> Acts {
         self.begin();
+        if let Some(mut reads) = self.staged.take() {
+            reads.sort_keys();
+            self.game.reads = reads;
+        }
         let mut acts = Acts::default();
         self.program.tick(&self.game, &mut acts);
         self.explicit = acts.kept.take();
@@ -150,18 +153,20 @@ impl<T: Mod> Try<T> {
     /// Ask a question of the same instance.
     pub fn answer(&mut self, question: &str, asked: Value) -> Value {
         self.begin();
+        self.explicit = None;
         self.program.answer(&self.game, question, asked)
     }
 
     /// What this mod would save now.
     pub fn kept(&self) -> Result<Value, String> {
-        if let Some(value) = &self.explicit {
-            return Ok(value.clone());
+        if let Some(result) = &self.explicit {
+            return result.clone();
         }
         self.program.keep()
     }
 
-    /// Start a fresh instance with the same settings and reads.
+    /// Start a fresh instance with the same settings and last scheduled reads.
+    /// Staged changes stay pending until [`Self::tick`].
     pub fn load(&mut self, kept: Value) -> Result<(), String>
     where
         T: Default,

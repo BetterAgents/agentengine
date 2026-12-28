@@ -34,6 +34,14 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
   An idle tick with no questions leaves the failure count unchanged.
   The fault names the mod, its functions and the last log line of the tick, if available.
   On disable it also reports an earlier line if the final tick logged nothing.
+- If the first valid request after a restart exceeds the input space left by Begin, it
+  returns a fault with `recovery_only() == true`. Only recovery ran. The fresh guest and
+  dictionaries remain in sync and the failure count stays unchanged. Use the game's
+  answers for the rest of this tick.
+- After a deferred `tick`, retain the exact pending snapshot, even when empty. Retry it
+  with `tick` on the next game tick even if the interval would skip it. A deferred
+  `answer` needs no retry. Save the recovery status and any pending snapshot separately
+  from `kept()` and `reads()`. On load restore the completed state before retrying.
 - The lower-level `Sandbox` and `Instance` interfaces move bytes. `Running` owns the
   [ABI 1](../mod-guest#abi-1) dictionaries, checks decoded results and handles recovery.
 

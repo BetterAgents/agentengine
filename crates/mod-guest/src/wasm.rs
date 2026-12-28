@@ -49,7 +49,7 @@ impl<T: Mod + Default> Guest<T> {
     fn run(&mut self, what: i32, value: Value) -> Result<Value, String> {
         if what == Call::Begin as i32 {
             let [kept, settings, reads] = fields(value)?;
-            let Value::Object(reads) = reads else { return Err("expected an object of reads".into()) };
+            let Value::Object(mut reads) = reads else { return Err("expected an object of reads".into()) };
             if !settings.is_object() || self.running.is_some() {
                 return Err("expected one begin with an object of settings".into());
             }
@@ -58,8 +58,8 @@ impl<T: Mod + Default> Guest<T> {
                 program.restore(kept)?;
             }
             let mut running = Try::new(program);
+            reads.sort_keys();
             running.game = Game { reads, settings };
-            running.new_paths = true;
             running.begin();
             self.running = Some(running);
             return Ok(Value::Null);
@@ -70,12 +70,15 @@ impl<T: Mod + Default> Guest<T> {
             let (Value::Object(changes), Value::Array(removed)) = (first, second) else {
                 return Err("expected changed paths and a list of removed paths".into());
             };
+            let reads = &mut running.game.reads;
             for path in removed {
-                running.remove(path.as_str().ok_or("expected a removed path")?);
+                reads.shift_remove(path.as_str().ok_or("expected a removed path")?);
             }
-            let before = running.game.reads.len();
-            running.game.reads.extend(changes);
-            running.new_paths = running.game.reads.len() != before;
+            let before = reads.len();
+            reads.extend(changes);
+            if reads.len() != before {
+                reads.sort_keys();
+            }
             Value::Array(running.tick().items.into_iter().map(Act::into_value).collect())
         } else if what == Call::Answer as i32 {
             running.answer(first.as_str().ok_or("expected a question name")?, second)

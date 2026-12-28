@@ -32,6 +32,15 @@ fn open(engine: &dyn Sandbox, wasm: &[u8], kept: &[u8]) -> Running {
     Running::open(engine, "test-mod", wasm, Limits::default(), kept, json!({})).unwrap()
 }
 
+fn near_limit(kept: &Value, settings: &Value, remaining: usize) -> Map<String, Value> {
+    let sample = json!([kept, settings, {"r":"y".repeat(300_000)}]);
+    let overhead = pack::encode(&sample).unwrap().len() - 300_000;
+    let mut reads = Map::new();
+    reads.insert("r".into(), "y".repeat(pack::MAX_BYTES - overhead - remaining).into());
+    assert_eq!(pack::encode(&json!([kept, settings, reads])).unwrap().len(), pack::MAX_BYTES - remaining);
+    reads
+}
+
 #[test]
 fn a_tick_sends_only_changed_paths_and_numbers_earlier_names() {
     // The guest returns a single Send with the number of bytes it received.
@@ -152,21 +161,106 @@ fn a_keep_must_fit_in_begin_with_the_settings_and_previous_scheduled_reads() {
 fn recovery_has_room_for_a_fresh_dictionary_and_an_unchanged_tick() {
     let wasm = fixed(&pack::encode(&json!([[], null])).unwrap());
     let settings = json!({"s":"x".repeat(500_000)});
-    let sample = json!([null, settings, {"r":"y".repeat(300_000)}]);
-    let overhead = pack::encode(&sample).unwrap().len() - 300_000;
-    let size = pack::MAX_BYTES - overhead - 6;
-    let mut reads = Map::new();
-    reads.insert("r".into(), "y".repeat(size).into());
+    let reads = near_limit(&Value::Null, &settings, 6);
+    let extra = near_limit(&Value::Null, &settings, 5);
     for engine in engines() {
         let mut run = Running::open(engine, "test", &wasm, Limits::default(), &[], settings.clone()).unwrap();
         run.tick(&reads).unwrap();
-        let mut extra = reads.clone();
-        extra.insert("r".into(), "y".repeat(size + 1).into());
         assert!(run.tick(&extra).unwrap_err().cause.contains("begin and an empty tick"));
         assert_eq!(run.reads(), &reads);
         run.tick(&reads).unwrap();
+        assert!(!run.recovery_only());
         let _ = Running::restore(engine, "test", &wasm, Limits::default(), run.kept(), settings.clone(), run.reads())
             .unwrap();
+
+        // Removing the sole key takes eight bytes. The empty snapshot is a
+        // real pending change, even though there are no values to copy.
+        assert!(run.tick(&extra).is_err());
+        assert!(run.tick(&Map::new()).unwrap_err().cause.contains("recovery-only"));
+        assert!(run.recovery_only());
+        assert_eq!(run.reads(), &reads);
+        run.tick(&Map::new()).unwrap();
+        assert!(!run.recovery_only());
+        assert!(run.reads().is_empty());
+    }
+}
+
+#[test]
+fn a_deferred_tick_retries_once_with_the_same_dictionary_as_a_reload() {
+    // Return Send(request length) and replace the old save with 42.
+    let wasm = guest(
+        "i32.const 77 local.get 2 i32.store8 i64.const 0x4000000010",
+        r"\08\02\08\01\08\02\06\04send\03\00\03\2a",
+    );
+    let settings = json!({"s":"x".repeat(500_000)});
+    let reads = near_limit(&json!(17), &settings, 8);
+    let saved = pack::encode(&json!(17)).unwrap();
+    let invalid: Map<_, _> = (0..10_001).map(|n| (n.to_string(), Value::Null)).collect();
+    let mut pending = Map::new();
+    pending.insert("new".into(), "word".into());
+    for engine in engines() {
+        let restore =
+            || Running::restore(engine, "test", &wasm, Limits::default(), &saved, settings.clone(), &reads).unwrap();
+        let mut run = restore();
+        let startup = run.spent();
+        assert!(run.tick(&invalid).is_err());
+        assert!(!run.recovery_only());
+        let error = run.tick(&pending).unwrap_err();
+        assert!(error.cause.contains("test") && error.fix.contains("retry"), "{error}");
+        assert!(run.recovery_only());
+        assert_eq!(run.kept(), saved);
+        assert_eq!(run.reads(), &reads);
+        assert_eq!(run.spent(), startup);
+        assert!(run.answer("blocked", Value::Null).is_err());
+        assert_eq!(run.spent(), startup);
+
+        let mut loaded =
+            Running::restore(engine, "test", &wasm, Limits::default(), run.kept(), settings.clone(), run.reads())
+                .unwrap();
+        // Both new strings must still be sent as literals. Only the removed
+        // path was in Begin's dictionary.
+        assert_eq!(run.tick(&pending).unwrap(), [Act::Send(19.into())]);
+        assert_eq!(loaded.tick(&pending).unwrap(), [Act::Send(19.into())]);
+        assert_eq!(run.spent(), loaded.spent());
+        assert!(!run.recovery_only());
+        assert_eq!(run.reads(), &pending);
+        assert_eq!(pack::decode(run.kept()).unwrap(), 42);
+        assert_eq!(run.answer("new", "word".into()).unwrap(), json!([["send", 6]]));
+
+        // A removal that fits exactly runs in the recovery tick itself.
+        let mut small = restore();
+        assert!(small.tick(&invalid).is_err());
+        assert_eq!(small.tick(&Map::new()).unwrap(), [Act::Send(8.into())]);
+        assert!(!small.recovery_only());
+        assert!(small.spent().fuel > startup.fuel);
+        assert!(small.reads().is_empty());
+    }
+}
+
+#[test]
+fn an_answer_only_recovery_preserves_the_budget_and_does_not_restart_again() {
+    let wasm = guest("i32.const 67 local.get 2 i32.store8 i64.const 0x4000000006", r"\08\02\03\00\03\2a");
+    let settings = json!({"s":"x".repeat(500_000)});
+    let saved = pack::encode(&json!(17)).unwrap();
+    let reads = near_limit(&json!(17), &settings, 6);
+    for engine in engines() {
+        let mut run =
+            Running::restore(engine, "test", &wasm, Limits::default(), &saved, settings.clone(), &reads).unwrap();
+        let startup = run.spent();
+        run.skip_tick().unwrap();
+        assert!(run.answer("bad", "x".repeat(pack::MAX_BYTES).into()).is_err());
+        run.skip_tick().unwrap();
+        assert!(run.answer("long", Value::Null).unwrap_err().cause.contains("recovery-only"));
+        assert!(run.recovery_only());
+        assert_eq!(run.spent(), startup);
+        assert_eq!(run.kept(), saved);
+        assert_eq!(run.reads(), &reads);
+        assert!(run.answer("q", Value::Null).is_err());
+        run.skip_tick().unwrap();
+        assert!(!run.recovery_only());
+        assert_eq!(run.spent().fuel, 0);
+        assert_eq!(run.answer("long", Value::Null).unwrap(), 9);
+        assert_eq!(run.answer("long", Value::Null).unwrap(), 5);
     }
 }
 

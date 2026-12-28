@@ -52,6 +52,23 @@ fn dictionaries_are_local_to_a_connection_and_an_error_adds_nothing() {
 }
 
 #[test]
+fn deferring_a_valid_packet_preserves_dictionary_numbers_for_its_retry() {
+    let mut send = Encoder::default();
+    let mut receive = Decoder::default();
+    let first = json!({"existing": "word"});
+    receive.decode(&send.encode(&first).unwrap()).unwrap();
+    let next = json!([{"new":"new"}, ["existing"]]);
+    assert_eq!(send.encode_within(&next, 6).unwrap(), None);
+    assert!(send.encode_within(&json!("x".repeat(MAX_BYTES)), 6).is_err());
+    let mut expected = Encoder::default();
+    expected.encode(&first).unwrap();
+    let bytes = expected.encode(&next).unwrap();
+    assert_eq!(send.encode_within(&next, bytes.len()).unwrap().as_ref(), Some(&bytes));
+    assert_eq!(receive.decode(&bytes).unwrap(), next);
+    assert_eq!(receive.decode(&send.encode(&next).unwrap()).unwrap(), next);
+}
+
+#[test]
 fn long_text_is_never_numbered_and_dictionary_growth_stops() {
     let mut send = Encoder::default();
     let mut receive = Decoder::default();

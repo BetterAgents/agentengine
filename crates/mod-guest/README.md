@@ -36,6 +36,8 @@ assert_eq!(test.answer("lights", Value::Null), 2);
 - `Game::get` sees only the permitted paths. A missing path differs from a path containing null.
   `Game::reads()` lists them in lexical order. Objects inside a path retain their field order.
   `f32` falls back to zero. `setting` reads a count, defaulting to one. Use `settings()` for other types.
+- `Try::set`, `put` and `remove` stage reads for the next tick. A new mod sees no paths in
+  `begin`. Questions and `Try::load` see the last scheduled snapshot until the next tick.
 - The [host](../mods) checks the reply. The game decides which commands, writes, spawns, removals,
   sounds and messages it permits. A question can return a value but cannot issue actions.
 - Memory lasts between ticks. `Keep` saves named fields with Serde after each successful tick or
@@ -43,8 +45,8 @@ assert_eq!(test.answer("lights", Value::Null), 2);
   and removed fields are ignored. Nonfinite floats in a derived field fail the call.
   `begin` runs after restoration.
 - For a [custom format](examples/manual.rs), implement `Keep::restore` and `Keep::keep`.
-  A question may run before the first tick after loading. `act.keep(value)` overrides the save
-  until the next tick in the same instance, including any questions in between.
+  `act.keep(value)` overrides only the tick's save. It checks Serde values for nonfinite
+  floats. Each answer saves the current state via `Keep::keep`, including after loading.
   A null value clears the save. The independent packet must fit in 64 KiB.
 - `log(text)` writes UTF-8 to the current diagnostic log. Include a newline between messages.
   No file, network, clock or random source is available to the Wasm mod.

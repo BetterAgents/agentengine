@@ -17,6 +17,9 @@ enum Outcome {
     Idle,
     Ran,
     Failed,
+    // After a restart, Begin shares the first request's input budget.
+    Recovering(usize),
+    RecoveryOnly,
 }
 
 /// One named mod, its most recent good save and the snapshot it can currently read.
@@ -128,12 +131,14 @@ impl Running {
         Ok(running)
     }
 
-    fn begin(&mut self, kept: Value) -> Result<()> {
+    fn begin(&mut self, kept: Value) -> Result<usize> {
         let begin = Value::Array(vec![kept, self.settings.clone(), Value::Object(self.reads.clone())]);
-        if !self.exchange(Call::Begin, &begin)?.is_null() {
+        let bytes = self.send.encode(&begin).map_err(restore_error)?;
+        check_begin(bytes.len())?;
+        if !self.invoke(Call::Begin, &bytes)?.is_null() {
             return Err(protocol("begin must return null"));
         }
-        Ok(())
+        Ok(bytes.len())
     }
 
     fn next(&mut self) -> Result<()> {
@@ -144,7 +149,9 @@ impl Running {
             self.guest.restart()?;
             self.send = pack::Encoder::default();
             self.receive = pack::Decoder::default();
-            self.begin(saved(&self.kept)?)?;
+            let used = self.begin(saved(&self.kept)?)?;
+            self.outcome = Outcome::Recovering(pack::MAX_BYTES - used);
+            return Ok(());
         } else if self.outcome == Outcome::Ran {
             // A whole tick succeeded, including all questions after tick().
             self.failures = 0;
@@ -155,6 +162,8 @@ impl Running {
 
     /// Give this mod its full permitted snapshot. Only changed values and removed
     /// paths cross into the guest. No action escapes from a malformed reply.
+    /// If the error signals [`Self::recovery_only`], retry the same snapshot
+    /// next game tick, even if the mod's interval would ordinarily skip it.
     pub fn tick(&mut self, reads: &Map<String, Value>) -> Result<Vec<Act>> {
         if self.disabled() {
             return Err(self.stopped());
@@ -209,7 +218,7 @@ impl Running {
 
     /// Ask one question using the remainder of the current tick's budget.
     pub fn answer(&mut self, question: &str, asked: Value) -> Result<Value> {
-        if self.outcome == Outcome::Failed {
+        if self.outcome == Outcome::Failed || self.recovery_only() {
             return Err(self.stopped());
         }
         self.ask(question, asked).map_err(|e| self.trap("answer", e))
@@ -226,11 +235,28 @@ impl Running {
     }
 
     fn exchange(&mut self, what: Call, request: &Value) -> Result<Value> {
-        let request = self.send.encode(request).map_err(protocol)?;
-        if what == Call::Begin {
-            check_begin(request.len())?;
-        }
-        let reply = self.guest.call(what, &request)?;
+        let bytes = if let Outcome::Recovering(remaining) = self.outcome {
+            let Some(bytes) = self.send.encode_within(request, remaining).map_err(protocol)? else {
+                // No request crossed the boundary. Finish this tick without
+                // discarding the restarted store or resetting its charges.
+                let fix = if what == Call::Tick {
+                    self.guest.skip_tick()?;
+                    "retry the same read snapshot on the next game tick"
+                } else {
+                    "use the game's own answer until the next tick"
+                };
+                self.outcome = Outcome::RecoveryOnly;
+                return Err(Fault::new("recovery-only tick: begin and the next request exceed 1 MiB").fix(fix));
+            };
+            bytes
+        } else {
+            self.send.encode(request).map_err(protocol)?
+        };
+        self.invoke(what, &bytes)
+    }
+
+    fn invoke(&mut self, what: Call, bytes: &[u8]) -> Result<Value> {
+        let reply = self.guest.call(what, bytes)?;
         self.receive.decode(&reply).map_err(protocol)
     }
 
@@ -262,6 +288,9 @@ impl Running {
     }
 
     fn trap(&mut self, at: &str, mut error: Fault) -> Fault {
+        if self.recovery_only() {
+            return named(&self.name, error);
+        }
         self.outcome = Outcome::Failed;
         self.failures += 1;
         let mut cause = format!("{at} failed: {}; functions: {}", error.cause, self.guest.functions());
@@ -281,6 +310,8 @@ impl Running {
     fn stopped(&self) -> Fault {
         let error = if self.disabled() {
             Fault::new("disabled after 60 consecutive failed ticks").fix("repair and reload the mod")
+        } else if self.recovery_only() {
+            Fault::new("recovery-only tick").fix("use the game's own answer until the next tick")
         } else {
             Fault::new("an earlier call failed in this tick").fix("use the game's own answer until the next tick")
         };
@@ -296,6 +327,14 @@ impl Running {
     /// Save it alongside [`Self::kept`] and pass it to [`Self::restore`].
     pub fn reads(&self) -> &Map<String, Value> {
         &self.reads
+    }
+
+    /// Whether only recovery ran this tick because the first request would
+    /// exceed the aggregate input limit. The fresh instance remains ready.
+    /// Retain a deferred tick's snapshot separately from [`Self::reads`].
+    /// Use the game's answer for questions during this tick.
+    pub fn recovery_only(&self) -> bool {
+        self.outcome == Outcome::RecoveryOnly
     }
 
     /// Cost of startup or the current tick, including all its answers.

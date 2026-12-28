@@ -16,9 +16,21 @@ impl Keep for Count {
 }
 
 impl Mod for Count {
-    fn tick(&mut self, _: &Game, act: &mut Acts) {
+    fn tick(&mut self, game: &Game, act: &mut Acts) {
         self.0 += 1;
-        act.keep(self.0);
+        if game.get("bad_save").is_some() {
+            act.keep(f64::NAN);
+        } else {
+            act.keep(self.0);
+        }
+    }
+
+    fn answer(&mut self, _: &Game, question: &str, asked: Value) -> Value {
+        if question == "increment" {
+            self.0 += 1;
+            return self.0.into();
+        }
+        asked
     }
 }
 

@@ -60,7 +60,7 @@ pub fn vec3(x: f32, y: f32, z: f32) -> Value {
 #[derive(Default, Debug)]
 pub struct Acts {
     pub(crate) items: Vec<Act>,
-    pub(crate) kept: Option<Value>,
+    pub(crate) kept: Option<Result<Value, String>>,
 }
 
 impl Acts {
@@ -94,9 +94,10 @@ impl Acts {
         self.items.push(Act::Tell(text.into()));
     }
 
-    /// Supply this tick's saved value explicitly, in place of [`crate::Keep::keep`].
-    pub fn keep(&mut self, value: impl Into<Value>) {
-        self.kept = Some(value.into());
+    /// Supply this tick's save. Later answers use [`crate::Keep::keep`] again.
+    /// A nonfinite float or other serialization error fails the tick.
+    pub fn keep(&mut self, value: impl serde::Serialize) {
+        self.kept = Some(crate::keep_field(&value).map_err(|e| format!("cannot keep explicit value: {e}")));
     }
 
     /// All requests for assertions in a native test.

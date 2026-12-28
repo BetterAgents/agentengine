@@ -151,6 +151,18 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// Pack a message if it fits the remaining allowance. A valid packet
+    /// deferred until the next tick must not teach the sender any new words.
+    pub fn encode_within(&mut self, value: &Value, remaining: usize) -> Result<Option<Vec<u8>>, Error> {
+        let before = self.texts.len();
+        let bytes = self.encode(value)?;
+        if bytes.len() <= remaining {
+            return Ok(Some(bytes));
+        }
+        self.texts.retain(|_, index| (*index as usize) < before);
+        Ok(None)
+    }
+
     /// Pack one message. A rejected message adds no words to the dictionary.
     pub fn encode(&mut self, value: &Value) -> Result<Vec<u8>, Error> {
         check(value)?;

@@ -101,6 +101,9 @@ fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
     let wasm = guest("counter");
     for engine in engines() {
         let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({})).unwrap();
+        run.skip_tick().unwrap();
+        assert_eq!(run.answer("initial_score", Value::Null).unwrap(), Value::Null);
+        assert_eq!(run.answer("score", Value::Null).unwrap(), Value::Null);
         let mut reads = Map::new();
         reads.insert("b".into(), 2.into());
         run.tick(&reads).unwrap();
@@ -114,12 +117,14 @@ fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
         let paths = json!(["B", "a", "score"]);
         assert_eq!(run.answer("paths", Value::Null).unwrap(), paths);
         assert_eq!(run.reads().keys().collect::<Vec<_>>(), ["B", "a", "score"]);
+        assert_eq!(run.answer("initial_score", Value::Null).unwrap(), Value::Null);
         assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
 
         // A save file may store the paths in a different order.
         let mut loaded =
             Running::restore(engine, "counter", &wasm, Limits::default(), run.kept(), json!({}), &reads).unwrap();
         loaded.skip_tick().unwrap();
+        assert_eq!(loaded.answer("initial_score", Value::Null).unwrap(), 11);
         assert_eq!(loaded.answer("score", Value::Null).unwrap(), 11);
         assert_eq!(loaded.answer("paths", Value::Null).unwrap(), paths);
         assert!(loaded.reads().iter().eq(run.reads()));
@@ -129,6 +134,7 @@ fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
         assert!(loaded.tick(&reads).is_err());
         assert!(loaded.reads().iter().eq(run.reads()));
         loaded.skip_tick().unwrap();
+        assert_eq!(loaded.answer("initial_score", Value::Null).unwrap(), 11);
         assert_eq!(loaded.answer("paths", Value::Null).unwrap(), paths);
         assert_eq!(loaded.answer("score", Value::Null).unwrap(), 11);
     }
@@ -167,10 +173,32 @@ fn a_custom_integer_save_survives_an_answer_before_the_next_scheduled_tick() {
         let mut loaded =
             Running::restore(engine, "manual", &wasm, Limits::default(), run.kept(), json!({}), run.reads()).unwrap();
         loaded.skip_tick().unwrap();
-        assert_eq!(loaded.answer("unchanged", 42.into()).unwrap(), 42);
-        assert_eq!(loaded.kept(), run.kept());
+        for count in [2, 3] {
+            assert_eq!(run.answer("increment", Value::Null).unwrap(), count);
+            assert_eq!(loaded.answer("increment", Value::Null).unwrap(), count);
+            assert_eq!(pack::decode(run.kept()).unwrap(), count);
+            assert_eq!(loaded.kept(), run.kept());
+        }
         loaded.tick(&Map::new()).unwrap();
-        assert_eq!(pack::decode(loaded.kept()).unwrap(), 2);
+        assert_eq!(pack::decode(loaded.kept()).unwrap(), 4);
+    }
+}
+
+#[test]
+fn an_explicit_nonfinite_save_cannot_clear_the_last_good_state() {
+    let wasm = guest("manual");
+    for engine in engines() {
+        let mut run = Running::open(engine, "manual", &wasm, Limits::default(), &[], json!({})).unwrap();
+        run.tick(&Map::new()).unwrap();
+        let mut reads = Map::new();
+        reads.insert("bad_save".into(), true.into());
+        let fault = run.tick(&reads).unwrap_err();
+        assert!(fault.cause.contains("cannot keep explicit value: expected a finite f64"), "{fault}");
+        assert_eq!(pack::decode(run.kept()).unwrap(), 1);
+        assert!(run.reads().is_empty());
+        run.skip_tick().unwrap();
+        assert_eq!(run.answer("increment", Value::Null).unwrap(), 2);
+        assert_eq!(pack::decode(run.kept()).unwrap(), 2);
     }
 }
 

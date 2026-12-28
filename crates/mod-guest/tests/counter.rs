@@ -22,10 +22,60 @@ fn a_custom_keeper_can_save_just_one_value() {
 }
 
 #[test]
+fn an_answer_updates_an_explicit_save_with_or_without_a_reload() {
+    let mut live = Try::new(Count::default());
+    live.tick();
+    let mut loaded = Try::new(Count::default());
+    loaded.load(live.kept().unwrap()).unwrap();
+    for expected in [2, 3] {
+        assert_eq!(live.answer("increment", Value::Null), expected);
+        assert_eq!(loaded.answer("increment", Value::Null), expected);
+        assert_eq!(live.kept().unwrap(), expected);
+        assert_eq!(loaded.kept().unwrap(), live.kept().unwrap());
+    }
+}
+
+#[test]
+fn an_invalid_explicit_save_reports_the_serialization_error() {
+    let mut test = Try::new(Count::default()).set("bad_save", true);
+    test.tick();
+    assert!(test.kept().unwrap_err().contains("cannot keep explicit value: expected a finite f64"));
+
+    #[derive(Keep)]
+    struct Nested;
+    impl Mod for Nested {
+        fn tick(&mut self, _: &Game, act: &mut Acts) {
+            act.keep([None, Some(f32::INFINITY)]);
+        }
+    }
+    let mut test = Try::new(Nested);
+    test.tick();
+    assert!(test.kept().unwrap_err().contains("expected a finite f32"));
+}
+
+#[test]
 fn only_after_ten_points() {
     let mut test = Try::new(Counter::default()).set("score", 11);
     assert_eq!(test.tick().spawned(), ["light-0"]);
+    assert_eq!(test.answer("initial_score", Value::Null), Value::Null);
     assert!(test.tick().all().is_empty());
+}
+
+#[test]
+fn begin_and_questions_see_only_the_last_scheduled_snapshot() {
+    let mut test = Try::new(Counter::default()).set("score", 11);
+    assert_eq!(test.answer("initial_score", Value::Null), Value::Null);
+    assert_eq!(test.answer("score", Value::Null), Value::Null);
+    test.tick();
+    assert_eq!(test.answer("initial_score", Value::Null), Value::Null);
+    assert_eq!(test.answer("score", Value::Null), 11);
+    test.put("score", 12);
+    test.load(test.kept().unwrap()).unwrap();
+    assert_eq!(test.answer("initial_score", Value::Null), 11);
+    assert_eq!(test.answer("score", Value::Null), 11);
+    test.tick();
+    assert_eq!(test.answer("initial_score", Value::Null), 11);
+    assert_eq!(test.answer("score", Value::Null), 12);
 }
 
 #[test]
@@ -44,8 +94,9 @@ fn a_new_instance_has_only_what_it_kept() {
     assert_eq!(acts.all()[2], Act::Write { path: "ticks".into(), value: 1.into() });
     assert_eq!(test.answer("answers", Value::Null), 2);
     test.remove("score");
-    assert_eq!(test.answer("score", Value::Null), Value::Null);
+    assert_eq!(test.answer("score", Value::Null), 11);
     assert!(test.tick().spawned().is_empty());
+    assert_eq!(test.answer("score", Value::Null), Value::Null);
 }
 
 #[test]
@@ -63,11 +114,13 @@ fn read_order_is_independent_of_insertions_before_and_after_loading() {
     test.tick();
     test.put("a", 1);
     test.put("score", 11);
+    test.tick();
     assert_eq!(test.answer("paths", Value::Null), json!(["a", "b", "score"]));
     test.load(test.kept().unwrap()).unwrap();
     assert_eq!(test.answer("score", Value::Null), 11);
     test.remove("b");
     test.put("B", 2);
+    test.tick();
     assert_eq!(test.answer("paths", Value::Null), json!(["B", "a", "score"]));
 }
 
