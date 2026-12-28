@@ -20,6 +20,7 @@ assert!(field.height(500., 0.).is_none());
 | Component | |
 | --- | --- |
 | `terrain` | `kind` of land or a `picture` of heights, `size`, `cell`, `height`, `width` from hill to hill, `rough`, `seed`, a level middle `flat`, a `rim`, and `stamps` |
+| [`terrain_tile`](Tiles.md) | Adds a shared world grid to a terrain. Neighbours agree on heights, paint, normals and pattern coordinates |
 | `stamp` | One change from its entity on: `raise`, `dig`, `flatten`, `path`, `paint`, [`road` with changing width](Road.md). It moves and turns with it |
 | `terrain_look` | A `theme`, or colors, patterns and pictures of `ground`, `path`, `shore`, `cliff`, `peak`; where cliffs begin; `faceted` for the look of paper |
 | `scatter` | A `plant` made in code, `models` or `prefabs`, with `density`, `spacing`, `size`, `limits`. Solid if it is a tree, a rock or a model. A `look` beside it gives models other colors, such as those of autumn |
@@ -42,8 +43,8 @@ assert!(field.height(500., 0.).is_none());
 - **Prefabs are planted once,** when the land or the scatter is new or has changed. One that the game removes does not
   come back. All others are no entities: they are one shape for the physics and one draw for the picture.
 - **Bodies are put on the ground once,** all else with `on_ground` stays there when the land changes.
-- `Store` remembers fields and places by the hash of everything that they come from, so asking again is cheap.
-  A terrain whose stamps move each tick is made anew each tick. That is for an editor and not for a game.
+- Clones of `Store` share a bounded cache of fields and growth. A worker can call `prepare` or `prepare_for`
+  on a snapshot. Moving a stamp changes the inputs of the fields it reaches.
 
 ## A bank across terrain and models
 
@@ -94,5 +95,5 @@ most of that for the walkers, and 40 MB in a save. Afterwards a step costs 0.02 
 - Land is a list of heights: no caves, no overhangs. A cave is a model with a hole in the hill hidden behind it.
 - At most 2048 cells along a side, 200,000 things of one scatter, 1000 prefabs of one scatter.
 - `dig` and the `shore` make the bed of a lake, and the component `water` of `agentengine-game` fills it.
-- One terrain is one piece in memory. Several can lie next to each other, but their edges only fit if both have the
-  same heights there, for example from two pictures.
+- The cell limit applies to each field. For 4 km use 16 [tiles](Tiles.md) of 250 m along each side, all with
+  `terrain_tile = {}`, the same terrain settings and centres at `(index + 0.5) * 250` along X and Z.

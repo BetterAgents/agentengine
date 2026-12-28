@@ -12,11 +12,13 @@ mod scatter;
 mod shape;
 mod support;
 mod terrain;
+mod tile;
 pub use bank::{Bank, LandSample, Waterline};
 pub use decal::{Decal, MOST_PLAYED, Mark, NAMES as DECALS, Paints, Played, play, pose, sweep};
 pub use field::{Field, MOST, PIECE, Placed, Spot};
 pub use grounds::{
-    Around, Cover, Ground, Grounds, Grown, MOST_PREFABS, OnGround, Planted, Standing, Store, blocks, plant, stand,
+    Around, Cover, Ground, Grounds, Grown, MOST_PREFABS, OnGround, Planted, Prepared, Standing, Store, blocks, plant,
+    stand,
 };
 pub use looks::{Grain, Layer, Material, MeshTint, TerrainLook, Theme};
 pub use plants::{Block, FORMS, Form, Palette, Plant, block, form, wrap};
@@ -26,7 +28,7 @@ pub use scatter::{
 };
 pub use shape::Picture;
 pub use support::Footprint;
-pub use terrain::{Landform, Paint, Stamp, Terrain};
+pub use terrain::{Landform, Paint, Stamp, Terrain, TerrainTile};
 
 /// The components of this crate.
 pub fn types(types: &mut agentengine_world::Types) {
@@ -39,4 +41,5 @@ pub fn types(types: &mut agentengine_world::Types) {
         .offer::<Clearing>()
         .offer::<Wind>();
     types.offer::<OnGround>().offer::<Planted>().offer::<Decal>().offer::<Played>();
+    types.offer::<TerrainTile>();
 }

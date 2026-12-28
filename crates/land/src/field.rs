@@ -27,15 +27,15 @@ impl Placed {
     pub fn still(stamp: Stamp) -> Self {
         Self { stamp, at: [0.; 2], turn: [1., 0.], height: 0. }
     }
-    fn place(&self, at: Vec2) -> [f64; 2] {
+    pub(crate) fn place(&self, at: Vec2) -> [f64; 2] {
         self.transform([f64::from(at.x), f64::from(at.y)])
     }
-    fn transform(&self, [x, z]: [f64; 2]) -> [f64; 2] {
+    pub(crate) fn transform(&self, [x, z]: [f64; 2]) -> [f64; 2] {
         let [cos, sin] = self.turn;
         [self.at[0] + x * cos + z * sin, self.at[1] - x * sin + z * cos]
     }
     /// The other way around, for a place on the terrain.
-    fn within(&self, [x, z]: [f64; 2]) -> [f64; 2] {
+    pub(crate) fn within(&self, [x, z]: [f64; 2]) -> [f64; 2] {
         let ([x, z], [cos, sin]) = ([x - self.at[0], z - self.at[1]], self.turn);
         [x * cos - z * sin, x * sin + z * cos]
     }
@@ -79,16 +79,31 @@ pub struct Field {
     pub paint: Vec<[u8; 4]>,
     pub low: f32,
     pub high: f32,
+    pub(crate) tile: Option<Box<crate::tile::Edge>>,
 }
 
 /// How many cells a side gets.
-fn cells(size: f32, cell: f32) -> u32 {
+pub(crate) fn cells(size: f32, cell: f32) -> u32 {
     let wanted = (f64::from(size) / f64::from(cell.max(0.01)) / f64::from(PIECE)).ceil();
     (wanted.clamp(1., f64::from(MOST / PIECE)) as u32) * PIECE
 }
 
 /// Why this land cannot be as it is written, or what is different.
 pub fn problem(land: &Terrain) -> Option<Fault> {
+    if let Some(fault) = dimensions(land) {
+        return Some(fault);
+    }
+    for (i, stamp) in land.stamps.iter().enumerate() {
+        if let Stamp::Road(road) = stamp
+            && let Err(fault) = road.line()
+        {
+            return Some(Fault { cause: format!("stamps/{i}/road: {}", fault.cause), ..fault });
+        }
+    }
+    None
+}
+
+pub(crate) fn dimensions(land: &Terrain) -> Option<Fault> {
     let sides = [land.size.x, land.size.y];
     if sides.iter().any(|side| !side.is_finite() || *side < 1. || *side > 20_000.) {
         let fault = Fault::new(format!("a terrain of {} x {} metres is not possible", land.size.x, land.size.y));
@@ -102,13 +117,6 @@ pub fn problem(land: &Terrain) -> Option<Fault> {
         return Some(
             fault.fix(format!("its cells are now {least:.2} m wide; write `cell = {least:.2}` or a smaller size")),
         );
-    }
-    for (i, stamp) in land.stamps.iter().enumerate() {
-        if let Stamp::Road(road) = stamp
-            && let Err(fault) = road.line()
-        {
-            return Some(Fault { cause: format!("stamps/{i}/road: {}", fault.cause), ..fault });
-        }
     }
     None
 }
@@ -128,6 +136,7 @@ impl Field {
             paint: vec![[0; 4]; ((columns + 1) * (rows + 1)) as usize],
             low: 0.,
             high: 0.,
+            tile: None,
         };
         let form = Form::new(land, picture);
         let lines: Vec<u32> = (0..=rows).collect();
@@ -161,13 +170,6 @@ impl Field {
         Ok(field)
     }
 
-    /// Nothing but level ground.
-    pub(crate) fn empty() -> Self {
-        let n = PIECE as usize + 1;
-        let (heights, paint) = (vec![0.; n * n], vec![[0; 4]; n * n]);
-        Self { columns: PIECE, rows: PIECE, size: Vec2::splat(32.), heights, paint, low: 0., high: 0. }
-    }
-
     /// The level middle and the edge.
     fn border(&self, land: &Terrain, all: &mut [f64]) {
         let (flat, rim) = (f64::from(land.flat), f64::from(land.rim));
@@ -191,7 +193,7 @@ impl Field {
             }
             if rim != 0. {
                 let inside = (half[0] - x.abs()).min(half[1] - z.abs()) / short;
-                let sway = 0.12 * layers(land.seed + 501, [x / short * 3., z / short * 3.], 3, 0.5);
+                let sway = 0.12 * layers(land.seed.wrapping_add(501), [x / short * 3., z / short * 3.], 3, 0.5);
                 *v += rim * (1. - step(0., 0.42, inside + sway)) * (1. + sway * 2.);
             }
         }
@@ -207,7 +209,7 @@ impl Field {
     pub fn cell(&self) -> [f64; 2] {
         [f64::from(self.size.x) / f64::from(self.columns), f64::from(self.size.y) / f64::from(self.rows)]
     }
-    fn measure(&mut self) {
+    pub(crate) fn measure(&mut self) {
         let start = (f32::MAX, f32::MIN);
         (self.low, self.high) = self.heights.iter().fold(start, |(low, high), v| (low.min(*v), high.max(*v)));
     }
@@ -219,10 +221,19 @@ impl Field {
         if !(u >= 0. && v >= 0. && u <= f64::from(self.columns) && v <= f64::from(self.rows)) {
             return None;
         }
-        let (i, j) = (u.floor().min(f64::from(self.columns) - 1.), v.floor().min(f64::from(self.rows) - 1.));
+        // Both sides of a tile boundary use the triangle to its east or south.
+        // Its first three corners are in the field and its one-sample border.
+        let last = if self.tile.is_some() { 0. } else { 1. };
+        let (i, j) = (u.floor().min(f64::from(self.columns) - last), v.floor().min(f64::from(self.rows) - last));
         Some(([i as usize, j as usize], [u - i, v - j]))
     }
     fn four(&self, [i, j]: [usize; 2]) -> [f64; 4] {
+        if i == self.columns as usize || j == self.rows as usize {
+            let at = |x, z| self.corner_height(x, z);
+            let (i, j) = (i as i32, j as i32);
+            // u or v is zero, so the opposite corner never contributes.
+            return [at(i, j), at(i + 1, j), at(i, j + 1), 0.];
+        }
         let first = j * (self.columns as usize + 1) + i;
         let below = first + self.columns as usize + 1;
         [first, first + 1, below, below + 1].map(|place| f64::from(self.heights[place]))
@@ -244,21 +255,29 @@ impl Field {
         let length = (x * x + z * z + 1.).sqrt();
         let normal = Vec3::new((x / length) as f32, (1. / length) as f32, (z / length) as f32);
         let near = cell[1] * (self.columns as usize + 1) + cell[0];
-        let below = near + self.columns as usize + 1;
+        let right = usize::from(cell[0] < self.columns as usize);
+        let below = near + usize::from(cell[1] < self.rows as usize) * (self.columns as usize + 1);
         let of = |place: usize, layer: usize| f64::from(self.paint[place][layer]) / 255.;
         let paint = std::array::from_fn(|layer| {
-            let top = mix(of(near, layer), of(near + 1, layer), u);
-            mix(top, mix(of(below, layer), of(below + 1, layer), u), v) as f32
+            let top = mix(of(near, layer), of(near + right, layer), u);
+            mix(top, mix(of(below, layer), of(below + right, layer), u), v) as f32
         });
         Some(Spot { height: height as f32, normal, paint })
     }
 
     /// The same height and paint as `spot`, with a continuous normal for materials and
-    /// vegetation. Interpolate the normals at cell centres, clamping at the field edge.
+    /// vegetation. Interpolate at cell centres on ordinary fields and at shared
+    /// corners on tiles, including a neighbour's slope even when it is absent.
     /// For the exact triangle hit by a ray use `spot`.
     pub fn surface(&self, x: f64, z: f64) -> Option<Spot> {
         let mut spot = self.spot(x, z)?;
         let (cell, [u, v]) = self.cell_at(x, z)?;
+        if self.tile.is_some() {
+            let (i, j) = (cell[0] as u32, cell[1] as u32);
+            let row = |j| self.corner_normal(i, j).lerp(self.corner_normal(i + 1, j), u);
+            spot.normal = row(j).lerp(row(j + 1), v).normalized();
+            return Some(spot);
+        }
         let between = |i: usize, part: f64, count: u32| {
             let at = (i as f64 + part - 0.5).clamp(0., f64::from(count - 1));
             let first = at.floor() as usize;
@@ -353,27 +372,11 @@ impl Field {
                     if low == f64::MAX { self.nearest(at) } else { low }
                 };
                 let level_at = level.map_or_else(edge, |level| one.height + f64::from(level));
-                let bed = level_at - f64::from(*depth);
-                // A hill beside it slides down to the shore, no steeper than the shore itself.
-                let steep = (f64::from(*depth) / soft.max(0.1)).max(0.5);
-                let slide = (self.heights.iter().fold(f32::MIN, |high, v| high.max(*v)) as f64 - level_at).max(0.);
+                let pit = Pit::new(at, radius, soft, (*depth).into(), level_at, level.is_some());
+                let high = self.heights.iter().fold(f32::MIN, |high, v| high.max(*v));
                 let mut news = Vec::new();
-                self.around(at, radius + 2.4 * soft + slide / steep, |place, p| {
-                    // No lake is a circle.
-                    let wide = (radius * 1.8).max(1.);
-                    let sway = 0.6 * soft.min(radius) * layers(4243, p.map(|v| v / wide), 2, 0.4);
-                    let away = distance(at, p) + sway;
-                    let old = f64::from(self.heights[place]);
-                    let most = level_at + 0.35 + (away - radius - soft).max(0.) * steep;
-                    // Where both meet it goes over softly.
-                    let near = (0.5 + (old - most) / (2. * soft.max(0.1))).clamp(0., 1.);
-                    let slid = mix(old, most, near) - 0.5 * soft * near * (1. - near);
-                    // With a level of its own it gets a bank where the land lies lower.
-                    let bank = if level.is_some() { slid.max(level_at + 0.35) } else { slid.max(level_at.min(old)) };
-                    let inside = mix(bed.min(old), bank, step(radius, radius + soft, away));
-                    let outside = if old > level_at { slid.max(level_at.min(old)) } else { old };
-                    let new = mix(inside, outside, step(radius + soft, radius + 2. * soft, away));
-                    let wet = 1. - step(radius + soft * 0.7, radius + soft * 1.15, away);
+                self.around(at, pit.reach(high.into()), |place, p| {
+                    let (new, wet) = pit.cut(p, self.heights[place].into());
                     news.push((place, new, wet));
                 });
                 for (place, new, wet) in news {
@@ -382,20 +385,10 @@ impl Field {
                 }
             }
             Stamp::Flatten { at, radius, size, height, soft } => {
-                let (soft, within) = (f64::from(*soft), [f64::from(at.x), f64::from(at.y)]);
-                let half = size.map(|size| [f64::from(size.x) / 2., f64::from(size.y) / 2.]);
-                let reach = half.map_or(f64::from(*radius), |[x, z]| real::hypot(x, z)) + soft;
-                let away = |p: [f64; 2]| {
-                    let [x, z] = one.within(p);
-                    let (x, z) = ((x - within[0]).abs(), (z - within[1]).abs());
-                    match half {
-                        Some([wide, long]) => {
-                            let (x, z) = ((x - wide).max(0.), (z - long).max(0.));
-                            (x * x + z * z).sqrt()
-                        }
-                        None => ((x * x + z * z).sqrt() - f64::from(*radius)).max(0.),
-                    }
-                };
+                let soft = f64::from(*soft);
+                let pad = Pad::new(*at, *radius, *size);
+                let reach = pad.reach() + soft;
+                let away = |p| pad.away(one.within(p));
                 let at = one.place(*at);
                 let mean = || {
                     let mut sum = (0., 0.);
@@ -432,12 +425,7 @@ impl Field {
     }
 
     fn color(&mut self, place: usize, paint: Paint, share: f64) {
-        let own = paint.index();
-        for (layer, old) in self.paint[place].iter_mut().enumerate() {
-            let was = f64::from(*old) / 255.;
-            let new = if layer == own { was.max(share) } else { was * (1. - share) };
-            *old = (new * 255.).round() as u8;
-        }
+        color(&mut self.paint[place], paint, share);
     }
 
     fn tapered(&mut self, one: &Placed, road: &Road) {
@@ -478,12 +466,7 @@ impl Field {
 
     // The road goes up and down with the land, but not over each bump.
     fn road_heights(&self, line: &[[f64; 2]], half: f64, soft: f64, spacing: f64) -> Vec<f64> {
-        let mut heights: Vec<f64> = line.iter().map(|p| self.nearest(*p)).collect();
-        let reach = ((half * 2. + soft * 2. + 4.) / spacing).ceil() as usize;
-        for _ in 0..3 {
-            heights = smoothed(&heights, reach);
-        }
-        heights
+        grade(line.iter().map(|p| self.nearest(*p)).collect(), half, soft, spacing)
     }
 
     fn road(&mut self, points: &[[f64; 2]], half: f64, soft: f64, depth: f64, paint: Paint) {
@@ -515,11 +498,108 @@ impl Field {
     }
 
     fn pave(&mut self, place: usize, away: f64, height: f64, half: f64, soft: f64, paint: Paint) {
-        let old = f64::from(self.heights[place]);
-        self.heights[place] = mix(height, old, step(half, half + soft.max(1e-3), away)) as f32;
-        // Its edge is a little ragged, as if worn by feet.
-        let sway = 0.35 * half.min(1.5) * layers(977, self.corner(place).map(|v| v / 3.), 2, 0.5);
-        self.color(place, paint, 1. - step(half * 0.75 - 0.3, half + 0.55, away + sway));
+        let p = self.corner(place);
+        pave(p, &mut self.heights[place], &mut self.paint[place], away, height, half, soft, paint);
+    }
+}
+
+pub(crate) fn color(layers: &mut [u8; 4], paint: Paint, share: f64) {
+    let own = paint.index();
+    for (layer, old) in layers.iter_mut().enumerate() {
+        let was = f64::from(*old) / 255.;
+        let new = if layer == own { was.max(share) } else { was * (1. - share) };
+        *old = (new * 255.).round() as u8;
+    }
+}
+
+pub(crate) fn grade(mut heights: Vec<f64>, half: f64, soft: f64, spacing: f64) -> Vec<f64> {
+    let reach = ((half * 2. + soft * 2. + 4.) / spacing).ceil() as usize;
+    for _ in 0..3 {
+        heights = smoothed(&heights, reach);
+    }
+    heights
+}
+
+pub(crate) fn pave(
+    p: [f64; 2],
+    old: &mut f32,
+    layers_at: &mut [u8; 4],
+    away: f64,
+    height: f64,
+    half: f64,
+    soft: f64,
+    paint: Paint,
+) {
+    *old = mix(height, (*old).into(), step(half, half + soft.max(1e-3), away)) as f32;
+    // Its edge is a little ragged, as if worn by feet.
+    let sway = 0.35 * half.min(1.5) * layers(977, p.map(|v| v / 3.), 2, 0.5);
+    color(layers_at, paint, 1. - step(half * 0.75 - 0.3, half + 0.55, away + sway));
+}
+
+/// A round or rectangular patch in a stamp's coordinates.
+pub(crate) struct Pad {
+    at: [f64; 2],
+    radius: f64,
+    half: Option<[f64; 2]>,
+}
+
+impl Pad {
+    pub(crate) fn new(at: Vec2, radius: f32, size: Option<Vec2>) -> Self {
+        let half = size.map(|size| [f64::from(size.x) / 2., f64::from(size.y) / 2.]);
+        Self { at: at.to_array().map(f64::from), radius: radius.into(), half }
+    }
+
+    pub(crate) fn reach(&self) -> f64 {
+        self.half.map_or(self.radius, |[x, z]| real::hypot(x, z))
+    }
+
+    pub(crate) fn away(&self, [x, z]: [f64; 2]) -> f64 {
+        let (x, z) = ((x - self.at[0]).abs(), (z - self.at[1]).abs());
+        match self.half {
+            Some([wide, long]) => {
+                let (x, z) = ((x - wide).max(0.), (z - long).max(0.));
+                (x * x + z * z).sqrt()
+            }
+            None => ((x * x + z * z).sqrt() - self.radius).max(0.),
+        }
+    }
+}
+
+/// A hill beside a lake slides down to the shore, no steeper than the shore itself.
+pub(crate) struct Pit {
+    at: [f64; 2],
+    radius: f64,
+    soft: f64,
+    steep: f64,
+    level: f64,
+    bed: f64,
+    bank: bool,
+}
+
+impl Pit {
+    pub(crate) fn new(at: [f64; 2], radius: f64, soft: f64, depth: f64, level: f64, bank: bool) -> Self {
+        Self { at, radius, soft, steep: (depth / soft.max(0.1)).max(0.5), level, bed: level - depth, bank }
+    }
+
+    pub(crate) fn reach(&self, high: f64) -> f64 {
+        self.radius + 2.4 * self.soft + (high - self.level).max(0.) / self.steep
+    }
+
+    pub(crate) fn cut(&self, p: [f64; 2], old: f64) -> (f64, f64) {
+        let Self { at, radius, soft, steep, level, bed, bank } = *self;
+        // No lake is a circle.
+        let wide = (radius * 1.8).max(1.);
+        let sway = 0.6 * soft.min(radius) * layers(4243, p.map(|v| v / wide), 2, 0.4);
+        let away = distance(at, p) + sway;
+        let most = level + 0.35 + (away - radius - soft).max(0.) * steep;
+        let near = (0.5 + (old - most) / (2. * soft.max(0.1))).clamp(0., 1.);
+        let slid = mix(old, most, near) - 0.5 * soft * near * (1. - near);
+        let bank = if bank { slid.max(level + 0.35) } else { slid.max(level.min(old)) };
+        let inside = mix(bed.min(old), bank, step(radius, radius + soft, away));
+        let outside = if old > level { slid.max(level.min(old)) } else { old };
+        let new = mix(inside, outside, step(radius + soft, radius + 2. * soft, away));
+        let wet = 1. - step(radius + soft * 0.7, radius + soft * 1.15, away);
+        (new, wet)
     }
 }
 

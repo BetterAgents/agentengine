@@ -375,6 +375,17 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// Project the tile box onto both axes of the clearing. Even the most
+    /// ragged edge cannot reach beyond three times its softness.
+    pub(crate) fn reaches(&self, size: Vec2) -> bool {
+        let [right, down, center] = self.to;
+        let half = self.half.unwrap_or([self.radius; 2]);
+        (0..2).all(|i| {
+            let extent = (right[i].abs() * f64::from(size.x) + down[i].abs() * f64::from(size.y)) * 0.5;
+            center[i].abs() <= extent + half[i] + self.soft * 3.
+        })
+    }
+
     /// Metres to its edge. Below 0 is inside.
     pub fn away(&self, x: f64, z: f64) -> f64 {
         let [right, down, at] = self.to;
