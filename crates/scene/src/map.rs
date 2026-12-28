@@ -541,13 +541,34 @@ impl Map {
             self.book(tick, cell, arriving)?;
         }
         // Resolve all results due now before touching the world.
-        for batch in self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving) {
+        let due = self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving);
+        let mut helped = false;
+        for batch in due.clone() {
             let Request { job, requested } = &self.jobs[&batch.cell];
             if let Some(result) = job.result.get() {
                 result.as_ref().map_err(Clone::clone)?;
             } else {
                 let lead = tick.0.saturating_sub(requested.0);
                 waiting(&batch.cell, true, lead);
+                // A teleport can fill several workers and leave many more
+                // cells queued for this tick. The frame is already blocked.
+                // Claim the remaining work together without waiting on the pool
+                // for anything another thread has already taken.
+                if !helped {
+                    helped = true;
+                    let queued: Vec<_> = due
+                        .clone()
+                        .map(|b| &self.jobs[&b.cell].job)
+                        .filter(|j| !j.started.load(Ordering::Relaxed))
+                        .collect();
+                    match queued.as_slice() {
+                        [] => (),
+                        [one] => one.run(),
+                        many => {
+                            jobs::map(many, |j| j.run());
+                        }
+                    }
+                }
                 let result = job.collect();
                 waiting(&batch.cell, false, lead);
                 result?;
