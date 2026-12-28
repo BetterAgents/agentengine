@@ -114,6 +114,21 @@ wholly inside their assigned room can be omitted. Unsupported views,
 uncertain edges and excessively complex paths keep drawing. Mirrors and
 shadow maps keep their own visibility tests.
 
+### Opaque blockers
+
+`Scene::set_blockers` takes solid boxes and node IDs of continuous ground
+patches. Supply world-space transforms for the boxes. Mark a box inside
+a larger shell with `inset` so it stops hiding things when the near plane
+can cut the shell. A ground patch must span its full XZ bounds at every
+level. Remove a blocker if its owner can open a gap or fade.
+
+The processor projects up to 64 large faces or boxes onto a 256 × 144 grid
+for the current perspective camera. A cell stores the farthest depth only
+when the whole cell is covered. Every cell touched by a node's projected
+box must be closer than that box for the camera to omit it. Assembly copies
+and stationary pieces use the same grid on the card. Other views never
+inherit the grid. Mirrors, orthographic views and shadow maps bypass it.
+
 ### Stationary model pieces
 
 With the `models` feature, call `renderer.load_pieces(&gpu)?` during loading.

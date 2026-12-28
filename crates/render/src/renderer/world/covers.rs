@@ -15,7 +15,7 @@ const ROUND: f64 = 32. * f32::EPSILON as f64;
 pub(super) fn raster(
     view: &View,
     pixels: u32,
-    blockers: &crate::Blockers,
+    batch: &super::Batch,
     nodes: &[super::Node],
     seen: &[[bool; 4]],
 ) -> Option<Depth> {
@@ -24,12 +24,15 @@ pub(super) fn raster(
         Ground(&'a Bounds),
     }
     const LIMIT: usize = 64;
+    let blockers = batch.blockers.as_deref()?;
     let eye = view.pose.origin;
     let axis = view.pose.axes[2];
     let mut candidates = Vec::new();
     let frustum = view.frustum(view.near, view.far);
-    for (node, passes) in nodes.iter().zip(seen) {
-        if !passes[0] || node.coverage != 0 || node.followup {
+    for ((node, passes), source) in nodes.iter().zip(seen).zip(&batch.instances) {
+        // The blocker describes the latest mesh. A deferred replacement
+        // still draws the old one, which may no longer cover the same area.
+        if !passes[0] || node.coverage != 0 || node.followup || source.waiting {
             continue;
         }
         let bounds = &node.bounds;

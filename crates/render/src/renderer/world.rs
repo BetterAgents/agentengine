@@ -1277,8 +1277,8 @@ impl World {
                 ]
             })
             .collect();
-        if let Some(blockers) = batch.filter(|b| b.origin == [0.; 3]).and_then(|b| b.blockers.as_deref())
-            && let Some(depth) = covers::raster(view, width, blockers, &self.nodes, &seen)
+        if let Some(batch) = batch.filter(|b| b.origin == [0.; 3])
+            && let Some(depth) = covers::raster(view, width, batch, &self.nodes, &seen)
         {
             for (node, passes) in self.nodes.iter().zip(&mut seen) {
                 if passes[0] && depth.hides(&node.bounds) {

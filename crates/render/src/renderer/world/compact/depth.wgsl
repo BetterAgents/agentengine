@@ -32,13 +32,31 @@ fn behind_blockers(center: vec3f, extent: vec3f) -> bool {
     let first = vec2f(lo.x, -hi.y) - pad;
     let last = vec2f(hi.x, -lo.y) + pad;
     if !(all(first <= last) && all(first <= vec2f(1.)) && all(last >= vec2f(-1.))) { return false; }
-    let size = vec2f(textureDimensions(depth_cells));
-    let begin = vec2u(max((first + vec2f(1.)) * (size * 0.5), vec2f(0.)));
-    let end = vec2u(min((last + vec2f(1.)) * (size * 0.5), size - vec2f(1.)));
+    let size = vec2f(256., 144.);
+    var begin = vec2u(max((first + vec2f(1.)) * (size * 0.5), vec2f(0.)));
+    var end = vec2u(min((last + vec2f(1.)) * (size * 0.5), size - vec2f(1.)));
     if any(begin > end) { return false; }
+    // Large boxes use conservative groups from the same CPU image. Each
+    // group includes the entire covered region and can only keep more draws.
+    var offset = vec2u(0u);
+    if any(end - begin >= vec2u(4u)) {
+        offset = vec2u(0u, 144u);
+        begin /= 4u;
+        end /= 4u;
+        if any(end - begin >= vec2u(4u)) {
+            offset.x = 64u;
+            begin /= 4u;
+            end /= 4u;
+            if any(end - begin >= vec2u(4u)) {
+                offset.x = 80u;
+                begin /= 4u;
+                end /= 4u;
+            }
+        }
+    }
     for (var y = begin.y; y <= end.y; y++) {
         for (var x = begin.x; x <= end.x; x++) {
-            let bits = textureLoad(depth_cells, vec2u(x, y), 0).x;
+            let bits = textureLoad(depth_cells, offset + vec2u(x, y), 0).x;
             // A hole (+infinity), a tie or an invalid depth keeps the draw.
             if bits < bitcast<u32>(c.near) || bits >= bitcast<u32>(front) { return false; }
         }

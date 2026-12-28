@@ -135,6 +135,24 @@ a dissolving shell or a view crossing a wall keeps the contents visible.
 Shadows still use all their casters. Set `Settings::cull_rooms = false` to
 compare pictures.
 
+## Solid walls and hills
+
+On a map, each camera uses large opaque boxes and patches of ground to
+test what lies behind them. A rigid model can also supply a smaller box
+inside its shell. For example, in `assets.toml` use
+
+```toml
+[[model]]
+files = ["models/wall.glb"]
+blockers = true
+```
+
+The [cooker](../assets/Models.md#solid-blockers) can leave a mesh without a box.
+The game uses only single-surface shells and ignores glass, cutouts, fading
+walls, movers and meshes whose vertices move. The test uses the present
+camera and leaves the shadow maps alone. Set `settings.map_occlusion = false`
+to compare pictures without it. The room test has its own switch.
+
 ## Large stationary models
 
 Use a [model rule](../assets/Models.md#large-models) in `assets.toml`.
