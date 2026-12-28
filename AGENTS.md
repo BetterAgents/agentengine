@@ -49,28 +49,25 @@ descriptive filename. Keep earlier reports for comparison.
 
 ## Before a merge
 
-Run the full checks once before merging. Individual commits do not need the full suite.
-
-```sh
-cargo fmt --all --check
-rustfmt --edition 2024 --check kits/*/*/*/*.rs
-turn --long -- cargo clippy --workspace --all-targets -- -D warnings
-turn --long -- cargo test --workspace
-turn -- cargo test -p agentengine-physics --features threads
-turn --long -- cargo test -p agentengine-cli --test all -- --ignored   # a game from every start
-```
-
-The [gate](crates/gate) runs the full workspace test in parallel, including doc tests. From the
-workspace root, these two commands together can replace `turn --long -- cargo test --workspace` above.
+Commit, then run the check once. Individual commits do not need it.
 
 ```sh
 turn -- cargo build -p agentengine-gate
-turn --long -- target/debug/agentengine-gate
+target/debug/agentengine-gate check
 ```
 
-Use the full run without `-p` or `--list`. The other checks still apply.
+It checks your last commit joined with the newest `main`, in a folder of its own. You can go on editing, and you need
+no rebase unless it reports a conflict. It runs what your files reach. A report needs no build, a crate brings the
+tests of those that use it, and a piece brings its own. The tests of `cli`, `kits` and the recipes take minutes and run
+only when they are changed themselves. Merge when it passes, also if `main` has moved meanwhile. Add no further
+checks, and write no script around it.
 
-When you touch `gpu`, `platform`, `audio` or `cli`, type check both targets on a Mac with
+**The full check is for several merges at once.** Run `target/debug/agentengine-gate check --full` after a merge when the
+check says that it is time. It takes all of `main` through the whole workspace, both other systems and a game from
+every start. So a mistake can reach `main` and show some merges later. Then repair it in a new pull request, before
+other work. [The gate](crates/gate) has the details.
+
+The check also type checks Windows and Linux when a changed file has code for one system. To do that alone on a Mac, use
 `turn --long -- sh tools/check-windows.sh` and `turn --long -- sh tools/check-linux.sh`.
 [docs/Windows.md](docs/Windows.md) and [docs/Linux.md](docs/Linux.md) have the commands for each system.
 Pictures use Metal, Direct3D 12 or Vulkan. `AGENTENGINE_GPU=software` uses WARP on Windows and lavapipe on Linux.
