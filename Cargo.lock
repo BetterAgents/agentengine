@@ -216,6 +216,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentengine-gate"
+version = "0.1.0"
+dependencies = [
+ "agentengine-core",
+ "agentengine-turns",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "agentengine-gpu"
 version = "0.1.0"
 dependencies = [
