@@ -130,7 +130,8 @@ run [SCRIPT] [OPTIONS]
   The first build of a game compiles the engine. A call says after 12 s how far it is and ends with exit code 6.
   All of it goes on, script too, and `agentengine wait` brings the answer. So does any call that takes longer than
   its --timeout (100 s). After an edit there is nothing to wait for: the same call brings the answer.
-  The output of the game is in .x/log, and `log` shows its end."),
+  The output of the game is in .x/log, and `log` shows its end.
+  On macOS, unchanged builds start from the same copy in .x/bin to skip another check by the system."),
     ("restart", "\
 restart [SCRIPT]
   For a change in the code without losing the situation: builds, saves the state of the running game,

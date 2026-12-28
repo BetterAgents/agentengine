@@ -50,8 +50,8 @@ game can lack any of them. `describe` with `about: commands` should return the c
 - What an answer leaves out is said in its last line, with the option that shows it. `--json` leaves out nothing.
 - A script is read as a whole before its first step runs, and stops at the first step that fails. It goes on when
   nobody reads its answers any more, as in `| head`.
-- `run` and `restart` end the old game only when the new one answers. `test`, `check` and `critic` start games of
-  their own in `.x/aside` and never touch the one that is played.
+- `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` leave it alone.
+  They use `.x/aside`. On macOS, `.x/bin` keeps the newest three builds and those in use for faster launches.
 - Nothing is written outside of `.x`, the build folder and files that somebody names, except what cargo and calls
   say, in the folder for temporary files, the line of `turns` and the kept builds below. Git ignores `.x`.
 - `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs it

@@ -112,7 +112,10 @@ pub fn is_program(pid: u32, program: &Path) -> bool {
     if cfg!(windows) {
         return line(pid).contains(&name(program));
     }
-    line(pid).starts_with(&*program.to_string_lossy())
+    let command = line(pid);
+    let Some(rest) = command.strip_prefix(&*program.to_string_lossy()) else { return false };
+    // One kept program's size can be the beginning of another's.
+    !cfg!(target_os = "macos") || rest.is_empty() || rest.starts_with(char::is_whitespace)
 }
 
 /// Whether the process with this number is this tool, which a shell has started in whatever way.
@@ -210,6 +213,12 @@ mod tests {
     fn knows_its_own_process() {
         let own = std::env::current_exe().unwrap();
         assert!(is_program(std::process::id(), &own));
+        #[cfg(target_os = "macos")]
+        {
+            let mut prefix = own.to_string_lossy().into_owned();
+            assert!(prefix.pop().is_some());
+            assert!(!is_program(std::process::id(), Path::new(&prefix)));
+        }
         assert!(is_tool(std::process::id()) && !is_tool(4_000_000));
         assert!(!is_program(std::process::id(), Path::new("/somewhere/else")));
         assert!(!is_program(4_000_000, &own));
