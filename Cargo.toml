@@ -118,6 +118,11 @@ opt-level = 3
 [profile.dev.package.zstd-sys]
 opt-level = 3
 
+# An edit is built in a quarter of the time, for tests that take a quarter longer. The crates below it, which do most of the
+# work of a tick and a picture, stay at level 1.
+[profile.dev.package.agentengine-game]
+opt-level = 0
+
 # Eighty small games, each played for a few seconds: building them is what takes the time.
 [profile.dev.package.recipes]
 opt-level = 0
