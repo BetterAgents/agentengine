@@ -343,6 +343,25 @@ mod raw {
     }
 
     #[test]
+    fn a_bad_start_tick_reports_the_cell_fault_before_any_hash_difference() -> Result {
+        let root = files();
+        let mut session = open(root.path())?;
+        advance(&mut session, 1);
+        let mut writer = agentengine_sim::Recorder::new(7, Tick(2), &session.state, 1);
+        writer.record(Tick(3), &[], &session.state);
+        let replay = writer.finish(&session.state);
+        let out = root.path().join("again");
+        let fault = crate::recording::play::<Walk>(&replay).0.err().unwrap();
+        assert!(fault.cause.contains("skip cell work"), "{fault}");
+        let again = crate::recording::again::<Walk>(&replay, root.path(), &out).unwrap_err();
+        assert_eq!(again, fault);
+        assert!(!out.exists());
+        let twice = crate::blame::twice::<Walk>(&replay, replay.until).err().unwrap();
+        assert_eq!(twice, fault);
+        Ok(())
+    }
+
+    #[test]
     fn no_step_or_recording_can_pass_a_missing_batch() -> Result {
         let root = files();
         let mut session = open(root.path())?;
