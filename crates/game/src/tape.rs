@@ -232,6 +232,74 @@ impl<G: Game> Tape<G> {
     pub fn is_up_to(&self, session: &Session<G>) -> bool {
         self.edits == session.edits && session.broken.is_none()
     }
+    /// A recording of one uninterrupted stretch. The same recorder has to follow it through any
+    /// intermediate copies. Check every tick, including a change that lasts only one tick.
+    #[cfg(not(feature = "packaged"))]
+    pub fn record_last(&self, live: &Session<G>, ticks: usize, budget: Duration) -> Result<agentengine_sim::Replay> {
+        use agentengine_core::Fault;
+        let began = Instant::now();
+        let late = || {
+            Fault::new("the old game needs longer to record its last ticks")
+                .fix("use `restart --effect` next time to wait for the recording")
+        };
+        if !self.is_up_to(live) || self.lost() > 0 || !self.changes(ticks).is_empty() {
+            return Err(Fault::new("a `set`, `load`, tuning or changed scene files interrupted the last ticks")
+                .fix("play five seconds without changing the state from outside"));
+        }
+        let (first, mut left) = self.run_of(ticks);
+        let start = &self.runs.get(first).ok_or_else(|| Fault::new("these ticks are gone"))?.start;
+        let (common, start) = (start.base().common(), start.moment());
+        let runs = self.runs.iter().skip(first);
+        let ends = runs.clone().skip(1).map(|run| &run.start).chain([live]);
+        let parts: Vec<_> = runs.zip(ends).map(|(run, end)| (run.hands.clone(), end.tick, end.hash())).collect();
+        let tables = crate::tuning::apart();
+        // One step of the game itself may take arbitrarily long. Leave the live game free to answer
+        // `quit` (or `resume` if the new build failed). Only this thread's caller writes a file.
+        let (send, receive) = std::sync::mpsc::channel();
+        let record = move || {
+            crate::tuning::go_on_with(tables);
+            let base = crate::base::Base::with::<G>(common);
+            let mut copy = Session::around(start.game.clone(), base, crate::game::Settings::of::<G>())?;
+            copy.back_to(&start);
+            copy.files = crate::files::Files::none();
+            // Catch a panic here, without leaving a crash recording for the live game.
+            copy.loud = true;
+            let mut hashes = Vec::with_capacity(ticks + 1);
+            for (hands, tick, hash) in parts {
+                for (controls, commands) in hands {
+                    if began.elapsed() >= budget {
+                        return Err(late());
+                    }
+                    if left == ticks {
+                        copy.record()?;
+                        hashes.push((copy.tick, copy.hash()));
+                    }
+                    copy.take_over(controls, commands);
+                    copy.step();
+                    if left <= ticks {
+                        hashes.push((copy.tick, copy.hash()));
+                    }
+                    left -= 1;
+                }
+                if copy.tick != tick || copy.hash() != hash {
+                    return Err(Fault::new(format!(
+                        "the old build no longer reaches the recorded state at tick {}",
+                        tick.0
+                    ))
+                    .fix("check for changed files or tables and play these seconds anew"));
+                }
+            }
+            let mut replay = copy.finish()?;
+            replay.hashes = hashes;
+            replay.verify()?;
+            Ok(replay)
+        };
+        std::thread::Builder::new().stack_size(agentengine_core::jobs::STACK).spawn(move || {
+            let _ = send.send(crate::crash::guard(record).and_then(|result| result));
+        })?;
+        receive.recv_timeout(budget.saturating_sub(began.elapsed())).map_err(|_| late())?
+    }
+
     /// The game goes on from before the last ticks.
     pub fn cut(&mut self, ticks: usize, session: &Session<G>) {
         let (run, left) = self.run_of(ticks);

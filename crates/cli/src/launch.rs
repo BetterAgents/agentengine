@@ -6,6 +6,7 @@ pub use copies::program;
 
 use crate::args::{Args, duration};
 use crate::compile::{self, Built, many, took};
+use crate::effect;
 pub use crate::games::last_words as words;
 use crate::games::{self, Game, Record, crashed, folder, last_words, prune};
 use crate::out::{Context, PATIENCE};
@@ -189,10 +190,13 @@ fn greet(
         "{} {verb} {how}, {state} tick {tick} (built in {time}{warnings}; process {pid}; {end}){note}",
         game.title()
     );
-    let value = json!({
+    let mut value = json!({
         "name": game.title(), "pid": pid, "tick": tick, "held": held, "window": start.window,
         "warnings": built.warnings, "keep": start.keep, "root": game.root,
     });
+    if !note.is_empty() {
+        value["notes"] = note.trim().into();
+    }
     context.answer(text.lines().map(str::to_owned).collect(), &value, "");
     Ok(())
 }
@@ -386,7 +390,7 @@ fn advice(output: &[String]) -> &'static str {
 
 /// Build again and go on from the present state. The old game goes on when anything fails.
 /// With `window` it goes on in one, for a person, and is not held.
-pub fn restart(context: &mut Context, script: &[Step], window: bool) -> Result<Game> {
+pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effect::Mode) -> Result<Game> {
     let began = Instant::now();
     let mut old = crate::play::find(context)?;
     let Some(record) = old.record.clone() else {
@@ -424,8 +428,9 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool) -> Result<G
     if was_held && !window && start.window && !start.args.iter().any(|arg| arg == "--hold") {
         once.push("--hold".into());
     }
-    let new = saved.and_then(|_| launch(context, &built, &start, &once));
-    let mut game = match new {
+    let new =
+        saved.and_then(|_| effect::beside(context, &built, &old, mode, || launch(context, &built, &start, &once)));
+    let (mut game, effect) = match new {
         Ok(game) => game,
         Err(problem) => {
             if !was_held {
@@ -443,7 +448,7 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool) -> Result<G
     };
     end(old)?;
     let _ = std::fs::remove_file(&file);
-    let note = notes(&game);
+    let note = notes(&game) + &effect;
     greet(context, &mut game, &start, &built, "goes on", &time, &note)?;
     if !script.is_empty() {
         crate::play::run(&mut game, context, script)?;

@@ -14,6 +14,7 @@ mod compile;
 mod critic;
 mod digest;
 mod doctor;
+mod effect;
 mod engine;
 mod film;
 mod first;
@@ -71,8 +72,10 @@ const COMMANDS: &[&str] = &[
 fn main() -> ExitCode {
     process::keep_pipes();
     let mut own = std::env::args_os().skip(1);
-    if own.next().is_some_and(|word| word == calls::WORK) {
-        return calls::work(own.next().unwrap_or_default().into());
+    match own.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(calls::WORK) => return calls::work(own.next().unwrap_or_default().into()),
+        Some(effect::WORK) => return effect::work(),
+        _ => {}
     }
     let words: Vec<Word> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().as_ref().into()).collect();
     let mut json = false;
@@ -233,8 +236,9 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             Ok(())
         }
         "restart" => {
+            let mode = effect::Mode::read(&mut args)?;
             let steps = script(context, args.rest()?)?;
-            let game = launch::restart(context, &steps, false)?;
+            let game = launch::restart(context, &steps, false, mode)?;
             last(context, &steps, game)
         }
         "do" => {
@@ -284,10 +288,14 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "critic" => critic::run(context, args),
         "replay" => {
+            let effect = args.flag("--effect");
             let target = compile::target(&mut args)?;
             let file = context.folder.join(args.need("a recording")?.text);
             args.end()?;
             let built = compile::build(context, &target)?;
+            if effect {
+                return effect::retry(context, &built, &file);
+            }
             let told = suite::recording(context, &built, &file)?;
             let said = told.text;
             if told.agrees {

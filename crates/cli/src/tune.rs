@@ -19,7 +19,7 @@ pub fn run(context: &mut Context, words: Vec<Word>) -> Result<()> {
     let script = [Step { line: 1, text, action, most: None }];
     match play::find(context) {
         Ok(game) if opens && game.record.as_ref().is_some_and(|record| !record.window) => {
-            launch::restart(context, &script, true).map(drop)
+            launch::restart(context, &script, true, crate::effect::Mode::Skip).map(drop)
         }
         Ok(mut game) => play::run(&mut game, context, &script),
         Err(problem) if problem.kind == Kind::NoGame && opens => {

@@ -583,6 +583,8 @@ impl<G: Game> Host<G> {
             "trace" => self.trace_verb(args),
             "back" => self.back_verb(args),
             #[cfg(not(feature = "packaged"))]
+            "effect" => self.effect_verb(args),
+            #[cfg(not(feature = "packaged"))]
             "bot" => self.bot_verb(args),
             #[cfg(not(feature = "packaged"))]
             "passes" => self.passes_verb(args),

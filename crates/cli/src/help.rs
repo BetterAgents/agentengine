@@ -11,7 +11,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   add NAME ..                  copy pieces into the game with what they need; without a NAME bring them up to date
   recipes [WORDS]              how games do it, with lines to copy: ten things, door key, or in words of Unity
   run [SCRIPT]                 build, start without a window, held at its first tick; replaces the old one
-  restart [SCRIPT]             build again and go on from the present state; the old game stays if that fails
+  restart [SCRIPT]             build again, go on from here and compare the last 5 s. --no-effect skips this
   do SCRIPT | FILE | -         steps separated by ; or lines, up to the first that fails. --sheet: all shots in one
   try SCRIPT [--diff PATH]     the same, tell what changed that matters (--all: everything), put all back
   sweep KEY=VALUES SCRIPT      try each value from here in a copy. --measure PATH,.. for a table, shot for a sheet
@@ -133,10 +133,14 @@ run [SCRIPT] [OPTIONS]
   The output of the game is in .x/log, and `log` shows its end.
   On macOS, unchanged builds start from the same copy in .x/bin to skip another check by the system."),
     ("restart", "\
-restart [SCRIPT]
+restart [SCRIPT] [--no-effect | --effect]
   For a change in the code without losing the situation: builds, saves the state of the running game,
   starts the new program with the options of `run` and this state, then ends the old one. When the build,
-  the start or the loading fails, the old game goes on as it was. New fields get their defaults."),
+  the start or the loading fails, the old game goes on as it was. New fields get their defaults.
+  Plays up to the last 5 s on the new build and tells the first different tick and up to eight changed values
+  at the end. A `set`, `load` or changed scene files can prevent comparison. No recording is accepted.
+  --no-effect skips comparison. --effect waits longer for it. If playback takes too long, `replay --effect FILE`
+  checks those same ticks. The three latest such inputs stay in .x/effect."),
     ("do", "\
 do SCRIPT | do FILE | do -  [--sheet [FILE.png]]
   Runs steps in the running game: `do \"send jump; step 20; state player\"`. A file or stdin (-) has one
@@ -246,7 +250,9 @@ replay FILE
   Builds the game, plays the recording in it and compares the hashes: exit code 0 when all agree, or 1 and
   the first tick that differs. So it tells whether a change of the code changed the behaviour. When they do not
   agree, the game plays it twice more: if these two part, something outside of the state decides, and the tick, the
-  system and the values are told."),
+  system and the values are told.
+replay --effect FILE
+  Show the comparison from `restart`. A difference is news and the exit code is 0. The recording stays as it is."),
     ("compare", "\
 compare A B [--out FILE.png]
   Two recordings: the first tick whose hashes differ. Two PNG pictures: how many pixels differ, by how much
@@ -623,6 +629,8 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
     ("call", "\
 call VERB [name=value ..] | call VERB {name: value}
   Any verb of the socket or of the game itself, with its arguments.
+call effect file=last.replay
+  Write up to the last 5 s as a recording, with a hash at every tick. Name an unused file.
 call pace count=60 size=[1280,720] detail=true
   Advance and draw one picture per tick. With detail, clock gives elapsed time for each step, draw
   and wait in ms, including work outside the named passes. There is no presentation to a window here.

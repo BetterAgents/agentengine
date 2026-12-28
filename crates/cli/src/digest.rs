@@ -69,6 +69,11 @@ fn near(old: &Value, new: &Value, fits: &dyn Fn(f64, f64) -> bool) -> bool {
 
 /// What has changed, a line for each part, and in the last line what is left out.
 pub fn digest(before: &Value, after: &Value, marks: &Marks) -> Vec<String> {
+    changes(before, after, marks, true)
+}
+
+/// A restart has room only for the changed values, without advice about `--all`.
+pub fn changes(before: &Value, after: &Value, marks: &Marks, advice: bool) -> Vec<String> {
     let mut changes = Vec::new();
     show::changed("", before, after, &mut changes);
     let (mut out, mut came) = (Vec::new(), Vec::new());
@@ -143,6 +148,9 @@ pub fn digest(before: &Value, after: &Value, marks: &Marks) -> Vec<String> {
             Some(Line::Parts(at)) => parts[at].tell(&world, &mut lines),
             None => lines.push(line),
         }
+    }
+    if !advice {
+        return lines;
     }
     let nothing = lines.is_empty();
     let mut left = Vec::new();

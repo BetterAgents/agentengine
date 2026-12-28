@@ -6,7 +6,7 @@
 cargo install --path crates/cli      # or: cargo install --git <address of this repository> agentengine-cli
 agentengine new comet --flat && cd comet
 agentengine run "until player/on_floor; send jump; step 20; state player; shot"
-agentengine restart "step 20; state player; shot"   # after a change of the code: the same situation again
+agentengine restart "step 20; state player; shot"   # compare the last 5 s and go on from the present state
 agentengine sweep player/jump=2..4/0.25 "send jump; step 120" --measure player/on_floor,player/position
 agentengine film "send jump; step 60"               # what moves, large, as one strip of pictures
 agentengine film --last 10s --clip                  # what has just happened, whoever played, and a video of it
@@ -36,8 +36,8 @@ A program that serves `agentengine-remote` and knows these options: `--headless`
 `--window`, `--hold`, `--seed N`, `--state FILE`, `--scene NAME`, `--speed X`, `--root FOLDER` for `.x/run`, and
 `--replay FILE`, which ends with 0 or 1 and a line of JSON, and with `--again NEW` writes what the same commands do
 now. `tests/ball` is a small one. Beyond the verbs of `remote` this program knows `ui`, `act`, `scenes`, `scene`,
-`reload_scenes`, `inspect`, `log` with `level`, `marks`, `controls`, `motion`, `trace`, `film`, `back` and `critic`. A
-game can lack any of them. `describe` with `about: commands` should return the commands alone.
+`reload_scenes`, `inspect`, `log` with `level`, `marks`, `controls`, `motion`, `trace`, `film`, `back`, `effect` and `critic`.
+A game can lack any of them. `describe` with `about: commands` should return the commands alone.
 
 ## Invariants
 
@@ -48,10 +48,10 @@ game can lack any of them. `describe` with `about: commands` should return the c
 - Every wait has an end: 100 s for a call (50 s in `mcp`, 12 s while a first build goes on), 12 s for one answer, or
   `--timeout`. Long calls go on by themselves (`src/calls.rs`), builds in a [turn](../turns). `wait` brings the answer.
 - What an answer leaves out is said in its last line, with the option that shows it. `--json` leaves out nothing.
-- A script is read as a whole before its first step runs, and stops at the first step that fails. It goes on when
-  nobody reads its answers any more, as in `| head`.
+- Scripts are read in full before running. They stop at the first failure and continue if a reader leaves (`| head`).
 - `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` leave it alone.
   They use `.x/aside`. On macOS, `.x/bin` keeps the newest three builds and those in use for faster launches.
+- `restart` compares the last 5 s. `--effect` waits longer, `--no-effect` skips it. Only `record --again` accepts changes.
 - Nothing is written outside of `.x`, the build folder and files that somebody names, except what cargo and calls
   say, in the folder for temporary files, the line of `turns` and the kept builds below. Git ignores `.x`.
 - `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs it
