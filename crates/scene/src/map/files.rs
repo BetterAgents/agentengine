@@ -340,6 +340,27 @@ impl Index {
         (&self.sources[cell], *at)
     }
 
+    /// Reuse the answer for a run of handles from the same file. An empty layout means
+    /// assign produced one consecutive run starting at 0v0. Compare both parts of the
+    /// handle so a game spawn reusing a despawned slot cannot fall inside the run.
+    pub fn by_home<'a, T: Copy>(&'a self, query: impl Fn(&'a Cell) -> T) -> impl FnMut(Entity) -> Option<T> {
+        let mut last = None;
+        move |id| {
+            if let Some((first, end, value)) = last
+                && (first..=end).contains(&id.to_bits())
+            {
+                return Some(value);
+            }
+            let (home, _) = self.by_id.get(&id)?;
+            let value = query(home);
+            if self.layout.is_empty() {
+                let ids = &self.sources[home].ids;
+                last = Some((ids.first()?.to_bits(), ids.last()?.to_bits(), value));
+            }
+            Some(value)
+        }
+    }
+
     fn check(&self, scenes: &Scenes, types: &Types, file: &File, faults: &mut Vec<Fault>) {
         let advice = |name: &str| {
             let close = closest(name, self.names.keys().map(String::as_str));

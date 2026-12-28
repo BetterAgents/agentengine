@@ -414,9 +414,6 @@ impl Map {
     /// Reassign a moved root and all its parts together. An item held by something outside the map
     /// follows its holder. A marker on a part keeps the whole attachment tree.
     fn ownership(&mut self) -> BTreeSet<Entity> {
-        self.active.retain(|&id, _| self.world.contains(id));
-        self.linked.retain(|id| self.active.contains_key(id));
-        self.state.hidden.retain(|id, _| self.active.contains_key(id));
         self.state.moved.retain(|&id, _| self.world.contains(id) || self.world.is_reserved(id));
         let root = |mut id| {
             while let Some(parent) = self.world.parent(id) {
@@ -428,12 +425,15 @@ impl Map {
         let stays = self.world.all::<Stays>().filter_map(|(id, stays)| stays.0.then_some(id));
         let mut pinned: BTreeSet<_> = anchors.chain(stays).map(root).collect();
         let mut attached = Vec::new();
+        let mut gone = Vec::new();
+        let mut home_of = self.index.by_home(|cell| cell);
         for (&id, original) in &self.active {
+            if !self.world.contains(id) {
+                gone.push(id);
+                continue;
+            }
             let top = root(id);
             if top != id {
-                if pinned.contains(&top) || !self.active.contains_key(&top) {
-                    pinned.insert(id);
-                }
                 attached.push((id, top));
                 continue;
             }
@@ -441,23 +441,33 @@ impl Map {
                 continue;
             }
             let at = self.world.get::<Transform>(id).map(|t| t.position);
-            let base = original.components.iter().find_map(|c| c.get::<Transform>()).map(|t| t.position);
-            if at == base || at.is_none() {
+            if at == original.position || at.is_none() {
                 self.state.moved.remove(&id);
                 continue;
             }
-            let home = &self.index.by_id[&id].0;
+            let Some(home) = home_of(id) else { continue };
             if !matches!(home, Cell::Grid(..)) {
                 self.state.moved.remove(&id);
             } else if let Some(cell) = at.and_then(|position| self.at(position)) {
                 self.state.move_to(id, cell, home);
             }
         }
+        for id in gone {
+            self.active.remove(&id);
+        }
+        self.linked.retain(|id| self.active.contains_key(id));
+        self.state.hidden.retain(|id, _| self.active.contains_key(id));
         // A part can precede its parent in the file. Decide every root before moving the parts.
         for (id, top) in attached {
-            if let Some(owner) = self.owner(top).cloned() {
-                let home = &self.index.by_id[&id].0;
-                self.state.move_to(id, owner, home);
+            if pinned.contains(&top) || !self.active.contains_key(&top) {
+                pinned.insert(id);
+            }
+            if let Some(owner) = self.state.moved.get(&top).or_else(|| home_of(top)) {
+                if Some(owner) == home_of(id) {
+                    self.state.moved.remove(&id);
+                } else if self.state.moved.get(&id) != Some(owner) {
+                    self.state.moved.insert(id, owner.clone());
+                }
             }
         }
         pinned
@@ -619,15 +629,25 @@ impl Map {
             }
             visit(&batch);
         }
-        // A moved or released object can belong to a cell that had already left.
+        for id in self.strays(room, &kept) {
+            self.suspend(id);
+        }
+        self.bind()?;
+        self.state.tick = Some(tick);
+        Ok(events)
+    }
+
+    /// A moved or released object can belong to a cell that had already left.
+    fn strays(&self, mut room: Budget, kept: &BTreeSet<Entity>) -> Vec<Entity> {
+        let covered = |cell: &Cell| self.is_live(cell) || self.deadlines.contains_key(cell);
+        let mut covered_at_home = self.index.by_home(covered);
         let mut strays = Vec::new();
         for &id in self.active.keys() {
             if room.entities == 0 {
                 break;
             }
-            if kept.contains(&id)
-                || self.owner(id).is_none_or(|cell| self.is_live(cell) || self.deadlines.contains_key(cell))
-            {
+            let present = self.state.moved.get(&id).map_or_else(|| covered_at_home(id).unwrap_or(true), covered);
+            if present || kept.contains(&id) {
                 continue;
             }
             if self.world.component(id, "solid").is_some() || self.world.component(id, "collider").is_some() {
@@ -639,12 +659,7 @@ impl Map {
             strays.push(id);
             room.entities -= 1;
         }
-        for id in strays {
-            self.suspend(id);
-        }
-        self.bind()?;
-        self.state.tick = Some(tick);
-        Ok(events)
+        strays
     }
 }
 
@@ -661,6 +676,111 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strays_in_a_live_range_take_only_the_remaining_budget_in_handle_order() -> Result<()> {
+        #[derive(Clone, Component, Reflect)]
+        struct Solid;
+        let mut types = Types::new();
+        crate::types(&mut types);
+        types.add::<Solid>();
+        let scenes = Scenes::from_texts([
+            (
+                "maps/test.toml",
+                "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\"\nbudget = { entities = 3, colliders = 1 }",
+            ),
+            (
+                "scenes/row/0_0.toml",
+                r#"
+                [entities.one]
+                solid = {}
+                [entities.two]
+                solid = {}
+                [entities.three]
+                [entities.four]
+            "#,
+            ),
+            ("scenes/row/1_0.toml", "[entities.door]"),
+            ("scenes/row/2_0.toml", ""),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.step(Tick(0))?;
+        map.step(Tick(1))?;
+        let ids = ["one", "two", "three", "four"].map(|name| map.world.find(name).unwrap());
+        for id in ids {
+            map.world.insert(id, Transform::at(Vec3::new(110., 0., 2.)));
+        }
+        // One scheduled marker leaves room for two strays but only one solid.
+        map.hold(Cell::Grid(2, 0))?;
+        map.step(Tick(2))?;
+        assert_eq!(ids.map(|id| map.world.contains(id)), [false, true, false, true]);
+        assert!(ids.iter().all(|&id| map.owner(id) == Some(&Cell::Grid(1, 0))));
+        map.world.insert(ids[1], Stays(true));
+        map.step(Tick(3))?;
+        assert_eq!(ids.map(|id| map.world.contains(id)), [false, true, false, false]);
+        map.world.remove::<Stays>(ids[1]);
+        map.step(Tick(4))?;
+        assert!(ids.iter().all(|&id| map.world.is_reserved(id)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reloaded_cell_can_surround_a_stray_from_another_file() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let mut scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.first]"),
+            ("scenes/row/1_0.toml", "[entities.middle]\nstays = true"),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.hold(Cell::Grid(1, 0))?;
+        map.step(Tick(0))?;
+        let middle = map.world.find("middle").unwrap();
+        map.release(&Cell::Grid(1, 0))?;
+        map.step(Tick(1))?;
+        let edit = crate::Edits::new().write("scenes/row/0_0.toml", "[entities.first]\n[entities.last]");
+        scenes.reload_map(&mut map, &edit).unwrap();
+        assert!(map.world.find("first").unwrap() < middle && middle < map.world.find("last").unwrap());
+        map.world.remove::<Stays>(middle);
+        map.step(Tick(2))?;
+        assert!(map.world.is_reserved(middle));
+        Ok(())
+    }
+
+    #[test]
+    fn a_holder_reusing_a_file_slot_does_not_take_ownership() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.box.parts.lid]\n[entities.old]\n[entities.item]"),
+            ("scenes/row/1_0.toml", ""),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        let other = Cell::Grid(1, 0);
+        map.hold(Cell::Grid(0, 0))?;
+        map.hold(other.clone())?;
+        map.step(Tick(0))?;
+        let item = map.world.find("item").unwrap();
+        map.world.insert(item, Transform::at(Vec3::new(110., 0., 1.)));
+        map.step(Tick(1))?;
+        let old = map.world.find("old").unwrap();
+        map.world.despawn(old);
+        let holder = map.world.spawn("holder");
+        assert_eq!(holder.index(), old.index());
+        map.world.attach(item, Some(holder))?;
+        map.release(&other)?;
+        map.step(Tick(2))?;
+        assert_eq!(map.owner(item), Some(&other));
+        assert_eq!(map.world.parent(item), Some(holder));
+        map.world.attach(item, None)?;
+        map.step(Tick(3))?;
+        assert!(map.world.is_reserved(item));
+        Ok(())
+    }
 
     #[test]
     fn a_full_queue_prioritizes_the_first_batch_and_drops_abandoned_cells() -> Result<()> {
