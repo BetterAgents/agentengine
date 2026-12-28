@@ -27,6 +27,8 @@ mod kit;
 mod kits;
 mod launch;
 mod mcp;
+mod motions;
+mod mouths;
 mod names;
 mod net;
 mod new;
@@ -64,7 +66,14 @@ use std::process::ExitCode;
 use step::Step;
 use words::Word;
 
-/// Every command that is not a step of a script.
+impl From<agentengine_core::Fault> for Problem {
+    fn from(fault: agentengine_core::Fault) -> Self {
+        let agentengine_core::Fault { file, line, cause, fix } = fault;
+        Self::from(agentengine_remote::Failure { file, line: line.into(), cause, fix })
+    }
+}
+
+/// Every documented command that is not a step of a script.
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
@@ -286,6 +295,10 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             }
         }
         "cook" => cook::run(context, &mut args),
+        "motions" | "mouths" => {
+            let words: Vec<_> = args.left().into_iter().map(|word| word.text).collect();
+            if command == "motions" { motions::run(context, &words) } else { mouths::run(context, &words) }
+        }
         "test" => {
             let jobs = args.number("--jobs")?;
             let start = Start::read(&mut args)?;

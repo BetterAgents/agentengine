@@ -211,7 +211,7 @@ pub(crate) fn follow(world: &mut World, library: &Library) {
         let Some(skeleton) = world.get::<Animator>(figure).and_then(|a| library.rig(&a.model)) else { continue };
         let skeleton = &skeleton.skeleton;
         let Some(attached) = world.get::<Attached>(thing) else { continue };
-        let pose = poses.entry(figure).or_insert_with(|| library.pose(world, figure));
+        let pose = poses.entry(figure).or_insert_with(|| library.physical_pose(world, figure));
         let (Some(pose), Some(seat)) = (pose, seat(skeleton, &attached.bone, attached.fits)) else { continue };
         let (bone, own) = (seat.bone, seat.turn * attached.rotation);
         let at = seat.at + space::turn(seat.turn, attached.position.by(seat.size));
@@ -248,7 +248,7 @@ pub(crate) fn span(world: &mut World, library: &Library) {
         let Some(own) = world.get::<Spans>(thing).cloned() else { continue };
         let hand = Spans::figure(world, thing).filter(|_| own.is_on(world, thing)).and_then(|figure| {
             let rig = library.rig(&world.get::<Animator>(figure)?.model)?;
-            let pose = poses.entry(figure).or_insert_with(|| library.pose(world, figure)).as_ref()?;
+            let pose = poses.entry(figure).or_insert_with(|| library.physical_pose(world, figure)).as_ref()?;
             let bone = rig.skeleton.find(&own.bone)?;
             let heading = pose.heading(&rig.skeleton, Some(bone));
             let mut at = pose.position(&rig.skeleton, bone) + space::turn(heading, own.at);

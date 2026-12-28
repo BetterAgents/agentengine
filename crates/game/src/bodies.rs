@@ -1,4 +1,6 @@
 //! What the physics needs from the files of a game, and what figures and tile maps need from the physics.
+#[cfg(feature = "physics")]
+pub(crate) mod doll;
 #[cfg(feature = "physics-flat")]
 mod flat;
 #[cfg(feature = "physics")]

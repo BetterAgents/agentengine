@@ -56,6 +56,7 @@ mod last;
 mod library;
 mod look;
 mod map_shaders;
+mod matching;
 mod materials;
 mod menu;
 pub mod motion;
@@ -91,6 +92,7 @@ mod shapes;
 mod skies;
 mod sky;
 mod sound;
+mod speak;
 mod stage;
 mod stock;
 mod style;
@@ -217,7 +219,7 @@ pub mod prelude {
         Navigation,
         physics::{Body, Character, Collider, Filter, Physics},
     };
-    pub use agentengine_animation::{Animator, Attached};
+    pub use agentengine_animation::{Animator, Attached, Blow, Doll, Face};
     pub use agentengine_core::{Color, Fault, Quat, Rect2, Result, Tick, Vec2, Vec3, vec2, vec3};
     pub use agentengine_land::{Bank, Decal, Footprint, LandSample, MeshTint, Waterline};
     pub use agentengine_nav::Walker;

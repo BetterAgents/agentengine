@@ -30,6 +30,14 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
+/// How a skin combines the joints that move a vertex.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    #[default]
+    Linear,
+    Dual,
+}
+
 /// How the vertices of one surface move. All lists have one entry for each vertex, or none.
 #[derive(Clone, Debug, Default)]
 pub struct Bends {
@@ -38,6 +46,10 @@ pub struct Bends {
     /// How much it follows each of them. They are scaled to add up to one. A vertex without weight, and a
     /// surface without joints, follows joint 0.
     pub weights: Vec<[f32; 4]>,
+    /// Joints and weights five to eight. Empty for four joints.
+    pub more: Vec<([u16; 4], [f32; 4])>,
+    /// Share of dual quaternion blending per vertex, from 0 to 255. Empty for linear blending.
+    pub dual: Vec<u8>,
     /// For each morph target how far it moves each vertex and how it changes its normal. An empty list is a
     /// target that leaves this surface alone.
     pub morphs: Vec<Vec<(Vec3, Vec3)>>,
@@ -47,12 +59,13 @@ pub struct Bends {
 #[derive(Clone, Debug)]
 pub struct Skin(pub(crate) Arc<Rest>);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Rest {
     pub mesh: Mesh,
     pub surfaces: Vec<Bends>,
     pub joints: usize,
     pub targets: usize,
+    pub blend: Blend,
     /// What each joint moves: the lowest and the highest corner before it is bent.
     boxes: Vec<Option<[Vec3; 2]>>,
     /// The lowest and the highest offset of each target.
@@ -116,7 +129,15 @@ impl Skin {
             }
             own.morphs.resize(targets, Vec::new());
         }
-        Ok(Self(Arc::new(Rest { mesh, surfaces, joints, targets, boxes, reach })))
+        Ok(Self(Arc::new(Rest { mesh, surfaces, joints, targets, blend: Blend::Linear, boxes, reach })))
+    }
+
+    /// Choose the blend when preparing the skin, before making its figures.
+    pub fn blend(mut self, blend: Blend) -> Self {
+        if self.0.blend != blend {
+            Arc::make_mut(&mut self.0).blend = blend;
+        }
+        self
     }
 
     /// One more figure. It stands as the mesh was made until it gets a pose.

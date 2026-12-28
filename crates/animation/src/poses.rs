@@ -31,7 +31,7 @@ struct Kept {
 
 type Figure<'a> = (Entity, &'a Animator, Arc<Machine>, Own<'a>);
 
-fn prepare<'a>(world: &'a World, library: &Library) -> Vec<Figure<'a>> {
+fn prepare<'a>(world: &'a World, library: &'a Library, tick: u64) -> Vec<Figure<'a>> {
     let mut figures: Vec<Figure> = Vec::new();
     for (entity, animator) in world.all::<Animator>() {
         // Neighbours often use the same graph. Resolve it before the jobs so they never
@@ -45,7 +45,7 @@ fn prepare<'a>(world: &'a World, library: &Library) -> Vec<Figure<'a>> {
                 Err(_) => continue,
             },
         };
-        figures.push((entity, animator, machine, Own::of(world, entity)));
+        figures.push((entity, animator, machine, Own::of(world, entity, library, tick)));
     }
     figures
 }
@@ -57,14 +57,24 @@ impl Poses {
 
     /// What to draw at this step, without keeping a second copy for interpolation.
     pub fn current(world: &World, library: &Library) -> Vec<(Entity, Shown)> {
-        map(&prepare(world, library), |(entity, animator, machine, own)| {
+        Self::current_at(world, library, 0)
+    }
+
+    /// As [`current`](Self::current), with the tick of the picture.
+    pub fn current_at(world: &World, library: &Library, tick: u64) -> Vec<(Entity, Shown)> {
+        map(&prepare(world, library, tick), |(entity, animator, machine, own)| {
             (*entity, machine.rig.show(&machine.pose(animator, own)))
         })
     }
 
     /// Take over the poses of this step. Many are computed on all threads.
     pub fn update(&mut self, world: &World, library: &Library) {
-        let figures = prepare(world, library);
+        self.update_at(world, library, 0);
+    }
+
+    /// As [`update`](Self::update), with the tick of the picture.
+    pub fn update_at(&mut self, world: &World, library: &Library, tick: u64) {
+        let figures = prepare(world, library, tick);
         let poses = map(&figures, |(_, animator, machine, own)| machine.pose(animator, own));
         let mut old = std::mem::take(&mut self.0);
         for ((entity, _, machine, ..), now) in figures.into_iter().zip(poses) {

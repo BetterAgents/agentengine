@@ -7,6 +7,13 @@ use agentengine_assets::{Alpha, LightKind, Model};
 use agentengine_core::{Transform3D, Vec3};
 use std::fmt::Write;
 
+/// Extra lines for a single model. Ordinary project checks do not inspect every frame of every model.
+pub(crate) fn tell(model: &Model, rig: &Rig, graph: Option<&crate::Graph>) -> Vec<String> {
+    use crate::{correct, doll, face, matching, twist};
+    let reports = [doll::tell, matching::tell, face::tell, correct::tell, twist::tell];
+    reports.into_iter().flat_map(|report| report(model, rig, graph)).collect()
+}
+
 /// Describe a model as short text: size, direction, bones, clips, materials, what was left out of it and what
 /// is probably wrong with it, each with a remedy.
 pub fn describe(model: &Model) -> String {
@@ -18,6 +25,9 @@ pub fn describe(model: &Model) -> String {
     let size = high - low;
     // Writing to a string cannot fail.
     let _ = write_all(&mut text, model, &rig, size, &mut warnings);
+    for line in tell(model, &rig, None) {
+        let _ = writeln!(text, "{line}");
+    }
     general(model, &rig, low, size, &mut warnings);
     if !model.notes.is_empty() {
         let _ = writeln!(text, "left out:");

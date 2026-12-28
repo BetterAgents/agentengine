@@ -48,6 +48,7 @@ fn halves(mesh: &Mesh) -> Bends {
         weights: points.iter().map(|p| [1. - upper(p), upper(p), 0., 0.]).collect(),
         // Grows at the right side.
         morphs: vec![points.iter().map(|p| (Vec3::new(p.x.max(0.), 0., 0.), Vec3::ZERO)).collect()],
+        ..Default::default()
     }
 }
 
