@@ -492,8 +492,11 @@ fn a_good_game_is_left_alone() {
     let critique = judge("good", &Part::ALL);
     assert!(critique.is_good(), "{critique}");
     critique.check().unwrap();
-    // Two figures that wear something, and only the wind is heard. More is not said.
-    assert!(critique.flaws.iter().all(|one| ["mannequin", "no music"].contains(&one.fault.as_str())), "{critique}");
+    // Two figures, only wind, and the default full-screen contact pass.
+    assert!(
+        critique.flaws.iter().all(|one| ["mannequin", "no music", "contact pass"].contains(&one.fault.as_str())),
+        "{critique}"
+    );
     assert!((3..=8).contains(&critique.questions.len()), "{critique}");
 }
 

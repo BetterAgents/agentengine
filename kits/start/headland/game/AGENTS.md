@@ -17,6 +17,8 @@ Use WASD, mouse or IJKL, Shift to run, C to crouch, right mouse to focus and E a
   the close waterline, the hut from the other end and all three skies. Save a run with `--out .x/first`,
   edit, then add `--against .x/first` to the review. For art edits that change state, add `--compare-art` too.
   Check the changed state hashes and the gameplay tests separately.
+- Inspect this profile with `agentengine call appearance`. For a new level try `sky.style = "naturalistic"`.
+  See `agentengine recipes naturalistic` for a short scene and overrides.
 - Esc also chooses the 3D resolution. Game follows `sky.render_height` in the quality prefab.
   Economy caps the scene at 1080p, balanced at 1440p and high uses the window size. Native removes
   the ceiling. Check `scene_size` in `call drawn` when timing a large window. The menu stays sharp.

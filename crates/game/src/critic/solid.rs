@@ -155,6 +155,26 @@ impl<'a> Solids<'a> {
         nearest.filter(|(_, back)| *back).map(|(far, _)| far)
     }
 
+    /// The same cut as the contact field, even when the water has not asked for it.
+    #[cfg(not(feature = "packaged"))]
+    pub(super) fn crosses(&self, owner: usize, water: &crate::Water, place: Transform3D) -> bool {
+        let (sheet, half) = crate::water::sheet(water, place);
+        if half.x <= 0. || half.y <= 0. {
+            return false;
+        }
+        let local = sheet.inverse();
+        let item = &self.stage.items[owner];
+        let bounds = crate::stage::around(local * item.place, item.bounds);
+        let (lo, hi) = (bounds.position, bounds.end());
+        if lo.x >= half.x || hi.x <= -half.x || lo.z >= half.y || hi.z <= -half.y {
+            return false;
+        }
+        self.shells.iter().filter(|shell| shell.owner == owner && !shell.glass).any(|shell| {
+            let to_sheet = local * shell.place;
+            crate::water::sections(half, water.round, to_sheet, shell.surface, &shell.points, |_, _| true)
+        })
+    }
+
     /// The points of some items that are not higher than this.
     pub fn points_below(&self, owners: &[usize], height: f32) -> Vec<Vec3> {
         let own = self.shells.iter().filter(|shell| owners.contains(&shell.owner));

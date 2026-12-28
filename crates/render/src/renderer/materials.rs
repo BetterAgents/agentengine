@@ -1593,6 +1593,7 @@ impl Programs {
             let requested = kinds.iter().map(|(name, values)| (name.as_str(), values.clone())).collect::<Vec<_>>();
             let key = (samples, format, extra);
             self.ensure(gpu, shaders, layouts, key, &requested)?;
+            self.build_shutter(gpu, shaders, key)?;
             if self.focus.has_format(format) {
                 self.focus(gpu, shaders, layouts, key, None)?;
             }
@@ -1721,8 +1722,12 @@ impl Programs {
         }
         self.compile(gpu, shaders, layouts, missing)?;
         for (quality, set) in sets {
-            for (_, view) in set.scenes.iter().filter(|(_, view)| view.environment.focus.is_some()) {
-                self.focus(gpu, shaders, layouts, target(quality, &view.environment), None)?;
+            for (_, view) in &set.scenes {
+                let key = target(quality, &view.environment);
+                self.shutter(gpu, shaders, key, &view.environment)?;
+                if view.environment.focus.is_some() {
+                    self.focus(gpu, shaders, layouts, key, None)?;
+                }
             }
         }
         Ok(first.unwrap_or_default())
@@ -1750,6 +1755,7 @@ impl Programs {
                 .collect::<Vec<_>>();
             out.sources(gpu, shaders, &keys.iter().map(|k| k.0).collect::<Vec<_>>(), None)?;
             out.ensure(gpu, shaders, layouts, key, &keys)?;
+            self.reload_shutter(gpu, shaders, key, &mut out)?;
             if self.focus.has(key) {
                 out.focus(gpu, shaders, layouts, key, None)?;
             }

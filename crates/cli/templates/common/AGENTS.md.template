@@ -52,8 +52,8 @@ MCP tools use `.mcp.json`, `.cursor/mcp.json` or `.codex/config.toml`.
   For identical replays avoid clocks and `HashMap` iteration. Keep `Random` in state and use `math::real::sin` instead of `f64::sin`.
 - **Scene**: `assets/scenes/NAME.toml` says what stands where, `[entities.NAME]` with components, also yours.
   `assets/prefabs/NAME.toml` is a thing that is used more than once.
-- **Picture**: made from the state alone, also between two ticks. `ui` says each time what is on the screen, `draw` puts more
-  on top. The camera is a component in the scene. A sound or an effect is one line in `step`.
+- **Picture** follows state between ticks. Set `camera` in the scene. Use `ui` and `draw` for overlays,
+  `step` for sound and effects. Outdoors try `sky.style = "naturalistic"`. `call appearance` shows overrides.
 
 {{lines}}
 

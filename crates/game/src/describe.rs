@@ -387,6 +387,7 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
              the ground and on walls. `describe materials`: surfaces with a name. `describe keys`: the names of keys.\n\
              `describe profile`: settings and progress of the player, a page for the keys, and rumble. `describe dials`:\n\
              sliders for a person who tries out values. `describe probes`: light that goes from wall to wall.\n\
+             Outdoors try `sky.style = \"naturalistic\"`. `call appearance` shows the settings and overrides.\n\
              `describe playtest`: what a game tells the bots that play it. `describe lookdev`: limits for how the\n\
              game looks.\n",
         );

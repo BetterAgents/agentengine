@@ -86,6 +86,7 @@ mod sky;
 mod sound;
 mod stage;
 mod stock;
+mod style;
 mod surface;
 mod tape;
 mod textures;
@@ -122,7 +123,7 @@ pub use look::{
     Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, LayerField, Light, LightChannels, Look, Mapping,
     Material, MaterialField, Mesh, Mood, NoReflection,
 };
-pub use look::{ShadowQuality, Sky, SkyAir, Smoothing, Tone, Vary, Weathering, types};
+pub use look::{ShadowQuality, Sky, SkyAir, SkyField, Smoothing, Style, Tone, Vary, Weathering, types};
 #[cfg(feature = "multiplayer")]
 pub use net::Multiplayer;
 #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]

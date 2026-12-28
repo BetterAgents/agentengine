@@ -48,3 +48,7 @@ if let Some(player) = self.world.find("player") {
 ```sh
 agentengine run "step 20; hold w; step 40; release w; shot; expect world/player/character/on_ground; expect world/player/transform/position/y > -1"
 ```
+
+For an outdoor sky without a prefab, replace `prefab = "light-day"` with `sky.style = "naturalistic"`.
+See [the pond](naturalistic.md) for trees, wet stone, lamp shadows and the
+[distant ridges](../../crates/land/Backdrop.md).

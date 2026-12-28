@@ -137,6 +137,7 @@ pub(super) fn write(
                 let detail = &issue["detail"];
                 let reason = match detail.as_f64() {
                     Some(n) => format!(" (measured {n:.2})"),
+                    None if let Some(fix) = detail["fix"].as_str() => format!(" ({fix})"),
                     None if what == "matched view" && status == "fail" => {
                         let keys =
                             detail.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();

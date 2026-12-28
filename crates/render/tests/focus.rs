@@ -233,3 +233,95 @@ fn nothing_is_made_for_a_view_without_a_focus() -> Result<()> {
     assert!(fault.cause.contains("focus") && fault.fix.contains("preload_with"), "{fault}");
     Ok(())
 }
+
+#[test]
+fn a_still_view_loads_the_shutter_before_play() -> Result<()> {
+    let mut stage = Stage::new(SIZE, 1)?;
+    stage.lamp([0., 0.], 0.25, 3., [1.; 3])?;
+    let mut view = View { projection: stage.projection, ..Default::default() };
+    let (gpu, scene, renderer) = (&stage.gpu, &stage.scene, &mut stage.renderer);
+    renderer.load(gpu, scene, &view)?;
+    let ordinary = renderer.pipeline_count();
+    let motion = Motion { camera: [view.camera; 2], movers: vec![], fraction: 0., part: 1. };
+    view.environment.motion = Some(motion.clone().into());
+    renderer.load(gpu, scene, &view)?;
+    assert_eq!(ordinary, renderer.pipeline_count());
+    view.environment.motion = Some(Motion { fraction: 0.5, ..motion }.into());
+    view.environment.auto_exposure = true;
+    view.environment.autofocus = true;
+    view.environment.focus = lens(3., 0.01);
+    renderer.load(gpu, scene, &view)?;
+    renderer.finish_loading();
+    let count = gpu.pipelines_made();
+    let mut graph = Graph::new(gpu, 0)?;
+    let mut draw = |view: &View| -> Result<Vec<u8>> {
+        renderer.draw(gpu, &mut graph, scene, view)?.0.wait(gpu)?;
+        renderer.read_back(gpu)
+    };
+    let still = draw(&view)?;
+    let mut pan = view.clone();
+    std::sync::Arc::make_mut(pan.environment.motion.as_mut().unwrap()).camera[0].origin[0] = 0.2;
+    assert!(draw(&pan)? != still);
+    assert!(draw(&view)? == still);
+    let [distance, gain] = renderer.camera_readings(gpu)?;
+    assert!(distance.is_some_and(|d| (2.9..3.1).contains(&d)), "{distance:?}");
+    assert!(gain.is_some_and(|g| g > 0.));
+    assert_eq!(count, gpu.pipelines_made());
+    Ok(())
+}
+
+#[test]
+fn the_meter_keeps_both_the_lighting_and_the_exposure_offset() -> Result<()> {
+    let mut stage = Stage::new(SIZE, 4)?;
+    let mut view = View::default();
+    let mut shot = |grey, auto, exposure| -> Result<u8> {
+        view.environment.background = Color::rgb(grey, grey, grey);
+        view.environment.range = Range::Scene { tone: Tone::Agx, exposure };
+        view.environment.auto_exposure = auto;
+        let mut graph = Graph::new(&stage.gpu, 0)?;
+        stage.renderer.draw(&stage.gpu, &mut graph, &stage.scene, &view)?.0.wait(&stage.gpu)?;
+        let [focus, gain] = stage.renderer.camera_readings(&stage.gpu)?;
+        assert_eq!(focus, None);
+        assert_eq!(gain.is_some(), auto);
+        if let Some(gain) = gain {
+            assert_eq!(gain > 1., grey < 0.145);
+        }
+        Ok(stage.renderer.read_back(&stage.gpu)?[0])
+    };
+    let night = shot(0.1, true, 0.)?;
+    let day = shot(0.9, true, 0.)?;
+    assert!(night > shot(0.1, false, 0.)? && night < day && day < shot(0.9, false, 0.)?);
+    assert!(shot(0.1, true, 1.)? > night);
+    assert_eq!(shot(0.1, true, 0.)?, night);
+    Ok(())
+}
+
+#[test]
+fn a_moving_subject_carries_its_coverage_over_transparent_black() -> Result<()> {
+    let mut stage = Stage::new(SIZE, 1)?;
+    let lamp = stage.lamp([0., 0.], 0.25, 3., [1.; 3])?;
+    let place = stage.scene[lamp].transform;
+    let mut earlier = place;
+    earlier.origin.x -= 0.2;
+    let bounds = agentengine_core::Aabb::new(Vec3::splat(-0.1), Vec3::splat(0.2));
+    let movers = vec![Mover { bounds, place, samples: [earlier, place] }];
+    let mut view = View { projection: stage.projection, ..Default::default() };
+    // The background of a view texture is premultiplied. TRANSPARENT is white at zero alpha.
+    view.environment.background = Color::ZERO;
+    view.environment.motion = Some(Motion { camera: [view.camera; 2], movers, fraction: 1., part: 1. }.into());
+    let mut graph = Graph::new(&stage.gpu, 0)?;
+    stage.renderer.draw(&stage.gpu, &mut graph, &stage.scene, &view)?.0.wait(&stage.gpu)?;
+    let pixels = stage.renderer.read_back(&stage.gpu)?;
+    let mut rgba = pixels.chunks_exact(4);
+    assert_eq!(pixels[..4], [0; 4]);
+    assert!(rgba.clone().any(|p| (8..248).contains(&p[3]) && p[0].abs_diff(p[3]) <= 1));
+    assert!(rgba.all(|p| p[..3].iter().all(|&c| c <= p[3].saturating_add(1))));
+
+    // A glow can add light behind the subject without covering the background.
+    view.environment.background = Color::new(0., 0.25, 0., 0.);
+    stage.renderer.draw(&stage.gpu, &mut graph, &stage.scene, &view)?.0.wait(&stage.gpu)?;
+    let glow = stage.renderer.read_back(&stage.gpu)?;
+    let edge = glow.chunks_exact(4).find(|p| (8..96).contains(&p[3])).unwrap();
+    assert!(edge[1] > edge[0] + 8, "{edge:?}");
+    Ok(())
+}

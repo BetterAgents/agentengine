@@ -166,6 +166,13 @@ fn require_matching_input_camera_and_exposure_before_differencing() {
     assert!(!check::compare(&first, &mut row, &mut checks, false));
     assert_eq!(checks[1]["status"], "unknown");
     row = first.clone();
+    row["light"]["auto_exposure"] = true.into();
+    for (old, now) in [(&first, &row), (&row, &first), (&row, &row)] {
+        let mut checks = Vec::new();
+        assert!(!check::compare(old, &mut now.clone(), &mut checks, true));
+        assert!(checks[1]["detail"]["fix"].as_str().unwrap().contains("sky.auto_exposure = false"));
+    }
+    row = first.clone();
     row["state"] = json!("456");
     row["variant"] = json!("candidate");
     let mut checks = Vec::new();

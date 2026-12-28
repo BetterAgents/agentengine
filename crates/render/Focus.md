@@ -9,6 +9,54 @@ What is nearer or further away gets blurred, every point into a disc. `opening` 
 its focal length by the f-number. In a game it is `camera.focus`, `lens` and `aperture`. It is off by default, and then
 nothing of it is made.
 
+## Follow the middle of the picture
+
+`sky.autofocus = true` focuses the main camera where the player looks. Use `camera.autofocus` to choose for one
+camera. A distance or name in `camera.focus` always wins. The lens and aperture stay yours. A camera without
+perspective stays sharp. A portrait uses its own choice.
+
+The renderer takes 64 depths near the centre, over a square 4.2% as high as the picture. It drops the nearest
+and farthest quarters so that a few leaves or holes in a fence have little say. The middle half sets the focus
+in inverse metres. The sky counts at the far plane. A sheet of glass does not set the focus. The card reads
+the depth of solid things and writes straight to the lens. There is no delay or memory of a prior picture.
+With a renderer of your own, set both `environment.autofocus` and `environment.focus`. Its opening and part
+still apply and its distance is the fallback.
+
+To inspect the automatic values use `agentengine call appearance measure=true`. This draws a view without
+advancing the clock and reads `view.focus_m` and `view.exposure_gain` from the card. The gain is a multiplier
+on the picture's light. Ordinary inspection leaves the meters on the card.
+
+## Motion during a tick
+
+`sky.motion_blur = 0.35` opens the shutter for 35% of one simulation step. A whole step is 1 and 0 turns it
+off. Only the game view uses the shutter. Text, controls and overlays stay sharp. A still view of a still scene
+runs no motion pass. Set it on the sky in the world before the step. Changing the sky in `Game::draw`
+alone is too late to keep a sample from the start of the tick.
+
+- A window has a pose on either side of the picture already. A headless game with this setting keeps the
+  transforms from before the step too. Even a picture at the very end of the step uses those same two poses.
+  A film carries them with the tick. The renderer reads no earlier picture. The first picture after a load
+  stays sharp until a step supplies the other pose. A custom view drawn away from the scene camera has no
+  shutter unless it supplies the two poses itself.
+- The moving inputs are the two camera poses, the two transforms of each moving subject, and the pose being
+  drawn between them. Parent motion counts. A rig includes the mouse movement since the last tick and the
+  player's share of shake at both ends. A cut, a different camera or a jump over 4 m or about 26° gives a
+  sharp picture. Use `step.cut(entity)` when moving somebody instantly.
+- Each visible point is projected into the two views. The sky only turns. For a moving subject the point
+  must also be inside its local box. The smear is centred on the picture and limited to 1.8% of its height
+  or 16 pixels on either side, whichever is less. It samples along the motion, in light. The longest motion
+  in nearby 32-pixel tiles lets a moving foreground spread into the background. A nearer post stays in front.
+- This is an estimate from visible surfaces. Where boxes intersect, the last moving box wins. An empty space
+  inside a loose box can carry a nearby surface along. Thin or crossing silhouettes and newly revealed
+  background can be approximate. The subject motion comes from the transform of solid meshes. Bending grass,
+  the limbs of a figure, transparent effects and changes of focal length have no separate motion.
+- A renderer can give `environment.motion` a [Motion](src/view/shutter.rs) of its own. For a cut or the first
+  view, give the same pose twice and no movers. Load this view before `finish_loading` even if nothing moves
+  yet. A zero shutter time requires no pipelines.
+
+For the automatic focus and [light meter](Tone.md#automatic-exposure), a shot of part of a picture uses
+the whole picture when it fits within 4096 pixels on each side. Larger enlargements meter what they draw.
+
 ## How large the discs are
 
 A point at the distance `z` becomes a disc with the radius `opening * |1 / distance - 1 / z| / (4 * h)` in parts of the

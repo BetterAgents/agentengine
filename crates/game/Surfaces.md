@@ -4,6 +4,35 @@
 the pictures. What a scene does not ask for costs nothing. `agentengine kits light` and `agentengine kits material` have
 finished ones: `prefab = "light-day"` is a whole sky with its light, and `material = "grass"` a meadow.
 
+## An outdoor scene
+
+On the first sky, put `sky.style = "naturalistic"`. Keep your sun, panorama or outdoor mood.
+The default studio becomes day unless you include `"mood"` in `sky.reset`. The style adds
+bounce light, automatic lamp energy, two nearby lamp shadows, weathering, wet edges and falls,
+detailed tree crowns and a distant skyline. Light mist, ambient occlusion, smooth leaf edges
+and an AgX grade go with a lens that meters this view, follows focus and opens for part of a tick.
+
+`call appearance` shows the sky settings and how to restore defaults. `state` shows what you wrote.
+If `Game::draw` replaces the sky, the `scene` section holds the original settings and edits.
+`call appearance measure=true` draws the view and reads its focus distance and exposure gain.
+`call probes` explains grids and lamps. `call contacts` shows the water edges. `critic "step 60"`
+suggests edits for weak lamps, meshes without a wet line and skies using the extra contact pass.
+
+A setting on one object wins over the sky. Try `light.automatic = false` on a lamp,
+`water.contact = false` on a pool, `material.weather = "off"` on stone, `scatter.natural = false`
+on trees or `camera.focus = 4` on the camera. For the whole scene, add fields inside your
+inline sky table or use dotted keys together as below.
+
+```toml
+[entities.sun]
+sky.style = "naturalistic"
+sky.auto_exposure = false    # lock before comparing routes
+sky.motion_blur = 0
+sky.reset = ["air", "bloom"] # ordinary values even with a style
+```
+
+`describe sky` lists the switches. `agentengine recipes naturalistic` has a scene and walks to try.
+
 ## A picture as the sky
 
 ```toml

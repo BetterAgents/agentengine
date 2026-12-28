@@ -1,4 +1,5 @@
 //! What covers the ground, in the scene of the renderer: terrain, what grows on it, and decals.
+pub(crate) mod backdrop;
 mod decals;
 mod grass;
 mod patterns;

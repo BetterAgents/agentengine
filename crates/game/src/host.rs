@@ -591,6 +591,8 @@ impl<G: Game> Host<G> {
             #[cfg(not(feature = "packaged"))]
             "probes" => self.probe_verb(args),
             #[cfg(not(feature = "packaged"))]
+            "appearance" => self.appearance_verb(args),
+            #[cfg(not(feature = "packaged"))]
             "footing" => self.footing(args),
             #[cfg(not(feature = "packaged"))]
             "bank_tint" => self.bank_tint(args),

@@ -200,6 +200,8 @@ critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [
     animation  figures that slide in their rest pose, clips and states that never play, no answer to a blow
     motion, camera, keys     what `motion` finds, a camera inside a thing, a player who is hidden, dead keys
     picture    nothing moves for long, too dark, burnt out, surfaces that flicker
+               Notes name weak lamps, dry water crossings and skies with an extra contact pass.
+               Use `call appearance` in the running game for settings and TOML overrides.
     world      what floats, sinks, or can be walked through
     speed      ticks and pictures that take too long, and why. `--release` measures it as players have it
     menu       no title, no pause, a world that goes on behind the pause, settings that are forgotten
@@ -222,7 +224,8 @@ critic --route NAME|FILE [--out DIR] [--against DIR [--compare-art]] [--check] [
   Keep pictures and manifest.jsonl in a fresh directory (--out, otherwise under .x/critic), compare matching
   views with the earlier directory (--against). Use --check to fail the command on failed checks and --release
   for timings. When changing art, --compare-art still reports changed state hashes but lets them pass.
-  Check gameplay separately. Inputs, tick, camera and exposure have to match either way."),
+  Check gameplay separately. Inputs, tick, camera and exposure have to match either way.
+  Set `sky.auto_exposure = false` before recording either side of a comparison."),
     ("test", "\
 test [NAME] [--jobs N]
   Runs `cargo test`, every tests/**/*.play and every tests/**/*.replay, the last two each in a game of its

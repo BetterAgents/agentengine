@@ -21,6 +21,23 @@ and stay as they are.
   Orange turns towards yellow, as a flame does. Everything loses a fifth of its color. In the scenes looked at, a
   saturation of 1.25 and a contrast of 1.15 bring that back, with the same mean brightness.
 
+## Automatic exposure
+
+`sky.auto_exposure = true` (or `view.environment.auto_exposure = true`) adjusts the light of this picture
+before [the lens](Focus.md) and bloom. The tone, grade and exposure you gave still apply. One extra stop
+with a tone still doubles the light. Text and controls, drawn later, neither set the meter nor change with it.
+
+The card measures the scene after transparent surfaces, before any blur. It samples a fixed 64 by 64 grid
+and gives the middle, just below the horizon, more say than the edges. It averages log luminance, limiting
+each vote to the range 0.00625 to 1.6 so that a black corner or the sun does not choose for the whole scene.
+It moves a little over halfway to middle grey (0.145), by at most 1.6 stops. A night stays dark and a day
+bright. With no tone the light already ends at white. The change is then half as many stops in sRGB and rolls
+off towards white.
+
+Only the colours and coverage in this view set the exposure. A change of camera or light takes effect in
+the same picture. There is no adaptation over time or readback to the processor. Give the renderer a view
+with the meter on before `finish_loading`.
+
 ## What to change in a scene
 
 - An `exposure` counts in light, before the curve. In the range of the display it multiplies the sRGB, which is about

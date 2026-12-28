@@ -43,6 +43,8 @@ use std::time::Duration;
 #[cfg(not(feature = "packaged"))]
 pub use agentengine_render::{Asked, Values};
 #[cfg(not(feature = "packaged"))]
+pub(crate) use findings::{arrives, brightness};
+#[cfg(not(feature = "packaged"))]
 pub use measured::Measured;
 
 /// The format of every picture of the renderer.
@@ -67,7 +69,8 @@ impl Part {
 #[derive(Clone, Debug)]
 pub struct Shot {
     pub size: [u32; 2],
-    /// Draw only this. It is as sharp as a picture of its own, and costs only its own pixels.
+    /// Return this part. It is as sharp as a picture of its own. A lens can also
+    /// need its surroundings, and the automatic meters need the whole view.
     pub part: Option<Part>,
     /// The mean of so many pictures of a scene, each a part of a pixel beside the others. 1 is a picture as in a window.
     /// Only [`Host::take`](crate::host::Host::take) knows it.
@@ -124,8 +127,10 @@ const WIDEST: u32 = 4096;
 const STEP: u32 = 64;
 
 /// This part with what lights it up.
-fn widened(part: Part, whole: [u32; 2]) -> Part {
-    let more = (f64::from(whole[1]) * AROUND) as u32;
+fn widened(part: Part, whole: [u32; 2], moving: bool) -> Part {
+    // The shutter can also look across a moving silhouette, up to ten radii.
+    let margin = if moving { 160 } else { 0 };
+    let more = margin.max((f64::from(whole[1]) * AROUND) as u32);
     let mut wide = part;
     for i in 0..2 {
         let more = more.min(WIDEST.saturating_sub(part.size[i]) / 2);
@@ -389,6 +394,7 @@ impl Composer {
             mut canvas, eye, mut sky, background, mut marks, images, mut flat, mut split, cursors, cursor, ..
         } = frame;
         let told = frame.faults;
+        sky = sky.with_style();
         // Game::draw may have supplied another sky. The geometry and lights must use
         // the very same settings as the sky that appears in the picture.
         if let Some(world) = scene {
@@ -470,7 +476,7 @@ impl Composer {
                     canvas.clear();
                 } else {
                     faults.extend((eye.is_none() && is_blind(world)).then(blind));
-                    faults.extend(rig::front(world).and_then(|(_, lens)| focus::idle(lens)));
+                    faults.extend(rig::front(world).and_then(|(_, lens)| focus::idle(lens, sky.autofocus)));
                 }
                 Some(match sight {
                     Sight::Game => eye.unwrap_or_else(|| view::fit(whole, view::SIDES[0].1, aspect)),
@@ -578,6 +584,9 @@ impl Composer {
         let (fine, grain) = (session.settings.fine, shot.grain.then_some(session.tick));
         let mut lit = eye.as_ref().map(|eye| self.weather.light(&sky, eye, bounds, fine, grain, &self.library));
         if let (Some(lit), Some(world)) = (&mut lit, scene) {
+            if let Some(eye) = &eye {
+                self.stage.backdrop.haze(&sky, &mut lit.environment, far || eye.lens.ortho.is_some(), eye.lens.far);
+            }
             lit.environment.probes = probes::wanted(world, &session.places, shot.weight, &mut faults);
         }
         if let Some(lit) = &lit {
@@ -629,7 +638,9 @@ impl Composer {
                     Ok(eye) => {
                         let eye = portrait::follow(eye, &name, world, &session.poses, shot.weight, &self.library);
                         let mut lit = portrait::light(&name, &eye, lit, &self.weather);
-                        lit.environment.focus = focus(&eye, items, &mut faults);
+                        let auto = focus::autofocus(&eye.lens, None);
+                        lit.environment.autofocus = auto.is_some();
+                        lit.environment.focus = auto.or_else(|| focus(&eye, items, &mut faults));
                         let layers = portrait::layers(&name, world, &figures);
                         seconds.push(Second { name, size, eye, lit, layers });
                     }
@@ -642,18 +653,38 @@ impl Composer {
                 let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
                 faults.push(Fault::new("no probes are here to draw over the picture").fix(fix));
             }
-            lit.environment.focus = focus(eye, &self.stage.items, &mut faults);
+            let env = &mut lit.environment;
+            let auto = focus::autofocus(&eye.lens, sky.autofocus.filter(|_| !far));
+            env.autofocus = auto.is_some();
+            env.focus = auto.or_else(|| focus(eye, &self.stage.items, &mut faults));
+            env.auto_exposure = !far && sky.auto_exposure == Some(true);
+            env.motion = focus::motion(session, shot, eye, &self.stage, &self.library, motion, sky.motion_blur);
         }
+        let moving = lit.as_ref().and_then(|lit| lit.environment.motion.as_ref()).is_some_and(|m| m.moving());
         let spreads = lit.as_ref().is_some_and(|Lit { environment, .. }| {
-            environment.bloom.is_some() && sky.tone.is_some() || environment.focus.is_some()
+            environment.bloom.is_some() && sky.tone.is_some() || environment.focus.is_some() || moving
         });
-        let drawn = shot.part.map(|part| if spreads { widened(part, size) } else { part });
+        // Keep the eye and the light meter on the same subjects as in a whole picture.
+        // A highly enlarged part may stand for more pixels than fit on the card.
+        let meters = lit.as_ref().is_some_and(|lit| lit.environment.auto_exposure || lit.environment.autofocus);
+        let drawn = shot.part.map(|part| {
+            if meters && size.iter().all(|side| *side <= WIDEST) {
+                Part { corner: [0; 2], size, ..part }
+            } else if spreads {
+                widened(part, size, moving)
+            } else {
+                part
+            }
+        });
         let keep = shot.part.zip(drawn).filter(|(part, drawn)| part != drawn);
         let keep = keep.map(|(part, drawn)| ([0, 1].map(|i| part.corner[i] - drawn.corner[i]), part.size));
         if let (Some(lit), Some(part)) = (&mut lit, drawn) {
             let share = |v: [u32; 2], i: usize| v[i] as f32 / size[i].max(1) as f32;
             let [x, y, w, h] = [share(part.corner, 0), share(part.corner, 1), share(part.size, 0), share(part.size, 1)];
             self.weather.cut(lit, Vec4::new(x, y, w, h));
+            if let Some(motion) = &mut lit.environment.motion {
+                Arc::make_mut(motion).part = h;
+            }
         }
         let preferences = session.preferences();
         let mut composed = Composed {
@@ -1261,6 +1292,12 @@ impl Painter {
                 Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
             }
         }
+    }
+
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn camera_readings(&self) -> Result<[Option<f32>; 2]> {
+        let Some(renderer) = &self.renderer else { return Ok([None; 2]) };
+        renderer.camera_readings(&self.gpu)
     }
 
     /// How the light of the probes was made, if the last scene has any.

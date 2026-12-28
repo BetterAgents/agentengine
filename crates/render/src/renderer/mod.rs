@@ -313,6 +313,7 @@ struct ScenePass {
     halo: Option<halo::Halo>,
     bloom: Option<bloom::Levels>,
     focus: Option<focus::Blur>,
+    shutter: Option<Box<focus::Shutter>>,
     reflection: Option<Reflection>,
     occlusion: Option<Arc<occlusion::Tools>>,
     shade: Option<occlusion::Shade>,
@@ -729,6 +730,7 @@ impl ScenePass {
             halo: None,
             bloom: None,
             focus: None,
+            shutter: None,
             occlusion: cache.programs.occlusion.clone(),
             shade: None,
             white,
@@ -1283,7 +1285,7 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.focus.is_some() { StoreOp::Store } else { store };
+            let kept = if self.lens_depth() { StoreOp::Store } else { store };
             let depth = depth(&self.depth, LoadOp::Clear(0.0), kept);
             let label = if env.mirror.is_some() { "mirror" } else { "solid" };
             let mut pass = graph.render(label, &[Some(attachment)], Some(depth));
@@ -1305,6 +1307,7 @@ impl ScenePass {
             self.lens(graph, &self.output());
             return;
         }
+        self.take_picture(graph);
         self.blur_by_distance(graph, plan, visit);
         for (view, group) in self.screen[1..].iter().zip(&self.blur_groups) {
             // Bloom takes the place of the glow, which this is for.
@@ -1399,7 +1402,7 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.focus.is_some() { StoreOp::Store } else { StoreOp::Discard };
+            let kept = if self.lens_depth() { StoreOp::Store } else { StoreOp::Discard };
             let depth = depth(&self.depth, LoadOp::Load, kept);
             let mut pass = graph.render("transparent", &[Some(attachment)], Some(depth));
             self.shared(&mut pass);
@@ -1432,6 +1435,9 @@ impl ScenePass {
             ("bloom", self.bloom.is_some()),
             ("smoke", self.smoke.sun.is_some() || self.smoke.lamps.is_some()),
             ("focus", self.focus.is_some()),
+            ("auto exposure", self.batch.environment.auto_exposure),
+            ("autofocus", self.batch.environment.autofocus && self.focus.is_some()),
+            ("motion blur", self.blurs_motion()),
         ];
         let own = own.into_iter().filter(|(_, is_used)| *is_used).map(|(name, _)| name.to_owned());
         let kinds = self.materials.kinds.iter().map(|k| k.name.clone());

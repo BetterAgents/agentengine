@@ -672,7 +672,7 @@ impl<G: Game> Host<G> {
     }
 
     /// The light in such a picture, and what each pixel is, without which nobody knows whether light falls on it.
-    fn lit(&mut self, shot: &Shot) -> Result<Measured> {
+    pub(super) fn lit(&mut self, shot: &Shot) -> Result<Measured> {
         self.values(shot, Asked { light: true, surface: true, ..Asked::default() })
     }
 

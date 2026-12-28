@@ -172,6 +172,7 @@ pub struct Moment<G: Game> {
     /// In a lock, because what the game asks of them is written down in a cell.
     controls: std::sync::Mutex<Controls>,
     aimed: Option<Eye>,
+    shutter: Option<crate::places::ShutterSample>,
     saves: Saves,
     /// A page of settings can change it, and then the interface is another one.
     profile: Profile,
@@ -543,8 +544,8 @@ impl<G: Game> Session<G> {
             self.black_box = Some(Recorder::new(self.seed, self.tick, &self.state, EVERY));
         }
         self.look_at_files();
+        self.places.for_picture(self.state.game.world(), self.smooth);
         if self.smooth {
-            self.places.keep(self.state.game.world());
             if let Some(world) = self.state.game.world() {
                 self.past.remember(world);
             }
@@ -1031,6 +1032,11 @@ impl<G: Game> Session<G> {
         self.state.ran = copy.state.ran;
         self.script = copy.script;
         self.jump(copy.state.game, Some(copy.state.kept), copy.tick, copy.seed);
+        // A rewind comes with both samples of this tick. An ordinary load has only one.
+        if copy.places.shutter.is_some() {
+            self.places = copy.places;
+            self.cuts = copy.cuts;
+        }
         Ok(())
     }
 
@@ -1071,6 +1077,7 @@ impl<G: Game> Session<G> {
             seed: self.seed,
             controls: std::sync::Mutex::new(self.controls.clone()),
             aimed: self.aimed,
+            shutter: self.places.sample(&self.cuts),
             saves: self.saves.borrow().kept(),
             profile: self.player.profile.clone(),
         }
@@ -1091,6 +1098,9 @@ impl<G: Game> Session<G> {
         self.player.profile.clone_from(&moment.profile);
         self.unseen.clear();
         self.edited();
+        if let Some(sample) = &moment.shutter {
+            self.places.restore(sample, &mut self.cuts);
+        }
         self.trail.begin(self.state.game.world(), self.tick);
         self.quit = false;
         self.queue.clear();
@@ -1414,6 +1424,10 @@ impl<G: Game> Session<G> {
         base.library = base.library.for_copy();
         let (game, _) = make(&self.state.game, reader(&base.types))?;
         let mut state = Self::from_state(State::new(game, base, self.state.kept.clone()), self);
+        state.places = self.places.for_copy();
+        if state.places.shutter.is_some() {
+            state.cuts.clone_from(&self.cuts);
+        }
         state.queue.clone_from(&self.queue);
         Ok(state)
     }

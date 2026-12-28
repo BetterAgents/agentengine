@@ -621,11 +621,13 @@ pub struct Camera {
     pub far: f32,
     /// The camera with the highest number is used, and of equal ones the first.
     pub priority: i32,
-    /// What it is sharp at: metres along the view, or the name of an entity, such as `"player"`. What is nearer or
-    /// further away gets blurred, and lights become discs. All is sharp with `null`, and while the entity is not in
-    /// front of the camera.
+    /// Focus in metres along the view or on a named entity such as `"player"`. Out-of-focus lights become
+    /// discs. Clear manual focus with `null`. To keep everything sharp, also set `autofocus = false`.
     #[reflect(min = 0.01, added)]
     pub focus: Option<Focus>,
+    /// Focus on what the eye looks at. Overrides the sky. A written `focus` always wins.
+    #[reflect(added)]
+    pub autofocus: Option<bool>,
     /// The f-number, with a `focus`. A small one blurs much: 1.4 with a `lens` of 85 shows somebody before a street of
     /// soft lights, and with one of 24 hardly blurs anything that is more than 3 metres away. 16 is almost sharp.
     #[reflect(min = 0.05, max = 64, added)]
@@ -634,7 +636,7 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { fov: 50., ortho: None, near: 0.05, far: 2000., priority: 0, focus: None, aperture: 2.8 }
+        Self { fov: 50., ortho: None, near: 0.05, far: 2000., priority: 0, focus: None, autofocus: None, aperture: 2.8 }
     }
 }
 
@@ -674,11 +676,39 @@ pub enum Mood {
     Space,
 }
 
+/// A set of defaults for a scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub enum Style {
+    Naturalistic,
+}
+
+/// Picture settings a style can supply when the scene leaves them at their defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub enum SkyField {
+    Mood,
+    Tone,
+    Occlusion,
+    Bloom,
+    Air,
+    Smoothing,
+    ShadowQuality,
+    Contrast,
+    Saturation,
+    Vignette,
+}
+
 /// Put it on one entity. The first one counts. Whatever is `null` comes from the mood, or from the picture if there
 /// is one.
 #[derive(Clone, Debug, PartialEq, Reflect, Component)]
 #[reflect(default)]
 pub struct Sky {
+    /// For an outdoor scene try `sky.style = "naturalistic"`. Inspect the choices with
+    /// `call appearance`. `describe surfaces` lists overrides and the critic's checks.
+    #[reflect(added)]
+    pub style: Option<Style>,
+    /// Leave these settings at their ordinary values even when using a style.
+    #[reflect(added)]
+    pub reset: Option<Vec<SkyField>>,
     pub mood: Mood,
     /// A picture of everything around, below `assets`: equirectangular, twice as wide as high, with the north (-Z) in
     /// its middle. Sun, ambient light, haze and what metal mirrors follow from it, and the mood keeps contrast and
@@ -748,6 +778,12 @@ pub struct Sky {
     /// Where things vanish, in metres. 0 is no fog.
     #[reflect(min = 0)]
     pub fog: Option<f32>,
+    /// Raise distant ridges and a tree line beyond the playable ground.
+    #[reflect(added)]
+    pub backdrop: Option<bool>,
+    /// Choose another skyline without moving the playable ground.
+    #[reflect(added)]
+    pub backdrop_seed: u32,
     pub shadows: bool,
     /// How far from the camera there are shadows, in metres. Less is sharper.
     #[reflect(min = 1)]
@@ -854,6 +890,15 @@ pub struct Sky {
     /// Derive wet edges, diverted currents and drops where water meets stone or another pool.
     #[reflect(added)]
     pub water_contact: Option<bool>,
+    /// Meter the current picture. Explicit exposure remains a correction in stops.
+    #[reflect(added)]
+    pub auto_exposure: Option<bool>,
+    /// Focus the camera on what is in front of it unless the camera chooses its own focus.
+    #[reflect(added)]
+    pub autofocus: Option<bool>,
+    /// How much of a tick the shutter stays open. Zero freezes all motion.
+    #[reflect(added, min = 0, max = 1)]
+    pub motion_blur: Option<f32>,
     /// Maximum height in pixels of the main 3D view. Zero draws at display size. The
     /// interface stays sharp. Crops and fine reference pictures always use the requested size.
     #[reflect(added, max = 16384)]
@@ -987,6 +1032,8 @@ pub enum Smoothing {
 impl Default for Sky {
     fn default() -> Self {
         Self {
+            style: None,
+            reset: None,
             mood: Mood::Studio,
             picture: None,
             next: None,
@@ -1009,6 +1056,8 @@ impl Default for Sky {
             probe_suns: Vec::new(),
             color: None,
             fog: None,
+            backdrop: None,
+            backdrop_seed: 0,
             shadows: true,
             shadow_distance: None,
             cull_instances: false,
@@ -1037,6 +1086,9 @@ impl Default for Sky {
             air: None,
             smoothing: None,
             water_contact: None,
+            auto_exposure: None,
+            autofocus: None,
+            motion_blur: None,
             render_height: 0,
             lamps: 32,
         }

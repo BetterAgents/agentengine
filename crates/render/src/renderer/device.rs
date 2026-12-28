@@ -497,6 +497,12 @@ impl Renderer {
     /// Warm each scene at load, then seal the pipeline list before play.
     pub fn load(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<()> {
         let i = self.prepare(gpu, scene, view).map_err(|e| gpu.failure(e))?;
+        let r = &mut self.resources;
+        let key = materials::target(&self.slots[i].pass.quality, &view.environment);
+        r.programs.shutter(gpu, &r.shaders, key, &view.environment)?;
+        if view.environment.focus.is_some() {
+            r.programs.focus(gpu, &r.shaders, &r.layouts, key, Some(&self.slots[i].pass.materials))?;
+        }
         self.slots[i].loaded = true;
         self.baker.load(gpu, &self.resources).map_err(|e| gpu.failure(e))
     }
@@ -674,6 +680,9 @@ impl Renderer {
         };
         begin(slot);
         let pass = &mut slot.pass;
+        let key = materials::target(&pass.quality, &view.environment);
+        let shutter = r.programs.shutter(gpu, &r.shaders, key, &view.environment)?;
+        pass.prepare_shutter(gpu, view, shutter)?;
         let mut camera = view.clone();
         camera.camera = camera.camera.relative(pass.batch.origin);
         let stats = pass.encode(gpu, graph, &camera, guest, merge.as_deref(), bloom.as_ref(), focus, reflection)?;
