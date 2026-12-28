@@ -264,6 +264,8 @@ pub enum Sight {
     Side(Vec3),
     /// Everything: the scene from `iso`, or the whole flat world.
     All,
+    /// The whole map from above, with the `cells3` overlay, even before the first cell arrives.
+    Map,
     /// Near an entity and what belongs to it, or through it if it has a camera.
     Entity(String),
     Free {
@@ -355,7 +357,7 @@ impl Sight {
                 let names: Vec<String> = world.entities().map(|e| world.label(e)).collect();
                 let known = names.iter().map(String::as_str);
                 Fault::new(format!("there is no view and no entity `{name}`"))
-                    .fix(closest(name, known.chain(SIDES.iter().map(|(name, _)| *name)).chain(["game", "all"])))
+                    .fix(closest(name, known.chain(SIDES.iter().map(|(name, _)| *name)).chain(["game", "all", "map"])))
             })
         };
         if let Some(name) = value.as_str() {
@@ -396,6 +398,7 @@ impl Sight {
             return match SIDES.iter().find(|(own, _)| *own == name) {
                 _ if name.is_empty() || name == "game" => Ok(Self::Game),
                 _ if name == "all" => Ok(Self::All),
+                _ if name == "map" => Ok(Self::Map),
                 Some((_, direction)) => Ok(Self::Side(*direction)),
                 None => entity(name).map(|_| Self::Entity(name.into())),
             };
@@ -625,9 +628,12 @@ mod tests {
     fn views_are_named_or_placed() {
         let mut world = World::new();
         world.spawn("player");
+        world.spawn("map");
         let parse = |value: Value| Sight::parse(&value, Some(&world));
         assert_eq!(parse(json!("player")).unwrap(), Sight::Entity("player".into()));
         assert_eq!(parse(json!("game")).unwrap(), Sight::Game);
+        assert_eq!(parse(json!("map")).unwrap(), Sight::Map);
+        assert_eq!(parse(json!({"entity": "map"})).unwrap(), Sight::Entity("map".into()));
         assert!(parse(json!("playr")).unwrap_err().fix.contains("`player`"));
         assert!(matches!(parse(json!({"eye": [1, 2, 3], "entity": "player"})), Ok(Sight::Free { .. })));
         assert!(matches!(parse(json!(r#"{"eye": [1, 2, 3]}"#)), Ok(Sight::Free { .. })));
