@@ -1,4 +1,4 @@
-//! pass=opaque blend=none cull=back depth=write shadow=shared
+//! pass=opaque blend=none cull=back depth=write shadow=shared zero=waterline,water_area
 // A solid surface with more than `soft.wgsl` has, see `include/rich.wgsl`.
 #include "include/rich.wgsl"
 

@@ -569,7 +569,12 @@ impl<G: Game> Session<G> {
             return self.stop(fault, tick, &commands);
         }
         self.tick = tick;
-        self.trail.keep(self.state.game.world(), tick);
+        // The new level may have an emitter with exactly the same identity as the old one.
+        if self.state.told.cut_all {
+            self.trail.begin(self.state.game.world(), tick);
+        } else {
+            self.trail.keep(self.state.game.world(), tick);
+        }
         self.pose();
         self.compare();
         if let Some((recorder, _, course)) = &mut self.recording {
@@ -1488,11 +1493,8 @@ impl<G: Game> Session<G> {
 }
 
 /// The text of a file: what comes before the state, and the state.
-fn whole(mut head: String, game: &impl Game) -> Vec<u8> {
-    head.push_str(",\"state\":");
-    head.push_str(&game.to_save().to_string());
-    head.push('}');
-    head.into_bytes()
+fn whole(head: String, game: &impl Game) -> Vec<u8> {
+    [head.as_bytes(), b",\"state\":", &agentengine_reflect::save(game), b"}"].concat()
 }
 
 fn event_of(fault: &Fault) -> Value {

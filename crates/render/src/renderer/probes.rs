@@ -6,7 +6,7 @@
 //! that with the colors of its lamps. So a lamp that flickers costs a sum and no bake, and since the sum begins anew
 //! each time, a picture never depends on the ones before.
 use super::{Gpu, Result, ScenePass, device::Resources, linear};
-use crate::{Directional, Environment, Pose, Probes, Scene, View, pose::*};
+use crate::{Environment, Pose, Probes, Scene, View, pose::*, view::PROBE_SUNS};
 use agentengine_core::{Fault, Vec3};
 use agentengine_gpu::wgpu::*;
 use bytemuck::{Pod, Zeroable};
@@ -72,9 +72,26 @@ impl Grid {
     }
 }
 impl Probes {
+    /// The hard limit across all grids. [`Self::check`] also checks their shape and packing.
+    pub const MAX_PROBES: usize = MOST;
+    /// The largest number of grids in one scene.
+    pub const MAX_GRIDS: usize = GRIDS;
+
     /// Whether they fit on the graphics card. The fault says what does.
     pub fn check(&self) -> Result<()> {
         Plan::new(self).map(|_| ())
+    }
+    /// Bytes of probe data used to draw one view. Includes the padding between grids in their shared
+    /// textures. Excludes device alignment, the scene itself and workspace for baking or relighting.
+    pub fn gpu_bytes(&self) -> Result<u64> {
+        let plan = Plan::new(self)?;
+        let texels =
+            |size: Extent3d| u64::from(size.width) * u64::from(size.height) * u64::from(size.depth_or_array_layers);
+        let [width, height] = plan.size().map(u64::from);
+        let depths = width * height * 2; // R16Float
+        let parts = texels(plan.around()) * 4; // Rgba8Snorm
+        let lights = texels(plan.lights()) * 8; // Rgba16Float
+        Ok(depths + parts + lights + (size_of::<Head>() + plan.count * size_of::<[f32; 4]>()) as u64)
     }
     /// What the names in a [`ProbeStore`] begin with for all that ever stood in these boxes, up to a `-`.
     pub fn name(&self) -> String {
@@ -124,7 +141,7 @@ impl Plan {
         for grid in &mut plan.grids {
             // An even number, so that no part lies on both sides of a probe.
             let most = if longest > SHORT { 8 } else { PARTS };
-            grid.parts = grid.cell.map(|v| ((v / PART * 0.5).ceil() as u32 * 2).clamp(2, most));
+            grid.parts = grid.cell.map(|v| (v / PART * 0.5).ceil().clamp(1., f64::from(most / 2)) as u32 * 2);
             grid.part = plan.parts;
             plan.parts += grid.parts();
         }
@@ -201,7 +218,9 @@ impl Plan {
             outside,
             // Every point lies outside of a grid without a probe.
             all: [HeadGrid { last: [-2.; 3], ..HeadGrid::default() }; GRIDS],
-            pad: [0; 2],
+            // Baking always needs the full light field. Each view chooses how much to show.
+            local_only: 0,
+            pad: 0,
         };
         for (to, grid) in head.all.iter_mut().zip(&self.grids) {
             *to = HeadGrid {
@@ -268,7 +287,8 @@ struct HeadGrid {
 struct Head {
     grids: u32,
     texel: f32,
-    pad: [u32; 2],
+    local_only: u32,
+    pad: u32,
     outside: Light,
     all: [HeadGrid; GRIDS],
 }
@@ -366,10 +386,7 @@ fn sources(
             }
         }
     }
-    for sun in [&env.sun, &env.fill].into_iter().flatten().filter(|sun| sun.energy > 0.) {
-        let to = sun_of(sun).map(|v| (v as f32).to_bits());
-        all.push(([SUN].into_iter().chain(to).collect(), linear(sun.color.to_array(), sun.energy)));
-    }
+    sunlight(env, &mut all);
     for (pose, light, near) in lamps {
         let at = pose.origin;
         if !(light.range > 0. && light.energy > 0. && plan.is_near(at, light.range)) {
@@ -389,9 +406,53 @@ fn sources(
     }
     all
 }
-/// The way to the sun in steps of a degree, so that one that wanders all day is not worked out for each picture.
-fn sun_of(sun: &Directional) -> V3 {
-    normalize(sun.pose.orthonormal().axes[2].map(|v| (v * 64.).round()))
+/// Include even the dark directions on the first picture. Later we need only change their colors,
+/// just as for a lamp that flickers. Interpolate on the sphere, also across north and over the zenith.
+fn sunlight(env: &Environment, all: &mut Vec<(Source, [f32; 3])>) {
+    // The usual steps of about a degree are also the keys of the light kept in a file.
+    let source = |to: V3| {
+        let rounded = normalize(to.map(|v| (v * 64.).round()));
+        [SUN].into_iter().chain(rounded.map(|v| (v as f32).to_bits())).collect()
+    };
+    let suns = [&env.sun, &env.fill].into_iter().flatten().filter(|sun| sun.energy > 0.);
+    let count = env.probe_suns.len();
+    if count == 0 {
+        for sun in suns {
+            all.push((source(sun.pose.orthonormal().axes[2]), linear(sun.color.to_array(), sun.energy)));
+        }
+        return;
+    }
+
+    let mut directions = [[0.; 3]; PROBE_SUNS];
+    let start = all.len();
+    for (to, v) in directions.iter_mut().zip(&env.probe_suns) {
+        *to = normalize(v.to_array().map(f64::from));
+        all.push((source(*to), [0.; 3]));
+    }
+    for sun in suns {
+        let color = linear(sun.color.to_array(), sun.energy);
+        let at = sun.pose.orthonormal().axes[2];
+        let mut weights = [0.; PROBE_SUNS];
+        let mut total = 0.;
+        for (i, &to) in directions.iter().take(count).enumerate() {
+            let d = sub(at, to);
+            let squared = dot(d, d);
+            // A named direction should reproduce that bake exactly, even after a change of basis.
+            if squared < 1e-12 {
+                weights.fill(0.);
+                weights[i] = 1.;
+                total = 1.;
+                break;
+            }
+            weights[i] = 1. / squared;
+            total += weights[i];
+        }
+        for ((_, sum), weight) in all[start..].iter_mut().zip(weights) {
+            for (part, light) in sum.iter_mut().zip(color) {
+                *part += light * (weight / total) as f32;
+            }
+        }
+    }
 }
 impl Plan {
     fn is_near(&self, at: V3, range: f64) -> bool {
@@ -437,6 +498,9 @@ impl Bake {
     fn light(&self, sources: &[(Source, [f32; 3])]) -> Vec<Light> {
         let mut all = vec![Light::default(); self.plan.count];
         for (source, color) in sources {
+            if *color == [0.; 3] {
+                continue;
+            }
             let Some(sum) = self.sums.get(source) else { continue };
             for (to, light) in all.iter_mut().zip(&sum.light) {
                 for ((to, light), color) in to.iter_mut().zip(light).zip(color) {
@@ -506,6 +570,7 @@ pub(super) struct Baker {
     /// The light of each probe in this picture, and that outside of the grids.
     light: Vec<Light>,
     outside: Light,
+    local_only: bool,
     /// What they are of, and how often they were new.
     colors: Vec<(Source, [f32; 3])>,
     edition: u64,
@@ -548,6 +613,7 @@ impl Baker {
         cache: &mut Resources,
     ) -> Result<()> {
         let from = &From { scene, env: &view.environment, wanted, pass };
+        self.local_only = view.environment.local_probes;
         let still = Still::new(scene, wanted);
         (self.nodes, self.unused) = (still.nodes, 0);
         let text = self.tools(gpu, cache)?.text;
@@ -702,7 +768,11 @@ impl Baker {
         Some(ProbeReport {
             probes: bake.plan.homes(&bake.places).into_iter().zip(&bake.places).zip(&self.light).map(seen).collect(),
             seconds: bake.seconds,
-            lamps: self.colors.iter().filter(|(source, _)| [SUN, LAMP].contains(&source[0])).count(),
+            lamps: self
+                .colors
+                .iter()
+                .filter(|(source, color)| [SUN, LAMP].contains(&source[0]) && *color != [0.; 3])
+                .count(),
             is_ready: self.going.is_none(),
             bakes: self.bakes,
             lit: self.lit,
@@ -721,6 +791,7 @@ pub(super) struct Shown {
     pub parts: TextureView,
     /// Of the baker.
     edition: u64,
+    local_only: bool,
 }
 impl Shown {
     /// `white` stands for the depths of no probe.
@@ -734,13 +805,23 @@ impl Shown {
             depths: bake.map_or(white, |bake| &bake.view).clone(),
             lights: solid(gpu, "light of probes", plan.lights(), TextureFormat::Rgba16Float, TextureUsages::COPY_DST),
             edition: 0,
+            local_only: false,
         }
     }
     fn write(&mut self, gpu: &Gpu, baker: &Baker) {
-        self.edition = baker.edition;
+        if self.edition == baker.edition && self.local_only == baker.local_only {
+            return;
+        }
         let none = Plan::default();
         let plan = baker.bake.as_ref().map_or(&none, |bake| &bake.plan);
-        gpu.queue.write_buffer(&self.head, 0, bytemuck::bytes_of(&plan.head(roots_of(&baker.outside))));
+        let mut head = plan.head(roots_of(&baker.outside));
+        self.local_only = baker.local_only;
+        head.local_only = u32::from(self.local_only);
+        gpu.queue.write_buffer(&self.head, 0, bytemuck::bytes_of(&head));
+        if self.edition == baker.edition {
+            return;
+        }
+        self.edition = baker.edition;
         let size = plan.lights();
         let [width, height] = [size.width, size.height].map(|v| v as usize);
         let mut texels = vec![[0u16; 4]; width * height * size.depth_or_array_layers as usize];
@@ -776,6 +857,46 @@ fn fill<T: Pod>(gpu: &Gpu, to: &TextureView, texels: &[T], size: Extent3d) {
     };
     gpu.queue.write_texture(to.texture().as_image_copy(), bytemuck::cast_slice(texels), layout, size);
 }
+
+#[test]
+fn memory_for_one_view_includes_rows_of_unused_texels() {
+    let one = crate::ProbeGrid { center: Vec3::ZERO, size: Vec3::ONE, spacing: 1. };
+    let two = crate::ProbeGrid { size: Vec3::new(2., 1., 1.), ..one };
+    let mut probes = Probes { grids: vec![one, two], ..Probes::default() };
+    let depth = 16 * 6 * 16 * 16 * 2;
+    let parts = 18 * 20 * 10 * 4;
+    let lights = 3 * 7 * 8;
+    assert_eq!(probes.gpu_bytes().unwrap(), depth + parts + lights + 3 * 16 + size_of::<Head>() as u64);
+    probes.grids[0].size = Vec3::splat(100.);
+    assert_eq!(probes.gpu_bytes().unwrap_err().cause, probes.check().unwrap_err().cause);
+}
+
+#[test]
+fn two_prepared_suns_share_the_energy_of_the_one_between_them() {
+    let mut sky = Environment {
+        sun: Some(crate::Directional { energy: 2., ..Default::default() }),
+        fill: Some(crate::Directional { energy: 3., ..Default::default() }),
+        probe_suns: vec![Vec3::new(-1., 0., 1.), Vec3::new(1., 0., 1.)],
+        ..Default::default()
+    };
+    let mut sums = Vec::new();
+    sunlight(&sky, &mut sums);
+    assert_eq!(sums.len(), 2);
+    assert_ne!(sums[0].0, sums[1].0);
+    assert_eq!((sums[0].1, sums[1].1), ([2.5; 3], [2.5; 3]));
+    sky.sun = None;
+    sky.fill = None;
+    let mut ready = Vec::new();
+    sunlight(&sky, &mut ready);
+    assert_eq!(ready, sums.into_iter().map(|(key, _)| (key, [0.; 3])).collect::<Vec<_>>());
+}
+
+#[test]
+fn even_a_huge_cell_has_at_most_twelve_parts_on_a_side() {
+    let grid = crate::ProbeGrid { center: Vec3::ZERO, size: Vec3::splat(1e30), spacing: 1e30 };
+    let plan = Plan::new(&Probes { grids: vec![grid], ..Probes::default() }).unwrap();
+    assert_eq!(plan.grids[0].parts, [PARTS; 3]);
+}
 impl ScenePass {
     /// Bind the light of the probes, or let go of it.
     pub(super) fn surround(&mut self, gpu: &Gpu, baker: Option<&Baker>) {
@@ -790,7 +911,7 @@ impl ScenePass {
             self.probes = Some(Shown::new(gpu, bake, &self.white));
             self.relight();
         }
-        if let Some(shown) = self.probes.as_mut().filter(|shown| shown.edition != baker.edition) {
+        if let Some(shown) = self.probes.as_mut() {
             shown.write(gpu, baker);
         }
     }

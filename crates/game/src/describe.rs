@@ -190,6 +190,7 @@ A surface with a name: `assets/materials/oak.toml` is what `material = \"oak\"` 
 
     material = \"oak\"                                     # In a scene or a prefab.
     material = { like = \"oak\", color = \"#ffd9b0\" }      # With other values. In a file `like` works too.
+    material = { like = \"oak\", reset = [\"tile\"] }       # Restore one metre per tile, even if oak tiles differently.
     material = { like = \"oak\", over = \"moss\" }          # `over` lies on what faces up, or see `by`.
     terrain_look = { ground = \"meadow\", path = \"dirt\" } # Color, pictures, tile and roughness of a terrain.
 
@@ -385,7 +386,20 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
     let same = |name: &str| name.eq_ignore_ascii_case(about) || name.replace('_', "").eq_ignore_ascii_case(about);
     let mut wanted: Vec<&str> = Vec::new();
     let named = |shape: &Shape| if let Shape::Named(name) = shape { Some(name.clone()) } else { None };
-    let of_part = parts.iter().find(|(name, _)| same(name)).and_then(|(_, shape)| named(shape));
+    let part = parts.iter().find(|(name, _)| same(name));
+    let of_part = part.and_then(|(_, shape)| named(shape));
+    let value = |name: &str, shape: &Shape| {
+        let comment = types.about(name).lines().map(|line| format!("// {line}").trim_end().to_owned() + "\n");
+        plain(&format!("{}{name}: {}\n", comment.collect::<String>(), shape.text()))
+    };
+    // A plain value has no block to sort first. Give the component priority over a field
+    // with the same name, for example surface on an entity and inside water_optics.
+    if let Some((name, shape)) = part
+        && of_part.is_none()
+        && *name == about
+    {
+        return Ok(value(name, shape));
+    }
     let root = if same("state") { named(&state) } else { None };
     // `Step` is a type of the code, and `step` can be a field of something.
     let in_code = crate::api::one(about, true).is_some();
@@ -410,9 +424,8 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
     let asset = crate::stock::one(&base.library, about);
     if wanted.is_empty() {
         // One that is a text or a number by itself has no block of its own.
-        if let Some((name, shape)) = parts.iter().find(|(name, _)| same(name)) {
-            let comment = types.about(name).lines().map(|line| format!("// {line}").trim_end().to_owned() + "\n");
-            return Ok(plain(&format!("{}{name}: {}\n", comment.collect::<String>(), shape.text())));
+        if let Some((name, shape)) = part {
+            return Ok(value(name, shape));
         }
         if let Some(found) = asset.or(code.map(Ok)) {
             return found;

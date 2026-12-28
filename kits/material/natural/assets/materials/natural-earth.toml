@@ -1,0 +1,9 @@
+# Dry granular earth, for worn paths and bare ground.
+# Roughness 0.64 to 0.84 over the middle 98% of the map. roughness = 0.3 halves it.
+texture = "textures/natural/earth/color.webp"
+normal = "textures/natural/earth/normal.jpg"
+orm = "textures/natural/earth/orm.webp"
+height = "textures/natural/earth/height.webp"
+tile = 1.3  # metres
+normal_strength = 0.53
+mapping = "world"

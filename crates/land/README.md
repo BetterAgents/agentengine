@@ -20,7 +20,7 @@ assert!(field.height(500., 0.).is_none());
 | Component | |
 | --- | --- |
 | `terrain` | `kind` of land or a `picture` of heights, `size`, `cell`, `height`, `width` from hill to hill, `rough`, `seed`, a level middle `flat`, a `rim`, and `stamps` |
-| `stamp` | One change from its entity on: `raise`, `dig`, `flatten`, `path`, `paint`. It moves and turns with it |
+| `stamp` | One change from its entity on: `raise`, `dig`, `flatten`, `path`, `paint`, [`road` with changing width](Road.md). It moves and turns with it |
 | `terrain_look` | A `theme`, or colors, patterns and pictures of `ground`, `path`, `shore`, `cliff`, `peak`; where cliffs begin; `faceted` for the look of paper |
 | `scatter` | A `plant` made in code, `models` or `prefabs`, with `density`, `spacing`, `size`, `limits`. Solid if it is a tree, a rock or a model. A `look` beside it gives models other colors, such as those of autumn |
 | `grass` | Blades and flowers in `density` for each square metre |
@@ -44,6 +44,29 @@ assert!(field.height(500., 0.).is_none());
 - **Bodies are put on the ground once,** all else with `on_ground` stays there when the land changes.
 - `Store` remembers fields and places by the hash of everything that they come from, so asking again is cheap.
   A terrain whose stamps move each tick is made anew each tick. That is for an editor and not for a game.
+
+## A bank across terrain and models
+
+Put the same `terrain_look` on the terrain and an adjoining opaque mesh. Their patterns then use world metres.
+
+```toml
+terrain_look.bank = { level = 2, damp = 0.3, shore = 0.9, center = [-4, 0], size = [8, 16] }
+terrain_look.shore = { color = "#8d7252", grain = "earth" }
+```
+
+`level` is the water's world Y at rest. The water ends at half the `size` on either side of `center` along X and Z.
+Leave out `size` for an endless plane. Moisture fades over `damp` metres and the shore material over `shore`.
+With a bank, `peaks_from` is world Y and `shore_to` is ignored. A layer can name a material with `height`
+(white is high), `normal_strength`, `orm` (red occlusion, green roughness) and `wet`. These change no collision.
+For a painted model, `terrain_look.bank.vertex_paint = true` reads path, shore and cliff from vertex RGB.
+An explicit mesh `material`, `sway`, glass and cutouts keep their own look. Omit `bank` for ordinary terrain.
+
+`Ground::sample(at, &look)` samples that terrain, including its outer corners. Beyond them it returns `None`.
+`TerrainLook::sample(hit, shelter)` takes a `Standing` on any surface in the world. Pass the actual hit so
+a bridge stays dry over a wet bed. [Ferns, sedges, wind and grass](Plants.md) use the same weights.
+For large props, `scatter.support = { radius = 0.5, tolerance = 0.08 }` checks the rim against the tilted base
+before `sink`. `Footprint::on` does the same for a hit on any surface and leaves out places over two entities.
+Try [stones at the water's edge](Bank.md) for a pond with an inlet and a path.
 
 ## Decals
 

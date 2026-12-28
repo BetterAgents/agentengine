@@ -1,0 +1,6 @@
+# UV on each folded spray. Thin tips transmit some direct light.
+texture = "textures/headland/rush.webp"
+color = "#ece1cb"
+cut = 0.43
+through = 0.42
+roughness = 0.87

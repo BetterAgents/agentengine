@@ -1,0 +1,5 @@
+# Along the grain of each individual board, using its UVs.
+texture = "textures/natural/timber/color.webp"
+normal = "textures/natural/timber/normal.jpg"
+orm = "textures/natural/timber/orm.webp"
+normal_strength = 0.88

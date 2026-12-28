@@ -87,7 +87,12 @@ Assemblies need `INDIRECT_FIRST_INSTANCE`. The compute passes test bounds,
 select up to four levels of detail and compact in stable slot order for
 each surface and level. Statistics exclude indirect primitives until
 `assembly_triangles(&gpu)?` reads the camera, near and far counts after
-submission. Use `reload` to replace a shader set after editing WGSL.
+submission. For totals with the indirect draws included, call
+`counts_with_assemblies(&gpu, main, mirror)?` with the statistics of the last
+recording. Pass `None` for an ordinary view or `Some(reflected)` for
+`record_reflected`. This also counts each lamp shadow that drew an assembly.
+Both calls can wait for the card. Leave them out of the frame loop.
+Use `reload` to replace a shader set after editing WGSL.
 
 Use `preload(&gpu, &shaders)` for a registry without a scene. Each shader
 and sample count can be reused across scenes. An uppercase WGSL override

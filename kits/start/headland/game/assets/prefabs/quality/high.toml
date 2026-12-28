@@ -1,0 +1,5 @@
+# Finer contact shadows and mist. Eightfold filtering on surfaces at a grazing angle.
+extends = "landscape/high"
+spawned = true
+sky.prepare = ["skies/landscape-day.jpg", "skies/landscape-dusk.jpg"]
+parts.tide.prefab = "headland/tide"

@@ -110,6 +110,7 @@ mod place {
 /// Memory that Rapier uses again. It never decides anything.
 #[derive(Default)]
 pub(super) struct Workspace {
+    pub shapes: Option<super::shape::ModelShapes>,
     pipeline: PhysicsPipeline,
     ccd: CCDSolver,
     pub multibodies: MultibodyJointSet,
@@ -123,7 +124,7 @@ impl Clone for Physics {
             unit: self.unit,
             iterations: self.iterations,
             state: self.state.clone(),
-            work: Workspace::default(),
+            work: Workspace { shapes: self.work.shapes.clone(), ..Workspace::default() },
             colliders_seen: None,
         }
     }
@@ -136,6 +137,12 @@ impl Default for Physics {
 }
 
 impl Physics {
+    /// Remember shapes built from [`add_model`](Self::add_model) across restarts. Like all scratch
+    /// space this is outside the save. Changing the points, faces, scale or hull builds a new shape.
+    pub fn use_shapes(&mut self, shapes: &super::shape::ModelShapes) {
+        self.work.shapes = Some(shapes.clone());
+    }
+
     /// For a game that measures in metres.
     pub fn new() -> Self {
         Self::with_unit(1.)

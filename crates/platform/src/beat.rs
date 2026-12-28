@@ -19,6 +19,12 @@ pub struct Beat {
     deep: bool,
     /// The share of late pictures lately.
     late: f64,
+    /// In a shallow queue, how many pictures waited a refresh only to miss the next one too.
+    blocked: u8,
+    /// Pictures left to test whether a return to a short queue worked.
+    trial: u8,
+    /// Minimum pictures before trying a short queue again if the last attempt immediately blocked.
+    retry_after: u16,
     /// So many in a row had time left.
     early: u32,
 }
@@ -68,13 +74,29 @@ impl Beat {
         let gap = if self.gaps.len() < KEPT { self.gaps.last() } else { self.gaps.get(last) };
         let late = gap.is_some_and(|gap| *gap > 1.5 * refresh);
         self.late += (f64::from(late) - self.late) / 60.;
-        if self.deep {
+        if refresh <= 0.012 {
+            // The window can move to another screen.
+            (self.deep, self.late, self.early, self.blocked, self.trial, self.retry_after) = (false, 0., 0, 0, 0, 0);
+        } else if self.deep {
+            self.retry_after = self.retry_after.saturating_sub(1);
             self.early = if waited.as_secs_f64() > 0.3 * refresh { self.early + 1 } else { 0 };
-            if self.early >= 240 {
-                (self.deep, self.early, self.late) = (false, 0, 0.);
+            if self.early >= 240 && self.retry_after == 0 {
+                (self.deep, self.early, self.late, self.trial) = (false, 0, 0., 30);
             }
-        } else if self.late > 0.3 && refresh > 0.012 {
-            (self.deep, self.early) = (true, 0);
+        } else {
+            // At half rate the next buffer can take more than a refresh to arrive. Three in a row cost
+            // a tenth of a second at 60 Hz. A busy CPU or a single stall is not enough for this shortcut.
+            let blocked = late && waited.as_secs_f64() >= refresh && gap.is_some_and(|dt| *dt < 2.5 * refresh);
+            self.blocked = if blocked { self.blocked + 1 } else { 0 };
+            if self.blocked >= 3 || self.late > 0.3 {
+                // A failed trial can cost several refreshes. Avoid repeating that hitch every four seconds.
+                if self.trial > 0 && self.blocked >= 3 {
+                    self.retry_after = 960;
+                }
+                (self.deep, self.early, self.blocked, self.trial) = (true, 0, 0, 0);
+            } else {
+                self.trial = self.trial.saturating_sub(1);
+            }
         }
         1 + u32::from(self.deep)
     }
@@ -153,6 +175,77 @@ mod tests {
             assert_eq!(run(needs, 300), wanted, "{needs} ms at {rate} Hz");
             assert_eq!(run(5., 300), 1, "with time to spare");
         }
+    }
+
+    #[test]
+    fn three_blocked_double_refreshes_can_open_the_queue_early() {
+        for hz in [50., 60., 75.] {
+            let (mut beat, mut now) = (Beat::default(), Instant::now());
+            let period = 1. / hz;
+            beat.picture(now);
+            let mut send = |count: f64, wait: f64| {
+                now += Duration::from_secs_f64(period * count);
+                beat.picture(now);
+                beat.ahead(period, Duration::from_secs_f64(period * wait))
+            };
+            for (ticks, wait) in [(2., 1.4), (2., 1.3), (1., 0.6), (2., 1.5), (2., 0.1), (4., 3.4)] {
+                assert_eq!(send(ticks, wait), 1);
+            }
+            assert_eq!(send(2., 1.6), 1);
+            assert_eq!(send(2., 1.6), 1);
+            assert_eq!(send(2., 1.6), 2);
+            for _ in 0..239 {
+                assert_eq!(send(1., 0.6), 2);
+            }
+            assert_eq!(send(1., 0.6), 1);
+            assert_eq!(send(2., 1.6), 1);
+        }
+    }
+
+    #[test]
+    fn a_fast_display_and_an_unrelated_slow_tick_keep_one_picture_in_advance() {
+        for (hz, wait, n) in [(120., 1.5, 90), (60., 0.2, 7), (60., 0.99, 7)] {
+            let (mut beat, mut now) = (Beat::default(), Instant::now());
+            let period = 1. / hz;
+            beat.picture(now);
+            for _ in 0..n {
+                now += Duration::from_secs_f64(period * 2.);
+                beat.picture(now);
+                assert_eq!(beat.ahead(period, Duration::from_secs_f64(period * wait)), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_immediate_relapse_delays_the_next_trial() {
+        for (after, next) in [(1, 960), (31, 240)] {
+            let (mut beat, mut now) = (Beat::default(), Instant::now());
+            beat.picture(now);
+            let mut run = |gaps, blocked| {
+                let (step, wait) = if blocked { (2., 1.4) } else { (1., 0.6) };
+                let mut ahead = 0;
+                for _ in 0..gaps {
+                    now += Duration::from_secs_f64(step / 60.);
+                    beat.picture(now);
+                    ahead = beat.ahead(1. / 60., Duration::from_secs_f64(wait / 60.));
+                }
+                ahead
+            };
+            assert_eq!(run(3, true), 2);
+            assert_eq!(run(239, false), 2);
+            assert_eq!(run(1 + after, false), 1);
+            assert_eq!(run(3, true), 2);
+            assert_eq!(run(next - 1, false), 2);
+            assert_eq!(run(1, false), 1);
+        }
+    }
+
+    #[test]
+    fn a_faster_screen_ends_even_a_long_retry() {
+        let mut beat = Beat { deep: true, retry_after: 960, ..Beat::default() };
+        assert_eq!(beat.ahead(1. / 120., Duration::ZERO), 1);
+        assert_eq!(beat.retry_after, 0);
+        assert_eq!(beat.ahead(1. / 60., Duration::ZERO), 1);
     }
 
     #[test]

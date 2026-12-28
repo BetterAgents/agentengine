@@ -11,6 +11,8 @@ agentengine kits character/knight     # what it is, its picture, what it costs, 
 agentengine kits --sheet character    # the pictures of a group in one picture
 agentengine add character/knight      # copy it, and what it needs
 agentengine new hold --start shooter  # a new game from a starting point
+agentengine new coast --style naturalistic --quality high  # choose by art direction and draw cost
+agentengine new trail --start grove --quality economy      # a forest walk with lighter shadows and water
 ```
 
 `add` copies from the engine that the game already uses, whether that is a folder, a submodule or an address of Git, so
@@ -18,6 +20,12 @@ a piece always fits and nothing is downloaded. It tells what it copied and how t
 the pieces of a game up to date with its engine. What the game has changed stays as it is and is named, unless `--force`
 says otherwise. To take a piece out, delete its files and call `add`. A game keeps the list of its pieces in
 `kits.toml`, their modules in `src/kit.rs`, and who made the files of others in `CREDITS.md`, which its players get too.
+
+Try `agentengine add NAME --preview` to see the changes first. For a file-by-file list add `--json`.
+Use `--patch trial` instead to save a reversible patch in `.x/kits/trial.patch` with Git. This includes
+binary assets, modules, credits and the kit list. Neither option installs a piece. For an update omit
+the piece names. Run the printed commands from the game folder, and use a new name for each patch.
+Keep patches private. With `--force` the patch for a changed file includes the old content too.
 
 No crate of the engine depends on this folder. A game that adds nothing does not notice it.
 

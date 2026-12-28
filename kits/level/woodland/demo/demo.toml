@@ -1,0 +1,18 @@
+[entities.eye]
+at = [0.2,1.58,2.26]
+transform.rotation = [1,-3.9,0]
+camera = { fov = 54, near = 0.035 }
+
+[entities.sun]
+prefab = "woodland/light"
+
+[entities.trail]
+prefab = "woodland"
+
+[entities.birds]
+prefab = "ambience-forest"
+sound.volume = 0.48
+
+[entities.breeze]
+prefab = "ambience-wind"
+sound.volume = 0.12

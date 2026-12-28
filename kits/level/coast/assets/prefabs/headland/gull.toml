@@ -1,0 +1,4 @@
+# Still pose. The game moves and banks the body as one.
+spawned = true
+mesh.model.file = "models/headland/gull.glb"
+material = { color = "#fffae7", roughness = 0.87 }

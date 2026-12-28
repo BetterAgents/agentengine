@@ -28,7 +28,7 @@ physics = ["dep:agentengine-physics", "agentengine-physics/space"]
 physics-flat = ["dep:agentengine-physics", "agentengine-physics/flat"]
 # For thousands of active bodies. Only affects dimensions the game already uses.
 physics-threads = ["agentengine-physics?/threads"]
-# A build for players. It has no development socket even when `remote` is on, takes shaders only from the program and
+# A build for players. It has no development socket even when `remote` is on, uses the exported and built-in shaders and
 # keeps saves in the folder of the player.
 packaged = ["agentengine-gpu/packaged"]
 

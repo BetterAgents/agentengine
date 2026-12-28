@@ -1,0 +1,37 @@
+start --seed 7
+step 40
+press e
+expect lit == false
+expect hint > 0
+hold w
+step 425
+expect hint == 0
+expect boards > 5
+expect wading == 0
+send look yaw=-22 pitch=7
+step 460
+release w
+step 20
+press e
+expect lit == true
+expect contacts > 35
+expect lever == 1
+step 11
+expect lever == 12
+press escape
+step 24
+expect menu == true
+expect lever == 12
+press escape
+step 13
+expect lever == 24
+press e
+step 540
+expect lit == true
+expect lever == 24
+press r
+step 8
+expect lit == false
+expect lever == 0
+expect contacts == 0
+expect boards == 0

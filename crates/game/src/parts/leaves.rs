@@ -98,3 +98,71 @@ fn holes_glass_and_both_sides_have_the_same_light_as_all_else() {
         }
     }
 }
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn a_model_keeps_its_cutout_when_light_passes_through_it() {
+    use agentengine_render::Uniform;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let (text, data) = square(json!({
+        "alphaMode": "MASK", "alphaCutoff": 0.3, "doubleSided": true,
+        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}
+    }));
+    write(root, "models/leaf.gltf", text);
+    write(root, "models/square.bin", data);
+    let image = Pixels { width: 2, height: 2, rgba: [70, 120, 30, 255].repeat(4) };
+    image.write_png(root.join("assets/models/leaf.png")).unwrap();
+    write(
+        root,
+        "scenes/main.toml",
+        "\
+[entities.camera]
+at = [0, 1, 4]
+camera = {}
+[entities.branch]
+mesh.model.file = \"models/leaf.gltf\"
+[entities.pool]
+water = {size = [3, 3]}
+water_optics = {}
+",
+    );
+    let mut host = host(root);
+    step(&mut host, 1);
+    let find = |name| host.session.state.game.world.find(name).unwrap();
+    let (branch, pool, camera) = (find("branch"), find("pool"), find("camera"));
+    host.compose(&with(&[])).unwrap();
+    let stage = &host.composer.stage;
+    assert_eq!(stage.shaders_of(branch), ["soft_model_cut"]);
+    assert_eq!(stage.shaders_of(pool), ["water_optics"]);
+    assert!(stage.shaders_of(camera).is_empty());
+    host.session.state.game.world.get_mut::<crate::WaterOptics>(pool).unwrap().depth = 2.;
+    host.compose(&with(&[])).unwrap();
+    assert_eq!(host.composer.stage.shaders_of(pool), ["submerged", "water_optics"]);
+
+    let check = |host: &mut Host<Parts>, through| {
+        host.compose(&with(&[])).unwrap();
+        let stage = &host.composer.stage;
+        assert_eq!(stage.shaders_of(branch), ["rich_cut_sway"]);
+        let scene = &stage.scene;
+        let look = scene
+            .roots()
+            .iter()
+            .filter_map(|id| scene[*id].material_override.as_ref())
+            .find(|look| look.shader() == "rich_cut_sway")
+            .unwrap();
+        let value = |key: &str| {
+            look.fields().into_iter().find_map(|(name, value)| match value {
+                Uniform::Float(f) if key == name => Some(f),
+                _ => None,
+            })
+        };
+        assert_eq!(value("bend"), Some(through));
+        assert_eq!(value("alpha_cut"), Some(0.3));
+    };
+    host.session.state.game.world.insert(branch, crate::Sway { through: 0.35, ..Default::default() });
+    check(&mut host, -0.35);
+    host.session.state.game.world.insert(branch, crate::Sway::default());
+    check(&mut host, crate::Material::default().bend);
+    assert!(faults(&host).is_empty());
+}

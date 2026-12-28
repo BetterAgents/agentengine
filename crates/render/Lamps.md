@@ -37,6 +37,15 @@ with a shadow moves both into the atlas, where the edges are softer.
 | `bias` | More against stripes on a surface, less against a gap at the foot of an object |
 | `opacity`, `importance` | How dark it is, and how early the lamp gets its map |
 
+## Choosing the surfaces a lamp reaches
+
+By default a lamp and a surface share light when their `Node::layers` share a bit.
+Use `scene.set_lamp_mask(id, Some(bits))` on a lamp or a receiver to choose those bits
+independently of the layers used by cameras and reflections. For example, set a lamp
+to 2, one wall to 1 and the other to 3. Only the second wall gets that light. Pass
+`None` to follow the node's layers again. This controls direct light from local lamps.
+Use shadows for moving occluders or for part of a surface.
+
 ## What a picture can have
 
 Without an atlas nothing has changed: 32 lamps, spotlights that reach into the picture first, then

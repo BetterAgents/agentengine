@@ -1,7 +1,8 @@
 //! What land is made of, as colors and patterns.
+use crate::Bank;
 use crate::terrain::Paint;
-use agentengine_core::Color;
-use agentengine_reflect::{Component, Reflect};
+use agentengine_core::{Color, Vec2};
+use agentengine_reflect::{Component, Reader, Reflect, Value};
 
 /// Colors and patterns that belong together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
@@ -52,6 +53,43 @@ pub struct Layer {
     pub size: Option<f32>,
     #[reflect(min = 0, max = 1)]
     pub roughness: Option<f32>,
+    /// With `bank`, bumps at this strength. One takes the normal map as it is.
+    #[reflect(min = 0, added)]
+    pub normal_strength: Option<f32>,
+    /// With `bank`, occlusion in red and roughness in green. A roughness of 0.6 takes it as it is.
+    #[reflect(added)]
+    pub orm: Option<String>,
+    /// With `bank`, high points in white come through other layers first. No change to collision.
+    #[reflect(added)]
+    pub height: Option<String>,
+    /// With `bank`, how wet this material stays even away from water.
+    #[reflect(min = 0, max = 1, added)]
+    pub wet: Option<f32>,
+}
+
+/// A stain or baked cavity map across one or more bank meshes. White leaves the surface alone.
+#[derive(Clone, Debug, PartialEq, Reflect)]
+#[reflect(check = Self::check)]
+pub struct MeshTint {
+    /// One picture. RGB multiplies the pigment and alpha multiplies ambient light.
+    pub texture: String,
+    /// Centre in world X and Z. The first row of pixels goes along the negative Z edge.
+    pub center: Vec2,
+    /// Full width and length in metres.
+    pub size: Vec2,
+}
+impl MeshTint {
+    fn check(&self, _: &Value, reader: &mut Reader) {
+        if self.texture.trim().is_empty() {
+            reader.within("texture", |r| r.problem("The map has no picture", "Name a texture under assets"));
+        }
+        if !self.center.is_finite() {
+            reader.within("center", |r| r.problem("The centre must be finite", "Give the world X and Z in metres"));
+        }
+        if !self.size.is_finite() || self.size.x <= 0. || self.size.y <= 0. {
+            reader.within("size", |r| r.problem("The map needs a positive width and length", "Use e.g. [8, 16]"));
+        }
+    }
 }
 
 /// What a [`Terrain`](crate::Terrain) is made of. `cliff` is where it is steep, `peak` where it is high, `shore` where
@@ -77,6 +115,14 @@ pub struct TerrainLook {
     pub grain: f32,
     /// Flat triangles with one color each, for a world of few corners. Give the terrain a `cell` of 2 to 4 metres with it.
     pub faceted: bool,
+    /// Mix the same layers in world metres on a terrain or an opaque mesh. The height of the
+    /// water and the peaks are world Y then. The bank takes the place of `shore_to`.
+    #[reflect(added)]
+    pub bank: Option<Bank>,
+    /// On a mesh with `bank`, project one colour and occlusion map over all five layers.
+    /// This does not change layer selection, collision, or the terrain grid.
+    #[reflect(added)]
+    pub mesh_tint: Option<MeshTint>,
 }
 
 impl Default for TerrainLook {
@@ -94,6 +140,8 @@ impl Default for TerrainLook {
             shore_to: None,
             grain: 0.6,
             faceted: false,
+            bank: None,
+            mesh_tint: None,
         }
     }
 }
@@ -108,6 +156,10 @@ pub struct Material {
     pub normal: Option<String>,
     pub size: f32,
     pub roughness: f32,
+    pub normal_strength: f32,
+    pub orm: Option<String>,
+    pub height: Option<String>,
+    pub wet: f32,
 }
 
 impl Theme {
@@ -191,7 +243,15 @@ impl TerrainLook {
                 texture: layer.texture.clone(),
                 normal: layer.normal.clone(),
                 size: layer.size.unwrap_or(size),
-                roughness: layer.roughness.unwrap_or(roughness),
+                roughness: layer.roughness.unwrap_or(if self.bank.is_some() && layer.orm.is_some() {
+                    0.6
+                } else {
+                    roughness
+                }),
+                normal_strength: layer.normal_strength.unwrap_or(1.),
+                orm: layer.orm.clone(),
+                height: layer.height.clone(),
+                wet: layer.wet.unwrap_or(0.),
             }
         })
     }

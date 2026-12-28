@@ -225,6 +225,34 @@ fn a_sync_before_a_save_loses_nothing() {
 }
 
 #[test]
+fn reusing_scenery_never_reuses_a_body_or_changes_a_save() {
+    let shapes = agentengine_physics::ModelShapes::default();
+    let make = |height, reuse| {
+        let mut game = Game::new();
+        if reuse {
+            game.physics.use_shapes(&shapes);
+        }
+        game.physics.add_heights("bank", agentengine_core::Vec2::splat(4.), 3, &[height; 9]);
+        let shape = Shape::Model { name: "bank".into(), hull: false };
+        let ground = game.add("bank", at(40., 0., 0.), None, shape.into());
+        game.add("ball", at(40., 2., 0.), Some(Body::dynamic()), Collider::ball(0.3));
+        for _ in 0..30 {
+            game.step();
+        }
+        assert_eq!(game.physics.heights(ground).unwrap().heights, vec![height; 9]);
+        game
+    };
+    for height in [0., 0.5, 0.] {
+        let plain = make(height, false);
+        let cold = make(height, true);
+        let warm = make(height, true);
+        assert_eq!(state_hash(&cold), state_hash(&plain));
+        assert_eq!(state_hash(&warm), state_hash(&plain));
+        assert_eq!(warm.physics.to_save(), plain.physics.to_save());
+    }
+}
+
+#[test]
 fn a_save_that_does_not_fit_starts_again() {
     let mut game = Game::new();
     for _ in 0..50 {

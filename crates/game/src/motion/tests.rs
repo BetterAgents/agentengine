@@ -535,11 +535,17 @@ fn the_curves_become_a_picture() {
 
 #[test]
 fn a_slow_tick_makes_a_picture_late() {
-    let motion = yard("slow step", "step 200");
+    let mut motion = yard("slow step", "step 200");
     let late = motion.late.as_ref().unwrap();
     assert!(late.late60 >= 5 && late.worst.iter().sum::<f64>() > 20., "{motion}");
     // It is up to the computer, so no test fails about it.
     motion.check().unwrap();
+    motion.late.as_mut().unwrap().drawn = 0;
+    assert!(motion.to_string().contains("CPU only"));
+    assert_eq!(motion.to_value()["pictures"]["cpu_only"], true);
+    motion.late.as_mut().unwrap().drawn = 34;
+    assert!(motion.to_string().contains("Estimated from 34 draws over 200 ticks"));
+    assert_eq!(motion.to_value()["pictures"]["sampled"], true);
 }
 
 /// They have feet that nobody sees, and jump with whoever looks.

@@ -219,6 +219,9 @@ fn add_lamps(lit: ptr<function, Lit>, s: Surface, front_normal: vec3f) {
     }
 }
 
+// The part of specular from sky and mirrors. A surface can replace it and keep the lamps and sun.
+var<private> ENV_SPECULAR: vec3f;
+
 // All that `lit()` finds out about this pixel.
 fn lit_surface() -> SurfaceLight {
     let geometry_normal = normalize(NORMAL);
@@ -268,6 +271,7 @@ fn lit_surface() -> SurfaceLight {
         ambient *= thrown_back(SEEN, albedo);
         base.specular *= mirror_seen(SEEN, facing, s.roughness);
     }
+    ENV_SPECULAR = base.specular;
 
     var left = 0u;
     var mode = 0u;
@@ -275,8 +279,9 @@ fn lit_surface() -> SurfaceLight {
         left = draws[DRAW].lights;
         mode = draws[DRAW].mode;
     }
-    let fill = select(frame.fill_color, vec3f(0.0), (mode & 4u) != 0u);
-    add_light(&base, s, frame.fill, fill, frame.fill_specular);
+    if (mode & 4u) == 0u {
+        add_light(&base, s, frame.fill, frame.fill_color, frame.fill_specular);
+    }
     if EVERY_LIGHT && frame.lamp_grid.w != 0u {
         add_lamps(&base, s, front_normal);
         left = 0u;
@@ -311,9 +316,12 @@ fn lit_surface() -> SurfaceLight {
     }
 
     var sun: Lit;
-    let shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
-    let direct = select(frame.sun_color, vec3f(0.0), (mode & 2u) != 0u);
-    add_light(&sun, s, frame.sun, direct * shadow, frame.sun_specular);
+    // Soft light uses a sun with zero energy to make the maps, then samples
+    // those maps with its own filter. Skip this second lookup for a dark sun.
+    if any(frame.sun_color != vec3f(0.0)) && (mode & 2u) == 0u {
+        let shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
+        add_light(&sun, s, frame.sun, frame.sun_color * shadow, frame.sun_specular);
+    }
     // Without shadows the sun is light like any other.
     if frame.shadow_split.y <= 0.0 {
         base.diffuse += sun.diffuse;

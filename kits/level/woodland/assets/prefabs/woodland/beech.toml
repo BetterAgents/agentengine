@@ -1,0 +1,15 @@
+# Set leaves.material.color on the part for a different season.
+spawned = true
+mesh.model.file = "models/woodland/beech.glb"
+material = "woodland/trunk"
+collider = { shape.capsule = { radius = 0.224, height = 3.7 }, offset = [0,1.52,0] }
+surface = "wood"
+
+[parts.boughs]
+mesh.model.file = "models/woodland/beech-twig.glb"
+material = "woodland/twig"
+
+[parts.leaves]
+mesh.model.file = "models/woodland/beech-leaf.glb"
+material = "woodland/crown"
+sway = { amount = 0.21, speed = 0.86, toward = 112 }

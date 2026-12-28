@@ -1,0 +1,23 @@
+about = "Find a spring in the woods. Follow the morning light under an ivy arch, watch the sundial turn, wade at the falls and see fireflies at dusk."
+tags = ["start", "first-person", "3d", "forest", "walk", "exploration", "atmosphere", "realistic", "naturalistic", "woods", "waterfall", "water", "mountain", "ruins"]
+world = "space"
+needs = ["level/woodland", "level/cascade", "move/first-person", "system/footfalls"]
+made = "art/bronze.py synthesizes a bronze chime and the echoes from the trees."
+use = """
+agentengine new glade --start grove
+
+Then in glade run agentengine critic --route spring --release --check.
+Use WASD and the mouse or IJKL to approach the arch. Walk into the pool and look back.
+The light changes by itself near the arch. Use 1, 2 or 3 to choose dawn, noon or dusk and R to start again.
+Choose --quality economy for a lighter game or --quality high to inspect materials and close shadows.
+"""
+
+[picture]
+script = "step 90"
+
+[style]
+name = "naturalistic"
+route = "spring"
+economy = "Short shadows, soft edges, 2x filtering and no mirror or caustics. Spray, refraction and wakes stay. The scene stays at or below 1080p."
+balanced = "Sun shafts through leaves, 4x filtering, moving reflections, caustics and soft shadows. The scene stays at or below 1296p."
+high = "Finer contact and cast shadows, detailed mist and 8x filtering. Time the turn near the falls. Draws at the window size."

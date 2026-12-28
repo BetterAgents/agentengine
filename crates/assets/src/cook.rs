@@ -471,7 +471,7 @@ impl Job<'_> {
                 levels::make(&mut model, settings.lods);
                 let made = jobs::map(&images, |(path, bytes)| {
                     let compress = if settings.compress { blocks_for(&model, path) } else { Compress::None };
-                    let image = gltf::embedded_texture(bytes, compress)
+                    let image = texture::embedded(bytes, compress)
                         .map_err(|fault| Fault { cause: format!("the image {path}: {}", fault.cause), ..fault })?;
                     Ok((path.clone(), image.encode()?))
                 });

@@ -10,6 +10,17 @@ use toml::{Table, Value};
 
 /// The group whose pieces are the beginning of a new game.
 pub const START: &str = "start";
+pub const QUALITIES: [&str; 3] = ["economy", "balanced", "high"];
+
+/// A start that offers an art direction, three editable profiles and a route to review them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Style {
+    pub name: String,
+    /// The start to use when several share the name and no start was given.
+    pub primary: bool,
+    pub route: String,
+    pub profiles: [String; 3],
+}
 /// Physics in both worlds is on in a new game. A piece can ask for networking separately.
 pub const PHYSICS: [&str; 2] = ["physics", "physics-flat"];
 const FEATURES: [&str; 4] = [PHYSICS[0], PHYSICS[1], "multiplayer", "p2p"];
@@ -85,6 +96,7 @@ pub struct Kit {
     /// The features of the engine that a game must have for it.
     pub features: Vec<&'static str>,
     pub cost: Option<Cost>,
+    pub style: Option<Style>,
 }
 
 /// A file of a piece, and its path in a game.
@@ -225,7 +237,8 @@ impl Kit {
             (None, Ok(table)) => table,
         };
         let broken = !reader.flaws.is_empty();
-        const KEYS: [&str; 9] = ["about", "tags", "world", "needs", "use", "picture", "from", "made", "features"];
+        const KEYS: [&str; 10] =
+            ["about", "tags", "world", "needs", "use", "picture", "from", "made", "features", "style"];
         reader.known(&table, "", &KEYS);
         if !broken && !(is_name(&group) && is_name(&short)) {
             let fix = "use lowercase letters, digits and `-`, and begin with a letter";
@@ -264,6 +277,7 @@ impl Kit {
             made,
             features: Vec::new(),
             cost: None,
+            style: Self::style(&mut reader, &table, folder),
         };
         kit.features = kit.wanted(&mut reader, &table);
         if !broken {
@@ -272,6 +286,41 @@ impl Kit {
         let mut flaws = reader.flaws;
         kit.cost = kit.measured(&mut flaws);
         (kit, flaws)
+    }
+
+    fn style(reader: &mut Reader, table: &Table, folder: &Path) -> Option<Style> {
+        let value = table.get("style")?;
+        let Some(own) = value.as_table().filter(|_| folder.parent().is_some_and(|p| p.ends_with(START))) else {
+            reader.flaw("style", "expected a style of a starting point".into(), "use [style] on a piece of start");
+            return None;
+        };
+        reader.known(own, " in `[style]`", &["name", "primary", "route", "economy", "balanced", "high"]);
+        let primary = match own.get("primary") {
+            Some(Value::Boolean(value)) => *value,
+            None => false,
+            _ => {
+                reader.flaw("style.primary", "expected a boolean".into(), "write primary = true or leave it out");
+                return None;
+            }
+        };
+        let name = reader.text(own, "name", "the name of the style");
+        let route = reader.text(own, "route", "the name of the route to review");
+        if !is_name(&name) || !is_name(&route) {
+            reader.flaw("style", "invalid style or route name".into(), "use lowercase letters, digits and hyphens");
+            return None;
+        }
+        let profiles = QUALITIES.map(|quality| reader.text(own, quality, "say what this profile adds or leaves out"));
+        let game = folder.join("game");
+        for path in QUALITIES
+            .map(|q| format!("assets/prefabs/quality/{q}.toml"))
+            .into_iter()
+            .chain([format!("routes/{route}.toml")])
+        {
+            if !game.join(&path).is_file() {
+                reader.flaw("style", format!("missing game/{path}"), "include the route and all three quality prefabs");
+            }
+        }
+        Some(Style { name, primary, route, profiles })
     }
 
     fn picture(reader: &mut Reader, table: &Table, folder: &Path) -> Picture {

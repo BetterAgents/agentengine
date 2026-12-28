@@ -2,6 +2,8 @@ Air: size round density color
 Ambient2: color energy
 Animator: model graph state fade speed parameters layers goals playing fired moved
 Attached: bone position rotation
+Bank: level damp shore center size vertex_paint
+Blade: through root_shade shine stiffness
 Blend: rest speed past all through
 Body2: kind velocity spin mass density gravity_scale damping spin_damping lock continuous can_sleep
 Body: kind velocity spin mass density gravity_scale damping spin_damping lock continuous can_sleep
@@ -21,11 +23,13 @@ Extra: tick count before
 Fades: to above
 Feet: reach hips left right
 Flash: color ticks passed
+Footprint: radius tolerance
 Freeze: ticks
 Goal: target kind rotation bend bones weight now fade
 Grass: height width density color tips dry dry_color flowers flower_colors radius area limits seed distance
 Grid: place size columns heights
 Grip: on at rotation now weight
+Habitat: layers moisture shelter facing depth
 Hearing: walls measure ear rays
 Hidden:
 Joint2: to kind anchor to_anchor collide strength
@@ -34,18 +38,21 @@ Layer2: color second grain texture normal size roughness
 Layer: by color texture normal tile roughness amount soft size mask
 Light2: color energy radius falloff angle softness height shadows size depth visible
 Light: color energy range spot shadow
+LightChannels: mask
 Limits2: from to
 Limits: slope height paths clumps clump_width
 Link: from to both_ways area cost open wait
 Look: colors texture tint
 Material: color metallic roughness emission energy finish texture normal tile shadow
 Memory: stops next goal planned version queued ticks pace nearest stalled slim squeezes cramped door hold seen velocity cross flat
+MeshTint: texture center size
 Motion: active kind target flat aim seen was feet zone place speed lead lead_speed arm arm_speed side side_speed pivot glide glide_speed turns turns_speed blocked past reach zoom zoom_speed kick kick_speed punch punch_speed steps pace pace_speed turn_speed alone fly shaken blend
 Motor: speed target strength
 Movable:
 Music: name heat volume change
 NavMesh: settings pieces grounds links version
 NavSettings: radius height slope step cell smallest areas
+NoReflection:
 Obstacle: radius height lift seen
 Occluder2: form
 OnGround: offset lean done
@@ -62,6 +69,7 @@ Pose: pivot yaw pitch arm side lens shift tilt
 Probes: size spacing
 Rig: kind target also distance height side yaw pitch pitch_limits damping rise dead_zone ahead limits align spin speed bob mouse stick invert wheel solid layers radius out hide change zoom trauma shake_size shake_degrees shake_seconds shake_range now
 RigFrame: size thirds
+Road: points widths soft depth paint
 Room: size kind level decay edge
 Scatter: plant models prefabs density spacing size turn lean sink radius area limits seed color tops variety cover cover_color solid sway distance faceted shadow
 Shape2_2: form fill edge edge_width layer order by_y blend lighting visible
@@ -92,4 +100,10 @@ WalkArea: size name cost
 WalkLink: to both_ways area cost open wait
 Walker: goal speed acceleration radius height reach moves turn lift patience costs state wanted memory
 Water: size round kind color shallow clear waves flow foam bend mirror
+WaterCurrent: at radius flow turbulence
+WaterFlow: currents wakes
+WaterMirror: size distance layers
+WaterOptics: half_distance scatter caustics view
+WaterWake: at time strength
+Waterline: level damp center size
 Wind: toward strength gusts

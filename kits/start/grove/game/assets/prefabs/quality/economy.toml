@@ -1,0 +1,20 @@
+extends = "woodland/light"
+spawned = true
+sky.render_height = 1080
+# Lighter shadows and air with one sample per pixel. Keep the refraction and wakes.
+sky.shadow_quality = "low"
+sky.anisotropy = 2
+sky.shadow_distance = 28
+sky.smoothing = "soft"
+sky.occlusion_quality = "low"
+sky.air.quality = "low"
+
+[parts.cascade]
+at = [0.06,0.008,-17.12]
+prefab = "rill-valley"
+parts.spring.water.mirror = false
+parts.spring.water_optics.caustics = 0
+parts.middle.water.mirror = false
+parts.middle.water_optics.caustics = 0
+parts.pool.water.mirror = false
+parts.pool.water_optics.caustics = 0

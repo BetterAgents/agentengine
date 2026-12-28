@@ -184,7 +184,10 @@ pub struct Beat {
     pub stands: Vec<Stand>,
     pub step: f64,
     pub scene: f64,
+    /// Recording on the processor plus drawing on the card.
     pub card: Option<f64>,
+    /// Drawing alone, kept for an unbroken measurement.
+    pub gpu: Option<f64>,
     /// Another view of the same moment, drawn once more.
     pub again: Option<View>,
 }
@@ -400,10 +403,15 @@ impl<G: Game> Watch<G> {
         };
         // The first picture loads models and compiles shaders, which a window does before anything moves.
         let shot = watch.shot(END);
-        let warm = watch.timed(host, &shot).map(|(_, picture)| {
+        let warm = watch.timed(host, &shot).and_then(|(_, picture)| {
             watch.log.start = host.session.world().map_or_else(Vec::new, |world| watch.stands(host, world, false));
             // Without a graphics card all the rest can still be told.
-            watch.options.card = watch.options.card && watch.draw(host, picture).is_ok();
+            if watch.options.every_frame {
+                watch.draw(host, picture)?;
+            } else {
+                watch.options.card = watch.options.card && watch.draw(host, picture).is_ok();
+            }
+            Ok(())
         });
         if let Err(fault) = warm {
             host.session.smooth = smooth;
@@ -477,13 +485,17 @@ impl<G: Game> Watch<G> {
     }
 
     /// How long the graphics card has to do with a picture, and the processor to tell it.
-    fn draw(&mut self, host: &mut Host<G>, picture: Composed) -> Result<f64> {
+    fn draw(&mut self, host: &mut Host<G>, picture: Composed) -> Result<(f64, Option<f64>)> {
         let began = Instant::now();
         let recorded = host.paint(picture)?;
         let times = host.painter()?.times();
         let whole = times.iter().find(|(name, _)| name == "whole").map(|(_, time)| *time);
         self.card += began.elapsed();
-        Ok(milliseconds(recorded + whole.unwrap_or_default()))
+        if whole.is_none() && self.options.every_frame {
+            return Err(Fault::new("the graphics card gave no frame time")
+                .fix("use a card with GPU timers, or omit `--every-frame` to check movement alone"));
+        }
+        Ok((milliseconds(recorded + whole.unwrap_or_default()), whole.map(milliseconds)))
     }
 
     /// Before a tick: what the player does now for the first time.
@@ -492,6 +504,10 @@ impl<G: Game> Watch<G> {
             return;
         }
         self.answers.before(session, self.log.size);
+        if self.options.every_frame {
+            // Replaying and keeping the quicker of two times would hide hitches.
+            return;
+        }
         if self.again.is_none() || self.edits != session.edits {
             let first = self.log.beats.len();
             self.again = session.copy().ok().map(|session| Again { session, first, hands: Vec::new() });
@@ -566,14 +582,18 @@ impl<G: Game> Watch<G> {
             let again = host.composer.compose(&host.session, &shot, &[])?;
             beat.again = Some(view(&again));
         }
-        let slowest = self.log.beats.iter().all(|beat| beat.scene < scene);
-        if self.options.card && self.card < PATIENCE && (passed.is_multiple_of(SELDOM) || slowest) {
-            let mut card = self.draw(host, picture)?;
+        let slowest = || self.log.beats.iter().all(|beat| beat.scene < scene);
+        if self.options.every_frame {
+            let (card, gpu) = self.draw(host, picture)?;
+            beat.card = Some(card);
+            beat.gpu = gpu;
+        } else if self.options.card && self.card < PATIENCE && (passed.is_multiple_of(SELDOM) || slowest()) {
+            let (mut card, _) = self.draw(host, picture)?;
             // A card that has rested is slow at first, and others use it too.
             for _ in 0..2 {
                 if card > CALM && self.card < PATIENCE {
                     let picture = host.composer.compose(&host.session, &shot, &[])?;
-                    card = card.min(self.draw(host, picture)?);
+                    card = card.min(self.draw(host, picture)?.0);
                 }
             }
             beat.card = Some(card);

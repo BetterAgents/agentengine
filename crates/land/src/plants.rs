@@ -22,6 +22,10 @@ pub enum Plant {
     Bush,
     Cactus,
     Rock,
+    /// A rosette of arching, divided fronds.
+    Fern,
+    /// A tussock of long, narrow leaves.
+    Sedge,
 }
 
 /// Every shape comes in this many forms, so that a forest is not one tree again and again.
@@ -46,13 +50,15 @@ impl Plant {
             Self::Bush => [0x7a5f48, 0x3a6d3a, 0x8fb65c],
             Self::Cactus => [0x3f7a4a, 0x2f6a45, 0x79ab62],
             Self::Rock => [0x7c7f86, 0x6d7078, 0xa4a6a8],
+            Self::Fern => [0x5e6134, 0x25442b, 0x89aa4c],
+            Self::Sedge => [0x917540, 0x47512a, 0xb2b65d],
         }
         .map(Color::hex_rgb);
         Palette { bark, shade, tops }
     }
     /// Whether it stops bodies and walkers unless told otherwise.
     pub fn is_solid(self) -> bool {
-        self != Self::Bush
+        !matches!(self, Self::Bush | Self::Fern | Self::Sedge)
     }
     /// How high it is at size 1, in metres.
     pub fn height(self) -> f32 {
@@ -64,6 +70,8 @@ impl Plant {
             Self::Bush => 1.1,
             Self::Cactus => 3.,
             Self::Rock => 1.4,
+            Self::Fern => 0.58,
+            Self::Sedge => 0.48,
         }
     }
 }
@@ -331,6 +339,83 @@ impl Maker {
         }
     }
 
+    /// A rosette. The young leaves in the middle still stand upright. Each coarser
+    /// level follows the same arcs with fewer points, so the crown keeps its volume.
+    fn rosette(&mut self, fern: bool) {
+        let count = if fern { 7 + self.seed % 3 } else { 13 + self.seed % 5 };
+        self.form.errors = vec![0., 0.025, 0.075];
+        for i in 0..count {
+            let (sin, cos) = sin_cos(f64::from(i) * 0.381_966 + self.between(10 + i, -0.07, 0.07));
+            let out = Vec3::new(sin, 0., cos);
+            let side = Vec3::new(cos, 0., -sin);
+            let age = f64::from(i) / f64::from(count - 1);
+            let length = f64::from(self.tall) * self.between(30 + i, 0.87, 1.15);
+            let spread = length * (0.1 + age * if fern { 1.05 } else { 0.64 });
+            let droop = length * (0.15 + 0.82 * age);
+            let width = self.between(50 + i, 0.8, 1.15) * if fern { 0.088 } else { 0.012 };
+            let light = self.between(70 + i, 0.76, 1.) - 0.15 * age;
+            let turn = self.between(90 + i, -0.3, 0.3);
+            let parts = if fern { [10, 6, 4] } else { [5, 3, 2] };
+            for (level, count) in parts.into_iter().enumerate() {
+                let mut previous = None;
+                for k in 0..=count {
+                    let t = f64::from(k) / f64::from(count);
+                    let reach = spread * (0.25 + 0.75 * t) * t;
+                    let y = (1.15 * length - droop * t) * t - 0.025;
+                    let center = out * (0.014 + reach) + Vec3::UP * y;
+                    let tangent = out * (spread * (0.25 + 1.5 * t)) + Vec3::UP * (1.15 * length - 2. * droop * t);
+                    let up = tangent.cross(side).normalized();
+                    // A narrow stem bears pairs of leaflets. At a distance one ribbon
+                    // covers about as much of the picture as all the leaflets together.
+                    let envelope = 4. * t * (1. - t);
+                    let wide = if fern {
+                        width * (envelope * if level == 2 { 0.44 } else { 0.05 }).max(0.035)
+                    } else {
+                        width * (1. - t * t).max(0.035)
+                    };
+                    let across = (side + up * (turn * t)).normalized();
+                    let sway = (t * t * if fern { 0.43 } else { 0.56 }) as f32;
+                    let here = self.form.points.len() as u32;
+                    for sign in [-1., 1.] {
+                        let point = center + across * (sign * wide);
+                        let normal = (up + side * (0.2 * sign - turn * t) + Vec3::UP * 0.5).normalized();
+                        self.corner(point, normal, self.leaf(t * light + 0.04 * sign), sway);
+                    }
+                    let ribbon = |form: &mut Form, a, b, c, d| {
+                        // Both sides, as for the fronds of a palm.
+                        for [p, q, r] in [[a, b, c], [b, d, c]] {
+                            form.levels[level].extend([p, q, r, p, r, q]);
+                        }
+                    };
+                    if let Some(a) = previous.replace(here) {
+                        ribbon(&mut self.form, a, a + 1, here, here + 1);
+                    }
+                    if fern && level < 2 && k >= 2 && k < count {
+                        // Two shoulders and a point swept towards the tip. Each leaflet shares
+                        // its foot and the sway there with the stem, even in a strong wind.
+                        let along = tangent.normalized();
+                        let reach = width * envelope;
+                        let span = (tangent.length() * 0.43 / f64::from(count)).min(reach * 0.55);
+                        for (base, sign) in [(here, -1.), (here + 1, 1.)] {
+                            let foot = self.form.points[base as usize];
+                            let normal = self.form.normals[base as usize];
+                            let axis = across * sign + along * (0.25 + 0.3 * t);
+                            let middle = foot + (axis * 0.42 + up * 0.08) * reach;
+                            let shoulder = self.form.points.len() as u32;
+                            for direction in [-1., 1.] {
+                                let point = middle + along * (direction * span);
+                                let n = (normal + along * (direction * 0.2)).normalized();
+                                self.corner(point, n, self.leaf(t * light + 0.05 * direction), sway);
+                            }
+                            self.corner(foot + axis * reach, normal, self.leaf(t * light + 0.14), sway);
+                            ribbon(&mut self.form, base, shoulder, shoulder + 1, shoulder + 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A stone: what is left of a block after some flat cuts.
     fn stone(&mut self, size: Vec3, cuts: u32) {
         let mut planes: Vec<(Vec3, f32)> = Vec::new();
@@ -528,6 +613,7 @@ pub fn form(plant: Plant, form: u32, palette: Palette) -> Form {
             make.form.levels.truncate(1);
             make.form.errors.truncate(1);
         }
+        Plant::Fern | Plant::Sedge => make.rosette(plant == Plant::Fern),
     }
     make.form
 }
@@ -584,6 +670,7 @@ pub fn block(plant: Plant, nth: u32) -> Block {
         Plant::Pine => (0.24, 5.),
         Plant::Cactus => (0.42, 2.4),
         Plant::Bush => (0.6, 0.8),
+        Plant::Fern | Plant::Sedge => (0.12, 0.32),
         _ => (0.28, 3.4),
     };
     const SIDES: u32 = 6;
@@ -596,4 +683,43 @@ pub fn block(plant: Plant, nth: u32) -> Block {
     }
     block.triangles = prism(SIDES);
     block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_rosette_keeps_its_roots_and_tips_at_a_distance() {
+        for plant in [Plant::Fern, Plant::Sedge] {
+            assert!(!plant.is_solid());
+            for nth in 0..FORMS {
+                let made = form(plant, nth, plant.palette());
+                assert_eq!(made, form(plant, nth, plant.palette()));
+                assert!(made.levels[0].len() < 3000);
+                assert!(made.levels.windows(2).all(|pair| pair[0].len() > pair[1].len()));
+                assert!(made.normals.iter().all(|n| n.is_normalized()));
+                let mut baseline = None;
+                for level in &made.levels {
+                    let mut ends = Vec::new();
+                    for i in 0..made.points.len() {
+                        if !level.contains(&(i as u32)) {
+                            continue;
+                        }
+                        let point = made.points[i];
+                        let sway = made.colors[i].a;
+                        assert!(point.is_finite() && (0. ..=1.).contains(&sway));
+                        if point.y <= 0. {
+                            assert_eq!(sway, 0.);
+                        }
+                        if sway == 0. || sway >= 0.43 {
+                            ends.push(point);
+                        }
+                    }
+                    assert!(ends.len() >= 28);
+                    assert_eq!(*baseline.get_or_insert_with(|| ends.clone()), ends);
+                }
+            }
+        }
+    }
 }

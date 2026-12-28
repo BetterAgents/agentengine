@@ -1,0 +1,30 @@
+warm_up = 2
+
+[emitters.drops]
+rate = 113
+shape = { box = { size = [1.43, 0.06, 0.29] } }
+direction = [0,1,0.62]
+spread = 62
+lifetime = [0.21,0.53]
+speed = [0.65,3.1]
+gravity = 9.81
+size = { value = [0.006,0.028], over_life = [1,0.56] }
+color = ["#cce5e9","#ffffff"]
+alpha = { value = 0.83, over_life = [[0,0.96],[0.68,0.71],[1,0]] }
+texture = "disc"
+lit = true
+
+[emitters.haze]
+rate = 19
+shape = { box = { size = [1.45,0.11,0.25] } }
+direction = [0,1,0.5]
+spread = 48
+lifetime = [0.42,1.38]
+speed = [0.18,0.73]
+gravity = 0.11
+size = { value = [0.23,0.8], over_life = [0.62,1.5] }
+color = ["#d3f6ff","#f2ffff"]
+alpha = { value = 0.31, over_life = [[0,0],[0.12,1],[0.43,0.43],[1,0]] }
+texture = "smoke"
+angle = [0,360]
+lit = true

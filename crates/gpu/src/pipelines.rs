@@ -30,7 +30,7 @@ impl Shader {
         stack.push(name);
         self.text.reserve(source.len());
         for (i, line) in source.lines().enumerate() {
-            if let Some(include) = line.trim().strip_prefix("#include \"").and_then(|s| s.strip_suffix('"')) {
+            if let Some(include) = included_shader(line) {
                 // Relative to where the file was asked for, so a shader of the engine sees the includes
                 // that the application puts in its place.
                 self.expand(&path.with_file_name(include), stack)?;
@@ -45,6 +45,11 @@ impl Shader {
     }
 }
 
+/// The path a shader includes on this line, relative to the file containing it.
+pub fn included_shader(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("#include \"")?.strip_suffix('"')
+}
+
 macro_rules! library {
     ($($name:literal),+ $(,)?) => {
         /// The shaders of the engine, by their path in the shader folder of an application.
@@ -56,6 +61,8 @@ library![
     "include/around.wgsl",
     "include/bloom.wgsl",
     "include/canvas.wgsl",
+    "include/coverage.wgsl",
+    "include/cut.wgsl",
     "include/early.wgsl",
     "include/exit.wgsl",
     "include/floating_origin.wgsl",
@@ -77,15 +84,25 @@ library![
     "include/soft.wgsl",
     "include/spatial.wgsl",
     "include/std.wgsl",
+    "include/terrain_grid.wgsl",
     "include/tone.wgsl",
     "include/trail.wgsl",
+    "include/water.wgsl",
+    "include/water_grid.wgsl",
+    "include/water_height.wgsl",
+    "include/water_fields.wgsl",
+    "include/water_optics.wgsl",
+    "include/waterline.wgsl",
     "air.wgsl",
+    "bank.wgsl",
     "bloom.wgsl",
     "blur.wgsl",
     "contact.wgsl",
     "copy_depth.wgsl",
     "decal.wgsl",
     "empty_sky.wgsl",
+    "enlarge.wgsl",
+    "film.wgsl",
     "focus.wgsl",
     "focus_single.wgsl",
     "foliage.wgsl",
@@ -125,6 +142,8 @@ library![
     "upsample.wgsl",
     "veil.wgsl",
     "water.wgsl",
+    "water_optics.wgsl",
+    "submerged.wgsl",
 ];
 /// A shader of the engine such as `include/frame.wgsl`. Every shader folder has them all, without a copy.
 /// A file of the same name in the folder takes the place of the engine's.

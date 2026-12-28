@@ -1,0 +1,12 @@
+extends = "woodland/light"
+spawned = true
+# Finer contact shadows, light shafts, leaf edges and detail in the distance.
+sky.shadow_quality = "high"
+sky.shadow_error = 0.23
+sky.anisotropy = 8
+sky.occlusion_quality = "high"
+sky.air.quality = "high"
+
+[parts.cascade]
+at = [0.06,0.008,-17.12]
+prefab = "rill-valley"

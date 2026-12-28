@@ -1,0 +1,28 @@
+# Centre at the spindle. +Z out of the wall. Rotate the handle and grip together.
+spawned = true
+mesh.model.file = "models/headland/bezel.glb"
+material = { like = "natural-bronze", tile = 0.26, metallic = 0.78, normal_strength = 0.37, roughness = 0.51 }
+
+[parts.base]
+mesh.model.file = "models/headland/casting.glb"
+material = { like = "natural-bronze", color = "#372f27", metallic = 0.68, tile = 0.27 }
+
+[parts.face]
+mesh.model.file = "models/headland/dial.glb"
+material = { color = "#18363c", roughness = 0.23 }
+
+[parts.marks]
+mesh.model.file = "models/headland/marks.glb"
+material = { color = "#efd796", roughness = 0.35 }
+
+[parts.handle]
+mesh.model.file = "models/headland/crank.glb"
+material = { like = "natural-bronze", tile = 0.205, normal_strength = 0.32, metallic = 0.74, roughness = 0.45 }
+transform.rotation = [0, 0, 52]
+movable = {}
+
+[parts.grip]
+mesh.model.file = "models/headland/grip.glb"
+material = { color = "#be301b", roughness = 0.22 }
+transform.rotation = [0, 0, 52]
+movable = {}

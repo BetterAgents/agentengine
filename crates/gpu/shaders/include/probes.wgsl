@@ -50,7 +50,9 @@ struct Probes {
     grids: u32,
     // One over the rows of `probe_depths`.
     texel: f32,
-    pad: vec2u,
+    // A view can leave the light outside to the material. The baker itself always needs it.
+    local_only: u32,
+    pad: u32,
     // The light outside of all grids.
     outside: ProbeLight,
     all: array<ProbeGrid, PROBE_GRIDS>,
@@ -232,7 +234,7 @@ fn probe_sum(grid: ProbeGrid, at: vec3f, normal: vec3f, mirror: vec3f, is_one: b
 // `probes.outside`.
 fn probe_light(at: vec3f, normal: vec3f, mirror: vec3f, is_one: bool) -> ProbeSum {
     if is_one {
-        return probe_sum(probes.all[0], at, normal, mirror, true);
+        return probe_sum(probes.all[0], at, normal, mirror, probes.local_only == 0u);
     }
     var out: ProbeSum;
     // The first grid is the finest, and lies over the others.
@@ -243,7 +245,14 @@ fn probe_light(at: vec3f, normal: vec3f, mirror: vec3f, is_one: bool) -> ProbeSu
         out.mirrored += sum.mirrored * part;
         out.sure = select(out.sure + part, 1.0, sum.sure >= 1.0);
     }
-    out.around += probe_root(probes.outside, normal) * (1.0 - out.sure);
-    out.mirrored += probe_root(probes.outside, mirror) * (1.0 - out.sure);
+    if probes.local_only != 0u {
+        // Keep only the light of the grids. The surface fills the remaining share with its own sky.
+        let one = 1.0 / max(out.sure, 1e-9);
+        out.around *= one;
+        out.mirrored *= one;
+    } else {
+        out.around += probe_root(probes.outside, normal) * (1.0 - out.sure);
+        out.mirrored += probe_root(probes.outside, mirror) * (1.0 - out.sure);
+    }
     return out;
 }

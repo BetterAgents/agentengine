@@ -5,6 +5,7 @@ use crate::picture::{Pixels, Shot};
 use crate::{Camera, Flash, Game, Light, Material, Mesh, Mood, Sky, Start, Step};
 use agentengine_animation::Animator;
 use agentengine_core::Result;
+use agentengine_reflect::json;
 use agentengine_world::Transform;
 
 #[derive(Clone, Reflect)]
@@ -70,6 +71,57 @@ fn bakes(host: &mut Host<House>) -> u64 {
     host.painter().unwrap().probes().unwrap().bakes
 }
 
+fn keep(image: &Pixels, name: &str) {
+    if let Some(folder) = std::env::var_os("AGENTENGINE_PROBE_PICTURES") {
+        image.write_png(Path::new(&folder).join(format!("{name}.png"))).unwrap();
+    }
+}
+
+#[test]
+fn a_suggested_grid_brings_the_color_of_a_red_wall_to_a_white_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let [eye, red, lamp, sky, grid] = ["eye", "left", "lamp", "sky", "probes"].map(|name| entity(&host, name));
+    let world = &mut host.session.state.game.world;
+    world.remove::<Probes>(grid);
+    world.with(red, Material::color(Color::rgb(0.9, 0.03, 0.03)));
+    world.with(eye, at(-1.8, 1.5, -0.2));
+    world.with(lamp, Light::lamp(Color::WHITE, 0.6, 8.)).with(lamp, at(-2.3, 2.2, -0.3));
+    world.with(
+        sky,
+        Sky {
+            ambient_color: Some(Color::WHITE),
+            sun_energy: 0.,
+            shadows: false,
+            glow: Some(0.),
+            contrast: Some(1.),
+            vignette: Some(0.),
+            fog: Some(0.),
+            ..Sky::new(Mood::Day)
+        },
+    );
+    // The middle of the picture shows only the white wall.
+    let ambient = take(&mut host);
+    keep(&ambient, "ambient");
+    let preview = host.probe_verb(&json!({"samples": [[0., 1.5, 0.]]})).unwrap();
+    let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", preview["toml"].as_str().unwrap())]);
+    files.load(&mut host.session.state.game.world, "light").unwrap();
+    let baked = take(&mut host);
+    keep(&baked, "baked");
+    host.session.state.game.world.get_mut::<Sky>(sky).unwrap().occlusion = 1.;
+    let contact = take(&mut host);
+    keep(&contact, "with_occlusion");
+    assert_eq!(bakes(&mut host), 1);
+    let center = |image: &Pixels| {
+        let at = 4 * (90 * 320 + 160);
+        i32::from(image.rgba[at]) - i32::from(image.rgba[at + 2])
+    };
+    assert!(center(&ambient).abs() < 5, "{}", center(&ambient));
+    for image in [baked, contact] {
+        assert!(center(&image) > 8, "{}", center(&image));
+    }
+}
+
 #[test]
 fn only_what_stands_still_throws_light() {
     let root = tempfile::tempdir().unwrap();
@@ -100,6 +152,29 @@ fn only_what_stands_still_throws_light() {
     host.session.state.game.world.with(wall, Material::color(Color::rgb(0.8, 0.1, 0.1)));
     take(&mut host);
     assert_eq!(bakes(&mut host), 3);
+}
+
+#[test]
+fn wind_and_a_walker_between_boxes_keep_one_bake() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let eye = entity(&host, "eye");
+    let world = &mut host.session.state.game.world;
+    let [second, leaf, actor] = ["other", "leaf", "walker"].map(|name| world.spawn(name));
+    world.with(second, Probes { size: Vec3::splat(3.), spacing: 1. }).with(second, at(9., 1.5, 0.));
+    world.with(leaf, Mesh::cuboid(0.5, 1., 0.05)).with(leaf, at(1., 0.5, 1.)).with(leaf, crate::Sway::default());
+    world.with(actor, Mesh::ball(0.3)).with(actor, Movable);
+    for x in [0., 5., 9., 0.] {
+        let world = &mut host.session.state.game.world;
+        world.with(actor, at(x, 1., 0.));
+        world.with(eye, at(x, 1.6, 1.5).look_at(Vec3::new(x, 1., 0.)));
+        host.step();
+        let image = take(&mut host);
+        keep(&image, &format!("walk-{}", host.session.tick.0));
+        let report = host.painter().unwrap().probes().unwrap();
+        assert_eq!((report.bakes, report.probes.len()), (1, 72 + 27));
+    }
+    assert_eq!(current(root.path()).len(), 1);
 }
 
 #[test]
@@ -160,6 +235,176 @@ fn a_box_that_does_not_fit_says_what_does() {
 }
 fn wanted_of(world: &World, faults: &mut Vec<Fault>) -> usize {
     wanted(world, &Places::default(), 1., faults).map_or(0, |all| all.grids.len())
+}
+
+#[test]
+fn suggested_grids_round_trip_as_scene_entities_without_touching_the_world() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let existing = entity(&host, "probes");
+    let world = &mut host.session.state.game.world;
+    world.remove::<Probes>(existing);
+    world.spawn("light_grid_1");
+    let before = host.session.hash();
+    let args = json!({"samples": [[0, 1.5, 0], [1, 1.5, 1], [8, 1.5, 0]], "ms_per_probe": 0.75});
+    let preview = host.probe_verb(&args).unwrap();
+    assert_eq!(host.session.hash(), before);
+    assert_eq!(preview, host.probe_verb(&args).unwrap());
+    assert_eq!(preview["probes"], 72, "{preview}");
+    assert_eq!(preview["bake_faces"], 432);
+    assert_eq!(preview["estimated_bake_ms"], 54.);
+    assert!(preview["gpu_bytes"].as_u64().unwrap() > 72 * 6 * 16 * 16 * 2);
+    assert_eq!(preview["grids"][0]["entity"], "light_grid_2");
+    assert_eq!(preview["grids"][0]["count"], json!([6, 3, 4]));
+    for i in 0..2 {
+        assert!(preview["coverage"][i]["visible"].as_u64().unwrap() > 0, "{preview}");
+    }
+    assert_eq!(preview["coverage"][2]["sheltered"], false);
+    assert!(preview["coverage"][2]["grid"].is_null());
+    assert!(current(root.path()).is_empty());
+
+    let folder = root.path().join("assets/scenes");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("room.toml"), preview["toml"].as_str().unwrap()).unwrap();
+    let play = crate::Play::<House>::in_folder(root.path(), 1, Some("room")).unwrap();
+    let next = play.suggest_probes(&[Vec3::new(0., 1.5, 0.)], 72).unwrap();
+    assert_eq!(next["gpu_bytes"], preview["gpu_bytes"]);
+    assert_eq!(next["grids"][0]["existing"], true);
+    assert!(next["estimated_bake_ms"].is_null());
+    assert_eq!(next["toml"], "");
+}
+
+#[test]
+fn a_roof_only_shelters_the_level_below_and_a_thin_wall_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    let roof = world.spawn("deck");
+    world.with(roof, Mesh::cuboid(6., 0.2, 6.)).with(roof, at(0., 1., 0.));
+    let wall = world.spawn("panel");
+    world.with(wall, Mesh::cuboid(0.16, 3., 4.)).with(wall, at(1., 0., 0.).turned(Vec3::UP, 45.));
+    let route = [Vec3::ZERO, Vec3::UP, Vec3::UP * 2.];
+    let preview = play.suggest_probes(&route, 64).unwrap();
+    assert_eq!(preview["coverage"][0]["sheltered"], true, "{preview}");
+    assert_eq!(preview["coverage"][1]["inside"], "deck");
+    assert_eq!(preview["coverage"][1]["visible"], 0);
+    assert_eq!(preview["coverage"][2]["sheltered"], false);
+    assert!(preview["warnings"].to_string().contains("`panel` may leak"), "{preview}");
+    assert!(preview["probes"].as_u64().unwrap() <= 64);
+    let small = play.suggest_probes(&route, 1).unwrap();
+    assert_eq!(small["probes"], 0, "{small}");
+    assert_eq!(small["gpu_bytes"], 0);
+    assert!(small["warnings"].to_string().contains("sheltered sample 0"));
+    for mesh in [Mesh::plane(6., 6.), Mesh::cuboid(6., 0.0005, 6.)] {
+        play.game_mut().world.with(roof, mesh);
+        let sheet = play.suggest_probes(&route[..1], 64).unwrap();
+        assert!(sheet["warnings"].to_string().contains("`deck` may leak"), "{sheet}");
+    }
+}
+
+#[test]
+fn a_hidden_probe_only_counts_against_the_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let existing = entity(&host, "probes");
+    let world = &mut host.session.state.game.world;
+    let divider = world.spawn("divider");
+    world.with(divider, Mesh::cuboid(0.3, 3., 4.)).with(divider, at(0., 1.5, 0.));
+    world.with(existing, Probes { size: Vec3::splat(4.), spacing: 5. }).with(existing, at(-0.5, 1.5, 0.));
+    let args = json!({"samples": [[-0.2,1.5,0], [0.2,1.5,0]], "budget": 1});
+    let preview = host.probe_verb(&args).unwrap();
+    assert_eq!(preview["coverage"][0]["visible"], 1, "{preview}");
+    assert_eq!(preview["coverage"][1]["visible"], 0);
+    assert_eq!(preview["toml"], "");
+    host.session.state.game.world.with(existing, at(0., 1.5, 0.));
+    let inside = host.probe_verb(&args).unwrap();
+    assert_eq!(inside["grids"][0]["inside"], 1, "{inside}");
+    assert!(inside["warnings"].to_string().contains("divider"));
+}
+
+#[test]
+fn a_long_walk_stops_at_the_grid_limit_even_if_there_are_probes_left() {
+    let root = tempfile::tempdir().unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    let mut route = Vec::new();
+    for i in 0..17 {
+        let roof = world.spawn(&format!("roof_{i}"));
+        let x = (i * 10) as f32;
+        world.with(roof, Mesh::cuboid(4., 0.3, 4.)).with(roof, at(x, 2., 0.));
+        route.push(Vec3::new(x, 0., 0.));
+    }
+    let preview = play.suggest_probes(&route, 8192).unwrap();
+    assert_eq!(preview["grids"].as_array().unwrap().len(), 16);
+    assert_eq!(preview["coverage"][16]["visible"], 0);
+    assert!(preview["warnings"].to_string().contains("All 16 grids"));
+}
+
+#[test]
+fn suggestions_skip_moving_families_wind_and_glass() {
+    let root = tempfile::tempdir().unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    let [parent, child, leaves, glass] = ["parent", "child", "leaves", "glass"].map(|name| world.spawn(name));
+    for one in [child, leaves, glass] {
+        world.with(one, Mesh::cuboid(4., 0.2, 4.)).with(one, at(0., 2., 0.));
+    }
+    world.with(parent, Movable);
+    world.attach(child, Some(parent)).unwrap();
+    world.with(leaves, crate::Sway::default());
+    world.with(glass, Material { finish: crate::Finish::Glass, ..Material::default() });
+    let before = play.suggest_probes(&[Vec3::ZERO], 512).unwrap();
+    assert_eq!(before["probes"], 0, "{before}");
+    play.game_mut().world.remove::<Movable>(parent);
+    let after = play.suggest_probes(&[Vec3::ZERO], 512).unwrap();
+    assert!(after["probes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn malformed_samples_and_impossible_budgets_give_a_fix() {
+    let root = tempfile::tempdir().unwrap();
+    let host = house(root.path());
+    for args in [
+        json!({"samples":[]}),
+        json!({"samples":[[0,1]]}),
+        json!({"samples":[[0,1,0]], "budget":0}),
+        json!({"samples":[[0,1,0]], "budget":-1}),
+        json!({"samples":[[0,1,0]], "budget":1.5}),
+        json!({"samples":[[0,1,0]], "budget":71}),
+        json!({"samples":[[0,1,0]], "budget":8193}),
+        json!({"samples":[[0,1,0]], "ms_per_probe":-1.0}),
+        json!({"sampels":[[0,1,0]]}),
+    ] {
+        assert!(!host.probe_verb(&args).unwrap_err().fix.is_empty(), "{args}");
+    }
+    let play = crate::Play::from_session(host.session);
+    assert!(play.suggest_probes(&[Vec3::INF], 512).is_err());
+    assert!(play.suggest_probes(&[Vec3::ZERO; 257], 512).is_err());
+}
+
+#[test]
+fn a_walk_between_shelters_keeps_the_open_air_and_the_ground_separate() {
+    use agentengine_land::{Landform, Terrain};
+    let root = tempfile::tempdir().unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    let land = world.spawn("ground");
+    let flat = Terrain { size: Vec2::splat(32.), kind: Landform::Flat, height: 0., ..Terrain::default() };
+    world.with(land, flat).with(land, at(0., -0.5, 0.));
+    for (name, x) in [("left", -8.), ("right", 8.)] {
+        let roof = world.spawn(name);
+        world.with(roof, Mesh::cuboid(5., 0.4, 5.)).with(roof, at(x, 2.5, 0.));
+    }
+    let route = [Vec3::LEFT * 8., Vec3::ZERO, Vec3::RIGHT * 8., Vec3::DOWN];
+    let preview = play.suggest_probes(&route, 160).unwrap();
+    assert_eq!(preview["grids"].as_array().unwrap().len(), 2, "{preview}");
+    assert_eq!(preview["coverage"][0]["grid"], "light_grid_1");
+    assert!(preview["coverage"][1]["grid"].is_null());
+    assert_eq!(preview["coverage"][2]["grid"], "light_grid_2");
+    assert_eq!(preview["coverage"][3]["inside"], "ground");
+    assert_eq!(preview["grids"][0]["inside"], 0);
+    let y = preview["grids"][0]["at"][1].as_f64().unwrap();
+    assert!((y - 0.9).abs() < 0.01, "{preview}");
 }
 
 #[test]
@@ -320,4 +565,55 @@ fn an_export_has_the_light_of_the_walls_that_are_there() {
     assert!(undrawn.len() == 1 && undrawn[0].0 == "nowhere", "{undrawn:?}");
     let newest = &current(root.path())[0];
     assert!(boxes_of(newest) == lit[0].1 && newest.file_stem().unwrap().to_string_lossy() != old, "{newest:?}");
+}
+
+#[test]
+fn a_roof_at_the_shoulder_counts_only_on_this_side_of_a_wall() {
+    let root = tempfile::tempdir().unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    let roof = world.spawn("awning");
+    world.with(roof, Mesh::cuboid(4., 0.3, 4.)).with(roof, at(2.25, 2., 0.));
+    let before = play.suggest_probes(&[Vec3::ZERO], 128).unwrap();
+    assert_eq!(before["coverage"][0]["shelter_at"], json!([0.5, 0., 0.]), "{before}");
+    assert!(before["coverage"][0]["visible"].as_u64().unwrap() > 0);
+    let world = &mut play.game_mut().world;
+    let wall = world.spawn("partition");
+    world.with(wall, Mesh::cuboid(0.1, 4., 4.)).with(wall, at(0.15, 0., 0.));
+    let after = play.suggest_probes(&[Vec3::ZERO], 128).unwrap();
+    assert_eq!(after["coverage"][0]["sheltered"], false, "{after}");
+    assert_eq!(after["probes"], 0);
+}
+
+#[test]
+fn even_a_tight_budget_leaves_room_for_a_later_shelter() {
+    let root = tempfile::tempdir().unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    for (name, x) in [("first", -8.), ("second", 8.)] {
+        let roof = world.spawn(name);
+        world.with(roof, Mesh::cuboid(5., 0.4, 5.)).with(roof, at(x, 2., 0.));
+    }
+    let preview = play.suggest_probes(&[Vec3::LEFT * 8., Vec3::RIGHT * 8.], 40).unwrap();
+    assert_eq!(preview["grids"].as_array().unwrap().len(), 2, "{preview}");
+    assert!(preview["probes"].as_u64().unwrap() <= 40);
+    for sample in preview["coverage"].as_array().unwrap() {
+        assert!(sample["visible"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn a_coarser_grid_can_avoid_a_solid_without_hiding_the_walk() {
+    let root = tempfile::tempdir().unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    let roof = world.spawn("roof");
+    let block = world.spawn("block");
+    world.with(roof, Mesh::cuboid(6., 0.4, 6.)).with(roof, at(0., 1.8, 0.));
+    world.with(block, Mesh::cube(0.4)).with(block, at(1., 0.1, 1.));
+    let preview = play.suggest_probes(&[Vec3::ZERO], 128).unwrap();
+    let grid = &preview["grids"][0];
+    assert_eq!(grid["spacing"], 1.25, "{preview}");
+    assert_eq!(grid["inside"], 0);
+    assert!(preview["coverage"][0]["visible"].as_u64().unwrap() > 0);
 }

@@ -571,7 +571,7 @@ impl<G: Game> Host<G> {
             #[cfg(not(feature = "packaged"))]
             "variants" => known(args, verb, &[]).and_then(|()| crate::versions::told()),
             "drawn" => known(args, verb, &[]).and_then(|()| match &self.graphics {
-                Graphics::Open(painter) => Ok(painter.drawn()),
+                Graphics::Open(painter) => painter.counted(),
                 _ => self.can_draw().and(Err(Fault::new("no picture was taken yet").fix("ask for `shot` first"))),
             }),
             "ui" => self.tree(args),
@@ -586,6 +586,12 @@ impl<G: Game> Host<G> {
             "bot" => self.bot_verb(args),
             #[cfg(not(feature = "packaged"))]
             "passes" => self.passes_verb(args),
+            #[cfg(not(feature = "packaged"))]
+            "probes" => self.probe_verb(args),
+            #[cfg(not(feature = "packaged"))]
+            "footing" => self.footing(args),
+            #[cfg(not(feature = "packaged"))]
+            "bank_tint" => self.bank_tint(args),
             "critic" => self.critic_verb(args),
             "player" => self.player(args),
             "tune" => self.tune_verb(args),

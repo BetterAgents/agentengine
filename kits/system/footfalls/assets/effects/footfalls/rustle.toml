@@ -1,0 +1,43 @@
+about = "Wind carries dry leaves off the ground, followed by a few drifting grains of pollen."
+duration = 0.4
+loop = false
+
+[emitters.leaves]
+burst = 6
+delay = 0.065
+shape.disc.radius = 0.58
+offset = [0, 0.06, 0]
+direction = [0, 1, 0]
+spread = 34
+speed = [0.48, 1.06]
+velocity = [0, 0.19, -1.9]
+drag = 0.54
+gravity = 1.8
+lifetime = [1.28, 1.85]
+size = [0.058, 0.11]
+color = { any = ["#aa7441", "#b58647", "#7f8036", "#bda056"] }
+alpha = [[0, 0], [0.08, 1], [0.7, 1], [1, 0]]
+angle = [0, 360]
+spin = [-230, 240]
+turbulence = { strength = 0.68, size = 0.8, change = 0.6 }
+collide = { planes = [{}], bounce = 0.08, friction = 0.76 }
+texture = "leaf"
+lit = true
+
+[emitters.pollen]
+burst = 18
+delay = 0.19
+shape = { box = { size = [1.1, 0.4, 0.65] } }
+offset = [0, 0.48, 0]
+direction = [0, 1, 0]
+spread = 75
+speed = [0.13, 0.63]
+velocity = [0, 0.15, -1.65]
+drag = 0.52
+turbulence = { strength = 0.7, size = 0.7, change = 0.5 }
+lifetime = [1.5, 2.4]
+size = [0.009, 0.026]
+color = "#ffeab5"
+alpha = { value = 0.66, over_life = [0, 1, 0.76, 0] }
+texture = "soft"
+lit = true

@@ -21,6 +21,72 @@ fn wood(root: &Path, side: u32) {
     std::fs::create_dir_all(root.join("assets")).unwrap();
     picture.write_png(root.join("assets/wood.png")).unwrap();
 }
+
+#[test]
+fn continuous_motion_counts_every_tick_or_explains_a_missing_timer() {
+    let (_folder, mut host) = game(SCENE.split("[entities.ramp]").next().unwrap());
+    host.session.settings.size = [160, 90];
+    let start = json!({"start": true, "every_frame": true});
+    if let Err(fault) = host.motion_verb(&start) {
+        assert!(fault.cause.contains("no frame time"), "{fault}");
+        return;
+    }
+    (0..17).for_each(|_| host.step());
+    let report = host.motion_verb(&json!({})).unwrap();
+    let pictures = &report["pictures"];
+    assert_eq!(pictures["drawn"], 17);
+    assert_eq!(pictures["sampled"], false);
+    assert!(report["text"].as_str().unwrap().contains("17 consecutive frames"));
+    let times = &pictures["consecutive_ms"];
+    let values = ["p50", "p95", "p99", "max"].map(|key| times[key].as_f64().unwrap());
+    assert!(values.is_sorted() && values[0] > 0.);
+    assert!(times["cpu_p95"].is_number() && times["gpu_p95"].is_number());
+    host.painter().unwrap().without_times();
+    let smooth = host.session.smooth;
+    let fault = host.motion_verb(&start).unwrap_err();
+    assert!(fault.cause.contains("no frame time") && fault.fix.contains("--every-frame"));
+    assert!(host.watch.is_none() && host.session.smooth == smooth);
+}
+#[test]
+fn a_clock_for_a_moving_frame_also_works_without_card_counters() {
+    let (_folder, mut host) = game(SCENE.split("[entities.ramp]").next().unwrap());
+    let mut args = json!({"count": 2, "size":[160,90]});
+    let start = host.session.tick;
+    args["detail"] = json!("maybe");
+    let fault = host.pace_verb(&args).unwrap_err();
+    assert!(fault.fix.contains("detail=true"));
+    assert_eq!(host.session.tick, start);
+    let _ = args.as_object_mut().unwrap().remove("detail");
+    let plain = host.pace_verb(&args).unwrap();
+    assert!(plain[0].get("clock").is_none());
+    args["detail"] = true.into();
+    for counters in [true, false] {
+        if !counters {
+            host.painter().unwrap().without_times();
+        }
+        let frames = host.pace_verb(&args).unwrap();
+        assert_eq!(frames.as_array().unwrap().len(), 2);
+        for row in frames.as_array().unwrap() {
+            let clock = &row["clock"];
+            let time = |name: &str| clock[name].as_f64().unwrap();
+            assert!((time("elapsed_ms") - time("step_ms") - time("draw_ms") - time("wait_ms")).abs() < 1e-6);
+            assert!(time("step_ms") >= row["tick"].as_f64().unwrap());
+            let passes = row["frame"].as_array().unwrap();
+            let gpu = &clock["gpu_unassigned_ms"];
+            if let Some(whole) = passes.iter().find(|p| p["pass"] == "whole") {
+                assert!(counters);
+                let span = whole["ms"].as_f64().unwrap();
+                let used: f64 =
+                    passes[2..].iter().filter(|p| p["pass"] != "whole").map(|p| p["ms"].as_f64().unwrap()).sum();
+                assert!((gpu.as_f64().unwrap() - (span - used).max(0.)).abs() < 1e-6);
+            } else {
+                assert!(gpu.is_null());
+            }
+        }
+    }
+    assert_eq!(host.session.tick.0, start.0 + 6);
+}
+
 /// `rise` metres over its length, so half of that in the middle.
 fn slope(root: &Path, rise: f32) {
     write(

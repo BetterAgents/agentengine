@@ -15,6 +15,7 @@ mod icon;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mac;
 mod notices;
+mod shaders;
 
 /// What a game is called and looks like outside of itself.
 struct Plan {
@@ -78,6 +79,7 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     #[cfg(not(target_os = "macos"))]
     let files = out.to_owned();
 
+    let shaders = shaders::copy(folder, &files)?;
     let pack = pack(folder, &files)?;
     let undrawn = light::<G>(folder, crate::probes::scenes(&base));
     let bakes = probes(folder, &files)?;
@@ -101,6 +103,9 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     let mut line = format!("{}: the program has {:.1} MB", place.display(), size(&program));
     if let Some(pack) = pack {
         line += &format!(", its files {:.1} MB", size(&pack));
+    }
+    if shaders > 0 {
+        line += &format!(", {shaders} files in shaders/");
     }
     if !bakes.is_empty() {
         line += &format!(", and the light of its probes in {} files", bakes.len());

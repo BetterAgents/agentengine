@@ -82,6 +82,51 @@ fn floor_with_box() -> Result<(Scene, NodeId)> {
 }
 
 #[test]
+fn lamp_channels_change_without_hiding_the_surface_on_either_light_list() -> Result<()> {
+    let mut stage = Stage::new()?;
+    let view = view(Vec3::new(0., 4., 4.), Vec3::ZERO);
+    let mut scene = Scene::new();
+    let ground = scene.add(Node::from(plane(Vec2::new(8., 8.))?).material(grey()));
+    let lamp = scene.add(Node::from(omni(6.)).at(at(0., 1., 0.)));
+    let at = pixel(&view, Vec3::ZERO);
+    for lamps in [16, 64] {
+        stage.renderer.set_lamp_quality(LampQuality { lamps, ..Default::default() });
+        let lit = stage.draw(&scene, &view)?;
+        assert_eq!(stage.report().grid, lamps > 32);
+        assert!(lit[at] > 64);
+        scene.set_lamp_mask(ground, Some(2));
+        let dark = stage.draw(&scene, &view)?;
+        assert_eq!(dark[at], 0);
+        let revision = scene.revision(ground);
+        scene.set_lamp_mask(ground, Some(2));
+        assert_eq!(revision, scene.revision(ground));
+        scene.set_lamp_mask(lamp, Some(2 | 4));
+        assert_eq!(stage.draw(&scene, &view)?, lit);
+        scene.set_lamp_mask(lamp, Some(0));
+        assert_eq!(stage.draw(&scene, &view)?, dark);
+        scene.set_lamp_mask(ground, None);
+        scene.set_lamp_mask(lamp, None);
+        assert_eq!(scene[ground].layers, 1);
+        assert_eq!(stage.draw(&scene, &view)?, lit);
+    }
+    Ok(())
+}
+
+#[test]
+fn blocking_the_light_on_a_box_does_not_erase_its_shadow() -> Result<()> {
+    let mut stage = Stage::new()?;
+    let view = view(Vec3::new(0., 6., 6.), Vec3::ZERO);
+    let (mut scene, cube) = floor_with_box()?;
+    let lamp = scene.add(Node::from(omni(12.)).at(at(-3., 3., 0.)).casts(LampShadow::default()));
+    scene.set_lamp_mask(cube, Some(0));
+    let at = pixel(&view, Vec3::new(1.2, 0., 0.));
+    assert_eq!(stage.draw(&scene, &view)?[at], 0);
+    scene[lamp].casts = None;
+    assert!(stage.draw(&scene, &view)?[at] > 60);
+    Ok(())
+}
+
+#[test]
 fn every_kind_of_lamp_casts_a_shadow() -> Result<()> {
     let mut stage = Stage::new()?;
     let view = view(Vec3::new(0., 6., 6.), Vec3::ZERO);

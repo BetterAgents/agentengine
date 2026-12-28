@@ -32,10 +32,14 @@ mod files;
 mod film;
 mod fine;
 mod focus;
+#[cfg(not(feature = "packaged"))]
+mod footing;
 mod frame;
+mod frame_log;
 mod framing;
 mod freeze;
 mod game;
+mod geometry;
 mod grip;
 mod ground;
 mod hints;
@@ -115,9 +119,10 @@ pub use freeze::Freeze;
 pub use game::{Game, Mouse, Place, Settings, Sound, Spot, Start, Step};
 pub use grip::{Gamepad, Grip};
 pub use look::{
-    Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, Light, Look, Mapping, Material, Mesh, Mood,
+    Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, LayerField, Light, LightChannels, Look, Mapping,
+    Material, MaterialField, Mesh, Mood, NoReflection,
 };
-pub use look::{Sky, SkyAir, Smoothing, Tone, Vary, types};
+pub use look::{ShadowQuality, Sky, SkyAir, Smoothing, Tone, Vary, types};
 #[cfg(feature = "multiplayer")]
 pub use net::Multiplayer;
 #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
@@ -145,7 +150,9 @@ pub use view::{Eye, SIDES, Sight, View};
 #[cfg(feature = "physics")]
 pub use walking::Navigation;
 pub use walking::{Navigation2, WalkArea, WalkLink};
-pub use water::{Water, WaterKind, WaterPoint};
+pub use water::{
+    Water, WaterCurrent, WaterFlow, WaterKind, WaterMirror, WaterOptics, WaterPoint, WaterView, WaterWake,
+};
 
 /// A tick or a picture more is done. A tool that waits for a long answer sees by it that the game is not stuck.
 fn works() {
@@ -199,7 +206,7 @@ pub mod prelude {
     };
     pub use agentengine_animation::{Animator, Attached};
     pub use agentengine_core::{Color, Fault, Quat, Rect2, Result, Tick, Vec2, Vec3, vec2, vec3};
-    pub use agentengine_land::Decal;
+    pub use agentengine_land::{Bank, Decal, Footprint, LandSample, MeshTint, Waterline};
     pub use agentengine_nav::Walker;
     pub use agentengine_particles::Emitter;
     pub use agentengine_reflect::{Component, Reflect, Value, json};

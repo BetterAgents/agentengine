@@ -257,6 +257,14 @@ impl Settings {
     }
 }
 
+#[cfg(feature = "physics")]
+fn colliders(world: &mut World, physics: &mut crate::physics::Physics, base: &Base) {
+    crate::ground::settle(world, base);
+    crate::bodies::fit(world);
+    crate::ground::fit(world, &base.library);
+    crate::bodies::give_models(world, physics, &base.library);
+}
+
 /// Everything that a first state may depend on.
 pub struct Start {
     pub seed: u64,
@@ -311,6 +319,21 @@ impl Start {
         let mut world = self.world();
         self.base.scenes.load(&mut world, name).map_err(shown)?;
         Ok(world)
+    }
+    /// Prepare the collision models of a large level during loading. Call this in [`Game::new`]
+    /// after placing the scenery. The first [`Step::physics`] can then reuse the shapes, as can a
+    /// restart. Nothing moves and nothing is added to the game or its save.
+    #[cfg(feature = "physics")]
+    pub fn prepare_collisions(&self, world: &World) {
+        let mut world = world.clone();
+        let mut base = self.base.clone();
+        base.library = base.library.for_copy();
+        let mut physics = crate::physics::Physics::new();
+        // The same order as starting a game and then taking the first step. A clearing can
+        // belong to something placed on the ground when the initial scene settles.
+        crate::ground::settle(&mut world, &base);
+        colliders(&mut world, &mut physics, &base);
+        physics.sync(&mut world);
     }
     /// Make an entity from `assets/prefabs/<prefab>.toml`, see [`Step::spawn`].
     pub fn spawn(&self, world: &mut World, prefab: &str, name: &str, changes: impl Into<Changes>) -> Result<Entity> {
@@ -767,10 +790,7 @@ impl<C> Step<'_, C> {
         if self.is_frozen(world) {
             return physics.rest();
         }
-        crate::ground::settle(world, self.base);
-        crate::bodies::fit(world);
-        crate::ground::fit(world, &self.base.library);
-        crate::bodies::give_models(world, physics, &self.base.library);
+        colliders(world, physics, self.base);
         let before = crate::sound::standing(world);
         crate::bodies::step(world, physics, &self.base.library.figures());
         crate::sound::heard(world, physics, &before, (self.tick.0, &self.base.library), &mut self.told.sounds);
@@ -923,6 +943,7 @@ impl<C> Step<'_, C> {
     }
     /// The same for all there is at the end of this tick, also for what is spawned later in it: the world is another one
     /// now. An entity of the new one can have the number of an old one, and would come flying from its place.
+    /// This also discards the previous world's particles. For a camera jump within one world, cut the camera alone.
     pub fn cut_all(&mut self) {
         self.told.cut_all = true;
     }

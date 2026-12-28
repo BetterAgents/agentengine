@@ -1,0 +1,8 @@
+extends = "woodland/light"
+spawned = true
+sky.render_height = 1296
+# Keep the reflection of the rocks and the sun on all three pools.
+
+[parts.cascade]
+at = [0.06,0.008,-17.12]
+prefab = "rill-valley"

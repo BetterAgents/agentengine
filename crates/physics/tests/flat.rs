@@ -60,6 +60,26 @@ impl Game {
 }
 
 #[test]
+fn rays_at_the_ends_of_ground_segments_leave_no_gaps_or_duplicates() {
+    let (mut world, mut physics) = (World::new(), Physics2::new());
+    let shape = Shape2::Heights { width: 24., heights: vec![0.; 193] };
+    let ground = world.spawn("ground");
+    world.with(ground, at(1., 2.)).with(ground, Collider2::from(shape));
+    physics.step(&mut world);
+    let filter = Filter2::all();
+    let down = Vec2::new(0., -1.);
+    let ordinary = physics.ray(Vec2::new(1.01, 7.), down, 10., &filter).unwrap();
+    for i in -95..96 {
+        let start = Vec2::new(1. + i as f32 * 0.125, 7.);
+        let hit = physics.ray(start, down, 10., &filter).unwrap();
+        assert_eq!((hit.entity, hit.normal), (ground, ordinary.normal));
+        near(hit.distance, 5., 1e-5);
+        assert_eq!(physics.ray_all(start, down, 10., &filter), [hit]);
+    }
+    assert!(physics.ray(Vec2::new(0., 7.), down, 10., &filter.without(ground)).is_none());
+}
+
+#[test]
 fn it_is_the_same_in_metres_and_in_pixels() {
     let mut ways = Vec::new();
     for unit in [1., 100.] {

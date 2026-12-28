@@ -6,7 +6,10 @@ use crate::session::{Session, State};
 use crate::view::Sight;
 use std::path::Path;
 
+mod bank;
 mod fight;
+#[cfg(not(feature = "packaged"))]
+mod footing;
 mod land;
 mod layers;
 mod leaves;
@@ -710,6 +713,10 @@ fn ramp() -> Vec<u8> {
 
 /// A `.glb` file with one mesh.
 fn glb(points: &[[f32; 3]], normals: &[[f32; 3]], corners: &[u32]) -> Vec<u8> {
+    painted_glb(points, normals, corners, &[])
+}
+
+fn painted_glb(points: &[[f32; 3]], normals: &[[f32; 3]], corners: &[u32], colors: &[[u8; 4]]) -> Vec<u8> {
     let floats = |list: &[[f32; 3]]| list.iter().flatten().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
     let lists = [
         (floats(points), json!({"componentType": 5126, "count": points.len(), "type": "VEC3"})),
@@ -718,10 +725,17 @@ fn glb(points: &[[f32; 3]], normals: &[[f32; 3]], corners: &[u32]) -> Vec<u8> {
             json!({"componentType": 5125, "count": corners.len(), "type": "SCALAR"}),
         ),
         (floats(normals), json!({"componentType": 5126, "count": normals.len(), "type": "VEC3"})),
+        (
+            colors.as_flattened().to_vec(),
+            json!({"componentType": 5121, "count": colors.len(), "type": "VEC4", "normalized": true}),
+        ),
     ];
     let mut attributes = json!({"POSITION": 0});
     if !normals.is_empty() {
         attributes["NORMAL"] = 2.into();
+    }
+    if !colors.is_empty() {
+        attributes["COLOR_0"] = if normals.is_empty() { 2 } else { 3 }.into();
     }
     let (mut data, mut views, mut accessors) = (Vec::new(), Vec::new(), Vec::new());
     for (bytes, mut accessor) in lists.into_iter().filter(|(bytes, _)| !bytes.is_empty()) {

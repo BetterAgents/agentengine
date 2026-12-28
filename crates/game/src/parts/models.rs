@@ -219,3 +219,71 @@ fn pictures_in_blocks_look_the_same_and_change_their_colors() {
     let green = |picture: &Pixels| picture.rgba.chunks(4).filter(|p| p[1] > p[0].max(p[2]).saturating_add(30)).count();
     assert!(green(&blocks) > 2000 && green(&blocks).abs_diff(green(&plain)) < 60, "{}", green(&blocks));
 }
+
+#[test]
+fn scattered_models_take_their_material_and_keep_their_places() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    write(root, "stone.glb", ball(6, 0.27));
+    write(root, "materials/lichen.toml", "color = \"#17ff45\"\nwet = 0.4\n");
+    write(
+        root,
+        "scenes/main.toml",
+        r#"
+[entities.sun]
+sky = { mood = "day", fog = 0, glow = 0, shadows = false }
+[entities.eye]
+at = [0, 5, 0]
+transform.rotation = [-90, 0, 0]
+camera.ortho = 4
+[entities.ground]
+terrain = { kind = "flat", size = [6,6], rough = 0, height = 0, cell = 0.25 }
+[entities.stones]
+parent = "ground"
+scatter = { models = ["stone.glb"], density = 350, spacing = 0.57, solid = false }
+"#,
+    );
+    let mut host = host(root);
+    let stones = host.session.state.game.world.find("stones").unwrap();
+    let shot = Shot::new([128, 128]);
+    step(&mut host, 1);
+    let original = host.take(&shot).unwrap();
+    assert_eq!(host.composer.stage.shaders_of(stones), ["foliage"]);
+    host.session.state.game.world.with(stones, Material::like("lichen"));
+    step(&mut host, 1);
+    let green = host.take(&shot).unwrap();
+    assert_eq!(host.composer.stage.shaders_of(stones), ["rich"]);
+    let colored = |p: &Pixels| p.rgba.chunks_exact(4).filter(|c| c[1].saturating_sub(c[0]) > 60).count();
+    assert!(colored(&green) > colored(&original) + 500);
+    *host.session.state.game.world.get_mut::<Material>(stones).unwrap() =
+        Material { color: Color::rgb(1., 0., 0.), finish: crate::Finish::Unshaded, ..Material::default() };
+    step(&mut host, 1);
+    let red = host.take(&shot).unwrap();
+    assert_eq!(host.composer.stage.shaders_of(stones), ["soft"]);
+    assert!(red.rgba.chunks_exact(4).filter(|p| p[0].saturating_sub(p[1]) > 60).count() > 500);
+    let world = &mut host.session.state.game.world;
+    world.get_mut::<Material>(stones).unwrap().cut = 0.3;
+    world.with(stones, crate::Sway::default());
+    step(&mut host, 1);
+    let swaying = host.take(&shot).unwrap();
+    assert_eq!(host.composer.stage.shaders_of(stones), ["rich_cut_sway"]);
+    step(&mut host, 24);
+    assert!(swaying.mismatches(&host.take(&shot).unwrap()).unwrap() > 100);
+    host.session.state.game.world.remove::<crate::Sway>(stones);
+    host.session.state.game.world.remove::<Material>(stones);
+    step(&mut host, 1);
+    assert_eq!(original.mismatches(&host.take(&shot).unwrap()).unwrap(), 0);
+    assert_eq!(host.composer.stage.shaders_of(stones), ["foliage"]);
+    assert_eq!(faults(&host), Vec::<String>::new());
+
+    let world = &mut host.session.state.game.world;
+    world.with(stones, Material { finish: crate::Finish::Glass, ..Material::default() });
+    let scatter = world.get_mut::<crate::land::Scatter>(stones).unwrap();
+    scatter.through = Some(0.2);
+    scatter.distance = 7.;
+    let faults = crate::ground::problems(&host.session.state.game.world, host.session.base());
+    assert!(faults.iter().any(|f| f.cause.contains("`stones`") && f.fix.contains("scatter.prefabs")));
+    let unused = faults.iter().find(|f| f.cause.contains("scatter.through")).unwrap();
+    assert!(unused.cause.contains("scatter.distance") && !unused.cause.contains("scatter.cover"));
+    assert!(unused.fix.contains("material.through"));
+}

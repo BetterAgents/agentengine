@@ -1,0 +1,107 @@
+# A mountain trail in a dry wood. The same sky suits a shore.
+[entities.sky]
+prefab = "landscape/evening"
+sky.sun = [44, 69]
+sky.turn = 31
+sky.air = { density = 0.0045, height = 27, floor = 14, scatter = 0.49 }
+sky.sun_energy = 6.45
+sky.ambient = 1.01
+
+[entities.breeze]
+wind = { toward = 74, strength = 0.47 }
+
+[entities.eye]
+at = [0.91, 0, 9.93]
+on_ground = { offset = 1.5 }
+transform.rotation = [-4, 4, 0]
+camera.fov = 55
+
+[entities.ridge]
+terrain = { size = [320, 320], cell = 1, kind = "hills", height = 28, width = 104, seed = 17, flat = 44, stamps = [
+  { path = { points = [[1.7, 20], [0.35, 9], [-1.6, 3], [2.2, -6], [3, -17], [8, -27], [1, -40]], width = 1.53, soft = 1.09 } },
+] }
+terrain_look = { ground = { like = "natural-litter", color = "#aca98d" }, path = "natural-earth", cliff = "natural-stone" }
+
+[entities.herbs]
+parent = "ridge"
+grass = { height = 0.315, width = 0.0115, density = 492, radius = 28, distance = 26, color = "#4f6328", tips = "#9eb368", flowers = 1.8, dry = 0.08, blade = { through = 0.13, root_shade = 0.84 }, limits = { clumps = 0.56, clump_width = 1.83, habitat = { layers = [1, 0, 1, 0, 0] }, paths = 0.36 } }
+[entities.woods]
+parent = "ridge"
+scatter = { prefabs = ["headland/pine", "headland/lean", "headland/fir"], radius = 43, density = 5.7, spacing = 3, seed = 13, size = [0.76, 1.61], sink = 0.24, limits = { clumps = 0.64, clump_width = 21, paths = 4.5 } }
+[entities.scrub]
+parent = "ridge"
+scatter = { plant = "fern", area = [34, 48], density = 130, spacing = 0.52, seed = 9, size = [0.54, 1.65], ages = 0.7, limits = { clumps = 0.82, clump_width = 3, paths = 0.25 } }
+
+[entities.space]
+at = [0, 0, -10]
+clearing = { radius = 5, of = ["woods", "scrub"] }
+
+[entities.flank]
+at = [[-4.9, 0, 0.4], [-3.8, 0, -9], [7.4,0,-17]]
+on_ground = { offset = -0.51 }
+mesh.model.file = "models/headland/face.glb"
+transform.rotation = [6, 84, 4]
+transform.scale = [1.72, 1.82, 1.61]
+
+[entities.moss]
+at = [[1.42,0,5.4], [-3.57,0,4], [2.95,0,8.45], [4.2,0,-6], [-2.6,0,-10]]
+on_ground = { offset = -0.146 }
+mesh.model = { file = "models/headland/stones.glb", part = "rock_moss_set_01_rock04" }
+transform.rotation = [13, 121, 7]
+transform.scale = [0.71,0.73,0.78]
+
+[entities.stone]
+at = [[-2.58,0,5.5], [2.11,0,5.81], [-1.83,0.0,6.42], [1.8,0,7.62], [3.32,0,-4.5], [-2.6,0,-10]]
+on_ground = { offset = -0.102 }
+mesh.model = { file = "models/headland/stones.glb", part = "rock_moss_set_01_rock01" }
+transform.rotation = [18, 212, 10]
+transform.scale = [0.29,0.31,0.33]
+
+[entities.window]
+at = [9, 0, -6]
+clearing = { radius = 8, of = ["woods"] }
+
+[entities.free]
+at = [0.3, 0, 9]
+clearing = { radius = 3, of = ["woods","bramble","scrub"] }
+
+[entities.bramble]
+parent = "ridge"
+scatter = { plant = "sedge", area = [20, 29], density = 12, spacing = 0.56, seed = 27, size = [0.62, 1.19], color = "#5e763a", ages = 0.48, limits = { clumps = 0.75, clump_width = 2.4, paths = 0.46 } }
+
+[entities.rest]
+at = [-2.58, 0, 5.29]
+on_ground = { offset = -0.31 }
+mesh.model = { file = "models/headland/stones.glb", part = "rock_moss_set_01_rock02" }
+transform.rotation = [7, 42, 19]
+transform.scale = [0.78, 0.88, 0.72]
+
+[entities.cabin]
+at = [1.78, 0, -10.6]
+on_ground = { offset = -1.96 }
+transform.rotation = [0, 159, 0]
+prefab = "headland/hut"
+
+[entities.crag]
+at = [[7.7,0,0.4], [8.5,0,-4.8], [11.7,0,-11]]
+on_ground = { offset = -0.58 }
+mesh.model.file = "models/headland/face.glb"
+transform.rotation = [6, -72, -6]
+transform.scale = [1.85, 1.98, 1.53]
+
+[entities.high]
+at = [[-12,0,-39],[16.3,0,-72]]
+on_ground = { offset = -4 }
+mesh.model.file = "models/headland/bluff.glb"
+transform.rotation = [-4, -9, 4]
+transform.scale = [0.84, 1.38, 0.71]
+
+[entities.pine]
+at = [[-3.18,0,6.4], [-3.8,0,-6], [4.9,0,-14], [-4.2,0,-17]]
+on_ground = {}
+prefab = "headland/pine"
+
+[entities.fir]
+at = [[3.7,0,6.79], [-5.4,0,3.5], [-3.95,0,-1], [5.4,0,-11.65]]
+on_ground = {}
+prefab = "headland/fir"

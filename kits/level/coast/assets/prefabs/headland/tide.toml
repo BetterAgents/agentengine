@@ -1,0 +1,8 @@
+# Waterline at y = 0. Keep it at the bank level in headland.toml.
+spawned = true
+water = { size = [520, 520], kind = "calm", color = "#0c2829", shallow = "#38524f", clear = 0.79, waves = 0.033, flow = [0.26, 63], foam = 0.038, bend = 0.61, mirror = true }
+water_optics = { half_distance = [0.39, 0.92, 0.97], caustics = 0.32 }
+water_flow.currents = [
+    { at = [-3.45, 0.2], radius = 3.75, flow = [0.44, 98], turbulence = 0.38 },
+    { at = [1.8, -2.9], radius = 2.6, flow = [0.14, 163], turbulence = 0.17 },
+]

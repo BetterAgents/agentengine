@@ -1,0 +1,36 @@
+start --seed 7
+step 20
+press 3
+step 180
+expect hour == 3
+expect world/fireflies/emitter/on == true
+expect world/trail.gate.sun/material/energy > 2
+hold w
+step 490
+release w
+step 15
+expect passed == true
+expect hour == 3
+expect found == true
+press 1
+step 173
+expect hour == 1
+expect world/fireflies/emitter/on == false
+expect world/trail.gate.sun/material/energy == 0
+press 2
+step 161
+expect hour == 2
+expect world/reeds/emitter/on == false
+press escape
+expect menu == true
+step 4
+act pause/3d-resolution set "Native"
+step 1
+act pause/3d-resolution set "Game"
+step 1
+expect menu == true
+act pause/begin click
+step 30
+expect menu == false
+expect found == false
+expect hour == 1

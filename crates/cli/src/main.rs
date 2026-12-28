@@ -176,7 +176,14 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
                 }
                 start = Some(if flat == Some(true) { "beacons-flat" } else { "beacons" }.into());
             }
-            let wish = new::Wish { flat, engine: args.text("--engine")?, start, waits };
+            let wish = new::Wish {
+                flat,
+                engine: args.text("--engine")?,
+                start,
+                style: args.text("--style")?,
+                quality: args.text("--quality")?,
+                waits,
+            };
             let name = args.need("a name")?.text;
             args.end()?;
             new::run(context, &name, &wish)
@@ -196,8 +203,10 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "add" => {
             let force = args.flag("--force");
+            let preview = args.flag("--preview");
+            let patch = args.text("--patch")?;
             let names: Vec<String> = args.rest()?.into_iter().map(|word| word.text).collect();
-            add::run(context, &names, force)
+            add::run(context, &names, force, preview, patch.as_deref())
         }
         "run" => {
             let sheet = step::optional_path(&mut args, "--sheet")?;

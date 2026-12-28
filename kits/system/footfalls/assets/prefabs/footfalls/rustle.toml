@@ -1,0 +1,4 @@
+# Put this under a tree. Add `rustle = {}` beside the prefab in the scene.
+spawned = true
+emitter = { effect = "footfalls/rustle", on = false }
+sound = { file = "wind", range = 16, on = false }

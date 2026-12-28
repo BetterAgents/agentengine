@@ -1,0 +1,23 @@
+about = "Walk a windswept headland in first person. Cross the footbridge and sound the lighthouse signal, wade through moving water and change the light from day to dusk."
+tags = ["start", "3d", "first-person", "walk", "exploration", "coast", "photoreal", "naturalistic", "realism", "lighthouse", "water"]
+world = "space"
+needs = ["level/coast", "move/first-person", "system/footfalls", "sound/ambience", "ui/prompts"]
+made = "The signal horn and echoes are synthesized by art/horn.py."
+use = """
+agentengine new bluff --style naturalistic
+
+Then in bluff run agentengine critic --route crossing --release --check.
+For a lighter game add --quality economy to new, or choose --quality high to inspect the materials close up.
+Use WASD and the mouse, E to turn the brass handle at the door, R to start again and 1, 2 or 3 to change the sky.
+"""
+
+[picture]
+script = "step 40"
+
+[style]
+name = "naturalistic"
+primary = true
+route = "crossing"
+economy = "Shorter shadows, soft edges, 2x filtering and no mirror or caustics. The wakes stay. The scene stays at or below 1080p."
+balanced = "Four samples for leaf edges, 4x filtering, sunlit mist and reflected light on the tide. The scene stays at or below 1440p."
+high = "Full resolution contact shadows, finer mist and 8x filtering. Check frame times on the walk. Draws at the window size."

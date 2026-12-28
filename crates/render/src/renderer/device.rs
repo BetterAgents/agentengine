@@ -48,6 +48,7 @@ impl Slot {
     fn shows(&self, scene: &Scene, view: &View) -> bool {
         self.stamp.0 == scene.stamp().0
             && self.layers == view.layers
+            && self.pass.batch.environment.mirror.is_some() == view.environment.mirror.is_some()
             && match (&self.target, &view.target) {
                 (Target::Window, Target::Window) => true,
                 (Target::Texture(a), Target::Texture(b)) => a.same(b),
@@ -359,6 +360,10 @@ impl Renderer {
     fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
         let mut quality = self.quality;
+        if view.environment.mirror.is_some() {
+            quality.samples = 1;
+            quality.smoothing = super::Smoothing::Samples;
+        }
         if let Target::Texture(t) = &view.target {
             quality.size = t.size();
             // The directional shadow binding is still required by the shaders.
@@ -482,6 +487,13 @@ impl Renderer {
         self.resources.textures.collect();
         Ok(index)
     }
+    /// Include this shader's general pipelines when building each view, even if nothing uses
+    /// them yet. Call before loading the views. For example a mark left by the first step
+    /// can then appear without compiling a shader in play.
+    pub fn anticipate(&mut self, gpu: &Gpu, shader: &str) -> Result<()> {
+        let r = &mut self.resources;
+        r.programs.anticipate(gpu, &r.shaders, shader)
+    }
     /// Warm each scene at load, then seal the pipeline list before play.
     pub fn load(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<()> {
         let i = self.prepare(gpu, scene, view).map_err(|e| gpu.failure(e))?;
@@ -535,7 +547,7 @@ impl Renderer {
         Ok(())
     }
     pub fn record(&mut self, gpu: &Gpu, graph: &mut Graph, scene: &Scene, view: &View) -> Result<Stats> {
-        self.record_frame(gpu, graph, scene, view, None).map_err(|e| gpu.failure(e))
+        self.record_frame(gpu, graph, scene, view, None, None).map_err(|e| gpu.failure(e))
     }
     /// The same with a guest, such as particles, that draws itself inside the scene.
     pub fn record_with(
@@ -546,7 +558,25 @@ impl Renderer {
         view: &View,
         guest: &mut dyn super::Guest,
     ) -> Result<Stats> {
-        self.record_frame(gpu, graph, scene, view, Some(guest)).map_err(|e| gpu.failure(e))
+        self.record_frame(gpu, graph, scene, view, Some(guest), None).map_err(|e| gpu.failure(e))
+    }
+    /// Draw the sun's shadows once, then the [mirror](View::mirror) into its own texture and the main
+    /// view that samples it. The mirror can only use shadows within the sun maps of the main view.
+    /// Returns separate counts for the main and reflected pictures. Load both before `finish_loading`.
+    pub fn record_reflected(
+        &mut self,
+        gpu: &Gpu,
+        graph: &mut Graph,
+        scene: &Scene,
+        view: &View,
+        mirror: &View,
+        guest: Option<&mut dyn super::Guest>,
+    ) -> Result<(Stats, Stats)> {
+        let mut reflected = Stats::default();
+        let main = self
+            .record_frame(gpu, graph, scene, view, guest, Some((mirror, &mut reflected)))
+            .map_err(|e| gpu.failure(e))?;
+        Ok((main, reflected))
     }
     pub(super) fn layouts(&self) -> &Layouts {
         &self.resources.layouts
@@ -558,6 +588,7 @@ impl Renderer {
         scene: &Scene,
         view: &View,
         guest: Option<&mut dyn super::Guest>,
+        mirror: Option<(&View, &mut Stats)>,
     ) -> Result<Stats> {
         let dest = match &view.target {
             Target::Texture(t) => Some(self.texture(gpu, t)?),
@@ -584,11 +615,30 @@ impl Renderer {
         }
         self.last = None;
         let index = self.prepare(gpu, scene, view)?;
+        let capture = if let Some((camera, stats)) = mirror {
+            let Target::Texture(texture) = &camera.target else {
+                return Err(
+                    Fault::new("A mirror needs a texture target").fix("Use View::mirror with a new Texture::target")
+                );
+            };
+            if camera.environment.mirror.is_none()
+                || view.environment.mirror.is_some()
+                || matches!(&view.target, Target::Texture(t) if texture.same(t))
+            {
+                return Err(Fault::new("Invalid pair of views")
+                    .fix("Use a main view and its View::mirror with a separate target"));
+            }
+            let image = self.texture(gpu, texture)?;
+            let second = self.prepare(gpu, scene, camera)?;
+            Some((second, camera, image, stats))
+        } else {
+            None
+        };
         let probes = view.environment.probes.as_ref();
         if let Some(wanted) = probes {
             let pass = &self.slots[index].pass;
             self.baker.follow(gpu, scene, view, wanted, pass, &mut self.resources)?;
-        } else {
+        } else if view.environment.mirror.is_none() {
             self.baker.rest();
         }
         self.slots[index].pass.surround(gpu, probes.map(|_| &self.baker));
@@ -604,17 +654,29 @@ impl Renderer {
         });
         let focus = focus.transpose()?;
         self.drawn += 1;
-        let slot = &mut self.slots[index];
-        (slot.age, slot.drawn) = (0, self.drawn);
-        slot.busy = graph.recording();
+        let begin = |slot: &mut Slot| {
+            (slot.age, slot.drawn) = (0, self.drawn);
+            slot.busy = graph.recording();
+            slot.pass.skip.clone_from(&self.skip);
+            slot.pass.general.clone_from(&self.general);
+            slot.pass.world.again.clone_from(&scene.again);
+            slot.pass.lamps.quality = self.lamps;
+        };
+        let (slot, reflection) = if let Some((second, camera, image, stats)) = capture {
+            let [slot, target] = self
+                .slots
+                .get_disjoint_mut([index, second])
+                .map_err(|_| Fault::new("The reflected picture needs its own target"))?;
+            begin(target);
+            (slot, Some(super::MirrorPass::Draw { pass: &mut target.pass, camera, image, stats }))
+        } else {
+            (&mut self.slots[index], None)
+        };
+        begin(slot);
         let pass = &mut slot.pass;
-        pass.skip.clone_from(&self.skip);
-        pass.general.clone_from(&self.general);
-        pass.world.again.clone_from(&scene.again);
-        pass.lamps.quality = self.lamps;
         let mut camera = view.clone();
         camera.camera = camera.camera.relative(pass.batch.origin);
-        let stats = pass.encode(gpu, graph, &camera, view.time, guest, merge.as_deref(), bloom.as_ref(), focus)?;
+        let stats = pass.encode(gpu, graph, &camera, guest, merge.as_deref(), bloom.as_ref(), focus, reflection)?;
         if let Some(t) = dest {
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), t.as_image_copy(), t.size());
         }
@@ -660,6 +722,27 @@ impl Renderer {
     pub fn output(&self) -> Result<wgpu::TextureView> {
         Ok(self.last()?.output())
     }
+    /// Before `finish_loading`, for views whose 3D picture may be smaller than the window.
+    pub fn prepare_enlargement(&mut self, gpu: &Gpu) -> Result<()> {
+        self.resources.programs.enlargement(gpu, &self.resources.shaders)
+    }
+    /// Interpolate the last picture into a separate single-sampled RGBA8 unorm attachment,
+    /// leaving the original available. Draw labels or an interface on the attachment afterwards.
+    pub fn enlarge(&self, gpu: &Gpu, graph: &mut Graph, output: &wgpu::TextureView) -> Result<()> {
+        let pass = self.resources.programs.enlarge.as_ref().ok_or_else(super::enlarge::missing)?;
+        let input = self.output()?;
+        let t = output.texture();
+        if t == input.texture()
+            || t.format() != OUTPUT
+            || t.sample_count() != 1
+            || !t.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(Fault::new("Invalid enlargement target")
+                .fix("Use a separate Rgba8Unorm render attachment with one sample."));
+        }
+        pass.draw(gpu, graph, &input, output);
+        Ok(())
+    }
     /// Begin to bring the last picture into main memory, see [`Gpu::bring`]. Its alpha means nothing.
     pub fn bring(&self, gpu: &Gpu) -> Result<Coming> {
         self.last()?.bring(gpu)
@@ -670,8 +753,36 @@ impl Renderer {
     pub fn costs(&self) -> Vec<String> {
         self.last().map_or_else(|_| vec![], ScenePass::costs)
     }
+    /// Read the GPU-selected camera and two sun counts after submitting the last frame.
     pub fn assembly_triangles(&self, gpu: &Gpu) -> Result<[u64; 3]> {
-        self.last()?.assembly_triangles(gpu)
+        let [camera, near, far, _] = self.last()?.indirect(gpu)?;
+        Ok([camera, near, far])
+    }
+    /// Include indirect triangles in the statistics returned by the last record. Call after
+    /// submission and before recording another view. This can wait for the graphics card.
+    pub fn counts_with_assemblies(
+        &self,
+        gpu: &Gpu,
+        main: Stats,
+        mirror: Option<Stats>,
+    ) -> Result<(Stats, Option<Stats>)> {
+        let main = self.last()?.counted(gpu, main)?;
+        let reflected = if let Some(stats) = mirror {
+            // Both slots carry this recording's number. An older mirror could be of the
+            // same size and scene but have a different camera or different contents.
+            let slot = self
+                .slots
+                .iter()
+                .find(|s| s.drawn == self.drawn && s.pass.batch.environment.mirror.is_some())
+                .ok_or_else(|| {
+                Fault::new("No mirror in the last recording")
+                    .fix("pass the counts returned by record_reflected or use None for an ordinary view")
+            })?;
+            Some(slot.pass.counted(gpu, stats)?)
+        } else {
+            None
+        };
+        Ok((main, reflected))
     }
 }
 

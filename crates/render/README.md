@@ -85,11 +85,11 @@ Declare up to three variants on consecutive lines immediately after the pass.
 For example `//! variant=DRY wetness=0 tint.w=1` needs
 `override DRY: bool = false;`. The loader checks names, components and values.
 The first matching variant wins, otherwise use the general pipeline.
-Use `//! define=CUT_AWAY weld_plane` for a Godot `#define`.
-Declare `override CUT_AWAY: bool = false;` and include the optional
-fields in the WGSL Material. Providing all named parameters selects this
-pipeline, even when performance variants are off. Omit them in ordinary
-materials. A shader can have three variant and define lines in total.
+Use `//! define=CUT_AWAY weld_plane` with `override CUT_AWAY: bool = false;` and optional fields in
+the WGSL Material. Providing all named parameters selects this pipeline even with performance variants off.
+Omit them in ordinary materials. A shader can have three variant and define lines in total.
+Add `zero=level,area` on the first line to let old recordings omit new scalar or vector members
+of `Material`. They read as zero without requiring another pipeline. Supplied values still need the right type.
 
 Pass position, normal, UV and a flat part id between shader stages. Read everything else in the
 fragment shader. Measure again after adding interpolated values. See [assembly passes](Instances.md).

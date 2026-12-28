@@ -2,8 +2,8 @@
 //! brings to a second layer and to the ground of a terrain. The state holds the name, and only the picture asks here,
 //! so that a change of the file is seen at once and everywhere.
 use crate::library::{self, Library};
-use crate::look::{Layer, Material, Vary};
-use agentengine_assets::Texture as Stored;
+use crate::look::{Layer, LayerField, Material, MaterialField, Vary};
+use agentengine_assets::{Format, Texture as Stored};
 use agentengine_core::{Color, Fault, table};
 use agentengine_land::TerrainLook;
 use agentengine_reflect::{Reader, Reflect, Value, closest};
@@ -138,6 +138,34 @@ pub fn mistakes(library: &Library) -> Vec<Fault> {
     library.materials().faults.clone()
 }
 
+/// Check a named map even if no current view reads it. Only `check` needs to see its source.
+pub(crate) fn map_fault(library: &Library, root: &std::path::Path, field: &str, file: &str) -> Option<Fault> {
+    let name = crate::dye::read(file).map_or(file, |(name, _)| name);
+    if let Some(own) = crate::textures::own(name) {
+        return own.err();
+    }
+    let (path, map) = match library.find::<Stored>(name) {
+        Ok(found) => found,
+        Err(fault) => return Some(fault),
+    };
+    if map.layers != 1 {
+        return Some(
+            Fault::new(format!("`{field}` needs a single image, this array has {} layers", map.layers))
+                .fix("name one of the images in the array instead"),
+        );
+    }
+    // Two channels can be enough for an ORM when metal is zero. Report only a real loss.
+    if map.format == Format::Bc5 && matches!(field, "texture" | "orm" | "emission_texture") {
+        let bytes = std::fs::read(root.join("assets").join(&path)).ok()?;
+        let (_, _, rgba) = agentengine_assets::picture(&path, &bytes).ok()?;
+        if rgba.as_chunks::<4>().0.iter().any(|p| p[2] != 0 || (field == "texture" && p[3] != 255)) {
+            let cause = format!("normal compression drops the blue and alpha channels of `{field}`");
+            return Some(Fault::new(cause).fix(format!("use `compress = \"color\"` for `{path}` in assets.toml")));
+        }
+    }
+    None
+}
+
 /// Names that do not exist, and mistakes in the files of those that do, for somebody who takes no picture.
 pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
     let mut faults = Vec::new();
@@ -162,10 +190,24 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
             layer.like.iter().for_each(|name| look(entity, "terrain_look", name));
         }
     }
+    for (entity, own) in world.all::<TerrainLook>() {
+        if own.mesh_tint.is_some()
+            && (own.bank.is_none()
+                || world.get::<crate::look::Mesh>(entity).is_none()
+                || world.get::<Material>(entity).is_some()
+                || world.get::<crate::surface::Sway>(entity).is_some())
+        {
+            let name = world.label(entity);
+            faults.push(
+                Fault::new(format!("`{name}`/terrain_look/mesh_tint has no bank mesh to tint"))
+                    .fix("Use mesh_tint on an opaque mesh with terrain_look.bank and no material or sway"),
+            );
+        }
+    }
     faults
 }
 
-/// Beside a name the usual value of a field says nothing. Tell it to whoever has written one.
+/// Once a scene is loaded, an omitted field looks like one set to its default. A reset keeps that choice.
 fn hollow(
     like: Option<&String>,
     value: &Value,
@@ -174,35 +216,53 @@ fn hollow(
     own: &[&str],
     out: &mut Reader,
 ) {
-    let (Some(name), Some(said), true) = (like, value.as_object(), out.is_strict()) else { return };
+    let (Some(said), true) = (value.as_object(), out.is_strict()) else { return };
+    let Some(name) = like else {
+        if said.get("reset").is_some_and(Value::is_array) {
+            out.within("reset", |out| {
+                out.problem("`reset` needs a material to inherit from", "name it with `like`, or leave out `reset`")
+            });
+        }
+        return;
+    };
     let (made, usual) = (made.to_value(), usual.to_value());
-    for key in said.keys().filter(|key| *key != "like" && !own.contains(&key.as_str())) {
+    let reset =
+        made.get("reset").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    for key in said.keys().map(String::as_str) {
+        if matches!(key, "like" | "reset") || own.contains(&key) || reset.contains(&key) {
+            continue;
+        }
         if let Some(own) = made.get(key).filter(|own| usual.get(key) == Some(own)) {
-            let cause = format!("`{key}` is {own} as usual, which says nothing beside `like`, so `{name}` decides");
-            let near = if own.is_number() { ", or write a number that is a little different" } else { "" };
-            let fix = format!("leave it out, change it in assets/{FOLDER}/{name}.toml{near}");
+            let cause = format!("`{key}` is {own} as usual, so `{name}` still decides it");
+            let mut fields = reset.clone();
+            fields.push(key);
+            let fix = format!("leave out `{key}` to inherit it, or use `reset = {fields:?}` to set it to {own}");
             out.within(key, |out| out.problem(cause, fix));
         }
     }
 }
 
 impl Material {
-    /// This one, with everything from `base` that is as usual here.
+    /// This one, inheriting everything at its default except the fields in `reset`.
     fn beside(&self, base: &Self) -> Self {
         let usual = Self::default();
         let mut whole = base.clone();
         macro_rules! take {
-            ($($field:ident)+) => {{
+            ($($field:ident: $kind:ident),+ $(,)?) => {{
                 // A new field that is not in the list is an error here.
-                let Self { like: _, $($field),+ } = self;
-                $(if *$field != usual.$field {
+                let Self { like: _, reset, $($field),+ } = self;
+                let reset = reset.as_deref().unwrap_or_default();
+                $(if *$field != usual.$field || reset.contains(&MaterialField::$kind) {
                     whole.$field.clone_from($field);
                 })+
             }};
         }
         take! {
-            color metallic roughness emission energy finish texture normal tile shadow normal_strength orm
-            emission_texture height mapping vary flow over wet bend cut
+            color: Color, metallic: Metallic, roughness: Roughness, emission: Emission, energy: Energy,
+            finish: Finish, texture: Texture, normal: Normal, tile: Tile, shadow: Shadow,
+            normal_strength: NormalStrength, orm: Orm, emission_texture: EmissionTexture, height: Height,
+            mapping: Mapping, vary: Vary, flow: Flow, over: Over, wet: Wet, bend: Bend, cut: Cut, through: Through,
+            waterline: Waterline,
         }
         whole
     }
@@ -216,14 +276,15 @@ impl Layer {
     /// Take from a material what is as usual here.
     fn fill(&mut self, base: &Material) {
         let usual = Self::default();
+        let reset = self.reset.take().unwrap_or_default();
         macro_rules! take {
-            ($($field:ident)+) => {$(
-                if self.$field == usual.$field {
+            ($($field:ident: $kind:ident),+) => {$(
+                if self.$field == usual.$field && !reset.contains(&LayerField::$kind) {
                     self.$field.clone_from(&base.$field);
                 }
             )+};
         }
-        take! { color texture normal tile roughness }
+        take! { color: Color, texture: Texture, normal: Normal, tile: Tile, roughness: Roughness }
     }
     pub(crate) fn told(&self, value: &Value, reader: &mut Reader) {
         let own = ["by", "amount", "soft", "size", "mask"];
@@ -247,6 +308,13 @@ pub fn of_terrain(look: &TerrainLook, library: &Library) -> TerrainLook {
         layer.normal = layer.normal.take().or(base.normal);
         layer.size = layer.size.or(Some(base.tile));
         layer.roughness = layer.roughness.or(Some(base.roughness));
+        // The bank shader can read these too. A terrain without it keeps the pictures and cost it had.
+        if look.bank.is_some() {
+            layer.orm = layer.orm.take().or(base.orm);
+            layer.height = layer.height.take().or(base.height);
+            layer.normal_strength = layer.normal_strength.or(Some(base.normal_strength));
+            layer.wet = layer.wet.or(Some(base.wet));
+        }
     }
     look
 }

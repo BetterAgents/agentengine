@@ -1,0 +1,15 @@
+about = "Two fading wave fronts for water without a wake shader."
+duration = 0.21
+loop = false
+
+[emitters.ring]
+bursts = [{ at = 0, count = 1, times = 2, every = 0.13 }]
+offset = [0, 0.011, 0]
+speed = 0
+lifetime = 0.73
+size = { value = 1.25, over_life = [[0, 0.14], [0.5, 0.69], [1, 1]] }
+color = "#d0e7e4"
+alpha = { value = 0.29, over_life = [[0, 0.16], [0.12, 1], [1, 0]] }
+draw = "Horizontal"
+texture = "ring"
+soft = 0

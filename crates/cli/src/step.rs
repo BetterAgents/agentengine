@@ -175,6 +175,8 @@ pub enum Action {
         /// Also as a picture, empty for one without a name.
         plot: Option<String>,
         rate: Option<u64>,
+        /// Measure the draw of every tick, without sampling or retrying.
+        every_frame: bool,
         /// Fail when something is bad.
         check: bool,
     },
@@ -422,12 +424,13 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
         "motion" => {
             let (plot, rate) = (optional_path(args, "--plot")?, args.number("--rate")?);
             let check = args.flag("--check");
+            let every_frame = args.flag("--every-frame");
             // As a command of its own it has a script in quotes.
             let text = joined(args)?.ok_or_else(|| {
                 args.wrong("`motion` needs steps to play".into()).fix("such as `motion { hold right; step 60 }`")
             })?;
             let steps = block_of(args, inside(&text.text).unwrap_or(&text.text), line)?;
-            Action::Motion { steps, plot, rate, check }
+            Action::Motion { steps, plot, rate, check, every_frame }
         }
         "trace" => {
             let past = crate::wish::past(args)?;
@@ -1074,10 +1077,14 @@ mod tests {
     #[test]
     fn a_motion_has_steps_in_it() {
         let read = |text: &str| match one(text) {
-            Ok(Action::Motion { steps, plot, rate, check }) => (steps.len(), plot, rate, check),
+            Ok(Action::Motion { steps, plot, rate, check, every_frame: false }) => (steps.len(), plot, rate, check),
             other => panic!("{other:?}"),
         };
         assert_eq!(read("motion { hold right; step 60 }"), (2, None, None, false));
+        assert!(matches!(
+            one("motion --every-frame { step 60 } --check"),
+            Ok(Action::Motion { every_frame: true, check: true, .. })
+        ));
         assert_eq!(read("motion --plot a.png --rate 120 { step }"), (1, Some("a.png".into()), Some(120), false));
         assert_eq!(read("motion { press jump; step 9 } --check --plot"), (2, Some(String::new()), None, true));
         // As a command of its own.

@@ -1,0 +1,11 @@
+# The trunk is still. The crown feels the same breeze as the grass.
+spawned = true
+mesh.model.file = "models/headland/pine.glb"
+material = { like = "natural-bark", tile = 1.47, color = "#a59380" }
+collider = { shape.cylinder = { radius = 0.28, height = 1.92 }, offset = [0, 0.77, 0] }
+surface = "wood"
+
+[parts.sprays]
+mesh.model.file = "models/headland/pine-sprays.glb"
+material = "headland/pine"
+sway = { toward = 84, speed = 0.76, amount = 0.176 }

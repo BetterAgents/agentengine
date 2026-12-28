@@ -1,0 +1,7 @@
+# The UVs follow each root, furrow and fork. Use one repeat per 1.81 m.
+texture = "textures/natural/bark/color.webp"
+normal = "textures/natural/bark/normal.jpg"
+orm = "textures/natural/bark/orm.webp"
+color = "#9da8ae"
+normal_strength = 1.01
+roughness = 0.79

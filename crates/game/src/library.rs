@@ -4,7 +4,7 @@ use crate::materials::Materials;
 use crate::textures::{convert, own};
 use agentengine_animation as animation;
 use agentengine_assets::{Asset, Assets, Kind, Model, Numbers, Root, Sound, Text, Texture as Stored, Watcher, cook};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Color, Fault, Result};
 use agentengine_reflect::closest;
 use agentengine_render::Texture;
 use agentengine_sprite::{Art, Image, Source, Text2};
@@ -27,6 +27,7 @@ type Given = Rc<RefCell<BTreeMap<String, u32>>>;
 struct Shelf {
     stock: Arc<Stock>,
     textures: RefCell<HashMap<String, Option<Texture>>>,
+    means: RefCell<HashMap<String, Color>>,
     /// To tell once.
     faults: RefCell<Vec<Fault>>,
     /// Goes up when a file has changed.
@@ -57,6 +58,8 @@ const OFTEN: Duration = Duration::from_millis(100);
 /// The files themselves. Sheets are read from any thread.
 struct Stock {
     root: PathBuf,
+    #[cfg(feature = "physics")]
+    shapes: crate::physics::ModelShapes,
     origin: Origin,
     open: Mutex<(State, Option<Watcher>)>,
     /// The watcher itself only knows what is held, and nothing here holds the file once it is converted.
@@ -237,6 +240,8 @@ impl Library {
     pub(crate) fn from_origin(root: PathBuf, origin: Origin) -> Self {
         let stock = Stock {
             root,
+            #[cfg(feature = "physics")]
+            shapes: Default::default(),
             origin,
             open: Mutex::new((State::Closed, None)),
             used: Mutex::default(),
@@ -253,6 +258,7 @@ impl Library {
         let shelf = Shelf {
             stock,
             textures: RefCell::default(),
+            means: RefCell::default(),
             faults: RefCell::default(),
             version: Cell::new(0),
             art: RefCell::default(),
@@ -292,6 +298,10 @@ impl Library {
     }
     pub fn version(&self) -> u32 {
         self.0.version.get()
+    }
+    #[cfg(feature = "physics")]
+    pub(crate) fn shapes(&self) -> &crate::physics::ModelShapes {
+        &self.0.stock.shapes
     }
     /// Whether the physics has got a model as it is now.
     #[cfg(feature = "physics")]
@@ -344,6 +354,7 @@ impl Library {
     fn forget(&self) {
         lock(&self.0.stock.used).names.clear();
         self.0.textures.borrow_mut().clear();
+        self.0.means.borrow_mut().clear();
         *self.0.art.borrow_mut() = None;
         self.0.fonts.borrow_mut().clear();
         self.0.takes.borrow_mut().clear();
@@ -418,6 +429,16 @@ impl Library {
         let made = made.map_err(|fault| self.fault(fault)).ok();
         self.0.textures.borrow_mut().insert(file.into(), made.clone());
         made.unwrap_or(Texture::White)
+    }
+
+    /// The ground tints the grass every frame. Fetch and decode its last mip only once per file version.
+    pub(crate) fn mean(&self, file: &str) -> Color {
+        if let Some(&known) = self.0.means.borrow().get(file) {
+            return known;
+        }
+        let color = crate::materials::mean(file, self);
+        self.0.means.borrow_mut().insert(file.into(), color);
+        color
     }
 
     /// A table of colors, from a `.cube` file.

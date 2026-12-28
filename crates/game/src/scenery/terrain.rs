@@ -1,17 +1,20 @@
 //! The ground of a terrain in the scene of the renderer: pieces of one flat grid that the shader gives their heights.
+mod packed;
 use super::{Now, Sight, patterns};
+use crate::library::Library;
 use crate::probes::{LAYER, Probes};
 use crate::stage::{Item, Shell};
 use agentengine_core::{Aabb, Color, Transform3D, Vec2, Vec3, Vec4, jobs};
-use agentengine_land::{Field, Grain, Ground, PIECE, TerrainLook};
+use agentengine_land::{Bank, Field, Grain, Ground, PIECE, TerrainLook};
 use agentengine_render::{
     self as render, Format, Instance, Lod, MultiMesh, Node, NodeId, Pixels, Scene, Surface, Texture, TextureKind,
     params,
 };
 use agentengine_world::Entity;
+use packed::{Channel, Packed};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A cell is never smaller than this many pixels, see `ground_level` in `land.wgsl`.
 const GROUND_PIXELS: f64 = 6.;
@@ -46,12 +49,32 @@ params! {
     }
 }
 
+/// The same textures and grid placement. Only a surface that asks for a bank gets
+/// the extra parameters, world projection and relief blending.
+#[derive(Default, Clone)]
+struct Banked {
+    earth: Earth,
+    water: Vec4,
+    area: Vec4,
+    relief: [Vec4; 5],
+}
+impl render::Params for Banked {
+    const SHADER: &'static str = "bank";
+    fn fields(&self) -> Vec<(&'static str, render::Uniform)> {
+        let mut fields = self.earth.fields();
+        fields.extend([("water", self.water.into()), ("area", self.area.into()), ("relief", self.relief.into())]);
+        fields
+    }
+}
+
 /// What the shaders know about the land, for the ground and for what grows on it.
 pub struct Maps {
     pub heights: Texture,
     /// The normal, and how much of the sky is seen, in the middle of each cell.
     pub normals: Texture,
-    paint: Texture,
+    /// Ordinary land uses cell centres. A bank uses corners. Only make what is drawn.
+    paint: OnceLock<Texture>,
+    corners: OnceLock<Texture>,
     grid: render::Mesh,
     shell: Surface,
 }
@@ -218,7 +241,26 @@ impl Maps {
         let levels = halved(&mut normals, [columns, rows]);
         let bytes = normals.iter().flatten().flat_map(|v| half(*v).to_le_bytes()).collect();
         let normals = texture([columns, rows], Format::Rgba16Float, bytes, levels);
+        let bytes = heights.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let heights = texture([wide, rows + 1], Format::R32Float, bytes, 1);
+        Self {
+            heights,
+            normals,
+            paint: OnceLock::new(),
+            corners: OnceLock::new(),
+            grid: grid(along.max(down).into()),
+            shell: shell(field),
+        }
+    }
 
+    fn mask(&self, field: &Field, bank: bool) -> Texture {
+        let slot = if bank { &self.corners } else { &self.paint };
+        slot.get_or_init(|| Self::paint(field, bank)).clone()
+    }
+
+    fn paint(field: &Field, bank: bool) -> Texture {
+        let (columns, rows) = (field.columns as usize, field.rows as usize);
+        let wide = columns + 1;
         let mut paint: Vec<[f32; 4]> = Vec::with_capacity(columns * rows * 4 / 3 + 1);
         for j in 0..rows {
             for i in 0..columns {
@@ -228,11 +270,20 @@ impl Maps {
             }
         }
         let levels = halved(&mut paint, [columns, rows]);
-        let bytes = paint.iter().flatten().map(|v| v.round() as u8).collect();
-        let paint = texture([columns, rows], Format::Rgba8, bytes, levels);
-        let bytes = heights.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let heights = texture([wide, rows + 1], Format::R32Float, bytes, 1);
-        Self { heights, normals, paint, grid: grid(along.max(down).into()), shell: shell(field) }
+        // At level zero a bank samples the actual corners just like Field::spot. Halving the
+        // odd dimensions directly would drop the eastern and southern edges. All coarser
+        // levels average whole cells, so the last row and column still count.
+        let mut bytes = Vec::with_capacity((paint.len() + if bank { columns + rows + 1 } else { 0 }) * 4);
+        let mut size = [columns, rows];
+        let from = if bank {
+            size = [columns + 1, rows + 1];
+            bytes.extend_from_slice(field.paint.as_flattened());
+            columns * rows
+        } else {
+            0
+        };
+        bytes.extend(paint[from..].iter().flatten().map(|v| v.round() as u8));
+        texture(size, Format::Rgba8, bytes, levels)
     }
 }
 
@@ -255,33 +306,56 @@ fn foot(field: &Field) -> f32 {
     field.low - (field.size.x.min(field.size.y) * 0.04).clamp(0.5, 20.)
 }
 
-impl Land {
-    pub fn new(ground: &Ground, look: TerrainLook, maps: Arc<Maps>, grains: &mut Grains, now: &Now) -> Self {
-        let (library, probed) = (now.library, now.world.first::<Probes>().is_some());
+impl Grains {
+    /// Layers of a grid or a model. Reuse the color and normal bindings, with the
+    /// measured channels packed into the same textures only for an explicit bank.
+    fn layers(&mut self, look: &TerrainLook, library: &Library) -> (Earth, [Vec4; 5]) {
         let layers = look.layers();
-        let field = &ground.field;
         let steep = look.steep.map(|angle| angle.to_radians().cos());
         let mut pictured = 0;
-        let mut textures = layers.iter().enumerate().map(|(i, layer)| {
-            let [color, bumps] = grains.get(layer.grain);
-            let bumps = match (&layer.normal, &layer.texture) {
+        let mut relief = [Vec4::ZERO; 5];
+        let textures: [[Texture; 2]; 5] = std::array::from_fn(|i| {
+            let layer = &layers[i];
+            let mut color = None;
+            let mut bumps = None;
+            if look.bank.is_some() {
+                color = self.packed.get(Channel::Height, layer.texture.as_deref(), layer.height.as_deref(), library);
+                bumps = self.packed.get(Channel::Orm, layer.normal.as_deref(), layer.orm.as_deref(), library);
+                let flag = |on: bool| if on { 1. } else { 0. };
+                let strength = if layer.normal.is_some() {
+                    layer.normal_strength
+                } else if layer.texture.is_none() && bumps.is_none() {
+                    layer.normal_strength * look.grain
+                } else {
+                    0.
+                };
+                relief[i] = Vec4::new(strength, layer.wet, flag(bumps.is_some()), flag(color.is_some()));
+            }
+            if layer.texture.is_some() {
+                pictured |= 1 << i;
+            }
+            if color.is_none() && bumps.is_none() && layer.texture.is_none() && layer.normal.is_none() {
+                return self.get(layer.grain);
+            }
+            let color = color.unwrap_or_else(|| match &layer.texture {
+                Some(file) => library.texture(file),
+                None => self.get(layer.grain)[0].clone(),
+            });
+            let bumps = bumps.unwrap_or_else(|| match (&layer.normal, &layer.texture) {
                 (Some(file), _) => library.texture(file),
                 (None, Some(_)) => patterns::level(),
-                (None, None) => bumps,
-            };
-            let color = layer.texture.as_ref().map_or(color, |file| {
-                pictured |= 1 << i;
-                library.texture(file)
+                (None, None) => self.get(layer.grain)[1].clone(),
             });
             [color, bumps]
         });
-        let mut next = || textures.next().unwrap_or([Texture::White, Texture::White]);
-        let [ground_of, path, shore, cliff, peak] = [next(), next(), next(), next(), next()];
-        drop(textures);
+        let [
+            [ground_texture, ground_bumps],
+            [path_texture, path_bumps],
+            [shore_texture, shore_bumps],
+            [cliff_texture, cliff_bumps],
+            [peak_texture, peak_bumps],
+        ] = textures;
         let earth = Earth {
-            size: field.size,
-            cells: Vec2::new(field.columns as f32, field.rows as f32),
-            foot: foot(field),
             steep: Vec2::new(steep[0], steep[1].min(steep[0] - 1e-3)),
             zones: Vec2::new(look.peaks_from.unwrap_or(1e6), look.shore_to.unwrap_or(-1e6)),
             grain: look.grain,
@@ -291,31 +365,88 @@ impl Land {
                 .each_ref()
                 .map(|layer| Vec4::new(layer.second.r, layer.second.g, layer.second.b, 1. / layer.size.max(0.01))),
             pictured,
+            ground_texture,
+            path_texture,
+            shore_texture,
+            cliff_texture,
+            peak_texture,
+            ground_bumps,
+            path_bumps,
+            shore_bumps,
+            cliff_bumps,
+            peak_bumps,
+            ..Earth::default()
+        };
+        (earth, relief)
+    }
+
+    pub(super) fn mesh(
+        &mut self,
+        look: &TerrainLook,
+        library: &Library,
+        known: Option<&render::Material>,
+    ) -> render::Material {
+        let look = crate::materials::of_terrain(look, library);
+        let (mut earth, relief) = self.layers(&look, library);
+        if let Some(tint) = &look.mesh_tint {
+            // On a model these three grid bindings are free. Bit 5 follows the five layer flags.
+            earth.pictured |= 1 << 5;
+            earth.cells = tint.center;
+            earth.size = tint.size;
+            earth.paint = library.texture(&tint.texture);
+        }
+        let bank = banked(earth, relief, look.bank.unwrap_or_default(), true);
+        if let Some(known) = known
+            && known.set(bank.clone()).is_ok()
+        {
+            return known.clone();
+        }
+        render::Material::new(bank)
+    }
+}
+
+fn banked(earth: Earth, relief: [Vec4; 5], bank: Bank, mesh: bool) -> Banked {
+    let mode = if !mesh {
+        0.
+    } else if bank.vertex_paint {
+        2.
+    } else {
+        1.
+    };
+    let water = Vec4::new(bank.level, bank.damp.max(0.001), bank.shore.max(0.001), mode);
+    let area = crate::surface::water_area(bank.waterline());
+    Banked { earth, water, area, relief }
+}
+
+impl Land {
+    pub fn new(ground: &Ground, look: TerrainLook, maps: Arc<Maps>, grains: &mut Grains, now: &Now) -> Self {
+        let (library, probed) = (now.library, now.world.first::<Probes>().is_some());
+        let (layers, relief) = grains.layers(&look, library);
+        let field = &ground.field;
+        let earth = Earth {
+            size: field.size,
+            cells: Vec2::new(field.columns as f32, field.rows as f32),
+            foot: foot(field),
             heights: maps.heights.clone(),
             normals: maps.normals.clone(),
-            paint: maps.paint.clone(),
-            ground_texture: ground_of[0].clone(),
-            path_texture: path[0].clone(),
-            shore_texture: shore[0].clone(),
-            cliff_texture: cliff[0].clone(),
-            peak_texture: peak[0].clone(),
-            ground_bumps: ground_of[1].clone(),
-            path_bumps: path[1].clone(),
-            shore_bumps: shore[1].clone(),
-            cliff_bumps: cliff[1].clone(),
-            peak_bumps: peak[1].clone(),
-            ..Earth::default()
+            paint: maps.mask(field, look.bank.is_some()),
+            ..layers
+        };
+        let material = |params| match look.bank {
+            Some(bank) => render::Material::new(banked(params, relief, bank, false)),
+            None => render::Material::new(params),
         };
         // Every corner of the land counts, wherever the camera is.
         let finest = Vec2::new(0., (field.cell()[0].min(field.cell()[1]) / GROUND_PIXELS) as f32);
         let still = Earth { detail: finest, ..earth.clone() };
+        let (material, still) = (material(earth), probed.then(|| material(still)));
         Self {
             entity: ground.entity,
             hash: ground.hash,
             look,
             library: library.version(),
-            material: render::Material::new(earth),
-            still: probed.then(|| render::Material::new(still)),
+            material,
+            still,
             maps,
             nodes: Vec::new(),
             place: ground.place,
@@ -375,10 +506,21 @@ impl Land {
 
     pub fn look(&self, sight: &Sight) {
         let (eye, detail) = sight.within(self.place);
-        let known = self.material.get::<Earth>().is_some_and(|own| own.eye == eye && own.detail == detail);
-        if !known {
-            // It has the type that it was made with.
-            let _ = self.material.edit::<Earth>(|own| (own.eye, own.detail) = (eye, detail));
+        let change = |own: &mut Earth| {
+            let different = (own.eye, own.detail) != (eye, detail);
+            (own.eye, own.detail) = (eye, detail);
+            different
+        };
+        if self.look.bank.is_some() {
+            if let Some(mut own) = self.material.get::<Banked>()
+                && change(&mut own.earth)
+            {
+                let _ = self.material.set(own);
+            }
+        } else if let Some(mut own) = self.material.get::<Earth>()
+            && change(&mut own)
+        {
+            let _ = self.material.set(own);
         }
     }
     pub fn shell(&self) -> Shell<'_> {
@@ -389,9 +531,33 @@ impl Land {
 
 /// The patterns that somebody has asked for.
 #[derive(Default)]
-pub struct Grains(HashMap<Grain, [Texture; 2]>);
+pub struct Grains {
+    patterns: HashMap<Grain, [Texture; 2]>,
+    packed: Packed,
+}
 impl Grains {
     fn get(&mut self, grain: Grain) -> [Texture; 2] {
-        self.0.entry(grain).or_insert_with(|| patterns::pattern(grain)).clone()
+        self.patterns.entry(grain).or_insert_with(|| patterns::pattern(grain)).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentengine_land::Terrain;
+
+    #[test]
+    fn opposite_edges_keep_the_same_influence_on_distant_tiles() {
+        let mut field = Field::new(&Terrain { size: Vec2::splat(32.), ..Terrain::default() }, None).unwrap();
+        for row in field.paint.chunks_exact_mut(33) {
+            row[0][0] = 255;
+            row[32][1] = 255;
+        }
+        let Texture::Mipmapped(image, levels) = Maps::paint(&field, true) else { unreachable!() };
+        assert_eq!((image.size, levels), ([33, 33, 1], 6));
+        let (base, rest) = image.bytes.split_at(33 * 33 * 4);
+        assert_eq!(base, field.paint.as_flattened());
+        assert_eq!((rest[0], rest[15 * 4 + 1]), (64, 64));
+        assert_eq!(&rest[rest.len() - 4..], [4, 4, 0, 0]);
     }
 }

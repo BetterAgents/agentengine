@@ -1,0 +1,76 @@
+about = "A rocky coast in low sun. A timber footbridge over clear moving water, a lighthouse, a hut and their path. Also three windswept pines, dune grass and clumps of sea thrift."
+tags = ["coast", "outdoors", "environment", "island", "shore", "rocks", "sea", "forest", "pine", "path", "bridge", "lighthouse", "sunset", "realistic", "naturalistic", "photogrammetry"]
+world = "space"
+needs = ["material/natural", "light/landscape"]
+made = "art/land.py builds the beach, reefs and islands. build.py makes the bridge and tower. track.py adds paving, plants and a rope rail. switch.py turns the brasswork for the door. hut.py, gull.py and grove.py build the rest and draw the leaves. stone.py packs the scans. Run contact.py last to simplify the colliders."
+use = """
+# As a scene in assets/scenes. Try the path from [-0.455, 0.60, 10.4], looking north along -Z.
+[entities.eye]
+at = [-0.455, 2.12, 10.4]
+transform.rotation = [-2.1, 0, 0]
+camera = { fov = 57, near = 0.04 }
+
+[entities.coast]
+prefab = "headland"
+
+[entities.gust]
+wind = { strength = 0.48, toward = 84, gusts = 0.83 }
+
+[entities.sun]
+prefab = "landscape/evening"
+
+[entities.tide]
+prefab = "headland/tide"
+
+# To put just one piece on other ground, give an entity a prefab instead.
+# headland/hut, headland/tower, headland/pine, headland/lean and headland/fir stand on y = 0.
+# headland/switch is mounted on the door. Turn its handle and grip around local Z.
+# headland/crossing spans -5.55 to 4.85 on Z at y = 0.70. The waterline is y = 0.
+# The bank level is in prefabs/headland.toml. Keep it with the tide in headland/tide.
+# For a walk with controls and sound use agentengine new bluff --style naturalistic.
+"""
+
+[picture]
+scene = "demo"
+script = "step 45"
+
+[[from]]
+files = [
+    "assets/models/headland/bluff.glb",
+    "assets/models/headland/contact-bluff.glb",
+]
+title = "Coastal Cliff 04"
+author = "Rob Tuytel, Rico Cilliers"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/coastal_cliff_04"
+date = "2026-12-27"
+changed = "reduced the triangle count and packed the maps at 2048 pixels, with simplified collision"
+
+[[from]]
+files = [
+    "assets/models/headland/face.glb",
+    "assets/models/headland/contact-face.glb",
+]
+title = "Rock Face 02"
+author = "Dario Barresi, Rico Cilliers"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/rock_face_02"
+date = "2026-12-27"
+changed = "packed the maps at 1536 pixels and made a collision mesh"
+
+[[from]]
+files = [
+    "assets/models/headland/stones.glb",
+    "assets/models/headland/contact-stones-1.glb",
+    "assets/models/headland/contact-stones-2.glb",
+    "assets/models/headland/contact-stones-3.glb",
+    "assets/models/headland/contact-stones-4.glb",
+    "assets/models/headland/contact-stones-5.glb",
+    "assets/models/headland/contact-stones-6.glb",
+]
+title = "Rock Moss Set 01"
+author = "Kless Gyzen"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/rock_moss_set_01"
+date = "2026-12-27"
+changed = "packed the maps at 1536 pixels and made a collision mesh per rock"

@@ -272,9 +272,9 @@ the middle and measure on real links.
 The [engine tests](../crates/game/src/net/tests/prediction.rs) now check the two- and three-packet loss
 cases, a static route at four round trips, 60 and 144 Hz frame weights, asymmetric delays, a route change,
 a sustained outage, ownership changes, teleports and offline replay. The physics tests compare the query with
-ordinary steps on stairs, slopes, ledges, ceilings and one-way floors. Run the [release benchmark](../crates/game/examples/peers.rs)
-with `cargo run --release -p agentengine-game --example peers`. Hands-on display and public network measurements
-still depend on the actual machines and route.
+ordinary steps on stairs, slopes, ledges, ceilings and one-way floors. To measure prediction speed, the
+[optional benchmark](../crates/game/examples/peers.rs) runs with `cargo run --release -p agentengine-game --example peers`.
+Hands-on display and public network measurements still depend on the actual machines and route.
 
 [gambetta]: https://www.gabrielgambetta.com/client-side-prediction-server-reconciliation.html
 [fiedler]: https://gafferongames.com/post/snapshot_interpolation/

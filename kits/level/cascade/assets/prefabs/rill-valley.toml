@@ -1,0 +1,26 @@
+# A channel for an existing terrain. Keep on level ground, or turn it around Y.
+# Broad banks first. Cut the three basins into them from the highest down.
+extends = "rill"
+spawned = true
+
+[parts.a-bank]
+stamp.flatten = { at = [0,1.89], size = [8.46,6.52], height = 1.47, soft = 3.17 }
+
+[parts.b-bank]
+stamp.flatten = { at = [0,-3.4], size = [7.56,4.59], height = 3.09, soft = 3.76 }
+
+[parts.c-source]
+stamp.flatten = { at = [0,-2.686], size = [3.06,2.62], height = 2.05, soft = 0.89 }
+
+[parts.d-terrace]
+stamp.flatten = { at = [0,-0.25], size = [3.26,2.09], height = 0.52, soft = 0.97 }
+
+[parts.e-ford]
+stamp.flatten = { at = [0,6.21], size = [3.34,3.68], height = 0.089, soft = 1.49 }
+
+[parts.f-basin]
+stamp.flatten = { at = [0,2.62], size = [3.14,3.56], height = -0.77, soft = 1.27 }
+
+[parts.open]
+at = [0,0,-0.61]
+clearing = { size = [8.98,12.56], soft = 0.74 }

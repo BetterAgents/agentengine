@@ -1,0 +1,4 @@
+# Keep the canopy intact in the distance.
+[[texture]]
+files = ["*.webp"]
+compress = "color"

@@ -134,19 +134,14 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     return painted(in, front);
 }
 
-// Where the four samples of a pixel lie, from its middle, on every graphics card.
-const SAMPLES = array<vec2f, 4>(vec2f(-0.125, -0.375), vec2f(0.375, -0.125), vec2f(-0.375, 0.125), vec2f(0.125, 0.375));
+#include "coverage.wgsl"
 
 // The samples of this pixel that are not in a hole.
 fn held(uv: vec2f, alpha: f32) -> u32 {
     let x = dpdx(uv);
     let y = dpdy(uv);
-    let texels = vec2f(textureDimensions(albedo_texture));
-    let sizes = vec2f(dot(x * texels, x * texels), dot(y * texels, y * texels));
-    // The level of the image that the sampler takes. From far away a pixel has many holes and the image their mean,
-    // so as many samples stay as there is surface. Near it is one limit for all of them.
-    let level = 0.5 * log2(max(min(sizes.x, sizes.y), max(sizes.x, sizes.y) / 16.0));
-    let far = saturate(level * 0.4);
+    // Far away a pixel can hold many holes, so as many samples stay as there is surface.
+    let far = saturate(coverage_level(x, y) * 0.4);
     var mask = 0u;
     for (var i = 0u; i < 4u; i++) {
         let place = SAMPLES[i];
@@ -156,11 +151,6 @@ fn held(uv: vec2f, alpha: f32) -> u32 {
         mask |= select(0u, 1u << i, alpha * image >= limit);
     }
     return mask;
-}
-
-struct Held {
-    @location(0) color: vec4f,
-    @builtin(sample_mask) mask: u32,
 }
 
 // Instead of `fs` for smooth holes, with four samples.

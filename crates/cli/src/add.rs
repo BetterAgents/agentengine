@@ -13,6 +13,8 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod preview;
+
 /// The texts of so many pieces are shown at once.
 const TEXTS: usize = 4;
 const LIST: &str = "kits.toml";
@@ -110,9 +112,30 @@ pub struct Done {
     /// What somebody has to do by hand.
     pub todo: Vec<String>,
     size: u64,
+    /// The exact same writes are used by a preview, a patch, a new game and an installation.
+    edits: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 impl Done {
+    pub fn apply(&self, root: &Path) -> Result<()> {
+        for name in &self.replaced {
+            let path = root.join(name);
+            let old = games::folder(root, "kits")?.join(name);
+            write(&old, &fs::read(&path).map_err(|e| Problem::file(&path, &e))?)?;
+        }
+        // Record the new list only after the files it describes have been written.
+        let list = root.join(LIST);
+        for (file, content) in &self.edits {
+            if file != &list {
+                write(file, content)?;
+            }
+        }
+        if let Some(content) = self.edits.get(&list) {
+            write(&list, content)?;
+        }
+        Ok(())
+    }
+
     pub fn text(&self) -> Vec<String> {
         let mut text = Vec::new();
         if !self.copied.is_empty() {
@@ -143,9 +166,8 @@ impl Done {
     }
 }
 
-pub fn run(context: &mut Context, names: &[String], force: bool) -> Result<()> {
-    let (engine, game) = engine::find(context)?;
-    let game = game?;
+pub fn run(context: &mut Context, names: &[String], force: bool, preview: bool, patch: Option<&str>) -> Result<()> {
+    let (engine, game) = engine::for_add(context, preview || patch.is_some())?;
     let (kits, flaws) = kit::all(&engine.kits()?);
     let mut asked = Vec::new();
     for name in names {
@@ -170,7 +192,11 @@ pub fn run(context: &mut Context, names: &[String], force: bool) -> Result<()> {
         }
         asked = list.0.keys().filter(|name| kits.iter().any(|kit| kit.name == **name)).cloned().collect();
     }
-    let done = copy(&engine, &game, &kits, &flaws, &asked, every, force)?;
+    let done = plan(&engine, &game, &kits, &flaws, &asked, every, force)?;
+    if preview || patch.is_some() {
+        return preview::show(context, &game.root, &done, patch);
+    }
+    done.apply(&game.root)?;
     let needs: Vec<&str> = done.kits.iter().filter(|name| !asked.contains(name)).map(String::as_str).collect();
     let is_new = [&done.copied, &done.updated, &done.replaced].iter().any(|files| !files.is_empty());
     let has = if is_new { "the game has" } else { "the game already has" };
@@ -223,7 +249,7 @@ fn together(root: &Path, kits: &[&Kit]) -> Result<String> {
 
 /// Bring these pieces and what they need into the game. `every` says that nobody asked for one of them by name, so
 /// what the game has deleted stays away.
-pub fn copy(
+pub fn plan(
     engine: &Engine,
     game: &Game,
     kits: &[Kit],
@@ -273,7 +299,13 @@ pub fn copy(
         let needed: BTreeSet<&String> =
             kits.iter().filter(|kit| list.0.contains_key(&kit.name)).flat_map(|kit| &kit.needs).collect();
         list.0.retain(|name, entry| {
-            let is_there = || entry.files.is_empty() || entry.files.keys().any(|file| root.join(file).exists());
+            let is_there = || {
+                entry.files.is_empty()
+                    || entry.files.keys().any(|file| {
+                        let path = root.join(file);
+                        done.edits.contains_key(&path) || path.exists()
+                    })
+            };
             done.kits.contains(name) && !every || needed.contains(name) || is_there()
         });
         if list.0.len() == before {
@@ -305,7 +337,10 @@ pub fn copy(
         let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
         done.todo.push(format!("Cargo.toml: {}", with_features(&manifest, &missing)));
     }
-    write(&root.join(LIST), list.text().as_bytes())?;
+    let text = list.text();
+    if fs::read_to_string(root.join(LIST)).ok().as_deref() != Some(&text) {
+        done.edits.insert(root.join(LIST), text.into_bytes());
+    }
     Ok(done)
 }
 
@@ -314,7 +349,7 @@ fn take(root: &Path, file: &File, known: Option<&String>, every: bool, may: bool
     let to = root.join(&file.to);
     let content = fs::read(&file.from).map_err(|e| Problem::file(&file.from, &e))?;
     let new = hash(&content);
-    match hash_of(&to) {
+    match done.edits.get(&to).map(|v| hash(v)).or_else(|| hash_of(&to)) {
         None if every && known.is_some() => {
             done.away.push(file.to.clone());
             return Ok(known.cloned().unwrap_or(new));
@@ -326,13 +361,9 @@ fn take(root: &Path, file: &File, known: Option<&String>, every: bool, may: bool
             done.kept.push(file.to.clone());
             return Ok(known.map_or(OWN, String::as_str).to_owned());
         }
-        Some(_) => {
-            let old = games::folder(root, "kits")?.join(&file.to);
-            write(&old, &fs::read(&to).map_err(|e| Problem::file(&to, &e))?)?;
-            done.replaced.push(file.to.clone());
-        }
+        Some(_) => done.replaced.push(file.to.clone()),
     }
-    write(&to, &content)?;
+    done.edits.insert(to, content);
     Ok(new)
 }
 
@@ -348,7 +379,11 @@ fn wire(game: &Game, list: &List, old: Option<&str>, done: &mut Done) -> Result<
     let files = list.0.values().flat_map(|entry| entry.files.keys());
     let codes = files.filter_map(|file| {
         let module = file.strip_prefix("src/kit/")?.strip_suffix(".rs")?;
-        let text = fs::read_to_string(root.join(file)).ok()?;
+        let path = root.join(file);
+        let text = match done.edits.get(&path) {
+            Some(content) => std::str::from_utf8(content).ok()?.to_owned(),
+            None => fs::read_to_string(path).ok()?,
+        };
         Some((module.to_owned(), kit::has_types(&text)))
     });
     let mut modules: Vec<(String, bool)> = codes.collect();
@@ -358,7 +393,7 @@ fn wire(game: &Game, list: &List, old: Option<&str>, done: &mut Done) -> Result<
     }
     let new = code(old, &modules)?;
     if old != Some(&new) {
-        write(&root.join(CODE), new.as_bytes())?;
+        done.edits.insert(root.join(CODE), new.into_bytes());
     }
     if modules.is_empty() {
         return Ok(());
@@ -375,7 +410,7 @@ fn wire(game: &Game, list: &List, old: Option<&str>, done: &mut Done) -> Result<
     match texts.first() {
         _ if texts.iter().any(|(_, text)| has(text)) => {}
         Some((file, text)) => {
-            write(file, with_module(text).as_bytes())?;
+            done.edits.insert((*file).clone(), with_module(text).into_bytes());
             done.notes.push(format!("{} has the new line `mod kit;`", shown(file)));
         }
         None => done.todo.push("`mod kit;` in the file with which the crate of the game begins".into()),
@@ -505,7 +540,7 @@ fn credits(root: &Path, list: &List, kits: &[Kit], done: &mut Done) -> Result<()
         return Err(problem);
     };
     if old.as_deref() != Some(&new) {
-        write(&file, new.as_bytes())?;
+        done.edits.insert(file, new.into_bytes());
         done.notes.push(format!("{CREDITS} names {}", many(lines.len(), "work") + " of others"));
     }
     Ok(())

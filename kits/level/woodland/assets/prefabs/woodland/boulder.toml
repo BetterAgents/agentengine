@@ -1,0 +1,11 @@
+spawned = true
+mesh.model.file = "models/woodland/boulder.glb"
+surface = "stone"
+collider.shape.model.name = "models/woodland/boulder-solid.glb"
+terrain_look.bank = { level = -8, vertex_paint = true }
+terrain_look.ground = { like = "natural-stone", size = 1.08, color = "#978d7e", roughness = 0.78, normal_strength = 1.3 }
+terrain_look.path = { like = "natural-moss", size = 0.58, color = "#797d39", normal_strength = 0.49 }
+terrain_look.shore = { like = "natural-stone", size = 0.57, color = "#393d28", normal_strength = 1.39 }
+terrain_look.cliff = { like = "natural-stone", size = 1.27, color = "#726e67", normal_strength = 1.2 }
+terrain_look.steep = [72,89]
+terrain_look.peaks_from = 50

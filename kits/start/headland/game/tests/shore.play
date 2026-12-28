@@ -1,0 +1,40 @@
+start --seed 17
+step 46
+hold w
+step 65
+hold a
+step 45
+release a
+step 82
+release w
+step 16
+expect wading > 0
+expect boards == 0
+press escape
+step 30
+expect menu == true
+act pause/3d-resolution set "Native"
+step 1
+act pause/3d-resolution set "Game"
+step 1
+expect menu == true
+press escape
+step 20
+expect menu == false
+press r
+step 30
+expect wading == 0
+press 1
+step 93
+expect hour == 1
+expect world/light/sky/fog == 303
+press 2
+step 20
+press 3
+step 161
+expect hour == 3
+expect world/light/sky/fog == 125
+press 2
+step 90
+expect hour == 2
+expect world/light/sky/fog == 244

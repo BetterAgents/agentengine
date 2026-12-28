@@ -1,0 +1,245 @@
+# Low pass between two knolls. The trail runs from +Z to -Z.
+spawned = true
+surface = "dirt"
+terrain = { kind = "flat", size = [56,64], cell = 0.25, height = 0, rough = 0, stamps = [
+  { road = { points = [[-2,24],[0,19],[-0.63,14],[0.12,8.1],[-0.34,4.3],[-0.4,2.6],[0.76,-2.9],[0.45,-6.4],[-0.8,-9.3],[-1.56,-12.2],[2.89,-17.78],[5.6,-23]], widths = [0.76,1.27,1.05,1.51,1.28,1.57,1.21,1.79,1.08,1.22,1.49,0.78], soft = 1, depth = 0.045 } },
+  { raise = { at = [15, -23], radius = 14.75, height = 6.7 } },
+  { raise = { at = [-18, -24], radius = 18.7, height = 8.68 } },
+  { raise = { at = [-1.7, -29], radius = 14.3, height = 6.72 } },
+  { raise = { at = [22, 1], radius = 16.1, height = 8.5 } },
+  { raise = { at = [-23, 10], radius = 19.2, height = 7.2 } },
+  { raise = { at = [10.7, 22.9], radius = 15.8, height = 4.8 } },
+  { raise = { at = [-13, 27], radius = 17, height = 7.8 } },
+  { raise = { at = [-10.4, 1.2], radius = 9.9, height = 2.86 } },
+  { raise = { at = [8.6, -6.4], radius = 8.7, height = 2.57 } },
+  { raise = { at = [-5.4, -5.4], radius = 5.6, height = 1.76 } },
+  { raise = { at = [-5.9, 7.3], radius = 5.2, height = 1.14 } },
+  { raise = { at = [4.6, 4.15], radius = 5.25, height = 0.93 } },
+  { raise = { at = [2.9, 0.05], radius = 2.67, height = 0.51 } },
+  { raise = { at = [-1.9, 7.2], radius = 1.69, height = 0.27 } },
+  { raise = { at = [-1.4, -11.1], radius = 5.5, height = 0.18 } },
+] }
+terrain_look.bank = { level = -0.5, damp = 0.58, shore = 1.16 }
+terrain_look.ground = { like = "natural-litter", color = "#d2cdbd" }
+terrain_look.path = { like = "natural-earth", color = "#d9c7b4" }
+terrain_look.shore = { like = "natural-moss", color = "#899757" }
+terrain_look.cliff = { like = "natural-stone", color = "#857b71" }
+wind = { toward = 112, strength = 0.32, gusts = 0.66 }
+grass = { height = 0.308, width = 0.0079, density = 642, distance = 25, color = "#495324", tips = "#a8a041", dry = 0.23, blade = { tufts = 0.976, root_shade = 0.54, shine = 0.14 }, limits = { clumps = 0.71, clump_width = 1.62, paths = 0.07, habitat = { moisture = [0.52,1] } } }
+
+[parts.trees]
+scatter.prefabs = ["woodland/oak", "woodland/beech", "woodland/beech", "woodland/copper", "woodland/alder"]
+scatter.density = 6.98
+scatter.spacing = 2.63
+scatter.seed = 246
+scatter.size = [0.63,1.39]
+scatter.ages = 0.6
+scatter.limits = { clumps = 0.32, clump_width = 7.8, paths = 0.63, slope = [0,48] }
+
+[parts.shrubs]
+scatter.prefabs = ["woodland/hazel", "woodland/alder", "woodland/hazel"]
+scatter.density = 7.4
+scatter.spacing = 2.6
+scatter.size = [0.36,0.84]
+scatter.seed = 523
+scatter.limits = { clumps = 0.78, clump_width = 3.15, paths = 0.49 }
+
+[parts.bracken]
+scatter.models = ["models/woodland/fan.glb", "models/woodland/tuft.glb"]
+scatter.solid = false
+scatter.area = [22,43]
+scatter.density = 188
+scatter.spacing = 0.39
+scatter.seed = 2463
+scatter.ages = 0.68
+scatter.size = [0.52,1.37]
+scatter.lean = 0.36
+scatter.limits = { clumps = 0.74, clump_width = 2.61, paths = 0.04, habitat = { moisture = [0.82,1] } }
+material = "woodland/frond"
+sway = { toward = 112, speed = 1.1, amount = 0.071 }
+
+[parts.ferns]
+scatter.plant = "fern"
+scatter.density = 60
+scatter.spacing = 0.46
+scatter.seed = 212
+scatter.ages = 0.48
+scatter.size = [0.49,1.1]
+scatter.limits = { clumps = 0.91, clump_width = 2.36, paths = 0, habitat = { moisture = [0.83,1] } }
+
+[parts.beech]
+prefab = "woodland/beech"
+at = [-2.15,0,5.96]
+on_ground = {}
+
+[parts.oak]
+prefab = "woodland/oak"
+at = [2.17,0,3.34]
+on_ground = {}
+
+[parts.autumn]
+prefab = "woodland/copper"
+at = [-2.74,0,-5.8]
+on_ground = {}
+
+
+[parts.shelves]
+scatter.prefabs = ["woodland/ledge","woodland/boulder","woodland/outcrop"]
+scatter.density = 6.2
+scatter.spacing = 1.95
+scatter.lean = 0.38
+scatter.sink = 0.14
+scatter.size = [0.67,2.13]
+scatter.seed = 618
+scatter.limits = { clumps = 0.58, clump_width = 5, paths = 1.62, slope = [6,55] }
+
+[parts.stones]
+scatter.prefabs = ["woodland/boulder","woodland/outcrop"]
+scatter.density = 16.74
+scatter.area = [26,45]
+scatter.spacing = 0.89
+scatter.sink = 0.05
+scatter.size = [0.18,0.73]
+scatter.lean = 0.77
+scatter.seed = 9273
+scatter.limits = { clumps = 0.68, clump_width = 4, paths = 0.34, slope = [0,56] }
+
+[parts.pebbles]
+material = { like = "natural-stone", color = "#81745e", tile = 0.43, normal_strength = 1.11, wet = 0.21 }
+scatter.models = ["models/woodland/grit-0.glb","models/woodland/grit-1.glb","models/woodland/grit-2.glb"]
+scatter.area = [12,42]
+scatter.solid = false
+scatter.density = 429
+scatter.spacing = 0.124
+scatter.size = [0.38,1.36]
+scatter.lean = 1
+scatter.seed = 155
+scatter.limits = { paths = 0, clumps = 0.57, clump_width = 1.2, habitat = { layers = [0.69,1,0.39,0,0] } }
+
+[parts.loose]
+material = { like = "natural-leaf", color = "#ffbf6d", roughness = 0.83, through = 0.14 }
+scatter.models = ["models/woodland/litter-0.glb","models/woodland/litter-1.glb","models/woodland/litter-2.glb"]
+scatter.area = [10,36]
+scatter.solid = false
+scatter.density = 504
+scatter.spacing = 0.116
+scatter.size = [0.79,1.34]
+scatter.lean = 1
+scatter.seed = 8181
+scatter.limits = { paths = 0, clumps = 0.71, clump_width = 1.2, habitat = { layers = [1,0.49,0.67,0,0] } }
+
+
+[parts.gate]
+prefab = "woodland/gate"
+at = [0.265,0,-7.64]
+transform.rotation = [0,-12,0]
+
+
+# Close ledges frame the path. They root on the same field as the scattered stones.
+[parts.pitch]
+prefab = "woodland/ledge"
+on_ground = { offset = -0.26, lean = 0.32 }
+at = [5.93,0,-4.27]
+transform.rotation = [0,39,0]
+transform.scale = [1.41,1.1,1.38]
+
+[parts.stair]
+prefab = "woodland/boulder"
+on_ground = { offset = -0.11, lean = 0.41 }
+at = [2.86,0,-3.86]
+transform.rotation = [0,-32,0]
+transform.scale = [1.12,1.34,1.27]
+
+[parts.slab]
+prefab = "woodland/outcrop"
+on_ground = { offset = -0.12, lean = 0.21 }
+at = [-2.78,0,0.06]
+transform.rotation = [0,-76,0]
+transform.scale = [1.54,1.21,1.53]
+
+[parts.perch]
+prefab = "woodland/outcrop"
+on_ground = { offset = -0.1, lean = 0.61 }
+at = [-3.71,0,-1.76]
+transform.rotation = [0,124,0]
+transform.scale = [1.59,1.81,1.72]
+
+[parts.apron]
+prefab = "woodland/boulder"
+on_ground = { offset = -0.1, lean = 0.21 }
+at = [2.17,0,6.29]
+transform.rotation = [0,78,0]
+transform.scale = [1.21,0.94,1.01]
+
+[parts.rise]
+prefab = "woodland/ledge"
+on_ground = { offset = -0.42, lean = 0.17 }
+at = [-5.38,0,-16.1]
+transform.rotation = [0,42,0]
+transform.scale = [2.04,1.79,2.7]
+
+[parts.crest]
+prefab = "woodland/ledge"
+on_ground = { offset = -0.42, lean = 0.4 }
+at = [-6.12,0,-21.7]
+transform.rotation = [0,-23,0]
+transform.scale = [1.73,1.71,1.94]
+
+[parts.fire]
+prefab = "woodland/copper"
+on_ground = {}
+at = [4.69,0,-14.84]
+transform.rotation = [0,-71,0]
+transform.scale = [0.57,0.57,0.57]
+
+[parts.sapling]
+prefab = "woodland/copper"
+on_ground = {}
+at = [-3.72,0,1.74]
+transform.rotation = [0,176,0]
+transform.scale = [0.62,0.62,0.62]
+
+
+[parts.drift]
+at = [-1.62,5.79,-2.65]
+emitter.effect = "woodland/drift"
+
+
+# The broken ends stop short of the walking line. Split wood faces the camera.
+[parts.fallen]
+prefab = "woodland/windfall"
+at = [-1.34,0,7.45]
+on_ground = { lean = 0.63, offset = -0.062 }
+transform.rotation = [0,171,0]
+
+[parts.snag]
+prefab = "woodland/windfall"
+at = [3.36,0,1.8]
+on_ground = { lean = 0.73, offset = -0.032 }
+transform.rotation = [0,83,0]
+transform.scale = [0.86,0.86,0.86]
+
+[parts.cluster]
+mesh.model.file = "models/woodland/honey.glb"
+at = [-1.091,0,7.53]
+on_ground = { lean = 0.41 }
+material = { roughness = 0.61, wet = 0.11 }
+
+[parts.foot]
+mesh.model.file = "models/woodland/honey.glb"
+at = [1.537,0,4.015]
+on_ground = { lean = 0.72 }
+transform.rotation = [0,117,0]
+material = { roughness = 0.62 }
+
+[parts.honey]
+scatter.models = ["models/woodland/honey.glb"]
+scatter.density = 2.94
+scatter.area = [14,34]
+scatter.spacing = 1.8
+scatter.solid = false
+scatter.limits = { clumps = 0.63, clump_width = 1.5, paths = 0.14, slope = [0,32], habitat = { moisture = [0.54,1] } }
+scatter.seed = 351
+scatter.lean = 0.39
+scatter.size = [0.52,1.17]
+material = { roughness = 0.57 }

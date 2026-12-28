@@ -2,8 +2,60 @@
 use crate::field::{Field, Spot};
 use crate::noise::{hash, layers, mix, step, unit};
 use crate::plants::Plant;
+use crate::{Cover, Footprint, Ground, LandSample, Standing, TerrainLook};
+use agentengine_core::math::real;
 use agentengine_core::{Basis, Color, Quat, Transform3D, Vec2, Vec3, jobs};
 use agentengine_reflect::{Component, Reflect};
+use agentengine_world::Entity;
+
+#[cfg(test)]
+mod tests;
+
+/// Which surfaces suit a species. Each number is a share of its usual density.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(default)]
+pub struct Habitat {
+    /// On ground, path, shore, cliff and peak, in the order of [`LandSample::weights`].
+    #[reflect(min = 0, max = 1)]
+    pub layers: [f32; 5],
+    /// On dry and fully wet ground. A `terrain_look.bank` supplies the water.
+    #[reflect(min = 0, max = 1)]
+    pub moisture: [f32; 2],
+    /// Under an open sky and in a hollow.
+    #[reflect(min = 0, max = 1)]
+    pub shelter: [f32; 2],
+    /// Prefer slopes that face this way, in degrees from north (-Z) by east (+X).
+    pub facing: Option<f32>,
+    /// The deepest water it will grow in, in metres.
+    #[reflect(min = 0)]
+    pub depth: f32,
+}
+
+impl Default for Habitat {
+    fn default() -> Self {
+        Self { layers: [1., 0., 1., 0., 0.], moisture: [1.; 2], shelter: [1.; 2], facing: None, depth: 0. }
+    }
+}
+
+impl Habitat {
+    /// Fraction from 0 to 1. A game can use the same rule on an arbitrary mesh.
+    pub fn density(&self, sample: &LandSample) -> f32 {
+        if sample.depth > self.depth {
+            return 0.;
+        }
+        let on = self.layers.iter().zip(sample.weights).map(|(a, b)| a * b).sum::<f32>();
+        let between = |[a, b]: [f32; 2], t: f32| a + (b - a) * t;
+        let mut share = on * between(self.moisture, sample.moisture) * between(self.shelter, sample.shelter);
+        if let Some(degrees) = self.facing {
+            let normal = sample.surface.normal;
+            let (x, z) = real::sincosf(degrees.to_radians());
+            // A level patch has no aspect. On a slope, fade out the side that faces away.
+            let along = normal.x * x - normal.z * z;
+            share *= 1. - step(0., 0.5, -f64::from(along)) as f32;
+        }
+        share.clamp(0., 1.)
+    }
+}
 
 /// Which places are good enough.
 #[derive(Clone, Debug, PartialEq, Reflect)]
@@ -14,7 +66,7 @@ pub struct Limits {
     pub slope: [f32; 2],
     /// Only between these heights above the terrain, such as above the water of a lake.
     pub height: Option<[f32; 2]>,
-    /// How many metres it keeps away from painted paths and shores.
+    /// How many metres it keeps away from painted paths. Also avoids shores without a habitat.
     #[reflect(min = 0)]
     pub paths: f32,
     /// 0 is evenly everywhere, 1 is only in groups with nothing between them.
@@ -23,11 +75,14 @@ pub struct Limits {
     /// From one group to the next, in metres.
     #[reflect(min = 0.5)]
     pub clump_width: f32,
+    /// Take density from the material weights, moisture and shelter of the ground.
+    #[reflect(added)]
+    pub habitat: Option<Habitat>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { slope: [0., 38.], height: None, paths: 1., clumps: 0., clump_width: 30. }
+        Self { slope: [0., 38.], height: None, paths: 1., clumps: 0., clump_width: 30., habitat: None }
     }
 }
 
@@ -82,7 +137,7 @@ pub struct Scatter {
     #[reflect(min = 0, max = 1)]
     pub cover: f32,
     pub cover_color: Color,
-    /// Stops bodies, and walkers go around it. Without it trees, rocks and models do and bushes do not.
+    /// Stops bodies, and walkers go around it. Without it trees, rocks and models do and ground cover does not.
     pub solid: Option<bool>,
     /// How much it moves in the [`Wind`](crate::Wind). Without it plants do, and rocks and models do not.
     #[reflect(min = 0)]
@@ -93,6 +148,15 @@ pub struct Scatter {
     /// Flat triangles with one shade each.
     pub faceted: bool,
     pub shadow: bool,
+    /// Fraction of light that passes through leaves. Without it, 0.35 for plants and 0 for models and rocks.
+    #[reflect(added, min = 0, max = 1)]
+    pub through: Option<f32>,
+    /// How much neighbours share an age and therefore a size. Groups follow `limits.clump_width`.
+    #[reflect(added, min = 0, max = 1)]
+    pub ages: f32,
+    /// Check the support around a prop before spacing it, then apply `sink`.
+    #[reflect(added)]
+    pub support: Option<Footprint>,
 }
 
 impl Default for Scatter {
@@ -121,6 +185,9 @@ impl Default for Scatter {
             distance: 0.,
             faceted: false,
             shadow: true,
+            through: None,
+            ages: 0.,
+            support: None,
         }
     }
 }
@@ -133,6 +200,33 @@ impl Scatter {
     pub fn kinds(&self) -> u32 {
         let own = if self.models.is_empty() { crate::plants::FORMS as usize } else { self.models.len() };
         (if self.prefabs.is_empty() { own } else { self.prefabs.len() }) as u32
+    }
+}
+
+/// Fine shading and bending for grass seen close up. All amounts run from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(default)]
+pub struct Blade {
+    /// Fraction of light that comes through the thin part of a blade.
+    #[reflect(min = 0, max = 1)]
+    pub through: f32,
+    /// How much of the skylight the neighbouring blades hide at the root.
+    #[reflect(min = 0, max = 1)]
+    pub root_shade: f32,
+    /// Strength of the broad highlight along a blade.
+    #[reflect(min = 0, max = 1)]
+    pub shine: f32,
+    /// Resistance to the wind. 1 holds still, even in a gust.
+    #[reflect(min = 0, max = 1)]
+    pub stiffness: f32,
+    /// Draw nearby roots together in small tufts. 0 leaves each blade on its own.
+    #[reflect(added, min = 0, max = 1)]
+    pub tufts: f32,
+}
+
+impl Default for Blade {
+    fn default() -> Self {
+        Self { through: 0.22, root_shade: 0.65, shine: 0.18, stiffness: 0.25, tufts: 0. }
     }
 }
 
@@ -171,6 +265,9 @@ pub struct Grass {
     /// Where it has vanished, in metres from the eye.
     #[reflect(min = 1)]
     pub distance: f32,
+    /// Blade lighting, gusts in world space and gradual thinning at a distance.
+    #[reflect(added)]
+    pub blade: Option<Blade>,
 }
 
 impl Default for Grass {
@@ -190,6 +287,7 @@ impl Default for Grass {
             limits: Limits { slope: [0., 34.], paths: 0.1, clumps: 0.15, ..Limits::default() },
             seed: 0,
             distance: 90.,
+            blade: None,
         }
     }
 }
@@ -237,6 +335,24 @@ impl Default for Wind {
     }
 }
 
+impl Wind {
+    /// Unit direction in the world, even when there is no wind.
+    pub fn direction(&self) -> Vec3 {
+        let (east, north) = real::sincosf(self.toward.to_radians());
+        Vec3::new(east, 0., -north)
+    }
+
+    /// Multiply `strength` by this for the broad gust at a place and time. As in `blown` in the
+    /// land shader, before the small flutter of each leaf.
+    pub fn gust(&self, at: Vec3, seconds: f64) -> f32 {
+        let along = self.direction();
+        let place = at.dot(along) - seconds * (2. + 6. * f64::from(self.strength));
+        let side = at.dot(Vec3::new(-along.z, 0., along.x));
+        let wave = 0.5 + 0.5 * real::sin(place * 0.21 + 1.7 * real::sin(side * 0.11 + seconds * 0.13));
+        mix(0.65, wave * wave * 1.5 + 0.12, self.gusts.into()) as f32
+    }
+}
+
 /// A place that a rule reaches: a clearing, or where a scatter grows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Zone {
@@ -270,6 +386,11 @@ impl Zone {
 #[derive(Clone, Copy, Debug)]
 pub enum Floor<'a> {
     Land(&'a Field),
+    /// A field with the transform and material weights of its terrain.
+    Terrain {
+        ground: &'a Ground,
+        look: &'a TerrainLook,
+    },
     /// Level, this many metres along x and z.
     Level(Vec2),
 }
@@ -278,12 +399,14 @@ impl Floor<'_> {
     pub fn size(&self) -> Vec2 {
         match self {
             Self::Land(field) => field.size,
+            Self::Terrain { ground, .. } => ground.field.size,
             Self::Level(size) => *size,
         }
     }
     pub fn spot(&self, x: f64, z: f64) -> Option<Spot> {
         match self {
             Self::Land(field) => field.spot(x, z),
+            Self::Terrain { ground, .. } => ground.field.surface(x, z),
             Self::Level(size) => (x.abs() * 2. <= size.x.into() && z.abs() * 2. <= size.y.into()).then_some(Spot {
                 height: 0.,
                 normal: Vec3::UP,
@@ -306,6 +429,34 @@ pub struct Rules<'a> {
 impl Rules<'_> {
     /// From 0, nothing grows here, to 1.
     pub fn good(&self, x: f64, z: f64) -> (f64, Option<Spot>) {
+        let (share, spot, _) = self.growth(x, z);
+        (share, spot)
+    }
+
+    /// Suitability, the spot on which a plant stands and the water available to it.
+    fn growth(&self, x: f64, z: f64) -> (f64, Option<Spot>, f32) {
+        let (good, spot) = self.allowed(x, z);
+        let (Some(habitat), Some(spot)) = (self.limits.habitat, spot) else { return (good, spot, 0.) };
+        let sample = match self.floor {
+            Floor::Terrain { ground, look } => {
+                let surface = ground.standing(x as f32, z as f32, spot);
+                let shelter = if habitat.shelter[0] == habitat.shelter[1] {
+                    0.
+                } else {
+                    ground.field.shelter(x, z).unwrap_or(0.)
+                };
+                look.sample(surface, shelter)
+            }
+            _ => {
+                let at = Vec3::new(x as f32, spot.height, z as f32);
+                let surface = Standing { entity: Entity::from_bits(0), at, normal: spot.normal, paint: spot.paint };
+                TerrainLook::default().sample(surface, 0.)
+            }
+        };
+        (good * f64::from(habitat.density(&sample)), Some(spot), sample.moisture)
+    }
+
+    fn allowed(&self, x: f64, z: f64) -> (f64, Option<Spot>) {
         let Some(spot) = self.floor.spot(x, z) else { return (0., None) };
         let ragged = |soft: f64| if soft > 0. { soft * layers(9011, [x / 2.5, z / 2.5], 2, 0.5) } else { 0. };
         if let Some(zone) = &self.zone
@@ -327,20 +478,20 @@ impl Rules<'_> {
             return (0., None);
         }
         let mut good = 1.;
-        if let Floor::Land(field) = self.floor {
-            let trodden = |x: f64, z: f64| field.spot(x, z).map_or(0., |spot| spot.paint[0].max(spot.paint[1]));
-            let mut most = spot.paint[0].max(spot.paint[1]);
+        if limits.paths > 0. && !matches!(self.floor, Floor::Level(_)) {
+            // A habitat can favour a shore while keeping away from a path.
+            let worn =
+                |spot: Spot| if limits.habitat.is_some() { spot.paint[0] } else { spot.paint[0].max(spot.paint[1]) };
+            let mut most = worn(spot);
             let away = f64::from(limits.paths);
             if away > 0.3 {
                 const AROUND: [[f64; 2]; 8] =
                     [[1., 0.], [0.7, 0.7], [0., 1.], [-0.7, 0.7], [-1., 0.], [-0.7, -0.7], [0., -1.], [0.7, -0.7]];
                 for [a, b] in AROUND {
-                    most = most.max(trodden(x + a * away, z + b * away));
+                    most = most.max(self.floor.spot(x + a * away, z + b * away).map_or(0., worn));
                 }
             }
-            if limits.paths > 0. {
-                good *= 1. - step(0.25, 0.6, most.into());
-            }
+            good *= 1. - step(0.25, 0.6, most.into());
         }
         if limits.clumps > 0. {
             let wide = f64::from(limits.clump_width);
@@ -406,12 +557,37 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
             corner[1] + (f64::from(j) + unit(seed, i, j, 2)) * side,
         ]
     };
+    let size_at = |i, j, x: f64, z: f64| {
+        let mut age = unit(seed, i, j, 11) * unit(seed, i, j, 14).max(0.35);
+        if scatter.ages > 0. {
+            let wide = f64::from(rules.limits.clump_width.max(0.5));
+            let group = layers(seed.wrapping_add(521), [x / wide, z / wide], 2, 0.5);
+            age = mix(age, step(-0.45, 0.45, group), scatter.ages.into());
+        }
+        mix(scatter.size[0].into(), scatter.size[1].into(), age) as f32
+    };
+    let up = |normal: Vec3| {
+        if scatter.lean > 0. && normal.y < 0.9999 {
+            (Vec3::UP * (1. - f64::from(scatter.lean)) + normal * f64::from(scatter.lean)).normalized()
+        } else {
+            Vec3::UP
+        }
+    };
     let lines: Vec<i32> = lines.collect();
     let good: Vec<Vec<Option<Spot>>> = jobs::map(&lines, |j| {
         let one = |i: i32| {
             let [x, z] = at(i, *j);
             let (good, spot) = rules.good(x, z);
-            spot.filter(|_| good > unit(seed, i, *j, 3))
+            let mut spot = spot.filter(|_| good > unit(seed, i, *j, 3))?;
+            // An unsupported candidate must not crowd out a neighbour that has good footing.
+            if let Some(foot) = scatter.support {
+                let size = size_at(i, *j, x, z);
+                spot.height = foot.base(spot.height, up(spot.normal), size, |dx, dz| {
+                    let (share, spot) = rules.good(x + dx, z + dz);
+                    spot.filter(|_| share > 0.).map(|spot| spot.height)
+                })?;
+            }
+            Some(spot)
         };
         across.clone().map(one).collect()
     });
@@ -427,12 +603,12 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
         for i in across.clone() {
             let Some(spot) = found(i, *j) else { continue };
             let [x, z] = at(i, *j);
-            let rank = (hash(seed + 4, i, *j), i, *j);
+            let rank = (hash(seed.wrapping_add(4), i, *j), i, *j);
             // Of two that are too close the one with the higher number stays.
             let crowded = (-reach..=reach).any(|dj| {
                 (-reach..=reach).any(|di| {
                     let (a, b) = (i + di, *j + dj);
-                    (di, dj) != (0, 0) && found(a, b).is_some() && (hash(seed + 4, a, b), a, b) > rank && {
+                    (di, dj) != (0, 0) && found(a, b).is_some() && (hash(seed.wrapping_add(4), a, b), a, b) > rank && {
                         let [u, v] = at(a, b);
                         (u - x) * (u - x) + (v - z) * (v - z) < spacing * spacing
                     }
@@ -444,16 +620,14 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
             let chance = |which: u32| unit(seed, i, *j, 10 + which);
             let turn = Quat::from_axis_angle(Vec3::UP, chance(0) * f64::from(scatter.turn).to_radians());
             let lean = if scatter.lean > 0. && spot.normal.y < 0.9999 {
-                let up =
-                    (Vec3::UP * (1. - f64::from(scatter.lean)) + spot.normal * f64::from(scatter.lean)).normalized();
-                Quat::from_vectors(Vec3::UP, up)
+                Quat::from_vectors(Vec3::UP, up(spot.normal))
             } else {
                 Quat::IDENTITY
             };
             line.push(Thing {
                 at: Vec3::new(x as f32, spot.height - scatter.sink, z as f32),
                 rotation: (lean * turn).normalized(),
-                size: mix(scatter.size[0].into(), scatter.size[1].into(), chance(1) * chance(4).max(0.35)) as f32,
+                size: size_at(i, *j, x, z),
                 kind: (chance(2) * f64::from(kinds)) as u32 % kinds,
                 chance: [chance(3) as f32, chance(5) as f32],
             });
@@ -463,19 +637,33 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
     made.into_iter().flatten().collect()
 }
 
-/// How much grass each square metre has, for a picture: bytes in rows from north to south, and the number of columns.
-pub fn cover(rules: &Rules) -> (u32, Vec<u8>) {
+/// How much grass there is, in rows from north to south.
+pub fn cover(rules: &Rules) -> Cover {
     let size = rules.floor.size();
-    let count = |side: f32| (side.ceil() as u32).clamp(1, 1024);
+    let habitat = rules.limits.habitat.is_some();
+    let bank = habitat && matches!(rules.floor, Floor::Terrain { look, .. } if look.bank.is_some());
+    let rate = if habitat { 4. } else { 1. };
+    let count = |side: f32| ((side * rate).ceil() as u32).clamp(1, 1024);
     let (columns, rows) = (count(size.x), count(size.y));
     let lines: Vec<u32> = (0..rows).collect();
     let made = jobs::map(&lines, |j| {
         let z = ((f64::from(*j) + 0.5) / f64::from(rows) - 0.5) * f64::from(size.y);
-        let one = |i: u32| {
+        let mut bytes = Vec::with_capacity(columns as usize);
+        let mut moisture = Vec::with_capacity(if bank { columns as usize } else { 0 });
+        for i in 0..columns {
             let x = ((f64::from(i) + 0.5) / f64::from(columns) - 0.5) * f64::from(size.x);
-            (rules.good(x, z).0 * 255.).round() as u8
-        };
-        (0..columns).map(one).collect::<Vec<_>>()
+            let (share, _, wet) = rules.growth(x, z);
+            bytes.push((share * 255.).round() as u8);
+            if bank {
+                moisture.push((wet * 255.).round() as u8);
+            }
+        }
+        (bytes, moisture)
     });
-    (columns, made.into_iter().flatten().collect())
+    let mut cover = Cover { columns, ..Cover::default() };
+    for (bytes, moisture) in made {
+        cover.bytes.extend(bytes);
+        cover.moisture.extend(moisture);
+    }
+    cover
 }

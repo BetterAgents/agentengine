@@ -1,0 +1,7 @@
+texture = "textures/woodland/pinnae.webp"
+normal = "textures/woodland/fold.jpg"
+cut = 0.32
+color = "#d7e593"
+through = 0.31
+normal_strength = 0.52
+roughness = 0.79

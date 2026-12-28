@@ -232,7 +232,7 @@ impl World {
     pub(super) fn reached(&self, node: &Node) -> bool {
         self.lit.iter().any(|&i| {
             let l = &self.lamps[i];
-            l.mask & node.layers != 0 && l.bounds.touches(&node.bounds)
+            l.mask & node.lamp_mask != 0 && l.bounds.touches(&node.bounds)
         })
     }
     /// The draw calls of each job.

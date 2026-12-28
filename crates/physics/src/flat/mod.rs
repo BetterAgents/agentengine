@@ -39,4 +39,5 @@ use parts::{
 pub use physics::Physics;
 pub use posts::Post;
 pub use scenery::{Block, Scenery, block, moving, scenery};
+pub use shape::ModelShapes;
 pub use stride::{Stride, Walking};

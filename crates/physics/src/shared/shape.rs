@@ -1,8 +1,89 @@
 //! Shapes of Rapier from those of the components, with the scale of the entity.
 use super::dim::*;
 use super::{Piece, Shape};
-use crate::common::{LARGEST, Models, Refusal, positive, refuse};
+use crate::common::{LARGEST, Model, Models, Refusal, positive, refuse};
 use rapier::parry::shape::TriMeshFlags;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Already built collision shapes. Give several simulations the same store with
+/// [`Physics::use_shapes`](super::Physics::use_shapes) to reuse the acceleration structures of
+/// scenery on a restart. Holds only immutable shapes, never a body, contact or entity.
+#[derive(Clone, Default)]
+pub struct ModelShapes(Arc<Mutex<Store>>);
+
+type Key = (u64, [u32; Vector::ZERO.to_array().len()], bool);
+
+#[derive(Default)]
+struct Store {
+    shapes: BTreeMap<Key, (Model<Point>, SharedShape)>,
+    used: usize,
+}
+
+// Count points and faces, including an allowance for the overhead of many little meshes.
+// Keep a lid on editing sessions, where even a small change can produce entirely new geometry.
+const CAPACITY: usize = 512 * 1024;
+
+fn cost(model: &Model<Point>) -> usize {
+    128 + model.points.len() + model.triangles.len()
+}
+
+impl ModelShapes {
+    pub(super) fn make(&self, shape: &Shape, scale: Vector, models: &Models<Point>) -> Result<SharedShape, Refusal> {
+        let Shape::Model { name, hull } = shape else { return build(shape, scale, models) };
+        let Some(model) = models.get(name) else { return build(shape, scale, models) };
+        let key = (model.hash, scale.to_array().map(f32::to_bits), *hull);
+        let table = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            // A hash only finds a candidate. Even a colliding model in a save has to be identical.
+            let store = table();
+            if let Some((known, made)) = store.shapes.get(&key)
+                && known.triangles == model.triangles
+                && known.points.len() == model.points.len()
+                && known
+                    .points
+                    .iter()
+                    .zip(&model.points)
+                    .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits))
+            {
+                return Ok(made.clone());
+            }
+        }
+        // Several worlds can start together. Never hold the lock while building the mesh.
+        let made = build(shape, scale, models)?;
+        let space = cost(model);
+        if space <= CAPACITY {
+            let mut store = table();
+            if store.used + space > CAPACITY {
+                store.shapes.clear();
+                store.used = 0;
+            }
+            if let Some((old, _)) = store.shapes.insert(key, (model.clone(), made.clone())) {
+                store.used -= cost(&old);
+            }
+            store.used += space;
+        }
+        Ok(made)
+    }
+}
+
+#[test]
+fn shapes_reuse_an_exact_match_even_under_a_different_name() {
+    let shapes = ModelShapes::default();
+    let build = |name: &str, up: f64, scale: Vector, triangle: [u32; 3]| {
+        let points = vec![Point::ZERO, Point::RIGHT, Point::UP * up];
+        // Force a collision even on different triangles and points.
+        let model = Model { points, triangles: vec![triangle], hash: 7 };
+        let shape = Shape::Model { name: name.into(), hull: false };
+        shapes.make(&shape, scale, &Models::from([(name.to_owned(), model)]))
+    };
+    let first = build("stone", 1., Vector::ONE, [0, 1, 2]).unwrap();
+    let same = |other: SharedShape| Arc::ptr_eq(&first.0, &other.0);
+    assert!(same(build("another", 1., Vector::ONE, [0, 1, 2]).unwrap()));
+    assert!(!same(build("stone", 1., -Vector::ONE, [0, 1, 2]).unwrap()));
+    assert!(build("stone", 1., Vector::ONE, [0, 1, 3]).is_err());
+    assert!(!same(build("stone", 2., Vector::ONE, [0, 1, 2]).unwrap()));
+}
 
 /// A pose under a scale, and the scale that is left for what is there.
 pub fn scaled(scale: Vector, pose: &Pose) -> (Pose, Vector) {

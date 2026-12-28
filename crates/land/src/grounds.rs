@@ -1,4 +1,5 @@
 //! The land of a world: which terrains there are, how high they are somewhere, and what grows on them.
+use crate::TerrainLook;
 use crate::field::{Field, Placed, Spot, problem};
 use crate::plants::Block;
 use crate::scatter::{
@@ -30,7 +31,16 @@ pub struct Ground {
     /// Another number is another land.
     pub hash: u64,
     pub solid: bool,
-    back: Transform3D,
+    pub(crate) back: Transform3D,
+}
+
+impl Ground {
+    /// Convert a local spot to the world, keeping the identity of its terrain.
+    pub(crate) fn standing(&self, x: f32, z: f32, spot: Spot) -> Standing {
+        let at = self.place * Vec3::new(x, spot.height, z);
+        let normal = (self.back.basis.transposed() * spot.normal).normalized();
+        Standing { entity: self.entity, at, normal, paint: spot.paint }
+    }
 }
 
 /// The ground at some place of the world.
@@ -84,17 +94,21 @@ impl Grounds {
 pub struct Grown<T> {
     /// Of the ground that it stands on.
     pub place: Transform3D,
+    /// Distinguishes tiles that share identical height data.
+    pub terrain: Option<Entity>,
     pub ground: Option<Arc<Field>>,
     pub size: Vec2,
     pub hash: u64,
     pub what: Arc<T>,
 }
 
-/// Bytes in rows from north to south, one for about each square metre.
+/// Density in rows from north to south. A habitat uses up to four samples per metre along each axis.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cover {
     pub columns: u32,
     pub bytes: Vec<u8>,
+    /// A second byte per sample when the habitat has a bank, empty otherwise. 255 is fully wet.
+    pub moisture: Vec<u8>,
 }
 
 /// Each with what it was made from, when somebody has last used it, and the land once it is there.
@@ -207,22 +221,22 @@ impl Store {
     }
 
     /// What this entity stands on: its own terrain or top, that of who carries it, or the terrain below it.
-    fn floor(
+    fn floor<'a>(
         &self,
         world: &World,
         entity: Entity,
-        grounds: &Grounds,
+        grounds: &'a Grounds,
         around: &dyn Around,
         reaches: Option<Vec2>,
-    ) -> Option<(Transform3D, Option<Arc<Field>>, Vec2, u64)> {
-        let of = |ground: &Ground| (ground.place, Some(ground.field.clone()), ground.field.size, ground.hash);
+    ) -> Option<(Transform3D, Option<&'a Ground>, Vec2)> {
+        let of = |ground: &'a Ground| (ground.place, Some(ground), ground.field.size);
         let mut next = Some(entity);
         while let Some(one) = next {
             if let Some(ground) = grounds.of(one) {
                 return Some(of(ground));
             }
             if let Some((size, high)) = around.top(world, one) {
-                return Some((world.global(one).translated_local(Vec3::UP * f64::from(high)), None, size, 0));
+                return Some((world.global(one).translated_local(Vec3::UP * f64::from(high)), None, size));
             }
             next = world.parent(one);
         }
@@ -230,7 +244,7 @@ impl Store {
         if let Some(standing) = grounds.at(own.origin) {
             return grounds.of(standing.entity).map(of);
         }
-        reaches.map(|size| (own, None, size, 0))
+        reaches.map(|size| (own, None, size))
     }
 
     fn zone(world: &World, entity: Entity, place: Transform3D, radius: f64, size: Option<Vec2>, soft: f64) -> Zone {
@@ -262,7 +276,7 @@ impl Store {
         make: impl FnOnce(&Rules, u64) -> Arc<T>,
     ) -> Option<Grown<T>> {
         let reaches = area.or(radius.map(|radius| Vec2::splat(radius * 2.)));
-        let (place, ground, size, land) = self.floor(world, entity, grounds, around, reaches)?;
+        let (place, ground, size) = self.floor(world, entity, grounds, around, reaches)?;
         if !place.is_finite() || place.basis.determinant().abs() < 1e-9 {
             return None;
         }
@@ -276,16 +290,40 @@ impl Store {
             .filter(|(_, one)| one.of.is_empty() || one.of.iter().any(|of| of == name))
             .map(|(there, one)| Self::zone(world, there, place, one.radius.into(), one.size, one.soft.into()))
             .collect();
-        let mut words = vec![land, u64::from(size.x.to_bits()), size.y.to_bits().into()];
+        let mut words = vec![ground.map_or(0, |g| g.hash), u64::from(size.x.to_bits()), size.y.to_bits().into()];
         for zone in zone.iter().chain(&clearings) {
             let half = zone.half.unwrap_or([-1.; 2]);
             let numbers = zone.to.iter().flatten().chain(&half).chain([&zone.radius, &zone.soft]);
             words.extend(numbers.map(|v| v.to_bits()));
         }
+        let fallback;
+        let floor = match ground {
+            Some(ground) if limits.habitat.is_some() => {
+                let look = match world.get::<TerrainLook>(ground.entity) {
+                    Some(look) => look,
+                    None => {
+                        fallback = TerrainLook::default();
+                        &fallback
+                    }
+                };
+                // The bank lives in the world. A change to a picture or a colour never replants it.
+                let mut hash = StateHash::new();
+                place.hash_state(&mut hash);
+                look.bank.hash_state(&mut hash);
+                look.steep.hash_state(&mut hash);
+                look.peaks_from.hash_state(&mut hash);
+                look.shore_to.hash_state(&mut hash);
+                words.push(hash.finish());
+                Floor::Terrain { ground, look }
+            }
+            Some(ground) => Floor::Land(&ground.field),
+            None => Floor::Level(size),
+        };
         let hash = part_of(item, &words);
-        let floor = ground.as_deref().map_or(Floor::Level(size), Floor::Land);
         let what = make(&Rules { floor, limits, seed, zone, clearings: &clearings }, hash);
-        Some(Grown { place, ground, size, hash, what })
+        let terrain = ground.map(|g| g.entity);
+        let ground = ground.map(|g| g.field.clone());
+        Some(Grown { place, terrain, ground, size, hash, what })
     }
 
     /// The things of a scatter. `None` if there is no ground for it.
@@ -315,10 +353,7 @@ impl Store {
         // Its colors do not move it.
         let part = Where { limits: grass.limits.clone(), seed: grass.seed };
         self.grow(world, entity, grounds, around, &part, own, |rules, hash| {
-            self.covers.get(self.now.load(Relaxed), hash, || {
-                let (columns, bytes) = cover(rules);
-                Cover { columns, bytes }
-            })
+            self.covers.get(self.now.load(Relaxed), hash, || cover(rules))
         })
     }
 

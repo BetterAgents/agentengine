@@ -1,0 +1,9 @@
+# One serrated leaf, stem at the bottom of a 14 cm square.
+# Roughness 0.35 to 0.67 over the middle 98% of the map. roughness = 0.3 halves it.
+texture = "textures/natural/leaf/color.webp"
+normal = "textures/natural/leaf/normal.jpg"
+orm = "textures/natural/leaf/orm.webp"
+tile = 0.14  # metres
+normal_strength = 0.67
+cut = 0.5
+through = 0.38  # Sun through the back of the leaf.

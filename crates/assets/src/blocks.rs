@@ -34,24 +34,43 @@ pub(crate) fn encode(format: Format, width: u32, height: u32, rgba: &[u8]) -> Ve
 
 /// One level as RGBA8, for whatever cannot read blocks. The blue of bumps is made again from the other two.
 pub fn decode(format: Format, width: u32, height: u32, bytes: &[u8]) -> Vec<u8> {
+    if format == Format::Rgba8 {
+        return bytes.to_vec();
+    }
+    let mut out = vec![0; width as usize * height as usize * 4];
+    visit(format, width, height, bytes, |i, texel| out[i..i + 4].copy_from_slice(&texel));
+    out
+}
+
+/// Sum of squared changes in the channels kept by the blocks. Check a large image
+/// while it is still on hand, without making another full-size copy.
+pub(crate) fn loss(format: Format, width: u32, height: u32, bytes: &[u8], rgba: &[u8], kept: usize) -> u64 {
+    let mut sum = 0;
+    visit(format, width, height, bytes, |i, texel| {
+        for c in 0..kept {
+            sum += u64::from(rgba[i + c].abs_diff(texel[c])).pow(2);
+        }
+    });
+    sum
+}
+
+fn visit(format: Format, width: u32, height: u32, bytes: &[u8], mut see: impl FnMut(usize, Texel)) {
     let one: fn(&[u8; 16]) -> [Texel; 16] = match format {
-        Format::Rgba8 => return bytes.to_vec(),
+        Format::Rgba8 => unreachable!("only blocks"),
         Format::Bc3 => old_texels,
         Format::Bc5 => bump_texels,
         Format::Bc7 => color_texels,
     };
     let (width, height) = (width as usize, height as usize);
-    let mut out = vec![0; width * height * 4];
     for (at, block) in bytes.as_chunks::<16>().0.iter().enumerate() {
         let (left, top) = (at % width.div_ceil(4) * 4, at / width.div_ceil(4) * 4);
-        for (i, texel) in one(block).iter().enumerate() {
+        for (i, texel) in one(block).into_iter().enumerate() {
             let (x, y) = (left + i % 4, top + i / 4);
             if x < width && y < height {
-                out[(y * width + x) * 4..][..4].copy_from_slice(texel);
+                see((y * width + x) * 4, texel);
             }
         }
     }
-    out
 }
 
 /// An end of the line as it is stored: seven bits for each channel and one that all four share.
@@ -308,7 +327,9 @@ mod tests {
         let back = decode(format, width, height, &bytes);
         let far =
             |(i, (a, b)): (usize, (&u8, &u8))| if i % 4 < channels { f64::from(a.abs_diff(*b)).powi(2) } else { 0. };
-        rgba.iter().zip(&back).enumerate().map(far).sum::<f64>() / f64::from(width * height) / channels as f64
+        let sum = rgba.iter().zip(&back).enumerate().map(far).sum::<f64>();
+        assert_eq!(loss(format, width, height, &bytes, rgba, channels), sum as u64);
+        sum / f64::from(width * height) / channels as f64
     }
 
     #[test]

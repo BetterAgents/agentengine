@@ -48,11 +48,43 @@ more than the first line, on an Apple M5 Pro.
 - `smooth.wgsl` works on the finished picture. It finds the steps in it, follows each to both of its ends, and mixes the
   neighbours by the part of the pixel that a straight line would cut off. All other pixels keep every bit. The interface
   is drawn later and flat games do not come here, so text and pixels stay sharp.
-- `Best` with four samples cuts the holes of `model.wgsl` out for each of them (`fs_held`), and leaves alone the steps
-  that the samples have smoothed already. A shader of your own with `shadow=own` and holes gets the same from an entry
-  point `fs_held` that returns a `sample_mask`.
+- `Best` with four samples cuts the holes of a model and of a scene material (`cut`) out for each sample, even in
+  the wind. It leaves alone the steps that the samples have smoothed already. Near the camera each sample tests
+  the alpha against the cut. Far away a pixel covers many leaves and holes, and the mean alpha of the smaller
+  images decides how many samples to keep. For this use a mask with solid leaves, clear gaps and mipmaps.
+  The shadow keeps its own single sample. This adds three alpha reads per pixel of a scene cutout. Other
+  materials and smoothing settings keep their cost.
+- To spend less on foliage, compare `view.environment.fast_cutouts = true` with the same camera
+  moving slowly in both directions. Games set `sky.fast_cutouts`. The four reads of alpha share
+  one mip level from the geometric mean of the screen derivatives in texels. The smaller derivative
+  counts for at least a quarter of the larger. Colour and surface maps keep anisotropic filtering.
+  The lower cost can come with thinner leaves at a grazing angle. Leave it off when quality wins.
+- A shader of your own with `shadow=own` can keep just `fs` or also provide `fs_held` returning a
+  `@builtin(sample_mask)` alongside its color. Only `Best` with four samples chooses that entry point. The
+  scene material uses [cut.wgsl](../gpu/shaders/include/cut.wgsl) for both fixed and swaying surfaces.
+  `cargo test -p agentengine-game --lib motion::pan:: -- --nocapture` compares a slow pan with a larger picture,
+  checking the area of the cutouts, crawling and the contrast between neighbours.
 
-What was tried and left out, by the same measure:
+## A smaller scene on a large display
+
+A game can use `sky.render_height = 1080` to draw a 1920 by 1080 world for a 3840 by 2160
+window. It is an upper bound. Zero leaves the display size alone. Set the player preference to
+override it. See [Player](../../docs/Player.md).
+
+A game with a positive ceiling or an explicit render height preference prepares the enlargement
+pipeline with its first 3D view. If a game offers the choice but starts at native size, return
+`render_height: Some(0)` in `Game::preferences` from the start. Games that leave both settings
+unset avoid the extra pipeline. A smaller main scene keeps the original projection. After tone mapping and smoothing, a cubic filter reads a four
+by four neighbourhood. Clamping to the four central colours prevents an overshoot at dark branches
+against a bright sky. Text, menus and sprites then draw at display size. An offscreen crop or
+`shot --fine 16` bypasses this path. A normal full shot shows what players see.
+
+A renderer used on its own calls `prepare_enlargement` before `finish_loading`. Record the scene
+and call `enlarge` on a different, single-sample Rgba8Unorm attachment. No earlier frame is read.
+The lower resolution can lose thin features. Measure the whole pass and inspect a slow pan before
+choosing a ceiling.
+
+## Earlier smoothing experiments
 
 - **Wider highlights where the normal turns within a pixel** made metal white and doubled the error (24 instead of 11 on
   a rough plate). Smoothing the finished picture calms glints better.

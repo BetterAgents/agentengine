@@ -1,0 +1,15 @@
+extends = "landscape/evening"
+spawned = true
+sky.picture = "skies/landscape-day.jpg"
+sky.sun = [48, -18]
+sky.sun_energy = 2.57
+sky.sun_color = "#fff1da"
+sky.ambient = 1.12
+sky.ambient_color = "#d6e6ff"
+sky.strength = 1.17
+sky.color = "#a1b8c9"
+sky.fog = 303
+sky.contrast = 1.22
+sky.exposure = 0.16
+sky.air.density = 0.0012
+sky.air.scatter = 0.22

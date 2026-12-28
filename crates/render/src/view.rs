@@ -2,6 +2,11 @@ use crate::{Material, Pose, Texture};
 use agentengine_core::{Color, Fault, Result, Vec3};
 use std::sync::{Arc, LazyLock};
 
+pub(crate) const PROBE_SUNS: usize = 16;
+
+mod mirror;
+pub use mirror::Mirror;
+
 /// The shadows of the sun, in two maps or in one.
 #[derive(Clone, Copy, Debug)]
 pub struct Shadows {
@@ -14,10 +19,26 @@ pub struct Shadows {
     pub bias: f64,
     pub normal_bias: f64,
     pub opacity: f32,
+    /// How far a simpler sun caster can differ in texels. Zero uses the camera's detail.
+    pub error: f32,
+    /// Samples per pixel used to find blockers of a wide sun, from 1 to 10. The soft edge
+    /// uses twice as many. Only pixels facing the sun share their results. None preserves
+    /// the original ten samples and the average over all four neighbouring pixels.
+    pub tests: Option<u32>,
 }
 impl Default for Shadows {
     fn default() -> Self {
-        Self { split: 0.1, distance: 100., fade: 0.8, pancake: 20., bias: 0.1, normal_bias: 2., opacity: 1. }
+        Self {
+            split: 0.1,
+            distance: 100.,
+            fade: 0.8,
+            pancake: 20.,
+            bias: 0.1,
+            normal_bias: 2.,
+            opacity: 1.,
+            error: 0.,
+            tests: None,
+        }
     }
 }
 impl Shadows {
@@ -261,6 +282,8 @@ impl ProbeGrid {
 }
 #[derive(Clone, Debug)]
 pub struct Environment {
+    /// An opaque, obliquely clipped reflection. Obtain it with [`View::mirror`].
+    pub mirror: Option<Mirror>,
     pub background: Color,
     pub background_energy: f32,
     pub ambient: Color,
@@ -278,6 +301,14 @@ pub struct Environment {
     pub fog: Option<Fog>,
     pub sun: Option<Directional>,
     pub shadows: Option<Shadows>,
+    /// Cull expensive solid copies individually in the camera and shadow maps. The bounds of
+    /// each mesh with its margin must contain what its vertex shader draws.
+    /// Also draw solid occluders before materials that have their own shadow shader.
+    pub cull_instances: bool,
+    /// Allow cutout shaders to sample subpixel alpha without anisotropy.
+    pub fast_cutouts: bool,
+    /// Maximum texture anisotropy on the two anisotropic samplers, from 1 to 16.
+    pub anisotropy: u16,
     pub fill: Option<Directional>,
     /// A guest of the picture, such as particles, casts shadows that let a part of the light through, see
     /// [`Guest::cast`](crate::Guest::cast). They darken the sun, if it has `shadows`, and every lamp with a shadow. The
@@ -289,6 +320,12 @@ pub struct Environment {
     pub air: Option<Air>,
     /// Light that is thrown from wall to wall. `None` costs nothing.
     pub probes: Option<Arc<Probes>>,
+    /// Keep this view's ordinary ambient light and sky reflections outside its probe grids.
+    pub local_probes: bool,
+    /// Directions towards the sun in world space. With one to sixteen, probes prepare the bounced
+    /// light for these directions together and blend it as the sun and fill move. Empty keeps the
+    /// ordinary bake for each new direction. Direct light and shadows always follow the actual sun.
+    pub probe_suns: Vec<Vec3>,
     /// What the scene is drawn as before the lens makes a picture of it.
     pub range: Range,
     /// Make a blurred picture of only what is as bright as can be, for a `lens` that uses it, as `Grade` does with its
@@ -303,6 +340,7 @@ pub struct Environment {
 impl Default for Environment {
     fn default() -> Self {
         Self {
+            mirror: None,
             background: Color::BLACK,
             background_energy: 1.,
             ambient: Color::WHITE,
@@ -315,11 +353,16 @@ impl Default for Environment {
             fog: None,
             sun: None,
             shadows: None,
+            cull_instances: false,
+            fast_cutouts: false,
+            anisotropy: 4,
             fill: None,
             guest_shadows: false,
             occlusion: None,
             air: None,
             probes: None,
+            local_probes: false,
+            probe_suns: Vec::new(),
             range: Range::Display,
             halo: false,
             bloom: None,
@@ -385,6 +428,9 @@ impl Projection {
         let half = [width * part[0] / size[0], height * part[1] / size[1]];
         let middle: [f64; 2] = std::array::from_fn(|i| (2. * corner[i] + part[i]) / size[i] - 1.);
         let shift = [shift[0] + middle[0] * width, shift[1] - middle[1] * height];
+        Self::off_axis(half, parallel, shift)
+    }
+    fn off_axis(half: [f64; 2], parallel: bool, shift: [f64; 2]) -> Self {
         let mut all = [[0.; 4]; 4];
         (all[0][0], all[1][1]) = (1. / half[0], 1. / half[1]);
         for i in 0..2 {
@@ -471,6 +517,25 @@ impl View {
             || !matches!(self.target, Target::Window | Target::Texture(Texture::Target(_)))
         {
             return Err(Fault::new("Invalid view projection or target"));
+        }
+        if let Some(Shadows { error, .. }) = self.environment.shadows
+            && !(0. ..=2.).contains(&error)
+        {
+            return Err(Fault::new(format!("A shadow error of {error} texels")).fix("Give a number from 0 to 2"));
+        }
+        if let Some(Shadows { tests: Some(tests), .. }) = self.environment.shadows
+            && !(1..=10).contains(&tests)
+        {
+            return Err(Fault::new(format!("A soft sun shadow with {tests} samples")).fix("Give a count from 1 to 10"));
+        }
+        let suns = &self.environment.probe_suns;
+        if suns.len() > PROBE_SUNS || suns.iter().any(|v| !v.is_finite() || *v == Vec3::ZERO) {
+            return Err(Fault::new("invalid direction list for probe_suns")
+                .fix(format!("give at most {PROBE_SUNS} finite, nonzero directions towards the sun")));
+        }
+        if !(1..=16).contains(&self.environment.anisotropy) {
+            return Err(Fault::new(format!("Texture anisotropy of {}", self.environment.anisotropy))
+                .fix("Give a value from 1 to 16. The usual value is 4"));
         }
         if let Range::Scene { exposure, .. } = self.environment.range
             && !(-24. ..=24.).contains(&exposure)

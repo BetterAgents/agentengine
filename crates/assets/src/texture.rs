@@ -136,8 +136,8 @@ impl Texture {
         Ok(self)
     }
 
-    /// The same in blocks.
-    fn compressed(self, compress: Compress) -> Result<Self> {
+    /// Model images use blocks only when large enough and accurate enough.
+    fn compressed(self, compress: Compress, automatic: bool) -> Result<Self> {
         let format = match compress {
             Compress::None => return Ok(self),
             Compress::Sky if self.width != self.height * 2 || self.width < 1024 || !self.height.is_multiple_of(4) => {
@@ -146,33 +146,30 @@ impl Texture {
             Compress::Color | Compress::Sky => Format::Bc7,
             Compress::Normal => Format::Bc5,
         };
-        if !self.width.is_multiple_of(4) || !self.height.is_multiple_of(4) {
+        let texels = self.width as usize * self.height as usize;
+        let fits = self.width.is_multiple_of(4) && self.height.is_multiple_of(4);
+        if automatic && (texels < LARGE || !fits) {
+            return Ok(self);
+        }
+        if !fits {
             let cause = format!("{} x {} texels cannot be compressed in blocks of 4 x 4", self.width, self.height);
             return Err(Fault::new(cause).fix("give it sides that 4 divides, or leave out `compress` in assets.toml"));
         }
-        let level = |level: u32| {
+        let mut data = Vec::with_capacity(level_bytes(format, self.width, self.height, self.levels) + HEADER);
+        for level in 0..self.levels {
             let (width, height) = self.level_size(level);
-            blocks::encode(format, width, height, self.level(0, level))
-        };
-        let data = (0..self.levels).flat_map(level).collect();
-        Self { format, data, ..self }.checked()
-    }
-
-    /// The same in blocks, if it is large, its sides allow it, and it does not suffer: small patches of many flat
-    /// colors do.
-    pub(crate) fn compressed_if_good(self, compress: Compress) -> Result<Self> {
-        let texels = self.width as usize * self.height as usize;
-        let fits = texels >= LARGE && self.width.is_multiple_of(4) && self.height.is_multiple_of(4);
-        if compress == Compress::None || !fits {
-            return Ok(self);
+            let rgba = self.level(0, level);
+            let encoded = blocks::encode(format, width, height, rgba);
+            if level == 0 && automatic {
+                let kept = if compress == Compress::Normal { 2 } else { 4 };
+                let sum = blocks::loss(format, width, height, &encoded, rgba, kept);
+                if sum > WORST * (texels * kept) as u64 {
+                    return Ok(self);
+                }
+            }
+            data.extend(encoded);
         }
-        let blocks = self.clone().compressed(compress)?;
-        let kept = if compress == Compress::Normal { 2 } else { 4 };
-        let shown = blocks.rgba(0, 0);
-        let rows = self.level(0, 0).as_chunks::<4>().0.iter().zip(shown.as_chunks::<4>().0);
-        let off = |(a, b): (&[u8; 4], &[u8; 4])| (0..kept).map(|i| u64::from(a[i].abs_diff(b[i])).pow(2)).sum::<u64>();
-        let sum: u64 = rows.map(off).sum();
-        Ok(if sum <= WORST * (texels * kept) as u64 { blocks } else { self })
+        Self { format, data, ..self }.checked()
     }
 
     /// A level as RGBA8, whatever its format is.
@@ -202,25 +199,64 @@ pub(crate) fn cook(name: &str, bytes: &[u8], settings: &TextureSettings) -> Resu
     if name.ends_with(".dds") {
         return dds::read(bytes);
     }
-    let (width, height, mut data) = pixels(name, bytes, settings)?;
+    let (width, height, data) = pixels(name, bytes, settings)?;
+    prepare(width, height, data, settings)?.compressed(settings.compress, false)
+}
+
+/// A picture inside a model may have more than eight bits per channel. Round it while
+/// converting the decoded image to RGBA, and keep the same size limits as for a file.
+pub(crate) fn embedded(bytes: &[u8], compress: Compress) -> Result<Texture> {
+    let image = decode(bytes)?;
+    let (width, height) = (image.width(), image.height());
+    let settings = TextureSettings { alpha_border: image.color().has_alpha(), ..TextureSettings::default() };
+    prepare(width, height, rgba(image, true), &settings)?.compressed(compress, true)
+}
+
+fn prepare(width: u32, height: u32, mut data: Vec<u8>, settings: &TextureSettings) -> Result<Texture> {
     if settings.alpha_border {
         spread_colour(width, height, &mut data);
     }
     let levels = if settings.mipmaps { add_levels(width, height, &mut data) } else { 1 };
-    let picture = Texture::single(Format::Rgba8, width, height, levels, data)?;
-    picture.compressed(settings.compress)
+    Texture::single(Format::Rgba8, width, height, levels, data)
 }
 
 /// A picture file as it is, for tools that measure it or show it: width, height and RGBA with 8 bits, row by row from the
 /// top.
 pub fn picture(name: &str, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    pixels(name, bytes, &TextureSettings::default())
+    pixels(name, bytes, &TextureSettings { mipmaps: false, ..TextureSettings::default() })
 }
 
 fn pixels(name: &str, bytes: &[u8], settings: &TextureSettings) -> Result<(u32, u32, Vec<u8>)> {
     if name.ends_with(".svg") {
         return svg::draw(bytes, settings.scale);
     }
+    let image = decode(bytes)?;
+    if image.color().bytes_per_pixel() / image.color().channel_count() != 1 {
+        return Err(Fault::new(format!("{:?} has more than 8 bits per channel", image.color()))
+            .fix("save it with 8 bits per channel"));
+    }
+    Ok((image.width(), image.height(), rgba(image, settings.mipmaps)))
+}
+
+// A single cooked image has a short JSON header and its length at the end.
+// Leave room in large allocations so adding those bytes does not copy all the texels.
+const HEADER: usize = 96;
+
+/// Convert a three-channel source directly into the buffer that will hold all the
+/// levels. Keep an existing RGBA buffer and the image library's high bit depth conversion.
+fn rgba(image: image::DynamicImage, mipmaps: bool) -> Vec<u8> {
+    if mipmaps && let image::DynamicImage::ImageRgb8(ref source) = image {
+        let (w, h) = source.dimensions();
+        let mut data = Vec::with_capacity(level_bytes(Format::Rgba8, w, h, levels(w, h)) + HEADER);
+        for &[r, g, b] in source.as_raw().as_chunks::<3>().0 {
+            data.extend_from_slice(&[r, g, b, 255]);
+        }
+        return data;
+    }
+    image.into_rgba8().into_raw()
+}
+
+fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
     let bad = |e: String| Fault::new(e).fix("export the image again");
     let mut reader =
         image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| bad(e.to_string()))?;
@@ -228,13 +264,7 @@ fn pixels(name: &str, bytes: &[u8], settings: &TextureSettings) -> Result<(u32, 
     (limits.max_image_width, limits.max_image_height) = (Some(WIDEST), Some(WIDEST));
     limits.max_alloc = Some(4 * u64::from(WIDEST) * u64::from(WIDEST));
     reader.limits(limits);
-    let image = reader.decode().map_err(|e| bad(e.to_string()))?;
-    if image.color().bytes_per_pixel() / image.color().channel_count() != 1 {
-        return Err(Fault::new(format!("{:?} has more than 8 bits per channel", image.color()))
-            .fix("save it with 8 bits per channel"));
-    }
-    let image = image.into_rgba8();
-    Ok((image.width(), image.height(), image.into_raw()))
+    reader.decode().map_err(|e| bad(e.to_string()))
 }
 
 /// Give each nearly transparent texel the colour of the closest visible one
@@ -245,12 +275,13 @@ fn spread_colour(width: u32, height: u32, data: &mut [u8]) {
     if data.as_chunks::<4>().0.iter().all(|p| p[3] >= VISIBLE) {
         return;
     }
-    let source = data.to_vec();
+    // Only invisible texels change. Their alpha never changes, so they cannot
+    // pass colour on to the next texel and the source stays valid in place.
     let (width, height) = (width as usize, height as usize);
     for y in 0..height {
         for x in 0..width {
             let at = (y * width + x) * 4;
-            if source[at + 3] >= VISIBLE {
+            if data[at + 3] >= VISIBLE {
                 continue;
             }
             let mut best = usize::MAX;
@@ -258,9 +289,9 @@ fn spread_colour(width: u32, height: u32, data: &mut [u8]) {
                 for u in x.saturating_sub(RADIUS)..=(x + RADIUS).min(width - 1) {
                     let distance = x.abs_diff(u).pow(2) + y.abs_diff(v).pow(2);
                     let from = (v * width + u) * 4;
-                    if distance < best && source[from + 3] >= VISIBLE {
+                    if distance < best && data[from + 3] >= VISIBLE {
                         best = distance;
-                        data[at..at + 3].copy_from_slice(&source[from..from + 3]);
+                        data.copy_within(from..from + 3, at);
                     }
                 }
             }
@@ -268,38 +299,53 @@ fn spread_colour(width: u32, height: u32, data: &mut [u8]) {
     }
 }
 
+fn level_bytes(format: Format, width: u32, height: u32, levels: u32) -> usize {
+    (0..levels).map(|i| format.size((width >> i).max(1), (height >> i).max(1))).sum()
+}
+
+fn levels(width: u32, height: u32) -> u32 {
+    1 + width.max(height).max(1).ilog2()
+}
+
 /// Append levels of an RGBA8 picture down to a single texel. Returns how many there are now.
 pub fn add_levels(width: u32, height: u32, data: &mut Vec<u8>) -> u32 {
-    let (mut w, mut h, mut start, mut levels) = (width as usize, height as usize, 0, 1);
-    while w > 1 || h > 1 {
-        let level = halve(w, h, &data[start..]);
-        start = data.len();
-        data.extend(level);
+    let levels = levels(width, height);
+    let size = level_bytes(Format::Rgba8, width, height, levels);
+    if size > data.capacity() {
+        let mut all = Vec::with_capacity(size + HEADER);
+        all.extend_from_slice(data);
+        *data = all;
+    }
+    let (mut w, mut h, mut start) = (width as usize, height as usize, 0);
+    for _ in 1..levels {
+        let next = data.len();
+        data.resize(next + (w / 2).max(1) * (h / 2).max(1) * 4, 0);
+        let (previous, out) = data.split_at_mut(next);
+        halve(w, h, &previous[start..], out);
+        start = next;
         (w, h) = ((w / 2).max(1), (h / 2).max(1));
-        levels += 1;
     }
     levels
 }
 
 /// Average 2 x 2 texels, rounding halves up. The last row or column of an odd
 /// size is left out.
-fn halve(w: usize, h: usize, source: &[u8]) -> Vec<u8> {
+fn halve(w: usize, h: usize, source: &[u8], out: &mut [u8]) {
     let right = if w == 1 { 0 } else { 4 };
     let down = if h == 1 { 0 } else { w * 4 };
-    let mut out = Vec::with_capacity((w / 2).max(1) * (h / 2).max(1) * 4);
     for y in 0..(h / 2).max(1) {
         for x in 0..(w / 2).max(1) {
             let at = y * 2 * w * 4 + x * 8;
-            for c in at..at + 4 {
+            let write = (y * (w / 2).max(1) + x) * 4;
+            for (offset, c) in (at..at + 4).enumerate() {
                 let sum = u16::from(source[c])
                     + u16::from(source[c + right])
                     + u16::from(source[c + down])
                     + u16::from(source[c + right + down]);
-                out.push(((sum + 2) / 4) as u8);
+                out[write + offset] = ((sum + 2) / 4) as u8;
             }
         }
     }
-    out
 }
 
 /// Stack images of one size into the layers of one texture.
@@ -407,6 +453,63 @@ mod tests {
         let mut data: Vec<u8> = (0..width * height).flat_map(|i| [shade, i as u8, (i / width) as u8, 255]).collect();
         let levels = add_levels(width, height, &mut data);
         Texture::single(Format::Rgba8, width, height, levels, data).unwrap()
+    }
+
+    #[test]
+    fn an_rgb_picture_and_its_copy_in_a_model_share_the_same_pixels() {
+        let rgb = image::RgbImage::from_fn(19, 7, |x, y| image::Rgb([x as u8 * 5, y as u8 * 13, (x * y) as u8]));
+        let mut bytes = Cursor::new(Vec::new());
+        rgb.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let file = bytes.get_ref();
+        let (_, _, expected) = picture("sheet.png", file).unwrap();
+        let model = embedded(file, Compress::None).unwrap();
+        let image = cook("sheet.png", file, &TextureSettings::default()).unwrap();
+        assert_eq!(model.level(0, 0), expected);
+        assert_eq!(image.data, model.data);
+        assert_eq!(image.levels, 5);
+        assert_eq!(model.encode().unwrap(), image.encode().unwrap());
+    }
+
+    #[test]
+    fn a_border_does_not_reach_through_a_pixel_it_just_painted() {
+        let mut data = [0; 6 * 4];
+        data[..4].copy_from_slice(&[1, 2, 3, 255]);
+        data[4 * 4 + 3] = 19;
+        spread_colour(6, 1, &mut data);
+        assert_eq!(data[4 * 4..], [1, 2, 3, 19, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn an_embedded_image_can_be_deep_but_still_has_the_same_border_and_levels() {
+        let pair = vec![0u16, 32768, 65535, 65535, 10, 20, 30, 0];
+        let deep = image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(2, 1, pair).unwrap();
+        let mut png = Cursor::new(Vec::new());
+        deep.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        assert!(picture("deep.png", &bytes).unwrap_err().cause.contains("8 bits"));
+        let embedded = embedded(&bytes, Compress::None).unwrap();
+        assert_eq!(embedded.level(0, 0), [0, 128, 255, 255, 0, 128, 255, 0]);
+        assert_eq!(embedded.level(0, 1), [0, 128, 255, 128]);
+    }
+
+    #[test]
+    fn both_kinds_of_image_observe_the_size_limit() {
+        let mut png = Cursor::new(Vec::new());
+        image::GrayImage::new(WIDEST + 1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        let plain = picture("wide.png", &bytes).unwrap_err();
+        assert_eq!(embedded(&bytes, Compress::None).unwrap_err().cause, plain.cause);
+    }
+
+    #[test]
+    fn levels_keep_the_last_column_in_a_narrow_picture() {
+        let strip = flat(1, 17, 50);
+        assert_eq!(strip.levels, 5);
+        assert_eq!(strip.data().len(), 4 * (17 + 8 + 4 + 2 + 1));
+        assert_eq!(strip.level(0, 4), [50, 8, 8, 255]);
+        let tile = flat(12, 4, 50).compressed(Compress::Normal, false).unwrap();
+        assert_eq!(tile.data().len(), 16 * (3 + 2 + 1 + 1));
+        assert_eq!(tile.level(0, 3).len(), 16);
     }
 
     #[test]

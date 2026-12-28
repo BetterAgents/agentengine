@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// How the player wants the game. A page with [`ui.preferences`](crate::Pages::preferences) changes it, and it is kept
 /// in the folder of the player, apart from the state. Where [`Game::preferences`](crate::Game::preferences) says
-/// something too, both are multiplied, and the player chooses the smoothing.
+/// something too, both are multiplied, and the player chooses smoothing and render height.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
 #[reflect(default)]
 pub struct Preferences {
@@ -36,6 +36,9 @@ pub struct Preferences {
     pub shake: f32,
     /// How edges get smooth, which says how much work the graphics card has. `null` leaves it to the `sky` of the scene.
     pub smoothing: Option<Smoothing>,
+    /// Limit only the main 3D picture. None follows the game, zero draws at full resolution.
+    #[reflect(added, max = 16384)]
+    pub render_height: Option<u32>,
     /// Fill the whole screen. F11 changes it too. `null` leaves it to the game, which begins in a window if it says
     /// nothing.
     pub full: Option<bool>,
@@ -51,6 +54,7 @@ impl Default for Preferences {
             rumble: 1.,
             shake: 1.,
             smoothing: None,
+            render_height: None,
             full: None,
         }
     }
@@ -72,6 +76,7 @@ impl Preferences {
             rumble: self.rumble * other.rumble,
             shake: self.shake * other.shake,
             smoothing: other.smoothing.or(self.smoothing),
+            render_height: other.render_height.or(self.render_height),
             full: other.full.or(self.full),
         }
     }

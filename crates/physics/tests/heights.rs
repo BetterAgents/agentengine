@@ -8,6 +8,51 @@ use common::{Scene, at, near};
 
 const SIDE: u32 = 33;
 
+#[test]
+fn a_ray_on_grid_lines_finds_the_same_ground_as_one_inside_a_cell() {
+    let mut scene = Scene::new();
+    // 1/192 is rounded. At x=1 the cell selected in unit space begins at x=1.0000005.
+    scene.physics.add_heights("flat", Vec2::new(24., 32.), 193, &vec![0.; 193 * 257]);
+    let shape = Shape::Model { name: "flat".into(), hull: false };
+    let land = scene.add("land", at(0., 0., 0.), None, shape.into());
+    scene.run(1);
+    let filter = Filter::all();
+    for x in [-1., 1., -0.99999, 1.00001, 0.] {
+        let start = Vec3::new(x, 5., 0.);
+        let hit = scene.physics.ray(start, Vec3::DOWN, 10., &filter).unwrap();
+        assert_eq!((hit.entity, hit.normal), (land, Vec3::UP));
+        near(hit.distance, 5., 1e-5);
+        assert_eq!(scene.physics.ray_all(start, Vec3::DOWN, 10., &filter), [hit]);
+    }
+    assert!(scene.physics.ray(Vec3::new(12.001, 5., 0.), Vec3::DOWN, 10., &filter).is_none());
+}
+
+#[test]
+fn a_turned_grid_corner_respects_filters_reach_and_closer_hits() {
+    let mut scene = Scene::new();
+    let heights = (0..193 * 193).map(|i| (i % 193) as f32 / 16. - 6.).collect();
+    let shape = Shape::Heights { size: Vec2::splat(24.), columns: 193, heights };
+    let place = at(7., 1., 3.).turned(Vec3::UP, 180.).scaled(Vec3::splat(2.));
+    let land = scene.add("land", place, None, Collider::from(shape).on("ground"));
+    let below = scene.add("below", at(5., -3., 1.), None, Collider::cuboid(Vec3::ONE));
+    let above = scene.add("above", at(5., 6., 1.), None, Collider::ball(0.5).sensor());
+    scene.run(1);
+    let start = Vec3::new(5., 10., 1.);
+    let ray = |filter| scene.physics.ray(start, Vec3::DOWN, 20., &filter).unwrap();
+    let ground = ray(Filter::on("ground"));
+    assert_eq!(ground.entity, land);
+    near(ground.point.y, 2., 1e-5);
+    assert!(ground.normal.distance_to(Vec3::new(0.5, 1., 0.).normalized()) < 1e-5);
+    assert_eq!(ray(Filter::all()), ground);
+    assert_eq!(ray(Filter::all().without(land)).entity, below);
+    assert_eq!(ray(Filter::all().sensors()).entity, above);
+    let all = scene.physics.ray_all(start, Vec3::DOWN, 20., &Filter::all().sensors());
+    assert_eq!(all.iter().map(|hit| hit.entity).collect::<Vec<_>>(), [above, land, below]);
+    assert_eq!(scene.physics.ray_all(start, Vec3::DOWN, 20., &Filter::on("ground")), [ground]);
+    assert!(scene.physics.ray_all(start, Vec3::DOWN, 7., &Filter::all()).is_empty());
+    assert!(scene.physics.ray(start, Vec3::DOWN, 7., &Filter::all()).is_none());
+}
+
 /// 64 x 64 metres with a cell of two metres.
 fn hills() -> (Scene, Entity) {
     let mut scene = Scene::new();

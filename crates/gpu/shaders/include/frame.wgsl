@@ -82,8 +82,11 @@ struct Frame {
     tone: u32,
     // Which maps of `smoke.wgsl` this picture has: 1 for the sun, 2 for the spotlight with its own map.
     smoke: u32,
+    // Uses the spare word before bloom. See soft_map in soft.wgsl.
+    shadow_tests: u32,
     // How much of the light leaves its place, see `bloom.wgsl`.
     bloom: vec3f,
+    fast_cutouts: u32,
     air: AirNumbers,
 }
 

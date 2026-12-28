@@ -1,22 +1,30 @@
 #![doc = include_str!("../README.md")]
+mod bank;
 mod decal;
 mod field;
 mod grounds;
 mod looks;
 mod noise;
 mod plants;
+mod road;
 mod scatter;
 mod shape;
+mod support;
 mod terrain;
+pub use bank::{Bank, LandSample, Waterline};
 pub use decal::{Decal, MOST_PLAYED, Mark, NAMES as DECALS, Paints, Played, play, pose, sweep};
 pub use field::{Field, MOST, PIECE, Placed, Spot};
 pub use grounds::{
     Around, Cover, Ground, Grounds, Grown, MOST_PREFABS, OnGround, Planted, Standing, Store, blocks, plant, stand,
 };
-pub use looks::{Grain, Layer, Material, TerrainLook, Theme};
+pub use looks::{Grain, Layer, Material, MeshTint, TerrainLook, Theme};
 pub use plants::{Block, FORMS, Form, Palette, Plant, block, form, wrap};
-pub use scatter::{Clearing, Floor, Grass, Limits, MOST_THINGS, Rules, Scatter, Thing, Wind, Zone, places};
+pub use road::{PathLine, PathPoint, PathStrip, Road};
+pub use scatter::{
+    Blade, Clearing, Floor, Grass, Habitat, Limits, MOST_THINGS, Rules, Scatter, Thing, Wind, Zone, places,
+};
 pub use shape::Picture;
+pub use support::Footprint;
 pub use terrain::{Landform, Paint, Stamp, Terrain};
 
 /// The components of this crate.

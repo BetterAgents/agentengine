@@ -1,0 +1,27 @@
+# Free-standing round arch. Clear opening 3 m wide, axis Z.
+spawned = true
+mesh.model.file = "models/woodland/gate.glb"
+surface = "stone"
+collider.shape.model.name = "models/woodland/gate-solid.glb"
+terrain_look.bank = { level = -8, vertex_paint = true }
+terrain_look.ground = { like = "natural-stone", color = "#bcab92", size = 1.45, normal_strength = 1.04 }
+terrain_look.path = { like = "natural-moss", size = 0.56, normal_strength = 0.61, color = "#82924c" }
+terrain_look.shore = { like = "natural-stone", wet = 0.28, color = "#47463c", size = 0.81, normal_strength = 1.17 }
+terrain_look.cliff = { like = "natural-stone", color = "#e1cea0", size = 1.27, normal_strength = 0.86 }
+terrain_look.steep = [88,90]
+terrain_look.peaks_from = 50
+
+[parts.sun]
+at = [0,4.289,0]
+transform.rotation = [0,0,58]
+mesh.model.file = "models/woodland/bronze.glb"
+material = { like = "natural-bronze", tile = 0.61, color = "#ffbd66", metallic = 0.74, roughness = 0.57 }
+
+[parts.climber]
+mesh.model.file = "models/woodland/vine.glb"
+material = { like = "natural-bark", color = "#726638", tile = 0.48, shadow = false }
+
+[parts.ivy]
+mesh.model.file = "models/woodland/ivy.glb"
+material = { like = "woodland/crown", color = "#b4bf64", through = 0.19 }
+sway = { amount = 0.032, speed = 0.47, toward = 111 }

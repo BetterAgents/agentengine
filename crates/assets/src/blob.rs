@@ -16,8 +16,13 @@ const LEVEL: i32 = 5;
 
 pub(crate) fn pack(header: &impl Serialize, mut data: Vec<u8>) -> Result<Vec<u8>> {
     let header = serde_json::to_vec(header).map_err(|e| Fault::new(e.to_string()))?;
-    data.extend_from_slice(&header);
-    data.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    let length = (header.len() as u32).to_le_bytes();
+    if data.capacity() - data.len() < header.len() + length.len() {
+        data = [data.as_slice(), &header, &length].concat();
+    } else {
+        data.extend_from_slice(&header);
+        data.extend_from_slice(&length);
+    }
     let mut bytes = MAGIC.to_vec();
     bytes.extend(zstd::bulk::compress(&data, LEVEL)?);
     Ok(bytes)

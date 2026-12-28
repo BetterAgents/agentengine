@@ -225,6 +225,8 @@ struct Entry {
     revision: u64,
     id: NodeId,
     node: Node,
+    reflected: bool,
+    lamp_mask: Option<u32>,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
 }
@@ -251,6 +253,16 @@ impl Scene {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Remove every node while keeping the scene and its render targets.
+    /// All node handles expire, as if each root had been removed.
+    pub fn clear(&mut self) {
+        self.changed();
+        self.nodes.clear();
+        self.free.clear();
+        self.roots.clear();
+        self.standby = None;
+        self.again.clear();
+    }
     fn entry(&self, id: NodeId) -> Option<&Entry> {
         self.nodes.get(id.index)?.as_ref().filter(|n| n.id == id)
     }
@@ -265,6 +277,37 @@ impl Scene {
     }
     pub fn revision(&self, id: NodeId) -> Option<u64> {
         self.entry(id).map(|e| e.revision)
+    }
+    /// Whether a live mirror draws this node. This leaves lights, shadows and ordinary views alone.
+    /// A child keeps its own choice.
+    pub fn set_reflected(&mut self, id: NodeId, reflected: bool) {
+        if let Some(e) = self.nodes.get_mut(id.index).and_then(Option::as_mut)
+            && e.id == id
+            && e.reflected != reflected
+        {
+            e.reflected = reflected;
+            self.revision += 1;
+            e.revision = self.revision;
+        }
+    }
+    /// Which local lamps can light this surface, or which surfaces a lamp can light.
+    /// The two masks must share a bit. None uses the node's visibility layers as before.
+    /// This affects direct local lighting only. A child keeps its own mask.
+    pub fn set_lamp_mask(&mut self, id: NodeId, mask: Option<u32>) {
+        if let Some(e) = self.nodes.get_mut(id.index).and_then(Option::as_mut)
+            && e.id == id
+            && e.lamp_mask != mask
+        {
+            e.lamp_mask = mask;
+            self.revision += 1;
+            e.revision = self.revision;
+        }
+    }
+    pub(crate) fn lamp_mask(&self, id: NodeId) -> u32 {
+        self.entry(id).map_or(0, |e| e.lamp_mask.unwrap_or(e.node.layers))
+    }
+    pub(crate) fn reflected(&self, id: NodeId) -> bool {
+        self.entry(id).is_some_and(|e| e.reflected)
     }
     pub(crate) fn stamp(&self) -> (u64, u64, u64) {
         (self.identity.0, self.topology, self.revision)
@@ -337,7 +380,15 @@ impl Scene {
         });
         let id = NodeId { index, serial: NEXT.fetch_add(1, Ordering::Relaxed) };
         self.changed();
-        self.nodes[index] = Some(Entry { revision: self.revision, id, parent, node, children: Vec::new() });
+        self.nodes[index] = Some(Entry {
+            revision: self.revision,
+            id,
+            parent,
+            node,
+            reflected: true,
+            lamp_mask: None,
+            children: Vec::new(),
+        });
         self.siblings(parent).push(id);
         id
     }

@@ -1,0 +1,6 @@
+# UV on each folded spray. Thin tips transmit some direct light.
+texture = "textures/headland/pine.webp"
+color = "#ffffff"
+cut = 0.36
+through = 0.34
+roughness = 0.87

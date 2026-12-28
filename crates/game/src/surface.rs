@@ -36,6 +36,8 @@ params! {
         over_texture: Texture = white,
         over_normal_texture: Texture = white,
         mask_texture: Texture = white,
+        waterline: Vec2 = Vec2::ZERO,
+        water_area: Vec4 = Vec4::ZERO,
     }
 }
 
@@ -47,12 +49,23 @@ macro_rules! beside {
         impl Params for $name {
             const SHADER: &'static str = $shader;
             fn fields(&self) -> Vec<(&'static str, Uniform)> {
-                self.0.fields()
+                let mut fields = self.0.fields();
+                // Preserve the parameter list of old material dumps and shader overrides.
+                if self.0.waterline.y == 0. {
+                    fields.retain(|(name, _)| !matches!(*name, "waterline" | "water_area"));
+                }
+                fields
             }
         }
     )+};
 }
-beside! { Swaying("rich_sway") Cut("rich_cut") SwayingCut("rich_cut_sway") Tinted("tinted") Veil("veil") }
+beside! { Solid("rich") Swaying("rich_sway") Cut("rich_cut") SwayingCut("rich_cut_sway") Tinted("tinted") Film("film") Veil("veil") }
+
+/// The two horizontal coordinates of the centre, followed by the two half lengths.
+pub(crate) fn water_area(line: agentengine_land::Waterline) -> Vec4 {
+    let half = line.size.map_or(Vec2::splat(-1.), |size| Vec2::new(size.x.max(0.) * 0.5, size.y.max(0.) * 0.5));
+    Vec4::new(line.center.x, line.center.y, half.x, half.y)
+}
 
 /// The wind in leaves and grass. It bends the mesh of its entity and moves nothing else: what stands on it or
 /// collides with it stays.
@@ -69,11 +82,15 @@ pub struct Sway {
     pub toward: f32,
     /// Red paint on the mesh says how much each part moves, and not its height.
     pub paint: bool,
+    /// How much sunlight passes through the cutout leaves of an imported model.
+    /// With a material of your own use `material.through`.
+    #[reflect(min = 0, max = 1, added)]
+    pub through: f32,
 }
 
 impl Default for Sway {
     fn default() -> Self {
-        Self { amount: 0.08, speed: 1., toward: 60., paint: false }
+        Self { amount: 0.08, speed: 1., toward: 60., paint: false, through: 0. }
     }
 }
 
@@ -82,7 +99,7 @@ impl Default for Sway {
 pub struct Rich {
     kind: Kind,
     /// Numbers that can change without a new shader, as bits.
-    numbers: [u32; 23],
+    numbers: [u32; 29],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -121,10 +138,11 @@ impl Rich {
             && look.vary == Vary::None
             && look.flow == Vec2::ZERO
             && look.wet <= 0.
+            && look.waterline.is_none()
             && look.normal_strength == usual.normal_strength
             && (look.mapping == Mapping::Mesh || !pictures)
             && look.cut <= 0.
-            && look.finish != Finish::Tinted
+            && !look.finish.transparent()
             && wind.is_none();
         (!plain && look.finish != Finish::Glass).then(|| Self::of(look, wind))
     }
@@ -137,13 +155,20 @@ impl Rich {
         // Grass is no state of the game, so any sine will do.
         let (east, south) = f64::from(sway.toward).to_radians().sin_cos();
         let color = layer.color;
+        // Glass cannot be a cutout. Keep the layout of recorded frames and use the negative half of
+        // the glass parameter for the light through leaves. Old frames always carry a nonnegative bend.
+        let cut = look.cut > 0. && !look.finish.transparent();
+        let bend = if cut && look.through > 0. { -look.through } else { look.bend };
+        let (waterline, area) = look
+            .waterline
+            .map_or((Vec2::ZERO, Vec4::ZERO), |line| (Vec2::new(line.level, line.damp.max(0.001)), water_area(line)));
         let numbers = [
             look.tile.max(1e-3),
             look.normal_strength,
             look.flow.x,
             look.flow.y,
             look.wet,
-            look.bend,
+            bend,
             color.r,
             color.g,
             color.b,
@@ -161,17 +186,23 @@ impl Rich {
             east as f32,
             -south as f32,
             look.cut,
+            waterline.x,
+            waterline.y,
+            area.x,
+            area.y,
+            area.z,
+            area.w,
         ];
-        // Holes lie on the UV of the mesh, so that its shadow has the same.
-        let cut = look.cut > 0. && look.finish != Finish::Tinted;
+        // Cutout shadows and the opacity of a film both follow the mesh UV.
+        let mesh = cut || look.finish == Finish::Film;
         let of_layer = |file: &Option<String>| over.and(file.clone());
         Self {
             kind: Kind {
                 finish: look.finish,
-                mapping: if cut { Mapping::Mesh } else { look.mapping },
-                vary: if cut && look.vary == Vary::Turn { Vary::Tone } else { look.vary },
+                mapping: if mesh { Mapping::Mesh } else { look.mapping },
+                vary: if mesh && look.vary == Vary::Turn { Vary::Tone } else { look.vary },
                 over: over.map(|over| over.by),
-                wets: look.wet > 0.,
+                wets: look.wet > 0. || look.waterline.is_some(),
                 sways: wind.is_some() && look.finish != Finish::Tinted,
                 painted: sway.paint,
                 cut,
@@ -219,10 +250,11 @@ impl Rich {
         let numbers = self.params(library);
         match self.kind {
             Kind { finish: Finish::Tinted, .. } => render::Material::new(Tinted(numbers)),
+            Kind { finish: Finish::Film, .. } => render::Material::new(Film(numbers)),
             Kind { sways: true, cut: true, .. } => render::Material::new(SwayingCut(numbers)),
             Kind { cut: true, .. } => render::Material::new(Cut(numbers)),
             Kind { sways: true, .. } => render::Material::new(Swaying(numbers)),
-            _ => render::Material::new(numbers),
+            _ => render::Material::new(Solid(numbers)),
         }
     }
 
@@ -231,9 +263,12 @@ impl Rich {
         // Its skin moves, so that nothing but its UV stays in place.
         (self.kind.mapping, self.kind.sways) = (Mapping::Mesh, false);
         let [r, g, b] = light(look);
-        let tint = if look.finish == Finish::Tinted { look.color } else { Color { a: b, ..look.color } };
+        let tint = if look.finish.transparent() { look.color } else { Color { a: b, ..look.color } };
         let surface = Vec4::new(look.metallic, look.roughness, r, g);
         let numbers = Numbers { alone: true, tint, surface, ..self.params(library) };
+        if look.finish == Finish::Film {
+            return render::Material::new(Film(numbers));
+        }
         if look.finish == Finish::Tinted {
             // There it is multiplied with the white of the figure.
             return render::Material::new(Tinted(numbers));
@@ -241,7 +276,7 @@ impl Rich {
         if self.kind.cut {
             return render::Material::new(Cut(numbers));
         }
-        render::Material::new(numbers)
+        render::Material::new(Solid(numbers))
     }
 
     /// Change the numbers of a material that was made for one that [`is_like`](Self::is_like) this.
@@ -250,10 +285,11 @@ impl Rich {
         // It has the type that `material` gave it.
         let _ = match self.kind {
             Kind { finish: Finish::Tinted, .. } => material.set(Tinted(numbers)),
+            Kind { finish: Finish::Film, .. } => material.set(Film(numbers)),
             Kind { sways: true, cut: true, .. } => material.set(SwayingCut(numbers)),
             Kind { cut: true, .. } => material.set(Cut(numbers)),
             Kind { sways: true, .. } => material.set(Swaying(numbers)),
-            _ => material.set(numbers),
+            _ => material.set(Solid(numbers)),
         };
     }
 
@@ -283,7 +319,9 @@ impl Rich {
             rise: four(14),
             sway: four(18),
             painted: kind.painted,
-            alpha_cut: if kind.cut { n[22] } else { 0. },
+            alpha_cut: if kind.cut || kind.finish == Finish::Film { n[22] } else { 0. },
+            waterline: Vec2::new(n[23], n[24]),
+            water_area: four(25),
             albedo_texture: picture(color),
             normal_texture: picture(normal),
             orm_texture: picture(orm),
@@ -421,6 +459,66 @@ mod tests {
         // What changes in every tick must not make a new material every time.
         let wet = |wet| Rich::new(&Material { wet, ..usual.clone() }, None).unwrap();
         assert!(wet(0.2).is_like(&wet(0.9)) && wet(0.2) != wet(0.9));
+    }
+
+    #[test]
+    fn a_rising_waterline_moves_the_band_without_changing_the_pipeline() {
+        let stone = |line| Rich::new(&Material { waterline: Some(line), ..Material::default() }, None).unwrap();
+        let mut line = agentengine_land::Waterline::default();
+        let low = stone(line);
+        line.level += 0.5;
+        line.size = Some(Vec2::new(7., 9.));
+        let high = stone(line);
+        assert!(low.is_like(&high) && low != high);
+        let library = Library::new(Default::default());
+        assert_eq!(high.params(&library).waterline, Vec2::new(0.5, line.damp));
+        assert_eq!(high.params(&library).water_area, Vec4::new(0., 0., 3.5, 4.5));
+        let invalid = "waterline = { size = [8, -2] }";
+        let value = agentengine_core::table::parse("stone.toml", invalid).unwrap();
+        let fault = agentengine_reflect::parse::<Material>(&value).unwrap_err();
+        assert!(fault.cause.contains("waterline/size") && fault.fix.contains("[8, 16]"));
+    }
+
+    #[test]
+    fn only_cutouts_use_the_glass_number_for_light_from_behind() {
+        let library = Library::new(Default::default());
+        let bend = |look: &Material| Rich::new(look, None).unwrap().params(&library).bend;
+        let mut leaf = Material { cut: 0.5, ..Material::default() };
+        assert_eq!(bend(&leaf), leaf.bend);
+        leaf.through = 0.38;
+        assert_eq!(bend(&leaf), -0.38);
+        leaf.finish = Finish::Tinted;
+        assert_eq!(bend(&leaf), leaf.bend);
+        assert!(Rich::new(&Material { through: 0.38, ..Material::default() }, None).is_none());
+    }
+
+    #[test]
+    fn a_normal_maps_green_points_up_the_picture() {
+        let root = folder();
+        let tip = |i: usize| if i % 8 < 4 { [128, 211, 224, 255] } else { [128, 44, 224, 255] };
+        let rgba = (0..64).flat_map(tip).collect();
+        Pixels { width: 8, height: 8, rgba }.write_png(root.path().join("assets/tip.png")).unwrap();
+        std::fs::write(root.path().join("assets/assets.toml"), "[[texture]]\nfiles = ['tip.png']\ncompress = 'normal'")
+            .unwrap();
+        let mut game = host(root.path());
+        let world = &mut game.session.state.game.world;
+        let sky = world.find("sky").unwrap();
+        let sun = world.get_mut::<Sky>(sky).unwrap();
+        sun.ambient = 0.;
+        sun.sun = Some([22., 0.]); // From north, the top of the picture.
+
+        let look = Material { normal: Some("tip.png".into()), tile: 4., normal_strength: 0.9, ..Material::default() };
+        let floor = put(&mut game, Mesh::plane(4., 4.), look.clone(), Vec3::ZERO);
+        let sides = |game: &mut Host<Still>| {
+            let see = above(game);
+            [see(-1., 0.)[0], see(1., 0.)[0]]
+        };
+        // Mesh UV starts on the left. World UV starts in the middle, so the halves trade places.
+        let [west, east] = sides(&mut game);
+        assert!(west > east.saturating_add(45), "{west} {east}");
+        game.session.state.game.world.insert(floor, Material { mapping: Mapping::World, ..look });
+        let [west, east] = sides(&mut game);
+        assert!(east > west.saturating_add(45), "{west} {east}");
     }
 
     #[test]

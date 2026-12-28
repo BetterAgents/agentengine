@@ -92,6 +92,28 @@ fn feet(solids: &Solids, thing: &Thing) -> Vec<Vec3> {
     picked
 }
 
+/// Distances from the actual low vertices of a named prop to other surfaces. A missing
+/// ray is unknown. An air gap on one side of a prop does not mean the whole prop floats.
+#[cfg(not(feature = "packaged"))]
+pub(super) fn support(
+    world: &World,
+    items: &[Item],
+    seen: &[Seen],
+    solids: &Solids,
+    entity: Entity,
+) -> Vec<Option<f64>> {
+    let Some(thing) = things(world, items, seen).into_iter().find(|one| one.root == entity) else {
+        return Vec::new();
+    };
+    let feet = feet(solids, &thing);
+    let rays: Vec<_> = feet.iter().map(|foot| Asked { from: *foot + Vec3::UP * 0.04, depth: 3.04 }).collect();
+    let heights = solids.grounds(&rays, &|_, owner| {
+        let other = items[owner].entity;
+        belongs(world, other, entity) || world.has::<Water>(other)
+    });
+    feet.into_iter().zip(heights).map(|(point, height)| height.map(|y| point.y() - y)).collect()
+}
+
 impl Grounds {
     /// Look at everything that stands still since the last look and is near enough to be seen well.
     pub fn look<G: Game>(

@@ -54,6 +54,21 @@ fn at(world: &World, name: &str) -> Vec3 {
 }
 
 #[test]
+fn preparing_collisions_never_advances_the_level() {
+    let (_one, mut cold) = vale("");
+    let (_two, mut ready) = vale("");
+    let start = Start::new(7, None, &ready.session.state.base, &Default::default());
+    start.prepare_collisions(&ready.session.state.game.world);
+    assert_eq!(cold.session.hash(), ready.session.hash());
+    for _ in 0..3 {
+        step(&mut cold, 1);
+        step(&mut ready, 1);
+        assert_eq!(cold.session.hash(), ready.session.hash());
+    }
+    assert_eq!(faults(&ready), Vec::<String>::new());
+}
+
+#[test]
 fn bodies_and_walkers_meet_the_land_that_is_drawn() {
     let (_folder, mut host) = vale("");
     step(&mut host, 2);
@@ -143,6 +158,48 @@ animator = { model = "mannequin", graph = "person" }
 at = [0, 0, 0]
 decal = { shape = "circle", size = [4, 4], color = "#ff0000", glow = 1, depth = 3 }
 "##;
+
+#[test]
+fn the_first_mark_and_puff_use_the_pipelines_of_the_opening_view() {
+    let root = tempfile::tempdir().unwrap();
+    let floor = SIGNS.split("[entities.figure]").next().unwrap();
+    // A mover must separate from the ground when decals start to paint it.
+    let scene = format!("{floor}\n[entities.crate]\nat = [2, 0.5, 0]\nmesh.box.size = [1,1,1]\nmovable = {{}}\n");
+    write(root.path(), "scenes/main.toml", &scene);
+    let shot = with(&[]);
+    let mut empty = host(root.path());
+    let plain = empty.take(&shot).unwrap();
+    assert!(empty.painter().unwrap().effects.particles.is_none());
+    write(root.path(), "decals/track.toml", "shape = \"circle\"\ncolor = \"#ff0000\"\nsize = [3, 3]\n");
+    write(root.path(), "effects/grit.toml", "[emitters.grit]\nburst = 32\nlifetime = 2\nsize = 0.25\n");
+    let mut host = host(root.path());
+    host.painter().unwrap().effects.quick = true;
+    let opening = host.take(&shot).unwrap();
+    assert_eq!(differ(&plain, &opening), 0);
+    let gpu = host.painter().unwrap().gpu.clone();
+    let before = gpu.pipelines_made();
+    let allocated = host.painter().unwrap().drawn()["view_allocations"].as_u64().unwrap();
+    let world = &mut host.session.state.game.world;
+    let mark = world.spawn("track");
+    let decal = crate::ground::look("track", &crate::library::Library::new(root.path().into())).unwrap();
+    world.with(mark, Transform::default()).with(mark, decal);
+    step(&mut host, 1);
+    let marked = host.take(&shot).unwrap();
+    assert!(differ(&opening, &marked) > 100);
+    assert_eq!(gpu.pipelines_made(), before);
+    assert_eq!(host.painter().unwrap().drawn()["view_allocations"], allocated);
+    host.session.state.game.world.despawn(mark);
+    step(&mut host, 1);
+    assert_eq!(differ(&opening, &host.take(&shot).unwrap()), 0);
+    assert_eq!(host.painter().unwrap().drawn()["view_allocations"], allocated);
+    let world = &mut host.session.state.game.world;
+    let grit = world.spawn("grit");
+    world.with(grit, Transform::at(Vec3::UP)).with(grit, Emitter::new("grit", 1));
+    step(&mut host, 2);
+    assert!(differ(&opening, &host.take(&shot).unwrap()) > 20);
+    assert_eq!(gpu.pipelines_made(), before);
+    assert_eq!(faults(&host), Vec::<String>::new());
+}
 
 #[test]
 fn a_decal_paints_the_ground_and_not_the_figure_on_it() {

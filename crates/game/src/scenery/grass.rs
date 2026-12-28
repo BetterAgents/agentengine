@@ -10,6 +10,9 @@ use agentengine_render::{
 use agentengine_world::Entity;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 /// Plants along one side of a patch, as in `grass.wgsl`.
 const PATCH: u32 = 32;
 /// The largest patch has every 2^6th plant.
@@ -225,7 +228,13 @@ impl Meadow {
         let cover = &grown.what;
         let rows = (cover.bytes.len() / cover.columns.max(1) as usize) as u32;
         let size = [cover.columns, rows, 1];
-        let pixels = Pixels { size, kind: TextureKind::D2, format: Format::R8, bytes: cover.bytes.clone() };
+        let (format, bytes) = if cover.moisture.is_empty() {
+            (Format::R8, cover.bytes.clone())
+        } else {
+            let both = cover.bytes.iter().zip(&cover.moisture).flat_map(|(&share, &wet)| [share, wet]);
+            (Format::Rg8, both.collect())
+        };
+        let pixels = Pixels { size, kind: TextureKind::D2, format, bytes };
         let covered = Texture::new(pixels).unwrap_or(Texture::Black);
         // A floor is a terrain of one level cell.
         let level = || {
@@ -244,7 +253,7 @@ impl Meadow {
         let second = grass.color.map_or_else(|| colors.map_or(plain, |[_, second]| second), |own| own.darkened(0.08));
         let warm = Color::rgb(0.86, 0.93, 0.42);
         let tip = grass.tips.unwrap_or_else(|| root.lerp(warm, 0.38));
-        let blades = Blades {
+        let mut blades = Blades {
             size: grown.size,
             cells,
             distance: grass.distance,
@@ -262,6 +271,14 @@ impl Meadow {
             cover: covered,
             ..Blades::default()
         };
+        if let Some(blade) = grass.blade {
+            // These four colours are opaque. Keep the same parameter layout for recorded
+            // frames, using their spare alpha channels only with the new wind.w flag.
+            blades.root.a = blade.root_shade;
+            blades.root_second.a = blade.shine;
+            blades.tip.a = blade.through;
+            blades.dry_color.a = blade.stiffness;
+        }
         let mut kinds = Vec::new();
         let mut kind = |density: f32, pixel: f32, near: f64, meshes: &[render::Mesh], blades: Blades| {
             if density <= 0. {
@@ -285,7 +302,7 @@ impl Meadow {
                 head / 1.1,
                 30.,
                 &plants.flowers,
-                Blades { petals, colors, width: head, seed: grass.seed + 77, ..blades },
+                Blades { petals, colors, width: head, seed: grass.seed.wrapping_add(77), ..blades },
             );
         }
         Self {
@@ -347,8 +364,14 @@ impl Meadow {
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let movers = std::array::from_fn(|i| near.get(i).map_or(Vec4::ZERO, |(_, mover)| *mover));
-        let blows = back.basis * Vec3::new(wind.x, 0., wind.y);
-        let wind = Vec4::new(blows.x, blows.z, wind.z, wind.w);
+        let fine = self.grass.blade.is_some();
+        let wind = if let Some(blade) = self.grass.blade {
+            // The gust passes across neighbouring terrains in world space.
+            Vec4::new(wind.x, wind.y, wind.z, 1. + blade.tufts)
+        } else {
+            let blows = back.basis * Vec3::new(wind.x, 0., wind.y);
+            Vec4::new(blows.x, blows.z, wind.z, wind.w)
+        };
         let high = f64::from(self.grass.height) * 1.6;
         for kind in &mut self.kinds {
             let mut wanted: Vec<Vec<Instance>> = vec![Vec::new(); kind.meshes.len()];
@@ -366,7 +389,8 @@ impl Meadow {
                 half,
                 size: self.size,
                 high,
-                margin: kind.step * 8.,
+                margin: kind.step * 8. + if fine { high } else { 0. },
+                fine,
                 ground: self.ground.as_deref(),
                 pyramid: &self.pyramid,
                 edges: &edges,
@@ -397,7 +421,7 @@ impl Meadow {
         }
     }
 
-    pub fn nodes(&mut self, visit: &mut dyn FnMut(NodeId)) {
+    pub fn nodes(&self, visit: &mut dyn FnMut(NodeId)) {
         self.kinds.iter().for_each(|kind| kind.nodes.iter().for_each(|(node, _)| visit(*node)));
     }
     pub fn forget_nodes(&mut self) {
@@ -417,6 +441,7 @@ struct Around<'a> {
     size: Vec2,
     high: f64,
     margin: f64,
+    fine: bool,
     ground: Option<&'a Field>,
     pyramid: &'a Pyramid,
     edges: &'a Edges,
@@ -437,8 +462,12 @@ impl Around<'_> {
         if (0..2).any(|k| last[k] <= first[k]) {
             return;
         }
+        // A root can jitter by half a cell of the coarser patch on both axes. Keep the
+        // finer mesh until even a root across a corner has completed its transition.
+        let jitter = if self.fine { self.side * 8. / f64::from(PATCH) } else { 0. };
         let nearest: [f64; 2] = std::array::from_fn(|k| {
-            [self.eye.x, self.eye.z].map(f64::from)[k].clamp(low[k] - self.half[k], low[k] + side - self.half[k])
+            let begin = low[k] - self.half[k];
+            [self.eye.x, self.eye.z].map(f64::from)[k].clamp(begin - jitter, low[k] + side - self.half[k] + jitter)
         });
         // Of the ground below the patch: its corners, its middle and the place next to the eye tell enough.
         let height = |x: f64, z: f64| {

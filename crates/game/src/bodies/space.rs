@@ -60,6 +60,7 @@ fn shape_of(mesh: &Mesh, moves: bool) -> Shape {
 /// Give the physics the triangles of all models that colliders name and that it does not have, or that have
 /// changed.
 pub fn give_models(world: &World, physics: &mut Physics, library: &Library) {
+    physics.use_shapes(library.shapes());
     crate::ground::give(world, physics, library);
     let mut done = BTreeSet::new();
     for (_, collider) in world.all::<Collider>() {

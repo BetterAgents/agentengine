@@ -337,6 +337,18 @@ pub fn below_ground(world: &World, eye: Vec3, library: &Library) -> Option<Fault
     Some(Fault::new(cause).fix("put it higher, or look near an entity with its name as the view"))
 }
 
+/// A material for an imported scatter, unless it belongs to a mesh or a figure of its own.
+pub(crate) fn scatter_material<'a>(world: &'a World, entity: Entity, scatter: &Scatter) -> Option<&'a crate::Material> {
+    if scatter.models.is_empty()
+        || !scatter.prefabs.is_empty()
+        || world.has::<Mesh>(entity)
+        || world.has::<agentengine_animation::Animator>(entity)
+    {
+        return None;
+    }
+    world.get::<crate::Material>(entity)
+}
+
 /// What the entities ask for and cannot have.
 pub fn problems(world: &World, base: &Base) -> Vec<Fault> {
     let library = &base.library;
@@ -346,6 +358,28 @@ pub fn problems(world: &World, base: &Base) -> Vec<Fault> {
         faults = library.land().problems(world, library);
     }
     for (entity, scatter) in world.all::<Scatter>() {
+        if let Some(own) = scatter_material(world, entity, scatter) {
+            let name = world.label(entity);
+            if library.materials().whole(own).finish.transparent() {
+                faults.push(
+                    Fault::new(format!("the scattered models of `{name}` have a transparent material"))
+                        .fix("use an opaque material, `material.cut` for holes, or `scatter.prefabs` for glass"),
+                );
+            }
+            let settings = [
+                (scatter.sway.is_some_and(|amount| amount > 0.), "scatter.sway"),
+                (scatter.through.is_some(), "scatter.through"),
+                (scatter.cover > 0., "scatter.cover"),
+                (scatter.distance > 0., "scatter.distance"),
+                (scatter.faceted, "scatter.faceted"),
+            ];
+            let unused: Vec<_> = settings.into_iter().filter_map(|(set, name)| set.then_some(name)).collect();
+            if !unused.is_empty() {
+                let names = unused.join("`, `");
+                faults.push(Fault::new(format!("the material of `{name}` leaves `{names}` unused"))
+                    .fix("omit `material` to use the foliage settings, or drop those settings and use a separate `sway` component and `material.through`"));
+            }
+        }
         #[cfg(feature = "physics")]
         if scatter.is_solid() && (world.has::<Terrain>(entity) || world.has::<crate::Solid>(entity)) {
             let label = world.label(entity);

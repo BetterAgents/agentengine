@@ -306,6 +306,14 @@ fn details(context: &mut Context, shelf: &Shelf, kit: &Kit) -> Result<()> {
     }
     line("tags", kit.tags.join(", "));
     line("world", kit.world.name().to_owned());
+    if let Some(style) = &kit.style {
+        let start = if style.primary { String::new() } else { format!(" --start {}", kit.short()) };
+        line("style", format!("agentengine new NAME{start} --style {} --quality balanced", style.name));
+        for (name, about) in kit::QUALITIES.iter().zip(&style.profiles) {
+            line(name, about.clone());
+        }
+        line("review", format!("agentengine critic --route {} --release --check", style.route));
+    }
     line("picture", picture.as_ref().map(|file| file.display().to_string()).unwrap_or_default());
     let files = [kit.files(), kit.game()].concat();
     let whole_size = bytes(files.iter().map(|file| file.from.as_path()));
@@ -363,7 +371,7 @@ fn value(shelf: &Shelf, kit: &Kit) -> Value {
         json!({"files": from.files, "title": from.title, "author": from.author, "licence": from.licence,
             "source": from.source, "date": from.date, "changed": from.changed})
     };
-    json!({
+    let mut value = json!({
         "name": kit.name, "about": kit.about, "tags": kit.tags, "world": kit.world.name(), "needs": kit.needs,
         "features": kit.features, "use": kit.usage, "picture": picture, "starts": seen_in(&shelf.kits, &kit.name),
         "files": files.iter().map(|file| file.to.as_str()).collect::<Vec<_>>(),
@@ -372,7 +380,12 @@ fn value(shelf: &Shelf, kit: &Kit) -> Value {
             "draw_ms": cost.draw, "on": cost.on})),
         "from": kit.from.iter().map(from).collect::<Vec<_>>(),
         "here": shelf.list.0.get(&kit.name).map(|entry| entry.engine.clone()),
-    })
+    });
+    if let Some(style) = &kit.style {
+        let profiles = kit::QUALITIES.iter().zip(&style.profiles).collect::<std::collections::BTreeMap<_, _>>();
+        value["style"] = json!({"name":style.name, "primary":style.primary, "route":style.route, "profiles":profiles});
+    }
+    value
 }
 
 fn pictures<'a>(kits: &[&'a Kit]) -> Vec<(&'a str, PathBuf)> {

@@ -14,6 +14,20 @@ override DAMP:bool=false;
 struct Material {scars:array<vec4f,2>,tint:vec4f,wetness:f32}
 @group(1) @binding(4) var<storage,read> materials:array<Material>;
 @group(1) @binding(2) var detail:texture_2d<f32>;";
+#[test]
+fn a_new_scalar_or_vector_can_have_a_zero_default_in_recorded_materials() -> Result<()> {
+    let changed = SOURCE.replace("wetness:f32", "wetness:f32,level:f32,area:vec4f");
+    let with = |fields: &str| changed.replace("shadow=own", &format!("shadow=own zero={fields}"));
+    Shaders::default().register::<Ground>(&with("level,area"))?;
+    assert!(Shaders::default().register::<Ground>(&changed).is_err());
+    for fields in ["", "level", "level,miss", "level,area,area", "level,area,detail", "level,area,scars"] {
+        assert!(Shaders::default().register::<Ground>(&with(fields)).is_err(), "{fields}");
+    }
+    let wrong = with("level,area,wetness").replace("wetness:f32", "wetness:u32");
+    assert!(Shaders::default().register::<Ground>(&wrong).is_err());
+    Ok(())
+}
+
 fn triangle() -> Result<Mesh> {
     Mesh::single(Surface {
         positions: vec![Vec3::ZERO, Vec3::UP, Vec3::RIGHT],
@@ -114,6 +128,26 @@ fn render_modes() -> Result<()> {
     Ok(())
 }
 #[test]
+fn clear_releases_the_tree_and_invalidates_its_handles() -> Result<()> {
+    let mut scene = Scene::new();
+    let root = scene.add(Node::default());
+    let child = scene.child(root, Node::default())?;
+    let other = scene.add(Node::default());
+    scene.remove(other);
+    scene.again.push((child, 2));
+    scene.standby(Some(root));
+    let revision = scene.revision(child).unwrap();
+    scene.clear();
+    assert!(scene.is_empty() && scene.roots().is_empty());
+    assert!(scene.again.is_empty() && scene.on_standby().is_none());
+    let next = scene.add(Node::default());
+    assert!(scene.revision(next).unwrap() > revision);
+    assert!(scene.get(root).is_none() && scene.get(child).is_none());
+    assert_eq!(scene.roots(), &[next]);
+    Ok(())
+}
+
+#[test]
 fn inherited_visibility_and_relative_precision() -> Result<()> {
     let mut scene = Scene::new();
     let at = |x| Transform3D::new(Basis::IDENTITY, Vec3::new(x, 0., 0.));
@@ -183,6 +217,11 @@ fn views_and_textures() -> Result<()> {
     view.environment.shadows = Some(Shadows::default());
     view.projection = Projection::Orthographic { height: 3. };
     view.check()?;
+    for tests in [0, 1, 10, 11] {
+        view.environment.shadows = Some(Shadows { tests: Some(tests), ..Default::default() });
+        assert_eq!(view.check().is_ok(), (1..=10).contains(&tests));
+    }
+    view.environment.shadows = Some(Shadows::default());
     view.near = f64::NAN;
     assert!(view.check().is_err());
     Ok(())

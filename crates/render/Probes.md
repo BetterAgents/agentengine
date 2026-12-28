@@ -14,6 +14,78 @@ are given, also those of a bake. A game does not load in advance: without a cach
 window with probes waits for its pipelines, 0.8 s on an M5 Pro, as the first one with `air` does. A small grid in the scene
 of the title takes that to the start.
 
+## A sun that moves
+
+On a sky with probes, set `sky.probe_suns = [[17, 75], [45, 107], [60, 148]]` before the first
+picture. Keep the same list for the whole walk. Each pair has the elevation and heading in degrees
+of `sky.sun`. Include every place where the sun comes to rest. In the renderer give
+`view.environment.probe_suns` the corresponding vectors from the scene towards the sun.
+
+The first picture now prepares the bounced light of all these directions together, even if the
+sun is down. An exact direction uses its own light. In between, the weight of a direction falls
+with the square of the distance on the unit sphere. The weights add up to one. The sun and fill
+still cast their shadows from their actual directions. Only what comes back from the walls is
+approximate. Under a deep roof try extra directions near the point where the sun clears its edge.
+With just one, the bounce keeps that direction all day but follows the color and energy.
+
+Each direction costs one more source in the bake and the file. Up to 16 fit in the list.
+An empty list keeps the usual behavior, a new source for each new direction that shines.
+Time a transition from a warm file too. If the file holds only the end points, preparing a new
+direction on the way between them can take longer than on a cold start with its geometry still
+in memory. Inspect `call drawn` before and after. Neither the geometry bake count nor the number
+of indirect light calculations should grow for a sun moving under a fixed list.
+
+## Keep the sky beyond a shelter
+
+With probes, the default light beyond all grids is the baker's estimate of the open sky. For a small roof in
+a larger outdoor scene, set `sky.local_probes = true` on the sky entity, or `view.environment.local_probes = true`
+in the renderer. Exposed surfaces keep the same ambient light and sky reflections they have without grids.
+The change fades in over the usual half cell beyond a grid. A wall inside the grid still stops light.
+
+The switch uses an existing uniform buffer. Changing it needs no new bake, pipeline, texture or pass. At the edge
+and outside, a rough surface can sample the sky again. Fitting a smaller grid still saves bake work. Check the
+transition on a rough metal surface as well as on the ground.
+
+## Find places for grids before a bake
+
+In a running game, even with `--no-gpu`, give a few places along the walk in world metres at body or eye height.
+
+```sh
+agentengine call probes 'samples=[[0,1,0],[3,1.5,2]]' budget=128
+```
+
+The same preview in a test is `play.suggest_probes(&places, 128)?`. Give 1 to 256 positions, also on different floors.
+The tool looks for a roof within 5 m or walls on three sides within 4 m. Near an eave it also checks half a metre
+to either side along a clear path. It groups steps that see one another and saves room for later shelters. It tries
+wider spacings to fit the budget or avoid solids while keeping probes visible, then smaller boxes if needed.
+`budget` counts existing probes too and defaults to 512 in the command. The renderer checks each grid and the total.
+
+- `coverage` has one entry per sample in order. `shelter_at` gives the nearby point under an eave when the sample
+  itself has open sky above. `visible` counts neighbours in the finest grid with a clear line to the original sample.
+  Check sheltered samples with zero visible probes, positions inside solids and warnings about thin walls.
+  Open ground usually needs no grid.
+- `probes` counts the points and `bake_faces` the initial views, six per point. The baker may draw some again.
+  `gpu_bytes` is the probe data for one view including texture padding between grids. It excludes device alignment,
+  the scene and the workspace for baking or relighting. `estimated_bake_ms` is unknown unless you give
+  `ms_per_probe`, the time of a fresh bake of similar geometry and lights in milliseconds divided by its probe count.
+- The preview edits nothing. Copy the `toml` for the new entities into a scene, then check `shot --overlay probes`
+  and `stats`. Remove these entities to go back. The game keeps the bake for the next start and for export.
+
+This is a geometric estimate before the baker moves any points. It uses the triangles of static meshes and a coarser
+surface for terrain. It skips movers and their children, glass, swaying meshes, cutout materials on entities and
+scattered plants. It does not sample texture alpha or evaluate shaders. The short rays can miss openings and thin or
+unclosed walls. Check a picture on each side.
+
+To test a ray the preview looks up nearby instances, then small groups of triangles in the original mesh.
+Copies share a search tree, built when a ray first reaches one. The preview reserves up to 48 MiB for tree nodes,
+temporary leaves and records for meshes and instances. This excludes the scene, mesh data and lookup tables.
+If a route needs a larger index the tool names the piece where it ran out. Try a shorter walk or split that mesh.
+
+If a corner goes too dark, keep the camera, lamps and exposure fixed. Try the same picture with `sky.occlusion`
+at zero, with white in the red channel of `orm`, then with any shadow painted into vertex colors removed. Change
+one at a time. A probe already knows about the walls. Screen and material occlusion both reduce ambient light,
+while dark vertex colors also reduce how much light the surface throws back. Keep the detail that each adds.
+
 ## What is worked out, and when
 
 1. **What each probe sees.** The solid scene is drawn from every probe into six pictures of 16 x 16: color, normal, own

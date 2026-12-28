@@ -1,0 +1,9 @@
+# Pale weathered rock. A little moisture stays in its fissures.
+# Roughness 0.44 to 0.73 over the middle 98% of the map. roughness = 0.3 halves it.
+texture = "textures/natural/stone/color.webp"
+normal = "textures/natural/stone/normal.jpg"
+orm = "textures/natural/stone/orm.webp"
+height = "textures/natural/stone/height.webp"
+tile = 1.8  # metres
+normal_strength = 0.95
+mapping = "world"

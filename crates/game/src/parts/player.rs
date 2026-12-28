@@ -16,6 +16,7 @@ struct Climb {
     height: u32,
     from: u32,
     page: bool,
+    display: bool,
 }
 #[derive(Clone, Reflect)]
 enum Command {
@@ -36,7 +37,7 @@ impl Game for Climb {
     }
     fn new(start: &mut Start) -> Result<Self> {
         let from = start.kept::<u32>("camp").unwrap_or(0);
-        Ok(Self { height: from, from, page: false })
+        Ok(Self { height: from, from, page: false, display: false })
     }
     fn step(&mut self, step: &mut Step<Command>) {
         for command in step.commands {
@@ -72,7 +73,11 @@ impl Game for Climb {
         }
         ui.anchor(Anchor::Center).width(680).id("page").panel(|ui| {
             ui.preferences(&Preference::ALL);
-            ui.max_height(300).scroll(|ui| ui.keys());
+            if self.display {
+                ui.render_height("Scene");
+            } else {
+                ui.max_height(300).scroll(|ui| ui.keys());
+            }
             if ui.kept::<u32>("camp").is_some() {
                 ui.label("There is a camp");
             }
@@ -164,12 +169,20 @@ fn a_recording_and_a_state_bring_along_what_was_kept() {
 #[test]
 fn preferences_belong_to_the_player_and_never_to_the_state() {
     let mut play = climb();
+    play.game_mut().display = true;
     play.send(Command::Page(true)).step(1);
     let hash = play.hash();
     play.act("page/volume", "set", 0.5).unwrap().act("page/music", "set", 0.5).unwrap();
     play.act("page/camera-shake", "set", 0).unwrap().act("page/size-of-the-interface", "set", 120).unwrap();
     let now = play.preferences();
     assert_eq!((now.volume, now.music, now.shake, now.interface), (0.5, 0.25, 0., 1.2), "the game has half the music");
+    play.host.session.change_player("preferences/render_height", &json!(810)).unwrap();
+    assert!(play.ui().unwrap().contains("810p"));
+    for (option, height) in [("900p", Some(900)), ("Native", Some(0)), ("Game", None)] {
+        play.act("page/scene", "set", option).unwrap();
+        assert_eq!(play.preferences().render_height, height);
+        assert_eq!(play.hash(), hash);
+    }
     assert_eq!(play.hash(), hash);
     play.step(1).check().unwrap();
     let text = play.ui().unwrap();

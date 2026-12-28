@@ -1,0 +1,50 @@
+[entities.sun]
+prefab = "quality/balanced"
+# Prepare the blue hour while the day picture still fills the sky.
+sky.next = "skies/landscape-dusk.jpg"
+
+[entities.birds]
+prefab = "ambience-forest"
+sound.volume = 0.48
+
+[entities.breeze]
+prefab = "ambience-wind"
+sound.volume = 0.12
+
+[entities.trail]
+prefab = "woodland"
+parts.gate.parts.sun.material.emission = "#ffb73d"
+parts.gate.parts.sun.material.energy = 0
+
+[entities.trail.parts.gate.parts.lantern]
+at = [0,4.13,1.16]
+light = { color = "#ffad45", energy = 0, range = 5.69 }
+
+[entities.trail.parts.gate.parts.halo]
+at = [0,4.13,-1.04]
+light = { color = "#ffb24e", energy = 0, range = 5.72 }
+
+[entities.fireflies]
+at = [0.2, 0.42, 2.6]
+emitter = { effect = "woodland/flies", seed = 21, on = false }
+
+[entities.reeds]
+at = [-0.12, 0.5, -8.4]
+emitter = { effect = "woodland/flies", seed = 36, on = false }
+
+[entities.player]
+at = [0.043, 0, 9.9]
+on_ground = { offset = 0.05 }
+first_person = { player = true, eyes = 1.54, dip = 0.041, lean = 1.16, wide = 0.98, legs = { walk = 1.31, run = 2.88, sprint = 4.76, gain = 12, brake = 20, slide = 0, dodge = 0 } }
+character = {}
+collider = {shape.capsule = {radius = 0.287, height = 1.68}, offset = [0, 0.84, 0]}
+sounds = {footstep = "", land = ""}
+footfalls = {}
+
+[entities.camera]
+prefab = "camera-eyes"
+camera.fov = 54
+rig.target = "player"
+rig.pitch = -4.75
+rig.rise = 0.08
+rig.bob = 0.009

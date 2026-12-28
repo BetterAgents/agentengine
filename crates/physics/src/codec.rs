@@ -7,7 +7,11 @@ use serde::ser;
 use std::fmt;
 
 pub(crate) fn encode(state: &impl Serialize) -> Vec<u8> {
-    let mut writer = Writer(Vec::new());
+    // A growing buffer for a large mesh can leave megabytes resident on every edit on a Mac.
+    // Count with the same serializer, including geometry. Most lists have fixed-size elements.
+    let mut size = Writer(0_usize);
+    state.serialize(&mut size).expect("the state of the physics has a size");
+    let mut writer = Writer(Vec::with_capacity(size.0));
     // Fails only for a list of unknown length, which no type here has.
     state.serialize(&mut writer).expect("the state of the physics can be written");
     writer.0
@@ -52,6 +56,16 @@ trait Sink {
     /// A number of so many bytes.
     fn number(&mut self, number: u64, size: usize);
     fn bytes(&mut self, bytes: &[u8]);
+}
+
+impl Sink for usize {
+    const SKIPS_GEOMETRY: bool = false;
+    fn number(&mut self, _: u64, size: usize) {
+        *self += size;
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        *self += 8 + bytes.len();
+    }
 }
 
 impl Sink for Vec<u8> {
@@ -512,6 +526,9 @@ mod tests {
             assert_eq!(unpack(&pack(&bytes)), Some(bytes));
         }
         let bytes = encode(&parts());
+        let mut size = Writer(0_usize);
+        parts().serialize(&mut size).unwrap();
+        assert_eq!(bytes.len(), size.0);
         type All = (Vec<Part>, BTreeMap<u16, [bool; 2]>, f64);
         assert_eq!(decode::<All>(&bytes).unwrap(), parts());
         // Damage is noticed, whatever it is.

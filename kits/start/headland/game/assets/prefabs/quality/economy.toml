@@ -1,0 +1,8 @@
+# A shorter shadow range and one sample per pixel. Keep refraction and wakes.
+extends = "landscape/economy"
+spawned = true
+sky.render_height = 1080
+sky.prepare = ["skies/landscape-day.jpg", "skies/landscape-dusk.jpg"]
+parts.tide.prefab = "headland/tide"
+parts.tide.water.mirror = false
+parts.tide.water_optics.caustics = 0

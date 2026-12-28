@@ -22,6 +22,8 @@ struct Timer {
     slots: Vec<Arc<Counters>>,
     /// Without one a frame has no times.
     active: Option<usize>,
+    /// Once a pass has gone untimed, the whole frame must go untimed.
+    missed: bool,
     labels: Vec<&'static str>,
 }
 
@@ -56,7 +58,7 @@ impl Graph {
 
         let device = &gpu.device;
         let timer = (max_passes > 0 && gpu.features.contains(Features::TIMESTAMP_QUERY)).then(|| {
-            let mut timer = Timer { max_passes, slots: Vec::new(), active: None, labels: Vec::new() };
+            let mut timer = Timer { max_passes, slots: Vec::new(), active: None, missed: false, labels: Vec::new() };
             timer.take_slot(device);
             timer
         });
@@ -76,7 +78,8 @@ impl Graph {
     pub fn begin(&mut self, gpu: &Gpu) {
         self.encoder = gpu.device.create_command_encoder(&Default::default());
         if let Some(t) = &mut self.timer {
-            t.labels.clear()
+            t.labels.clear();
+            t.missed = false;
         }
         self.recycle();
     }
@@ -225,14 +228,25 @@ impl Drop for Counters {
     }
 }
 impl Timer {
+    fn free(&self) -> Option<usize> {
+        self.slots.iter().position(|slot| Arc::strong_count(slot) == 1)
+    }
     /// Counters that no frame waits for, or new ones.
     fn take_slot(&mut self, device: &Device) {
-        self.active = self.slots.iter().position(|slot| Arc::strong_count(slot) == 1).or_else(|| {
+        self.missed = false;
+        self.active = self.free().or_else(|| {
             self.slots.push(Arc::new(Counters::new(device, self.max_passes)?));
             Some(self.slots.len() - 1)
         });
     }
     fn start(&mut self, label: &'static str) -> Option<(&Counters, u32)> {
+        // At the counter limit, submit could not get a second slot while the previous
+        // frame still had the first. A caller timing consecutive frames waits for that
+        // frame between submit and this pass, so the first slot may now be free.
+        if self.active.is_none() && !self.missed {
+            self.active = self.free();
+            self.missed = self.active.is_none();
+        }
         let i = self.labels.len() as u32 * 2;
         let counters = &self.slots[self.active?];
         if i >= counters.queries.count() {
@@ -338,6 +352,28 @@ mod tests {
     #[test]
     fn a_pass_does_not_count_the_wait_for_the_one_before() {
         assert_eq!(own(&[[10, 20], [12, 50], [15, 55], [60, 70], [61, 65]]), [10, 30, 5, 10, 0]);
+    }
+    #[test]
+    fn one_slot_times_consecutive_frames_but_never_half_a_frame() -> Result<()> {
+        let _counters = ONE_AT_A_TIME.lock();
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 2)?;
+        if graph.timer.is_none() {
+            return Ok(());
+        }
+        let _others = (1..COUNTERS).map(|_| Graph::new(&gpu, 2)).collect::<Result<Vec<_>>>()?;
+        drop(graph.compute("first"));
+        let first = graph.submit(&gpu)?.wait(&gpu)?;
+        assert_eq!(first.unwrap().passes[0].0, "first");
+        drop(graph.compute("second"));
+        let second = graph.submit(&gpu)?;
+        drop(graph.compute("third"));
+        assert_eq!(second.wait(&gpu)?.unwrap().passes[0].0, "second");
+        drop(graph.compute("third again"));
+        assert!(graph.submit(&gpu)?.wait(&gpu)?.is_none());
+        drop(graph.compute("fourth"));
+        assert_eq!(graph.submit(&gpu)?.wait(&gpu)?.unwrap().passes[0].0, "fourth");
+        Ok(())
     }
     #[test]
     fn many_graphs_go_without_times_and_lose_no_device() -> Result<()> {

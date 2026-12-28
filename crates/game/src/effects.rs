@@ -156,7 +156,7 @@ pub struct Spray {
     pub layers: Vec<i32>,
 }
 
-/// The particles on the graphics card. Nothing is made before the first emitter.
+/// Effects which can appear in a picture. Prepare the ones with files before their first use.
 #[derive(Default)]
 pub struct Effects {
     pub particles: Option<Particles>,
@@ -166,44 +166,58 @@ pub struct Effects {
     pub quick: bool,
     epoch: u64,
     reached: u64,
-    /// Of the files.
     version: Option<u32>,
-    /// Whether one of the files has an emitter with a `shadow`, and for which version of them that was found out.
-    shadows: Option<(u32, bool)>,
+    /// Can a mark appear, or smoke throw a shadow, even when there are none in this picture?
+    pub decals: bool,
+    pub shadows: bool,
 }
 
 impl Effects {
     /// Bring the particles to the moment of a picture. How they are depends on what is kept and not on what was drawn
     /// before.
     pub fn follow(&mut self, gpu: &Gpu, trail: &Trail, library: &Library, weight: f64) -> Result<()> {
-        if trail.is_empty() {
-            self.flat = false;
-            if let Some(particles) = &mut self.particles {
-                particles.clear();
-                self.epoch = 0;
-            }
-            return Ok(());
-        }
-        let particles = match &mut self.particles {
-            Some(particles) => particles,
-            None => self.particles.insert(Particles::new(gpu, Tick::RATE)?),
+        let version = library.version();
+        let files = if self.version != Some(version) {
+            self.decals = !library.texts(crate::ground::FOLDER)?.is_empty();
+            Some(library.texts(FOLDER)?)
+        } else {
+            None
         };
+        if self.particles.is_none() && (!trail.is_empty() || files.as_ref().is_some_and(|f| !f.is_empty())) {
+            self.particles = Some(Particles::new(gpu, Tick::RATE)?);
+        }
+        self.version = Some(version);
+        let Some(particles) = &mut self.particles else { return Ok(()) };
         particles.set_halves(self.quick);
-        if self.version != Some(library.version()) {
-            self.version = Some(library.version());
-            for (name, path, text) in library.texts(FOLDER)? {
+        if let Some(files) = files {
+            self.shadows = false;
+            for (name, path, text) in files {
                 if let Err(faults) = particles.read(&name, &format!("assets/{path}"), &text) {
                     faults.into_iter().for_each(|fault| library.fault(fault));
                 }
+                // A broken edit leaves the last good effect in place.
+                self.shadows |= particles
+                    .effect(&name)
+                    .is_some_and(|effect| effect.emitters.values().any(|source| source.shadow > 0.));
             }
+        }
+        if trail.is_empty() {
+            if self.epoch != 0 {
+                particles.clear();
+                self.epoch = 0;
+            }
+            self.flat = false;
+            return Ok(());
         }
         let last = trail.kept.back().map_or(0, |(_, last, _)| *last);
         // Tick 0 is one that can be drawn too.
         let mut next = self.reached + 1;
         if self.epoch != trail.epoch || last < self.reached {
-            particles.clear();
+            // The first tick of the new history is a seek. The others can move the emitters again.
+            let (first, _, emitters) = &trail.kept[0];
+            particles.seek_emitters(emitters, *first);
             self.epoch = trail.epoch;
-            next = 0;
+            next = first + 1;
         }
         let from = next;
         for (first, last, emitters) in trail.kept.iter().filter(|(_, last, _)| *last >= from) {
@@ -221,24 +235,6 @@ impl Effects {
         Ok(())
     }
 
-    /// Whether something in a scene may cast the shadow of particles. It asks the files and not the world, so that the
-    /// shaders are the same before the first smoke comes.
-    pub fn cast(&mut self, library: &Library) -> Result<bool> {
-        let version = library.version();
-        if let Some((_, known)) = self.shadows.filter(|(known, _)| *known == version) {
-            return Ok(known);
-        }
-        let shown = self.particles.as_ref().is_some_and(Particles::casts);
-        let casts = |text: &str| match particles::read("", text) {
-            Ok(effect) => effect.emitters.values().any(|source| source.shadow > 0.),
-            // The last good one is still shown, and what is wrong is said there.
-            Err(_) => shown,
-        };
-        let found = library.texts(FOLDER)?.iter().any(|(_, _, text)| (shown || text.contains("shadow")) && casts(text));
-        self.shadows = Some((version, found));
-        Ok(found)
-    }
-
     /// Those of a flat world that are in a picture.
     pub fn flat(
         &mut self,
@@ -249,8 +245,17 @@ impl Effects {
         look: Option<View2>,
         format: wgpu::TextureFormat,
     ) -> Result<Spray> {
-        let Some(particles) = self.particles.as_mut().filter(|_| self.flat) else { return Ok(Spray::default()) };
+        let Some(particles) = &mut self.particles else { return Ok(Spray::default()) };
         let target = FlatTarget { format, samples: 1, depth: None };
+        if !self.flat {
+            if world.is_some() {
+                particles.for_flat(gpu, target)?;
+                if world.is_some_and(is_lit) {
+                    particles.for_flat_lit(gpu)?;
+                }
+            }
+            return Ok(Spray::default());
+        }
         let found = particles.prepare_flat(gpu, graph, eye, target)?;
         // Of pixel art they are pixels too, wherever they are.
         let retro = look.is_some_and(|look| look.pixel_perfect == PixelPerfect::Retro);
@@ -272,13 +277,16 @@ impl Effects {
         samples: u32,
         environment: &Environment,
     ) -> Result<Option<&mut Particles>> {
-        let Some(particles) = self.particles.as_mut().filter(|_| self.epoch != 0) else { return Ok(None) };
+        let Some(particles) = &mut self.particles else { return Ok(None) };
         match (environment.air.is_some(), environment.range) {
             (true, range) => particles.for_air(gpu, renderer, samples, range != Range::Display)?,
             (false, Range::Display) => particles.for_scene(gpu, renderer, samples)?,
             (false, Range::Scene { .. }) => particles.for_light(gpu, renderer, samples)?,
         }
-        Ok(Some(particles))
+        if environment.focus.is_some() {
+            particles.for_focus(gpu)?;
+        }
+        Ok((self.epoch != 0).then_some(particles))
     }
 }
 
@@ -345,7 +353,7 @@ mod tests {
     }
     impl Game for Yard {
         const NAME: &str = "yard";
-        type Command = ();
+        type Command = bool;
         fn new(start: &mut Start) -> Result<Self> {
             let mut world = start.world();
             let floor = world.spawn("floor");
@@ -357,7 +365,15 @@ mod tests {
             world.with(mirror, place).with(mirror, Camera::default());
             Ok(Self { world, page: String::new() })
         }
-        fn step(&mut self, _: &mut Step<()>) {}
+        fn step(&mut self, step: &mut Step<bool>) {
+            if let Some(&changed_world) = step.commands.first() {
+                let smoke = self.world.find("smoke").unwrap();
+                self.world.get_mut::<Emitter>(smoke).unwrap().on = false;
+                if changed_world {
+                    step.cut_all();
+                }
+            }
+        }
         fn draw(&self, frame: &mut Frame) {
             if !self.page.is_empty() {
                 frame.image(&self.page, Rect2::new(Vec2::ZERO, Vec2::splat(64.)), Color::WHITE);
@@ -379,6 +395,34 @@ mod tests {
         let mut host = Host::new(Session::new(1, None, root.into()).unwrap());
         (0..20).for_each(|_| host.session.step());
         host
+    }
+
+    #[test]
+    fn changing_worlds_forgets_particles_even_when_the_emitter_number_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let shot = Shot::new([160, 90]);
+        let alive = |host: &mut Host<Yard>| {
+            host.take(&shot).unwrap();
+            let painter = host.painter().unwrap();
+            let particles = painter.effects.particles.as_mut().unwrap();
+            particles.report(&painter.gpu).unwrap().iter().map(|r| r.alive).sum::<u32>()
+        };
+        for drawn in [true, false] {
+            let mut host = yard(root.path(), "[emitters.a]\nrate = 60\nspeed = 0\nlifetime = 4\nsize = 1\n");
+            if drawn {
+                assert!(alive(&mut host) > 0);
+            }
+            // Turning off an emitter allows existing smoke to fade out.
+            host.session.send(false);
+            host.session.step();
+            if drawn {
+                assert!(alive(&mut host) > 0);
+            }
+            // The new level has the same entity and effect, initially off.
+            host.session.send(true);
+            host.session.step();
+            assert_eq!(alive(&mut host), 0);
+        }
     }
 
     #[test]

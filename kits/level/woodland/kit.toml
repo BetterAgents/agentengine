@@ -1,0 +1,36 @@
+about = "A winding forest path to a stone arch in morning mist. Oak, beech, copper beech, alder, hazel, ferns, falling leaves and mossy rock. Each tree and the fallen log with mushrooms can stand alone."
+tags = ["trees", "plants", "woodland", "forest", "path", "grass", "rocks", "mountain", "ruins", "gate", "arch", "outdoors", "naturalistic", "realistic", "leaves", "sunlight", "fireflies", "terrain"]
+world = "space"
+needs = ["material/natural", "light/landscape", "sound/ambience"]
+made = "Run the Python scripts in art with NumPy, Pillow, SciPy and meshoptimizer. sprays.py draws leaf clusters, trees.py grows the trees, floor.py makes the outcrops, pebbles and litter. gate.py builds the arch, bracken.py the ferns and windfall.py the log, fungi and annual rings. They share the modelling tools in level/coast/art."
+use = """
+# This includes terrain. Give the scene just one ground and sky.
+[entities.eye]
+at = [0.2,1.58,2.26]
+transform.rotation = [1,-3.9,0]
+camera = { fov = 54, near = 0.035 }
+
+[entities.sun]
+prefab = "woodland/light"
+
+[entities.trail]
+prefab = "woodland"
+
+[entities.birds]
+prefab = "ambience-forest"
+sound.volume = 0.48
+
+[entities.breeze]
+prefab = "ambience-wind"
+sound.volume = 0.12
+
+# Try woodland/noon for high sun or woodland/dusk for the blue hour.
+# For a single tree, add an entity with prefab = "woodland/oak" and
+# on_ground = {}. Set parts.leaves.material.color for the season.
+# Put a tree beside a turn, leaving the centre of the path open.
+# For the complete walk with running water use agentengine new trail --start grove.
+"""
+
+[picture]
+scene = "demo"
+script = "step 90"

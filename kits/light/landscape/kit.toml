@@ -1,0 +1,44 @@
+about = "Daylight, long evening shadows and blue hour for a natural landscape. Light, sky and air alone, with three choices of cost."
+tags = ["light", "sky", "realistic", "realism", "naturalistic", "daylight", "sunset", "outdoors", "dusk", "fog", "cinematic", "atmosphere"]
+world = "space"
+made = "Three tonemapped panoramas trimmed to game sizes. The settings are in assets/prefabs/landscape."
+use = """
+# Replace the sky in assets/scenes/main.toml. The sun shines down a path looking north.
+[entities.sky]
+prefab = "landscape/evening"
+
+# Try landscape/day and landscape/dusk at the same spot. Use landscape/economy and
+# landscape/high to compare the cost of the evening sun. None of these adds water or ground.
+# For a different sun turn both sky.sun (height, direction) and sky.turn by the same heading.
+# For a dry rocky path, see agentengine kits material/natural.
+"""
+
+[picture]
+script = "step 45"
+
+[[from]]
+files = ["assets/skies/landscape-evening.jpg"]
+title = "Kloppenheim 06 (Pure Sky)"
+author = "Greg Zaal, Jarod Guest"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/kloppenheim_06_puresky"
+date = "2026-12-27"
+changed = "reduced the tonemapped sky to a 4096-pixel JPEG"
+
+[[from]]
+files = ["assets/skies/landscape-day.jpg"]
+title = "Kloofendal 48d Partly Cloudy (Pure Sky)"
+author = "Greg Zaal, Jarod Guest"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky"
+date = "2026-12-27"
+changed = "reduced the tonemapped sky to a 3072-pixel JPEG"
+
+[[from]]
+files = ["assets/skies/landscape-dusk.jpg"]
+title = "Qwantani Dusk 2 (Pure Sky)"
+author = "Greg Zaal, Jarod Guest"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/qwantani_dusk_2_puresky"
+date = "2026-12-27"
+changed = "reduced the tonemapped sky to a 3072-pixel JPEG"

@@ -1,0 +1,6 @@
+# Keep reflections and thin foliage on ordinary grids. Put local changes here.
+extends = "landscape/evening"
+spawned = true
+sky.render_height = 1440
+sky.prepare = ["skies/landscape-day.jpg", "skies/landscape-dusk.jpg"]
+parts.tide.prefab = "headland/tide"

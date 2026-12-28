@@ -11,7 +11,7 @@ test = false
 doctest = false
 
 [dependencies]
-agentengine-game = { workspace = true, features = ["physics", "physics-flat"] }
+agentengine-game = { workspace = true, features = ["physics", "physics-flat", "multiplayer"] }
 agentengine-reflect.workspace = true
 agentengine-remote.workspace = true
 serde_json.workspace = true

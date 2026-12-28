@@ -301,7 +301,7 @@ impl Kind {
         out.resize(start + stride as usize, 0);
         for member in members {
             let name = member.name.as_deref().unwrap_or_default();
-            if self.state.defines.values().flatten().any(|f| f == name) && !fields.contains_key(name) {
+            if self.state.optional(name) && !fields.contains_key(name) {
                 continue;
             }
             let (width, values) = parameter(fields, name).ok_or_else(|| {
@@ -1517,12 +1517,15 @@ fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureVie
 pub(super) struct Programs {
     pub sealed: bool,
     sources: HashMap<String, Kind>,
+    /// General pipelines for things that can appear after a view has loaded.
+    anticipated: Vec<String>,
     pub(super) loaded: HashMap<TargetKey, Materials>,
     /// Made with the first target that needs it.
     pub occlusion: Option<Arc<super::occlusion::Tools>>,
     /// Without the shadows of smoke and with them.
     pub air: [Option<Arc<super::air::Tools>>; 2],
     pub smooth: Option<Arc<super::smooth::Tools>>,
+    pub enlarge: Option<Arc<super::enlarge::Tools>>,
     pub bloom: Option<Arc<super::bloom::Tools>>,
     pub focus: super::focus::Made,
 }
@@ -1565,9 +1568,11 @@ impl Programs {
             occlusion: self.occlusion.clone(),
             air: self.air.clone(),
             smooth: self.smooth.clone(),
+            enlarge: self.enlarge.clone(),
             bloom: self.bloom.clone(),
             focus: self.focus.for_samples(samples),
             sources: self.sources.clone(),
+            anticipated: self.anticipated.clone(),
             loaded: self
                 .loaded
                 .iter()
@@ -1601,6 +1606,7 @@ impl Programs {
             *own = own.take().or(new);
         }
         self.smooth = self.smooth.take().or(compiled.smooth);
+        self.enlarge = self.enlarge.take().or(compiled.enlarge);
         self.bloom = self.bloom.take().or(compiled.bloom);
         self.focus.install(compiled.focus);
     }
@@ -1613,6 +1619,7 @@ impl Programs {
         let tools = 4 * one(self.occlusion.is_some())
             + 2 * self.air.iter().flatten().count()
             + 4 * one(self.smooth.is_some())
+            + one(self.enlarge.is_some())
             + 3 * one(self.bloom.is_some())
             + self.focus.count();
         let targets = self.loaded.values().map(|m| {
@@ -1633,6 +1640,16 @@ impl Programs {
         self.sources(gpu, shaders, &[shader], None)?;
         let kind = &self.sources[shader];
         Ok(*kind.hash.get_or_init(|| super::probes::hash(kind.text.as_bytes())))
+    }
+    pub fn anticipate(&mut self, gpu: &Gpu, shaders: &Path, name: &str) -> Result<()> {
+        if !self.anticipated.iter().any(|n| n == name) {
+            if self.sealed {
+                return Err(unloaded(name));
+            }
+            self.sources(gpu, shaders, &[name], None)?;
+            self.anticipated.push(name.to_owned());
+        }
+        Ok(())
     }
     fn sources(&mut self, gpu: &Gpu, shaders: &Path, names: &[&str], registry: Option<&crate::Shaders>) -> Result<()> {
         let missing: Vec<_> = names.iter().copied().filter(|name| !self.sources.contains_key(*name)).collect();
@@ -1712,8 +1729,14 @@ impl Programs {
     }
     pub fn reload(&self, gpu: &Gpu, shaders: &Path, layouts: &Layouts) -> Result<Self> {
         let mut out = Self::default();
+        for name in &self.anticipated {
+            out.anticipate(gpu, shaders, name)?;
+        }
         if self.smooth.is_some() {
             out.smoothing(gpu, shaders)?;
+        }
+        if self.enlarge.is_some() {
+            out.enlargement(gpu, shaders)?;
         }
         if self.bloom.is_some() {
             out.bloom(gpu, shaders, &layouts.blur)?;
@@ -1764,14 +1787,15 @@ impl Programs {
     fn missing(&self, key: TargetKey, requested: &[(&str, Vec<(String, f64)>)]) -> Vec<Kind> {
         let current = self.loaded.get(&key);
         let mut missing: Vec<Kind> = vec![];
-        for (name, values) in requested {
+        let general = self.anticipated.iter().map(|name| (name.as_str(), &[][..]));
+        for (name, values) in requested.iter().map(|(n, v)| (*n, v.as_slice())).chain(general) {
             // A general pipeline is available when travel or quality settings change.
-            for constants in [values.as_slice(), &[]] {
-                let known = |k: &Kind| k.base && k.name == *name && k.constants == constants;
+            for constants in [values, &[]] {
+                let known = |k: &Kind| k.base && k.name == name && k.constants == constants;
                 if current.is_some_and(|m| m.kinds.iter().any(known)) || missing.iter().any(known) {
                     continue;
                 }
-                let mut kind = self.sources[*name].clone();
+                let mut kind = self.sources[name].clone();
                 kind.constants = constants.to_vec();
                 kind.label = format!("{} {:?}", name, constants);
                 missing.push(kind.clone());

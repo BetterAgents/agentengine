@@ -6,8 +6,8 @@ agentengine: build, run, inspect and test a game. Call it in its folder. All abo
 A round is one call: agentengine restart \"until player/on_floor; send jump; step 20; state player; shot\"
 
   new NAME [--start NAME]      a bare game, a whole game from kits start, or --multiplayer. Add --flat for 2D
-  kits [WORDS]                 finished pieces for games: characters, cameras, levels, systems. Look here before
-                               you make one. kits NAME tells all about it, kits --sheet shows their pictures
+  new NAME --style naturalistic  a coastal walk, or --start grove for forest. See help new for quality profiles
+  kits [WORDS]                 find pieces before you build. kits NAME for details, kits --sheet for pictures
   add NAME ..                  copy pieces into the game with what they need; without a NAME bring them up to date
   recipes [WORDS]              how games do it, with lines to copy: ten things, door key, or in words of Unity
   run [SCRIPT]                 build, start without a window, held at its first tick; replaces the old one
@@ -66,10 +66,14 @@ Exit codes: 0 good, 1 the answer is no (refused, failed, different), 2 wrong usa
 /// Details, by the name of a command or a step.
 const DETAILS: &[(&str, &str)] = &[
     ("new", "\
-new NAME [--flat | --space] [--start START | --multiplayer] [--engine FROM] [--no-build]
+new NAME [--flat | --space] [--start START | --multiplayer] [--style NAME] [--quality TIER]
+         [--engine FROM] [--no-build]
   Makes the folder NAME with a game in two (--flat) or three dimensions, its AGENTS.md and a first test.
   --multiplayer   co-op with predicted movement and a room menu (--start beacons or --start beacons-flat)
   --start START   begin with a finished small game of some kind: `agentengine kits start` lists them
+  --style NAME    choose a compatible start by its art direction. Try `agentengine new coast --style naturalistic`
+  --quality TIER  economy, balanced (default) or high on a start with profiles. Edit the selected prefab later.
+                  The answer names the files and the first route for `critic --route`.
   --engine FROM   where the engine comes from. Without it: the one in this repository, or else the one that
                   this program was built from.
                   PATH            a folder with the engine
@@ -100,6 +104,9 @@ recipes thinking          what differs from them in how one thinks: state, step,
     ("add", "\
 add NAME .. [--force]     copy pieces into this game, and what they need
 add                       bring all pieces of the game up to date with its engine
+  --preview               show the writes and local changes kept, without installing
+  --patch NAME            preview and save .x/kits/NAME.patch. Apply from the game folder with
+                          git apply -p2 .x/kits/NAME.patch and undo with git apply -p2 --reverse .x/kits/NAME.patch
   Files go to assets/.. and src/kit/NAME.rs. The answer says how to use the piece, and names what is left to do
   by hand. From then on all of it belongs to the game: change what you want. A file that the game has changed, or
   had before, is left alone and named; --force takes the new one for the pieces that are named, and keeps the old
@@ -178,7 +185,14 @@ critic --look [SCRIPT | FILE] [--from STILL.png] [--sheet FILE.png] [--check] [-
   before it is told. The picture (.x/critic/look.png) has your stills beside the game: judge it by eye. It
   plays SCRIPT, or the `script` of that file, and begins where that says, or in --scene. --from writes a first file
   from a picture that looks right, with the script and the scene. Without --scene that is the one of the game that
-  runs. `describe lookdev` has all fields. In a test: `play.lookdev()?.check()?`."),
+  runs. `describe lookdev` has all fields. In a test: `play.lookdev()?.check()?`.
+critic --route NAME|FILE [--out DIR] [--against DIR [--compare-art]] [--check] [--release]
+  Repeat the views of routes/NAME.toml or FILE with the same seed, controls and cameras in a separate game.
+  Each [[view]] has a name and can play a script and follow subjects. See docs/Routes.md in the engine.
+  Keep pictures and manifest.jsonl in a fresh directory (--out, otherwise under .x/critic), compare matching
+  views with the earlier directory (--against). Use --check to fail the command on failed checks and --release
+  for timings. When changing art, --compare-art still reports changed state hashes but lets them pass.
+  Check gameplay separately. Inputs, tick, camera and exposure have to match either way."),
     ("test", "\
 test [NAME] [--jobs N]
   Runs `cargo test`, every tests/**/*.play and every tests/**/*.replay, the last two each in a game of its
@@ -387,7 +401,8 @@ sheet A.png B.png .. [--out FILE]     as a command: pictures that exist, each wi
     material:NAME    a file of assets/materials on a ball, a box, a floor and a wall
   All are views of `shot` too. `describe assets` lists the names."),
     ("motion", "\
-motion { STEPS } [--plot [FILE]] [--check] [--rate 144]     alone: agentengine motion \"hold right; step 90\"
+motion { STEPS } [--plot [FILE]] [--check] [--rate 144] [--every-frame]
+  Alone, agentengine motion \"hold right; step 90\"
   Single pictures hide a stutter. This plays the steps and looks at every picture that screens of 60 and of 144
   (--rate) pictures a second would show, also between two ticks. Use it after a change of the camera, of how
   something moves, or of an animation. Walk, turn and jump in the steps, at least a second each. They play in the
@@ -400,6 +415,10 @@ motion { STEPS } [--plot [FILE]] [--check] [--rate 144]     alone: agentengine m
     answer     ticks from a key, a stick or a command to the first change that can be seen
     pictures   which ones would come late at 60 and at 120 a second, and whether the step, the scene or the
                graphics card took the time. `run --release` first shows it as players have it
+  Usually this samples draws and retries slow frames. --every-frame draws once at the end of each tick after an
+  opening warmup. It keeps hitches and needs GPU timers. The median, p95, p99 and peak sum the tick, composing,
+  recording and GPU work for each frame. They exclude the window, display wait and extra movement checks between
+  ticks. The count at 120 remains an estimate. In --json look for pictures.consecutive_ms.
   Pixels are those of the size of the game. A shaking that fades, cuts and stairs are no faults. --plot draws the
   curves into a PNG, --json has all numbers, and with --check it fails when something is bad, late pictures aside:
   a line for tests/NAME.play. In a test of cargo: `play.motion(|play| ..)?.check()?`, see `describe Motion`."),
@@ -584,7 +603,21 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
   --remove refuses while there is work that would be lost: files that are not committed, commits that are on no
   branch, and in submodules commits that are on no remote and in no other worktree. It says which. What git ignores
   goes with the folder."),
-    ("call", "call VERB [name=value ..] | call VERB {name: value}\n  Any verb of the socket or of the game itself, with its arguments."),
+    ("call", "\
+call VERB [name=value ..] | call VERB {name: value}
+  Any verb of the socket or of the game itself, with its arguments.
+call pace count=60 size=[1280,720] detail=true
+  Advance and draw one picture per tick. With detail, clock gives elapsed time for each step, draw
+  and wait in ms, including work outside the named passes. There is no presentation to a window here.
+call footing pieces=[\"rock-*\"] ground=[\"bank\"] tolerance=0.002
+  Check disconnected parts of still meshes against the visible ground, without a GPU. Reports
+  vertex gaps in metres and missing ground separately. See agentengine recipes footing.
+call bank_tint pieces=[\"rock-*\"] ground=[\"bank\"] center=[0,14] size=[6,4] reach=0.16
+  Bake ambient cover under still pieces to .x/maps/tint-bank.png. Inspect it before copying
+  into assets for terrain_look.mesh_tint. Optional stain from 0 to 1 darkens the ground pigment.
+call probes samples=[[0,1.5,0],[2,1.5,0]] budget=128
+  Suggest light probe grids along a walk. Give up to 256 eye or body positions in world metres. Reports
+  coverage, cost and scene text. Add ms_per_probe from a measured bake to estimate the time. Makes no edits."),
 ];
 
 /// The same page serves for words that belong together.

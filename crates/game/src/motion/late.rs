@@ -128,6 +128,13 @@ pub fn judge(log: &Log, findings: &mut Vec<Finding>) -> Option<Late> {
         let rhythm =
             if bad && often && gaps >= 2. { format!(", one about every {gaps:.0} ticks") } else { String::new() };
         let [step, scene, card] = report.worst;
+        let basis = if report.drawn == 0 {
+            " (CPU only)"
+        } else if report.drawn < report.pictures {
+            " (estimated from sampled draws)"
+        } else {
+            ""
+        };
         // What the game has done just then, if its log says something.
         let told = &log.beats[worst].told;
         let (cause, fix) = match part {
@@ -141,7 +148,7 @@ pub fn judge(log: &Log, findings: &mut Vec<Finding>) -> Option<Late> {
                 "look into `draw` and `ui`, and at how many things are drawn: `inspect` counts them",
             ),
             _ => (
-                format!("the graphics card took {card:.1} ms there, usually {:.1} ms", usual[2]),
+                format!("recording and drawing took {card:.1} ms there, usually {:.1} ms", usual[2]),
                 "`stats 30` shows how long each pass takes. A picture that is slow once uses something for the first \
                  time",
             ),
@@ -155,7 +162,7 @@ pub fn judge(log: &Log, findings: &mut Vec<Finding>) -> Option<Late> {
             size: sum(longest),
             unit: "ms",
             what: format!(
-                "{} of {} pictures come late at 60 a second{rhythm}: the worst after tick {} took {:.1} ms",
+                "{} of {} pictures come late at 60 a second{basis}{rhythm}. Worst after tick {} at {:.1} ms",
                 late60.len(),
                 all.len(),
                 report.tick,
