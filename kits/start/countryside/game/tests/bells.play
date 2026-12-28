@@ -1,0 +1,77 @@
+start --seed 7
+step 40
+expect map/world/cottage there
+expect map/world/kitchen there
+expect map/world/study gone
+expect map/world/mill gone
+press e
+expect rung == 0
+hold w
+until map/world/player/transform/position/z < -4.7 --max 280
+release w
+step 12
+press e
+expect rung == 1
+expect map/world/red/destination/rung == true
+expect map/world/kitchen.room.stand.bell/material/energy > 1
+press escape
+step 30
+expect menu == true
+expect swing == 149
+press escape
+press e
+press r
+expect rung == 1
+
+# Leave by the same door. Follow the lane east and turn left into the mill.
+hold s
+until map/world/player/transform/position/z > 8.75 --max 260
+release s
+step 12
+hold d
+until map/world/player/transform/position/x > 17.4 --max 590
+release d
+step 16
+expect map/world/mill there
+expect map/world/granary there
+hold w
+until map/world/player/transform/position/z < -4.7 --max 270
+release w
+step 12
+press e
+expect rung == 2
+expect map/world/blue/destination/rung == true
+
+# The third house stands across the lane, beyond the first square.
+hold s
+until map/world/player/transform/position/z > 8.75 --max 260
+release s
+step 12
+hold d
+until map/world/player/transform/position/x > 88.4 --max 960
+release d
+step 16
+hold s
+until map/world/player/transform/position/z > 22.7 --max 260
+release s
+step 12
+press e
+expect rung == 3
+expect map/world/green/destination/rung == true
+expect map/world/kitchen gone
+expect map/world/cottage gone
+expect map/world/red/destination/bell == null
+
+# The trip home keeps progress and the material saved with the room.
+press escape
+act pause/home click
+step 45
+expect menu == false
+expect rung == 3
+expect map/world/kitchen.room.stand.bell/material/energy > 1
+expect map/world/red/destination/bell != null
+press r
+step 35
+expect rung == 0
+expect map/world/red/destination/rung == false
+expect map/world/kitchen.room.stand.bell/material/energy == 1

@@ -1,0 +1,35 @@
+about = "Three timber houses with open doors. A red tile cottage, a windmill and an observatory. Place the furnished rooms separately to stream them as you approach."
+tags = ["level", "house", "interior", "building", "rural", "village", "farm", "cottage", "mill", "observatory", "streaming", "map"]
+world = "space"
+made = "art/make.py builds and paints the timberwork, roofs, sails, furniture, bell and fence."
+use = """
+# In assets/scenes/main.toml, on level ground. In a bare game look left.
+# Each house is 6 m square and faces -Z before rotation.
+[entities.house]
+at = [-12, 0, 6]
+transform.rotation = [0, -90, 0]
+prefab = "wayside/cottage"
+
+[entities.inside]
+at = [-12, 0, 6]
+transform.rotation = [0, -90, 0]
+prefab = "wayside/kitchen"
+# Optional. The stand rests on the centre table.
+parts.room.parts.stand = { prefab = "wayside/bell", at = [0, -0.59, 0.47] }
+
+# Other pairs are wayside/mill and wayside/granary, wayside/observatory and wayside/study.
+# Rotate both entities together about Y. Leave space for the eaves and the sails on the front.
+# wayside/rail spans 3 m along X. Put it 2 m or more to one side of the door.
+#
+# On a map keep house in its grid square and move inside to assets/scenes/kitchen.toml.
+# In the map file, add these lines without the comment marks.
+# [places.kitchen]
+# scene = "kitchen"
+# doors = ["house.door", "house.window-1", "house.window-2"]
+# The door and both side windows already carry opening rectangles. The room covers the furniture.
+# See start/countryside for moving sails, ringing the bell and a walk between houses.
+"""
+
+[picture]
+scene = "demo"
+script = "step 30"

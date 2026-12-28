@@ -1,0 +1,6 @@
+# Same origin as the mill. Turn the wheel around local Z at the bearing.
+spawned = true
+[parts.wheel]
+at = [0, 8.13, -3.94]
+mesh.model.file = "models/wayside/sails.glb"
+transform.rotation = [0, 0, 24]

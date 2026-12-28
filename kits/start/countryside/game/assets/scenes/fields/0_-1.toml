@@ -1,0 +1,11 @@
+[entities.pasture-c2]
+prefab = "pasture"
+at = [125, -12, -125]
+
+[entities.mill]
+prefab = "wayside/mill"
+at = "$mill"
+transform.rotation = [0, 180, 0]
+parts.garden.prefab = "doorstep"
+# The moving wheel stays visible when this square leaves.
+remove = ["parts.sails"]

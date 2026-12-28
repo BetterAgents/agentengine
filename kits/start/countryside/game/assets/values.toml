@@ -1,0 +1,5 @@
+# World XYZ at each doorstep's house centre. The shell, room and compass all use these.
+cottage = [-24, 0, -6]
+mill = [18, 2, -6]
+observatory = [89, 5, 24]
+start = [-24, 0.22, 9]

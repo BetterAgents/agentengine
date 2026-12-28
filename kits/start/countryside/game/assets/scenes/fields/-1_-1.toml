@@ -1,0 +1,9 @@
+[entities.pasture-b2]
+prefab = "pasture"
+at = [-125, -12, -125]
+
+[entities.cottage]
+prefab = "wayside/cottage"
+at = "$cottage"
+transform.rotation = [0, 180, 0]
+parts.garden.prefab = "doorstep"

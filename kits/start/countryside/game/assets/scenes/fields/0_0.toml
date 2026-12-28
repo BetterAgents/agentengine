@@ -1,0 +1,13 @@
+[entities.pasture-c3]
+prefab = "pasture"
+at = [125, -12, 125]
+
+[entities.observatory]
+prefab = "wayside/observatory"
+at = "$observatory"
+parts.garden.prefab = "doorstep"
+
+# A single road shapes the fields on both sides of X = 0.
+[entities.road]
+at = [0, 0, 0]
+stamp.road = { points = [[-147, 63], [-72, 40], [-41, 11], [-24, 9], [-6, 7.8], [18, 9], [45, 10.5], [68, 7.6], [89, 9], [124, 10], [186, 30], [284, 14]], widths = [2, 2.8, 3.1, 4.6, 3.4, 4.8, 3.1, 3.6, 4.6, 3.2, 2.8, 1.6], soft = 1.1 }

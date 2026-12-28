@@ -1,0 +1,57 @@
+# Keep only the player, view, weather, directions and turning sails on the map at all times.
+[entities.day]
+sky.mood = "day"
+sky.sun = [32, 153]
+sky.sun_color = "#ffe3b4"
+sky.sun_energy = 1.5
+sky.ambient = 1.12
+sky.fog = 235
+sky.shadow_distance = 58
+sky.smoothing = "best"
+sky.backdrop = true
+sky.occlusion = 1.25
+sky.tint_dark = "#c2c9f8"
+sky.vignette = 0.24
+wind = { toward = 85, strength = 0.53, gusts = 0.66 }
+sound = { file = "wind", volume = 0.2 }
+hearing = { measure = false }
+
+[entities.player]
+at = "$start"
+anchor = {}
+character = {}
+collider = { shape.capsule = { radius = 0.29, height = 1.74 }, offset = [0, 0.87, 0] }
+first_person = { player = true, eyes = 1.58, dip = 0.04, wide = 0.98, lean = 0.82, legs = { walk = 2.1, run = 4.8, sprint = 8, gain = 32, brake = 49, slide = 0, dodge = 0 } }
+sounds.volume = 0.6
+
+[entities.camera]
+prefab = "camera-eyes"
+rig.target = "player"
+rig.pitch = 2.5
+rig.bob = 0.011
+camera.fov = 57
+
+# These destinations outlive the furnishings. The links to the bells go empty while away.
+# Offset is the position of the balloon above and beside the roof. Pitch orders the hints.
+[entities.red]
+at = "$cottage"
+destination = { title = "Cottage", bell = "kitchen.room.stand.bell", pitch = 1, offset = [7, 5.5, -4] }
+
+[entities.blue]
+at = "$mill"
+destination = { title = "Windmill", bell = "granary.room.stand.bell", pitch = 1.25, offset = [11, 10.5, -5.25] }
+parts.sails = { prefab = "wayside/sails", transform.rotation = [0, 180, 0], parts.wheel.movable = {} }
+
+[entities.green]
+at = "$observatory"
+destination = { title = "Observatory", bell = "study.room.stand.bell", pitch = 1.5, offset = [8.5, 8.5, 6] }
+
+# A second moving anchor brings in the next stop, even if the player takes a detour.
+[entities.balloon]
+at = [-17, 5.5, -10]
+anchor = {}
+movable = {}
+mesh.model.file = "models/balloon.glb"
+
+[entities.trailhead]
+at = "$start"

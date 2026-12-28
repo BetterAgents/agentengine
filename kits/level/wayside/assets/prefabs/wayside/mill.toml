@@ -1,0 +1,13 @@
+# Keep 1 m clear of the wall on the front for the sweep of the sails.
+extends = "wayside/shell"
+spawned = true
+parts.roof.mesh.model.file = "models/wayside/mill.glb"
+values.plaster = "#edc47a"
+parts.back.material.color = "$plaster"
+parts.front.material.color = "$plaster"
+parts.lintel.material.color = "$plaster"
+parts.pier.material.color = "$plaster"
+parts.apron.material.color = "$plaster"
+parts.header.material.color = "$plaster"
+parts.ceiling.material.color = "#c6874a"
+parts.sails.prefab = "wayside/sails"

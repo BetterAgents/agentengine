@@ -1,0 +1,6 @@
+extends = "wayside/room"
+spawned = true
+
+[parts.room.parts.work]
+at = [0, -1.46, 0]
+mesh.model.file = "models/wayside/study.glb"
