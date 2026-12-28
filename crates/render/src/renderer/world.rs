@@ -1,9 +1,15 @@
 //! Geometry and objects of a dump on the GPU, and which of them each pass draws.
 pub(super) mod assembly;
 pub(super) mod cells;
+#[cfg(feature = "models")]
+pub(super) mod coalesce;
 pub mod compact;
 mod lamps;
+#[cfg(feature = "models")]
+mod pages;
 pub(super) mod residency;
+#[cfg(feature = "models")]
+pub(super) mod segments;
 mod stream;
 use super::{
     batch::Batch,
@@ -152,6 +158,10 @@ pub(super) struct Pages {
     lists: u64,
     pub compute: Option<agentengine_gpu::Pipelines>,
     pub place_copies: Option<ComputePipeline>,
+    #[cfg(feature = "models")]
+    pub select_pieces: Option<ComputePipeline>,
+    #[cfg(feature = "models")]
+    pub combine: Option<coalesce::Programs>,
     pub skins: super::skin::Skins,
 }
 impl Pages {
@@ -165,7 +175,15 @@ impl Pages {
     }
     pub fn bytes(&self) -> u64 {
         let parts = self.surfaces.values().filter_map(Weak::upgrade).filter(|p| p.figure.is_none());
-        parts.map(|p| p.geometry.size()).sum::<u64>() + self.skins.bytes()
+        parts
+            .map(|p| {
+                let bytes = p.geometry.size();
+                #[cfg(feature = "models")]
+                let bytes = bytes + p.output.as_ref().map_or(0, coalesce::Output::bytes);
+                bytes
+            })
+            .sum::<u64>()
+            + self.skins.bytes()
     }
 }
 pub(super) struct Part {
@@ -175,6 +193,10 @@ pub(super) struct Part {
     pub base_vertex: i32,
     triangles: Triangles,
     lods: Vec<Lod>,
+    #[cfg(feature = "models")]
+    sections: Vec<pages::Section>,
+    #[cfg(feature = "models")]
+    output: Option<coalesce::Output>,
     /// Its place among the figures that share the buffer.
     pub figure: Option<super::skin::Place>,
 }
@@ -183,7 +205,19 @@ impl Part {
     pub fn at(&self, geometry: Buffer, [attributes, indices]: [u64; 2], figure: super::skin::Place) -> Self {
         let (triangles, lods) = (self.triangles.clone(), self.lods.clone());
         let base_vertex = figure.first_vertex() as i32;
-        Self { geometry, attributes, indices, base_vertex, triangles, lods, figure: Some(figure) }
+        Self {
+            geometry,
+            attributes,
+            indices,
+            base_vertex,
+            triangles,
+            lods,
+            #[cfg(feature = "models")]
+            sections: Vec::new(),
+            #[cfg(feature = "models")]
+            output: None,
+            figure: Some(figure),
+        }
     }
 }
 
@@ -285,6 +319,10 @@ struct Lamp {
 
 pub struct World {
     pub compact: Vec<compact::Compact>,
+    #[cfg(feature = "models")]
+    pub pieces: Option<segments::Selection>,
+    #[cfg(feature = "models")]
+    pub combined: Vec<(u32, coalesce::Joined)>,
     motion: Option<compact::Motion>,
 
     /// Empties a shadow map of a lamp.
@@ -316,6 +354,8 @@ pub struct World {
 
 /// As many lamps as one picture can have.
 pub const LAMPS: usize = 32;
+#[cfg(feature = "models")]
+const PIECES: usize = usize::MAX;
 
 /// The camera of one frame.
 pub struct View {
@@ -504,13 +544,69 @@ pub(super) fn upload_for(device: &Device, mut part: Loaded, usage: BufferUsages)
     }
     geometry.unmap();
     let (attributes, indices) = (a as u64, b as u64);
-    Ok(Part { base_vertex: 0, triangles: full, lods, geometry, attributes, indices, figure: None })
+    Ok(Part {
+        base_vertex: 0,
+        triangles: full,
+        lods,
+        #[cfg(feature = "models")]
+        sections: Vec::new(),
+        #[cfg(feature = "models")]
+        output: None,
+        geometry,
+        attributes,
+        indices,
+        figure: None,
+    })
 }
 
 fn masks(e: &crate::Environment) -> [u32; 2] {
     [e.sun, e.fill].map(|l| l.map_or(u32::MAX, |d| d.layers))
 }
 impl World {
+    /// A picture has one command buffer per assembly and one more for
+    /// all stationary pieces. Keep the ordinary direct path out of both.
+    pub fn banks(&self) -> impl Iterator<Item = (&Buffer, u32, &[Range<u32>])> {
+        let banks = self.compact.iter().map(|c| (&c.indirect, c.commands, c.issued.as_slice()));
+        #[cfg(feature = "models")]
+        let banks = banks.chain(self.pieces.iter().map(|p| (&p.indirect, p.commands, p.issued.as_slice())));
+        banks
+    }
+
+    pub fn bank(&self, index: usize) -> (&Buffer, u32) {
+        #[cfg(feature = "models")]
+        if index == PIECES {
+            let p = self.pieces.as_ref().expect("stationary commands");
+            return (&p.indirect, p.commands);
+        }
+        let c = &self.compact[index];
+        (&c.indirect, c.commands)
+    }
+
+    pub fn issued(&mut self, call: &Call) {
+        #[cfg(feature = "models")]
+        if call.bank == PIECES {
+            self.pieces.as_mut().expect("stationary commands").issued.push(call.commands.clone());
+            return;
+        }
+        self.compact[call.bank].issued.push(call.commands.clone());
+    }
+
+    #[cfg(feature = "models")]
+    pub fn draw_combined(&self, pass: &mut RenderPass, call: &Call) -> bool {
+        if call.bank != PIECES || self.combined.is_empty() {
+            return false;
+        }
+        let stride = self.pieces.as_ref().expect("piece commands").commands;
+        let first = call.commands.start % stride;
+        let Ok(i) = self.combined.binary_search_by_key(&first, |(k, _)| *k) else { return false };
+        let joined = &self.combined[i].1;
+        pass.set_index_buffer(joined.indices.slice(..), IndexFormat::Uint32);
+        pass.draw_indexed_indirect(&joined.indirect, u64::from(call.commands.start / stride) * 20);
+        let part = &self.parts[call.page];
+        pass.set_index_buffer(part.geometry.slice(part.indices..), IndexFormat::Uint32);
+        true
+    }
+
     pub fn new(
         gpu: &Gpu,
         scene: &Batch,
@@ -553,6 +649,10 @@ impl World {
             if mesh.bent().is_some() {
                 return pages.skins.add(gpu, mesh, key.1, key.2).map(Arc::new);
             }
+            #[cfg(feature = "models")]
+            if let Some(source) = mesh.pages() {
+                return pages::immediate(&gpu.device, source);
+            }
             upload_part(&gpu.device, load(surface, key.2)?)
         });
         for (i, part) in fresh.into_iter().zip(made) {
@@ -574,6 +674,8 @@ impl World {
         let moving: std::collections::HashSet<_> =
             previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.copies && n.moved).map(|n| n.id).collect();
         let mut builders: Vec<(crate::NodeId, compact::Builder)> = vec![];
+        #[cfg(feature = "models")]
+        let mut pieces = segments::Builder::default();
         // Direct draws occupy a prefix. Compute writes compacted assembly instances
         // to the remaining space, so the CPU never creates a zeroed ship-sized copy.
         let mut output = scene
@@ -662,19 +764,59 @@ impl World {
                     pad: [first_instance + i as u32, 0, 0],
                     ..*item
                 }));
-                let commands = if let Some(slots) = &source.slots {
-                    output += views * slots.len();
-                    builders[bank].1.add(
-                        &parts[surface(source, s)],
-                        slots,
-                        first_instance,
-                        bound.is_some_and(|b| materials.shadow[b.kind].is_some()),
-                        draw,
-                        source.extra_cull_margin as f32,
-                        source.lod_bias as f32,
-                    )?
+                let part = &parts[surface(source, s)];
+                #[cfg(feature = "models")]
+                let selection = if !part.sections.is_empty() {
+                    let copies = source.multimesh.as_ref().is_some_and(|items| {
+                        items.len() != 1 || items[0].transform != agentengine_core::Transform3D::IDENTITY
+                    });
+                    if copies
+                        || source.assembly
+                        || bound.is_some_and(|b| materials.kinds[b.kind].state.pass == Pass::Transparent)
+                    {
+                        return Err(Fault::new("Geometry pages require a stationary opaque mesh").fix(
+                            "Use a single solid node or load the ordinary model for copies and transparent materials",
+                        ));
+                    }
+                    let mut range = 0..0;
+                    for section in &part.sections {
+                        let commands = pieces.add(
+                            &section.pieces,
+                            section.start,
+                            section.base,
+                            draw,
+                            source.extra_cull_margin as f32,
+                            source.lod_bias as f32,
+                        )?;
+                        if range.is_empty() {
+                            range.start = commands.start;
+                        }
+                        range.end = commands.end;
+                    }
+                    Some((PIECES, range))
                 } else {
-                    0..0
+                    None
+                };
+                #[cfg(not(feature = "models"))]
+                let selection = None;
+                let (bank, commands) = if let Some(selected) = selection {
+                    selected
+                } else if let Some(slots) = &source.slots {
+                    output += views * slots.len();
+                    (
+                        bank,
+                        builders[bank].1.add(
+                            part,
+                            slots,
+                            first_instance,
+                            bound.is_some_and(|b| materials.shadow[b.kind].is_some()),
+                            draw,
+                            source.extra_cull_margin as f32,
+                            source.lod_bias as f32,
+                        )?,
+                    )
+                } else {
+                    (bank, 0..0)
                 };
                 items.push(Item {
                     bank,
@@ -777,9 +919,41 @@ impl World {
         )?;
         let clear = pages.compute.as_ref().expect("loaded").get("clear lamp")?;
         let agentengine_gpu::Pipeline::Render(clear) = clear else { unreachable!() };
+        #[cfg(feature = "models")]
+        let pieces = pieces.finish(gpu, pages.select_pieces.as_ref(), &table)?;
+        #[cfg(feature = "models")]
+        let combined = {
+            let mut runs = Vec::new();
+            if let (Some(selection), Some(programs)) = (&pieces, &pages.combine) {
+                let mut used = std::collections::HashSet::new();
+                for item in items.iter().filter(|item| item.bank == PIECES) {
+                    let part = &parts[item.part];
+                    let Some(output) = &part.output else { continue };
+                    // Another occurrence in this view can select different levels.
+                    // Its original commands remain available without a second allocation.
+                    if !used.insert(Arc::as_ptr(part)) {
+                        continue;
+                    }
+                    let input = coalesce::Input {
+                        commands: &selection.indirect,
+                        stride: selection.commands,
+                        range: item.commands.clone(),
+                        geometry: &part.geometry,
+                        index_word: (part.indices / 4) as u32,
+                        capacity: part.sections.iter().flat_map(|s| &s.pieces).map(|p| p.levels[0].indices).sum(),
+                    };
+                    runs.push((item.commands.start, coalesce::Joined::using(gpu, programs, input, Some(output))?));
+                }
+            }
+            runs
+        };
         Ok(Self {
             clear: clear.clone(),
             motion,
+            #[cfg(feature = "models")]
+            pieces,
+            #[cfg(feature = "models")]
+            combined,
             compact: builders
                 .into_iter()
                 .map(|(id, builder)| {
@@ -1123,7 +1297,7 @@ impl World {
                 if *seen && !clear {
                     let mut call = call.clone();
                     if !call.commands.is_empty() {
-                        let offset = self.compact[call.bank].commands * (split as u32 + 1);
+                        let offset = self.bank(call.bank).1 * (split as u32 + 1);
                         call.commands = call.commands.start + offset..call.commands.end + offset;
                     }
                     if !call.own {

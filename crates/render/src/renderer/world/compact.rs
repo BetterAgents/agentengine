@@ -5,6 +5,19 @@ use super::super::{
 use super::*;
 use agentengine_gpu::{Graph, Pipeline, Pipelines, initialized};
 
+#[cfg(test)]
+mod tests;
+
+// Y selects a view. Spread a large list over Z, with at most one partial row.
+fn dispatch(pass: &mut ComputePass, groups: u32, views: u32) {
+    if groups <= 65_535 {
+        pass.dispatch_workgroups(groups, views, 1);
+    } else {
+        let rows = groups.div_ceil(65_535);
+        pass.dispatch_workgroups(groups.div_ceil(rows), views, rows);
+    }
+}
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct Block {
@@ -15,7 +28,9 @@ struct Block {
 pub(super) struct Builder {
     groups: Vec<Arc<Vec<u32>>>,
     blocks: u32,
-    meshes: Vec<[u32; 12]>,
+    masks: u32,
+    meshes: Vec<[u32; 4]>,
+    extra: Vec<[u32; 4]>,
     commands: [Vec<[u32; 5]>; 4],
 }
 impl Builder {
@@ -30,18 +45,30 @@ impl Builder {
         bias: f32,
     ) -> Result<Range<u32>> {
         let count = slots.len() as u32;
-        let first = self.commands[0].len() as u32;
-        let levels = part.lods.len() as u32 + 1;
-        if levels > 4 {
-            return Err(Fault::new("Assembly surfaces support up to four detail levels"));
+        let blocks = count.div_ceil(32);
+        let first = self.commands[0].len();
+        let levels = part.lods.len() + 1;
+        let start = self.masks;
+        // A shader indexes all four views with a single u32.
+        let masks = start as usize + blocks as usize * levels.div_ceil(4);
+        if masks.max(first + levels) > u32::MAX as usize / 4 {
+            return Err(Fault::new("Assembly detail levels exceed the GPU index range")
+                .fix("Split the parts across smaller assemblies"));
         }
-        let mut mesh = [0; 12];
-        mesh[..6].copy_from_slice(&[self.blocks, count.div_ceil(32), first, levels, output, count]);
-        mesh[6] = draw;
-        mesh[7] = margin.to_bits();
-        mesh[11] = bias.to_bits();
-        for (i, l) in part.lods.iter().enumerate() {
-            mesh[8 + i] = ((1. / l.edge_length) as f32).to_bits()
+        self.masks = masks as u32;
+        let (first, levels) = (first as u32, levels as u32);
+
+        // Three rows per surface, as read by mesh_at. The usual four levels fit
+        // entirely in those rows. Longer chains append four limits at a time.
+        let mut limits = part.lods.iter().map(|l| ((1. / l.edge_length) as f32).to_bits());
+        let [a, b, c] = std::array::from_fn(|_| limits.next().unwrap_or(0));
+        self.meshes.extend([
+            [start, self.extra.len() as u32, first, levels],
+            [output, count, draw, margin.to_bits()],
+            [a, b, c, bias.to_bits()],
+        ]);
+        while limits.len() != 0 {
+            self.extra.push(std::array::from_fn(|_| limits.next().unwrap_or(0)));
         }
         for (i, commands) in self.commands.iter_mut().enumerate() {
             for t in std::iter::once(&part.triangles).chain(part.lods.iter().map(|l| &l.triangles)) {
@@ -50,12 +77,11 @@ impl Builder {
             }
         }
         self.groups.push(slots.clone());
-        self.blocks += count.div_ceil(32);
-        self.meshes.push(mesh);
+        self.blocks += blocks;
         Ok(first..first + levels)
     }
     pub(super) fn finish(
-        self,
+        mut self,
         gpu: &Gpu,
         id: crate::NodeId,
         data: &[Buffer; 2],
@@ -71,7 +97,18 @@ impl Builder {
         let d = &gpu.device;
         let pipelines = cache.as_ref().expect("loaded");
         let blocks = self.blocks;
+        let meshes = self.groups.len() as u32;
+        self.meshes.append(&mut self.extra);
         let commands = self.commands[0].len() as u32;
+        let block_bytes = u64::from(blocks) * size_of::<Block>() as u64;
+        let mask_bytes = u64::from(self.masks) * 4 * 32;
+        let command_bytes = u64::from(commands) * 4 * size_of::<[u32; 5]>() as u64;
+        let limits = d.limits();
+        let max = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        if block_bytes > max || mask_bytes > max || command_bytes > max {
+            return Err(Fault::new(format!("Assembly {id:?} exceeds device capacity"))
+                .fix("Split the parts across smaller assemblies"));
+        }
         let init = |name, data: &[u8]| initialized(gpu, name, data, BufferUsages::STORAGE);
         let indirect = initialized(
             gpu,
@@ -83,26 +120,29 @@ impl Builder {
         let shared = previous.filter(|old| {
             old.groups.len() == self.groups.len() && old.groups.iter().zip(&self.groups).all(|(a, b)| Arc::ptr_eq(a, b))
         });
-        let (indices, masks) = if let Some(old) = shared {
-            (old.indices.clone(), old.masks.clone())
+        let indices = if let Some(old) = shared {
+            old.indices.clone()
         } else {
             let mut rows = Vec::with_capacity(blocks as usize);
             for (mesh, slots) in self.groups.iter().enumerate() {
-                for chunk in slots.chunks(32) {
-                    let mut block = Block { header: [0, chunk.len() as u32, mesh as u32, 0], slots: [0; 32] };
+                for (index, chunk) in slots.chunks(32).enumerate() {
+                    let mut block =
+                        Block { header: [index as u32, chunk.len() as u32, mesh as u32, 0], slots: [0; 32] };
                     block.slots[..chunk.len()].copy_from_slice(chunk);
                     rows.push(block);
                 }
             }
-            (
-                init("blocks", bytemuck::cast_slice(&rows))?,
-                d.create_buffer(&BufferDescriptor {
-                    label: Some("masks"),
-                    size: u64::from(blocks) * 4 * 32,
-                    usage: BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                }),
-            )
+            init("blocks", bytemuck::cast_slice(&rows))?
+        };
+        let masks = if let Some(old) = shared.filter(|old| old.masks.size() == mask_bytes) {
+            old.masks.clone()
+        } else {
+            d.create_buffer(&BufferDescriptor {
+                label: Some("masks"),
+                size: mask_bytes,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
         };
         let [source, bounds] = data;
         let buffers = [
@@ -117,7 +157,7 @@ impl Builder {
             table,
         ];
         let mut passes = vec![];
-        let workgroups = [blocks, (self.meshes.len() as u32).div_ceil(32), blocks];
+        let workgroups = [blocks, meshes.div_ceil(32), blocks];
         for (stage, n) in workgroups.into_iter().enumerate() {
             let (name, bindings) = COMPACT[stage];
             let Pipeline::Compute(p) = pipelines.get(name)? else { unreachable!() };
@@ -133,18 +173,7 @@ impl Builder {
             passes.push((p.clone(), group, n));
         }
         gpu.check()?;
-        Ok(Compact {
-            id,
-            groups: self.groups,
-            indices,
-            masks,
-            passes,
-            commands,
-            blocks,
-            indirect,
-            views,
-            issued: Vec::new(),
-        })
+        Ok(Compact { id, groups: self.groups, indices, masks, passes, commands, indirect, views, issued: Vec::new() })
     }
 }
 /// The lamps whose maps are drawn for this picture.
@@ -163,7 +192,6 @@ pub(crate) struct Compact {
     passes: Vec<(ComputePipeline, BindGroup, u32)>,
     pub commands: u32,
     pub issued: Vec<Range<u32>>,
-    blocks: u32,
     pub indirect: Buffer,
     views: Buffer,
 }
@@ -196,7 +224,7 @@ impl Compact {
                 planes.len().min(24) as u32,
                 u32::from(i == 1 || i == 2 || i == 0 && view.parallel),
                 self.commands,
-                self.blocks,
+                self.groups.len() as u32,
             ]);
             for (chunk, p) in row[8..].chunks_exact_mut(4).zip(planes) {
                 chunk[..3].copy_from_slice(&p.normal.map(|v| (v as f32).to_bits()));
@@ -208,26 +236,23 @@ impl Compact {
             let row = &mut data[3];
             // None at all keeps everything.
             let balls = Some(&lamps.balls).filter(|b| b.len() <= 24).map_or(&[][..], |b| b);
-            row[3..8].copy_from_slice(&[lamps.focal.to_bits(), balls.len() as u32, 2, self.commands, self.blocks]);
+            row[3..6].copy_from_slice(&[lamps.focal.to_bits(), balls.len() as u32, 2]);
             for (chunk, ball) in row[8..].chunks_exact_mut(4).zip(balls) {
                 chunk.copy_from_slice(&ball.map(f32::to_bits));
             }
         }
         gpu.queue.write_buffer(&self.views, 0, bytemuck::cast_slice(&data));
 
+        let views = if !casters[2].is_empty() || lamps.focal > 0. {
+            4
+        } else {
+            // The camera, and the one or two maps of the sun.
+            1 + casters.iter().filter(|planes| !planes.is_empty()).count() as u32
+        };
         for (p, g, n) in &self.passes {
             pass.set_pipeline(p);
             pass.set_bind_group(0, g, &[]);
-            pass.dispatch_workgroups(
-                *n,
-                if !casters[2].is_empty() || lamps.focal > 0. {
-                    4
-                } else {
-                    // The camera, and the one or two maps of the sun.
-                    1 + casters.iter().filter(|planes| !planes.is_empty()).count() as u32
-                },
-                1,
-            );
+            dispatch(pass, *n, views);
         }
     }
 }
@@ -323,6 +348,6 @@ impl Motion {
         let mut pass = graph.compute("node motion");
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(self.n, 1, 1);
+        dispatch(&mut pass, self.n, 1);
     }
 }

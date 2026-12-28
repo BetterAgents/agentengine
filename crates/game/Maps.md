@@ -102,6 +102,31 @@ streamed cells. For a state comparison, add `--hashes FILE`. Each tick writes a 
 64-bit hash, starting with the setup ticks. `--delay` varies the time available to workers
 during that separate run. Start a new process for each value of `RAYON_NUM_THREADS`.
 
+## Large stationary models
+
+Use a [model rule](../assets/Models.md#large-models) in `assets.toml`.
+For example, a building whose rooms the camera enters can use
+
+```toml
+[[model]]
+files = ["models/hall.glb"]
+pieces = true
+```
+
+A stationary, opaque model in a live cell can now draw a different level
+for each part of its surface. The cooker also keeps the ordinary model for
+moving and animated uses. Leave foliage, cutouts, glass and terrain on their
+usual path. Use `halves = true` for more whole-surface levels on an object
+seen from outside. Files with authored levels keep those levels.
+
+The renderer prepares the selector during map loading. It reads the geometry
+on workers and charges uploads and resident buffers to `stream.kinds.page`.
+An incomplete arrival keeps its distant representation. Each material range
+shares a geometry buffer of up to 16 MiB, and pieces share vertex data within a page.
+The largest meshes also reserve [index lists](../render/Drawing.md#stationary-model-pieces)
+in the same budget. They are written on the graphics card and count only towards residency.
+CPU queries such as picking can separately request the original triangles.
+
 ## Ground and walkers
 
 The map worker prepares [terrain tiles](../land/Tiles.md), plants, grass and

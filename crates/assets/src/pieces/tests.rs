@@ -74,6 +74,17 @@ fn cooked() -> &'static (Pieces, Vec<Vec<u8>>) {
     MADE.get_or_init(|| make(&original()))
 }
 
+fn check_stream_counts(info: &PageInfo, page: &PiecePage) {
+    let streams = &page.streams;
+    assert_eq!((info.vertices, info.indices), (streams.vertices, streams.indices));
+    assert_eq!(info.vertices as usize * 12, streams.positions().len());
+    assert_eq!(info.indices as usize * 2, streams.index_data().len());
+    let levels = page.pieces.iter().flat_map(|p| &p.levels);
+    assert_eq!(info.indices, levels.map(|level| level.indices).sum::<u32>());
+    assert_eq!(info.original, page.pieces.iter().map(|p| p.levels[0].indices).sum::<u32>());
+    assert_eq!(info.pieces as usize, page.pieces.len());
+}
+
 fn outline(faces: &[[u32; 3]]) -> BTreeSet<[u32; 2]> {
     let mut boundary = BTreeSet::new();
     for &[a, b, c] in faces {
@@ -122,6 +133,7 @@ fn every_level_keeps_the_outline_including_material_and_page_boundaries() {
     let mut left = 0.;
     for (info, bytes) in index.pages.iter().zip(files) {
         let page = info.read(bytes).unwrap();
+        check_stream_counts(info, &page);
         let streams = &page.streams;
         assert!(streams.uv2 && streams.tangents && !streams.wide && streams.meshes.is_empty());
         for piece in &page.pieces {
@@ -188,7 +200,7 @@ fn the_same_bytes_with_different_workers() {
     assert_eq!(index.encode().unwrap(), other.0.encode().unwrap());
     assert!(files == &other.1);
     let hash = sources::hash(&index.encode().unwrap());
-    assert_eq!(hash, "ad92dd57f0f6678f56f81bfafa552d7c");
+    assert_eq!(hash, "3cff49a0eefee08a8608eec90c19bf40");
 }
 
 #[test]
@@ -382,13 +394,50 @@ fn edited_source_ranges_and_nonfinite_data_give_faults() {
 }
 
 #[test]
+fn a_directory_alone_rejects_impossible_stream_counts() {
+    let mut directory = cooked().0.clone();
+    let first = &directory.pages[0];
+    for (pieces, original) in [
+        (0, first.original),
+        (PER_PAGE as u32 + 1, first.original),
+        (first.pieces, 0),
+        (first.pieces, first.indices + 3),
+        (first.pieces, first.original - 1),
+    ] {
+        let mut wrong = directory.clone();
+        wrong.pages[0].pieces = pieces;
+        wrong.pages[0].original = original;
+        assert!(wrong.encode().is_err());
+        assert!(Pieces::decode("", &blob::pack(&wrong, vec![]).unwrap()).is_err());
+    }
+    for (vertices, indices) in [
+        (0, 3),
+        (2, 3),
+        (3, 0),
+        (4, 3),
+        (3, 4),
+        (MAX_VERTICES + 1, MAX_VERTICES + 3),
+        (3, MAX_INDICES + 3),
+        (3, u32::MAX),
+    ] {
+        directory.pages[0].vertices = vertices;
+        directory.pages[0].indices = indices;
+        assert!(directory.encode().is_err());
+        let bytes = blob::pack(&directory, vec![]).unwrap();
+        assert!(Pieces::decode("", &bytes).is_err(), "{vertices} vertices and {indices} indices");
+    }
+}
+
+#[test]
 fn directories_and_pages_refuse_wrong_versions_ranges_and_geometry() {
     let (index, files) = cooked();
     let bytes = index.encode().unwrap();
     assert_eq!(&Pieces::decode("", &bytes).unwrap(), index);
     let mut wrong = index.clone();
-    wrong.version += 1;
-    assert!(Pieces::decode("", &blob::pack(&wrong, vec![]).unwrap()).is_err());
+    for version in [1, VERSION + 1] {
+        wrong.version = version;
+        assert!(Pieces::decode("", &blob::pack(&wrong, vec![]).unwrap()).is_err());
+    }
     wrong.version = VERSION;
     wrong.pages[0].mesh = 9;
     assert!(wrong.encode().is_err());
@@ -408,8 +457,10 @@ fn directories_and_pages_refuse_wrong_versions_ranges_and_geometry() {
         let bad = blob::pack(&header, data).unwrap();
         assert!(PiecePage::decode("", &bad).is_err());
     };
+    change(|h, _| h.version = 1);
     change(|h, _| h.version += 1);
     change(|h, _| h.vertices = u32::MAX);
+    change(|h, _| h.indices = u32::MAX);
     change(|h, _| h.pieces[0].levels.clear());
     change(|h, _| h.pieces[0].levels[0].indices = u32::MAX);
     change(|h, _| h.pieces[0].levels[1].first_index = 2);
@@ -427,6 +478,80 @@ fn directories_and_pages_refuse_wrong_versions_ranges_and_geometry() {
         let at = bytes.len() - h.indices as usize * 2 + h.pieces[0].levels[1].first_index as usize * 2;
         bytes[at..at + 2].copy_from_slice(&((h.vertices - 1) as u16).to_le_bytes());
     });
+}
+
+/// Publish the first page under its own name and also under the wrong name.
+fn page_folder(folder: &std::path::Path, path: &str) -> Assets {
+    let (index, files) = cooked();
+    let blob = &index.pages[0].blob;
+    let blobs = folder.join("blobs");
+    std::fs::create_dir(&blobs).unwrap();
+    std::fs::write(blobs.join(blob), &files[0]).unwrap();
+    let entry = crate::Entry {
+        kind: Kind::PiecePage,
+        blob: blob.clone(),
+        bytes: files[0].len() as u64,
+        uses: vec![],
+        shaders: vec![],
+    };
+    let mut manifest = crate::Manifest::default();
+    manifest.assets.insert(index.pages[0].path(path), entry.clone());
+    manifest.assets.insert(index.pages[1].path(path), entry);
+    store::write_manifest(folder, &manifest).unwrap();
+    Assets::open(folder).unwrap()
+}
+
+#[test]
+fn a_cached_page_must_still_match_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "strip.gltf";
+    let assets = page_folder(dir.path(), path);
+    let (index, files) = cooked();
+    let info = &index.pages[0];
+    let held = assets.get::<PiecePage>(&info.path(path)).unwrap();
+    assert!(Arc::ptr_eq(&held, &info.load(&assets, path).unwrap()));
+    let mismatch = |wrong: PageInfo| {
+        assert!(wrong.read(&files[0]).is_err());
+        let fault = wrong.load(&assets, path).unwrap_err();
+        assert_eq!(fault.file, wrong.path(path));
+        assert!(!fault.fix.is_empty());
+    };
+    mismatch(PageInfo { vertices: info.vertices + 1, ..info.clone() });
+    mismatch(PageInfo { indices: info.indices + 3, ..info.clone() });
+    mismatch(PageInfo { original: info.original + 3, ..info.clone() });
+    mismatch(PageInfo { pieces: info.pieces + 1, ..info.clone() });
+    let mut bounds = info.bounds;
+    bounds.size.x -= 1.;
+    mismatch(PageInfo { bounds, ..info.clone() });
+    // Identical streams, counts and box. Only the content address differs.
+    mismatch(PageInfo { blob: index.pages[1].blob.clone(), ..info.clone() });
+}
+
+#[test]
+fn one_worker_can_load_a_page_queued_behind_it() {
+    if std::env::var("RAYON_NUM_THREADS").as_deref() != Ok("1") {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pieces::tests::one_worker_can_load_a_page_queued_behind_it"])
+            .env("RAYON_NUM_THREADS", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = "strip.gltf";
+    let assets = page_folder(dir.path(), path);
+    let info = &cooked().0.pages[0];
+    let (send, done) = std::sync::mpsc::channel();
+    drop(jobs::Pending::spawn(move || {
+        let queued = assets.load::<PiecePage>(&info.path(path));
+        let page = info.load(&assets, path).unwrap();
+        assert!(Arc::ptr_eq(&page, &queued.get().unwrap()));
+        send.send(page).unwrap();
+    }));
+    let page = done.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    check_stream_counts(info, &page);
 }
 
 #[test]
@@ -460,9 +585,19 @@ fn recipe_folders_and_packs_load_and_release_one_page_at_a_time() {
     assert!(update().cooked.is_empty());
     let first = directory.pages[0].path(path);
     let last = directory.pages[2].path(path);
+    assert_eq!(assets.named(Kind::Pieces, &name), [name.as_str()]);
+    assert_eq!(assets.named(Kind::PiecePage, &first), [first.as_str()]);
     write_pack(&out, &pack).unwrap();
-    let packed = Assets::open(&pack).unwrap();
-    let page = packed.get::<PiecePage>(&first).unwrap();
+    let packed = Assets::open_pack(&pack, dir.path().join("memory")).unwrap();
+    let exported = packed.get::<Pieces>(&name).unwrap();
+    assert_eq!(directory, exported);
+    for info in &exported.pages {
+        let page = info.load(&packed, path).unwrap();
+        check_stream_counts(info, &page);
+        assert_eq!(page, info.load(&assets, path).unwrap());
+    }
+    let page = exported.pages[0].load(&packed, path).unwrap();
+    assert!(Arc::ptr_eq(&page, &packed.get::<PiecePage>(&first).unwrap()));
     let weak = Arc::downgrade(&page);
     assert_eq!(page.pieces.len(), 4);
     drop(page);
@@ -471,6 +606,7 @@ fn recipe_folders_and_packs_load_and_release_one_page_at_a_time() {
     std::fs::remove_file(out.join("blobs").join(&directory.pages[0].blob)).unwrap();
     let fresh = Assets::open(&out).unwrap();
     assert!(fresh.get::<PiecePage>(&first).is_err());
+    assert!(directory.pages[0].load(&fresh, path).is_err());
     assert_eq!(fresh.get::<Pieces>(&name).unwrap(), directory);
     assert_eq!(fresh.get::<PiecePage>(&last).unwrap(), packed.get::<PiecePage>(&last).unwrap());
     assert_eq!(update().cooked, [path]);

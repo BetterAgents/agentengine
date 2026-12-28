@@ -273,7 +273,7 @@ impl World {
         let triangles = fits.map_or(&part.triangles, |l| &l.triangles);
         let own = materials.shadow.get(kind).is_some_and(Option::is_some);
         // The fourth list of an assembly is that of the lamps.
-        let offset = if item.commands.is_empty() { 0 } else { self.compact[item.bank].commands * 3 };
+        let offset = if item.commands.is_empty() { 0 } else { self.bank(item.bank).1 * 3 };
         Some(Call {
             page: item.part,
             bank: item.bank,

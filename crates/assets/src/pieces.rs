@@ -8,13 +8,26 @@ use serde::{Deserialize, Serialize};
 
 pub use build::cook_pieces;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const PER_PAGE: usize = 4;
 const TRIANGLES: usize = 2_000;
 /// Bisection rounds the number of pieces to the nearest integer. Even with three distinct vertices
 /// per triangle the page fits in u16 indices, including when it has a single large piece at the end.
 const LARGEST: usize = TRIANGLES + TRIANGLES / 2;
-const _: () = assert!(PER_PAGE * LARGEST * 3 <= 1 << 16);
+const MAX_VERTICES: u32 = (PER_PAGE * LARGEST * 3) as u32;
+const _: () = assert!(MAX_VERTICES <= 1 << 16);
+// Each coarser level has fewer triangles and at most one more than half (rounded up).
+// Count the longest such chain so a directory alone bounds the space needed for a page.
+const MAX_INDICES: u32 = {
+    let mut triangles = LARGEST;
+    let mut total = 0;
+    while triangles > 0 {
+        total += triangles;
+        let next = triangles.div_ceil(2) + 1;
+        triangles = if next < triangles { next } else { triangles - 1 };
+    }
+    (PER_PAGE * total * 3) as u32
+};
 
 /// The directory of a model in pieces. Loading this asset does not load any geometry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,6 +47,14 @@ pub struct PageInfo {
     pub mesh: u32,
     pub material: Option<u32>,
     pub bounds: Aabb,
+    /// Stored vertices, counting a row shared by several pieces only once.
+    pub vertices: u32,
+    /// Stored u16 indices across all levels of all pieces.
+    pub indices: u32,
+    /// Original index count. Bounds the output of selection in one view.
+    pub original: u32,
+    /// Number of independent level choices on this page.
+    pub pieces: u32,
     /// Content identity of the encoded page.
     pub blob: String,
 }
@@ -79,6 +100,17 @@ struct Header {
 
 fn damaged(what: &str) -> Fault {
     Fault::new(format!("invalid model pieces: {what}")).fix("cook the model again")
+}
+
+fn check_counts(vertices: u32, indices: u32) -> Result<()> {
+    if !(3..=MAX_VERTICES).contains(&vertices)
+        || indices < vertices
+        || indices > MAX_INDICES
+        || !indices.is_multiple_of(3)
+    {
+        return Err(damaged(&format!("a page cannot have {vertices} vertices and {indices} indices")));
+    }
+    Ok(())
 }
 
 fn valid(bounds: Aabb) -> bool {
@@ -174,6 +206,14 @@ impl Pieces {
         }
         let mut previous = None;
         for page in &self.pages {
+            check_counts(page.vertices, page.indices)?;
+            if !(1..=PER_PAGE as u32).contains(&page.pieces)
+                || !(page.vertices..=page.indices).contains(&page.original)
+                || !page.original.is_multiple_of(3)
+                || page.original > page.pieces * LARGEST as u32 * 3
+            {
+                return Err(damaged("bad original index or piece count"));
+            }
             let order = (page.mesh, page.material);
             if model.meshes.get(page.mesh as usize).is_none_or(|m| !m.bounds.encloses(page.bounds))
                 || !solid(model, page.material)
@@ -208,16 +248,45 @@ impl PageInfo {
         format!("{model}#pieces/{}", self.blob)
     }
 
+    /// Load and check this page now, sharing the decoded value with other users of [`crate::Assets`].
+    pub fn load(&self, assets: &crate::Assets, model: &str) -> Result<std::sync::Arc<PiecePage>> {
+        let path = self.path(model);
+        // Assets checks the bytes against the manifest. Check that the path names the expected blob.
+        if assets.blob(&path).as_deref() != Some(self.blob.as_str()) {
+            return Err(damaged("page does not match the directory").at(path, 0));
+        }
+        let page = assets.get::<PiecePage>(&path)?;
+        self.check_page(&page).map_err(|fault| fault.at(path, 0))?;
+        Ok(page)
+    }
+
     /// Read one independent page from a source outside [`crate::Assets`], checking its identity too.
     pub fn read(&self, bytes: &[u8]) -> Result<PiecePage> {
         if sources::hash(bytes) != self.blob {
             return Err(damaged("page does not match the directory"));
         }
         let page = PiecePage::decode("", bytes)?;
+        self.check_page(&page)?;
+        Ok(page)
+    }
+
+    fn check_page(&self, page: &PiecePage) -> Result<()> {
+        let (vertices, indices) = (page.streams.vertices, page.streams.indices);
+        if self.vertices != vertices || self.indices != indices {
+            return Err(damaged(&format!(
+                "page has {vertices} vertices and {indices} indices, the directory lists {} and {}",
+                self.vertices, self.indices
+            )));
+        }
         if self.bounds != page.bounds()? {
             return Err(damaged("page bounds do not match the directory"));
         }
-        Ok(page)
+        if self.pieces as usize != page.pieces.len()
+            || self.original != page.pieces.iter().map(|p| p.levels[0].indices).sum::<u32>()
+        {
+            return Err(damaged("original index or piece count does not match the directory"));
+        }
+        Ok(())
     }
 }
 
@@ -235,6 +304,7 @@ impl PiecePage {
 
     fn check(&self) -> Result<()> {
         let streams = &self.streams;
+        check_counts(streams.vertices, streams.indices)?;
         streams.check_geometry()?;
         if transparent(streams) {
             return Err(damaged("transparent vertex on a solid page"));
@@ -307,7 +377,7 @@ impl Asset for PiecePage {
         // At most 36,000 vertices at 40 bytes each, their u16 indices and metadata.
         let (header, data): (Header, _) = blob::unpack_with_limit(bytes, 2 << 20)?;
         let Header { version, vertices, indices, tangents, uv2, pieces } = header;
-        if version != VERSION || !(1..=PER_PAGE).contains(&pieces.len()) || vertices as usize > LARGEST * PER_PAGE * 3 {
+        if version != VERSION || !(1..=PER_PAGE).contains(&pieces.len()) {
             return Err(damaged("unknown version or invalid page size"));
         }
         let streams = Model { vertices, indices, tangents, uv2, data, ..Model::default() };

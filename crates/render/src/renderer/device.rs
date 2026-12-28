@@ -315,6 +315,21 @@ impl Renderer {
         }
         self.set_quality(quality);
     }
+    /// Prepare the selection of stationary model pieces before loading a scene
+    /// that uses them, even if the first such mesh will arrive much later.
+    #[cfg(feature = "models")]
+    pub fn load_pieces(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.resources.pages.select_pieces.is_some() {
+            return Ok(());
+        }
+        if self.resources.programs.sealed {
+            return Err(Fault::new("Model pieces were not prepared").fix("Call load_pieces before finish_loading"));
+        }
+        let select = super::world::segments::load(gpu)?;
+        self.resources.pages.combine = Some(super::world::coalesce::load(gpu)?);
+        self.resources.pages.select_pieces = Some(select);
+        Ok(())
+    }
     /// A scene with independent cell resources needs one extra compute entry for
     /// arranging its ready copies in different views. Declare it while loading.
     pub fn load_cells(&mut self, gpu: &Gpu, budget: StreamBudget) -> Result<()> {
@@ -654,7 +669,12 @@ impl Renderer {
     /// empties a shadow map and the one for figures.
     pub fn pipeline_count(&self) -> usize {
         let pages = &self.resources.pages;
+        #[cfg(feature = "models")]
+        let selection = usize::from(pages.select_pieces.is_some()) + 3 * usize::from(pages.combine.is_some());
+        #[cfg(not(feature = "models"))]
+        let selection = 0usize;
         self.resources.programs.count()
+            + selection
             + 5 * usize::from(pages.compute.is_some())
             + pages.skins.pipelines()
             + usize::from(pages.place_copies.is_some())

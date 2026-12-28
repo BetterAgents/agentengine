@@ -1,7 +1,7 @@
 //! Keep a terrain tile visible while its successor is welded on a worker.
 //! Process whole tiles, so no partially uploaded geometry can be referenced.
 use super::super::batch::asleep;
-use super::{Arc, Fault, Gpu, HashMap, Pages, Part, Result, Weak, load, upload_part};
+use super::{Arc, Device, Fault, Gpu, HashMap, Pages, Part, Result, Weak, load, upload_part};
 use crate::{Content, Mesh, NodeId, Scene};
 use agentengine_core::jobs;
 use std::sync::mpsc::TryRecvError;
@@ -36,6 +36,10 @@ pub(in crate::renderer) struct Stream {
     pub hold: Vec<Arc<Part>>,
 }
 fn bytes(mesh: &Mesh) -> usize {
+    #[cfg(feature = "models")]
+    if let Some(source) = mesh.pages() {
+        return source.bytes() as usize;
+    }
     mesh.surfaces()
         .iter()
         .map(|s| {
@@ -103,8 +107,7 @@ impl Pages {
             let device = gpu.device.clone();
             jobs::Pending::spawn(move || {
                 jobs::map(&cold, |mesh| {
-                    let parts =
-                        mesh.surfaces().iter().map(|s| upload_part(&device, load(s, true)?)).collect::<Result<_>>()?;
+                    let parts = prepare_mesh(&device, mesh)?;
                     Ok((mesh.clone(), parts))
                 })
                 .into_iter()
@@ -229,10 +232,18 @@ impl Pages {
             let device = gpu.device.clone();
             let result = jobs::Pending::spawn(move || {
                 // A streamed mesh may be used with a blended override later.
-                mesh.surfaces().iter().map(|s| upload_part(&device, load(s, true)?)).collect()
+                prepare_mesh(&device, &mesh)
             });
             self.pending.insert(key, Pending { mesh: m.clone(), result, asked: self.lists });
         }
         Ok(false)
     }
+}
+
+fn prepare_mesh(device: &Device, mesh: &Mesh) -> Result<Vec<Arc<Part>>> {
+    #[cfg(feature = "models")]
+    if let Some(source) = mesh.pages() {
+        return Ok(vec![super::pages::immediate(device, source)?]);
+    }
+    mesh.surfaces().iter().map(|s| upload_part(device, load(s, true)?)).collect()
 }

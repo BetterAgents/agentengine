@@ -339,6 +339,41 @@ fn part(
     Ok((surface, bends))
 }
 
+/// Read a range of pieces at original resolution for a CPU query. Merely
+/// drawing the mesh never needs these expanded vertices or coarser copies.
+pub fn page_surface(mesh: &Mesh) -> Result<Surface> {
+    let pages =
+        mesh.pages().ok_or_else(|| Fault::new("This mesh has no geometry pages").fix("Read its surfaces directly"))?;
+    let mut surface = Surface::default();
+    for info in &pages.pages {
+        let page = info.load(&pages.assets, &pages.file)?;
+        let model = &page.streams;
+        let all = agentengine_assets::Surface {
+            bounds: info.bounds,
+            material: None,
+            first_vertex: 0,
+            vertices: info.vertices,
+            first_index: 0,
+            indices: info.indices,
+            lods: Vec::new(),
+        };
+        let base = surface.positions.len() as u32;
+        surface.positions.extend(model.points(&all));
+        surface.normals.extend(model.directions(&all));
+        if !model.tangents().is_empty() {
+            surface.tangents.extend(model.tangents_of(&all).into_iter().map(Vec4::from));
+        }
+        surface.colors.extend(model.colors(&all).into_iter().map(|c| Color::from(c.map(|v| f32::from(v) / 255.))));
+        surface.uv.extend(model.uvs(&all));
+        surface.uv2.extend(model.uvs2(&all));
+        for piece in &page.pieces {
+            let level = &piece.levels[0];
+            surface.indices.extend(model.corners(level.first_index, level.indices).into_iter().map(|i| base + i));
+        }
+    }
+    Ok(surface)
+}
+
 /// Turn all triangles around.
 fn mirror(surface: &mut Surface) {
     let lists = surface.lods.iter_mut().map(|lod| &mut lod.indices).chain([&mut surface.indices]);

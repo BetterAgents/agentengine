@@ -52,8 +52,20 @@ pub fn cook_pieces(model: &Model, mut save: impl FnMut(&PageInfo, Vec<u8>) -> Re
         let fixed = |key| shared.get(&(group.mesh, key)) == Some(&usize::MAX);
         let Some(page) = page(model, &points, &tangents, group.material, parts, &fixed)? else { return Ok(None) };
         let bounds = page.bounds()?;
+        let (vertices, indices) = (page.streams.vertices, page.streams.indices);
+        let original = page.pieces.iter().map(|p| p.levels[0].indices).sum();
+        let pieces = page.pieces.len() as u32;
         let bytes = page.encode()?;
-        let info = PageInfo { mesh: group.mesh, material: group.material, bounds, blob: sources::hash(&bytes) };
+        let info = PageInfo {
+            mesh: group.mesh,
+            material: group.material,
+            bounds,
+            vertices,
+            indices,
+            original,
+            pieces,
+            blob: sources::hash(&bytes),
+        };
         Ok(Some((info, bytes)))
     });
     let Some(made) = made.into_iter().collect::<Result<Option<Vec<_>>>>()? else { return Ok(None) };

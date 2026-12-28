@@ -404,6 +404,14 @@ impl Batch {
                             return;
                         };
                         let active = m.active();
+                        if mesh.is_paged()
+                            && active
+                                .first()
+                                .is_some_and(|copy| copy.transform != agentengine_core::Transform3D::IDENTITY)
+                        {
+                            valid = false;
+                            return;
+                        }
                         if mesh.same(&m.mesh) && items.len() == active.len() {
                             for (offset, after) in active.iter().enumerate() {
                                 if items[offset] != *after {
@@ -432,7 +440,7 @@ impl Batch {
                     _ => false,
                 };
                 // The largest of copies that turn or grow is another one in every picture. An assembly has it on the card.
-                if !src.assembly {
+                if !src.assembly && !mesh.is_paged() {
                     src.lod_bias = node.lod_bias;
                 }
                 if !same

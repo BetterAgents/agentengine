@@ -204,6 +204,27 @@ struct Geometry {
     bounds: Aabb,
     /// For a mesh that bends. Then the surfaces are those of its skin.
     figure: Option<crate::skin::Bent>,
+    #[cfg(feature = "models")]
+    pages: Option<Box<PageRange>>,
+}
+
+/// Adjacent pages of one mesh and material. Only the directory is needed
+/// for culling and resource accounting. Workers open the geometry separately.
+#[cfg(feature = "models")]
+pub(crate) struct PageRange {
+    pub assets: agentengine_assets::Assets,
+    pub file: String,
+    pub pages: Vec<agentengine_assets::PageInfo>,
+    pub vertices: u32,
+    pub indices: u32,
+    pub join: bool,
+}
+
+#[cfg(feature = "models")]
+impl std::fmt::Debug for PageRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageRange").field("file", &self.file).field("pages", &self.pages.len()).finish()
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Mesh(Arc<Geometry>);
@@ -214,10 +235,97 @@ impl Mesh {
         }
         let start = surfaces.first().ok_or_else(|| Fault::new("Empty mesh"))?.positions[0];
         let bounds = surfaces.iter().flat_map(|s| &s.positions).fold(Aabb::new(start, Vec3::ZERO), |a, &p| a.expand(p));
-        Ok(Self(Arc::new(Geometry { surfaces, bounds, figure: None })))
+        Ok(Self(Arc::new(Geometry {
+            surfaces,
+            bounds,
+            figure: None,
+            #[cfg(feature = "models")]
+            pages: None,
+        })))
     }
     pub(crate) fn figure(figure: crate::skin::Bent) -> Self {
-        Self(Arc::new(Geometry { surfaces: Vec::new(), bounds: Aabb::default(), figure: Some(figure) }))
+        Self(Arc::new(Geometry {
+            surfaces: Vec::new(),
+            bounds: Aabb::default(),
+            figure: Some(figure),
+            #[cfg(feature = "models")]
+            pages: None,
+        }))
+    }
+
+    /// Stationary opaque geometry from part of a cooked model. Choose a
+    /// nonempty range within one mesh and material. Its single surface is a
+    /// material slot. Vertex streams stay in the pages until the upload.
+    /// Use an ordinary node, set its material and call `Renderer::load_pieces`
+    /// during loading. A range can contain just one independently streamed page.
+    #[cfg(feature = "models")]
+    pub fn from_pages(
+        assets: &agentengine_assets::Assets,
+        file: &str,
+        index: &agentengine_assets::Pieces,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self> {
+        let invalid = || {
+            Fault::new(format!("Invalid geometry page range for `{file}`"))
+                .fix("Choose adjacent pages of one mesh and material in the model directory")
+        };
+        let pages = index.pages.get(range).ok_or_else(invalid)?;
+        let first = pages.first().ok_or_else(invalid)?;
+        let mut bounds = first.bounds;
+        let mut vertices = 0u32;
+        let mut indices = 0u32;
+        for page in pages {
+            if (page.mesh, page.material) != (first.mesh, first.material)
+                || page.original > page.indices
+                || !(1..=page.original / 3).contains(&page.pieces)
+            {
+                return Err(invalid());
+            }
+            vertices = vertices.checked_add(page.vertices).ok_or_else(invalid)?;
+            indices = indices.checked_add(page.indices).ok_or_else(invalid)?;
+            bounds = bounds.merge(page.bounds);
+        }
+        if vertices == 0
+            || vertices > i32::MAX as u32
+            || indices == 0
+            || !bounds.is_finite()
+            || !bounds.end().is_finite()
+        {
+            return Err(invalid());
+        }
+        // A long list of indirect draws can cost more than packing one
+        // index list per view. Small meshes keep the shorter selector.
+        let start = index.pages.partition_point(|p| p.mesh < first.mesh);
+        let join = index.pages[start..]
+            .iter()
+            .take_while(|p| p.mesh == first.mesh)
+            .take(1024)
+            .map(|p| u64::from(p.pieces))
+            .sum::<u64>()
+            >= 1024;
+        let pages =
+            PageRange { assets: assets.clone(), file: file.into(), pages: pages.to_vec(), vertices, indices, join };
+        Ok(Self(Arc::new(Geometry {
+            surfaces: vec![Surface::default()],
+            bounds,
+            figure: None,
+            pages: Some(Box::new(pages)),
+        })))
+    }
+    #[cfg(feature = "models")]
+    pub(crate) fn pages(&self) -> Option<&PageRange> {
+        self.0.pages.as_deref()
+    }
+    /// Whether the vertex streams live in independently cooked pages.
+    pub fn is_paged(&self) -> bool {
+        #[cfg(feature = "models")]
+        {
+            self.pages().is_some()
+        }
+        #[cfg(not(feature = "models"))]
+        {
+            false
+        }
     }
     pub(crate) fn bent(&self) -> Option<&crate::skin::Bent> {
         self.0.figure.as_ref()
