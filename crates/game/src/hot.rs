@@ -329,8 +329,14 @@ mod tests {
     #[derive(Clone, Reflect)]
     struct Busy(u64);
     #[inline(never)]
-    fn the_hot_one(sum: u64) -> u64 {
-        (0..200_000).fold(sum, |sum, i| std::hint::black_box(sum.wrapping_mul(31) ^ i))
+    fn the_hot_one(mut sum: u64) -> u64 {
+        // It calls nothing, which would have work of its own in a build without optimization.
+        let mut i = 0;
+        while i < 200_000 {
+            sum = (sum ^ i) % 1_000_003 * 31;
+            i += 1;
+        }
+        sum
     }
     impl Game for Busy {
         const NAME: &str = "busy";
