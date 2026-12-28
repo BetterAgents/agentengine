@@ -15,7 +15,7 @@ mod voxels;
 pub use piece::Piece;
 pub use query::RayHit;
 use stream::Stream;
-pub use stream::{NavMap, PreparedTiles};
+pub use stream::{NavMap, PreparedTiles, TileResolver};
 
 use crate::NoPath;
 use agentengine_core::math::real;
@@ -130,8 +130,8 @@ struct Joint {
 #[derive(Clone, Debug)]
 pub struct NavMesh {
     settings: NavSettings,
-    pieces: BTreeMap<String, Piece>,
-    links: BTreeMap<String, Link>,
+    pieces: Arc<BTreeMap<String, Piece>>,
+    links: Arc<BTreeMap<String, Link>>,
     stream: Option<Arc<Stream>>,
     version: u64,
 
@@ -144,6 +144,14 @@ pub struct NavMesh {
     count: (i32, i32),
     /// Most of the mesh, and it seldom changes. A copy shares them until one of the two does.
     tiles: Arc<[Tile]>,
+    /// Polygon numbers and connectivity depend only on the joins and links.
+    /// Copies use the same answers until one of those changes.
+    index: Arc<Index>,
+    hash: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Index {
     /// The number of the first polygon of each tile. One more than there are tiles.
     first: Vec<u32>,
     /// The number of the first portal of each tile, in the same way.
@@ -158,7 +166,6 @@ pub struct NavMesh {
     joints: Vec<Joint>,
     /// Links with an end in the air, and which end.
     loose: Vec<(String, NoPath)>,
-    hash: u64,
 }
 
 /// A mesh without anything.
@@ -168,8 +175,8 @@ impl Default for NavMesh {
         let plan = plan(&settings).expect("the defaults are right");
         let mut mesh = Self {
             settings,
-            pieces: BTreeMap::new(),
-            links: BTreeMap::new(),
+            pieces: Arc::default(),
+            links: Arc::default(),
             stream: None,
             version: 0,
             plan,
@@ -177,13 +184,7 @@ impl Default for NavMesh {
             low: (0, 0),
             count: (0, 0),
             tiles: Arc::default(),
-            first: vec![0],
-            doors: vec![0],
-            tile_of: Vec::new(),
-            island: Vec::new(),
-            thin: Vec::new(),
-            joints: Vec::new(),
-            loose: Vec::new(),
+            index: Arc::default(),
             hash: 0,
         };
         // Its hash has to be the same as after it was saved and read.
@@ -317,7 +318,7 @@ impl NavMesh {
         self.version
     }
     pub fn polygon_count(&self) -> usize {
-        self.tile_of.len()
+        self.index.tile_of.len()
     }
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
@@ -343,7 +344,7 @@ impl NavMesh {
         for (name, piece) in &changes {
             piece.as_ref().map_or(Ok(()), |piece| piece.check(name))?;
         }
-        let mut pieces = self.pieces.clone();
+        let mut pieces = self.pieces().clone();
         // Where something has changed, before and after.
         let mut touched = Vec::new();
         for (name, piece) in changes {
@@ -359,7 +360,7 @@ impl NavMesh {
         let (low, count) = self.extent(&pieces)?;
         let areas = self.names(&pieces)?;
 
-        self.pieces = pieces;
+        self.pieces = Arc::new(pieces);
         self.version = self.version.wrapping_add(1);
         let areas_before = std::mem::replace(&mut self.areas, areas);
         if areas_before != self.areas {
@@ -413,8 +414,12 @@ impl NavMesh {
     }
 
     fn rebuild(&mut self, again: &[usize]) {
-        let parts = self.parts(again);
-        let work: Vec<(usize, &Vec<Part>)> = again.iter().copied().zip(&parts).collect();
+        let parts = self.parts(again, self.pieces.values());
+        self.rebuild_parts(again, &parts);
+    }
+
+    fn rebuild_parts(&mut self, again: &[usize], parts: &[Vec<Part>]) {
+        let work: Vec<(usize, &Vec<Part>)> = again.iter().copied().zip(parts).collect();
         let built = jobs::map(&work, |(tile, parts)| Tile::build(&self.plan, self.tiles[*tile].at, parts));
         let tiles = Arc::make_mut(&mut self.tiles);
         for (place, tile) in again.iter().zip(built) {
@@ -480,7 +485,7 @@ impl NavMesh {
     }
 
     /// What lies in each of these tiles.
-    fn parts(&self, tiles: &[usize]) -> Vec<Vec<Part>> {
+    fn parts<'a>(&self, tiles: &[usize], pieces: impl Iterator<Item = &'a Piece>) -> Vec<Vec<Part>> {
         let mut parts: Vec<Vec<Part>> = tiles.iter().map(|_| Vec::new()).collect();
         let mut wanted = vec![usize::MAX; self.tiles.len()];
         tiles.iter().enumerate().for_each(|(i, tile)| wanted[*tile] = i);
@@ -495,7 +500,7 @@ impl NavMesh {
             let count = self.count.0;
             (z0..=z1).flat_map(move |z| (x0..=x1).map(move |x| (z * count + x) as usize))
         };
-        for piece in self.pieces.values() {
+        for piece in pieces {
             let Some((low, high)) = piece.bounds() else { continue };
             let area = self.area(&piece.area);
             let mut near = within(low, high).map(|tile| wanted[tile]).filter(|i| *i != usize::MAX).peekable();
@@ -548,22 +553,32 @@ impl NavMesh {
 
     /// Everything that concerns the whole mesh. It is little enough to do it again after each change.
     fn finish(&mut self) {
-        (self.first, self.doors) = (vec![0], vec![0]);
-        self.tile_of.clear();
+        // A copy still needs the old answers. When alone, reuse the largest buffers.
+        if Arc::get_mut(&mut self.index).is_none() {
+            self.index = Arc::default();
+        }
+        let index = Arc::make_mut(&mut self.index);
+        index.first = Vec::with_capacity(self.tiles.len() + 1);
+        index.doors = Vec::with_capacity(self.tiles.len() + 1);
+        index.first.push(0);
+        index.doors.push(0);
+        index.tile_of.clear();
         for (i, tile) in self.tiles.iter().enumerate() {
-            self.tile_of.extend(std::iter::repeat_n(i as u32, tile.polys.len()));
-            self.first.push(self.tile_of.len() as u32);
-            self.doors.push(self.doors[i] + tile.links.portals.len() as u32);
+            index.tile_of.extend(std::iter::repeat_n(i as u32, tile.polys.len()));
+            index.first.push(index.tile_of.len() as u32);
+            index.doors.push(index.doors[i] + tile.links.portals.len() as u32);
         }
-        if self.tile_of.capacity() > self.tile_of.len() * 2 {
-            self.tile_of.shrink_to_fit();
+        if index.tile_of.capacity() > index.tile_of.len() * 2 {
+            index.tile_of.shrink_to_fit();
         }
-        let count = self.tile_of.len() as u32;
+        let count = index.tile_of.len() as u32;
 
         // Links hold on to the ground first, so that a small platform with a ladder counts.
-        self.island = vec![1; count as usize];
-        self.joints.clear();
-        self.loose.clear();
+        index.island = vec![1; count as usize];
+        let mut joints = std::mem::take(&mut index.joints);
+        let mut loose = std::mem::take(&mut index.loose);
+        joints.clear();
+        loose.clear();
         for (number, (name, link)) in self.links.iter().enumerate() {
             if self.missing(link.from) || self.missing(link.to) {
                 continue;
@@ -576,25 +591,27 @@ impl NavMesh {
                     if link.open {
                         let cost = link.cost.filter(|cost| *cost >= 0.).unwrap_or(start.distance_to(end) as f32);
                         let joint = Joint { from: 0, to: to[0], start, end, link: number as u32, cost };
-                        self.joints.extend(from.iter().map(|poly| Joint { from: *poly, ..joint }));
+                        joints.extend(from.iter().map(|poly| Joint { from: *poly, ..joint }));
                         if link.both_ways {
                             let back = Joint { to: from[0], start: end, end: start, ..joint };
-                            self.joints.extend(to.iter().map(|poly| Joint { from: *poly, ..back }));
+                            joints.extend(to.iter().map(|poly| Joint { from: *poly, ..back }));
                         }
                     }
                 }
-                [start, end] => {
-                    self.loose.extend([start, end].into_iter().filter_map(|e| Some((name.clone(), e.err()?))))
-                }
+                [start, end] => loose.extend([start, end].into_iter().filter_map(|e| Some((name.clone(), e.err()?)))),
             }
         }
-        self.joints.sort_by_key(|joint| (joint.from, joint.link));
-        if self.joints.capacity() > self.joints.len() * 2 {
-            self.joints.shrink_to_fit();
+        joints.sort_by_key(|joint| (joint.from, joint.link));
+        if joints.capacity() > joints.len() * 2 {
+            joints.shrink_to_fit();
         }
-        if self.loose.capacity() > self.loose.len() * 2 {
-            self.loose.shrink_to_fit();
+        if loose.capacity() > loose.len() * 2 {
+            loose.shrink_to_fit();
         }
+
+        let index = Arc::make_mut(&mut self.index);
+        index.joints = joints;
+        index.loose = loose;
 
         let mut island: Vec<u32> = (0..count).collect();
         for poly in 0..count {
@@ -607,21 +624,27 @@ impl NavMesh {
                 );
             }
         }
-        self.joints.iter().for_each(|joint| unite(&mut island, joint.from, joint.to));
+        self.index.joints.iter().for_each(|joint| unite(&mut island, joint.from, joint.to));
         let mut size = vec![0f32; count as usize];
         for poly in 0..count {
             let (tile, local) = self.split(poly);
             size[root(&mut island, poly) as usize] += self.tiles[tile].polys[local].size;
         }
-        self.joints.iter().for_each(|joint| size[root(&mut island, joint.from) as usize] = f32::INFINITY);
-        self.island = (0..count)
+        self.index.joints.iter().for_each(|joint| size[root(&mut island, joint.from) as usize] = f32::INFINITY);
+        let islands = (0..count)
             .map(|poly| {
                 let root = root(&mut island, poly);
                 if size[root as usize] < self.settings.smallest { 0 } else { root + 1 }
             })
             .collect();
-        self.thin = self.thin_islands();
+        let thin = self.thin_islands();
+        let index = Arc::make_mut(&mut self.index);
+        index.island = islands;
+        index.thin = thin;
+        self.rehash();
+    }
 
+    fn rehash(&mut self) {
         let mut hash = StateHash::new();
         self.settings.hash_state(&mut hash);
         self.pieces.hash_state(&mut hash);
@@ -652,18 +675,18 @@ impl NavMesh {
             let (tile, local) = self.split(poly);
             starts[tile] + u32::from(self.tiles[tile].thin_of[local])
         };
-        self.joints.iter().for_each(|joint| unite(&mut parent, of(joint.from), of(joint.to)));
-        (0..self.tile_of.len() as u32).map(|poly| root(&mut parent, of(poly))).collect()
+        self.index.joints.iter().for_each(|joint| unite(&mut parent, of(joint.from), of(joint.to)));
+        (0..self.index.tile_of.len() as u32).map(|poly| root(&mut parent, of(poly))).collect()
     }
 
     /// The number of a polygon in the whole mesh.
     fn number(&self, tile: usize, poly: usize) -> u32 {
-        self.first[tile] + poly as u32
+        self.index.first[tile] + poly as u32
     }
     /// The tile of a polygon, and its number there.
     fn split(&self, poly: u32) -> (usize, usize) {
-        let tile = self.tile_of[poly as usize] as usize;
-        (tile, (poly - self.first[tile]) as usize)
+        let tile = self.index.tile_of[poly as usize] as usize;
+        (tile, (poly - self.index.first[tile]) as usize)
     }
 
     /// Add a way that is not on the ground, or replace the one of this name. It fails if there is nothing to walk
@@ -677,14 +700,15 @@ impl NavMesh {
                 return Err(Fault::new(cause).fix(why.fix()));
             }
         }
-        self.links.insert(name.to_owned(), link);
+        Arc::make_mut(&mut self.links).insert(name.to_owned(), link);
         self.version = self.version.wrapping_add(1);
         self.finish();
         Ok(())
     }
     pub fn remove_link(&mut self, name: &str) -> bool {
-        let found = self.links.remove(name).is_some();
+        let found = self.links.contains_key(name);
         if found {
+            Arc::make_mut(&mut self.links).remove(name);
             self.version = self.version.wrapping_add(1);
             self.finish();
         }
@@ -693,9 +717,9 @@ impl NavMesh {
     /// Open or close a link, such as a door. It costs much less than a piece that comes and goes. `false` if there
     /// is no link of this name.
     pub fn open_link(&mut self, name: &str, open: bool) -> bool {
-        let Some(link) = self.links.get_mut(name) else { return false };
+        let Some(link) = self.links.get(name) else { return false };
         if link.open != open {
-            link.open = open;
+            Arc::make_mut(&mut self.links).get_mut(name).expect("link found").open = open;
             self.version = self.version.wrapping_add(1);
             self.finish();
         }
@@ -706,7 +730,9 @@ impl NavMesh {
         let area_is_new = !self.areas.iter().any(|known| known == area);
         self.settings.areas.insert(area.to_owned(), cost);
         self.version = self.version.wrapping_add(1);
-        if self.stream.is_some() || !area_is_new || self.put_all(std::iter::empty::<(String, _)>()).is_err() {
+        if self.stream.is_some() {
+            self.rehash();
+        } else if !area_is_new || self.put_all(std::iter::empty::<(String, _)>()).is_err() {
             self.finish();
         }
     }
@@ -719,7 +745,7 @@ impl NavMesh {
             Fault::new(format!("link `{name}`: no ground near its {end} at {}", text(at)))
                 .fix("move it onto the ground, or remove it together with the ground")
         };
-        self.loose.iter().map(fault).collect()
+        self.index.loose.iter().map(fault).collect()
     }
 }
 

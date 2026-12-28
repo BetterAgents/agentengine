@@ -264,3 +264,116 @@ fn removed_links_still_have_an_owner_until_the_cell_is_replaced() {
     mesh.install(&b).unwrap();
     assert!(mesh.links().contains_key("door"));
 }
+
+#[test]
+fn scheduled_prefixes_replace_one_another_once_and_in_coordinate_order() {
+    let cells = [[-1, -1], [0, -1], [-1, 0], [0, 0], [4, -2]];
+    let map = NavMap::new(settings(), 39., cells).unwrap();
+    assert!(map.tile_count([5, 5]).is_err());
+    let inputs = cells.map(|cell| {
+        let count = map.tile_count(cell).unwrap();
+        let ready = map.prepare(cell, [("floor", floor(-75., -75., 300., 150.))], BTreeMap::new()).unwrap();
+        assert_eq!(count, ready.tile_count());
+        ready
+    });
+    let mut a = NavMesh::default();
+    let mut b = NavMesh::default();
+    for (step, counts) in [[2, 0, 1, 2, 1], [3, 4, 2, 4, 0], [0, 4, 4, 1, 3], [0; 5]].into_iter().enumerate() {
+        let prefixes = inputs.iter().zip(counts).filter(|(_, count)| *count != 0);
+        assert!(a.stream("plain", &map, prefixes.clone()).unwrap());
+        assert!(b.stream("plain", &map, prefixes.clone().rev()).unwrap());
+        assert!(!a.stream("plain", &map, prefixes.rev()).unwrap());
+        assert_eq!(a.version(), step as u64 + 1);
+        assert_eq!(a.tile_count(), counts.into_iter().sum::<usize>());
+        assert_eq!(save(&a), save(&b));
+        assert_eq!(state_hash(&a), state_hash(&b));
+        assert_eq!(a.edges(), b.edges());
+        let mut reference = map.mesh();
+        for (batch, count) in inputs.iter().zip(counts).filter(|(_, count)| *count != 0) {
+            reference.install_prefix(batch, count).unwrap();
+        }
+        assert_eq!(a.shapes(), reference.shapes());
+        assert_eq!(a.edges(), reference.edges());
+    }
+    a.stream("plain", &map, [(&inputs[0], 2)]).unwrap();
+    let before = save(&a);
+    assert!(a.stream("plain", &map, [(&inputs[0], 1), (&inputs[0], 2)]).is_err());
+    assert!(a.stream("plain", &map, [(&inputs[0], 1), (&inputs[1], usize::MAX)]).is_err());
+    assert_eq!(save(&a), before);
+}
+
+#[test]
+fn a_resolver_only_sees_valid_work_and_must_return_the_expected_input() {
+    use agentengine_nav::TileResolver;
+    use agentengine_reflect::{Reflect, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let map = Arc::new(NavMap::new(settings(), 32., [[0, 0], [1, 0]]).unwrap());
+    let (a, b) = (cell(&map, 0), cell(&map, 1));
+    let mut mesh = NavMesh::default();
+    mesh.stream("garden", &map, [(&b, 1), (&a, 4)]).unwrap();
+    let before = save(&mesh);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    let resolver = Arc::new(TileResolver::new(move |key, map, coordinate, _| {
+        assert_eq!(key, "garden");
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(cell(map, coordinate[0]))
+    }));
+    let reader = || Reader::tolerant().give(resolver.clone());
+    let (warm, _): (NavMesh, _) = load_with(&before, reader().give(map.clone())).unwrap();
+    assert_eq!(warm, mesh);
+    assert_eq!(seen.load(Ordering::Relaxed), 0);
+
+    for bad in [0, 5] {
+        let mut value = mesh.to_save();
+        value["map"][2][1][2] = json!(bad);
+        let fault = load_with::<NavMesh>(&save(&value), reader()).unwrap_err();
+        assert!(fault.cause.contains("tiles") && !fault.fix.is_empty(), "{fault}");
+    }
+    let mut repeated = mesh.to_save();
+    repeated["map"][2][1] = repeated["map"][2][0].clone();
+    let fault = load_with::<NavMesh>(&save(&repeated), reader()).unwrap_err();
+    assert!(fault.cause.contains("duplicate"));
+    let mut invalid_link = mesh.to_save();
+    invalid_link["links"]["gate"] = Link::new(v(3., 4.), v(5., 4.)).cost(-1.).to_save();
+    let fault = load_with::<NavMesh>(&save(&invalid_link), reader().give(map.clone())).unwrap_err();
+    assert!(fault.cause.contains("gate") && !fault.fix.is_empty());
+    assert_eq!(seen.load(Ordering::Relaxed), 0);
+
+    let stale = Arc::new(TileResolver::new(|_, map, coord, _| {
+        map.prepare(coord, [("ground", floor(0., 0., 64., 32.))], BTreeMap::new())
+    }));
+    let fault = load_with::<NavMesh>(&before, Reader::tolerant().give(stale)).unwrap_err();
+    assert!(fault.cause.contains(&format!("{:016x}", a.hash())) && !fault.fix.is_empty());
+    drop((a, b, warm, map));
+    let (fresh, _): (NavMesh, _) = load_with(&before, reader()).unwrap();
+    assert_eq!(seen.load(Ordering::Relaxed), 2);
+    assert_eq!(save(&fresh), before);
+    assert_eq!(fresh, mesh);
+}
+
+#[test]
+fn a_named_map_rejects_live_edits_atomically_and_keeps_loose_links_and_costs() {
+    let map = NavMap::new(settings(), 32., [[0, 0], [1, 0]]).unwrap();
+    let (a, b) = (cell(&map, 0), cell(&map, 1));
+    let mut mesh = NavMesh::build(settings(), pieces()).unwrap();
+    let extra = Link::new(v(4., 4.), v(20., 4.));
+    mesh.put_link("extra", extra.clone()).unwrap();
+    mesh.set_area_cost("extra", 3.);
+    mesh.stream("steps", &map, [(&a, 1)]).unwrap();
+    let before = save(&mesh);
+    let wall = Piece::block(Aabb::new(v(8., -1.), Vec3::new(1., 3., 34.)));
+    let changes = BTreeMap::from([("wall".to_owned(), Some(wall))]);
+    let bad = Link::new(v(f32::NAN, 4.), v(1., 4.));
+    assert!(
+        mesh.edit_stream(changes.clone(), Default::default(), [("bad".to_owned(), Some(bad))].into(), BTreeMap::new())
+            .is_err()
+    );
+    assert_eq!(save(&mesh), before);
+    assert!(mesh.edit_stream(changes, ["wall".to_owned()].into(), BTreeMap::new(), BTreeMap::new()).is_err());
+    assert_eq!(save(&mesh), before);
+    mesh.stream("steps", &map, [(&b, 4), (&a, 4)]).unwrap();
+    assert_eq!(mesh.links()["extra"], extra);
+    assert_eq!(mesh.settings().areas["extra"], 3.);
+}

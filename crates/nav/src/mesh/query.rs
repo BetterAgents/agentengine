@@ -60,7 +60,7 @@ pub(super) fn nearest_on(line: [Vec3; 2], point: Vec3) -> Vec3 {
 impl NavMesh {
     /// Every polygon with its corners, its walls, its ways to others and the number of its area.
     pub(crate) fn each_polygon(&self, visit: &mut dyn FnMut(&[Vec3], &[[Vec3; 2]], &[(Vec3, Vec3)], usize)) {
-        for poly in (0..self.polygon_count() as u32).filter(|poly| self.island[*poly as usize] != 0) {
+        for poly in (0..self.polygon_count() as u32).filter(|poly| self.index.island[*poly as usize] != 0) {
             let (tile, local) = self.split(poly);
             let tile = &self.tiles[tile];
             let portals: Vec<_> = tile.portals_of(local).iter().map(|portal| (portal.left, portal.right)).collect();
@@ -131,7 +131,7 @@ impl NavMesh {
                 for (poly, shape) in self.tiles[tile].polys.iter().enumerate() {
                     let gap = (shape.low - point).max(point - shape.high).max(Vec3::ZERO);
                     let number = self.number(tile, poly);
-                    if gap.length_squared() >= limit || self.island[number as usize] == 0 || !allowed(number) {
+                    if gap.length_squared() >= limit || self.index.island[number as usize] == 0 || !allowed(number) {
                         continue;
                     }
                     let mut at = point;
@@ -171,8 +171,8 @@ impl NavMesh {
         }
         let goal = self.locate(to, self.within()).ok_or(NoPath::NoGoal)?;
         let (a, b) = (self.number(start.tile, start.poly) as usize, self.number(goal.tile, goal.poly) as usize);
-        if self.island[a] != self.island[b] {
-            return Err(if self.thin[a] == self.thin[b] { NoPath::TooNarrow } else { NoPath::Islands });
+        if self.index.island[a] != self.index.island[b] {
+            return Err(if self.index.thin[a] == self.index.thin[b] { NoPath::TooNarrow } else { NoPath::Islands });
         }
         Ok((start, goal))
     }
@@ -365,11 +365,11 @@ impl NavMesh {
     /// equally likely. For a walk without a goal, and to place things in a level.
     pub fn random_point(&self, from: Vec3, within: f32, random: &mut Random) -> Option<Vec3> {
         let start = self.locate(from, self.within())?;
-        let island = self.island[self.number(start.tile, start.poly) as usize];
+        let island = self.index.island[self.number(start.tile, start.poly) as usize];
         // Triangles that may lie in the circle, with the sum of their sizes so far.
         let mut choice: Vec<(f64, usize, usize, usize)> = Vec::new();
         let mut sum = 0.;
-        for (number, _) in self.island.iter().enumerate().filter(|(_, other)| **other == island) {
+        for (number, _) in self.index.island.iter().enumerate().filter(|(_, other)| **other == island) {
             let (tile, poly) = self.split(number as u32);
             let around = &self.tiles[tile].polys[poly];
             let gap = (around.low - start.at).max(start.at - around.high).max(Vec3::ZERO);

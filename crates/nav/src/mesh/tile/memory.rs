@@ -40,6 +40,7 @@ fn patch(x: i32, z: i32, side: i32) -> (Vec<(String, Piece)>, usize) {
     let mut sources = heap(&heights);
     let field =
         Piece::heights(Transform3D::new(Basis::IDENTITY, centre), Vec2::splat(side as f32), side as u32 + 1, heights);
+    sources += size_of_val(field.grid.as_deref().unwrap()) + 2 * size_of::<usize>();
     let mut pieces = vec![("land".to_owned(), field)];
     for j in (z..z + side).filter(|v| v.rem_euclid(8) == 4) {
         for i in (x..x + side).filter(|v| v.rem_euclid(8) == 4) {
@@ -57,11 +58,15 @@ fn check(mesh: &NavMesh, extra: usize) {
     let samples: usize = mesh.tiles.iter().map(|tile| tile.heights.storage()).sum();
     let tiles: usize = mesh.tiles.iter().map(storage).sum();
     let index = size_of::<NavMesh>()
-        + heap(&mesh.first)
-        + heap(&mesh.doors)
-        + heap(&mesh.tile_of)
-        + heap(&mesh.island)
-        + heap(&mesh.thin);
+        + size_of_val(mesh.index.as_ref())
+        + size_of_val(mesh.pieces.as_ref())
+        + size_of_val(mesh.links.as_ref())
+        + 6 * size_of::<usize>()
+        + heap(&mesh.index.first)
+        + heap(&mesh.index.doors)
+        + heap(&mesh.index.tile_of)
+        + heap(&mesh.index.island)
+        + heap(&mesh.index.thin);
     let per_km = |bytes: usize| bytes * 1_000_000 / (128 * 128);
     // A hundred tiles at the default 20 cm resolution, with holes around 256 posts.
     assert_eq!(mesh.tile_count(), 100);
@@ -114,7 +119,7 @@ fn four_worker_batches_share_their_geometry_and_fit_the_same_budget() {
     for cell in cells {
         assert!(mesh.uninstall(cell));
     }
-    assert_eq!(mesh.tile_of.capacity(), 0);
+    assert_eq!(mesh.index.tile_of.capacity(), 0);
     assert_eq!(mesh.tile_count(), 0);
     assert_eq!(copy.tile_count(), 100);
 }

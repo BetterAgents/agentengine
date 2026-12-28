@@ -1,4 +1,6 @@
 //! Walkers in space: the ground is made of colliders that stand still.
+mod stream;
+
 use super::others::goes;
 use super::{OFTEN, WalkArea, WalkLink};
 use crate::physics::{Character, Collider, Heights, Physics, Shape};
@@ -22,6 +24,9 @@ pub struct Navigation {
     made: BTreeMap<String, u64>,
     /// The links that come from entities.
     links: BTreeSet<String>,
+    /// Supplied with the current tick's prefixes before looking at the live world.
+    #[reflect(skip, default)]
+    arriving: stream::Arriving,
 }
 
 impl Navigation {
@@ -30,7 +35,7 @@ impl Navigation {
         Ok(Self { mesh: NavMesh::build(settings, Vec::<(String, Piece)>::new())?, ..Self::default() })
     }
     pub(crate) fn is_new(&self) -> bool {
-        self.made.is_empty()
+        self.made.is_empty() && self.mesh.stream_source().is_none()
     }
     /// Take over the scenery, the areas and the links that have come, gone or changed.
     pub(crate) fn look(&mut self, world: &World, physics: &Physics, tick: u64) -> Vec<Fault> {
@@ -55,9 +60,7 @@ impl Navigation {
             .map(|one| (world.label(one.entity), (one.entity, one.hash)))
             .collect();
         for (entity, area) in world.all::<WalkArea>().filter(|(entity, _)| world.has::<Transform>(*entity)) {
-            let mut hash = StateHash::new();
-            (area.size, area.name.clone(), world.global(entity).origin).hash_state(&mut hash);
-            now.insert(world.label(entity) + AREA, (entity, hash.finish()));
+            now.insert(world.label(entity) + AREA, (entity, area_hash(world, entity, area)));
             let known = self.mesh.settings().areas.get(&kind(world, entity, area));
             if let Some(cost) = area.cost.filter(|cost| known != Some(cost)) {
                 self.mesh.set_area_cost(&kind(world, entity, area), cost);
@@ -83,16 +86,8 @@ impl Navigation {
     fn connect(&mut self, world: &World, due: bool, faults: &mut Vec<Fault>) {
         let mut now = BTreeSet::new();
         for (entity, link) in world.all::<WalkLink>().filter(|(entity, _)| world.has::<Transform>(*entity)) {
-            let (name, place) = (world.label(entity), world.global(entity));
-            let link = Link {
-                from: place.origin,
-                to: place * link.to,
-                both_ways: link.both_ways,
-                area: link.area.clone(),
-                cost: link.cost,
-                open: link.open,
-                wait: link.wait,
-            };
+            let name = world.label(entity);
+            let link = connection(world, entity, link);
             let known = self.mesh.links().get(&name);
             let same = |known: &Link| Link { open: link.open, ..known.clone() } == link;
             if known.is_some_and(same) {
@@ -114,6 +109,25 @@ impl Navigation {
 
 /// What follows the name of an entity for its area: it can have a collider too.
 const AREA: &str = " (area)";
+
+fn connection(world: &World, entity: Entity, link: &WalkLink) -> Link {
+    let place = world.global(entity);
+    Link {
+        from: place.origin,
+        to: place * link.to,
+        both_ways: link.both_ways,
+        area: link.area.clone(),
+        cost: link.cost,
+        open: link.open,
+        wait: link.wait,
+    }
+}
+
+fn area_hash(world: &World, entity: Entity, area: &WalkArea) -> u64 {
+    let mut hash = StateHash::new();
+    (area.size, area.name.clone(), world.global(entity).origin).hash_state(&mut hash);
+    hash.finish()
+}
 
 fn kind(world: &World, entity: Entity, area: &WalkArea) -> String {
     if area.name.is_empty() { world.label(entity) } else { area.name.clone() }
@@ -163,3 +177,6 @@ pub fn lead(world: &mut World) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -102,7 +102,12 @@ impl NavMesh {
         self.areas.iter().map(|area| self.cost_of(area, own)).collect()
     }
     fn cost_of(&self, area: &str, own: &Costs) -> f32 {
-        let cost = own.get(area).or_else(|| self.settings.areas.get(area)).copied().unwrap_or(1.);
+        let cost = own
+            .get(area)
+            .or_else(|| self.stream.as_ref()?.costs.get(area))
+            .or_else(|| self.settings.areas.get(area))
+            .copied()
+            .unwrap_or(1.);
         // A cost of nothing would make every detour free, and NaN has no order.
         if cost >= 0. { cost.max(0.01) } else { 1. }
     }
@@ -117,9 +122,9 @@ impl NavMesh {
     pub(super) fn search_near(&self, from: Vec3, to: Vec3, own: &Costs, work: &mut u32) -> Option<Path> {
         let start = self.locate(from, self.within())?;
         let first = self.number(start.tile, start.poly);
-        let island = self.island[first as usize];
+        let island = self.index.island[first as usize];
         // Nearly always it can get to all of its island.
-        let near = self.nearest_to(start, to, &|poly| self.island[poly as usize] == island);
+        let near = self.nearest_to(start, to, &|poly| self.index.island[poly as usize] == island);
         // Finding it is about as much work as a short search.
         *work += 16;
         if let Ok(path) = self.search_between(start, near, own, work) {
@@ -154,7 +159,7 @@ impl NavMesh {
             for portal in self.tiles[tile].portals_of(local) {
                 go(self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize));
             }
-            let joints = &self.joints[self.joints.partition_point(|joint| joint.from < poly)..];
+            let joints = &self.index.joints[self.index.joints.partition_point(|joint| joint.from < poly)..];
             for joint in joints.iter().take_while(|joint| joint.from == poly) {
                 if (joint.cost * links[joint.link as usize]).is_finite() {
                     go(joint.to);
@@ -169,7 +174,7 @@ impl NavMesh {
         let cheap = costs.iter().copied().fold(1f32, f32::min);
         let link_costs: Vec<f32> = self.links.values().map(|link| self.cost_of(&link.area, own)).collect();
         // The least that a metre towards the goal can cost. A teleporter can make it cheap.
-        let least = self.joints.iter().fold(f64::from(cheap), |least, joint| {
+        let least = self.index.joints.iter().fold(f64::from(cheap), |least, joint| {
             let far = joint.start.distance_to(joint.end);
             let cost = f64::from(joint.cost * link_costs[joint.link as usize]);
             if far > 0. { least.min(cost / far) } else { least }
@@ -198,8 +203,8 @@ impl NavMesh {
         least: f64,
         work: &mut u32,
     ) -> Result<Vec<Step>, NoPath> {
-        let joints = self.doors[self.tiles.len()];
-        let origin = joints + self.joints.len() as u32;
+        let joints = self.index.doors[self.tiles.len()];
+        let origin = joints + self.index.joints.len() as u32;
         search.number = search.number.wrapping_add(1);
         if search.nodes.len() <= origin as usize || search.number == 0 {
             let empty = Node { search: 0, from: NONE, poly: 0, at: Vec3::ZERO, cost: 0., total: 0. };
@@ -246,7 +251,7 @@ impl NavMesh {
                     search.open.push(Reverse((Total(total), door)));
                 }
             };
-            let base = self.doors[tile] + self.tiles[tile].links.portal_first[local];
+            let base = self.index.doors[tile] + self.tiles[tile].links.portal_first[local];
             for (i, portal) in self.tiles[tile].portals_of(local).iter().enumerate() {
                 let next = self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize);
                 if next != before {
@@ -254,8 +259,10 @@ impl NavMesh {
                     reach(base + i as u32, next, at, node.cost + node.at.distance_to(at) * metre);
                 }
             }
-            let first = self.joints.partition_point(|joint| joint.from < poly);
-            for (i, joint) in self.joints.iter().enumerate().skip(first).take_while(|(_, joint)| joint.from == poly) {
+            let first = self.index.joints.partition_point(|joint| joint.from < poly);
+            for (i, joint) in
+                self.index.joints.iter().enumerate().skip(first).take_while(|(_, joint)| joint.from == poly)
+            {
                 let own = f64::from(joint.cost * link_costs[joint.link as usize]);
                 let cost = node.cost + node.at.distance_to(joint.start) * metre + own;
                 reach(joints + i as u32, joint.to, joint.end, cost);
@@ -268,7 +275,7 @@ impl NavMesh {
 
     /// The way that a search has found, from the start.
     fn steps(&self, search: &Search, last: u32) -> Vec<Step> {
-        let joints = self.doors[self.tiles.len()];
+        let joints = self.index.doors[self.tiles.len()];
         let mut steps = Vec::new();
         let mut door = last;
         while search.nodes[door as usize].from != NONE && steps.len() <= search.nodes.len() {
@@ -277,7 +284,7 @@ impl NavMesh {
                 Step::Joint(door - joints)
             } else {
                 let (tile, _) = self.split(search.nodes[from as usize].poly);
-                let portal = self.tiles[tile].links.portals[(door - self.doors[tile]) as usize];
+                let portal = self.tiles[tile].links.portals[(door - self.index.doors[tile]) as usize];
                 Step::Portal { left: portal.left, right: portal.right, after: self.split(poly) }
             });
             door = from;
@@ -295,7 +302,7 @@ impl NavMesh {
             match step {
                 Step::Portal { left, right, after } => doors.push((*left, *right, *after)),
                 Step::Joint(joint) => {
-                    let joint = self.joints[*joint as usize];
+                    let joint = self.index.joints[*joint as usize];
                     let place = |poly: u32, at: Vec3| {
                         let (tile, poly) = self.split(poly);
                         Place { tile, poly, at }

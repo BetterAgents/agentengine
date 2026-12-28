@@ -1,20 +1,46 @@
 //! Preparing and installing ground one map cell at a time.
+mod edit;
+mod install;
 mod route;
 
+use edit::Edited;
+
+use super::piece::Grid;
 use super::{Link, MOST_TILES, NavMesh, NavSettings, Piece, Plan, SIDES, Tile, plan};
-use agentengine_core::{Fault, Result, Vec2, Vec3};
-use agentengine_reflect::{Reflect, StateHash, state_hash};
+use agentengine_core::{Fault, Result, Vec2};
+use agentengine_reflect::{Reader, Reflect, StateHash, state_hash};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 type Cell = [i32; 2];
+
+type Resolve = dyn Fn(&str, &NavMap, Cell, u64) -> Result<PreparedTiles> + Send + Sync;
+
+/// Give one to the save reader with `Reader::give(Arc::new(resolver))`. It rebuilds
+/// missing inputs, even in a process that has never seen this map.
+pub struct TileResolver(Box<Resolve>);
+
+impl TileResolver {
+    /// The arguments are the key passed to [`NavMesh::stream`] (empty for an unnamed
+    /// map), the saved layout and settings, the cell and the expected input hash.
+    /// The reader checks the result before it installs anything.
+    pub fn new(resolve: impl Fn(&str, &NavMap, Cell, u64) -> Result<PreparedTiles> + Send + Sync + 'static) -> Self {
+        Self(Box::new(resolve))
+    }
+}
 
 /// A square grid in world X and Z and the cells that exist on it. Clone it for workers.
 /// The cache has weak references only. Neither a job nor its completion changes a mesh.
 #[derive(Clone, Debug)]
 pub struct NavMap {
     layout: Arc<Layout>,
-    cache: Arc<Mutex<BTreeMap<u64, Weak<Batch>>>>,
+    cache: Arc<Mutex<Cache>>,
+}
+
+#[derive(Debug, Default)]
+struct Cache {
+    batches: BTreeMap<u64, Weak<Batch>>,
+    grids: BTreeMap<u64, Weak<Grid>>,
 }
 
 #[derive(Debug)]
@@ -38,6 +64,8 @@ struct Batch {
     width: f32,
     pieces: BTreeMap<String, Piece>,
     links: BTreeMap<String, Link>,
+    owned: BTreeMap<String, u64>,
+    costs: BTreeMap<String, f32>,
     areas: Vec<String>,
     tiles: Arc<[Tile]>,
 }
@@ -52,6 +80,21 @@ impl PreparedTiles {
     }
     pub fn tile_count(&self) -> usize {
         self.0.tiles.len()
+    }
+
+    /// Source versions of pieces owned by this cell. Inputs from the margin have no entry here.
+    pub fn owned(&self) -> &BTreeMap<String, u64> {
+        &self.0.owned
+    }
+
+    /// Links owned by this cell, before any live edits.
+    pub fn links(&self) -> &BTreeMap<String, Link> {
+        &self.0.links
+    }
+
+    /// A piece, the area it paints and the cost it supplies, including in the margin.
+    pub fn costs(&self) -> impl Iterator<Item = (&String, &String, f32)> {
+        self.0.costs.iter().map(|(name, &cost)| (name, &self.0.pieces[name].area, cost))
     }
 }
 
@@ -98,11 +141,31 @@ impl NavMap {
         let mut mesh = NavMesh {
             settings: self.layout.settings.clone(),
             plan: self.layout.plan,
-            stream: Some(Arc::new(Stream { layout: self.layout.clone(), live: BTreeMap::new() })),
+            stream: Some(Arc::new(Stream::new(self, None))),
             ..NavMesh::default()
         };
         mesh.finish();
         mesh
+    }
+
+    pub fn settings(&self) -> &NavSettings {
+        &self.layout.settings
+    }
+
+    /// Width of a map cell in metres, before rounding to whole tiles.
+    pub fn width(&self) -> f32 {
+        self.layout.width
+    }
+
+    /// Every known cell in X, Z order, including those that have never been prepared.
+    pub fn cells(&self) -> impl ExactSizeIterator<Item = Cell> + '_ {
+        self.layout.cells.iter().copied()
+    }
+
+    /// Exact work to schedule before preparing a cell, including empty tiles.
+    pub fn tile_count(&self, cell: Cell) -> Result<usize> {
+        let ([x, z], [right, back]) = self.layout.span(cell)?;
+        Ok(((right - x) * (back - z)) as usize)
     }
 
     /// The rectangle of input needed by [`prepare`](Self::prepare), in X and Z. Include
@@ -123,25 +186,59 @@ impl NavMap {
         pieces: impl IntoIterator<Item = (N, Piece)>,
         links: BTreeMap<String, Link>,
     ) -> Result<PreparedTiles> {
+        self.build(cell, pieces, links, None)
+    }
+
+    /// Like [`prepare`](Self::prepare), for a world that can change pieces while a cell
+    /// is present. Keep just the geometry within [`bounds`](Self::bounds). Pass a version
+    /// for each owned piece so a live world can recognise changes without reading the
+    /// triangles again. Give neighbours no version. Key costs by the name of the
+    /// piece supplying the area, even in the margin. Both count towards the hash.
+    pub fn prepare_scenery(
+        &self,
+        cell: Cell,
+        pieces: impl IntoIterator<Item = (String, Piece)>,
+        links: BTreeMap<String, Link>,
+        owned: BTreeMap<String, u64>,
+        costs: BTreeMap<String, f32>,
+    ) -> Result<PreparedTiles> {
+        self.build(cell, pieces, links, Some((owned, costs)))
+    }
+
+    fn build<N: Into<String>>(
+        &self,
+        cell: Cell,
+        pieces: impl IntoIterator<Item = (N, Piece)>,
+        links: BTreeMap<String, Link>,
+        scenery: Option<(BTreeMap<String, u64>, BTreeMap<String, f32>)>,
+    ) -> Result<PreparedTiles> {
         let ([x, z], [right, back]) = self.layout.span(cell)?;
+        let bounds = self.bounds(cell)?;
         let mut input = BTreeMap::new();
         for (name, piece) in pieces {
             let name = name.into();
             piece.check(&name)?;
+            let piece = if scenery.is_some() {
+                let Some(piece) = piece.crop(bounds) else { continue };
+                piece
+            } else {
+                piece
+            };
             if input.contains_key(&name) {
                 return Err(Fault::new(format!("piece `{name}` occurs twice in map cell {cell:?}"))
                     .fix("give each piece of a cell its own name"));
             }
             input.insert(name, piece);
         }
+        let clipped = scenery.is_some();
+        let (owned, mut costs) = scenery.unwrap_or_default();
+        costs.retain(|name, _| input.contains_key(name));
+        if let Some((area, _)) = costs.iter().find(|(_, cost)| cost.is_nan() || **cost < 0.) {
+            return Err(Fault::new(format!("area `{area}` in map cell {cell:?} has a bad cost"))
+                .fix("use a nonnegative cost or infinity"));
+        }
         for (name, link) in &links {
-            if !link.from.is_finite()
-                || !link.to.is_finite()
-                || link.cost.is_some_and(|cost| cost.is_nan() || cost < 0.)
-            {
-                return Err(Fault::new(format!("link `{name}` in map cell {cell:?} has a bad end or cost"))
-                    .fix("use finite coordinates and a nonnegative cost"));
-            }
+            check_link(name, link, Some(cell))?;
         }
 
         let mut hash = StateHash::new();
@@ -155,15 +252,28 @@ impl NavMap {
         hash.int(i64::from(size));
         hash.int(i64::from(border));
         input.hash_state(&mut hash);
-        for piece in input.values() {
-            piece.grid.hash_state(&mut hash);
+        for piece in input.values_mut() {
+            hash.word(piece.grid.is_some().into());
+            if let Some(grid) = &mut piece.grid {
+                if clipped {
+                    hash.word(self.share_grid(grid));
+                } else {
+                    grid.hash_state(&mut hash);
+                }
+            }
         }
         links.hash_state(&mut hash);
+        if !owned.is_empty() || !costs.is_empty() {
+            owned.hash_state(&mut hash);
+            costs.hash_state(&mut hash);
+        }
         let key = hash.finish();
         let same = |made: &Batch| {
             made.cell == cell
                 && made.pieces == input
                 && made.links == links
+                && made.owned == owned
+                && made.costs == costs
                 && made.width == self.layout.width
                 && made.plan == self.layout.plan
         };
@@ -177,7 +287,7 @@ impl NavMap {
             low: (x, z),
             count: (right - x, back - z),
             // Costs belong to the live mesh. Only the relative order of names matters here.
-            pieces: input,
+            pieces: Arc::new(input),
             ..NavMesh::default()
         };
         work.areas = work.names(&work.pieces)?;
@@ -190,30 +300,56 @@ impl NavMap {
             cell,
             plan: work.plan,
             width: self.layout.width,
-            pieces: work.pieces,
+            pieces: Arc::unwrap_or_clone(work.pieces),
             links,
+            owned,
+            costs,
             areas: work.areas,
             tiles: work.tiles,
         });
         // If two workers finished together, keep just one result. Do no building under the lock.
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(other) = cache.get(&key).and_then(Weak::upgrade) {
+        if let Some(other) = cache.batches.get(&key).and_then(Weak::upgrade) {
             drop(cache);
-            if other.cell != cell || other.pieces != batch.pieces || other.links != batch.links {
+            if other.cell != cell
+                || other.pieces != batch.pieces
+                || other.links != batch.links
+                || other.owned != batch.owned
+                || other.costs != batch.costs
+            {
                 return Err(Fault::new(format!("two different inputs for map cell {cell:?} have the same hash"))
                     .fix("rename one of their pieces and prepare the cell again"));
             }
             return Ok(PreparedTiles(other));
         }
-        cache.retain(|_, old| old.strong_count() != 0);
-        cache.insert(key, Arc::downgrade(&batch));
+        cache.batches.retain(|_, old| old.strong_count() != 0);
+        cache.grids.retain(|_, old| old.strong_count() != 0);
+        cache.batches.insert(key, Arc::downgrade(&batch));
         Ok(PreparedTiles(batch))
+    }
+
+    /// Differently edited batches can have exactly the same height field.
+    fn share_grid(&self, grid: &mut Arc<Grid>) -> u64 {
+        let key = state_hash(grid.as_ref());
+        let other = {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let weak = cache.grids.entry(key).or_default();
+            let other = weak.upgrade();
+            if other.is_none() {
+                *weak = Arc::downgrade(grid);
+            }
+            other
+        };
+        if let Some(other) = other.filter(|known| known == grid) {
+            *grid = other;
+        }
+        key
     }
 
     /// Look up an input still held by a worker, a mesh or one of their copies.
     pub fn get(&self, hash: u64) -> Option<PreparedTiles> {
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.get(&hash)?.upgrade().map(PreparedTiles)
+        cache.batches.get(&hash)?.upgrade().map(PreparedTiles)
     }
 }
 
@@ -252,23 +388,47 @@ pub(super) type Saved = (f32, Vec<Cell>, Vec<(Cell, u64, usize)>, Vec<String>);
 #[derive(Clone, Debug)]
 pub(super) struct Stream {
     layout: Arc<Layout>,
+    pub(super) source: Option<String>,
     live: BTreeMap<Cell, (PreparedTiles, usize)>,
+    pub(super) removed: BTreeSet<String>,
+    pub(super) costs: BTreeMap<String, f32>,
+    /// Derived from live inputs and edits. Unaffected cells have no second tile table.
+    edited: BTreeMap<Cell, Arc<Edited>>,
 }
 
 impl PartialEq for Stream {
     fn eq(&self, other: &Self) -> bool {
         self.layout.width == other.layout.width
             && self.layout.cells == other.layout.cells
+            && self.source == other.source
+            && self.removed == other.removed
+            && self.costs == other.costs
             && self.batches().eq(other.batches())
     }
 }
 
 impl Stream {
+    fn new(map: &NavMap, source: Option<String>) -> Self {
+        Self {
+            layout: map.layout.clone(),
+            source,
+            live: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            costs: BTreeMap::new(),
+            edited: BTreeMap::new(),
+        }
+    }
+
     fn batches(&self) -> impl Iterator<Item = (Cell, u64, usize)> + '_ {
         self.live.iter().map(|(&cell, (tiles, count))| (cell, tiles.hash(), *count))
     }
 
     pub(super) fn hash(&self, hash: &mut StateHash) {
+        if let Some(source) = &self.source {
+            source.hash_state(hash);
+            self.removed.hash_state(hash);
+            self.costs.hash_state(hash);
+        }
         hash.word(self.layout.hash);
         hash.word(self.live.len() as u64);
         for batch in self.batches() {
@@ -280,40 +440,69 @@ impl Stream {
         self.live.values().flat_map(|(tiles, _)| &tiles.0.links)
     }
 
-    pub(super) fn save(&self, changes: &mut BTreeMap<String, Link>) -> Saved {
+    pub(super) fn save(&self, links: &BTreeMap<String, Link>) -> (Saved, BTreeMap<String, Link>) {
         let mut removed = Vec::new();
+        let mut unchanged = BTreeSet::new();
         for (name, link) in self.links() {
-            match changes.get(name) {
+            match links.get(name) {
                 None => removed.push(name.clone()),
                 Some(known) if known == link && state_hash(known) == state_hash(link) => {
-                    changes.remove(name);
+                    unchanged.insert(name);
                 }
                 _ => {}
             }
         }
-        (self.layout.width, self.layout.cells.iter().copied().collect(), self.batches().collect(), removed)
+        let changes = links
+            .iter()
+            .filter(|(name, _)| !unchanged.contains(name))
+            .map(|(name, link)| (name.clone(), link.clone()))
+            .collect();
+        let map = (self.layout.width, self.layout.cells.iter().copied().collect(), self.batches().collect(), removed);
+        (map, changes)
     }
 
     pub(super) fn restore(
         settings: NavSettings,
         (width, cells, batches, removed): Saved,
-        cache: Option<Arc<NavMap>>,
-    ) -> Result<NavMesh> {
+        source: Option<String>,
+        reader: &Reader,
+    ) -> Result<(Self, BTreeMap<String, Link>)> {
         let map = NavMap::new(settings, width, cells)?;
-        let mut live = BTreeMap::new();
-        let mut links = BTreeMap::new();
+        // Check the schedule before asking for potentially expensive input.
+        let mut wanted = BTreeMap::new();
+        let mut total = 0;
         for (cell, hash, count) in batches {
-            let ready = cache.as_ref().and_then(|map| map.get(hash)).ok_or_else(|| {
-                Fault::new(format!("missing navigation input {hash:016x} for map cell {cell:?}"))
-                    .fix("prepare the saved cells from the same sources, hold the results and give their NavMap to the Reader")
-            })?;
-            map.layout.check(cell, &ready, count)?;
-            if live.contains_key(&cell) {
+            check_count(cell, count, map.tile_count(cell)?)?;
+            if wanted.insert(cell, (hash, count)).is_some() {
                 return Err(Fault::new(format!("duplicate navigation cell {cell:?} in the save"))
                     .fix("restore a save with each cell listed once"));
             }
+            total += count;
+            check_total(total)?;
+        }
+        let cache = reader.context::<NavMap>();
+        let resolver = reader.context::<TileResolver>();
+        let mut stream = Stream::new(&map, source);
+        let mut links = BTreeMap::new();
+        for (cell, (hash, count)) in wanted {
+            let ready = if let Some(ready) = cache.as_ref().and_then(|map| map.get(hash)) {
+                ready
+            } else if let Some(resolve) = &resolver {
+                resolve.0(stream.source.as_deref().unwrap_or(""), &map, cell, hash)?
+            } else {
+                return Err(Fault::new(format!("missing navigation input {hash:016x} for map cell {cell:?}"))
+                    .fix("give the reader a TileResolver or a NavMap with the prepared cells still held"));
+            };
+            if ready.hash() != hash {
+                return Err(Fault::new(format!(
+                    "navigation input for map cell {cell:?} has hash {:016x}, expected {hash:016x}",
+                    ready.hash()
+                ))
+                .fix("rebuild this cell and its margins from the same sources as the save"));
+            }
+            map.layout.check(cell, &ready, count)?;
             add_links(&mut links, &ready)?;
-            live.insert(cell, (ready, count));
+            stream.live.insert(cell, (ready, count));
         }
         for name in removed {
             if links.remove(&name).is_none() {
@@ -321,10 +510,17 @@ impl Stream {
                     .fix("restore the matching map and save"));
             }
         }
-        let mut mesh = map.mesh();
-        mesh.replace(Stream { layout: map.layout, live }, links)?;
-        Ok(mesh)
+        Ok((stream, links))
     }
+}
+
+fn check_link(name: &str, link: &Link, cell: Option<Cell>) -> Result<()> {
+    if !link.from.is_finite() || !link.to.is_finite() || link.cost.is_some_and(|v| v.is_nan() || v < 0.) {
+        let where_ = cell.map_or_else(String::new, |c| format!(" in map cell {c:?}"));
+        return Err(Fault::new(format!("link `{name}`{where_} has a bad end or cost"))
+            .fix("use finite coordinates and a nonnegative cost"));
+    }
+    Ok(())
 }
 
 fn add_links(links: &mut BTreeMap<String, Link>, ready: &PreparedTiles) -> Result<()> {
@@ -337,160 +533,26 @@ fn add_links(links: &mut BTreeMap<String, Link>, ready: &PreparedTiles) -> Resul
     Ok(())
 }
 
-impl Layout {
-    fn check(&self, cell: Cell, ready: &PreparedTiles, count: usize) -> Result<()> {
-        self.span(cell)?;
-        if ready.cell() != cell || self.plan != ready.0.plan || self.width != ready.0.width {
-            return Err(Fault::new(format!("the tiles for cell {cell:?} do not fit this map"))
-                .fix("prepare them with the same map width and navigation settings"));
-        }
-        if !(1..=ready.tile_count()).contains(&count) {
-            return Err(Fault::new(format!(
-                "cannot install {count} of {} tiles for map cell {cell:?}",
-                ready.tile_count()
-            ))
+fn check_count(cell: Cell, count: usize, available: usize) -> Result<()> {
+    if !(1..=available).contains(&count) {
+        return Err(Fault::new(format!("cannot install {count} of {available} tiles for map cell {cell:?}"))
             .fix("choose a positive count up to tile_count(), or unload the cell"));
-        }
-        Ok(())
     }
+    Ok(())
 }
 
-impl NavMesh {
-    /// Put all the ground and links of a cell in place, or replace the previous version.
-    pub fn install(&mut self, ready: &PreparedTiles) -> Result<()> {
-        self.install_prefix(ready, ready.tile_count())
+fn check_total(total: usize) -> Result<()> {
+    if total > MOST_TILES as usize {
+        return Err(Fault::new(format!("there would be {total} loaded navigation tiles"))
+            .fix(format!("unload cells first or increase the navigation cell size to stay below {MOST_TILES} tiles")));
     }
-
-    /// Keep only the first `count` tiles of the cell, in increasing Z then X.
-    /// Increase the count on planned ticks to spread out a large arrival.
-    pub fn install_prefix(&mut self, ready: &PreparedTiles, count: usize) -> Result<()> {
-        let Some(old) = &self.stream else {
-            return Err(Fault::new("a mesh built from pieces cannot take prepared cells")
-                .fix("start with NavMap::mesh() for a map, or call put() for a piece"));
-        };
-        let cell = ready.cell();
-        old.layout.check(cell, ready, count)?;
-        let previous = old.live.get(&cell);
-        let same = previous.is_some_and(|(before, _)| before.hash() == ready.hash());
-        if same && previous.is_some_and(|(_, n)| *n == count) {
-            return Ok(());
-        }
-        // Keep edits to links while the rest of a cell comes in. A deleted link
-        // still belongs to its cell, so that a save can replay the deletion.
-        let mut links = self.links.clone();
-        if !same {
-            if let Some((before, _)) = previous {
-                for name in before.0.links.keys() {
-                    links.remove(name);
-                }
-            }
-            for (owner, (other, _)) in &old.live {
-                if *owner != cell
-                    && let Some(name) = other.0.links.keys().find(|name| ready.0.links.contains_key(*name))
-                {
-                    return Err(Fault::new(format!("link `{name}` of map cell {cell:?} already belongs to {owner:?}"))
-                        .fix("give each link a unique name and include it in only its own cell"));
-                }
-            }
-            add_links(&mut links, ready)?;
-        }
-        let mut stream = (**old).clone();
-        stream.live.insert(cell, (ready.clone(), count));
-        self.replace(stream, links)
-    }
-
-    /// Remove a cell and its links. Returns false when it was already away.
-    pub fn uninstall(&mut self, cell: Cell) -> bool {
-        let Some(old) = &self.stream else { return false };
-        let Some((before, _)) = old.live.get(&cell) else { return false };
-        let mut stream = (**old).clone();
-        stream.live.remove(&cell);
-        let mut links = self.links.clone();
-        for name in before.0.links.keys() {
-            links.remove(name);
-        }
-        self.replace(stream, links).is_ok()
-    }
-
-    /// How many tiles of a map cell are here, including empty tiles.
-    pub fn installed(&self, cell: Cell) -> usize {
-        self.stream.as_ref().and_then(|s| s.live.get(&cell)).map_or(0, |(_, n)| *n)
-    }
-
-    /// Keep tile numbers in world order, even for widely separated islands with no tiles in between.
-    fn replace(&mut self, stream: Stream, links: BTreeMap<String, Link>) -> Result<()> {
-        let total: usize = stream.live.values().map(|(_, count)| count).sum();
-        if total > MOST_TILES as usize {
-            return Err(Fault::new(format!("there would be {total} loaded navigation tiles")).fix(format!(
-                "unload cells first or increase the navigation cell size to stay below {MOST_TILES} tiles"
-            )));
-        }
-        let areas = Self::area_names(stream.live.values().flat_map(|(ready, _)| &ready.0.areas))?;
-        let mut tiles = Vec::with_capacity(total);
-        for (ready, count) in stream.live.values() {
-            let batch = &ready.0;
-            let changed = (batch.areas != areas).then(|| {
-                batch
-                    .areas
-                    .iter()
-                    .map(|name| areas.iter().position(|n| n == name).unwrap_or(0) as u8)
-                    .collect::<Arc<[_]>>()
-            });
-            tiles.extend(batch.tiles[..*count].iter().map(|tile| Tile { areas: changed.clone(), ..tile.clone() }));
-        }
-        tiles.sort_unstable_by_key(|tile| (tile.at.1, tile.at.0));
-        let find = |in_mesh: &[Tile], (x, z)| in_mesh.binary_search_by_key(&(z, x), |tile| (tile.at.1, tile.at.0)).ok();
-        for i in 0..tiles.len() {
-            let tile = &tiles[i];
-            let (x, z) = tile.at;
-            let near = SIDES.map(|(dx, dz)| find(&tiles, (x + dx, z + dz)));
-            // The worker already joined all the interior tiles. Only a seam with another cell,
-            // or the edge of an incomplete arrival, may need new walls and portals.
-            let seam = (0..4).any(|side| near[side].is_some() != (tile.beside[side] != u32::MAX));
-            if seam {
-                let unchanged = |old: &&Tile| {
-                    Arc::ptr_eq(&old.geometry, &tile.geometry)
-                        && (0..4).all(|side| match (near[side], self.tiles.get(old.beside[side] as usize)) {
-                            (None, None) => true,
-                            (Some(j), Some(before)) => Arc::ptr_eq(&tiles[j].geometry, &before.geometry),
-                            _ => false,
-                        })
-                };
-                let old = find(&self.tiles, tile.at).map(|j| &self.tiles[j]).filter(unchanged);
-                let join = || tile.connect(&self.plan, near.map(|j| j.map(|j| &tiles[j]))).into();
-                tiles[i].links = old.map_or_else(join, |tile| tile.links.clone());
-            }
-            let [a, b, c, d] = near.map(|n| n.map_or(u32::MAX, |n| n as u32));
-            tiles[i].beside = [a, b, c, d, i as u32];
-        }
-        let extent = |f: fn(&Tile) -> i32| {
-            let low = tiles.iter().map(f).min().unwrap_or(0);
-            let count = tiles.iter().map(f).max().map_or(0, |high| high - low + 1);
-            (low, count)
-        };
-        ((self.low.0, self.count.0), (self.low.1, self.count.1)) = (extent(|t| t.at.0), extent(|t| t.at.1));
-        self.tiles = tiles.into();
-        self.areas = areas;
-        self.stream = Some(Arc::new(stream));
-        self.links = links;
-        self.version = self.version.wrapping_add(1);
-        self.finish();
-        Ok(())
-    }
-
-    /// A point belongs to the map, but its tile has not been installed yet.
-    pub(super) fn missing(&self, point: Vec3) -> bool {
-        let Some(stream) = &self.stream else { return false };
-        let (x, z) = self.tile_at(point, 0);
-        stream.layout.cells.contains(&stream.layout.owner((x, z)))
-            && self.tiles.binary_search_by_key(&(z, x), |tile| (tile.at.1, tile.at.0)).is_err()
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentengine_core::{Aabb, jobs::Pending};
+    use agentengine_core::{Aabb, Basis, Transform3D, Vec3, jobs::Pending};
 
     #[test]
     fn duplicate_jobs_and_clones_share_geometry_and_unchanged_seams() {
@@ -513,13 +575,104 @@ mod tests {
         assert!(Arc::ptr_eq(&mesh.tiles[1].links, &a.0.tiles[1].links));
         mesh.install(&ready(1)).unwrap();
         let copy = mesh.clone();
+        assert!(Arc::ptr_eq(&copy.index, &mesh.index));
+        assert!(Arc::ptr_eq(&copy.links, &mesh.links));
+        assert!(Arc::ptr_eq(&copy.pieces, &mesh.pieces));
         assert!(Arc::ptr_eq(&copy.tiles[1].geometry, &a.0.tiles[1].geometry));
         assert!(!Arc::ptr_eq(&copy.tiles[1].links, &a.0.tiles[1].links));
         mesh.install(&ready(2)).unwrap();
+        assert!(!Arc::ptr_eq(&copy.index, &mesh.index));
+        assert!(Arc::ptr_eq(&copy.links, &mesh.links));
         assert!(Arc::ptr_eq(&copy.tiles[1].links, &mesh.tiles[1].links));
         assert!(mesh.uninstall([1, 0]));
         assert!(Arc::ptr_eq(&mesh.tiles[1].links, &a.0.tiles[1].links));
         assert!(!Arc::ptr_eq(&copy.tiles[1].links, &mesh.tiles[1].links));
+    }
+
+    #[test]
+    fn a_distant_edit_keeps_an_edited_cell_and_clearing_it_reuses_the_workers_tiles() {
+        let map = NavMap::new(NavSettings::default(), 25.6, [[0, 0], [1, 0]]).unwrap();
+        let [a, b] = [0, 1].map(|x| {
+            let floor = Piece::block(Aabb::new(Vec3::new(-2., -1., -2.), Vec3::new(56., 1., 32.)));
+            map.prepare([x, 0], [("floor", floor)], BTreeMap::new()).unwrap()
+        });
+        let mut mesh = NavMesh::default();
+        mesh.stream("plain", &map, [(&a, 4), (&b, 4)]).unwrap();
+        let edit = |mesh: &mut NavMesh, name: &str, x: Option<f32>| {
+            let wall = x.map(|x| Piece::block(Aabb::new(Vec3::new(x, 0., 4.), Vec3::splat(2.))));
+            mesh.edit_stream([(name.to_owned(), wall)].into(), BTreeSet::new(), BTreeMap::new(), BTreeMap::new())
+                .unwrap();
+        };
+        edit(&mut mesh, "left", Some(4.));
+        let changed = mesh.tiles[0].geometry.clone();
+        assert!(!Arc::ptr_eq(&changed, &a.0.tiles[0].geometry));
+        edit(&mut mesh, "right", Some(30.));
+        let other = mesh.tiles[2].geometry.clone();
+        assert!(Arc::ptr_eq(&changed, &mesh.tiles[0].geometry));
+        assert!(!Arc::ptr_eq(&other, &b.0.tiles[0].geometry));
+        mesh.stream("plain", &map, [(&a, 1), (&b, 1)]).unwrap();
+        assert!(Arc::ptr_eq(&changed, &mesh.tiles[0].geometry));
+        edit(&mut mesh, "left", None);
+        assert!(Arc::ptr_eq(&mesh.tiles[0].geometry, &a.0.tiles[0].geometry));
+        assert!(Arc::ptr_eq(&mesh.tiles[1].geometry, &other));
+    }
+
+    #[test]
+    fn a_shared_edge_tracks_replacement_ground_next_door() {
+        let map = NavMap::new(NavSettings::default(), 25.6, [[0, 0], [1, 0]]).unwrap();
+        let floor = || Piece::block(Aabb::new(Vec3::new(-2., -1., -2.), Vec3::new(56., 1., 32.)));
+        let [a, b] = [0, 1].map(|x| map.prepare([x, 0], [("floor", floor())], BTreeMap::new()).unwrap());
+        let wall = Piece::block(Aabb::new(Vec3::new(25.5, 0., -2.), Vec3::new(2., 4., 32.)));
+        let closed = map.prepare([1, 0], [("floor", floor()), ("wall", wall)], BTreeMap::new()).unwrap();
+        let mut mesh = NavMesh::default();
+        let crosses = |mesh: &NavMesh| mesh.path(Vec3::new(8., 0., 5.), Vec3::new(35., 0., 5.)).is_ok();
+        mesh.stream("plain", &map, [(&a, 4), (&b, 4)]).unwrap();
+        assert!(crosses(&mesh));
+        let before = mesh.clone();
+        mesh.stream("plain", &map, [(&a, 4), (&closed, 4)]).unwrap();
+        assert!(!crosses(&mesh) && crosses(&before));
+        assert!(Arc::ptr_eq(&before.tiles[1].geometry, &mesh.tiles[1].geometry));
+        assert!(!Arc::ptr_eq(&before.tiles[1].links, &mesh.tiles[1].links));
+        assert!(Arc::ptr_eq(&before.tiles[0].links, &mesh.tiles[0].links));
+        mesh.stream("plain", &map, [(&a, 4), (&b, 4)]).unwrap();
+        assert_eq!(mesh.edges(), before.edges());
+        assert!(crosses(&mesh));
+    }
+
+    #[test]
+    fn scenery_keeps_just_the_needed_samples_at_their_original_positions() {
+        let map = NavMap::new(NavSettings::default(), 25.6, [[0, 0], [-1, -1]]).unwrap();
+        for basis in [Basis::IDENTITY, Basis::from_axis_angle(Vec3::RIGHT, 0.13)] {
+            let field = || {
+                let heights = (0..(95 * 87)).map(|i| (i % 7) as f32 * 0.013).collect();
+                Piece::heights(Transform3D::new(basis, Vec3::ZERO), Vec2::splat(127.), 95, heights)
+            };
+            for cell in map.cells() {
+                let reference = map.prepare(cell, [("land", field())], BTreeMap::new()).unwrap();
+                let prepare = |stamp| {
+                    let far = Piece::block(Aabb::new(Vec3::splat(500.), Vec3::ONE));
+                    map.prepare_scenery(
+                        cell,
+                        [("land".into(), field()), ("far".into(), far)],
+                        BTreeMap::new(),
+                        [("land".into(), stamp)].into(),
+                        BTreeMap::new(),
+                    )
+                    .unwrap()
+                };
+                let a = prepare(1);
+                let b = prepare(2);
+                assert_ne!(a.hash(), b.hash());
+                assert_eq!(a.0.pieces.len(), 1);
+                let land = &a.0.pieces["land"];
+                assert!(land.triangle_count() < field().triangle_count() / 4);
+                assert!(Arc::ptr_eq(land.grid.as_ref().unwrap(), b.0.pieces["land"].grid.as_ref().unwrap()));
+                for (tile, full) in a.0.tiles.iter().zip(reference.0.tiles.iter()) {
+                    assert!(!tile.polys.is_empty());
+                    assert_eq!(tile.geometry, full.geometry);
+                }
+            }
+        }
     }
 
     #[test]
@@ -530,6 +683,7 @@ mod tests {
             let map = NavMap::new(settings, width, cells.clone()).unwrap();
             for cell in cells {
                 let ([x, z], [end, back]) = map.layout.span(cell).unwrap();
+                assert_eq!(map.tile_count(cell).unwrap(), ((end - x) * (back - z)) as usize);
                 assert!(x < end && z < back);
                 for i in x..end {
                     for j in z..back {

@@ -57,15 +57,16 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 
 ## Ground in cells
 
-- `NavMap::new(settings, width, cells)` takes metres and known `[X, Z]` coordinates. Start with `map.mesh()`.
-  On workers call `map.prepare(cell, pieces, links)` with all geometry in `map.bounds(cell)`, including the margin
-  from neighbours. Give each link to one cell. Clones of the map share prepared work by input hash.
-- At planned ticks `install` the result or increase `install_prefix` by tile count. `uninstall` removes a cell
-  and its links. To change ground, prepare the affected cells again, including any overlapping margins.
+- `NavMap::new(settings, width, cells)` takes metres and known `[X, Z]` coordinates. `map.tile_count(cell)` gives
+  the work to schedule. On workers call `map.prepare(cell, pieces, links)` with all geometry in `map.bounds(cell)`,
+  including the margin from neighbours. Give each link to one cell. Clones share prepared work by input hash.
+- On `map.mesh()` call `install` or `install_prefix` at planned ticks. `uninstall` removes a cell and its links.
+  For a changing world use `prepare_scenery` and `mesh.stream(key, &map, prefixes)` with all current counts together.
+  `edit_stream` changes ground across cell edges, links and costs while keeping the prepared inputs intact.
 - `coarse_path` follows sides of known cells. Until the ground arrives walkers go to the edge and wait in
   `Approaching(NoPath::Unloaded)` even without `approach`. The next install makes them look again.
-- Saves keep cell hashes, counts and link edits. Prepare the same inputs and hold the results while loading
-  with `load_with` and `Reader::tolerant().give(Arc::new(map))`. The map cache alone keeps no tiles alive.
+- Saves keep cell hashes, counts and edits. With `load_with` give the reader an `Arc<NavMap>` holding weak references
+  to live batches or an `Arc<TileResolver>` to rebuild missing ones by key, map, coordinate and expected hash.
 
 ## Rules
 
