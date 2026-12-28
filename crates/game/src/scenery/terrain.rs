@@ -97,10 +97,9 @@ impl Grids {
             grids.insert(key, Arc::downgrade(&mesh));
             mesh
         });
-        if field.tile_center().is_some() {
-            // Tiled surfaces always use corners, with or without a bank.
-            maps.mask(field, true);
-        }
+        // Tiled surfaces always use corners. Ordinary land uses centres
+        // unless a live water bank requests the second representation.
+        maps.mask(field, field.tile_center().is_some());
         maps
     }
 }
@@ -602,6 +601,8 @@ mod tests {
         let a = make(1.);
         let b = make(1.);
         let other = make(0.5);
+        assert!(a.paint.get().is_some());
+        assert!(a.corners.get().is_none());
         assert!(a.grid.same(&b.grid));
         assert!(!a.grid.same(&other.grid));
         assert!(!a.heights.same(&b.heights));
