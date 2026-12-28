@@ -6,7 +6,8 @@ mod fixture;
 use agentengine_game::prelude::*;
 use fixture::{Action, HZ, Kind, Leg};
 use serde_json::json;
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const SEED: u64 = 7;
@@ -46,21 +47,87 @@ impl Game for Visit {
         Some(&mut self.world)
     }
     fn step(&mut self, step: &mut Step<Move>) {
-        for command in step.commands {
-            self.world.with(self.player, command.pose);
-            if command.cut {
-                step.cut(self.player);
-            }
-        }
-        step.navigate(&mut self.world, &mut self.navigation, &mut self.physics);
-        step.physics(&mut self.world, &mut self.physics);
+        advance(&mut self.world, self.player, &mut self.navigation, &mut self.physics, step);
     }
 }
 
-const USAGE: &str = "world_walk plain|town [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK]";
+trait Route: Game<Command = Move> {
+    fn changed(&self) -> [usize; 2] {
+        [0, 0]
+    }
+}
+
+impl Route for Visit {}
+
+#[derive(Clone, Reflect)]
+struct Streamed {
+    map: Map,
+    player: Entity,
+    physics: Physics,
+    navigation: Navigation,
+    /// Only the reporter reads this. Includes departures first booked on this very tick.
+    #[reflect(skip)]
+    changes: [usize; 2],
+}
+
+impl Route for Streamed {
+    fn changed(&self) -> [usize; 2] {
+        self.changes
+    }
+}
+
+impl Game for Streamed {
+    const NAME: &str = Visit::NAME;
+    type Command = Move;
+
+    fn settings(settings: &mut Settings) {
+        Visit::settings(settings);
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        let map = start.map("plain")?;
+        let player =
+            map.world.find("player").ok_or_else(|| Fault::new("missing player").fix("check the permanent scene"))?;
+        Ok(Self { map, player, physics: Physics::new(), navigation: Navigation::default(), changes: [0, 0] })
+    }
+    fn map(&self) -> Option<&Map> {
+        Some(&self.map)
+    }
+    fn map_mut(&mut self) -> Option<&mut Map> {
+        Some(&mut self.map)
+    }
+    fn step(&mut self, step: &mut Step<Move>) {
+        self.changes = [0, 0];
+        for batch in step.cell_batches() {
+            self.changes[usize::from(!batch.arriving)] += 1;
+        }
+        advance(&mut self.map.world, self.player, &mut self.navigation, &mut self.physics, step);
+    }
+}
+
+fn advance(
+    world: &mut World,
+    player: Entity,
+    navigation: &mut Navigation,
+    physics: &mut Physics,
+    step: &mut Step<Move>,
+) {
+    for command in step.commands {
+        world.with(player, command.pose);
+        if command.cut {
+            step.cut(player);
+        }
+    }
+    step.navigate(world, navigation, physics);
+    step.physics(world, physics);
+}
+
+const USAGE: &str = "world_walk plain|town [--map] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]]";
 
 struct Options {
     kind: Kind,
+    map: bool,
+    hashes: Option<PathBuf>,
+    delay: bool,
     every: u32,
     detail: Vec<u32>,
     pictures: Option<PathBuf>,
@@ -76,10 +143,28 @@ impl Options {
             Some("town") => Kind::Town,
             _ => return Err(bad()),
         };
-        let mut options = Self { kind, every: HZ, detail: Vec::new(), pictures: None, until: u32::MAX };
+        let mut options = Self {
+            kind,
+            map: false,
+            hashes: None,
+            delay: false,
+            every: HZ,
+            detail: Vec::new(),
+            pictures: None,
+            until: u32::MAX,
+        };
         while let Some(flag) = args.next() {
+            if flag == "--map" {
+                options.map = true;
+                continue;
+            }
+            if flag == "--delay" {
+                options.delay = true;
+                continue;
+            }
             let value = args.next().ok_or_else(bad)?;
             match flag.as_str() {
+                "--hashes" => options.hashes = Some(PathBuf::from(value)),
                 "--every" => options.every = number(&value)?,
                 "--detail" => options.detail = value.split(',').map(number).collect::<Result<Vec<_>>>()?,
                 "--pictures" => options.pictures = Some(PathBuf::from(value)),
@@ -89,6 +174,12 @@ impl Options {
         }
         if options.pictures.is_some() && options.detail.is_empty() {
             return Err(Fault::new("no pictures selected").fix("choose their route ticks with --detail"));
+        }
+        if options.delay && options.hashes.is_none() {
+            return Err(Fault::new("the delay would affect timings").fix("use --delay only with --hashes"));
+        }
+        if options.hashes.is_some() && !options.detail.is_empty() {
+            return Err(Fault::new("a state trace draws no pictures").fix("use --detail in a separate run"));
         }
         Ok(options)
     }
@@ -110,7 +201,7 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1e3
 }
 
-fn check(play: &Play<Visit>) -> Result {
+fn check(play: &Play<impl Game>) -> Result {
     let messages = play.log();
     if let Some(error) = messages.iter().find(|line| line.starts_with("error:")) {
         return Err(Fault::new(error).fix("check the world and its generated models"));
@@ -121,7 +212,7 @@ fn check(play: &Play<Visit>) -> Result {
     Ok(())
 }
 
-fn walk(play: &mut Play<Visit>, legs: &[Leg], options: &Options) -> Result {
+fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result {
     let mut tick = 0;
     for (index, leg) in legs.iter().enumerate() {
         let mut steps = Vec::new();
@@ -131,7 +222,15 @@ fn walk(play: &mut Play<Visit>, legs: &[Leg], options: &Options) -> Result {
             play.send(Move { pose: leg.pose(i), cut: leg.action == Action::Teleport });
             let start = Instant::now();
             play.step(1);
-            steps.push(ms(start));
+            let step_ms = ms(start);
+            steps.push(step_ms);
+            let [arrivals, departures] = play.game().changed();
+            if arrivals + departures > 0 {
+                println!(
+                    "{}",
+                    json!({"tick":tick, "scheduled_ms":step_ms, "arrivals":arrivals,"departures":departures})
+                );
+            }
             if options.picture(tick, i == leg.ticks) {
                 let frame = play.time_picture(false, false)?;
                 println!("{}", json!({"tick":tick, "frame":frame}));
@@ -167,32 +266,88 @@ fn walk(play: &mut Play<Visit>, legs: &[Leg], options: &Options) -> Result {
     Ok(())
 }
 
+/// A separate run so hashing the state never changes the time available to a worker.
+fn trace(play: &mut Play<impl Game<Command = Move>>, legs: &[Leg], options: &Options, file: &Path) -> Result {
+    let mut output = BufWriter::new(std::fs::File::create(file)?);
+    let mut random = Random::new(SEED);
+    let mut one = |movement: Option<Move>| -> Result {
+        if options.delay && play.tick().0.is_multiple_of(31) {
+            let delay = random.whole(1, 7) as u64;
+            drop(agentengine_core::jobs::Pending::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(delay))
+            }));
+        }
+        if let Some(movement) = movement {
+            play.send(movement);
+        }
+        let next = play.tick().next();
+        play.step(1);
+        if play.tick() != next {
+            check(play)?;
+            return Err(Fault::new("the game stopped during the trace").fix("check the game log"));
+        }
+        output.write_all(&play.hash().to_le_bytes())?;
+        Ok(())
+    };
+    for _ in 0..SETTLE {
+        one(None)?;
+    }
+    let mut tick = 0;
+    'route: for leg in legs {
+        for i in 1..=leg.ticks {
+            one(Some(Move { pose: leg.pose(i), cut: leg.action == Action::Teleport }))?;
+            tick += 1;
+            if tick == options.until {
+                break 'route;
+            }
+        }
+    }
+    output.flush()?;
+    check(play)?;
+    println!("{}", json!({"hashes":play.tick().0, "hash":play.hash()}));
+    Ok(())
+}
+
 fn main() -> Result {
     if std::env::args().nth(1).as_deref() == Some("--help") {
         println!(
             "{USAGE}\nAdvance every tick. Draw every second by default and at leg ends.\n\
              Detail draws again for counts and a visibility estimate. Use --pictures to save those poses as PNGs.\n\
-             The first route tick is 1 after {SETTLE} setup ticks."
+             The first route tick is 1 after {SETTLE} setup ticks.\n\
+             Use --map to stream, or --hashes to write one little-endian u64 per tick without drawing.\n\
+             --delay adds variable sleeps to the worker pool during a state trace."
         );
         return Ok(());
     }
     let options = Options::parse(std::env::args().skip(1))?;
-    let fixture = fixture::generate(options.kind, SEED, true);
+    let fixture = fixture::generate(options.kind, SEED, !options.map);
     let total: u32 = fixture.walk.iter().map(|leg| leg.ticks).sum();
     if options.detail.iter().any(|t| *t > total.min(options.until)) {
         return Err(Fault::new("detail tick lies outside the walk").fix("choose a tick on the measured route"));
     }
     let folder = tempfile::tempdir()?;
     fixture.write(&folder.path().join("assets"))?;
+    if options.map {
+        run::<Streamed>(folder.path(), &fixture.walk, &options)
+    } else {
+        run::<Visit>(folder.path(), &fixture.walk, &options)
+    }
+}
+
+fn run<G: Route>(folder: &Path, legs: &[Leg], options: &Options) -> Result {
     let name = options.kind.name();
+    let scene = if options.map { name.to_owned() } else { format!("{name}-all") };
     let start = Instant::now();
-    let mut play = Play::<Visit>::in_folder(folder.path(), SEED, Some(&format!("{name}-all")))?.as_player();
+    let mut play = Play::<G>::in_folder(folder, SEED, Some(&scene))?.as_player();
+    if let Some(file) = &options.hashes {
+        return trace(&mut play, legs, options, file);
+    }
     let load = ms(start);
     println!(
         "{}",
         json!({
-            "world":name, "seed":SEED, "hz":HZ, "size":SIZE, "every":options.every,
-            "load_ms":load, "entities":play.game().world.len(), "rss":rss()
+            "world":name, "map":options.map, "seed":SEED, "hz":HZ, "size":SIZE, "every":options.every,
+            "load_ms":load, "entities":play.game().world().map(World::len), "rss":rss()
         })
     );
     let start = Instant::now();
@@ -206,7 +361,7 @@ fn main() -> Result {
     check(&play)?;
     let warm = play.time_picture(true, false)?;
     println!("{}", json!({"warm":warm, "rss":rss()}));
-    walk(&mut play, &fixture.walk, &options)
+    walk(&mut play, legs, options)
 }
 
 #[cfg(test)]

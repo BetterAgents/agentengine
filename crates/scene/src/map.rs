@@ -470,3 +470,37 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unfinished_work_opens_a_wait_interval() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 1\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.box]\nat = [2, 0, 2]"),
+        ]);
+        let cell = Cell::Grid(0, 0);
+        let mut ready = scenes.map(&types, "test")?;
+        let due = ready.hold(cell.clone())?;
+        let mut late = ready.clone();
+        let job = &ready.jobs[&cell];
+        job.collect()?;
+        // Deterministic even on an idle pool. Nobody has started the second job.
+        late.jobs.insert(
+            cell.clone(),
+            Arc::new(Job { index: job.index.clone(), ids: job.ids.clone(), result: OnceLock::new() }),
+        );
+        let mut waits = Vec::new();
+        let mut observe = |at: &Cell, begin| waits.push((at.clone(), begin));
+        let a = ready.step_observed(due, |_| {}, &mut observe)?;
+        let b = late.step_observed(due, |_| {}, &mut observe)?;
+        assert_eq!(a, b);
+        assert_eq!(waits, [(cell.clone(), true), (cell, false)]);
+        assert_eq!(agentengine_reflect::state_hash(&ready), agentengine_reflect::state_hash(&late));
+        Ok(())
+    }
+}
