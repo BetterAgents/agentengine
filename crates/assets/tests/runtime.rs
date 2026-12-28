@@ -1,6 +1,7 @@
 //! Cooking, loading and reloading with a few small sources.
 use agentengine_assets::{
-    Assets, Change, Format, Kind, Model, Report, Root, Rules, Sound, Text, Texture, Watcher, cook, write_pack,
+    Assets, Change, Format, Kind, Model, Report, Root, Rules, Sound, Text, Texture, Watcher, cook, cook_for_edit,
+    write_pack,
 };
 use agentengine_core::{Reload, Table};
 use serde::Deserialize;
@@ -360,6 +361,66 @@ fn wearing(images: &[(&str, image::RgbaImage)], material: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_cook_for_players_replaces_fast_blocks_including_those_inside_models() {
+    use pnblock::{Effort, Pixels, bc7};
+    let studio = Studio::new();
+    let image = image::RgbaImage::from_fn(512, 512, |x, y| {
+        image::Rgba([x as u8, y as u8, ((2 * (x % 256) + y % 256) / 3) as u8, 255])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    studio.write("wall.png", png.get_ref());
+    studio.write("layer.png", png.get_ref());
+    let [editing, full] = [Effort::Fast, Effort::Default].map(|effort| {
+        let mut bytes = vec![0; 512 * 512];
+        let encoder = bc7::Encoder::new(bc7::Settings::new(effort).with_exact_extremes(true));
+        encoder.encode(Pixels::rgba8(&image, 512, 512, 512 * 4), &mut bytes).unwrap();
+        blake3::hash(&bytes)
+    });
+    assert_ne!(editing, full);
+    let material = r#""pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}"#;
+    studio.write("wall.glb", wearing(&[("paint", image)], material));
+    studio.write(
+        "assets.toml",
+        r#"
+        texture = [
+            { files = ["wall.png", "layer.png"], compress = "color" },
+            { files = ["hull.png"], compress = "normal" },
+        ]
+        array = [{ path = "walls.array", layers = ["layer.png"] }]
+        model = [{ files = ["wall.glb"], compress = true }]
+    "#,
+    );
+    let blocks = |assets: &Assets| {
+        let get = |path| assets.get::<Texture>(path).unwrap();
+        let image = get("wall.png");
+        assert_eq!((image.format, image.levels), (Format::Bc7, 10));
+        assert!(get("walls.array").data() == image.data());
+        assert!(get("wall.glb#paint").data() == image.data());
+        blake3::hash(image.level(0, 0))
+    };
+    assert_eq!(blocks(&studio.assets()), full);
+    let state = studio.out().join("state.json");
+    let before = std::fs::read(&state).unwrap();
+    let changed = ["wall.glb", "wall.png", "walls.array"];
+    let edit = || cook_for_edit(&studio.roots(), &studio.out()).unwrap();
+    assert_eq!(edit().cooked, changed);
+    assert!(edit().cooked.is_empty());
+    assert_eq!(blocks(&Assets::open(studio.out()).unwrap()), editing);
+    assert_eq!(studio.cook().cooked, changed);
+    assert!(studio.cook().cooked.is_empty());
+    let pack = studio.folder.path().join("walls.pack");
+    write_pack(&studio.out(), &pack).unwrap();
+    assert_eq!(blocks(&Assets::open(pack).unwrap()), full);
+
+    // Interrupted after publishing the edit but before writing its state. The model blob itself did not change.
+    assert_eq!(edit().cooked, changed);
+    std::fs::write(state, before).unwrap();
+    assert_eq!(studio.cook().cooked, changed);
+    assert_eq!(blocks(&Assets::open(studio.out()).unwrap()), full);
+}
+
+#[test]
 fn large_images_inside_a_model_can_be_kept_in_blocks() {
     let studio = Studio::new();
     let soft = |x: u32, y: u32| image::Rgba([(x / 4) as u8, (y / 4) as u8, 200, 255]);
@@ -597,6 +658,21 @@ fn good(path: &str) -> Change {
 
 fn watch(studio: &Studio, assets: &Assets, tables: Vec<&'static dyn Reload>) -> Watcher {
     Watcher::start(assets.clone(), studio.roots(), studio.out(), studio.folder.path(), tables).unwrap()
+}
+
+#[test]
+fn a_watched_color_texture_uses_the_edit_effort() {
+    let studio = Studio::new();
+    studio.write("assets.toml", r#"texture = [{ files = ["hull.png"], compress = "color" }]"#);
+    let assets = studio.assets();
+    let hull = assets.load::<Texture>("hull.png");
+    assert_eq!(hull.wait().unwrap().format, Format::Bc7);
+    let watcher = watch(&studio, &assets, vec![]);
+    studio.image("hull.png", [1, 2, 3, 255]);
+    assert_eq!(next(&watcher), [good("hull.png")]);
+    assert_eq!(hull.get().unwrap().rgba(0, 0)[..4], [1, 2, 3, 255]);
+    assert!(cook_for_edit(&studio.roots(), &studio.out()).unwrap().cooked.is_empty());
+    assert_eq!(studio.cook().cooked, ["hull.png"]);
 }
 
 #[test]

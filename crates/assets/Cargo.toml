@@ -19,6 +19,7 @@ image.workspace = true
 indexmap = { workspace = true, features = ["serde"] }
 lewton.workspace = true
 notify.workspace = true
+pnblock = "=0.1.0"
 resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,5 +27,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 agentengine-testkit.workspace = true
+bcdec_rs = "=0.2.1"
 sha2.workspace = true
 tempfile.workspace = true

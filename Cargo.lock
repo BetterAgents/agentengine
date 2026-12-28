@@ -110,12 +110,14 @@ version = "0.1.0"
 dependencies = [
  "agentengine-core",
  "agentengine-testkit",
+ "bcdec_rs",
  "blake3",
  "bytemuck",
  "image",
  "indexmap",
  "lewton",
  "notify",
+ "pnblock",
  "resvg",
  "serde",
  "serde_json",
@@ -760,6 +762,12 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bcdec_rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d521509f38a9ab0fce76656a0416161ee5d42c1eab6672b958391e2ac7a0e31"
 
 [[package]]
 name = "bit-set"
@@ -1658,6 +1666,9 @@ name = "fearless_simd"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "fiat-crypto"
@@ -4448,6 +4459,17 @@ dependencies = [
  "quick-xml 0.42.0",
  "serde",
  "time",
+]
+
+[[package]]
+name = "pnblock"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "443007192be0e8304b53cf3554cdff03fe55ed14f8f46ad91c86d2d17d3f258e"
+dependencies = [
+ "fearless_simd",
+ "libm",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

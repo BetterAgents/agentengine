@@ -10,6 +10,7 @@ use crate::recipe::{Compress, TextureSettings};
 use crate::{blob, blocks, dds, svg};
 use agentengine_core::{Fault, Rect2i, Result, Vec2i};
 use indexmap::IndexMap;
+use pnblock::Effort;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
@@ -137,7 +138,7 @@ impl Texture {
     }
 
     /// Model images use blocks only when large enough and accurate enough.
-    fn compressed(self, compress: Compress, automatic: bool) -> Result<Self> {
+    fn compressed(self, compress: Compress, automatic: bool, effort: Effort) -> Result<Self> {
         let format = match compress {
             Compress::None => return Ok(self),
             Compress::Sky if self.width != self.height * 2 || self.width < 1024 || !self.height.is_multiple_of(4) => {
@@ -159,7 +160,7 @@ impl Texture {
         for level in 0..self.levels {
             let (width, height) = self.level_size(level);
             let rgba = self.level(0, level);
-            let encoded = blocks::encode(format, width, height, rgba);
+            let encoded = blocks::encode(format, width, height, rgba, effort)?;
             if level == 0 && automatic {
                 let kept = if compress == Compress::Normal { 2 } else { 4 };
                 let sum = blocks::loss(format, width, height, &encoded, rgba, kept);
@@ -200,16 +201,16 @@ pub(crate) fn cook(name: &str, bytes: &[u8], settings: &TextureSettings) -> Resu
         return dds::read(bytes);
     }
     let (width, height, data) = pixels(name, bytes, settings)?;
-    prepare(width, height, data, settings)?.compressed(settings.compress, false)
+    prepare(width, height, data, settings)?.compressed(settings.compress, false, settings.effort)
 }
 
 /// A picture inside a model may have more than eight bits per channel. Round it while
 /// converting the decoded image to RGBA, and keep the same size limits as for a file.
-pub(crate) fn embedded(bytes: &[u8], compress: Compress) -> Result<Texture> {
+pub(crate) fn embedded(bytes: &[u8], compress: Compress, effort: Effort) -> Result<Texture> {
     let image = decode(bytes)?;
     let (width, height) = (image.width(), image.height());
     let settings = TextureSettings { alpha_border: image.color().has_alpha(), ..TextureSettings::default() };
-    prepare(width, height, rgba(image, true), &settings)?.compressed(compress, true)
+    prepare(width, height, rgba(image, true), &settings)?.compressed(compress, true, effort)
 }
 
 fn prepare(width: u32, height: u32, mut data: Vec<u8>, settings: &TextureSettings) -> Result<Texture> {
@@ -462,7 +463,7 @@ mod tests {
         rgb.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let file = bytes.get_ref();
         let (_, _, expected) = picture("sheet.png", file).unwrap();
-        let model = embedded(file, Compress::None).unwrap();
+        let model = embedded(file, Compress::None, Effort::Default).unwrap();
         let image = cook("sheet.png", file, &TextureSettings::default()).unwrap();
         assert_eq!(model.level(0, 0), expected);
         assert_eq!(image.data, model.data);
@@ -487,7 +488,7 @@ mod tests {
         deep.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let bytes = png.into_inner();
         assert!(picture("deep.png", &bytes).unwrap_err().cause.contains("8 bits"));
-        let embedded = embedded(&bytes, Compress::None).unwrap();
+        let embedded = embedded(&bytes, Compress::None, Effort::Default).unwrap();
         assert_eq!(embedded.level(0, 0), [0, 128, 255, 255, 0, 128, 255, 0]);
         assert_eq!(embedded.level(0, 1), [0, 128, 255, 128]);
     }
@@ -498,7 +499,7 @@ mod tests {
         image::GrayImage::new(WIDEST + 1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
         let bytes = png.into_inner();
         let plain = picture("wide.png", &bytes).unwrap_err();
-        assert_eq!(embedded(&bytes, Compress::None).unwrap_err().cause, plain.cause);
+        assert_eq!(embedded(&bytes, Compress::None, Effort::Default).unwrap_err().cause, plain.cause);
     }
 
     #[test]
@@ -507,7 +508,7 @@ mod tests {
         assert_eq!(strip.levels, 5);
         assert_eq!(strip.data().len(), 4 * (17 + 8 + 4 + 2 + 1));
         assert_eq!(strip.level(0, 4), [50, 8, 8, 255]);
-        let tile = flat(12, 4, 50).compressed(Compress::Normal, false).unwrap();
+        let tile = flat(12, 4, 50).compressed(Compress::Normal, false, Effort::Default).unwrap();
         assert_eq!(tile.data().len(), 16 * (3 + 2 + 1 + 1));
         assert_eq!(tile.level(0, 3).len(), 16);
     }

@@ -1,6 +1,6 @@
 //! Cooking and reloading changed files while the game runs.
 use crate::assets::Assets;
-use crate::cook::{Root, cook};
+use crate::cook::{Root, cook_for_edit};
 use agentengine_core::{Fault, Reload, Result};
 use notify::{EventKind, PathOp, RecursiveMode, Watcher as _};
 use std::collections::BTreeSet;
@@ -13,7 +13,7 @@ use std::time::Duration;
 /// News about one asset or table in use, or about the source files.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
-    /// The asset or the table's file, or empty for what [`cook()`] found.
+    /// The asset or the table's file, or empty for what [`cook_for_edit()`] found.
     pub path: String,
     /// Why the new version is not used. The old one stays. If there are none, a
     /// new version is in place or an earlier problem is gone.
@@ -147,7 +147,8 @@ impl Studio {
     /// Bring everything up to date. Each problem is news only once.
     fn update(&mut self) -> Vec<Change> {
         let mut changes: Vec<Change> = self.tables.iter_mut().filter_map(Tuning::update).collect();
-        let refreshed = cook(&self.roots, &self.out).and_then(|report| Ok((report.faults, self.assets.refresh()?)));
+        let refreshed =
+            cook_for_edit(&self.roots, &self.out).and_then(|report| Ok((report.faults, self.assets.refresh()?)));
         let (faults, reloaded) = refreshed.unwrap_or_else(|fault| (vec![fault], Vec::new()));
         if faults != self.faults {
             self.faults.clone_from(&faults);
