@@ -3,8 +3,8 @@ use super::pose::{Blend, Pose, angles, rotation, smooth, spring, spring3};
 #[cfg(feature = "physics")]
 use super::walls::{Arm, Walls};
 use super::{Motion, Rig, RigHold, RigKind, active};
+use crate::any::AnyGame;
 use crate::framing::Span;
-use crate::game::Game;
 use crate::library::Library;
 use crate::look::Camera;
 #[cfg(feature = "physics")]
@@ -104,7 +104,7 @@ pub fn with_physics<R>(game: &dyn Reflect, work: impl FnOnce(Option<&Physics>) -
 
 /// Move the camera that is seen. After everything else in a tick, also in one in which the game stands still.
 /// `cuts` were put somewhere else.
-pub fn follow<G: Game>(game: &mut G, library: &Library, cuts: &[Entity]) {
+pub fn follow(game: &mut dyn AnyGame, library: &Library, cuts: &[Entity]) {
     let Some(world) = game.world() else { return };
     if world.first::<Rig>().is_none() {
         return;

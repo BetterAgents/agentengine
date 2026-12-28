@@ -2,7 +2,8 @@
 //! open, who has the mouse and the keys, and what comes of a click.
 use super::page::{Do, Kept, Look, NEW, Page, View};
 use super::{Report, Spot};
-use crate::game::{Game, Mouse, Place};
+use crate::any::AnyGame;
+use crate::game::{Mouse, Place};
 use crate::host::Host;
 use crate::menu::Menu;
 use crate::picture::Shot;
@@ -50,7 +51,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn close<G: Game>(&mut self, session: &Session<G>) {
+    pub fn close(&mut self, session: &Session<dyn AnyGame>) {
         self.open = false;
         self.hands = Hands::Both;
         self.view.picks = false;
@@ -68,7 +69,7 @@ impl Panel {
         self.open && self.hands != Hands::Game && (self.menu.is_over() || self.menu.caret().is_some())
     }
 
-    fn keep<G: Game>(&mut self, session: &Session<G>) {
+    fn keep(&mut self, session: &Session<dyn AnyGame>) {
         if cfg!(feature = "packaged") || !session.keeps {
             return;
         }
@@ -127,7 +128,7 @@ fn scale(size: [u32; 2]) -> f32 {
     Screen::new(size[0], size[1], 0.).scale().powf(0.85)
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// The key that opens it. `None` if the game has switched it off, or uses the key itself.
     fn panel_key(&self) -> Option<Key> {
         let settings = &self.session.settings;

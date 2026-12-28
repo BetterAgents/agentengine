@@ -1,9 +1,10 @@
 //! The interface of a game: menus, dialogs, text fields. It gets the input before the game does, and what comes of
 //! it are commands, so a recording holds everything.
+use crate::any::AnyGame;
 use crate::controls::{Device as Grips, Source};
 use crate::crash::guard;
 use crate::frame::fonts;
-use crate::game::{Game, Place, Sound};
+use crate::game::{Place, Sound};
 use crate::pages::Lent;
 use crate::session::Session;
 #[cfg(not(feature = "packaged"))]
@@ -57,9 +58,9 @@ pub fn scale(size: [u32; 2], wanted: f32) -> f32 {
 impl Menu {
     /// Describe the interface for a window of this size. What the player has done becomes commands of the next tick,
     /// unless this is only a look at another moment.
-    pub fn frame<G: Game>(
+    pub fn frame(
         &mut self,
-        session: &mut Session<G>,
+        session: &mut Session<dyn AnyGame>,
         fonts: &mut Fonts,
         size: [u32; 2],
         still: bool,
@@ -83,7 +84,7 @@ impl Menu {
         self.tick = session.tick;
         self.canvas.clear();
         self.waits = false;
-        let (mut sent, canvas) = (Vec::new(), &mut self.canvas);
+        let (mut sent, canvas) = (session.no_commands(), &mut self.canvas);
         let mut screen = Screen::new(size[0], size[1], self.clock);
         let wanted = session.preferences().interface;
         for (code, label) in self.labels.drain(..) {
@@ -129,10 +130,10 @@ impl Menu {
         if !live || session.is_played() {
             return Ok(Vec::new());
         }
-        let told = sent.iter().map(Reflect::to_value).collect();
+        let told = sent.to_values();
         #[cfg(not(feature = "packaged"))]
-        self.notes.sent(session.waiting().len()..session.waiting().len() + sent.len());
-        sent.into_iter().for_each(|command| session.send(command));
+        self.notes.sent(session.waits()..session.waits() + sent.len());
+        session.send_all(sent);
         Ok(told)
     }
 

@@ -1,5 +1,5 @@
 //! The files of the game, to say from which line something comes.
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::host::Host;
 use agentengine_scene::Origin;
 use agentengine_world::World;
@@ -61,7 +61,7 @@ fn line_of(text: &str, at: usize) -> usize {
 }
 
 impl Sources {
-    pub fn read<G: Game>(host: &Host<G>) -> Self {
+    pub fn read(host: &Host<dyn AnyGame>) -> Self {
         let folder = &host.session.base().folder;
         let mut all = Self {
             icon: ["icon.png", "assets/icon.png"].iter().any(|file| folder.join(file).is_file()),

@@ -96,7 +96,7 @@ fn keys<G: Game>(folder: &Path) -> String {
     if !commands.is_empty() {
         out += &format!("\ncommands:\n  {}\n", commands.iter().map(Value::to_string).collect::<Vec<_>>().join("\n  "));
     }
-    let scenes = Base::open::<G>(folder).map_or_else(|_| G::scenes(), |base| base.names::<G>());
+    let scenes = Base::open::<G>(folder).map_or_else(|_| G::scenes(), |base| base.names());
     if !scenes.is_empty() {
         out += &format!("\nscenes: {}\n", scenes.join(", "));
     }
@@ -959,7 +959,8 @@ impl<G: Game> Screen<G> {
             if matches!(output.config.format, wgpu::TextureFormat::Bgra8Unorm) {
                 rgba.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
             }
-            let told = self.host.take(&Shot::new(self.host.size))?;
+            let shot = Shot::new(self.host.size);
+            let told = self.host.take(&shot)?;
             proof.compare(window, &Pixels { width: size[0], height: size[1], rgba }, &told)?;
         }
         Ok(())

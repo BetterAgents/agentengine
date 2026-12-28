@@ -1,14 +1,20 @@
 //! A session with everything around it that can show it. The window, the socket and the tests share it.
 mod map;
 use crate::alone::Alone;
+use crate::any::{AnyGame, Commands, Held};
+use crate::film::Film;
 use crate::fine;
 use crate::game::{Game, Mouse};
 use crate::inspect::inspect;
 use crate::menu::{Menu, act_of};
+use crate::motion::Watch;
 use crate::picture::{Composed, Composer, Painter, Pixels, Shot, only_drawn};
 use crate::saves;
 use crate::session::Session;
 use crate::sound::{Ear, Now};
+use crate::tape::Tape;
+#[cfg(not(feature = "packaged"))]
+use crate::trace::Tracing;
 use crate::tune::{Panel, Tune};
 use crate::view::{Sight, moment, orbits};
 use agentengine_core::sheet::Grid;
@@ -17,6 +23,7 @@ use agentengine_gpu::Gpu;
 #[cfg(not(feature = "packaged"))]
 use agentengine_reflect::variant;
 use agentengine_reflect::{Value, closest, json};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,8 +40,7 @@ enum Graphics {
     Open(Box<Painter>),
 }
 
-pub struct Host<G: Game> {
-    pub session: Session<G>,
+pub(crate) struct Host<G: ?Sized> {
     pub composer: Composer,
     pub menu: Menu,
     /// Values that a person or an agent tries out, and the panel with their sliders.
@@ -45,19 +51,25 @@ pub struct Host<G: Game> {
     /// What went wrong with files while a copy is measured. The game that comes back tells it, for nobody finds it twice.
     pub(crate) aside: Option<Vec<Fault>>,
     /// Looks at how everything moves, see [`step`](Self::step).
-    pub watch: Option<Box<crate::motion::Watch<G>>>,
+    /// A [`Watch`](crate::motion::Watch).
+    pub watch: Held,
     /// Keeps the moments of a strip of pictures, see [`Host::film`].
-    pub film: Option<Box<crate::film::Film<G>>>,
+    /// A [`Film`](crate::film::Film).
+    pub film: Held,
     /// Writes down what the player does, for the critic.
-    pub tape: Option<Box<crate::tape::Tape<G>>>,
+    /// A [`Tape`](crate::tape::Tape).
+    pub tape: Held,
     /// The last ticks, so that they can be seen again, see [`Host::remember`].
-    pub history: Option<Box<crate::tape::Tape<G>>>,
+    /// It is a [`Tape`](crate::tape::Tape) too.
+    pub history: Held,
     /// Writes down what the hands do, to tell what came of it.
+    /// A [`Tracing`](crate::trace::Tracing).
     #[cfg(not(feature = "packaged"))]
-    pub trace: Option<Box<crate::trace::Tracing<G>>>,
+    pub trace: Held,
     /// The bot that plays for a while when a script says so.
+    /// A [`Guest`](crate::playtest::guest::Guest).
     #[cfg(not(feature = "packaged"))]
-    pub guest: Option<Box<crate::playtest::guest::Guest<G>>>,
+    pub guest: Held,
     graphics: Graphics,
     /// Of the window, or of a picture that names no size.
     pub size: [u32; 2],
@@ -67,6 +79,31 @@ pub struct Host<G: Game> {
     pub ear: Ear,
     /// How long the last picture took, on the processor and on the graphics card.
     pub spent: Vec<(String, Duration)>,
+    /// The last field, so that a host can be seen without the type of the game.
+    pub session: Session<G>,
+}
+
+/// Everything that does not need the type of the game is in `impl Host<dyn AnyGame>`, and found from here.
+impl<G: Game> Deref for Host<G> {
+    type Target = Host<dyn AnyGame>;
+    fn deref(&self) -> &Self::Target {
+        self
+    }
+}
+impl<G: Game> DerefMut for Host<G> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self
+    }
+}
+
+impl<G: ?Sized> Host<G> {
+    /// Do something that shall not send a command to the game.
+    pub fn look_only<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.ahead, true);
+        let seen = look(self);
+        self.ahead = before;
+        seen
+    }
 }
 
 impl<G: Game> Host<G> {
@@ -81,14 +118,14 @@ impl<G: Game> Host<G> {
             panel: Panel::default(),
             ahead: false,
             aside: None,
-            watch: None,
-            film: None,
-            tape: None,
-            history: None,
+            watch: Held::default(),
+            film: Held::default(),
+            tape: Held::default(),
+            history: Held::default(),
             #[cfg(not(feature = "packaged"))]
-            trace: None,
+            trace: Held::default(),
             #[cfg(not(feature = "packaged"))]
-            guest: None,
+            guest: Held::default(),
             graphics: Graphics::Closed,
             size,
             framed: None,
@@ -110,7 +147,9 @@ impl<G: Game> Host<G> {
         next.menu = Menu::default();
         std::mem::replace(self, next)
     }
+}
 
+impl Host<dyn AnyGame> {
     /// Begin to open the graphics card, and compile what the first picture will need.
     pub fn warm(&mut self) {
         let Graphics::Closed = self.graphics else { return };
@@ -191,32 +230,35 @@ impl<G: Game> Host<G> {
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         Ok((painter, &mut self.composer))
     }
+}
+
+impl<G: Game> Host<G> {
     /// One tick of the session, and all pictures up to the next one if somebody wants to know how things move.
     pub fn step(&mut self) {
         self.step_from(None);
     }
-    pub(crate) fn step_from(&mut self, commands: Option<Vec<G::Command>>) {
+    pub(crate) fn step_from(&mut self, commands: Option<Commands>) {
         #[cfg(not(feature = "packaged"))]
         {
             self.note_aside();
-            if let Some(trace) = &mut self.trace {
+            if let Some(trace) = self.trace.get_mut::<Tracing<G>>() {
                 trace.tape.before(&self.session);
             }
         }
-        if let Some(tape) = &mut self.tape {
+        if let Some(tape) = self.tape.get_mut::<Tape<G>>() {
             tape.before(&self.session);
         }
-        if let Some(history) = &mut self.history {
+        if let Some(history) = self.history.get_mut::<Tape<G>>() {
             // A film can ask for a video of all its ticks.
-            history.needs(self.film.as_ref().map_or(0, |film| film.ticks as usize + 1));
+            history.needs(self.film.get::<Film<G>>().map_or(0, |film| film.ticks as usize + 1));
             history.before(&self.session);
         }
-        if let Some(mut watch) = self.watch.take() {
+        if let Some(mut watch) = self.watch.take::<Watch<G>>() {
             watch.before(&mut self.session);
             let began = Instant::now();
             self.session.advance(commands);
             watch.after(self, began.elapsed());
-            self.watch = Some(watch);
+            self.watch.put(watch);
         } else {
             self.session.advance(commands);
         }
@@ -224,6 +266,9 @@ impl<G: Game> Host<G> {
         self.film_now();
         self.take_unseen();
     }
+}
+
+impl Host<dyn AnyGame> {
     /// The pictures of the games that were just saved. A test without any picture opens no graphics card for them.
     pub fn take_unseen(&mut self) {
         let names = std::mem::take(&mut self.session.unseen);
@@ -241,13 +286,6 @@ impl<G: Game> Host<G> {
             }
             Err(fault) => self.session.once(&fault),
         }
-    }
-    /// Do something that shall not send a command to the game.
-    pub fn look_only<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
-        let before = std::mem::replace(&mut self.ahead, true);
-        let seen = look(self);
-        self.ahead = before;
-        seen
     }
 
     /// Tell what went wrong with files, once.
@@ -385,7 +423,7 @@ impl<G: Game> Host<G> {
     }
 
     /// Draw another world than the one of the game.
-    pub fn draw<T: Game>(&mut self, other: &Session<T>, shot: &Shot) -> Result<Pixels> {
+    pub fn draw(&mut self, other: &Session<dyn AnyGame>, shot: &Shot) -> Result<Pixels> {
         let mut picture = self.composer.compose(other, shot, &[])?;
         self.tell(std::mem::take(&mut picture.faults));
         self.painter()?;
@@ -415,7 +453,9 @@ impl<G: Game> Host<G> {
         self.spent = painter.latest().to_vec();
         painter.output(&painted)
     }
+}
 
+impl<G: Game> Host<G> {
     /// Several views or moments side by side, each with its name.
     pub fn sheet(&mut self, views: &[String]) -> Result<Pixels> {
         let views = &views.iter().flat_map(|name| orbits(name)).collect::<Vec<_>>();
@@ -487,7 +527,9 @@ impl<G: Game> Host<G> {
         }
         Ok(taken)
     }
+}
 
+impl Host<dyn AnyGame> {
     /// What is in a picture, without drawing it. In that of the player also what is heard there.
     pub fn inspect(&mut self, shot: &Shot, most: usize) -> Result<Value> {
         let picture = self.compose(shot)?;
@@ -543,7 +585,9 @@ impl<G: Game> Host<G> {
     pub fn pixels_of_pointer(&self) -> Vec2 {
         self.session.controls.pointer() * crate::frame::scale(self.size, self.session.settings.canvas.into())
     }
+}
 
+impl<G: Game> Host<G> {
     /// The verbs that belong to games made with this crate. `None` if it is none of them.
     pub fn other(&mut self, verb: &str, args: &Value) -> Option<Result<Value>> {
         Some(match verb {
@@ -613,7 +657,9 @@ impl<G: Game> Host<G> {
             _ => return self.scene_verb(verb, args),
         })
     }
+}
 
+impl Host<dyn AnyGame> {
     /// For one tick or some. The next `step` sees it.
     fn press(&mut self, args: &Value) -> Result<Value> {
         let name = named(args, "press", &["name", "ticks"])?;

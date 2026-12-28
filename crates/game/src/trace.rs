@@ -8,6 +8,7 @@ mod tests;
 mod text;
 mod twin;
 
+use crate::any::AnyGame;
 use crate::controls::Controls;
 use crate::game::Game;
 use crate::host::{Host, known};
@@ -164,7 +165,7 @@ impl<G: Game> Host<G> {
             return Ok(json!({"tracing": true}));
         }
         if args["stop"] == true {
-            self.trace = None;
+            self.trace.clear();
             return Ok(json!({"tracing": false}));
         }
         let trace = match (&args["ticks"], &args["last"]) {
@@ -189,11 +190,11 @@ impl<G: Game> Host<G> {
 
     /// From now on write down what the hands do.
     pub(crate) fn begin_trace(&mut self) {
-        self.trace = Some(Box::new(Tracing { tape: Tape::new(), before: self.session.controls.clone() }));
+        self.trace.put(Box::new(Tracing { tape: Tape::<G>::new(), before: self.session.controls.clone() }));
     }
     /// What came of all input since then.
     pub(crate) fn traced(&mut self) -> Result<Trace> {
-        let tracing = self.trace.take().ok_or_else(|| Fault::new("nobody has begun a trace"))?;
+        let tracing = self.trace.take::<Tracing<G>>().ok_or_else(|| Fault::new("nobody has begun a trace"))?;
         self.note_aside();
         let stretches = tracing.tape.stretches();
         let all = self.follow(&tracing.tape, &stretches, &numbers(&stretches), Some(&tracing.before))?;
@@ -211,7 +212,7 @@ impl<G: Game> Host<G> {
     /// The same for ticks that have passed already.
     fn trace_past(&mut self, wish: Past) -> Result<Trace> {
         self.note_aside();
-        let tape = self.history.as_ref().ok_or_else(|| {
+        let tape = self.history.get::<Tape<G>>().ok_or_else(|| {
             Fault::new("this game does not remember its last ticks")
                 .fix("a game that `agentengine run` or `play` has started does; `trace { STEPS }` works in any")
         })?;
@@ -291,7 +292,7 @@ fn numbers<G: Game>(stretches: &[Stretch<G>]) -> Vec<(usize, [u64; 2])> {
     stretches.iter().enumerate().filter_map(|(k, stretch)| Some((k, stretch.ticks()?))).collect()
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// Before a tick: what the interface has used goes along with the hands.
     pub(crate) fn note_aside(&mut self) {
         for notes in [&mut self.panel.menu.notes, &mut self.menu.notes] {

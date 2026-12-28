@@ -3,7 +3,7 @@ use super::dials::Dial;
 use super::panel::Hands;
 use super::rows::{self, Kind, Like, Limits, Row, join, numbers, same, short};
 use super::{Change, Source, Spot, Tune};
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Color, Rect2, Vec2};
@@ -148,7 +148,7 @@ pub struct DialRow {
     fault: String,
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     pub(super) fn dial_rows(&mut self) -> Vec<DialRow> {
         let mut found = Vec::new();
         for dial in self.tune.dials.all.clone() {
@@ -170,9 +170,9 @@ impl<G: Game> Host<G> {
 }
 
 /// Everything that a page shows.
-pub struct Look<'a, G: Game> {
+pub struct Look<'a> {
     pub tune: &'a Tune,
-    pub session: &'a Session<G>,
+    pub session: &'a Session<dyn AnyGame>,
     pub dials: &'a [DialRow],
     /// What the game has now for each change.
     pub live: &'a [Option<Value>],
@@ -192,7 +192,7 @@ fn pulse(since: f64) -> f32 {
     (1. - (since / FLASH).clamp(0., 1.)) as f32
 }
 
-impl<G: Game> Look<'_, G> {
+impl Look<'_> {
     pub fn page(&self, ui: &mut Ui, view: &mut View) {
         if view.flash == Some(NEW) {
             view.flash = Some(ui.time());

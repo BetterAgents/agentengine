@@ -590,7 +590,7 @@ mod tests {
             std::fs::write(folder.path().join(".x/saves/one.json"), r#"{"about": {"pages": 7}, "state": {}}"#)?;
             Ok([first, again, page()?])
         };
-        let (with, without) = (pages(Host::warm)?, pages(Host::without_card)?);
+        let (with, without) = (pages(|host| host.warm())?, pages(|host| host.without_card())?);
         assert_eq!(without, with);
         assert!(with[0] == with[1] && with[0].contains("image") && with[2].contains("one with 7"), "{with:?}");
         Ok(())

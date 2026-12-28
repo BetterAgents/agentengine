@@ -1,5 +1,6 @@
 //! One thing of the game alone on a plain ground: an effect over its life, a prefab, a model or a material. It stands in a small
 //! world of its own, so whoever looks at it changes nothing in the game.
+use crate::any::{AnyGame, Commands};
 use crate::game::{Game, Settings, Start, Step};
 use crate::host::Host;
 use crate::look::{Camera, Material, Mesh, Mood, Sky, Smoothing};
@@ -12,7 +13,6 @@ use agentengine_assets::Model;
 use agentengine_core::{Aabb, Basis, Color, Fault, Result, Tick, Vec2, Vec3, real};
 use agentengine_particles::{self as particles, Draw, Effect, Emitter, Source};
 use agentengine_reflect::{Reflect, closest};
-use agentengine_sim::Simulation;
 use agentengine_sprite::Camera2;
 use agentengine_world::{Transform, Transform2, World};
 
@@ -171,14 +171,16 @@ fn seconds(ticks: u64) -> String {
 }
 
 pub(crate) fn advance(session: &mut Session<Stand>, to: u64) {
+    let session: &mut Session<dyn AnyGame> = session;
+    let none = Commands::from_list(Vec::<()>::new());
     while session.tick.0 < to {
         session.tick = session.tick.next();
-        session.state.step(session.tick, &[]);
+        session.state.step_any(session.tick, &none);
         session.trail.keep(session.state.game.world(), session.tick);
     }
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// The effect as the game would show it.
     fn effect(&self, name: &str) -> Result<Effect> {
         let files = self.session.base().library.texts(crate::effects::FOLDER)?;

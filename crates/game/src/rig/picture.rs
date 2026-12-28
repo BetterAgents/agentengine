@@ -4,7 +4,7 @@ use super::follow::Physics;
 use super::follow::{advance, with_physics};
 use super::pose::smooth;
 use super::{Rig, RigKind, active};
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::library::Library;
 use crate::look::Camera;
 #[cfg(feature = "physics")]
@@ -33,7 +33,7 @@ pub struct Shown {
 
 /// `weight` goes from the tick before, 0, to the last one, 1. `motion` is what the mouse did and no tick has seen.
 /// `share` is how much of shaking, kicks and steps the player wants to see.
-pub fn shown<G: Game>(game: &G, library: &Library, weight: f64, motion: Vec2, share: f32) -> Option<Shown> {
+pub fn shown(game: &dyn AnyGame, library: &Library, weight: f64, motion: Vec2, share: f32) -> Option<Shown> {
     let world = game.world()?;
     active(world)?;
     with_physics(game, |physics| one(world, physics, library, weight, motion, share))

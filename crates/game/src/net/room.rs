@@ -5,6 +5,7 @@ use super::{
     motion::{self, OwnerMotion},
     present::Presentation,
 };
+use crate::any::Commands;
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
@@ -197,7 +198,7 @@ impl<G: Multiplayer> Authority<G> {
             }
             player.inbox.decide(game, peer, player.grant, &player.projection.names, &mut commands)?;
         }
-        host.step_from(Some(commands));
+        host.step_from(Some(Commands::from_list(commands)));
         self.tick = host.session.tick;
         if let Some(fault) = &host.session.broken {
             return Err(fault.clone());
@@ -377,7 +378,8 @@ impl<G: Multiplayer> Client<G> {
         }
         self.scenery.present(session, self.id)?;
         self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;
-        session.presented(session.tick);
+        let tick = session.tick;
+        session.presented(tick);
         Ok(())
     }
     /// Restart a live guest only if the host has decided a tick with no local sample.

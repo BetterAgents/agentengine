@@ -125,7 +125,7 @@ fn the_last_seconds_can_be_seen_again() {
     assert_eq!(host.film_last(100, &mut { at }).unwrap().0.frames, [(2404, 4), (2499, 99)]);
     let nobody = |_: &mut Host<Track>| Ok(Filming { around: Some("hera".into()), ..Filming::default() });
     assert!(host.film_last(9, &mut { nobody }).unwrap_err().fix.contains("`hero`"));
-    assert!(host.film.is_none() && host.film_last(9, &mut { whole }).is_ok());
+    assert!(!host.film.is_some() && host.film_last(9, &mut { whole }).is_ok());
     let (strip, _) = host.film_last(60 * 60, &mut { whole }).unwrap();
     assert!((1800..=2640).contains(&strip.ticks) && strip.note.starts_with("only the last"), "{}", strip.note);
 }
@@ -156,7 +156,7 @@ fn what_somebody_changes_is_seen_and_told() {
         host.session.edited();
         went.extend(play(&mut host, 1));
     }
-    let tape = host.history.as_ref().unwrap();
+    let tape = host.history.get::<Tape<Track>>().unwrap();
     assert!(tape.starts().count() <= 8 && tape.len() < 340, "{} {}", tape.starts().count(), tape.len());
     let (strip, _) = host.film_last(1000, &mut |_| Ok(Filming::default())).unwrap();
     assert!(strip.note.contains("too often to keep all of it"), "{}", strip.note);

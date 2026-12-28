@@ -1,4 +1,5 @@
 //! The scene files as an agent works with them: load, look, change, write back.
+use crate::any::AnyGame;
 use crate::base::shown;
 use crate::game::Game;
 use crate::host::{Host, known, named, whole};
@@ -28,13 +29,15 @@ impl<G: Game> Host<G> {
             _ => return None,
         })
     }
+}
 
+impl Host<dyn AnyGame> {
     fn scenes(&self) -> Value {
         let base = self.session.base();
         let loaded = self.session.world().map(loaded).unwrap_or_default();
         let loaded: Vec<String> = loaded.into_iter().map(|(name, _)| name).collect();
         json!({
-            "scenes": base.names::<G>(), "now": self.session.scene(), "loaded": loaded, "prefabs": base.scenes.prefabs().collect::<Vec<_>>(),
+            "scenes": base.names(), "now": self.session.scene(), "loaded": loaded, "prefabs": base.scenes.prefabs().collect::<Vec<_>>(),
         })
     }
 
@@ -61,18 +64,22 @@ impl<G: Game> Host<G> {
         };
         source.map(|source| source.to_string().into()).map_err(shown)
     }
+}
 
+impl<G: Game> Host<G> {
     /// The files, and whether there is what they name.
     fn check(&self, model: Option<&str>) -> Result<Value> {
         let base = self.session.base();
         if let Some(name) = model {
             return Ok(json!({"model": crate::review::one(base, name)?}));
         }
-        let (errors, mut warnings) = crate::absent::mistakes::<G>(base);
+        let (errors, mut warnings) = crate::absent::mistakes(base);
         warnings.extend(crate::review::warnings(base));
         Ok(json!({"errors": errors, "warnings": warnings}))
     }
+}
 
+impl Host<dyn AnyGame> {
     fn world_mut(&mut self) -> Result<&mut World> {
         self.session.state.game.world_mut().ok_or_else(|| {
             Fault::new("this game does not give its world away")

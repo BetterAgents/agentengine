@@ -1,5 +1,5 @@
 //! A part of a picture, large and sharp: around an entity, or a rectangle.
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::host::Host;
 use crate::inspect::outline;
 use crate::picture::{Composed, Part, Shot, only_drawn};
@@ -75,7 +75,7 @@ pub fn fitting(picture: &Composed, zoom: f64) -> f64 {
     }
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// The box of an entity and of all that hangs on it, in the pixels of a picture of `size` that was described just
     /// now. It can lie outside. `None` for one that shows nothing and has no place either.
     pub fn bounds(&self, picture: &Composed, who: Entity, size: [u32; 2]) -> Option<Bounds> {

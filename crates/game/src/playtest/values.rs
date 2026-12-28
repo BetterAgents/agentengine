@@ -1,6 +1,7 @@
 //! The same bots with other numbers: what changes when a value does.
 use super::explore::Shared;
 use super::skill::{Run, median};
+use crate::any::AnyGame;
 use crate::base::Base;
 use crate::game::{Game, Settings};
 use agentengine_core::{Fault, Reload, Result};
@@ -120,7 +121,7 @@ struct Named<'a> {
 }
 
 /// `key` is a value in a table (`harm`, `foe/harm`, `tune.toml:foe/harm`, `grades/hard.toml:harm`) or a path of the state.
-fn named<'a, G: Game>(base: &Base, all: &[&'a dyn Reload], key: &str, game: &G) -> Result<Named<'a>> {
+fn named<'a>(base: &Base, all: &[&'a dyn Reload], key: &str, game: &dyn AnyGame) -> Result<Named<'a>> {
     let mut tables = tables(&base.folder, all);
     tables.extend(files(base));
     let (file, path) = key.split_once(':').map_or((None, key), |(file, path)| (Some(file), path));
@@ -165,11 +166,11 @@ fn named<'a, G: Game>(base: &Base, all: &[&'a dyn Reload], key: &str, game: &G) 
 }
 
 /// Whether `--compare` names a value that is there, and all of the values fit, before anybody plays.
-pub fn can_compare<G: Game>(
+pub fn can_compare(
     base: &Base,
     all: &[&dyn Reload],
     (key, values): (&str, &[String]),
-    game: &G,
+    game: &dyn AnyGame,
 ) -> Result<()> {
     let named = named(base, all, key, game)?;
     let Some((table, own)) = &named.at else { return Ok(()) };

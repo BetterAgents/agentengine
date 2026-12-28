@@ -9,8 +9,8 @@ mod verb;
 
 pub use panel::Panel;
 
+use crate::any::AnyGame;
 use crate::base::shown;
-use crate::game::Game;
 use crate::session::Session;
 use agentengine_core::{Fault, Reload, Result};
 use agentengine_reflect::{Reader, Reflect, Shape, Shapes, TypeKind, Value, closest, json, same_name, write_value};
@@ -182,7 +182,7 @@ const ASSETS: &str = "assets/";
 
 impl Tune {
     /// All files with values, from the folder of the game.
-    pub fn files<G: Game>(&self, session: &Session<G>) -> Vec<String> {
+    pub fn files(&self, session: &Session<dyn AnyGame>) -> Vec<String> {
         let folder = &session.base().folder;
         let tables = session.settings.tables.iter().map(|table| table.path().to_owned());
         let mut all: Vec<String> =
@@ -193,7 +193,7 @@ impl Tune {
 
     /// `hero/health/most`, `hero.health.most`, `tune.toml/run`, a field of the state, or a prefab instead of an entity.
     /// The answer also says whether the prefab was meant.
-    pub fn find<G: Game>(&mut self, session: &Session<G>, path: &str) -> Result<(Spot, bool)> {
+    pub fn find(&mut self, session: &Session<dyn AnyGame>, path: &str) -> Result<(Spot, bool)> {
         let path = path.trim().trim_matches('/');
         if path.is_empty() {
             return Err(Fault::new("a path is missing").fix("such as `hero/health/most` or `tune.toml/run`"));
@@ -243,7 +243,7 @@ impl Tune {
     }
 
     /// With the names as they are written in the code: `third-person` is `third_person`.
-    fn exact<G: Game>(&mut self, session: &Session<G>, spot: &Spot) -> Result<Spot> {
+    fn exact(&mut self, session: &Session<dyn AnyGame>, spot: &Spot) -> Result<Spot> {
         let mut done = String::new();
         for step in spot.inside().split('/').filter(|step| !step.is_empty()) {
             let whole = self.value(session, &spot.with(&done)).unwrap_or_default();
@@ -265,7 +265,7 @@ impl Tune {
         }
         Ok(spot.with(&done))
     }
-    fn fields<G: Game>(&self, session: &Session<G>, spot: &Spot, at: &str) -> Vec<String> {
+    fn fields(&self, session: &Session<dyn AnyGame>, spot: &Spot, at: &str) -> Vec<String> {
         let Spot::File(file, _) = spot else { return Vec::new() };
         let rows = self.rows_of_file(session, file);
         fn keys(rows: &[Row], at: &str, found: &mut Vec<String>) {
@@ -285,7 +285,7 @@ impl Tune {
     }
 
     /// As it is now. For a file it is what the file says, with what the game has instead of what is left out.
-    pub fn value<G: Game>(&mut self, session: &Session<G>, spot: &Spot) -> Option<Value> {
+    pub fn value(&mut self, session: &Session<dyn AnyGame>, spot: &Spot) -> Option<Value> {
         match spot {
             Spot::Entity(name, inside) => {
                 let world = session.world()?;
@@ -322,7 +322,7 @@ impl Tune {
         }
     }
 
-    fn open<G: Game>(&mut self, session: &Session<G>, file: &str) -> Result<()> {
+    fn open(&mut self, session: &Session<dyn AnyGame>, file: &str) -> Result<()> {
         if self.drafts.contains_key(file) {
             return Ok(());
         }
@@ -337,7 +337,7 @@ impl Tune {
     }
 
     /// The fields of a component, with their comments.
-    pub fn rows_of<G: Game>(&self, session: &Session<G>, entity: &str, component: &str) -> Vec<Row> {
+    pub fn rows_of(&self, session: &Session<dyn AnyGame>, entity: &str, component: &str) -> Vec<Row> {
         let found = session.world().and_then(|world| Some((world, world.find(entity)?)));
         let Some((world, entity)) = found else { return Vec::new() };
         let Some(value) = world.component(entity, component).map(Reflect::to_value) else { return Vec::new() };
@@ -355,7 +355,7 @@ impl Tune {
     }
 
     /// The values of a file that was opened.
-    pub fn rows_of_file<G: Game>(&self, _: &Session<G>, file: &str) -> Vec<Row> {
+    pub fn rows_of_file(&self, _: &Session<dyn AnyGame>, file: &str) -> Vec<Row> {
         let Some(draft) = self.drafts.get(file) else { return Vec::new() };
         // The name of a file has a dot, and that of a component has none.
         let known = self.known(file, || {
@@ -377,7 +377,7 @@ impl Tune {
     }
 
     /// One value with its limits.
-    pub fn row<G: Game>(&mut self, session: &Session<G>, spot: &Spot) -> Option<Row> {
+    pub fn row(&mut self, session: &Session<dyn AnyGame>, spot: &Spot) -> Option<Row> {
         fn search(rows: Vec<Row>, path: &str) -> Option<Row> {
             rows.into_iter().find_map(|row| match row.kind {
                 // The kind of an enum has the same path as all of it.
@@ -411,7 +411,7 @@ impl Tune {
     }
 
     /// Change a value. All calls until [`settle`](Self::settle) that mean the same value are one step for undo.
-    pub fn set<G: Game>(&mut self, session: &mut Session<G>, spot: &Spot, value: &Value) -> Result<()> {
+    pub fn set(&mut self, session: &mut Session<dyn AnyGame>, spot: &Spot, value: &Value) -> Result<()> {
         let (spot, value) = self.whole(session, spot, value);
         self.allowed(session)?;
         self.compare(session, false)?;
@@ -438,7 +438,7 @@ impl Tune {
     }
 
     /// One number of a position or a colour is a change of all of it.
-    fn whole<G: Game>(&mut self, session: &Session<G>, spot: &Spot, value: &Value) -> (Spot, Value) {
+    fn whole(&mut self, session: &Session<dyn AnyGame>, spot: &Spot, value: &Value) -> (Spot, Value) {
         if let Some((above, last)) = spot.inside().rsplit_once('/')
             && let (Ok(i), Some(n)) = (last.parse::<usize>(), value.as_f64())
             && let Some(mut all) = self.value(session, &spot.with(above))
@@ -450,7 +450,7 @@ impl Tune {
         (spot.clone(), value.clone())
     }
 
-    fn allowed<G: Game>(&self, session: &Session<G>) -> Result<()> {
+    fn allowed(&self, session: &Session<dyn AnyGame>) -> Result<()> {
         if session.is_played() {
             return Err(Fault::new("a recording is played, and a change would lead it somewhere else")
                 .fix("wait for its end, or start the game without it"));
@@ -459,7 +459,7 @@ impl Tune {
     }
 
     /// Bring a value into the game and keep account of what is different from before.
-    fn put<G: Game>(&mut self, session: &mut Session<G>, spot: &Spot, value: &Value) -> Result<()> {
+    fn put(&mut self, session: &mut Session<dyn AnyGame>, spot: &Spot, value: &Value) -> Result<()> {
         let old = self.value(session, spot).ok_or_else(|| gone(spot))?;
         let known = self.changes.iter().position(|change| change.spot == *spot);
         let others: Vec<String> =
@@ -497,7 +497,7 @@ impl Tune {
         }
         Ok(())
     }
-    fn restore<G: Game>(&mut self, session: &mut Session<G>, change: &Change) {
+    fn restore(&mut self, session: &mut Session<dyn AnyGame>, change: &Change) {
         for (other, before) in &change.among {
             let _ = self.apply(session, &Spot::Entity(other.clone(), change.spot.inside().into()), before);
         }
@@ -510,7 +510,7 @@ impl Tune {
     }
 
     /// Only the game, without any account.
-    fn apply<G: Game>(&mut self, session: &mut Session<G>, spot: &Spot, value: &Value) -> Result<()> {
+    fn apply(&mut self, session: &mut Session<dyn AnyGame>, spot: &Spot, value: &Value) -> Result<()> {
         self.recorded.get_or_insert_with(|| format!("tune {spot} at tick {}", session.tick.0));
         match spot {
             Spot::Entity(name, inside) => {
@@ -562,7 +562,7 @@ impl Tune {
     }
 
     /// Let the game run with the changed texts of files below `assets`, a few times a second.
-    fn take_over<G: Game>(&mut self, session: &mut Session<G>, now: bool) {
+    fn take_over(&mut self, session: &mut Session<dyn AnyGame>, now: bool) {
         let library = session.base().library.clone();
         let mut texts = false;
         for (file, draft) in &mut self.drafts {
@@ -593,7 +593,7 @@ impl Tune {
         }
     }
 
-    fn source<G: Game>(&self, session: &Session<G>, spot: &Spot) -> Source {
+    fn source(&self, session: &Session<dyn AnyGame>, spot: &Spot) -> Source {
         let Spot::Entity(name, inside) = spot else {
             return match spot {
                 Spot::File(..) => Source::File,
@@ -611,7 +611,7 @@ impl Tune {
     }
 
     /// Say for whom a change counts: the number of one of its [`homes`](Change::homes). The game shows it at once.
-    pub fn choose<G: Game>(&mut self, session: &mut Session<G>, spot: &Spot, home: usize) -> Result<()> {
+    pub fn choose(&mut self, session: &mut Session<dyn AnyGame>, spot: &Spot, home: usize) -> Result<()> {
         self.compare(session, false)?;
         let Some(i) = self.changes.iter().position(|change| change.spot == *spot) else { return Err(gone(spot)) };
         if home >= self.changes[i].homes().len() {
@@ -624,7 +624,7 @@ impl Tune {
         self.spread(session, i)
     }
     /// All who get the value from the chosen place have it now too.
-    fn spread<G: Game>(&mut self, session: &mut Session<G>, i: usize) -> Result<()> {
+    fn spread(&mut self, session: &mut Session<dyn AnyGame>, i: usize) -> Result<()> {
         let change = self.changes[i].clone();
         for other in change.wide().map(|home| home.entities.clone()).unwrap_or_default() {
             let spot = Spot::Entity(other.clone(), change.spot.inside().into());
@@ -641,7 +641,7 @@ impl Tune {
     }
 
     /// Show how it was before all changes, or how it is with them.
-    pub fn compare<G: Game>(&mut self, session: &mut Session<G>, before: bool) -> Result<()> {
+    pub fn compare(&mut self, session: &mut Session<dyn AnyGame>, before: bool) -> Result<()> {
         if std::mem::replace(&mut self.before, before) == before {
             return Ok(());
         }
@@ -667,7 +667,7 @@ impl Tune {
         !self.undone.is_empty()
     }
     /// Take back the last step. Returns the path of its value.
-    pub fn undo<G: Game>(&mut self, session: &mut Session<G>) -> Result<Option<String>> {
+    pub fn undo(&mut self, session: &mut Session<dyn AnyGame>) -> Result<Option<String>> {
         self.settle();
         let Some(edit) = self.edits.pop() else { return Ok(None) };
         self.allowed(session)?;
@@ -677,7 +677,7 @@ impl Tune {
         self.undone.push(edit);
         Ok(Some(path))
     }
-    pub fn redo<G: Game>(&mut self, session: &mut Session<G>) -> Result<Option<String>> {
+    pub fn redo(&mut self, session: &mut Session<dyn AnyGame>) -> Result<Option<String>> {
         self.settle();
         let Some(edit) = self.undone.pop() else { return Ok(None) };
         self.allowed(session)?;
@@ -688,7 +688,7 @@ impl Tune {
         Ok(Some(path))
     }
     /// Bring one value back to what the file says. That is a step too.
-    pub fn revert<G: Game>(&mut self, session: &mut Session<G>, spot: &Spot) -> Result<()> {
+    pub fn revert(&mut self, session: &mut Session<dyn AnyGame>, spot: &Spot) -> Result<()> {
         let before = self.change(spot).map(|change| change.before.clone()).ok_or_else(|| {
             let all: Vec<String> = self.changes.iter().map(|change| change.spot.to_string()).collect();
             Fault::new(format!("`{spot}` was not changed"))
@@ -702,7 +702,7 @@ impl Tune {
 
     /// Write all changes to where they come from. `every` answers for all changes whether the place that several
     /// entities share is meant, or only the one that was changed.
-    pub fn save<G: Game>(&mut self, session: &mut Session<G>, every: Option<bool>) -> Result<Report> {
+    pub fn save(&mut self, session: &mut Session<dyn AnyGame>, every: Option<bool>) -> Result<Report> {
         self.settle();
         self.compare(session, false)?;
         if cfg!(feature = "packaged") {
@@ -818,14 +818,14 @@ impl Tune {
 
     /// Entities that are made later get the changes too, and a scene that begins anew. It counts ticks and no seconds, so
     /// that the same changes always lead to the same state.
-    pub fn stepped<G: Game>(&mut self, session: &mut Session<G>) {
+    pub fn stepped(&mut self, session: &mut Session<dyn AnyGame>) {
         if !self.changes.is_empty() && session.tick.0.is_multiple_of(12) && !session.is_played() && !self.before {
             self.go_on(session);
         }
     }
 
     /// A file that somebody else changes, and the note of what has changed. A window calls it with every picture.
-    pub fn tend<G: Game>(&mut self, session: &mut Session<G>) {
+    pub fn tend(&mut self, session: &mut Session<dyn AnyGame>) {
         if self.drafts.values().any(|draft| draft.waits) {
             self.take_over(session, draft_now(self.applied));
         }
@@ -843,7 +843,7 @@ impl Tune {
     }
 
     /// The game has loaded its scene again, or has made another wolf.
-    fn go_on<G: Game>(&mut self, session: &mut Session<G>) {
+    fn go_on(&mut self, session: &mut Session<dyn AnyGame>) {
         let spots: Vec<Spot> = self.changes.iter().map(|change| change.spot.clone()).collect();
         let entities = spots.iter().enumerate().filter(|(_, spot)| matches!(spot, Spot::Entity(..)));
         let living: Vec<(usize, Value)> =
@@ -869,7 +869,7 @@ impl Tune {
     }
 
     /// Somebody else has written a file. The changes go into its new text.
-    fn look_at_files<G: Game>(&mut self, session: &mut Session<G>) {
+    fn look_at_files(&mut self, session: &mut Session<dyn AnyGame>) {
         let folder = session.base().folder.clone();
         for (file, draft) in &mut self.drafts {
             let place = folder.join(file);
@@ -899,7 +899,7 @@ impl Tune {
     }
 
     /// Where the code says a value that no file has.
-    pub fn code<G: Game>(&self, session: &Session<G>, change: &Change) -> Option<code::Line> {
+    pub fn code(&self, session: &Session<dyn AnyGame>, change: &Change) -> Option<code::Line> {
         let folder = &session.base().folder;
         let steps: Vec<&str> = change.spot.inside().split('/').collect();
         let field = steps.iter().rev().find(|step| step.parse::<usize>().is_err())?;
@@ -910,7 +910,7 @@ impl Tune {
             }
             (Spot::State(_), _) => {
                 let mut shapes = Shapes::default();
-                kind_of(G::describe(&mut shapes), &shapes, &steps)?
+                kind_of((session.base().kind.shape)(&mut shapes), &shapes, &steps)?
             }
             _ => return None,
         };
@@ -918,7 +918,7 @@ impl Tune {
     }
 
     /// All changes as data, for an agent that wants to know what a person has done.
-    pub fn to_value<G: Game>(&self, session: &Session<G>) -> Value {
+    pub fn to_value(&self, session: &Session<dyn AnyGame>) -> Value {
         let saved = self.saved.iter().map(|one| {
             let mut out = json!({"path": one.path, "before": one.before, "now": one.now, "state": "saved",
                 "file": one.file, "line": one.line, "counts_for": one.reach});
@@ -962,11 +962,11 @@ impl Tune {
             }
             out
         });
-        json!({"game": G::NAME, "changes": saved.chain(open).collect::<Vec<_>>()})
+        json!({"game": session.base().kind.name, "changes": saved.chain(open).collect::<Vec<_>>()})
     }
 
     /// `.x/tune/changes.json`, which also tells it when the game is gone.
-    fn write_down<G: Game>(&mut self, session: &mut Session<G>) {
+    fn write_down(&mut self, session: &mut Session<dyn AnyGame>) {
         if cfg!(feature = "packaged")
             || !session.keeps
             || (self.changes.is_empty() && self.saved.is_empty() && self.written.is_none())
@@ -986,7 +986,7 @@ impl Tune {
     }
 
     /// What was not saved when the game ended the last time: paths and values.
-    pub fn left<G: Game>(&self, session: &Session<G>) -> Vec<(String, Value)> {
+    pub fn left(&self, session: &Session<dyn AnyGame>) -> Vec<(String, Value)> {
         if self.written.is_some() || !session.keeps {
             return Vec::new();
         }
@@ -1030,7 +1030,7 @@ fn replace(file: &std::path::Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The entity at the beginning of a path, the rest, and whether it stands for all of its prefab.
-fn entity_of<G: Game>(session: &Session<G>, world: &World, path: &str) -> Option<(String, String, bool)> {
+fn entity_of(session: &Session<dyn AnyGame>, world: &World, path: &str) -> Option<(String, String, bool)> {
     let (first, rest) = path.split_once('/').unwrap_or((path, ""));
     if world.find(first).is_some() {
         return Some((first.into(), rest.into(), false));
@@ -1159,7 +1159,7 @@ fn kind_of(shape: Shape, shapes: &Shapes, steps: &[&str]) -> Option<String> {
 }
 
 /// Read a changed text before the game does.
-fn check<G: Game>(session: &Session<G>, file: &str, table: Option<&'static dyn Reload>, text: &str) -> Result<()> {
+fn check(session: &Session<dyn AnyGame>, file: &str, table: Option<&'static dyn Reload>, text: &str) -> Result<()> {
     let faults = match file.strip_prefix(ASSETS).and_then(|file| file.split_once('/')) {
         _ if table.is_some() => return table.map_or(Ok(()), |table| table.reload(text)),
         Some((crate::effects::FOLDER, _)) => agentengine_particles::read(file, text).err(),

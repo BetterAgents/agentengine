@@ -474,7 +474,8 @@ fn running(page: &str) -> Host<Hall> {
     host.remember();
     host.session.state.game.page = page.into();
     host.session.edited();
-    host.describe_ui(host.size, false).unwrap();
+    let size = host.size;
+    host.describe_ui(size, false).unwrap();
     host
 }
 fn steps(host: &mut Host<Hall>, ticks: usize) {
@@ -485,7 +486,8 @@ fn window(host: &mut Host<Hall>, event: &Event) {
     if !host.menu.window(event) {
         host.session.controls.input(event);
     }
-    host.describe_ui(host.size, false).unwrap();
+    let size = host.size;
+    host.describe_ui(size, false).unwrap();
 }
 /// A key that is down for so many ticks. After a while the system types it again and again.
 fn type_key(host: &mut Host<Hall>, code: u32, text: &str, ticks: usize) {

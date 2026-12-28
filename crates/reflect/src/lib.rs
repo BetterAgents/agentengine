@@ -237,7 +237,7 @@ impl Given<String> for &str {
 }
 
 /// The state as bytes. Read it with [`load`], also after the types have changed.
-pub fn save(state: &impl Reflect) -> Vec<u8> {
+pub fn save(state: &(impl Reflect + ?Sized)) -> Vec<u8> {
     let mut out = Save(Vec::new());
     serde_json::to_writer(&mut out, &state.to_save()).expect("a JSON value can be written to memory");
     out.0

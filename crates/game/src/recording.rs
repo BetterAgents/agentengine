@@ -1,4 +1,5 @@
 //! What a recording of a game holds beside its commands, and how these are played again in the game of now.
+use crate::any::{AnyGame, one_game};
 use crate::base::Base;
 use crate::bot::Bot;
 use crate::brief;
@@ -87,7 +88,7 @@ pub(crate) enum Standing {
 
 impl Standing {
     /// `None` when the game says nothing of it.
-    pub fn of<G: Game>(game: &G) -> Option<Self> {
+    pub fn of(game: &dyn AnyGame) -> Option<Self> {
         let mut bot = Bot { acts: false, ..Bot::new(None, Random::new(1)) };
         // It is asked in every state here, also in those in which no bot has ever had to play. What was said before a
         // plan that fits none of them counts.
@@ -113,7 +114,7 @@ impl Standing {
 pub(crate) struct Course(Option<(Standing, Tick)>);
 
 impl Course {
-    pub fn look<G: Game>(&mut self, tick: Tick, game: &G) {
+    pub fn look(&mut self, tick: Tick, game: &dyn AnyGame) {
         let now = Standing::of(game);
         if now != self.0.map(|(standing, _)| standing) {
             self.0 = now.map(|standing| (standing, tick));
@@ -141,7 +142,7 @@ impl Course {
 
 /// Add how it began and ended, so that `again` can tell what is different. A game that is won here has to be won
 /// whenever this is played.
-pub(crate) fn complete<G: Game>(mut replay: Replay, begun: &Begun, end: &G) -> Replay {
+pub(crate) fn complete(mut replay: Replay, begun: &Begun, end: &dyn AnyGame) -> Replay {
     let mut more = match begun {
         Begun::Anew(scene) => json!({"scene": scene}),
         Begun::Later => json!({"later": true}),
@@ -224,8 +225,9 @@ pub(crate) fn again<G: Game>(old: &Replay, folder: &Path, out: &Path) -> Result<
         let mut state = match &begun {
             // From the files, because they are a part of what is accepted.
             Begun::Anew(scene) => {
-                let (game, _) = first::<G>(old.seed, scene.as_deref(), &base, &opened.kept)?;
-                State::new(game, base, opened.kept)
+                let (game, _) =
+                    first(old.seed, scene.as_deref(), &base, &opened.kept, |start| Ok(Box::new(G::new(start)?)))?;
+                State::new(one_game(game), base, opened.kept)
             }
             Begun::Later => State::<G>::restore_replay(old.seed, &old.start)?,
         };

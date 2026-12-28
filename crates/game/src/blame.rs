@@ -3,6 +3,7 @@
 //! Two runs go through the same ticks. Once they have parted, two copies from shortly before go there again, and every
 //! [`Step::system`](crate::Step::system) keeps the world that it finds. What lies outside of the world, such as a field
 //! of the game or the physics, can only be compared after the step.
+use crate::any::AnyGame;
 use crate::crash::guard;
 use crate::game::Game;
 use crate::order::called;
@@ -71,13 +72,13 @@ pub(crate) struct Sight {
 }
 
 impl Sight {
-    pub fn begin(&mut self, tick: Tick, commands: &[impl Reflect]) {
-        (self.tick, self.commands) = (tick, commands.iter().map(Reflect::to_value).collect());
+    pub fn begin(&mut self, tick: Tick, commands: Vec<Value>) {
+        (self.tick, self.commands) = (tick, commands);
     }
     pub fn system(&mut self, name: &'static str, at: &'static Location<'static>, world: &World) {
         self.found.push(Found { name, at, world: world.clone() });
     }
-    pub fn end(&mut self, game: &impl Game) {
+    pub fn end(&mut self, game: &dyn AnyGame) {
         self.end = Some((state_hash(game), game.world().map(|world| state_hash(world))));
     }
 }
@@ -113,7 +114,7 @@ fn folder(game: &dyn Reflect) -> String {
 }
 
 /// Two states that already differ before anybody has made a step.
-pub(crate) fn begun<G: Game>(one: &G, other: &G) -> Option<Blame> {
+pub(crate) fn begun(one: &dyn AnyGame, other: &dyn AnyGame) -> Option<Blame> {
     (state_hash(one) != state_hash(other)).then(|| Blame::new("before the next tick", STEP, &told(one, other)))
 }
 
@@ -132,7 +133,7 @@ pub(crate) fn apart<G: Game, T>(
     (state_hash(one) != state_hash(other)).then(|| find(&sights, one, other))
 }
 
-fn find<G: Game>([a, b]: &[Sight; 2], one: &G, other: &G) -> Blame {
+fn find([a, b]: &[Sight; 2], one: &dyn AnyGame, other: &dyn AnyGame) -> Blame {
     let at = format!("at tick {}", a.tick.0);
     if a.commands != b.commands {
         let [first, second] = [a, b].map(|sight| brief(&Value::Array(sight.commands.clone())));

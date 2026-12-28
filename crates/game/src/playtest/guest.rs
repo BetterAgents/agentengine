@@ -12,6 +12,7 @@ use super::runner::{Moment, Pulse, Runner, begin};
 use super::sense::Paths;
 use super::skill::{Play, SKILLS, Worth, skill};
 use super::{FOREVER, marks};
+use crate::any::AnyGame;
 use crate::base::Common;
 use crate::crash::guard;
 use crate::game::{Game, Mouse};
@@ -288,7 +289,7 @@ enum End {
 
 impl Turn {
     /// The hands are free again, and the keys move what the bot has moved.
-    fn let_go<G: Game>(&mut self, host: &mut Host<G>) {
+    fn let_go(&mut self, host: &mut Host<dyn AnyGame>) {
         // It knew these names when they went down.
         for name in std::mem::take(&mut self.hands).held {
             let _ = host.key(&name, false, None);
@@ -388,7 +389,7 @@ impl<G: Game> Host<G> {
     /// `bot`: with `ticks` it begins, and without them it goes on. After `ms` it says how far it is. `stop` lets go.
     pub(crate) fn bot_verb(&mut self, args: &Value) -> Result<Value> {
         known(args, "bot", &["ticks", "ms", "skill", "seed", "stop"])?;
-        let mut guest = self.guest.take();
+        let mut guest = self.guest.take::<Guest<G>>();
         let begins = !args["ticks"].is_null();
         if begins || args["stop"] == true {
             // Somebody went away in the middle.
@@ -405,7 +406,7 @@ impl<G: Game> Host<G> {
         let until = args["ms"].as_u64().map(|ms| Instant::now() + Duration::from_millis(ms).min(PART));
         let told = guest.play(self, until)?;
         let steps = guest.turn.as_ref().map_or(0, |turn| turn.done);
-        self.guest = Some(guest);
+        self.guest.put(guest);
         Ok(told.unwrap_or_else(|| json!({"steps": steps, "unfinished": true})))
     }
 

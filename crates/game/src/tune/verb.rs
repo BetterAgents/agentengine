@@ -1,7 +1,7 @@
 //! The verb `tune`: everything that the panel can do, for an agent and for tests.
 use super::rows::{Kind, Like, Row};
 use super::{Report, Source, Spot, join};
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::host::{Host, known};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Value, serde_json};
@@ -11,7 +11,7 @@ use std::fmt::Write;
 const ACTIONS: [&str; 11] =
     ["open", "close", "list", "set", "undo", "redo", "compare", "choose", "save", "changes", "forget"];
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// Files, entities and the list of changes are looked after. Whoever shows a window calls it with every picture.
     pub fn tend(&mut self) {
         self.tune.tend(&mut self.session);

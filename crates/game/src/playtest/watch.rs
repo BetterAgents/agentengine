@@ -179,7 +179,7 @@ pub fn watch<G: Game>(folder: &Path, options: &Options, wish: &Wish) -> Result<V
     let (common, first) = (base.common(), &kinds[0]);
     // What one bot knows, or several.
     let ground = || {
-        let base = Base::with::<G>(common.clone());
+        let base = Base::with(common.clone());
         let own = paths.read().map(|paths| paths.clone()).unwrap_or_default();
         let paths = Arc::new(RwLock::new(own));
         let runner = first.begin::<G>(base, options.seed, state.as_deref())?;
@@ -459,7 +459,7 @@ impl<G: Game> Job<'_, G> {
             );
         }
         if told.is_empty() && !won && !lost {
-            let names = self.shared.base().names::<G>();
+            let names = self.shared.base().names();
             let names = if names.is_empty() { String::new() } else { format!(" The scenes: {}.", names.join(", ")) };
             text.push(format!(
                 "Nothing has happened. Perhaps this is a title, and `Game::playtest` says nothing of how a game begins \

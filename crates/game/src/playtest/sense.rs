@@ -1,7 +1,7 @@
 //! What a bot sees of a state that it knows nothing about: small facts by their paths, such as `door/open` is true.
 use super::{HashMap, HashSet};
+use crate::any::AnyGame;
 use crate::base::Base;
-use crate::game::Game;
 use agentengine_reflect::{Kind, Reflect, Value, variant};
 use agentengine_world::{Transform, Transform2, World};
 use std::sync::{Arc, RwLock};
@@ -175,7 +175,7 @@ impl Eyes {
         self.path.truncate(length);
     }
 
-    pub fn facts<G: Game>(&mut self, game: &G) -> Facts {
+    pub fn facts(&mut self, game: &dyn AnyGame) -> Facts {
         let mut facts = Facts::default();
         self.path.clear();
         game.each_part(&mut |part| {

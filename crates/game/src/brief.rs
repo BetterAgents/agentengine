@@ -1,6 +1,7 @@
 //! What somebody who reads the state can do without: settings of the engine's components that have their default, and
 //! what the engine only remembers for itself. The components of a game are always whole, because nobody but the
 //! game knows what a zero in them means.
+use crate::any::AnyGame;
 use crate::game::Game;
 use agentengine_core::Result;
 use agentengine_reflect::{Kind, LeftOut, Reflect, Shape, Shapes, Value, find, json, outline};
@@ -59,7 +60,7 @@ fn keys(path: &str) -> Vec<&str> {
 pub type Brief = (Vec<(String, Value)>, LeftOut);
 
 /// Like `find`, or like `outline` with a depth. A path to a single field has all of its answer.
-pub fn brief<G: Game>(game: &G, path: &str, depth: Option<usize>) -> Result<Brief> {
+pub fn brief(game: &dyn AnyGame, path: &str, depth: Option<usize>) -> Result<Brief> {
     let mut parts = depth.map_or_else(|| find(game, path), |depth| outline(game, path, depth))?;
     let mut left = LeftOut::default();
     let Some((types, world)) = game.world().and_then(|world| Some((world.types(), place(game, world)?))) else {

@@ -1,7 +1,7 @@
 //! How far two things are apart, for whoever asks for `distance(player, door)` instead of a path.
+use crate::any::AnyGame;
 use crate::bot::position;
 use crate::brief::place;
-use crate::game::Game;
 use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::{Value, closest, find};
 use agentengine_world::{Entity, World};
@@ -15,7 +15,7 @@ struct Spot {
 
 /// What `find` gives, or the shortest way between two things. `None` if this is a path. With a star it is that to the
 /// nearest one, whose name is in the answer.
-pub fn between<G: Game>(game: &G, path: &str) -> Option<Result<Vec<(String, Value)>>> {
+pub fn between(game: &dyn AnyGame, path: &str) -> Option<Result<Vec<(String, Value)>>> {
     let two = match agentengine_remote::distance(path)? {
         Ok(two) => two,
         Err(cause) => return Some(Err(Fault::new(cause))),
@@ -23,7 +23,7 @@ pub fn between<G: Game>(game: &G, path: &str) -> Option<Result<Vec<(String, Valu
     Some(shortest(game, &two))
 }
 
-fn shortest<G: Game>(game: &G, [one, other]: &[String; 2]) -> Result<Vec<(String, Value)>> {
+fn shortest(game: &dyn AnyGame, [one, other]: &[String; 2]) -> Result<Vec<(String, Value)>> {
     let (from, to) = (spots(game, one)?, spots(game, other)?);
     let mut best: Option<(f64, &Spot, &Spot)> = None;
     for a in &from {
@@ -42,7 +42,7 @@ fn shortest<G: Game>(game: &G, [one, other]: &[String; 2]) -> Result<Vec<(String
 }
 
 /// Where something is: the name of an entity, a path to a place or to an entity, or `[x, y, z]`.
-fn spots<G: Game>(game: &G, text: &str) -> Result<Vec<Spot>> {
+fn spots(game: &dyn AnyGame, text: &str) -> Result<Vec<Spot>> {
     let wrong = |cause: String| Fault::new(cause).fix("name an entity, a path to a position, or write [x, y, z]");
     if text.starts_with('[') {
         let value = serde_json::from_str::<Value>(text).ok();
@@ -105,7 +105,7 @@ fn vector(value: &Value) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::{Start, Step};
+    use crate::game::{Game, Start, Step};
     use agentengine_reflect::Reflect;
     use agentengine_world::Transform;
 

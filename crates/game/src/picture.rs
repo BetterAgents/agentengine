@@ -1,10 +1,11 @@
 //! From a session to a picture. The first half needs no graphics card, the second is all of it.
+use crate::any::AnyGame;
 use crate::effects::{Effects, Spray};
 use crate::figures;
 use crate::focus;
 use crate::frame::{self, Frame, Marks, fonts};
 use crate::framing::{self, Framed};
-use crate::game::{Game, Mouse};
+use crate::game::Mouse;
 use crate::library::Library;
 use crate::look::{Camera, Light, Sky, Smoothing};
 use crate::menu::{Menu, append};
@@ -315,9 +316,9 @@ impl Composer {
     }
 
     /// `menus` are the interfaces over the picture, from below, with the size that they were described for.
-    pub fn compose<G: Game>(
+    pub fn compose(
         &mut self,
-        session: &Session<G>,
+        session: &Session<dyn AnyGame>,
         shot: &Shot,
         menus: &[(&Menu, [u32; 2])],
     ) -> Result<Composed> {
@@ -422,7 +423,7 @@ impl Composer {
             overlays: &shot.overlays,
             world,
             places: &session.places,
-            before: session.previous.as_ref().map(|game| game as &dyn std::any::Any),
+            before: session.previous.as_deref(),
             images: Vec::new(),
             flat: look.map(|look| plane::on_canvas(&look, scale)),
             split: 0,
@@ -806,7 +807,7 @@ impl Composer {
     }
 
     /// Through the camera of an entity, or at it with some of what is around.
-    fn near<G: Game>(&self, session: &Session<G>, world: &World, name: &str, aspect: f64, weight: f64) -> Result<Eye> {
+    fn near(&self, session: &Session<dyn AnyGame>, world: &World, name: &str, aspect: f64, weight: f64) -> Result<Eye> {
         let entity = entity(world, name)?;
         let place = session.places.global(world, entity, weight);
         if let Some(lens) = world.get::<Camera>(entity) {
@@ -831,10 +832,10 @@ impl Composer {
         bounds.grow(bounds.size.length() * 0.3)
     }
 
-    fn overlay<G: Game>(
+    fn overlay(
         &self,
         world: &World,
-        session: &Session<G>,
+        session: &Session<dyn AnyGame>,
         shot: &Shot,
         space: bool,
         drawn_by_hand: bool,
@@ -1679,6 +1680,7 @@ pub fn encode(image: &Pixels, to: impl std::io::Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::Game;
     use crate::host::Host;
     use crate::{Light, Material, Mesh, Mood, SkyAir, Start, Step};
     use agentengine_reflect::Reflect;

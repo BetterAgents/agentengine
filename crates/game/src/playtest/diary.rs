@@ -9,8 +9,8 @@ use super::report::{clock, number};
 use super::rules::Rules;
 use super::sense::{Code, Eyes, Facts, Id, Paths, get};
 use super::{HashMap, HashSet};
+use crate::any::AnyGame;
 use crate::bot::{Said, position};
-use crate::game::Game;
 use crate::host::Host;
 use agentengine_core::Vec3;
 use agentengine_reflect::{Reflect, Value, json};
@@ -247,7 +247,7 @@ const STILL: u32 = 480;
 const BRIEF: u32 = 3;
 
 impl Diary {
-    pub fn new<G: Game>(host: &Host<G>, paths: Arc<RwLock<Paths>>, who: Option<Who>) -> Self {
+    pub fn new(host: &Host<dyn AnyGame>, paths: Arc<RwLock<Paths>>, who: Option<Who>) -> Self {
         let eyes = Eyes::new(paths.clone(), host.session.base());
         Self {
             begins: 0,
@@ -283,7 +283,7 @@ impl Diary {
     }
 
     /// Look at the state after a tick, or at the first one.
-    pub fn look<G: Game>(&mut self, host: &Host<G>, rules: &Rules) -> &Said {
+    pub fn look(&mut self, host: &Host<dyn AnyGame>, rules: &Rules) -> &Said {
         let game = &host.session.state.game;
         let tick = self.looks.len() as u32;
         let place = self.who.as_ref().and_then(|who| who.place(game));
@@ -329,7 +329,7 @@ impl Diary {
     }
 
     /// Facts of the state that are not the same as before.
-    fn state<G: Game>(&mut self, game: &G, tick: u32) {
+    fn state(&mut self, game: &dyn AnyGame, tick: u32) {
         let now = self.eyes.facts(game);
         let paths = self.paths.clone();
         let Ok(paths) = paths.read() else { return };
@@ -368,7 +368,7 @@ impl Diary {
         self.facts = now;
     }
     /// A code in words. `None` for a number that was too large to be told exactly.
-    fn text<G: Game>(&mut self, game: &G, paths: &Paths, id: Id, code: Code) -> Option<String> {
+    fn text(&mut self, game: &dyn AnyGame, paths: &Paths, id: Id, code: Code) -> Option<String> {
         if let Some(name) = paths.variant(id, code) {
             return Some(name.into());
         }

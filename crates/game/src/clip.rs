@@ -5,6 +5,7 @@ use crate::film::Strip;
 use crate::game::Game;
 use crate::host::Host;
 use crate::picture::Shot;
+use crate::tape::Tape;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Value, json};
 use std::collections::VecDeque;
@@ -59,7 +60,9 @@ impl<G: Game> Host<G> {
         let mut out = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
         let rate = agentengine_core::Tick::RATE;
         writeln!(out, "{token} {} {} {rate}", size[0], size[1]).map_err(failed)?;
-        let Some(tape) = self.history.take() else { return Err(Fault::new("the game does not remember these ticks")) };
+        let Some(tape) = self.history.take::<Tape<G>>() else {
+            return Err(Fault::new("the game does not remember these ticks"));
+        };
         let ticks = (strip.ticks as usize).min(tape.len());
         let (mut frames, mut coming) = (0_u64, VecDeque::new());
         let mut send = |host: &mut Self, picture| {
@@ -87,7 +90,7 @@ impl<G: Game> Host<G> {
             }
             Ok(true)
         });
-        self.history = Some(tape);
+        self.history.put(tape);
         done?;
         coming.into_iter().try_for_each(|picture| send(self, picture))?;
         out.write_all(&[0]).map_err(failed)?;

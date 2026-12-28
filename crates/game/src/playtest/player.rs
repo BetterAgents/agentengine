@@ -2,6 +2,7 @@
 use super::moves::Move;
 use super::policy::Keys;
 use super::runner::{Moment, Runner};
+use crate::any::AnyGame;
 use crate::bot::position;
 use crate::controls::Heard;
 use crate::game::Game;
@@ -32,7 +33,7 @@ impl Who {
             found
         })
     }
-    pub fn place<G: Game>(&self, game: &G) -> Option<Vec3> {
+    pub fn place(&self, game: &dyn AnyGame) -> Option<Vec3> {
         match self {
             Self::Entity(..) => {
                 let world = game.world()?;
@@ -82,7 +83,7 @@ impl Votes {
 }
 
 /// Everything that has a place, or the numbers of a state without a world.
-fn places<G: Game>(game: &G) -> Vec<(Who, Vec3, f64)> {
+fn places(game: &dyn AnyGame) -> Vec<(Who, Vec3, f64)> {
     let Some(world) = game.world() else {
         let mut all = Vec::new();
         numbers(game, &mut String::new(), 0, &mut all);

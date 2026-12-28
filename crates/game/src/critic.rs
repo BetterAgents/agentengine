@@ -346,14 +346,14 @@ impl<G: Game> Host<G> {
         }
         known(args, "critic", &["start", "stop", "alone", "play", "parts", "sheet", "critique", "look"])?;
         if args["stop"] == true {
-            return Ok(json!({"playing": self.tape.take().is_none()}));
+            return Ok(json!({"playing": self.tape.take::<Tape<G>>().is_none()}));
         }
         // The critic plays without the card, but judges pictures.
         if args["alone"].is_null() && args["play"].is_null() {
             self.can_draw()?;
         }
         if args["start"] == true {
-            self.tape = Some(Box::new(Tape::new()));
+            self.tape.put(Box::new(Tape::<G>::new()));
             return Ok(json!({"playing": true}));
         }
         if !args["alone"].is_null() {
@@ -393,11 +393,11 @@ impl<G: Game> Host<G> {
 
     /// Judge what was played since the tape began.
     pub(crate) fn judge(&mut self, parts: &[Part]) -> Result<Critique> {
-        let tape = self.tape.take().ok_or_else(|| {
+        let tape = self.tape.take::<Tape<G>>().ok_or_else(|| {
             Fault::new("nobody has written down what was played").fix("begin with {\"start\": true} and `step`")
         })?;
         let Some(ticks) = tape.ticks() else {
-            self.tape = Some(tape);
+            self.tape.put(tape);
             return Err(Fault::new("no time has passed, so there is nothing to judge").fix("let the script `step`"));
         };
         let mut critique = Critique { ticks, size: self.size, ..Critique::default() };
@@ -413,11 +413,11 @@ impl<G: Game> Host<G> {
                 Part::Time => self.judge_times(&tape, &mut flaws),
             };
             if let Err(fault) = done {
-                self.tape = Some(tape);
+                self.tape.put(tape);
                 return Err(fault);
             }
         }
-        self.tape = Some(tape);
+        self.tape.put(tape);
         for flaw in &mut flaws.0 {
             if flaw.place.is_empty() {
                 flaw.place = sources.entity(&flaw.entity);

@@ -2,6 +2,7 @@
 //! once without it, until the two pictures differ.
 use super::path::distance;
 use super::record::View;
+use crate::any::AnyGame;
 use crate::controls::Controls;
 use crate::figures;
 use crate::game::Game;
@@ -103,7 +104,7 @@ fn parts(canvas: &Canvas) -> (Vec<Draw>, Vec<Vec2>, String) {
 }
 
 impl Looker {
-    fn look<G: Game>(&mut self, session: &mut Session<G>, size: [u32; 2]) -> Result<Look> {
+    fn look(&mut self, session: &mut Session<dyn AnyGame>, size: [u32; 2]) -> Result<Look> {
         let picture = self.composer.compose(session, &Shot { exact: true, ..Shot::new(size) }, &[])?;
         self.menu.frame(session, self.composer.fonts()?, size, true, false)?;
         let mut look = Look {

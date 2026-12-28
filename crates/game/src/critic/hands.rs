@@ -6,6 +6,7 @@ use super::sources::Sources;
 use super::tape::{Moment, Tape};
 use super::text::Texts;
 use super::{Facts, Flaw, Flaws, Topic};
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::Host;
 use crate::motion::record::{figures, walk};
@@ -136,6 +137,9 @@ impl<G: Game> Host<G> {
         self.menu = menu;
         done
     }
+}
+
+impl Host<dyn AnyGame> {
     pub(super) fn page(&mut self) -> Result<Page> {
         self.describe_ui(self.size, true)?;
         let widgets = self.menu.ui().map(|ui| ui.tree().0).unwrap_or_default();
@@ -159,7 +163,9 @@ impl<G: Game> Host<G> {
         let there = player.is_none() || own.is_some();
         Stand { states: states.unwrap_or_default(), rises, entities: world.len(), scenes, there, at }
     }
+}
 
+impl<G: Game> Host<G> {
     pub(super) fn judge_hands(
         &mut self,
         tape: &Tape<G>,
@@ -307,7 +313,10 @@ impl<G: Game> Host<G> {
         let turns = |name: &str| ["turn", "tilt"].contains(&name);
         if dead.iter().any(|(name, _)| turns(name)) {
             let mut copy = first.copy()?;
-            let faults = self.on_copy(&mut copy, |host| Ok(host.compose(&Shot::new(host.size))?.faults))?;
+            let faults = self.on_copy(&mut copy, |host| {
+                let shot = Shot::new(host.size);
+                Ok(host.compose(&shot)?.faults)
+            })?;
             if faults.iter().any(|fault| fault.cause.ends_with(BLIND)) {
                 dead.retain(|(name, _)| !turns(name));
             }
@@ -341,7 +350,9 @@ impl<G: Game> Host<G> {
         }
         Ok(live.into_iter().collect())
     }
+}
 
+impl Host<dyn AnyGame> {
     /// Hold a key for some ticks: the hash of the state, the page, how the player stands and what was heard so far.
     fn watch_answer(&mut self, key: Option<&str>, is_axis: bool) -> Result<Vec<Answer>> {
         let who = self.session.world().and_then(player);
@@ -387,7 +398,9 @@ impl<G: Game> Host<G> {
         heard.retain(|name| !["step", "land"].iter().any(|word| name.contains(word)));
         heard
     }
+}
 
+impl<G: Game> Host<G> {
     /// Whether escape opens something, and whether the world waits for it. `true` if there is a page to look at.
     fn judge_pause(&mut self, middle: &mut Session<G>, flaws: &mut Flaws) -> Result<bool> {
         let bindings = middle.controls.bindings();
@@ -406,7 +419,8 @@ impl<G: Game> Host<G> {
             figures(world).into_iter().map(|(_, walks)| (walks, world.global(walks).origin)).collect()
         };
         let (page, hash, goes) = self.on_copy(&mut copy, |host| {
-            host.describe_ui(host.size, false)?;
+            let size = host.size;
+            host.describe_ui(size, false)?;
             host.key(&key, true, Some(1))?;
             (0..6).for_each(|_| host.session.step());
             let (page, hash) = (host.page()?, host.session.hash());
@@ -547,7 +561,9 @@ impl<G: Game> Host<G> {
         }
         Ok(())
     }
+}
 
+impl Host<dyn AnyGame> {
     /// Let a page move in until it stands.
     fn settle(&mut self) -> Result<()> {
         let mut before = Vec::new();
@@ -583,7 +599,9 @@ impl<G: Game> Host<G> {
         }
         Ok(heard)
     }
+}
 
+impl<G: Game> Host<G> {
     /// Change a setting, end the game and begin it again.
     fn judge_setting(
         &mut self,
@@ -602,7 +620,8 @@ impl<G: Game> Host<G> {
             _ => return Ok(()),
         };
         let read = |host: &mut Self| -> Result<Value> {
-            host.describe_ui(host.size, true)?;
+            let size = host.size;
+            host.describe_ui(size, true)?;
             Ok(host.menu.ui()?.get(&widget.path)?.value)
         };
         let mut copy = start.copy()?;

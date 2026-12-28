@@ -9,6 +9,7 @@ use super::sources::Sources;
 use super::tape::{Moment, Tape};
 use super::text::Texts;
 use super::{Facts, Flaw, Flaws, Topic};
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::Host;
 use crate::picture::{BLIND, Pixels, Shot};
@@ -189,7 +190,7 @@ impl<G: Game> Host<G> {
             // Grain is new in each tick, and says nothing about whether something moves.
             let shot = Shot { grain: false, ..Shot::new(host.size) };
             let mut picture = host.compose(&shot)?;
-            Self::tell_faults(std::mem::take(&mut picture.faults), moment.tick, flaws);
+            tell_faults(std::mem::take(&mut picture.faults), moment.tick, flaws);
             let written = host.written(&picture)?;
             let menu = host.menu.canvas.commands.len();
             if let Some(world) = host.session.world() {
@@ -259,35 +260,11 @@ impl<G: Game> Host<G> {
             texts.seen.into_iter().filter(|text| text.chars().filter(|c| c.is_alphabetic()).count() > 2).collect();
         Ok(())
     }
+}
 
-    /// What cannot be read or found, each once.
-    fn tell_faults(faults: Vec<Fault>, tick: u64, flaws: &mut Flaws) {
-        for fault in faults {
-            let cause = fault.cause.replace('\n', " ");
-            if cause.ends_with(BLIND) {
-                flaws.add(Flaw::new(Topic::Camera, "no camera", 0.8, 0.95).at(tick, None).what(BLIND).fix(fault.fix));
-                continue;
-            }
-            // The game runs in spite of it, as with one of the log.
-            let (cause, weight) =
-                cause.strip_prefix("warning: ").map_or((cause.clone(), 0.7), |rest| (rest.into(), 0.41));
-            let known =
-                |old: &Flaw| old.about == Topic::Errors && (is_told(&old.what, &cause) || follows(&old.place, &cause));
-            if flaws.0.iter().any(known) {
-                continue;
-            }
-            let mut flaw = Flaw::new(Topic::Errors, "problem", weight, 0.95)
-                .of(named(&cause))
-                .at(tick, None)
-                .what(cause)
-                .fix(if fault.fix.is_empty() { "correct it".into() } else { fault.fix });
-            if !fault.file.is_empty() {
-                flaw.place = format!("{}:{}", fault.file, fault.line);
-            }
-            flaws.0.push(flaw);
-        }
-    }
+impl Host<dyn AnyGame> {}
 
+impl<G: Game> Host<G> {
     /// What the game tells by itself, and how it calls itself.
     fn judge_files(&mut self, sources: &Sources, flaws: &mut Flaws, facts: &mut Facts) {
         let library = &self.composer.library;
@@ -301,7 +278,7 @@ impl<G: Game> Host<G> {
         faults.extend(crate::sound::mistakes(library));
         faults.extend(crate::ground::mistakes(library));
         let mut told: BTreeSet<String> = faults.iter().map(|fault| fault.cause.clone()).collect();
-        Self::tell_faults(faults, 0, flaws);
+        tell_faults(faults, 0, flaws);
         for (tick, event) in self.session.log(Tick(0)) {
             let (Some(level @ ("error" | "warn")), Some(text)) = (event["level"].as_str(), event["text"].as_str())
             else {
@@ -368,5 +345,32 @@ impl<G: Game> Host<G> {
             );
         }
         facts.title = title;
+    }
+}
+
+/// What cannot be read or found, each once.
+fn tell_faults(faults: Vec<Fault>, tick: u64, flaws: &mut Flaws) {
+    for fault in faults {
+        let cause = fault.cause.replace('\n', " ");
+        if cause.ends_with(BLIND) {
+            flaws.add(Flaw::new(Topic::Camera, "no camera", 0.8, 0.95).at(tick, None).what(BLIND).fix(fault.fix));
+            continue;
+        }
+        // The game runs in spite of it, as with one of the log.
+        let (cause, weight) = cause.strip_prefix("warning: ").map_or((cause.clone(), 0.7), |rest| (rest.into(), 0.41));
+        let known =
+            |old: &Flaw| old.about == Topic::Errors && (is_told(&old.what, &cause) || follows(&old.place, &cause));
+        if flaws.0.iter().any(known) {
+            continue;
+        }
+        let mut flaw = Flaw::new(Topic::Errors, "problem", weight, 0.95)
+            .of(named(&cause))
+            .at(tick, None)
+            .what(cause)
+            .fix(if fault.fix.is_empty() { "correct it".into() } else { fault.fix });
+        if !fault.file.is_empty() {
+            flaw.place = format!("{}:{}", fault.file, fault.line);
+        }
+        flaws.0.push(flaw);
     }
 }

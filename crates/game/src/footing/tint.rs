@@ -1,7 +1,7 @@
 //! A short-range contact map for mesh banks. Rasterize still geometry in the bank's
 //! XZ rectangle. No render device, material evaluation, animation or direct light.
 use super::selection;
-use crate::Game;
+use crate::any::AnyGame;
 use crate::geometry::{self, Walls};
 use crate::host::{Host, known};
 use crate::picture::Pixels;
@@ -270,7 +270,7 @@ fn blur(width: usize, field: &mut [f32], temp: &mut [f32], weights: &[f32]) {
     axis(temp, field, width, field.len() / width);
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     pub(crate) fn bank_tint(&self, args: &Value) -> Result<Value> {
         known(args, "bank_tint", &["center", "size", "pixels", "pieces", "ground", "reach", "stain", "name"])?;
         let name = if args["name"].is_null() { Some("bank") } else { args["name"].as_str() };

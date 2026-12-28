@@ -380,7 +380,7 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
         if !tables.is_empty() {
             let _ = writeln!(out, "\n# Tables with numbers and texts\n\n{}", tables.join(", "));
         }
-        let scenes = base.names::<G>();
+        let scenes = base.names();
         if !scenes.is_empty() {
             let _ = writeln!(out, "\n# Scenes\n\n{}", scenes.join(", "));
         }

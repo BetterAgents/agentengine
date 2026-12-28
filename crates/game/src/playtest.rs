@@ -287,7 +287,7 @@ pub fn playtest<G: Game>(folder: &Path, options: &Options) -> Result<Value> {
     let share = |part: f64| began + Duration::from_secs_f64(options.seconds * part);
     let jobs = options.bots();
     let Ground { settings, base, rules, paths, first } = ground::<G>(folder, options)?;
-    let names = base.names::<G>();
+    let names = base.names();
     if let Some((key, all)) = &options.compare {
         values::can_compare(&base, &settings.tables, (key, all), first.game())?;
     }
@@ -320,7 +320,7 @@ pub fn playtest<G: Game>(folder: &Path, options: &Options) -> Result<Value> {
     let mut report = Report::new::<G>(folder, options, &base, scenes);
     for (name, fault) in refused {
         // A scene file that others include is none that a game starts with.
-        if base.own_names::<G>().contains(&name) || fault.cause.contains("panicked") {
+        if base.own_names().contains(&name) || fault.cause.contains("panicked") {
             let mut finding =
                 Finding::new("crash", true, format!("the scene `{name}` does not start: {}", fault.cause));
             finding.more.extend((!fault.file.is_empty()).then(|| format!("at {}:{}", fault.file, fault.line)));

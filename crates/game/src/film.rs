@@ -2,6 +2,7 @@
 //!
 //! While the ticks pass, each is kept as a copy of the game with a small picture of its scene. In the end the small ones
 //! say where something moves and which moments differ most, and only those are drawn, large and only that part.
+use crate::any::AnyGame;
 use crate::closeup::{Bounds, fitting, grown, join, part, sides};
 use crate::frame::fonts;
 use crate::game::Game;
@@ -193,7 +194,7 @@ type Who = (Entity, Bounds);
 
 /// The small picture of now. `bare` is without all that is drawn over the scene: a clock or a health bar tells nothing
 /// about where something happens. Neither does grain.
-fn look<G: Game>(host: &mut Host<G>, wish: &Filming, zoom: f64, bare: bool) -> Result<(Small, View, Option<Who>)> {
+fn look(host: &mut Host<dyn AnyGame>, wish: &Filming, zoom: f64, bare: bool) -> Result<(Small, View, Option<Who>)> {
     let size = host.size;
     let part = Part { corner: [0; 2], size: size.map(|side| (f64::from(side) * zoom).round().max(1.) as u32), zoom };
     let shot = Shot { sight: wish.sight.clone(), bare, grain: false, part: Some(part), ..Shot::new(size) };
@@ -214,7 +215,7 @@ fn look<G: Game>(host: &mut Host<G>, wish: &Filming, zoom: f64, bare: bool) -> R
 }
 
 /// Where the game has written something: left, top, width and height.
-fn written<G: Game>(host: &mut Host<G>, picture: &Composed) -> Vec<[usize; 4]> {
+fn written(host: &mut Host<dyn AnyGame>, picture: &Composed) -> Vec<[usize; 4]> {
     let all = texts(&mut host.composer, picture);
     let number = |v: &Value| v.as_u64().unwrap_or(0) as usize;
     let list = all.as_array().into_iter().flatten().map(|text| &text["rect"]);
@@ -426,8 +427,9 @@ fn is_control(role: Role) -> bool {
 }
 
 /// What can be pressed, and where the focus is. It changes when a page opens or somebody goes through one.
-fn page<G: Game>(host: &mut Host<G>) -> Result<Vec<String>> {
-    host.describe_ui(host.size, true)?;
+fn page(host: &mut Host<dyn AnyGame>) -> Result<Vec<String>> {
+    let size = host.size;
+    host.describe_ui(size, true)?;
     let tree = host.menu.shown().map(Ui::tree).unwrap_or_default();
     let used = tree.0.iter().filter(|one| is_control(one.role) && !one.is(State::Hidden));
     Ok(used.map(|one| format!("{} {}", one.path, one.is(State::Focused))).collect())
@@ -494,21 +496,21 @@ impl<G: Game> Host<G> {
         if film.wants(self.session.tick.0) {
             film.keep(self)?;
         }
-        self.film = Some(Box::new(film));
+        self.film.put(Box::new(film));
         Ok(())
     }
 
     /// After a tick that was no [`step`](Self::step), such as one of a bot that goes back in time.
     pub fn film_now(&mut self) {
-        if let Some(mut film) = self.film.take() {
+        if let Some(mut film) = self.film.take::<Film<G>>() {
             film.after(self);
-            self.film = Some(film);
+            self.film.put(film);
         }
     }
 
     /// The strip of what has happened since [`film`](Self::film).
     pub fn filmed(&mut self) -> Result<Strip> {
-        let mut film = self.film.take().ok_or_else(|| Fault::new("nobody has begun to film"))?;
+        let mut film = self.film.take::<Film<G>>().ok_or_else(|| Fault::new("nobody has begun to film"))?;
         if let Some(fault) = film.fault.take().filter(|_| film.moments.len() < 2) {
             return Err(fault);
         }
@@ -601,7 +603,9 @@ impl<G: Game> Host<G> {
         std::mem::swap(&mut moment.session, &mut self.session);
         seen
     }
+}
 
+impl Host<dyn AnyGame> {
     /// What somebody has asked for. `+4` counts from the present tick.
     pub(crate) fn filming(&self, args: &Value) -> Result<Filming> {
         let whole = |value: &Value| value.as_u64().filter(|number| *number > 0);
@@ -646,7 +650,9 @@ impl<G: Game> Host<G> {
             says: Vec::new(),
         })
     }
+}
 
+impl<G: Game> Host<G> {
     /// `film`: begin, or end that and write the strip. With `last` it is about the ticks that have passed already.
     pub(crate) fn film_verb(&mut self, args: &Value) -> Result<Value> {
         const NAMES: [&str; 13] = [
@@ -658,17 +664,17 @@ impl<G: Game> Host<G> {
             self.can_draw()?;
             let wish = self.filming(args)?;
             self.film(wish)?;
-            if self.history.is_none() && args["clip"] == true {
+            if !self.history.is_some() && args["clip"] == true {
                 self.remember();
             }
             return Ok(json!({"filming": true}));
         }
         if args["stop"] == true {
-            self.film = None;
+            self.film.clear();
             return Ok(json!({"filming": false}));
         }
         let Some(file) = args["file"].as_str() else {
-            let ticks = self.film.as_ref().map(|film| film.ticks);
+            let ticks = self.film.get::<Film<G>>().map(|film| film.ticks);
             return Ok(json!({"filming": ticks.is_some(), "ticks": ticks}));
         };
         self.can_draw()?;

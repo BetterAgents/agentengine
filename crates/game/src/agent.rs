@@ -124,14 +124,14 @@ impl<G: Game> SimSide for Host<G> {
         self.session.times()
     }
     fn scenarios(&self) -> Vec<String> {
-        let mut all = self.session.base().names::<G>();
+        let mut all = self.session.base().names();
         if !all.iter().any(|name| name == START) {
             all.insert(0, START.into());
         }
         all
     }
     fn scenario(&mut self, name: &str) -> Result<()> {
-        let own = self.session.base().names::<G>();
+        let own = self.session.base().names();
         if name == START && !own.iter().any(|own| own == name) {
             return self.session.restart(None);
         }

@@ -435,12 +435,14 @@ fn mouse_and_keys_go_to_whom_they_are_meant_for() {
     };
     let press = |host: &mut Host<Zoo>, at: Vec2| {
         let used = [true, false].map(|down| host.panel_window(&Input::Button { button: 0, down, at, double: false }));
-        host.describe_panel(host.size, true).unwrap();
+        let size = host.size;
+        host.describe_panel(size, true).unwrap();
         used[0]
     };
     let wide = host.size[0] as f32;
     assert!(!key(&mut host, "w") && !press(&mut host, Vec2::new(wide - 60., 40.)) && key(&mut host, "f1"));
-    host.describe_panel(host.size, true).unwrap();
+    let size = host.size;
+    host.describe_panel(size, true).unwrap();
     // The picture and the keys are for the game, and what is on the panel is not.
     assert!(
         !key(&mut host, "w") && !press(&mut host, Vec2::new(60., 200.)) && press(&mut host, Vec2::new(wide - 60., 80.))
@@ -450,14 +452,17 @@ fn mouse_and_keys_go_to_whom_they_are_meant_for() {
     act(&mut host, "tune/values/find/search", json!("focus"));
     assert!(host.panel.is_used() && key(&mut host, "w") && host.panel_window(&Input::Text("w".into())));
     assert!(key(&mut host, "enter"));
-    host.describe_panel(host.size, true).unwrap();
+    let size = host.size;
+    host.describe_panel(size, true).unwrap();
     assert!(!key(&mut host, "w") && host.panel.menu.caret().is_none());
     // With F2 everything is for the panel, and Escape gives it back.
     assert!(key(&mut host, "f2") && key(&mut host, "down") && key(&mut host, "w"));
     assert!(host.panel_window(&Input::PadButton { button: 0, down: true }));
-    host.describe_panel(host.size, true).unwrap();
+    let size = host.size;
+    host.describe_panel(size, true).unwrap();
     assert!(key(&mut host, "escape"));
-    (0..2).for_each(|_| host.describe_panel(host.size, true).unwrap());
+    let size = host.size;
+    (0..2).for_each(|_| host.describe_panel(size, true).unwrap());
     assert!(!key(&mut host, "w") && host.panel.open);
     // Both sticks of a gamepad open and close it.
     for open in [false, true] {

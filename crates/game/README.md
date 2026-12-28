@@ -49,7 +49,6 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 ## Scenes and [maps](Maps.md)
 
 `describe` has all components, `describe assets` all built-in files, `describe Step` what code calls, `describe keys`.
-
 - `mesh`, `material`, `light`, `sky`, `camera`, flat `shape2`, `sprite`, `text2`, `tilemap`, `light2`, `camera2`. A
   model keeps its own materials. `material = "oak"` is `assets/materials/oak.toml`. More than 8 lamps: `sky.lamps`.
 - [Surfaces](Surfaces.md): skies, colors, materials, `sway`, `water`. `describe land`: `terrain`, `grass`, `decal`.
@@ -82,6 +81,7 @@ All verbs of `agentengine-remote`, `ui` and `act`, `inspect` (what is seen and h
 
 ## Invariants
 
+- `impl<G: Game>` is compiled again for each game. What can do without `G` takes a [`dyn AnyGame`](src/any.rs).
 - The state changes only in `step`, by commands. `controls`, `ui` and `draw` borrow it, so a recording holds all. A
   `press` of an agent goes the way of a key. A panic leaves a recording and the state before it in `.x/crash`.
 - A picture depends on the state, and on the settings of the player, who is new without a window. So equal ticks give
