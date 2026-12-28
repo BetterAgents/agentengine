@@ -398,7 +398,14 @@ impl Composer {
         // Game::draw may have supplied another sky. The geometry and lights must use
         // the very same settings as the sky that appears in the picture.
         if let Some(world) = scene {
-            self.stage.sync((world, &sky), &session.places, shot.weight, &shown, &self.library, shot.exact);
+            self.stage.sync_map(
+                (world, &sky, game.map()),
+                &session.places,
+                shot.weight,
+                &shown,
+                &self.library,
+                shot.exact,
+            );
         }
         if shot.bare && (scene.is_some() || look.is_some()) {
             canvas.clear();
@@ -621,7 +628,14 @@ impl Composer {
             // Only now is it known who stands alone. It changes when a page opens or closes.
             if self.stage.alone != figures {
                 self.stage.alone.clone_from(&figures);
-                self.stage.sync((world, &sky), &session.places, shot.weight, &shown, &self.library, shot.exact);
+                self.stage.sync_map(
+                    (world, &sky, game.map()),
+                    &session.places,
+                    shot.weight,
+                    &shown,
+                    &self.library,
+                    shot.exact,
+                );
                 self.stage.faults.clear();
                 if let Some(eye) = &eye {
                     self.stage.look(eye, size);

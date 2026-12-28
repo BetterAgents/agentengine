@@ -226,3 +226,31 @@ fn views_and_textures() -> Result<()> {
     assert!(view.check().is_err());
     Ok(())
 }
+
+#[test]
+fn ordering_a_cell_preserves_other_handles_and_removal_drops_ownership() -> Result<()> {
+    let mut scene = Scene::new();
+    let a = scene.add(Node::default());
+    let b = scene.add(Node::default());
+    let c = scene.add(Node::default());
+    let part = scene.child(a, Node::default())?;
+    let room = DrawCell { name: "hall".into(), door: true };
+    scene.set_cell(part, Some(room.clone()));
+    scene.first(&[c, a])?;
+    assert_eq!(scene.roots(), &[c, a, b]);
+    assert!(scene.first(&[a, b, a]).is_err());
+    assert!(scene.first(&[part]).is_err());
+    assert_eq!(scene.roots(), &[c, a, b]);
+    assert_eq!(scene.cell(part), Some(&room));
+    assert_eq!(scene.cell(a), None);
+    assert!(scene.remove(a));
+    assert!(!scene.has_cells());
+    scene.set_cell(part, Some(room.clone()));
+    assert!(!scene.has_cells());
+    let fresh = scene.add(Node::default());
+    assert_eq!(scene.cell(fresh), None);
+    scene.set_cell(fresh, Some(room));
+    scene.clear();
+    assert!(!scene.has_cells());
+    Ok(())
+}

@@ -89,6 +89,7 @@ const OMIT_REFLECTION: u32 = 1 << 31;
 /// What entities have to share to be drawn at once.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
+    cell: Option<render::DrawCell>,
     form: Form,
     skin: Skin,
     shadow: bool,
@@ -218,6 +219,7 @@ struct Veil {
 type Faded = ((usize, usize), (Arc<surface::Fading>, Left, render::Mesh, usize, Transform3D));
 
 struct Seen {
+    cell: Option<render::DrawCell>,
     entity: Entity,
     contact: Option<u64>,
     mesh: Mesh,
@@ -326,6 +328,7 @@ struct Own {
 
 pub struct Stage {
     pub scene: Scene,
+    cell: Option<render::DrawCell>,
     pub items: Vec<Item>,
     meshes: HashMap<Form, render::Mesh>,
     weather: crate::materials::Weather,
@@ -384,6 +387,7 @@ impl Default for Stage {
     fn default() -> Self {
         Self {
             scene: Scene::new(),
+            cell: None,
             items: Vec::new(),
             meshes: HashMap::new(),
             weather: crate::materials::Weather::default(),
@@ -449,6 +453,18 @@ impl Stage {
         library: &Library,
         exact: bool,
     ) {
+        self.sync_map((world, sky, None), places, weight, figures, library, exact);
+    }
+
+    pub(crate) fn sync_map(
+        &mut self,
+        (world, sky, map): (&World, &crate::Sky, Option<&agentengine_scene::Map>),
+        places: &Places,
+        weight: f64,
+        figures: &[(Entity, Shown)],
+        library: &Library,
+        exact: bool,
+    ) {
         if self.library != library.version() {
             self.forget();
             self.library = library.version();
@@ -462,6 +478,9 @@ impl Stage {
         ];
         // The versions of another world could be the same.
         let compare = exact || self.versions != versions;
+        if map.is_some() && compare {
+            self.departed(world);
+        }
         self.versions = versions;
         self.items.clear();
         for group in &mut self.groups {
@@ -484,6 +503,7 @@ impl Stage {
         let climate = self.weather.climate(world, places, weight, sky.weathering == Some(true));
         let water = self.waters.resolve(world, places, weight, library, sky.water_contact == Some(true));
         let mut faded = Vec::new();
+        let mut labels = BTreeMap::new();
         for (entity, mesh) in world.all::<Mesh>() {
             if hides && hidden(world, entity) {
                 continue;
@@ -513,8 +533,12 @@ impl Stage {
             let bank =
                 || if has_land { world.get::<TerrainLook>(entity).filter(|look| look.bank.is_some()) } else { None };
             let contact = water.filter(|_| !scenery::is_mover(world, entity) && !world.has::<Sway>(entity));
+            self.cell = map
+                .and_then(|map| map.owner(entity))
+                .map(|cell| labels.entry(cell).or_insert_with(|| scenery::cell(cell)).clone());
             let known = self.seen[index].as_mut().is_some_and(|seen| {
                 seen.entity == entity
+                    && seen.cell == self.cell
                     && seen.weathering == climate.automatic
                     && climate.unchanged(seen.weather.as_deref_mut(), entity, seen.item.place.origin, place.origin)
                     && seen.contact == contact
@@ -550,6 +574,7 @@ impl Stage {
                 let (unseen, fades, apart) = (self.is_unseen, self.is_fading, self.apart);
                 let item = Item::new(entity, place, bounds, matches!(mesh, Mesh::Plane { .. }));
                 self.seen[index] = Some(Seen {
+                    cell: self.cell.clone(),
                     entity,
                     contact,
                     mesh,
@@ -606,7 +631,7 @@ impl Stage {
                 known.insert(color);
             }
         }
-        self.commit(exact, library, world, selective, channels);
+        self.commit(exact, library, (world, map), selective, channels);
         let mut changed = None;
         if probed {
             changed = self.still.commit(&mut self.scene).or(self.still.moved(world, places, weight));
@@ -614,8 +639,19 @@ impl Stage {
             self.still.clear(&mut self.scene);
         }
         self.veil(faded, exact, library);
-        let now =
-            scenery::Now { world, sky, water: None, places, weight, library, hides, has_land, selective, channels };
+        let now = scenery::Now {
+            world,
+            map,
+            sky,
+            water: None,
+            places,
+            weight,
+            library,
+            hides,
+            has_land,
+            selective,
+            channels,
+        };
         self.waters.sync(&now, &mut self.scene, &mut self.items);
         self.trails.sync(world, places, weight, self.unseen, &mut self.scene);
         let lamp = self.shine(world, places, weight, hides, probed);
@@ -948,13 +984,62 @@ impl Stage {
         *self = Self { faults, ..Self::default() };
     }
 
-    fn commit(&mut self, exact: bool, library: &Library, world: &World, selective: bool, channels: bool) {
+    /// A file may be out of range for hours. Drop the copies and materials of its unused groups.
+    fn departed(&mut self, world: &World) {
+        for own in &mut self.seen {
+            if let Some(seen) = own
+                && world.get::<Mesh>(seen.entity).is_none()
+            {
+                for part in &*seen.parts {
+                    self.groups[part.group].users -= 1;
+                }
+                *own = None;
+            }
+        }
+        if !self.groups.iter().any(|g| g.users == 0) {
+            return;
+        }
+        let mut kept = 0;
+        let mut next = Vec::with_capacity(self.groups.len());
+        self.groups.retain(|g| {
+            next.push(kept);
+            if g.users == 0 {
+                if let Some(id) = g.node {
+                    self.scene.remove(id);
+                }
+                false
+            } else {
+                kept += 1;
+                true
+            }
+        });
+        for seen in self.seen.iter_mut().flatten() {
+            for part in Arc::make_mut(&mut seen.parts) {
+                part.group = next[part.group];
+            }
+        }
+        self.spare.clear();
+        self.keys.clear();
+        self.keys.extend(self.groups.iter().enumerate().map(|(i, g)| (g.key.clone(), i)));
+    }
+
+    fn commit(
+        &mut self,
+        exact: bool,
+        library: &Library,
+        (world, map): (&World, Option<&agentengine_scene::Map>),
+        selective: bool,
+        channels: bool,
+    ) {
+        let mut front = Vec::new();
         if exact {
             let mut order: Vec<usize> = (0..self.groups.len()).filter(|i| !self.groups[*i].next.is_empty()).collect();
             order.sort_by_key(|i| self.groups[*i].first);
             let groups = order.iter().map(|i| self.groups[*i].node);
             let wanted: Vec<Option<NodeId>> = groups.chain(self.figures.values().map(|one| one.node)).collect();
-            if !wanted.iter().copied().eq(self.scene.roots().iter().take(wanted.len()).map(|node| Some(*node))) {
+            if map.is_none()
+                && !wanted.iter().copied().eq(self.scene.roots().iter().take(wanted.len()).map(|node| Some(*node)))
+            {
                 // Rebuild the exact order in the same view. Replacing the whole scene
                 // would allocate a new set of render targets, even for one footprint.
                 self.scene.clear();
@@ -971,6 +1056,9 @@ impl Stage {
             }
             for i in order {
                 self.groups[i].commit(&mut self.scene);
+                if map.is_some() {
+                    front.extend(self.groups[i].node);
+                }
             }
         }
         for group in &mut self.groups {
@@ -990,6 +1078,12 @@ impl Stage {
                 self.scene.add(Node { shadow, material_override, surface_overrides, ..Node::from(one.mesh.clone()) })
             });
             one.node = Some(node);
+            if let Some(map) = map {
+                self.scene.set_cell(node, map.owner(entity).map(scenery::cell));
+                if exact {
+                    front.push(node);
+                }
+            }
             self.scene.set_reflected(node, !selective || !marked::<NoReflection>(world, entity));
             self.scene.set_lamp_mask(node, lamp_mask(world, entity, channels));
             if self.scene[node].transform != one.place {
@@ -1002,6 +1096,11 @@ impl Stage {
             if self.scene[node].visible == hides {
                 self.scene[node].visible = !hides;
             }
+        }
+        if !front.is_empty()
+            && let Err(fault) = self.scene.first(&front)
+        {
+            self.faults.push(fault);
         }
     }
 
@@ -1480,7 +1579,16 @@ impl Stage {
         let (shadow, unseen) = (shadow && !glass, self.is_unseen);
         let heavy = self.meshes.get(&form).is_some_and(|mesh| has_levels(&form, mesh) && triangles(mesh) >= HEAVY);
         let alone = (glass || mirrored || heavy).then_some(entity.index());
-        let key = Key { form, skin, shadow, unseen, alone, apart: self.apart, lamp_mask: self.lamp_mask };
+        let key = Key {
+            cell: self.cell.clone(),
+            form,
+            skin,
+            shadow,
+            unseen,
+            alone,
+            apart: self.apart,
+            lamp_mask: self.lamp_mask,
+        };
         if let Some(&group) = self.keys.get(&key) {
             self.spare.retain(|spare| *spare != group);
             return group;
@@ -1667,7 +1775,8 @@ impl Key {
             (None, None) => self.skin.band.is_some() && other.skin.band.is_some() && self.skin.file == other.skin.file,
             _ => false,
         };
-        rich && self.lamp_mask == other.lamp_mask
+        rich && self.cell == other.cell
+            && self.lamp_mask == other.lamp_mask
             && (&self.form, self.shadow, self.alone, self.unseen, self.apart)
                 == (&other.form, other.shadow, other.alone, other.unseen, other.apart)
     }
@@ -1720,6 +1829,7 @@ impl Group {
         });
         scene.set_reflected(node, self.apart & OMIT_REFLECTION == 0);
         scene.set_lamp_mask(node, self.key.lamp_mask);
+        scene.set_cell(node, self.key.cell.clone());
         self.node = Some(node);
     }
 }
