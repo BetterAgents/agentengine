@@ -362,7 +362,7 @@ fn trace(play: &mut Play<impl Game<Command = Move>>, legs: &[Leg], options: &Opt
     let mut one = |movement: Option<Move>| -> Result {
         if options.delay && play.tick().0.is_multiple_of(31) {
             let delay = random.whole(1, 7) as u64;
-            drop(agentengine_core::jobs::Pending::spawn(move || {
+            drop(agentengine_core::jobs::Pending::loading(play.tick(), move || {
                 std::thread::sleep(std::time::Duration::from_millis(delay))
             }));
         }

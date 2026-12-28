@@ -269,15 +269,15 @@ impl Map {
             }
             at = later(at, 1)?;
         }
+        if arriving {
+            self.launch(cell.clone(), ids, requested, plan[0].tick);
+        }
         for batch in plan {
             let batches = self.state.future.entry(batch.tick.0).or_default();
             let place = batches.partition_point(|b| b.cell < cell);
             batches.insert(place, batch);
         }
         self.deadlines.entry(cell.clone()).or_default()[usize::from(arriving)] = Some(at);
-        if arriving {
-            self.launch(cell, ids, requested);
-        }
         Ok(at)
     }
 }

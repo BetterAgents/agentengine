@@ -11,7 +11,7 @@ use agentengine_core::{Fault, Result, Tick, Vec3, jobs};
 use agentengine_reflect::{Component, Key, Reflect};
 use agentengine_world::{Entity, Transform, Types, World};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use files::Index;
@@ -88,12 +88,13 @@ struct Job {
     index: Arc<Index>,
     ids: Vec<Entity>,
     work: Option<(Cell, Worker)>,
+    due: AtomicU64,
     started: AtomicBool,
     result: OnceLock<Result<(Arc<Prepared>, Option<Product>)>>,
 }
 
 impl Job {
-    fn start(index: &Arc<Index>, cell: &Cell, ids: Vec<Entity>, worker: &Option<Worker>) -> Arc<Self> {
+    fn start(index: &Arc<Index>, cell: &Cell, ids: Vec<Entity>, worker: &Option<Worker>, due: Tick) -> Arc<Self> {
         let mut slot = index.sources[cell].job.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(job) = slot.upgrade().filter(|job| {
             job.ids == ids
@@ -103,6 +104,11 @@ impl Job {
                     _ => false,
                 }
         }) {
+            // A copy can request the same work at an earlier tick. The old
+            // wake remains harmless because only one thread can claim the job.
+            if job.due.fetch_min(due.0, Ordering::Relaxed) > due.0 && !job.started.load(Ordering::Relaxed) {
+                job.queue(due);
+            }
             return job;
         }
         let work = worker.as_ref().map(|worker| (cell.clone(), worker.clone()));
@@ -110,18 +116,23 @@ impl Job {
             index: index.clone(),
             ids,
             work,
+            due: AtomicU64::new(due.0),
             started: AtomicBool::new(false),
             result: OnceLock::new(),
         });
         *slot = Arc::downgrade(&job);
-        let pending = slot.clone();
-        // Only the once cell carries the result. A cancelled request needs no more work.
-        drop(jobs::Pending::spawn(move || {
+        job.queue(due);
+        job
+    }
+
+    fn queue(self: &Arc<Self>, due: Tick) {
+        let pending = Arc::downgrade(self);
+        // Dropping the last map or replacing the files cancels unclaimed work.
+        drop(jobs::Pending::loading(due, move || {
             if let Some(job) = pending.upgrade() {
                 job.run();
             }
         }));
-        job
     }
 
     /// If a step has already taken this job, the queued copy must leave the
@@ -347,25 +358,25 @@ impl Map {
         home.chain(guests).copied().collect()
     }
 
-    fn launch(&mut self, cell: Cell, ids: Vec<Entity>, requested: Tick) {
-        let job = Job::start(&self.index, &cell, ids, &self.worker);
+    fn launch(&mut self, cell: Cell, ids: Vec<Entity>, requested: Tick, due: Tick) {
+        let job = Job::start(&self.index, &cell, ids, &self.worker, due);
         self.jobs.insert(cell, Request { requested, job });
     }
 
     fn restart_jobs(&mut self) {
-        let mut jobs: BTreeMap<Cell, Vec<Entity>> = BTreeMap::new();
+        let mut jobs: BTreeMap<Cell, (Tick, Vec<Entity>)> = BTreeMap::new();
         self.deadlines.clear();
         for batch in self.state.future.values().flatten() {
             if batch.last {
                 self.deadlines.entry(batch.cell.clone()).or_default()[usize::from(batch.arriving)] = Some(batch.tick);
             }
             if batch.arriving {
-                jobs.entry(batch.cell.clone()).or_default().extend(batch.entities());
+                jobs.entry(batch.cell.clone()).or_insert_with(|| (batch.tick, Vec::new())).1.extend(batch.entities());
             }
         }
         self.jobs.clear();
-        for (cell, ids) in jobs {
-            self.launch(cell, ids, self.tick());
+        for (cell, (due, ids)) in jobs {
+            self.launch(cell, ids, self.tick(), due);
         }
     }
 
@@ -631,6 +642,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_full_queue_prioritizes_the_first_batch_and_drops_abandoned_cells() -> Result<()> {
+        if std::env::var("RAYON_NUM_THREADS").as_deref() != Ok("1") {
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "map::tests::a_full_queue_prioritizes_the_first_batch_and_drops_abandoned_cells"])
+                .env("RAYON_NUM_THREADS", "1")
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Ok(());
+        }
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 5\nbudget = { entities = 1 }\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.box]\nat = [2, 0, 2]"),
+            ("scenes/row/1_0.toml", "[entities.lamp]\nat = [107, 0, 2]"),
+            ("scenes/row/2_0.toml", "[entities.mat]\nat = [209, 0, 2]"),
+        ]);
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let mut map = scenes.map(&types, "test")?;
+        let (report, ran) = std::sync::mpsc::channel();
+        map.prepare_cells(move |_, cell| {
+            report.send(cell.clone()).unwrap();
+            Ok(Arc::new(()))
+        })?;
+        // Keep the only worker busy until all requests have been submitted.
+        let (started, busy) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let occupied = jobs::Pending::loading(Tick(0), move || {
+            started.send(()).unwrap();
+            resume.recv().unwrap();
+        });
+        busy.recv().unwrap();
+        let near = Cell::Grid(0, 0);
+        let far = Cell::Grid(1, 0);
+        let mut later = map.clone();
+        later.book(Tick(20), far.clone(), true)?;
+        later.book(Tick(90), near.clone(), true)?;
+        let mut abandoned = map.clone();
+        abandoned.hold(Cell::Grid(2, 0))?;
+        drop(abandoned);
+        let complete = map.hold(near.clone())?;
+        let first = map.pending().next().unwrap().tick;
+        assert!(first < complete);
+        assert!(Arc::ptr_eq(&map.jobs[&near].job, &later.jobs[&near].job));
+        assert_eq!(map.jobs[&near].job.due.load(Ordering::Relaxed), first.0);
+        let drained = jobs::Pending::loading(Tick(200), || ());
+        release.send(()).unwrap();
+        assert_eq!(occupied.collect(), Some(()));
+        assert_eq!(drained.collect(), Some(()));
+        assert_eq!(ran.try_iter().collect::<Vec<_>>(), [near, far]);
+        Ok(())
+    }
+
+    #[test]
     fn a_queued_copy_leaves_the_pool_free_when_the_consumer_claimed_the_job() -> Result<()> {
         let scenes = Scenes::from_texts([
             ("maps/test.toml", "cell = 100\nnear = 0\nahead = 1\ncells = \"row/*\""),
@@ -643,6 +712,7 @@ mod tests {
             index: map.index,
             ids: Vec::new(),
             work: None,
+            due: AtomicU64::new(1),
             started: AtomicBool::new(true),
             result: OnceLock::new(),
         };
@@ -673,6 +743,7 @@ mod tests {
             index: job.index.clone(),
             ids: job.ids.clone(),
             work: None,
+            due: AtomicU64::new(due.0),
             started: AtomicBool::new(false),
             result: OnceLock::new(),
         });

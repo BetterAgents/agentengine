@@ -1,8 +1,11 @@
 //! Parallel work whose result never depends on which thread finished first.
+use crate::Tick;
 use rayon::prelude::*;
 use std::{
     cell::Cell,
+    collections::{BTreeMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 /// Run `work` for each item on the pool. Results come back in item order.
@@ -38,27 +41,90 @@ pub fn prepare() {
     let _ = rayon::ThreadPoolBuilder::new().stack_size(STACK).build_global();
 }
 
+type Task = Box<dyn FnOnce() + Send>;
+type Queue = BTreeMap<Tick, VecDeque<Task>>;
+
+/// Leave the frame pool available even when a teleport requests a whole new
+/// neighbourhood. Pick a deadline when a worker is free, not at submission.
+struct Loading {
+    pool: rayon::ThreadPool,
+    waiting: Arc<Mutex<Queue>>,
+}
+
+impl Loading {
+    fn new(threads: usize) -> Option<Self> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(STACK)
+            // The pool only runs caught work. A stolen part of a nested map
+            // unwinds to the same attempt as the part on the calling thread.
+            .start_handler(|_| ATTEMPTS.set(1))
+            .build()
+            .ok()?;
+        Some(Self { pool, waiting: Arc::default() })
+    }
+
+    fn submit(&self, due: Tick, task: Task) {
+        let waiting = self.waiting.clone();
+        waiting.lock().unwrap_or_else(PoisonError::into_inner).entry(due).or_default().push_back(task);
+        self.pool.spawn(move || {
+            let next = {
+                let mut queue = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                // One wake for each entry. Start equal deadlines in submission order.
+                let mut first = queue.first_entry().expect("a queued loading job");
+                let next = first.get_mut().pop_front().expect("a nonempty deadline");
+                if first.get().is_empty() {
+                    first.remove_entry();
+                }
+                next
+            };
+            next();
+        });
+    }
+}
+
 pub struct Pending<T> {
     receiver: std::sync::mpsc::Receiver<T>,
 }
 
 impl<T: Send + 'static> Pending<T> {
-    pub fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Self {
+    fn channel(work: impl FnOnce() -> T + Send + 'static) -> (Self, impl FnOnce() + Send + 'static) {
         let (sender, receiver) = std::sync::mpsc::channel();
         // A panic that leaves the closure would end the whole program.
-        rayon::spawn(move || drop(attempt(move || sender.send(work()))));
-        Self { receiver }
+        (Self { receiver }, move || drop(attempt(move || sender.send(work()))))
+    }
+    pub fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (pending, job) = Self::channel(work);
+        rayon::spawn(job);
+        pending
+    }
+    /// Share a small pool for loading, earliest due tick first. The caller
+    /// still collects at the promised tick. Use a weak input for work that
+    /// can be cancelled. Never wait here on another job of this pool.
+    pub fn loading(due: Tick, work: impl FnOnce() -> T + Send + 'static) -> Self {
+        static POOL: OnceLock<Option<Loading>> = OnceLock::new();
+        let pool = POOL.get_or_init(|| {
+            let threads = std::env::var("RAYON_NUM_THREADS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).max(2)));
+            Loading::new(threads)
+        });
+        let Some(pool) = pool else { return Self::spawn(work) };
+        let (pending, job) = Self::channel(work);
+        pool.submit(due, Box::new(job));
+        pending
     }
     /// The same on a thread of its own, for work that waits for a disk or holds a lock. On
     /// the pool such a job could take up another one that waits for the same lock.
     pub fn apart(work: impl FnOnce() -> T + Send + 'static) -> Self {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let job = move || drop(attempt(move || sender.send(work())));
+        let (pending, job) = Self::channel(work);
         // Without a thread the sender is dropped, and the owner sees a job without a result.
         let _ = std::thread::Builder::new().stack_size(STACK).spawn(job);
-        Self { receiver }
+        pending
     }
-    /// Keep a long job and its nested parallel maps off the pool that serves each frame.
+    /// Long shader builds and distant cooks must not occupy workers needed by a frame or a loading deadline.
     pub fn isolated(work: impl FnOnce() -> T + Send + 'static) -> Self {
         Self::apart(move || {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -80,6 +146,51 @@ impl<T: Send + 'static> Pending<T> {
     pub fn collect(self) -> Option<T> {
         self.receiver.recv().ok()
     }
+}
+
+#[test]
+fn loading_keeps_nested_work_and_panics_off_the_frame_pool() {
+    let frame = rayon::broadcast(|_| std::thread::current().id());
+    let workers = Pending::loading(Tick(1), || {
+        assert!(attempting());
+        let ids = rayon::broadcast(|_| {
+            assert!(attempting());
+            std::thread::current().id()
+        });
+        for id in map(&[(); 128], |_| std::thread::current().id()) {
+            assert!(ids.contains(&id));
+        }
+        ids
+    })
+    .collect()
+    .unwrap();
+    assert!(workers.iter().all(|id| !frame.contains(id)));
+    assert_eq!(Pending::loading(Tick(2), || map(&[1, 2], |_| panic!("nested loading job"))).collect(), None);
+    assert_eq!(Pending::loading(Tick(3), || 7).collect(), Some(7));
+    assert!(!attempting());
+}
+
+#[test]
+fn a_full_loading_queue_starts_the_earliest_deadline_next() {
+    let pool = Loading::new(1).unwrap();
+    let (started, ready) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    pool.submit(
+        Tick(1),
+        Box::new(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        }),
+    );
+    ready.recv().unwrap();
+    let (send, done) = std::sync::mpsc::channel();
+    for (due, item) in [(90, 1), (90, 2), (5, 3), (7, 4)] {
+        let send = send.clone();
+        pool.submit(Tick(due), Box::new(move || send.send(item).unwrap()));
+    }
+    drop(send);
+    resume.send(()).unwrap();
+    assert_eq!(done.into_iter().collect::<Vec<_>>(), [3, 4, 1, 2]);
 }
 
 #[test]
