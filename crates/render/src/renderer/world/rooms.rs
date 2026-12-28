@@ -65,6 +65,7 @@ impl Opening {
 struct Room {
     shell: RoomBox,
     paths: Vec<Vec<Plane>>,
+    missing: bool,
 }
 
 /// A single camera's paths into each room. An empty table disables the test.
@@ -74,13 +75,19 @@ pub struct Sight {
 }
 
 impl Sight {
-    pub fn new(view: &View, rooms: &[RoomBox], openings: &[Opening]) -> Self {
-        Self::trace(view, rooms, openings).unwrap_or_default()
+    #[cfg(test)]
+    fn new(view: &View, rooms: &[RoomBox], openings: &[Opening]) -> Self {
+        Self::with_missing(view, rooms, openings, &vec![false; rooms.len()])
     }
 
-    fn trace(view: &View, rooms: &[RoomBox], openings: &[Opening]) -> Option<Self> {
+    pub fn with_missing(view: &View, rooms: &[RoomBox], openings: &[Opening], missing: &[bool]) -> Self {
+        Self::trace(view, rooms, openings, missing).unwrap_or_default()
+    }
+
+    fn trace(view: &View, rooms: &[RoomBox], openings: &[Opening], missing: &[bool]) -> Option<Self> {
         let axes = view.pose.axes;
         if rooms.is_empty()
+            || missing.len() != rooms.len()
             || rooms.len() > 1024
             || openings.len() > 1024
             || view.parallel
@@ -108,6 +115,9 @@ impl Sight {
         let padded = Bounds { min: sub(start.min, [MARGIN; 3]), max: add(start.max, [MARGIN; 3]) };
         let mut roots = Vec::new();
         for (i, r) in rooms.iter().enumerate() {
+            if missing[i] {
+                continue;
+            }
             if !(0..3).all(|k| r.min[k].is_finite() && r.max[k].is_finite() && r.min[k] < r.max[k]) {
                 return None;
             }
@@ -120,7 +130,14 @@ impl Sight {
         if roots.is_empty() {
             roots.push(None);
         }
-        let mut result = Self { rooms: rooms.iter().cloned().map(|shell| Room { shell, paths: Vec::new() }).collect() };
+        let mut result = Self {
+            rooms: rooms
+                .iter()
+                .cloned()
+                .zip(missing)
+                .map(|(shell, &missing)| Room { shell, missing, paths: Vec::new() })
+                .collect(),
+        };
         // Never discard an opening between the eye and the near plane.
         let mut walk =
             Walk { eye, openings, frustum: &frustum.planes[1..], path: Vec::new(), planes: Vec::new(), left: 256 };
@@ -132,9 +149,9 @@ impl Sight {
 
     /// Only an object wholly enclosed by its named room can be hidden.
     pub fn allows(&self, room: usize, bounds: &Bounds) -> bool {
-        self.rooms
-            .get(room)
-            .is_none_or(|r| !r.shell.contains(bounds) || r.paths.iter().any(|planes| bounds.inside(planes)))
+        self.rooms.get(room).is_none_or(|r| {
+            r.missing || !r.shell.contains(bounds) || r.paths.iter().any(|planes| bounds.inside(planes))
+        })
     }
 }
 
@@ -159,7 +176,9 @@ impl Walk<'_> {
             rooms[i].paths.push(self.planes.clone());
         }
         for opening in self.openings {
-            let [a, b] = opening.rooms;
+            // A room whose walls are absent or dissolving is part of the
+            // exterior. It cannot block a route into an adjacent room.
+            let [a, b] = opening.rooms.map(|index| index.filter(|&i| !rooms[i].missing));
             let next = if a == from {
                 b
             } else if b == from {

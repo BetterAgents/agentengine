@@ -1234,15 +1234,15 @@ impl World {
             if b.origin != [0.; 3] || view.parallel || view.mirror.is_some() {
                 return None;
             }
-            // A hole in even one shell can open a path to another room.
-            if let Some(frame) = &b.cells
-                && layout.walls.iter().any(|wall| {
-                    frame.hidden.contains(wall) || frame.waiting.contains(wall) || frame.fading.contains(wall)
-                })
-            {
-                return None;
+            let mut missing = vec![false; layout.boxes.len()];
+            if let Some(frame) = &b.cells {
+                for (index, wall) in &layout.walls {
+                    if frame.hidden.contains(wall) || frame.waiting.contains(wall) || frame.fading.contains(wall) {
+                        *missing.get_mut(*index)? = true;
+                    }
+                }
             }
-            Some((layout, rooms::Sight::new(view, &layout.boxes, &layout.openings)))
+            Some((layout, rooms::Sight::with_missing(view, &layout.boxes, &layout.openings, &missing)))
         });
         if let Some(level) = view.mirror {
             // Reject submerged boxes before building the draw lists. The oblique projection

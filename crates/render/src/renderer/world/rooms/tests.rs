@@ -29,6 +29,19 @@ fn at(p: V3) -> Bounds {
 }
 
 #[test]
+fn an_incomplete_room_opens_its_neighbours_to_the_outside_but_leaves_other_walls_intact() {
+    let rooms = [room(2., 4.), room(4., 6.), room(6., 9.)];
+    let openings = [door([Some(0), Some(1)], 0., 4.)];
+    let camera = camera();
+    let sight = Sight::with_missing(&camera, &rooms, &openings, &[true, false, false]);
+    assert!(sight.allows(0, &at([1., 0., -3.])));
+    assert!(sight.allows(1, &at([0., 0., -5.])));
+    assert!(!sight.allows(1, &at([2., 0., -5.])));
+    assert!(!sight.allows(2, &at([0., 0., -7.])));
+    assert!(!Sight::new(&camera, &rooms, &openings).allows(1, &at([0., 0., -5.])));
+}
+
+#[test]
 fn only_hide_bounds_safely_inside_their_room() {
     let sight = Sight::new(&camera(), &[room(2., 8.)], &[]);
     let inside = at([0., 0., -4.]);

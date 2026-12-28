@@ -95,7 +95,7 @@ impl Stage {
                         if !map.fully_present(cell) {
                             return None;
                         }
-                        layout.walls.push(scenery::cell(cell).name);
+                        layout.walls.push((index, scenery::cell(cell).name));
                     }
                 }
             }
@@ -127,7 +127,7 @@ impl Stage {
                 let index = include(room, &mut layout)?;
                 enclosed.insert(scenery::cell(cell), index);
                 for id in doors {
-                    layout.walls.push(scenery::cell(map.owner(id)?).name);
+                    layout.walls.push((index, scenery::cell(map.owner(id)?).name));
                     layout.openings.push(world.get::<Opening>(id)?.rectangle(at(id), [Some(index), None]));
                 }
             }

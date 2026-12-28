@@ -104,8 +104,10 @@ On pressure the oldest unused data leaves first, including its idle views.
 `Scene::set_rooms` takes axis-aligned room boxes, an opening between two
 rooms or between one and the outside, and a map from content nodes to room
 indices. List every entrance. Leave the shell outside that map. All its
-walls must be opaque. List their cell names in `Rooms::walls` if they
-stream. A change to an opening does not rebuild the geometry.
+walls must be opaque. List each room index and the cell names of its
+walls in `Rooms::walls` if they stream. Treat a room with a missing or
+fading wall as part of the exterior. A change to an opening does not
+rebuild the geometry.
 
 Each perspective camera clips its view at the open rectangles. Only nodes
 wholly inside their assigned room can be omitted. Unsupported views,
