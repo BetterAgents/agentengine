@@ -676,9 +676,10 @@ impl World {
             .collect();
         let moving: std::collections::HashSet<_> =
             previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.copies && n.moved).map(|n| n.id).collect();
+        let mut depth = compact::Depth::default();
         let mut builders: Vec<(crate::NodeId, compact::Builder)> = vec![];
         #[cfg(feature = "models")]
-        let mut pieces = segments::Builder::default();
+        let mut pieces = segments::Builder::new(&mut depth);
         // Direct draws occupy a prefix. Compute writes compacted assembly instances
         // to the remaining space, so the CPU never creates a zeroed ship-sized copy.
         let mut output = scene
@@ -718,7 +719,7 @@ impl World {
             // All surfaces of an assembly are contiguous in the scene walk.
             let bank = if source.assembly {
                 if builders.last().is_none_or(|(id, _)| *id != source.id) {
-                    builders.push((source.id, compact::Builder::default()));
+                    builders.push((source.id, compact::Builder::new(&mut depth)));
                 }
                 let mesh = &scene.meshes[source.mesh];
                 let start = first_part[source.mesh];

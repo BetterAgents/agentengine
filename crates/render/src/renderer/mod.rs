@@ -1089,6 +1089,16 @@ impl ScenePass {
         self.world.motion(graph);
         self.world.bend(gpu, graph, &plan, &lamps.calls)?;
         if self.world.banks().next().is_some() {
+            // All the lists of this view share one current camera image.
+            let values = plan.depth.as_ref().map(|d| d.values());
+            if let Some(first) = self.world.compact.first() {
+                first.set_depth(gpu, view, values);
+            } else {
+                #[cfg(feature = "models")]
+                if let Some(pieces) = &self.world.pieces {
+                    pieces.set_depth(gpu, view, values);
+                }
+            }
             let lines = self.shadow_lines();
             if !self.world.compact.is_empty() {
                 let mut pass = graph.compute("assembly visibility");
