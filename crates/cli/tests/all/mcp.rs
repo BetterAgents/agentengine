@@ -132,6 +132,32 @@ fn a_session() {
         &said,
         &["held at tick 0", "seed = 5", ".png", "commands for `send`", "// Only from the floor.\n", "\"jump\""],
     );
+    // The worker of `run` sent the first shot. A repeat costs no picture, and a jump only part of one.
+    let script = "shot still.png; send jump; step 5; shot jump.png";
+    let (said, failed, pictures) = client.tool("play", json!({"script": script, "try": true}));
+    assert_eq!((failed, pictures), (false, 1), "{said}");
+    says(&said, &["still.png: same picture as ", "t30.png", "crop at ", "in the whole picture ", "jump.png"]);
+    let mut another = Client::start(&game);
+    let (said, failed, pictures) = another.tool("play", json!({"script": "shot"}));
+    assert_eq!((failed, pictures), (false, 1), "{said}");
+    assert!(!said.contains("crop at "), "{said}");
+    another.input = None;
+    wait_until("the other server ends", || another.child.try_wait().unwrap().is_some());
+    let same = "shot first.png --full; shot second.png";
+    let (said, failed, pictures) = client.tool("play", json!({"script": same}));
+    assert_eq!((failed, pictures), (false, 1), "{said}");
+    assert!(!said.contains("crop at "), "{said}");
+    says(&said, &["second.png: same picture as ", "first.png"]);
+    says(&game.good(&["do", "shot one.png; shot two.png"]), &["two.png: same picture as ", "one.png"]);
+    let read = |file| std::fs::read(game.root.join(file)).unwrap();
+    assert_eq!(read("one.png"), read("two.png"));
+    // With the same name twice only the last view can have reached the client.
+    let both = "shot a.png --view ball; shot a.png --view far";
+    let (said, failed, pictures) = client.tool("play", json!({"script": both}));
+    assert_eq!((failed, pictures), (false, 1), "{said}");
+    assert!(said.contains("replaces an earlier picture"), "{said}");
+    assert_eq!(client.tool("play", json!({"script": "shot a.png --view ball"})).2, 1);
+    assert_eq!(client.tool("play", json!({"script": "shot a.png --view far"})).2, 0);
     let (said, ..) = client.tool("game", json!({"action": "restart"}));
     assert!(said.contains("held at tick 30") && !said.contains("commands"), "{said}");
     // And with the list of tools, for a client that asks later.
@@ -149,6 +175,8 @@ fn a_session() {
     says(&client.tool("look", json!({"paths": ["ball/at", "coins/*"]})).0, &["ball/at = 0\ncoins/far = {at: 3}"]);
     says(&client.tool("look", json!({"what": "log", "level": "info"})).0, &["the ball lands"]);
     assert_eq!(client.tool("picture", json!({"eye": [3, 0, 0], "overlays": ["physics"]})).2, 1);
+    assert_eq!(client.tool("picture", json!({"eye": [3, 0, 0], "overlays": ["physics"]})).2, 0);
+    assert_eq!(client.tool("picture", json!({"eye": [3, 0, 0], "overlays": ["physics"], "full": true})).2, 1);
     assert_eq!(client.tool("picture", json!({"views": ["ball", "far"]})).2, 1);
     let (said, _, pictures) = client.tool("picture", json!({"files": [".x/shots/*.png"]}));
     assert_eq!(pictures, 1, "{said}");
@@ -166,20 +194,25 @@ fn a_session() {
 
     // A build that takes longer than the call is no failure.
     game.write("build.rs", "fn main() { std::thread::sleep(std::time::Duration::from_secs(3)); }\n");
-    let (said, failed, _) =
-        client.tool("game", json!({"action": "restart", "script": "repeat 5 { shot; step }", "timeout": 1}));
+    let (said, failed, _) = client
+        .tool("game", json!({"action": "restart", "script": "repeat 5 { shot --size 120x80; step }", "timeout": 1}));
     assert!(!failed, "{said}");
     says(&said, &["not done yet after ", "nothing is wrong", "`game` with the action `wait`"]);
     let (said, failed, pictures) = client.tool("game", json!({"action": "wait"}));
     assert_eq!((failed, pictures), (false, 1), "{said}");
     says(&said, &["ball goes on without a window", ".png", "the 5 shots come as one sheet"]);
+    // A sheet tells nothing about the individual pixels.
+    assert_eq!(client.tool("play", json!({"script": "shot --size 120x80"})).2, 1);
+    assert_eq!(client.tool("play", json!({"script": "shot --size 120x80"})).2, 0);
 
     // A cancelled call gets no answer, and the next one does.
-    let long = client.send("tools/call", json!({"name": "play", "arguments": {"script": "step 1000000000"}}));
+    let script = "shot --size 128x64; step 1000000000";
+    let long = client.send("tools/call", json!({"name": "play", "arguments": {"script": script}}));
     std::thread::sleep(Duration::from_millis(300));
     client.write(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": long}}));
     let (said, failed, _) = client.tool("look", json!({"what": "hash"}));
     assert!(!failed && said.contains("hash "), "{said}");
+    assert_eq!(client.tool("play", json!({"script": "shot --size 128x64"})).2, 1);
 
     // The end of the client is the end of its games.
     let pid = game.games()[0];

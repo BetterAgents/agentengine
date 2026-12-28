@@ -36,8 +36,9 @@ Steps, alone as commands or in a SCRIPT:
   send jump | send move x=1 y=0 | send {move: {x: 1}} [--for N]     give a command; it counts in the next step
   expect PATH [OP VALUE] [--within X]     fail unless every match is so. let NAME PATH; ... $NAME keeps a value
   repeat N { STEPS }, if PATH [OP VALUE] { STEPS } [else { STEPS }], while PATH [OP VALUE] [--max N] { STEPS }
-  shot [FILE] [--view NAME | --eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..]     prints the path.
+  shot [FILE] [--view NAME | --eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..] [--full]
        [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N]  a part, large. --frame NAME finds a good place
+       MCP sends only changes to a known view. --full sends the whole picture. The file is always whole.
   passes [FILE] ..                   what a picture is made of, normals, light, overdraw, and what is wrong with it
   sheet VIEW,VIEW | A.png B.png ..   views, orbit: four sides, pictures that exist; effect:, prefab:NAME alone
   film { STEPS } [FILE] [--around PATH | --whole] [--frames N | --every K | --at TICK,..]     play them: one strip
@@ -312,7 +313,7 @@ if PATH [OP VALUE] { STEPS } [else { STEPS }] | while PATH [OP VALUE] [--max N] 
   A rule of the game belongs in its code, and a plan to play it in `Game::playtest`."),
     ("shot", "\
 shot [FILE] [--view V] [--eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..]
-     [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N] [--pass NAME,..]
+     [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N] [--pass NAME,..] [--full]
 shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 35]
   Draws the present state and prints the path of the PNG, .x/shots/t<TICK>.png without a FILE. `shot before` is
   .x/shots/before.png, and a FILE with an ending or a folder is what it says, also for `film` and `sheet`. A view
@@ -324,6 +325,9 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   an entity with all that hangs on it, `--crop 400,200,320,180` a rectangle in the pixels of the whole picture, as
   `inspect` gives them in `rect`. Such a part has hardly any `occlusion`: judge that with `--size 2560x1440`.
   Behind the path is the size, and about how many tokens it costs to look at it.
+  The file is always whole. In one script a note tells when two pictures look the same. In an MCP session,
+  a repeated view comes as a note or just the changed part with its top left in pixels. `--full` or `full` in
+  `picture` asks for the whole picture again. More than four pictures in one answer still come as a sheet.
   `--pass normal,lighting` shows what the picture is made of, and tells what is wrong with it: `help passes`.
   --fine 16 is for one picture to show, not to work with: the mean of 16 pictures of the same moment, up to 64,
   each a part of a pixel beside the others, so that no edge has steps. It takes 16 times as long, and goes well
