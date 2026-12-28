@@ -3,6 +3,7 @@
 #[path = "../../../scene/examples/worlds/fixture/mod.rs"]
 mod fixture;
 mod geometry;
+mod proof;
 
 use agentengine_game::prelude::*;
 use fixture::{Action, HZ, Kind, Leg};
@@ -128,7 +129,7 @@ fn advance(
     step.physics(world, physics);
 }
 
-const USAGE: &str = "world_walk plain|town [--map] [--rooms|--no-rooms] [--no-depth] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original]";
+const USAGE: &str = "world_walk plain|town [--map] [--rooms|--no-rooms] [--no-depth] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original] [--paced] [--crossings COUNT] [--edits COUNT] [--reload COUNT]";
 
 struct Options {
     kind: Kind,
@@ -138,6 +139,10 @@ struct Options {
     depth: bool,
     hashes: Option<PathBuf>,
     delay: bool,
+    paced: bool,
+    crossings: u32,
+    edits: u32,
+    reload: u32,
     every: u32,
     detail: Vec<u32>,
     pictures: Option<PathBuf>,
@@ -161,6 +166,10 @@ impl Options {
             depth: true,
             hashes: None,
             delay: false,
+            paced: false,
+            crossings: 0,
+            edits: 0,
+            reload: 0,
             every: HZ,
             detail: Vec::new(),
             pictures: None,
@@ -177,6 +186,10 @@ impl Options {
             }
             if flag == "--delay" {
                 options.delay = true;
+                continue;
+            }
+            if flag == "--paced" {
+                options.paced = true;
                 continue;
             }
             if matches!(flag.as_str(), "--rooms" | "--no-rooms") {
@@ -201,6 +214,9 @@ impl Options {
                 }
                 "--hashes" => options.hashes = Some(PathBuf::from(value)),
                 "--every" => options.every = number(&value)?,
+                "--crossings" => options.crossings = number(&value)?,
+                "--edits" => options.edits = number(&value)?,
+                "--reload" => options.reload = number(&value)?,
                 "--detail" => options.detail = value.split(',').map(number).collect::<Result<Vec<_>>>()?,
                 "--pictures" => options.pictures = Some(PathBuf::from(value)),
                 "--until" => options.until = number(&value)?,
@@ -223,6 +239,7 @@ impl Options {
         if options.hashes.is_some() && (!options.detail.is_empty() || options.pictures.is_some()) {
             return Err(Fault::new("a state trace draws no pictures").fix("use --detail in a separate run"));
         }
+        proof::validate(&options)?;
         Ok(options)
     }
 
@@ -255,11 +272,21 @@ fn check(play: &Play<impl Game>) -> Result {
 }
 
 fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result {
+    let mut changes = proof::Changes::default();
+    let clock = Instant::now();
+    let mut since = play.tick().next();
     let mut tick = 0;
     for (index, leg) in legs.iter().enumerate() {
         let mut steps = Vec::new();
         let first = tick + 1;
+        let leg_start = Instant::now();
         for i in 1..=leg.ticks {
+            if options.paced {
+                let due = std::time::Duration::from_secs_f64(f64::from(tick) / f64::from(HZ));
+                if let Some(remaining) = due.checked_sub(clock.elapsed()) {
+                    std::thread::sleep(remaining);
+                }
+            }
             tick += 1;
             play.send(Move { pose: leg.pose(i), cut: leg.action == Action::Teleport });
             let start = Instant::now();
@@ -267,6 +294,13 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
             let step_ms = ms(start);
             steps.push(step_ms);
             let [arrivals, departures] = play.game().changed();
+            if options.edits > 0 && (tick == 1 || arrivals > 0) {
+                changes.edit(play, options.edits as usize)?;
+            }
+            if options.map && (i.is_multiple_of(HZ) || i == leg.ticks || tick == options.until) {
+                proof::waits(play, since);
+                since = play.tick().next();
+            }
             if arrivals + departures > 0 {
                 println!(
                     "{}",
@@ -301,7 +335,7 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
             "{}",
             json!({
                 "leg":index, "action":leg.action.name(), "door":leg.action.door(),
-                "first":first, "last":tick, "step_ms":steps, "rss":rss()
+                "first":first, "last":tick, "step_ms":steps, "leg_ms":ms(leg_start), "rss":rss()
             })
         );
         if tick == options.until {
@@ -312,8 +346,12 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
         return Err(Fault::new("the game stopped during the walk").fix("check the game log"));
     }
     check(play)?;
-    let bytes = play.save_bytes().len();
-    println!("{}", json!({"ticks":tick, "save_bytes":bytes, "hash":play.hash()}));
+    let save = play.save_bytes();
+    let hash = play.hash();
+    if options.edits > 0 {
+        changes.verify(play, options.edits as usize, &save, hash)?;
+    }
+    println!("{}", json!({"ticks":tick, "save_bytes":save.len(), "hash":hash}));
     Ok(())
 }
 
@@ -324,7 +362,7 @@ fn trace(play: &mut Play<impl Game<Command = Move>>, legs: &[Leg], options: &Opt
     let mut one = |movement: Option<Move>| -> Result {
         if options.delay && play.tick().0.is_multiple_of(31) {
             let delay = random.whole(1, 7) as u64;
-            drop(agentengine_core::jobs::Pending::spawn(move || {
+            drop(agentengine_core::jobs::Pending::loading(play.tick(), move || {
                 std::thread::sleep(std::time::Duration::from_millis(delay))
             }));
         }
@@ -372,7 +410,9 @@ fn main() -> Result {
              --delay adds variable sleeps to the worker pool during a state trace.\n\
              Town models take --hall and --scan with full, default, halves or pieces (pieces needs --map).\n\
              --focus keeps one model and its ground for 100 views, or 60 for the slow approach to the scan.\n\
-             --piece-detail sets the error budget for pieces in the camera and shadow maps."
+             --piece-detail sets the error budget for pieces in the camera and shadow maps.\n\
+             --paced advances at the simulation rate. --crossings repeats the longest plain sprint.\n\
+             --edits recolors distinct cell entities and checks the save. --reload measures a live file edit."
         );
         return Ok(());
     }
@@ -389,6 +429,7 @@ fn main() -> Result {
             .unwrap()
             .push_str("\n[parts.sight]\nat = [0, 1.65, -7]\nroom = { size = [10.2, 3.7, 14.5], level = 0 }\n");
     }
+    proof::prepare(&mut fixture, &options)?;
     let total: u32 = fixture.walk.iter().map(|leg| leg.ticks).sum();
     if options.detail.iter().any(|t| *t > total.min(options.until)) {
         return Err(Fault::new("detail tick lies outside the walk").fix("choose a tick on the measured route"));
@@ -406,7 +447,11 @@ fn run<G: Route>(folder: &Path, legs: &[Leg], options: &Options) -> Result {
     let name = options.kind.name();
     let scene = if options.map { name.to_owned() } else { format!("{name}-all") };
     let start = Instant::now();
-    let mut play = Play::<G>::in_folder(folder, SEED, Some(&scene))?.as_player();
+    let play = Play::<G>::in_folder(folder, SEED, Some(&scene))?;
+    if options.reload > 0 {
+        return proof::reload(play, folder, options);
+    }
+    let mut play = play.as_player();
     if let Some(file) = &options.hashes {
         return trace(&mut play, legs, options, file);
     }
@@ -477,7 +522,32 @@ mesh.box.size = [2, 2, 1]
         assert_eq!(detail["drawn"]["triangle_counts"], "including_assemblies");
         let regular = play.time_picture(false, false)?;
         assert!(regular.get("coverage").is_none() && regular.get("cpu_ms").is_none());
+        let image = play.pixels()?;
+        assert_eq!([image.width, image.height], SIZE);
+        assert!(play.log_since(play.tick().next()).is_empty());
         assert_eq!((play.tick(), play.save_bytes()), before);
+        play.step(1);
+        assert_ne!(play.tick(), before.0);
+        play.load_bytes(&before.1)?;
+        assert_eq!((play.tick(), play.save_bytes()), before);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_crossings_return_to_the_same_pose_and_leave_the_first_cell_in_place() -> Result {
+        let args = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
+        let options = args("plain --map --crossings 20")?;
+        let mut world = fixture::generate(Kind::Plain, SEED, false);
+        proof::prepare(&mut world, &options)?;
+        assert_eq!(world.walk.len(), 20);
+        assert!(world.walk.iter().all(|l| l.action == Action::Sprint && l.ticks == 19_800));
+        assert!(world.walk.windows(2).all(|p| p[0].to == p[1].from && p[0].yaw == -p[1].yaw));
+        assert!(world.assets["scenes/plain-always.toml"].contains("at = [-1980, 1.6, 125]"));
+        assert_eq!(world.walk[9], world.walk[19]);
+        assert!(args("town --map --crossings 3").is_err());
+        assert!(args("plain --edits 1").is_err());
+        assert!(args("plain --reload 1 --paced").is_err());
+        assert!(args("town --map --paced --hashes out").is_err());
         Ok(())
     }
 

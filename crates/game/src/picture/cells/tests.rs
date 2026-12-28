@@ -166,7 +166,11 @@ fn a_departure_and_a_promised_return_can_both_be_visible() -> Result {
     let cell = Cell::Grid(-2, 0);
     let due = map.hold(cell.clone())?;
     assert_eq!(map.hold(cell)?, due);
-    check(&mut host, &format!("-2_0  out t5  in t{}  held 2", due.0), LEAVING)?;
+    // The new square gets the only slot at tick five. The old square
+    // finishes leaving at six and needs two more slots to return.
+    assert_eq!(due.0, 8);
+    check(&mut host, "1_0  in t5", ARRIVING)?;
+    check(&mut host, "-2_0  out t6  in t8  held 2", LEAVING)?;
     if let Ok(folder) = std::env::var("LOOK") {
         host.take(&shot)?.write_png(std::path::Path::new(&folder).join("map-changing.png"))?;
     }

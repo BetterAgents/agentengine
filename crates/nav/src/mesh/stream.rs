@@ -2,11 +2,14 @@
 mod edit;
 mod install;
 mod route;
+mod rows;
+
+pub(super) use rows::Rows;
 
 use edit::Edited;
 
 use super::piece::Grid;
-use super::{Link, MOST_TILES, NavMesh, NavSettings, Piece, Plan, SIDES, Tile, plan};
+use super::{Link, MOST_TILES, NavMesh, NavSettings, Piece, Plan, SIDES, Tile, Tiles, plan};
 use agentengine_core::{Fault, Result, Vec2};
 use agentengine_reflect::{Reader, Reflect, StateHash, state_hash};
 use std::collections::{BTreeMap, BTreeSet};
@@ -291,7 +294,7 @@ impl NavMap {
             ..NavMesh::default()
         };
         work.areas = work.names(&work.pieces)?;
-        work.tiles = (z..back).flat_map(|j| (x..right).map(move |i| Tile::empty((i, j)))).collect();
+        work.tiles = Tiles::Grid((z..back).flat_map(|j| (x..right).map(move |i| Tile::empty((i, j)))).collect());
         let all: Vec<_> = (0..work.tiles.len()).collect();
         work.rebuild(&all);
         work.connect(&all);
@@ -305,7 +308,7 @@ impl NavMap {
             owned,
             costs,
             areas: work.areas,
-            tiles: work.tiles,
+            tiles: work.tiles.into_grid(),
         });
         // If two workers finished together, keep just one result. Do no building under the lock.
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);

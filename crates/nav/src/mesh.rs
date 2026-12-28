@@ -1,5 +1,6 @@
 //! Meshes to walk on, built from the triangles of a level.
 mod exact;
+mod graph;
 mod heights;
 mod outline;
 mod piece;
@@ -9,6 +10,7 @@ mod regions;
 mod search;
 mod stream;
 mod tile;
+mod tiles;
 mod triangles;
 mod voxels;
 
@@ -25,6 +27,7 @@ use piece::{BLOCKED, GROUND};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tile::{Part, Plan, Tile};
+use tiles::Tiles;
 use voxels::{Body, SIDES};
 
 /// Who walks on a mesh, and how exact it is. The defaults suit a person, in metres.
@@ -143,7 +146,7 @@ pub struct NavMesh {
     low: (i32, i32),
     count: (i32, i32),
     /// Most of the mesh, and it seldom changes. A copy shares them until one of the two does.
-    tiles: Arc<[Tile]>,
+    tiles: Tiles,
     /// Polygon numbers and connectivity depend only on the joins and links.
     /// Copies use the same answers until one of those changes.
     index: Arc<Index>,
@@ -183,7 +186,7 @@ impl Default for NavMesh {
             areas: vec![String::new(), GROUND.into()],
             low: (0, 0),
             count: (0, 0),
-            tiles: Arc::default(),
+            tiles: Tiles::default(),
             index: Arc::default(),
             hash: 0,
         };
@@ -243,19 +246,6 @@ fn plan(settings: &NavSettings) -> Result<Plan> {
     let upright = real::cos(f64::from(slope).to_radians()) as f32 - 1e-4;
     let border = (radius / cell).ceil() as i32 + 3;
     Ok(Plan { body: Body { radius, height, step, upright }, cell, size: 64, border })
-}
-
-/// Follow the parts of a group up to the one that stands for all.
-fn root(parent: &mut [u32], mut item: u32) -> u32 {
-    while parent[item as usize] != item {
-        parent[item as usize] = parent[parent[item as usize] as usize];
-        item = parent[item as usize];
-    }
-    item
-}
-fn unite(parent: &mut [u32], a: u32, b: u32) {
-    let (a, b) = (root(parent, a), root(parent, b));
-    parent[a.max(b) as usize] = a.min(b);
 }
 
 impl NavMesh {
@@ -367,7 +357,7 @@ impl NavMesh {
             let number = |name: &String| self.areas.iter().position(|new| new == name).unwrap_or(0) as u8;
             let new: Arc<[u8]> = areas_before.iter().map(number).collect();
             // Translating the small table keeps all untouched geometry shared with copies.
-            for tile in Arc::make_mut(&mut self.tiles) {
+            for tile in self.tiles.grid_mut() {
                 tile.areas = Some(match &tile.areas {
                     None => new.clone(),
                     Some(old) => old.iter().map(|&i| new[i as usize]).collect(),
@@ -375,7 +365,7 @@ impl NavMesh {
             }
         }
         let mut before = std::mem::take(&mut self.tiles);
-        let before = Arc::make_mut(&mut before);
+        let before = before.grid_mut();
         let place = |at: (i32, i32), low: (i32, i32), count: (i32, i32)| {
             let (x, z) = (at.0 - low.0, at.1 - low.1);
             ((0..count.0).contains(&x) && (0..count.1).contains(&z)).then(|| (z * count.0 + x) as usize)
@@ -389,7 +379,7 @@ impl NavMesh {
             }
         }
         let moved = (low, count) != (self.low, self.count);
-        (self.tiles, self.low, self.count) = (tiles.into(), low, count);
+        (self.tiles, self.low, self.count) = (Tiles::Grid(tiles.into()), low, count);
 
         let mut again = BTreeSet::new();
         for (from, to) in touched {
@@ -421,7 +411,7 @@ impl NavMesh {
     fn rebuild_parts(&mut self, again: &[usize], parts: &[Vec<Part>]) {
         let work: Vec<(usize, &Vec<Part>)> = again.iter().copied().zip(parts).collect();
         let built = jobs::map(&work, |(tile, parts)| Tile::build(&self.plan, self.tiles[*tile].at, parts));
-        let tiles = Arc::make_mut(&mut self.tiles);
+        let tiles = self.tiles.grid_mut();
         for (place, tile) in again.iter().zip(built) {
             tiles[*place] = tile;
         }
@@ -541,40 +531,33 @@ impl NavMesh {
         let links = jobs::map(tiles, |tile| {
             let near = self.around(*tile);
             let around = near.map(|other| other.map(|other| &self.tiles[other]));
-            let [a, b, c, d] = near.map(|n| n.map_or(u32::MAX, |i| i as u32));
-            ([a, b, c, d, *tile as u32], self.tiles[*tile].connect(&self.plan, around))
+            (near.map(|n| n.is_some()), self.tiles[*tile].connect(&self.plan, around))
         });
-        let own = Arc::make_mut(&mut self.tiles);
-        for (tile, (beside, links)) in tiles.iter().zip(links) {
-            own[*tile].beside = beside;
+        let own = self.tiles.grid_mut();
+        for (tile, (joined, links)) in tiles.iter().zip(links) {
+            own[*tile].joined = joined;
             own[*tile].links = links.into();
         }
     }
 
-    /// Everything that concerns the whole mesh. It is little enough to do it again after each change.
+    /// Number the installed ground, attach the links and finish the connected components.
     fn finish(&mut self) {
         // A copy still needs the old answers. When alone, reuse the largest buffers.
         if Arc::get_mut(&mut self.index).is_none() {
             self.index = Arc::default();
         }
         let index = Arc::make_mut(&mut self.index);
-        index.first = Vec::with_capacity(self.tiles.len() + 1);
-        index.doors = Vec::with_capacity(self.tiles.len() + 1);
-        index.first.push(0);
-        index.doors.push(0);
-        index.tile_of.clear();
-        for (i, tile) in self.tiles.iter().enumerate() {
-            index.tile_of.extend(std::iter::repeat_n(i as u32, tile.polys.len()));
-            index.first.push(index.tile_of.len() as u32);
-            index.doors.push(index.doors[i] + tile.links.portals.len() as u32);
-        }
-        if index.tile_of.capacity() > index.tile_of.len() * 2 {
-            index.tile_of.shrink_to_fit();
-        }
-        let count = index.tile_of.len() as u32;
+        let graph = match &self.tiles {
+            Tiles::Grid(tiles) => graph::Graph::new(tiles, self.count.0 as usize),
+            Tiles::Rows(rows) => rows.graph(),
+        };
+        graph.number(index);
 
         // Links hold on to the ground first, so that a small platform with a ladder counts.
-        index.island = vec![1; count as usize];
+        if !self.links.is_empty() {
+            index.island.clear();
+            index.island.resize(index.tile_of.len(), 1);
+        }
         let mut joints = std::mem::take(&mut index.joints);
         let mut loose = std::mem::take(&mut index.loose);
         joints.clear();
@@ -613,34 +596,7 @@ impl NavMesh {
         index.joints = joints;
         index.loose = loose;
 
-        let mut island: Vec<u32> = (0..count).collect();
-        for poly in 0..count {
-            let (tile, local) = self.split(poly);
-            for portal in self.tiles[tile].portals_of(local) {
-                unite(
-                    &mut island,
-                    poly,
-                    self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize),
-                );
-            }
-        }
-        self.index.joints.iter().for_each(|joint| unite(&mut island, joint.from, joint.to));
-        let mut size = vec![0f32; count as usize];
-        for poly in 0..count {
-            let (tile, local) = self.split(poly);
-            size[root(&mut island, poly) as usize] += self.tiles[tile].polys[local].size;
-        }
-        self.index.joints.iter().for_each(|joint| size[root(&mut island, joint.from) as usize] = f32::INFINITY);
-        let islands = (0..count)
-            .map(|poly| {
-                let root = root(&mut island, poly);
-                if size[root as usize] < self.settings.smallest { 0 } else { root + 1 }
-            })
-            .collect();
-        let thin = self.thin_islands();
-        let index = Arc::make_mut(&mut self.index);
-        index.island = islands;
-        index.thin = thin;
+        graph.finish(index, self.settings.smallest);
         self.rehash();
     }
 
@@ -655,28 +611,6 @@ impl NavMesh {
         }
         hash.word(self.version);
         self.hash = hash.finish();
-    }
-
-    /// What would be connected if walkers had no width.
-    fn thin_islands(&self) -> Vec<u32> {
-        // Each tile has its own numbers. Put them one after the other.
-        let mut starts = vec![0u32];
-        for tile in self.tiles.iter() {
-            starts.push(starts[starts.len() - 1] + u32::from(tile.highest_thin) + 1);
-        }
-        let mut parent: Vec<u32> = (0..starts[self.tiles.len()]).collect();
-        for (i, tile) in self.tiles.iter().enumerate() {
-            for &(side, a, b) in &tile.links.thin {
-                let other = tile.beside[side as usize] as usize;
-                unite(&mut parent, starts[i] + u32::from(a), starts[other] + u32::from(b));
-            }
-        }
-        let of = |poly: u32| {
-            let (tile, local) = self.split(poly);
-            starts[tile] + u32::from(self.tiles[tile].thin_of[local])
-        };
-        self.index.joints.iter().for_each(|joint| unite(&mut parent, of(joint.from), of(joint.to)));
-        (0..self.index.tile_of.len() as u32).map(|poly| root(&mut parent, of(poly))).collect()
     }
 
     /// The number of a polygon in the whole mesh.

@@ -1,6 +1,9 @@
 //! Live changes are separate from the worker's input. Only touched tiles and their seams change.
-use super::{Batch, Cell, Link, NavMesh, Piece, Stream, Tile, check_link};
-use agentengine_core::{Fault, Result};
+#[cfg(test)]
+mod tests;
+
+use super::{Batch, Cell, Link, NavMesh, Piece, PreparedTiles, Stream, Tile, Tiles, check_link};
+use agentengine_core::{Fault, Result, jobs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -10,30 +13,71 @@ pub(super) struct Edited {
     areas: Vec<String>,
 }
 
+pub(super) enum Refresh {
+    Keep,
+    Rebuild,
+    Patch(BTreeSet<usize>),
+}
+
+type TileBounds = ((i32, i32), (i32, i32));
+
+impl Batch {
+    /// Intersect a piece's tile bounds (including the border) with the full rectangle.
+    fn touch(&self, (a, b): TileBounds, tiles: &mut BTreeSet<usize>) -> bool {
+        let (x, z) = self.tiles[0].at;
+        let (right, back) = self.tiles[self.tiles.len() - 1].at;
+        let (x0, x1) = (a.0.max(x), b.0.min(right));
+        let (z0, z1) = (a.1.max(z), b.1.min(back));
+        if x0 > x1 || z0 > z1 {
+            return false;
+        }
+        for j in z0..=z1 {
+            for i in x0..=x1 {
+                tiles.insert(((j - z) * (right - x + 1) + i - x) as usize);
+            }
+        }
+        true
+    }
+}
+
 impl Stream {
-    pub(super) fn ground(&self) -> impl Iterator<Item = (&[Tile], &[String])> {
-        self.live.iter().map(|(cell, (ready, count))| match self.edited.get(cell) {
-            Some(edit) => (&edit.tiles[..*count], edit.areas.as_slice()),
-            None => (&ready.0.tiles[..*count], ready.0.areas.as_slice()),
-        })
+    /// The complete rectangle, including any tiles beyond the current prefix.
+    pub(super) fn ground<'a>(&'a self, batch: &'a PreparedTiles) -> (&'a Arc<[Tile]>, &'a [String]) {
+        match self.edited.get(&batch.cell()) {
+            Some(edit) => (&edit.tiles, &edit.areas),
+            None => (&batch.0.tiles, &batch.0.areas),
+        }
     }
 
     /// A change of prefix, here or next door, costs no rasterisation.
     pub(super) fn refresh_edits(
         &mut self,
         pieces: &BTreeMap<String, Piece>,
-        changed: impl Fn(Cell, &Batch) -> bool,
+        refresh: impl Fn(Cell, &Batch) -> Refresh,
     ) -> Result<()> {
         if pieces.is_empty() && self.removed.is_empty() {
             self.edited.clear();
             return Ok(());
         }
         self.edited.retain(|cell, _| self.live.contains_key(cell));
+        // An opening can touch several cells. Each builds against its own
+        // prepared border. Join the answers in cell order, even on failure.
+        let mut dirty = Vec::new();
         for (&cell, (batch, _)) in &self.live {
-            if !changed(cell, &batch.0) {
-                continue;
+            let change = refresh(cell, &batch.0);
+            if !matches!(change, Refresh::Keep) {
+                dirty.push((cell, &batch.0, change));
             }
-            if let Some(edit) = self.rebuild(cell, &batch.0, pieces)? {
+        }
+        let edits = jobs::map(&dirty, |(cell, batch, change)| {
+            let previous = match change {
+                Refresh::Patch(tiles) => self.edited.get(cell).map(|old| (old.as_ref(), tiles.clone())),
+                _ => None,
+            };
+            self.rebuild(*cell, batch, pieces, previous)
+        });
+        for ((cell, _, _), edit) in dirty.into_iter().zip(edits) {
+            if let Some(edit) = edit? {
                 self.edited.insert(cell, Arc::new(edit));
             } else {
                 self.edited.remove(&cell);
@@ -42,29 +86,25 @@ impl Stream {
         Ok(())
     }
 
-    fn rebuild(&self, cell: Cell, base: &Batch, pieces: &BTreeMap<String, Piece>) -> Result<Option<Edited>> {
+    fn rebuild(
+        &self,
+        cell: Cell,
+        base: &Batch,
+        pieces: &BTreeMap<String, Piece>,
+        previous: Option<(&Edited, BTreeSet<usize>)>,
+    ) -> Result<Option<Edited>> {
         let ([x, z], [right, back]) = self.layout.span(cell)?;
         let mut work = NavMesh {
             plan: base.plan,
             low: (x, z),
             count: (right - x, back - z),
-            tiles: base.tiles.clone(),
+            tiles: Tiles::Grid(base.tiles.clone()),
             areas: base.areas.clone(),
             ..NavMesh::default()
         };
+        // All tiles that still differ from the prepared ground, even outside this change.
         let mut dirty = BTreeSet::new();
-        let mut touch = |piece: &Piece| {
-            let Some((low, high)) = piece.bounds() else { return false };
-            let (a, b) = (work.tile_at(low, 1), work.tile_at(high, -1));
-            let (x0, x1) = (a.0.max(x), b.0.min(right - 1));
-            let (z0, z1) = (a.1.max(z), b.1.min(back - 1));
-            for j in z0..=z1 {
-                for i in x0..=x1 {
-                    dirty.insert(((j - z) * (right - x) + i - x) as usize);
-                }
-            }
-            x0 <= x1 && z0 <= z1
-        };
+        let mut touch = |piece: &Piece| work.tile_bounds(piece).is_some_and(|bounds| base.touch(bounds, &mut dirty));
         // Both ends of a move matter, even when the piece now lies outside its old cell.
         for name in self.removed.iter().chain(pieces.keys()) {
             if let Some(before) = base.pieces.get(name) {
@@ -82,16 +122,43 @@ impl Stream {
                 work.areas.push(name);
             }
         }
-        used.extend(
-            base.pieces.iter().filter(|(name, _)| !pieces.contains_key(*name) && !self.removed.contains(*name)),
-        );
-        let again: Vec<_> = dirty.into_iter().collect();
-        let parts = work.parts(&again, used.into_values());
-        work.rebuild_parts(&again, &parts);
+        let (changed, again) = if let Some((old, mut changed)) = previous {
+            // A new name can shift the numbers of other live areas. Numbers break ties
+            // on coincident surfaces, so revisit their inputs even where covered.
+            if old.areas != work.areas {
+                for piece in used.values() {
+                    let area = work.area(&piece.area) as usize;
+                    if area >= base.areas.len()
+                        && old.areas.get(area) != Some(&piece.area)
+                        && let Some(bounds) = work.tile_bounds(piece)
+                    {
+                        base.touch(bounds, &mut changed);
+                    }
+                }
+            }
+            work.tiles = Tiles::Grid(old.tiles.clone());
+            let tiles = work.tiles.grid_mut();
+            for &i in changed.difference(&dirty) {
+                tiles[i] = base.tiles[i].clone();
+            }
+            let again: Vec<_> = changed.intersection(&dirty).copied().collect();
+            (changed, again)
+        } else {
+            let again = dirty.iter().copied().collect();
+            (dirty, again)
+        };
+        if !again.is_empty() {
+            used.extend(
+                base.pieces.iter().filter(|(name, _)| !pieces.contains_key(*name) && !self.removed.contains(*name)),
+            );
+            let parts = work.parts(&again, used.into_values());
+            work.rebuild_parts(&again, &parts);
+        }
+        // A restored tile can have edited neighbours, and both sides need their new seams.
         let near: BTreeSet<usize> =
-            again.iter().flat_map(|&i| work.around(i).into_iter().flatten().chain([i])).collect();
+            changed.iter().flat_map(|&i| work.around(i).into_iter().flatten().chain([i])).collect();
         work.connect(&near.into_iter().collect::<Vec<_>>());
-        Ok(Some(Edited { tiles: work.tiles, areas: work.areas }))
+        Ok(Some(Edited { tiles: work.tiles.into_grid(), areas: work.areas }))
     }
 
     pub(in crate::mesh) fn restore_edits(
@@ -113,7 +180,7 @@ impl Stream {
             }
         }
         self.check_edits(&pieces)?;
-        self.refresh_edits(&pieces, |_, _| true)?;
+        self.refresh_edits(&pieces, |_, _| Refresh::Rebuild)?;
         let mut mesh = NavMesh {
             plan: self.layout.plan,
             settings: self.layout.settings.clone(),
@@ -142,6 +209,11 @@ impl Stream {
 }
 
 impl NavMesh {
+    fn tile_bounds(&self, piece: &Piece) -> Option<TileBounds> {
+        let (low, high) = piece.bounds()?;
+        Some((self.tile_at(low, 1), self.tile_at(high, -1)))
+    }
+
     /// Apply live edits to a named [`stream`](Self::stream) together. A piece replaces
     /// its prepared namesake wherever it occurs, including margins. `None` clears that
     /// replacement. Give the complete set of names to hide and area costs to override.
@@ -184,20 +256,33 @@ impl NavMesh {
             }
         }
         if !changed.is_empty() {
-            // Revisit the prepared input by name and both ends of a live move by
-            // extent. A distant edit keeps every tile of an already edited cell.
+            // Both ends of a move matter. The prepared namesake changes only when it
+            // becomes hidden or visible, wherever a batch has kept it in its margin.
             let bounds: Vec<_> = changed
                 .iter()
                 .flat_map(|name| [self.pieces.get(name), pieces.get(name)])
                 .flatten()
-                .filter_map(Piece::bounds)
-                .map(|(a, b)| (self.tile_at(a, 1), self.tile_at(b, -1)))
+                .filter_map(|piece| self.tile_bounds(piece))
+                .collect();
+            let prepared: Vec<_> = changed
+                .iter()
+                .filter(|name| {
+                    let was_hidden = old.removed.contains(*name) || self.pieces.contains_key(*name);
+                    let hidden = stream.removed.contains(*name) || pieces.contains_key(*name);
+                    was_hidden != hidden
+                })
                 .collect();
             stream.refresh_edits(&pieces, |_, batch| {
-                let low = batch.tiles[0].at;
-                let high = batch.tiles[batch.tiles.len() - 1].at;
-                changed.iter().any(|name| batch.pieces.contains_key(name))
-                    || bounds.iter().any(|(a, b)| a.0 <= high.0 && b.0 >= low.0 && a.1 <= high.1 && b.1 >= low.1)
+                let mut tiles = BTreeSet::new();
+                for &range in &bounds {
+                    batch.touch(range, &mut tiles);
+                }
+                for name in &prepared {
+                    if let Some(range) = batch.pieces.get(*name).and_then(|piece| self.tile_bounds(piece)) {
+                        batch.touch(range, &mut tiles);
+                    }
+                }
+                if tiles.is_empty() { Refresh::Keep } else { Refresh::Patch(tiles) }
             })?;
             return self.replace(stream, links, pieces);
         }

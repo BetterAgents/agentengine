@@ -11,7 +11,7 @@ use agentengine_core::{Fault, Result, Tick, Vec3, jobs};
 use agentengine_reflect::{Component, Key, Reflect};
 use agentengine_world::{Entity, Transform, Types, World};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use files::Index;
@@ -88,12 +88,13 @@ struct Job {
     index: Arc<Index>,
     ids: Vec<Entity>,
     work: Option<(Cell, Worker)>,
+    due: AtomicU64,
     started: AtomicBool,
     result: OnceLock<Result<(Arc<Prepared>, Option<Product>)>>,
 }
 
 impl Job {
-    fn start(index: &Arc<Index>, cell: &Cell, ids: Vec<Entity>, worker: &Option<Worker>) -> Arc<Self> {
+    fn start(index: &Arc<Index>, cell: &Cell, ids: Vec<Entity>, worker: &Option<Worker>, due: Tick) -> Arc<Self> {
         let mut slot = index.sources[cell].job.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(job) = slot.upgrade().filter(|job| {
             job.ids == ids
@@ -103,6 +104,11 @@ impl Job {
                     _ => false,
                 }
         }) {
+            // A copy can request the same work at an earlier tick. The old
+            // wake remains harmless because only one thread can claim the job.
+            if job.due.fetch_min(due.0, Ordering::Relaxed) > due.0 && !job.started.load(Ordering::Relaxed) {
+                job.queue(due);
+            }
             return job;
         }
         let work = worker.as_ref().map(|worker| (cell.clone(), worker.clone()));
@@ -110,18 +116,23 @@ impl Job {
             index: index.clone(),
             ids,
             work,
+            due: AtomicU64::new(due.0),
             started: AtomicBool::new(false),
             result: OnceLock::new(),
         });
         *slot = Arc::downgrade(&job);
-        let pending = slot.clone();
-        // Only the once cell carries the result. A cancelled request needs no more work.
-        drop(jobs::Pending::spawn(move || {
+        job.queue(due);
+        job
+    }
+
+    fn queue(self: &Arc<Self>, due: Tick) {
+        let pending = Arc::downgrade(self);
+        // Dropping the last map or replacing the files cancels unclaimed work.
+        drop(jobs::Pending::loading(due, move || {
             if let Some(job) = pending.upgrade() {
                 job.run();
             }
         }));
-        job
     }
 
     /// If a step has already taken this job, the queued copy must leave the
@@ -284,11 +295,11 @@ impl Map {
         let [near, far] = self.radii();
         let mut why = Interest::Away;
         for (id, _) in self.world.all::<Anchor>() {
-            let at = [self.world.global(id).origin];
-            if self.nearby(cell, &at, near) {
+            let squared = self.distance_squared(cell, &[self.world.global(id).origin]);
+            if squared <= near * near {
                 return Ok(Interest::Near(id));
             }
-            if self.is_live(cell) && why == Interest::Away && self.nearby(cell, &at, far) {
+            if self.is_live(cell) && why == Interest::Away && squared <= far * far {
                 why = Interest::Margin(id);
             }
         }
@@ -347,25 +358,25 @@ impl Map {
         home.chain(guests).copied().collect()
     }
 
-    fn launch(&mut self, cell: Cell, ids: Vec<Entity>, requested: Tick) {
-        let job = Job::start(&self.index, &cell, ids, &self.worker);
+    fn launch(&mut self, cell: Cell, ids: Vec<Entity>, requested: Tick, due: Tick) {
+        let job = Job::start(&self.index, &cell, ids, &self.worker, due);
         self.jobs.insert(cell, Request { requested, job });
     }
 
     fn restart_jobs(&mut self) {
-        let mut jobs: BTreeMap<Cell, Vec<Entity>> = BTreeMap::new();
+        let mut jobs: BTreeMap<Cell, (Tick, Vec<Entity>)> = BTreeMap::new();
         self.deadlines.clear();
         for batch in self.state.future.values().flatten() {
             if batch.last {
                 self.deadlines.entry(batch.cell.clone()).or_default()[usize::from(batch.arriving)] = Some(batch.tick);
             }
             if batch.arriving {
-                jobs.entry(batch.cell.clone()).or_default().extend(batch.entities());
+                jobs.entry(batch.cell.clone()).or_insert_with(|| (batch.tick, Vec::new())).1.extend(batch.entities());
             }
         }
         self.jobs.clear();
-        for (cell, ids) in jobs {
-            self.launch(cell, ids, self.tick());
+        for (cell, (due, ids)) in jobs {
+            self.launch(cell, ids, self.tick(), due);
         }
     }
 
@@ -380,32 +391,34 @@ impl Map {
         }
     }
 
-    fn nearby(&self, cell: &Cell, anchors: &[Vec3], distance: f64) -> bool {
-        let near = |dx: f64, dz: f64| dx * dx + dz * dz <= distance * distance;
+    fn distance_squared(&self, cell: &Cell, anchors: &[Vec3]) -> f64 {
+        let squared = |dx: f64, dz: f64| dx * dx + dz * dz;
         match cell {
-            Cell::Always(_) => true,
+            Cell::Always(_) => 0.,
             Cell::Grid(x, z) => {
                 let side = self.cell_size();
                 let gap = |position: f32, number: i32| {
                     let offset = f64::from(position) - f64::from(number) * side;
                     offset - offset.clamp(0., side)
                 };
-                anchors.iter().any(|at| near(gap(at.x, *x), gap(at.z, *z)))
+                anchors.iter().map(|at| squared(gap(at.x, *x), gap(at.z, *z))).fold(f64::INFINITY, f64::min)
             }
-            Cell::Place(name) => self.index.settings.places[name].doors.iter().any(|name| {
-                let id = self.index.names[name];
-                let Some(at) = self.door_position(id) else { return false };
-                anchors.iter().any(|p| near(f64::from(p.x) - f64::from(at.x), f64::from(p.z) - f64::from(at.z)))
-            }),
+            Cell::Place(name) => self.index.settings.places[name]
+                .doors
+                .iter()
+                .filter_map(|name| self.door_position(self.index.names[name]))
+                .flat_map(|at| {
+                    anchors
+                        .iter()
+                        .map(move |p| squared(f64::from(p.x) - f64::from(at.x), f64::from(p.z) - f64::from(at.z)))
+                })
+                .fold(f64::INFINITY, f64::min),
         }
     }
 
     /// Reassign a moved root and all its parts together. An item held by something outside the map
     /// follows its holder. A marker on a part keeps the whole attachment tree.
     fn ownership(&mut self) -> BTreeSet<Entity> {
-        self.active.retain(|&id, _| self.world.contains(id));
-        self.linked.retain(|id| self.active.contains_key(id));
-        self.state.hidden.retain(|id, _| self.active.contains_key(id));
         self.state.moved.retain(|&id, _| self.world.contains(id) || self.world.is_reserved(id));
         let root = |mut id| {
             while let Some(parent) = self.world.parent(id) {
@@ -417,12 +430,15 @@ impl Map {
         let stays = self.world.all::<Stays>().filter_map(|(id, stays)| stays.0.then_some(id));
         let mut pinned: BTreeSet<_> = anchors.chain(stays).map(root).collect();
         let mut attached = Vec::new();
+        let mut gone = Vec::new();
+        let mut home_of = self.index.by_home(|cell| cell);
         for (&id, original) in &self.active {
+            if !self.world.contains(id) {
+                gone.push(id);
+                continue;
+            }
             let top = root(id);
             if top != id {
-                if pinned.contains(&top) || !self.active.contains_key(&top) {
-                    pinned.insert(id);
-                }
                 attached.push((id, top));
                 continue;
             }
@@ -430,23 +446,33 @@ impl Map {
                 continue;
             }
             let at = self.world.get::<Transform>(id).map(|t| t.position);
-            let base = original.components.iter().find_map(|c| c.get::<Transform>()).map(|t| t.position);
-            if at == base || at.is_none() {
+            if at == original.position || at.is_none() {
                 self.state.moved.remove(&id);
                 continue;
             }
-            let home = &self.index.by_id[&id].0;
+            let Some(home) = home_of(id) else { continue };
             if !matches!(home, Cell::Grid(..)) {
                 self.state.moved.remove(&id);
             } else if let Some(cell) = at.and_then(|position| self.at(position)) {
                 self.state.move_to(id, cell, home);
             }
         }
+        for id in gone {
+            self.active.remove(&id);
+        }
+        self.linked.retain(|id| self.active.contains_key(id));
+        self.state.hidden.retain(|id, _| self.active.contains_key(id));
         // A part can precede its parent in the file. Decide every root before moving the parts.
         for (id, top) in attached {
-            if let Some(owner) = self.owner(top).cloned() {
-                let home = &self.index.by_id[&id].0;
-                self.state.move_to(id, owner, home);
+            if pinned.contains(&top) || !self.active.contains_key(&top) {
+                pinned.insert(id);
+            }
+            if let Some(owner) = self.state.moved.get(&top).or_else(|| home_of(top)) {
+                if Some(owner) == home_of(id) {
+                    self.state.moved.remove(&id);
+                } else if self.state.moved.get(&id) != Some(owner) {
+                    self.state.moved.insert(id, owner.clone());
+                }
             }
         }
         pinned
@@ -516,27 +542,53 @@ impl Map {
             Some(id) => vec![self.world.global(id).origin],
             None => self.world.all::<Anchor>().map(|(id, _)| self.world.global(id).origin).collect(),
         };
-        let decisions: Vec<_> = self
+        let mut decisions: Vec<_> = self
             .cells()
             .filter(|cell| !self.deadlines.contains_key(cell))
             .filter_map(|cell| {
                 let live = self.is_live(cell);
                 let distance = self.radii()[usize::from(live)];
-                let wanted = self.holds(cell) > 0 || self.nearby(cell, &anchors, distance);
-                (live != wanted).then(|| (cell.clone(), wanted))
+                let squared = self.distance_squared(cell, &anchors);
+                let wanted = self.holds(cell) > 0 || squared <= distance * distance;
+                (live != wanted).then(|| (cell.clone(), wanted, if wanted { squared } else { f64::INFINITY }))
             })
             .collect();
-        for (cell, arriving) in decisions {
+        // Reserve the nearest ground before spending its tile slots on
+        // departures. Already promised batches keep their place. The step
+        // still applies everything due together in coordinate order.
+        decisions.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        for (cell, arriving, _) in decisions {
             self.book(tick, cell, arriving)?;
         }
         // Resolve all results due now before touching the world.
-        for batch in self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving) {
+        let due = self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving);
+        let mut helped = false;
+        for batch in due.clone() {
             let Request { job, requested } = &self.jobs[&batch.cell];
             if let Some(result) = job.result.get() {
                 result.as_ref().map_err(Clone::clone)?;
             } else {
                 let lead = tick.0.saturating_sub(requested.0);
                 waiting(&batch.cell, true, lead);
+                // A teleport can fill several workers and leave many more
+                // cells queued for this tick. The frame is already blocked.
+                // Claim the remaining work together without waiting on the pool
+                // for anything another thread has already taken.
+                if !helped {
+                    helped = true;
+                    let queued: Vec<_> = due
+                        .clone()
+                        .map(|b| &self.jobs[&b.cell].job)
+                        .filter(|j| !j.started.load(Ordering::Relaxed))
+                        .collect();
+                    match queued.as_slice() {
+                        [] => (),
+                        [one] => one.run(),
+                        many => {
+                            jobs::map(many, |j| j.run());
+                        }
+                    }
+                }
                 let result = job.collect();
                 waiting(&batch.cell, false, lead);
                 result?;
@@ -573,11 +625,9 @@ impl Map {
                     events.push(Event::Came { cell: cell.clone(), ticks_away });
                 }
             } else {
-                for id in batch.entities() {
-                    if !kept.contains(&id) && self.owner(id) == Some(cell) {
-                        self.suspend(id);
-                    }
-                }
+                let leaving: Vec<_> =
+                    batch.entities().filter(|id| !kept.contains(id) && self.owner(*id) == Some(cell)).collect();
+                self.suspend_batch(&leaving);
                 if batch.last {
                     self.prepared.remove(cell);
                     self.state.live.remove(cell);
@@ -587,15 +637,23 @@ impl Map {
             }
             visit(&batch);
         }
-        // A moved or released object can belong to a cell that had already left.
+        self.suspend_batch(&self.strays(room, &kept));
+        self.bind()?;
+        self.state.tick = Some(tick);
+        Ok(events)
+    }
+
+    /// A moved or released object can belong to a cell that had already left.
+    fn strays(&self, mut room: Budget, kept: &BTreeSet<Entity>) -> Vec<Entity> {
+        let covered = |cell: &Cell| self.is_live(cell) || self.deadlines.contains_key(cell);
+        let mut covered_at_home = self.index.by_home(covered);
         let mut strays = Vec::new();
         for &id in self.active.keys() {
             if room.entities == 0 {
                 break;
             }
-            if kept.contains(&id)
-                || self.owner(id).is_none_or(|cell| self.is_live(cell) || self.deadlines.contains_key(cell))
-            {
+            let present = self.state.moved.get(&id).map_or_else(|| covered_at_home(id).unwrap_or(true), covered);
+            if present || kept.contains(&id) {
                 continue;
             }
             if self.world.component(id, "solid").is_some() || self.world.component(id, "collider").is_some() {
@@ -607,12 +665,7 @@ impl Map {
             strays.push(id);
             room.entities -= 1;
         }
-        for id in strays {
-            self.suspend(id);
-        }
-        self.bind()?;
-        self.state.tick = Some(tick);
-        Ok(events)
+        strays
     }
 }
 
@@ -631,6 +684,199 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_moved_solid_keeps_its_collider_slot_in_the_new_cell() -> Result<()> {
+        #[derive(Clone, Component, Reflect)]
+        struct Solid;
+        let mut types = Types::new();
+        crate::types(&mut types);
+        types.add::<Solid>();
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\"\nbudget.colliders = 1"),
+            ("scenes/row/0_0.toml", "[entities.crate]\nsolid = {}"),
+            ("scenes/row/1_0.toml", "[entities.floor]\nsolid = {}"),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        let next = Cell::Grid(1, 0);
+        map.set_work(next.clone(), 1, 0)?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.step(Tick(0))?;
+        let item = map.world.find("crate").unwrap();
+        map.world.insert(item, Transform::at(Vec3::new(110., 0., 1.)));
+        map.step(Tick(1))?;
+        assert!(map.world.is_reserved(item));
+        map.hold(next)?;
+        map.step(Tick(2))?;
+        assert!(map.world.find("floor").is_some());
+        assert!(map.world.is_reserved(item));
+        map.step(Tick(3))?;
+        assert_eq!(map.world.find("crate"), Some(item));
+        Ok(())
+    }
+
+    #[test]
+    fn strays_in_a_live_range_take_only_the_remaining_budget_in_handle_order() -> Result<()> {
+        #[derive(Clone, Component, Reflect)]
+        struct Solid;
+        let mut types = Types::new();
+        crate::types(&mut types);
+        types.add::<Solid>();
+        let scenes = Scenes::from_texts([
+            (
+                "maps/test.toml",
+                "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\"\nbudget = { entities = 3, colliders = 1 }",
+            ),
+            (
+                "scenes/row/0_0.toml",
+                r#"
+                [entities.one]
+                solid = {}
+                [entities.two]
+                solid = {}
+                [entities.three]
+                [entities.four]
+            "#,
+            ),
+            ("scenes/row/1_0.toml", "[entities.door]"),
+            ("scenes/row/2_0.toml", ""),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.step(Tick(0))?;
+        map.step(Tick(1))?;
+        let ids = ["one", "two", "three", "four"].map(|name| map.world.find(name).unwrap());
+        for id in ids {
+            map.world.insert(id, Transform::at(Vec3::new(110., 0., 2.)));
+        }
+        // One scheduled marker leaves room for two strays but only one solid.
+        map.hold(Cell::Grid(2, 0))?;
+        map.step(Tick(2))?;
+        assert_eq!(ids.map(|id| map.world.contains(id)), [false, true, false, true]);
+        assert!(ids.iter().all(|&id| map.owner(id) == Some(&Cell::Grid(1, 0))));
+        map.world.insert(ids[1], Stays(true));
+        map.step(Tick(3))?;
+        assert_eq!(ids.map(|id| map.world.contains(id)), [false, true, false, false]);
+        map.world.remove::<Stays>(ids[1]);
+        map.step(Tick(4))?;
+        assert!(ids.iter().all(|&id| map.world.is_reserved(id)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reloaded_cell_can_surround_a_stray_from_another_file() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let mut scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.first]"),
+            ("scenes/row/1_0.toml", "[entities.middle]\nstays = true"),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.hold(Cell::Grid(1, 0))?;
+        map.step(Tick(0))?;
+        let middle = map.world.find("middle").unwrap();
+        map.release(&Cell::Grid(1, 0))?;
+        map.step(Tick(1))?;
+        let edit = crate::Edits::new().write("scenes/row/0_0.toml", "[entities.first]\n[entities.last]");
+        scenes.reload_map(&mut map, &edit).unwrap();
+        assert!(map.world.find("first").unwrap() < middle && middle < map.world.find("last").unwrap());
+        map.world.remove::<Stays>(middle);
+        map.step(Tick(2))?;
+        assert!(map.world.is_reserved(middle));
+        Ok(())
+    }
+
+    #[test]
+    fn a_holder_reusing_a_file_slot_does_not_take_ownership() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.box.parts.lid]\n[entities.old]\n[entities.item]"),
+            ("scenes/row/1_0.toml", ""),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        let other = Cell::Grid(1, 0);
+        map.hold(Cell::Grid(0, 0))?;
+        map.hold(other.clone())?;
+        map.step(Tick(0))?;
+        let item = map.world.find("item").unwrap();
+        map.world.insert(item, Transform::at(Vec3::new(110., 0., 1.)));
+        map.step(Tick(1))?;
+        let old = map.world.find("old").unwrap();
+        map.world.despawn(old);
+        let holder = map.world.spawn("holder");
+        assert_eq!(holder.index(), old.index());
+        map.world.attach(item, Some(holder))?;
+        map.release(&other)?;
+        map.step(Tick(2))?;
+        assert_eq!(map.owner(item), Some(&other));
+        assert_eq!(map.world.parent(item), Some(holder));
+        map.world.attach(item, None)?;
+        map.step(Tick(3))?;
+        assert!(map.world.is_reserved(item));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_queue_prioritizes_the_first_batch_and_drops_abandoned_cells() -> Result<()> {
+        if std::env::var("RAYON_NUM_THREADS").as_deref() != Ok("1") {
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "map::tests::a_full_queue_prioritizes_the_first_batch_and_drops_abandoned_cells"])
+                .env("RAYON_NUM_THREADS", "1")
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Ok(());
+        }
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 5\nbudget = { entities = 1 }\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.box]\nat = [2, 0, 2]"),
+            ("scenes/row/1_0.toml", "[entities.lamp]\nat = [107, 0, 2]"),
+            ("scenes/row/2_0.toml", "[entities.mat]\nat = [209, 0, 2]"),
+        ]);
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let mut map = scenes.map(&types, "test")?;
+        let (report, ran) = std::sync::mpsc::channel();
+        map.prepare_cells(move |_, cell| {
+            report.send(cell.clone()).unwrap();
+            Ok(Arc::new(()))
+        })?;
+        // Keep the only worker busy until all requests have been submitted.
+        let (started, busy) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let occupied = jobs::Pending::loading(Tick(0), move || {
+            started.send(()).unwrap();
+            resume.recv().unwrap();
+        });
+        busy.recv().unwrap();
+        let near = Cell::Grid(0, 0);
+        let far = Cell::Grid(1, 0);
+        let mut later = map.clone();
+        later.book(Tick(20), far.clone(), true)?;
+        later.book(Tick(90), near.clone(), true)?;
+        let mut abandoned = map.clone();
+        abandoned.hold(Cell::Grid(2, 0))?;
+        drop(abandoned);
+        let complete = map.hold(near.clone())?;
+        let first = map.pending().next().unwrap().tick;
+        assert!(first < complete);
+        assert!(Arc::ptr_eq(&map.jobs[&near].job, &later.jobs[&near].job));
+        assert_eq!(map.jobs[&near].job.due.load(Ordering::Relaxed), first.0);
+        let drained = jobs::Pending::loading(Tick(200), || ());
+        release.send(()).unwrap();
+        assert_eq!(occupied.collect(), Some(()));
+        assert_eq!(drained.collect(), Some(()));
+        assert_eq!(ran.try_iter().collect::<Vec<_>>(), [near, far]);
+        Ok(())
+    }
+
+    #[test]
     fn a_queued_copy_leaves_the_pool_free_when_the_consumer_claimed_the_job() -> Result<()> {
         let scenes = Scenes::from_texts([
             ("maps/test.toml", "cell = 100\nnear = 0\nahead = 1\ncells = \"row/*\""),
@@ -643,6 +889,7 @@ mod tests {
             index: map.index,
             ids: Vec::new(),
             work: None,
+            due: AtomicU64::new(1),
             started: AtomicBool::new(true),
             result: OnceLock::new(),
         };
@@ -673,6 +920,7 @@ mod tests {
             index: job.index.clone(),
             ids: job.ids.clone(),
             work: None,
+            due: AtomicU64::new(due.0),
             started: AtomicBool::new(false),
             result: OnceLock::new(),
         });

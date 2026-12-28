@@ -334,6 +334,22 @@ mod raw {
     }
 
     #[test]
+    fn an_arrival_reserves_slots_first_but_tied_batches_apply_in_coordinate_order() -> Result {
+        let root = files();
+        write(root.path(), "scenes/inside.toml", "[entities.jar]\ncount = 4\n[entities.table]\ncount = 1");
+        let mut session = open(root.path())?;
+        advance(&mut session, 2);
+        session.send(250);
+        advance(&mut session, 4);
+        let game = &session.state.game;
+        let room = Cell::Place("room".into());
+        // Both the square and the room have one entity left for tick six.
+        assert_eq!(game.batches.iter().map(|b| &b.cell).collect::<Vec<_>>(), [&GRID, &room]);
+        assert_eq!(game.events, [Event::Left { cell: GRID, tick: Tick(6) }, Event::Came { cell: room, ticks_away: 0 }]);
+        Ok(())
+    }
+
+    #[test]
     fn a_place_comes_back_with_the_same_handle_and_edits_after_a_save() -> Result {
         let root = files();
         let mut session = open(root.path())?;
@@ -342,11 +358,15 @@ mod raw {
         session.send(250);
         advance(&mut session, 3);
         let game = &session.state.game;
-        assert_eq!(game.events, [Event::Left { cell: GRID, tick: Tick(5) }]);
-        assert_eq!(game.batches.iter().map(|b| &b.cell).collect::<Vec<_>>(), [&GRID, &room]);
+        // The arriving room gets both slots at tick five. The square
+        // finishes leaving with the next free slot at tick six.
+        assert_eq!(game.events, [Event::Came { cell: room.clone(), ticks_away: 0 }]);
+        assert_eq!(game.batches.iter().map(|b| &b.cell).collect::<Vec<_>>(), [&room]);
+        assert!(game.map.is_live(&GRID));
         advance(&mut session, 1);
         let game = &mut session.state.game;
-        assert_eq!(game.events, [Event::Came { cell: room.clone(), ticks_away: 0 }]);
+        assert_eq!(game.events, [Event::Left { cell: GRID, tick: Tick(6) }]);
+        assert_eq!(game.batches.iter().map(|b| &b.cell).collect::<Vec<_>>(), [&GRID]);
         let jar = game.map.world.find("jar").unwrap();
         game.map.world.get_mut::<Count>(jar).unwrap().0 = 9;
         session.edited();

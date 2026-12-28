@@ -146,6 +146,8 @@ pub(super) struct Source {
     pub template: Arc<Template>,
     pub hash: u64,
     pub colliders: u32,
+    /// One flag per handle, including the scene marker. Reused for both directions.
+    pub solid: Box<[bool]>,
     /// First the scene itself, then the entities in template order.
     pub ids: Vec<Entity>,
     pub job: Mutex<Weak<Job>>,
@@ -277,8 +279,12 @@ impl Index {
             let input = input.finish();
             hash.bytes(cell.text().as_bytes());
             hash.word(input);
-            let colliders = template.pieces.iter().filter(|piece| Source::collider(piece)).count() as u32;
-            sources.insert(cell, Source { template, hash: input, colliders, ids: Vec::new(), job: Mutex::default() });
+            let solid: Box<[_]> = std::iter::once(false).chain(template.pieces.iter().map(Source::collider)).collect();
+            let colliders = solid.iter().filter(|&&s| s).count() as u32;
+            sources.insert(
+                cell,
+                Source { template, hash: input, colliders, solid, ids: Vec::new(), job: Mutex::default() },
+            );
         }
         let mut index = Self {
             name: name.to_owned(),
@@ -338,6 +344,27 @@ impl Index {
     pub fn source(&self, entity: Entity) -> (&Source, usize) {
         let (cell, at) = &self.by_id[&entity];
         (&self.sources[cell], *at)
+    }
+
+    /// Reuse the answer for a run of handles from the same file. An empty layout means
+    /// assign produced one consecutive run starting at 0v0. Compare both parts of the
+    /// handle so a game spawn reusing a despawned slot cannot fall inside the run.
+    pub fn by_home<'a, T: Copy>(&'a self, query: impl Fn(&'a Cell) -> T) -> impl FnMut(Entity) -> Option<T> {
+        let mut last = None;
+        move |id| {
+            if let Some((first, end, value)) = last
+                && (first..=end).contains(&id.to_bits())
+            {
+                return Some(value);
+            }
+            let (home, _) = self.by_id.get(&id)?;
+            let value = query(home);
+            if self.layout.is_empty() {
+                let ids = &self.sources[home].ids;
+                last = Some((ids.first()?.to_bits(), ids.last()?.to_bits(), value));
+            }
+            Some(value)
+        }
     }
 
     fn check(&self, scenes: &Scenes, types: &Types, file: &File, faults: &mut Vec<Fault>) {

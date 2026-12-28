@@ -216,14 +216,27 @@ impl Map {
         // with the entity that uses it. A different amount denotes independent
         // work supplied by the caller, with its own index and batches.
         let indexed = self.state.work.contains_key(&cell) && colliders == source.colliders;
-        let solid = |id: Entity| {
-            let (source, at) = self.index.source(id);
-            source.piece(at).is_some_and(super::files::Source::collider)
+        // The common case has every entity in file order. A moved entity
+        // still gets its flag from its original file, even after a reload.
+        let reordered: Vec<bool>;
+        let solid = if !indexed {
+            &[][..]
+        } else if ids == source.ids {
+            &source.solid[..]
+        } else {
+            reordered = ids
+                .iter()
+                .map(|&id| {
+                    let (home, at) = self.index.source(id);
+                    home.solid[at]
+                })
+                .collect();
+            &reordered
         };
         let total = Budget {
             entities: ids.len() as u32,
             colliders: if indexed {
-                ids.iter().filter(|&&id| solid(id)).count() as u32
+                solid.iter().filter(|&&s| s).count() as u32
             } else {
                 colliders.saturating_sub(done.colliders)
             },
@@ -238,12 +251,19 @@ impl Map {
             for batch in self.state.future.get(&at.0).into_iter().flatten() {
                 room = room.less(batch.count);
             }
+            // The first batch collects the entire worker result. Starting
+            // entities without room for even one tile would make all the
+            // ground around a new anchor due at once.
+            if arriving && plan.is_empty() && done == Budget::ZERO && total.tiles > 0 && room.tiles == 0 {
+                at = later(at, 1)?;
+                continue;
+            }
             let mut count = remaining.portion(room);
             if indexed && remaining.colliders > 0 {
                 let start = (total.entities - remaining.entities) as usize;
                 let mut used = 0;
-                for (i, &id) in ids[start..start + count.entities as usize].iter().enumerate() {
-                    if solid(id) {
+                for (i, &has_collider) in solid[start..start + count.entities as usize].iter().enumerate() {
+                    if has_collider {
                         if used == room.colliders {
                             count.entities = i as u32;
                             break;
@@ -269,15 +289,15 @@ impl Map {
             }
             at = later(at, 1)?;
         }
+        if arriving {
+            self.launch(cell.clone(), ids, requested, plan[0].tick);
+        }
         for batch in plan {
             let batches = self.state.future.entry(batch.tick.0).or_default();
             let place = batches.partition_point(|b| b.cell < cell);
             batches.insert(place, batch);
         }
         self.deadlines.entry(cell.clone()).or_default()[usize::from(arriving)] = Some(at);
-        if arriving {
-            self.launch(cell, ids, requested);
-        }
         Ok(at)
     }
 }

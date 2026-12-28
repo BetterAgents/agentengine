@@ -40,6 +40,8 @@ pub(crate) struct Solid {
     width: usize,
     columns: Vec<u32>,
     spans: Vec<Span>,
+    /// Reused between filled bodies. Most props touch just a few rows.
+    whole: Vec<Option<Span>>,
     body: Body,
 }
 
@@ -61,7 +63,8 @@ impl Cut {
             part.count += 1;
         };
         for i in 0..self.count {
-            let (a, b) = (self.points[i], self.points[(i + 1) % self.count]);
+            let next = if i + 1 == self.count { 0 } else { i + 1 };
+            let (a, b) = (self.points[i], self.points[next]);
             let (da, db) = (a[axis] - at, b[axis] - at);
             if da <= 0. {
                 push(false, a);
@@ -87,37 +90,50 @@ impl Cut {
 
 impl Solid {
     pub fn new(corner: (f32, f32), cell: f32, width: usize, body: Body) -> Self {
-        Self { corner, cell, width, columns: vec![NONE; width * width], spans: Vec::new(), body }
+        Self { corner, cell, width, columns: vec![NONE; width * width], spans: Vec::new(), whole: Vec::new(), body }
     }
 
     /// Add a surface. A `filled` one is a convex body without a hollow inside. It may be open at the bottom.
     pub fn add(&mut self, triangles: impl Iterator<Item = [Vec3; 3]>, area: u8, two_sided: bool, filled: bool) {
+        if !filled {
+            for triangle in triangles {
+                self.cut(triangle, area, two_sided, Self::insert);
+            }
+            return;
+        }
         // Of a body only the lowest and the highest point in each column matter.
-        let mut whole: Vec<Option<Span>> = if filled { vec![None; self.width * self.width] } else { Vec::new() };
+        let mut whole = std::mem::take(&mut self.whole);
+        whole.resize(self.columns.len(), None);
+        let (mut first, mut end) = (whole.len(), 0);
         for triangle in triangles {
-            self.cut(triangle, area, two_sided, &mut |solid, column, span| match whole.get_mut(column) {
-                Some(Some(all)) => {
+            self.cut(triangle, area, two_sided, |solid, column, span| match &mut whole[column] {
+                Some(all) => {
                     let (low, top) = (all.low.min(span.low), if solid.is_top(&span, all) { span } else { *all });
                     *all = Span { low, ..top };
                 }
-                Some(empty) => *empty = Some(span),
-                None => solid.insert(column, span),
+                empty => {
+                    first = first.min(column);
+                    end = end.max(column + 1);
+                    *empty = Some(span);
+                }
             });
         }
-        let bottom = whole.iter().flatten().fold(f32::INFINITY, |low, span| low.min(span.low));
-        for (column, span) in whole.into_iter().enumerate() {
-            if let Some(mut span) = span {
+        let touched = &mut whole[first.min(end)..end];
+        let bottom = touched.iter().flatten().fold(f32::INFINITY, |low, span| low.min(span.low));
+        for (i, slot) in touched.iter_mut().enumerate() {
+            if let Some(mut span) = slot.take() {
                 // Models often have no face where they stand on the ground.
                 if span.high - span.low < EPSILON {
                     span.low = bottom;
                 }
-                self.insert(column, span);
+                self.insert(first + i, span);
             }
         }
+        self.whole = whole;
     }
 
     /// Cut a triangle into columns.
-    fn cut(&mut self, triangle: [Vec3; 3], area: u8, two_sided: bool, found: &mut dyn FnMut(&mut Self, usize, Span)) {
+    fn cut(&mut self, triangle: [Vec3; 3], area: u8, two_sided: bool, mut found: impl FnMut(&mut Self, usize, Span)) {
         let [a, b, c] = triangle;
         let normal = (b - a).cross(c - a);
         let length = normal.length() as f32;
@@ -126,6 +142,14 @@ impl Solid {
         }
         let up = normal.y / length;
         let walkable = if two_sided { up.abs() } else { up } >= self.body.upright;
+        // Horizontal surfaces give the same height and floor in every
+        // column. Keep negative zero on the full clipping path.
+        let level = (a.y.to_bits() != (-0.0f32).to_bits()
+            && a.y.to_bits() == b.y.to_bits()
+            && a.y.to_bits() == c.y.to_bits()
+            && normal.y != 0.
+            && length.is_finite())
+        .then_some(Span { low: a.y, high: a.y, floor: a.y, area: if walkable { area } else { 0 }, next: NONE });
         let local = |v: Vec3| [(v.x - self.corner.0) / self.cell, v.y, (v.z - self.corner.1) / self.cell];
         let mut rest = Cut { count: 3, points: [[0.; 3]; 12] };
         for (point, vertex) in rest.points.iter_mut().zip(triangle) {
@@ -150,7 +174,22 @@ impl Solid {
             }
             let first = low.floor().max(0.);
             strip = strip.split(0, first).1;
-            for column in first as usize..=high.floor().min(last) as usize {
+            let end = high.floor().min(last);
+            // A convex strip that crosses an interior boundary gives at
+            // least three points on either side. A strip that merely touches
+            // its final column needs the usual clipping and count test.
+            if let Some(span) = level
+                && strip.count >= 3
+                && high > end
+                && end > first
+                && strip.points[..strip.count].iter().any(|p| p[0] < first + 1.)
+            {
+                for column in first as usize..=end as usize {
+                    found(self, row * self.width + column, span);
+                }
+                continue;
+            }
+            for column in first as usize..=end as usize {
                 let (piece, after) = strip.split(0, column as f32 + 1.);
                 strip = after;
                 if piece.count < 3 {
@@ -349,5 +388,68 @@ impl Places {
             }
         }
         self.close();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_strips_visit_the_same_columns_as_full_clipping() {
+        let body = Body { radius: 0.25, height: 1., step: 0.25, upright: 0.8 };
+        let mut solid = Solid::new((0., 0.), 1., 12, body);
+        let edges = [-20., -0.25, 0., 0.125, 3., 3.001, 5.75, 11., 11.999, 12., 13., 25.];
+        for x in edges {
+            for z in edges {
+                for right in edges {
+                    let footprint = [(x, z), (right, 0.25), (2., 12.)];
+                    // Changing just the height cannot change the XZ footprint.
+                    // Signed zero uses the full clipper even on level triangles.
+                    let mut columns = |y: f32| {
+                        let mut touched = Vec::new();
+                        let triangle = footprint.map(|(x, z)| Vec3::new(x, y, z));
+                        solid.cut(triangle, 7, true, |_, column, span| {
+                            assert_eq!((span.low, span.high, span.floor, span.area), (y, y, y, 7));
+                            touched.push(column);
+                        });
+                        touched
+                    };
+                    assert_eq!(columns(2.), columns(-0.), "{footprint:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filled_bodies_only_join_columns_of_the_same_body() {
+        let body = Body { radius: 0.25, height: 1., step: 0.25, upright: 0.8 };
+        let new = || Solid::new((0., 0.), 1., 16, body);
+        let mut solid = new();
+        let mut reference = new();
+        let mut floor = |x: f32, z: f32, side: f32, y: f32, area| {
+            let top = [Vec3::new(x, y, z), Vec3::new(x, y, z + side), Vec3::new(x + side, y, z)];
+            let bottom = top.map(|point| point - Vec3::UP);
+            let triangles = [top, bottom];
+            solid.add(triangles.into_iter(), area, true, true);
+            // Add the same body with a fresh set of columns, in row order.
+            let mut separate = new();
+            separate.add(triangles.into_iter(), area, true, true);
+            for (column, &at) in separate.columns.iter().enumerate() {
+                if at != NONE {
+                    reference.insert(column, separate.spans[at as usize]);
+                }
+            }
+            assert_eq!(solid.columns, reference.columns);
+            assert_eq!(solid.spans.len(), reference.spans.len());
+            for (a, b) in solid.spans.iter().zip(&reference.spans) {
+                assert_eq!((a.low, a.high, a.floor, a.area, a.next), (b.low, b.high, b.floor, b.area, b.next));
+            }
+        };
+        floor(-1., -1., 35., 0., 1);
+        floor(10.2, 10.5, 2., 2., 2);
+        floor(-8., -7., 1., 4., 3);
+        floor(0., 0., 0.3, 3., 4);
+        floor(10., 10., 3., 2.5, 5);
+        floor(15.5, 15.5, 1., 7., 6);
     }
 }

@@ -100,7 +100,11 @@ square, its group and the live scene add up to sixteen.
 The [walk example](examples/world_walk/main.rs) accepts `--map` for the same route over
 streamed cells. For a state comparison, add `--hashes FILE`. Each tick writes a little-endian
 64-bit hash, starting with the setup ticks. `--delay` varies the time available to workers
-during that separate run. Start a new process for each value of `RAYON_NUM_THREADS`.
+during that separate run. Loading uses its own pool. It takes the cell with the
+earliest first batch and shares its margins and navigation tiles across the workers
+before taking the next cell. It uses a quarter of the processors with a minimum of two by default.
+Start a new process for each value of `RAYON_NUM_THREADS` to set the worker count
+in both the loading and frame pools.
 
 ## Closed rooms
 

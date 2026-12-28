@@ -4,9 +4,9 @@ use super::{Map, Origin};
 use crate::build::value_at;
 use crate::links::{Target, replace_entities};
 use crate::reload::compare_with;
-use agentengine_core::{Fault, Result};
-use agentengine_reflect::{Reader, Reflect, Value, json};
-use agentengine_world::{AnyComponent, Entity, Types, World};
+use agentengine_core::{Fault, Result, Vec3};
+use agentengine_reflect::{Component, Reader, Reflect, Value, json};
+use agentengine_world::{AnyComponent, Entity, Transform, Types, World};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,6 +25,8 @@ pub(super) struct Original {
     pub parent: Option<Entity>,
     pub components: Vec<AnyComponent>,
     pub links: Vec<Link>,
+    /// Ownership checks this every tick, even when no cell comes or goes.
+    pub position: Option<Vec3>,
 }
 
 impl Index {
@@ -67,11 +69,16 @@ impl Index {
             }
         }
         let parent = piece.and_then(|piece| source.parent(piece, &self.names));
-        Ok(Original { name, parent, components, links })
+        Ok(Original::new(name, parent, components, links))
     }
 }
 
 impl Original {
+    fn new(name: String, parent: Option<Entity>, components: Vec<AnyComponent>, links: Vec<Link>) -> Self {
+        let position = components.iter().find_map(|c| c.get::<Transform>()).map(|t| t.position);
+        Self { name, parent, components, links, position }
+    }
+
     pub fn value(&self) -> Value {
         let components = self.components.iter().map(|c| (c.name().to_owned(), c.item().to_save()));
         json!({"name":self.name,"parent":self.parent.to_save(),"with":Value::Object(components.collect())})
@@ -101,7 +108,7 @@ impl Original {
             components.push(component);
         }
         reader.finish()?;
-        Ok(Self { name: name.to_owned(), parent: parent.ok_or_else(damaged)?, components, links: Vec::new() })
+        Ok(Self::new(name.to_owned(), parent.ok_or_else(damaged)?, components, Vec::new()))
     }
 }
 
@@ -127,6 +134,35 @@ fn at_mut<'a>(value: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
         Value::Array(list) => list.get_mut(step.parse::<usize>().ok()?),
         _ => None,
     })
+}
+
+/// These two components occur on most entities. Equal float values alone would lose a change of sign at zero.
+fn unchanged(world: &World, id: Entity, original: &AnyComponent) -> bool {
+    if let Some(origin) = original.get::<Origin>() {
+        return world.get::<Origin>(id) == Some(origin);
+    }
+    if let Some(transform) = original.get::<Transform>() {
+        let bits = |Transform { position, rotation, scale }: &Transform| {
+            (
+                position.to_array().map(f32::to_bits),
+                rotation.to_array().map(f32::to_bits),
+                scale.to_array().map(f32::to_bits),
+            )
+        };
+        return world.get::<Transform>(id).is_some_and(|now| bits(now) == bits(transform));
+    }
+    false
+}
+
+/// Avoid building a path for every unchanged field. Different key order falls through to compare_with.
+fn same_save(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_save(a, b)),
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|((key, a), (other, b))| key == other && same_save(a, b))
+        }
+        _ => a == b && (!a.is_f64() || a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)),
+    }
 }
 
 impl Patch {
@@ -198,7 +234,7 @@ impl Map {
         if suspending && parent.is_none() {
             parent = self.state.waiting.get(&id).copied();
         }
-        let components = self.world.component_names(id).into_iter().filter_map(|name| {
+        let current = |name: &str| {
             let mut now = self.world.component(id, name)?.to_save();
             if suspending {
                 for &at in self.state.hidden.get(&id).into_iter().flatten() {
@@ -208,10 +244,39 @@ impl Map {
                     }
                 }
             }
-            Some((name.to_owned(), now))
-        });
-        let now = json!({"name":self.world.name(id).unwrap_or_default(),"parent":parent.to_save(),"with":Value::Object(components.collect())});
-        Patch::between(&original.value(), &now)
+            Some(now)
+        };
+        let name = self.world.name(id).unwrap_or_default();
+        let names = self.world.component_names(id);
+        let whole = || {
+            let components = names.iter().filter_map(|&key| Some((key.to_owned(), current(key)?)));
+            let now = json!({"name":name,"parent":parent.to_save(),"with":Value::Object(components.collect())});
+            Patch::between(&original.value(), &now)
+        };
+        if name != original.name || parent != original.parent || names.len() != original.components.len() {
+            return whole();
+        }
+        // The piece is in name order with Origin appended. Visit in world order, just as compare_with
+        // visits matching keys. A replacement can change the whole `with` object, even at the same count.
+        let mut file = original.components.iter();
+        let origin = file.next_back();
+        let mut patch = Patch::default();
+        for &key in &names {
+            let component = if key == Origin::NAME { origin } else { file.next() };
+            let Some(component) = component.filter(|c| c.name() == key) else { return whole() };
+            if unchanged(&self.world, id, component) {
+                continue;
+            }
+            let Some(now) = current(key) else { return whole() };
+            let before = component.item().to_save();
+            if !same_save(&before, &now) {
+                for mut edit in Patch::between(&before, &now).edits {
+                    edit.path.splice(..0, ["with".to_owned(), key.to_owned()]);
+                    patch.edits.push(edit);
+                }
+            }
+        }
+        patch
     }
 
     pub(super) fn insert(&mut self, id: Entity, original: Arc<Original>) -> Result<()> {
@@ -241,9 +306,34 @@ impl Map {
         Ok(())
     }
 
+    /// A parent that leaves first is still the saved parent of its children,
+    /// via `waiting`. Compute the whole batch against that same attachment
+    /// tree, then detach and change the records in the promised order.
+    pub(super) fn suspend_batch(&mut self, ids: &[Entity]) {
+        if ids.len() < 32 {
+            for &id in ids {
+                self.suspend(id);
+            }
+            return;
+        }
+        let patches = agentengine_core::jobs::map(ids, |&id| {
+            self.active.get(&id).map(|original| self.difference(id, original, true))
+        });
+        for (&id, patch) in ids.iter().zip(patches) {
+            if let Some(patch) = patch {
+                self.detach(id, patch);
+            }
+        }
+    }
+
     pub(super) fn suspend(&mut self, id: Entity) {
-        let Some(original) = self.active.remove(&id) else { return };
-        let patch = self.difference(id, &original, true);
+        if let Some(original) = self.active.get(&id) {
+            self.detach(id, self.difference(id, original, true));
+        }
+    }
+
+    fn detach(&mut self, id: Entity, patch: Patch) {
+        self.active.remove(&id);
         if !patch.edits.is_empty() {
             self.away.insert(id, Arc::new(patch));
         }
@@ -311,3 +401,121 @@ impl Map {
 }
 
 pub(super) type Prepared = BTreeMap<Entity, Arc<Original>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cell, Scenes, Stays};
+    use agentengine_core::Tick;
+    use agentengine_reflect::save;
+
+    #[test]
+    fn a_departing_family_saves_the_same_edits_in_a_batch_or_one_at_a_time() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let mut file = String::from("[entities.root]\n[entities.other]\n");
+        for i in 0..48 {
+            file.push_str(&format!("[entities.part{i}]\nparent = \"root\"\nat = [{i}, 0, 0]\n"));
+        }
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", &file),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.step(Tick(0))?;
+        let root = map.world.find("root").unwrap();
+        let other = map.world.find("other").unwrap();
+        let mut ids = vec![root];
+        for i in 0..48 {
+            let id = map.world.find(&format!("part{i}")).unwrap();
+            if i % 2 == 0 {
+                map.world.attach(id, Some(other))?;
+            }
+            if i % 3 == 0 {
+                map.world.get_mut::<Transform>(id).unwrap().position.y = 2.;
+            }
+            ids.push(id);
+        }
+        ids.push(other);
+        let mut serial = map.clone();
+        for &id in &ids {
+            serial.suspend(id);
+        }
+        map.suspend_batch(&ids);
+        assert!(!map.away.is_empty());
+        assert_eq!(save(&map), save(&serial));
+        Ok(())
+    }
+
+    #[test]
+    fn departure_edits_match_the_whole_entity_byte_for_byte() -> Result<()> {
+        #[derive(Clone, Component, Reflect)]
+        struct Detail {
+            target: Option<Entity>,
+            samples: Vec<Vec<f32>>,
+            notes: BTreeMap<String, Option<u32>>,
+        }
+        let mut types = Types::new();
+        crate::types(&mut types);
+        types.add::<Detail>();
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            (
+                "scenes/row/0_0.toml",
+                r#"
+                [entities.item]
+                parent = "shelf"
+                at = [3, 0, 1]
+                detail = { target = "shelf", samples = [[0, 1]], notes = { first = 1 } }
+                [entities.box]
+            "#,
+            ),
+            ("scenes/row/1_0.toml", "[entities.shelf]"),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        let cell = Cell::Grid(0, 0);
+        map.hold(cell.clone())?;
+        map.step(Tick(0))?;
+        let item = map.world.find("item").unwrap();
+        let holder = map.world.find("box").unwrap();
+        let original = map.active[&item].clone();
+        assert!(map.world.parent(item).is_none());
+        assert!(map.world.get::<Detail>(item).unwrap().target.is_none());
+        assert!(map.difference(item, &original, true).edits.is_empty());
+
+        map.world.get_mut::<Detail>(item).unwrap().samples[0][0] = -0.;
+        map.world.get_mut::<Transform>(item).unwrap().position.y = -0.;
+        assert_eq!(map.difference(item, &original, true).edits.len(), 2);
+        map.world.get_mut::<Detail>(item).unwrap().notes.insert("second".into(), None);
+        map.world.get_mut::<Origin>(item).unwrap().name = "label".into();
+        let transform = map.world.get_mut::<Transform>(item).unwrap();
+        transform.rotation.x = -0.;
+        transform.scale.z = 2.;
+        // A departure puts the temporarily hidden target and parent back before comparison.
+        let mut after = original.value();
+        after["with"]["detail"]["samples"][0][0] = json!(-0.0);
+        after["with"]["detail"]["notes"]["second"] = Value::Null;
+        after["with"]["origin"]["name"] = json!("label");
+        after["with"]["transform"] = transform.to_save();
+        // The current components are visited in name order, including origin.
+        after["with"].as_object_mut().unwrap().sort_keys();
+        let expected = Patch::between(&original.value(), &after);
+        assert_eq!(save(&map.difference(item, &original, true)), save(&expected));
+
+        map.world.rename(item, "parcel");
+        map.world.attach(item, Some(holder))?;
+        map.world.get_mut::<Detail>(item).unwrap().target = Some(holder);
+        after["name"] = json!("parcel");
+        after["parent"] = holder.to_save();
+        after["with"]["detail"]["target"] = holder.to_save();
+        // Replacing the only component is an edit of the whole object.
+        map.world.remove::<Origin>(holder);
+        map.world.insert(holder, Stays(false));
+        map.release(&cell)?;
+        map.step(Tick(1))?;
+        assert_eq!(save(&*map.away[&item]), save(&Patch::between(&original.value(), &after)));
+        assert_eq!(map.away[&holder].edits[0].path, ["with"]);
+        Ok(())
+    }
+}

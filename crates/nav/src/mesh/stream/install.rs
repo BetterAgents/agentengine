@@ -1,6 +1,7 @@
 //! Apply all planned prefixes at once, in an order independent of the workers.
+use super::edit::Refresh;
 use super::{
-    Cell, Layout, Link, NavMap, NavMesh, Piece, PreparedTiles, SIDES, Stream, Tile, add_links, check_count, check_total,
+    Cell, Layout, Link, NavMap, NavMesh, Piece, PreparedTiles, Rows, Stream, Tiles, add_links, check_count, check_total,
 };
 use agentengine_core::{Fault, Result, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,7 +139,11 @@ impl NavMesh {
         stream.removed.clone_from(&old.removed);
         stream.edited.clone_from(&old.edited);
         stream.refresh_edits(&self.pieces, |cell, batch| {
-            old.live.get(&cell).is_none_or(|(before, _)| before.hash() != batch.key)
+            if old.live.get(&cell).is_some_and(|(before, _)| before.hash() == batch.key) {
+                Refresh::Keep
+            } else {
+                Refresh::Rebuild
+            }
         })?;
         self.replace(stream, links, self.pieces.clone())
     }
@@ -157,15 +162,10 @@ impl NavMesh {
     ) -> Result<()> {
         let total: usize = stream.live.values().map(|(_, count)| count).sum();
         check_total(total)?;
-        let areas = Self::area_names(stream.ground().flat_map(|(_, names)| names))?;
-        let tiles = self.join(&stream, &areas, total);
-        let extent = |f: fn(&Tile) -> i32| {
-            let low = tiles.iter().map(f).min().unwrap_or(0);
-            let count = tiles.iter().map(f).max().map_or(0, |high| high - low + 1);
-            (low, count)
-        };
-        ((self.low.0, self.count.0), (self.low.1, self.count.1)) = (extent(|t| t.at.0), extent(|t| t.at.1));
-        self.tiles = tiles.into();
+        let areas = Self::area_names(stream.live.values().flat_map(|(batch, _)| stream.ground(batch).1))?;
+        let rows = Rows::join(self, &stream, &areas, total);
+        (self.low, self.count) = rows.extent();
+        self.tiles = Tiles::Rows(Arc::new(rows));
         self.areas = areas;
         self.stream = Some(Arc::new(stream));
         self.links = links;
@@ -175,70 +175,17 @@ impl NavMesh {
         Ok(())
     }
 
-    /// Tile and polygon numbers are dense in world order. Merge whole rows of
-    /// descriptors, then walk the four ordered neighbour lists once. A worker
-    /// already joined the interior of its batch. Only the changed seams need work.
-    fn join(&self, stream: &Stream, areas: &[String], total: usize) -> Vec<Tile> {
-        let mut rows = Vec::new();
-        for (here, names) in stream.ground() {
-            let changed = (names != areas).then(|| {
-                names.iter().map(|name| areas.iter().position(|n| n == name).unwrap_or(0) as u8).collect::<Arc<[_]>>()
-            });
-            for row in here.chunk_by(|a, b| a.at.1 == b.at.1) {
-                rows.push((row, changed.clone()));
-            }
-        }
-        rows.sort_unstable_by_key(|(row, _)| (row[0].at.1, row[0].at.0));
-        let mut tiles = Vec::with_capacity(total);
-        for (row, areas) in rows {
-            tiles.extend(row.iter().map(|tile| Tile { areas: areas.clone(), ..tile.clone() }));
-        }
-
-        let mut cursors = [0; 4];
-        let mut previous = 0;
-        for i in 0..tiles.len() {
-            let tile = &tiles[i];
-            let (x, z) = tile.at;
-            let near: [_; 4] = std::array::from_fn(|side| {
-                let (dx, dz) = SIDES[side];
-                find(&tiles, &mut cursors[side], (x + dx, z + dz))
-            });
-            let seam = (0..4).any(|side| near[side].is_some() != (tile.beside[side] != u32::MAX));
-            if seam {
-                let unchanged = |old: &&Tile| {
-                    Arc::ptr_eq(&old.geometry, &tile.geometry)
-                        && (0..4).all(|side| match (near[side], self.tiles.get(old.beside[side] as usize)) {
-                            (None, None) => true,
-                            (Some(j), Some(before)) => Arc::ptr_eq(&tiles[j].geometry, &before.geometry),
-                            _ => false,
-                        })
-                };
-                let old = find(&self.tiles, &mut previous, tile.at).map(|j| &self.tiles[j]).filter(unchanged);
-                let join = || tile.connect(&self.plan, near.map(|j| j.map(|j| &tiles[j]))).into();
-                tiles[i].links = old.map_or_else(join, |tile| tile.links.clone());
-            }
-            let [a, b, c, d] = near.map(|n| n.map_or(u32::MAX, |n| n as u32));
-            tiles[i].beside = [a, b, c, d, i as u32];
-        }
-        tiles
-    }
-
     /// A point belongs to the map, but its tile has not been installed yet.
     pub(in crate::mesh) fn missing(&self, point: Vec3) -> bool {
         let Some(stream) = &self.stream else { return false };
         let (x, z) = self.tile_at(point, 0);
         stream.layout.cells.contains(&stream.layout.owner((x, z)))
-            && self.tiles.binary_search_by_key(&(z, x), |tile| (tile.at.1, tile.at.0)).is_err()
+            && match &self.tiles {
+                Tiles::Grid(_) => true,
+                Tiles::Rows(rows) => {
+                    let i = rows.lower_bound(x, z);
+                    i == rows.len() || rows[i].at != (x, z)
+                }
+            }
     }
-}
-
-/// Every request on a cursor has a larger (Z, X) than the last one.
-fn find(tiles: &[Tile], cursor: &mut usize, (x, z): (i32, i32)) -> Option<usize> {
-    while let Some(tile) = tiles.get(*cursor) {
-        if (tile.at.1, tile.at.0) >= (z, x) {
-            return (tile.at == (x, z)).then_some(*cursor);
-        }
-        *cursor += 1;
-    }
-    None
 }

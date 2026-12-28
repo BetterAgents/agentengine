@@ -157,7 +157,7 @@ impl NavMesh {
             };
             let (tile, local) = self.split(poly);
             for portal in self.tiles[tile].portals_of(local) {
-                go(self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize));
+                go(self.number(self.destination(tile, portal) as usize, portal.poly as usize));
             }
             let joints = &self.index.joints[self.index.joints.partition_point(|joint| joint.from < poly)..];
             for joint in joints.iter().take_while(|joint| joint.from == poly) {
@@ -253,7 +253,7 @@ impl NavMesh {
             };
             let base = self.index.doors[tile] + self.tiles[tile].links.portal_first[local];
             for (i, portal) in self.tiles[tile].portals_of(local).iter().enumerate() {
-                let next = self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize);
+                let next = self.number(self.destination(tile, portal) as usize, portal.poly as usize);
                 if next != before {
                     let at = crossing(node.at, goal.at, portal.left, portal.right);
                     reach(base + i as u32, next, at, node.cost + node.at.distance_to(at) * metre);

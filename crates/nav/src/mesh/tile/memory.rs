@@ -1,5 +1,6 @@
 //! Count retained buffers at their allocated capacity. No clock or large world needed.
 use super::*;
+use crate::mesh::Tiles;
 use crate::{NavMap, NavMesh, NavSettings, Piece};
 use agentengine_core::{Aabb, Basis, Transform3D, math::real};
 
@@ -113,9 +114,10 @@ fn four_worker_batches_share_their_geometry_and_fit_the_same_budget() {
             extra += connections(&before.links);
         }
     }
-    check(&mesh, extra);
     let copy = mesh.clone();
-    assert!(Arc::ptr_eq(&mesh.tiles, &copy.tiles));
+    let (Tiles::Rows(rows), Tiles::Rows(shared)) = (&mesh.tiles, &copy.tiles) else { panic!("a map has rows") };
+    assert!(Arc::ptr_eq(rows, shared));
+    check(&mesh, extra + rows.storage());
     for cell in cells {
         assert!(mesh.uninstall(cell));
     }

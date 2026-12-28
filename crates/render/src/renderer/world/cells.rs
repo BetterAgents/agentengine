@@ -2,6 +2,8 @@
 //! used to find a live allocation. Ties use the order in which the scene first requested it.
 mod buffers;
 pub(in crate::renderer) mod copies;
+#[cfg(test)]
+mod tests;
 
 use super::super::materials::Textures;
 use super::{Pages, assembly, residency as r};
@@ -57,8 +59,8 @@ pub(in crate::renderer) struct Group {
 /// Immutable parts available to a view. A node can have several material passes.
 #[derive(Default)]
 pub(in crate::renderer) struct Frame {
-    pub rows: HashMap<NodeId, (Arc<Vec<crate::Instance>>, Arc<Group>)>,
-    pub keys: Vec<r::Key>,
+    pub rows: Arc<HashMap<NodeId, (Arc<Vec<crate::Instance>>, Arc<Group>)>>,
+    pub keys: Arc<Vec<r::Key>>,
     pub pending: usize,
     /// No view can bind a prefix of a cell. Other cells can still finish in order
     /// of priority, including when a large, more distant job is in progress.
@@ -86,6 +88,10 @@ enum Source {
     Image(usize),
     Assembly(u64, u64),
     Copies(NodeId, u64),
+    /// A single untinted copy at the local origin, e.g. one patch of a
+    /// repeated grid. Its bounds depend on the mesh and its row on the
+    /// custom values. The node supplies its own world transform at draw time.
+    Local(usize, [u32; 4]),
 }
 enum Data {
     // The strong references keep addresses valid until removal from the lookup table.
@@ -119,15 +125,22 @@ impl Entry {
     }
 }
 
+struct Input {
+    material: Material,
+    revision: u64,
+    /// The images contributed by this material in NodeData::keys.
+    images: std::ops::Range<usize>,
+}
+
 struct NodeData {
     revision: u64,
-    inputs: Vec<(Material, u64)>,
+    inputs: Vec<Input>,
     keys: Vec<r::Key>,
     center: [f64; 3],
 }
 impl NodeData {
     fn current(&self, revision: u64) -> bool {
-        self.revision == revision && self.inputs.iter().all(|(m, rev)| m.revision() == *rev)
+        self.revision == revision && self.inputs.iter().all(|i| i.material.revision() == i.revision)
     }
 }
 
@@ -206,6 +219,8 @@ pub(in crate::renderer) struct Cells {
     nodes: HashMap<NodeId, NodeData>,
     names: BTreeMap<Arc<str>, u64>,
     next: u64,
+    /// The last picture succeeded and left no outstanding work in the queue.
+    complete: bool,
     pub frame: Arc<Frame>,
     pub limits: StreamBudget,
     pub report: StreamReport,
@@ -232,6 +247,30 @@ struct Gather<'a> {
     previous: Option<&'a NodeData>,
     node: NodeData,
 }
+
+fn images(gpu: &Gpu, material: &Material, mut add: impl FnMut(Source, usize, Texture) -> Result<()>) -> Result<()> {
+    fn visit(gpu: &Gpu, value: Uniform, add: &mut impl FnMut(Source, usize, Texture) -> Result<()>) -> Result<()> {
+        match value {
+            Uniform::Array(values) => {
+                for value in values {
+                    visit(gpu, value, add)?;
+                }
+            }
+            Uniform::Texture(image) => {
+                let Some((bytes, _)) = Textures::bytes(gpu, &image)? else { return Ok(()) };
+                let (Texture::Image(p) | Texture::Mipmapped(p, _)) = &image else { unreachable!() };
+                add(Source::Image(Arc::as_ptr(p) as usize), bytes, image)?;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    for (_, field) in material.fields() {
+        visit(gpu, field, &mut add)?;
+    }
+    Ok(())
+}
+
 impl Gather<'_> {
     fn add(
         &mut self,
@@ -258,27 +297,6 @@ impl Gather<'_> {
         self.node.keys.push(key);
         Ok(())
     }
-    fn uniform(&mut self, value: Uniform) -> Result<()> {
-        match value {
-            Uniform::Array(values) => {
-                for value in values {
-                    self.uniform(value)?;
-                }
-            }
-            Uniform::Texture(image) => {
-                let Some((bytes, _)) = Textures::bytes(self.gpu, &image)? else { return Ok(()) };
-                let (Texture::Image(p) | Texture::Mipmapped(p, _)) = &image else { unreachable!() };
-                let key = Arc::as_ptr(p) as usize;
-                let gpu = self.gpu;
-                self.add(Source::Image(key), r::Kind::Texture, bytes, |textures| {
-                    textures.start(gpu, &image)?;
-                    Ok(Data::Image(image))
-                })?;
-            }
-            _ => (),
-        }
-        Ok(())
-    }
     fn mesh(&mut self, node: &Node, mesh: &Mesh) -> Result<()> {
         for (i, s) in mesh.surfaces().iter().enumerate() {
             #[cfg(feature = "models")]
@@ -297,11 +315,21 @@ impl Gather<'_> {
             }
             let mut pass = node.surface_material(mesh, i);
             while let Some(material) = pass {
-                if !self.node.inputs.iter().any(|(m, _)| m.same(material)) {
-                    self.node.inputs.push((material.clone(), material.revision()));
-                    for (_, field) in material.fields() {
-                        self.uniform(field)?;
-                    }
+                if !self.node.inputs.iter().any(|i| i.material.same(material)) {
+                    let gpu = self.gpu;
+                    let revision = material.revision();
+                    let start = self.node.keys.len();
+                    images(gpu, material, |source, bytes, image| {
+                        self.add(source, r::Kind::Texture, bytes, |textures| {
+                            textures.start(gpu, &image)?;
+                            Ok(Data::Image(image))
+                        })
+                    })?;
+                    self.node.inputs.push(Input {
+                        material: material.clone(),
+                        revision,
+                        images: start..self.node.keys.len(),
+                    });
                 }
                 pass = material.next_pass.as_deref();
             }
@@ -325,7 +353,15 @@ impl Gather<'_> {
                             (mesh.same(&m.mesh) && m.active() == rows.as_slice()).then_some(entry.source)
                         })
                     });
-                    let source = old.unwrap_or(Source::Copies(id, self.node.revision));
+                    let source = old.unwrap_or_else(|| match m.active() {
+                        [one]
+                            if one.color == agentengine_core::Color::WHITE
+                                && one.transform == agentengine_core::Transform3D::IDENTITY =>
+                        {
+                            Source::Local(m.mesh.key(), one.custom.map(f32::to_bits))
+                        }
+                        _ => Source::Copies(id, self.node.revision),
+                    });
                     self.add(source, r::Kind::MultiMesh, bytes, |_| {
                         let items = Arc::new(m.active().to_vec());
                         let upload = buffers::Upload::copies(m.mesh.clone(), items.clone());
@@ -366,6 +402,10 @@ fn center(node: &Node) -> [f64; 3] {
     }
 }
 
+fn active_cell<'a>(scene: &'a Scene, id: NodeId, node: &Node) -> Option<&'a DrawCell> {
+    scene.cell(id).filter(|_| !super::super::batch::asleep(node))
+}
+
 impl Cells {
     pub fn new(limits: StreamBudget) -> Result<Self> {
         if limits.per_picture < 16 || limits.margin > limits.resident || limits.resident < 16 {
@@ -379,6 +419,7 @@ impl Cells {
             nodes: HashMap::new(),
             names: BTreeMap::new(),
             next: 0,
+            complete: false,
             frame: Arc::default(),
             report: StreamReport::default(),
         })
@@ -390,11 +431,9 @@ impl Cells {
         textures: &mut Textures,
         scene: &Scene,
         views: &[&View],
-        id: NodeId,
-        pose: Pose,
+        DrawCell { name, door }: &DrawCell,
+        (id, node, pose): (NodeId, &Node, Pose),
     ) -> Result<()> {
-        let Some(DrawCell { name, door }) = scene.cell(id) else { return Ok(()) };
-        let node = &scene[id];
         let cell = *self.names.entry(name.clone()).or_insert_with(|| {
             self.next += 1;
             self.next
@@ -459,6 +498,56 @@ impl Cells {
         Ok(())
     }
 
+    fn same_nodes(&self, scene: &Scene, layers: u32) -> bool {
+        let (owner, topology, revision) = scene.stamp();
+        if (owner, topology, layers) != (self.frame.stamp.0, self.frame.stamp.1, self.frame.layers) {
+            return false;
+        }
+        if revision == self.frame.stamp.2 {
+            return true;
+        }
+        // An edit outside the cells can still hide or reveal a whole subtree.
+        let mut count = 0;
+        let mut same = true;
+        scene.visit(layers, |id, node, _| {
+            if same && active_cell(scene, id, node).is_some() {
+                count += 1;
+                same = self.nodes.get(&id).is_some_and(|old| Some(old.revision) == scene.revision(id));
+            }
+        });
+        same && count == self.nodes.len()
+    }
+
+    /// Material edits need not touch the scene. An eye or wind uniform can change
+    /// every picture without changing any of the images. Check each edit once.
+    fn same_images(&mut self, gpu: &Gpu) -> bool {
+        let mut edited = HashMap::new();
+        for node in self.nodes.values_mut() {
+            for input in &mut node.inputs {
+                let revision = input.material.revision();
+                if revision == input.revision {
+                    continue;
+                }
+                let keys = edited.entry((input.material.key(), revision)).or_insert_with(|| {
+                    let mut keys = Vec::new();
+                    images(gpu, &input.material, |source, _, _| {
+                        keys.push(self.table.aliases.get(&source));
+                        Ok(())
+                    })
+                    .ok()?;
+                    Some(keys)
+                });
+                // Let the ordinary traversal report invalid images in scene order.
+                let Some(keys) = keys else { return false };
+                if keys.iter().copied().ne(node.keys[input.images.clone()].iter().map(Some)) {
+                    return false;
+                }
+                input.revision = revision;
+            }
+        }
+        true
+    }
+
     /// Collect all cameras first, so a reflection and its main view cannot each spend
     /// the full allowance. Old views waiting for submission pin their complete data.
     pub fn picture(
@@ -474,18 +563,86 @@ impl Cells {
         for key in pins {
             self.queue.pin(key);
         }
+        let layers = views.iter().fold(0, |mask, v| mask | v.layers);
+        // No priority can affect a complete queue. Keep the claims and renew
+        // recency once per allocation. The next drain will request every owner
+        // again in scene order, with that picture's cameras.
+        // Even when a cell arrived, advance the saved revisions of unchanged
+        // images once per material before requesting the affected nodes.
+        let reuse = self.complete
+            && self.same_images(gpu)
+            && self.same_nodes(scene, layers)
+            && self.frame.keys.iter().all(|&key| self.queue.pin(key));
+        let mut frame = if reuse {
+            Frame {
+                rows: self.frame.rows.clone(),
+                keys: self.frame.keys.clone(),
+                pending: 0,
+                waiting: HashSet::new(),
+                hidden: HashSet::new(),
+                fading: HashSet::new(),
+                coverage: HashMap::new(),
+                stamp: scene.stamp(),
+                layers,
+            }
+        } else {
+            // On a fault the queue may already differ from the published frame.
+            self.complete = false;
+            self.upload(gpu, pages, textures, scene, views, layers, exact)?
+        };
+        // Pins alone leave the totals unchanged once the last upload has
+        // dropped out of the per-picture counts.
+        if !reuse || self.report.all.uploaded != 0 {
+            self.report = self.totals(frame.pending);
+        } else {
+            self.report.lists = 0;
+            self.report.reused = 0;
+            self.report.coverage.clear();
+        }
+        if let Some(blocks) = &scene.distant {
+            let coverage = crate::distance::select(blocks, views, window, &frame.waiting, &mut frame.hidden);
+            for name in self.names.keys() {
+                if !frame.hidden.contains(name) && !frame.waiting.contains(name) {
+                    let pixels = coverage.get(name).map_or(16, |m| m.count_ones());
+                    if pixels != 16 {
+                        frame.fading.insert(name.clone());
+                    }
+                    self.report.coverage.insert(name.clone(), pixels);
+                }
+            }
+            if !coverage.is_empty() {
+                for &id in self.nodes.keys() {
+                    if let Some(mask) = scene.cell(id).and_then(|cell| coverage.get(&cell.name)) {
+                        frame.coverage.insert(id, *mask);
+                    }
+                }
+            }
+        }
+        self.complete = frame.pending == 0 && frame.waiting.is_empty();
+        self.frame = Arc::new(frame);
+        Ok(())
+    }
+
+    fn upload(
+        &mut self,
+        gpu: &Gpu,
+        pages: &mut Pages,
+        textures: &mut Textures,
+        scene: &Scene,
+        views: &[&View],
+        layers: u32,
+        exact: bool,
+    ) -> Result<Frame> {
         let mut used = HashSet::new();
         let mut seen = HashSet::new();
-        let layers = views.iter().fold(0, |mask, v| mask | v.layers);
         let mut valid = Ok(());
         scene.visit(layers, |id, node, pose| {
-            if let Some(owner) = scene.cell(id)
-                && valid.is_ok()
-                && !super::super::batch::asleep(node)
+            if valid.is_ok()
+                && let Some(owner) = active_cell(scene, id, node)
             {
                 used.insert(owner.name.clone());
                 seen.insert(id);
-                valid = self.request(gpu, textures, scene, views, id, pose);
+                valid = self.request(gpu, textures, scene, views, owner, (id, node, pose));
             }
         });
         valid?;
@@ -520,63 +677,52 @@ impl Cells {
         {
             return Err(fault.into());
         }
-        let mut frame = Frame { pending: progress.pending, stamp: scene.stamp(), layers, ..Frame::default() };
+        let mut waiting = HashSet::new();
+        let mut rows = HashMap::new();
+        let mut keys = Vec::new();
         let mut held = HashSet::new();
         for (&id, node) in &self.nodes {
             for &key in &node.keys {
                 if self.queue.visible(key, None).is_none() {
                     if let Some(cell) = scene.cell(id) {
-                        frame.waiting.insert(cell.name.clone());
+                        waiting.insert(cell.name.clone());
                     }
                     continue;
                 }
                 if held.insert(key) {
-                    frame.keys.push(key);
+                    keys.push(key);
                 }
-                if let Data::Copies(_, items, upload) = &self.table.entries[&key].data
-                    && let Some(rows) = &upload.rows
+                if key.kind == r::Kind::MultiMesh
+                    && let Data::Copies(_, items, upload) = &self.table.entries[&key].data
+                    && let Some(group) = &upload.rows
                 {
-                    frame.rows.insert(id, (items.clone(), rows.clone()));
+                    rows.insert(id, (items.clone(), group.clone()));
                 }
             }
         }
-        let mut selected = BTreeMap::new();
-        if let Some(blocks) = &scene.distant {
-            let coverage = crate::distance::select(blocks, views, window, &frame.waiting, &mut frame.hidden);
-            for name in used {
-                if !frame.hidden.contains(&name) && !frame.waiting.contains(&name) {
-                    let pixels = coverage.get(&name).map_or(16, |m| m.count_ones());
-                    if pixels != 16 {
-                        frame.fading.insert(name.clone());
-                    }
-                    selected.insert(name, pixels);
-                }
-            }
-            if !coverage.is_empty() {
-                for &id in self.nodes.keys() {
-                    if let Some(mask) = scene.cell(id).and_then(|cell| coverage.get(&cell.name)) {
-                        frame.coverage.insert(id, *mask);
-                    }
-                }
-            }
-        }
-        self.frame = Arc::new(frame);
-        let totals = self.queue.totals();
-        let mut report = StreamReport {
-            all: totals.all,
-            by_kind: totals.by_kind,
+        Ok(Frame {
+            rows: Arc::new(rows),
+            keys: Arc::new(keys),
+            waiting,
             pending: progress.pending,
-            coverage: selected,
-            ..StreamReport::default()
-        };
+            hidden: HashSet::new(),
+            fading: HashSet::new(),
+            coverage: HashMap::new(),
+            stamp: scene.stamp(),
+            layers,
+        })
+    }
+
+    fn totals(&self, pending: usize) -> StreamReport {
+        let totals = self.queue.totals();
+        let mut report = StreamReport { all: totals.all, by_kind: totals.by_kind, pending, ..StreamReport::default() };
         report.cached = totals.by_cell.get(&None).copied().unwrap_or_default();
         for (name, &cell) in &self.names {
             if let Some(bytes) = totals.by_cell.get(&Some(cell)) {
                 report.by_cell.insert(name.clone(), *bytes);
             }
         }
-        self.report = report;
-        Ok(())
+        report
     }
 
     pub fn retained(&self, frame: &Frame) -> bool {

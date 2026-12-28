@@ -154,6 +154,15 @@ fn a_reload_replaces_the_derived_terrain_and_the_save_source() -> Result {
         checked(&mut session);
     }
     let before = session.state.game.physics.model_sources().next().unwrap().to_owned();
+    let ground = |session: &Session<Crossing>| {
+        let library = &session.state.base.library;
+        library.land().grounds(&session.state.game.map.world, library).0[0].hash
+    };
+    let hash = ground(&session);
+    let prepared = crate::cell_jobs::terrain(&session.state.game.map, hash).unwrap();
+    let copy = session.copy()?;
+    let other = crate::cell_jobs::terrain(&copy.state.game.map, hash).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&prepared, &other));
     let name = root.path().join("assets").join(ROW);
     let text = std::fs::read_to_string(&name).unwrap();
     write(root.path(), ROW, &text.replace("height = 3", "height = 4"));
@@ -162,6 +171,11 @@ fn a_reload_replaces_the_derived_terrain_and_the_save_source() -> Result {
     let sources: Vec<_> = session.state.game.physics.model_sources().collect();
     assert_eq!(sources.len(), 1);
     assert_ne!(sources[0], before);
+    let changed = &session.state.game.map;
+    assert_ne!(ground(&session), hash);
+    assert!(crate::cell_jobs::terrain(changed, hash).is_none());
+    assert!(crate::cell_jobs::terrain(changed, ground(&session)).is_some());
+    assert!(crate::cell_jobs::terrain(&copy.state.game.map, hash).is_some());
     let mut second = open()?;
     second.load(&session.save())?;
     checked(&mut session);

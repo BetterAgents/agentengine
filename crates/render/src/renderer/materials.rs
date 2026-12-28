@@ -1,5 +1,7 @@
 //! Shaders with their fixed pipeline state, and the parameters of all materials
-//! packed into one storage buffer per shader.
+//! packed into storage buffers by shader.
+mod rows;
+
 use super::batch::Batch;
 use crate::{Blend, Cull, Depth, Format, Pixels, Range, ShaderState, Texture as Image, TextureKind, Uniform};
 use agentengine_core::{Fault, Result, jobs};
@@ -292,6 +294,24 @@ impl Kind {
             _ => &Image::White,
         }
     }
+    fn group(&self, device: &Device, buffer: &Buffer, textures: &Textures, set: &[usize]) -> BindGroup {
+        let mut entries = Vec::new();
+        if let Some((_, stride)) = self.params {
+            let row = BufferBinding { buffer, offset: 0, size: NonZeroU64::new(stride.into()) };
+            entries.push(BindGroupEntry { binding: self.binding, resource: BindingResource::Buffer(row) });
+        }
+        for (slot, &i) in self.slots.iter().zip(set) {
+            entries.push(BindGroupEntry {
+                binding: slot.binding,
+                resource: BindingResource::TextureView(&textures.views[i]),
+            });
+        }
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some(&self.name),
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
     /// Append one material to the buffer of its shader.
     fn pack(&self, fields: &Fields, index: usize, out: &mut Vec<u8>) -> Result<()> {
         let Some((ty, stride)) = self.params else {
@@ -381,6 +401,12 @@ fn parameter(fields: &Fields, name: &str) -> Option<(usize, Vec<f64>)> {
     let width = collect(field, &mut out);
     Some((width, out))
 }
+/// The rows packed together, some of which may leave the view before the others.
+struct Table {
+    buffer: Buffer,
+    rows: usize,
+}
+
 /// What the scene needs to draw with one material.
 #[derive(Clone)]
 pub struct Bound {
@@ -388,7 +414,7 @@ pub struct Bound {
     /// Where its parameters start in the buffer of its shader, if that has any.
     pub row: Option<u32>,
     base: usize,
-    buffer: Buffer,
+    table: Arc<Table>,
     textures: Vec<Image>,
     /// Equal for materials that can share one draw call state.
     pub group: usize,
@@ -744,7 +770,7 @@ impl Materials {
         let mut row = vec![];
         k.pack(&fields, index, &mut row)?;
         if let Some(start) = bound.row {
-            gpu.queue.write_buffer(&bound.buffer, u64::from(start), &row);
+            gpu.queue.write_buffer(&bound.table.buffer, u64::from(start), &row);
         }
         Ok(true)
     }
@@ -765,10 +791,10 @@ impl Materials {
                 names.push(m.shader());
             }
         }
-        // One shader owns one parameter buffer. A new terrain material should
-        // not recreate the ship's tables (or vice versa). Keep row order and
-        // rebuild the whole shader if even one binding or revision changed.
+        // Keep whole tables when possible. Streaming can also leave just
+        // part of a table in use, with its rows in a different order.
         let mut reuse = HashMap::new();
+        let mut kept = vec![None; scene.materials.len()];
         if let Some((pass, revisions)) = previous.filter(|_| cache.sealed) {
             for &name in &names {
                 let mut old = pass.batch.materials.iter().enumerate().filter(|(_, m)| m.shader() == name);
@@ -780,13 +806,22 @@ impl Materials {
                 });
                 if same && old.next().is_none() {
                     reuse.insert(name, (&pass.materials, rows));
+                } else if scene.cells.is_some() && pass.batch.cells.is_some() {
+                    rows::keep(name, scene, pass, revisions, &mut kept);
                 }
             }
         }
         let fields: Vec<Fields> = scene
             .materials
             .iter()
-            .map(|m| if reuse.contains_key(m.shader()) { Fields::default() } else { m.fields().into_iter().collect() })
+            .zip(&kept)
+            .map(|(m, row)| {
+                if row.is_some() || reuse.contains_key(m.shader()) {
+                    Fields::default()
+                } else {
+                    m.fields().into_iter().collect()
+                }
+            })
             .collect();
         // First, because what a view has that was not loaded says more than its sky.
         let key = target(quality, &scene.environment);
@@ -797,8 +832,8 @@ impl Materials {
             .iter()
             .zip(&fields)
             .map(|(m, f)| {
-                let kind = &cache.sources[m.shader()];
-                (m.shader(), kind.constants(f))
+                let constants = if f.is_empty() { vec![] } else { cache.sources[m.shader()].constants(f) };
+                (m.shader(), constants)
             })
             .collect();
         let variants = quality.variants;
@@ -808,27 +843,32 @@ impl Materials {
         let mut bound = vec![None; fields.len()];
         for name in names {
             if let Some((old, rows)) = reuse.remove(name) {
-                // Texture groups are consecutive within each shader, in order
-                // of first use. Other shaders may have moved in the list.
+                // Groups are consecutive within a shader. A texture set may
+                // span several groups, so their uses can be interleaved.
                 let start = groups.len();
                 let first = old.bound[rows[0].1].as_ref().expect("bound material").group;
+                let mut last = first;
                 for (i, j) in rows {
                     let mut entry = old.bound[j].clone().expect("bound material");
-                    let index = start + (entry.group - first);
-                    if index == groups.len() {
-                        groups.push(old.groups[entry.group].clone());
-                    }
-                    entry.group = index;
+                    last = last.max(entry.group);
+                    entry.group = start + (entry.group - first);
                     bound[i] = Some(entry);
                 }
+                groups.extend_from_slice(&old.groups[first..=last]);
                 continue;
             }
             let kind = &cache.sources[name];
             let mut members = vec![];
             let mut packed = vec![];
+            let mut partial = false;
             // Every draw binds its own row, and a binding starts at such a multiple.
             let align = device.limits().min_storage_buffer_offset_alignment as usize;
             for (i, m) in scene.materials.iter().enumerate().filter(|(_, m)| m.shader() == kind.name) {
+                if let Some((entry, _)) = kept[i] {
+                    partial = true;
+                    bound[i] = Some(entry.clone());
+                    continue;
+                }
                 if m.typed() {
                     crate::shaders::check(
                         &kind.module,
@@ -842,47 +882,44 @@ impl Materials {
                 packed.resize(packed.len().next_multiple_of(align), 0);
                 members.push((i, row));
             }
-            // One parameter buffer and one texture table across all variants.
-            let buffer =
-                agentengine_gpu::initialized(gpu, &kind.name, &packed, BufferUsages::STORAGE | BufferUsages::COPY_DST)?;
-            let mut known = HashMap::new();
-            for (m, row) in members {
-                let first = template.base(name, &requested[m].1)?;
-                let selected = kind.select(&fields[m], variants)?;
-                let mut images = vec![];
-                let mut set = vec![];
-                for s in &kind.slots {
-                    let tex = kind.image(&fields[m], &s.name);
-                    images.push(tex.clone());
-                    set.push(textures.bind(gpu, tex, s.view)?);
+            // The previous buffer may still belong to another view. Only
+            // the new rows go in this buffer, across all variants.
+            let start = groups.len();
+            if !members.is_empty() {
+                let buffer = agentengine_gpu::initialized(
+                    gpu,
+                    &kind.name,
+                    &packed,
+                    BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                )?;
+                let table = Arc::new(Table { buffer, rows: members.len() });
+                let mut known = HashMap::new();
+                for (m, row) in members {
+                    let first = template.base(name, &requested[m].1)?;
+                    let selected = kind.select(&fields[m], variants)?;
+                    let mut images = vec![];
+                    let mut set = vec![];
+                    for s in &kind.slots {
+                        let tex = kind.image(&fields[m], &s.name);
+                        images.push(tex.clone());
+                        set.push(textures.bind(gpu, tex, s.view)?);
+                    }
+                    let group = *known.entry(set).or_insert_with_key(|set| {
+                        groups.push(kind.group(device, &table.buffer, textures, set));
+                        groups.len() - 1
+                    });
+                    bound[m] = Some(Bound {
+                        base: first,
+                        table: table.clone(),
+                        textures: images,
+                        kind: first + selected,
+                        row,
+                        group,
+                    });
                 }
-                let group = *known.entry(set.clone()).or_insert_with(|| {
-                    let mut entries = Vec::new();
-                    if let Some((_, stride)) = kind.params {
-                        let row = BufferBinding { buffer: &buffer, offset: 0, size: NonZeroU64::new(stride.into()) };
-                        entries.push(BindGroupEntry { binding: kind.binding, resource: BindingResource::Buffer(row) })
-                    }
-                    for (s, &i) in kind.slots.iter().zip(&set) {
-                        entries.push(BindGroupEntry {
-                            binding: s.binding,
-                            resource: BindingResource::TextureView(&textures.views[i]),
-                        });
-                    }
-                    groups.push(device.create_bind_group(&BindGroupDescriptor {
-                        label: Some(&kind.name),
-                        layout: &kind.layout,
-                        entries: &entries,
-                    }));
-                    groups.len() - 1
-                });
-                bound[m] = Some(Bound {
-                    base: first,
-                    buffer: buffer.clone(),
-                    textures: images,
-                    kind: first + selected,
-                    row,
-                    group,
-                });
+            }
+            if partial {
+                rows::order(name, scene, &kept, &mut bound, &mut groups, start);
             }
         }
         gpu.check()?;

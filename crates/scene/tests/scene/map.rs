@@ -307,6 +307,94 @@ fn movement_transfers_the_whole_tree_and_a_held_item_can_outlive_its_cell() {
 }
 
 #[test]
+fn reloading_a_teleport_keeps_the_item_in_hand_and_the_first_arrival_tick() {
+    let mut scenes = files(MAP);
+    let mut map = begin(&scenes);
+    for tick in 0..=2 {
+        step(&mut map, tick);
+    }
+    let tree = map.world.find("tree").unwrap();
+    let player = map.world.find("eye").unwrap();
+    map.world.attach(tree, Some(player)).unwrap();
+    eye(&mut map, -130.);
+    step(&mut map, 3);
+    let to = Cell::Grid(-2, 0);
+    assert_eq!(map.arrival(&to), Some(Tick(5)));
+    assert!(!map.is_live(&A) && map.world.find("rock").is_none());
+    let before = save(&map);
+    for edit in [
+        Edits::new().delete("scenes/fields/-2_0.toml"),
+        Edits::new().write("scenes/fields/-2_0.toml", "[entities.rock"),
+    ] {
+        assert!(scenes.reload_map(&mut map, &edit).is_err());
+        assert_eq!(save(&map), before);
+    }
+    let edit = Edits::new()
+        .write("scenes/fields/0_0.toml", WEST.replace("[entities.tree]", "[entities.tree]\nhealth.now = 38"))
+        .write("scenes/fields/-2_0.toml", "[entities.rock]\nat = [-129, 1, 50]");
+    scenes.reload_map(&mut map, &edit).unwrap();
+    let mut map = again(&map, &scenes);
+    assert_eq!(map.world.parent(tree), Some(player));
+    assert_eq!(get::<Health>(&map.world, "tree").now, 38);
+    assert_eq!(map.arrival(&to), Some(Tick(5)));
+    step(&mut map, 4);
+    assert!(map.world.find("rock").is_none());
+    assert_eq!(step(&mut map, 5), [Event::Came { cell: to, ticks_away: 0 }]);
+    assert_eq!(place(&map.world, "rock")[0], -129.);
+    map.world.attach(tree, None).unwrap();
+    step(&mut map, 6);
+    assert!(!map.world.contains(tree));
+}
+
+#[test]
+fn reloading_at_an_edge_keeps_the_door_edit_and_the_other_anchor() {
+    let mut scenes = files(MAP);
+    let mut map = begin(&scenes);
+    let other = map.world.spawn("other");
+    map.world.with(other, Anchor).with(other, Transform::at(Vec3::new(-130., 0., 50.)));
+    for tick in 0..=2 {
+        step(&mut map, tick);
+    }
+    let rock = map.world.find("rock").unwrap();
+    let gate = map.world.find("gate").unwrap();
+    let inside = Cell::Place("inside".into());
+    eye(&mut map, 99.);
+    step(&mut map, 3);
+    map.world.get_mut::<Health>(gate).unwrap().now = 0;
+    let door = WEST.replace("health.now = 50", "health = { now = 50, most = 150 }");
+    let edit = Edits::new()
+        .write("scenes/fields/0_0.toml", &door)
+        .write("scenes/inside.toml", "[entities.mat]\nat = [95, 1, 52]");
+    scenes.reload_map(&mut map, &edit).unwrap();
+    assert_eq!(map.arrival(&inside), Some(Tick(5)));
+    let mut map = again(&map, &scenes);
+    for tick in 4..=31 {
+        eye(&mut map, if tick % 2 == 0 { 101. } else { 99. });
+        let events = step(&mut map, tick);
+        if tick == 5 {
+            assert_eq!(events.len(), 2);
+            assert_eq!(place(&map.world, "mat")[2], 52.);
+        } else {
+            assert!(events.is_empty(), "{events:?}");
+        }
+        assert_eq!(get::<Health>(&map.world, "gate"), Health { now: 0, most: 150 });
+        assert_eq!(map.world.find("gate"), Some(gate));
+        assert_eq!(map.world.find("rock"), Some(rock));
+        if tick == 12 {
+            let edit = Edits::new().write("scenes/fields/-2_0.toml", "[entities.rock]\nat = [-132, 1, 50]");
+            scenes.reload_map(&mut map, &edit).unwrap();
+            map = again(&map, &scenes);
+            assert_eq!(place(&map.world, "rock")[0], -132.);
+        }
+    }
+    assert!(map.is_live(&A) && map.is_live(&B) && map.is_live(&inside));
+    // Editing the very field that opened the door wins over the change in play.
+    let edit = Edits::new().write("scenes/fields/0_0.toml", door.replace("now = 50", "now = 41"));
+    scenes.reload_map(&mut map, &edit).unwrap();
+    assert_eq!(get::<Health>(&map.world, "gate"), Health { now: 41, most: 150 });
+}
+
+#[test]
 fn a_bad_or_missing_cell_cannot_replace_the_last_good_map() {
     let mut scenes = files(MAP);
     let mut map = begin(&scenes);
@@ -662,6 +750,44 @@ fn a_marker_on_a_game_spawn_keeps_its_parent_until_release() {
         step(&mut map, tick);
     }
     assert_eq!(map.world.parent(rider), Some(cart));
+}
+
+#[test]
+fn a_busy_map_starts_each_cell_with_its_tiles_nearest_first() {
+    let scenes = files(&MAP.replace("near = 8", "near = 70\nbudget.tiles = 2"));
+    let mut map = begin(&scenes);
+    let west = Cell::Grid(-2, 0);
+    for cell in [A, B, west.clone()] {
+        map.set_work(cell, 0, 4).unwrap();
+    }
+    eye(&mut map, 150.);
+    step(&mut map, 0);
+    let first =
+        |map: &Map, cell: &Cell| map.pending().find(|batch| batch.arriving && &batch.cell == cell).unwrap().tick;
+    assert_eq!(first(&map, &B), Tick(2));
+    assert_eq!(first(&map, &A), Tick(4));
+    assert_eq!(map.arrival(&B), Some(Tick(3)));
+    assert_eq!(map.arrival(&A), Some(Tick(5)));
+    let mut restored = again(&map, &scenes);
+    for map in [&mut map, &mut restored] {
+        for tick in 1..=5 {
+            step(map, tick);
+            assert_eq!(map.world.find("lamp").is_some(), tick >= 2);
+            assert_eq!(map.world.find("cart").is_some(), tick >= 4);
+        }
+        // The two departing cells could otherwise fill the next four ticks.
+        eye(map, -150.);
+        step(map, 6);
+        assert_eq!(first(map, &west), Tick(8));
+        for tick in 7..=11 {
+            let mut tiles = 0;
+            map.step_with(Tick(tick), |batch| tiles += batch.count.tiles).unwrap();
+            assert!(tiles <= 2);
+        }
+        assert!(map.is_live(&west));
+        assert!(!map.is_live(&A) && !map.is_live(&B));
+    }
+    assert_eq!(state_hash(&map), state_hash(&restored));
 }
 
 #[test]
