@@ -1,4 +1,5 @@
 //! Apply all planned prefixes at once, in an order independent of the workers.
+use super::edit::Refresh;
 use super::{
     Cell, Layout, Link, NavMap, NavMesh, Piece, PreparedTiles, Rows, Stream, Tiles, add_links, check_count, check_total,
 };
@@ -138,7 +139,11 @@ impl NavMesh {
         stream.removed.clone_from(&old.removed);
         stream.edited.clone_from(&old.edited);
         stream.refresh_edits(&self.pieces, |cell, batch| {
-            old.live.get(&cell).is_none_or(|(before, _)| before.hash() != batch.key)
+            if old.live.get(&cell).is_some_and(|(before, _)| before.hash() == batch.key) {
+                Refresh::Keep
+            } else {
+                Refresh::Rebuild
+            }
         })?;
         self.replace(stream, links, self.pieces.clone())
     }
