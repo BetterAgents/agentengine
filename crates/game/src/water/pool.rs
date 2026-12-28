@@ -642,6 +642,11 @@ fn the_underside_of_a_higher_pool_does_not_show_through_a_fall() {
     let slope = up(Vec3::new(1.43, -0.41, 1.65));
     let below = shot(&mut host, "rise-floor", floor.clone());
     let outside = shot(&mut host, "rise-edge", slope.clone());
+    let world = &mut host.session.state.game.world;
+    world.get_mut::<Water>(sheet).unwrap().contact = Some(true);
+    world.get_mut::<WaterOptics>(sheet).unwrap().depth = 0.;
+    let exposed = shot(&mut host, "rise-contact", slope.clone());
+    assert_eq!(outside.mismatches(&exposed).unwrap(), 0);
     host.session.state.game.world.with(sheet, Transform::at(Vec3::new(20., 0., 0.)));
     assert_eq!(below.mismatches(&shot(&mut host, "rise-far", floor)).unwrap(), 0);
     assert_eq!(outside.mismatches(&shot(&mut host, "rise-away", slope)).unwrap(), 0);
@@ -780,4 +785,107 @@ fn a_scatter_and_its_parent_can_leave_the_mirror_without_losing_their_main_view(
     let (again, _, restored) = see(&mut host, "bank-back");
     assert_eq!(restored, cost);
     assert_eq!(all.mismatches(&again).unwrap(), 0);
+    #[cfg(not(feature = "packaged"))]
+    {
+        let world = &mut host.session.state.game.world;
+        world.get_mut::<Water>(sheet).unwrap().contact = Some(true);
+        world.with(ground, Transform::at(Vec3::new(-0.8, -0.05, -1.6)));
+        shot(&mut host, "bank-wet", side(30.));
+        assert!(host.composer.stage.shaders_of(rocks).contains(&"foliage_wet"));
+        host.session.state.game.world.with(ground, Transform::at(Vec3::new(-0.8, 0.7, -1.6)));
+        shot(&mut host, "bank-dry", side(30.));
+        assert!(!host.composer.stage.shaders_of(rocks).contains(&"foliage_wet"));
+    }
+}
+
+#[test]
+#[cfg(not(feature = "packaged"))]
+fn only_a_real_section_leaves_a_wet_line_and_a_cached_obstacle() {
+    use super::Contacted;
+    use crate::{Hidden, MaterialField};
+    use agentengine_render::Texture;
+
+    let root = tempfile::tempdir().unwrap();
+    let materials = root.path().join("assets/materials");
+    std::fs::create_dir_all(&materials).unwrap();
+    std::fs::write(materials.join("post.toml"), "roughness = 0.7").unwrap();
+    std::fs::write(materials.join("dry.toml"), "like = 'post'\nreset = ['waterline']").unwrap();
+    let mut host = Host::<Pool>::new(Session::new(1, None, root.path().into()).unwrap());
+    let world = &mut host.session.state.game.world;
+    let sky = world.spawn("sky");
+    world.with(sky, Sky { water_contact: Some(true), ..Sky::new(Mood::Day) });
+    let post = world.spawn("post");
+    let at = Transform::at(Vec3::new(0., 0., 0.));
+    world.with(post, Mesh::cuboid(0.3, 1., 0.3)).with(post, at).with(post, Material::like("post"));
+    let sheet = world.spawn("water");
+    let stream = Water { kind: WaterKind::Stream, size: Vec2::splat(3.), flow: [1., 90.], ..Water::default() };
+    world.with(sheet, Water { contact: Some(false), ..stream });
+    let compose = |host: &mut Host<Pool>| {
+        host.compose(&Shot::new([128, 96])).unwrap();
+        let waters = &host.composer.stage.waters;
+        waters.sheets[0].material.get::<Contacted>().map(|m| m.field)
+    };
+    assert!(compose(&mut host).is_none());
+    assert!(host.composer.stage.waters.contact.is_none());
+    assert_eq!(host.composer.stage.shaders_of(post), ["soft"]);
+    host.session.state.game.world.get_mut::<Water>(sheet).unwrap().contact = None;
+    let wet = compose(&mut host).unwrap();
+    assert_eq!(wet.size(), [96, 96]);
+    assert_eq!(super::contacts(&host.session.state.game.world, &host.session.state.base.library)[0]["foam"], 0.25);
+    assert_eq!(host.composer.stage.shaders_of(post), ["rich"]);
+    assert_eq!(host.composer.stage.waters.sheets[0].optics.unwrap().caustics, 0.32);
+    host.session.step();
+    assert!(wet.same(&compose(&mut host).unwrap()));
+    let manual = WaterOptics { caustics: 0.12, ..WaterOptics::default() };
+    let world = &mut host.session.state.game.world;
+    world.with(sheet, manual).with(sheet, Water { foam: 0., ..stream });
+    assert!(wet.same(&compose(&mut host).unwrap()));
+    let drawn = &host.composer.stage.waters.sheets[0];
+    assert_eq!(drawn.optics, Some(manual));
+    assert_eq!(drawn.water.foam, 0.);
+    let mut dry = Material::like("post");
+    dry.reset = Some(vec![MaterialField::Waterline]);
+    host.session.state.game.world.with(post, dry);
+    assert_eq!(compose(&mut host).unwrap().size(), wet.size());
+    assert_eq!(host.composer.stage.shaders_of(post), ["soft"]);
+    host.session.state.game.world.with(post, Material::like("dry"));
+    assert_eq!(compose(&mut host).unwrap().size(), wet.size());
+    assert_eq!(host.composer.stage.shaders_of(post), ["soft"]);
+    host.session.state.game.world.with(post, Transform::at(Vec3::UP * 3.));
+    assert!(compose(&mut host).unwrap().same(&Texture::Black));
+    host.session.state.game.world.with(post, at);
+    let back = compose(&mut host).unwrap();
+    let bytes = |texture| match texture {
+        Texture::Image(p) => p.bytes.clone(),
+        _ => Vec::new(),
+    };
+    assert_eq!(bytes(back), bytes(wet));
+    host.session.state.game.world.with(post, Hidden);
+    assert!(compose(&mut host).unwrap().same(&Texture::Black));
+    host.session.state.game.world.remove::<Hidden>(post);
+    assert_eq!(compose(&mut host).unwrap().size(), [96, 96]);
+    host.session.state.game.world.despawn(post);
+    assert!(compose(&mut host).unwrap().same(&Texture::Black));
+}
+
+#[test]
+fn falling_water_moves_between_ticks_and_is_repeatable_on_one() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut host, lower) = pool(root.path());
+    let world = &mut host.session.state.game.world;
+    let water = Water { size: Vec2::new(4., 4.), contact: Some(true), waves: Some(0.), foam: 0., ..Water::default() };
+    world.with(lower, water);
+    let upper = world.spawn("upper");
+    world
+        .with(upper, Transform::at(Vec3::new(0., 1., -4.)))
+        .with(upper, Water { size: Vec2::new(1.4, 4.), flow: [1.2, 180.], ..water });
+    let view = Sight::Free { eye: Vec3::new(1.95, 1.1, 0.45), target: Vec3::new(0., 0.55, -1.7), fov: 38. };
+    let now = shot(&mut host, "drop", view.clone());
+    let again = shot(&mut host, "drop-again", view.clone());
+    assert_eq!(now.mismatches(&again).unwrap(), 0);
+    for _ in 0..8 {
+        host.session.step();
+    }
+    let later = shot(&mut host, "drop-later", view);
+    assert!(now.mismatches(&later).unwrap() > 90);
 }

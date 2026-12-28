@@ -76,6 +76,18 @@ the colour of sediment that accumulates in those hollows. Use a white outer bord
 regenerate the map if stones move. Check it from the other bank with the sun low.
 This map belongs only on a mesh with `terrain_look.bank`. A grid uses its own paint.
 
+## Soil on scattered props
+
+Use `scatter.blend = true` for a little of the terrain colour at the feet of rocks and static models.
+It samples the layers under each root and darkens the bottom of the mesh. A painted layer keeps
+its vertex colours and gets the tint at the root only. This preserves placement, silhouettes and
+collisions. It needs a terrain. Moving or swaying props, grass and generated trees keep
+their own colours. A visible sheet with [water contact](../game/Water.md#contact-with-rocks-and-falls)
+enables this on the land. Give one scatter `blend = false` to keep it clean.
+
+An inferred bank changes the picture only. Set `terrain_look.bank` yourself to share it with habitat
+limits, moisture sampling and game rules.
+
 ## Joining a model to a terrain
 
 Give both the same `terrain_look` and match their positions and normals along the join.

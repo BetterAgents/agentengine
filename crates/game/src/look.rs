@@ -848,6 +848,9 @@ pub struct Sky {
     /// chooses, `Preferences::smoothing`, comes first.
     #[reflect(added)]
     pub smoothing: Option<Smoothing>,
+    /// Derive wet edges, diverted currents and drops where water meets stone or another pool.
+    #[reflect(added)]
+    pub water_contact: Option<bool>,
     /// Maximum height in pixels of the main 3D view. Zero draws at display size. The
     /// interface stays sharp. Crops and fine reference pictures always use the requested size.
     #[reflect(added, max = 16384)]
@@ -1029,6 +1032,7 @@ impl Default for Sky {
             occlusion_quality: Detail::Medium,
             air: None,
             smoothing: None,
+            water_contact: None,
             render_height: 0,
             lamps: 32,
         }

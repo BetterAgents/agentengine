@@ -1,7 +1,7 @@
 # Clear water
 
-Put `water_optics = {}` on an entity that already has [water](Surfaces.md#water). Removing the component restores
-the cheaper shader. Both draw the waves that [`step.water`](src/game.rs) samples.
+Put `water_optics = {}` on an entity that already has [water](Surfaces.md#water). Without contact, removing the
+component restores the cheaper shader. Both draw the waves that [`step.water`](src/game.rs) samples.
 
 ```toml
 [entities.pool]
@@ -89,6 +89,55 @@ Give adjacent terrain a [bank](../land/Bank.md) and a model that keeps its own t
 They shade the shore, even if you hide the water to inspect the bottom. They do not follow waves,
 cut holes in the ground or decide whether the player is swimming. Bounds are axis-aligned rectangles.
 
+## Contact with rocks and falls
+
+Use `sky.water_contact = true` to derive the shore on all visible sheets. On one entity `water.contact`
+takes precedence, including `false`. Two levels can make a fall on their own.
+
+```toml
+[entities.feed]
+at = [-16, 1, -3]
+water = { contact = true, kind = "stream", size = [2, 6], flow = [1.2, 180] }
+
+[entities.catch]
+at = [-16, 0, 3]
+water = { contact = true, kind = "stream", size = [5, 6], flow = [0.4, 180] }
+```
+
+Run `agentengine call contacts` to see the levels, damp heights, foam depths, caustics, map sizes
+and falls with their landing points and sounds. The ordinary `water` and `water_optics` values
+in the scene stay as written. With contact on, the picture uses these choices.
+
+- A sheet without `water_optics` gets clear water with caustics of 0.32 on a stream and 0 otherwise.
+  Give it `water_optics = {}` for the standard clear water settings. `water.foam` controls the depth
+  of the edge in metres. The cover is strongest upstream. Zero removes automatic foam on that sheet.
+- The renderer cuts static opaque meshes and terrain triangles at the resting level, inside the actual
+  rectangle or ellipse. A deck above water makes no foam. The resulting map turns the ripples around
+  obstacles and collects bubbles on the upstream side. It has about 32 samples per metre, at most
+  768 on either axis. A sheet with no sections or incoming falls needs no map. Local `water_flow`
+  currents take precedence. Use those when the game itself needs to carry a swimmer around a rock.
+  The map, spray and falling sheets are optical. They never change `step.water`, collisions or saves.
+- Lit solid pieces crossing the water get a damp band 12 to 26 cm high, wider near a plunge.
+  A piece uses the level nearest its centre and a rectangular wet region. An authored `material.waterline`
+  wins. To keep a named material dry, use `reset = ["waterline"]` on the material. A terrain without
+  `terrain_look.bank` or `shore_to` uses the largest overlapping axis-aligned rectangular sheet as its bank.
+  Opaque model parts keep their texture transforms, roughness, metal and occlusion maps.
+  Static scattered rocks and models get the same damp band and a little soil colour at their feet.
+  [`scatter.blend`](../land/Bank.md#soil-on-scattered-props) overrides this, even on dry ground.
+- Use two aligned rectangular sheets, both with contact on. Give them a common edge at least 8 cm
+  wide and a step of at least 12 cm. The upper current must point across that edge, within about
+  63 degrees of straight ahead and with at least 0.06 m/s towards the lower sheet. The shared width,
+  flow at its midpoint and height determine the arc and the spray. Terrain behind the lip cuts off dry strands.
+  The widest outlet on each upper sheet plays a spatial `water` loop at the landing. A `sound`
+  component on either sheet takes its place. If terrain blocks the whole outlet, neither the fall nor
+  its sound starts. Use `contact = false` to leave a sheet separate.
+
+The map is cached across pictures. Changing a sheet's footprint, level, flow or outlet, moving, adding,
+removing or hiding a solid, or changing its mesh, terrain heights or scatter can rebuild it. The picture
+clock moves the waves, surface ripples, caustics, foam, falling strands, drops and mist. It also sets the
+age of recorded splashes. The camera controls wave detail, refraction and reflection, and faces the spray
+toward the eye. Nothing advances by counting pictures.
+
 ## Currents and splashes
 
 On the same entity, `water_flow` adds up to eight local currents. Their centres are world X and Z in metres.
@@ -105,7 +154,7 @@ currents = [
 ```
 
 `step.water(world, at)` gives this local velocity even without graphics. Waves and buoyancy still follow
-`water`. The picture of the currents and impacts needs `water_optics`. Once per impact, in the step that found it,
+`water`. The picture of the currents and impacts needs `water_optics` or contact. Once per impact, in the step that found it,
 
 ```rust
 if let Some(point) = step.water(world, at)

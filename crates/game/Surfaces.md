@@ -330,6 +330,10 @@ depth it foams at the shore. `mirror = true` also mirrors what stands beside it.
 `step.water(&self.world, place)` gives the height, the normal and the flow there, with the waves of the picture. What
 floats takes its height from that.
 
+Use `water.contact = true` for wet edges, foam and currents around rocks. Let the edge of an upper sheet meet
+a lower one for a waterfall. `sky.water_contact = true` asks for contact throughout the scene. A sheet with
+`contact = false` keeps its own settings. `agentengine call contacts` lists the active sheets and drops.
+
 Add [water_optics](Water.md) to the same entity for refraction through clear water, absorption by color and views
 of the light it reflects.
 

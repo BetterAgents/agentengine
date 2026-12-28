@@ -114,7 +114,10 @@ fn canopy(scene: &mut Scene, woods: &[NodeId]) -> Vec<NodeId> {
                 .surfaces()
                 .iter()
                 .map(|surface| {
-                    let material = surface.material.as_ref().filter(|material| material.shader() == "foliage")?;
+                    let material = surface
+                        .material
+                        .as_ref()
+                        .filter(|material| matches!(material.shader(), "foliage" | "foliage_wet"))?;
                     let mut fields = material.fields();
                     for (name, field) in &mut fields {
                         match name.as_str() {

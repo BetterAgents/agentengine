@@ -592,6 +592,15 @@ impl<G: Game> Host<G> {
             "footing" => self.footing(args),
             #[cfg(not(feature = "packaged"))]
             "bank_tint" => self.bank_tint(args),
+            #[cfg(not(feature = "packaged"))]
+            "contacts" => known(args, verb, &[]).map(|()| {
+                Value::Array(
+                    self.session
+                        .world()
+                        .map(|world| crate::water::contacts(world, &self.session.base().library))
+                        .unwrap_or_default(),
+                )
+            }),
             "critic" => self.critic_verb(args),
             "player" => self.player(args),
             "tune" => self.tune_verb(args),

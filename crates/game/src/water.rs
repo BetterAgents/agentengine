@@ -10,15 +10,26 @@ use agentengine_render::{
 use agentengine_world::{Entity, World};
 use std::f64::consts::TAU;
 
+mod band;
 mod below;
+mod contact;
+mod fall;
+mod field;
 mod flow;
 mod mirror;
 mod optics;
 #[cfg(test)]
 mod pool;
+mod soil;
+pub(crate) use band::{Band, Wet, Wettable};
+#[cfg(not(feature = "packaged"))]
+pub(crate) use contact::contacts;
+pub(crate) use contact::dry;
+pub(crate) use fall::Falls;
 pub use flow::{WaterCurrent, WaterFlow, WaterWake};
-use optics::Optical;
+use optics::{Contacted, Optical};
 pub use optics::{WaterMirror, WaterOptics, WaterView};
+pub(crate) use soil::{Soil, bank};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect)]
 pub enum WaterKind {
@@ -62,6 +73,10 @@ pub struct Water {
     pub bend: f32,
     /// Mirrors also what stands near it and is in the picture. This costs about as much as all else of the water.
     pub mirror: bool,
+    /// Wet static surfaces, steer ripples around them and join adjoining levels with falls.
+    /// Overrides `sky.water_contact`. Leaves the velocity sampled by the game alone.
+    #[reflect(added)]
+    pub contact: Option<bool>,
 }
 
 impl Default for Water {
@@ -78,6 +93,7 @@ impl Default for Water {
             foam: 0.25,
             bend: 1.,
             mirror: false,
+            contact: None,
         }
     }
 }
@@ -100,7 +116,17 @@ struct Wave {
     height: f32,
 }
 
+/// Sound and inspection have no drawn frame, so they use the scene's sky.
+fn default_contact(world: &World) -> bool {
+    world.first::<crate::Sky>().is_some_and(|(_, sky)| sky.water_contact == Some(true))
+}
+
 impl Water {
+    fn optics(&self) -> WaterOptics {
+        let moving = self.kind == WaterKind::Stream;
+        WaterOptics { caustics: if moving { 0.32 } else { 0. }, ..WaterOptics::default() }
+    }
+
     fn towards(&self) -> [f64; 2] {
         let around = f64::from(self.flow[1]).to_radians();
         [real::sin(around), -real::cos(around)]
@@ -321,6 +347,7 @@ struct Sheet {
     node: NodeId,
     below: Option<below::Below>,
     material: Material,
+    contact: bool,
     capture: Option<Texture>,
     active: bool,
     /// Its corners, for somebody who asks what is there.
@@ -333,6 +360,9 @@ struct Sheet {
 pub struct Waters {
     sheets: Vec<Sheet>,
     made: Option<(Mesh, Texture)>,
+    contact: Option<Box<contact::Contacts>>,
+    /// The current static mesh can use a derived line. Explicit banks and resets take precedence.
+    pub(crate) wet: bool,
 }
 
 impl Waters {
@@ -342,14 +372,21 @@ impl Waters {
             .iter()
             .filter(move |sheet| sheet.entity == entity)
             .flat_map(|sheet| std::iter::once(sheet.node).chain(sheet.below.as_ref().map(|b| b.node)))
+            .chain(self.contact.iter().flat_map(move |c| c.nodes_of(entity)))
     }
 
     /// The scene was made again.
     pub fn forget(&mut self) {
         self.sheets.clear();
+        if let Some(contact) = &mut self.contact {
+            contact.forget();
+        }
     }
 
     fn clear(&mut self, scene: &mut Scene) {
+        if let Some(contact) = &mut self.contact {
+            contact.clear(scene);
+        }
         for one in self.sheets.drain(..) {
             scene.remove(one.node);
             if let Some(below) = one.below {
@@ -363,20 +400,27 @@ impl Waters {
         let all: Vec<_> = world
             .all::<Water>()
             .filter(|(entity, _)| now.shows(*entity))
-            .map(|(entity, water)| (entity, water, world.get::<WaterOptics>(entity).copied()))
+            .map(|(entity, water)| {
+                let contact = self.contact.as_ref().is_some_and(|c| c.contains(entity));
+                let optics = world.get::<WaterOptics>(entity).copied().or_else(|| contact.then(|| water.optics()));
+                (entity, water, optics, contact)
+            })
             .collect();
         // Each choice has a different material or a different number of nodes.
         let kind = |optics: Option<WaterOptics>| optics.map(|settings| settings.depth > 0.);
         if !self
             .sheets
             .iter()
-            .map(|one| (one.entity, kind(one.optics)))
-            .eq(all.iter().map(|(entity, _, optics)| (*entity, kind(*optics))))
+            .map(|one| (one.entity, kind(one.optics), one.contact))
+            .eq(all.iter().map(|(entity, _, optics, contact)| (*entity, kind(*optics), *contact)))
         {
             self.clear(scene);
         }
+        if self.contact.as_ref().is_some_and(|c| c.empty()) {
+            self.contact = None;
+        }
         let fresh = self.sheets.is_empty();
-        for (i, (entity, water, optics)) in all.into_iter().enumerate() {
+        for (i, (entity, water, optics, contact)) in all.into_iter().enumerate() {
             let flow = optics.and_then(|_| world.get::<WaterFlow>(entity));
             let place = now.place(entity);
             if !place.is_finite() {
@@ -399,6 +443,7 @@ impl Waters {
                     .filter(|settings| settings.depth > 0.)
                     .map(|settings| below::Below::add(scene, place, &surface, settings));
                 let material = match optics {
+                    Some(settings) if contact => Material::new(Contacted::new(optical(surface, settings))),
                     Some(settings) => Material::new(optical(surface, settings)),
                     None => Material::new(surface),
                 };
@@ -420,6 +465,7 @@ impl Waters {
                     node,
                     below,
                     material,
+                    contact,
                     capture: None,
                     active: false,
                     corners,
@@ -450,14 +496,14 @@ impl Waters {
                 if let (Some(below), Some(settings)) = (&one.below, optics) {
                     below.update(scene, &surface, settings);
                 }
-                let _ = match optics {
-                    Some(settings) => one.material.set(Optical {
-                        capture: one.capture.clone(),
-                        active: one.active,
-                        ..optical(surface, settings)
-                    }),
-                    None => one.material.set(surface),
-                };
+                if let Some(settings) = optics {
+                    let _ = one.edit_optical(|look| {
+                        *look =
+                            Optical { capture: one.capture.clone(), active: one.active, ..optical(surface, settings) }
+                    });
+                } else {
+                    let _ = one.material.set(surface);
+                }
                 scene[one.node].bounds = Some(bounds(water, half));
             }
             if moved {

@@ -336,7 +336,15 @@ impl Store {
     ) -> Option<Grown<Vec<Thing>>> {
         let scatter = world.get::<Scatter>(entity)?;
         let own = (scatter.radius, scatter.area, &scatter.limits, scatter.seed);
-        self.grow(world, entity, grounds, around, scatter, own, |rules, hash| {
+        // A change of appearance must not replace colliders or bring back removed prefabs.
+        let placement;
+        let key = if scatter.blend.is_some() {
+            placement = Scatter { blend: None, ..scatter.clone() };
+            &placement
+        } else {
+            scatter
+        };
+        self.grow(world, entity, grounds, around, key, own, |rules, hash| {
             self.things.get(self.now.load(Relaxed), hash, || places(scatter, rules))
         })
     }

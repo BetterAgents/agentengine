@@ -204,3 +204,54 @@ water_optics = {}
     check(&mut host, crate::Material::default().bend);
     assert!(faults(&host).is_empty());
 }
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn a_wet_model_keeps_its_separate_metal_and_roughness_map_above_the_line() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let (text, data) = square(json!({
+        "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.35, 0.1, 1.0], "metallicRoughnessTexture": {"index": 0}}
+    }));
+    write(root, "models/panel.gltf", text);
+    write(root, "models/square.bin", data);
+    let image = Pixels { width: 2, height: 2, rgba: [90, 45, 225, 255].repeat(4) };
+    image.write_png(root.join("assets/models/leaf.png")).unwrap();
+    write(
+        root,
+        "scenes/main.toml",
+        r#"
+[entities.sky]
+sky = { mood = "day", glow = 0, fog = 0, shadows = false }
+[entities.eye]
+at = [0, 1.2, 4]
+camera = {}
+[entities.panel]
+mesh.model.file = "models/panel.gltf"
+[entities.pool]
+at = [0, 0.7, 0]
+water = { size = [3, 3], waves = 0, foam = 0 }
+water_optics = {}
+"#,
+    );
+    let mut host = host(root);
+    let dry = host.take(&with(&[])).unwrap();
+    let world = &mut host.session.state.game.world;
+    let panel = world.find("panel").unwrap();
+    let pool = world.find("pool").unwrap();
+    assert_eq!(host.composer.stage.shaders_of(panel), ["soft_model"]);
+    world.get_mut::<crate::Water>(pool).unwrap().contact = Some(true);
+    let wet = host.take(&with(&[])).unwrap();
+    assert_eq!(host.composer.stage.shaders_of(panel), ["soft_model_wet"]);
+    // Ignore one code value of rounding between pipelines.
+    let top = |p: &Pixels| {
+        p.rgba
+            .chunks_exact(480 * 4)
+            .skip(97)
+            .take(36)
+            .flat_map(|row| row[212 * 4..268 * 4].iter().copied())
+            .collect::<Vec<_>>()
+    };
+    assert!(top(&dry).iter().zip(top(&wet)).all(|(a, b)| a.abs_diff(b) <= 1));
+    assert!(differ(&wet, &dry) > 10);
+}

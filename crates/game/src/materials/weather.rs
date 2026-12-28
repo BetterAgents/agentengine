@@ -161,7 +161,7 @@ impl Climate<'_> {
         let manual_line = look.waterline.is_some();
         let (near, footprint) = if moving || manual_line { (None, 0) } else { (self.nearest(at), self.sheets().0) };
         // Break up repeating rock maps even under dust, damp or wear. Never turn planks or brickwork.
-        let stone = if own.reset.as_deref().is_some_and(|reset| reset.contains(&MaterialField::Vary)) {
+        let stone = if files.resets(own, MaterialField::Vary) {
             false
         } else if look.weather.is_none() {
             kind == Weathering::Moss

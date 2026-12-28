@@ -191,6 +191,7 @@ impl Sky {
         self.probe_suns.clone_from(&profile.probe_suns);
         self.occlusion_quality = profile.occlusion_quality;
         self.smoothing = profile.smoothing;
+        self.water_contact = profile.water_contact;
         self.render_height = profile.render_height;
         self.lamps = profile.lamps;
         self.anisotropy = profile.anisotropy;
@@ -349,6 +350,7 @@ impl Sky {
                 }
             },
             smoothing: near.smoothing,
+            water_contact: near.water_contact,
             render_height: near.render_height,
             lamps: near.lamps,
         }

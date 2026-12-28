@@ -144,3 +144,42 @@ impl Params for Optical {
         fields
     }
 }
+
+/// Only the shader with contact has an extra texture binding.
+#[derive(Clone)]
+pub(super) struct Contacted {
+    optical: Optical,
+    pub field: Texture,
+}
+
+impl Default for Contacted {
+    fn default() -> Self {
+        Self::new(Optical::default())
+    }
+}
+
+impl Contacted {
+    pub(super) fn new(optical: Optical) -> Self {
+        Self { optical, field: Texture::Black }
+    }
+}
+
+impl Params for Contacted {
+    const SHADER: &'static str = "water_contact";
+
+    fn fields(&self) -> Vec<(&'static str, Uniform)> {
+        let mut fields = self.optical.fields();
+        fields.push(("obstacles", self.field.clone().into()));
+        fields
+    }
+}
+
+impl super::Sheet {
+    pub(super) fn edit_optical(&self, edit: impl FnOnce(&mut Optical)) -> agentengine_core::Result<()> {
+        if self.contact {
+            self.material.edit(|m: &mut Contacted| edit(&mut m.optical))
+        } else {
+            self.material.edit(edit)
+        }
+    }
+}

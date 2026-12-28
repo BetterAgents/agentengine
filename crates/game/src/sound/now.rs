@@ -286,6 +286,11 @@ impl Now {
                 add(&source(world, entity, own), &world.label(entity), ("goes_on", true.into()));
             }
         }
+        if let Some(world) = world {
+            for (entity, sound) in crate::water::Falls::default().sounds(world, library) {
+                add(&sound, &world.label(entity), ("goes_on", true.into()));
+            }
+        }
         for (at, by, cue) in &self.recent {
             add(&cue.sound, by, ("ticks_ago", tick.0.saturating_sub(at.0).into()));
         }

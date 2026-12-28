@@ -227,6 +227,8 @@ fn entities_stand_on_the_land_and_prefabs_grow_once() {
     // One that was cut stays away until the scatter is another one.
     world.despawn(trees[0]);
     assert_eq!(plant(&mut world, &mut store), trees[1..]);
+    world.get_mut::<Scatter>(grove).unwrap().blend = Some(true);
+    assert_eq!(plant(&mut world, &mut store), trees[1..]);
     world.get_mut::<Scatter>(grove).unwrap().prefabs.clear();
     assert!(plant(&mut world, &mut store).is_empty());
 }

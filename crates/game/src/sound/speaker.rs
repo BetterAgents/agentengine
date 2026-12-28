@@ -15,7 +15,7 @@ use agentengine_audio::{
     linear_to_db,
 };
 use agentengine_core::{Result, Vec3};
-use agentengine_world::{Entity, World};
+use agentengine_world::Entity;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -73,6 +73,7 @@ pub struct Speaker {
     library: u32,
     ear: Ear,
     going: Vec<Going>,
+    falls: crate::water::Falls,
     /// The short ones, as long as walls and rooms matter to them.
     short: Vec<(Playback, Place, Way)>,
     space: Space,
@@ -160,6 +161,7 @@ impl Speaker {
             library: 0,
             ear: Ear::Nowhere,
             going: Vec::new(),
+            falls: crate::water::Falls::default(),
             short: Vec::new(),
             space: Space::default(),
             next: FIRST,
@@ -351,8 +353,11 @@ impl Speaker {
 
     /// The sounds that go on: begin the new ones, let the others follow their entities, and end those that are gone.
     fn go_on(&mut self, around: &Around, rooms: &[Box3], library: &Library, seconds: f32) {
-        let is_there = |world: &World| world.first::<SoundSource>().is_some();
-        if self.going.is_empty() && !around.world.is_some_and(is_there) {
+        let falls = around.world.map(|world| self.falls.sounds(world, library)).unwrap_or_default();
+        if self.going.is_empty()
+            && falls.is_empty()
+            && !around.world.is_some_and(|w| w.first::<SoundSource>().is_some())
+        {
             return;
         }
         self.refresh(library);
@@ -361,6 +366,7 @@ impl Speaker {
             for (entity, own) in world.all::<SoundSource>().filter(|(_, own)| own.repeat && own.plays()) {
                 wanted.insert(entity, source(world, entity, own));
             }
+            wanted.extend(falls);
         }
         let apart = self.bus(&Sound::new("", ()));
         for one in &mut self.going {
