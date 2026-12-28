@@ -145,7 +145,7 @@ fn a_route_reads_the_map_before_and_after_an_arrival_without_subjects() -> Resul
     write("scenes/row/1_0.toml", "[entities.marker]\nat = [72, 1, 4]")?;
     let mut host = Host::<Crossing>::new(Session::new(7, None, root.path().into())?);
     host.step();
-    host.session.remember(json!({"level":"warn", "cell":"-1_0", "wait_ms":18.25, "tick":1}));
+    host.session.remember(json!({"level":"info", "cell":"-1_0", "wait_ms":18.25, "tick":1}));
     host.session.fault(&Fault::new("warning: map field shows its previous distant scenery during a cook"));
     host.session.fault(&Fault::new("warning: unrelated edit"));
     let args = |name: &str| json!({"route":root.path().join(name),"size":[120,80]});

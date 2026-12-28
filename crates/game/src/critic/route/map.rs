@@ -13,8 +13,7 @@ pub(super) fn snapshot(map: &Map, events: &[(Tick, Value)], scene: &Scene, strea
     // previous version shown between stops even when the exact shot is fresh.
     let previous = format!("warning: map {} shows its previous distant scenery during a cook", map.name());
     for (tick, event) in events {
-        if event["level"] == "warn"
-            && let Some(cell) = event["cell"].as_str()
+        if let Some(cell) = event["cell"].as_str()
             && let Some(ms) = event["wait_ms"].as_f64()
         {
             waits.push(json!({"tick":tick.0, "cell":cell, "wait_ms":ms}));
