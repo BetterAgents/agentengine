@@ -42,10 +42,15 @@ pub fn prepare() {
 }
 
 type Task = Box<dyn FnOnce() + Send>;
-type Queue = BTreeMap<Tick, VecDeque<Task>>;
+
+#[derive(Default)]
+struct Queue {
+    deadlines: BTreeMap<Tick, VecDeque<Task>>,
+    running: bool,
+}
 
 /// Leave the frame pool available even when a teleport requests a whole new
-/// neighbourhood. Pick a deadline when a worker is free, not at submission.
+/// neighbourhood. The loading workers share one cell's parallel work.
 struct Loading {
     pool: rayon::ThreadPool,
     waiting: Arc<Mutex<Queue>>,
@@ -65,20 +70,35 @@ impl Loading {
     }
 
     fn submit(&self, due: Tick, task: Task) {
+        // While joining a stolen tile, Rayon can run any other task on
+        // this stack. Expose only the current cell's work to the pool.
+        // A later cell on the stack could delay this one past its deadline.
+        {
+            let mut queue = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.deadlines.entry(due).or_default().push_back(task);
+            if queue.running {
+                return;
+            }
+            queue.running = true;
+        }
         let waiting = self.waiting.clone();
-        waiting.lock().unwrap_or_else(PoisonError::into_inner).entry(due).or_default().push_back(task);
         self.pool.spawn(move || {
-            let next = {
-                let mut queue = waiting.lock().unwrap_or_else(PoisonError::into_inner);
-                // One wake for each entry. Start equal deadlines in submission order.
-                let mut first = queue.first_entry().expect("a queued loading job");
-                let next = first.get_mut().pop_front().expect("a nonempty deadline");
-                if first.get().is_empty() {
-                    first.remove_entry();
-                }
-                next
-            };
-            next();
+            loop {
+                let next = {
+                    let mut queue = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                    let Some(mut first) = queue.deadlines.first_entry() else {
+                        // Hand off to the next submitter under the same lock.
+                        queue.running = false;
+                        return;
+                    };
+                    let next = first.get_mut().pop_front().expect("a nonempty deadline");
+                    if first.get().is_empty() {
+                        first.remove_entry();
+                    }
+                    next
+                };
+                next();
+            }
         });
     }
 }
@@ -168,6 +188,35 @@ fn loading_keeps_nested_work_and_panics_off_the_frame_pool() {
     assert_eq!(Pending::loading(Tick(2), || map(&[1, 2], |_| panic!("nested loading job"))).collect(), None);
     assert_eq!(Pending::loading(Tick(3), || 7).collect(), Some(7));
     assert!(!attempting());
+}
+
+#[test]
+fn joining_tiles_cannot_start_a_later_cell_on_the_same_stack() {
+    let pool = Loading::new(1).unwrap();
+    let (started, ready) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (mark, order) = std::sync::mpsc::channel();
+    let later = mark.clone();
+    pool.submit(
+        Tick(1),
+        Box::new(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            rayon::join(
+                || mark.send("left").unwrap(),
+                || {
+                    mark.send("right").unwrap();
+                    // Ask for work just as a worker waiting for a stolen tile can.
+                    rayon::yield_now();
+                },
+            );
+            mark.send("joined").unwrap();
+        }),
+    );
+    ready.recv().unwrap();
+    pool.submit(Tick(2), Box::new(move || later.send("later").unwrap()));
+    resume.send(()).unwrap();
+    assert_eq!(order.into_iter().collect::<Vec<_>>(), ["left", "right", "joined", "later"]);
 }
 
 #[test]

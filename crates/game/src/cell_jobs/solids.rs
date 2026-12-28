@@ -70,8 +70,10 @@ impl Layout {
         let mut world = files.world(sources.iter().copied())?;
         let mut combined = PreparedColliders::default();
         let mut physics = Physics::new();
-        for source in sources {
-            self.geometry(files, source)?.solids.apply(&mut world, &mut combined);
+        // Build the independent parts of the walking margin together.
+        // Apply their colliders in file order, even on the collecting step.
+        for geometry in agentengine_core::jobs::map(&sources, |source| self.geometry(files, source)) {
+            geometry?.solids.apply(&mut world, &mut combined);
         }
         combined.install_models(&mut physics);
         physics.sync_prepared(&mut world, &combined);
