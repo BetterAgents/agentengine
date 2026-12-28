@@ -102,7 +102,10 @@ impl Scenes {
         let whole = name.strip_suffix(".toml").unwrap_or(name);
         let direct = format!("{whole}.toml");
         let paths = [direct, Kind::Scene.path(whole), Kind::Prefab.path(whole)];
-        match paths.iter().find(|path| self.files.contains_key(*path)) {
+        match paths
+            .iter()
+            .find(|path| self.files.get(*path).is_some_and(|f| matches!(f.kind, Kind::Scene | Kind::Prefab)))
+        {
             Some(path) => self.template(types, path),
             None => {
                 let fix = closest(name, self.scenes().chain(self.prefabs()));

@@ -411,3 +411,59 @@ fn two_worlds_with_the_same_version_have_the_same_components() {
     copy.with(one, Health(4));
     assert!(version(&world) != before && version(&copy) != before && version(&world) != version(&copy));
 }
+
+#[test]
+fn reserved_handles_survive_copies_and_saves_but_despawned_handles_do_not() {
+    let mut world = World::sparse(types());
+    let ids: Vec<_> = (0..132).map(|_| world.reserve()).collect();
+    assert!(world.is_empty());
+    let (ship, gun) = (ids[63], ids[131]);
+    assert!(world.resume(ship) && world.resume(gun));
+    world.rename(ship, "ship");
+    world.with(ship, Health(5)).with(gun, Health(10));
+    world.attach(gun, Some(ship)).unwrap();
+    let mut copy = world.clone();
+    copy.each::<&mut Health>(|_, health| health.0 -= 1);
+    assert_eq!(world.get::<Health>(ship), Some(&Health(5)));
+    assert_eq!(copy.get::<Health>(ship), Some(&Health(4)));
+    assert!(world.suspend(ship));
+    assert_eq!(world.parent(gun), None);
+    assert_eq!(world.first::<Health>().unwrap().0, gun);
+    assert_eq!(world.find("ship"), None);
+    assert_eq!(world.len(), 1);
+    assert!(world.is_reserved(ship) && !world.contains(ship));
+    assert!(!world.suspend(ship) && !world.resume(gun));
+    let mut again = reload(&world);
+    assert_eq!(state_hash(&again), state_hash(&world));
+    for world in [&mut world, &mut again] {
+        assert_eq!(world.spawn_unnamed().index(), ids.len());
+        assert!(world.resume(ship));
+        assert_eq!(world.get::<Health>(ship), None);
+        assert!(world.despawn(ship));
+        assert!(!world.is_reserved(ship) && !world.resume(ship));
+        let next = world.spawn_unnamed();
+        assert_ne!(ship, next);
+        assert_eq!(ship.index(), next.index());
+    }
+    assert_eq!(state_hash(&again), state_hash(&world));
+}
+
+#[test]
+fn a_partial_save_keeps_children_and_rejects_conflicting_slots() {
+    let mut world = World::sparse(types());
+    let first = world.reserve();
+    let second = world.spawn("parent");
+    let third = world.spawn("child");
+    world.attach(third, Some(second)).unwrap();
+    world.insert(third, Health(4));
+    let save = world.save_except(|entity| entity != third);
+    assert_eq!(save["entities"].as_array().unwrap().len(), 1);
+    let mut reader = Reader::tolerant().give(Arc::new(types()));
+    let mut again = World::restore_with(&save, &mut reader, &[(first, false), (second, true)]).unwrap();
+    reader.finish().unwrap();
+    again.rename(second, "parent");
+    assert_eq!(state_hash(&again), state_hash(&world));
+    let mut reader = Reader::strict();
+    assert!(World::restore_with(&save, &mut reader, &[(first, false), (third, true)]).is_none());
+    assert!(reader.finish().is_err());
+}

@@ -317,9 +317,22 @@ pub(crate) fn named(template: &Template, piece: &Piece, name: &str) -> Value {
 
 /// The paths of the smallest parts that differ. A list of numbers is one part.
 pub(crate) fn compare(before: &Value, after: &Value, path: &mut Vec<String>, parts: &mut Vec<Vec<String>>) {
-    if before == after {
+    compare_with(before, after, path, parts, false);
+}
+
+/// A save also distinguishes a missing key from a null value, and negative zero from positive zero.
+pub(crate) fn compare_with(
+    before: &Value,
+    after: &Value,
+    path: &mut Vec<String>,
+    parts: &mut Vec<Vec<String>>,
+    exact: bool,
+) {
+    if !exact && before == after {
         return;
     }
+    let same =
+        |a: &Value, b: &Value| a == b && (!a.is_f64() || a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits));
     match (before, after) {
         (Value::Object(a), Value::Object(b)) => {
             // Another variant of an enum has one other key, and only makes sense as a whole.
@@ -328,19 +341,24 @@ pub(crate) fn compare(before: &Value, after: &Value, path: &mut Vec<String>, par
             }
             let gone = a.keys().filter(|key| !b.contains_key(*key));
             for key in b.keys().chain(gone) {
-                let none = Value::Null;
                 path.push(key.clone());
-                compare(a.get(key).unwrap_or(&none), b.get(key).unwrap_or(&none), path, parts);
+                match (a.get(key), b.get(key)) {
+                    (Some(a), Some(b)) => compare_with(a, b, path, parts, exact),
+                    (Some(Value::Null), _) | (_, Some(Value::Null)) if !exact => {}
+                    _ => parts.push(path.clone()),
+                }
                 path.pop();
             }
         }
         (Value::Array(a), Value::Array(b)) if a.len() == b.len() && !a.iter().all(Value::is_number) => {
             for (i, (a, b)) in a.iter().zip(b).enumerate() {
                 path.push(i.to_string());
-                compare(a, b, path, parts);
+                compare_with(a, b, path, parts, exact);
                 path.pop();
             }
         }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)) => {}
+        _ if !before.is_array() && same(before, after) => {}
         _ => parts.push(path.clone()),
     }
 }

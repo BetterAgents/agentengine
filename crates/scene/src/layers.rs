@@ -62,7 +62,7 @@ pub(crate) fn included<'a>(scenes: &'a Scenes, file: &File, name: &'a str) -> Ve
         return vec![name];
     }
     let is_meant = |known: &str| {
-        known != short(&file.path)
+        (file.kind != Kind::Scene || known != short(&file.path))
             && known.split('/').count() == name.split('/').count()
             && name.split('/').zip(known.split('/')).all(|(pattern, part)| fits(pattern, part))
     };

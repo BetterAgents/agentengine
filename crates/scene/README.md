@@ -1,8 +1,8 @@
 # agentengine-scene
 
-Scenes and prefabs as text files that agents write, compare and reload, for the entities of
-[`agentengine-world`](../world). A folder has `scenes/*.toml`, `prefabs/*.toml` and, for constants that
-all of them can use, `values.toml`. The name of a file is its path without the folder and `.toml`.
+Scenes and prefabs as text for [`agentengine-world`](../world). A folder has `scenes/*.toml`, `prefabs/*.toml`
+and shared constants in `values.toml`. [Maps](Map.md) in `maps/*.toml` load and unload scenes on fixed ticks.
+The name of a file is its path without the folder and `.toml`.
 
 ```rust
 use agentengine_core::Vec3;

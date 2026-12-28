@@ -65,6 +65,9 @@ pub struct World {
     slots: Vec<Slot>,
     /// Slots without an entity. The lowest is used first.
     free: std::collections::BTreeSet<u32>,
+    /// Neither alive nor free. Their owners can bring them back with the same handle.
+    reserved: usize,
+    sparse: bool,
     /// Shared with a `Reader`, so that what is written can name them.
     names: Arc<Names>,
     /// For `box`: every name from `box-2` to below this number is taken. It only saves the search.
@@ -80,6 +83,8 @@ impl Clone for World {
             types: self.types.clone(),
             slots: self.slots.clone(),
             free: self.free.clone(),
+            reserved: self.reserved,
+            sparse: self.sparse,
             names: self.names.clone(),
             numbers: self.numbers.clone(),
             columns: self.columns.iter().map(|c| c.as_ref().map(|c| c.copy())).collect(),
@@ -98,6 +103,11 @@ impl World {
     /// the program does. A type that the program inserts becomes known by itself.
     pub fn with_types(types: Types) -> Self {
         Self { types, ..Self::default() }
+    }
+
+    /// For many reserved handles and few live entities. Only occupied pages store components.
+    pub fn sparse(types: Types) -> Self {
+        Self { types, sparse: true, ..Self::default() }
     }
     pub fn types(&self) -> &Types {
         &self.types
@@ -119,6 +129,51 @@ impl World {
         let slot = &mut self.slots[index as usize];
         slot.alive = true;
         Entity { index, generation: slot.generation }
+    }
+
+    /// Set aside the next handle without making a live entity. It cannot be taken by a spawn.
+    pub fn reserve(&mut self) -> Entity {
+        let entity = self.spawn_unnamed();
+        self.slots[entity.index()].alive = false;
+        self.reserved += 1;
+        entity
+    }
+
+    /// True only between [`reserve`](Self::reserve) or [`suspend`](Self::suspend) and [`resume`](Self::resume).
+    pub fn is_reserved(&self, entity: Entity) -> bool {
+        self.slots.get(entity.index()).is_some_and(|slot| {
+            !slot.alive && slot.generation == entity.generation && !self.free.contains(&entity.index)
+        })
+    }
+
+    /// Remove one entity, keeping its handle. Children stay alive, detached. No components or name remain.
+    pub fn suspend(&mut self, entity: Entity) -> bool {
+        if !self.contains(entity) {
+            return false;
+        }
+        self.detach(entity);
+        let slot = &mut self.slots[entity.index()];
+        slot.alive = false;
+        let name = slot.name.take();
+        for child in std::mem::take(&mut slot.children) {
+            self.slots[child.index()].parent = None;
+        }
+        self.free_name(name);
+        for column in self.columns.iter_mut().flatten() {
+            column.remove(entity.index);
+        }
+        self.reserved += 1;
+        true
+    }
+
+    /// Bring a reserved handle to life as an empty entity. A despawned handle can never come back.
+    pub fn resume(&mut self, entity: Entity) -> bool {
+        if !self.is_reserved(entity) {
+            return false;
+        }
+        self.slots[entity.index()].alive = true;
+        self.reserved -= 1;
+        true
     }
 
     /// Remove an entity and everything attached to it. `false` if it was gone.
@@ -146,7 +201,7 @@ impl World {
         self.slots.get(entity.index as usize).is_some_and(|s| s.alive && s.generation == entity.generation)
     }
     pub fn len(&self) -> usize {
-        self.slots.len() - self.free.len()
+        self.slots.len() - self.free.len() - self.reserved
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -286,7 +341,7 @@ impl World {
         if !self.by_type.contains_key(&TypeId::of::<T>()) {
             self.types.add::<T>();
             self.by_type.insert(TypeId::of::<T>(), self.columns.len());
-            self.columns.push(Some(Box::new(Column::<T>::default())));
+            self.columns.push(Some(Box::new(Column::<T>::new(self.sparse))));
         }
         self.column_mut::<T>().expect("it was just made")
     }

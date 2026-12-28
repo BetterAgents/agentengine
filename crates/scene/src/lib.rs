@@ -4,6 +4,7 @@ mod file;
 mod layers;
 mod links;
 mod look;
+pub mod map;
 mod place;
 mod put;
 mod reload;
@@ -14,6 +15,7 @@ mod write;
 
 pub use agentengine_reflect::Change;
 pub use look::{Source, summary};
+pub use map::{Anchor, Cell, Map, Stays};
 pub use put::{Home, Put, Reach};
 pub use reload::Edits;
 pub use schema::{describe, schema};
@@ -50,6 +52,8 @@ pub struct Scenes {
     folder: Option<PathBuf>,
     /// By path below the folder, with `/` on every computer.
     files: BTreeMap<String, Arc<File>>,
+    /// In these scenes an entity name can refer to another cell of a map.
+    mapped: Arc<BTreeSet<String>>,
     /// The names in all templates. Shared with the scenes after a reload, so that both can be compared.
     later: Arc<Later>,
     /// What was needed so far. It only saves time.
@@ -68,6 +72,7 @@ impl Clone for Scenes {
         Self {
             folder: self.folder.clone(),
             files: self.files.clone(),
+            mapped: self.mapped.clone(),
             later: self.later.clone(),
             built: Mutex::new(self.cache().clone()),
         }
@@ -75,7 +80,7 @@ impl Clone for Scenes {
 }
 
 impl Scenes {
-    /// Read `scenes/*.toml`, `prefabs/*.toml` and `values.toml` below a folder, with the folders
+    /// Read `scenes/*.toml`, `maps/*.toml`, `prefabs/*.toml` and `values.toml` below a folder, with the folders
     /// inside of them. A mistake in a file is no fault here: see [`check`](Self::check).
     pub fn open(folder: impl AsRef<Path>) -> Result<Self> {
         let folder = folder.as_ref();
@@ -87,14 +92,14 @@ impl Scenes {
     }
 
     /// From paths such as `scenes/level.toml` and what is in them, for packed games and tests.
-    /// Files that are neither scenes nor prefabs are left out.
+    /// Only scenes, maps, prefabs and shared values are read.
     pub fn from_texts<P: Into<String>, T: Into<String>>(texts: impl IntoIterator<Item = (P, T)>) -> Self {
         let texts = texts.into_iter().map(|(path, text)| (path.into(), Some(Ok(text.into()))));
         Self::with_files(BTreeMap::new()).with(texts)
     }
 
     fn with_files(files: BTreeMap<String, Arc<File>>) -> Self {
-        Self { folder: None, files, later: Arc::default(), built: Mutex::default() }
+        Self { folder: None, files, mapped: Arc::default(), later: Arc::default(), built: Mutex::default() }
     }
 
     /// The same with other contents of some files. `None` deletes one.
@@ -133,7 +138,20 @@ impl Scenes {
             let is_same = ready.template.faults.is_empty() && ready.template.uses.is_disjoint(&changed);
             is_same && !(has_new && Kind::of(path) == Some(Kind::Scene))
         });
-        Self { folder: self.folder.clone(), files, later: self.later.clone(), built: Mutex::new(built) }
+        let mut new = Self {
+            folder: self.folder.clone(),
+            files,
+            mapped: Arc::default(),
+            later: self.later.clone(),
+            built: Mutex::default(),
+        };
+        let mapped = new.map_members();
+        for path in self.mapped.symmetric_difference(&mapped) {
+            built.remove(path);
+        }
+        new.mapped = Arc::new(mapped);
+        new.built = Mutex::new(built);
+        new
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Ready>> {
@@ -146,6 +164,10 @@ impl Scenes {
     }
     pub fn prefabs(&self) -> impl Iterator<Item = &str> {
         self.names_of(Kind::Prefab)
+    }
+    /// The names below `maps/`, without `.toml`.
+    pub fn maps(&self) -> impl Iterator<Item = &str> {
+        self.names_of(Kind::Map)
     }
     /// The names of the scenes that others include.
     pub fn included(&self) -> std::collections::BTreeSet<&str> {
@@ -175,6 +197,8 @@ impl Scenes {
     /// Everything that is wrong, in all files, sorted by file and line. It needs no world, so it
     /// is what to run after every edit. [`is_warning`] tells what is only advice.
     pub fn check(&self, types: &Types) -> Vec<Fault> {
+        let extended = self.with_map_types(types);
+        let types = extended.as_ref();
         let mut faults = Vec::new();
         for word in WORDS.iter().chain(&PREFAB_WORDS).filter(|word| types.contains(word)) {
             let cause = format!("the component `{word}` has the name of a word in scene files");
@@ -187,7 +211,7 @@ impl Scenes {
             faults.extend(file.faults.iter().cloned());
             // A circle is only noticed in the first round through it.
             faults.extend(self.cache().get(&file.path).into_iter().flat_map(|ready| ready.template.faults.clone()));
-            if !file.is_broken && file.kind != Kind::Values {
+            if !file.is_broken && matches!(file.kind, Kind::Scene | Kind::Prefab) {
                 let template = Arc::new(self.build(types, file, &[], true));
                 self.cache().insert(file.path.clone(), Ready { template: template.clone(), clean: false });
                 templates.push(template);
@@ -203,6 +227,7 @@ impl Scenes {
             }
         }
         faults.extend(self.unused(&templates));
+        faults.extend(self.check_maps(types));
         faults.sort_by(|a, b| (&a.file, a.line, &a.cause).cmp(&(&b.file, b.line, &b.cause)));
         faults.dedup_by(|a, b| (&a.file, a.line, &a.cause) == (&b.file, b.line, &b.cause));
         faults
@@ -270,7 +295,8 @@ impl Scenes {
     }
 
     fn build(&self, types: &Types, file: &Arc<File>, stack: &[String], advise: bool) -> Template {
-        let builder = Builder::new(self, types, &file.path, stack, advise);
+        let types = self.with_map_types(types);
+        let builder = Builder::new(self, &types, &file.path, stack, advise);
         if file.kind == Kind::Scene { builder.scene(file) } else { builder.prefab(file) }
     }
 
@@ -365,7 +391,7 @@ fn read_folder(folder: &Path) -> Result<Vec<(String, Text)>> {
     if values.is_file() {
         read(VALUES.into(), &values);
     }
-    let mut folders = vec!["prefabs".to_owned(), "scenes".to_owned()];
+    let mut folders = vec!["prefabs".to_owned(), "scenes".to_owned(), "maps".to_owned()];
     while let Some(inner) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(folder.join(&inner)) else { continue };
         for entry in entries {

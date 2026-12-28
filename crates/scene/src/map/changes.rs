@@ -1,0 +1,313 @@
+//! What is supplied by files, and the much smaller part that belongs to the game.
+use super::files::{Index, absolute};
+use super::{Map, Origin};
+use crate::build::value_at;
+use crate::links::{Target, replace_entities};
+use crate::reload::compare_with;
+use agentengine_core::{Fault, Result};
+use agentengine_reflect::{Reader, Reflect, Value, json};
+use agentengine_world::{AnyComponent, Entity, Types, World};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) struct Link {
+    pub component: &'static str,
+    pub path: Vec<String>,
+    pub target: Entity,
+}
+
+/// The immutable, fully resolved entity before gameplay. Never contains a temporary handle from Later.
+#[derive(Clone)]
+pub(super) struct Original {
+    pub name: String,
+    pub parent: Option<Entity>,
+    pub components: Vec<AnyComponent>,
+    pub links: Vec<Link>,
+}
+
+impl Index {
+    pub fn original(&self, id: Entity) -> Result<Original> {
+        let (source, at) = self.source(id);
+        let piece = source.piece(at);
+        let name = source.name(at);
+        let mut components = piece.map_or_else(Vec::new, |p| p.components.clone());
+        let origin = Origin {
+            file: source.template.file.clone(),
+            name: piece.map_or_else(String::new, |_| name.clone()),
+            prefab: piece.and_then(|piece| piece.prefab.clone()),
+            group: source.ids[0],
+        };
+        components.push(AnyComponent::new(origin));
+        let mut links = Vec::new();
+        for link in piece.into_iter().flat_map(|p| &p.links) {
+            let Some(component) = components.iter_mut().find(|c| c.name() == link.component) else { continue };
+            let resolve = |handle| {
+                let (_, target) = link.targets.iter().find(|(known, _)| *known == handle)?;
+                match target {
+                    Target::Piece(at) => source.ids.get(at + 1).copied(),
+                    Target::Outside(name) => self.names.get(absolute(name)).copied(),
+                }
+            };
+            let value = replace_entities(&link.value, &|handle| resolve(handle).map(|id| id.to_string()));
+            let path: Vec<_> = link.path.iter().map(String::as_str).collect();
+            let mut reader = Reader::strict();
+            component.item_mut().set_at(&path, &value, &mut reader);
+            reader.finish()?;
+            if let [(handle, _)] = link.targets.as_slice()
+                && link.value.is_string()
+                && let Some(target) = resolve(*handle)
+            {
+                let mut test = Reader::strict();
+                component.clone().item_mut().set_at(&path, &Value::Null, &mut test);
+                if test.problems().is_empty() {
+                    links.push(Link { component: link.component, path: link.path.clone(), target });
+                }
+            }
+        }
+        let parent = piece.and_then(|piece| source.parent(piece, &self.names));
+        Ok(Original { name, parent, components, links })
+    }
+}
+
+impl Original {
+    pub fn value(&self) -> Value {
+        let components = self.components.iter().map(|c| (c.name().to_owned(), c.item().to_save()));
+        json!({"name":self.name,"parent":self.parent.to_save(),"with":Value::Object(components.collect())})
+    }
+
+    pub fn place(&self, world: &mut World, id: Entity) {
+        world.rename(id, &self.name);
+        for component in &self.components {
+            world.put(id, component);
+        }
+    }
+
+    /// Rebuild changed components from a save. A null field is distinct from an absent key.
+    pub fn changed(&self, types: &Types, patch: &Patch) -> Result<Self> {
+        let mut value = self.value();
+        patch.apply(&mut value)?;
+        let Some(name) = value["name"].as_str() else { return Err(damaged()) };
+        let mut reader = Reader::tolerant();
+        let parent = Option::<Entity>::from_value(&value["parent"], &mut reader);
+        let Some(with) = value["with"].as_object() else { return Err(damaged()) };
+        let mut components = Vec::new();
+        for (key, item) in with {
+            let Some(component) = types.read(key, item, &mut reader) else {
+                reader.finish()?;
+                return Err(damaged());
+            };
+            components.push(component);
+        }
+        reader.finish()?;
+        Ok(Self { name: name.to_owned(), parent: parent.ok_or_else(damaged)?, components, links: Vec::new() })
+    }
+}
+
+pub(super) fn damaged() -> Fault {
+    Fault::new("the saved changes do not fit this map").fix("use the same map and its complete save")
+}
+
+#[derive(Clone, Debug, Default, Reflect)]
+pub(super) struct Patch {
+    pub edits: Vec<Edit>,
+}
+
+#[derive(Clone, Debug, Reflect)]
+pub(super) struct Edit {
+    pub path: Vec<String>,
+    pub remove: bool,
+    pub value: Value,
+}
+
+fn at_mut<'a>(value: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    path.iter().try_fold(value, |value, step| match value {
+        Value::Object(map) => map.get_mut(step),
+        Value::Array(list) => list.get_mut(step.parse::<usize>().ok()?),
+        _ => None,
+    })
+}
+
+impl Patch {
+    pub fn between(before: &Value, after: &Value) -> Self {
+        let mut parts = Vec::new();
+        compare_with(before, after, &mut Vec::new(), &mut parts, true);
+        let edits = parts
+            .into_iter()
+            .map(|path| {
+                let value = value_at(after, &path);
+                Edit { path, remove: value.is_none(), value: value.cloned().unwrap_or(Value::Null) }
+            })
+            .collect();
+        Self { edits }
+    }
+
+    /// A field changed in the file takes precedence. Other changes still belong to the game.
+    pub fn rebase(&mut self, old: &Original, new: &Original) {
+        let (old, new) = (old.value(), new.value());
+        let mut parts = Vec::new();
+        compare_with(&old, &new, &mut Vec::new(), &mut parts, true);
+        self.edits.retain(|edit| !parts.iter().any(|part| part.starts_with(&edit.path) || edit.path.starts_with(part)));
+    }
+
+    fn apply(&self, value: &mut Value) -> Result<()> {
+        for edit in &self.edits {
+            let Some((key, steps)) = edit.path.split_last() else { return Err(damaged()) };
+            let current = at_mut(value, steps).ok_or_else(damaged)?;
+            match current {
+                Value::Object(map) if edit.remove => {
+                    map.remove(key);
+                }
+                Value::Object(map) => {
+                    map.insert(key.clone(), edit.value.clone());
+                }
+                Value::Array(list) if !edit.remove => {
+                    let at = key.parse::<usize>().map_err(|_| damaged())?;
+                    *list.get_mut(at).ok_or_else(damaged)? = edit.value.clone();
+                }
+                _ => return Err(damaged()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Map {
+    /// The visible original at the instant of a save. A game can save after modifying the world
+    /// but before the next step updates its links, so running bind on restore would be too soon.
+    pub(super) fn visible<'a>(&self, id: Entity, original: &'a Original) -> Cow<'a, Original> {
+        let mut visible = Cow::Borrowed(original);
+        if self.state.waiting.contains_key(&id) {
+            visible.to_mut().parent = None;
+        }
+        for &at in self.state.hidden.get(&id).into_iter().flatten() {
+            let Some(link) = original.links.get(at) else { continue };
+            let Some(component) = visible.to_mut().components.iter_mut().find(|c| c.name() == link.component) else {
+                continue;
+            };
+            let path: Vec<_> = link.path.iter().map(String::as_str).collect();
+            component.item_mut().set_at(&path, &Value::Null, &mut Reader::tolerant());
+        }
+        visible
+    }
+
+    /// A suspended entity needs its intended links back, including those temporarily hidden.
+    pub(super) fn difference(&self, id: Entity, original: &Original, suspending: bool) -> Patch {
+        let mut parent = self.world.parent(id);
+        if suspending && parent.is_none() {
+            parent = self.state.waiting.get(&id).copied();
+        }
+        let components = self.world.component_names(id).into_iter().filter_map(|name| {
+            let mut now = self.world.component(id, name)?.to_save();
+            if suspending {
+                for &at in self.state.hidden.get(&id).into_iter().flatten() {
+                    let Some(link) = original.links.get(at).filter(|link| link.component == name) else { continue };
+                    if let Some(value @ Value::Null) = at_mut(&mut now, &link.path) {
+                        *value = link.target.to_save();
+                    }
+                }
+            }
+            Some((name.to_owned(), now))
+        });
+        let now = json!({"name":self.world.name(id).unwrap_or_default(),"parent":parent.to_save(),"with":Value::Object(components.collect())});
+        Patch::between(&original.value(), &now)
+    }
+
+    pub(super) fn insert(&mut self, id: Entity, original: Arc<Original>) -> Result<()> {
+        self.place(id, original, false)
+    }
+
+    pub(super) fn place(&mut self, id: Entity, original: Arc<Original>, restoring: bool) -> Result<()> {
+        let base = if restoring { self.visible(id, &original) } else { Cow::Borrowed(&*original) };
+        let changed = self.away.get(&id).map(|patch| base.changed(self.world.types(), patch)).transpose()?;
+        let item = changed.as_ref().unwrap_or(&base);
+        if self.world.is_reserved(id) {
+            self.world.resume(id);
+        }
+        item.place(&mut self.world, id);
+        if let Some(parent) = item.parent {
+            if restoring {
+                self.world.attach(id, Some(parent))?;
+            } else {
+                self.state.waiting.insert(id, parent);
+            }
+        }
+        if !original.links.is_empty() {
+            self.linked.insert(id);
+        }
+        self.active.insert(id, original);
+        self.away.remove(&id);
+        Ok(())
+    }
+
+    pub(super) fn suspend(&mut self, id: Entity) {
+        let Some(original) = self.active.remove(&id) else { return };
+        let patch = self.difference(id, &original, true);
+        if !patch.edits.is_empty() {
+            self.away.insert(id, Arc::new(patch));
+        }
+        for &child in self.world.children(id) {
+            self.state.waiting.insert(child, id);
+        }
+        self.state.waiting.remove(&id);
+        self.state.hidden.remove(&id);
+        self.linked.remove(&id);
+        self.world.suspend(id);
+    }
+
+    pub(super) fn bind(&mut self) -> Result<()> {
+        let mut waiting = std::mem::take(&mut self.state.waiting);
+        for (&child, &parent) in &waiting {
+            if self.world.contains(child) && self.world.parent(child).is_none() && self.world.contains(parent) {
+                self.world.attach(child, Some(parent))?;
+            }
+        }
+        waiting.retain(|&child, parent| {
+            self.world.contains(child) && self.world.parent(child).is_none() && self.world.is_reserved(*parent)
+        });
+        self.state.waiting = waiting;
+        for &id in &self.linked {
+            let Some(original) = self.active.get(&id) else { continue };
+            for (at, link) in original.links.iter().enumerate() {
+                let hidden = self.state.hidden.get(&id).is_some_and(|links| links.contains(&at));
+                let present = self.world.contains(link.target);
+                if present && !hidden {
+                    continue;
+                }
+                let now = self.world.component(id, link.component).map(|item| item.to_save());
+                let value = now.as_ref().and_then(|v| value_at(v, &link.path));
+                let visible = link.target.to_save();
+                let next = if hidden && value.is_some_and(Value::is_null) {
+                    if !present {
+                        continue;
+                    }
+                    Some(visible)
+                } else if !present && value == Some(&visible) {
+                    Some(Value::Null)
+                } else {
+                    None
+                };
+                if let Some(value) = next {
+                    let path: Vec<_> = link.path.iter().map(String::as_str).collect();
+                    let mut reader = Reader::tolerant();
+                    self.world.set_component(id, link.component, &path, &value, &mut reader);
+                    reader.finish()?;
+                    if value.is_null() {
+                        self.state.hidden.entry(id).or_default().insert(at);
+                        continue;
+                    }
+                }
+                if let Some(links) = self.state.hidden.get_mut(&id) {
+                    links.remove(&at);
+                    if links.is_empty() {
+                        self.state.hidden.remove(&id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) type Prepared = BTreeMap<Entity, Arc<Original>>;

@@ -1,0 +1,449 @@
+//! A world whose scenes can come and go on fixed ticks. See [the map format](../Map.md).
+mod changes;
+mod files;
+mod reload;
+mod save;
+mod schedule;
+
+use crate::{Origin, Scenes};
+use agentengine_core::{Fault, Result, Tick, Vec3, jobs};
+use agentengine_reflect::{Component, Key, Reflect};
+use agentengine_world::{Entity, Transform, Types, World};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock, PoisonError};
+
+use files::Index;
+pub use schedule::{Batch, Budget, Event};
+
+/// Keep nearby cells around this entity, in world space.
+#[derive(Clone, Copy, Debug, Default, Component, Reflect)]
+pub struct Anchor;
+
+/// Keep the entity and its attachments when its cell leaves.
+#[derive(Clone, Copy, Debug, Default, Component, Reflect)]
+pub struct Stays(pub bool);
+
+/// The address of a scene on a map. Grid coordinates are the lower X and Z corner in units of `cell`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Reflect)]
+pub enum Cell {
+    Always(String),
+    Grid(i32, i32),
+    Place(String),
+}
+
+impl Cell {
+    fn grid(name: &str) -> Option<Self> {
+        let (x, z) = name.split_once('_')?;
+        Some(Self::Grid(x.parse().ok()?, z.parse().ok()?))
+    }
+}
+
+impl Key for Cell {
+    fn text(&self) -> String {
+        match self {
+            Self::Always(name) => format!("always:{name}"),
+            Self::Grid(x, z) => format!("{x}_{z}"),
+            Self::Place(name) => format!("place:{name}"),
+        }
+    }
+    fn parse(text: &str) -> Option<Self> {
+        if let Some(name) = text.strip_prefix("always:") {
+            Some(Self::Always(name.into()))
+        } else if let Some(name) = text.strip_prefix("place:") {
+            Some(Self::Place(name.into()))
+        } else {
+            Self::grid(text)
+        }
+    }
+}
+
+impl std::fmt::Display for Cell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+use changes::{Original, Patch, Prepared};
+use schedule::State;
+
+/// A result belongs to a file index and a particular list of handles. A copy requesting the
+/// same cell can join the job. The index holds only a weak reference, even if a map is dropped.
+struct Job {
+    index: Arc<Index>,
+    ids: Vec<Entity>,
+    result: OnceLock<Result<Prepared>>,
+}
+
+impl Job {
+    fn start(index: &Arc<Index>, cell: &Cell, ids: Vec<Entity>) -> Arc<Self> {
+        let mut slot = index.sources[cell].job.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(job) = slot.upgrade().filter(|job| job.ids == ids) {
+            return job;
+        }
+        let job = Arc::new(Self { index: index.clone(), ids, result: OnceLock::new() });
+        *slot = Arc::downgrade(&job);
+        let pending = slot.clone();
+        // Only the once cell carries the result. A cancelled request needs no more work.
+        drop(jobs::Pending::spawn(move || {
+            if let Some(job) = pending.upgrade() {
+                let _ = job.collect();
+            }
+        }));
+        job
+    }
+
+    /// Wait at the promised tick. If the worker has not even begun, do its work here.
+    /// In particular, a bot on the only pool thread must never wait for itself.
+    fn collect(&self) -> Result<&Prepared> {
+        self.result
+            .get_or_init(|| {
+                jobs::attempt(|| self.ids.iter().map(|&id| Ok((id, Arc::new(self.index.original(id)?)))).collect())
+                    .unwrap_or_else(|| {
+                        Err(Fault::new("the job preparing a cell did not finish")
+                            .fix("check its components and retry the step"))
+                    })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+/// A live world together with the decisions and differences that bring its cells back.
+/// Use one field of this type in a reflected state. Supply both [`Types`] and [`Scenes`] to the save reader.
+#[derive(Clone)]
+pub struct Map {
+    pub world: World,
+    index: Arc<Index>,
+    state: State,
+    /// Shared originals for live entities only. What the game has changed is in the world itself.
+    active: BTreeMap<Entity, Arc<Original>>,
+    linked: BTreeSet<Entity>,
+    /// Only changed entities of cells that are away.
+    away: BTreeMap<Entity, Arc<Patch>>,
+    jobs: BTreeMap<Cell, Arc<Job>>,
+    /// Derived from the final batches. A step need only inspect the schedule for its own tick.
+    deadlines: BTreeMap<Cell, [Option<Tick>; 2]>,
+}
+
+/// Offer the components of maps for tools that describe them. A map does this automatically.
+pub fn types(types: &mut Types) {
+    types.offer::<Anchor>().offer::<Stays>();
+}
+
+impl Scenes {
+    pub(crate) fn with_map_types<'a>(&self, known: &'a Types) -> std::borrow::Cow<'a, Types> {
+        if self.mapped.is_empty() || (known.contains(Anchor::NAME) && known.contains(Stays::NAME)) {
+            return std::borrow::Cow::Borrowed(known);
+        }
+        let mut extended = known.clone();
+        types(&mut extended);
+        std::borrow::Cow::Owned(extended)
+    }
+
+    /// Read a map, reserve stable handles and load its `always` scenes. Other cells are requested by
+    /// [`Map::step`] or [`Map::hold`].
+    pub fn map(&self, types: &Types, name: &str) -> Result<Map> {
+        let types = self.with_map_types(types);
+        let index = Index::read(self, &types, name).map_err(crate::one)?;
+        let mut world = World::sparse(types.into_owned());
+        for _ in 0..index.by_id.len() {
+            world.reserve();
+        }
+        let mut map = Map::empty(world, index, State::default());
+        let always: Vec<_> = map.cells().filter(|cell| matches!(cell, Cell::Always(_))).cloned().collect();
+        for cell in always {
+            for id in map.members(&cell) {
+                map.insert(id, Arc::new(map.index.original(id)?))?;
+            }
+            map.state.live.insert(cell);
+        }
+        map.bind()?;
+        Ok(map)
+    }
+}
+
+impl Map {
+    fn empty(world: World, index: Index, state: State) -> Self {
+        Self {
+            world,
+            index: Arc::new(index),
+            state,
+            active: BTreeMap::new(),
+            linked: BTreeSet::new(),
+            away: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            deadlines: BTreeMap::new(),
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.index.name
+    }
+    /// Only this map and the files its scenes use count.
+    pub fn files_hash(&self) -> u64 {
+        self.index.hash
+    }
+    pub fn tick(&self) -> Tick {
+        self.state.tick.unwrap_or_default()
+    }
+    pub fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.index.sources.keys()
+    }
+    pub fn live(&self) -> impl Iterator<Item = &Cell> {
+        self.state.live.iter()
+    }
+    pub fn is_live(&self, cell: &Cell) -> bool {
+        self.state.live.contains(cell)
+    }
+    pub fn holds(&self, cell: &Cell) -> u32 {
+        self.state.held.get(cell).copied().unwrap_or_default()
+    }
+    pub fn budget(&self) -> Budget {
+        self.index.settings.budget
+    }
+    pub fn cell_size(&self) -> f64 {
+        self.index.settings.cell
+    }
+    pub fn scene(&self, cell: &Cell) -> Option<&str> {
+        Some(crate::file::short(&self.index.sources.get(cell)?.template.file))
+    }
+    pub fn cell_hash(&self, cell: &Cell) -> Option<u64> {
+        self.index.sources.get(cell).map(|source| source.hash)
+    }
+    /// The cell that currently owns an entity, including a reserved handle in a cell that is away.
+    pub fn owner(&self, id: Entity) -> Option<&Cell> {
+        self.state.moved.get(&id).or_else(|| self.index.by_id.get(&id).map(|(cell, _)| cell))
+    }
+    /// A grid cell contains its lower X and Z edges. A gap in the grid gives `None`.
+    pub fn at(&self, position: Vec3) -> Option<Cell> {
+        let coordinate = |v: f32| (f64::from(v) / self.cell_size()).floor() as i32;
+        let cell = Cell::Grid(coordinate(position.x), coordinate(position.z));
+        self.index.sources.contains_key(&cell).then_some(cell)
+    }
+
+    fn known(&self, cell: &Cell) -> Result<()> {
+        if self.index.sources.contains_key(cell) {
+            return Ok(());
+        }
+        let names: Vec<_> = self.cells().map(Key::text).collect();
+        let fix = agentengine_reflect::closest(&cell.text(), names.iter().map(String::as_str));
+        Err(Fault::new(format!("map `{}` has no cell {cell}", self.name())).fix(fix))
+    }
+
+    fn members(&self, cell: &Cell) -> Vec<Entity> {
+        let home = self.index.sources[cell].ids.iter().filter(|id| !self.state.moved.contains_key(id));
+        let guests = self.state.moved.iter().filter_map(|(id, owner)| (owner == cell).then_some(id));
+        home.chain(guests).copied().collect()
+    }
+
+    fn launch(&mut self, cell: Cell, ids: Vec<Entity>) {
+        let job = Job::start(&self.index, &cell, ids);
+        self.jobs.insert(cell, job);
+    }
+
+    fn restart_jobs(&mut self) {
+        let mut jobs: BTreeMap<Cell, Vec<Entity>> = BTreeMap::new();
+        self.deadlines.clear();
+        for batch in self.state.future.values().flatten() {
+            if batch.last {
+                self.deadlines.entry(batch.cell.clone()).or_default()[usize::from(batch.arriving)] = Some(batch.tick);
+            }
+            if batch.arriving {
+                jobs.entry(batch.cell.clone()).or_default().extend(batch.entities());
+            }
+        }
+        self.jobs.clear();
+        for (cell, ids) in jobs {
+            self.launch(cell, ids);
+        }
+    }
+
+    fn nearby(&self, cell: &Cell, anchors: &[Vec3], distance: f64) -> bool {
+        let near = |dx: f64, dz: f64| dx * dx + dz * dz <= distance * distance;
+        match cell {
+            Cell::Always(_) => true,
+            Cell::Grid(x, z) => {
+                let side = self.cell_size();
+                let gap = |position: f32, number: i32| {
+                    let offset = f64::from(position) - f64::from(number) * side;
+                    offset - offset.clamp(0., side)
+                };
+                anchors.iter().any(|at| near(gap(at.x, *x), gap(at.z, *z)))
+            }
+            Cell::Place(name) => self.index.settings.places[name].doors.iter().any(|name| {
+                let id = self.index.names[name];
+                let at = if self.world.contains(id) {
+                    self.world.global(id).origin
+                } else if self.world.is_reserved(id) {
+                    self.index.doors[&id]
+                } else {
+                    return false;
+                };
+                anchors.iter().any(|p| near(f64::from(p.x) - f64::from(at.x), f64::from(p.z) - f64::from(at.z)))
+            }),
+        }
+    }
+
+    /// Reassign a moved root and all its parts together. An item held by something outside the map
+    /// follows its holder. A marker on a part keeps the whole attachment tree.
+    fn ownership(&mut self) -> BTreeSet<Entity> {
+        self.active.retain(|&id, _| self.world.contains(id));
+        self.linked.retain(|id| self.active.contains_key(id));
+        self.state.hidden.retain(|id, _| self.active.contains_key(id));
+        self.state.moved.retain(|&id, _| self.world.contains(id) || self.world.is_reserved(id));
+        let root = |mut id| {
+            while let Some(parent) = self.world.parent(id) {
+                id = parent;
+            }
+            id
+        };
+        let anchors = self.world.all::<Anchor>().map(|(id, _)| id);
+        let stays = self.world.all::<Stays>().filter_map(|(id, stays)| stays.0.then_some(id));
+        let mut pinned: BTreeSet<_> = anchors.chain(stays).map(root).collect();
+        let mut attached = Vec::new();
+        for (&id, original) in &self.active {
+            let top = root(id);
+            if top != id {
+                if pinned.contains(&top) || !self.active.contains_key(&top) {
+                    pinned.insert(id);
+                }
+                attached.push((id, top));
+                continue;
+            }
+            if self.state.waiting.contains_key(&id) {
+                continue;
+            }
+            let at = self.world.get::<Transform>(id).map(|t| t.position);
+            let base = original.components.iter().find_map(|c| c.get::<Transform>()).map(|t| t.position);
+            if at == base || at.is_none() {
+                self.state.moved.remove(&id);
+                continue;
+            }
+            let home = &self.index.by_id[&id].0;
+            if !matches!(home, Cell::Grid(..)) {
+                self.state.moved.remove(&id);
+            } else if let Some(cell) = at.and_then(|position| self.at(position)) {
+                self.state.move_to(id, cell, home);
+            }
+        }
+        // A part can precede its parent in the file. Decide every root before moving the parts.
+        for (id, top) in attached {
+            if let Some(owner) = self.owner(top).cloned() {
+                let home = &self.index.by_id[&id].0;
+                self.state.move_to(id, owner, home);
+            }
+        }
+        pinned
+    }
+
+    /// Decide what comes now, then apply only the work due at this tick. A late job blocks here.
+    /// The last 64 metres outside the entry radius keep a cell that has already arrived.
+    pub fn step(&mut self, tick: Tick) -> Result<Vec<Event>> {
+        self.step_with(tick, |_| {})
+    }
+
+    /// As [`step`](Self::step), reporting each batch at its fixed boundary for other systems.
+    pub fn step_with(&mut self, tick: Tick, mut visit: impl FnMut(&Batch)) -> Result<Vec<Event>> {
+        if self.state.tick.is_some_and(|last| tick <= last)
+            || self.state.future.first_key_value().is_some_and(|(at, _)| *at < tick.0)
+        {
+            return Err(Fault::new(format!("tick {} would repeat or skip cell work", tick.0))
+                .fix("step the map once per tick, in order"));
+        }
+        let kept = self.ownership();
+        let anchors: Vec<_> = self.world.all::<Anchor>().map(|(id, _)| self.world.global(id).origin).collect();
+        let decisions: Vec<_> = self
+            .cells()
+            .filter(|cell| !self.deadlines.contains_key(cell))
+            .filter_map(|cell| {
+                let live = self.is_live(cell);
+                let distance = self.index.settings.near + if live { 64. } else { 0. };
+                let wanted = self.holds(cell) > 0 || self.nearby(cell, &anchors, distance);
+                (live != wanted).then(|| (cell.clone(), wanted))
+            })
+            .collect();
+        for (cell, arriving) in decisions {
+            self.book(tick, cell, arriving)?;
+        }
+        // Resolve all results due now before touching the world.
+        for batch in self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving) {
+            self.jobs[&batch.cell].collect()?;
+        }
+        let mut events = Vec::new();
+        let mut room = self.budget();
+        for batch in self.state.future.remove(&tick.0).unwrap_or_default() {
+            room = room.less(batch.count);
+            let cell = &batch.cell;
+            if batch.last
+                && let Some(ends) = self.deadlines.get_mut(cell)
+            {
+                ends[usize::from(batch.arriving)] = None;
+                if ends == &[None, None] {
+                    self.deadlines.remove(cell);
+                }
+            }
+            if batch.arriving {
+                let job = self.jobs[cell].clone();
+                let ready = job.collect()?;
+                for id in batch.entities() {
+                    if self.world.is_reserved(id) && self.owner(id) == Some(cell) {
+                        self.insert(id, ready[&id].clone())?;
+                    }
+                }
+                if batch.last {
+                    self.jobs.remove(cell);
+                    self.state.live.insert(cell.clone());
+                    let ticks_away = self.state.left.remove(cell).map_or(0, |left| tick.0 - left.0);
+                    events.push(Event::Came { cell: cell.clone(), ticks_away });
+                }
+            } else {
+                for id in batch.entities() {
+                    if !kept.contains(&id) && self.owner(id) == Some(cell) {
+                        self.suspend(id);
+                    }
+                }
+                if batch.last {
+                    self.state.live.remove(cell);
+                    self.state.left.insert(cell.clone(), tick);
+                    events.push(Event::Left { cell: cell.clone(), tick });
+                }
+            }
+            visit(&batch);
+        }
+        // A moved or released object can belong to a cell that had already left.
+        let mut strays = Vec::new();
+        for &id in self.active.keys() {
+            if room.entities == 0 {
+                break;
+            }
+            if kept.contains(&id)
+                || self.owner(id).is_none_or(|cell| self.is_live(cell) || self.deadlines.contains_key(cell))
+            {
+                continue;
+            }
+            if self.world.component(id, "solid").is_some() || self.world.component(id, "collider").is_some() {
+                if room.colliders == 0 {
+                    continue;
+                }
+                room.colliders -= 1;
+            }
+            strays.push(id);
+            room.entities -= 1;
+        }
+        for id in strays {
+            self.suspend(id);
+        }
+        self.bind()?;
+        self.state.tick = Some(tick);
+        Ok(events)
+    }
+}
+
+impl State {
+    fn move_to(&mut self, id: Entity, owner: Cell, home: &Cell) {
+        if &owner == home {
+            self.moved.remove(&id);
+        } else {
+            self.moved.insert(id, owner);
+        }
+    }
+}
