@@ -44,6 +44,9 @@ fn ms(began: Instant) -> f64 {
 
 impl<G: Game> Host<G> {
     pub(super) fn judge_times(&mut self, tape: &Tape<G>, flaws: &mut Flaws) -> Result<()> {
+        // With software Vulkan both sides run on the processor. Only the ticks can be judged separately.
+        let software = cfg!(target_os = "linux")
+            && self.painter()?.gpu.adapter.get_info().device_type == agentengine_gpu::wgpu::DeviceType::Cpu;
         let count = tape.len();
         let every = (count / MOMENTS).max(1);
         let mut ticks: BTreeMap<u64, f64> = BTreeMap::new();
@@ -55,7 +58,7 @@ impl<G: Game> Host<G> {
                 if !moment.first {
                     ticks.entry(moment.tick).and_modify(|old| *old = old.min(took)).or_insert(took);
                 }
-                if moment.left % every == every / 2 {
+                if !software && moment.left % every == every / 2 {
                     let one = host.draw_often(moment.tick)?;
                     // The second time another program may be quiet.
                     match all.iter_mut().find(|old| old.tick == one.tick) {
