@@ -15,7 +15,7 @@ fn piece(center: [f32; 3], mut first_index: u32) -> Piece {
             level
         })
         .collect();
-    Piece { bounds, levels, parent: None }
+    Piece { bounds, levels, normal_errors: vec![0.; 5], parent: None }
 }
 
 fn camera() -> View {
@@ -40,6 +40,18 @@ fn commands(
     frames: &[Frame; 4],
     lamps: &Lamps,
 ) -> Result<Vec<[u32; 5]>> {
+    at_detail(gpu, selection, view, casters, frames, lamps, PieceDetail::Shaded)
+}
+
+fn at_detail(
+    gpu: &Gpu,
+    selection: &Selection,
+    view: &View,
+    casters: &[Vec<Plane>; 3],
+    frames: &[Frame; 4],
+    lamps: &Lamps,
+    detail: PieceDetail,
+) -> Result<Vec<[u32; 5]>> {
     let read = gpu.device.create_buffer(&BufferDescriptor {
         label: Some("piece readback"),
         size: selection.indirect.size(),
@@ -49,7 +61,7 @@ fn commands(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        selection.prepare(gpu, &mut pass, view, casters, 256, frames, 256, lamps);
+        selection.prepare(gpu, &mut pass, view, casters, 256, frames, 256, lamps, detail);
     }
     encoder.copy_buffer_to_buffer(&selection.indirect, 0, &read, 0, read.size());
     let result = gpu.map_read(&read, gpu.submit(encoder)?)?;
@@ -189,6 +201,30 @@ fn projected_error_uses_distance_to_the_box_and_the_largest_stretch() -> Result<
 }
 
 #[test]
+fn a_change_of_normals_can_keep_detail_on_just_one_piece() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let draw = Draw { model: Pose::default().rows(), ..Default::default() };
+    let table = initialized(&gpu, "draws", bytemuck::bytes_of(&draw), BufferUsages::STORAGE)?;
+    let mut builder = Builder::default();
+    let smooth = piece([0., 0., -10.], 0);
+    let mut rough = piece([0., 0., -10.], 93);
+    rough.normal_errors[1..].fill(0.1);
+    builder.add(&[smooth, rough], 0, 0, 0, 0., 1.)?;
+    let selection = builder.finish(&gpu, Some(&load(&gpu)?), &table)?.unwrap();
+    let read = |detail| -> Result<_> {
+        let lamps = Lamps { focal: 128., balls: vec![[0., 0., 0., 20.]] };
+        let all = at_detail(&gpu, &selection, &camera(), &Default::default(), &[Frame::default(); 4], &lamps, detail)?;
+        assert_eq!(&all[6..], &all[..2]);
+        Ok([all[0][0], all[1][0]])
+    };
+    assert_eq!(read(PieceDetail::Pixel)?, [6, 6]);
+    assert_eq!(read(PieceDetail::HalfPixel)?, [12, 12]);
+    assert_eq!(read(PieceDetail::default())?, [6, 48]);
+    assert_eq!(read(PieceDetail::Original)?, [48, 48]);
+    Ok(())
+}
+
+#[test]
 fn dense_rows_cover_each_piece_once_even_across_the_dispatch_limit() -> Result<()> {
     assert_eq!(grid(65_535 * 64, u32::MAX)?, [65_535, 1]);
     assert_eq!(grid(65_535 * 64 + 1, u32::MAX)?, [32_768, 2]);
@@ -227,7 +263,7 @@ fn invalid_pages_leave_both_tables_unchanged() -> Result<()> {
     let good = piece([0., 0., -10.], 0);
     let page = std::slice::from_ref(&good);
     assert_eq!(builder.add(page, 0, 0, 0, 0., 1.)?, 0..1);
-    let mut broken = vec![good.clone(); 7];
+    let mut broken = vec![good.clone(); 9];
     broken[0].levels.clear();
     broken[1].levels[0].edge = 1.;
     broken[2].levels[1].edge = f32::NAN;
@@ -235,6 +271,8 @@ fn invalid_pages_leave_both_tables_unchanged() -> Result<()> {
     broken[4].levels[2].indices = 5;
     broken[5].levels[4].first_index = u32::MAX;
     broken[6].bounds.size.y = -1.;
+    broken[7].normal_errors.clear();
+    broken[8].normal_errors[1] = f32::NAN;
     for bad in broken {
         let fault = builder.add(&[good.clone(), bad], 0, 0, 7, 0., 1.).unwrap_err();
         assert!(fault.cause.contains("Piece 1 of draw 7") && !fault.fix.is_empty());

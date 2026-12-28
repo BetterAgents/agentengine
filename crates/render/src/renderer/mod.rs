@@ -202,6 +202,21 @@ pub enum Smoothing {
     Best,
 }
 
+/// How much a stationary model in pieces can change in the camera or a shadow map.
+/// Whole models keep their own rules.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PieceDetail {
+    /// Keep both the local error and the combined change of normals below one pixel.
+    #[default]
+    Shaded,
+    /// Allow up to one pixel of local error without the combined normal check.
+    Pixel,
+    /// Allow half a pixel of local error without the combined normal check.
+    HalfPixel,
+    /// Draw every visible piece at its original resolution.
+    Original,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quality {
     pub size: [u32; 2],
@@ -210,6 +225,7 @@ pub struct Quality {
     pub variants: bool,
     pub exact: bool,
     pub smoothing: Smoothing,
+    pub piece_detail: PieceDetail,
 }
 impl Default for Quality {
     fn default() -> Self {
@@ -220,6 +236,7 @@ impl Default for Quality {
             variants: true,
             exact: false,
             smoothing: Smoothing::Samples,
+            piece_detail: PieceDetail::default(),
         }
     }
 }
@@ -1084,7 +1101,17 @@ impl ScenePass {
             if let Some(pieces) = &mut self.world.pieces {
                 let mut pass = graph.compute("piece visibility");
                 pieces.issued.clear();
-                pieces.prepare(gpu, &mut pass, view, &casters, self.width, &frames, lines, &lamps.reach);
+                pieces.prepare(
+                    gpu,
+                    &mut pass,
+                    view,
+                    &casters,
+                    self.width,
+                    &frames,
+                    lines,
+                    &lamps.reach,
+                    self.quality.piece_detail,
+                );
                 for (_, list) in &self.world.combined {
                     list.prepare(&mut pass);
                 }

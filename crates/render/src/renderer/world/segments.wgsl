@@ -4,11 +4,12 @@ struct Piece {
     extent: vec3f, end: u32,
     draw: u32, base_vertex: i32, margin: f32, bias: f32,
 }
-struct Level { first_index: u32, indices: u32, error: f32 }
+struct Level { first_index: u32, indices: u32, error: f32, normal_error: f32 }
 struct Camera {
     eye: vec3f, focal: f32,
     count: u32, projection: u32, commands: u32, stride: u32,
     planes: array<vec4f, 24>,
+    errors: vec4f,
 }
 // Draw in world.rs, followed by the layout of draw_indexed_indirect.
 struct Draw { model: array<vec4f, 3>, lights: u32, first_instance: u32, mode: u32, layers: u32 }
@@ -73,11 +74,13 @@ fn select_pieces(@builtin(global_invocation_id) id: vec3u) {
     for (var v = 0u; v < 4u; v++) {
         let distance = visible_distance(v, center, extent, rounding);
         var chosen = full;
-        if distance > 0. {
+        let errors = views[v].errors;
+        if distance > 0. && errors.x > 0. {
             let focal = views[v].focal * scale;
             for (var j = piece.first + 1u; j < piece.end; j++) {
                 let level = levels[j];
-                if level.error * focal > distance { break; }
+                let error = max(level.error * errors.x, level.normal_error * errors.y);
+                if error * focal > distance { break; }
                 chosen = level;
             }
         }

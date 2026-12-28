@@ -158,6 +158,7 @@ pub struct Composed {
     pub lit: Option<Lit>,
     /// `None` is up to the settings of the game.
     pub smoothing: Option<Smoothing>,
+    pub piece_detail: crate::PieceDetail,
     /// Upper bound on the 3D view alone, or zero for native.
     pub render_height: u32,
     /// Prepare on first load, even if this display is smaller or the player chose Native.
@@ -747,6 +748,7 @@ impl Composer {
             framed,
             lit,
             smoothing: preferences.smoothing.or(sky.smoothing),
+            piece_detail: session.settings.piece_detail,
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
             render_height: if shot.fine == 1 && shot.part.is_none() {
                 preferences.render_height.unwrap_or(sky.render_height)
@@ -1055,7 +1057,8 @@ impl Painter {
                 let target = self.target(scene_size, window)?;
                 let view = View { projection: picture.projection(eye), ..seen(eye, lit, picture.time, target) };
                 let inside = self.inside(&picture)?;
-                let quality = self.quality(scene_size, picture.smoothing);
+                let quality =
+                    Quality { piece_detail: picture.piece_detail, ..self.quality(scene_size, picture.smoothing) };
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
                 if let Some((loaded, pieces)) = &self.map_shaders
