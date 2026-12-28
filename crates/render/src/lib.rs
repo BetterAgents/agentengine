@@ -1,5 +1,7 @@
 //! A scene is CPU data. Graphics resources belong to the renderer.
 pub mod canvas;
+mod distance;
+pub use distance::{CellDetail, DistantBlock, DistantLevel};
 pub mod instances;
 mod lamps;
 pub mod library;

@@ -133,7 +133,8 @@ struct Draw {
     lights: u32,
     first_instance: u32,
     // Bit 0 requests motion. Bits 1 and 2 exclude the sun and fill light. Bit 3 marks
-    // copies with plain normals.
+    // copies with plain normals. Bits 16 to 31 are the pixels of a 4x4
+    // pattern drawn by this level of a cell, or zero for every pixel.
     mode: u32,
     layers: u32,
 }

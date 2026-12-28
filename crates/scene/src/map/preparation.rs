@@ -33,6 +33,10 @@ impl CellFiles {
     pub fn cell_size(&self) -> f64 {
         self.index.settings.cell
     }
+    /// Door entities at the entrances of places, in stable handle order.
+    pub fn doors(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.index.doors.keys().copied()
+    }
     pub fn cells(&self) -> impl Iterator<Item = &Cell> {
         self.index.sources.keys()
     }
@@ -120,6 +124,17 @@ impl Map {
             Fault::new("the cell handles do not fit the map").fix("reload the map from the same scene files")
         })?;
         Ok(CellFiles { index: self.index.clone(), empty: Arc::new(empty), originals: None })
+    }
+
+    /// A booked departure can be several ticks away. Keep the cell's picture
+    /// until the first entities are actually taken out of the world.
+    pub fn fully_present(&self, cell: &Cell) -> bool {
+        self.is_live(cell)
+            && self
+                .index
+                .sources
+                .get(cell)
+                .is_some_and(|source| self.installed(cell).entities as usize == source.ids.len())
     }
 
     /// Work still installed at this tick. In the middle of a transfer the next batch

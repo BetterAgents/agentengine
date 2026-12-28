@@ -343,6 +343,7 @@ impl Composer {
             }
         } else {
             self.map = None;
+            crate::distant::Distant::clear(&mut self.stage);
         }
         // A camera that follows somebody, for the player. Whoever looks from elsewhere sees it where the tick put it.
         let captured = game.mouse() == Mouse::Captured;
@@ -431,6 +432,15 @@ impl Composer {
                 &self.library,
                 shot.exact,
             );
+            if let Some(map) = game.map() {
+                crate::distant::Distant::sync(
+                    &mut self.stage,
+                    session.base(),
+                    map,
+                    sky.foliage == Some(true),
+                    shot.exact,
+                )?;
+            }
         }
         if shot.bare && (scene.is_some() || look.is_some()) {
             canvas.clear();
@@ -1520,6 +1530,9 @@ fn streamed(report: &agentengine_render::StreamReport) -> Value {
     }
     for (name, count) in &report.by_cell {
         value["cells"][&**name] = bytes(count);
+    }
+    for (name, pixels) in &report.coverage {
+        value["coverage"][&**name] = (*pixels).into();
     }
     value
 }

@@ -90,9 +90,14 @@ impl Slot {
             return false;
         }
         if let (Some(old), Some(next)) = (&b.cells, &stream.cells)
-            && (old.waiting != next.waiting || old.stamp.1 != next.stamp.1)
+            && (old.waiting != next.waiting || old.hidden != next.hidden || old.stamp.1 != next.stamp.1)
         {
             return false;
+        }
+        if let (Some(old), Some(next)) = (&b.cells, &stream.cells)
+            && old.coverage != next.coverage
+        {
+            self.pass.world.cover(gpu, next);
         }
         for (index, (m, saved)) in b.materials.iter().zip(&mut self.material_revisions).enumerate() {
             let revision = m.revision();
@@ -324,6 +329,16 @@ impl Renderer {
         if self.resources.programs.sealed {
             return Err(Fault::new("Cell loading was not prepared").fix("Call load_cells before finish_loading"));
         }
+        let r = &mut self.resources;
+        r.programs.cell_fade = true;
+        if !r.programs.loaded.is_empty() {
+            // The caller may have preloaded some of a map's materials first.
+            r.programs =
+                r.programs.reload(gpu, &r.shaders, &r.layouts).inspect_err(|_| r.programs.cell_fade = false)?;
+            for slot in &mut self.slots {
+                slot.reload = true;
+            }
+        }
         self.resources.pages.place_copies = Some(super::world::cells::copies::prepare(gpu)?);
         self.cells = Some(Box::new(cells));
         Ok(())
@@ -342,7 +357,14 @@ impl Renderer {
             .filter_map(|s| s.pass.batch.cells.as_ref())
             .flat_map(|f| f.keys.iter().copied());
         let resources = &mut self.resources;
-        cells.picture(gpu, (&mut resources.pages, &mut resources.textures), scene, views, exact, pins)?;
+        cells.picture(
+            gpu,
+            (&mut resources.pages, &mut resources.textures),
+            scene,
+            (views, [self.width, self.height]),
+            exact,
+            pins,
+        )?;
         // Idle captures must not hold on to evicted buffers through an old binding.
         // A slot about to be updated can still donate its targets and unaffected lists.
         let before = self.slots.len();

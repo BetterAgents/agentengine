@@ -101,13 +101,49 @@ fn level(s: &Surface, basis: Basis, max_edge: f32) -> Lod {
     // for shear from rotated, unequally scaled parents. Exact for orthogonal axes.
     let gram = basis.transposed() * basis;
     let scale = gram.rows.iter().map(|row| row.x().abs() + row.y().abs() + row.z().abs()).fold(0., f64::max).sqrt();
-    s.lods
-        .iter()
-        .filter(|l| l.indices > 0 && l.indices < s.indices && l.edge > 0.)
-        .map(|l| Lod { edge: (f64::from(l.edge) * scale) as f32, ..*l })
-        .filter(|l| l.edge <= max_edge)
-        .min_by_key(|l| l.indices)
-        .unwrap_or(original)
+    // Repeating the full mesh in a cell and its parent can cost more than
+    // the live model. For a large surface start with its finest reduction,
+    // recording the actual error even when it exceeds the target. This also
+    // moves the transition farther away when the live model is available.
+    let mut best = original;
+    for lod in &s.lods {
+        let distance = f64::from(lod.edge) * scale;
+        let mut edge = distance as f32;
+        if f64::from(edge) < distance {
+            edge = edge.next_up();
+        }
+        if edge > 0.
+            && edge.is_finite()
+            && lod.indices > 0
+            && lod.indices < best.indices
+            && (edge <= max_edge || (s.indices / 3 >= 10_000 && best.edge == 0.))
+        {
+            best = Lod { edge, ..*lod };
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+#[test]
+fn a_large_surface_keeps_the_cost_of_its_first_reduction() {
+    let mut surface = Surface {
+        material: None,
+        bounds: Default::default(),
+        first_vertex: 0,
+        vertices: 5_001,
+        first_index: 0,
+        indices: 30_000,
+        lods: vec![
+            Lod { first_index: 30_000, indices: 3_000, edge: 0.78 },
+            Lod { first_index: 33_000, indices: 1_500, edge: 1.21 },
+        ],
+    };
+    assert_eq!(level(&surface, Basis::IDENTITY, 0.).indices, 30_000);
+    assert_eq!(level(&surface, Basis::IDENTITY, 0.06), surface.lods[0]);
+    assert_eq!(level(&surface, Basis::IDENTITY, 1.25), surface.lods[1]);
+    surface.indices /= 2;
+    assert_eq!(level(&surface, Basis::IDENTITY, 0.06).indices, 15_000);
 }
 
 fn read(model: &Model, s: &Surface, level: Lod) -> Result<Geometry> {

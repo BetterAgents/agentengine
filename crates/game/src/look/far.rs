@@ -73,7 +73,8 @@ struct Collector<'a> {
 }
 
 /// Use the file poses, after settling the ground. Subtract the largest returned edge
-/// from the error allowed for the subsequent join in `far_model`.
+/// from the target error for the subsequent join. A heavy model's first reduction
+/// may already exceed the target. Always charge the full edge in the result.
 pub(crate) fn collect(
     world: &World,
     library: &Library,

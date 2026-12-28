@@ -150,7 +150,7 @@ fn library() -> (tempfile::TempDir, Library) {
     fs::write(assets.join("materials/coat.toml"), "like = 'base'\ncolor = '#808080'").unwrap();
     fs::write(assets.join("materials/screen.toml"), "like = 'base'\ncut = 0.5").unwrap();
     crate::picture::Pixels { width: 1, height: 1, rgba: vec![128, 64, 32, 255] }
-        .write_png(&assets.join("swatch.png"))
+        .write_png(assets.join("swatch.png"))
         .unwrap();
     let points = [[0f32, 0., 0.], [2., 0., 0.], [2., 2., 0.], [0., 2., 0.], [1., 1., 0.125]];
     let mut bytes: Vec<_> = points.into_iter().chain([[0., 0., 1.]; 5]).flatten().flat_map(f32::to_le_bytes).collect();

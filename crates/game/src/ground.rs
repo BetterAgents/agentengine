@@ -57,11 +57,14 @@ fn heights(file: &str, library: &Library) -> Result<Picture> {
 
 /// Let grow what consists of prefabs, and put what has `on_ground` where the ground is.
 pub fn settle(world: &mut World, base: &Base) {
-    let library = &base.library;
+    settle_scenery(world, &base.library, &base.scenes);
+}
+
+pub(crate) fn settle_scenery(world: &mut World, library: &Library, scenes: &agentengine_scene::Scenes) {
     if world.first::<Scatter>().is_some() {
         agentengine_land::plant(world, &mut library.land(), library, |world, prefab, place| {
             // `problems` tells about names that do not exist.
-            base.scenes.spawn(world, prefab, "", place).ok()
+            scenes.spawn(world, prefab, "", place).ok()
         });
     }
     if world.first::<OnGround>().is_none() {

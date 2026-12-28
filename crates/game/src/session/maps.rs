@@ -190,12 +190,19 @@ mod raw {
         host.take(&shot)?;
         let before = host.painter()?.gpu.pipelines_made();
         let name = GRID.to_string();
-        assert!(host.painter()?.drawn()["stream"]["cells"][&name].is_null());
-        advance(&mut host.session, 3);
+        let report = host.painter()?.drawn();
+        assert!(report["stream"]["cells"][&name].is_null());
+        assert_eq!(report["stream"]["coverage"]["far/cell_0_0"], 16, "{report}");
+        advance(&mut host.session, 2);
+        host.take(&shot)?;
+        assert_eq!(host.painter()?.drawn()["stream"]["coverage"]["far/cell_0_0"], 16);
+        advance(&mut host.session, 1);
         let first = host.take(&shot)?;
         let report = host.painter()?.drawn();
         let stream = &report["stream"];
         assert_eq!(stream["pending"], 0, "{report}");
+        assert_eq!(stream["coverage"][&name], 16);
+        assert!(stream["coverage"]["far/cell_0_0"].is_null());
         assert!(stream["cells"][&name]["resident"].as_u64().is_some_and(|n| n > 0), "{report}");
         assert_eq!(host.painter()?.gpu.pipelines_made(), before);
         assert!(first == host.take(&shot)?);
@@ -205,6 +212,16 @@ mod raw {
             host.take(&shot)?;
             assert_eq!(host.painter()?.gpu.pipelines_made(), before);
         }
+        let world = &mut host.session.state.game.map.world;
+        let eye = world.find("runner").unwrap();
+        world.get_mut::<Transform>(eye).unwrap().position.x = 500.;
+        advance(&mut host.session, 1);
+        let map = &host.session.state.game.map;
+        assert!(map.is_live(&GRID));
+        assert!(!map.fully_present(&GRID));
+        host.take(&shot)?;
+        assert_eq!(host.painter()?.drawn()["stream"]["coverage"]["far/cell_0_0"], 16);
+        assert_eq!(host.painter()?.gpu.pipelines_made(), before);
         Ok(())
     }
 

@@ -120,6 +120,12 @@ fn start<G: Game>(
         Some(made)
     };
     #[cfg(not(feature = "packaged"))]
+    if args.cook_far {
+        let base = Base::open::<G>(&args.folder())?;
+        println!("{}", crate::distant::cook(&base, None)?);
+        return Ok(true);
+    }
+    #[cfg(not(feature = "packaged"))]
     if let Some(out) = &args.export {
         println!("{}", crate::export::export::<G>(&args.folder(), &std::path::absolute(out)?)?);
         return Ok(true);

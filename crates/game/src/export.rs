@@ -178,6 +178,7 @@ fn pack<G: Game>(base: &Base, out: &Path) -> Result<Option<PathBuf>> {
         base
     };
     crate::map_shaders::write(source, out)?;
+    crate::distant::cook(source, Some(out))?;
     write_pack(&cooked, &file)?;
     Ok(Some(file))
 }

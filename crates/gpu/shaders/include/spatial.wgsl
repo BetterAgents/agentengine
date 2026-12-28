@@ -16,6 +16,9 @@ struct VertexIn {
 }
 
 var<private> DRAW: u32;
+// A map chooses a complementary part of one fixed screen-door pattern
+// for each level. Other scenes specialize this test away while loading.
+override CELL_FADE: bool = false;
 // Each draw binds its own row of parameters. With a fixed index the compiler works out
 // once per draw what does not change within it, instead of for every pixel.
 const MATERIAL: u32 = 0u;
@@ -41,11 +44,14 @@ var<private> FRAGCOORD: vec4f;
 
 // Whether a pixel is one of those that go first when so much of a surface is gone, from 0 to 1. The pattern is the same
 // for all surfaces, so that one behind another does not show in its gaps.
-fn is_sieved(at: vec2f, gone: f32) -> bool {
+fn sieve_rank(at: vec2f) -> u32 {
     let p = vec2u(at) & vec2u(3u);
     let q = p.x ^ p.y;
-    let order = ((q & 1u) << 3u) | ((p.y & 1u) << 2u) | (q & 2u) | ((p.y & 2u) >> 1u);
-    return gone * 16.0 > f32(order) + 0.5;
+    return ((q & 1u) << 3u) | ((p.y & 1u) << 2u) | (q & 2u) | ((p.y & 2u) >> 1u);
+}
+
+fn is_sieved(at: vec2f, gone: f32) -> bool {
+    return gone * 16.0 > f32(sieve_rank(at)) + 0.5;
 }
 var<private> FRONT_FACING: bool;
 var<private> ALBEDO: vec3f = vec3f(1.0);
@@ -154,6 +160,12 @@ fn view_position(at: vec4f) -> vec3f {
 }
 
 fn load_fragment(draw: u32, clip: vec4f, view_position: vec3f, front: bool) {
+    if CELL_FADE {
+        let mask = draws[draw].mode >> 16u;
+        if mask != 0u && (mask & (1u << sieve_rank(clip.xy))) == 0u {
+            discard;
+        }
+    }
     DRAW = draw;
     VERTEX = view_position;
     VIEW = -normalize(view_position);

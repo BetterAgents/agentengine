@@ -106,20 +106,28 @@ impl Jobs {
     }
 }
 
+/// Use the same land at cell edges in the cooker and in a live game.
+pub(crate) fn scenery(map: &Map) -> Result<(CellFiles, Option<Arc<World>>, u64)> {
+    if let Some(layout) = map.preparation::<Layout>() {
+        return Ok((layout.files.clone(), layout.margin.clone(), layout.margin_hash));
+    }
+    let files = map.inputs()?;
+    let margin = files.margin(|cell, parts| {
+        !matches!(cell, Cell::Place(_))
+            && (parts.iter().any(|p| p.get::<Stamp>().is_some() || p.get::<Clearing>().is_some())
+                || parts.iter().any(|p| p.get::<TerrainTile>().is_some())
+                    && parts.iter().any(|p| p.get::<Terrain>().is_some_and(|t| !t.stamps.is_empty())))
+    })?;
+    let mut hash = StateHash::new();
+    if let Some(inputs) = &margin {
+        inputs.hash_state(&mut hash);
+    }
+    Ok((files, margin, hash.finish()))
+}
+
 impl Layout {
     fn new(cache: &Arc<Cache>, map: &Map, library: library::Common, version: u32) -> Result<Self> {
-        let files = map.inputs()?;
-        let margin = files.margin(|cell, parts| {
-            !matches!(cell, Cell::Place(_))
-                && (parts.iter().any(|p| p.get::<Stamp>().is_some() || p.get::<Clearing>().is_some())
-                    || parts.iter().any(|p| p.get::<TerrainTile>().is_some())
-                        && parts.iter().any(|p| p.get::<Terrain>().is_some_and(|t| !t.stamps.is_empty())))
-        })?;
-        let mut hash = StateHash::new();
-        if let Some(inputs) = &margin {
-            inputs.hash_state(&mut hash);
-        }
-        let margin_hash = hash.finish();
+        let (files, margin, margin_hash) = scenery(map)?;
         #[cfg(feature = "physics")]
         let navigation = cache
             .navigation

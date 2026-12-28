@@ -35,6 +35,8 @@ pub struct Args {
     pub mute: bool,
     /// Build the game for players into this folder, and end.
     pub export: Option<PathBuf>,
+    /// Build the distant views of the maps and print their sizes.
+    pub cook_far: bool,
     /// The folder with the files of the game, if the program knows a better one than that of its `Cargo.toml`.
     pub files: Option<PathBuf>,
     /// Let bots play, with these options as JSON, and print the result as one line of JSON. `agentengine playtest` asks
@@ -64,6 +66,7 @@ impl Default for Args {
             speed: 1.,
             mute: false,
             export: None,
+            cook_far: false,
             files: None,
             playtest: None,
             proof: None,
@@ -72,7 +75,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 19] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -89,6 +92,7 @@ const NAMES: [&str; 18] = [
     "--speed",
     "--mute",
     "--export",
+    "--cook-far",
     "--playtest",
     "--help",
 ];
@@ -116,6 +120,7 @@ pub const HELP: &str = "\
 --mute            no sound
 --playtest JSON   let bots play and look for mistakes, and print what they found as JSON. `agentengine playtest` is
                   the easy way to it
+--cook-far        prepare distant scenery for every map, without a window
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
                   Cargo.toml becomes its icon";
 
@@ -160,6 +165,13 @@ impl Args {
                 "--replay" => out.replay = Some(value("a file")?.into()),
                 "--again" => out.again = Some(value("a file")?.into()),
                 "--export" => out.export = Some(value("a folder")?.into()),
+                "--cook-far" if !cfg!(feature = "packaged") => {
+                    if given.is_some() || out.cook_far {
+                        return Err(Fault::new("--cook-far takes no value and can appear only once")
+                            .fix("run the game with only --cook-far"));
+                    }
+                    out.cook_far = true;
+                }
                 "--playtest" => out.playtest = Some(value("its options, such as {}")?),
                 "--proof" => out.proof = Some(value("a folder")?.into()),
                 "--root" => out.root = Some(value("a folder")?.into()),
@@ -168,6 +180,9 @@ impl Args {
                         .fix(format!("{}\n{HELP}", closest(other, NAMES.into_iter()))));
                 }
             }
+        }
+        if out.cook_far && (out.export.is_some() || out.playtest.is_some() || out.replay.is_some() || out.window) {
+            return Err(Fault::new("cooking distant scenery runs on its own").fix("run the game with only --cook-far"));
         }
         if out.again.is_some() && out.replay.is_none() {
             return Err(Fault::new("`--again` needs the recording to play").fix("add --replay FILE"));
@@ -181,6 +196,7 @@ impl Args {
         if out.frame_log.is_some()
             && (out.headless
                 || out.export.is_some()
+                || out.cook_far
                 || out.playtest.is_some()
                 || out.again.is_some()
                 || (out.replay.is_some() && !out.window && !out.hold))
@@ -226,6 +242,16 @@ fn files_of(program: &Path) -> PathBuf {
 fn an_application_for_the_mac_has_its_files_in_its_resources() {
     assert_eq!(files_of(Path::new("/a/Hop.app/Contents/MacOS")), Path::new("/a/Hop.app/Contents/Resources"));
     assert_eq!(files_of(Path::new("/a/dist")), Path::new("/a/dist"));
+}
+
+#[test]
+#[cfg(not(feature = "packaged"))]
+fn a_far_cook_has_its_own_entry_point() {
+    let parse = |args: &str| Args::parse(args.split_whitespace().map(str::to_owned));
+    assert!(parse("--cook-far").unwrap().cook_far);
+    for mode in ["--cook-far --cook-far", "--cook-far=1", "--export out --cook-far", "--cook-far --window"] {
+        assert!(parse(mode).is_err());
+    }
 }
 
 #[test]
