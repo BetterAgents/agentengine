@@ -28,3 +28,4 @@ pub use renderer::{Area, Guest, GuestLayouts, LightView, Offer, Offers, Sight};
 pub use renderer::{Asked, Passes, Values, look};
 pub use renderer::{Preload, Quality, Renderer, Smoothing, Stats, Warmup};
 pub use renderer::{ProbeReport, ProbeSeen, ProbeStore};
+pub use renderer::{StreamBudget, StreamBytes, StreamKind, StreamReport};

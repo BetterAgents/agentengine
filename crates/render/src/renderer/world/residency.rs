@@ -276,10 +276,21 @@ impl Queue {
 
     /// Apply each action before accounting for it. On error the same range can be retried.
     /// An exact picture ignores the copy budget and checks all jobs before making changes.
+    #[cfg(test)]
     pub fn drain<E: From<Fault>>(
         &mut self,
         exact: bool,
         mut apply: impl FnMut(Action) -> Result<(), E>,
+    ) -> Result<Progress, E> {
+        self.copy(exact, |action| apply(action).map(|()| None))
+    }
+
+    /// A texture can finish early after a partial warmup, and all writes have a minimum
+    /// alignment. Returning None means the backend consumed exactly the requested range.
+    pub fn copy<E: From<Fault>>(
+        &mut self,
+        exact: bool,
+        mut apply: impl FnMut(Action) -> Result<Option<(u64, bool)>, E>,
     ) -> Result<Progress, E> {
         let mut progress = Progress { pending: self.pending.len(), ..Progress::default() };
         let mut left = if exact { u64::MAX } else { self.budget.saturating_sub(self.copied.all.uploaded) };
@@ -338,7 +349,11 @@ impl Queue {
             }
             let count = (bytes - start).min(left);
             let end = start + count;
-            apply(Action::Upload { job, range: start..end, bytes })?;
+            let (count, complete) =
+                apply(Action::Upload { job, range: start..end, bytes })?.unwrap_or((count, end == bytes));
+            if !complete && count == 0 {
+                continue;
+            }
             if start == 0 {
                 self.allocated += bytes;
                 available -= bytes;
@@ -346,17 +361,33 @@ impl Queue {
             left -= count;
             progress.uploaded += count;
             let item = self.items.get_mut(&key).unwrap();
-            item.state = if end == bytes {
+            item.state = if complete {
                 item.last = self.picture;
                 self.pending.remove(&key);
                 progress.pending -= 1;
                 State::Resident
             } else {
-                State::Ready(end)
+                State::Ready(start + count)
             };
             self.copied.add(item, Bytes { uploaded: count, ..Bytes::default() });
         }
         Ok(progress)
+    }
+
+    /// Withdraw just the claims no camera renewed. This also catches replacement
+    /// of one resource in a cell that stays visible, without cancelling its neighbours.
+    pub fn retire(&mut self) -> Vec<Job> {
+        let mut cancelled = Vec::new();
+        for item in self.items.values_mut() {
+            item.owners.retain(|_, (at, _)| *at == self.picture);
+            if item.owners.is_empty() && item.state != State::Resident {
+                cancelled.push(item.job);
+            }
+        }
+        for &job in &cancelled {
+            self.cancel(job);
+        }
+        cancelled
     }
 
     pub fn totals(&self) -> Totals {

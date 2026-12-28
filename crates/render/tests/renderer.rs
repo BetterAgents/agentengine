@@ -1657,3 +1657,179 @@ fn a_capture_counts_assemblies_in_the_camera_sun_and_spotlight() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cell_uploads_share_a_budget_between_resources_and_cameras() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let other = View { target: Target::Texture(Texture::target(32, 32)?), ..Default::default() };
+    let views = [&view, &other];
+    let image = Texture::rgba8(16, 16, vec![180; 16 * 16 * 4])?;
+    let m = Material::new(Standard { albedo_texture: image.clone(), ..Default::default() });
+    let mesh = triangle(&m)?;
+    let a = scene.add(mesh.clone());
+    let copy = |x| {
+        let mut i = Instance::default();
+        i.transform.origin.x = x;
+        i
+    };
+    let b = scene.add(MultiMesh::new(mesh.clone(), vec![copy(0.6), copy(0.7)]));
+    let c = scene.add(Assembly::new(vec![Part { mesh: mesh.clone(), instance: copy(-0.6) }])?);
+    let field = DrawCell { name: "0_0".into(), door: false };
+    let room = DrawCell { name: "place:a".into(), door: true };
+    scene.set_cell(a, Some(field.clone()));
+    scene.set_cell(b, Some(field.clone()));
+    scene.set_cell(c, Some(room.clone()));
+    let mut plain = renderer(&gpu)?;
+    plain.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    let reference = plain.read_back(&gpu)?;
+    let limits = StreamBudget { per_picture: 43, resident: 4096, margin: 128 };
+    r.load_cells(&gpu, limits)?;
+    let mut written = 0;
+    let mut pictures = 0;
+    for _ in 0..12 {
+        let ready = r.stream_cells(&gpu, &scene, &views, false)?;
+        let report = r.streamed().unwrap();
+        assert!(report.all.uploaded <= limits.per_picture);
+        written += report.all.uploaded;
+        pictures += 1;
+        if ready {
+            break;
+        }
+    }
+    // A late worker may still be running. A capture must drain only the remaining bytes.
+    assert!(r.stream_cells(&gpu, &scene, &views, true)?);
+    let report = r.streamed().unwrap();
+    assert!(pictures > 1);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.by_kind[&StreamKind::Mesh].resident, 144);
+    assert_eq!(report.by_kind[&StreamKind::Texture].resident, 1024);
+    assert_eq!(report.by_kind[&StreamKind::MultiMesh].resident, 160);
+    assert_eq!(report.by_kind[&StreamKind::Assembly].resident, 112);
+    assert_eq!(report.all.resident, 1440);
+    assert_eq!(report.by_cell[&field.name].resident, 1328);
+    assert_eq!(report.by_cell[&room.name].resident, 112);
+    assert_eq!(report.all.resident, written + report.all.uploaded);
+    r.load(&gpu, &scene, &view)?;
+    r.finish_loading();
+    let pipelines = gpu.pipelines_made();
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert_eq!(r.read_back(&gpu)?, reference);
+    assert_eq!(r.texture(&gpu, &image)?.width(), 16);
+    assert!(r.stream_cells(&gpu, &scene, &views, false)?);
+    assert_eq!(r.streamed().unwrap().all.uploaded, 0);
+    let before = r.rebuilds();
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert_eq!(r.rebuilds(), before);
+    let Content::MultiMesh(mm) = &mut scene[b].content else { unreachable!() };
+    mm.instances[1] = copy(2.);
+    assert!(!r.stream_cells(&gpu, &scene, &views, false)?);
+    let partial = r.streamed().unwrap().all.uploaded;
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert_eq!(r.read_back(&gpu)?, reference);
+    assert!(r.stream_cells(&gpu, &scene, &views, true)?);
+    assert_eq!(r.streamed().unwrap().all.uploaded + partial, 160);
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert_eq!(r.streamed().unwrap().lists, 1);
+    assert_eq!(r.streamed().unwrap().reused, 2);
+    let changed = r.read_back(&gpu)?;
+    assert_eq!(pipelines, gpu.pipelines_made());
+    plain.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert_eq!(changed, plain.read_back(&gpu)?);
+    assert_ne!(changed, reference);
+    scene[b].transform.origin.x += 0.2;
+    assert!(r.stream_cells(&gpu, &scene, &views, false)?);
+    assert_eq!(r.streamed().unwrap().all.uploaded, 0);
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    plain.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert_eq!(r.read_back(&gpu)?, plain.read_back(&gpu)?);
+    Ok(())
+}
+
+#[test]
+fn a_ready_cell_can_draw_while_another_arrives_and_then_leaves() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let m = Material::new(Standard::default());
+    let mesh = triangle(&m)?;
+    let field = |name: &str| Some(DrawCell { name: name.into(), door: false });
+    let a = scene.add(mesh.clone());
+    scene.set_cell(a, field("0_0"));
+    r.load_cells(&gpu, StreamBudget { per_picture: 16, ..StreamBudget::default() })?;
+    r.stream_cells(&gpu, &scene, &[&view], true)?;
+    r.load(&gpu, &scene, &view)?;
+    r.finish_loading();
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    let first = r.read_back(&gpu)?;
+
+    let waiting = scene.add(MultiMesh::new(mesh.clone(), vec![Instance::default(); 1000]));
+    scene.set_cell(waiting, field("0_1"));
+    let ready = scene.add(mesh);
+    scene[ready].transform.origin.x = 0.65;
+    scene.set_cell(ready, field("1_0"));
+    assert!(!r.stream_cells(&gpu, &scene, &[&view], false)?);
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    let second = r.read_back(&gpu)?;
+    assert_ne!(second, first);
+    assert_eq!(r.streamed().unwrap().reused, 1);
+    assert_eq!(r.streamed().unwrap().lists, 1);
+    assert_eq!(r.streamed().unwrap().pending, 1);
+    assert!(scene.remove(waiting));
+    assert!(r.stream_cells(&gpu, &scene, &[&view], false)?);
+    assert_eq!(r.streamed().unwrap().all.queued, 0);
+    assert_eq!(r.streamed().unwrap().all.staging, 0);
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert_eq!(r.read_back(&gpu)?, second);
+    assert_eq!(r.streamed().unwrap().reused, 2);
+    assert_eq!(r.streamed().unwrap().lists, 0);
+    Ok(())
+}
+
+#[test]
+fn exact_cell_draws_evict_old_geometry_and_report_too_small_a_limit() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let m = Material::new(Standard::default());
+    let cell = DrawCell { name: "0_0".into(), door: false };
+    r.load_cells(&gpu, StreamBudget { per_picture: 128, resident: 320, margin: 96 })?;
+    for _ in 0..12 {
+        scene.clear();
+        let id = scene.add(triangle(&m)?);
+        scene.set_cell(id, Some(cell.clone()));
+        r.stream_cells(&gpu, &scene, &[&view], true)?;
+        r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        let report = r.streamed().unwrap();
+        assert_eq!(report.all.uploaded, 144);
+        assert!(report.all.resident <= 288);
+        assert_eq!(report.by_cell[&cell.name].resident, 144);
+        assert_eq!(r.mesh_bytes(), report.all.resident);
+    }
+    for _ in 0..2 {
+        let id = scene.add(triangle(&m)?);
+        scene.set_cell(id, Some(cell.clone()));
+    }
+    let fault = r.stream_cells(&gpu, &scene, &[&view], true).unwrap_err();
+    assert!(fault.fix.contains("resident"), "{fault}");
+    scene.clear();
+    let id = scene.add(MultiMesh::new(triangle(&m)?, vec![Instance::default(); 5]));
+    scene.set_cell(id, Some(cell.clone()));
+    for _ in 0..2 {
+        let fault = r.stream_cells(&gpu, &scene, &[&view], true).unwrap_err();
+        assert!(fault.to_string().contains("400-byte"), "{fault}");
+    }
+    let Content::MultiMesh(mm) = &mut scene[id].content else { unreachable!() };
+    mm.instances.truncate(1);
+    assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+    assert_eq!(r.streamed().unwrap().by_cell[&cell.name].resident, 224);
+    r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    Ok(())
+}

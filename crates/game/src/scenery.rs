@@ -178,7 +178,15 @@ impl Scenery {
             self.land(now, scene, items, faults, exact);
         }
         self.decals.sync(now, self.tick, scene, others);
-        if exact && !self.in_order(scene) {
+        if exact && now.map.is_some() {
+            // A tile coming into range can precede existing grass and trees. Preserve
+            // their handles so that the next exact view reuses their resident data.
+            let mut roots = Vec::new();
+            self.every_node(|id| roots.push(id));
+            if let Err(fault) = scene.order(&roots) {
+                faults.push(fault);
+            }
+        } else if exact && !self.in_order(scene) {
             self.decals.nodes(&mut |node| _ = scene.remove(node));
             self.decals.forget_nodes();
             self.decals.sync(now, self.tick, scene, others);
@@ -197,7 +205,7 @@ impl Scenery {
         let grounds = now.library.land().grounds(now.world, now.library);
         let start = items.len();
         self.all(now, &grounds, scene, items, faults);
-        if exact && !self.in_order(scene) {
+        if exact && now.map.is_none() && !self.in_order(scene) {
             self.every_node(|node| _ = scene.remove(node));
             self.forget_nodes();
             // Terrain, grass and trees keep their indices into the complete list for later queries.

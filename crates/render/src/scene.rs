@@ -244,7 +244,7 @@ pub struct Scene {
     free: Vec<usize>,
     roots: Vec<NodeId>,
     pub(crate) standby: Option<NodeId>,
-    cells: Option<Box<std::collections::HashMap<NodeId, DrawCell>>>,
+    cells: Option<std::collections::HashMap<NodeId, DrawCell>>,
     revision: u64,
     topology: u64,
     /// Solid nodes that are drawn once more among what blends, at this priority. They cover what was painted on the
@@ -344,6 +344,22 @@ impl Scene {
         self.roots.retain(|id| !selected.contains(id));
         self.roots.splice(..0, roots.iter().copied());
         self.changed();
+        Ok(())
+    }
+    /// Order these roots in their existing slots. Other roots stay in place.
+    pub fn order(&mut self, roots: &[NodeId]) -> Result<()> {
+        let selected = roots.iter().copied().collect::<std::collections::HashSet<_>>();
+        let slots = self.roots.iter().enumerate().filter_map(|(i, id)| selected.contains(id).then_some(i));
+        let slots: Vec<_> = slots.collect();
+        if slots.len() != roots.len() {
+            return Err(Fault::new("Invalid scene order").fix("List each live root at most once"));
+        }
+        if slots.iter().map(|&index| self.roots[index]).ne(roots.iter().copied()) {
+            for (index, &root) in slots.into_iter().zip(roots) {
+                self.roots[index] = root;
+            }
+            self.changed();
+        }
         Ok(())
     }
     /// Group this node's resources with the other members of a cell. A child has its own owner.

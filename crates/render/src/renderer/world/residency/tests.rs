@@ -293,3 +293,31 @@ fn repeated_crossings_bound_the_cache_and_leave_no_abandoned_workers() {
         assert!(queue.pending.is_empty());
     }
 }
+
+#[test]
+fn charge_actual_blocks_and_finish_a_partly_warmed_chain() {
+    let mut queue = Queue::new(100, 0);
+    queue.begin_picture(18);
+    let a = prepared(&mut queue, request(1, 48));
+    let b = prepared(&mut queue, request(2, 8));
+    let got: Progress = queue
+        .copy::<Fault>(false, |action| {
+            let Action::Upload { job, range, .. } = action else { unreachable!() };
+            if job == a {
+                assert_eq!(range, 0..18);
+                Ok(Some((16, true)))
+            } else {
+                assert_eq!(job, b);
+                assert_eq!(range, 0..2);
+                Ok(Some((0, false)))
+            }
+        })
+        .unwrap();
+    assert_eq!(got.uploaded, 16);
+    assert_eq!(got.pending, 1);
+    assert_eq!(queue.totals().all, Bytes { resident: 48, staging: 0, queued: 8, uploaded: 16 });
+    queue.begin_picture(20);
+    queue.request(request(1, 48));
+    assert_eq!(queue.retire(), [b]);
+    assert_eq!(queue.totals().all.queued, 0);
+}

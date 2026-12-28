@@ -244,10 +244,18 @@ fn entity(world: &World, name: &str) -> Result<Entity> {
     world.find(name).ok_or_else(|| Fault::new(format!("there is no entity `{name}`")))
 }
 
+struct MapShaders {
+    name: String,
+    files: u64,
+    names: Arc<[String]>,
+    budget: agentengine_render::StreamBudget,
+}
+
 /// Does all of the work that needs no graphics card.
 pub struct Composer {
     pub library: Library,
     pub stage: Stage,
+    map: Option<MapShaders>,
     fonts: Option<Fonts>,
     pub(crate) weather: Weather,
 }
@@ -282,7 +290,7 @@ pub(crate) fn blind() -> Fault {
 
 impl Composer {
     pub fn new(library: Library) -> Self {
-        Self { library, stage: Stage::default(), fonts: None, weather: Weather::default() }
+        Self { library, stage: Stage::default(), map: None, fonts: None, weather: Weather::default() }
     }
 
     /// Reading the fonts takes a few milliseconds, which a game without a picture does not spend.
@@ -319,6 +327,18 @@ impl Composer {
             self.library.prepare(world);
         }
         let (game, wanted) = (&session.state.game, session.preferences());
+        if let Some(map) = game.map() {
+            if self.map.as_ref().is_none_or(|known| known.files != map.files_hash() || known.name != map.name()) {
+                self.map = Some(MapShaders {
+                    name: map.name().to_owned(),
+                    files: map.files_hash(),
+                    names: crate::map_shaders::names(session.base(), map)?.into(),
+                    budget: session.settings.streaming,
+                });
+            }
+        } else {
+            self.map = None;
+        }
         // A camera that follows somebody, for the player. Whoever looks from elsewhere sees it where the tick put it.
         let captured = game.mouse() == Mouse::Captured;
         let motion = if captured { shot.motion } else { Vec2::ZERO };
@@ -889,6 +909,7 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
+    map_shaders: Option<Arc<[String]>>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -937,6 +958,7 @@ impl Painter {
         Ok(Self {
             graph: Graph::new(&gpu, 64)?,
             renderer: None,
+            map_shaders: None,
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
@@ -1017,6 +1039,17 @@ impl Painter {
                 let view = View { projection: picture.projection(eye), ..seen(eye, lit, picture.time, target) };
                 let inside = self.inside(&picture)?;
                 let quality = self.quality(scene_size, picture.smoothing);
+                // Returning to an ordinary scene, or adding a shader by editing a file, begins
+                // a fresh loading phase. A cell coming into range never changes this index.
+                if let Some(loaded) = &self.map_shaders
+                    && composer.map.as_ref().is_none_or(|map| {
+                        !Arc::ptr_eq(loaded, &map.names)
+                            && map.names.iter().any(|name| loaded.binary_search(name).is_err())
+                    })
+                {
+                    self.renderer = None;
+                    self.map_shaders = None;
+                }
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
                     None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
@@ -1041,6 +1074,27 @@ impl Painter {
                 }
                 let scene = &composer.stage.scene;
                 let waters = &mut composer.stage.waters;
+                if let Some(map) = &composer.map {
+                    let loading = self.map_shaders.is_none();
+                    if loading {
+                        renderer.load_cells(&self.gpu, map.budget)?;
+                        for name in &*map.names {
+                            renderer.anticipate(&self.gpu, name)?;
+                        }
+                    }
+                    let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).collect();
+                    renderer.stream_cells(&self.gpu, scene, &views, !window || loading)?;
+                    if loading {
+                        for camera in &views {
+                            renderer.load(&self.gpu, scene, camera)?;
+                        }
+                        if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))? {
+                            renderer.load(&self.gpu, scene, &capture)?;
+                        }
+                        renderer.finish_loading();
+                        self.map_shaders = Some(map.names.clone());
+                    }
+                }
                 if !inside.is_empty() {
                     waters.reflection(scene, None)?;
                 }
@@ -1365,6 +1419,9 @@ impl Painter {
                 value["mesh_bytes"] = renderer.mesh_bytes().into();
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.streamed() {
+                    value["stream"] = streamed(report);
+                }
             }
             value["draws"] = stats.draws.into();
             if let Some((reflected, size)) = &self.mirror {
@@ -1430,6 +1487,33 @@ impl Painter {
         }
         renderer.reload(&self.gpu, stage, &view)
     }
+}
+
+fn streamed(report: &agentengine_render::StreamReport) -> Value {
+    use agentengine_render::StreamKind;
+    let bytes = |b: &agentengine_render::StreamBytes| {
+        json!({
+            "resident": b.resident, "staging": b.staging, "queued": b.queued, "uploaded": b.uploaded,
+        })
+    };
+    let mut value = json!({
+        "total":bytes(&report.all), "cached":bytes(&report.cached), "pending":report.pending,
+        "lists":report.lists, "reused":report.reused, "cells": {}, "kinds": {},
+    });
+    for (kind, count) in &report.by_kind {
+        let name = match kind {
+            StreamKind::Mesh => "mesh",
+            StreamKind::Assembly => "assembly",
+            StreamKind::MultiMesh => "multimesh",
+            StreamKind::Texture => "texture",
+            StreamKind::Page => "page",
+        };
+        value["kinds"][name] = bytes(count);
+    }
+    for (name, count) in &report.by_cell {
+        value["cells"][&**name] = bytes(count);
+    }
+    value
 }
 
 fn size_of(target: &Texture) -> Option<[u32; 2]> {

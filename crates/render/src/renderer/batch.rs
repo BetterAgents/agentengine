@@ -14,7 +14,7 @@ pub(super) fn mesh_bounds(mesh: &Mesh) -> [f64; 6] {
 }
 
 /// Local bounds of the active copies before applying the node transform.
-fn multimesh_bounds(mesh: &Mesh, items: &[Instance]) -> [f64; 6] {
+pub(super) fn multimesh_bounds(mesh: &Mesh, items: &[Instance]) -> [f64; 6] {
     let mut base = mesh_bounds(mesh);
     if items.is_empty() {
         return base;
@@ -91,8 +91,24 @@ impl Lamp {
         self.casts.or_else(|| self.light.spot.is_some_and(|s| s.shadow).then(LampShadow::default))
     }
 }
+/// Occurrences in a cell need not be adjacent: the order of blended surfaces
+/// still comes from the scene. Their lists are spliced in that same order.
+#[derive(Default)]
+pub(super) struct Lists {
+    cells: HashMap<crate::DrawCell, HashMap<NodeId, std::ops::Range<usize>>>,
+    pub reused: HashMap<usize, usize>,
+    pub changed: std::collections::HashSet<crate::DrawCell>,
+}
+impl Lists {
+    pub fn replaces(&self, next: &super::world::cells::Frame) -> bool {
+        self.cells.keys().any(|cell| next.waiting.contains(&cell.name))
+    }
+}
+
 #[derive(Default)]
 pub struct Batch {
+    pub lists: Option<Box<Lists>>,
+    pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
     pub origin: [f64; 3],
     pub meshes: Vec<Mesh>,
@@ -119,8 +135,23 @@ impl Batch {
         let origin = view.origin();
         // One more thing or one less is what mostly makes a new list.
         let instances = Vec::with_capacity(previous.map_or(0, |b| b.instances.len() + 8));
-        let mut result = Self { origin, environment: view.environment.clone(), instances, ..Self::default() };
+        let mut result = Self {
+            cells: stream.cells.clone(),
+            origin,
+            environment: view.environment.clone(),
+            instances,
+            ..Self::default()
+        };
+        if stream.cells.is_some() {
+            result.lists = Some(Box::default());
+        }
         let mut meshes = HashMap::new();
+        let mut register = |mesh: &Mesh| {
+            *meshes.entry(mesh.key()).or_insert_with(|| {
+                result.meshes.push(mesh.clone());
+                result.meshes.len() - 1
+            })
+        };
         let mut materials = HashMap::new();
         let mut material = |m: &Material| {
             *materials.entry((m.key(), m.priority)).or_insert_with(|| {
@@ -132,11 +163,34 @@ impl Batch {
             if view.environment.mirror.is_some() && !scene.reflected(id) {
                 return;
             }
-            if stream.sealed && asleep(node) {
+            if stream.sealed && asleep(node) || stream.cells.as_ref().is_some_and(|f| f.waiting_for(scene, id)) {
                 return;
             }
             let pose = pose.relative(origin);
             let edited = scene.revision(id).unwrap_or_default();
+            let start = result.instances.len();
+            let cell = stream.cells.as_ref().and_then(|_| scene.cell(id));
+            if let (Some(owner), Some(lists)) = (cell, &mut result.lists)
+                && let Some(old) = previous
+                && let Some(segment) = old.lists.as_ref().and_then(|l| l.cells.get(owner)).and_then(|c| c.get(&id))
+                && !segment.is_empty()
+                && old.instances[segment.start].edited == edited
+            {
+                for at in segment.clone() {
+                    let mut link = old.instances[at].clone();
+                    link.mesh = register(&old.meshes[link.mesh]);
+                    for i in link.materials.iter_mut().flatten() {
+                        *i = material(&old.materials[*i]);
+                    }
+                    if link.pose == pose {
+                        lists.reused.insert(result.instances.len(), at);
+                    }
+                    link.pose = pose;
+                    result.instances.push(link);
+                }
+                lists.cells.entry(owner.clone()).or_default().insert(id, start..result.instances.len());
+                return;
+            }
             let known = known.get(&id).filter(|o| o.edited == edited);
             let mut groups = Vec::new();
             let assembly = matches!(node.content, Content::Assembly(_));
@@ -147,7 +201,12 @@ impl Batch {
                     None => groups.push((mesh, None, None)),
                 },
                 Content::MultiMesh(multimesh) => {
-                    let items = known.and_then(|o| o.multimesh.clone());
+                    let items = stream
+                        .cells
+                        .as_ref()
+                        .and_then(|f| f.rows.get(&id))
+                        .map(|(rows, _)| rows.clone())
+                        .or_else(|| known.and_then(|o| o.multimesh.clone()));
                     groups.push((
                         &multimesh.mesh,
                         Some(items.unwrap_or_else(|| Arc::new(multimesh.active().to_vec()))),
@@ -168,10 +227,7 @@ impl Batch {
                 _ => return,
             };
             for (mesh, multi, group) in groups {
-                let key = *meshes.entry(mesh.key()).or_insert_with(|| {
-                    result.meshes.push(mesh.clone());
-                    result.meshes.len() - 1
-                });
+                let key = register(mesh);
                 let b = node.bounds.unwrap_or_else(|| mesh.bounds());
                 let mut aabb = [0.; 6];
                 aabb[..3].copy_from_slice(&b.position.to_array().map(f64::from));
@@ -184,7 +240,10 @@ impl Batch {
                 if let Some(items) = &multi
                     && node.bounds.is_none()
                 {
-                    aabb = known.map_or_else(|| multimesh_bounds(mesh, items), |o| o.aabb);
+                    aabb = stream.cells.as_ref().and_then(|f| f.rows.get(&id)).map_or_else(
+                        || known.map_or_else(|| multimesh_bounds(mesh, items), |o| o.aabb),
+                        |(_, slot)| slot.bounds,
+                    );
                 }
                 let mut pass = 0;
                 let (range, margins) = range(node);
@@ -231,6 +290,10 @@ impl Batch {
                     }
                 }
             }
+            if let (Some(cell), Some(lists)) = (cell, &mut result.lists) {
+                lists.cells.entry(cell.clone()).or_default().insert(id, start..result.instances.len());
+                lists.changed.insert(cell.clone());
+            }
         });
         result.assemblies = assemblies;
         result.sky = view.environment.behind().map(&mut material);
@@ -267,6 +330,9 @@ impl Batch {
         let mut valid = true;
         scene.visit(layers, |id, node, pose| {
             if !valid || self.environment.mirror.is_some() && !scene.reflected(id) {
+                return;
+            }
+            if stream.cells.as_ref().is_some_and(|f| f.waiting_for(scene, id)) {
                 return;
             }
             // One that was listed when it fell asleep stays until the next list.
@@ -310,6 +376,21 @@ impl Batch {
                     return;
                 }
                 let edited = scene.revision(id).unwrap_or_default();
+                if edited != src.edited
+                    && stream.cells.is_some()
+                    && scene.cell(id).is_some()
+                    && (matches!(node.content, Content::Assembly(_))
+                        || matches!(node.content, Content::MultiMesh(_))
+                            && !stream
+                                .cells
+                                .as_ref()
+                                .and_then(|f| f.rows.get(&id))
+                                .zip(src.multimesh.as_ref())
+                                .is_some_and(|((rows, _), old)| Arc::ptr_eq(rows, old)))
+                {
+                    valid = false;
+                    return;
+                }
                 if edited == src.edited && !src.waiting {
                     continue;
                 }

@@ -241,6 +241,11 @@ fn ordering_a_cell_preserves_other_handles_and_removal_drops_ownership() -> Resu
     assert!(scene.first(&[a, b, a]).is_err());
     assert!(scene.first(&[part]).is_err());
     assert_eq!(scene.roots(), &[c, a, b]);
+    scene.order(&[b, c])?;
+    assert_eq!(scene.roots(), &[b, a, c]);
+    assert!(scene.order(&[part, a]).is_err());
+    assert!(scene.order(&[c, c]).is_err());
+    assert_eq!(scene.roots(), &[b, a, c]);
     assert_eq!(scene.cell(part), Some(&room));
     assert_eq!(scene.cell(a), None);
     assert!(scene.remove(a));

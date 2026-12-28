@@ -23,6 +23,7 @@ pub(super) struct Pending {
 }
 #[derive(Default)]
 pub(in crate::renderer) struct Stream {
+    pub cells: Option<Arc<super::cells::Frame>>,
     /// Play has begun, so meshes come one after the other.
     pub sealed: bool,
     /// The nodes whose mesh is not ready, with what they draw meanwhile.

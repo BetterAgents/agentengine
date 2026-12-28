@@ -1,4 +1,4 @@
-//! Small file-backed worlds, with no window or renderer.
+//! Small file-backed worlds, with no window.
 use super::*;
 use crate::library::{Library, Origin};
 use agentengine_assets::{Assets, Root, cook, write_pack};
@@ -179,6 +179,28 @@ mod raw {
         let eye = world.find("eye").unwrap();
         assert_eq!(session.places.shutter, Some(eye));
         [0., 1.].map(|weight| session.places.local(world, eye, weight).position.x)
+    }
+
+    #[test]
+    fn a_cell_arrives_after_loading_without_compiling_a_material() -> Result {
+        let root = files();
+        write(root.path(), ROW, &format!("{CELL}\nmesh = 'box'\n"));
+        let mut host = Host::new(open(root.path())?);
+        let shot = crate::picture::Shot::new([160, 90]);
+        host.take(&shot)?;
+        let before = host.painter()?.gpu.pipelines_made();
+        let name = GRID.to_string();
+        assert!(host.painter()?.drawn()["stream"]["cells"][&name].is_null());
+        advance(&mut host.session, 3);
+        let first = host.take(&shot)?;
+        let report = host.painter()?.drawn();
+        let stream = &report["stream"];
+        assert_eq!(stream["pending"], 0, "{report}");
+        assert!(stream["cells"][&name]["resident"].as_u64().is_some_and(|n| n > 0), "{report}");
+        assert_eq!(host.painter()?.gpu.pipelines_made(), before);
+        assert!(first == host.take(&shot)?);
+        assert_eq!(host.painter()?.drawn()["stream"]["total"]["uploaded"], 0);
+        Ok(())
     }
 
     #[test]
