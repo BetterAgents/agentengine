@@ -107,6 +107,7 @@ impl Lists {
 
 #[derive(Default)]
 pub struct Batch {
+    pub rooms: Option<Arc<crate::Rooms>>,
     pub lists: Option<Box<Lists>>,
     pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
@@ -136,6 +137,7 @@ impl Batch {
         // One more thing or one less is what mostly makes a new list.
         let instances = Vec::with_capacity(previous.map_or(0, |b| b.instances.len() + 8));
         let mut result = Self {
+            rooms: scene.rooms.clone(),
             cells: stream.cells.clone(),
             origin,
             environment: view.environment.clone(),

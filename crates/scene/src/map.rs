@@ -249,6 +249,15 @@ impl Map {
     pub fn cell_hash(&self, cell: &Cell) -> Option<u64> {
         self.index.sources.get(cell).map(|source| source.hash)
     }
+    /// Entry markers for a place, in file order. A marker may be reserved
+    /// while its own scene is away. Check that it is present before using it.
+    pub fn entrances(&self, cell: &Cell) -> impl Iterator<Item = Entity> + '_ {
+        let place = match cell {
+            Cell::Place(name) => self.index.settings.places.get(name),
+            _ => None,
+        };
+        place.into_iter().flat_map(|p| &p.doors).map(|name| self.index.names[name])
+    }
     /// The cell that currently owns an entity, including a reserved handle in a cell that is away.
     pub fn owner(&self, id: Entity) -> Option<&Cell> {
         self.state.moved.get(&id).or_else(|| self.index.by_id.get(&id).map(|(cell, _)| cell))

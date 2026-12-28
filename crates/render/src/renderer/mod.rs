@@ -33,6 +33,7 @@ pub mod reference {
 }
 mod weld;
 mod world;
+pub use world::rooms::{Opening, RoomBox};
 use self::{
     batch::Batch,
     lamps::{Drawn, Lamps},
@@ -1050,8 +1051,7 @@ impl ScenePass {
             let scale = f64::from(frames[i].clip[0][0]);
             if error > 0. && scale > 0. { 2. * error / (scale * f64::from(self.quality.shadow_size)) } else { 0. }
         });
-        let copies = camera.environment.cull_instances.then_some(&self.batch);
-        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, copies, limits);
+        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, Some(&self.batch), limits);
         if camera.environment.mirror.is_some() {
             // A mirror cannot look into itself or read another transparent surface.
             plan.transparent.clear();

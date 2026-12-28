@@ -31,3 +31,4 @@ pub use renderer::{Asked, Passes, Values, look};
 pub use renderer::{PieceDetail, Preload, Quality, Renderer, Smoothing, Stats, Warmup};
 pub use renderer::{ProbeReport, ProbeSeen, ProbeStore};
 pub use renderer::{StreamBudget, StreamBytes, StreamKind, StreamReport};
+pub use renderer::{Opening, RoomBox};

@@ -1217,7 +1217,7 @@ impl World {
         self.plan_for(materials, view, casters, width, None, [0.; 2])
     }
 
-    /// `copies` supplies the individual transforms when the view wants finer culling. `errors`
+    /// The batch supplies the room graph and optionally the individual copy transforms. `errors`
     /// are the optional simplification tolerances in metres on the two sun maps.
     pub fn plan_for(
         &self,
@@ -1225,10 +1225,19 @@ impl World {
         view: &View,
         casters: &[Vec<Plane>; 3],
         width: u32,
-        copies: Option<&Batch>,
+        batch: Option<&Batch>,
         errors: [f64; 2],
     ) -> Plan {
         let mut frustum = view.frustum(view.near, view.far);
+        let copies = batch.filter(|b| b.environment.cull_instances);
+        let rooms = batch.and_then(|b| {
+            let layout = b.rooms.as_ref()?;
+            if b.origin != [0.; 3] || view.parallel || view.mirror.is_some() {
+                return None;
+            }
+            let sight = rooms::Sight::new(view, &layout.boxes, &layout.openings);
+            Some((layout, sight))
+        });
         if let Some(level) = view.mirror {
             // Reject submerged boxes before building the draw lists. The oblique projection
             // clips the rest, including triangles that straddle the surface.
@@ -1248,7 +1257,11 @@ impl World {
                 let casts = !n.followup && n.cast_shadow != Shadow::Off;
                 let sun = casts && self.masks[0] & n.layers != 0;
                 [
-                    n.cast_shadow != Shadow::Only && n.bounds.inside(&frustum.planes),
+                    n.cast_shadow != Shadow::Only
+                        && n.bounds.inside(&frustum.planes)
+                        && rooms.as_ref().is_none_or(|(layout, sight)| {
+                            layout.members.get(&n.id).is_none_or(|&room| sight.allows(room, &n.bounds))
+                        }),
                     sun && !casters[0].is_empty() && n.bounds.inside(&casters[0]),
                     sun && !casters[1].is_empty() && n.bounds.inside(&casters[1]),
                     casts && !casters[2].is_empty() && n.bounds.inside(&casters[2]),

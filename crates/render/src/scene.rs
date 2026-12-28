@@ -228,6 +228,15 @@ pub struct DrawCell {
     pub door: bool,
 }
 
+/// Enclosed spaces and the only ways of seeing through their walls.
+/// The keys identify the nodes that are inside each room. Shells stay outside.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rooms {
+    pub boxes: Vec<crate::RoomBox>,
+    pub openings: Vec<crate::Opening>,
+    pub members: std::collections::HashMap<NodeId, usize>,
+}
+
 struct Entry {
     revision: u64,
     id: NodeId,
@@ -246,6 +255,7 @@ pub struct Scene {
     pub(crate) standby: Option<NodeId>,
     cells: Option<std::collections::HashMap<NodeId, DrawCell>>,
     pub(crate) distant: Option<std::sync::Arc<[crate::DistantBlock]>>,
+    pub(crate) rooms: Option<std::sync::Arc<Rooms>>,
     revision: u64,
     topology: u64,
     /// Solid nodes that are drawn once more among what blends, at this priority. They cover what was painted on the
@@ -272,6 +282,7 @@ impl Scene {
         self.standby = None;
         self.cells = None;
         self.distant = None;
+        self.rooms = None;
         self.again.clear();
     }
     fn entry(&self, id: NodeId) -> Option<&Entry> {
@@ -363,6 +374,15 @@ impl Scene {
             self.changed();
         }
         Ok(())
+    }
+    /// Replace the current room and door state. The geometry, upload lists and
+    /// shadow casters are unchanged when a door opens.
+    pub fn set_rooms(&mut self, rooms: Option<Rooms>) {
+        let rooms = rooms.filter(|r| !r.members.is_empty());
+        if self.rooms.as_deref() != rooms.as_ref() {
+            self.rooms = rooms.map(std::sync::Arc::new);
+            self.revision += 1;
+        }
     }
     /// Group this node's resources with the other members of a cell. A child has its own owner.
     pub fn set_cell(&mut self, id: NodeId, cell: Option<DrawCell>) {
