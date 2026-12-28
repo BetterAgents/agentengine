@@ -121,6 +121,7 @@ ends as close to the goal as one can get, so that may be the middle of a fire.
 | | |
 |---|---|
 | `go(place)`, `follow(way)` | Be there. The bot finds out which keys bring it nearer |
+| `visit_cells()` | Walk to a random connected grid cell on a [map](../crates/game/Maps.md), return to the start and choose again |
 | `aim(place)` | The pointer goes there, or the view turns there. Bots aim beside, each as well as it can |
 | `press("strike")`, `push("right", 1)` | A key or an action, and an axis, for as long as it is said |
 | `click("menu/start")` | A button, by its path as `ui` shows it |

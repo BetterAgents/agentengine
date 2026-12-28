@@ -1,0 +1,19 @@
+# Squares run from -2 through 1 on both axes, for 1 km from edge to edge.
+cell = 250
+near = 16                 # Metres to the nearest edge or opening.
+ahead = 18                # Ticks between requesting a square and beginning its arrival.
+always = ["main"]
+cells = "fields/*"
+
+# The entrance and both open windows can bring in the room behind them.
+[places.kitchen]
+scene = "rooms/kitchen"
+doors = ["cottage.door", "cottage.window-1", "cottage.window-2"]
+
+[places.granary]
+scene = "rooms/granary"
+doors = ["mill.door", "mill.window-1", "mill.window-2"]
+
+[places.study]
+scene = "rooms/study"
+doors = ["observatory.door", "observatory.window-1", "observatory.window-2"]

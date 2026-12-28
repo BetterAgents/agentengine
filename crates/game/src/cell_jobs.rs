@@ -1,5 +1,5 @@
-//! File-only work shared by the cell worker and the save reader. Nothing here
-//! can see the live world, the order of the jobs or the clock.
+//! File-only work shared by the cell worker and the save reader. Only the
+//! diagnostic timer sees a clock. Its result is read by the wait log alone.
 #[cfg(feature = "physics")]
 mod solids;
 #[cfg(feature = "physics")]
@@ -49,12 +49,18 @@ struct Geometry {
 }
 
 struct Product {
+    elapsed: std::time::Duration,
     #[cfg_attr(not(feature = "physics"), allow(dead_code))]
     geometry: Arc<Geometry>,
     #[cfg(feature = "physics")]
     tiles: Option<agentengine_nav::PreparedTiles>,
     #[cfg(feature = "physics")]
     key: String,
+}
+
+pub(crate) fn preparation_ms(map: &Map, cell: &Cell) -> Option<f64> {
+    let (_, product) = map.prepared::<Product>().find(|(id, _)| *id == cell)?;
+    Some(product.elapsed.as_secs_f64() * 1e3)
 }
 
 #[cfg(feature = "physics")]
@@ -151,6 +157,7 @@ impl Layout {
     }
 
     fn prepare(&self, files: &CellFiles, cell: &Cell) -> Result<Arc<Product>> {
+        let start = std::time::Instant::now();
         let geometry = self.geometry(files, cell)?;
         #[cfg(feature = "physics")]
         let tiles = match (&self.navigation, grid(cell)) {
@@ -158,6 +165,7 @@ impl Layout {
             _ => None,
         };
         Ok(Arc::new(Product {
+            elapsed: start.elapsed(),
             geometry,
             #[cfg(feature = "physics")]
             tiles,

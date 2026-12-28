@@ -1,7 +1,11 @@
 //! Per-piece draw selection for stationary geometry.
 use super::super::{PieceDetail, SPOT_SIZE};
-use super::{Draw, Frame, View, compact::Lamps};
+use super::{
+    Draw, Frame, View,
+    compact::{Depth, Lamps, depth},
+};
 use crate::pose::Plane;
+use crate::renderer::materials::buffer_entry;
 use agentengine_assets::Piece;
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::{Gpu, Pipeline, Pipelines, initialized, wgpu::*};
@@ -9,13 +13,31 @@ use bytemuck::{Pod, Zeroable};
 use std::ops::Range;
 
 pub(in crate::renderer) fn load(gpu: &Gpu) -> Result<ComputePipeline> {
+    // An explicit layout lets the same depth group serve both selectors.
+    let entries = [0, 1, 2, 3, 4].map(|binding| {
+        let ty = if binding == 0 {
+            BufferBindingType::Uniform
+        } else {
+            BufferBindingType::Storage { read_only: binding != 4 }
+        };
+        BindGroupLayoutEntry { visibility: ShaderStages::COMPUTE, ..buffer_entry(binding, ty) }
+    });
+    let group = gpu
+        .device
+        .create_bind_group_layout(&BindGroupLayoutDescriptor { label: Some("select pieces"), entries: &entries });
+    let layout = gpu.device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("select pieces"),
+        bind_group_layouts: &[Some(&group), Some(&depth::layout(&gpu.device))],
+        immediate_size: 0,
+    });
     let mut set = Pipelines::default();
-    set.declare_embedded("pieces", "segments.wgsl", include_str!("segments.wgsl"), |device, module, cache| {
+    let shader = concat!(include_str!("compact/depth.wgsl"), include_str!("segments.wgsl"));
+    set.declare_embedded("pieces", "segments.wgsl", shader, move |device, module, cache| {
         Pipeline::Compute(device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("select pieces"),
             module,
             cache,
-            layout: None,
+            layout: Some(&layout),
             entry_point: Some("select_pieces"),
             compilation_options: Default::default(),
         }))
@@ -49,6 +71,7 @@ struct Level {
 
 #[derive(Default)]
 pub(in crate::renderer) struct Builder {
+    depth: Depth,
     pieces: Vec<Segment>,
     levels: Vec<Level>,
 }
@@ -72,6 +95,10 @@ fn grid(commands: u32, limit: u32) -> Result<[u32; 2]> {
 }
 
 impl Builder {
+    pub(super) fn new(depth: &mut Depth) -> Self {
+        Self { depth: depth.share(), ..Default::default() }
+    }
+
     /// Keep the page's order. In every view the same piece has the same offset within its list.
     /// The draw row stays live. A change of margin (in world metres) or bias needs a new list.
     pub(in crate::renderer) fn add(
@@ -213,8 +240,18 @@ impl Builder {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+        let depth = self.depth.finish(gpu, pipeline);
         gpu.check()?;
-        Ok(Some(Selection { indirect, commands, issued: Vec::new(), pipeline: pipeline.clone(), group, groups, views }))
+        Ok(Some(Selection {
+            indirect,
+            commands,
+            issued: Vec::new(),
+            pipeline: pipeline.clone(),
+            group,
+            groups,
+            views,
+            depth,
+        }))
     }
 }
 
@@ -229,6 +266,7 @@ pub(in crate::renderer) struct Selection {
     group: BindGroup,
     groups: [u32; 2],
     views: Buffer,
+    depth: depth::Reader,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -245,6 +283,11 @@ struct Camera {
 }
 
 impl Selection {
+    /// Set here if this view has no assembly to supply the shared image.
+    pub(in crate::renderer) fn set_depth(&self, gpu: &Gpu, view: &View, values: Option<&[f32]>) {
+        self.depth.set(gpu, &self.pipeline, view, values);
+    }
+
     pub fn prepare(
         &self,
         gpu: &Gpu,
@@ -309,6 +352,7 @@ impl Selection {
         gpu.queue.write_buffer(&self.views, 0, bytemuck::cast_slice(&data));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
+        pass.set_bind_group(1, self.depth.group(), &[]);
         pass.dispatch_workgroups(self.groups[0], self.groups[1], 1);
     }
 }

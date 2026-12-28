@@ -43,6 +43,7 @@ use crate::{Directional, Shadows, pose::*};
 use agentengine_core::Result;
 use agentengine_gpu::{Coming, Frame as Submitted, Gpu, Graph, wgpu::*};
 use bytemuck::{Pod, Zeroable};
+pub use world::rooms::{Opening, RoomBox};
 
 use std::{ops::Range, sync::Arc};
 
@@ -1050,8 +1051,7 @@ impl ScenePass {
             let scale = f64::from(frames[i].clip[0][0]);
             if error > 0. && scale > 0. { 2. * error / (scale * f64::from(self.quality.shadow_size)) } else { 0. }
         });
-        let copies = camera.environment.cull_instances.then_some(&self.batch);
-        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, copies, limits);
+        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, Some(&self.batch), limits);
         if camera.environment.mirror.is_some() {
             // A mirror cannot look into itself or read another transparent surface.
             plan.transparent.clear();
@@ -1089,6 +1089,16 @@ impl ScenePass {
         self.world.motion(graph);
         self.world.bend(gpu, graph, &plan, &lamps.calls)?;
         if self.world.banks().next().is_some() {
+            // All the lists of this view share one current camera image.
+            let values = plan.depth.as_ref().map(|d| d.values());
+            if let Some(first) = self.world.compact.first() {
+                first.set_depth(gpu, view, values);
+            } else {
+                #[cfg(feature = "models")]
+                if let Some(pieces) = &self.world.pieces {
+                    pieces.set_depth(gpu, view, values);
+                }
+            }
             let lines = self.shadow_lines();
             if !self.world.compact.is_empty() {
                 let mut pass = graph.compute("assembly visibility");

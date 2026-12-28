@@ -1,0 +1,16 @@
+about = "Follow a striped balloon across a square kilometre of meadow. Walk into a cottage, a windmill and an observatory and ring the three bells. Land and rooms stream around two moving anchors."
+tags = ["start", "3d", "first-person", "walk", "map", "streaming", "open-world", "interior", "countryside", "terrain", "exploration"]
+world = "space"
+needs = ["move/first-person", "level/wayside"]
+made = "art/balloon.py builds the balloon and art/chime.py synthesizes the sound of the bells."
+use = """
+agentengine new fields --start countryside
+
+In fields, run agentengine critic --route bells --check.
+Walk with WASD, turn with the mouse or IJKL, run with Shift and ring a bell with E.
+Escape opens the menu. Return to the lane to keep your bells. R replays a completed walk.
+The map is in assets/maps/valley.toml. Move a house and its room together in assets/values.toml.
+"""
+
+[picture]
+script = "step 40"

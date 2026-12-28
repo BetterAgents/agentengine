@@ -1,0 +1,25 @@
+# Same transform as the shell. Put all furniture under the room marker.
+spawned = true
+
+[parts.room]
+at = [0, 1.56, 0]
+room = { size = [6, 3.12, 6], level = 0.6, edge = 0.5 }
+
+[parts.room.parts.table]
+at = [0, -1.02, 0.47]
+collider.shape.box.size = [1.59, 0.875, 1.08]
+surface = "wood"
+
+[parts.room.parts.bench]
+at = [[-2.29, -1.02, 0.56], [2.29, -1.02, 0.56]]
+collider.shape.box.size = [0.88, 0.875, 3.77]
+surface = "wood"
+
+[parts.room.parts.shelf]
+at = [0, -0.27, 2.37]
+collider.shape.box.size = [3.2, 2.39, 0.72]
+surface = "wood"
+
+[parts.room.parts.lamp]
+at = [-0.55, 0.93, -0.74]
+light = { color = "#ffd48b", energy = 3.8, range = 5.22 }

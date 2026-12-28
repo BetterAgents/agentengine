@@ -60,6 +60,7 @@ pub(crate) struct ModelRule {
     lods: Option<bool>,
     halves: Option<bool>,
     pieces: Option<bool>,
+    blockers: Option<bool>,
     compress: Option<bool>,
 }
 
@@ -117,6 +118,8 @@ pub(crate) struct ModelSettings {
     pub halves: bool,
     /// Declares a static, solid model and asks for independently loadable pages.
     pub pieces: bool,
+    /// Find interior boxes in stationary, rigid, opaque models.
+    pub blockers: bool,
     /// Keep the images inside it in blocks, if they are large and their sides allow it.
     pub compress: bool,
 }
@@ -165,6 +168,7 @@ impl RecipeFile {
             settings.lods = rule.lods.or(settings.lods);
             settings.halves = rule.halves.unwrap_or(settings.halves);
             settings.pieces = rule.pieces.unwrap_or(settings.pieces);
+            settings.blockers = rule.blockers.unwrap_or(settings.blockers);
             settings.compress = rule.compress.unwrap_or(settings.compress);
         }
     }

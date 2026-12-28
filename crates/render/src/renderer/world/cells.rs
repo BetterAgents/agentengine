@@ -65,6 +65,8 @@ pub(in crate::renderer) struct Frame {
     pub waiting: HashSet<Arc<str>>,
     /// Resources stay available when another level represents this cell.
     pub hidden: HashSet<Arc<str>>,
+    /// A dissolving wall has holes, even when only one pixel in sixteen is missing.
+    pub fading: HashSet<Arc<str>>,
     /// Only nodes in the overlap have a dither mask.
     pub coverage: HashMap<NodeId, u16>,
     pub layers: u32,
@@ -544,6 +546,9 @@ impl Cells {
             for name in used {
                 if !frame.hidden.contains(&name) && !frame.waiting.contains(&name) {
                     let pixels = coverage.get(&name).map_or(16, |m| m.count_ones());
+                    if pixels != 16 {
+                        frame.fading.insert(name.clone());
+                    }
                     selected.insert(name, pixels);
                 }
             }

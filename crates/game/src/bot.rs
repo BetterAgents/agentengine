@@ -38,6 +38,7 @@ pub(crate) struct Said {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Plan {
     pub go: Option<Vec3>,
+    pub visit_cells: bool,
     pub aim: Option<Vec3>,
     pub press: Vec<String>,
     pub push: Vec<(String, f64)>,
@@ -148,6 +149,13 @@ impl Bot {
     /// nearest. Around walls it needs [`follow`](Self::follow).
     pub fn go(&mut self, to: impl Into<Spot>) {
         self.plan.go = Some(place(to.into()));
+    }
+    /// Walk to a random connected square of the game's map and return to the
+    /// starting point, then choose again. Call on each decision after [`player`](Self::player).
+    /// The bot uses ordinary controls and aims for cell centres. For a path
+    /// around walls within a cell, give it [`follow`](Self::follow) instead.
+    pub fn visit_cells(&mut self) {
+        self.plan.visit_cells = true;
     }
     /// Go along a way that the navigation has found. In a game `mesh` is `self.navigation.mesh`:
     ///

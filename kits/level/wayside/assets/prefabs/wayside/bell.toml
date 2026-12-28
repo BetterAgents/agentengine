@@ -1,0 +1,14 @@
+# On a table. Position the root at the surface and swing the bell around its own Z.
+spawned = true
+mesh.model.file = "models/wayside/stand.glb"
+collider = { shape.box.size = [1.25, 1.08, 0.44], offset = [0, 0.54, 0] }
+surface = "wood"
+
+[parts.bell]
+at = [0, 1, 0]
+mesh.model.file = "models/wayside/bell.glb"
+material = { metallic = 0.34, roughness = 0.31 }
+
+[parts.spark]
+at = [0, 0.78, -0.53]
+light = { color = "#ffb553", energy = 0.8, range = 1.95 }

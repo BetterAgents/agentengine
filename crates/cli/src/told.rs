@@ -33,8 +33,9 @@ struct Found<'a> {
 
 /// What `describe` knows by itself, and where that is written: in a file of its own, or as a constant with the type that
 /// such a file is, and its module where others have the same name.
-const PAGES: [(&str, &str); 4] = [
+const PAGES: [(&str, &str); 5] = [
     ("code", "docs/Interface.md"),
+    ("map", "crates/game/src/describe/map.md"),
     ("playtest", "docs/Playtest.md"),
     ("dials", "docs/Tuning.md"),
     ("surfaces", "crates/game/Surfaces.md"),

@@ -5,6 +5,9 @@ use super::super::{
 use super::*;
 use agentengine_gpu::{Graph, Pipeline, Pipelines, initialized};
 
+pub(super) mod depth;
+pub(super) use depth::Depth;
+
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +29,7 @@ struct Block {
 }
 #[derive(Default)]
 pub(super) struct Builder {
+    depth: Depth,
     groups: Vec<Arc<Vec<u32>>>,
     blocks: u32,
     masks: u32,
@@ -34,6 +38,10 @@ pub(super) struct Builder {
     commands: [Vec<[u32; 5]>; 4],
 }
 impl Builder {
+    pub(super) fn new(depth: &mut Depth) -> Self {
+        Self { depth: depth.share(), ..Default::default() }
+    }
+
     pub(super) fn add(
         &mut self,
         part: &Part,
@@ -172,8 +180,20 @@ impl Builder {
             });
             passes.push((p.clone(), group, n));
         }
+        let depth = self.depth.finish(gpu, &passes[0].0);
         gpu.check()?;
-        Ok(Compact { id, groups: self.groups, indices, masks, passes, commands, indirect, views, issued: Vec::new() })
+        Ok(Compact {
+            id,
+            groups: self.groups,
+            indices,
+            masks,
+            passes,
+            commands,
+            indirect,
+            views,
+            depth,
+            issued: Vec::new(),
+        })
     }
 }
 /// The lamps whose maps are drawn for this picture.
@@ -194,8 +214,14 @@ pub(crate) struct Compact {
     pub issued: Vec<Range<u32>>,
     pub indirect: Buffer,
     views: Buffer,
+    depth: depth::Reader,
 }
 impl Compact {
+    /// Set once for all lists of this view, before their first prepare.
+    pub(in crate::renderer) fn set_depth(&self, gpu: &Gpu, view: &View, values: Option<&[f32]>) {
+        self.depth.set(gpu, &self.passes[0].0, view, values);
+    }
+
     pub fn prepare(
         &self,
         gpu: &Gpu,
@@ -249,9 +275,12 @@ impl Compact {
             // The camera, and the one or two maps of the sun.
             1 + casters.iter().filter(|planes| !planes.is_empty()).count() as u32
         };
-        for (p, g, n) in &self.passes {
+        for (stage, (p, g, n)) in self.passes.iter().enumerate() {
             pass.set_pipeline(p);
             pass.set_bind_group(0, g, &[]);
+            if stage == 0 {
+                pass.set_bind_group(1, self.depth.group(), &[]);
+            }
             dispatch(pass, *n, views);
         }
     }
@@ -275,16 +304,18 @@ impl Motion {
         let d = &gpu.device;
         if cache.is_none() {
             let mut pipelines = Pipelines::default();
+            let depth = depth::layout(d);
             for ((name, _), group) in COMPACT.into_iter().zip(&layouts.compact) {
+                let groups = [Some(group), Some(&depth)];
                 let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
                     label: Some(name),
-                    bind_group_layouts: &[Some(group)],
+                    bind_group_layouts: if name == "classify" { &groups } else { &groups[..1] },
                     immediate_size: 0,
                 });
                 pipelines.declare_embedded(
                     name,
                     "compact.wgsl",
-                    include_str!("compact.wgsl"),
+                    concat!(include_str!("compact/depth.wgsl"), include_str!("compact.wgsl")),
                     move |d, module, cache| {
                         Pipeline::Compute(d.create_compute_pipeline(&ComputePipelineDescriptor {
                             label: Some(name),

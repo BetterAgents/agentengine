@@ -97,6 +97,15 @@ pub trait Multiplayer: Game {
     /// Once per guest update after corrections, including the initial baseline. Select a local
     /// camera or update cosmetics here. Leave the registered fields to the host and motor.
     fn present(&mut self, _peer: PeerId) {}
+    /// The player whose surroundings to load on this guest. The host keeps
+    /// every anchor. By default each player has an Anchor with their Owner.
+    /// Override for an absolute view with privately named local markers.
+    fn map_anchor(&self, peer: PeerId) -> Option<agentengine_world::Entity> {
+        let world = &self.map()?.world;
+        world
+            .all::<agentengine_scene::Anchor>()
+            .find_map(|(id, _)| (world.get::<Owner>(id) == Some(&Owner(peer))).then_some(id))
+    }
     fn view_for(&self, peer: PeerId) -> Self::View;
     /// Apply an absolute sample. A later sample must work even when an earlier one was lost.
     fn apply(&mut self, peer: PeerId, view: Self::View) -> Result;

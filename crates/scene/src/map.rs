@@ -27,6 +27,18 @@ pub struct Anchor;
 #[derive(Clone, Copy, Debug, Default, Component, Reflect)]
 pub struct Stays(pub bool);
 
+/// What would cause a request at the current positions. An earlier
+/// booking still runs to completion even after the anchors move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interest {
+    Always,
+    Held,
+    Near(Entity),
+    /// A live cell stays in the band just beyond the arrival radius.
+    Margin(Entity),
+    Away,
+}
+
 /// The address of a scene on a map. Grid coordinates are the lower X and Z corner in units of `cell`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Reflect)]
 pub enum Cell {
@@ -141,6 +153,14 @@ impl Job {
     }
 }
 
+/// Copies may ask for the same job on different ticks. Keep the start of
+/// this request with its map, outside the save and the state hash.
+#[derive(Clone)]
+struct Request {
+    requested: Tick,
+    job: Arc<Job>,
+}
+
 /// A live world together with the decisions and differences that bring its cells back.
 /// Use one field of this type in a reflected state. Supply both [`Types`] and [`Scenes`] to the save reader.
 #[derive(Clone)]
@@ -153,7 +173,7 @@ pub struct Map {
     linked: BTreeSet<Entity>,
     /// Only changed entities of cells that are away.
     away: BTreeMap<Entity, Arc<Patch>>,
-    jobs: BTreeMap<Cell, Arc<Job>>,
+    jobs: BTreeMap<Cell, Request>,
     worker: Option<Worker>,
     prepared: BTreeMap<Cell, Product>,
     /// Derived from the final batches. A step need only inspect the schedule for its own tick.
@@ -243,11 +263,60 @@ impl Map {
     pub fn cell_size(&self) -> f64 {
         self.index.settings.cell
     }
+    /// Arrival and departure distances in metres.
+    pub fn radii(&self) -> [f64; 2] {
+        let near = self.index.settings.near;
+        [near, near + 64.]
+    }
+    /// Ticks allowed for preparation before the first batch is due.
+    pub fn ahead(&self) -> u32 {
+        self.index.settings.ahead
+    }
+    /// Current demand, including one anchor that explains it when applicable.
+    pub fn interest(&self, cell: &Cell) -> Result<Interest> {
+        self.known(cell)?;
+        if matches!(cell, Cell::Always(_)) {
+            return Ok(Interest::Always);
+        }
+        if self.holds(cell) != 0 {
+            return Ok(Interest::Held);
+        }
+        let [near, far] = self.radii();
+        let mut why = Interest::Away;
+        for (id, _) in self.world.all::<Anchor>() {
+            let at = [self.world.global(id).origin];
+            if self.nearby(cell, &at, near) {
+                return Ok(Interest::Near(id));
+            }
+            if self.is_live(cell) && why == Interest::Away && self.nearby(cell, &at, far) {
+                why = Interest::Margin(id);
+            }
+        }
+        Ok(why)
+    }
+    /// Entities assigned to a cell, including reserved handles and moved roots.
+    pub fn assigned(&self, cell: &Cell) -> Result<Vec<Entity>> {
+        self.known(cell)?;
+        Ok(self.members(cell))
+    }
     pub fn scene(&self, cell: &Cell) -> Option<&str> {
         Some(crate::file::short(&self.index.sources.get(cell)?.template.file))
     }
     pub fn cell_hash(&self, cell: &Cell) -> Option<u64> {
         self.index.sources.get(cell).map(|source| source.hash)
+    }
+    /// Entry markers for a place, in file order. A marker may be reserved
+    /// while its own scene is away. Check that it is present before using it.
+    pub fn entrances(&self, cell: &Cell) -> impl Iterator<Item = Entity> + '_ {
+        self.named_entrances(cell).map(|(_, id)| id)
+    }
+    /// The file name of an entrance stays available even when its handle is reserved.
+    pub fn named_entrances(&self, cell: &Cell) -> impl Iterator<Item = (&str, Entity)> + '_ {
+        let place = match cell {
+            Cell::Place(name) => self.index.settings.places.get(name),
+            _ => None,
+        };
+        place.into_iter().flat_map(|p| &p.doors).map(|name| (name.as_str(), self.index.names[name]))
     }
     /// The cell that currently owns an entity, including a reserved handle in a cell that is away.
     pub fn owner(&self, id: Entity) -> Option<&Cell> {
@@ -278,9 +347,9 @@ impl Map {
         home.chain(guests).copied().collect()
     }
 
-    fn launch(&mut self, cell: Cell, ids: Vec<Entity>) {
+    fn launch(&mut self, cell: Cell, ids: Vec<Entity>, requested: Tick) {
         let job = Job::start(&self.index, &cell, ids, &self.worker);
-        self.jobs.insert(cell, job);
+        self.jobs.insert(cell, Request { requested, job });
     }
 
     fn restart_jobs(&mut self) {
@@ -296,7 +365,18 @@ impl Map {
         }
         self.jobs.clear();
         for (cell, ids) in jobs {
-            self.launch(cell, ids);
+            self.launch(cell, ids, self.tick());
+        }
+    }
+
+    /// Current position of an entrance, or its file position while its cell is away.
+    /// A destroyed entrance no longer attracts an anchor.
+    pub fn door_position(&self, id: Entity) -> Option<Vec3> {
+        let original = self.index.doors.get(&id)?;
+        if self.world.contains(id) {
+            Some(self.world.global(id).origin)
+        } else {
+            self.world.is_reserved(id).then_some(*original)
         }
     }
 
@@ -314,13 +394,7 @@ impl Map {
             }
             Cell::Place(name) => self.index.settings.places[name].doors.iter().any(|name| {
                 let id = self.index.names[name];
-                let at = if self.world.contains(id) {
-                    self.world.global(id).origin
-                } else if self.world.is_reserved(id) {
-                    self.index.doors[&id]
-                } else {
-                    return false;
-                };
+                let Some(at) = self.door_position(id) else { return false };
                 anchors.iter().any(|p| near(f64::from(p.x) - f64::from(at.x), f64::from(p.z) - f64::from(at.z)))
             }),
         }
@@ -395,8 +469,41 @@ impl Map {
     pub fn step_observed(
         &mut self,
         tick: Tick,
-        mut visit: impl FnMut(&Batch),
+        visit: impl FnMut(&Batch),
         mut waiting: impl FnMut(&Cell, bool),
+    ) -> Result<Vec<Event>> {
+        self.step_diagnosed(tick, visit, |cell, begin, _| waiting(cell, begin))
+    }
+
+    /// Like [Self::step_observed], also reporting how many ticks the job had
+    /// from its last request to collection. A batch may start later than
+    /// `ahead` allows, or a reload may have restarted the job more recently.
+    pub fn step_diagnosed(
+        &mut self,
+        tick: Tick,
+        visit: impl FnMut(&Batch),
+        waiting: impl FnMut(&Cell, bool, u64),
+    ) -> Result<Vec<Event>> {
+        self.advance(tick, None, visit, waiting)
+    }
+
+    /// Advance a local presentation copy around one player. Other players may still
+    /// carry anchors for drawing, but only this one requests cells. Explicit holds
+    /// still apply. An authoritative simulation uses [`step`](Self::step) instead.
+    pub fn step_for(&mut self, tick: Tick, anchor: Entity, visit: impl FnMut(&Batch)) -> Result<Vec<Event>> {
+        if self.world.get::<Anchor>(anchor).is_none() {
+            return Err(Fault::new(format!("{} has no map anchor", self.world.label(anchor)))
+                .fix("use a present player with the Anchor component"));
+        }
+        self.advance(tick, Some(anchor), visit, |_, _, _| {})
+    }
+
+    fn advance(
+        &mut self,
+        tick: Tick,
+        local: Option<Entity>,
+        mut visit: impl FnMut(&Batch),
+        mut waiting: impl FnMut(&Cell, bool, u64),
     ) -> Result<Vec<Event>> {
         if self.state.tick.is_some_and(|last| tick <= last)
             || self.state.future.first_key_value().is_some_and(|(at, _)| *at < tick.0)
@@ -405,13 +512,16 @@ impl Map {
                 .fix("step the map once per tick, in order"));
         }
         let kept = self.ownership();
-        let anchors: Vec<_> = self.world.all::<Anchor>().map(|(id, _)| self.world.global(id).origin).collect();
+        let anchors: Vec<_> = match local {
+            Some(id) => vec![self.world.global(id).origin],
+            None => self.world.all::<Anchor>().map(|(id, _)| self.world.global(id).origin).collect(),
+        };
         let decisions: Vec<_> = self
             .cells()
             .filter(|cell| !self.deadlines.contains_key(cell))
             .filter_map(|cell| {
                 let live = self.is_live(cell);
-                let distance = self.index.settings.near + if live { 64. } else { 0. };
+                let distance = self.radii()[usize::from(live)];
                 let wanted = self.holds(cell) > 0 || self.nearby(cell, &anchors, distance);
                 (live != wanted).then(|| (cell.clone(), wanted))
             })
@@ -421,13 +531,14 @@ impl Map {
         }
         // Resolve all results due now before touching the world.
         for batch in self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving) {
-            let job = &self.jobs[&batch.cell];
+            let Request { job, requested } = &self.jobs[&batch.cell];
             if let Some(result) = job.result.get() {
                 result.as_ref().map_err(Clone::clone)?;
             } else {
-                waiting(&batch.cell, true);
+                let lead = tick.0.saturating_sub(requested.0);
+                waiting(&batch.cell, true, lead);
                 let result = job.collect();
-                waiting(&batch.cell, false);
+                waiting(&batch.cell, false, lead);
                 result?;
             }
         }
@@ -445,7 +556,7 @@ impl Map {
                 }
             }
             if batch.arriving {
-                let job = self.jobs[cell].clone();
+                let job = self.jobs[cell].job.clone();
                 let (ready, extra) = job.collect()?;
                 if let Some(data) = extra {
                     self.prepared.insert(cell.clone(), data.clone());
@@ -545,32 +656,32 @@ mod tests {
         let mut types = Types::new();
         crate::types(&mut types);
         let scenes = Scenes::from_texts([
-            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 1\ncells = \"row/*\""),
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 4\ncells = \"row/*\""),
             ("scenes/row/0_0.toml", "[entities.box]\nat = [2, 0, 2]"),
         ]);
         let cell = Cell::Grid(0, 0);
         let mut ready = scenes.map(&types, "test")?;
         let due = ready.hold(cell.clone())?;
+        ready.step(Tick(2))?;
         let mut late = ready.clone();
-        let job = &ready.jobs[&cell];
+        let job = &ready.jobs[&cell].job;
         job.collect()?;
-        // Deterministic even on an idle pool. Nobody has started the second job.
-        late.jobs.insert(
-            cell.clone(),
-            Arc::new(Job {
-                index: job.index.clone(),
-                ids: job.ids.clone(),
-                work: None,
-                started: AtomicBool::new(false),
-                result: OnceLock::new(),
-            }),
-        );
+        // Restart halfway through the lead time, as after reading a save.
+        // Give this copy an unclaimed job even on an idle pool.
+        late.restart_jobs();
+        late.jobs.get_mut(&cell).unwrap().job = Arc::new(Job {
+            index: job.index.clone(),
+            ids: job.ids.clone(),
+            work: None,
+            started: AtomicBool::new(false),
+            result: OnceLock::new(),
+        });
         let mut waits = Vec::new();
-        let mut observe = |at: &Cell, begin| waits.push((at.clone(), begin));
-        let a = ready.step_observed(due, |_| {}, &mut observe)?;
-        let b = late.step_observed(due, |_| {}, &mut observe)?;
+        let mut observe = |at: &Cell, begin, lead| waits.push((at.clone(), begin, lead));
+        let a = ready.step_diagnosed(due, |_| {}, &mut observe)?;
+        let b = late.step_diagnosed(due, |_| {}, &mut observe)?;
         assert_eq!(a, b);
-        assert_eq!(waits, [(cell.clone(), true), (cell, false)]);
+        assert_eq!(waits, [(cell.clone(), true, 2), (cell, false, 2)]);
         assert_eq!(agentengine_reflect::state_hash(&ready), agentengine_reflect::state_hash(&late));
         Ok(())
     }

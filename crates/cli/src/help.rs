@@ -364,6 +364,8 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   player from above without their ceilings (`plan:door` around another), or in a flat game a part of it,
   --view '{\"center\": [40, 8], \"height\": 20}', which shows a level well with `--size 1600x400`. An overlay
   draws on top what is else invisible, such as `physics` or `names`.
+  `--view map` shows the grid from above with anchors, doors and cell states. Use `--overlay cells3`
+  for the same marks over another view. See `describe map`.
   A part of the picture is drawn anew as large as it is useful, or N times, and not blown up: `--around hero` is
   an entity with all that hangs on it, `--crop 400,200,320,180` a rectangle in the pixels of the whole picture, as
   `inspect` gives them in `rect`. Such a part has hardly any `occlusion`: judge that with `--size 2560x1440`.
@@ -578,7 +580,7 @@ ui [WIDGET] | act WIDGET ACTION [VALUE]
   as Step, Frame, World or Physics. `describe Step sound` tells every word about one part, `--all` about each. A
   word that is no type, such as `jump`, finds the parts with that name. While no game runs, as during the first
   build, it answers from the source of the engine, the pieces and the game. Also pages: `describe code` (rarer
-  calls, as a program), `scenes`, `surfaces`, `assets`, `sheets`, `effects`, `keys`, `dials` and `playtest`."),
+  calls, as a program), `scenes`, `map`, `surfaces`, `assets`, `sheets`, `effects`, `keys`, `dials` and `playtest`."),
     ("save", "\
 save [NAME] | load [NAME]
   The whole state in .x/saves/NAME.state (`quick` without a name), or in a file when NAME is a path."),
@@ -654,6 +656,8 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
     ("call", "\
 call VERB [name=value ..] | call VERB {name: value}
   Any verb of the socket or of the game itself, with its arguments.
+call map [all=true | cell=0_-1]
+  Inspect live, scheduled and retained cells, their anchors, waits and cost. See `describe map`.
 call effect file=last.replay
   Write up to the last 5 s as a recording, with a hash at every tick. Stop any recording and name an unused file.
 call pace count=60 size=[1280,720] detail=true

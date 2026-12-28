@@ -87,6 +87,9 @@ pub struct Material {
 pub struct Model {
     pub nodes: Vec<Node>,
     pub meshes: Vec<Mesh>,
+    /// Boxes wholly inside the solid mesh at every level, keyed by mesh number.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub blockers: std::collections::BTreeMap<u32, Aabb>,
     pub materials: Vec<Material>,
     pub vertices: u32,
     pub indices: u32,
@@ -292,6 +295,14 @@ impl Model {
         let bad = |what: String| Err(Fault::new(what).fix("export the model again"));
         if self.ranges()[7].end != self.data.len() {
             return bad(format!("{} bytes of vertices instead of {}", self.data.len(), self.ranges()[7].end));
+        }
+        for (&id, &bounds) in &self.blockers {
+            if !bounds.is_finite()
+                || !(0..3).all(|i| bounds.size[i] > 0.)
+                || self.meshes.get(id as usize).is_none_or(|mesh| !mesh.bounds.encloses(bounds))
+            {
+                return bad(format!("bad interior box for mesh {id}"));
+            }
         }
         for (i, node) in self.nodes.iter().enumerate() {
             if node.parent.is_some_and(|p| p as usize >= i)

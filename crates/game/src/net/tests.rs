@@ -1,6 +1,9 @@
+#[cfg(feature = "p2p")]
+use super::Room;
 use super::*;
 #[cfg(feature = "p2p")]
 pub(super) mod live;
+mod maps;
 mod prediction;
 mod replication;
 use crate::prelude::*;

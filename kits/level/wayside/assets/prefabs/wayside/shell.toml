@@ -1,0 +1,66 @@
+# All three roofs fit these walls. The front faces -Z. Floorboards reach y = 0.10.
+spawned = true
+mesh.model.file = "models/wayside/frame.glb"
+values.plaster = "#f4dcac"
+
+[parts.floor]
+at = [0, -0.03, 0]
+collider.shape.box.size = [6, 0.26, 6]
+surface = "wood"
+
+[parts.step]
+at = [0, 0.04, -3.23]
+collider.shape.box.size = [2.13, 0.12, 0.57]
+surface = "stone"
+
+[parts.ceiling]
+at = [0, 3.11, 0]
+mesh.box.size = [6, 0.16, 6]
+material.color = "#c68c54"
+solid = {}
+
+[parts.back]
+at = [0, 1.54, 2.9]
+mesh.box.size = [6, 3.08, 0.2]
+material.color = "$plaster"
+solid = {}
+
+[parts.front]
+at = [[-2, 1.54, -2.9], [2, 1.54, -2.9]]
+mesh.box.size = [2, 3.08, 0.2]
+material.color = "$plaster"
+solid = {}
+
+[parts.lintel]
+at = [0, 2.77, -2.9]
+mesh.box.size = [2, 0.62, 0.2]
+material.color = "$plaster"
+solid = {}
+
+[parts.door]
+at = [0, 0, -2.92]
+opening.size = [2.06, 2.52]
+
+# Side walls. The bars of each open window stop a player too.
+[parts.pier]
+at = [[-2.9, 1.54, -1.97], [2.9, 1.54, -1.97], [-2.9, 1.54, 1.97], [2.9, 1.54, 1.97]]
+mesh.box.size = [0.2, 3.08, 1.66]
+material.color = "$plaster"
+solid = {}
+
+[parts.apron]
+at = [[-2.9, 0.5, 0], [2.9, 0.5, 0]]
+mesh.box.size = [0.2, 1, 2.28]
+material.color = "$plaster"
+collider = { shape.box.size = [0.2, 2.5, 2.28], offset = [0, 0.75, 0] }
+
+[parts.header]
+at = [[-2.9, 2.77, 0], [2.9, 2.77, 0]]
+mesh.box.size = [0.2, 0.62, 2.28]
+material.color = "$plaster"
+solid = {}
+
+[parts.window]
+at = [[-2.9, 0.95, 0], [2.9, 0.95, 0]]
+transform.rotation = [0, 90, 0]
+opening.size = [2.34, 1.58]

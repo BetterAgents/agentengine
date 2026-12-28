@@ -1,0 +1,53 @@
+[entities.eye]
+at = [3.4, 2.9, -18.5]
+transform.rotation = [4, 170, 0]
+camera.fov = 51
+
+[entities.day]
+sky = { mood = "day", sun = [31, 28], sun_color = "#ffe0a4", sun_energy = 1.45, ambient = 1.15, fog = 145, shadow_distance = 55, smoothing = "best", backdrop = true, occlusion = 1.2, tint_dark = "#c1cafa", vignette = 0.21 }
+wind = { toward = 122, strength = 0.42, gusts = 0.55 }
+
+[entities.hill]
+terrain = { size = [130, 130], height = 9, width = 30, cell = 0.5, seed = 141, stamps = [
+  { flatten = { size = [38, 39], height = 0, soft = 15 } },
+  { path = { points = [[5, -16], [0, -8], [0, -2.6]], width = 2.1, soft = 0.73 } }
+] }
+terrain_look = { ground.color = "#90b551", path.color = "#d4ac77" }
+grass = { height = 0.24, flowers = 1.25, density = 56, tips = "#b6ce5b", dry = 0.14, distance = 42 }
+parts.trees.scatter = { plant = "tree", density = 2, spacing = 4, size = [0.85, 1.8], seed = 21, faceted = true }
+parts.hedges.scatter = { plant = "bush", density = 5, spacing = 1.5, size = [0.6, 1.43], seed = 11, faceted = true }
+
+[entities.open]
+at = [1, 0, 0]
+clearing = { size = [37, 42], of = ["hill.trees"] }
+
+[entities.beds]
+at = [[0, 0, 0], [11.5, 0, 10], [-15.25, 0, 7]]
+clearing.size = [8.3, 8.3]
+
+[entities.cottage]
+prefab = "wayside/cottage"
+at = [0, 0, 0]
+[entities.kitchen]
+prefab = "wayside/kitchen"
+at = [0, 0, 0]
+parts.room.parts.stand = { prefab = "wayside/bell", at = [0, -0.59, 0.47] }
+
+[entities.mill]
+prefab = "wayside/mill"
+at = [11.5, 0, 10]
+[entities.flour]
+prefab = "wayside/granary"
+at = [11.5, 0, 10]
+
+[entities.observatory]
+prefab = "wayside/observatory"
+at = [-15.25, 0, 7]
+[entities.study]
+prefab = "wayside/study"
+at = [-15.25, 0, 7]
+
+[entities.rail]
+prefab = "wayside/rail"
+clearing = { size = [3.6, 3.25], soft = 0.12, of = ["hill.hedges"] }
+at = [[-6.5, 0, -6.2], [-3.5, 0, -6.2], [3.5, 0, -6.2], [6.5, 0, -6.2]]

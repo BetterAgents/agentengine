@@ -19,6 +19,7 @@ use crate::sound::Ear;
 use crate::stage::{Item, Stage, around, has_scene};
 use crate::veil::Line;
 use crate::view::{self, Eye, Sight};
+mod cells;
 #[cfg(not(feature = "packaged"))]
 mod findings;
 #[cfg(not(feature = "packaged"))]
@@ -114,7 +115,8 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 9] = ["names", "bounds", "axes", "physics", "nav", "bones", "lights", "probes", "grid"];
+pub const OVERLAYS: [&str; 10] =
+    ["names", "bounds", "axes", "physics", "nav", "bones", "lights", "probes", "grid", "cells3"];
 /// What a person sees with F3, one after the other.
 pub const STAGES: [&[&str]; 2] = [&["names", "bounds"], &["physics", "nav", "bones", "lights"]];
 
@@ -321,16 +323,25 @@ impl Composer {
     ) -> Result<Composed> {
         let size = shot.part.map_or(shot.size, |part| part.whole(shot.size));
         let enlarge = |look: View2| shot.part.map_or(look, |part| look.enlarge(part.zoom, size));
-        let world = session.world();
-        let scene = world.filter(|world| has_scene(world));
+        let (game, wanted) = (&session.state.game, session.preferences());
+        let map = game.map();
+        let show_cells = shot.sight == Sight::Map || shot.overlays.iter().any(|name| name == "cells3");
+        let need_map = || {
+            map.ok_or_else(|| {
+                Fault::new("the `map` view and the `cells3` overlay need a map, but this game has none")
+                    .fix("return the map from Game::map, or use `--view game` without `--overlay cells3`")
+            })
+        };
+        // There may be no camera or meshes at all until the first arrival.
+        let world = if show_cells { Some(&need_map()?.world) } else { session.world() };
+        let scene = world.filter(|world| show_cells || has_scene(world));
         let scale = frame::scale(size, session.settings.canvas.into());
         let extent = Vec2::new((f64::from(size[0]) / scale) as f32, (f64::from(size[1]) / scale) as f32);
         let aspect = f64::from(size[0]) / f64::from(size[1].max(1));
         if let Some(world) = world {
             self.library.prepare(world);
         }
-        let (game, wanted) = (&session.state.game, session.preferences());
-        if let Some(map) = game.map() {
+        if let Some(map) = map {
             let version = self.library.version();
             if self.map.as_ref().is_none_or(|known| {
                 known.files != map.files_hash() || known.name != map.name() || known.version != version
@@ -428,14 +439,14 @@ impl Composer {
         // the very same settings as the sky that appears in the picture.
         if let Some(world) = scene {
             self.stage.sync_map(
-                (world, &sky, game.map()),
+                (world, &sky, map, [session.settings.cull_rooms, session.settings.map_occlusion]),
                 &session.places,
                 shot.weight,
                 &shown,
                 &self.library,
                 shot.exact,
             );
-            if let Some(map) = game.map() {
+            if let Some(map) = map {
                 crate::distant::Distant::sync(
                     &mut self.stage,
                     session.base(),
@@ -524,6 +535,8 @@ impl Composer {
                     faults.extend(rig::front(world).and_then(|(_, lens)| focus::idle(lens, sky.autofocus)));
                 }
                 Some(match sight {
+                    Sight::Map => cells::above(need_map()?, aspect),
+                    Sight::Game if show_cells && eye.is_none() && bounds.is_none() => cells::above(need_map()?, aspect),
                     Sight::Game => eye.unwrap_or_else(|| view::fit(whole, view::SIDES[0].1, aspect)),
                     Sight::Side(direction) => view::fit(whole, *direction, aspect),
                     Sight::All => view::fit(whole, view::SIDES[0].1, aspect),
@@ -592,6 +605,22 @@ impl Composer {
         let part = shot.part.unwrap_or(Part { corner: [0; 2], size, zoom: 1. });
         let [corner, seen] = [part.corner, part.size].map(|v| Vec2::new(v[0] as f32, v[1] as f32));
         let unit = (seen.y() / 720.).clamp(0.6, 3.) as f32;
+        let fonts = self.fonts()?;
+        if show_cells {
+            let eye = eye.ok_or_else(|| {
+                Fault::new("the `cells3` overlay needs a view in space").fix("use `--view map` to see all the cells")
+            })?;
+            cells::draw(
+                need_map()?,
+                &eye,
+                &mut canvas,
+                fonts,
+                pixels,
+                Rect2::new(corner, seen),
+                unit,
+                shot.sight == Sight::Map,
+            );
+        }
         let project = |at: Vec3| match (&eye, flat) {
             (Some(eye), _) => eye.project(at, pixels),
             _ if look.is_some() => look.map(|look| look.to_screen(Vec2::new(at.x, at.y))),
@@ -607,7 +636,6 @@ impl Composer {
                 canvas.draw_line(from, to, *color, 1.6 * unit, true);
             }
         }
-        let fonts = self.fonts()?;
         for (at, text, color) in &marks.labels {
             if let Some(at) = project(*at) {
                 caption(&mut canvas, fonts, text, at, 13. * unit, *color, Align::Center);
@@ -622,7 +650,7 @@ impl Composer {
             notice(&mut canvas, &shot.notice, pixels, unit);
         }
         // The fog is made for the player, who is not as far away as somebody who sees all.
-        let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Plan(_) | Sight::Orbit { .. });
+        let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
         if far {
             (sky.fog, sky.air) = (None, None);
         }
@@ -667,7 +695,7 @@ impl Composer {
             if self.stage.alone != figures {
                 self.stage.alone.clone_from(&figures);
                 self.stage.sync_map(
-                    (world, &sky, game.map()),
+                    (world, &sky, map, [session.settings.cull_rooms, session.settings.map_occlusion]),
                     &session.places,
                     shot.weight,
                     &shown,

@@ -147,6 +147,7 @@ pub use saves::Saved;
 pub use session::Moment;
 pub use session::State;
 pub use sound::{Change, Echo, Hearing, LOOPS, Music, Room, SOUNDS, SoundSource, Sounds, Surface};
+pub use stage::Opening;
 pub use surface::Sway;
 pub use trail::Trail;
 pub use tuning::Tuning;
@@ -200,9 +201,9 @@ pub mod prelude {
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
         Bindings, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light, Look, Map,
-        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Pages, PieceDetail, Play, Preference,
-        Preferences, Rig, RigKind, RumbleCurve, Settings, Sky, SoundSource, Sounds, Start, Step, Trail, Tuning, View,
-        WalkArea, WalkLink,
+        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Pages, PieceDetail, Play,
+        Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, SoundSource, Sounds, Start, Step,
+        Trail, Tuning, View, WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
     pub use crate::{Multiplayer, net};

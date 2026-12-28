@@ -127,13 +127,15 @@ fn matches(old: &Value, row: &Value, checks: &mut Vec<Value>, compare_art: bool)
 
 /// A change to the art cannot also remove an objective or lower a threshold.
 /// The first manifest format already records each declared test, including its
-/// bound. Ignore only the automatic tests introduced by an earlier comparison.
+/// bound. Automatic baseline and map checks depend on what the walk encountered.
 pub(super) fn expectations(old: &Value, checks: &mut Vec<Value>) {
     fn declared(checks: &[Value]) -> Option<Vec<&str>> {
         let mut names = Vec::new();
         for check in checks {
             let name = check["what"].as_str()?;
-            if !matches!(name, "matched view" | "locked exposure" | "same state" | "same expectations") {
+            if !name.starts_with("map ")
+                && !matches!(name, "matched view" | "locked exposure" | "same state" | "same expectations")
+            {
                 names.push(name);
             }
         }

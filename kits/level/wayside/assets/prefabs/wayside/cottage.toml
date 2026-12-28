@@ -1,0 +1,4 @@
+# At ground level. For a busy kitchen add wayside/kitchen at the same place.
+extends = "wayside/shell"
+spawned = true
+parts.roof.mesh.model.file = "models/wayside/gable.glb"

@@ -134,6 +134,12 @@ fn grows(world: &World) -> bool {
 }
 
 impl Scenery {
+    pub(crate) fn opaque_ground(&self, scene: &Scene) -> impl Iterator<Item = NodeId> {
+        self.lands.iter().flat_map(|land| land.nodes.iter().copied()).filter(move |&id| {
+            scene.get(id).is_some_and(|n| n.layers == 1 && n.transform.basis == agentengine_core::Basis::IDENTITY)
+        })
+    }
+
     /// The terrain alone when grass and trees grow on the same entity.
     pub(crate) fn terrain_items(&self) -> impl Iterator<Item = usize> + '_ {
         self.lands.iter().map(|land| land.shell().owner)

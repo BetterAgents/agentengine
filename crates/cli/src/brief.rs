@@ -14,8 +14,9 @@ const MANY: usize = 24;
 /// So many types that a type names are told too, in one line each.
 const NAMED: usize = 8;
 /// Pages are written to be read, and these need no other form.
-const PAGES: [&str; 18] = [
+const PAGES: [&str; 19] = [
     "scenes",
+    "map",
     "assets",
     "keys",
     "code",

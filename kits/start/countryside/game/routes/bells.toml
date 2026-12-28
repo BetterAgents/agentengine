@@ -1,0 +1,101 @@
+seed = 7
+size = [1280, 720]
+setting = "afternoon"
+variant = "walk"
+
+[[view]]
+name = "trailhead"
+play = "step 40"
+subjects = ["balloon", "cottage.roof", "kitchen.room.stand.bell"]
+visible = ["cottage.roof"]
+expect = ["rung == 0", "map/world/kitchen there", "map/world/mill gone", "map/world/study gone"]
+
+[[view]]
+name = "kitchen"
+play = "hold w; until map/world/player/transform/position/z < -4.5 --max 260; release w; step 12"
+subjects = ["kitchen.room.work", "kitchen.room.stand.bell"]
+visible = ["kitchen.room.stand.bell"]
+expect = ["rung == 0"]
+
+[[view]]
+name = "first-note"
+play = "press e; step 6"
+frames = 3
+every = 3
+subjects = ["kitchen.room.stand.bell"]
+expect = ["rung == 1", "map/world/kitchen.room.stand.bell/material/energy > 1"]
+
+[[view]]
+name = "lane"
+play = "hold s; until map/world/player/transform/position/z > 8.75 --max 260; release s; step 12; send look yaw=-90 pitch=0; step 4"
+subjects = ["blue.sails.wheel", "balloon", "pasture-b3"]
+expect = ["map/world/mill there", "map/world/granary there"]
+
+[[view]]
+name = "windmill"
+play = "hold shift; hold w; until map/world/player/transform/position/x > 17.4 --max 550; release w; release shift; step 16; send look yaw=90 pitch=19; step 5"
+subjects = ["mill.roof", "blue.sails.wheel"]
+visible = ["blue.sails.wheel"]
+
+[[view]]
+name = "granary"
+play = "send look yaw=0 pitch=-19; step 2; hold w; until map/world/player/transform/position/z < -4.5 --max 260; release w; step 12; press e; step 9"
+eye = [18.4, 3.71, -3.35]
+target = [17.75, 3.33, -6.6]
+fov = 68
+subjects = ["granary.room.work", "granary.room.stand.bell"]
+expect = ["rung == 2", "map/world/blue/destination/rung == true"]
+
+[[view]]
+name = "look-back"
+play = "hold s; until map/world/player/transform/position/z > 8.75 --max 260; release s; step 12; send look yaw=-90 pitch=0; step 3; hold shift; hold w; until map/world/player/transform/position/x > 50 --max 480"
+eye = [51, 6.5, 16]
+target = [12, 5.5, -5]
+subjects = ["mill.roof", "blue.sails.wheel", "cottage.roof"]
+expect = ["rung == 2"]
+
+[[view]]
+name = "over-the-dome"
+play = "until map/world/balloon/transform/position/x > 88.9 --max 540"
+eye = [105, 14, 18]
+target = [89, 11.5, 24]
+subjects = ["balloon", "observatory.roof"]
+visible = ["balloon", "observatory.roof"]
+expect = ["map/world/balloon/transform/position/y > 13"]
+
+[[view]]
+name = "observatory"
+play = "until map/world/player/transform/position/x > 88.4 --max 480; release w; release shift; step 16; send look yaw=-90 pitch=6; step 6"
+subjects = ["observatory.roof", "balloon"]
+visible = ["observatory.roof"]
+expect = ["map/world/study there", "map/world/kitchen gone"]
+
+[[view]]
+name = "study"
+play = "send look yaw=0 pitch=-6; step 2; hold w; until map/world/player/transform/position/z > 22.5 --max 260; release w; step 12"
+eye = [87.71, 6.88, 21.75]
+target = [89.55, 6.34, 24.5]
+fov = 64
+subjects = ["study.room.work", "study.room.stand.bell"]
+visible = ["study.room.stand.bell"]
+
+[[view]]
+name = "harmony"
+play = "press e; step 9"
+subjects = ["study.room.work", "study.room.stand.bell"]
+expect = ["rung == 3", "map/world/cottage gone"]
+
+[[view]]
+name = "home"
+play = "send home; step 45"
+subjects = ["cottage.roof", "kitchen.room.stand.bell"]
+expect = ["rung == 3", "map/world/kitchen.room.stand.bell/material/energy > 1"]
+
+# Check the same view and live cells as look-back after bringing the cottage back.
+[[view]]
+name = "lane-again"
+play = "step 1"
+eye = [51, 6.5, 16]
+target = [12, 5.5, -5]
+subjects = ["mill.roof", "blue.sails.wheel", "cottage.roof"]
+expect = ["rung == 3", "map/world/kitchen there", "map/world/study there"]

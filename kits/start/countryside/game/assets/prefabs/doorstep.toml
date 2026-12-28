@@ -1,0 +1,5 @@
+# The house faces -Z. Its short path leads to the lane, 15 m from the centre.
+stamp.flatten = { at = [0, -4], size = [17, 25], height = 0, soft = 15 }
+clearing = { size = [8.5, 8.5], soft = 0.52 }
+parts.trail.stamp.path = { points = [[0, -2.7], [0, -8], [0, -15]], width = 2.45, soft = 0.73 }
+parts.rail = { prefab = "wayside/rail", at = [[-6.4, 0, -6.6], [-3.4, 0, -6.6], [3.4, 0, -6.6], [6.4, 0, -6.6]] }

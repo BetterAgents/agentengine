@@ -168,6 +168,7 @@ impl<G: Multiplayer> NetPlay<G> {
         self.authority.admit(id, Tick(host.tick.0 + lead + 1))?;
         let mut baseline = || -> Result {
             let snapshot = self.authority.outgoing(host, id, true)?;
+            guest.client.check_map(&guest.play.host.session, snapshot.map)?;
             for bytes in snapshot.reliable {
                 guest.client.control(&mut guest.play.host.session, &self.authority.plan, &bytes)?;
             }

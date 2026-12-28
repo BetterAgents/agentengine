@@ -97,6 +97,18 @@ in indices, with `u16` corners that address the page's vertex streams directly. 
 piece. For normal maps the cooker fills missing tangents from the uncut surface, so they agree across
 page boundaries. Pages have their own content addresses and can be dropped independently of their neighbours.
 
+## Solid blockers
+
+Use `blockers = true` in a `[[model]]` rule to find a box inside each closed, solid mesh.
+This is useful for thick walls and large rigid props. The cooker checks directed edges
+and winding across seams and levels, and leaves room for rounding. An open shell, a cavity
+that crosses the proposed box, an unsupported material or an uncertain result can leave a
+mesh without a box. The search is limited to 65,536 triangles per mesh across all levels.
+It does not run with `pieces = true`.
+
+`blocker_boxes(&model)?` returns the same mesh-local boxes keyed by mesh number.
+Use them only while the entire enclosing surface is present and opaque.
+
 ## Distant scenery
 
 `far_model(image, surfaces, max_edge)` makes one mesh for a group of stationary, opaque surfaces. It returns

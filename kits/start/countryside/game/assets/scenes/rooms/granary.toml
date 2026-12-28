@@ -1,0 +1,5 @@
+[entities.granary]
+prefab = "wayside/granary"
+at = "$mill"
+transform.rotation = [0, 180, 0]
+parts.room.parts.stand = { prefab = "wayside/bell", at = [0, -0.59, 0.47], parts.bell.movable = {} }

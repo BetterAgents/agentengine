@@ -76,8 +76,9 @@ With MCP use the `check` tool with `route`, `out`, `against` and `strict`. Use `
 
 ## Decide what must hold
 
-`--check` fails for any failed or unknown requested check, or if no check was requested. Plain capture keeps
-going after a failed view check so the failure and recovery both have evidence. A script error stops play.
+`--check` fails for any failed or unknown check, or if there are no checks. A [map](#check-streaming-on-a-map)
+adds checks automatically. Plain capture keeps going after a failed view check so the failure and recovery
+both have evidence. A script error stops play.
 Top-level `expect` and `until` steps in a completed script also count. Conditions inside branches are left out.
 The visual review always remains open.
 
@@ -170,9 +171,52 @@ before replacing the baseline.
 GPU timestamps include the whole frame and individual passes when available. The report sums repeated passes
 with the same name within a frame and counts only the frames in which they ran. The timings exclude PNG encoding
 and separate diagnostic or reference draws. The first image may include loading work. Variance is the population
-variance in squared milliseconds. Real-time pacing and memory remain unknown. For speed decisions, use
+variance in squared milliseconds. Real-time pacing and total process memory remain unknown. For speed decisions, use
 `--release`, repeat paired runs with the same warm-up and follow [Faster.md](Faster.md).
 A reflection pass accounts for only part of the cost of drawing water.
+
+## Check streaming on a map
+
+On a [map](../crates/game/Maps.md), keep the camera still while an anchor crosses a boundary.
+For example, add a view like this to the walk. Adjust the inputs and the pose so the changing square
+fills the picture. Start a few ticks before the cell arrives or leaves.
+
+```toml
+[[view]]
+name = "crossing"
+play = "hold w; step 40"
+eye = [8, 3, 12]
+target = [8, 1, 0]
+frames = 20
+every = 1
+```
+
+For a return test, capture a settled view at home, travel far enough to unload a cell, take another
+picture, then come back. Repeat the same camera and image size. Fixed `eye`, `target` and `fov` make
+the views repeatable. Allow time for the last batch at each end. Check `map.live` and `map.pending`
+in the manifest. The summary tells how many picture pairs and settled returns were measured.
+
+- `map.waits` names each late cell and the time the step blocked (`wait_ms`). `lead_ticks` counts ticks
+  from the latest request or restart to collection. `prepare_ms` measures work on land, scatter,
+  colliders and navigation, excluding queue time and reading entities. Preparation can overlap a
+  wait. Only waits count towards the 16.67 ms limit for one tick. Increase `ahead`, use a coarser
+  terrain grid or reduce objects per cell. Headless play can consume the lead faster than real time.
+- `metrics.jump` measures the mean absolute RGB change in the unmasked crop when the live cells or
+  selected levels change. A value above 12 fails. It needs consecutive ticks, the same camera, light,
+  settings and region, and locked exposure. Inspect both images named by the check. Mask unrelated
+  motion before attributing a jump to a cell. A moving camera or skipped tick leaves the value absent.
+- `map.coverage.holes` lists grid squares with fewer than 16 samples across the live, distant and group
+  levels. The count is before camera culling. Empty squares and cells without distant geometry are
+  skipped. It cannot detect cracks in a mesh.
+- `map.stale` records warnings that the previous distant scenery was shown during a cook. The critic
+  also refuses to judge an unfinished cook. Run `agentengine cook --far` and repeat the capture.
+- `map.active_bytes` subtracts unused cached bytes from resident stream bytes. An increase on a settled
+  return to the same live cells from the same view fails. Different views can need different numbers
+  of grass patches. Compare `drawn.stream.cells` at the two ticks. A change in the game can also add
+  resources. The check alone cannot establish a leak.
+
+`report.json` collects these measurements under `capture.map`. Exact pictures wait for uploads, so a
+route can miss a problem visible only while a window waits for an upload.
 
 ## Try a known failure
 

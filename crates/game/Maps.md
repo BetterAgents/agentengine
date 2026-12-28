@@ -102,6 +102,57 @@ streamed cells. For a state comparison, add `--hashes FILE`. Each tick writes a 
 64-bit hash, starting with the setup ticks. `--delay` varies the time available to workers
 during that separate run. Start a new process for each value of `RAYON_NUM_THREADS`.
 
+## Closed rooms
+
+An opaque shell can hide the furniture inside it. Put the walls and the
+entry markers in the outer cell. Put one sized `room` inside the place.
+Its box covers the whole interior. For a room centred three metres behind
+its entrance, the file for the place could contain
+
+```toml
+[entities.chamber]
+at = [0, 1.5, -3]
+room = { size = [8, 3, 6], level = 0 }
+parts.table = { at = [0, -0.7, 0], mesh.box.size = [2, 0.1, 1] }
+```
+
+Mark **every** gap, including windows, in the map's list of doors. Put
+`opening = { size = [2, 2.5] }` on each marker. Its pivot is the bottom
+centre of the gap. Width runs along local X, height along local Y. The
+rectangle must cover the entire opening. Set `Opening::open` to false
+only once an opaque leaf fills it. Changing the flag affects visibility,
+leaving the leaf's motion and collision to the game.
+
+Outside a place, name the room in `opening.rooms = ["chamber"]`. A doorway
+between two rooms names both. Parent each room's contents to its marker.
+Keep walls outside that hierarchy. Use axis-aligned room boxes, permanent
+opaque walls and the same layers for walls and contents. Leave the markers
+off open roofs, glass walls and walls that turn transparent for the camera.
+A sound volume alone never enables clipping.
+
+Each camera follows the openings from its own position. A partial arrival,
+a dissolving shell or a view crossing a wall keeps the contents visible.
+Shadows still use all their casters. Set `Settings::cull_rooms = false` to
+compare pictures.
+
+## Solid walls and hills
+
+On a map, each camera uses large opaque boxes and patches of ground to
+test what lies behind them. A rigid model can also supply a smaller box
+inside its shell. For example, in `assets.toml` use
+
+```toml
+[[model]]
+files = ["models/wall.glb"]
+blockers = true
+```
+
+The [cooker](../assets/Models.md#solid-blockers) can leave a mesh without a box.
+The game uses only single-surface shells and ignores glass, cutouts, fading
+walls, movers and meshes whose vertices move. The test uses the present
+camera and leaves the shadow maps alone. Set `settings.map_occlusion = false`
+to compare pictures without it. The room test has its own switch.
+
 ## Large stationary models
 
 Use a [model rule](../assets/Models.md#large-models) in `assets.toml`.
@@ -160,3 +211,20 @@ Saves refer to unchanged collider models and navigation tiles by their file
 inputs. Runtime replacements remain in the save. Loading also works before a
 cell has finished arriving. Use the same scene files, models and height pictures
 when loading a saved state or replaying a recording.
+
+## Inspecting the map
+
+Use `agentengine describe map` for the file format and the available maps.
+`agentengine call map` lists live, scheduled and retained cells. Use `all=true`
+for the whole index or `cell=0_-1` for one square. Each entry explains what
+keeps the cell nearby and shows the next batch, the completion tick, how
+much work is installed and the bytes used in the last picture. A far group
+can appear in several entries. Use `picture_bytes` for the total.
+
+In `Game::playtest`, call `bot.player(player, &self.map.world)` and
+`bot.plan(Bot::visit_cells)` to exercise travel in both directions. The
+bot uses movement controls to visit a random connected square and return
+along the same route. It skips isolated squares and changes its goal only
+when the next square is live. For barriers inside a square, use `bot.follow`
+with a path instead. [Multiplayer](../../docs/Multiplayer.md#stream-a-map-for-each-player)
+uses one map on each machine.

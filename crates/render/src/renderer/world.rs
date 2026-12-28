@@ -4,10 +4,12 @@ pub(super) mod cells;
 #[cfg(feature = "models")]
 pub(super) mod coalesce;
 pub mod compact;
+pub(super) mod covers;
 mod lamps;
 #[cfg(feature = "models")]
 mod pages;
 pub(super) mod residency;
+pub(super) mod rooms;
 #[cfg(feature = "models")]
 pub(super) mod segments;
 mod stream;
@@ -294,6 +296,7 @@ pub struct Call {
 /// All draw calls of one frame.
 #[derive(Default)]
 pub struct Plan {
+    pub depth: Option<covers::Depth>,
     pub shadow: [Vec<Call>; 3],
     pub opaque: Vec<Call>,
     pub transparent: Vec<Call>,
@@ -673,9 +676,10 @@ impl World {
             .collect();
         let moving: std::collections::HashSet<_> =
             previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.copies && n.moved).map(|n| n.id).collect();
+        let mut depth = compact::Depth::default();
         let mut builders: Vec<(crate::NodeId, compact::Builder)> = vec![];
         #[cfg(feature = "models")]
-        let mut pieces = segments::Builder::default();
+        let mut pieces = segments::Builder::new(&mut depth);
         // Direct draws occupy a prefix. Compute writes compacted assembly instances
         // to the remaining space, so the CPU never creates a zeroed ship-sized copy.
         let mut output = scene
@@ -715,7 +719,7 @@ impl World {
             // All surfaces of an assembly are contiguous in the scene walk.
             let bank = if source.assembly {
                 if builders.last().is_none_or(|(id, _)| *id != source.id) {
-                    builders.push((source.id, compact::Builder::default()));
+                    builders.push((source.id, compact::Builder::new(&mut depth)));
                 }
                 let mesh = &scene.meshes[source.mesh];
                 let start = first_part[source.mesh];
@@ -1215,7 +1219,7 @@ impl World {
         self.plan_for(materials, view, casters, width, None, [0.; 2])
     }
 
-    /// `copies` supplies the individual transforms when the view wants finer culling. `errors`
+    /// The batch supplies the room graph and optionally the individual copy transforms. `errors`
     /// are the optional simplification tolerances in metres on the two sun maps.
     pub fn plan_for(
         &self,
@@ -1223,10 +1227,26 @@ impl World {
         view: &View,
         casters: &[Vec<Plane>; 3],
         width: u32,
-        copies: Option<&Batch>,
+        batch: Option<&Batch>,
         errors: [f64; 2],
     ) -> Plan {
         let mut frustum = view.frustum(view.near, view.far);
+        let copies = batch.filter(|b| b.environment.cull_instances);
+        let rooms = batch.and_then(|b| {
+            let layout = b.rooms.as_ref()?;
+            if b.origin != [0.; 3] || view.parallel || view.mirror.is_some() {
+                return None;
+            }
+            let mut missing = vec![false; layout.boxes.len()];
+            if let Some(frame) = &b.cells {
+                for (index, wall) in &layout.walls {
+                    if frame.hidden.contains(wall) || frame.waiting.contains(wall) || frame.fading.contains(wall) {
+                        *missing.get_mut(*index)? = true;
+                    }
+                }
+            }
+            Some((layout, rooms::Sight::with_missing(view, &layout.boxes, &layout.openings, &missing)))
+        });
         if let Some(level) = view.mirror {
             // Reject submerged boxes before building the draw lists. The oblique projection
             // clips the rest, including triangles that straddle the surface.
@@ -1236,7 +1256,7 @@ impl World {
         let mut plan = Plan::default();
         let mut transparent: Vec<(i32, f64, &Item, Call)> = Vec::new();
         // Which passes see a node: the camera, then the two shadow maps.
-        let seen: Vec<[bool; 4]> = self
+        let mut seen: Vec<[bool; 4]> = self
             .nodes
             .iter()
             .map(|n| {
@@ -1246,13 +1266,27 @@ impl World {
                 let casts = !n.followup && n.cast_shadow != Shadow::Off;
                 let sun = casts && self.masks[0] & n.layers != 0;
                 [
-                    n.cast_shadow != Shadow::Only && n.bounds.inside(&frustum.planes),
+                    n.cast_shadow != Shadow::Only
+                        && n.bounds.inside(&frustum.planes)
+                        && rooms.as_ref().is_none_or(|(layout, sight)| {
+                            layout.members.get(&n.id).is_none_or(|&room| sight.allows(room, &n.bounds))
+                        }),
                     sun && !casters[0].is_empty() && n.bounds.inside(&casters[0]),
                     sun && !casters[1].is_empty() && n.bounds.inside(&casters[1]),
                     casts && !casters[2].is_empty() && n.bounds.inside(&casters[2]),
                 ]
             })
             .collect();
+        if let Some(batch) = batch.filter(|b| b.origin == [0.; 3])
+            && let Some(depth) = covers::raster(view, width, batch, &self.nodes, &seen)
+        {
+            for (node, passes) in self.nodes.iter().zip(&mut seen) {
+                if passes[0] && depth.hides(&node.bounds) {
+                    passes[0] = false;
+                }
+            }
+            plan.depth = Some(depth);
+        }
         for (item, draw) in self.items.iter().zip(&self.draws) {
             let seen = seen[item.node];
             if seen == [false; 4] {

@@ -164,7 +164,11 @@ fn a_pack_supplies_the_map_its_components_and_the_files_for_restores() -> Result
 }
 
 #[cfg(not(feature = "packaged"))]
+mod blockers;
+#[cfg(not(feature = "packaged"))]
 mod pages;
+#[cfg(not(feature = "packaged"))]
+mod rooms;
 
 #[cfg(not(feature = "packaged"))]
 mod raw {
@@ -182,6 +186,55 @@ mod raw {
         let eye = world.find("eye").unwrap();
         assert_eq!(session.places.shutter, Some(eye));
         [0., 1.].map(|weight| session.places.local(world, eye, weight).position.x)
+    }
+
+    #[test]
+    fn inspecting_demand_preserves_bookings_and_does_not_draw_or_step() -> Result {
+        use serde_json::json;
+        let root = files();
+        let mut host = Host::new(open(root.path())?);
+        let info = crate::describe::describe::<Walk>(host.session.base(), "map")?;
+        assert!(info.contains("field") && info.contains("agentengine call map"));
+        let call = |host: &mut Host<Walk>, args| host.other("map", &args).unwrap();
+        let empty = call(&mut host, json!({}))?;
+        assert_eq!(empty["live"], 1);
+        assert!(empty["picture_bytes"].is_null());
+        assert!(empty["cells"]["0_0"].is_null());
+        assert_eq!(empty["cells"]["always:base"]["why"], "always");
+        assert!(call(&mut host, json!({"all":1})).is_err());
+        assert!(call(&mut host, json!({"cell":"0_3"})).is_err());
+        assert!(call(&mut host, json!({"cells":"0_0"})).is_err());
+        let all = call(&mut host, json!({"all":true}))?;
+        assert_eq!(all["cells"]["place:room"]["doors"][0]["name"], "door");
+        assert_eq!(all["cells"]["place:room"]["why"], "away");
+        advance(&mut host.session, 1);
+        let save = host.session.save();
+        let one = call(&mut host, json!({"cell":"0_0"}))?;
+        let cell = &one["cells"]["0_0"];
+        assert_eq!(cell["state"], "arriving");
+        assert_eq!(cell["anchor"], "runner");
+        assert_eq!(cell["next"]["work"]["entities"], 2);
+        assert_eq!(cell["next"]["tick"], 2);
+        assert_eq!(cell["scheduled"][0]["tick"], 3);
+        assert_eq!(save, host.session.save());
+        assert!(host.other("drawn", &json!({})).unwrap().is_err());
+        advance(&mut host.session, 2);
+        let map = &mut host.session.state.game.map;
+        let runner = map.world.find("runner").unwrap();
+        map.world.get_mut::<Transform>(runner).unwrap().position.x = 130.;
+        let held = Cell::Place("room".to_owned());
+        map.hold(held.clone())?;
+        let inside = call(&mut host, json!({}))?;
+        assert_eq!(inside["cells"]["0_0"]["why"], "margin");
+        assert_eq!(inside["cells"]["place:room"]["why"], "hold");
+        let map = &mut host.session.state.game.map;
+        map.release(&held)?;
+        map.world.get_mut::<Transform>(runner).unwrap().position.x = 200.;
+        advance(&mut host.session, 1);
+        let leaving = call(&mut host, json!({}))?;
+        assert_eq!(leaving["cells"]["0_0"]["state"], "leaving");
+        assert_eq!(leaving["cells"]["0_0"]["why"], "away");
+        Ok(())
     }
 
     #[test]
@@ -207,6 +260,9 @@ mod raw {
         assert_eq!(stream["coverage"][&name], 16);
         assert!(stream["coverage"]["far/cell_0_0"].is_null());
         assert!(stream["cells"][&name]["resident"].as_u64().is_some_and(|n| n > 0), "{report}");
+        let known = host.other("map", &serde_json::json!({})).unwrap()?;
+        assert_eq!(known["picture_bytes"], stream["total"]);
+        assert_eq!(known["cells"][&name]["picture"][&name]["bytes"], stream["cells"][&name]);
         assert_eq!(host.painter()?.gpu.pipelines_made(), before);
         assert!(first == host.take(&shot)?);
         assert_eq!(host.painter()?.drawn()["stream"]["total"]["uploaded"], 0);

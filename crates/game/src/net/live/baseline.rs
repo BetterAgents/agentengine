@@ -30,7 +30,11 @@ pub(super) fn encode(id: PeerId, serial: u32, seed: u64, tick: Tick, view: Outgo
     if view.reliable.len() > 1 || !(1..=2).contains(&view.datagrams.len()) {
         return Err(malformed());
     }
-    (!view.reliable.is_empty()).write(&mut out)?;
+    // Bit zero is the original changes flag. Rooms without a map keep the same bytes.
+    (u8::from(!view.reliable.is_empty()) | (u8::from(view.map.is_some()) << 1)).write(&mut out)?;
+    if let Some(hash) = view.map {
+        hash.write(&mut out)?;
+    }
     for packet in view.reliable.into_iter().chain(view.datagrams) {
         frame(&mut out, &packet)?;
     }
@@ -51,7 +55,12 @@ pub(super) fn open<G: Multiplayer>(
     if id <= HOST || serial == 0 || tick.0 > super::LAST_TICK {
         return Err(malformed());
     }
-    let changes = if bool::read(&mut bytes)? {
+    let flags = u8::read(&mut bytes)?;
+    if flags > 3 {
+        return Err(malformed());
+    }
+    let map = (flags & 2 != 0).then(|| u64::read(&mut bytes)).transpose()?;
+    let changes = if flags & 1 != 0 {
         let ops = part(&mut bytes, FRAME)?;
         if ops.first() != Some(&super::messages::CHANGES) || ops.get(1..9) != Some(tick.0.to_le_bytes().as_slice()) {
             return Err(malformed());
@@ -93,6 +102,7 @@ pub(super) fn open<G: Multiplayer>(
     session.read_bindings();
     plan.check(&session)?;
     let mut client = Client::new(id);
+    client.check_map(&session, map)?;
     if let Some(ops) = changes {
         client.control(&mut session, plan, ops)?;
     }

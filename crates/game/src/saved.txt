@@ -56,6 +56,7 @@ NoReflection:
 Obstacle: radius height lift seen
 Occluder2: form
 OnGround: offset lean done
+Opening: size open rooms
 Origin: file name prefab group
 Parallax: factor repeat_x repeat_y drift
 Physics: gravity unit iterations

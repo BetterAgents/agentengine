@@ -1,0 +1,11 @@
+extends = "wayside/shell"
+spawned = true
+parts.roof.mesh.model.file = "models/wayside/dome.glb"
+values.plaster = "#89bdb0"
+parts.back.material.color = "$plaster"
+parts.front.material.color = "$plaster"
+parts.lintel.material.color = "$plaster"
+parts.pier.material.color = "$plaster"
+parts.apron.material.color = "$plaster"
+parts.header.material.color = "$plaster"
+parts.ceiling.material.color = "#3f6b84"

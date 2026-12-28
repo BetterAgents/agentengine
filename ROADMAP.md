@@ -28,7 +28,8 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 - Soft bodies, cloth and water in the physics. Four rays carry the cars of `move/car`.
 - Animation with more than four joints for a vertex, dual quaternions, motion matching.
 - Hexagonal and isometric tile maps, compressed layers and Wang sets from Tiled, shaders of a game for sprites.
-- Streaming of large worlds, occlusion culling. Terrain with caves, and more than one square of 2 km.
+- Terrain with caves, [maps](crates/game/Maps.md) beyond 8 km from the origin and endless worlds
+  generated during play.
 - Scripting or mods in a sandbox.
 
 ## Later: reach
@@ -38,6 +39,18 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   blocked UDP and relay outages. [Prediction](docs/Prediction.md) on moving supports needs support history.
 - Light that goes from wall to wall while the walls move. `probes` works it out for what stands still, and the air and
   particles still take the light from everywhere. Ray tracing, upscaling.
+- **Depth pyramid.** Reconsider only when hidden objects still cost more than 15% of GPU time.
+  [On the town walk](docs/benchmarks/2026-12-28-map-visibility.md), room clipping and a small
+  depth grid together removed 91% of the camera triangles in direct draws and 79%
+  including indirect draws. The grid alone saved about 6–8% of GPU time at the 95th percentile
+  across the walks. Much of a picture goes into other passes. Giving the camera free depth
+  saved another 3.78%, 4.61% and 5.44% in three runs.
+  Dropping all indirect camera draws as well saved 10.98%, 12.62% and 14.07%.
+- **Clusters.** [The Metal comparison](docs/benchmarks/2026-12-28-model-clusters.md) found a
+  repeatable 0.06 ms loss in the hall and a 0.22 ms gain on uneven ground at equal image quality.
+  Both used more memory. Direct3D 12 is unmeasured. Reconsider a hierarchy if it saves at least
+  10% and 1 ms at the 95th percentile on one backend without slowing the other, or if it alone
+  keeps a walk within the memory budget.
 - A visual editor.
 
 Left out on purpose: smoothing over time. [Edges](crates/render/Edges.md) says why, and what is there instead.

@@ -87,6 +87,8 @@ impl Game for Streamed {
         Visit::settings(settings);
         settings.piece_detail = PIECE_DETAIL.get().copied().unwrap_or_default();
         settings.map_navigation = Some(Default::default());
+        settings.cull_rooms = !std::env::args_os().any(|s| s == "--no-rooms");
+        settings.map_occlusion = !std::env::args_os().any(|s| s == "--no-depth");
     }
     fn new(start: &mut Start) -> Result<Self> {
         let map = start.map("plain")?;
@@ -126,12 +128,14 @@ fn advance(
     step.physics(world, physics);
 }
 
-const USAGE: &str = "world_walk plain|town [--map] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original]";
+const USAGE: &str = "world_walk plain|town [--map] [--rooms|--no-rooms] [--no-depth] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original]";
 
 struct Options {
     kind: Kind,
     geometry: geometry::Study,
     map: bool,
+    rooms: Option<bool>,
+    depth: bool,
     hashes: Option<PathBuf>,
     delay: bool,
     every: u32,
@@ -153,6 +157,8 @@ impl Options {
             kind,
             geometry: geometry::Study::default(),
             map: false,
+            rooms: None,
+            depth: true,
             hashes: None,
             delay: false,
             every: HZ,
@@ -165,8 +171,18 @@ impl Options {
                 options.map = true;
                 continue;
             }
+            if flag == "--no-depth" {
+                options.depth = false;
+                continue;
+            }
             if flag == "--delay" {
                 options.delay = true;
+                continue;
+            }
+            if matches!(flag.as_str(), "--rooms" | "--no-rooms") {
+                if options.rooms.replace(flag == "--rooms").is_some() {
+                    return Err(bad());
+                }
                 continue;
             }
             let value = args.next().ok_or_else(bad)?;
@@ -198,13 +214,13 @@ impl Options {
                 options.detail = (1..=options.geometry.poses().min(options.until)).collect();
             }
         }
-        if options.pictures.is_some() && options.detail.is_empty() {
-            return Err(Fault::new("no pictures selected").fix("choose their route ticks with --detail"));
+        if options.rooms.is_some() && (!options.map || options.geometry.focus.is_some()) {
+            return Err(Fault::new("room comparison needs a walk with houses").fix("use --map without --focus"));
         }
         if options.delay && options.hashes.is_none() {
             return Err(Fault::new("the delay would affect timings").fix("use --delay only with --hashes"));
         }
-        if options.hashes.is_some() && !options.detail.is_empty() {
+        if options.hashes.is_some() && (!options.detail.is_empty() || options.pictures.is_some()) {
             return Err(Fault::new("a state trace draws no pictures").fix("use --detail in a separate run"));
         }
         Ok(options)
@@ -259,10 +275,14 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
             }
             let focus = options.geometry.focus.is_some();
             if options.picture(tick, i == leg.ticks) {
-                // Indirect counts are read after the timers stop. A geometry
-                // comparison needs them at every pose, without the CPU raster.
-                let frame = play.time_picture(focus, false)?;
+                // Read indirect counts after the timers stop. The ordinary
+                // timing run avoids the extra readback between pictures.
+                let capture = options.pictures.as_ref().filter(|_| options.detail.is_empty());
+                let frame = play.time_picture(focus || capture.is_some(), false)?;
                 println!("{}", json!({"tick":tick, "frame":frame}));
+                if let Some(folder) = capture {
+                    play.shot(folder.join(format!("{}-{tick:05}.png", options.kind.name())))?;
+                }
             }
             if options.detail.contains(&tick) {
                 if !focus {
@@ -343,7 +363,10 @@ fn main() -> Result {
     if std::env::args().nth(1).as_deref() == Some("--help") {
         println!(
             "{USAGE}\nAdvance every tick. Draw every second by default and at leg ends.\n\
-             Detail draws again for counts and a visibility estimate. Use --pictures to save those poses as PNGs.\n\
+             Detail draws again for counts and a visibility estimate.\n\
+             --pictures saves those poses, or all samples, with indirect triangle counts.\n\
+             --rooms and --no-rooms mark the same interiors and switch room clipping on and off.\n\
+             --no-depth disables the current camera's small occlusion map.\n\
              The first route tick is 1 after {SETTLE} setup ticks.\n\
              Use --map to stream, or --hashes to write one little-endian u64 per tick without drawing.\n\
              --delay adds variable sleeps to the worker pool during a state trace.\n\
@@ -357,6 +380,15 @@ fn main() -> Result {
     let _ = PIECE_DETAIL.set(options.geometry.detail);
     let mut fixture = fixture::generate(options.kind, SEED, !options.map);
     options.geometry.prepare(&mut fixture);
+    if options.rooms.is_some() {
+        let house = fixture.assets.get_mut("prefabs/house.toml").unwrap();
+        *house = house.replace("[parts.door]", "[parts.door]\nopening = { size = [2.1, 2.5] }");
+        fixture
+            .assets
+            .get_mut("prefabs/rooms.toml")
+            .unwrap()
+            .push_str("\n[parts.sight]\nat = [0, 1.65, -7]\nroom = { size = [10.2, 3.7, 14.5], level = 0 }\n");
+    }
     let total: u32 = fixture.walk.iter().map(|leg| leg.ticks).sum();
     if options.detail.iter().any(|t| *t > total.min(options.until)) {
         return Err(Fault::new("detail tick lies outside the walk").fix("choose a tick on the measured route"));
@@ -383,7 +415,7 @@ fn run<G: Route>(folder: &Path, legs: &[Leg], options: &Options) -> Result {
         "{}",
         json!({
             "world":name, "map":options.map, "seed":SEED, "hz":HZ, "size":SIZE, "every":options.every,
-            "models": options.geometry.description(),
+            "models": options.geometry.description(), "rooms":options.rooms, "depth":options.map && options.depth,
             "load_ms":load, "entities":play.game().world().map(World::len), "rss":rss()
         })
     );
