@@ -2,6 +2,7 @@
 //! measured, and only what was seen to work is told.
 use super::measure::{self, Tones};
 use super::{Change, Check, Limits, Lookdev, short};
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::Host;
 use crate::look::{Light as Lamp, Sky};
@@ -45,8 +46,8 @@ fn round([low, high]: [i32; 2], now: i32, enough: i32) -> i32 {
 }
 
 /// Pictures of the game in another light, each taken once.
-struct Trials<'a, G: Game> {
-    host: &'a mut Host<G>,
+struct Trials<'a> {
+    host: &'a mut Host<dyn AnyGame>,
     shot: Shot,
     limits: &'a Limits,
     tones: BTreeMap<Light, Tones>,
@@ -56,7 +57,7 @@ struct Trials<'a, G: Game> {
     start: Light,
 }
 
-impl<G: Game> Trials<'_, G> {
+impl Trials<'_> {
     /// Give the game another light.
     fn set(&mut self, light: Light) {
         let value = |i: usize| if light[i] == self.start[i] { self.now[i] } else { light[i] as f32 / 100. };
@@ -209,7 +210,7 @@ impl<G: Game> Trials<'_, G> {
     }
 }
 
-fn set<G: Game>(game: &mut G, [ambient, exposure]: [f32; 2]) -> Option<()> {
+fn set(game: &mut dyn AnyGame, [ambient, exposure]: [f32; 2]) -> Option<()> {
     let world = game.world_mut()?;
     // A scene without a sky has the light of a studio.
     let first = world.first::<Sky>().map(|(entity, _)| entity);
@@ -222,7 +223,7 @@ fn set<G: Game>(game: &mut G, [ambient, exposure]: [f32; 2]) -> Option<()> {
     (sky.ambient, sky.exposure) = (ambient, exposure);
     Some(())
 }
-fn light<G: Game>(host: &Host<G>) -> [f32; 2] {
+fn light(host: &Host<dyn AnyGame>) -> [f32; 2] {
     let sky = host.session.world().and_then(|world| world.first::<Sky>()).map(|(_, sky)| sky.clone());
     let sky = sky.unwrap_or_default();
     [sky.ambient, sky.exposure]
@@ -274,7 +275,9 @@ impl<G: Game> Host<G> {
         }
         Ok(())
     }
+}
 
+impl Host<dyn AnyGame> {
     /// In a copy of the game that nobody plays.
     fn found(&mut self, limits: &Limits) -> Result<([Option<f32>; 2], Vec<Check>, String)> {
         let now = light(self);
@@ -291,7 +294,9 @@ impl<G: Game> Host<G> {
         let other = |i: usize| (light[i] != start[i]).then(|| light[i] as f32 / 100.);
         Ok(([other(0), other(1)], tried, why))
     }
+}
 
+impl<G: Game> Host<G> {
     /// Where the values belong. A game can set its light in each tick, and then the file does not count.
     fn write_down(&mut self, light: [Option<f32>; 2], tried: Vec<Check>, all: &mut Lookdev) -> Result<()> {
         if light == [None; 2] {
@@ -318,7 +323,9 @@ impl<G: Game> Host<G> {
         all.tried = tried;
         Ok(())
     }
+}
 
+impl Host<dyn AnyGame> {
     /// The line that gives a field of the sky, or its entity.
     fn line_of(&self, field: &str) -> String {
         let base = self.session.base();

@@ -5,7 +5,7 @@ use super::solid::{Asked, Solids};
 use super::text::whole;
 use super::{Flaw, Flaws, Topic};
 use crate::Water;
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::host::Host;
 use crate::inspect::Seen;
 use crate::look::{Light, Material};
@@ -116,9 +116,9 @@ pub(super) fn support(
 
 impl Grounds {
     /// Look at everything that stands still since the last look and is near enough to be seen well.
-    pub fn look<G: Game>(
+    pub fn look(
         &mut self,
-        host: &Host<G>,
+        host: &Host<dyn AnyGame>,
         solids: &Solids,
         eye: &Eye,
         seen: &[Seen],
@@ -227,9 +227,9 @@ impl Grounds {
     }
 
     /// Things in the way of the player that have no collider.
-    fn walks_through<G: Game>(
+    fn walks_through(
         &mut self,
-        host: &Host<G>,
+        host: &Host<dyn AnyGame>,
         solids: &Solids,
         world: &World,
         player: Entity,
@@ -321,7 +321,7 @@ impl Grounds {
     /// Two surfaces in one place take turns with each step of the camera. So the picture is drawn once more from a
     /// place beside it that nobody would notice, and where the two differ much, a look at the scene says what lies
     /// there.
-    pub fn flickers<G: Game>(&mut self, host: &mut Host<G>, shot: &Shot, flaws: &mut Flaws) -> Result<()> {
+    pub fn flickers(&mut self, host: &mut Host<dyn AnyGame>, shot: &Shot, flaws: &mut Flaws) -> Result<()> {
         if self.twice >= 3 {
             return Ok(());
         }
@@ -384,7 +384,7 @@ impl Grounds {
 }
 
 /// Whether somebody can see the air between the lowest point of a thing and the ground.
-fn shows_gap<G: Game>(host: &Host<G>, eye: &Eye, thing: Entity, foot: Vec3, gap: f64) -> bool {
+fn shows_gap(host: &Host<dyn AnyGame>, eye: &Eye, thing: Entity, foot: Vec3, gap: f64) -> bool {
     let Some(world) = host.session.world() else { return false };
     let size = Vec2::new(host.size[0] as f32, host.size[1] as f32);
     let place = |down: f64| eye.project(foot - Vec3::UP * down, size);

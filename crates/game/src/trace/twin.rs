@@ -1,6 +1,7 @@
 //! The same ticks once with an input and once without it.
 use super::notes::{BY_PATH, POINTER};
 use super::{Heeded, Input, Notes, Taken, Trace, Verdict};
+use crate::any::AnyGame;
 use crate::brief::{is_known, marks};
 use crate::controls::acts::Act;
 use crate::controls::{Controls, Source};
@@ -290,7 +291,7 @@ fn more<T: PartialEq + Clone>(with: &[T], without: &[T]) -> Vec<T> {
 }
 
 /// What touches what since the last tick, by whatever part of the state has a list of this name.
-fn touches<G: Game>(game: &G) -> Vec<String> {
+fn touches(game: &dyn AnyGame) -> Vec<String> {
     let mut all = Vec::new();
     game.each_part(&mut |part| {
         if part.item.part_kind() != Kind::Object {

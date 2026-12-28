@@ -1,4 +1,5 @@
 //! The scene files as an agent works with them: load, look, change, write back.
+use crate::any::AnyGame;
 use crate::base::shown;
 use crate::game::Game;
 use crate::host::{Host, known, named, whole};
@@ -28,7 +29,9 @@ impl<G: Game> Host<G> {
             _ => return None,
         })
     }
+}
 
+impl Host<dyn AnyGame> {
     fn scenes(&self) -> Value {
         let base = self.session.base();
         let loaded = self.session.world().map(loaded).unwrap_or_default();
@@ -61,7 +64,9 @@ impl<G: Game> Host<G> {
         };
         source.map(|source| source.to_string().into()).map_err(shown)
     }
+}
 
+impl<G: Game> Host<G> {
     /// The files, and whether there is what they name.
     fn check(&self, model: Option<&str>) -> Result<Value> {
         let base = self.session.base();
@@ -72,7 +77,9 @@ impl<G: Game> Host<G> {
         warnings.extend(crate::review::warnings(base));
         Ok(json!({"errors": errors, "warnings": warnings}))
     }
+}
 
+impl Host<dyn AnyGame> {
     fn world_mut(&mut self) -> Result<&mut World> {
         self.session.state.game.world_mut().ok_or_else(|| {
             Fault::new("this game does not give its world away")

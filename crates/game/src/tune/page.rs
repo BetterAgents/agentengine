@@ -4,7 +4,6 @@ use super::panel::Hands;
 use super::rows::{self, Kind, Like, Limits, Row, join, numbers, same, short};
 use super::{Change, Source, Spot, Tune};
 use crate::any::AnyGame;
-use crate::game::Game;
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Color, Rect2, Vec2};
@@ -149,7 +148,7 @@ pub struct DialRow {
     fault: String,
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     pub(super) fn dial_rows(&mut self) -> Vec<DialRow> {
         let mut found = Vec::new();
         for dial in self.tune.dials.all.clone() {

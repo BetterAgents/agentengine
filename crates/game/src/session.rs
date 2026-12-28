@@ -156,7 +156,7 @@ impl State<dyn AnyGame> {
         })
     }
     /// The step of a [`Simulation`], with commands whose type nobody knows here.
-    fn step(&mut self, tick: Tick, commands: &Commands) {
+    pub(crate) fn step_any(&mut self, tick: Tick, commands: &Commands) {
         let Some(sprite_events) = self.before_step(tick) else { return };
         #[cfg(not(feature = "packaged"))]
         if let Some(sight) = &mut self.order.sight {
@@ -420,14 +420,15 @@ impl<G: Game> Session<G> {
         faults.extend(base.check());
         faults.append(&mut player.faults);
         let kept = player.kept();
-        let (first, told) = first(seed, scene, &base, &kept, |start| Ok(Box::new(G::new(start)?))).map_err(|fault| {
-            // It names only one of the mistakes, or several in one text. Here is each by itself.
-            let known = |line: &str| faults.iter().any(|other| line.contains(&other.cause));
-            let at = faults.iter().rposition(|other| fault.cause.contains(&other.cause));
-            let last = at.filter(|_| fault.cause.lines().all(known)).map(|at| faults.remove(at));
-            faults.iter().filter(|other| **other != fault).for_each(|other| eprintln!("{other}"));
-            last.unwrap_or(fault)
-        })?;
+        let (first, told) =
+            first(seed, scene, &base, &kept, |start| Ok(Box::new(G::new(start)?))).map_err(|fault| {
+                // It names only one of the mistakes, or several in one text. Here is each by itself.
+                let known = |line: &str| faults.iter().any(|other| line.contains(&other.cause));
+                let at = faults.iter().rposition(|other| fault.cause.contains(&other.cause));
+                let last = at.filter(|_| fault.cause.lines().all(known)).map(|at| faults.remove(at));
+                faults.iter().filter(|other| **other != fault).for_each(|other| eprintln!("{other}"));
+                last.unwrap_or(fault)
+            })?;
         faults.extend(told);
         let mut session = Self::with(State::new(one_game(first), base, kept), settings, controls, files, folder);
         session.seed = seed;
@@ -941,7 +942,7 @@ impl Session<dyn AnyGame> {
                 *counted.entry(name).or_default() += 1;
             }
         }
-        self.state.step(tick, commands);
+        self.state.step_any(tick, commands);
     }
 }
 

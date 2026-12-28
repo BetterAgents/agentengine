@@ -9,8 +9,8 @@ mod tests;
 /// A scene can extend a prefab's inline table with a dotted key of its own.
 /// Only the spelling in the file we want to edit determines the suggestion.
 #[cfg(not(feature = "packaged"))]
-pub(crate) fn inside<G: crate::Game>(
-    host: &crate::host::Host<G>,
+pub(crate) fn inside(
+    host: &crate::host::Host<dyn crate::any::AnyGame>,
     world: &agentengine_world::World,
     name: &str,
     part: &str,

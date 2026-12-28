@@ -219,7 +219,8 @@ impl<G: Game> Play<G> {
     }
     /// All widgets as text, with their paths, values and what is wrong with them.
     pub fn ui(&mut self) -> Result<String> {
-        self.host.describe_ui(self.host.size, true)?;
+        let size = self.host.size;
+        self.host.describe_ui(size, true)?;
         self.host.menu.text("")
     }
 
@@ -414,7 +415,8 @@ impl<G: Game> Play<G> {
         if texts.iter().any(|one| one["text"].as_str().is_some_and(|one| one.contains(text))) {
             return Ok(true);
         }
-        self.host.describe_ui(self.host.size, true)?;
+        let size = self.host.size;
+        self.host.describe_ui(size, true)?;
         let tree = self.host.menu.ui()?.tree();
         let read = |one: &Widget| one.role == Role::Label && !one.state.contains(&Seen::Hidden);
         Ok(tree.0.iter().any(|one| read(one) && one.text.contains(text)))
@@ -425,7 +427,8 @@ impl<G: Game> Play<G> {
     }
     /// The same picture as [`shot`](Self::shot) in memory, before encoding.
     pub fn pixels(&mut self) -> Result<agentengine_testkit::Image> {
-        self.host.take(&Shot::new(self.host.size))
+        let shot = Shot::new(self.host.size);
+        self.host.take(&shot)
     }
     /// From a side, `iso`, `top` and so on, or near an entity.
     pub fn shot_of(&mut self, file: impl AsRef<Path>, view: &str) -> Result<()> {
@@ -450,7 +453,8 @@ impl<G: Game> Play<G> {
     #[cfg(not(feature = "packaged"))]
     pub fn measure(&mut self, view: &str, asked: crate::Asked) -> Result<crate::Measured> {
         let sight = Sight::parse(&view.into(), self.host.session.world())?;
-        self.host.values(&Shot { sight, ..Shot::new(self.host.size) }, asked)
+        let shot = Shot { sight, ..Shot::new(self.host.size) };
+        self.host.values(&shot, asked)
     }
 
     /// Test where the selected pieces meet the visible ground. Takes the object from

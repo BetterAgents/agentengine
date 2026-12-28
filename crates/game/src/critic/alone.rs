@@ -3,6 +3,7 @@
 use super::events::says;
 use super::eye::{belongs, player};
 use super::tape::Tape;
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::Host;
 use crate::motion::record::figures;
@@ -202,7 +203,9 @@ impl<G: Game> Host<G> {
         }
         Ok(leaps)
     }
+}
 
+impl Host<dyn AnyGame> {
     /// Remember what there is now, and add to the score what was not there before.
     fn meet(&mut self, known: &mut Known, score: &mut f64) -> Result<()> {
         for cue in self.session.sounds.drain(..) {
@@ -280,7 +283,9 @@ impl<G: Game> Host<G> {
         let focused = all.iter().find(|one| one.is(State::Focused));
         Ok(named.or(focused).map(|one| one.path.clone()))
     }
+}
 
+impl<G: Game> Host<G> {
     /// The actions and axes of the game, or else those keys that change anything.
     fn working_keys(&mut self) -> Result<Vec<String>> {
         let bindings = self.session.controls.bindings();
@@ -310,7 +315,9 @@ impl<G: Game> Host<G> {
         }
         Ok(working)
     }
+}
 
+impl Host<dyn AnyGame> {
     /// What could be done next. `way` is where the last one has gone.
     fn tries(&mut self, keys: &[String], turn: usize, way: &[Move]) -> Result<Vec<Vec<Move>>> {
         let bindings = self.session.controls.bindings().clone();

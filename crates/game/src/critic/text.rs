@@ -4,7 +4,7 @@
 //! what is behind it says only the picture: it is drawn once more without texts, and what differs is the letters.
 use super::sources::Sources;
 use super::{Flaw, Flaws, Topic};
-use crate::game::Game;
+use crate::any::AnyGame;
 use crate::host::Host;
 use crate::picture::{Composed, Pixels, Shot};
 use agentengine_canvas::{Align, Canvas, Draw, Fonts, TextMode};
@@ -433,7 +433,7 @@ struct Owner {
     dead: bool,
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// All texts of a picture, of the canvas and of the flat world.
     pub(super) fn written(&mut self, picture: &Composed) -> Result<Vec<Written>> {
         let menu = self.menu.canvas.commands.len();

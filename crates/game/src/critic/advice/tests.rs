@@ -1,6 +1,6 @@
 use super::*;
 use crate::critic::Part;
-use crate::{Play, Start, Step};
+use crate::{Game, Play, Start, Step};
 use agentengine_core::Result;
 use agentengine_reflect::{Reflect, json};
 

@@ -2,6 +2,7 @@
 //! the computer too, so everything is done several times and the shortest time counts.
 use super::tape::{Moment, Tape};
 use super::{Flaw, Flaws, Topic};
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::Host;
 use crate::look::Light;
@@ -118,7 +119,9 @@ impl<G: Game> Host<G> {
         }
         Ok(())
     }
+}
 
+impl Host<dyn AnyGame> {
     fn draw_often(&mut self, tick: u64) -> Result<Drawn> {
         let shot = Shot { exact: false, ..Shot::new(self.size) };
         let (mut compose, mut card, mut worst) = (f64::MAX, f64::MAX, 0_f64);

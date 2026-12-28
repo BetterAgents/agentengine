@@ -23,6 +23,7 @@ use agentengine_gpu::Gpu;
 #[cfg(not(feature = "packaged"))]
 use agentengine_reflect::variant;
 use agentengine_reflect::{Value, closest, json};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ enum Graphics {
     Open(Box<Painter>),
 }
 
-pub struct Host<G: ?Sized> {
+pub(crate) struct Host<G: ?Sized> {
     pub composer: Composer,
     pub menu: Menu,
     /// Values that a person or an agent tries out, and the panel with their sliders.
@@ -80,6 +81,29 @@ pub struct Host<G: ?Sized> {
     pub spent: Vec<(String, Duration)>,
     /// The last field, so that a host can be seen without the type of the game.
     pub session: Session<G>,
+}
+
+/// Everything that does not need the type of the game is in `impl Host<dyn AnyGame>`, and found from here.
+impl<G: Game> Deref for Host<G> {
+    type Target = Host<dyn AnyGame>;
+    fn deref(&self) -> &Self::Target {
+        self
+    }
+}
+impl<G: Game> DerefMut for Host<G> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self
+    }
+}
+
+impl<G: ?Sized> Host<G> {
+    /// Do something that shall not send a command to the game.
+    pub fn look_only<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.ahead, true);
+        let seen = look(self);
+        self.ahead = before;
+        seen
+    }
 }
 
 impl<G: Game> Host<G> {
@@ -123,7 +147,9 @@ impl<G: Game> Host<G> {
         next.menu = Menu::default();
         std::mem::replace(self, next)
     }
+}
 
+impl Host<dyn AnyGame> {
     /// Begin to open the graphics card, and compile what the first picture will need.
     pub fn warm(&mut self) {
         let Graphics::Closed = self.graphics else { return };
@@ -204,6 +230,9 @@ impl<G: Game> Host<G> {
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         Ok((painter, &mut self.composer))
     }
+}
+
+impl<G: Game> Host<G> {
     /// One tick of the session, and all pictures up to the next one if somebody wants to know how things move.
     pub fn step(&mut self) {
         self.step_from(None);
@@ -237,6 +266,9 @@ impl<G: Game> Host<G> {
         self.film_now();
         self.take_unseen();
     }
+}
+
+impl Host<dyn AnyGame> {
     /// The pictures of the games that were just saved. A test without any picture opens no graphics card for them.
     pub fn take_unseen(&mut self) {
         let names = std::mem::take(&mut self.session.unseen);
@@ -254,13 +286,6 @@ impl<G: Game> Host<G> {
             }
             Err(fault) => self.session.once(&fault),
         }
-    }
-    /// Do something that shall not send a command to the game.
-    pub fn look_only<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
-        let before = std::mem::replace(&mut self.ahead, true);
-        let seen = look(self);
-        self.ahead = before;
-        seen
     }
 
     /// Tell what went wrong with files, once.
@@ -428,7 +453,9 @@ impl<G: Game> Host<G> {
         self.spent = painter.latest().to_vec();
         painter.output(&painted)
     }
+}
 
+impl<G: Game> Host<G> {
     /// Several views or moments side by side, each with its name.
     pub fn sheet(&mut self, views: &[String]) -> Result<Pixels> {
         let views = &views.iter().flat_map(|name| orbits(name)).collect::<Vec<_>>();
@@ -500,7 +527,9 @@ impl<G: Game> Host<G> {
         }
         Ok(taken)
     }
+}
 
+impl Host<dyn AnyGame> {
     /// What is in a picture, without drawing it. In that of the player also what is heard there.
     pub fn inspect(&mut self, shot: &Shot, most: usize) -> Result<Value> {
         let picture = self.compose(shot)?;
@@ -556,7 +585,9 @@ impl<G: Game> Host<G> {
     pub fn pixels_of_pointer(&self) -> Vec2 {
         self.session.controls.pointer() * crate::frame::scale(self.size, self.session.settings.canvas.into())
     }
+}
 
+impl<G: Game> Host<G> {
     /// The verbs that belong to games made with this crate. `None` if it is none of them.
     pub fn other(&mut self, verb: &str, args: &Value) -> Option<Result<Value>> {
         Some(match verb {
@@ -626,7 +657,9 @@ impl<G: Game> Host<G> {
             _ => return self.scene_verb(verb, args),
         })
     }
+}
 
+impl Host<dyn AnyGame> {
     /// For one tick or some. The next `step` sees it.
     fn press(&mut self, args: &Value) -> Result<Value> {
         let name = named(args, "press", &["name", "ticks"])?;

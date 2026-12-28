@@ -11,6 +11,7 @@ mod tests;
 
 use super::eye::{belongs, player};
 use super::kind;
+use crate::any::AnyGame;
 use crate::base::Base;
 use crate::dye::Seen;
 use crate::game::Game;
@@ -661,7 +662,9 @@ impl<G: Game> Host<G> {
         }
         Ok(all)
     }
+}
 
+impl Host<dyn AnyGame> {
     /// The scene without its interface.
     fn look_shot(&self) -> Shot {
         let size = match self.size {

@@ -1,6 +1,7 @@
 //! A single stop of a scripted route. The CLI owns the script, its limits and comparisons.
 //! Only the game knows the camera used to draw the picture and which surfaces it drew.
 use super::{ground, solid::Solids};
+use crate::any::AnyGame;
 use crate::host::{Host, known, size, whole};
 use crate::picture::{Asked, Composed, Pixels, Shot, encode};
 use crate::{Game, Material, Mesh, Sight};
@@ -71,7 +72,9 @@ impl<G: Game> Host<G> {
         (self.session.controls.eye, self.session.controls.flat) = (eye, flat);
         result
     }
+}
 
+impl Host<dyn AnyGame> {
     fn report(&mut self, shot: &Shot, subjects: &[String], support: &[String]) -> Result<Value> {
         let drawn = self.painter()?.counted()?;
         let picture = self.compose(shot)?;

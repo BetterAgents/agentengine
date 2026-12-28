@@ -959,7 +959,8 @@ impl<G: Game> Screen<G> {
             if matches!(output.config.format, wgpu::TextureFormat::Bgra8Unorm) {
                 rgba.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
             }
-            let told = self.host.take(&Shot::new(self.host.size))?;
+            let shot = Shot::new(self.host.size);
+            let told = self.host.take(&shot)?;
             proof.compare(window, &Pixels { width: size[0], height: size[1], rgba }, &told)?;
         }
         Ok(())

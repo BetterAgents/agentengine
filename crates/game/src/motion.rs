@@ -17,6 +17,7 @@ pub(crate) mod record;
 mod tests;
 mod text;
 
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::Host;
 use crate::host::known;
@@ -293,10 +294,16 @@ impl<G: Game> Host<G> {
         value["text"] = motion.to_string().into();
         Ok(value)
     }
+}
+
+impl Host<dyn AnyGame> {
     /// The curves of a measurement as a picture.
     pub(crate) fn plot(&mut self, motion: &Motion, file: &std::path::Path) -> Result<()> {
         plot::draw(motion, self.composer.fonts()?)?.write_png(file)
     }
+}
+
+impl<G: Game> Host<G> {
     /// From now on look at everything that moves.
     pub(crate) fn watch(&mut self, options: Watching) -> Result<()> {
         if let Some(old) = self.watch.take::<Watch<G>>() {

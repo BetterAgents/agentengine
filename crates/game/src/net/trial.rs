@@ -266,7 +266,8 @@ impl<'a, G: Multiplayer> Run<'a, G> {
             Inspect::Shot { peer, file } => {
                 let file = fresh(&file, "png")?;
                 let host = &mut self.room.player(peer)?.host;
-                let picture = host.take(&crate::picture::Shot::new(host.size))?;
+                let shot = crate::picture::Shot::new(host.size);
+                let picture = host.take(&shot)?;
                 crate::picture::encode(&picture, std::fs::File::create_new(file)?)?;
                 out.add(
                     format!("peer {peer} at tick {tick}  {}", file.display()),

@@ -1,5 +1,6 @@
 //! An offline preview of the light along a route, before editing any scene file.
 use super::{Probes, wanted};
+use crate::any::AnyGame;
 use crate::geometry::{self, Hit, Walls};
 use crate::host::Host;
 use crate::places::Places;
@@ -352,7 +353,7 @@ impl<G: Game> Play<G> {
     }
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     #[cfg(any(test, not(feature = "packaged")))]
     pub(crate) fn probe_verb(&self, args: &Value) -> Result<Value> {
         crate::host::known(args, "probes", &["samples", "budget", "ms_per_probe"])?;

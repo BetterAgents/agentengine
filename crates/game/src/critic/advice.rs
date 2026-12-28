@@ -1,10 +1,11 @@
 //! Small, optional picture edits. Only speak about what was actually in a view.
 use super::solid::Solids;
 use super::{Flaw, Flaws, Topic};
+use crate::any::AnyGame;
 use crate::host::Host;
 use crate::inspect::Seen;
 use crate::picture::{Composed, Shot, arrives, brightness};
-use crate::{Finish, Game, Light, Material, MaterialField, Mesh, Sky, SkyField, Sway, Water};
+use crate::{Finish, Light, Material, MaterialField, Mesh, Sky, SkyField, Sway, Water};
 use agentengine_core::Vec3;
 use agentengine_land::TerrainLook;
 use agentengine_render::look;
@@ -19,9 +20,9 @@ pub(super) struct Advice {
 }
 
 impl Advice {
-    pub(super) fn scene<G: Game>(
+    pub(super) fn scene(
         &mut self,
-        host: &Host<G>,
+        host: &Host<dyn AnyGame>,
         picture: &Composed,
         solids: &Solids,
         seen: &[Seen],
@@ -122,7 +123,7 @@ impl Advice {
     }
 
     /// One small lighting pass for all eligible lamps. No extra draw for a game without them.
-    pub(super) fn lamps<G: Game>(&mut self, host: &mut Host<G>, flaws: &mut Flaws) {
+    pub(super) fn lamps(&mut self, host: &mut Host<dyn AnyGame>, flaws: &mut Flaws) {
         if !self.try_lamps {
             return;
         }
@@ -214,7 +215,7 @@ struct Edit {
 }
 
 /// Honour explicit zeroes, including in prefabs. A dotted key cannot extend an inline table.
-fn edit<G: Game>(host: &Host<G>, world: &World, name: &str, part: &str, key: &str, value: &str) -> Edit {
+fn edit(host: &Host<dyn AnyGame>, world: &World, name: &str, part: &str, key: &str, value: &str) -> Edit {
     let from = host.session.base().scenes.where_from(world, &format!("{name}/{part}/{key}")).ok();
     let written = from.as_ref().is_some_and(|source| source.note.is_empty());
     let fix = if crate::style::inside(host, world, name, part) {

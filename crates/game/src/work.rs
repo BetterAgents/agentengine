@@ -1,5 +1,6 @@
 //! How much work some ticks and pictures are, counted and not timed, so that it is the same on a busy computer.
 //! `examples/pace` compares two programs by it, and docs/Faster.md tells what it is good for.
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::{Host, known, size, whole};
 use crate::menu::Menu;
@@ -135,6 +136,9 @@ impl<G: Game> Host<G> {
         (self.session, self.menu) = (played(live)?, Menu::default());
         Ok(())
     }
+}
+
+impl Host<dyn AnyGame> {
     /// Only of the session: a film or a trace that goes on belongs to the game, and not to its copy.
     pub(crate) fn one_tick(&mut self) -> Result<()> {
         self.session.step();
@@ -153,7 +157,9 @@ impl<G: Game> Host<G> {
         let times = self.painter()?.times();
         Ok(times.iter().find(|(name, _)| name == "whole").map(|(_, time)| *time))
     }
+}
 
+impl<G: Game> Host<G> {
     /// `{"ticks": 100, "pictures": 8, "again": 6, "size": [1920, 1080]}`: what one of each costs this thread, the hash of
     /// the state after the ticks, and one of each picture.
     pub(crate) fn work_verb(&mut self, args: &Value) -> Result<Value> {

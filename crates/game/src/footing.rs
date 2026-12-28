@@ -1,10 +1,11 @@
 //! Contact with the drawn ground. A mesh can contain many disconnected pieces, some of
 //! them above the ground even when the lowest point of the whole mesh is in it.
+use crate::any::AnyGame;
 use crate::geometry::{self, Walls};
 use crate::host::{Host, known, whole};
 use crate::library::Library;
 use crate::stage::{Shell, Stage};
-use crate::{Game, Material, Mesh, Sway};
+use crate::{Material, Mesh, Sway};
 use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, World};
@@ -216,7 +217,7 @@ fn selection(world: &World, args: &Value) -> Result<(BTreeSet<Entity>, BTreeSet<
     Ok((pieces, ground))
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     pub(crate) fn footing(&self, args: &Value) -> Result<Value> {
         known(args, "footing", &["pieces", "ground", "reach", "tolerance", "most"])?;
         let world = self

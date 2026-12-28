@@ -1,11 +1,12 @@
 //! `call appearance` inspects the first sky and camera. Only `measure=true` takes a picture.
+use crate::Sky;
+use crate::any::AnyGame;
 use crate::host::{Host, known};
 use crate::picture::Shot;
-use crate::{Game, Sky};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Reflect, Value, json};
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     pub(crate) fn appearance_verb(&mut self, args: &Value) -> Result<Value> {
         known(args, "appearance", &["measure"])?;
         let measure = match args.get("measure") {

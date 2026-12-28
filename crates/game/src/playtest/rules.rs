@@ -1,4 +1,5 @@
 //! What counts in a game that does not say so itself: from the command line, or guessed from names.
+use crate::any::AnyGame;
 use crate::bot::Said;
 use crate::game::Game;
 use agentengine_core::Result;
@@ -40,7 +41,7 @@ impl Rule {
         Self { path: path.into(), keys: path.split('/').map(str::to_owned).collect(), is, guessed }
     }
     /// `page == Won`, `score > 10`, or a path alone.
-    pub fn parse<G: Game>(text: &str, game: &G) -> Result<Self> {
+    pub fn parse(text: &str, game: &dyn AnyGame) -> Result<Self> {
         let at = OPS.iter().filter_map(|(sign, op)| Some((text.find(sign)?, *sign, *op))).min_by_key(|(at, ..)| *at);
         let (path, is) = match at {
             Some((at, sign, op)) => {
@@ -59,17 +60,17 @@ impl Rule {
         Ok(Self::new(path, is, false))
     }
 
-    fn value<G: Game>(&self, game: &G) -> Option<Value> {
+    fn value(&self, game: &dyn AnyGame) -> Option<Value> {
         let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
         super::sense::get(game, &keys)
     }
-    fn number<G: Game>(&self, game: &G) -> Option<f64> {
+    fn number(&self, game: &dyn AnyGame) -> Option<f64> {
         match self.value(game)? {
             Value::Bool(on) => Some(f64::from(u8::from(on))),
             value => value.as_f64(),
         }
     }
-    fn is<G: Game>(&self, game: &G) -> Option<bool> {
+    fn is(&self, game: &dyn AnyGame) -> Option<bool> {
         let value = self.value(game);
         let Some((op, wanted)) = &self.is else {
             return Some(match value? {
@@ -153,7 +154,7 @@ impl Rules {
         }
     }
 
-    pub fn apply<G: Game>(&self, game: &G, said: &mut Said) {
+    pub fn apply(&self, game: &dyn AnyGame, said: &mut Said) {
         let own = [
             said.won.is_some(),
             said.lost.is_some(),

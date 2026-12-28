@@ -5,6 +5,7 @@
 use super::findings::{Finding, Judge, LAYERS};
 use super::measured::{Measured, Seen, vector};
 use super::{Composed, Composer, Painter, Part, Pixels, Shot, caption, cut, seen};
+use crate::any::AnyGame;
 use crate::closeup::Closeup;
 use crate::game::Game;
 use crate::host::{Host, known, size};
@@ -302,7 +303,7 @@ impl Kept {
     }
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// The numbers behind the solid surfaces of a picture: what they are made of, the light on them, how far away they
     /// are, and which entity each pixel belongs to. For whoever measures instead of looking.
     ///
@@ -421,7 +422,9 @@ impl<G: Game> Host<G> {
         });
         Ok(Shot { part, ..shot })
     }
+}
 
+impl<G: Game> Host<G> {
     /// Writes one picture with all passes of all views, and tells what is wrong in them.
     pub(crate) fn passes_verb(&mut self, args: &Value) -> Result<Value> {
         const NAMES: [&str; 9] = ["file", "views", "view", "passes", "overlays", "around", "crop", "zoom", "size"];

@@ -127,7 +127,8 @@ impl Pen<'_> {
 impl<G: Game> Host<G> {
     /// Draw the run once more, with the marks, and write it into a PNG.
     pub(crate) fn critic_sheet(&mut self, critique: &Critique, file: &Path) -> Result<()> {
-        let tape = self.tape.take::<super::Tape<G>>().ok_or_else(|| Fault::new("nobody has written down what was played"))?;
+        let tape =
+            self.tape.take::<super::Tape<G>>().ok_or_else(|| Fault::new("nobody has written down what was played"))?;
         let done = self.sheet_of(critique, &tape);
         self.tape.put(tape);
         done?.write_png(file)

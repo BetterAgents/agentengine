@@ -1,5 +1,6 @@
 //! One game without a window that a bot has for itself: to play a move in it, to look, and to go back.
 use super::moves::{Move, Name};
+use crate::any::AnyGame;
 use crate::any::one_game;
 use crate::base::Base;
 use crate::controls::Heard;
@@ -91,8 +92,9 @@ pub struct Usable {
 impl<G: Game> Runner<G> {
     /// In the first state of the game, or of one of its scenes.
     pub fn begin(base: Base, scene: Option<&str>, seed: u64) -> Result<Self> {
-        let (game, _) = guard(|| session::first(seed, scene, &base, &Default::default(), |start| Ok(Box::new(G::new(start)?))))
-            .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
+        let (game, _) =
+            guard(|| session::first(seed, scene, &base, &Default::default(), |start| Ok(Box::new(G::new(start)?))))
+                .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
         let mut runner = Self::around(one_game(game), base, seed)?;
         runner.host.session.begins(scene);
         Ok(runner)
@@ -275,8 +277,8 @@ impl<G: Game> Runner<G> {
 
 /// The hands do what a move asks for, before its first tick. `hands` is what they did before, and `sent` counts the
 /// commands of the interface.
-pub fn begin<G: Game>(
-    host: &mut Host<G>,
+pub fn begin(
+    host: &mut Host<dyn AnyGame>,
     hands: &mut Move,
     pointer: &mut Vec2,
     one: &Move,

@@ -225,7 +225,8 @@ pub(crate) fn again<G: Game>(old: &Replay, folder: &Path, out: &Path) -> Result<
         let mut state = match &begun {
             // From the files, because they are a part of what is accepted.
             Begun::Anew(scene) => {
-                let (game, _) = first(old.seed, scene.as_deref(), &base, &opened.kept, |start| Ok(Box::new(G::new(start)?)))?;
+                let (game, _) =
+                    first(old.seed, scene.as_deref(), &base, &opened.kept, |start| Ok(Box::new(G::new(start)?)))?;
                 State::new(one_game(game), base, opened.kept)
             }
             Begun::Later => State::<G>::restore_replay(old.seed, &old.start)?,

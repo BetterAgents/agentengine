@@ -3,7 +3,8 @@ use super::eye::belongs;
 use super::sources::Sources;
 use super::tape::Moment;
 use super::{Facts, Flaw, Flaws, Topic, kind};
-use crate::game::{Game, Place};
+use crate::any::AnyGame;
+use crate::game::Place;
 use crate::host::Host;
 use crate::look::{Flash, Material, Mesh};
 use crate::motion::record::{Walk, figures, flat_height, walk};
@@ -260,7 +261,7 @@ impl Events {
     }
 
     /// Look at the state after a tick.
-    pub fn tick<G: Game>(&mut self, host: &mut Host<G>, moment: Moment, player: Option<Entity>) {
+    pub fn tick(&mut self, host: &mut Host<dyn AnyGame>, moment: Moment, player: Option<Entity>) {
         let tick = moment.tick;
         self.ticks += 1;
         for cue in host.session.sounds.drain(..) {
@@ -514,9 +515,9 @@ impl Events {
     }
 
     /// The end: what was silent, what was stiff, and what a graph has that nobody ever sees.
-    pub fn end<G: Game>(
+    pub fn end(
         mut self,
-        host: &Host<G>,
+        host: &Host<dyn AnyGame>,
         player: &str,
         sources: &Sources,
         flaws: &mut Flaws,
@@ -627,9 +628,9 @@ impl Events {
         }
     }
 
-    fn animations<G: Game>(
+    fn animations(
         &mut self,
-        host: &Host<G>,
+        host: &Host<dyn AnyGame>,
         player: &str,
         sources: &Sources,
         flaws: &mut Flaws,
@@ -724,7 +725,7 @@ impl Events {
     }
 
     /// Who slides without moving its legs, as soon as it is known.
-    pub fn stiff_ones<G: Game>(&self, host: &Host<G>, flaws: &mut Flaws) {
+    pub fn stiff_ones(&self, host: &Host<dyn AnyGame>, flaws: &mut Flaws) {
         let Some(world) = host.session.world() else { return };
         for (entity, past) in &self.figures {
             if past.stiff.0 < GOES || past.stiff.1 < 0.5 * self.unit {

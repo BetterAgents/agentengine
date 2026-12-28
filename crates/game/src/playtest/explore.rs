@@ -10,6 +10,7 @@ use super::runner::{Played, Pulse, Runner};
 use super::sense::{Eyes, Paths, things};
 use super::skill::{Play, SKILLS, Worth};
 use super::{HashMap, HashSet};
+use crate::any::AnyGame;
 use crate::base::{self, Base};
 use crate::bot::{Bot, Plan, Said, position};
 use crate::game::Game;
@@ -641,7 +642,7 @@ fn one_ticks(trail: &[Move]) -> u32 {
 
 /// What the game says about this state, and what follows from the rules of whoever has asked. With the place of the
 /// player when the game names one.
-pub fn ask<G: Game>(game: &G, rules: &Rules, at: Option<Vec3>) -> (Said, Option<Vec3>) {
+pub fn ask(game: &dyn AnyGame, rules: &Rules, at: Option<Vec3>) -> (Said, Option<Vec3>) {
     let mut bot = Bot { acts: false, ..Bot::new(at, Random::new(1)) };
     game.playtest(&mut bot);
     rules.apply(game, &mut bot.said);
@@ -650,7 +651,7 @@ pub fn ask<G: Game>(game: &G, rules: &Rules, at: Option<Vec3>) -> (Said, Option<
 }
 
 /// What the game would do now.
-pub fn plan<G: Game>(game: &G, at: Option<Vec3>, random: &mut Random) -> Plan {
+pub fn plan(game: &dyn AnyGame, at: Option<Vec3>, random: &mut Random) -> Plan {
     let mut bot = Bot::new(at, Random::new(random.bits()));
     game.playtest(&mut bot);
     bot.plan

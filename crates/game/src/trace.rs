@@ -8,6 +8,7 @@ mod tests;
 mod text;
 mod twin;
 
+use crate::any::AnyGame;
 use crate::controls::Controls;
 use crate::game::Game;
 use crate::host::{Host, known};
@@ -291,7 +292,7 @@ fn numbers<G: Game>(stretches: &[Stretch<G>]) -> Vec<(usize, [u64; 2])> {
     stretches.iter().enumerate().filter_map(|(k, stretch)| Some((k, stretch.ticks()?))).collect()
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     /// Before a tick: what the interface has used goes along with the hands.
     pub(crate) fn note_aside(&mut self) {
         for notes in [&mut self.panel.menu.notes, &mut self.menu.notes] {

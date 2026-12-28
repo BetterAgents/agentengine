@@ -1,6 +1,7 @@
 //! Snapshot of the schedule and of the last picture. Never open a device,
 //! wait for preparation or make an otherwise absent cell live to inspect it.
-use super::{Fault, Game, Graphics, Host, Result, Value, closest, json, known};
+use super::{Fault, Graphics, Host, Result, Value, closest, json, known};
+use crate::any::AnyGame;
 use agentengine_core::Tick;
 use agentengine_scene::{
     Anchor, Cell, Map,
@@ -70,7 +71,7 @@ fn status(map: &Map, cell: &Cell, scheduled: &[&Batch], stream: &Value) -> Resul
     Ok(data)
 }
 
-impl<G: Game> Host<G> {
+impl Host<dyn AnyGame> {
     pub(super) fn map_verb(&self, args: &Value) -> Result<Value> {
         known(args, "map", &["all", "cell"])?;
         let map = self.session.state.game.map().ok_or_else(|| {

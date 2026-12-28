@@ -72,7 +72,12 @@ pub(crate) trait AnyGame: Reflect + Any {
     fn start(&self, start: &mut Start) -> Result<Box<dyn AnyGame>>;
     /// Play a recording up to the tick before `tick`, for as long as `goes_on` says so. Returns its last tick with what the
     /// player has kept and the state.
-    fn play_until(&self, replay: &Replay, tick: Tick, goes_on: &mut dyn FnMut() -> bool) -> Option<(Tick, Value, Value)>;
+    fn play_until(
+        &self,
+        replay: &Replay,
+        tick: Tick,
+        goes_on: &mut dyn FnMut() -> bool,
+    ) -> Option<(Tick, Value, Value)>;
 }
 
 /// Commands for one kind of game.
@@ -222,7 +227,12 @@ impl<G: Game> AnyGame for G {
     fn start(&self, start: &mut Start) -> Result<Box<dyn AnyGame>> {
         Ok(Box::new(G::new(start)?))
     }
-    fn play_until(&self, replay: &Replay, tick: Tick, goes_on: &mut dyn FnMut() -> bool) -> Option<(Tick, Value, Value)> {
+    fn play_until(
+        &self,
+        replay: &Replay,
+        tick: Tick,
+        goes_on: &mut dyn FnMut() -> bool,
+    ) -> Option<(Tick, Value, Value)> {
         let mut player = Player::<State<G>>::new(replay).ok()?;
         while player.tick().next() < tick {
             player.step().ok()?;
