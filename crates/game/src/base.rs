@@ -3,6 +3,7 @@ use crate::game::{Game, Settings};
 use crate::library::{self, Library};
 use agentengine_assets::{Kind, Text};
 use agentengine_core::{Fault, Result};
+use agentengine_reflect::Reader;
 use agentengine_scene::Scenes;
 use agentengine_world::{Types, World};
 use std::any::TypeId;
@@ -43,13 +44,11 @@ impl Base {
         Self::from_library::<G>(folder, Library::new(folder.to_owned()))
     }
     pub(crate) fn from_library<G: Game>(folder: &Path, library: Library) -> Result<Self> {
-        let mut types = Types::new();
-        crate::look::types(&mut types);
-        G::types(&mut types);
+        let scenes = read(folder, &library)?;
         let base = Self {
             folder: folder.to_owned(),
-            types: Arc::new(types),
-            scenes: Arc::new(read(folder, &library)?),
+            types: types::<G>(&scenes),
+            scenes: Arc::new(scenes),
             library,
             title: Settings::of::<G>().title.into(),
             assets: folder.join("assets").is_dir(),
@@ -88,46 +87,71 @@ impl Base {
         base
     }
 
-    fn keep<G: Game>(&self) {
+    pub(crate) fn keep<G: Game>(&self) {
         KNOWN.with_borrow_mut(|known| {
             known.retain(|(game, _)| *game != TypeId::of::<G>());
             known.push((TypeId::of::<G>(), self.clone()));
         });
     }
 
+    fn latest<G: Game, T>(read: impl FnOnce(&Self) -> T) -> Option<T> {
+        KNOWN.with_borrow(|known| known.iter().find(|(game, _)| *game == TypeId::of::<G>()).map(|(_, base)| read(base)))
+    }
+
     /// Without a session before, the files come from the present folder, where cargo starts tests.
     pub fn known<G: Game>() -> Result<Self> {
-        let known = KNOWN.with_borrow(|known| {
-            known.iter().find(|(game, _)| *game == TypeId::of::<G>()).map(|(_, base)| base.clone())
-        });
-        known.map_or_else(|| Self::open::<G>(&std::env::current_dir()?), Ok)
+        Self::latest::<G, _>(Self::clone).map_or_else(|| Self::open::<G>(&std::env::current_dir()?), Ok)
+    }
+
+    /// The simulation can also read a single command without opening a game first.
+    pub(crate) fn command_reader<G: Game>() -> Reader {
+        Self::latest::<G, _>(Self::reader).unwrap_or_else(Reader::tolerant)
+    }
+
+    /// A save can contain a world, or a map whose unchanged entities come from these files.
+    pub(crate) fn reader(&self) -> Reader {
+        crate::session::reader(&self.types).give(self.scenes.clone())
+    }
+
+    fn take_scenes<G: Game>(&mut self, scenes: Scenes) {
+        if self.scenes.maps().next().is_some() != scenes.maps().next().is_some() {
+            self.types = types::<G>(&scenes);
+            self.read_files();
+        }
+        self.scenes = Arc::new(scenes);
     }
 
     /// Read the scene files anew, for a state that is made anew.
     pub fn again<G: Game>(&self) -> Result<Self> {
         let assets = self.folder.join("assets").is_dir();
-        let base = Self { scenes: Arc::new(read(&self.folder, &self.library)?), assets, ..self.clone() };
-        base.keep::<G>();
+        let mut base = Self { assets, ..self.clone() };
+        base.take_scenes::<G>(read(&self.folder, &self.library)?);
         Ok(base)
     }
 
     /// Bring what has changed in the scene files into a world that lives. After a mistake everything is as before.
-    pub fn reload<G: Game>(&mut self, world: Option<&mut World>) -> Result<Vec<agentengine_scene::Change>, Vec<Fault>> {
+    pub fn reload<G: Game>(&mut self, game: &mut G) -> Result<Vec<agentengine_scene::Change>, Vec<Fault>> {
         let one = |fault: Fault| vec![shown(fault)];
-        if !self.assets {
+        if !self.assets && game.map().is_none() {
             // Nothing in the world can come from a file.
             *self = self.again::<G>().map_err(one)?;
+            self.keep::<G>();
             return Ok(Vec::new());
         }
         let edits = self.scenes.edits().map_err(one)?;
         if edits.is_empty() {
             return Ok(Vec::new());
         }
-        let mut empty = None;
-        let world = world.unwrap_or_else(|| empty.insert(World::with_types((*self.types).clone())));
         let mut scenes = Scenes::clone(&self.scenes);
-        let changes = scenes.reload(world, &edits).map_err(|all| all.into_iter().map(shown).collect::<Vec<_>>())?;
-        self.scenes = Arc::new(scenes);
+        let changes = if let Some(map) = game.map_mut() {
+            scenes.reload_map(map, &edits)
+        } else {
+            let mut empty = None;
+            let world = game.world_mut().unwrap_or_else(|| empty.insert(self.world()));
+            scenes.reload(world, &edits)
+        };
+        let changes = changes.map_err(|all| all.into_iter().map(shown).collect::<Vec<_>>())?;
+        self.take_scenes::<G>(scenes);
         self.keep::<G>();
         Ok(changes)
     }
@@ -154,10 +178,10 @@ impl Base {
         names
     }
 
-    /// The names that a game can start with: its own, then the scene files.
+    /// The names that a game can start with: its own, then the scene files and maps.
     pub fn names<G: Game>(&self) -> Vec<String> {
         let mut names = self.own_names::<G>();
-        for file in self.scenes.scenes() {
+        for file in self.scenes.scenes().chain(self.scenes.maps()) {
             if !names.iter().any(|name| name == file) {
                 names.push(file.to_owned());
             }
@@ -179,6 +203,17 @@ impl Base {
     }
 }
 
+fn types<G: Game>(scenes: &Scenes) -> Arc<Types> {
+    let mut types = Types::new();
+    crate::look::types(&mut types);
+    if scenes.maps().next().is_some() {
+        // A tool can also load one scene of a map into an ordinary world.
+        agentengine_scene::map::types(&mut types);
+    }
+    G::types(&mut types);
+    Arc::new(types)
+}
+
 /// With the path from the folder of the game, and not from `assets`.
 pub(crate) fn shown(mut fault: Fault) -> Fault {
     if Scenes::owns(&fault.file) {
@@ -193,7 +228,7 @@ fn read(folder: &Path, library: &Library) -> Result<Scenes> {
         let mut texts = Vec::new();
         if let Some(assets) = assets {
             for path in assets.list(Kind::Text, "").into_iter().filter(|path| Scenes::owns(path)) {
-                let text = assets.get::<Text>(&path)?;
+                let text = assets.get::<Text>(&path).map_err(shown)?;
                 texts.push((path, text.0.clone()));
             }
         }
