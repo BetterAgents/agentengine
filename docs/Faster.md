@@ -17,6 +17,26 @@ pace --count --against target/before.txt    # 4. does it less, and are states an
 `--profile measure` is `--release` without the optimisation over all crates. An edit is built in 7 to 15 seconds and not
 in a minute, and the program does about 2 % more instructions.
 
+## A quiet turn for timings
+
+Build first in an ordinary turn. Run both versions in the same quiet turn when comparing times. For example,
+put the two calls to the built programs in `measure.sh` and run
+
+```sh
+agentengine turn --quiet --strict --for 5m -- sh measure.sh
+```
+
+The measurement waits in the long queue. Once first it holds back new jobs, even short and spare ones. If any
+jobs are still running after two minutes it names them and gives up. The quiet itself lasts up to three minutes
+unless you set `--for`, at most ten minutes. After that the command keeps running and others can start. The report
+says how much of the command ran after the quiet ended. Discard a timing that ran past the limit.
+
+Only jobs using this line and a version that knows `--quiet` wait. Every five seconds and at the end, `ps` samples
+processor time outside the command and its children. The report on stderr gives the average, the peak and the
+busiest other program. A process that starts and ends between samples can go unseen. With `--strict`, more than
+half a processor on average gives exit code 75. Without `ps` the load is unknown. Compare the times of the same
+fixed loop before and after to spot a change in clock speed.
+
 ## The loop
 
 1. **Profile.** `--hot` looks at the main thread every fifth of a millisecond for two seconds. It tells which crates and

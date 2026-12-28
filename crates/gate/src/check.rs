@@ -4,7 +4,7 @@
 //! branch need not be rebased, and what was built stays warm for the next check, from whichever worktree it comes.
 use crate::plan::{Plan, Workspace};
 use agentengine_core::{Fault, Result};
-use agentengine_turns::{Line, Turn, inside};
+use agentengine_turns::{Line, Turn, free, inside};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -344,13 +344,6 @@ fn since(here: &Path, passed: Option<&str>, main: &str) -> String {
 
 fn short(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
-}
-
-/// Gigabytes on the disk of a folder, where `df` can tell.
-fn free(folder: &Path) -> Option<f64> {
-    let table = Command::new("df").arg("-Pk").arg(folder).output().ok()?;
-    let text = String::from_utf8_lossy(&table.stdout).into_owned();
-    Some(text.lines().nth(1)?.split_whitespace().nth(3)?.parse::<f64>().ok()? / 1_048_576.0)
 }
 
 fn git(folder: &Path, words: &[&str]) -> Result<String> {

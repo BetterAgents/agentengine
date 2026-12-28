@@ -26,7 +26,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
   list, log, quit [--all]      what runs here; what happened and was printed; end it
-  turn [--long] -- COMMAND     cargo typed by hand, sharing the processors with all who build on this computer
+  turn [--long] -- COMMAND     share processors with other builds. Use --quiet for measurements
   worktree NAME, doctor, mcp, hook   reuse a build in git, check this computer, serve MCP, errors after an edit
 
 Steps, alone as commands or in a SCRIPT:
@@ -626,14 +626,20 @@ wait 0.5s                 as a step: lets real time pass, for a game that runs i
   run, restart, sweep, check, cook, test, critic, playtest, replay, worktree and `record --again` can return code 6
   during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("turn", "\
-turn [--long] -- COMMAND ..     run any command in the line of this computer, and pass its exit code on
+turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
+turn --quiet [--for 3m] [--strict] -- COMMAND ..    measure alone, then report other work and the clock
 turn                            who builds and tests now, and who waits
   Many builds at once slow each other down. In a turn all of them together have as many jobs and test threads as
   there are processors, and what is short stays fast. All commands of this program do so by themselves. Use it for
   cargo typed by hand: `agentengine turn -- cargo test -p NAME`.
   --long    for what takes minutes, such as `cargo test --workspace` or clippy. Two of them run at a time, in the
             order in which they came, and who waits says for whom. A process that is killed is not waited for
-  --spare   for what nobody waits for: it begins at once, and only gets the processors that all others leave
+  --spare   for what nobody waits for. It gets the processors that all others leave
+  --quiet   takes a place in the long line. Once first it holds back new jobs, even short and spare ones, and
+            gives running jobs two minutes to finish. If any still run it names them and gives up
+  --for     how long to keep quiet once alone, usually 3m, at most 10m. Then other jobs can start even if the
+            command runs on. A turn inside a quiet turn shares it
+  --strict  exit with 75 if other programs use more than half a processor on average, where ps can tell
   AGENTENGINE_TURNS=off ends all this for whoever sets it, AGENTENGINE_TURNS=FOLDER makes another line."),
     ("worktree", "\
 worktree NAME [--branch B]      a git worktree in ../NAME, on the branch B or NAME. If there is none, also
