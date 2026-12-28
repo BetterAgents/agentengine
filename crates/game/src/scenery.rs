@@ -18,6 +18,7 @@ use grass::{Meadow, Plants};
 use std::sync::Arc;
 use terrain::{Grains, Land, Maps};
 use things::Wood;
+pub(crate) use things::distant;
 
 /// The state of a world for one picture.
 pub struct Now<'a> {

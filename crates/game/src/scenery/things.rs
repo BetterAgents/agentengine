@@ -1,6 +1,7 @@
 //! Trees, stones and other things of a scatter in the scene of the renderer: one assembly, whose parts the graphics
 //! card culls and draws with fewer corners the further away they are.
 mod canopy;
+pub(crate) mod distant;
 use super::Now;
 use crate::dye;
 use crate::library::Library;
