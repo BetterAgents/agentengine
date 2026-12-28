@@ -115,6 +115,10 @@ debug = false
 # Only used for whole images, archives and fonts, where level 1 is felt.
 [profile.dev.package.png]
 opt-level = 3
+[profile.dev.package.pnblock]
+# Otherwise the encoder fits every block a second time to check its SIMD code.
+opt-level = 3
+debug-assertions = false
 [profile.dev.package.zstd-sys]
 opt-level = 3
 

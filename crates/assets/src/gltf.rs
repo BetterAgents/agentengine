@@ -38,7 +38,9 @@ pub struct Gltf {
 /// ```
 pub fn read_gltf(name: &str, bytes: &[u8], file: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Gltf> {
     let (model, images) = read(name, bytes, &file)?;
-    let images = images.into_iter().map(|(path, bytes)| Ok((path, texture::embedded(&bytes, Compress::None)?)));
+    let images = images
+        .into_iter()
+        .map(|(path, bytes)| Ok((path, texture::embedded(&bytes, Compress::None, Default::default())?)));
     Ok(Gltf { model, images: images.collect::<Result<_>>()? })
 }
 

@@ -36,7 +36,7 @@ mod watch;
 pub use assets::{Asset, Assets, Handle};
 pub use blockers::blocker_boxes;
 pub use blocks::decode;
-pub use cook::{Report, Root, Rules, cook};
+pub use cook::{Report, Root, Rules, cook, cook_for_edit};
 pub use far::{FarModel, Stationary, far_model};
 pub use figure::{
     Alpha, Animation, Channel, Event, Finish, Interpolation, Joint, Light, LightKind, Morph, Path, Skin, UvTransform,
