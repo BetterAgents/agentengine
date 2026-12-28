@@ -42,6 +42,7 @@ mod sheets;
 mod show;
 mod step;
 mod suite;
+mod sweep;
 mod told;
 mod tune;
 mod turn;
@@ -63,7 +64,8 @@ use words::Word;
 /// Every command that is not a step of a script.
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "critic", "test", "record", "replay", "compare", "playtest",
-    "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp", "help",
+    "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
+    "help",
 ];
 
 fn main() -> ExitCode {
@@ -255,6 +257,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             let steps = script(context, args.left())?;
             play::attempt(&mut play::find(context)?, context, &steps, diff.as_deref())
         }
+        "sweep" => sweep::run(context, &mut args),
         // For `calls::begin`.
         "build" => {
             let built = compile::build(context, &compile::target(&mut args)?)?;

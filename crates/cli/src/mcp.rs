@@ -241,11 +241,16 @@ impl Session {
         }
         let (command, words) = command(name, args)?;
         let before = context.folder.clone();
-        let result = crate::calls::execute(context, &command, words);
-        if ["run", "restart", "wait"].contains(&command.as_str()) && result.is_ok() {
+        let started = if command == "wait" && words.is_empty() {
+            crate::calls::wait(context)?
+        } else {
+            crate::calls::execute(context, &command, words)?;
+            matches!(command.as_str(), "run" | "restart")
+        };
+        if started {
             self.started(context, &before);
         }
-        result
+        Ok(())
     }
 
     /// Remember the game, and tell what it can be told to do, unless the client knows it.
@@ -374,6 +379,19 @@ fn checked(name: &str, args: &Value) -> Result<()> {
             }
         }
     }
+    if name == "play" {
+        if !args["sweep"].is_null() {
+            if !args["sweep"].as_array().is_some_and(|keys| (1..=2).contains(&keys.len())) {
+                return Err(Problem::usage("`sweep` needs one or two keys").fix("such as [\"player/jump=2..4/0.25\"]"));
+            }
+            clash(
+                "sweep",
+                &["try", "motion", "every_frame", "trace", "film", "clip", "last", "record", "replace", "won"],
+            )?;
+        } else if let Some(key) = ["measure", "jobs", "many"].into_iter().find(|key| given(&args[*key])) {
+            return Err(Problem::usage(format!("`{key}` needs `sweep`")).fix("give the key and its values in `sweep`"));
+        }
+    }
     if args["motion"] == true {
         clash("motion", &["try", "record"])?;
     } else if args["every_frame"] == true {
@@ -461,6 +479,15 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
                 words.extend(text("script").map(|script| script.as_str().into()));
             }
             action
+        }
+        "play" if args["sweep"].is_array() => {
+            let script = text("script").ok_or_else(|| Problem::usage("`sweep` needs a `script`"))?;
+            words.extend(list("sweep").into_iter().map(|text| Word { text, quoted: true }));
+            words.push(Word { text: script + "\n", quoted: true });
+            option(&mut words, "--measure", numbers("measure").filter(|paths| !paths.is_empty()));
+            option(&mut words, "--jobs", text("jobs"));
+            words.extend((args["many"] == true).then(|| "--many".into()));
+            "sweep".into()
         }
         "play" => {
             words.extend((args["clip"] == true).then(|| "--clip".into()));
@@ -651,9 +678,9 @@ const LOOKS: [&str; 12] =
 /// The answer to a call: text, then the pictures themselves.
 fn content(context: &mut Context, problem: Option<Problem>, seen: &mut Seen) -> Value {
     let mut text = context.take();
-    // What is not done yet is no failure.
-    let problem = problem.filter(|problem| !problem.is_told());
-    if let Some(problem) = &problem {
+    // A table can already say which runs failed. Only a pending answer is no failure.
+    let failed = problem.as_ref().is_some_and(|p| !p.is_told() || p.kind != crate::problem::Kind::Late);
+    if let Some(problem) = problem.filter(|p| !p.is_told()) {
         text.push_str(&problem.to_string());
     }
     let mut pictures = Vec::new();
@@ -704,7 +731,7 @@ fn content(context: &mut Context, problem: Option<Problem>, seen: &mut Seen) -> 
         }
     }
     let parts: Vec<Value> = [json!({"type": "text", "text": text.trim_end()})].into_iter().chain(pictures).collect();
-    json!({"content": parts, "isError": problem.is_some()})
+    json!({"content": parts, "isError": failed})
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -763,6 +790,10 @@ fn tools(commands: &str) -> Value {
         tool("play", format!("Run steps in the game, separated by ; or lines, up to the first that fails. Pictures of `shot` come back too.\n{steps}{known}"), false, &[], json!({
             "script": text("Needed, except with `last`. Such as: send jump; step 20; expect player/on_floor == false; state player; shot"),
             "try": flag("Put everything back afterwards, and tell what the script has changed"),
+            "sweep": list("string", "Play the script from here in a fresh copy per value. One or two state or tuning keys, such as player/jump=2..4/0.25 and wind=0,3. Returns a table and one sheet of shots"),
+            "measure": list("string", "For sweep, state paths to read at the end of each run"),
+            "jobs": number("For sweep, how many games can run at once"),
+            "many": flag("For sweep, allow more than 64 runs"),
             "film": flag("Show what happens meanwhile as one strip of pictures with their ticks: the moments that differ most, and only where something moves. The step `film` has options"),
             "last": text("Instead of a script: the same of what has happened already, such as 10s, also when a person has played it in the window"),
             "clip": flag("With `film` or `last`: also a video (mp4, without sound), as a path"),

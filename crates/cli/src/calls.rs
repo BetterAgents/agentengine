@@ -34,7 +34,7 @@ fn is_long(command: &str, words: &[Word]) -> bool {
     let has = |option: &str| words.iter().any(|word| word.text == option);
     let asks = has("--help") || has("-h");
     match command {
-        "run" | "restart" | "check" | "test" | "critic" | "playtest" | "watch" | "replay" | "net" => !asks,
+        "run" | "restart" | "check" | "test" | "critic" | "playtest" | "watch" | "replay" | "net" | "sweep" => !asks,
         "describe" => matches!(words, [one] if one.text=="net"),
         // It waits for a build that runs.
         "worktree" => !(asks || has("--remove")),
@@ -65,12 +65,15 @@ fn locked(path: &Path) -> Option<File> {
 /// Do what a command says. If that can take long, in a process of its own.
 pub fn execute(context: &mut Context, command: &str, mut words: Vec<Word>) -> Result<()> {
     if command == "wait" && words.is_empty() {
-        return wait(context);
+        return wait(context).map(drop);
     }
     if !is_long(command, &words) {
         return crate::execute(context, command, words);
     }
-    if let [.., last] = &mut words[..]
+    // A sweep can still have `--measure` after its script.
+    let input =
+        if command == "sweep" { words.iter_mut().find(|w| !w.quoted && w.text == "-") } else { words.last_mut() };
+    if let Some(last) = input
         && last.text == "-"
     {
         let text = std::io::read_to_string(std::io::stdin());
@@ -94,14 +97,14 @@ pub fn begin(context: &Context, folder: &Path, command: &str) -> Result<()> {
     Ok(())
 }
 
-/// `wait`: for the end of what goes on here.
-fn wait(context: &mut Context) -> Result<()> {
+/// `wait`: for the end of what goes on here. Only a call that started a game gives MCP one to close.
+pub fn wait(context: &mut Context) -> Result<bool> {
     let mut calls = Call::all(&context.folder);
     // The newest of those that still work, or else the newest.
     let at = calls.iter().rposition(Call::works).or(calls.len().checked_sub(1));
     let Some(call) = at.map(|at| calls.swap_remove(at)) else {
         context.answer(vec!["nothing goes on here".into()], &json!({"goes_on": false}), "");
-        return Ok(());
+        return Ok(false);
     };
     if context.waits && context.timeout.is_none() {
         context.until = Instant::now() + 2 * FAR;
@@ -109,7 +112,8 @@ fn wait(context: &mut Context) -> Result<()> {
     if !context.json {
         context.say(&format!("{}:", call.title()));
     }
-    call.follow(context, None)
+    let started = matches!(call.read()["command"].as_str(), Some("run" | "restart"));
+    call.follow(context, None).map(|()| started)
 }
 
 /// The call that still builds or starts a game in this folder, and how far it is.

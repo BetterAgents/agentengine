@@ -197,8 +197,8 @@ fn all(context: &Context, built: &Built, start: &Start, files: &[PathBuf], jobs:
     })
 }
 
-/// Work on the files side by side, as many at once as the computer has room for. The results are in their order.
-pub fn each<T: Send>(files: &[PathBuf], jobs: Option<usize>, work: impl Fn(&Path) -> T + Sync) -> Vec<T> {
+/// Work side by side, as many at once as the computer has room for. The results are in their order.
+pub fn each<F: Sync, T: Send>(files: &[F], jobs: Option<usize>, work: impl Fn(&F) -> T + Sync) -> Vec<T> {
     // A game has several threads of its own.
     let cores = std::thread::available_parallelism().map_or(4, |count| count.get());
     let given = jobs.is_some();
@@ -217,9 +217,7 @@ pub fn each<T: Send>(files: &[PathBuf], jobs: Option<usize>, work: impl Fn(&Path
                         continue;
                     }
                     let at = next.fetch_add(1, Ordering::Relaxed);
-                    calls::tell(|| {
-                        format!("{} of {} scripts and recordings have begun", at.min(files.len()), files.len())
-                    });
+                    calls::tell(|| format!("{} of {} runs have begun", at.min(files.len()), files.len()));
                     if let Some(file) = files.get(at) {
                         let result = work(file);
                         results.lock().unwrap_or_else(|e| e.into_inner()).push((at, result));
