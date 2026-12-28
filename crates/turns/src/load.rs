@@ -46,7 +46,13 @@ pub fn outside<T>(deadline: Instant, run: impl FnOnce() -> T) -> (T, Option<Load
     (result, watch.ok().and_then(|thread| thread.join().ok().flatten()))
 }
 
-type Snapshot = BTreeMap<u32, (String, f64)>;
+struct Process {
+    name: String,
+    seconds: f64,
+    own: bool,
+}
+
+type Snapshot = BTreeMap<u32, Process>;
 
 fn sample() -> Option<Snapshot> {
     if cfg!(windows) {
@@ -73,13 +79,13 @@ fn read(list: &str, root: u32) -> Option<Snapshot> {
         let (Some(pid), Some(parent), Some(cpu)) = (number(), number(), word()) else { continue };
         let name = Path::new(rest.trim()).file_name().unwrap_or_default().to_string_lossy();
         children.entry(parent).or_default().push(pid);
-        found.insert(pid, (name.into_owned(), time(cpu)));
+        found.insert(pid, Process { name: name.into_owned(), seconds: time(cpu), own: false });
     }
     // Even the sampler itself belongs to this tree. The order of rows in ps does not matter.
     found.get(&root)?;
     let mut own = vec![root];
     while let Some(pid) = own.pop() {
-        found.remove(&pid);
+        found.get_mut(&pid)?.own = true;
         own.extend(children.remove(&pid).unwrap_or_default());
     }
     Some(found)
@@ -98,9 +104,14 @@ impl Work {
             return;
         }
         let mut total = 0.;
-        for (pid, (name, seconds)) in now {
+        for (pid, Process { name, seconds, own }) in now {
+            // A background child may have lost its parent since the previous sample.
+            // Its accumulated work still belongs to the command for this interval.
+            if *own || previous.get(pid).is_some_and(|process| process.own) {
+                continue;
+            }
             // A new process has done all its work since the last look. A reused number can go backwards.
-            let before = previous.get(pid).map_or(0., |(_, cpu)| *cpu);
+            let before = previous.get(pid).map_or(0., |process| process.seconds);
             let used = if *seconds >= before { seconds - before } else { *seconds };
             if used > 0. && used.is_finite() {
                 *self.seconds.entry(name.clone()).or_default() += used;
@@ -134,7 +145,7 @@ mod tests {
         let start = list("1 0 1-00:00:00 system\n6 1 0:50 old\n7 1 0:03 /bin/rustc\n");
         let later = list("1 0 1-00:00:01 system\n7 1 0:05 /bin/rustc\n8 1 0:03 rustc\n");
         let end = list("1 0 1-00:00:01 system\n7 1 0:05 /bin/rustc\n8 1 0:01 other job\n");
-        assert_eq!(start.len(), 3);
+        assert_eq!(start.values().filter(|p| !p.own).count(), 3);
         assert!(read("no process list", 2).is_none());
         let mut work = Work::default();
         work.add(&start, &later, Duration::from_secs(5));
@@ -142,5 +153,16 @@ mod tests {
         let load = work.load().unwrap();
         assert_eq!((load.average, load.peak), (1., 1.2));
         assert_eq!(load.busiest, Some(("rustc".to_owned(), 5.)));
+    }
+
+    #[test]
+    fn a_child_outliving_its_shell_does_not_charge_its_past_work_to_others() {
+        let first = read("2 1 0:01 turn\n3 2 0:01 sh\n4 3 0:20 worker\n", 2).unwrap();
+        let second = read("2 1 0:02 turn\n4 1 0:25 worker\n", 2).unwrap();
+        let last = read("2 1 0:02 turn\n4 1 0:26 worker\n", 2).unwrap();
+        let mut work = Work::default();
+        work.add(&first, &second, EVERY);
+        work.add(&second, &last, EVERY);
+        assert_eq!(work.load().unwrap().average, 0.1);
     }
 }

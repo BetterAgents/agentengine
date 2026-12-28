@@ -308,6 +308,47 @@ fn the_quiet_expires_even_if_the_owner_goes_on() {
 }
 
 #[test]
+fn a_direct_holder_of_places_must_finish_before_quiet() {
+    let folder = Folder::new("direct-holder");
+    let line = folder.line(4);
+    let mut held = line.places();
+    assert_eq!(held.take(1, true, 0), 1);
+    assert!(line.quiet("give up", Duration::from_secs(2), |_| false).unwrap().is_none());
+    assert_eq!(held.free(), 3);
+    let turn = line
+        .quiet("retry", Duration::from_secs(2), |_| {
+            held.give(1);
+            true
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.free(), 0);
+    assert_eq!(line.jobs()[0].places, 4);
+    drop(turn);
+    assert_eq!(held.free(), 4);
+}
+
+#[test]
+fn a_later_measurement_does_not_overtake_a_short_job_waiting_for_the_first() {
+    let folder = Folder::new("quiet-fair");
+    let line = folder.line(4);
+    let first = quiet(&line, "first");
+    let (send, ready) = channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| send.send(("short", line.short("short").unwrap())).unwrap());
+        wait_until("short waits", || line.jobs().iter().any(|j| j.what == "short" && j.state == State::Waits));
+        scope.spawn(|| send.send(("second", quiet(&line, "second"))).unwrap());
+        wait_until("second waits", || line.jobs().iter().any(|j| j.what == "second"));
+        drop(first);
+        let (name, short) = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(name, "short");
+        assert!(ready.try_recv().is_err());
+        drop(short);
+        assert_eq!(ready.recv_timeout(Duration::from_secs(5)).unwrap().0, "second");
+    });
+}
+
+#[test]
 fn a_killed_quiet_holder_frees_the_whole_line() {
     let folder = Folder::new("killed-quiet");
     let line = folder.line(6);

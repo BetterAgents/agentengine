@@ -190,7 +190,11 @@ pub fn run(context: &Context, args: &[&str], spare: Option<&dyn Fn() -> bool>) -
     } else {
         agentengine_turns::Kind::Short
     };
-    let turn = form.and_then(|_| turn::take(format!("cargo {}", args.join(" ")).trim_end_matches(" --"), kind));
+    let turn = if form.is_some() {
+        turn::take(format!("cargo {}", args.join(" ")).trim_end_matches(" --"), kind)?
+    } else {
+        None
+    };
     if let Some(turn) = &turn {
         turn::equip(turn, &mut command);
     }

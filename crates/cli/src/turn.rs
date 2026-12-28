@@ -97,7 +97,7 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     if kind == Kind::Quiet {
         return quiet(&line, most, strict, &mut command, &program.text);
     }
-    let turn = take(&line, kind);
+    let turn = take(&line, kind)?;
     let front = (kind != Kind::Spare).then(|| ahead::end(&context.folder)).flatten();
     if let Some(front) = &front {
         front.cancel();
@@ -223,15 +223,19 @@ fn signal(_: ExitStatus) -> i32 {
 }
 
 /// A turn in the line, or `None` when there is no line, or this process runs in a turn already.
-pub fn take(what: &str, kind: Kind) -> Option<Turn> {
+pub fn take(what: &str, kind: Kind) -> Result<Option<Turn>> {
     // One that nobody waits for lives longer than the turn in which it was started.
-    let line = Line::here().filter(|_| kind == Kind::Spare || !inside())?;
+    let Some(line) = Line::here().filter(|_| kind == Kind::Spare || !inside()) else { return Ok(None) };
     match kind {
-        Kind::Short => line.short(what).ok(),
-        Kind::Spare => line.spare(what).ok(),
-        Kind::Long => line.long(what, waiting()).ok().flatten(),
-        Kind::Quiet => None, // Measurements use quiet() so an error cannot silently run the command without quiet.
+        Kind::Short => line.short(what).map(Some),
+        Kind::Spare => line.spare(what).map(Some),
+        Kind::Long => line.long(what, waiting()),
+        Kind::Quiet => return Err(Problem::usage("a quiet turn needs a time limit")),
     }
+    .map_err(|error| {
+        Problem::no(format!("cannot join the line of builds: {error}"))
+            .fix("check the line folder and try again when it can be locked")
+    })
 }
 
 fn waiting() -> impl FnMut(&[Job]) -> bool {

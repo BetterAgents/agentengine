@@ -77,6 +77,8 @@ pub struct Job {
     pub until: Option<SystemTime>,
     /// How many processors are kept for it. A spare job has none of its own.
     pub places: usize,
+    /// A short or spare job that had to wait for quiet precedes later measurements.
+    pub(crate) held_back: bool,
     pub(crate) name: String,
 }
 
@@ -137,6 +139,7 @@ impl Ticket {
             since,
             until: None,
             places: 0,
+            held_back: false,
             name: name.clone(),
         };
         // It is locked before it has its name, or others would take it for one that was left behind.
@@ -160,6 +163,9 @@ impl Ticket {
         if let Some(end) = until.and_then(|end| end.duration_since(UNIX_EPOCH).ok()) {
             text.push_str(&end.as_nanos().to_string());
         }
+        if self.job.held_back {
+            text.push_str("\nheld back");
+        }
         // Nobody may see an empty file between the truncate and the write of a heartbeat.
         let next = self.path("next");
         fs::write(&next, text)?;
@@ -176,7 +182,7 @@ impl Ticket {
         let earlier = |job: &Job| in_line(job) && job.name < self.job.name;
         match self.job.kind {
             Kind::Short | Kind::Spare => {
-                let first = jobs.into_iter().find(|job| in_line(job) && job.state == State::Waits)?;
+                let first = jobs.into_iter().find(|job| earlier(job) && job.state == State::Waits)?;
                 (first.kind == Kind::Quiet).then(|| vec![first])
             }
             Kind::Long => {
@@ -186,7 +192,9 @@ impl Ticket {
                     .then_some(jobs)
             }
             Kind::Quiet => {
-                if let Some(first) = jobs.iter().find(|job| earlier(job) && job.state == State::Waits) {
+                if let Some(first) = jobs.iter().find(|job| {
+                    (in_line(job) || job.held_back) && job.name < self.job.name && job.state == State::Waits
+                }) {
                     return Some(vec![first.clone()]);
                 }
                 jobs.retain(|job| job.state == State::Runs);
@@ -264,6 +272,7 @@ fn read(name: &str, text: &str) -> Option<Job> {
         what: lines.next()?.into(),
         since: UNIX_EPOCH + Duration::from_nanos(nanos),
         until: lines.next().and_then(|line| line.parse().ok()).map(|ns| UNIX_EPOCH + Duration::from_nanos(ns)),
+        held_back: lines.next() == Some("held back"),
         name: name.to_owned(),
     })
 }

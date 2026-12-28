@@ -160,20 +160,50 @@ impl Line {
         let mut ticket = Ticket::new(&self.folder.join("jobs"), what, kind)?;
         let (mut beat, mut told) = (Instant::now(), None);
         let (mut places, mut calm) = (self.places(), Instant::now());
-        let mut clearing = None;
-        while !self.has_turn
-            && let Some(before) = ticket.before(calm.elapsed() > CALM)
-        {
+        let mut clearing: Option<(Instant, String)> = None;
+        loop {
+            if self.has_turn {
+                break;
+            }
+            if let Some((began, running)) = &clearing
+                && began.elapsed() >= drain
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("no quiet after {} s, still running at the last look: {running}", drain.as_secs()),
+                ));
+            }
+            let before = match ticket.before(calm.elapsed() > CALM) {
+                Some(jobs) => jobs,
+                None if kind == Kind::Quiet => {
+                    // A test runner can own places directly, without a ticket of its own.
+                    // As for ordinary builds, replace places held by sleeping jobs.
+                    let more = self
+                        .jobs()
+                        .iter()
+                        .filter(|j| j.state == State::Rests && j.kind != Kind::Quiet)
+                        .fold(0_usize, |n, j| n.saturating_add(j.places))
+                        .min(self.all);
+                    if places.take(self.all, true, more) == self.all {
+                        break;
+                    }
+                    places.give(places.held());
+                    Vec::new()
+                }
+                None => break,
+            };
+            if matches!(kind, Kind::Short | Kind::Spare) && !ticket.job.held_back {
+                ticket.job.held_back = true;
+                ticket.tell()?;
+            }
             if kind == Kind::Quiet && before.iter().all(|job| job.state == State::Runs && job.kind != Kind::Quiet) {
                 // Time in the queue does not use up the two minutes at its head.
-                let began = clearing.get_or_insert_with(Instant::now);
-                if began.elapsed() >= drain {
-                    let running = before.iter().map(Job::to_string).collect::<Vec<_>>().join(", ");
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("no quiet after {} s, still running: {running}", drain.as_secs()),
-                    ));
-                }
+                let (_, running) = clearing.get_or_insert_with(|| (Instant::now(), String::new()));
+                *running = if before.is_empty() {
+                    "a program holding processor places directly".into()
+                } else {
+                    before.iter().map(Job::to_string).collect::<Vec<_>>().join(", ")
+                };
                 if ticket.job.until.is_none() {
                     ticket.job.until = Some(SystemTime::now() + drain);
                     ticket.tell()?;
@@ -202,7 +232,7 @@ impl Line {
         }
         ticket.job.state = State::Runs;
         if kind == Kind::Quiet {
-            return Turn::quiet(self, ticket, most).map(Some);
+            return Turn::quiet(self, ticket, places, most).map(Some);
         }
         ticket.tell()?;
         drop(order);
@@ -250,11 +280,9 @@ impl Turn {
         self.deadline
     }
 
-    fn quiet(line: &Line, mut ticket: Ticket, most: Duration) -> io::Result<Self> {
+    fn quiet(line: &Line, mut ticket: Ticket, places: Places, most: Duration) -> io::Result<Self> {
         // No pipe: after the deadline cargo must be able to finish without our token thread.
-        let mut places = line.places();
-        let all = line.all;
-        places.take(all, true, 0);
+        debug_assert_eq!(places.held(), line.all);
         let deadline = Instant::now() + most;
         ticket.job.until = Some(SystemTime::now() + most);
         ticket.job.places = places.held();
@@ -265,9 +293,6 @@ impl Turn {
                 if ends.recv_timeout(BEAT.min(left)) != Err(RecvTimeoutError::Timeout) || left <= BEAT {
                     break;
                 }
-                // A resting job may have released more places. The measurement itself never goes to rest.
-                places.take(all - places.held(), true, 0);
-                ticket.job.places = places.held();
                 let _ = ticket.tell();
             }
             drop(places);
@@ -424,6 +449,24 @@ impl Share {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocker_vanishing_after_the_deadline_cannot_start_a_measurement() {
+        let folder = std::env::temp_dir().join(format!("agentengine-turns-deadline-{}", std::process::id()));
+        let line = Line::at(&folder, 4).unwrap();
+        let mut running = Some(line.short("blocker").unwrap());
+        let limit = Duration::from_millis(10);
+        let result = line.take("measure", Kind::Quiet, BEAT, limit, |_| {
+            std::thread::sleep(limit);
+            drop(running.take());
+            true
+        });
+        let error = result.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("blocker"));
+        assert!(line.jobs().is_empty());
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn quiet_times_out_only_at_the_front_and_names_only_running_jobs() {
