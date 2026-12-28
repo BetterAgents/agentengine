@@ -189,12 +189,65 @@ The exported player also drew on Wayland on Ubuntu. With the ARM64 libraries fro
 it ran 60 ticks without graphics. The virtual machine denied the Steam launcher's request for a user
 namespace, so the Steam client and its container still need a trial.
 
-Linux on x86-64 has only been type checked. Rosetta translates instructions on ARM64 and cannot prove
-that a game works on an x86-64 processor. No real graphics card has been tested on Linux.
+On the same commit the ARM64 compiler in Ubuntu built `kits` for `x86_64-unknown-linux-gnu`.
+Only `kits --hashes` ran for x86-64 under Rosetta on an Apple processor.
+All 2,088 lines matched the two ARM64 files byte for byte.
+That run did not draw pictures or open a window. No physical x86-64 processor or real graphics
+card has been tested on Linux.
+
+## Dark speckles in sunlight
+
+On a new driver try `cargo run -p agentengine-gpu --example shadow_edges` first. On Linux the proof
+includes it as `shadow-edges`. A lit diagonal warns that the sun can leave dark speckles between
+triangles. The proof saves the counts in `outputs/shadow-edges.txt` and continues.
+
+The [probe](../crates/gpu/examples/shadow_edges.rs) draws two triangles. Each pixel sums one or two
+copies of 1 and divides by the count. Red marks a difference from a neighbour, green a value other
+than 1. The picture should be black. On Metal it was. On lavapipe 25.2.8 the differences lit 32
+pixels on the diagonal and none elsewhere, even though every covered pixel had the right value.
+
+- The [WGSL check](https://www.w3.org/TR/WGSL/#uniformity-statements) “assumes a return to uniform control flow”
+  after an `if` or loop whose only outcome is to go on to the next statement. That is where the probe takes
+  [derivatives](https://www.w3.org/TR/WGSL/#derivatives). Inside a branch that some pixels skip the
+  result is an “indeterminate value”.
+- The probe enters the loop together and all paths leave through its declared merge block. In
+  [SPIR-V](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#UniformControlFlow)
+  “control flow reconverges to be uniform at that merge block”. Both fine derivatives are in it.
+  [Vulkan](https://docs.vulkan.org/spec/latest/chapters/shaders.html#shaders-derivative-operations)
+  requires uniform control flow across the primitive here, with helpers for neighbours outside
+  the triangle. Even without maximal reconvergence, the permission to
+  ignore [helpers](https://docs.vulkan.org/spec/latest/chapters/shaders.html#shaders-helper-invocations)
+  applies to group operations “other than derivative and quad group operations”. The probe exposes
+  a fault in this version of lavapipe.
+- Early returns that bypass the merge have no such guarantee. With [maximal reconvergence](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_maximal_reconvergence.html#_divergence),
+  “function call return acts as reconvergence point” and [helpers](https://docs.vulkan.org/spec/latest/chapters/shaders.html#shaders-helper-invocations)
+  “must remain active for all instructions” in their quad's lifetime. The engine does not request
+  this mode.
+
+In the [sun filter](../crates/gpu/shaders/include/soft.wgsl), `soft_map` and `soft_shadow` now each
+have one return. In the generated SPIR-V both return at their declared merge blocks, before
+`quad_mean` takes the two fine derivatives. Neither function now relies on an early return to
+bring neighbouring pixels back together. No picture has been shown to improve. On lavapipe
+the Ember and Valley pictures still matched their earlier versions byte for byte, speckles
+included. No real Vulkan card was tried.
+
+On an Apple M5 Pro the Mac pictures kept every bit. One quiet run at 1920×1080 with four samples
+per pixel and a 4096 shadow map timed the solid pass on the GPU, where the shader applies the shadows.
+With the original 10 search and 20 filter samples the median went from 0.8048 to 0.8042 ms (−0.08%).
+With 6 and 12 it went from 0.6000 to 0.6017 ms (+0.25%, about 1.6 µs). The percentages are the
+median changes across 60 pairs, alternating which version drew first.
+
+In a separate trial the shader worked out both paths before choosing one with `select`. At 1280×720,
+counting pixels whose mean RGB was more than 10 of 255 darker than on Metal, Ember went from 1,542
+to 139 and Valley from 5,705 to 93. In Ember 138 of the remaining pixels had a contrast above 10 in
+their 3×3 neighbourhood on Metal. Their exact cause is unknown. The trial does extra texture reads.
 
 ## By hand
 
 - Run the proof on AMD, Intel and NVIDIA with `AGENTENGINE_GPU` unset. Record the driver and card.
+  Record the `shadow-edges` counts. Enlarge `pictures/ember.png` around the legs below the menu
+  and the pot on the right, and `pictures/valley.png` around the figure in the middle. Look for
+  dark single pixels tracing triangles, even when the probe was black.
   Check the pictures in motion and look for missing shadows, flicker and black frames.
 - On X11 and Wayland drag the window between screens of different scales, resize, minimise, switch to full screen
   and back. Alt+Tab while the mouse is captured. Check even turns and that the pointer is free outside the game.
