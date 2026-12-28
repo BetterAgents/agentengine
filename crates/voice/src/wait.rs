@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, VecDeque};
 
 const SECOND: i64 = RATE as i64;
 const WINDOW: i64 = 10 * SECOND;
+const MAX_JUMP: i64 = 5 * SECOND;
 // Room for ten seconds at the transport limit, even across a rate-limit boundary.
 const HISTORY: usize = 640;
+// At half a turn of the 16-bit clock a signed distance becomes ambiguous.
+const HALF_CYCLE: i64 = (1 << 15) * FRAME as i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Arrival {
@@ -20,18 +23,48 @@ pub(super) enum Arrival {
 #[derive(Default)]
 pub(super) struct Wait {
     newest: Option<(i64, i64)>,
+    muted_through: Option<(u16, i64)>,
     seen: u64,
     arrivals: VecDeque<(i64, i64)>,
     bins: BTreeMap<i64, usize>,
 }
 
 impl Wait {
+    /// Keep only the upper bound on discarded speech. It includes packets
+    /// already in the queue and gaps the decoder has already concealed.
+    pub fn muted(&self, played: Option<i64>) -> Self {
+        let muted_through = self.newest.map(|(head, at)| (head.max(played.unwrap_or(head)) as u16, at));
+        Self { muted_through: muted_through.or(self.muted_through), ..Self::default() }
+    }
+
+    /// Track only the number of a valid packet received during temporary mute.
+    pub fn discard(&mut self, number: u16, now: i64) {
+        if !self.suppressed(number, now) {
+            self.muted_through = Some((number, now));
+        }
+    }
+
+    fn suppressed(&self, number: u16, now: i64) -> bool {
+        self.muted_through
+            .is_some_and(|(through, at)| now - at < HALF_CYCLE && number.wrapping_sub(through) as i16 <= 0)
+    }
+
     pub fn arrive(&mut self, number: u16, now: i64) -> Arrival {
         let mut seq = i64::from(number);
         let mut restart = false;
+        let delta = self.newest.map_or(0, |(head, _)| i64::from(number.wrapping_sub(head as u16) as i16));
+        // Test the mute boundary before the five-second discontinuity rule.
+        // A delayed copy must not start a fresh talkspurt, even after silence.
+        if self.suppressed(number, now) {
+            // A fast sender may cross half a turn before our clock does.
+            // Only continuous forward progress can prove the crossing.
+            if delta <= 0 || delta * FRAME as i64 > MAX_JUMP {
+                return Arrival::Old;
+            }
+            self.muted_through = None;
+        }
         if let Some((head, at)) = self.newest {
-            let delta = i64::from(number.wrapping_sub(head as u16) as i16);
-            if delta.abs() * FRAME as i64 > 5 * SECOND || now - at > 5 * SECOND {
+            if delta.abs() * FRAME as i64 > MAX_JUMP || now - at > MAX_JUMP {
                 self.arrivals.clear();
                 self.bins.clear();
                 self.seen = 0;
@@ -140,6 +173,22 @@ mod tests {
         wait.arrive(500, 503 * PACKET);
         assert_eq!(wait.earliest(500), 503 * PACKET);
         assert_eq!(wait.target(), PACKET);
+    }
+
+    #[test]
+    fn the_mute_cutoff_includes_concealment_and_expires_at_half_a_turn() {
+        let mut wait = Wait::default();
+        wait.arrive(65534, 0);
+        let mut wait = wait.muted(Some(65536)).muted(None);
+        assert_eq!(wait.arrive(65535, 6 * SECOND), Arrival::Old);
+        assert_eq!(wait.arrive(0, 6 * SECOND), Arrival::Old);
+        assert_eq!(wait.arrive(1, 6 * SECOND), Arrival::New(1));
+        assert_eq!(wait.target(), PACKET);
+        let mut quiet = wait.muted(None);
+        assert_eq!(quiet.arrive(32769, 6 * SECOND + HALF_CYCLE), Arrival::New(32769));
+        let mut fast = wait.muted(None);
+        assert_eq!(fast.arrive(32768, 6 * SECOND + HALF_CYCLE - 3 * PACKET), Arrival::New(32768));
+        assert_eq!(fast.arrive(32770, 6 * SECOND + HALF_CYCLE - PACKET), Arrival::New(32770));
     }
 
     #[test]

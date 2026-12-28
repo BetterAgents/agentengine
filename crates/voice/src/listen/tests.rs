@@ -186,7 +186,14 @@ fn mute_leave_and_immediate_reuse_flush_the_line_decoder_and_ear_only_for_that_s
         assert_eq!(listener.state()[0], Speaker::default());
         assert!(ear.audio[0].is_empty());
         assert!(!ear.audio[7].is_empty());
-        let new = packets(1, false);
+        let mut new = packets(1, false);
+        if !leave {
+            // Even the unplayed packets discarded on mute are behind the cutoff.
+            wire.offer(old[2].clone());
+            steps(&mut listener, &wire, &mut ear, 6);
+            assert!(ear.audio[0].is_empty());
+            new[0].number = 5;
+        }
         wire.offer(new[0].clone());
         steps(&mut listener, &wire, &mut ear, 6);
         assert_eq!(ear.audio[0], play(&new, None).1);
@@ -201,6 +208,70 @@ fn mute_leave_and_immediate_reuse_flush_the_line_decoder_and_ear_only_for_that_s
         steps(&mut listener, &wire, &mut ear, 6);
         assert!(ear.audio[0].is_empty());
     }
+}
+
+#[test]
+fn delayed_copies_after_unmute_do_not_replay_even_after_a_long_pause() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let packet = packets(1, false).pop().unwrap();
+    let offer = |number| wire.offer(Packet { number, ..packet.clone() });
+    offer(73);
+    steps(&mut listener, &wire, &mut ear, 5);
+    assert_eq!(ear.audio[0].len(), FRAME);
+    listener.set(0, 0.);
+    listener.set(0, 1.);
+    listener.step(&wire, &mut ear); // both adapters have flushed
+    listener.skip(600);
+    offer(73);
+    offer(72);
+    steps(&mut listener, &wire, &mut ear, 6);
+    assert!(ear.audio[0].is_empty());
+    assert_eq!(listener.state()[0].received, 0);
+    offer(380);
+    offer(73); // an apparent jump back by over five seconds
+    steps(&mut listener, &wire, &mut ear, 5);
+    assert_eq!(listener.state()[0].decoded, 1);
+    assert_eq!(listener.slots[0].played, Some(380));
+}
+
+#[test]
+fn mute_tracks_wrap_and_reset_allows_a_new_occupant_to_start_at_zero() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let packet = packets(1, false).pop().unwrap();
+    let offer = |number| wire.offer(Packet { number, ..packet.clone() });
+    offer(65534);
+    steps(&mut listener, &wire, &mut ear, 4);
+    listener.set(0, 0.);
+    listener.step(&wire, &mut ear);
+    offer(0);
+    offer(65535); // an out-of-order arrival must not move the cutoff backwards
+    wire.offer(Packet { number: 5, level: 16, ..packet.clone() });
+    steps(&mut listener, &wire, &mut ear, 3);
+    assert_eq!(listener.state()[0], Speaker::default());
+    listener.set(0, 1.);
+    listener.step(&wire, &mut ear);
+    offer(65535);
+    offer(0);
+    offer(1);
+    steps(&mut listener, &wire, &mut ear, 5);
+    assert_eq!(listener.state()[0].received, 1);
+    assert_eq!(listener.slots[0].played, Some(1));
+
+    listener.reset(0);
+    listener.step(&wire, &mut ear);
+    offer(42); // nobody occupies the slot
+    listener.step(&wire, &mut ear);
+    listener.set(0, 1.);
+    listener.step(&wire, &mut ear);
+    offer(0);
+    steps(&mut listener, &wire, &mut ear, 5);
+    assert_eq!(listener.state()[0].decoded, 1);
+    assert_eq!(listener.slots[0].played, Some(0));
+    assert_eq!(ear.audio[0].len(), FRAME);
 }
 
 #[test]
@@ -258,24 +329,31 @@ impl Random {
     }
 }
 
+fn arrivals(input: &[Packet], jitter: bool, loss: u32, bursts: bool) -> Vec<Vec<Packet>> {
+    let mut rng = Random(9);
+    let mut bad = false;
+    let mut batches = vec![Vec::new(); input.len() * 2 + 40];
+    for (i, packet) in input.iter().enumerate() {
+        if !jitter {
+            batches[i * 2].push(packet.clone());
+            continue;
+        }
+        let at = i * 2 + rng.below(9) as usize; // 0 through 80 ms
+        bad = i > 0 && !packet.last && rng.below(100) < if bursts && bad { 50 } else { loss };
+        if !bad {
+            batches[at].push(packet.clone());
+            if rng.below(10) == 0 {
+                batches[at + rng.below(5) as usize].push(packet.clone());
+            }
+        }
+    }
+    batches
+}
+
 #[test]
 fn seeded_jitter_reordering_duplicates_and_bursts_stay_inside_the_delay_budget() {
     let input = packets(1500, true);
     for (loss, bursts) in [(0, false), (5, false), (12, false), (5, true)] {
-        let mut rng = Random(9);
-        let mut bad = false;
-        let mut arrivals = vec![Vec::new(); input.len() * 2 + 40];
-        for (i, packet) in input.iter().enumerate() {
-            let at = i * 2 + rng.below(9) as usize; // 0 through 80 ms
-            bad = i > 0 && !packet.last && rng.below(100) < if bursts && bad { 50 } else { loss };
-            if !bad {
-                arrivals[at].push(packet.clone());
-                if rng.below(10) == 0 {
-                    arrivals[at + rng.below(5) as usize].push(packet.clone());
-                }
-            }
-        }
-
         let mut listener = Listener::new();
         let mut ear = Tape::default();
         let wire = Wire::default();
@@ -283,7 +361,7 @@ fn seeded_jitter_reordering_duplicates_and_bursts_stay_inside_the_delay_budget()
         let mut previous = None;
         let mut reordered = false;
         let mut highest = 0;
-        for batch in arrivals {
+        for batch in arrivals(&input, true, loss, bursts) {
             for packet in batch {
                 reordered |= packet.number < highest;
                 highest = highest.max(packet.number);
@@ -329,6 +407,55 @@ impl Ear for Clock {
     }
     fn clear(&mut self, _: u8) {
         self.queued = 0;
+    }
+}
+
+#[test]
+fn burst_callbacks_have_a_reserve_without_adding_a_packet_to_the_jitter_target() {
+    let input = packets(700, false);
+    for blocks in [&[1024usize][..], &[256, 768, 1024, 512, 1024][..]] {
+        for jitter in [false, true] {
+            let warmup = if jitter { 15 } else { 1 };
+            let wire = Wire::default();
+            let mut listener = Listener::new();
+            let mut ear = Clock::default();
+            let mut sizes = blocks.iter().copied().cycle();
+            let mut size = sizes.next().unwrap();
+            let mut callback = size;
+            let mut shortfall = 0;
+            let mut peak = 0;
+            for (tick, batch) in arrivals(&input, jitter, 0, false).into_iter().enumerate() {
+                // Only consume whole callbacks, at their exact cumulative
+                // sample times. A 1024-frame callback spans 2 or 3 steps.
+                while callback <= tick * STEP as usize {
+                    let slot = &listener.slots[0];
+                    if slot.stream.is_some() {
+                        shortfall += size.saturating_sub(ear.queued);
+                        // The first packet cannot fill a larger callback by
+                        // itself. With jitter, allow the window to learn the line.
+                        if slot.played.unwrap() >= warmup {
+                            assert!(ear.queued >= size, "underrun at step {tick}, {blocks:?}, jitter {jitter}");
+                        }
+                    }
+                    ear.queued = ear.queued.saturating_sub(size);
+                    size = sizes.next().unwrap();
+                    callback += size;
+                }
+                for packet in batch {
+                    wire.offer(packet);
+                }
+                listener.step(&wire, &mut ear);
+                peak = peak.max(listener.state()[0].delay_ms);
+                assert!(ear.queued <= RESERVE + 2 * FRAME);
+            }
+            let report = listener.state()[0];
+            let variation = if jitter { 80 } else { 0 };
+            assert_eq!(report.target_ms, variation + 20);
+            assert!(peak <= variation + 40, "{peak} ms with {blocks:?}, jitter {jitter}");
+            assert!(shortfall * 100 < input.len() * FRAME, "{shortfall} missing samples");
+            assert!(report.filled * 100 < input.len() as u64);
+            assert_eq!(report.decoded + report.late, input.len() as u64);
+        }
     }
 }
 

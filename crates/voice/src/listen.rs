@@ -10,6 +10,9 @@ use std::{collections::VecDeque, panic::AssertUnwindSafe};
 
 const STEP: i64 = FRAME as i64 / 2;
 const MS: i64 = RATE as i64 / 1000;
+// Between worker steps the device can take a whole 1024-frame callback
+// plus the end of a shorter block. Refill before it can empty the ring.
+const RESERVE: usize = 1024 + STEP as usize;
 const INPUT: usize = 64;
 const QUEUE: usize = 16;
 const FILL: u8 = 5;
@@ -86,7 +89,7 @@ impl Listener {
                 rejected = Some((speaker, "is outside 0 to 7"));
                 continue;
             };
-            if self.volume[index] == 0. {
+            if slot.vacant {
                 continue;
             }
             let report = &mut self.speakers[index];
@@ -95,8 +98,14 @@ impl Listener {
                 || packet::channels(&packet.data).ok() != Some(1)
                 || packet::samples_48k(&packet.data).ok() != Some(FRAME)
             {
-                report.invalid += 1;
-                rejected = Some((speaker, "sent an invalid packet"));
+                if self.volume[index] != 0. {
+                    report.invalid += 1;
+                    rejected = Some((speaker, "sent an invalid packet"));
+                }
+                continue;
+            }
+            if self.volume[index] == 0. {
+                slot.wait.discard(packet.number, self.now);
                 continue;
             }
             if slot.accept(packet, self.now, report) {
@@ -126,14 +135,22 @@ impl Listener {
         self.now += steps * STEP;
     }
 
-    /// Set volume from 0 to 2. Zero and non-finite values discard this speaker's speech.
+    /// Set volume from 0 to 2. Zero and non-finite values discard this speaker's
+    /// speech but keep the packet number so a delayed copy cannot play on unmute.
     pub fn set(&mut self, speaker: u8, volume: f32) {
-        let Some(&old) = self.volume.get(usize::from(speaker)) else { return };
+        let index = usize::from(speaker);
+        let Some(&old) = self.volume.get(index) else { return };
         let volume = crate::gain(volume);
-        if (volume == 0.) != (old == 0.) {
-            self.reset(speaker);
+        if old != 0. && volume == 0. {
+            let slot = &self.slots[index];
+            let wait = slot.wait.muted(slot.played);
+            self.slots[index] = Slot { wait, ..Slot::default() };
+            self.flush(speaker);
+        } else if old == 0. && volume != 0. {
+            self.slots[index].vacant = false;
+            self.clear |= 1 << speaker;
         }
-        self.volume[usize::from(speaker)] = volume;
+        self.volume[index] = volume;
     }
 
     /// Forget a departing speaker and mute this slot until [`Self::set`].
@@ -141,9 +158,13 @@ impl Listener {
     pub fn reset(&mut self, speaker: u8) {
         let index = usize::from(speaker);
         let Some(slot) = self.slots.get_mut(index) else { return };
-        *slot = Slot::default();
-        self.speakers[index] = Speaker::default();
+        *slot = Slot { vacant: true, ..Slot::default() };
         self.volume[index] = 0.;
+        self.flush(speaker);
+    }
+
+    fn flush(&mut self, speaker: u8) {
+        self.speakers[usize::from(speaker)] = Speaker::default();
         self.clear |= 1 << speaker;
         if self.fault.as_ref().is_some_and(|(id, _)| *id == speaker) {
             self.fault = None;
@@ -168,6 +189,8 @@ fn bad(speaker: u8, cause: &str) -> Fault {
 
 #[derive(Default)]
 struct Slot {
+    // Late traffic after a leave must not set a cutoff for the next occupant.
+    vacant: bool,
     wait: Wait,
     packets: VecDeque<(i64, Packet)>,
     played: Option<i64>,
@@ -232,25 +255,28 @@ impl Slot {
         let earliest = self.wait.earliest(seq);
         let queued = ear.waiting(speaker);
         self.buffered |= queued != 0;
-        if queued > STEP as usize {
+        if queued >= RESERVE {
             return Ok(());
         }
         let at = now + queued as i64;
-        // In silence jump straight to the next talkspurt's target. During
-        // speech the ear's clock wins, even when it drifts against ours.
+        // Follow small device clock corrections directly. A jump forward
+        // by more than 1 ms can be a callback that hasn't drained yet.
+        // Count those samples once, bounding the estimate by one packet.
         let start = if self.stream.is_none() {
             (earliest + target).max(self.due).max(at)
-        } else if self.buffered {
-            at
-        } else {
+        } else if !self.buffered {
             self.due.max(at)
+        } else if at > self.due + MS {
+            self.due.max(at - FRAME as i64).max(now)
+        } else {
+            at
         };
         if start >= now + STEP && start > at {
             return Ok(());
         }
         let present = self.packets.front().is_some_and(|&(n, _)| n == seq);
-        if !present && queued == STEP as usize {
-            return Ok(()); // one last chance to receive the packet or its repair
+        if !present && queued >= STEP as usize {
+            return Ok(()); // extra reserve must not trigger premature concealment
         }
         self.played = Some(seq);
         let packet = present.then(|| self.packets.pop_front().unwrap().1);
@@ -266,6 +292,11 @@ impl Slot {
             stream.render(speaker, packet.as_ref(), following, delay, target, volume, report, &mut out)?;
         self.due = start + len as i64;
         ear.push(speaker, &out[..len]);
+        // A large callback may drain this entire packet before the next step.
+        // Distinguish that case from a file sink with no playback clock.
+        if !self.buffered {
+            self.buffered = ear.waiting(speaker) != 0;
+        }
         if last {
             self.stream = None;
         }
