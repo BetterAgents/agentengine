@@ -69,9 +69,8 @@ cat >"$dir/sway.conf" <<'CONFIG'
 xwayland disable
 output * mode 960x640
 focus_follows_mouse no
-# Keep decorations on the server. With "none" a client may draw its own title bar inside the requested size.
-default_floating_border pixel 0
-for_window [title="^Cameras$"] floating enable, resize set 400 256, move position center
+# Sway includes its own title bar in a floating window's size.
+for_window [title="^Cameras$"] floating enable, border none, resize set 400 256, move position center
 exec echo "$WAYLAND_DISPLAY" "$SWAYSOCK" > "$XDG_RUNTIME_DIR/ready"
 CONFIG
 WLR_BACKENDS=x11 WLR_X11_OUTPUTS=1 WLR_RENDERER=pixman sway -c "$dir/sway.conf" >"$dir/sway.log" 2>&1 &
