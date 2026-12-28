@@ -32,6 +32,8 @@ fn opening_a_place_changes_camera_visibility_and_keeps_its_shadows() -> Result {
     write(root.path(), "scenes/base.toml", SHELL);
     write(root.path(), "scenes/inside.toml", INTERIOR);
     let mut host = Host::new(Session::<Walk>::new(7, None, root.path().to_owned())?);
+    // Measure room clipping independently of solid walls.
+    host.session.settings.map_occlusion = false;
     advance(&mut host.session, 4);
     let place = Cell::Place("room".into());
     assert!(host.session.state.game.map.fully_present(&place));
@@ -72,6 +74,8 @@ fn a_named_room_needs_its_opening_and_all_its_references() -> Result {
     let outside = SHELL.replace("open = false", "open = false, rooms = ['chamber']");
     write(root.path(), "scenes/base.toml", &format!("{outside}{INTERIOR}"));
     let mut host = Host::new(Session::<Walk>::new(7, None, root.path().to_owned())?);
+    // Measure room clipping independently of solid walls.
+    host.session.settings.map_occlusion = false;
     advance(&mut host.session, 4);
     let shot = Shot::new([160, 90]);
     let before = host.take(&shot)?;

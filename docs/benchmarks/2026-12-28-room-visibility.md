@@ -6,8 +6,8 @@ The hall used pieces and the uneven surface used whole levels. The slow walk, sp
 teleport and return took 24,881 ticks. The two final hashes were 4603145253390817178.
 
 ```sh
-cargo run --release -p agentengine-game --example world_walk -- town --map --hall pieces --scan default --no-rooms
-cargo run --release -p agentengine-game --example world_walk -- town --map --hall pieces --scan default --rooms
+cargo run --release -p agentengine-game --example world_walk -- town --map --hall pieces --scan default --no-depth --no-rooms
+cargo run --release -p agentengine-game --example world_walk -- town --map --hall pieces --scan default --no-depth --rooms
 ```
 
 Across 475 pictures, clipping cut camera triangles in 364 and added none in the others.
