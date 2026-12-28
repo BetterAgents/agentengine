@@ -400,3 +400,28 @@ fn a_turn_inside_quiet_keeps_the_outer_reservation() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(line.places().free(), 0);
 }
+
+#[test]
+fn default_quiet_uses_only_the_wait_of_its_own_line_and_day() {
+    let folder = Folder::new("daily");
+    let line = folder.line(4);
+    let day = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs() / 86_400;
+    let total = folder.0.join("quiet-time");
+    std::fs::write(&total, format!("{day} 600000000001\n")).unwrap();
+    let first = line.quiet_default("shorter", |_| true).unwrap().unwrap();
+    assert!(first.deadline().unwrap().duration_since(Instant::now()).as_secs() <= 60);
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| line.short("waiting").unwrap());
+        wait_until("the short job waits", || line.jobs().len() == 2);
+        assert!(!first.finish().is_zero());
+        drop(second.join().unwrap());
+    });
+    let used = std::fs::read_to_string(&total).unwrap();
+    assert!(used.split_whitespace().all(|word| word.parse::<u64>().is_ok()));
+    let explicit = line.quiet("explicit", Duration::from_secs(180), |_| true).unwrap().unwrap();
+    assert!(explicit.deadline().unwrap().duration_since(Instant::now()).as_secs() > 120);
+    drop(explicit);
+    let other = Folder::new("other-day");
+    let usual = other.line(4).quiet_default("other", |_| true).unwrap().unwrap();
+    assert!(usual.deadline().unwrap().duration_since(Instant::now()).as_secs() > 120);
+}

@@ -28,7 +28,8 @@ Clients may need approval. `help mcp` and `help hook` name the files. `doctor` c
 ## Exit codes
 
 0 good. 1 the answer is no: refused, failed or different. 2 wrong usage. 3 no game runs, or it is not clear which.
-4 the game crashed, ended or is stuck. 5 it does not compile. 6 not done yet, and nothing is wrong: `agentengine wait`.
+4 the game crashed, ended or is stuck. 5 it does not compile. 6 still working, use `agentengine wait`.
+`turn` passes on the command's exit code. Excess load in `--quiet --strict` gives 75. See [turns](../turns).
 
 ## What a game has to do
 
@@ -87,13 +88,12 @@ to `~/Library/Caches/agentengine` (`%LOCALAPPDATA%`, `~/.cache`). `doctor` shows
 the folder. All starts use both kinds of physics so the same build fits. After a new game's first `run`, `ahead.rs`
 prepares `check` and `test`. While a game runs, `eager.rs` builds 200 ms after a source edit with spare processors.
 Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGER=off` disables building on save.
-`worktree` copies all of `target` that cargo can still use, 16 GB in 3 s for this repository. See `src/worktree.rs`.
 
 ## Limits and tests
 
 - As a submodule the engine has to say the same in both games, to the last letter.
-- `worktree` copies on APFS, and on Linux with `cp --reflink`, which nobody has tried. It does not see a macro that asks
-  for the place without `env!`, and small changes begin without their cache: that holds the place too.
+- `worktree NAME` reuses builds on APFS and [Linux](../../docs/Linux.md#reuse-a-build-in-another-worktree).
+  It misses paths read by macros without `env!` and skips the incremental cache. `--clean NAME` removes only `target`.
 - A cargo without `agentengine turn --` waits for the build that runs ahead. In a script, it sees what `caller.rs` removes.
 - See [Linux](../../docs/Linux.md) for Vulkan and `doctor`. [Windows](../../docs/Windows.md) is only type checked.
 - Where a stuck game is busy is only told on macOS with the developer mode (`DevToolsSecurity -status`).

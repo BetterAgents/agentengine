@@ -6,7 +6,7 @@ fn project() -> Project {
     let mut project = Project::empty();
     let line = project.root.with_file_name("line").display().to_string();
     // These tests can run in a turn themselves.
-    project.more = vec![("AGENTENGINE_TURNS", line)];
+    project.more = vec![("AGENTENGINE_TURNS", line), ("AGENTENGINE_FREE_GB", "0".into())];
     project
 }
 
@@ -103,4 +103,162 @@ fn cargo_does_not_see_through_whom_it_was_called() {
     // Another program gets what the caller has, and so does cargo with an SDK that somebody has chosen.
     says(&said(None, "other"), &["a: /", ".sdk /usr/local/include /usr/local/lib\n"]);
     says(&said(Some("/there/is/none.sdk"), "cargo"), &["a: /there/is/none.sdk "]);
+}
+
+#[test]
+fn listing_is_read_only_and_shows_labels_quiet_and_blockers_as_json() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    let project = project();
+    let line = project.root.with_file_name("line");
+    let list = || -> serde_json::Value { serde_json::from_str(&project.good(&["turn", "--json"])).unwrap() };
+    assert_eq!(list()["jobs"], serde_json::json!([]));
+    says(&project.good(&["turn"]), &["nobody builds"]);
+    assert!(!line.exists());
+
+    let jobs = line.join("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    let stale = jobs.join("00000000000000000001-1-0");
+    fs::write(&stale, "").unwrap();
+    fs::write(stale.with_extension("txt"), "stale").unwrap();
+    assert!(list()["jobs"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&jobs).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&line).unwrap().count(), 1);
+
+    let queue = agentengine_turns::Line::at(&line, 4).unwrap();
+    let measure = queue.quiet("measure", Duration::from_secs(30), |_| false).unwrap().unwrap();
+    let mut child = project
+        .command(&["turn", "--", "echo", "--json", "child"])
+        .env_remove("AGENTENGINE_TURN")
+        .env("AGENTENGINE_WHO", "desk 2")
+        .env("AGENTENGINE_FREE_GB", "0")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let notice = BufReader::new(child.stderr.take().unwrap()).lines().next().unwrap().unwrap();
+    says(&notice, &["measures", "begins by itself"]);
+    let rows = list();
+    let rows = rows["jobs"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["kind"], "quiet");
+    assert_eq!(rows[0]["state"], "running");
+    assert_eq!(rows[1]["state"], "waiting");
+    assert_eq!(rows[1]["who"], "desk 2");
+    assert_eq!(rows[1]["waits_for"], serde_json::json!([std::process::id()]));
+    says(&project.good(&["turn"]), &["quiet, ", "desk 2", "waits for process"]);
+    drop(measure);
+    let out = finish(child, &["turn"]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"--json child\n");
+}
+
+#[test]
+fn both_gate_locks_and_their_waiters_are_visible() {
+    use agentengine_turns::Line;
+    use std::fs::File;
+
+    let project = project();
+    let line = Line::at(&project.root.with_file_name("line"), 4).unwrap();
+    let path = project.root.join("agentengine-check.lock");
+    let lock = File::create(&path).unwrap();
+    let holder = line.gate(false, &path, &lock).unwrap();
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| {
+            let another = File::open(&path).unwrap();
+            let _turn = line.gate(false, &path, &another).unwrap();
+        });
+        wait_until("the gate waits", || line.jobs().iter().any(|job| job.gate_wait));
+        let value: serde_json::Value = serde_json::from_str(&project.good(&["turn", "--json"])).unwrap();
+        let pid = std::process::id();
+        assert_eq!(value["gates"][0]["holder"], pid);
+        assert_eq!(value["gates"][0]["waiters"], serde_json::json!([pid]));
+        assert_eq!(value["jobs"][1]["waits_for"], serde_json::json!([pid]));
+        assert_eq!(value["jobs"][1]["places"], 0);
+        says(&project.good(&["turn"]), &["holds gate lock", "waits for gate lock", "agentengine-check.lock"]);
+        drop(holder);
+        lock.unlock().unwrap();
+        next.join().unwrap();
+    });
+}
+
+#[test]
+fn a_short_turn_warns_and_a_long_turn_refuses_before_the_command_starts() {
+    let project = project();
+    let run = |kind: &[&str], limit: &str| {
+        let words = [&["turn"], kind, &["--", "sh", "-c", "echo started; exit 7"]].concat();
+        project.command(&words).env_remove("AGENTENGINE_TURN").env("AGENTENGINE_FREE_GB", limit).output().unwrap()
+    };
+    let long = run(&["--long"], "10000000");
+    assert_eq!(long.status.code(), Some(1));
+    assert!(long.stdout.is_empty());
+    says(&String::from_utf8(long.stderr).unwrap(), &["GB are free", "long job needs 10000000 GB", "free space"]);
+    assert!(!project.root.with_file_name("line").exists());
+    let short = run(&[], "10000000");
+    assert_eq!(short.status.code(), Some(7));
+    assert_eq!(short.stdout, b"started\n");
+    says(&String::from_utf8(short.stderr).unwrap(), &["warning:", "GB are free"]);
+    let off = run(&["--long"], "0");
+    assert_eq!(off.status.code(), Some(7));
+    assert_eq!(off.stdout, b"started\n");
+    assert!(off.stderr.is_empty());
+    for bad in ["-1", "NaN", "inf", "bad"] {
+        let out = run(&["--long"], bad);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        says(&String::from_utf8(out.stderr).unwrap(), &["AGENTENGINE_FREE_GB"]);
+    }
+}
+
+#[test]
+fn a_long_turn_checks_again_when_an_earlier_job_fills_the_disk() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let project = project();
+    let folder = project.root.join("nested");
+    fs::create_dir(&folder).unwrap();
+    let line = agentengine_turns::Line::at(&folder.join("line"), 4).unwrap();
+    let quiet = line.quiet("measure", Duration::from_secs(30), |_| false).unwrap().unwrap();
+    let script = r#"#!/bin/sh
+if [ -f seen ]; then free=1000; else free=41943040; fi
+echo yes >seen
+printf 'header\ndisk 50000000 5000 %s 10%% /\n' "$free"
+"#;
+    project.write("df", script);
+    fs::set_permissions(project.root.join("df"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = project.command(&["-C", "nested", "turn", "--long", "--", "sh", "-c", "echo started"]);
+    let path = std::env::var_os("PATH").unwrap();
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_agentengine")).parent().unwrap();
+    let first = [project.root.clone(), bin.to_owned()];
+    let path = std::env::join_paths(first.into_iter().chain(std::env::split_paths(&path))).unwrap();
+    command.env("PATH", path).env_remove("AGENTENGINE_TURN").env("AGENTENGINE_TURNS", "line");
+    let child =
+        command.env_remove("AGENTENGINE_FREE_GB").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_until("the long job waits for quiet", || line.jobs().len() == 2);
+    let rows = project.command(&["-C", "nested", "turn", "--json"]).env("AGENTENGINE_TURNS", "line").output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&rows.stdout).unwrap();
+    assert_eq!(value["jobs"][1]["state"], "waiting");
+    drop(quiet);
+    let result = finish(child, &["turn"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    says(&String::from_utf8(result.stderr).unwrap(), &["measures", "GB are free", "long job needs 15 GB"]);
+    assert!(line.jobs().is_empty());
+}
+
+#[test]
+fn a_measurement_reports_waits_and_does_not_run_clock_samples_after_expiry() {
+    let project = project();
+    let out = project
+        .command(&["turn", "--quiet", "--for", "1ms", "--", "sh", "-c", "echo measured; exit 7"])
+        .env_remove("AGENTENGINE_TURN")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(out.stdout, b"measured\n");
+    says(&String::from_utf8(out.stderr).unwrap(), &["other jobs waited 0.000 s", "clock: too little quiet"]);
 }

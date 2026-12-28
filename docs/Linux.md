@@ -50,6 +50,30 @@ export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
 export AGENTENGINE_GPU=software LP_NUM_THREADS=3
 ```
 
+## Reuse a build in another worktree
+
+`agentengine worktree NAME` tries to clone a small file between the two folders first. On Btrfs or
+XFS with reflinks enabled, the copies can share blocks until one changes. Each worktree has its own
+`target`. On ext4 or across file systems a plain copy takes space immediately. The tool copies at
+most 20 GB this way and must leave 15 GiB free on the destination. If the build will not fit, it
+skips the copy and says why. You can still build in the new worktree when there is room.
+
+### When space runs low
+
+1. Check `df -h . ..` for the checkout and its parent. For a worktree elsewhere, check its parent too.
+   Below 15 GiB a short turn warns and `agentengine turn --long` refuses by default.
+   `AGENTENGINE_FREE_GB` sets this threshold. Zero disables it. The gate and plain copies have their own limits.
+2. Use `git worktree list` and `agentengine turn` to find a finished worktree of yours on that disk.
+   Save any logs you need from its `target`. The size shown can include blocks shared with other copies.
+3. From another checkout, `agentengine worktree --clean NAME` removes only that worktree's `target`.
+   The branch must be merged and the worktree clean, with no job there, no busy Cargo lock and no
+   build activity in the last 24 hours. A squash counts when the whole change matches a commit on
+   `main`. The tool checks local history and leaves the build alone if it cannot establish the merge.
+4. If cleanup was refused, choose another finished build. Check `df` again before retrying the job.
+
+Keep individual object files with their build for backtraces. `--remove` deletes the whole worktree,
+including ignored files. See `agentengine help worktree` for both commands.
+
 ## On a desktop
 
 - For `agentengine run --window`, use Wayland or X11. On a small Ubuntu installation add

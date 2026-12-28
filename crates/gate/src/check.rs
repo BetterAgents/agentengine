@@ -28,6 +28,7 @@ struct Step {
 struct Tree {
     folder: PathBuf,
     full: bool,
+    turn: Option<Turn>,
     _lock: File,
 }
 
@@ -85,10 +86,7 @@ pub fn run(full: bool) -> Result<i32> {
     if let Some(plan) = &plan {
         println!("{}", told(plan));
     }
-    let line = Line::here().filter(|_| !inside());
-    let turn = line.as_ref().map(|line| take(line, full)).transpose()?.flatten();
-    let failed = steps(&lanes, &tree.folder, &logs, turn.as_ref())?;
-    drop(turn);
+    let failed = steps(&lanes, &tree.folder, &logs, tree.turn.as_ref())?;
     let seconds = began.elapsed().as_secs();
     if !failed.is_empty() {
         println!("Failed after {seconds} s: {}", failed.join(", "));
@@ -120,12 +118,18 @@ impl Tree {
         let home = if common.ends_with(".git") { common.parent().unwrap_or(common) } else { common };
         let name = home.file_name().unwrap_or_default().to_string_lossy();
         let folder = home.with_file_name(format!("{name}-{suffix}"));
-        let lock = File::create(common.join(format!("agentengine-{suffix}.lock")))?;
-        if lock.try_lock().is_err() {
-            eprintln!("Waiting for another {}check", if full { "full " } else { "" });
+        let path = common.join(format!("agentengine-{suffix}.lock"));
+        let lock = File::options().read(true).append(true).create(true).open(&path)?;
+        let turn = if let Some(line) = Line::here().filter(|_| !inside()) {
+            Some(line.gate(full, &path, &lock).map_err(|e| {
+                Fault::new(format!("cannot take a turn for {}: {e}", path.display()))
+                    .fix("check the gate lock and the folder of agentengine-turns")
+            })?)
+        } else {
             lock.lock()?;
-        }
-        Ok(Self { folder, full, _lock: lock })
+            None
+        };
+        Ok(Self { folder, full, turn, _lock: lock })
     }
 
     fn enough_space(&self, full: bool) -> Result<()> {
@@ -291,22 +295,6 @@ fn told(plan: &Plan) -> String {
     } else {
         format!("Runs the {}", parts.join(", the "))
     }
-}
-
-/// A small check never waits: it is over in a minute or two, and somebody waits for it.
-fn take(line: &Line, full: bool) -> Result<Option<Turn>> {
-    let turn = if full {
-        let mut told = false;
-        line.long("agentengine-gate check --full", |_| {
-            if !std::mem::replace(&mut told, true) {
-                eprintln!("Waiting for a long turn");
-            }
-            true
-        })
-    } else {
-        line.short("agentengine-gate check").map(Some)
-    };
-    turn.map_err(|e| Fault::new(format!("cannot take a turn: {e}")).fix("check the folder of agentengine-turns"))
 }
 
 fn steps(lanes: &[Vec<Step>], tree: &Path, logs: &Path, turn: Option<&Turn>) -> Result<Vec<&'static str>> {

@@ -1,5 +1,4 @@
-//! `worktree`, in small workspaces that need nothing but cargo and git. Every Mac has a disk that shares files between
-//! folders, and not every other computer.
+//! `worktree`, in disposable repositories that need nothing but Cargo and git.
 use crate::helper::{real, says};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -30,6 +29,7 @@ fn command(folder: &Path, program: &str, words: &[&str]) -> Command {
         command.env(format!("GIT_{who}_NAME"), "test").env(format!("GIT_{who}_EMAIL"), "test@localhost");
     }
     command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("CARGO_TERM_COLOR", "never").env("CARGO_NET_OFFLINE", "true");
+    command.env("AGENTENGINE_TURNS", folder.with_file_name("line"));
     command.current_dir(folder).args(words);
     command
 }
@@ -360,4 +360,373 @@ fn a_submodule_is_filled_from_here() {
     commit(&three);
     good(&root.with_file_name("three"), "git", &["commit", "-qam", "more"]);
     says(&refused(root, &["worktree", "--remove", "three"]), &["three/wheel has 1 commit that is on no remote"]);
+}
+
+/// A disposable Cargo build. Age each file and folder, as a rebuild need not touch the top directory.
+fn age(path: &Path) {
+    if path.is_symlink() {
+        return;
+    }
+    if path.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            age(&entry.unwrap().path());
+        }
+    }
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(25);
+    fs::File::open(path).unwrap().set_modified(old).unwrap();
+}
+
+fn finished(root: &Path, name: &str) -> PathBuf {
+    tool(root, &["worktree", name]);
+    let tree = root.with_file_name(name);
+    write(&tree, "target/debug/.cargo-build-lock", "");
+    write(&tree, "target/debug/.cargo-lock", "");
+    write(&tree, "target/debug/deps/code.o", "code");
+    age(&tree.join("target"));
+    tree
+}
+
+const CLEAN: &[&str] = &["worktree", "--clean", "two"];
+
+#[test]
+fn clean_requires_the_complete_squash_and_keeps_the_worktree_and_branch() {
+    let one = Repository::new();
+    let root = &one.root;
+    write(root, ".gitignore", "target\nCargo.lock\n.x\n");
+    commit(root);
+    let two = finished(root, "two");
+    let build = two.join("target/debug/deps/code.o");
+    write(&two, ".x/log", "keep");
+    write(&two, "added", "first");
+    commit(&two);
+    write(&two, "second", "second");
+    commit(&two);
+    let head = good(&two, "git", &["rev-parse", "HEAD"]);
+    // An intervening commit and an unrelated later commit do not change the squash.
+    write(root, "other", "before");
+    commit(root);
+    says(&refused(root, CLEAN), &["kept", "merged into main"]);
+    good(root, "git", &["merge", "-q", "--squash", "two"]);
+    commit(root);
+    write(root, "other", "after");
+    commit(root);
+    // A change that is just a prefix of the squash has no matching commit.
+    good(root, "git", &["worktree", "add", "-qb", "first", "../first", "two^"]);
+    let first = root.with_file_name("first");
+    write(&first, "target/debug/.cargo-lock", "");
+    age(&first.join("target"));
+    says(&refused(root, &["worktree", "--clean", "first"]), &["merged into main"]);
+    assert!(first.join("target").is_dir());
+    // A further unmatched commit also refuses the cleanup.
+    good(&two, "git", &["switch", "-qc", "extra"]);
+    write(&two, "third", "extra");
+    commit(&two);
+    says(&refused(root, CLEAN), &["merged into main"]);
+    assert!(build.is_file());
+    good(&two, "git", &["switch", "-q", "two"]);
+    let value: serde_json::Value =
+        serde_json::from_str(&tool(root, &["worktree", "--clean", "two", "--json"])).unwrap();
+    assert_eq!(value["cleaned"], two.join("target").to_str().unwrap());
+    assert!(!two.join("target").exists());
+    assert_eq!(fs::read_to_string(two.join(".x/log")).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(two.join("added")).unwrap(), "first");
+    assert_eq!(good(&two, "git", &["branch", "--show-current"]), "two");
+    assert_eq!(good(&two, "git", &["rev-parse", "HEAD"]), head);
+    assert!(first.join("target").is_dir());
+}
+
+#[test]
+fn clean_refuses_dirty_recent_locked_or_busy_builds_including_nested_jobs() {
+    let one = Repository::new();
+    let root = &one.root;
+    let two = finished(root, "two");
+    let build = two.join("target/debug/deps/code.o");
+    let kept = |part: &str| {
+        says(&refused(root, CLEAN), &["kept", part]);
+        assert!(build.is_file());
+    };
+    for args in [&["worktree", "--clean", "--remove", "two"][..], &["worktree", "--clean", "two", "--branch", "new"]] {
+        says(&refused(root, args), &["--clean", "only a name"]);
+        assert!(build.is_file());
+    }
+    refused(root, &["worktree", "--clean=other", "two"]);
+    assert!(build.is_file());
+    says(&refused(&two, CLEAN), &["current"]);
+    says(&refused(&two, &["worktree", "--clean", "one"]), &["no worktree"]);
+    good(root, "git", &["config", "status.showUntrackedFiles", "no"]);
+    write(&two, "new", "work");
+    kept("not committed");
+    fs::remove_file(two.join("new")).unwrap();
+    write(&two, "note.txt", "change");
+    kept("not committed");
+    good(&two, "git", &["restore", "note.txt"]);
+    write(&two, "target/debug/deps/code.o", "new");
+    kept("last 24 hours");
+    age(&build);
+    for name in [".cargo-build-lock", ".cargo-lock"] {
+        let lock = fs::File::open(two.join("target/debug").join(name)).unwrap();
+        lock.lock().unwrap();
+        kept("a build holds");
+    }
+    let mut job = command(
+        &two.join("parts/low"),
+        env!("CARGO_BIN_EXE_agentengine"),
+        &["turn", "--", "sh", "-c", "echo ready; read value || true"],
+    )
+    .env_remove("AGENTENGINE_TURN")
+    .env("AGENTENGINE_TURNS", root.with_file_name("line"))
+    .env("AGENTENGINE_FREE_GB", "0")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let ready = BufReader::new(job.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+    assert_eq!(ready, "ready");
+    kept("still uses this worktree");
+    drop(job.stdin.take());
+    assert!(job.wait().unwrap().success());
+    good(root, "git", &["worktree", "lock", "../two"]);
+    kept("locked");
+    good(root, "git", &["worktree", "unlock", "../two"]);
+    says(&tool(root, CLEAN), &["removed", "target", "worktree and branch stay"]);
+    assert!(!build.exists() && two.join("Cargo.toml").is_file());
+}
+
+#[test]
+fn clean_needs_a_readable_line_and_counts_resting_jobs_too() {
+    let one = Repository::new();
+    let root = &one.root;
+    let two = finished(root, "two");
+    let build = two.join("target/debug/deps/code.o");
+    let out = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN).env("AGENTENGINE_TURNS", "off").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    says(&String::from_utf8(out.stderr).unwrap(), &["kept", "line is off"]);
+    let jobs = root.with_file_name("line").join("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    let ticket = jobs.join("00000000000000000001-1-0");
+    let lock = fs::File::create(&ticket).unwrap();
+    lock.lock().unwrap();
+    let record = ticket.with_extension("txt");
+    fs::write(&record, "1\nlong\nbroken\n0\n/\nunknown\n").unwrap();
+    says(&refused(root, CLEAN), &["kept", "cannot check jobs", "cannot read job"]);
+    fs::write(&record, "1\nlong\nRuns\n0\n\nunknown\n").unwrap();
+    says(&refused(root, CLEAN), &["kept", "cannot locate"]);
+    let folder = two.join("parts");
+    fs::write(&record, format!("1\nlong\nRests\n0\n{}\nbuild\n", folder.display())).unwrap();
+    says(&refused(root, CLEAN), &["kept", "still uses this worktree"]);
+    // -C also selects the base of a relative line when cleanup runs in the foreground.
+    let out =
+        command(&root.join("parts"), env!("CARGO_BIN_EXE_agentengine"), &["-C", "..", "worktree", "--clean", "two"])
+            .env("AGENTENGINE_TURNS", "../line")
+            .output()
+            .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    says(&String::from_utf8(out.stderr).unwrap(), &["kept", "still uses this worktree"]);
+    assert!(build.is_file());
+    drop(lock);
+    says(&tool(root, &["worktree", "--clean=two"]), &["removed", "target"]);
+    assert!(!build.exists() && ticket.is_file() && record.is_file());
+}
+
+#[test]
+fn clean_checks_untracked_files_in_an_ignored_submodule() {
+    let one = Repository::new();
+    let inner = Repository::new();
+    let root = &one.root;
+    let url = inner.root.to_str().unwrap();
+    good(root, "git", &["-c", "protocol.file.allow=always", "submodule", "add", "-q", url, "inner"]);
+    commit(root);
+    let two = finished(root, "two");
+    good(&two, "git", &["config", "submodule.inner.ignore", "all"]);
+    good(&two.join("inner"), "git", &["config", "status.showUntrackedFiles", "no"]);
+    write(&two, "inner/new", "work");
+    says(&refused(root, CLEAN), &["kept", "not committed"]);
+    assert!(two.join("target/debug/deps/code.o").is_file());
+    assert_eq!(fs::read_to_string(two.join("inner/new")).unwrap(), "work");
+}
+
+#[test]
+fn clean_never_follows_a_link_or_deletes_a_tracked_or_unidentified_target() {
+    use std::os::unix::fs::symlink;
+    let one = Repository::new();
+    let root = &one.root;
+    let two = finished(root, "two");
+    let target = two.join("target");
+    let other = root.with_file_name("other");
+    write(&other, "keep", "safe");
+    symlink(&other, target.join("link")).unwrap();
+    age(&target);
+    says(&refused(root, CLEAN), &["link or special file"]);
+    fs::remove_file(target.join("link")).unwrap();
+    fs::rename(&target, two.join("saved")).unwrap();
+    symlink(&other, &target).unwrap();
+    says(&refused(root, CLEAN), &["link or special file"]);
+    fs::remove_file(&target).unwrap();
+    fs::rename(two.join("saved"), &target).unwrap();
+    age(&target);
+    symlink(&two, root.with_file_name("alias")).unwrap();
+    says(&refused(root, &["worktree", "--clean", "alias"]), &["link or special file"]);
+    good(root, "git", &["worktree", "add", "-qb", "another", "../sub/two"]);
+    says(&refused(root, CLEAN), &["ambiguous", "with its path"]);
+    let explicit = &["worktree", "--clean", "../two"];
+    good(&two, "git", &["add", "-f", "target/debug/deps/code.o"]);
+    says(&refused(root, explicit), &["git tracks files in target"]);
+    good(&two, "git", &["restore", "--staged", "target"]);
+    for name in [".cargo-build-lock", ".cargo-lock"] {
+        fs::remove_file(target.join("debug").join(name)).unwrap();
+    }
+    age(&target);
+    says(&refused(root, explicit), &["no Cargo build lock or cache tag"]);
+    assert!(target.join("debug/deps/code.o").is_file());
+    assert_eq!(fs::read_to_string(other.join("keep")).unwrap(), "safe");
+}
+
+#[test]
+fn a_low_disk_only_suggests_eligible_builds_largest_first() {
+    let one = Repository::new();
+    let root = &one.root;
+    for (name, size) in [("small", 10), ("large", 30), ("dirty", 40), ("newer", 50)] {
+        let two = finished(root, name);
+        let file = two.join("target/debug/deps/code.o");
+        fs::File::create(&file).unwrap().set_len(size * 1_073_742).unwrap();
+        if name != "newer" {
+            age(&file);
+        }
+        if name == "dirty" {
+            write(&two, "work", "work");
+        }
+    }
+    let out = command(root, env!("CARGO_BIN_EXE_agentengine"), &["turn", "--long", "--", "sh", "-c", "echo started"])
+        .env("AGENTENGINE_FREE_GB", "10000000")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let said = String::from_utf8(out.stderr).unwrap();
+    says(&said, &["large 0.03 GB, small 0.01 GB", "agentengine worktree --clean large"]);
+    assert!(!said.contains("dirty") && !said.contains("newer"), "{said}");
+    for name in ["small", "large", "dirty", "newer"] {
+        assert!(root.with_file_name(name).join("target/debug/deps/code.o").is_file());
+    }
+}
+
+#[test]
+fn a_gate_on_another_line_is_visible_without_writing_either_lock() {
+    let one = Repository::new();
+    let root = &one.root;
+    let path = root.join(".git/agentengine-full.lock");
+    fs::write(&path, "unchanged").unwrap();
+    let holder = fs::File::open(&path).unwrap();
+    holder.lock().unwrap();
+    let list = || -> serde_json::Value { serde_json::from_str(&tool(root, &["turn", "--json"])).unwrap() };
+    assert_eq!(list()["gates"], serde_json::json!([{"path":path, "holder":null, "waiters":[]}]));
+    says(&tool(root, &["turn"]), &["agentengine-full.lock", "held outside this line"]);
+    drop(holder);
+    assert_eq!(list()["gates"], serde_json::json!([]));
+    assert_eq!(fs::read_to_string(path).unwrap(), "unchanged");
+    assert!(!root.join(".git/agentengine-check.lock").exists());
+    assert!(!root.with_file_name("line").exists());
+}
+
+#[test]
+fn an_existing_target_of_the_destination_branch_is_never_overwritten() {
+    let one = Repository::new();
+    let root = &one.root;
+    good(root, "git", &["switch", "-qc", "has-target"]);
+    write(root, "target/keep", "owned by the branch");
+    good(root, "git", &["add", "-f", "target/keep"]);
+    good(root, "git", &["commit", "-qm", "keep"]);
+    good(root, "git", &["switch", "-q", "main"]);
+    built(root);
+    let answer = tool(root, &["worktree", "has-target"]);
+    says(&answer, &["nothing was copied", "target already exists"]);
+    let target = root.with_file_name("has-target").join("target");
+    assert_eq!(fs::read_to_string(target.join("keep")).unwrap(), "owned by the branch");
+    assert!(!target.join("debug").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_probes_once_and_leaves_no_part_of_a_failed_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let one = Repository::new();
+    let root = &one.root;
+    built(root);
+    let tools = root.with_file_name("tools");
+    let script = |name: &str, code: &str| {
+        write(&tools, name, code);
+        fs::set_permissions(tools.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // A tiny loop file can have reflinks but less than the reserve for plain copies.
+    script(
+        "df",
+        r#"#!/bin/sh
+if [ "$CASE" = small ]; then free=1000; else free=41943040; fi
+printf 'header\ndisk 50000000 5000 %s 10%% /\n' "$free"
+"#,
+    );
+    script(
+        "cp",
+        r#"#!/bin/sh
+test "$LC_ALL" = C || exit 91
+test "$1" = -a || exit 92
+if [ "$2" = --reflink=always ]; then
+    test "$3" = -- || exit 93
+    if [ -f "$4" ]; then
+        echo probe >> "$CALLS"
+        : > "$5"
+        if [ "$CASE" = denied ]; then
+            echo 'cp: first line: Permission denied' >&2
+            echo 'cp: second line' >&2
+            exit 1
+        fi
+        if [ "$CASE" = half ]; then cat "$4" > "$5"; exit 0; fi
+        if [ "$CASE" = empty ]; then exit 0; fi
+        echo "cp: failed to clone 'b' from 'a': Operation not supported" >&2
+    else
+        echo unit >> "$CALLS"
+        mkdir -p "$5/partial"
+        echo 'cp: first line: No space left on device' >&2
+    fi
+    exit 1
+fi
+test "$2" = -- || exit 94
+echo plain >> "$CALLS"
+exec /bin/cp "$@"
+"#,
+    );
+    let paths = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths([tools.clone()].into_iter().chain(std::env::split_paths(&paths))).unwrap();
+    for case in ["denied", "empty", "half", "small", "ordinary"] {
+        let calls = tools.join(case);
+        let out = command(root, env!("CARGO_BIN_EXE_agentengine"), &["worktree", case])
+            .env("PATH", &path)
+            .env("CASE", case)
+            .env("CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        let log = fs::read_to_string(calls).unwrap();
+        assert_eq!(log.matches("probe").count(), 1, "{log}");
+        let new = root.with_file_name(case);
+        let clean = |dir: &Path| {
+            fs::read_dir(dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".agentengine-"))
+        };
+        assert!(clean(&new) && clean(&root.join("target")));
+        if case == "ordinary" {
+            assert!(log.contains("plain") && !log.contains("unit"));
+            says(&said, &["Copied", "MB of builds in", "cannot share these files"]);
+            assert!(built(&new).is_empty());
+            continue;
+        }
+        assert!(!new.join("target").exists());
+        assert!(!log.contains("plain") && !said.contains("cannot share") && !said.contains("second line"), "{said}");
+        match case {
+            "small" => says(&said, &["nothing was copied", "15 GiB free"]),
+            "empty" => says(&said, &["nothing was copied", "probe file is incomplete"]),
+            "half" => says(&said, &["nothing was copied", "first line: No space left on device"]),
+            _ => says(&said, &["nothing was copied", "first line: Permission denied"]),
+        }
+    }
 }

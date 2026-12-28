@@ -27,15 +27,19 @@ agentengine turn --quiet --strict --for 5m -- sh measure.sh
 ```
 
 The measurement waits in the long queue. Once first it holds back new jobs, even short and spare ones. If any
-jobs are still running after two minutes it names them and gives up. The quiet itself lasts up to three minutes
-unless you set `--for`, at most ten minutes. After that the command keeps running and others can start. The report
-says how much of the command ran after the quiet ended. Discard a timing that ran past the limit.
+jobs are still running after two minutes it names them and gives up. Jobs waiting for a gate lock do not
+count as running. Quiet lasts up to three minutes by default. Once other jobs have waited more than ten
+minutes in total that UTC day, the default drops to one minute. Set `--for` for a fixed limit up to ten
+minutes. After that the command keeps running and others can start. The report gives the combined wait
+of other jobs and how much of the command ran after quiet ended. Discard a timing that ran past the limit.
 
-Only jobs using this line and a version that knows `--quiet` wait. Every five seconds and at the end, `ps` samples
-processor time outside the command and its children. The report on stderr gives the average, the peak and the
-busiest other program. A process that starts and ends between samples can go unseen. With `--strict`, more than
-half a processor on average gives exit code 75. Without `ps` the load is unknown. Compare the times of the same
-fixed loop before and after to spot a change in clock speed.
+Only jobs using this line and a version that knows `--quiet` wait. Every five seconds and at the end the
+tool samples processor time outside the command and its children. The report on stderr gives the average
+and peak. On Unix `ps` also names the busiest other program, but can miss a process that starts and ends
+between samples. Windows subtracts the measuring process and its descendants from system work. If the
+counters are unavailable, the load is unknown. With `--strict`, more than half a processor on average
+gives exit code 75. Compare the times of the same fixed loop before and after to spot a change in clock speed.
+The tool skips a clock sample when there is too little quiet left.
 
 ## The loop
 

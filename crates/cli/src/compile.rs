@@ -191,7 +191,7 @@ pub fn run(context: &Context, args: &[&str], spare: Option<&dyn Fn() -> bool>) -
         agentengine_turns::Kind::Short
     };
     let turn = if form.is_some() {
-        turn::take(format!("cargo {}", args.join(" ")).trim_end_matches(" --"), kind)?
+        turn::take(format!("cargo {}", args.join(" ")).trim_end_matches(" --"), kind, &context.folder)?
     } else {
         None
     };

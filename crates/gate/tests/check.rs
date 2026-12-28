@@ -96,3 +96,53 @@ fn leaves() {
     assert!(said.contains("both sides changed one/src/lib.rs"), "{said}");
     assert_eq!(check(&repo, &["--ful"]).0, 2);
 }
+
+#[test]
+fn a_check_waiting_for_the_lock_does_not_hold_back_a_measurement() {
+    use agentengine_turns::{Kind, Line, State};
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let repo = root.path().join("repo");
+    git(root.path(), "init --quiet --initial-branch=main repo");
+    git(&repo, "remote add origin ../absent");
+    let line = Line::at(&root.path().join("line"), 4).unwrap();
+    for full in [false, true] {
+        let file = if full { "agentengine-full.lock" } else { "agentengine-check.lock" };
+        let path = repo.join(".git").join(file);
+        let lock = fs::File::create(&path).unwrap();
+        lock.lock().unwrap();
+        let mut check = Command::new(env!("CARGO_BIN_EXE_agentengine-gate"))
+            .current_dir(&repo)
+            .arg("check")
+            .args(full.then_some("--full"))
+            .env("AGENTENGINE_TURNS", line.folder())
+            .env_remove("AGENTENGINE_TURN")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(check.stderr.take().unwrap()).lines();
+        assert!(said.next().unwrap().unwrap().contains("Waiting for another"));
+        let jobs = line.jobs();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!((job.process, job.state, job.places), (check.id(), State::Waits, 0));
+        assert!(job.gate_wait && job.gate.as_ref().unwrap().ends_with(file));
+        assert_eq!(job.kind, if full { Kind::Long } else { Kind::Short });
+        let quiet = line.quiet("measure", Duration::from_secs(10), |_| false).unwrap().unwrap();
+        lock.unlock().unwrap();
+        // It now holds the gate lock, but still has to wait for the running measurement.
+        assert!(said.next().unwrap().unwrap().contains("measures"));
+        let jobs = line.jobs();
+        let job = jobs.iter().find(|job| job.process == check.id()).unwrap();
+        assert!(!job.gate_wait && job.state == State::Waits && job.places == 0);
+        assert_eq!(job.waits_for(&jobs)[0].what, "measure");
+        drop(quiet);
+        // The intentionally absent local origin stops it before it builds anything.
+        assert!(!check.wait().unwrap().success());
+        assert!(line.jobs().is_empty());
+        lock.try_lock().unwrap();
+    }
+}
