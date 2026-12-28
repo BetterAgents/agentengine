@@ -81,4 +81,5 @@ agentengine run "send look yaw=90 pitch=3; step 15; expect map/world/house there
 ```
 
 For tiled terrain, a second moving anchor and a return using `map.hold` and `map.release`,
-see `agentengine kits start/countryside`.
+see `agentengine kits start/countryside`. In that example, 18 ticks of `ahead` and a 2 m terrain
+grid kept waits under a tick on an Apple M5 Pro. Check your own route after changing the scenery.
