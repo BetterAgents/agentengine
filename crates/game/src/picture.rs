@@ -1057,8 +1057,7 @@ impl Painter {
                 let target = self.target(scene_size, window)?;
                 let view = View { projection: picture.projection(eye), ..seen(eye, lit, picture.time, target) };
                 let inside = self.inside(&picture)?;
-                let quality =
-                    Quality { piece_detail: picture.piece_detail, ..self.quality(scene_size, picture.smoothing) };
+                let quality = self.quality(scene_size, picture.smoothing);
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
                 if let Some((loaded, pieces)) = &self.map_shaders
@@ -1085,6 +1084,7 @@ impl Painter {
                     renderer.texture(&self.gpu, texture)?;
                 }
                 renderer.set_smoothing(quality.samples, quality.smoothing);
+                renderer.set_piece_detail(picture.piece_detail);
                 // A person rather sees a shadow of before for a moment, or the scene without the light of probes, than
                 // nothing. A picture on its own waits for both, and is the same whatever was drawn before.
                 let redraws = if window { LampQuality::default().redraws } else { u32::MAX };

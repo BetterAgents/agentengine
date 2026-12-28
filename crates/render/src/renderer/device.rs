@@ -236,6 +236,10 @@ impl Renderer {
         self.quality.samples = self.supported(samples);
         self.quality.smoothing = smoothing;
     }
+    /// Choose the error limit for visible model pieces in the next view and its shadows.
+    pub fn set_piece_detail(&mut self, detail: super::PieceDetail) {
+        self.quality.piece_detail = detail;
+    }
     /// How many lamps the next pictures can have, and what their shadows can cost.
     pub fn set_lamp_quality(&mut self, quality: LampQuality) {
         self.lamps = quality;

@@ -39,6 +39,15 @@ fn the_first_live_view_uses_the_cooked_pieces_and_the_next_reuses_them() -> Resu
     assert_eq!(faces, 96 * 64 * 2);
     assert!(picture == host.take(&shot)?);
     assert_eq!(host.painter()?.drawn()["stream"]["total"]["uploaded"], 0);
+    // The renderer can predate this session, for example in a prewarmed window.
+    host.session.settings.piece_detail = crate::PieceDetail::Original;
+    host.take(&shot)?;
+    let original = host.painter()?.counted()?["assemblies"]["triangles"].as_u64().unwrap();
+    assert!(original > report["assemblies"]["triangles"].as_u64().unwrap());
+    host.session.settings.piece_detail = crate::PieceDetail::Shaded;
+    assert!(picture == host.take(&shot)?);
+    assert_eq!(host.painter()?.counted()?["assemblies"], report["assemblies"]);
+    assert_eq!(host.painter()?.gpu.pipelines_made(), before);
     let paged = |stage: &crate::stage::Stage| {
         let mut active = false;
         stage.scene.visit(1, |_, node, _| {
