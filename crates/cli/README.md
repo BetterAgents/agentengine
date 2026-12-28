@@ -95,5 +95,5 @@ Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGE
 - `worktree` copies on APFS, and on Linux with `cp --reflink`, which nobody has tried. It does not see a macro that asks
   for the place without `env!`, and small changes begin without their cache: that holds the place too.
 - A cargo without `agentengine turn --` waits for the build that runs ahead. In a script, it sees what `caller.rs` removes.
-- On Windows it is only type checked: [docs/Windows.md](../../docs/Windows.md) has the way to prove it.
+- See [Linux](../../docs/Linux.md) for Vulkan and `doctor`. [Windows](../../docs/Windows.md) is only type checked.
 - Where a stuck game is busy is only told on macOS with the developer mode (`DevToolsSecurity -status`).

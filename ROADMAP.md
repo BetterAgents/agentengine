@@ -7,8 +7,10 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 
 - **Windows.** All of it is type checked for it, but the newer crates (world, scene, physics, navigation,
   land, animation, sprites, particles, widgets, the command line), tone, bloom, focus, air and probes, and all
-  pieces have only run on macOS. The same steps should give the same bits on both. [docs/Windows.md](docs/Windows.md)
+  pieces still need a run on Windows. The same steps should give the same bits. [docs/Windows.md](docs/Windows.md)
   has the one command that proves it.
+- **Linux.** Try [the Vulkan checks](docs/Linux.md) on AMD, Intel and NVIDIA cards and on a Steam Deck.
+  Compare the native export with the Windows one under Proton.
 - **Pictures.** Mist and clouds of air that cast a shadow. Smoke and other particles can.
 - **Ears and hands.** The sounds, the music and the feel of the pieces have been measured and played by bots, but
   nobody has listened to them or played with their own hands yet.
@@ -28,7 +30,7 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 
 ## Later: reach
 
-- Linux and Vulkan, then the web, then consoles and phones.
+- The web, then consoles and phones.
 - [Multiplayer](docs/Multiplayer.md) across separate networks and operating systems. Verify real router changes,
   blocked UDP and relay outages. [Prediction](docs/Prediction.md) on moving supports needs support history.
 - Light that goes from wall to wall while the walls move. `probes` works it out for what stands still, and the air and

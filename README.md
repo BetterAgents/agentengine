@@ -17,6 +17,8 @@ a [platformer in pixels](games/lantern) and a [board with cards](games/skirmish)
 ## Begin
 
 Install Rust with [rustup](https://rustup.rs), and on a Mac the command line tools (`xcode-select --install`).
+On [Linux](docs/Linux.md) install the build tools, ALSA and udev headers and a Vulkan driver. Mesa's
+`lavapipe` can draw pictures on a computer without a card or a screen.
 
 ```sh
 cargo install --git https://github.com/BetterAgents/agentengine agentengine-cli   # from a checkout: --path crates/cli
@@ -45,7 +47,7 @@ The first game on a computer takes half a minute to build on an Apple M5 Pro wit
 minutes where others build too, so `new` begins with it at once in the background. The next one begins with a copy of
 that and takes some seconds, an edit of the code 1.5 s, an edit of a scene 0.1 s.
 
-It runs on macOS (Metal) and Windows (Direct3D 12). It is young: the interfaces change, it is not on crates.io, and
+It runs on macOS (Metal), Linux (Vulkan) and Windows (Direct3D 12). The interfaces change, it is not on crates.io, and
 most of the newer parts have never run on Windows, see [docs/Windows.md](docs/Windows.md). [ROADMAP.md](ROADMAP.md) says
 what is missing.
 

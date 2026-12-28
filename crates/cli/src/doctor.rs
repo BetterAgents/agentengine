@@ -149,7 +149,7 @@ fn graphics() -> Vec<Check> {
         let text = ask("powershell", &["-NoProfile", "-Command", query]).unwrap_or_default();
         (text.lines().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect(), "Direct3D 12")
     } else {
-        return vec![check("graphics", "this system is not supported", "use macOS or Windows")];
+        return vec![check("graphics", "this system is not supported", "use Linux, macOS or Windows")];
     };
     if found.is_empty() {
         let fix = "pictures need a card; on Windows `AGENTENGINE_GPU=software` draws without one";

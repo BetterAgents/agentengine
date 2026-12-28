@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Who the game is for a Mac. A name of your own, before the first player gets it.
+# The application ID on a Mac and Linux. Choose your own before the first player gets it.
 [package.metadata.bundle]
 identifier = "local.{{name}}"
 

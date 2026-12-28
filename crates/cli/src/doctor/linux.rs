@@ -25,6 +25,7 @@ pub(super) fn graphics() -> Vec<Check> {
 
 fn drivers(summary: &str, software: bool) -> Check {
     let mut names = Vec::new();
+    let mut hardware = false;
     for device in summary.split("\nGPU") {
         let field = |name| {
             device
@@ -35,13 +36,16 @@ fn drivers(summary: &str, software: bool) -> Check {
         };
         let name = field("deviceName");
         let mesa = |s: &str| s.starts_with("llvmpipe") || s.starts_with("lavapipe");
-        let lavapipe = field("deviceType").ends_with("_CPU") && (mesa(name) || mesa(field("driverName")));
+        let cpu = field("deviceType").ends_with("_CPU");
+        let lavapipe = cpu && (mesa(name) || mesa(field("driverName")));
         if !name.is_empty() && (!software || lavapipe) {
             names.push(name);
+            hardware |= !cpu;
         }
     }
     if !names.is_empty() {
-        return check("graphics", format!("{} with Vulkan", names.join(", ")), "");
+        let driver = if hardware { "Vulkan" } else { "software Vulkan (critic times only the ticks)" };
+        return check("graphics", format!("{} with {driver}", names.join(", ")), "");
     }
     if software {
         let fix = "install libvulkan1 and mesa-vulkan-drivers on Debian or Ubuntu, or unset AGENTENGINE_GPU";
@@ -56,7 +60,9 @@ fn software_needs_mesas_cpu_driver_even_when_a_card_is_present() {
     let card = "GPU0:\n  deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n  deviceName = Card";
     let both = format!("{card}\nGPU1:\n  deviceType = PHYSICAL_DEVICE_TYPE_CPU\n  deviceName = llvmpipe (LLVM)");
     assert_eq!(drivers(&both, false).found, "Card, llvmpipe (LLVM) with Vulkan");
-    assert_eq!(drivers(&both, true).found, "llvmpipe (LLVM) with Vulkan");
+    assert_eq!(drivers(&both, true).found, "llvmpipe (LLVM) with software Vulkan (critic times only the ticks)");
+    let cpu = both.strip_prefix(card).unwrap();
+    assert_eq!(drivers(cpu, false).found, drivers(&both, true).found);
     assert!(drivers(card, true).fix.contains("unset AGENTENGINE_GPU"));
     assert!(drivers("", false).fix.contains("mesa-vulkan-drivers"));
 }
