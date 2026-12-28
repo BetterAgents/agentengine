@@ -122,7 +122,7 @@ pub use look::{
     Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, LayerField, Light, LightChannels, Look, Mapping,
     Material, MaterialField, Mesh, Mood, NoReflection,
 };
-pub use look::{ShadowQuality, Sky, SkyAir, Smoothing, Tone, Vary, types};
+pub use look::{ShadowQuality, Sky, SkyAir, Smoothing, Tone, Vary, Weathering, types};
 #[cfg(feature = "multiplayer")]
 pub use net::Multiplayer;
 #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]

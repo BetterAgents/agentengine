@@ -93,6 +93,7 @@ library![
     "include/water_fields.wgsl",
     "include/water_optics.wgsl",
     "include/waterline.wgsl",
+    "include/weather.wgsl",
     "air.wgsl",
     "bank.wgsl",
     "bloom.wgsl",

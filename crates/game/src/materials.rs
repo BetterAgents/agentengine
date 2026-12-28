@@ -11,6 +11,10 @@ use agentengine_world::World;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod masks;
+mod weather;
+pub(crate) use weather::{Treatment, Weather, weathering};
+
 /// Below `assets`.
 pub const FOLDER: &str = "materials";
 
@@ -262,7 +266,7 @@ impl Material {
             finish: Finish, texture: Texture, normal: Normal, tile: Tile, shadow: Shadow,
             normal_strength: NormalStrength, orm: Orm, emission_texture: EmissionTexture, height: Height,
             mapping: Mapping, vary: Vary, flow: Flow, over: Over, wet: Wet, bend: Bend, cut: Cut, through: Through,
-            waterline: Waterline,
+            waterline: Waterline, weather: Weather,
         }
         whole
     }

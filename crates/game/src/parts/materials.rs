@@ -268,11 +268,12 @@ tile = 3
 roughness = 0.43
 wet = 0.7
 waterline = { level = 1.5, size = [8, 3] }
+weather = "damp"
 shadow = false
 over = { amount = 0.7 }
 "##;
     write(root, "materials/brick.toml", brick);
-    let dry = "like = 'brick'\nreset = ['tile', 'wet', 'waterline', 'shadow', 'normal', 'orm', 'over']\ntile = 1\nshadow = true\n";
+    let dry = "like = 'brick'\nreset = ['tile', 'wet', 'waterline', 'weather', 'shadow', 'normal', 'orm', 'over']\ntile = 1\nshadow = true\n";
     write(root, "materials/dry.toml", dry);
     write(root, "materials/plain.toml", "like = 'dry'\n");
     let cap = "like = 'dry'\nover = { like = 'brick', reset = ['tile', 'roughness', 'normal', 'color'] }\n";
@@ -283,6 +284,8 @@ over = { amount = 0.7 }
     let plain = get("plain");
     assert_eq!(get("brick").waterline.unwrap().level, 1.5);
     assert!(plain.waterline.is_none());
+    assert_eq!(get("brick").weather, Some(crate::Weathering::Damp));
+    assert!(plain.weather.is_none());
     assert_eq!((plain.tile, plain.wet, plain.shadow), (1., 0., true));
     assert_eq!((plain.texture.as_deref(), plain.roughness), (Some("checker"), 0.43));
     assert!(plain.like.is_none() && plain.reset.is_none());
@@ -502,4 +505,60 @@ mesh.box.size = [0.3, 3, 8]
         assert!(shade < unlit + 5. && shade < original, "{lit} {original} {shade} {unlit}");
     }
     assert_eq!(capture(4., true, ShadowQuality::Original), original);
+}
+
+#[test]
+fn weather_follows_the_surface_and_the_nearest_water_and_can_be_removed() {
+    use crate::Weathering::{Damp, Dust, Moss, Off, Wear};
+    use crate::{Hidden, Water};
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    write(root, "materials/stone.toml", "color = '#81796c'\n");
+    write(root, "scenes/main.toml", SCENE.replace("brick", "stone"));
+    let mut host = host(root);
+    let world = &mut host.session.state.game.world;
+    let floor = world.find("floor").unwrap();
+    let sky = world.find("sky").unwrap();
+    let shot = Shot::new([96, 96]);
+    let clear = host.take(&shot).unwrap();
+    assert_eq!(host.composer.stage.shaders_of(floor), ["soft"]);
+    // The change of sky may happen on a frame where the mesh isn't visited.
+    let world = &mut host.session.state.game.world;
+    world.with(floor, Hidden);
+    world.get_mut::<Sky>(sky).unwrap().weathering = Some(true);
+    host.take(&shot).unwrap();
+    host.session.state.game.world.remove::<Hidden>(floor);
+    let inferred = host.take(&shot).unwrap();
+    assert!(differ(&inferred, &clear) > 800);
+    // A reset keeps the grain of a stone aligned even though the sky still gives it moss.
+    let state = &host.session.state;
+    let climate = crate::materials::Weather::default().climate(&state.game.world, &host.session.places, 1.);
+    let turns = |own: &Material| climate.on(floor, Vec3::ZERO, Some(own), None, &state.base.library).unwrap().stone;
+    let mut stone = Material::like("stone");
+    assert!(turns(&stone));
+    stone.reset = Some(vec![crate::MaterialField::Vary]);
+    assert!(!turns(&stone));
+    let mut take = |weather, automatic| {
+        let world = &mut host.session.state.game.world;
+        world.get_mut::<Material>(floor).unwrap().weather = weather;
+        world.get_mut::<Sky>(sky).unwrap().weathering = automatic;
+        host.take(&shot).unwrap()
+    };
+    assert_eq!(differ(&take(Some(Off), Some(true)), &clear), 0);
+    let explicit = take(Some(Moss), Some(false));
+    for kind in [Wear, Dust, Damp] {
+        let coated = take(Some(kind), None);
+        assert!(differ(&coated, &clear) > 200 && differ(&coated, &explicit) > 200);
+    }
+    assert_eq!(differ(&take(Some(Moss), None), &explicit), 0);
+    let world = &mut host.session.state.game.world;
+    let water = world.spawn("water");
+    world
+        .with(water, Water { size: Vec2::splat(4.), ..Water::default() })
+        .with(water, Transform::at(Vec3::new(0., -0.3, 0.)));
+    let damp = host.take(&shot).unwrap();
+    assert!(differ(&explicit, &damp) > 1800);
+    host.session.state.game.world.get_mut::<Transform>(water).unwrap().position.x = 12.;
+    assert_eq!(differ(&host.take(&shot).unwrap(), &explicit), 0);
+    assert!(faults(&host).is_empty(), "{:?}", faults(&host));
 }

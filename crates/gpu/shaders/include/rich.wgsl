@@ -5,6 +5,7 @@
 #include "floating_origin.wgsl"
 #include "noise.wgsl"
 #include "waterline.wgsl"
+#include "weather.wgsl"
 
 struct Material {
     // These are constants of the pipeline too, so that a surface pays only for what it uses.
@@ -14,7 +15,7 @@ struct Material {
     vary: u32,
     // 1 lies on top, 2 in the joints, 3 in patches, 4 where the mesh is painted red, 5 where a mask is white.
     over: u32,
-    // A bit for each: normal, orm, emission, height, picture and normal of the second layer.
+    // Bits: normal, orm, emission, height, picture and normal of the second layer, weather.
     pictures: u32,
     wets: u32,
 
@@ -119,6 +120,15 @@ fn vs(in: VertexIn) -> Varyings {
     place_vertex();
     if m.mapping != 2u {
         axis = mat3_from4(frame.inv_view) * NORMAL;
+    }
+    if (pick(PICTURES, m.pictures) & 64u) != 0u {
+        // Two spare numbers on every static mapping. Cutouts always keep the first UV.
+        let masks = weather_masks(UV2);
+        if m.mapping == 2u {
+            UV = masks;
+        } else {
+            axis = vec3f(masks, axis.y);
+        }
     }
     blow(in.color.r);
     return Varyings(
@@ -359,6 +369,9 @@ fn rich_surface(in: Varyings) -> vec3f {
     place.dx = dpdx(in.place.xyz);
     place.dy = dpdy(in.place.xyz);
     place.axis = normalize(in.axis);
+    if (pictures & 64u) != 0u && mapping != 2u {
+        place.axis = mat3_from4(frame.inv_view) * normalize(in.view_normal);
+    }
     let right = dpdx(in.view_position);
     let down = dpdy(in.view_position);
     let plain = normalize(in.view_normal);
@@ -403,6 +416,16 @@ fn rich_surface(in: Varyings) -> vec3f {
         light *= srgb_to_linear(found.light);
     }
     var slope = found.slope * m.normal_strength;
+
+    if (pictures & 64u) != 0u {
+        let masks = select(in.axis.xy, in.mesh_uv, mapping == 2u);
+        let weather = worn_surface(in.view_position, masks, found.height, max(length(right), length(down)),
+                                   WeatherSurface(color, rough, metal, slope));
+        color = weather.color;
+        rough = weather.rough;
+        metal = weather.metal;
+        slope = weather.slope;
+    }
 
     if over != 0u {
         let amount = m.over_numbers.y;

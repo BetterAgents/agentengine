@@ -190,6 +190,7 @@ impl Sky {
         self.render_height = profile.render_height;
         self.lamps = profile.lamps;
         self.anisotropy = profile.anisotropy;
+        self.weathering = profile.weathering;
         self.air = self.air.zip(profile.air).map(|(mut air, selected)| {
             air.quality = selected.quality;
             air
@@ -296,6 +297,7 @@ impl Sky {
             shadow_error: near.shadow_error,
             shadow_quality: near.shadow_quality,
             anisotropy: near.anisotropy,
+            weathering: near.weathering,
             exposure,
             saturation: mix(first.saturation, last.saturation),
             glow: Some(shine(glow(from), glow(to))),

@@ -155,7 +155,7 @@ impl Water {
 }
 
 /// Where the sheet lies: a turn around the vertical, and half its sides with the scale of the entity.
-fn sheet(water: &Water, place: Transform3D) -> (Transform3D, Vec2) {
+pub(crate) fn sheet(water: &Water, place: Transform3D) -> (Transform3D, Vec2) {
     let level = |v: Vec3| Vec3::new(v.x, 0., v.z);
     let (east, south) = (level(place.basis * Vec3::RIGHT), level(place.basis * Vec3::BACK));
     let ahead = if east.length() > 1e-6 { east.normalized() } else { Vec3::RIGHT };

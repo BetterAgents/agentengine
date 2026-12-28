@@ -192,7 +192,10 @@ A surface with a name: `assets/materials/oak.toml` is what `material = \"oak\"` 
     material = { like = \"oak\", color = \"#ffd9b0\" }      # With other values. In a file `like` works too.
     material = { like = \"oak\", reset = [\"tile\"] }       # Restore one metre per tile, even if oak tiles differently.
     material = { like = \"oak\", over = \"moss\" }          # `over` lies on what faces up, or see `by`.
+    material = { like = \"oak\", weather = \"wear\" }       # Also `moss`, `dust` or `damp` on a static mesh.
     terrain_look = { ground = \"meadow\", path = \"dirt\" } # Color, pictures, tile and roughness of a terrain.
+
+`sky.weathering = true` lets the scene choose which surfaces to weather. Set `weather = \"off\"` to keep one clean.
 
 In code it is `Material::like(\"oak\")`. `sheet material:oak` shows one on a ball, a box, a floor and a wall. Finished ones
 are in the group `material` of `agentengine kits`. `describe surfaces` tells of layers, puddles, wind and water.

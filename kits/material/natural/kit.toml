@@ -13,7 +13,9 @@ solid = {}
 [entities.ledge]
 at = [1.2, 0.18, -1]
 mesh.rounded_box = { size = [1.4, 0.55, 1], radius = 0.2 }
-material = { like = "natural-stone", over = { like = "natural-moss", by = "up", amount = 0.18 } }
+material = { like = "natural-stone", weather = "moss" }
+# Try "dust", "damp" or "wear" instead. For a hand-set second layer use
+# material = { like = "natural-stone", over = { like = "natural-moss", by = "up", amount = 0.18 } }
 solid = {}
 
 [entities.leaf]

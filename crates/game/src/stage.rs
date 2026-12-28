@@ -197,12 +197,12 @@ struct Part {
     color: Color,
     custom: [f32; 4],
     /// Of something that fades, and is no glass.
-    look: Option<Arc<Material>>,
+    look: Option<Arc<surface::Fading>>,
 }
 
 /// A mesh of an entity that fades. Its shadow is the one of its group.
 struct Veil {
-    look: Arc<Material>,
+    look: Arc<surface::Fading>,
     left: Left,
     mesh: render::Mesh,
     material: render::Material,
@@ -212,7 +212,7 @@ struct Veil {
 }
 
 /// The same before it has a node: which entity and part, and what it needs.
-type Faded = ((usize, usize), (Arc<Material>, Left, render::Mesh, usize, Transform3D));
+type Faded = ((usize, usize), (Arc<surface::Fading>, Left, render::Mesh, usize, Transform3D));
 
 struct Seen {
     entity: Entity,
@@ -221,6 +221,8 @@ struct Seen {
     look: Option<Look>,
     sway: Option<Sway>,
     bank: Option<Box<TerrainLook>>,
+    weather: Option<Box<crate::materials::Treatment>>,
+    weathering: bool,
     parts: Arc<[Part]>,
     /// Kept while it stays where it is: to turn eight corners of all things in each picture takes long.
     item: Item,
@@ -322,6 +324,7 @@ pub struct Stage {
     pub scene: Scene,
     pub items: Vec<Item>,
     meshes: HashMap<Form, render::Mesh>,
+    weather: crate::materials::Weather,
     skins: HashMap<Skin, render::Material>,
     models: HashMap<(String, String), Arc<Vec<Piece>>>,
     groups: Vec<Group>,
@@ -377,6 +380,7 @@ impl Default for Stage {
             scene: Scene::new(),
             items: Vec::new(),
             meshes: HashMap::new(),
+            weather: crate::materials::Weather::default(),
             skins: HashMap::new(),
             models: HashMap::new(),
             groups: Vec::new(),
@@ -469,6 +473,7 @@ impl Stage {
             let flames = world.all::<Emitter>().map(|(entity, _)| entity);
             self.gone = flames.filter(|one| self.over(places.global(world, *one, weight).origin) < 0.5).collect();
         }
+        let climate = self.weather.climate(world, places, weight);
         let mut faded = Vec::new();
         for (entity, mesh) in world.all::<Mesh>() {
             if hides && hidden(world, entity) {
@@ -498,8 +503,10 @@ impl Stage {
             }
             let bank =
                 || if has_land { world.get::<TerrainLook>(entity).filter(|look| look.bank.is_some()) } else { None };
-            let known = self.seen[index].as_ref().is_some_and(|seen| {
+            let known = self.seen[index].as_mut().is_some_and(|seen| {
                 seen.entity == entity
+                    && seen.weathering == climate.automatic
+                    && climate.unchanged(seen.weather.as_deref_mut(), entity, seen.item.place.origin, place.origin)
                     && seen.lamp_mask == self.lamp_mask
                     && (seen.unseen, seen.fades, seen.apart) == (self.is_unseen, self.is_fading, self.apart)
                     && (!compare
@@ -521,6 +528,7 @@ impl Stage {
                     self.release(&old.parts);
                 }
                 let bank = bank().cloned().map(Box::new);
+                self.weather.current = climate.on(entity, place.origin, material, sway.as_ref(), library);
                 let (parts, bounds) =
                     self.arrange(entity, mesh, material, (look, sway.as_ref(), bank.as_deref()), place, library);
                 parts.iter().for_each(|part| self.groups[part.group].users += 1);
@@ -534,6 +542,8 @@ impl Stage {
                     look,
                     sway,
                     bank,
+                    weather: self.weather.current.map(Box::new),
+                    weathering: climate.automatic,
                     parts,
                     item,
                     unseen,
@@ -1264,7 +1274,13 @@ impl Stage {
                             self.group(entity, own.form.clone(), piece.place, skin, (own.glass, true), place, library);
                         let worn = worn.as_ref().and_then(|(_, worn)| Some(still(worn, piece.material? as usize)));
                         let look = worn.as_ref().unwrap_or(&piece.look);
-                        Part { group, place: piece.place, color: Color::WHITE, custom: [0.; 4], look: self.faded(look) }
+                        Part {
+                            group,
+                            place: piece.place,
+                            color: Color::WHITE,
+                            custom: [0.; 4],
+                            look: self.faded(look, None),
+                        }
                     }
                     None => {
                         let worn = worn.as_ref().and_then(|(_, worn)| Some(still(worn, piece.material? as usize)));
@@ -1281,10 +1297,11 @@ impl Stage {
         let side = |v: f32| if v.is_finite() { v.abs().max(1e-5) } else { 1e-5 };
         let size = Vec3::new(side(size.x), side(size.y), side(size.z));
         // From three sides, all sizes of a shape can share one mesh.
-        let textured = match Rich::new(own, None) {
-            Some(rich) => rich.needs_uv(),
-            None => own.texture.is_some() || own.normal.is_some(),
-        };
+        let textured =
+            match Rich::new(own, None) {
+                Some(rich) => rich.needs_uv(),
+                None => own.texture.is_some() || own.normal.is_some(),
+            } || (self.weather.current.is_some() && own.height.is_some() && own.mapping == crate::look::Mapping::Mesh);
         let repeat = if textured { 1. / own.tile.max(1e-3) } else { 1. };
         let bounds = Aabb::new(-size * 0.5, size);
         let unit = !textured && !matches!(kind, Kind::Rounded | Kind::Capsule | Kind::Torus);
@@ -1329,16 +1346,21 @@ impl Stage {
         library: &Library,
     ) -> Part {
         let glass = look.finish.transparent();
-        let skin = Skin::of(look, wind);
+        let mut skin = Skin::of(look, wind);
+        let weather = self.weather.current.filter(|w| w.applies(self.meshes.get(&form)));
+        if let Some(weather) = weather {
+            skin.rich = Some(Rich::weathered(look, weather));
+            (skin.texture, skin.normal) = (None, None);
+        }
         let group = self.group(entity, form, offset, skin, (glass, look.shadow), place, library);
         let (color, custom) = pigment(look);
-        Part { group, place: offset, color, custom, look: self.faded(look) }
+        Part { group, place: offset, color, custom, look: self.faded(look, weather) }
     }
 
     /// What the material of a veil needs to know, if there is to be one.
-    fn faded(&self, look: &Material) -> Option<Arc<Material>> {
+    fn faded(&self, look: &Material, weather: Option<crate::materials::Treatment>) -> Option<Arc<surface::Fading>> {
         let glass = look.finish.transparent();
-        (self.is_fading && !glass).then(|| Arc::new(look.clone()))
+        (self.is_fading && !glass).then(|| Arc::new(surface::Fading::new(look, weather)))
     }
 
     /// The group of all copies that are drawn at once.
@@ -1380,6 +1402,14 @@ impl Stage {
             self.meshes.insert(Form::Missing, made.clone());
             made
         });
+        let mesh = if key.skin.rich.as_ref().is_some_and(Rich::has_weather) {
+            self.weather.masked(&mesh).unwrap_or_else(|fault| {
+                self.faults.push(fault);
+                mesh
+            })
+        } else {
+            mesh
+        };
         let material = self.skin(&key.skin, library);
         let (owners, next) = (Vec::new(), Vec::new());
         let flash = match key.skin.finish {

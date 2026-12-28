@@ -264,6 +264,18 @@ pub enum MaterialField {
     Cut,
     Through,
     Waterline,
+    Weather,
+}
+
+/// The effect of time and exposure on a static surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Reflect)]
+pub enum Weathering {
+    Moss,
+    Dust,
+    Damp,
+    Wear,
+    /// Keep this surface clean even when the sky asks for weathering.
+    Off,
 }
 
 /// The surface of a [`Mesh`]. An entity without one is almost white, and a plane is a darker grey, so that what
@@ -319,7 +331,7 @@ pub struct Material {
     /// Where it shines: multiplied with `emission`, or with white if that is black.
     #[reflect(added)]
     pub emission_texture: Option<String>,
-    /// Black is low and white is high, for `over` and for puddles. It moves no surface.
+    /// Black is low and white is high, for `over`, `weather` and puddles. It moves no surface.
     #[reflect(added)]
     pub height: Option<String>,
     #[reflect(added)]
@@ -338,6 +350,9 @@ pub struct Material {
     /// reflection. Use the same level and bounds as the nearby bank. The glass finish ignores this.
     #[reflect(added)]
     pub waterline: Option<agentengine_land::Waterline>,
+    /// Moss, dust, damp or wear from the shape of a static mesh. Use `off` to keep the original surface.
+    #[reflect(added)]
+    pub weather: Option<Weathering>,
     /// How much `tinted` or `film` bends what is behind it.
     #[reflect(min = 0, added)]
     pub bend: f32,
@@ -376,6 +391,7 @@ impl Default for Material {
             over: None,
             wet: 0.,
             waterline: None,
+            weather: None,
             bend: 0.3,
             cut: 0.,
             through: 0.,
@@ -726,6 +742,9 @@ pub struct Sky {
     /// stones or boards seen at a low angle. Higher values can cost more in dense scenes.
     #[reflect(added, min = 1, max = 16)]
     pub anisotropy: u16,
+    /// Weather suitable static surfaces from their shape. A material can choose its own treatment.
+    #[reflect(added)]
+    pub weathering: Option<bool>,
     /// Brighter above 0. With a `tone` one more is twice the light, before the curve. Without one it multiplies the
     /// finished color, which is about twice as strong: 0.45 there looks like 0.9 with a tone.
     pub exposure: f32,
@@ -955,6 +974,7 @@ impl Default for Sky {
             shadow_error: 0.,
             shadow_quality: ShadowQuality::Original,
             anisotropy: 4,
+            weathering: None,
             exposure: 0.,
             tone: None,
             saturation: 1.,
