@@ -898,7 +898,7 @@ impl<C> Step<'_, C> {
     /// tick, such as a sword that hangs on a hand.
     pub fn animate(&mut self, world: &mut World) {
         if !self.is_frozen(world) && !std::mem::replace(&mut self.told.animated, true) {
-            crate::figures::animate(world, &self.base.library);
+            self.animate_figures(world);
         }
     }
     /// What a figure can do by this name, a state of its graph or a clip of its model, or `None` if it has neither. So a
@@ -929,7 +929,7 @@ impl<C> Step<'_, C> {
         }
         colliders(world, physics, self.base, self.told.active.as_deref(), !self.told.ran.navigate);
         let before = crate::sound::standing(world);
-        crate::bodies::step(world, physics, &self.base.library.figures());
+        self.step_bodies(world, physics);
         crate::sound::heard(world, physics, &before, (self.tick.0, &self.base.library), &mut self.told.sounds);
         crate::bodies::turn(world, &self.base.library.figures());
         crate::bodies::hold(world);

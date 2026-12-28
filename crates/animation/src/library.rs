@@ -1,23 +1,22 @@
 //! The models and graphs that animators name, and the systems that use them.
-use crate::animator::{Animator, GoalKind, Mix, Playing, cover, mix};
+use crate::animator::Animator;
 use crate::body::Build;
 use crate::feet::Feet;
-use crate::graph::{Graph, Root};
-use crate::machine::{Machine, Ready};
+use crate::graph::Graph;
+use crate::machine::Machine;
+use crate::pose_order::Above;
 use crate::rig::{Facts, Rig, Shown};
 use crate::skeleton::{Pose, Skeleton, plain};
 use crate::space;
 use crate::space::By;
-use crate::value::Amount;
-use crate::{ik, retarget};
+use crate::{DollPlan, Motions, Mouth, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Transform, World};
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// Models and graphs by name. It is no part of the state: the program fills it while loading, and again when
 /// a file changes.
@@ -27,6 +26,11 @@ pub struct Library {
     graphs: BTreeMap<String, Source>,
     /// Files with clips for everybody, by the name that a graph gives in `clips_from`.
     shared: BTreeMap<String, Shared>,
+    /// Sets shared by the states that name them.
+    pub(crate) motions: BTreeMap<String, Arc<Motions>>,
+    /// One plan per model and graph, one mouth per recording.
+    pub(crate) dolls: BTreeMap<String, BTreeMap<String, DollPlan>>,
+    pub(crate) mouths: BTreeMap<String, Mouth>,
     /// Graphs that are ready for a model.
     machines: Mutex<BTreeMap<(String, String), Arc<Machine>>>,
 }
@@ -40,6 +44,8 @@ pub struct Movement {
     pub once: bool,
     /// Whoever does it lies there afterwards, until [`Animator::stand_up`].
     pub stays: bool,
+    /// Seconds at which the limbs take over, if the graph asks for it.
+    pub limp: Option<f64>,
     /// What comes after it, or empty if the graph does not say that.
     pub then: String,
     /// In seconds, once from its start to its end.
@@ -70,7 +76,7 @@ struct Fitted {
 struct Source {
     path: String,
     text: String,
-    graph: Graph,
+    graph: Arc<Graph>,
 }
 
 impl Library {
@@ -87,7 +93,9 @@ impl Library {
 
     /// Add a model under a name, usually its asset path. An earlier one with this name is replaced.
     pub fn add(&mut self, name: &str, model: &Model) -> &mut Self {
-        self.rigs.insert(name.into(), Arc::new(Rig::of(model)));
+        if self.rigs.insert(name.into(), Arc::new(Rig::of(model))).is_some() {
+            self.dolls.remove(name);
+        }
         self.forget();
         self
     }
@@ -108,6 +116,7 @@ impl Library {
             rig.add_clip(clip);
         }
         self.rigs.insert(model.into(), Arc::new(rig));
+        self.dolls.remove(model);
         self.forget();
         Ok(names)
     }
@@ -125,6 +134,11 @@ impl Library {
             }
         }
         self.shared.insert(file.into(), Shared { rig, fitted: Mutex::default() });
+        for plans in self.dolls.values_mut() {
+            plans.retain(|name, _| {
+                self.graphs.get(name).is_none_or(|source| !source.graph.clips_from.0.iter().any(|path| path == file))
+            });
+        }
         self.forget();
         self
     }
@@ -136,7 +150,7 @@ impl Library {
 
     /// The skeleton of a model with its own clips and those that a graph takes from files. A clip of the model itself
     /// is not replaced by one of a file with the same name.
-    fn rig_for(&self, model: &str, graph: &Graph, problems: &mut Problems) -> Result<Arc<Rig>> {
+    pub(crate) fn rig_for(&self, model: &str, graph: &Graph, problems: &mut Problems) -> Result<Arc<Rig>> {
         let rig = self.rigs.get(model).ok_or_else(|| self.no_model(model))?;
         if graph.clips_from.0.is_empty() {
             return Ok(rig.clone());
@@ -193,12 +207,17 @@ impl Library {
     /// with this name stays.
     pub fn add_graph(&mut self, name: &str, path: &str, text: &str) -> Result<&mut Self, Vec<Fault>> {
         let graph = Graph::parse(path, text)?;
-        self.graphs.insert(name.into(), Source { path: path.into(), text: text.into(), graph });
+        let source = Source { path: path.into(), text: text.into(), graph: Arc::new(graph) };
+        if self.graphs.insert(name.into(), source).is_some() {
+            for plans in self.dolls.values_mut() {
+                plans.remove(name);
+            }
+        }
         self.forget();
         Ok(self)
     }
 
-    fn forget(&mut self) {
+    pub(crate) fn forget(&mut self) {
         self.machines.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
@@ -208,7 +227,8 @@ impl Library {
         let source = self.graphs.get(graph).ok_or_else(|| vec![self.no_graph(graph)])?;
         let mut problems = Problems::default();
         let rig = self.rig_for(model, &source.graph, &mut problems).map_err(|fault| vec![fault])?;
-        Machine::new(rig, Some(&source.graph), &mut problems);
+        source.graph.check_rig(&rig, &mut problems);
+        Machine::new(self, rig, source.graph.clone(), &mut problems);
         let faults = problems.faults(&source.path, &source.text);
         if faults.is_empty() { Ok(()) } else { Err(faults) }
     }
@@ -218,7 +238,7 @@ impl Library {
     }
 
     pub fn graph(&self, name: &str) -> Option<&Graph> {
-        self.graphs.get(name).map(|source| &source.graph)
+        self.graphs.get(name).map(|source| source.graph.as_ref())
     }
 
     /// The names of all models.
@@ -246,12 +266,13 @@ impl Library {
         }
         let mut problems = Problems::default();
         let machine = if graph.is_empty() {
+            static PLAIN: LazyLock<Arc<Graph>> = LazyLock::new(Arc::default);
             let rig = self.rigs.get(model).ok_or_else(|| self.no_model(model))?;
-            Machine::new(rig.clone(), None, &mut problems)
+            Machine::new(self, rig.clone(), PLAIN.clone(), &mut problems)
         } else {
             let source = self.graphs.get(graph).ok_or_else(|| self.no_graph(graph))?;
             let rig = self.rig_for(model, &source.graph, &mut problems)?;
-            Machine::new(rig, Some(&source.graph), &mut problems)
+            Machine::new(self, rig, source.graph.clone(), &mut problems)
         };
         Ok(machines.entry(key).or_insert(Arc::new(machine)).clone())
     }
@@ -259,9 +280,28 @@ impl Library {
     /// The pose of an entity in this step, with everything that reaches, looks and stands. `None` without an
     /// animator or its model.
     pub fn pose(&self, world: &World, entity: Entity) -> Option<Pose> {
+        self.pose_at(world, entity, 0)
+    }
+
+    /// The pose for a picture at a particular simulation tick.
+    pub fn pose_at(&self, world: &World, entity: Entity, tick: u64) -> Option<Pose> {
         let animator = world.get::<Animator>(entity)?;
         let machine = self.machine(&animator.model, &animator.graph).ok()?;
-        Some(machine.pose(animator, &Own::of(world, entity)))
+        Some(machine.pose(animator, &Own::of(world, entity, self, tick)))
+    }
+
+    /// The pose to aim the limbs at, before any limb replaces it.
+    pub fn body_pose(&self, world: &World, entity: Entity) -> Option<Pose> {
+        let animator = world.get::<Animator>(entity)?;
+        let machine = self.machine(&animator.model, &animator.graph).ok()?;
+        Some(machine.body_pose(animator, &Own::of(world, entity, self, 0)))
+    }
+
+    /// Attachments can follow moving limbs. Neither expressions nor correctives affect the state.
+    pub(crate) fn physical_pose(&self, world: &World, entity: Entity) -> Option<Pose> {
+        let animator = world.get::<Animator>(entity)?;
+        let machine = self.machine(&animator.model, &animator.graph).ok()?;
+        Some(machine.physical_pose(animator, &Own::of(world, entity, self, 0)))
     }
 
     /// What the state of a figure leaves of the speed at which it walks: 1 for all of it, 0 while a state with
@@ -288,6 +328,7 @@ impl Library {
             layer: state.layer.clone(),
             once: state.once,
             stays: state.stays,
+            limp: state.limp,
             then: state.then.clone().unwrap_or_default(),
             length: clip.map_or(0.0, |clip| clip.length / speed),
             ..Movement::default()
@@ -305,13 +346,20 @@ impl Library {
     pub fn bone(&self, world: &World, entity: Entity, bone: &str) -> Option<Transform3D> {
         let rig = self.rig(&world.get::<Animator>(entity)?.model)?;
         let bone = rig.skeleton.find(bone)?;
-        Some(world.global(entity) * self.pose(world, entity)?.place(&rig.skeleton, bone))
+        Some(world.global(entity) * self.physical_pose(world, entity)?.place(&rig.skeleton, bone))
     }
 
     /// What to draw for an entity in this step. Use [`crate::Poses`] for pictures between two steps.
     pub fn show(&self, world: &World, entity: Entity) -> Option<Shown> {
-        let pose = self.pose(world, entity)?;
-        Some(self.rig(&world.get::<Animator>(entity)?.model)?.show(&pose))
+        self.show_at(world, entity, 0)
+    }
+
+    /// What to draw at a particular simulation tick, without keeping poses for interpolation.
+    pub fn show_at(&self, world: &World, entity: Entity, tick: u64) -> Option<Shown> {
+        let animator = world.get::<Animator>(entity)?;
+        let machine = self.machine(&animator.model, &animator.graph).ok()?;
+        let pose = machine.pose(animator, &Own::of(world, entity, self, tick));
+        Some(machine.rig.show(&pose))
     }
 }
 
@@ -366,10 +414,15 @@ fn good_name(name: &str, file: &str, number: Option<usize>) -> String {
 /// Let `seconds` pass for every [`Animator`]: clips go on, states change, events fire, root motion moves the
 /// [`Transform`], and what is [`crate::Attached`] follows its bone. Call it in each step, after the parameters are set.
 pub fn animate(world: &mut World, library: &Library, seconds: f64) {
+    animate_at(world, library, seconds, 0)
+}
+
+/// As [`animate`], with the simulation tick for decisions staggered between figures.
+pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64) {
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
     let mut last: Option<(String, String, Arc<Machine>)> = None;
-    world.each::<(&mut Animator, Option<&mut Transform>, Option<&Build>)>(|_, (animator, transform, build)| {
+    world.each::<(&mut Animator, Option<&mut Transform>, Option<&Build>)>(|entity, (animator, transform, build)| {
         let known = last.as_ref().filter(|(model, graph, _)| *model == animator.model && *graph == animator.graph);
         let machine = match known {
             Some((.., machine)) => machine.clone(),
@@ -387,7 +440,7 @@ pub fn animate(world: &mut World, library: &Library, seconds: f64) {
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let mut travel = animator.step(&machine, seconds, size);
+        let mut travel = animator.step(&machine, seconds, size, entity, tick);
         travel.distance = if size == 1.0 { travel.distance } else { travel.distance.by(size as f32) };
         if let Some(transform) = transform.filter(|_| travel.distance != Vec3::ZERO || travel.turn != 0.0) {
             transform.position += space::turn(transform.rotation, space::times(travel.distance, transform.scale));
@@ -416,6 +469,8 @@ pub fn events(world: &World) -> impl Iterator<Item = (Entity, &str)> {
 
 /// What a figure has beside its animator.
 pub(crate) struct Own<'a> {
+    pub above: Above<'a>,
+    pub library: &'a Library,
     pub feet: Option<&'a Feet>,
     pub build: Option<&'a Build>,
     /// Where it is in the world.
@@ -423,169 +478,37 @@ pub(crate) struct Own<'a> {
 }
 
 impl<'a> Own<'a> {
-    pub fn of(world: &'a World, entity: Entity) -> Self {
-        Self { feet: world.get(entity), build: world.get(entity), place: world.global(entity) }
+    pub fn of(world: &'a World, entity: Entity, library: &'a Library, tick: u64) -> Self {
+        Self {
+            above: Above { world, entity, tick },
+            library,
+            feet: world.get(entity),
+            build: world.get(entity),
+            place: world.global(entity),
+        }
     }
 }
 
-impl Machine {
-    pub fn pose(&self, animator: &Animator, own: &Own) -> Pose {
-        let skeleton = &self.rig.skeleton;
-        let given = &animator.parameters;
-        let size = own.build.map_or(1.0, Build::stride);
-        let sample = |playing: &Playing| {
-            let mut pose = skeleton.rest.clone();
-            if let Some(state) = self.find(&playing.state).map(|state| &self.states[state]) {
-                let mix = mix(self, state, playing.at, self.pace(state, given, size));
-                self.sample(playing, state, &mix, &mut pose);
-                self.parts.warp(skeleton, playing.warp, &mut pose);
-            }
-            pose
-        };
-        // How far up it aims, in degrees, with everything that it plays.
-        let mut pitch = 0.0;
-        let mut aim = |playing: &Playing, weight: f64| {
-            let state = self.find(&playing.state).map(|state| &self.states[state]);
-            let name = state.and_then(|state| state.pitch.as_ref());
-            pitch += name.map_or(0.0, |name| weight * playing.weight * self.parameter(name, given));
-        };
-        animator.playing.iter().for_each(|playing| aim(playing, 1.0));
-        let mut pose = animator.playing.first().map_or_else(|| skeleton.rest.clone(), &sample);
-        for playing in animator.playing.iter().skip(1) {
-            pose.blend(&sample(playing), cover(playing) as f32);
-        }
-
-        for (name, track) in &animator.layers {
-            if track.playing.iter().all(|playing| playing.state.is_empty()) {
-                continue;
-            }
-            let rules = self.layers.get(name);
-            let mask = self.mask(name);
-            if mask.is_none() && rules.is_none() {
-                continue;
-            }
-            let additive = rules.is_some_and(|rules| rules.additive);
-            let weight = rules.map_or(1.0, |rules| match &rules.weight {
-                Amount::Number(number) => *number,
-                Amount::Parameter(name) => self.parameter(name, given),
-            });
-            let during = rules.map_or(&[][..], |rules| &rules.during);
-            let seen = animator.playing.iter().filter(|playing| during.contains(&playing.state));
-            let seen = if during.is_empty() { 1.0 } else { seen.map(|playing| playing.weight).sum::<f64>() };
-            let weight = weight.clamp(0.0, 1.0) * seen.min(1.0);
-            track.playing.iter().for_each(|playing| aim(playing, weight));
-            let below = pose.clone();
-            for playing in &track.playing {
-                let mut target = below.clone();
-                if let Some(state) = self.find(&playing.state).map(|state| &self.states[state]) {
-                    let mut own = sample(playing);
-                    for top in rules.iter().flat_map(|rules| &rules.tops) {
-                        let above = below.heading(skeleton, skeleton.bones[*top].parent);
-                        own.bones[*top].rotation =
-                            space::unit(space::conjugate(above) * own.heading(skeleton, Some(*top)));
-                    }
-                    let weight = weight as f32;
-                    if additive {
-                        let start = Playing { at: playing.at, once: true, ..Playing::default() };
-                        let mut first = skeleton.rest.clone();
-                        self.sample(&start, state, &mix(self, state, playing.at, None), &mut first);
-                        target.add(&first, &own, weight, mask.as_ref());
-                    } else if let Some(mask) = &mask {
-                        target.blend_masked(&own, weight, mask);
-                    } else {
-                        target.blend(&own, weight);
-                    }
-                }
-                pose.blend(&target, cover(playing) as f32);
-            }
-        }
-
-        let figure = self.figure;
-        if figure.scale != 1.0 || figure.turn != 0.0 {
-            let turn = Quat::from_axis_angle(Vec3::UP, figure.turn.to_radians());
-            for (_, own) in skeleton.bones.iter().zip(&mut pose.bones).filter(|(bone, _)| bone.parent.is_none()) {
-                own.position = space::turn(turn, own.position).by(figure.scale as f32);
-                own.rotation = space::unit(turn * own.rotation);
-                own.scale = own.scale.by(figure.scale as f32);
-            }
-        }
-        let Own { feet, build, place } = own;
-        if let Some(build) = build.filter(|build| **build != Build::default()) {
-            self.parts.build(skeleton, build, &mut pose);
-        }
-        if pitch != 0.0 {
-            let up = Quat::from_axis_angle(Vec3::RIGHT, pitch.clamp(-80.0, 80.0).to_radians());
-            self.parts.bend(skeleton, up, &mut pose);
-        }
-        if let Some(sway) = &animator.sway {
-            sway.apply(skeleton, &self.parts, place, &mut pose);
-        }
-        if let Some(feet) = feet {
-            crate::feet::stand(&self.rig, feet, build.map_or(1.0, |build| build.legs), place, &mut pose);
-        }
-        // A look turns the chest and a long chain the arms, so hands and feet come last.
-        let mut goals: Vec<_> = animator.goals.iter().collect();
-        goals.sort_by_key(|(_, goal)| (goal.kind == GoalKind::Reach, Reverse(goal.bones)));
-        for (name, goal) in goals {
-            if let Some(bone) = skeleton.find(name) {
-                ik::pursue(skeleton, bone, goal, place, &mut pose);
-            }
-        }
-        for (name, grip) in &animator.grips {
-            if let Some(bone) = skeleton.find(name) {
-                ik::grip(skeleton, bone, grip, &mut pose);
-            }
-        }
-        pose
-    }
-
-    /// The clips of a state, blended by weight. `pose` is the rest pose before.
-    fn sample(&self, playing: &Playing, state: &Ready, mix: &Mix, pose: &mut Pose) {
-        let ends = playing.once || state.once;
-        let mut sum = 0.0;
-        // Half a step to the side by half of a turn of each joint is not half as far. Where the way over the ground
-        // counts, the feet go between those of the clips themselves.
-        let skeleton = &self.rig.skeleton;
-        let mut feet =
-            self.rig.feet.filter(|_| state.pace.len() == 2 && mix.clips.len() > 1).map(|f| (f, [Vec3::ZERO; 2]));
-        let mut add = |pose: &Pose, weight: f64| {
-            if let Some((feet, places)) = &mut feet {
-                for (foot, place) in feet.iter().zip(places) {
-                    *place += pose.position(skeleton, foot.ankle).by(weight as f32);
-                }
-            }
-        };
-        for (clip, weight) in &mix.clips {
-            let facts = &self.clips[*clip];
-            let second = playing.second(facts, ends) as f32;
-            sum += weight;
-            if sum <= *weight {
-                self.sample_clip(*clip, second, pose);
-                add(pose, *weight);
-            } else {
-                let mut own = self.rig.skeleton.rest.clone();
-                self.sample_clip(*clip, second, &mut own);
-                add(&own, *weight);
-                pose.blend(&own, (weight / sum) as f32);
-            }
-        }
-        for (foot, place) in feet.into_iter().flat_map(|(feet, places)| feet.into_iter().zip(places)) {
-            let heading = pose.heading(skeleton, Some(foot.ankle));
-            ik::limb(skeleton, foot.ankle, place, None, 1.0, pose);
-            let now = pose.heading(skeleton, Some(foot.ankle));
-            pose.turn_bone(skeleton, foot.ankle, heading * space::conjugate(now));
-        }
-    }
-
-    /// One clip, without the way along the ground if that is not to be seen.
-    fn sample_clip(&self, clip: usize, second: f32, pose: &mut Pose) {
-        let (skeleton, facts) = (&self.rig.skeleton, &self.clips[clip]);
-        self.rig.clips[clip].sample(second, pose);
-        let Some(bone) = facts.carrier.filter(|_| facts.root != Root::Keep && !facts.travel.is_still()) else { return };
-        let back = facts.travel.at(second, facts.length as f32).affine_inverse();
-        let above = skeleton.bones[bone].parent.map_or(Transform3D::IDENTITY, |parent| pose.place(skeleton, parent));
-        let place = above.affine_inverse() * (back * (above * pose.bones[bone].position));
-        pose.turn_bone(skeleton, bone, back.basis.get_rotation_quaternion());
-        pose.bones[bone].position = place;
-    }
+#[test]
+fn a_set_is_shared_until_replaced_and_a_plan_belongs_to_its_graph() {
+    let mut library = Library::with_mannequin();
+    let graph = "[states.move]\nmatch = 'walks'";
+    library.add_graph("person", "person.toml", graph).unwrap();
+    library.add_motions("walks", Motions::default()).add_motions("runs", Motions::default());
+    library.add_doll_plan("mannequin", "person", DollPlan::default());
+    library.add_mouth("hello", Mouth { keys: vec![(0., 0, 1.)] });
+    assert_eq!(library.motion_sets().map(|(name, _)| name).collect::<Vec<_>>(), ["runs", "walks"]);
+    let set = |library: &Library| {
+        let machine = library.machine("mannequin", "person").unwrap();
+        let state = &machine.states[machine.find("move").unwrap()];
+        state.matching.as_ref().unwrap().motions.clone().unwrap()
+    };
+    let old = set(&library);
+    assert!(std::ptr::eq(old.as_ref(), library.motions("walks").unwrap()));
+    library.add_motions("walks", Motions { feel: 0.5, ..Motions::default() });
+    assert_eq!((old.feel, set(&library).feel), (0., 0.5));
+    assert!(library.doll_plan("mannequin", "person").is_some());
+    library.add_graph("person", "person.toml", "[states.move]\nclip = 'walk'").unwrap();
+    assert!(library.doll_plan("mannequin", "person").is_none());
+    assert_eq!(library.mouth("hello").unwrap().keys, [(0., 0, 1.)]);
 }

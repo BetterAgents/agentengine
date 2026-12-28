@@ -16,10 +16,13 @@ Character: walk jump drop velocity on_ground ground wall max_slope step_height s
 Clearing: radius size soft of
 Collider2: shape friction restitution sensor one_way offset degrees layers hits
 Collider: shape friction restitution sensor one_way offset rotation layers hits
+Cut: clip time since
 Decal: shape picture normal color size depth soft roughness glow angle life fade priority on since
+Doll: phase since quiet grips kept hips clip problem
 Edge: at from to strength
 Emitter: effect on seed speed scale tint since until floor layer bursts remove_at
 Extra: tick count before
+Face: mood strength look blinks says
 Fades: to above
 Feet: reach hips left right
 Flash: color ticks passed
@@ -39,6 +42,7 @@ Layer: by color texture normal tile roughness amount soft size mask
 Light2: color energy radius falloff angle softness height shadows size depth visible
 Light: color energy range spot shadow
 LightChannels: mask
+Limb: of part
 Limits2: from to
 Limits: slope height paths clumps clump_width
 Link: from to both_ways area cost open wait
@@ -72,6 +76,7 @@ Rig: kind target also distance height side yaw pitch pitch_limits damping rise d
 RigFrame: size thirds
 Road: points widths soft depth paint
 Room: size kind level decay edge
+Saying: line began
 Scatter: plant models prefabs density spacing size turn lean sink radius area limits seed color tops variety cover cover_color solid sway distance faceted shadow
 Shape2_2: form fill edge edge_width layer order by_y blend lighting visible
 Sky: mood sun sun_energy ambient color fog shadows shadow_distance exposure saturation glow
