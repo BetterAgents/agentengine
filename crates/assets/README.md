@@ -1,7 +1,6 @@
 # agentengine-assets
 
-Turns source files into cooked files, loads those while the game runs, and brings
-changed files into a running game. It knows nothing about the game.
+Cooks, loads and reloads files while the game runs. It knows nothing about the game.
 
 ## Cooking
 
@@ -18,20 +17,21 @@ changed files into a running game. It knows nothing about the game.
 | `.cube` | `Numbers`: a 3D table of colors by blue, green and red |
 | `.toml` `.json` `.tmj` `.tsj` | `Text`: scenes, sheets, maps and other data, so that they are in the pack |
 
-An asset has the path of its source, extension included. `assets.toml` holds the exceptions: files to ignore,
-mipmaps, alpha border, compression, loops, models, texture arrays and atlases. One in a folder further down counts for
-that folder and wins there, so that a folder can be copied with it.
+An asset has the path of its source, extension included. The nearest `assets.toml` wins for files to ignore,
+mipmaps, alpha border, compression, loops, models, texture arrays and atlases.
 
 ```toml
 texture = [
-  { files = ["color.webp", "orm.webp"], compress = "color" }, # BC7: a quarter of the memory, 38 to 50 dB
-  { files = ["normal.webp"], compress = "normal" },           # BC5: the same, only red and green are kept
+  { files = ["color.webp", "orm.webp"], compress = "color" }, # BC7 keeps alpha 0 and 255 exact
+  { files = ["normal.webp"], compress = "normal" },           # BC5 keeps only red and green
 ]
 ```
 
-Compressed sides have to be divisible by 4. Where a graphics card cannot read blocks, they are unpacked. A picture
-below a folder `skies` that is 1024 texels wide or more and twice as wide as high is compressed unless its rule says
-`"none"`.
+Blocks use a quarter of the memory and need sides divisible by 4. Cards without support get unpacked texels.
+Under `skies`, images at least 1024 texels wide and twice as wide as high use BC7 unless a rule says `"none"`.
+BC7 has eight modes. `cook_for_edit` and `Watcher` use `Fast`. Run `cook` before packing to replace those blocks
+at `Default` effort, as export does. In an existing game, copy `[profile.dev.package.pnblock]` from the
+[template](../cli/templates/common/Cargo.toml.template) for faster edits.
 
 `out` holds `manifest.json`, `blobs/<hash>`, `state.json` and `lock`. The last two
 belong to this computer. `write_pack(out, file)` joins the rest into one file for players.
@@ -80,12 +80,10 @@ over if nothing is wrong with it. A problem is reported once, and its end too.
 
 ## Invariants
 
-- The same sources give the same bytes, whatever the folder, thread count or order. No absolute path or time is in a
-  blob, the manifest or a pack. Only SVG drawing could differ between processor types, which has not been tested. Tests
-  hold the hashes of coarser versions and of blocks.
+- The same sources and effort give the same bytes, whatever the folder, thread count or order. No absolute path or
+  time is in a blob, manifest or pack. SVG drawing has not been tested across processor types.
 - A source at fault is reported on every run and keeps its last good version. A running game keeps the version it has.
-- An array or atlas is published only with all its images, and a model only with all its images good. Every asset a
-  manifest entry uses is in the manifest.
+- Arrays, atlases and models are published only with all their images. The manifest includes every asset they use.
 - One cook at a time writes to a folder, the others wait. Do not call `cook` from a job.
 - `state.json` counts only for blobs that the manifest has too, so a cook that was interrupted is finished by the next.
   Damaged blobs are made again.
