@@ -112,7 +112,7 @@ pub struct Wood {
     things: Arc<Vec<Thing>>,
     bounds: Aabb,
     node: Option<NodeId>,
-    owner: usize,
+    pub(super) owner: usize,
 }
 
 /// A form of the engine as a mesh.

@@ -584,8 +584,9 @@ impl Stage {
                     let copy = Instance { transform: place * part.place, color: part.color, custom: part.custom };
                     self.still.add(entity, (part.group, &group.mesh, &group.material, group.shadow), copy);
                 }
-                // Camera fades should not remove a pier from the water.
-                if contact.is_some() && !group.glass {
+                // A cutout's supporting card is not a solid wall. Use the real material
+                // of each part so a camera fade cannot remove a pier from the water.
+                if contact.is_some() && !group.glass && !group.material.shader().contains("_cut") {
                     self.waters.obstacle(&group.mesh, place * part.place);
                 }
                 group.owners.push(owner);
@@ -1335,11 +1336,8 @@ impl Stage {
                     Some(own) => {
                         let file = worn.as_ref().map_or(own.file.clone(), |(key, _)| (key.clone(), own.file.1));
                         let file = Some(file);
-                        let band = if self.waters.wet && piece.opaque {
-                            self.meshes
-                                .get(&piece.form)
-                                .and_then(|mesh| self.waters.line(mesh, place * piece.place))
-                                .map(|line| Box::new(crate::water::Band::new(line)))
+                        let waterline = if self.waters.wet && piece.opaque {
+                            self.meshes.get(&piece.form).and_then(|mesh| self.waters.line(mesh, place * piece.place))
                         } else {
                             None
                         };
@@ -1348,7 +1346,7 @@ impl Stage {
                             texture: None,
                             normal: None,
                             file,
-                            band,
+                            band: waterline.map(|line| Box::new(crate::water::Band::new(line))),
                             rich: None,
                             bank: None,
                         };
@@ -1356,12 +1354,14 @@ impl Stage {
                             self.group(entity, own.form.clone(), piece.place, skin, (own.glass, true), place, library);
                         let worn = worn.as_ref().and_then(|(_, worn)| Some(still(worn, piece.material? as usize)));
                         let look = worn.as_ref().unwrap_or(&piece.look);
+                        let wet =
+                            (self.is_fading && waterline.is_some()).then(|| Material { waterline, ..look.clone() });
                         Part {
                             group,
                             place: piece.place,
                             color: Color::WHITE,
                             custom: [0.; 4],
-                            look: self.faded(look, None),
+                            look: self.faded(wet.as_ref().unwrap_or(look), None),
                         }
                     }
                     None => {

@@ -140,6 +140,7 @@ fn canopy(scene: &mut Scene, woods: &[NodeId]) -> Vec<NodeId> {
 /// Using the camera as an anchor here would invalidate the bake on every step.
 pub(super) fn place(stage: &Stage, world: &World, library: &Library) -> Result<Option<render::Probes>> {
     let terrain = stage.scenery.terrain_items().collect::<BTreeSet<_>>();
+    let woods = stage.scenery.scatter_items();
     let floors = stage
         .items
         .iter()
@@ -148,7 +149,8 @@ pub(super) fn place(stage: &Stage, world: &World, library: &Library) -> Result<O
             let entity = item.entity;
             let land = terrain.contains(&index);
             let b = item.around();
-            (b.size.x.min(b.size.z) >= 0.75
+            (!woods.contains(&index)
+                && b.size.x.min(b.size.z) >= 0.75
                 && (land || world.has::<Mesh>(entity))
                 && !world.has::<Light>(entity)
                 && !scenery::is_mover(world, entity))

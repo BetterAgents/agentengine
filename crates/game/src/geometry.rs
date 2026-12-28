@@ -5,7 +5,7 @@ use crate::probes::Mask;
 use crate::stage::Stage;
 use crate::{Light, Material, Mesh, Sway};
 use agentengine_core::{Aabb, Basis, Color, Fault, Result, Transform3D, Vec2, Vec3};
-use agentengine_land::{Scatter, Terrain};
+use agentengine_land::Terrain;
 use agentengine_world::{Entity, World};
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -201,6 +201,7 @@ impl<'a> Walls<'a> {
         let mut left = limit;
         let materials = library.materials();
         let terrain = probes.map(|_| stage.scenery.terrain_items().collect::<BTreeSet<_>>());
+        let woods = stage.scenery.scatter_items();
         let mut cuts = HashMap::new();
         if probes.is_some() {
             for (owners, mesh, material) in stage.probe_materials() {
@@ -222,7 +223,7 @@ impl<'a> Walls<'a> {
             let owner = item.entity;
             let ground = terrain.as_ref().map_or_else(|| world.has::<Terrain>(owner), |ids| ids.contains(&shell.owner));
             let mesh = world.get::<Mesh>(owner);
-            let scattered = probes.is_some() && !ground && world.has::<Scatter>(owner);
+            let scattered = probes.is_some() && woods.contains(&shell.owner);
             if shell.glass
                 || !include(owner, item.around())
                 || mesh.is_none() && !ground && !scattered

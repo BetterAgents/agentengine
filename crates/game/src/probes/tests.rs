@@ -568,6 +568,23 @@ fn an_export_has_the_light_of_the_walls_that_are_there() {
 }
 
 #[test]
+fn a_wood_on_the_floor_keeps_the_same_walkable_area() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = Host::new(crate::session::Session::<House>::new(1, None, root.path().into()).unwrap());
+    let world = &mut host.session.state.game.world;
+    let [floor, sky, eye] = ["floor", "sky", "eye"].map(|name| world.spawn(name));
+    world.with(floor, Mesh::plane(8., 8.)).with(floor, at(0., 0., 0.));
+    world.with(sky, Sky { bounce: Some(true), ..Sky::new(Mood::Day) });
+    world.with(eye, Camera::default()).with(eye, at(0., 1., 4.));
+    let bare = host.probe_verb(&json!({})).unwrap();
+    assert_eq!(bare["grids"][0]["size"][0], 8.);
+    let trees = agentengine_land::Scatter { natural: Some(true), density: 10., ..Default::default() };
+    host.session.state.game.world.with(floor, trees);
+    let planted = host.probe_verb(&json!({})).unwrap();
+    assert_eq!(bare["grids"], planted["grids"]);
+}
+
+#[test]
 fn an_export_finds_the_same_automatic_grid_as_a_picture() {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("assets/scenes");

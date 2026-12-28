@@ -860,6 +860,10 @@ fn only_a_real_section_leaves_a_wet_line_and_a_cached_obstacle() {
         _ => Vec::new(),
     };
     assert_eq!(bytes(back), bytes(wet));
+    host.session.state.game.world.with(post, Material { cut: 0.5, ..Material::default() });
+    assert!(compose(&mut host).unwrap().same(&Texture::Black));
+    host.session.state.game.world.with(post, Material::like("post"));
+    assert_eq!(compose(&mut host).unwrap().size(), [96, 96]);
     host.session.state.game.world.with(post, Hidden);
     assert!(compose(&mut host).unwrap().same(&Texture::Black));
     host.session.state.game.world.remove::<Hidden>(post);

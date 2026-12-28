@@ -127,6 +127,12 @@ impl Scenery {
         self.lands.iter().map(|land| land.shell().owner)
     }
 
+    /// Each visible scatter adds one item in order. The same entity may also have a ground mesh.
+    pub(crate) fn scatter_items(&self) -> std::ops::Range<usize> {
+        let start = self.woods.first().map_or(0, |wood| wood.owner);
+        start..start + self.woods.len()
+    }
+
     /// Instance groups and their owners, for a still copy of the canopy in the probe bake.
     pub(crate) fn scattered(&mut self) -> impl Iterator<Item = (Entity, NodeId)> + '_ {
         self.woods.iter_mut().filter_map(|wood| Some((wood.entity, (*wood.node())?)))

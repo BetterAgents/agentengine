@@ -258,6 +258,22 @@ water_optics = {}
     };
     assert!(top(&dry).iter().zip(top(&wet)).all(|(a, b)| a.abs_diff(b) <= 1));
     assert!(differ(&wet, &dry) > 10);
+
+    // The camera can make the model translucent without moving the shore.
+    let world = &host.session.state.game.world;
+    let stage = &mut host.composer.stage;
+    stage.thin = Some(([panel, panel], 0.9));
+    stage.sync((world, &Sky::default()), &host.session.places, 1., &[], &host.composer.library, true);
+    let scene = &stage.scene;
+    let veil = scene
+        .roots()
+        .iter()
+        .filter_map(|id| scene[*id].material_override.as_ref())
+        .find(|m| m.shader() == "veil")
+        .unwrap();
+    assert!(veil.fields().into_iter().any(|(name, value)| {
+        name == "waterline" && matches!(value, agentengine_render::Uniform::Vec2([0.7, reach]) if reach > 0.)
+    }));
 }
 
 #[test]
