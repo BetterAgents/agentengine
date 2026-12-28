@@ -1,17 +1,20 @@
 //! Trees, stones and other things of a scatter in the scene of the renderer: one assembly, whose parts the graphics
 //! card culls and draws with fewer corners the further away they are.
+mod canopy;
 use super::Now;
 use crate::dye;
 use crate::library::Library;
 use crate::look::{Look, Material};
 use crate::stage::{Item, Shell, around, surface_mesh};
 use crate::surface::{self, Sway};
+use crate::water::{Band, Wet, Wettable};
 use agentengine_core::{Aabb, Color, Fault, Transform3D, Vec3, Vec4};
 use agentengine_land::{FORMS, Grown, Palette, Plant, Scatter, Thing, form};
 use agentengine_render::{
     self as render, Assembly, Instance, Lod, Node, NodeId, Part, Scene, Shadow, Surface, Texture, params,
 };
 use agentengine_world::Entity;
+use canopy::Canopy;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -32,7 +35,47 @@ params! {
     }
 }
 
+impl Wettable for Foliage {
+    const WET: &'static str = "foliage_wet";
+}
+
+/// Keep one mesh per shape and water level, shared by all copies in the same pool.
+#[derive(Default)]
+struct Damp(Vec<(render::Mesh, Band, render::Mesh)>);
+
+impl Damp {
+    fn on(
+        &mut self,
+        mesh: &render::Mesh,
+        line: agentengine_land::Waterline,
+        look: Option<&Material>,
+        library: &Library,
+        materials: &mut Vec<render::Material>,
+    ) -> Result<render::Mesh, Fault> {
+        let band = Band::new(line);
+        if let Some((_, _, known)) = self.0.iter().find(|(old, key, _)| old.same(mesh) && *key == band) {
+            return Ok(known.clone());
+        }
+        let mut surfaces = mesh.surfaces().to_vec();
+        for surface in &mut surfaces {
+            if let Some(look) = look {
+                let mut painted = look.clone();
+                painted.waterline = Some(line);
+                surface.material = Some(crate::stage::coating(&painted, None, library));
+            } else if let Some(base) = surface.material.as_ref().and_then(|m| m.get::<Foliage>()) {
+                let wet = render::Material::new(Wet { base, band });
+                surface.material = Some(wet.clone());
+                materials.push(wet);
+            }
+        }
+        let made = render::Mesh::new(surfaces)?;
+        self.0.push((mesh.clone(), band, made.clone()));
+        Ok(made)
+    }
+}
+
 /// A shape that is copied: its surfaces with their places in it.
+#[derive(Clone)]
 struct Shape {
     pieces: Vec<(render::Mesh, Transform3D)>,
     bounds: Aabb,
@@ -46,7 +89,11 @@ struct Paint {
 
 pub struct Wood {
     pub entity: Entity,
+    pub(super) soil: Option<Box<crate::water::Soil>>,
     scatter: Scatter,
+    natural: bool,
+    /// To fit exposed roots to the local slope once, when making the instances.
+    ground: Option<Arc<agentengine_land::Field>>,
     /// Other colors for its models.
     look: Option<Look>,
     /// An explicit material replaces the entire model, including its palette.
@@ -65,12 +112,11 @@ pub struct Wood {
     things: Arc<Vec<Thing>>,
     bounds: Aabb,
     node: Option<NodeId>,
-    owner: usize,
+    pub(super) owner: usize,
 }
 
 /// A form of the engine as a mesh.
-fn made(plant: Plant, nth: u32, palette: Palette, material: &render::Material) -> Result<Shape, Fault> {
-    let form = form(plant, nth, palette);
+fn made(form: agentengine_land::Form, material: &render::Material) -> Result<Shape, Fault> {
     // The renderer sees a triangle from the front if its corners go with the clock.
     let turned =
         |level: &Vec<u32>| level.as_chunks::<3>().0.iter().flat_map(|[a, b, c]| [*a, *c, *b]).collect::<Vec<_>>();
@@ -87,6 +133,8 @@ fn made(plant: Plant, nth: u32, palette: Palette, material: &render::Material) -
         positions: form.points,
         normals: form.normals,
         colors: form.colors,
+        uv: form.uv,
+        uv2: form.leaves,
         indices: turned(&form.levels[0]),
         lods,
         material: Some(material.clone()),
@@ -190,17 +238,25 @@ fn loaded(
     Some(Shape { pieces: drawn, bounds })
 }
 
+fn natural(scatter: &Scatter, now: &Now) -> bool {
+    scatter.models.is_empty()
+        && matches!(scatter.plant, Plant::Tree | Plant::Bush)
+        && scatter.natural.or(now.sky.foliage) == Some(true)
+}
+
 impl Wood {
     pub fn new(
         entity: Entity,
         scatter: &Scatter,
         grown: &Grown<Vec<Thing>>,
+        previous: &[Self],
         now: &Now,
         faults: &mut Vec<Fault>,
     ) -> Self {
         let library = now.library;
         let wears = now.world.get::<Look>(entity).cloned();
-        let theirs = scatter.plant.palette();
+        let natural = natural(scatter, now);
+        let theirs = if natural { canopy::palette(scatter.plant) } else { scatter.plant.palette() };
         let palette = Palette {
             shade: scatter.color.unwrap_or(theirs.shade),
             tops: scatter.tops.or(scatter.color.map(|own| own.lightened(0.25))).unwrap_or(theirs.tops),
@@ -235,15 +291,43 @@ impl Wood {
                     loaded(file, &look, wears.as_ref(), opaque.map(|m| (m, wind)), &mut materials, library, faults);
                 shapes.push(shape.unwrap_or(Shape { pieces: Vec::new(), bounds: Aabb::default() }));
             }
-        } else {
-            let material = render::Material::new(look);
+        } else if natural
+            && !grown.what.is_empty()
+            && let Some(last) = previous.iter().find(|wood| {
+                wood.natural && wood.entity == entity && !wood.shapes.is_empty() && wood.scatter == *scatter
+            })
+        {
+            // New terrain or files can move the trees without changing the four shared meshes.
+            shapes.clone_from(&last.shapes);
+            materials.clone_from(&last.materials);
+        } else if !natural || !grown.what.is_empty() {
+            let material =
+                if natural { render::Material::new(Canopy::new(&look)) } else { render::Material::new(look) };
             for nth in 0..FORMS {
-                match made(scatter.plant, nth, palette, &material) {
+                let form = if natural {
+                    scatter.plant.natural_form(scatter.seed, nth, palette)
+                } else {
+                    form(scatter.plant, nth, palette)
+                };
+                match made(form, &material) {
                     Ok(shape) => shapes.push(shape),
                     Err(fault) => faults.push(fault),
                 }
             }
             materials.push(material);
+        }
+        let soil = crate::water::Soil::new(now, entity, scatter, grown);
+        // A paint layer reads red directly from the source mesh. Leave the vertex
+        // colour alone there. The instance can still pick up its local ground tint.
+        let paint_mask = opaque
+            .and_then(|look| look.over.as_ref())
+            .is_some_and(|over| over.amount > 0. && over.by == crate::LayerBy::Paint);
+        if let Some(soil) = soil.as_ref().filter(|_| !paint_mask) {
+            for shape in &mut shapes {
+                for (mesh, within) in &mut shape.pieces {
+                    soil.stain(mesh, *within, shape.bounds);
+                }
+            }
         }
         let things = grown.what.clone();
         let mut bounds: Option<Aabb> = None;
@@ -259,6 +343,9 @@ impl Wood {
         Self {
             entity,
             scatter: scatter.clone(),
+            soil,
+            natural,
+            ground: if natural { grown.ground.clone() } else { None },
             look: wears,
             source: source.cloned(),
             wind: wind.copied(),
@@ -276,10 +363,12 @@ impl Wood {
             owner: 0,
         }
     }
-    pub fn fits(&self, entity: Entity, scatter: &Scatter, hash: u64, now: &Now) -> bool {
+    pub fn fits(&self, entity: Entity, scatter: &Scatter, grown: &Grown<Vec<Thing>>, now: &Now) -> bool {
         self.entity == entity
-            && self.hash == hash
+            && self.hash == grown.hash
+            && self.soil.as_ref().map(|s| s.key) == crate::water::Soil::key(now, entity, scatter, grown)
             && self.scatter == *scatter
+            && self.natural == natural(scatter, now)
             && self.look.as_ref() == now.world.get::<Look>(entity)
             && self.source.as_ref() == crate::ground::scatter_material(now.world, entity, scatter)
             && (self.source.is_none() || self.wind.as_ref() == now.world.get::<Sway>(entity))
@@ -298,6 +387,15 @@ impl Wood {
             return;
         }
         let mut parts = Vec::with_capacity(self.things.len());
+        let source = self.soil.as_ref().and(self.source.as_ref());
+        let look = source.map(|own| now.library.materials().whole(own));
+        let water = now.water.filter(|_| {
+            self.soil.is_some()
+                && !crate::water::dry(source, now.library)
+                && look.as_ref().is_none_or(|look| look.waterline.is_none())
+        });
+        let mut damp = Damp::default();
+        self.materials.retain(|m| m.shader() != Foliage::WET);
         for thing in self.things.iter() {
             let Some(shape) = self.shapes.get(thing.kind as usize) else { continue };
             // Lighter or darker, and a little warmer or colder.
@@ -309,12 +407,25 @@ impl Wood {
                 Some(p) => {
                     (Color::new(color.r * p.color.r, color.g * p.color.g, color.b * p.color.b, p.color.a), p.custom)
                 }
+                None if self.natural => {
+                    let [x, z] = canopy::slope(self.ground.as_deref(), thing);
+                    (color, [thing.chance[0], thing.size, x, z])
+                }
                 None => (color, [thing.chance[0], thing.size, self.sway, 0.]),
             };
+            let color = self.soil.as_ref().map_or(color, |soil| soil.tint(thing, color));
             let own = thing.place();
             for (mesh, within) in &shape.pieces {
                 let instance = Instance { transform: own * *within, color, custom };
-                parts.push(Part { mesh: mesh.clone(), instance });
+                let mesh = if let Some(line) = water.and_then(|w| w.line(mesh, place * instance.transform)) {
+                    damp.on(mesh, line, look.as_deref(), now.library, &mut self.materials).unwrap_or_else(|fault| {
+                        faults.push(fault.fix("check the scattered model's surface and waterline"));
+                        mesh.clone()
+                    })
+                } else {
+                    mesh.clone()
+                };
+                parts.push(Part { mesh, instance });
             }
         }
         if parts.len() > Assembly::MAX {
@@ -338,6 +449,8 @@ impl Wood {
             // What the wind moves stays in its place for whoever looks past it.
             extra_cull_margin: if self.paint.is_some() {
                 self.wind.map_or(0., |s| 1.5 * f64::from(s.amount))
+            } else if self.natural {
+                0.9
             } else if self.sway > 0. {
                 0.6
             } else {
@@ -351,7 +464,9 @@ impl Wood {
         // A plant's stiffness changes how far it bends, never the speed at which a gust
         // travels to the next plant. Older settings had sway in the speed as well.
         let herbs = self.scatter.models.is_empty() && matches!(self.scatter.plant, Plant::Fern | Plant::Sedge);
-        let wind = if herbs || self.scatter.limits.habitat.is_some() {
+        let wind = if self.natural {
+            Vec4::new(wind.x, wind.y, wind.z, self.sway)
+        } else if herbs || self.scatter.limits.habitat.is_some() {
             Vec4::new(wind.x, wind.y, wind.z, 1.)
         } else {
             // An explicit transmission setting can change the lighting on its own.
@@ -359,10 +474,17 @@ impl Wood {
             Vec4::new(wind.x * self.sway, wind.y * self.sway, wind.z, light)
         };
         for material in &self.materials {
-            let known = material.get::<Foliage>();
             // Without a distance nobody asks where the eye is.
             let eye = if self.scatter.distance > 0. { eye } else { Vec3::ZERO };
-            if known.is_some_and(|own| own.eye != eye || own.wind != wind) {
+            if material.shader() == Foliage::WET {
+                if material.get::<Wet<Foliage>>().is_some_and(|m| m.base.eye != eye || m.base.wind != wind) {
+                    let _ = material.edit::<Wet<Foliage>>(|m| (m.base.eye, m.base.wind) = (eye, wind));
+                }
+            } else if self.natural {
+                if material.get::<Canopy>().is_some_and(|own| own.eye != eye || own.wind != wind) {
+                    let _ = material.edit::<Canopy>(|own| (own.eye, own.wind) = (eye, wind));
+                }
+            } else if material.get::<Foliage>().is_some_and(|own| own.eye != eye || own.wind != wind) {
                 // It has the type that it was made with.
                 let _ = material.edit::<Foliage>(|own| (own.eye, own.wind) = (eye, wind));
             }
@@ -371,7 +493,6 @@ impl Wood {
     pub fn node(&mut self) -> &mut Option<NodeId> {
         &mut self.node
     }
-    #[cfg(not(feature = "packaged"))]
     pub(super) fn drawn(&self) -> Option<NodeId> {
         self.node
     }

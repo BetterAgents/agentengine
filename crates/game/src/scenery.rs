@@ -21,6 +21,9 @@ use things::Wood;
 /// The state of a world for one picture.
 pub struct Now<'a> {
     pub world: &'a World,
+    pub sky: &'a crate::Sky,
+    /// The sheets and spray resolved for this picture, while placing scenery.
+    pub water: Option<&'a crate::water::Waters>,
     pub places: &'a Places,
     pub weight: f64,
     pub library: &'a Library,
@@ -119,6 +122,22 @@ fn grows(world: &World) -> bool {
 }
 
 impl Scenery {
+    /// The terrain alone when grass and trees grow on the same entity.
+    pub(crate) fn terrain_items(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lands.iter().map(|land| land.shell().owner)
+    }
+
+    /// Each visible scatter adds one item in order. The same entity may also have a ground mesh.
+    pub(crate) fn scatter_items(&self) -> std::ops::Range<usize> {
+        let start = self.woods.first().map_or(0, |wood| wood.owner);
+        start..start + self.woods.len()
+    }
+
+    /// Instance groups and their owners, for a still copy of the canopy in the probe bake.
+    pub(crate) fn scattered(&mut self) -> impl Iterator<Item = (Entity, NodeId)> + '_ {
+        self.woods.iter_mut().filter_map(|wood| Some((wood.entity, (*wood.node())?)))
+    }
+
     /// Share the terrain textures with ordinary meshes that request a bank.
     pub fn bank(
         &mut self,
@@ -165,11 +184,14 @@ impl Scenery {
         let strength = f64::from(wind.strength);
         self.wind = Vec4::new((side * strength) as f32, (-ahead * strength) as f32, wind.gusts, 0.);
         let grounds = now.library.land().grounds(now.world, now.library);
+        let start = items.len();
         self.all(now, &grounds, scene, items, faults);
         if exact && !self.in_order(scene) {
             self.every_node(|node| _ = scene.remove(node));
             self.forget_nodes();
-            self.all(now, &grounds, scene, &mut Vec::new(), faults);
+            // Terrain, grass and trees keep their indices into the complete list for later queries.
+            items.truncate(start);
+            self.all(now, &grounds, scene, items, faults);
         }
     }
 
@@ -194,7 +216,10 @@ impl Scenery {
             if !now.shows(ground.entity) {
                 continue;
             }
-            let look = now.look(ground.entity);
+            // The bank selects the richer terrain shader and its height and surface maps.
+            let mut look = now.world.get::<TerrainLook>(ground.entity).cloned().unwrap_or_default();
+            crate::water::bank(now, ground, &mut look);
+            let look = crate::materials::terrain_layers(look, now.library);
             let mut land = match old.iter().position(|land| land.fits(ground, &look, now)) {
                 Some(known) => old.remove(known),
                 None => Land::new(ground, look, maps, &mut self.grains, now),
@@ -228,9 +253,9 @@ impl Scenery {
             }
             // `problems` tells if there is no ground.
             let Some(grown) = now.library.land().things(now.world, entity, grounds, now.library) else { continue };
-            let mut wood = match old.iter().position(|wood| wood.fits(entity, scatter, grown.hash, now)) {
+            let mut wood = match old.iter().position(|wood| wood.fits(entity, scatter, &grown, now)) {
                 Some(known) => old.remove(known),
-                None => Wood::new(entity, scatter, &grown, now, faults),
+                None => Wood::new(entity, scatter, &grown, &old, now, faults),
             };
             wood.sync(now, scene, items, faults);
             if let Some(id) = *wood.node() {
@@ -300,6 +325,10 @@ impl Scenery {
         for meadow in self.meadows.iter().filter(|meadow| meadow.entity == entity) {
             meadow.nodes(visit);
         }
+    }
+
+    pub(crate) fn stones(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.woods.iter().filter(|wood| wood.soil.is_some()).filter_map(Wood::drawn)
     }
 
     fn every_node(&mut self, mut visit: impl FnMut(NodeId)) {

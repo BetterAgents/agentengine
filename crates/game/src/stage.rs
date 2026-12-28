@@ -4,7 +4,7 @@ use crate::figures;
 use crate::library::Library;
 use crate::look::{Finish, Flash, Hidden, Light, Look, Material, Mesh, NoReflection};
 use crate::places::Places;
-use crate::probes::{self, Probes, Still};
+use crate::probes::{self, Still};
 use crate::scenery::{self, Scenery};
 use crate::shapes;
 use crate::surface::{self, Left, Rich, Sway};
@@ -109,6 +109,8 @@ struct Skin {
     normal: Option<(String, u32)>,
     /// A material of a model, by its number, in place of all others.
     file: Option<(String, u32)>,
+    /// Only the opaque parts of a file that meet water need this variant.
+    band: Option<Box<crate::water::Band>>,
     /// What needs another shader, in place of the pictures above.
     rich: Option<Rich>,
     /// All opaque parts of a bank share one editable material per slot in the world.
@@ -124,6 +126,7 @@ impl Skin {
             texture: look.texture.clone().filter(|_| !look.finish.transparent() && rich.is_none()),
             normal: look.normal.clone().filter(|_| lit).map(|file| (file, 1f32.to_bits())),
             file: None,
+            band: None,
             rich,
             bank: None,
         }
@@ -197,12 +200,12 @@ struct Part {
     color: Color,
     custom: [f32; 4],
     /// Of something that fades, and is no glass.
-    look: Option<Arc<Material>>,
+    look: Option<Arc<surface::Fading>>,
 }
 
 /// A mesh of an entity that fades. Its shadow is the one of its group.
 struct Veil {
-    look: Arc<Material>,
+    look: Arc<surface::Fading>,
     left: Left,
     mesh: render::Mesh,
     material: render::Material,
@@ -212,15 +215,18 @@ struct Veil {
 }
 
 /// The same before it has a node: which entity and part, and what it needs.
-type Faded = ((usize, usize), (Arc<Material>, Left, render::Mesh, usize, Transform3D));
+type Faded = ((usize, usize), (Arc<surface::Fading>, Left, render::Mesh, usize, Transform3D));
 
 struct Seen {
     entity: Entity,
+    contact: Option<u64>,
     mesh: Mesh,
     material: Option<Material>,
     look: Option<Look>,
     sway: Option<Sway>,
     bank: Option<Box<TerrainLook>>,
+    weather: Option<Box<crate::materials::Treatment>>,
+    weathering: bool,
     parts: Arc<[Part]>,
     /// Kept while it stays where it is: to turn eight corners of all things in each picture takes long.
     item: Item,
@@ -322,6 +328,7 @@ pub struct Stage {
     pub scene: Scene,
     pub items: Vec<Item>,
     meshes: HashMap<Form, render::Mesh>,
+    weather: crate::materials::Weather,
     skins: HashMap<Skin, render::Material>,
     models: HashMap<(String, String), Arc<Vec<Piece>>>,
     groups: Vec<Group>,
@@ -340,8 +347,9 @@ pub struct Stage {
     outfits: HashMap<String, Vec<render::Material>>,
     figures: BTreeMap<Entity, Dressed>,
     /// The last is whether it stands still.
-    lights: Vec<(Entity, NodeId, Option<(Light, bool)>)>,
-    still: Still,
+    pub(crate) lights: Vec<(Entity, NodeId, Option<(Light, bool)>)>,
+    pub(crate) still: Still,
+    pub(crate) fixtures: Option<Box<probes::Fixtures>>,
     contact: Option<(NodeId, render::Material, [f32; 2])>,
     pub(crate) waters: Waters,
     trails: Trails,
@@ -377,6 +385,7 @@ impl Default for Stage {
             scene: Scene::new(),
             items: Vec::new(),
             meshes: HashMap::new(),
+            weather: crate::materials::Weather::default(),
             skins: HashMap::new(),
             models: HashMap::new(),
             groups: Vec::new(),
@@ -392,6 +401,7 @@ impl Default for Stage {
             figures: BTreeMap::new(),
             lights: Vec::new(),
             still: Still::default(),
+            fixtures: None,
             contact: None,
             waters: Waters::default(),
             trails: Trails::default(),
@@ -430,7 +440,7 @@ impl Stage {
     /// alone, whatever was drawn before, so that equal states give equal pictures.
     pub fn sync(
         &mut self,
-        world: &World,
+        (world, sky): (&World, &crate::Sky),
         places: &Places,
         weight: f64,
         figures: &[(Entity, Shown)],
@@ -459,7 +469,7 @@ impl Stage {
         let hides = world.first::<Hidden>().is_some();
         let flashes = world.first::<Flash>().is_some();
         let painted = world.first::<agentengine_land::Decal>().is_some();
-        let probed = world.first::<Probes>().is_some();
+        let probed = probes::enabled(world, sky);
         let has_land = world.first::<TerrainLook>().is_some();
         let selective = world.first::<NoReflection>().is_some();
         let channels = world.first::<crate::LightChannels>().is_some();
@@ -469,6 +479,8 @@ impl Stage {
             let flames = world.all::<Emitter>().map(|(entity, _)| entity);
             self.gone = flames.filter(|one| self.over(places.global(world, *one, weight).origin) < 0.5).collect();
         }
+        let climate = self.weather.climate(world, places, weight, sky.weathering == Some(true));
+        let water = self.waters.resolve(world, places, weight, library, sky.water_contact == Some(true));
         let mut faded = Vec::new();
         for (entity, mesh) in world.all::<Mesh>() {
             if hides && hidden(world, entity) {
@@ -498,8 +510,13 @@ impl Stage {
             }
             let bank =
                 || if has_land { world.get::<TerrainLook>(entity).filter(|look| look.bank.is_some()) } else { None };
-            let known = self.seen[index].as_ref().is_some_and(|seen| {
+            let contact = water.filter(|_| !scenery::is_mover(world, entity) && !world.has::<Sway>(entity));
+            let known = self.seen[index].as_mut().is_some_and(|seen| {
                 seen.entity == entity
+                    && seen.weathering == climate.automatic
+                    && climate.unchanged(seen.weather.as_deref_mut(), entity, seen.item.place.origin, place.origin)
+                    && seen.contact == contact
+                    && (contact.is_none() || seen.item.place == place)
                     && seen.lamp_mask == self.lamp_mask
                     && (seen.unseen, seen.fades, seen.apart) == (self.is_unseen, self.is_fading, self.apart)
                     && (!compare
@@ -515,12 +532,15 @@ impl Stage {
                 continue;
             }
             if !known {
+                self.fixtures = None;
                 let (material, look) = (world.get::<Material>(entity), world.get::<Look>(entity));
                 let sway = world.get::<Sway>(entity).copied();
                 if let Some(old) = self.seen[index].take() {
                     self.release(&old.parts);
                 }
                 let bank = bank().cloned().map(Box::new);
+                self.weather.current = climate.on(entity, place.origin, material, sway.as_ref(), library);
+                self.waters.wet = contact.is_some() && bank.is_none() && !crate::water::dry(material, library);
                 let (parts, bounds) =
                     self.arrange(entity, mesh, material, (look, sway.as_ref(), bank.as_deref()), place, library);
                 parts.iter().for_each(|part| self.groups[part.group].users += 1);
@@ -529,11 +549,14 @@ impl Stage {
                 let item = Item::new(entity, place, bounds, matches!(mesh, Mesh::Plane { .. }));
                 self.seen[index] = Some(Seen {
                     entity,
+                    contact,
                     mesh,
                     material,
                     look,
                     sway,
                     bank,
+                    weather: self.weather.current.map(Box::new),
+                    weathering: climate.automatic,
                     parts,
                     item,
                     unseen,
@@ -561,6 +584,11 @@ impl Stage {
                     let copy = Instance { transform: place * part.place, color: part.color, custom: part.custom };
                     self.still.add(entity, (part.group, &group.mesh, &group.material, group.shadow), copy);
                 }
+                // A cutout's supporting card is not a solid wall. Use the real material
+                // of each part so a camera fade cannot remove a pier from the water.
+                if contact.is_some() && !group.glass && !group.material.shader().contains("_cut") {
+                    self.waters.obstacle(&group.mesh, place * part.place);
+                }
                 group.owners.push(owner);
                 group.next.push(Instance { transform: place * part.place, color, custom });
                 if let Some(look) = &part.look {
@@ -584,13 +612,18 @@ impl Stage {
             self.still.clear(&mut self.scene);
         }
         self.veil(faded, exact, library);
-        let now = scenery::Now { world, places, weight, library, hides, has_land, selective, channels };
+        let now =
+            scenery::Now { world, sky, water: None, places, weight, library, hides, has_land, selective, channels };
         self.waters.sync(&now, &mut self.scene, &mut self.items);
         self.trails.sync(world, places, weight, self.unseen, &mut self.scene);
         let lamp = self.shine(world, places, weight, hides, probed);
         self.faults.extend(self.still.watch(world, changed.or(lamp)));
         let others = if painted { self.movers() } else { Vec::new() };
-        self.scenery.sync(&now, &mut self.scene, &mut self.items, &mut self.faults, &others, exact);
+        let ground = scenery::Now { water: water.map(|_| &self.waters), ..now };
+        self.scenery.sync(&ground, &mut self.scene, &mut self.items, &mut self.faults, &others, exact);
+        if water.is_some() {
+            self.waters.shore(&now, &mut self.scene, self.scenery.stones(), &mut self.faults);
+        }
     }
 
     /// The boxes around all parts of whatever has [`Fades`].
@@ -998,7 +1031,7 @@ impl Stage {
             if let Some((old, true)) = known
                 && stands
                 && way(old, &node.transform) != way(&light, &place)
-                && probes::reaches(world, places, weight, place.origin, light.range)
+                && probes::reaches(world, places, weight, place.origin, light.range, &self.still)
             {
                 gone = Some(*entity);
             }
@@ -1015,6 +1048,33 @@ impl Stage {
             });
         }
         gone
+    }
+
+    /// Light from the selected parts of this mesh, including material overrides and a worn look.
+    /// Use each part's own bounds. An unlit base and a bulb may be in a single model.
+    pub(crate) fn emitters<'a>(
+        &'a self,
+        item: &'a Item,
+        library: &'a Library,
+    ) -> impl Iterator<Item = (Aabb, [f32; 3])> + 'a {
+        let seen = self.seen.get(item.entity.index()).and_then(Option::as_ref).filter(|s| s.entity == item.entity);
+        seen.into_iter().flat_map(|s| s.parts.iter()).filter_map(move |part| {
+            let group = &self.groups[part.group];
+            let skin = &group.key.skin;
+            let light = if let Some((name, index)) = &skin.file {
+                let model = self.clothes.get(name).cloned().or_else(|| library.model(name))?;
+                surface::light(&still(&model, *index as usize))
+            } else if group.glass || skin.bank.is_some() {
+                return None;
+            } else {
+                // The original pigment, before a flash or a camera fade.
+                [part.custom[2], part.custom[3], part.color.a]
+            };
+            if light == [0.; 3] {
+                return None;
+            }
+            Some((around(item.place * part.place, group.mesh.bounds()), light))
+        })
     }
 
     /// The lamps of the last picture, each as strong as it was there. One that is hidden is none.
@@ -1095,6 +1155,11 @@ impl Stage {
         }
     }
 
+    /// Surface materials and their owners, so the probe rays can test imported cutouts.
+    pub(crate) fn probe_materials(&self) -> impl Iterator<Item = (&[usize], &render::Mesh, &render::Material)> {
+        self.groups.iter().map(|g| (g.owners.as_slice(), &g.mesh, &g.material))
+    }
+
     /// The programs on this entity's nodes after sync. A model can have one per surface, and a
     /// node can replace any of them. Which triangles are in the picture depends on the camera.
     #[cfg(not(feature = "packaged"))]
@@ -1137,8 +1202,16 @@ impl Stage {
     }
     /// The same with what is scattered near another place.
     pub fn surfaces_near(&self, at: Vec3) -> Vec<Shell<'_>> {
+        self.shells(at, false)
+    }
+    /// A roof between the camera and a player still stops light. Use the same opaque
+    /// parts as the baker, independent of the camera used to inspect this place.
+    pub(crate) fn probe_surfaces(&self, at: Vec3) -> Vec<Shell<'_>> {
+        self.shells(at, true)
+    }
+    fn shells(&self, at: Vec3, still: bool) -> Vec<Shell<'_>> {
         let mut all = Vec::new();
-        for group in self.groups.iter().filter(|group| !group.unseen) {
+        for group in self.groups.iter().filter(|group| still || !group.unseen) {
             for (owner, copy) in group.owners.iter().zip(&group.next) {
                 all.extend(group.mesh.surfaces().iter().map(|surface| Shell {
                     owner: *owner,
@@ -1148,6 +1221,10 @@ impl Stage {
                     glass: group.glass,
                 }));
             }
+        }
+        if still {
+            self.scenery.shells(at, &mut all);
+            return all;
         }
         for veil in self.veils.values() {
             all.extend(veil.mesh.surfaces().iter().map(|surface| Shell {
@@ -1186,7 +1263,7 @@ impl Stage {
         for part in parts {
             let group = &mut self.groups[part.group];
             group.users -= 1;
-            if group.users == 0 && group.key.skin.rich.is_some() {
+            if group.users == 0 && (group.key.skin.rich.is_some() || group.key.skin.band.is_some()) {
                 self.spare.push(part.group);
             }
         }
@@ -1218,6 +1295,7 @@ impl Stage {
                 texture: None,
                 normal: None,
                 file: None,
+                band: None,
                 rich: None,
                 bank: Some(entity.index()),
             };
@@ -1258,13 +1336,33 @@ impl Stage {
                     Some(own) => {
                         let file = worn.as_ref().map_or(own.file.clone(), |(key, _)| (key.clone(), own.file.1));
                         let file = Some(file);
-                        let skin =
-                            Skin { finish: Finish::Lit, texture: None, normal: None, file, rich: None, bank: None };
+                        let waterline = if self.waters.wet && piece.opaque {
+                            self.meshes.get(&piece.form).and_then(|mesh| self.waters.line(mesh, place * piece.place))
+                        } else {
+                            None
+                        };
+                        let skin = Skin {
+                            finish: Finish::Lit,
+                            texture: None,
+                            normal: None,
+                            file,
+                            band: waterline.map(|line| Box::new(crate::water::Band::new(line))),
+                            rich: None,
+                            bank: None,
+                        };
                         let group =
                             self.group(entity, own.form.clone(), piece.place, skin, (own.glass, true), place, library);
                         let worn = worn.as_ref().and_then(|(_, worn)| Some(still(worn, piece.material? as usize)));
                         let look = worn.as_ref().unwrap_or(&piece.look);
-                        Part { group, place: piece.place, color: Color::WHITE, custom: [0.; 4], look: self.faded(look) }
+                        let wet =
+                            (self.is_fading && waterline.is_some()).then(|| Material { waterline, ..look.clone() });
+                        Part {
+                            group,
+                            place: piece.place,
+                            color: Color::WHITE,
+                            custom: [0.; 4],
+                            look: self.faded(wet.as_ref().unwrap_or(look), None),
+                        }
                     }
                     None => {
                         let worn = worn.as_ref().and_then(|(_, worn)| Some(still(worn, piece.material? as usize)));
@@ -1281,10 +1379,11 @@ impl Stage {
         let side = |v: f32| if v.is_finite() { v.abs().max(1e-5) } else { 1e-5 };
         let size = Vec3::new(side(size.x), side(size.y), side(size.z));
         // From three sides, all sizes of a shape can share one mesh.
-        let textured = match Rich::new(own, None) {
-            Some(rich) => rich.needs_uv(),
-            None => own.texture.is_some() || own.normal.is_some(),
-        };
+        let textured =
+            match Rich::new(own, None) {
+                Some(rich) => rich.needs_uv(),
+                None => own.texture.is_some() || own.normal.is_some(),
+            } || (self.weather.current.is_some() && own.height.is_some() && own.mapping == crate::look::Mapping::Mesh);
         let repeat = if textured { 1. / own.tile.max(1e-3) } else { 1. };
         let bounds = Aabb::new(-size * 0.5, size);
         let unit = !textured && !matches!(kind, Kind::Rounded | Kind::Capsule | Kind::Torus);
@@ -1328,17 +1427,36 @@ impl Stage {
         place: Transform3D,
         library: &Library,
     ) -> Part {
+        let mut wet;
+        let look = if self.waters.wet
+            && look.waterline.is_none()
+            && look.finish == Finish::Lit
+            && look.cut == 0.
+            && let Some(mesh) = self.meshes.get(&form)
+            && let Some(line) = self.waters.line(mesh, place * offset)
+        {
+            wet = look.clone();
+            wet.waterline = Some(line);
+            &wet
+        } else {
+            look
+        };
         let glass = look.finish.transparent();
-        let skin = Skin::of(look, wind);
+        let mut skin = Skin::of(look, wind);
+        let weather = self.weather.current.filter(|w| w.applies(self.meshes.get(&form)));
+        if let Some(weather) = weather {
+            skin.rich = Some(Rich::weathered(look, weather));
+            (skin.texture, skin.normal) = (None, None);
+        }
         let group = self.group(entity, form, offset, skin, (glass, look.shadow), place, library);
         let (color, custom) = pigment(look);
-        Part { group, place: offset, color, custom, look: self.faded(look) }
+        Part { group, place: offset, color, custom, look: self.faded(look, weather) }
     }
 
     /// What the material of a veil needs to know, if there is to be one.
-    fn faded(&self, look: &Material) -> Option<Arc<Material>> {
+    fn faded(&self, look: &Material, weather: Option<crate::materials::Treatment>) -> Option<Arc<surface::Fading>> {
         let glass = look.finish.transparent();
-        (self.is_fading && !glass).then(|| Arc::new(look.clone()))
+        (self.is_fading && !glass).then(|| Arc::new(surface::Fading::new(look, weather)))
     }
 
     /// The group of all copies that are drawn at once.
@@ -1362,12 +1480,16 @@ impl Stage {
             self.spare.retain(|spare| *spare != group);
             return group;
         }
-        if let Some(rich) = &key.skin.rich {
+        if key.skin.rich.is_some() || key.skin.band.is_some() {
             let like = |i: &usize| self.groups[*i].key.is_like(&key);
             if let Some(at) = self.spare.iter().position(like) {
                 let index = self.spare.swap_remove(at);
                 let group = &mut self.groups[index];
-                rich.update(&group.material, library);
+                if let Some(rich) = &key.skin.rich {
+                    rich.update(&group.material, library);
+                } else if let Some(band) = &key.skin.band {
+                    band.update(&group.material);
+                }
                 let old = std::mem::replace(&mut group.key, key.clone());
                 self.keys.remove(&old);
                 self.keys.insert(key, index);
@@ -1380,6 +1502,14 @@ impl Stage {
             self.meshes.insert(Form::Missing, made.clone());
             made
         });
+        let mesh = if key.skin.rich.as_ref().is_some_and(Rich::has_weather) {
+            self.weather.masked(&mesh).unwrap_or_else(|fault| {
+                self.faults.push(fault);
+                mesh
+            })
+        } else {
+            mesh
+        };
         let material = self.skin(&key.skin, library);
         let (owners, next) = (Vec::new(), Vec::new());
         let flash = match key.skin.finish {
@@ -1413,6 +1543,11 @@ impl Stage {
         // One for each group, because its numbers may change with that.
         if let Some(rich) = &skin.rich {
             return rich.material(library);
+        }
+        if let Some(band) = &skin.band {
+            let mut dry = skin.clone();
+            dry.band = None;
+            return band.on_model(self.skin(&dry, library));
         }
         if let Some(known) = self.skins.get(skin) {
             return known.clone();
@@ -1524,6 +1659,7 @@ impl Key {
     fn is_like(&self, other: &Self) -> bool {
         let rich = match (&self.skin.rich, &other.skin.rich) {
             (Some(a), Some(b)) => a.is_like(b),
+            (None, None) => self.skin.band.is_some() && other.skin.band.is_some() && self.skin.file == other.skin.file,
             _ => false,
         };
         rich && self.lamp_mask == other.lamp_mask
@@ -2023,7 +2159,7 @@ fn light_channels_split_shared_meshes_and_follow_the_nearest_parent() {
     let mut stage = Stage::default();
     let library = Library::new(Default::default());
     let mut groups = |world: &World| {
-        stage.sync(world, &Places::default(), 1., &[], &library, true);
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &[], &library, true);
         let mut masks: Vec<_> = stage.groups.iter().filter(|g| g.node.is_some()).map(|g| g.key.lamp_mask).collect();
         masks.sort();
         masks
@@ -2045,6 +2181,7 @@ fn light_channels_split_shared_meshes_and_follow_the_nearest_parent() {
 
 #[test]
 fn only_stationary_lamps_join_the_probe_layer_while_there_are_probes() {
+    use crate::probes::Probes;
     let mut world = World::new();
     let [still, moving, grid] = ["still", "moving", "grid"].map(|name| world.spawn(name));
     for lamp in [still, moving] {
@@ -2059,7 +2196,7 @@ fn only_stationary_lamps_join_the_probe_layer_while_there_are_probes() {
         } else {
             world.remove::<Probes>(grid);
         }
-        stage.sync(&world, &Places::default(), 1., &[], &library, true);
+        stage.sync((&world, &crate::Sky::default()), &Places::default(), 1., &[], &library, true);
         assert_eq!(stage.lights.len(), 2);
         for (entity, node, _) in &stage.lights {
             assert_eq!(stage.scene[*node].layers & probes::LAYER != 0, on && *entity == still);
@@ -2096,7 +2233,7 @@ fn the_box_around_a_thing_follows_it() {
     world.attach(load, Some(cart)).unwrap();
     let library = Library::new(std::env::temp_dir().join("no such folder"));
     let sync = |stage: &mut Stage, world: &World| {
-        stage.sync(world, &Places::default(), 1., &[], &library, false);
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &[], &library, false);
         stage.items.iter().map(|item| (item.entity, item.place, item.around())).collect::<Vec<_>>()
     };
     let mut kept = Stage::default();

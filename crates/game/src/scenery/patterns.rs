@@ -5,20 +5,20 @@ use agentengine_render::{Format, Pixels, Texture, TextureKind};
 
 const SIDE: usize = 512;
 
-fn hash(x: i32, y: i32, which: u32) -> f32 {
+pub(super) fn hash(x: i32, y: i32, which: u32) -> f32 {
     let mut h =
         (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ which.wrapping_mul(0xcb1a_b31f);
     h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d);
     h = (h ^ (h >> 12)).wrapping_mul(0x297a_2d39);
     ((h ^ (h >> 15)) >> 8) as f32 / 16_777_216.
 }
-fn soft(low: f32, high: f32, v: f32) -> f32 {
+pub(super) fn soft(low: f32, high: f32, v: f32) -> f32 {
     let t = ((v - low) / (high - low)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
 
 /// Soft spots, `count` of them along a side.
-fn spots(at: [f32; 2], count: i32, which: u32) -> f32 {
+pub(super) fn spots(at: [f32; 2], count: i32, which: u32) -> f32 {
     let [x, y] = at.map(|v| v * count as f32);
     let (i, j) = (x.floor(), y.floor());
     let (u, v) = (soft(0., 1., x - i), soft(0., 1., y - j));
@@ -27,7 +27,7 @@ fn spots(at: [f32; 2], count: i32, which: u32) -> f32 {
     let below = get(0, 1) + (get(1, 1) - get(0, 1)) * u;
     top + (below - top) * v
 }
-fn layers(at: [f32; 2], count: i32, octaves: i32, which: u32) -> f32 {
+pub(super) fn layers(at: [f32; 2], count: i32, octaves: i32, which: u32) -> f32 {
     let (mut sum, mut all, mut part) = (0., 0., 1.);
     for i in 0..octaves {
         sum += part * spots(at, count << i, which + i as u32);
@@ -37,7 +37,7 @@ fn layers(at: [f32; 2], count: i32, octaves: i32, which: u32) -> f32 {
     sum / all
 }
 /// The distances to the nearest and the second nearest of `count` x `count` scattered points, and the number of the first.
-fn cells(at: [f32; 2], count: i32, which: u32) -> (f32, f32, f32) {
+pub(super) fn cells(at: [f32; 2], count: i32, which: u32) -> (f32, f32, f32) {
     let [x, y] = at.map(|v| v * count as f32);
     let (i, j) = (x.floor() as i32, y.floor() as i32);
     let (mut first, mut second, mut own) = (9f32, 9f32, 0.);

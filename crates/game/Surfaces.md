@@ -124,7 +124,7 @@ color = "#ffffff"                       # Multiplied with the picture.
 texture = "materials/stone/color.webp"
 normal = "materials/stone/normal.webp"  # Green is up.
 orm = "materials/stone/orm.webp"        # Occlusion in red, roughness in green, metal in blue.
-height = "materials/stone/height.webp"  # Only for `over` and `wet`.
+height = "materials/stone/height.webp"  # Relief for `over`, `weather` and `wet`.
 tile = 2.4                              # Metres that one picture covers.
 mapping = "world"                       # The same scale on boxes of any size.
 vary = "tone"
@@ -145,6 +145,42 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
   sunlight through from behind. Leave it at zero for a fence. `sky.smoothing = "best"` samples the holes four
   times on still and swaying leaves. Use solid leaves, clear gaps and mipmaps.
 - `finish = "tinted"` is colored glass with bumps that bends what is behind it: `color = "#46b8ff66"`, `bend = 0.6`.
+
+### Weathering a static mesh
+
+```toml
+[entities.ledge]
+mesh.rounded_box = { size = [2.4, 0.6, 1.5], radius = 0.09 }
+material = { like = "natural-stone", weather = "moss" }
+```
+
+Use `weather` on a lit mesh, including an imported model, with or without textures. It changes colour and roughness.
+
+| Word | Where it shows |
+|---|---|
+| `moss` | Green tufts on damp ledges and in sheltered creases. They thin out below water. |
+| `dust` | Pale powder on dry, upward faces. Water washes the edges clean. |
+| `damp` | Darker, smoother hollows and a spreading stain near water. |
+| `wear` | Bright, rubbed edges, especially where the mesh sticks out. |
+
+Set `sky.weathering = true` to let material and texture names suggest a lighter treatment. For example,
+stone and rock get moss, brick and concrete get dust, wood and bark get damp, and bronze and iron get wear.
+The choice skips glowing, cutout, flowing and layered materials. An explicit word wins. Use `weather = "off"`
+to keep a surface clean, or `reset = ["weather"]` to remove a named material's choice and let the sky decide.
+Figures, moving objects and their children, meshes with `sway`, glass, terrain and scatter keep their usual shaders.
+
+At load the engine measures creases, ridges and shelter on each mesh surface, even across texture seams.
+Copies share these measurements. The upward mask follows the angle of each copy. Paint, colour, cutout
+alpha and normal maps keep their meanings. A height map adds detail. The weather lies beneath `over`,
+and `wet` affects both. A stone texture with `world` or `own` mapping uses `vary = "turn"` where the sky
+would suggest moss and no variation was given. Keep the grain aligned with `vary = "tone"` or disable
+variation entirely with `reset = ["vary"]`.
+
+A material's `waterline` takes priority. Otherwise the mesh origin picks the nearest visible sheet at rest,
+including its size, turn and outline. An object that spans two sheets follows just one. Use a waterline
+to specify which. Moving either object, changing the water footprint or level, or editing the material or
+mesh can change the result. The patterns use world metres at three scales. They have no clock, wave phase
+or previous frame. Fine detail fades as it grows smaller than a pixel.
 
 ### With a name
 
@@ -238,7 +274,7 @@ props and reflections out of a static bake. See the [bank recipe](../land/Bank.m
 Use the same `terrain_look` on a neighbouring opaque mesh with no `material` or `sway`. With `bank` both
 use world metres and take height, occlusion, roughness, normal strength and wetness from the named layers.
 They treat the ground as a dielectric. Without `bank`, terrain takes color, normal, scale and scalar roughness.
-On a mesh with `material`, only `over` and `wet` need the height map. A layer `over` takes color and normal
+On a mesh with `material`, `over`, `weather` and `wet` can use the height map. A layer `over` takes color and normal
 maps, tile size and scalar roughness. Use the bronze as a base material to keep its metal map.
 
 For a scan of your own, export color and emission in sRGB. Keep normal, ORM, height and masks as linear data.
@@ -293,6 +329,10 @@ depth it foams at the shore. `mirror = true` also mirrors what stands beside it.
 
 `step.water(&self.world, place)` gives the height, the normal and the flow there, with the waves of the picture. What
 floats takes its height from that.
+
+Use `water.contact = true` for wet edges, foam and currents around rocks. Let the edge of an upper sheet meet
+a lower one for a waterfall. `sky.water_contact = true` asks for contact throughout the scene. A sheet with
+`contact = false` keeps its own settings. `agentengine call contacts` lists the active sheets and drops.
 
 Add [water_optics](Water.md) to the same entity for refraction through clear water, absorption by color and views
 of the light it reflects.

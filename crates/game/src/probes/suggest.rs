@@ -26,7 +26,7 @@ fn within(sides: &Sides) -> Option<Entity> {
         return Some(above.owner);
     }
     sides.iter().find_map(|pair| match pair {
-        [Some(a), Some(b)] if a.back && b.back && a.owner == b.owner => Some(a.owner),
+        [Some(a), Some(b)] if !a.foliage && !b.foliage && a.back && b.back && a.owner == b.owner => Some(a.owner),
         _ => None,
     })
 }
@@ -45,7 +45,7 @@ impl Sample {
         let mut nearby = 0;
         for (axis, pair) in AXES.iter().zip(hits) {
             for (way, hit) in [-*axis, *axis].into_iter().zip(pair) {
-                let Some(hit) = hit.filter(|h| h.distance <= 5.) else { continue };
+                let Some(hit) = hit.filter(|h| !h.foliage && h.distance <= 5.) else { continue };
                 if *axis != Vec3::UP && hit.distance <= 4. {
                     nearby += 1;
                 }
@@ -64,8 +64,8 @@ impl Sample {
         }
         // Two overhead hits a shoulder's width apart distinguish a roof from a twig. Near a doorway
         // look half a metre to one side too, but never reach through a wall for a sheltered point.
-        let covered = |p| walls.hit(p, Vec3::UP, 5.).is_some();
-        let overhead = hits[1][1].is_some_and(|hit| hit.distance <= 5.);
+        let covered = |p| walls.hit(p, Vec3::UP, REACH).is_some_and(|hit| hit.foliage || hit.distance <= 5.);
+        let overhead = hits[1][1].is_some_and(|hit| hit.foliage || hit.distance <= 5.);
         let shelter = if inside.is_some() {
             None
         } else if nearby >= 3 {
@@ -93,7 +93,7 @@ impl Sample {
                 Vec3::from(std::array::from_fn(|i| {
                     let limit = if i == 1 { 5. } else { 4. };
                     hits[i][side]
-                        .filter(|h| h.distance <= limit)
+                        .filter(|h| !h.foliage && h.distance <= limit)
                         .map_or(open[i], |h| (h.distance as f32 + 0.1).min(limit as f32))
                 }))
             };
@@ -108,7 +108,7 @@ impl Sample {
 fn bounds(grid: &ProbeGrid) -> Aabb {
     Aabb::new(grid.center - grid.size * 0.5, grid.size)
 }
-fn count(grid: &ProbeGrid) -> usize {
+pub(super) fn count(grid: &ProbeGrid) -> usize {
     grid.count().map_or(0, |shape| shape.into_iter().map(|n| n as usize).product())
 }
 
@@ -177,15 +177,15 @@ impl Grid {
             "size": self.grid.size.to_array(), "spacing": self.grid.spacing, "count": self.shape,
             "probes": self.points.len(), "inside": inside})
     }
-    fn toml(&self) -> String {
-        let ProbeGrid { center, size, spacing } = self.grid;
-        format!(
-            "[entities.{}]\nat = {:?}\nprobes = {{ size = {:?}, spacing = {spacing:?} }}\n\n",
-            self.name,
-            center.to_array(),
-            size.to_array()
-        )
-    }
+}
+
+fn toml_for(name: &str, grid: ProbeGrid) -> String {
+    let ProbeGrid { center, size, spacing } = grid;
+    format!(
+        "[entities.{name}]\nat = {:?}\nprobes = {{ size = {:?}, spacing = {spacing:?} }}\n\n",
+        center.to_array(),
+        size.to_array()
+    )
 }
 
 /// Match the renderer's preference for the finest overlapping grid.
@@ -196,7 +196,7 @@ fn covering(grids: &[Grid], at: Vec3) -> Option<&Grid> {
         .min_by(|a, b| resolution(&a.grid).total_cmp(&resolution(&b.grid)))
 }
 
-fn proposal(area: Aabb, spacing: f32) -> ProbeGrid {
+pub(super) fn proposal(area: Aabb, spacing: f32) -> ProbeGrid {
     let centimeters = |v: Vec3| (v * 100.).round() / 100.;
     ProbeGrid { center: centimeters(area.get_center()), size: centimeters(area.size), spacing }
 }
@@ -308,6 +308,40 @@ fn fit(
     None
 }
 
+/// A closer box under each solid roof. Do not let the coarser covering box hide the rooms
+/// from the same visibility and spacing tests used for a suggested route.
+pub(super) fn shelters(walls: &Walls, places: &[(Vec3, Aabb)], plan: &mut render::Probes, budget: usize) {
+    let mut thin = BTreeSet::new();
+    let route: Vec<_> = places
+        .iter()
+        .map(|&(at, roof)| {
+            let mut sample = Sample::new(at, walls, &mut thin);
+            // On an open side keep the close grid under the eaves. A dark spot beyond the roof
+            // may have no line of sight to this room, yet see a wide stretch of open sky.
+            if let Some(room) = &mut sample.room {
+                let side = Vec3::new(roof.position.x, room.position.y, roof.position.z);
+                let size = Vec3::new(roof.size.x, room.size.y, roof.size.z);
+                *room = room.intersection(Aabb::new(side, size));
+            }
+            sample
+        })
+        .collect();
+    let mut grids = vec![];
+    let mut left = budget.saturating_sub(count(&plan.grids[0]));
+    for (i, sample) in route.iter().enumerate() {
+        if left == 0 || grids.len() == 3 {
+            break;
+        }
+        if sample.room.is_none() || covering(&grids, sample.at).is_some_and(|g| g.visible(walls, sample.at) > 0) {
+            continue;
+        }
+        if let Some(grid) = fit(&route, i, walls, plan, &grids, left) {
+            left -= grid.points.len();
+            grids.push(grid);
+        }
+    }
+}
+
 impl<G: Game> Play<G> {
     /// Suggest small boxes of [`Probes`] for the sheltered places of a walk. Give 1 to 256 world positions
     /// in the air at body or eye height and a total probe budget including existing grids. The returned
@@ -322,6 +356,9 @@ impl<G: Game> Host<G> {
     #[cfg(any(test, not(feature = "packaged")))]
     pub(crate) fn probe_verb(&self, args: &Value) -> Result<Value> {
         crate::host::known(args, "probes", &["samples", "budget", "ms_per_probe"])?;
+        if args.is_null() || args.as_object().is_some_and(|map| map.is_empty()) {
+            return self.lighting();
+        }
         let samples = args["samples"]
             .as_array()
             .filter(|all| all.len() <= SAMPLES)
@@ -343,6 +380,60 @@ impl<G: Game> Host<G> {
             })?),
         };
         self.probe_plan(&samples, budget, rate)
+    }
+
+    /// Resolve exactly the same surfaces, camera, grids and lights as a picture, without a device.
+    #[cfg(any(test, not(feature = "packaged")))]
+    fn lighting(&self) -> Result<Value> {
+        use crate::picture::{Composer, Shot};
+        let world = self
+            .session
+            .world()
+            .ok_or_else(|| Fault::new("there is no world to inspect").fix("return the world from `Game::world`"))?;
+        let mut composer = Composer::new(self.session.base().library.clone());
+        let picture = composer.compose(&self.session, &Shot::new(self.size), &[])?;
+        let env = picture.lit.map(|lit| lit.environment).unwrap_or_default();
+        let mut names = (1..).map(|i| format!("light_grid_{i}")).filter(|name| world.find(name).is_none());
+        let mut existing = world.all::<Probes>();
+        let mut toml = String::new();
+        let mut grids = Vec::new();
+        let mut probes = 0;
+        let mut gpu_bytes = 0;
+        if let Some(plan) = &env.probes {
+            gpu_bytes = plan.gpu_bytes()?;
+            for &grid in &plan.grids {
+                let manual = existing.next();
+                let name = if let Some((id, _)) = manual {
+                    world.label(id)
+                } else {
+                    let name = names.next().expect("infinitely many names");
+                    toml.push_str(&toml_for(&name, grid));
+                    name
+                };
+                probes += count(&grid);
+                grids.push(json!({"entity": name, "existing": manual.is_some(), "at": grid.center.to_array(),
+                    "size": grid.size.to_array(), "spacing": grid.spacing, "count": grid.count(), "probes": count(&grid)}));
+            }
+        }
+        let mut suns = composer.weather.known.as_ref().map_or(&[][..], |sky| sky.probe_suns.as_slice());
+        if suns.is_empty() && !toml.is_empty() {
+            suns = &super::outdoors::SUNS;
+        }
+        let lamps: Vec<_> = composer
+            .stage
+            .lamps()
+            .map(|(entity, light)| {
+                let near = light.shadow_near.filter(|x| *x > 0.).unwrap_or(light.range / 64.);
+                json!({"entity": world.label(entity), "energy": light.energy, "range": light.range,
+                "shadow": light.shadow, "shadow_near": near,
+                "shadow_softness": light.shadow_softness.unwrap_or(render::LampShadow::default().softness)})
+            })
+            .collect();
+        Ok(json!({
+            "probes": probes, "gpu_bytes": gpu_bytes, "bake_faces": probes * 6, "grids": grids,
+            "toml": toml, "probe_sky": env.probe_sky, "probe_suns": suns, "local_probes": env.local_probes, "lamps": lamps,
+            "warnings": picture.faults.iter().map(|fault| &fault.cause).collect::<Vec<_>>(),
+        }))
     }
 
     fn probe_plan(&self, samples: &[Vec3], budget: usize, rate: Option<f64>) -> Result<Value> {
@@ -418,7 +509,7 @@ impl<G: Game> Host<G> {
         let mut boxes = Vec::new();
         for (i, grid) in grids.iter().enumerate() {
             if i >= existing {
-                toml.push_str(&grid.toml());
+                toml.push_str(&toml_for(&grid.name, grid.grid));
             }
             boxes.push(grid.report(world, i < existing, &mut warnings));
         }

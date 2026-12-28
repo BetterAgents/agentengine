@@ -52,7 +52,8 @@ struct Probes {
     texel: f32,
     // A view can leave the light outside to the material. The baker itself always needs it.
     local_only: u32,
-    pad: u32,
+    // The first box in the scene can leave a share of the light to the open sky.
+    sky: f32,
     // The light outside of all grids.
     outside: ProbeLight,
     all: array<ProbeGrid, PROBE_GRIDS>,
@@ -207,6 +208,20 @@ fn probe_ask(grid: ProbeGrid, at: vec3f, place: vec3f, normal: vec3f, mirror: ve
 // `is_one` tells that nothing else is in `probe_parts`, so that beyond the grid it gives what is on its edge.
 fn probe_sum(grid: ProbeGrid, at: vec3f, normal: vec3f, mirror: vec3f, is_one: bool) -> ProbeSum {
     let place = at * grid.scale + grid.shift;
+    // A wide outdoor grid can span both sides of a leaf or a bank. Blending its
+    // samples continuously avoids cutting a hard indoor shadow across a crown.
+    // The closer grids under roofs still reject samples through solid walls.
+    if grid.start == 0u && probes.local_only != 0u && probes.sky > 0.0 {
+        let within = clamp(place, vec3f(0.0), grid.last);
+        let past = abs(place - within);
+        let weight = 1.0 - smoothstep(0.0, 1.0, max(past.x, max(past.y, past.z)));
+        if weight <= 0.0 {
+            return ProbeSum(vec3f(0.0), vec3f(0.0), 0.0);
+        }
+        var out = probe_sum_of(probe_at(grid, within), normal, mirror);
+        out.sure = weight;
+        return out;
+    }
     if !is_one && any(abs(place - grid.last * 0.5) >= grid.last * 0.5 + 0.5) {
         return probe_ask(grid, at, place, normal, mirror, vec4f(1.0));
     }
@@ -234,12 +249,18 @@ fn probe_sum(grid: ProbeGrid, at: vec3f, normal: vec3f, mirror: vec3f, is_one: b
 // `probes.outside`.
 fn probe_light(at: vec3f, normal: vec3f, mirror: vec3f, is_one: bool) -> ProbeSum {
     if is_one {
-        return probe_sum(probes.all[0], at, normal, mirror, probes.local_only == 0u);
+        var one = probe_sum(probes.all[0], at, normal, mirror, probes.local_only == 0u);
+        one.sure *= 1.0 - probes.sky;
+        return one;
     }
     var out: ProbeSum;
     // The first grid is the finest, and lies over the others.
     for (var i = 0u; i < probes.grids && out.sure < 1.0; i++) {
-        let sum = probe_sum(probes.all[i], at, normal, mirror, false);
+        // Grids here are sorted by spacing. The first in the scene keeps its starting index of zero.
+        var sum = probe_sum(probes.all[i], at, normal, mirror, false);
+        if probes.all[i].start == 0u {
+            sum.sure *= 1.0 - probes.sky;
+        }
         let part = sum.sure * (1.0 - out.sure);
         out.around += sum.around * part;
         out.mirrored += sum.mirrored * part;

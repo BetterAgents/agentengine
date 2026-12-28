@@ -11,6 +11,10 @@ use agentengine_world::World;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod masks;
+mod weather;
+pub(crate) use weather::{Treatment, Weather, weathering};
+
 /// Below `assets`.
 pub const FOLDER: &str = "materials";
 
@@ -19,6 +23,9 @@ pub const FOLDER: &str = "materials";
 pub struct Materials {
     /// By name, without any `like`. After a mistake in its file it is as it was before.
     known: BTreeMap<String, Material>,
+    // A named default can also opt out of an automatic treatment. Keep that choice
+    // outside the flattened material, whose users expect no inheritance directives.
+    resets: BTreeMap<String, Vec<MaterialField>>,
     faults: Vec<Fault>,
 }
 
@@ -37,7 +44,7 @@ impl Materials {
                 }
             }
         }
-        let mut all = Self { known: BTreeMap::new(), faults };
+        let mut all = Self { faults, ..Self::default() };
         for name in files.keys() {
             all.join(name, &files, before, &mut Vec::new());
         }
@@ -59,6 +66,7 @@ impl Materials {
         let Some(look) = look else {
             // One that never was right is not there, and its mistake is told.
             self.known.extend(before.known.get(name).map(|old| (name.to_owned(), old.clone())));
+            self.resets.extend(before.resets.get(name).map(|old| (name.to_owned(), old.clone())));
             return;
         };
         above.push(name.to_owned());
@@ -76,7 +84,19 @@ impl Materials {
         }
         above.pop();
         let whole = self.whole(look).into_owned();
+        let choices: Vec<_> = [MaterialField::Waterline, MaterialField::Vary]
+            .into_iter()
+            .filter(|field| self.resets(look, *field))
+            .collect();
+        if !choices.is_empty() {
+            self.resets.insert(name.to_owned(), choices);
+        }
         self.known.insert(name.to_owned(), whole);
+    }
+
+    pub(crate) fn resets(&self, own: &Material, field: MaterialField) -> bool {
+        own.reset.as_deref().is_some_and(|reset| reset.contains(&field))
+            || own.like.as_ref().and_then(|name| self.resets.get(name)).is_some_and(|reset| reset.contains(&field))
     }
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
@@ -262,7 +282,7 @@ impl Material {
             finish: Finish, texture: Texture, normal: Normal, tile: Tile, shadow: Shadow,
             normal_strength: NormalStrength, orm: Orm, emission_texture: EmissionTexture, height: Height,
             mapping: Mapping, vary: Vary, flow: Flow, over: Over, wet: Wet, bend: Bend, cut: Cut, through: Through,
-            waterline: Waterline,
+            waterline: Waterline, weather: Weather,
         }
         whole
     }
@@ -294,7 +314,10 @@ impl Layer {
 
 /// What a terrain is made of, with the pictures of the materials that its layers name.
 pub fn of_terrain(look: &TerrainLook, library: &Library) -> TerrainLook {
-    let mut look = look.clone();
+    terrain_layers(look.clone(), library)
+}
+
+pub(crate) fn terrain_layers(mut look: TerrainLook, library: &Library) -> TerrainLook {
     for layer in [&mut look.ground, &mut look.path, &mut look.shore, &mut look.cliff, &mut look.peak] {
         let Some(name) = &layer.like else { continue };
         let named = Material { like: Some(name.clone()), ..Material::default() };

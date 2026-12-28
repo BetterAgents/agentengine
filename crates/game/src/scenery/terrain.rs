@@ -2,7 +2,7 @@
 mod packed;
 use super::{Now, Sight, patterns};
 use crate::library::Library;
-use crate::probes::{LAYER, Probes};
+use crate::probes::{self, LAYER};
 use crate::stage::{Item, Shell};
 use agentengine_core::{Aabb, Color, Transform3D, Vec2, Vec3, Vec4, jobs};
 use agentengine_land::{Bank, Field, Grain, Ground, PIECE, TerrainLook};
@@ -420,7 +420,7 @@ fn banked(earth: Earth, relief: [Vec4; 5], bank: Bank, mesh: bool) -> Banked {
 
 impl Land {
     pub fn new(ground: &Ground, look: TerrainLook, maps: Arc<Maps>, grains: &mut Grains, now: &Now) -> Self {
-        let (library, probed) = (now.library, now.world.first::<Probes>().is_some());
+        let (library, probed) = (now.library, probes::enabled(now.world, now.sky));
         let (layers, relief) = grains.layers(&look, library);
         let field = &ground.field;
         let earth = Earth {
@@ -455,7 +455,7 @@ impl Land {
     }
     pub fn fits(&self, ground: &Ground, look: &TerrainLook, now: &Now) -> bool {
         self.entity == ground.entity
-            && self.still.is_some() == now.world.first::<Probes>().is_some()
+            && self.still.is_some() == probes::enabled(now.world, now.sky)
             && self.hash == ground.hash
             && self.look == *look
             && self.library == now.library.version()

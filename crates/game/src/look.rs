@@ -264,6 +264,18 @@ pub enum MaterialField {
     Cut,
     Through,
     Waterline,
+    Weather,
+}
+
+/// The effect of time and exposure on a static surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Reflect)]
+pub enum Weathering {
+    Moss,
+    Dust,
+    Damp,
+    Wear,
+    /// Keep this surface clean even when the sky asks for weathering.
+    Off,
 }
 
 /// The surface of a [`Mesh`]. An entity without one is almost white, and a plane is a darker grey, so that what
@@ -319,7 +331,7 @@ pub struct Material {
     /// Where it shines: multiplied with `emission`, or with white if that is black.
     #[reflect(added)]
     pub emission_texture: Option<String>,
-    /// Black is low and white is high, for `over` and for puddles. It moves no surface.
+    /// Black is low and white is high, for `over`, `weather` and puddles. It moves no surface.
     #[reflect(added)]
     pub height: Option<String>,
     #[reflect(added)]
@@ -338,6 +350,9 @@ pub struct Material {
     /// reflection. Use the same level and bounds as the nearby bank. The glass finish ignores this.
     #[reflect(added)]
     pub waterline: Option<agentengine_land::Waterline>,
+    /// Moss, dust, damp or wear from the shape of a static mesh. Use `off` to keep the original surface.
+    #[reflect(added)]
+    pub weather: Option<Weathering>,
     /// How much `tinted` or `film` bends what is behind it.
     #[reflect(min = 0, added)]
     pub bend: f32,
@@ -376,6 +391,7 @@ impl Default for Material {
             over: None,
             wet: 0.,
             waterline: None,
+            weather: None,
             bend: 0.3,
             cut: 0.,
             through: 0.,
@@ -536,11 +552,31 @@ pub struct Light {
     /// Whether things in its light cast shadows. A lamp that shines to all sides needs six times the work of a
     /// spotlight.
     pub shadow: bool,
+    /// Override the sky's automatic lighting for this lamp. False keeps its own energy and shadow.
+    #[reflect(added)]
+    pub automatic: Option<bool>,
+    /// Metres around the lamp that cast no shadow. Zero chooses a 64th of the range.
+    /// Automatic lamps estimate it from the bulb and housing.
+    #[reflect(added, min = 0)]
+    pub shadow_near: Option<f32>,
+    /// Width of the soft edge to either side of a shadow per metre from the lamp.
+    /// Automatic lamps use the size of the bulb. Other lamps use 0.012.
+    #[reflect(added, min = 0, max = 1)]
+    pub shadow_softness: Option<f32>,
 }
 
 impl Default for Light {
     fn default() -> Self {
-        Self { color: Color::rgb(1., 0.93, 0.82), energy: 2., range: 8., spot: None, shadow: false }
+        Self {
+            color: Color::rgb(1., 0.93, 0.82),
+            energy: 2.,
+            range: 8.,
+            spot: None,
+            shadow: false,
+            automatic: None,
+            shadow_near: None,
+            shadow_softness: None,
+        }
     }
 }
 
@@ -549,7 +585,7 @@ impl Light {
         Self { color, energy, range, ..Self::default() }
     }
     pub fn spot(color: Color, energy: f32, range: f32, degrees: f32) -> Self {
-        Self { color, energy, range, spot: Some(degrees), shadow: true }
+        Self { color, energy, range, spot: Some(degrees), shadow: true, ..Self::default() }
     }
 }
 
@@ -690,6 +726,18 @@ pub struct Sky {
     /// Keep the sky light and reflections of the open air beyond the probe grids.
     #[reflect(added)]
     pub local_probes: bool,
+    /// Place bounce probes from walkable ground and shelter. Explicit probe grids take precedence.
+    #[reflect(added)]
+    pub bounce: Option<bool>,
+    /// Keep this share of sky light and reflection in the first grid. Outdoor bounce uses less sky in shelters.
+    #[reflect(added, min = 0, max = 1)]
+    pub probe_sky: Option<f32>,
+    /// Set the intensity of lamps near glowing surfaces to suit the exposure.
+    #[reflect(added)]
+    pub auto_lamps: Option<bool>,
+    /// Give up to this many nearby lamps shadows. Zero leaves only hand-picked shadows.
+    #[reflect(added, max = 256)]
+    pub lamp_shadows: Option<u32>,
     /// Prepare bounced sunlight in the probes for up to 16 directions, in the same degrees as
     /// `sun`. Give the same list on all skies from the beginning. The direct sun moves as usual.
     /// Without a list, a new sun direction may make the probes work out the light during play.
@@ -713,6 +761,9 @@ pub struct Sky {
     /// dense leaves. Inspect very slanted cards in motion. Doesn't change the surface maps.
     #[reflect(added)]
     pub fast_cutouts: bool,
+    /// Grow detailed crowns on generated trees and bushes. A scatter can override this with `natural`.
+    #[reflect(added)]
+    pub foliage: Option<bool>,
     /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. Try 0.5 on
     /// detailed models. Zero uses the same mesh as the camera. Does not simplify cutout shadows.
     #[reflect(added, min = 0, max = 2)]
@@ -726,6 +777,9 @@ pub struct Sky {
     /// stones or boards seen at a low angle. Higher values can cost more in dense scenes.
     #[reflect(added, min = 1, max = 16)]
     pub anisotropy: u16,
+    /// Weather suitable static surfaces from their shape. A material can choose its own treatment.
+    #[reflect(added)]
+    pub weathering: Option<bool>,
     /// Brighter above 0. With a `tone` one more is twice the light, before the curve. Without one it multiplies the
     /// finished color, which is about twice as strong: 0.45 there looks like 0.9 with a tone.
     pub exposure: f32,
@@ -797,6 +851,9 @@ pub struct Sky {
     /// chooses, `Preferences::smoothing`, comes first.
     #[reflect(added)]
     pub smoothing: Option<Smoothing>,
+    /// Derive wet edges, diverted currents and drops where water meets stone or another pool.
+    #[reflect(added)]
+    pub water_contact: Option<bool>,
     /// Maximum height in pixels of the main 3D view. Zero draws at display size. The
     /// interface stays sharp. Crops and fine reference pictures always use the requested size.
     #[reflect(added, max = 16384)]
@@ -945,6 +1002,10 @@ impl Default for Sky {
             ambient: 1.,
             ambient_color: None,
             local_probes: false,
+            bounce: None,
+            probe_sky: None,
+            auto_lamps: None,
+            lamp_shadows: None,
             probe_suns: Vec::new(),
             color: None,
             fog: None,
@@ -952,9 +1013,11 @@ impl Default for Sky {
             shadow_distance: None,
             cull_instances: false,
             fast_cutouts: false,
+            foliage: None,
             shadow_error: 0.,
             shadow_quality: ShadowQuality::Original,
             anisotropy: 4,
+            weathering: None,
             exposure: 0.,
             tone: None,
             saturation: 1.,
@@ -973,6 +1036,7 @@ impl Default for Sky {
             occlusion_quality: Detail::Medium,
             air: None,
             smoothing: None,
+            water_contact: None,
             render_height: 0,
             lamps: 32,
         }

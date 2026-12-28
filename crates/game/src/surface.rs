@@ -1,6 +1,7 @@
 //! Materials that ask for more than the shader `soft` can do: see [`Material`] and `include/rich.wgsl`.
 use crate::library::Library;
-use crate::look::{Finish, Layer, LayerBy, Mapping, Material, Vary};
+use crate::look::{Finish, Layer, LayerBy, Mapping, Material, Vary, Weathering};
+use crate::materials::Treatment;
 use agentengine_core::{Color, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_render::{self as render, Params, Texture, Uniform, params};
@@ -109,6 +110,7 @@ struct Kind {
     vary: Vary,
     over: Option<LayerBy>,
     wets: bool,
+    weather: bool,
     sways: bool,
     cut: bool,
     painted: bool,
@@ -123,6 +125,24 @@ pub struct Left {
     pub part: f32,
     /// So many of its pixels are there and hide what is behind them. Otherwise all of it is mixed with that.
     pub sieve: bool,
+}
+
+/// Keep the same material when a mesh fades past the eye, including its weather and water line.
+#[derive(PartialEq)]
+pub(crate) struct Fading {
+    tint: Color,
+    surface: Vec4,
+    rich: Rich,
+}
+
+impl Fading {
+    pub fn new(look: &Material, weather: Option<Treatment>) -> Self {
+        let [r, g, b] = light(look);
+        let tint = Color { a: b, ..look.color };
+        let surface = Vec4::new(look.metallic, look.roughness, r, g);
+        let rich = weather.map_or_else(|| Rich::of(look, None, false), |weather| Rich::weathered(look, weather));
+        Self { tint, surface, rich }
+    }
 }
 
 impl Rich {
@@ -144,10 +164,44 @@ impl Rich {
             && look.cut <= 0.
             && !look.finish.transparent()
             && wind.is_none();
-        (!plain && look.finish != Finish::Glass).then(|| Self::of(look, wind))
+        (!plain && look.finish != Finish::Glass).then(|| Self::of(look, wind, false))
     }
 
-    fn of(look: &Material, wind: Option<(&Sway, Vec4)>) -> Self {
+    /// Static meshes alone have the masks. Wind, figures and the ordinary material keep their
+    /// parameter layout and pipelines. The spare rise plane now says kind, strength and water axis.
+    pub fn weathered(look: &Material, weather: Treatment) -> Self {
+        let mut rich = Self::of(look, None, weather.kind != Weathering::Off);
+        let kind: f32 = match weather.kind {
+            Weathering::Off => return rich,
+            Weathering::Moss => 1.,
+            Weathering::Dust => 2.,
+            Weathering::Damp => 3.,
+            Weathering::Wear => 4.,
+        };
+        if weather.stone && rich.kind.mapping != Mapping::Mesh && rich.kind.vary == Vary::None && look.texture.is_some()
+        {
+            rich.kind.vary = Vary::Turn;
+        }
+        let strength = if weather.inferred { 0.72 } else { 1. };
+        let mut east = Vec2::RIGHT;
+        if look.waterline.is_none()
+            && let Some(sheet) = weather.near
+        {
+            // A negative reach is a hint for weather only. It adds neither a wet rim nor puddles.
+            east = sheet.east;
+            let near = [sheet.line.level, if sheet.round { -2. } else { -1. }];
+            rich.numbers[23..25].copy_from_slice(&near.map(f32::to_bits));
+            rich.numbers[25..].copy_from_slice(&water_area(sheet.line).to_array().map(f32::to_bits));
+        }
+        rich.numbers[14..18].copy_from_slice(&[kind, strength, east.x, east.y].map(f32::to_bits));
+        rich
+    }
+
+    pub fn has_weather(&self) -> bool {
+        self.kind.weather
+    }
+
+    fn of(look: &Material, wind: Option<(&Sway, Vec4)>, weather: bool) -> Self {
         let none = Layer::default();
         let over = look.over.as_ref().filter(|over| over.amount > 0.);
         let layer = over.unwrap_or(&none);
@@ -203,6 +257,7 @@ impl Rich {
                 vary: if mesh && look.vary == Vary::Turn { Vary::Tone } else { look.vary },
                 over: over.map(|over| over.by),
                 wets: look.wet > 0. || look.waterline.is_some(),
+                weather,
                 sways: wind.is_some() && look.finish != Finish::Tinted,
                 painted: sway.paint,
                 cut,
@@ -211,7 +266,7 @@ impl Rich {
                     look.normal.clone(),
                     look.orm.clone(),
                     look.emission_texture.clone(),
-                    look.height.clone().filter(|_| over.is_some() || look.wet > 0.),
+                    look.height.clone().filter(|_| over.is_some() || look.wet > 0. || weather),
                     of_layer(&layer.texture),
                     of_layer(&layer.normal),
                     of_layer(&layer.mask),
@@ -222,18 +277,16 @@ impl Rich {
     }
 
     /// A material for something that fades, of which `left` can be seen, from 0 to 1. It belongs to one thing alone.
-    pub fn veil(look: &Material, left: Left, library: &Library) -> render::Material {
+    pub fn veil(look: &Fading, left: Left, library: &Library) -> render::Material {
         render::Material::new(Self::faded(look, left, library))
     }
     /// Another `left` for one of those.
-    pub fn fade(material: &render::Material, look: &Material, left: Left, library: &Library) {
+    pub fn fade(material: &render::Material, look: &Fading, left: Left, library: &Library) {
         let _ = material.set(Self::faded(look, left, library));
     }
-    fn faded(look: &Material, left: Left, library: &Library) -> Veil {
-        let [r, g, b] = light(look);
-        let (tint, surface) = (Color { a: b, ..look.color }, Vec4::new(look.metallic, look.roughness, r, g));
+    fn faded(look: &Fading, left: Left, library: &Library) -> Veil {
         let sway = Vec4::new(left.part, if left.sieve { 1. } else { 0. }, 0., 0.);
-        Veil(Numbers { alone: true, tint, surface, sway, ..Self::of(look, None).params(library) })
+        Veil(Numbers { alone: true, tint: look.tint, surface: look.surface, sway, ..look.rich.params(library) })
     }
 
     /// Whether the pictures lie on the UV of the mesh.
@@ -299,14 +352,14 @@ impl Rich {
         let picture = |file: &Option<String>| file.as_ref().map_or(Texture::White, |file| library.texture(file));
         // The bits of the shader.
         let there = [normal, orm, light, height, over, over_normal];
-        let bits = there.iter().enumerate().map(|(i, file)| u32::from(file.is_some()) << i).sum();
+        let bits: u32 = there.iter().enumerate().map(|(i, file)| u32::from(file.is_some()) << i).sum();
         let n = self.numbers.map(f32::from_bits);
         let four = |at: usize| Vec4::new(n[at], n[at + 1], n[at + 2], n[at + 3]);
         Numbers {
             mapping: kind.mapping as u32,
             vary: kind.vary as u32,
             over: kind.over.map_or(0, |by| by as u32 + 1),
-            pictures: bits,
+            pictures: bits | (u32::from(kind.weather) << 6),
             wets: kind.wets,
             unshaded: kind.finish == Finish::Unshaded,
             tile: n[0],
@@ -462,6 +515,48 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_rich_shader_can_weather_a_mesh_in_play() -> Result<()> {
+        use crate::{places::Places, stage::Stage};
+        use agentengine_gpu::{Gpu, Graph};
+
+        let gpu = Gpu::headless()?;
+        let quality = render::Quality { size: [64, 64], shadow_size: 64, ..Default::default() };
+        let mut renderer = render::Renderer::new(&gpu, "", quality)?;
+        let mut graph = Graph::new(&gpu, 0)?;
+        let mut view = render::View::default();
+        view.environment.ambient_energy = 1.;
+        let mut world = World::new();
+        let stone = world.spawn("stone");
+        let look = Material { normal_strength: 0.8, ..Material::default() };
+        world.with(stone, Mesh::cube(2.)).with(stone, look).with(stone, Transform::at(Vec3::new(0., 0., -2.)));
+        let (mut stage, files) = (Stage::default(), Library::new(Default::default()));
+        let sync = |stage: &mut Stage, world: &World| {
+            stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &[], &files, true)
+        };
+        let appearances = [None, Some(([stone, stone], 0.65))];
+        for thin in appearances {
+            stage.thin = thin;
+            sync(&mut stage, &world);
+            renderer.load(&gpu, &stage.scene, &view)?;
+        }
+        renderer.finish_loading();
+        let made = gpu.pipelines_made();
+        // Both ordinary and fading meshes must use the general pipelines loaded above.
+        for thin in appearances {
+            stage.thin = thin;
+            let mut draw = |weather| -> Result<_> {
+                world.get_mut::<Material>(stone).unwrap().weather = weather;
+                sync(&mut stage, &world);
+                renderer.draw(&gpu, &mut graph, &stage.scene, &view)?.0.wait(&gpu)?;
+                renderer.read_back(&gpu)
+            };
+            assert!(draw(None)? != draw(Some(Weathering::Damp))?);
+        }
+        assert_eq!(gpu.pipelines_made(), made);
+        Ok(())
+    }
+
+    #[test]
     fn a_rising_waterline_moves_the_band_without_changing_the_pipeline() {
         let stone = |line| Rich::new(&Material { waterline: Some(line), ..Material::default() }, None).unwrap();
         let mut line = agentengine_land::Waterline::default();
@@ -562,12 +657,27 @@ mod tests {
             energy: 0.8,
             ..base.clone()
         };
-        let seen = change(light);
+        let seen = change(light.clone());
+        assert!(red(seen(-1., 0.)) && blue(seen(1., 0.)), "{:?}", [seen(-1., 0.), seen(1., 0.)]);
+        // The weather's relief and the light each have their own map.
+        let seen = change(Material { weather: Some(Weathering::Damp), height: picture("mask.png"), ..light });
         assert!(red(seen(-1., 0.)) && blue(seen(1., 0.)), "{:?}", [seen(-1., 0.), seen(1., 0.)]);
         // The right half is a hole.
         let seen = change(Material { cut: 0.5, texture: picture("holes.png"), ..base.clone() });
         let (leaf, hole) = (seen(-1., 0.), seen(1., 0.));
         assert!(leaf[1] > 120 && leaf[0] < 90 && hole[0].abs_diff(hole[1]) < 30, "{leaf:?} {hole:?}");
+
+        // The weather masks must not take the alpha coordinates, even with a different mapping.
+        let cut = Material {
+            mapping: Mapping::Own,
+            weather: Some(Weathering::Wear),
+            cut: 0.5,
+            texture: picture("holes.png"),
+            ..base.clone()
+        };
+        let seen = change(cut);
+        assert_eq!(seen(1., 0.), hole);
+        assert!(seen(-1., 0.)[1] > 120);
 
         // Colored glass over a white floor.
         put(&mut one, floor, Material { texture: None, ..base }, Vec3::new(0., -1., 0.));

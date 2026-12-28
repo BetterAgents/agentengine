@@ -137,6 +137,9 @@ pub struct Scatter {
     #[reflect(min = 0, max = 1)]
     pub cover: f32,
     pub cover_color: Color,
+    /// Tint the foot of each static rock or model with the local soil. False keeps the original colours.
+    #[reflect(added)]
+    pub blend: Option<bool>,
     /// Stops bodies, and walkers go around it. Without it trees, rocks and models do and ground cover does not.
     pub solid: Option<bool>,
     /// How much it moves in the [`Wind`](crate::Wind). Without it plants do, and rocks and models do not.
@@ -157,6 +160,9 @@ pub struct Scatter {
     /// Check the support around a prop before spacing it, then apply `sink`.
     #[reflect(added)]
     pub support: Option<Footprint>,
+    /// Forked trunks and clusters of cutout leaves for trees and bushes. Overrides `sky.foliage`.
+    #[reflect(added)]
+    pub natural: Option<bool>,
 }
 
 impl Default for Scatter {
@@ -180,6 +186,7 @@ impl Default for Scatter {
             variety: 0.4,
             cover: 0.,
             cover_color: Color::rgb(0.95, 0.97, 1.),
+            blend: None,
             solid: None,
             sway: None,
             distance: 0.,
@@ -188,6 +195,7 @@ impl Default for Scatter {
             through: None,
             ages: 0.,
             support: None,
+            natural: None,
         }
     }
 }

@@ -46,7 +46,7 @@ impl Waters {
                 active = next.is_some();
             }
             if active != sheet.active || before != sheet.capture.as_ref().map(Texture::size) {
-                sheet.material.edit(|optical: &mut Optical| {
+                sheet.edit_optical(|optical: &mut Optical| {
                     optical.active = active;
                     optical.capture.clone_from(&sheet.capture);
                 })?;

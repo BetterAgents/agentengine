@@ -15,7 +15,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+mod lamps;
+mod mask;
+mod outdoors;
 mod suggest;
+pub(crate) use lamps::{Fixtures, lamps};
+pub(crate) use mask::Mask;
+pub(crate) use outdoors::outdoors;
+
+/// Whether to keep a second, still set of meshes for the baker.
+pub(crate) fn enabled(world: &World, sky: &crate::Sky) -> bool {
+    world.first::<Probes>().is_some() || sky.bounce == Some(true)
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -70,12 +82,18 @@ pub fn wanted(world: &World, places: &Places, weight: f64, faults: &mut Vec<Faul
 }
 
 /// Whether light that goes so far from this place comes into a box.
-pub fn reaches(world: &World, places: &Places, weight: f64, from: Vec3, range: f32) -> bool {
-    world.all::<Probes>().any(|(entity, own)| {
-        let past =
-            (from - places.global(world, entity, weight).origin).abs() - (own.size + Vec3::splat(own.spacing)) * 0.5;
+pub fn reaches(world: &World, places: &Places, weight: f64, from: Vec3, range: f32, still: &Still) -> bool {
+    let near = |center, size, spacing| {
+        let past = (from - center).abs() - (size + Vec3::splat(spacing)) * 0.5;
         past.maxf(0.).length() < f64::from(range)
-    })
+    };
+    if world.first::<Probes>().is_none()
+        && let Some(field) = &still.field
+        && let Ok(Some(plan)) = &field.plan
+    {
+        return plan.grids.iter().any(|grid| near(grid.center, grid.size, grid.spacing));
+    }
+    world.all::<Probes>().any(|(entity, own)| near(places.global(world, entity, weight).origin, own.size, own.spacing))
 }
 
 /// Copies of one mesh in one material.
@@ -91,6 +109,8 @@ struct Group {
 /// The nodes in [`LAYER`].
 #[derive(Default)]
 pub struct Still {
+    field: Option<Box<outdoors::Field>>,
+    bulbs: Vec<(NodeId, crate::Light)>,
     groups: Vec<Group>,
     /// Which of them has the copies of a group of the stage. Several can share one.
     known: HashMap<usize, usize>,
@@ -177,6 +197,12 @@ impl Still {
         }))
     }
     pub fn clear(&mut self, scene: &mut Scene) {
+        if let Some(field) = self.field.take() {
+            field.remove(scene);
+        }
+        for (id, _) in self.bulbs.drain(..) {
+            scene.remove(id);
+        }
         for node in self.groups.drain(..).filter_map(|group| group.node) {
             scene.remove(node);
         }
@@ -184,6 +210,8 @@ impl Still {
     }
     /// The scene is a new one.
     pub fn forget_nodes(&mut self) {
+        self.field = None;
+        self.bulbs.clear();
         self.groups.iter_mut().for_each(|group| group.node = None);
     }
 }
@@ -338,7 +366,14 @@ pub fn scenes(base: &Base) -> Vec<(String, String)> {
         let mut world = World::with_types((*base.types).clone());
         // What is wrong in a scene was told before.
         let _ = base.scenes.load(&mut world, scene);
-        let boxes = wanted(&world, &Places::default(), 1., &mut Vec::new())?;
+        let outdoor = world.first::<crate::Sky>().is_some_and(|(_, sky)| sky.bounce == Some(true));
+        let boxes = if world.first::<Probes>().is_none() && outdoor {
+            base.library.prepare(&world);
+            let stage = crate::geometry::stage(&world, &base.library).ok()?;
+            Arc::new(outdoors::place(&stage, &world, &base.library).ok()??)
+        } else {
+            wanted(&world, &Places::default(), 1., &mut Vec::new())?
+        };
         Some((scene.to_owned(), boxes.name()))
     };
     base.scenes.scenes().filter(|scene| !parts.contains(scene)).filter_map(boxes).collect()

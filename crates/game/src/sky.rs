@@ -183,13 +183,20 @@ impl Sky {
         self.shadows = profile.shadows;
         self.cull_instances = profile.cull_instances;
         self.fast_cutouts = profile.fast_cutouts;
+        self.foliage = profile.foliage;
         self.local_probes = profile.local_probes;
+        self.bounce = profile.bounce;
+        self.probe_sky = profile.probe_sky;
+        self.lamp_shadows = profile.lamp_shadows;
+        self.auto_lamps = profile.auto_lamps;
         self.probe_suns.clone_from(&profile.probe_suns);
         self.occlusion_quality = profile.occlusion_quality;
         self.smoothing = profile.smoothing;
+        self.water_contact = profile.water_contact;
         self.render_height = profile.render_height;
         self.lamps = profile.lamps;
         self.anisotropy = profile.anisotropy;
+        self.weathering = profile.weathering;
         self.air = self.air.zip(profile.air).map(|(mut air, selected)| {
             air.quality = selected.quality;
             air
@@ -287,15 +294,21 @@ impl Sky {
             ambient: mix(from.ambient, to.ambient),
             ambient_color: color(from.ambient_color, to.ambient_color),
             local_probes: near.local_probes,
+            bounce: near.bounce,
+            probe_sky: near.probe_sky,
+            auto_lamps: near.auto_lamps,
+            lamp_shadows: near.lamp_shadows,
             probe_suns: near.probe_suns.clone(),
             color: color(from.color, to.color),
             fog: maybe(from.fog, to.fog),
             shadow_distance: maybe(from.shadow_distance, to.shadow_distance),
             cull_instances: near.cull_instances,
             fast_cutouts: near.fast_cutouts,
+            foliage: near.foliage,
             shadow_error: near.shadow_error,
             shadow_quality: near.shadow_quality,
             anisotropy: near.anisotropy,
+            weathering: near.weathering,
             exposure,
             saturation: mix(first.saturation, last.saturation),
             glow: Some(shine(glow(from), glow(to))),
@@ -339,6 +352,7 @@ impl Sky {
                 }
             },
             smoothing: near.smoothing,
+            water_contact: near.water_contact,
             render_height: near.render_height,
             lamps: near.lamps,
         }
@@ -409,7 +423,7 @@ pub fn add_air(environment: &mut Environment, world: &World, places: &Places, we
 }
 
 /// The direction from the scene to the sun.
-fn towards([up, around]: [f32; 2]) -> Vec3 {
+pub(crate) fn towards([up, around]: [f32; 2]) -> Vec3 {
     let (up, around) = (f64::from(up).to_radians(), f64::from(around).to_radians());
     Vec3::new((up.cos() * around.sin()) as f32, up.sin() as f32, (-up.cos() * around.cos()) as f32)
 }
@@ -437,7 +451,7 @@ pub struct Weather {
     /// That of a part of a picture.
     cut: Material,
     /// What they were last set to.
-    known: Option<Sky>,
+    pub(crate) known: Option<Sky>,
     /// The version of the files and the tick of the grain that `grade` has.
     film: (u32, Option<u64>),
     /// Made when a scene has one.
@@ -614,6 +628,7 @@ impl Weather {
                 ambient: sky.ambient_color.unwrap_or(own.ambient),
                 ambient_energy: own.ambient_energy * sky.ambient,
                 local_probes: sky.local_probes,
+                probe_sky: sky.probe_sky.unwrap_or(0.),
                 probe_suns: sky.probe_suns.iter().copied().map(towards).collect(),
                 sky: match sky.mood {
                     Mood::Space if sky.color.is_none() => Some(self.stars.clone()),

@@ -6,7 +6,7 @@ use agentengine_audio::{Frame, Offline};
 use agentengine_core::Transform3D;
 use agentengine_physics::{Collider, Physics};
 use agentengine_reflect::Reflect;
-use agentengine_world::Transform;
+use agentengine_world::{Transform, World};
 use std::path::Path;
 
 const PICTURE: usize = RATE as usize / 60;

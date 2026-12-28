@@ -134,6 +134,15 @@ const PROBES: &str = "\
 Light that goes from wall to wall: rooms without a lamp are dark, a red wall colors the white one beside it, and what
 lies in the shade of a yard takes its light from the walls around. It is worked out once, when the scene is first drawn.
 
+    [entities.day]
+    sky = { bounce = true, auto_lamps = true, lamp_shadows = 2 }
+
+Outdoors, `bounce` places probes on its own. `auto_lamps` adjusts lamps near a glowing surface for the exposure.
+`lamp_shadows` gives shadows to nearby lamps. Set `light.automatic = false` to keep one lamp as written, or
+`light.shadow_near = 0.15` to leave the first 15 cm around the bulb out of its shadow.
+
+A box of your own takes precedence over automatic placement.
+
     [entities.light]                                    # The middle of a box that ends in the outer walls.
     at = [0, 1.5, 0]
     probes = { size = [12, 3.4, 8], spacing = 1 }       # A point in every room at least, better three.
@@ -148,7 +157,8 @@ What stands still throws light and stops it: meshes, terrain, lamps, the sun and
 - A wall that comes, goes or gets another color: all is worked out again, in half a second for 500 points. The same
   for a door that the code turns, in every tick, and then a warning names it. Give it `movable = {}`: the light goes
   through it as if it were open. Or change it in one step, `open` or `closed`: both are kept.
-- Glass, water, plants of `scatter`, grass, figures and moving bodies stop none of it.
+- Outdoor bounce takes account of trunks and leaf cover. Glass, water, grass, figures and moving bodies let light
+  through.
 - What is rough also takes its sheen from there, and not from the sky above the roof. What is polished mirrors the sky.
 - The mesh of an entity with a `light` of its own is left out. Its lamp stands for it.
 
@@ -192,7 +202,10 @@ A surface with a name: `assets/materials/oak.toml` is what `material = \"oak\"` 
     material = { like = \"oak\", color = \"#ffd9b0\" }      # With other values. In a file `like` works too.
     material = { like = \"oak\", reset = [\"tile\"] }       # Restore one metre per tile, even if oak tiles differently.
     material = { like = \"oak\", over = \"moss\" }          # `over` lies on what faces up, or see `by`.
+    material = { like = \"oak\", weather = \"wear\" }       # Also `moss`, `dust` or `damp` on a static mesh.
     terrain_look = { ground = \"meadow\", path = \"dirt\" } # Color, pictures, tile and roughness of a terrain.
+
+`sky.weathering = true` lets the scene choose which surfaces to weather. Set `weather = \"off\"` to keep one clean.
 
 In code it is `Material::like(\"oak\")`. `sheet material:oak` shows one on a ball, a box, a floor and a wall. Finished ones
 are in the group `material` of `agentengine kits`. `describe surfaces` tells of layers, puddles, wind and water.
@@ -224,6 +237,8 @@ A landscape from a few numbers. Every key has a default, `describe terrain` and 
 `kind` is one of flat, hills, mountains, islands, canyon, plateaus, dunes, or `picture = \"heights/map.png\"` has the
 heights. `stamps` change the land in their order: raise, dig, flatten, path, paint. A `stamp` on an entity does the
 same where that entity is. Terrain is solid, walkers go around what is too steep, and so are trees and rocks.
+`scatter = { plant = \"tree\", natural = true }` grows a crown with individual sprays of leaves. This works for
+`\"bush\"` too. Set `sky.foliage = true` for both throughout the scene or `natural = false` for simpler shapes.
 `scatter` also works on a `mesh.plane` or a `mesh.box`. `wind` moves all plants. `step.ground` tells the code how high
 the land is.
 ";

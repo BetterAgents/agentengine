@@ -190,3 +190,18 @@ fn the_broad_gust_crosses_a_field_in_the_wind_direction() {
     assert!((wind.gust(at, 1.) - here).abs() > 0.001);
     assert_eq!(Wind { gusts: 0., ..wind }.gust(at, 10.), 0.65);
 }
+
+#[test]
+fn natural_changes_no_placement_or_collision() {
+    let mut wood = Scatter { density: 16., seed: 37, ..Scatter::default() };
+    let floor = Floor::Level(Vec2::splat(20.));
+    let rules = Rules { floor, limits: &Limits::default(), seed: wood.seed, zone: None, clearings: &[] };
+    let before = places(&wood, &rules);
+    assert!(wood.to_save().get("natural").is_none());
+    assert!(!before.is_empty());
+    for natural in [Some(false), Some(true)] {
+        wood.natural = natural;
+        assert!(wood.is_solid());
+        assert_eq!(places(&wood, &rules), before);
+    }
+}
