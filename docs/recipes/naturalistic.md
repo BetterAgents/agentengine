@@ -56,7 +56,7 @@ agentengine run --scene pond "step 20; hold w; step 20; release w; expect world/
 In the running game, `agentengine call appearance` shows the sky the picture uses, the view and
 lines that undo the style's choices. Add `measure=true` to draw one view and read the focus in metres
 and the exposure multiplier. `agentengine state world/day/sky` shows what you wrote.
-`agentengine describe appearance` lists the overrides. Keep dotted keys together. If your sky is
+`agentengine describe surfaces` lists the overrides. Keep dotted keys together. If your sky is
 inline, put the fields inside the braces, as in `sky = { mood = "dusk", style = "naturalistic" }`.
 
 - The style fills in daylight, bounce, lamp energy and up to two nearby lamp shadows.
@@ -78,8 +78,12 @@ water. Without ambient occlusion, contact shading can take an extra pass. The no
 `sky.occlusion = 0.75`. Try the suggested line on the named entity and check the picture again.
 
 For a larger example, open the [brook and stone shelter](../../kits/material/natural/demo/brook.toml).
-From the engine's `kits` directory run
-`agentengine run --scene material/natural-brook "step 60; shot"`.
+From the engine's `kits` directory, run the demo with this command.
+
+```text
+agentengine run --scene material/natural-brook "step 60; shot"
+```
+
 The two stream surfaces meet at different heights. Try lowering the upper one and check
 `agentengine call contacts` for the new fall and landing point. The boulder model belongs
 to the demo. In a game, use your own rock with the materials from `agentengine add material/natural`.

@@ -703,7 +703,7 @@ pub enum SkyField {
 #[reflect(default)]
 pub struct Sky {
     /// For an outdoor scene try `sky.style = "naturalistic"`. Inspect the choices with
-    /// `call appearance`. `describe appearance` lists overrides and the critic's checks.
+    /// `call appearance`. `describe surfaces` lists overrides and the critic's checks.
     #[reflect(added)]
     pub style: Option<Style>,
     /// Leave these settings at their ordinary values even when using a style.

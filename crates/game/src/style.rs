@@ -23,36 +23,6 @@ pub(crate) fn inside<G: crate::Game>(
     })
 }
 
-/// The short page behind `describe appearance`.
-pub(crate) const GUIDE: &str = r#"Give one entity in an outdoor 3D scene a sky. The first sky counts.
-
-    [entities.sun]
-    sky.style = "naturalistic"
-
-Keep your sun, panorama or outdoor mood. The default studio becomes day unless you include
-`"mood"` in `sky.reset`. The style adds bounce,
-two nearby lamp shadows, automatic lamp energy, surface weathering, wet edges and falls, detailed tree
-crowns and a distant skyline. Light mist, ambient occlusion, smooth leaf edges and an AgX grade go with
-a lens that meters this view, follows its focus and opens for part of a tick.
-
-`call appearance` shows the sky settings and how to restore defaults. `state` still shows what you wrote.
-When `Game::draw` changes the sky, `scene` holds the original settings and edits. A camera works alone too.
-`call appearance measure=true` also draws this view and reads its focus distance and exposure gain.
-`call probes` explains grids and lamps. `call contacts` shows the water edges. `critic "step 60"` names
-weak lamps, meshes without a wet line and skies using the extra contact pass. These are optional edits.
-
-A setting on a single object wins over the sky. For example, put `light.automatic = false` on a lamp,
-`water.contact = false` on a pool, `material.weather = "off"` on stone, `scatter.natural = false` on trees
-or `camera.focus = 4` on the camera. Inside an inline table such as `sky = { mood = "day" }`, add the
-field inside the braces. To change the whole scene, set fields beside `sky.style`, for example
-
-    sky.auto_exposure = false    # lock before comparing routes
-    sky.motion_blur = 0
-    sky.reset = ["air", "bloom"] # ordinary values even with a style
-
-`describe sky` lists the switches. `agentengine recipes naturalistic` has a scene and walks to try.
-"#;
-
 impl Sky {
     /// The fallback for scene features with their own on/off switch.
     pub fn naturalistic(&self) -> bool {
