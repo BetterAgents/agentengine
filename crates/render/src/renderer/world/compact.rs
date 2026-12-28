@@ -242,7 +242,7 @@ impl Motion {
     pub(super) fn new(
         gpu: &Gpu,
         cache: &mut Option<Pipelines>,
-        local: &[Instance],
+        (local, resident, pipeline): (&[Instance], &cells::copies::Runs<'_>, Option<&ComputePipeline>),
         instances: &Buffer,
         table: &Buffer,
         layouts: &Layouts,
@@ -300,16 +300,11 @@ impl Motion {
             *cache = Some(pipelines);
         }
 
-        if local.is_empty() {
+        if local.is_empty() && resident.count == 0 {
             return Ok(None);
         }
         let Pipeline::Compute(p) = cache.as_ref().expect("loaded").get("move_nodes")? else { unreachable!() };
-        let source = initialized(
-            gpu,
-            "local instances",
-            bytemuck::cast_slice(local),
-            BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        )?;
+        let source = resident.source(gpu, pipeline, local)?;
         let entries = [&source, instances, table]
             .into_iter()
             .enumerate()
@@ -320,7 +315,7 @@ impl Motion {
             layout: &layouts.compact[3],
             entries: &entries,
         });
-        Ok(Some(Self { source, pipeline: p.clone(), group, n: (local.len() as u32).div_ceil(64) }))
+        Ok(Some(Self { source, pipeline: p.clone(), group, n: ((local.len() + resident.count) as u32).div_ceil(64) }))
     }
     pub(super) fn record(&self, graph: &mut Graph) {
         // A graph can be abandoned before submission. Every recording must

@@ -26,7 +26,7 @@ pub use write::Written;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::closest;
 use agentengine_sim::StateHash;
-use agentengine_world::{Later, Transform, Transform2, Types};
+use agentengine_world::{AnyComponent, Later, Transform, Transform2, Types};
 use build::{Builder, PREFAB_WORDS, Template, WORDS};
 use file::{File, Kind, VALUES, short};
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,6 +181,19 @@ impl Scenes {
     /// The text of a file, by a path such as `scenes/level.toml`.
     pub fn text(&self, path: &str) -> Option<&str> {
         self.files.get(path).map(|file| file.text.as_str())
+    }
+
+    /// Visit the components of a scene or prefab after includes, parts and overrides, without
+    /// making a world. Entity references still stand for names, including links to other cells.
+    /// Give the full path below the assets folder, such as `scenes/hill.toml` or `prefabs/tree.toml`.
+    pub fn visit_components(&self, types: &Types, path: &str, visit: impl FnMut(&AnyComponent)) -> Result<()> {
+        if !matches!(Kind::of(path), Some(Kind::Scene | Kind::Prefab)) {
+            return Err(Fault::new(format!("`{path}` is no scene or prefab"))
+                .fix("give a path such as scenes/hill.toml or prefabs/tree.toml"));
+        }
+        let template = self.template(types, path)?;
+        template.pieces.iter().flat_map(|piece| &piece.components).for_each(visit);
+        Ok(())
     }
 
     /// A number for what all files say. A recording can keep it, because it can only be played
@@ -445,4 +458,32 @@ pub(crate) fn one(mut faults: Vec<Fault>) -> Fault {
         more => cause += &format!("\nand {more} more: see `check`"),
     }
     Fault::new(cause).at(&first.file, first.line)
+}
+
+#[test]
+fn visit_components_sees_the_finished_parts_without_their_outside_parent() -> Result<()> {
+    let scenes = Scenes::from_texts([
+        ("prefabs/pair.toml", "[parts.a]\nat = [1, 0, 0]\n[parts.b]\nat = [2, 0, 0]"),
+        ("scenes/base.toml", "[entities.p]\nprefab = 'pair'"),
+        (
+            "scenes/one.toml",
+            "include = ['base']\nneeds = ['other']\n[entities.p]\nparent = 'other'\nremove = ['parts.a']\nparts.b.at = [3, 0, 0]",
+        ),
+    ]);
+    let mut known = Types::new();
+    types(&mut known);
+    let positions = |file| {
+        let mut xs = vec![];
+        scenes.visit_components(&known, file, |component| {
+            if let Some(at) = component.get::<Transform>() {
+                xs.push(at.position.x);
+            }
+        })?;
+        Ok::<_, Fault>(xs)
+    };
+    assert_eq!(positions("prefabs/pair.toml")?, [1., 2.]);
+    assert_eq!(positions("scenes/one.toml")?, [3.]);
+    assert!(positions("maps/one.toml").is_err());
+    assert!(positions("scenes/none.toml").unwrap_err().fix.contains("one"));
+    Ok(())
 }

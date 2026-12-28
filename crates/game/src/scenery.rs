@@ -22,6 +22,7 @@ use things::Wood;
 /// The state of a world for one picture.
 pub struct Now<'a> {
     pub world: &'a World,
+    pub map: Option<&'a agentengine_scene::Map>,
     pub sky: &'a crate::Sky,
     /// The sheets and spray resolved for this picture, while placing scenery.
     pub water: Option<&'a crate::water::Waters>,
@@ -33,7 +34,16 @@ pub struct Now<'a> {
     pub selective: bool,
     pub channels: bool,
 }
+pub(crate) fn cell(cell: &agentengine_scene::Cell) -> agentengine_render::DrawCell {
+    agentengine_render::DrawCell {
+        name: cell.to_string().into(),
+        door: matches!(cell, agentengine_scene::Cell::Place(_)),
+    }
+}
 impl Now<'_> {
+    fn cell(&self, entity: Entity) -> Option<agentengine_render::DrawCell> {
+        self.map?.owner(entity).map(cell)
+    }
     pub(crate) fn place(&self, entity: Entity) -> Transform3D {
         self.places.global(self.world, entity, self.weight)
     }
@@ -168,7 +178,15 @@ impl Scenery {
             self.land(now, scene, items, faults, exact);
         }
         self.decals.sync(now, self.tick, scene, others);
-        if exact && !self.in_order(scene) {
+        if exact && now.map.is_some() {
+            // A tile coming into range can precede existing grass and trees. Preserve
+            // their handles so that the next exact view reuses their resident data.
+            let mut roots = Vec::new();
+            self.every_node(|id| roots.push(id));
+            if let Err(fault) = scene.order(&roots) {
+                faults.push(fault);
+            }
+        } else if exact && !self.in_order(scene) {
             self.decals.nodes(&mut |node| _ = scene.remove(node));
             self.decals.forget_nodes();
             self.decals.sync(now, self.tick, scene, others);
@@ -187,7 +205,7 @@ impl Scenery {
         let grounds = now.library.land().grounds(now.world, now.library);
         let start = items.len();
         self.all(now, &grounds, scene, items, faults);
-        if exact && !self.in_order(scene) {
+        if exact && now.map.is_none() && !self.in_order(scene) {
             self.every_node(|node| _ = scene.remove(node));
             self.forget_nodes();
             // Terrain, grass and trees keep their indices into the complete list for later queries.
@@ -228,7 +246,9 @@ impl Scenery {
             land.sync(now, &ground.field, scene, items);
             let reflected = now.reflects(ground.entity);
             let mask = now.lamp_mask(ground.entity);
+            let cell = now.cell(ground.entity);
             for &id in &land.nodes {
+                scene.set_cell(id, cell.clone());
                 scene.set_reflected(id, reflected);
                 scene.set_lamp_mask(id, mask);
             }
@@ -260,6 +280,7 @@ impl Scenery {
             };
             wood.sync(now, scene, items, faults);
             if let Some(id) = *wood.node() {
+                scene.set_cell(id, now.cell(entity));
                 scene.set_reflected(id, now.reflects(entity));
                 scene.set_lamp_mask(id, now.lamp_mask(entity));
             }
@@ -298,7 +319,9 @@ impl Scenery {
             meadow.sync(place, scene);
             let reflected = now.reflects(entity);
             let mask = now.lamp_mask(entity);
+            let cell = now.cell(entity);
             meadow.nodes(&mut |node| {
+                scene.set_cell(node, cell.clone());
                 scene.set_reflected(node, reflected);
                 scene.set_lamp_mask(node, mask);
             });

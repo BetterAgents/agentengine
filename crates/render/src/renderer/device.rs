@@ -1,6 +1,9 @@
 //! Device resources are shared. Each view recorded before submission needs
 //! independent frame buffers, even when two cameras use the same target size.
-use super::world::{Part, Stream};
+use super::world::{
+    Part, Stream,
+    cells::{Cells, StreamBudget, StreamReport},
+};
 use super::{Batch, Gpu, Graph, Layouts, OUTPUT, Quality, ScenePass, Stats, Submitted, materials};
 use crate::{LampQuality, LampReport, Scene, Target, Texture, View};
 use agentengine_core::{Fault, Result};
@@ -83,7 +86,12 @@ impl Slot {
             && self.stamp.0 == stamp.0
             && same(b.sky, view.environment.behind())
             && same(b.post, view.environment.post());
-        if !compatible {
+        if !compatible || b.cells.is_some() != stream.cells.is_some() {
+            return false;
+        }
+        if let (Some(old), Some(next)) = (&b.cells, &stream.cells)
+            && (old.waiting != next.waiting || old.stamp.1 != next.stamp.1)
+        {
             return false;
         }
         for (index, (m, saved)) in b.materials.iter().zip(&mut self.material_revisions).enumerate() {
@@ -108,6 +116,9 @@ impl Slot {
             self.pass.batch.instances.iter_mut().for_each(|o| o.changed.clear());
             self.stamp = stamp;
         }
+        if stream.cells.is_some() {
+            self.pass.batch.cells.clone_from(&stream.cells);
+        }
         true
     }
 }
@@ -127,6 +138,7 @@ pub struct Preload<'a> {
 }
 pub struct Renderer {
     world: Option<WorldPipelines>,
+    cells: Option<Box<Cells>>,
     first: Option<materials::Recipes>,
     resources: Resources,
     quality: Quality,
@@ -168,6 +180,7 @@ impl Renderer {
         gpu.check()?;
         Ok(Self {
             world: None,
+            cells: None,
             first: None,
             resources,
             quality,
@@ -297,6 +310,65 @@ impl Renderer {
         }
         self.set_quality(quality);
     }
+    /// A scene with independent cell resources needs one extra compute entry for
+    /// arranging its ready copies in different views. Declare it while loading.
+    pub fn load_cells(&mut self, gpu: &Gpu, budget: StreamBudget) -> Result<()> {
+        if let Some(cells) = &self.cells {
+            if cells.limits != budget {
+                return Err(Fault::new("The renderer already has a streaming budget")
+                    .fix("Set the budget once before the first cell is loaded"));
+            }
+            return Ok(());
+        }
+        let cells = Cells::new(budget)?;
+        if self.resources.programs.sealed {
+            return Err(Fault::new("Cell loading was not prepared").fix("Call load_cells before finish_loading"));
+        }
+        self.resources.pages.place_copies = Some(super::world::cells::copies::prepare(gpu)?);
+        self.cells = Some(Box::new(cells));
+        Ok(())
+    }
+    /// Make one decision for all cameras in a picture. An exact request waits
+    /// for completion. A live one keeps the last complete draw until the new
+    /// resources can replace it, or reports false if it is still loading.
+    pub fn stream_cells(&mut self, gpu: &Gpu, scene: &Scene, views: &[&View], exact: bool) -> Result<bool> {
+        let Some(cells) = &mut self.cells else {
+            return Err(Fault::new("The scene has no upload queue").fix("Call load_cells during loading"));
+        };
+        let pins = self
+            .slots
+            .iter()
+            .filter(|s| s.busy() || !exact && views.iter().any(|v| s.shows(scene, v)))
+            .filter_map(|s| s.pass.batch.cells.as_ref())
+            .flat_map(|f| f.keys.iter().copied());
+        let resources = &mut self.resources;
+        cells.picture(gpu, (&mut resources.pages, &mut resources.textures), scene, views, exact, pins)?;
+        // Idle captures must not hold on to evicted buffers through an old binding.
+        // A slot about to be updated can still donate its targets and unaffected lists.
+        let before = self.slots.len();
+        self.slots.retain(|s| {
+            s.busy()
+                || views.iter().any(|view| s.shows(scene, view))
+                || s.pass.batch.cells.as_ref().is_none_or(|frame| cells.retained(frame))
+        });
+        if before != self.slots.len() {
+            self.last = None;
+            resources.textures.collect();
+        }
+        Ok(cells.frame.pending == 0)
+    }
+    /// Complete allocations and bytes in flight, charged once even for shared images.
+    pub fn streamed(&self) -> Option<&StreamReport> {
+        self.cells.as_ref().map(|cells| &cells.report)
+    }
+    /// After loading a map view, include one and four samples, smoothing and,
+    /// when requested, the single-sample target of a planar reflection.
+    pub fn load_cell_targets(&mut self, gpu: &Gpu, view: &View, mirrors: bool) -> Result<()> {
+        let key = materials::target(&self.quality, &view.environment);
+        let samples = self.supported(4);
+        let r = &mut self.resources;
+        r.programs.cell_targets(gpu, &r.shaders, &r.layouts, (key, &view.environment), samples, mirrors)
+    }
     /// Cumulative part slots uploaded, including edits.
     pub fn assembly_uploads(&self) -> u64 {
         self.uploads
@@ -384,12 +456,33 @@ impl Renderer {
             })
         };
         let slot = find(quality.exact, None);
+        let cells = self.cells.as_ref().filter(|c| c.frame.stamp.0 == scene.stamp().0);
+        if let Some(cells) = cells {
+            if cells.frame.stamp != scene.stamp() {
+                return Err(Fault::new("The scene changed after its uploads were selected")
+                    .fix("Call stream_cells after preparing the scene and before recording its views"));
+            }
+            if view.layers & !cells.frame.layers != 0 {
+                return Err(Fault::new("The camera sees layers outside this picture's upload request")
+                    .fix("Include every camera in the same call to stream_cells"));
+            }
+            if cells.frame.pending != 0 {
+                let Some(i) = slot.filter(|&i| !self.slots[i].reload && self.slots[i].pass.quality == quality) else {
+                    return Err(Fault::new("The new camera has no complete cell list")
+                        .fix("Wait for an exact stream_cells request when opening a view"));
+                };
+                if self.slots[i].pass.batch.lists.as_ref().is_none_or(|lists| lists.replaces(&cells.frame)) {
+                    return Ok(i);
+                }
+            }
+        }
         let live = (window && quality.exact).then(|| find(false, slot.map(|i| self.slots[i].family))).flatten();
         if let Some(i) = slot
             && !self.slots[i].reload
             && scene.standby.is_none()
             && self.slots[i].pending == 0
             && self.slots[i].stamp.1 == scene.stamp().1
+            && cells.is_none()
             && self.slots[i].matches(
                 gpu,
                 scene,
@@ -401,7 +494,9 @@ impl Renderer {
         {
             return Ok(i);
         }
-        let mut stream = if self.resources.programs.sealed {
+        let mut stream = if let Some(cells) = cells {
+            Stream { sealed: true, cells: Some(cells.frame.clone()), ..Default::default() }
+        } else if self.resources.programs.sealed {
             // A mesh that is not ready keeps the last one that was drawn, in either view.
             let mut last: Vec<_> = self.slots.iter().filter(|s| s.shows(scene, view)).collect();
             last.sort_by_key(|s| std::cmp::Reverse(s.drawn));
@@ -428,9 +523,20 @@ impl Renderer {
             })
             .or_else(|| live.map(|i| self.slots[i].pass.batch.assemblies.clone()))
             .unwrap_or_default();
-        assemblies.sync(gpu, scene, view.layers, &mut self.uploads)?;
+        if let Some(cells) = cells {
+            assemblies.sync_filtered(gpu, scene, view.layers, &mut self.uploads, |id| scene.cell(id).is_some())?;
+            cells.adopt(scene, &mut assemblies)?;
+        } else {
+            assemblies.sync(gpu, scene, view.layers, &mut self.uploads)?;
+        }
         let previous = slot.map(|i| &self.slots[i].pass.batch);
         let batch = Batch::new(scene, view, &stream, assemblies, previous);
+        if let Some(lists) = &batch.lists
+            && let Some(cells) = &mut self.cells
+        {
+            cells.report.lists += lists.changed.len();
+            cells.report.reused += lists.reused.len();
+        }
         let material_revisions: Vec<_> = batch.materials.iter().map(|m| m.revision()).collect();
         if let Some(i) = slot.filter(|&i| {
             !self.slots[i].reload
@@ -526,7 +632,10 @@ impl Renderer {
     /// empties a shadow map and the one for figures.
     pub fn pipeline_count(&self) -> usize {
         let pages = &self.resources.pages;
-        self.resources.programs.count() + 5 * usize::from(pages.compute.is_some()) + pages.skins.pipelines()
+        self.resources.programs.count()
+            + 5 * usize::from(pages.compute.is_some())
+            + pages.skins.pipelines()
+            + usize::from(pages.place_copies.is_some())
     }
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;

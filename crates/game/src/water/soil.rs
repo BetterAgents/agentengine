@@ -208,6 +208,7 @@ fn a_bare_height_field_gets_its_own_bank_and_stains_only_static_props() {
         let mut sheets = super::Waters::default();
         let water = sheets.resolve(world, &places, 1., &library, false).map(|_| &sheets);
         let now = Now {
+            map: None,
             water,
             sky: &crate::Sky::default(),
             world,

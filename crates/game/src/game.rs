@@ -220,6 +220,8 @@ pub struct Settings {
     /// Draw overlapping soft effects such as smoke at half width and height. This can save time but changes some
     /// pixels. Off by default. The 3D template turns it on.
     pub quick_effects: bool,
+    /// Map uploads across all views of a picture and the memory reserved for their data.
+    pub streaming: agentengine_render::StreamBudget,
     /// Stand still while the player looks at another window.
     pub pauses: bool,
     /// Colors and sizes of the interface: `Some(&THEME)` with
@@ -254,6 +256,7 @@ impl Settings {
             overlays: Vec::new(),
             fine: true,
             quick_effects: false,
+            streaming: Default::default(),
             pauses: false,
             theme: None,
             cursors: None,

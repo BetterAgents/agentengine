@@ -1,7 +1,9 @@
 //! Geometry and objects of a dump on the GPU, and which of them each pass draws.
 pub(super) mod assembly;
+pub(super) mod cells;
 pub mod compact;
 mod lamps;
+pub(super) mod residency;
 mod stream;
 use super::{
     batch::Batch,
@@ -149,6 +151,7 @@ pub(super) struct Pages {
     /// How many draw lists have asked for meshes.
     lists: u64,
     pub compute: Option<agentengine_gpu::Pipelines>,
+    pub place_copies: Option<ComputePipeline>,
     pub skins: super::skin::Skins,
 }
 impl Pages {
@@ -202,6 +205,7 @@ pub struct Item {
     /// last surface first, and the next pass of a material before the material itself.
     order: (usize, Reverse<usize>, Reverse<usize>),
 }
+#[derive(Clone)]
 struct Node {
     id: crate::NodeId,
     in_range: bool,
@@ -453,24 +457,31 @@ fn lamp(&super::batch::Lamp { pose, layers: mask, light: l, .. }: &super::batch:
     }
 }
 
+impl Loaded {
+    /// Keep the index ranges identical for a mapped buffer and a sequence of smaller copies.
+    fn ranges(&mut self) -> (Triangles, Vec<Lod>, Vec<u32>) {
+        let count: usize = self.indices.iter().map(|(_, list)| list.len()).sum();
+        let mut indices = Vec::<u32>::with_capacity(count * 2);
+        let mut add = |list: Vec<u32>| {
+            let start = indices.len() as u32;
+            indices.extend(list);
+            start..indices.len() as u32
+        };
+        let lists = self.indices.drain(..).zip(self.shapes.drain(..));
+        let mut ranges = lists.map(|((edge_length, look), shape)| Lod {
+            edge_length,
+            triangles: Triangles { look: add(look), shape: add(shape) },
+        });
+        let full = ranges.next().map_or_else(Default::default, |l| l.triangles);
+        (full, ranges.collect(), indices)
+    }
+}
+
 fn upload_part(device: &Device, part: Loaded) -> Result<Arc<Part>> {
     upload_for(device, part, BufferUsages::VERTEX | BufferUsages::INDEX).map(Arc::new)
 }
-pub(super) fn upload_for(device: &Device, part: Loaded, usage: BufferUsages) -> Result<Part> {
-    let count: usize = part.indices.iter().map(|(_, list)| list.len()).sum();
-    let mut indices = Vec::<u32>::with_capacity(count * 2);
-    let mut add = |list: Vec<u32>| {
-        let start = indices.len() as u32;
-        indices.extend(list);
-        start..indices.len() as u32
-    };
-    let lists = part.indices.into_iter().zip(part.shapes);
-    let mut ranges = lists.map(|((edge_length, look), shape)| Lod {
-        edge_length,
-        triangles: Triangles { look: add(look), shape: add(shape) },
-    });
-    let full = ranges.next().map_or_else(Default::default, |l| l.triangles);
-    let lods = ranges.collect();
+pub(super) fn upload_for(device: &Device, mut part: Loaded, usage: BufferUsages) -> Result<Part> {
+    let (full, lods, indices) = part.ranges();
     // All three slices have the same lifetime and four-byte alignment.
     // Write directly to the final mapping, including on a mesh worker.
     let positions = bytemuck::cast_slice(&part.positions);
@@ -573,7 +584,24 @@ impl World {
                     * s.materials.iter().filter(|m| s.pass == 0 || m.is_some()).count()
             })
             .sum::<usize>();
-        let mut local = Vec::with_capacity(output);
+        // Streamed copies already have their local data on the card. Keep their
+        // slots after mutable copies so the latter can still patch rows by index.
+        let mut resident = cells::copies::Runs::default();
+        let local_count = if let Some(frame) = &scene.cells {
+            output
+                - scene
+                    .instances
+                    .iter()
+                    .filter(|o| frame.rows.contains_key(&o.id))
+                    .map(|o| {
+                        o.multimesh.as_ref().map_or(0, |m| m.len())
+                            * o.materials.iter().filter(|m| o.pass == 0 || m.is_some()).count()
+                    })
+                    .sum::<usize>()
+        } else {
+            output
+        };
+        let mut local = Vec::with_capacity(local_count);
         let tracks = scene.atlas();
         let views = 3 + usize::from(scene.spot().is_some() || tracks);
         let mut mesh = 0;
@@ -595,10 +623,12 @@ impl World {
             };
             let single =
                 [Instance { model: Pose::default().rows(), color: WHITE, custom: [0; 2], ..Default::default() }];
-            let moved = !source.assembly && (source.multimesh.is_none() || moving.contains(&source.id));
+            let streamed = scene.cells.as_ref().and_then(|f| f.rows.get(&source.id));
+            let moved =
+                !source.assembly && (streamed.is_some() || source.multimesh.is_none() || moving.contains(&source.id));
             let mut fresh = None;
             let copies: &[Instance] = match &source.multimesh {
-                _ if source.assembly => &[],
+                _ if source.assembly || streamed.is_some() => &[],
                 None => &single,
                 Some(m) => {
                     let pose = if moved { Pose::default() } else { pose };
@@ -617,7 +647,15 @@ impl World {
                 }
                 let draw = draws.len() as u32;
                 let bound = material.and_then(|m| materials.bound[m].as_ref());
-                let first_instance = if source.assembly { output } else { local.len() } as u32;
+                let first_instance = if let Some((_, slot)) = streamed {
+                    let first = local_count + resident.count;
+                    resident.push(draw, &slot.buffer);
+                    first
+                } else if source.assembly {
+                    output
+                } else {
+                    local.len()
+                } as u32;
                 local.extend(copies.iter().enumerate().map(|(i, item)| Instance {
                     draw,
                     pad: [first_instance + i as u32, 0, 0],
@@ -644,7 +682,9 @@ impl World {
                     part: surface(source, s),
                     first_instance,
                     baked: !moved && source.multimesh.is_some() && pose != Pose::default(),
-                    instances: source.slots.as_ref().map_or(copies.len(), |s| s.len()) as u32,
+                    instances: streamed
+                        .map_or_else(|| source.slots.as_ref().map_or(copies.len(), |s| s.len()), |(rows, _)| rows.len())
+                        as u32,
                     look: bound.map(|b| (b.kind, b.group, b.row)),
                     priority: source.priority.saturating_add(material.map_or(0, |m| scene.materials[m].priority)),
                     order: (mesh, Reverse(s), Reverse(source.pass)),
@@ -652,6 +692,20 @@ impl World {
                 draws.push(Draw { model: pose.rows(), first_instance, ..Default::default() });
             }
 
+            // For a retained cell the camera-relative bounds, scale and visibility
+            // history are already known. Lighting that tracks individual casters
+            // must still consider material edits and changes to the lamp atlas.
+            if !tracks
+                && let Some(old) = previous.filter(|w| !w.tracks)
+                && let Some(index) = scene.lists.as_ref().and_then(|l| l.reused.get(&nodes.len()))
+                && let Some(node) = old.nodes.get(*index)
+                && node.id == source.id
+                && node.pose == pose
+                && node.moved == moved
+            {
+                nodes.push(Node { items: first_item..items.len(), ..node.clone() });
+                continue;
+            }
             let looks = || items[first_item..].iter().map(|i: &Item| i.look.map(|l| &materials.kinds[l.0]));
             nodes.push(Node {
                 solid: source.pass == 0
@@ -710,7 +764,14 @@ impl World {
             });
         let instances = out;
         let table = buffer("draws", bytemuck::cast_slice(&draws), BufferUsages::STORAGE | BufferUsages::COPY_DST)?;
-        let motion = compact::Motion::new(gpu, &mut pages.compute, &local, &instances, &table, layouts)?;
+        let motion = compact::Motion::new(
+            gpu,
+            &mut pages.compute,
+            (&local, &resident, pages.place_copies.as_ref()),
+            &instances,
+            &table,
+            layouts,
+        )?;
         let clear = pages.compute.as_ref().expect("loaded").get("clear lamp")?;
         let agentengine_gpu::Pipeline::Render(clear) = clear else { unreachable!() };
         Ok(Self {

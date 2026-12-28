@@ -12,6 +12,8 @@ mod halves;
 pub use guest::{Area, Guest, GuestLayouts, Offer, Offers, Sight};
 pub use smoke::LightView;
 pub use world::Warmup;
+pub use world::cells::{StreamBudget, StreamReport};
+pub use world::residency::{Bytes as StreamBytes, Kind as StreamKind};
 mod halo;
 mod lamps;
 mod materials;

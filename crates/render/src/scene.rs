@@ -221,6 +221,13 @@ pub struct NodeId {
     index: usize,
     serial: u64,
 }
+/// Nodes that enter and leave together. A place behind a door takes priority over open ground.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DrawCell {
+    pub name: std::sync::Arc<str>,
+    pub door: bool,
+}
+
 struct Entry {
     revision: u64,
     id: NodeId,
@@ -237,6 +244,7 @@ pub struct Scene {
     free: Vec<usize>,
     roots: Vec<NodeId>,
     pub(crate) standby: Option<NodeId>,
+    cells: Option<std::collections::HashMap<NodeId, DrawCell>>,
     revision: u64,
     topology: u64,
     /// Solid nodes that are drawn once more among what blends, at this priority. They cover what was painted on the
@@ -261,6 +269,7 @@ impl Scene {
         self.free.clear();
         self.roots.clear();
         self.standby = None;
+        self.cells = None;
         self.again.clear();
     }
     fn entry(&self, id: NodeId) -> Option<&Entry> {
@@ -321,6 +330,63 @@ impl Scene {
     }
     pub fn roots(&self) -> &[NodeId] {
         &self.roots
+    }
+    /// Put these roots first, in the order given. Omitted roots keep their relative order.
+    /// Reordering does not discard a node's resources or invalidate its handle.
+    pub fn first(&mut self, roots: &[NodeId]) -> Result<()> {
+        if self.roots.starts_with(roots) {
+            return Ok(());
+        }
+        let mut selected = std::collections::HashSet::with_capacity(roots.len());
+        if roots.iter().any(|&id| !selected.insert(id) || self.entry(id).is_none_or(|e| e.parent.is_some())) {
+            return Err(Fault::new("Invalid scene order").fix("List each live root at most once"));
+        }
+        self.roots.retain(|id| !selected.contains(id));
+        self.roots.splice(..0, roots.iter().copied());
+        self.changed();
+        Ok(())
+    }
+    /// Order these roots in their existing slots. Other roots stay in place.
+    pub fn order(&mut self, roots: &[NodeId]) -> Result<()> {
+        let selected = roots.iter().copied().collect::<std::collections::HashSet<_>>();
+        let slots = self.roots.iter().enumerate().filter_map(|(i, id)| selected.contains(id).then_some(i));
+        let slots: Vec<_> = slots.collect();
+        if slots.len() != roots.len() {
+            return Err(Fault::new("Invalid scene order").fix("List each live root at most once"));
+        }
+        if slots.iter().map(|&index| self.roots[index]).ne(roots.iter().copied()) {
+            for (index, &root) in slots.into_iter().zip(roots) {
+                self.roots[index] = root;
+            }
+            self.changed();
+        }
+        Ok(())
+    }
+    /// Group this node's resources with the other members of a cell. A child has its own owner.
+    pub fn set_cell(&mut self, id: NodeId, cell: Option<DrawCell>) {
+        if self.cell(id) == cell.as_ref() || self.entry(id).is_none() {
+            return;
+        }
+        if let Some(cell) = cell {
+            self.cells.get_or_insert_with(Default::default).insert(id, cell);
+        } else {
+            self.drop_cell(id);
+        }
+        self.changed();
+    }
+    pub fn cell(&self, id: NodeId) -> Option<&DrawCell> {
+        self.cells.as_ref()?.get(&id)
+    }
+    pub fn has_cells(&self) -> bool {
+        self.cells.is_some()
+    }
+    fn drop_cell(&mut self, id: NodeId) {
+        if let Some(cells) = &mut self.cells {
+            cells.remove(&id);
+            if cells.is_empty() {
+                self.cells = None;
+            }
+        }
     }
     /// Stream the entire visible subtree of a hidden group without drawing it.
     /// The next landing uses the same bounded queue as the visible scene.
@@ -424,6 +490,7 @@ impl Scene {
         self.siblings(parent).retain(|&n| n != id);
         let mut todo = vec![id];
         while let Some(n) = todo.pop() {
+            self.drop_cell(n);
             if self.standby == Some(n) {
                 self.standby = None;
             }
