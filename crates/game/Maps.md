@@ -106,6 +106,11 @@ before taking the next cell. It uses a quarter of the processors with a minimum 
 Start a new process for each value of `RAYON_NUM_THREADS` to set the worker count
 in both the loading and frame pools.
 
+Use `--paced` to give workers the time between ticks at 60 Hz. The
+[two measured walks](../../docs/benchmarks/2026-12-28-streamed-walks.md)
+show how running at full speed affects waits and how an exact picture can
+upload more detail at once than a window.
+
 ## Closed rooms
 
 An opaque shell can hide the furniture inside it. Put the walls and the

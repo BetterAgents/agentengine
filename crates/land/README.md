@@ -87,8 +87,8 @@ sign `angle = 90` and a wider `width`.
 | and 400 decals | 4.8 ms, 7.0 ms |
 | a square kilometre with 14,000 trees, bushes and stones, and a meadow | 4.6 ms, 6.7 ms |
 
-A square kilometre in cells of a metre is made in 0.7 s, with its colliders and the mesh for walkers. It takes 0.4 GB,
-most of that for the walkers, and 40 MB in a save. Afterwards a step costs 0.02 ms.
+The earlier 1 m grid test used 0.4 GB for 1 km² and 40 MB per save. It took 0.7 s to build and 0.02 ms per step.
+[Navigation alone](../../docs/benchmarks/2026-12-28-streamed-walks.md) takes 118–126 MB per km² on rolling ground.
 
 ## Limits
 
