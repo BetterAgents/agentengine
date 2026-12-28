@@ -4,7 +4,7 @@ use crate::noise::{hash, layers, mix, step, unit};
 use crate::plants::Plant;
 use crate::{Cover, Footprint, Ground, LandSample, Standing, TerrainLook};
 use agentengine_core::math::real;
-use agentengine_core::{Basis, Color, Quat, Transform3D, Vec2, Vec3, jobs};
+use agentengine_core::{Basis, Color, Quat, Transform3D, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_world::Entity;
 
@@ -593,7 +593,7 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
         }
     };
     let lines: Vec<i32> = lines.collect();
-    let good: Vec<Vec<Option<Spot>>> = jobs::map(&lines, |j| {
+    let good: Vec<Vec<Option<Spot>>> = crate::grounds::rows(&lines, |j| {
         let one = |i: i32| {
             let [x, z] = at(i, *j);
             let (good, spot) = rules.good(x, z);
@@ -617,7 +617,7 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
     let spacing = f64::from(scatter.spacing);
     let reach = (spacing / side).ceil() as i32;
     let kinds = scatter.kinds().max(1);
-    let made = jobs::map(&lines, |j| {
+    let made = crate::grounds::rows(&lines, |j| {
         let mut line = Vec::new();
         for i in across.clone() {
             let Some(spot) = found(i, *j) else { continue };
@@ -665,7 +665,7 @@ pub fn cover(rules: &Rules) -> Cover {
     let count = |side: f32| ((side * rate).ceil() as u32).clamp(1, 1024);
     let (columns, rows) = (count(size.x), count(size.y));
     let lines: Vec<u32> = (0..rows).collect();
-    let made = jobs::map(&lines, |j| {
+    let made = crate::grounds::rows(&lines, |j| {
         let z = ((f64::from(*j) + 0.5) / f64::from(rows) - 0.5) * f64::from(size.y);
         let mut bytes = Vec::with_capacity(columns as usize);
         let mut moisture = Vec::with_capacity(if bank { columns as usize } else { 0 });

@@ -94,7 +94,7 @@ fn goes(world: &World, entity: Entity, by_code: bool) -> bool {
 }
 
 /// How far the lowest point of an entity is below its position.
-fn lowest(world: &World, entity: Entity) -> f32 {
+pub(crate) fn lowest(world: &World, entity: Entity) -> f32 {
     let scale = world.global(entity).basis.get_scale().y.abs();
     let own = match world.get::<Mesh>(entity) {
         Some(Mesh::Box { size } | Mesh::RoundedBox { size, .. } | Mesh::Wedge { size }) => size.y / 2.,
@@ -131,7 +131,7 @@ fn below(_: &World, _: Entity) -> f32 {
 }
 
 #[cfg(feature = "physics")]
-pub use solid::{fit, give, is_land};
+pub use solid::{fit, fit_prepared, give, is_land};
 #[cfg(feature = "physics")]
 mod solid {
     use super::*;
@@ -169,12 +169,16 @@ mod solid {
 
     /// Give terrains and everything solid that is scattered on them their colliders.
     pub fn fit(world: &mut World, library: &Library) {
+        fit_prepared(world, library, None);
+    }
+
+    pub fn fit_prepared(world: &mut World, library: &Library, ready: Option<&agentengine_land::Prepared>) {
         if nothing(world) {
             return;
         }
         let mut wanted: Vec<(Entity, Option<String>)> = Vec::new();
         let mut store = library.land();
-        let grounds = store.grounds(world, library);
+        let grounds = ready.map_or_else(|| store.grounds(world, library), |ready| ready.grounds.clone());
         for ground in &grounds.0 {
             wanted.push((ground.entity, ground.solid.then(|| format!("{LAND}{:016x}", ground.hash))));
         }
@@ -183,7 +187,13 @@ mod solid {
             if world.has::<Terrain>(entity) || world.has::<crate::Solid>(entity) {
                 continue;
             }
-            let grown = scatter.is_solid().then(|| store.things(world, entity, &grounds, library)).flatten();
+            let grown = scatter
+                .is_solid()
+                .then(|| match ready {
+                    Some(land) => land.things.iter().find(|(id, _)| *id == entity).map(|(_, grown)| grown.clone()),
+                    None => store.things(world, entity, &grounds, library),
+                })
+                .flatten();
             let grown = grown.filter(|grown| !grown.what.is_empty());
             wanted.push((entity, grown.map(|grown| name_of(&grown, scatter, world.global(entity)))));
         }
@@ -207,7 +217,13 @@ mod solid {
     }
 
     /// Give the physics the shapes that [`fit`] has named, and take away what nobody needs any more.
-    pub fn give(world: &World, physics: &mut Physics, library: &Library) {
+    pub fn give(
+        world: &World,
+        physics: &mut Physics,
+        library: &Library,
+        ready: Option<&agentengine_land::Prepared>,
+        active: Option<&crate::cell_jobs::Active>,
+    ) {
         if nothing(world) {
             return;
         }
@@ -226,14 +242,17 @@ mod solid {
             }
             let (store, grounds) = land.get_or_insert_with(|| {
                 let mut store = library.land();
-                let grounds = store.grounds(world, library);
+                let grounds = ready.map_or_else(|| store.grounds(world, library), |ready| ready.grounds.clone());
                 (store, grounds)
             });
             if let Some(ground) = grounds.of(entity).filter(|_| name.starts_with(LAND)) {
                 let field = &ground.field;
                 physics.add_heights(name, field.size, field.columns + 1, &field.heights);
             } else if let Some(scatter) = world.get::<Scatter>(entity)
-                && let Some(grown) = store.things(world, entity, grounds, library)
+                && let Some(grown) = (match ready {
+                    Some(land) => land.things.iter().find(|(id, _)| *id == entity).map(|(_, grown)| grown.clone()),
+                    None => store.things(world, entity, grounds, library),
+                })
             {
                 let forms: Vec<Block> = if scatter.models.is_empty() {
                     (0..FORMS).map(|nth| block(scatter.plant, nth)).collect()
@@ -246,7 +265,9 @@ mod solid {
                 library.give(name);
             }
         }
-        physics.keep_models(|name| !is_land(name) || names.contains(name));
+        physics.keep_models(|name| {
+            !is_land(name) || names.contains(name) || active.is_some_and(|cells| cells.keeps(name))
+        });
     }
 }
 
@@ -354,7 +375,10 @@ pub fn problems(world: &World, base: &Base) -> Vec<Fault> {
     let library = &base.library;
     let has_land = world.first::<Terrain>().is_some() || world.first::<Scatter>().is_some();
     let mut faults = Vec::new();
-    if has_land || world.first::<agentengine_land::Grass>().is_some() {
+    if has_land
+        || world.first::<agentengine_land::Grass>().is_some()
+        || world.first::<agentengine_land::TerrainTile>().is_some()
+    {
         faults = library.land().problems(world, library);
     }
     for (entity, scatter) in world.all::<Scatter>() {

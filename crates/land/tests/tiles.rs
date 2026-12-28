@@ -437,3 +437,32 @@ fn the_guide_reads_as_components_and_a_bad_path_names_its_owner() {
     w.rename(owner, "bend");
     assert!(store.prepare(&w, &Files).unwrap_err().cause.contains("bend"));
 }
+
+#[test]
+fn file_stamps_only_stand_in_for_reserved_owners() {
+    let mut live = world();
+    let pad = Stamp::Raise { at: Vec2::new(15., 0.), radius: 5., height: 2. };
+    let west = tile(&mut live, -1, 0, Vec2::ZERO, Terrain { stamps: vec![pad], ..level() });
+    let east = tile(&mut live, 0, 0, Vec2::ZERO, level());
+    let center = Transform::at(Vec3::new(-1., 0., 16.));
+    let bump = stamp(&mut live, "bump", center, Stamp::Raise { at: Vec2::ZERO, radius: 7., height: 3. });
+    let all = field(&live, east);
+    let mut files = live.clone();
+    files.suspend(east);
+    live.set_margin(Some(Arc::new(files)));
+    live.suspend(west);
+    live.suspend(bump);
+    let alone = field(&live, east);
+    assert_eq!(alone.heights, all.heights);
+    assert_eq!(alone.corner_normal(0, 16), all.corner_normal(0, 16));
+
+    // A render or worker copy inherits the same margin. A live edit wins,
+    // and freeing a handle doesn't make its old stamp reappear.
+    let mut copy = live.clone();
+    assert!(copy.resume(bump));
+    copy.with(bump, center).with(bump, Stamp::Raise { at: Vec2::ZERO, radius: 7., height: 6. });
+    assert_ne!(field(&copy, east).heights, all.heights);
+    assert!(copy.despawn(bump));
+    assert_ne!(field(&copy, east).heights, all.heights);
+    assert_eq!(field(&live, east).heights, all.heights);
+}

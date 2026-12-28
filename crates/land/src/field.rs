@@ -4,7 +4,7 @@ use crate::road::{self, Road};
 use crate::shape::{Form, Picture};
 use crate::terrain::{Landform, Paint, Stamp, Terrain};
 use agentengine_core::math::real;
-use agentengine_core::{Fault, Result, Vec2, Vec3, jobs};
+use agentengine_core::{Fault, Result, Vec2, Vec3};
 use agentengine_reflect::StateHash;
 
 /// The most cells along one side.
@@ -141,7 +141,7 @@ impl Field {
         let form = Form::new(land, picture);
         let lines: Vec<u32> = (0..=rows).collect();
         let share = |i: u32, n: u32| f64::from(i) / f64::from(n) * 2. - 1.;
-        let made = jobs::map(&lines, |row| {
+        let made = crate::grounds::rows(&lines, |row| {
             let v = share(*row, rows);
             let line = (0..=columns).map(|column| {
                 let u = share(column, columns);

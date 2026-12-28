@@ -74,3 +74,37 @@ The [walk example](examples/world_walk/main.rs) accepts `--map` for the same rou
 streamed cells. For a state comparison, add `--hashes FILE`. Each tick writes a little-endian
 64-bit hash, starting with the setup ticks. `--delay` varies the time available to workers
 during that separate run. Start a new process for each value of `RAYON_NUM_THREADS`.
+
+## Ground and walkers
+
+The map worker prepares [terrain tiles](../land/Tiles.md), plants, grass and
+colliders from the same files as the entities. Give a tile and the plants that
+need it the same cell. Stamps and clearings may cross the edge. Their file inputs
+remain available while their owners are away. Put a moving character on the
+ground with `on_ground` as in an ordinary scene.
+
+For streamed navigation, enable the physics feature, keep `Navigation` and
+`Physics` in the state, and supply the walker dimensions before opening the map.
+
+```rust
+fn settings(settings: &mut Settings) {
+    settings.map_navigation = Some(Default::default());
+}
+
+fn step(&mut self, step: &mut Step<()>) {
+    step.navigate(&mut self.map.world, &mut self.navigation, &mut self.physics);
+    step.physics(&mut self.map.world, &mut self.physics);
+}
+```
+
+Use the same settings for `Navigation::new` if you change the dimensions.
+Each grid cell supplies its ground and links in `budget.tiles` batches. Nearby
+file geometry covers the margin needed for a walk across the edge. Live changes
+and the scenery of places are applied on top. A distant destination gives
+`Approaching` while the next stretch of the route comes in. Keep an anchor on
+the walker if it should bring cells in on its own.
+
+Saves refer to unchanged collider models and navigation tiles by their file
+inputs. Runtime replacements remain in the save. Loading also works before a
+cell has finished arriving. Use the same scene files, models and height pictures
+when loading a saved state or replaying a recording.

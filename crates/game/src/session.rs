@@ -72,7 +72,8 @@ pub(crate) fn reader(types: &Arc<Types>) -> Reader {
 }
 
 impl<G: Game> State<G> {
-    pub(crate) fn new(game: G, base: Base, kept: Kept) -> Self {
+    pub(crate) fn new(mut game: G, base: Base, kept: Kept) -> Self {
+        let map_fault = game.map_mut().and_then(|map| base.cells.attach(&base, map).err()).map(Box::new);
         Self {
             game,
             told: Told::default(),
@@ -81,7 +82,7 @@ impl<G: Game> State<G> {
             kept,
             order: Order::default(),
             heeds: false,
-            map_fault: None,
+            map_fault,
         }
     }
 
@@ -132,7 +133,7 @@ impl<G: Game> Simulation for State<G> {
         }
         self.told = Told { refused: self.heeds.then(Vec::new), ..Told::default() };
         if let Some(map) = self.game.map_mut() {
-            if let Err(mut fault) = self.told.advance_map(map, tick) {
+            if let Err(mut fault) = self.told.advance_map(map, tick, &self.base) {
                 if fault.file.is_empty() {
                     fault.file = format!("maps/{}.toml", map.name());
                 }
@@ -1084,7 +1085,9 @@ impl<G: Game> Session<G> {
     /// Go on from another state.
     fn jump(&mut self, game: G, kept: Option<Kept>, tick: Tick, seed: u64) {
         self.state.game = game;
-        self.state.map_fault = None;
+        let base = &self.state.base;
+        self.state.map_fault =
+            self.state.game.map_mut().and_then(|map| base.cells.attach(base, map).err()).map(Box::new);
         if let Some(kept) = kept {
             // `restart` of the tool comes this way with what the player has kept themselves.
             self.borrowed = kept != self.player.kept();

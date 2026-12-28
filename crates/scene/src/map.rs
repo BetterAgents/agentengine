@@ -1,6 +1,7 @@
 //! A world whose scenes can come and go on fixed ticks. See [the map format](../Map.md).
 mod changes;
 mod files;
+mod preparation;
 mod reload;
 mod save;
 mod schedule;
@@ -10,9 +11,12 @@ use agentengine_core::{Fault, Result, Tick, Vec3, jobs};
 use agentengine_reflect::{Component, Key, Reflect};
 use agentengine_world::{Entity, Transform, Types, World};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use files::Index;
+pub use preparation::CellFiles;
+use preparation::{Product, Worker};
 pub use schedule::{Batch, Budget, Event};
 
 /// Keep nearby cells around this entity, in world space.
@@ -71,40 +75,69 @@ use schedule::State;
 struct Job {
     index: Arc<Index>,
     ids: Vec<Entity>,
-    result: OnceLock<Result<Prepared>>,
+    work: Option<(Cell, Worker)>,
+    started: AtomicBool,
+    result: OnceLock<Result<(Arc<Prepared>, Option<Product>)>>,
 }
 
 impl Job {
-    fn start(index: &Arc<Index>, cell: &Cell, ids: Vec<Entity>) -> Arc<Self> {
+    fn start(index: &Arc<Index>, cell: &Cell, ids: Vec<Entity>, worker: &Option<Worker>) -> Arc<Self> {
         let mut slot = index.sources[cell].job.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(job) = slot.upgrade().filter(|job| job.ids == ids) {
+        if let Some(job) = slot.upgrade().filter(|job| {
+            job.ids == ids
+                && match (worker, &job.work) {
+                    (Some(a), Some((_, b))) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
             return job;
         }
-        let job = Arc::new(Self { index: index.clone(), ids, result: OnceLock::new() });
+        let work = worker.as_ref().map(|worker| (cell.clone(), worker.clone()));
+        let job = Arc::new(Self {
+            index: index.clone(),
+            ids,
+            work,
+            started: AtomicBool::new(false),
+            result: OnceLock::new(),
+        });
         *slot = Arc::downgrade(&job);
         let pending = slot.clone();
         // Only the once cell carries the result. A cancelled request needs no more work.
         drop(jobs::Pending::spawn(move || {
             if let Some(job) = pending.upgrade() {
-                let _ = job.collect();
+                job.run();
             }
         }));
         job
     }
 
-    /// Wait at the promised tick. If the worker has not even begun, do its work here.
-    /// In particular, a bot on the only pool thread must never wait for itself.
-    fn collect(&self) -> Result<&Prepared> {
-        self.result
-            .get_or_init(|| {
-                jobs::attempt(|| self.ids.iter().map(|&id| Ok((id, Arc::new(self.index.original(id)?)))).collect())
-                    .unwrap_or_else(|| {
-                        Err(Fault::new("the job preparing a cell did not finish")
-                            .fix("check its components and retry the step"))
-                    })
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+    /// If a step has already taken this job, the queued copy must leave the
+    /// worker free for any parallel work that the step itself needs.
+    fn run(&self) {
+        if self.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let result = jobs::attempt(|| {
+            let originals =
+                self.ids.iter().map(|&id| Ok((id, Arc::new(self.index.original(id)?)))).collect::<Result<_>>()?;
+            let originals = Arc::new(originals);
+            let product = self.work.as_ref().map(|(cell, worker)| (worker.run)(cell, &originals)).transpose()?;
+            Ok((originals, product))
+        })
+        .unwrap_or_else(|| {
+            Err(Fault::new("the job preparing a cell did not finish").fix("check its components and retry the step"))
+        });
+        let _ = self.result.set(result);
+    }
+
+    /// At the promised tick do any unclaimed work here. Only a consumer of
+    /// the result can wait. Copies arriving together share the same result.
+    fn collect(&self) -> Result<&(Arc<Prepared>, Option<Product>)> {
+        if self.result.get().is_none() {
+            self.run();
+        }
+        self.result.wait().as_ref().map_err(Clone::clone)
     }
 }
 
@@ -121,6 +154,8 @@ pub struct Map {
     /// Only changed entities of cells that are away.
     away: BTreeMap<Entity, Arc<Patch>>,
     jobs: BTreeMap<Cell, Arc<Job>>,
+    worker: Option<Worker>,
+    prepared: BTreeMap<Cell, Product>,
     /// Derived from the final batches. A step need only inspect the schedule for its own tick.
     deadlines: BTreeMap<Cell, [Option<Tick>; 2]>,
 }
@@ -164,14 +199,19 @@ impl Scenes {
 
 impl Map {
     fn empty(world: World, index: Index, state: State) -> Self {
+        Self::from_index(world, Arc::new(index), state)
+    }
+    fn from_index(world: World, index: Arc<Index>, state: State) -> Self {
         Self {
             world,
-            index: Arc::new(index),
+            index,
             state,
             active: BTreeMap::new(),
             linked: BTreeSet::new(),
             away: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            worker: None,
+            prepared: BTreeMap::new(),
             deadlines: BTreeMap::new(),
         }
     }
@@ -239,7 +279,7 @@ impl Map {
     }
 
     fn launch(&mut self, cell: Cell, ids: Vec<Entity>) {
-        let job = Job::start(&self.index, &cell, ids);
+        let job = Job::start(&self.index, &cell, ids, &self.worker);
         self.jobs.insert(cell, job);
     }
 
@@ -406,7 +446,10 @@ impl Map {
             }
             if batch.arriving {
                 let job = self.jobs[cell].clone();
-                let ready = job.collect()?;
+                let (ready, extra) = job.collect()?;
+                if let Some(data) = extra {
+                    self.prepared.insert(cell.clone(), data.clone());
+                }
                 for id in batch.entities() {
                     if self.world.is_reserved(id) && self.owner(id) == Some(cell) {
                         self.insert(id, ready[&id].clone())?;
@@ -425,6 +468,7 @@ impl Map {
                     }
                 }
                 if batch.last {
+                    self.prepared.remove(cell);
                     self.state.live.remove(cell);
                     self.state.left.insert(cell.clone(), tick);
                     events.push(Event::Left { cell: cell.clone(), tick });
@@ -476,6 +520,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_queued_copy_leaves_the_pool_free_when_the_consumer_claimed_the_job() -> Result<()> {
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 1\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.box]\nat = [2, 0, 2]"),
+        ]);
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let map = scenes.map(&types, "test")?;
+        let job = Job {
+            index: map.index,
+            ids: Vec::new(),
+            work: None,
+            started: AtomicBool::new(true),
+            result: OnceLock::new(),
+        };
+        job.run();
+        assert!(job.result.get().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn only_unfinished_work_opens_a_wait_interval() -> Result<()> {
         let mut types = Types::new();
         crate::types(&mut types);
@@ -492,7 +557,13 @@ mod tests {
         // Deterministic even on an idle pool. Nobody has started the second job.
         late.jobs.insert(
             cell.clone(),
-            Arc::new(Job { index: job.index.clone(), ids: job.ids.clone(), result: OnceLock::new() }),
+            Arc::new(Job {
+                index: job.index.clone(),
+                ids: job.ids.clone(),
+                work: None,
+                started: AtomicBool::new(false),
+                result: OnceLock::new(),
+            }),
         );
         let mut waits = Vec::new();
         let mut observe = |at: &Cell, begin| waits.push((at.clone(), begin));

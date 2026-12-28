@@ -16,6 +16,24 @@ use agentengine_world::{Entity, Transform, World};
 use cache::Kept;
 use std::sync::Arc;
 
+thread_local! {
+    static PREPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A cell worker already runs in parallel with the other cells. Taking
+/// another worker's job while building a shared field can make the thread
+/// wait for its own cache entry. Use parallel rows for standalone land.
+pub(crate) fn rows<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    if PREPARING.get() { items.iter().map(f).collect() } else { agentengine_core::jobs::map(items, f) }
+}
+
+struct Preparing(bool);
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        PREPARING.set(self.0);
+    }
+}
+
 /// What the land needs from the rest of a game.
 pub trait Around {
     /// The heights of a picture below `assets`, and a number that changes with them.
@@ -169,6 +187,7 @@ impl Store {
     }
 
     fn selected(&mut self, world: &World, around: &dyn Around, include: &dyn Fn(Entity) -> bool) -> Result<Prepared> {
+        let _scope = Preparing(PREPARING.replace(true));
         let mut faults = Vec::new();
         let grounds = self.gather(world, around, include, Some(&mut faults));
         if let Some(fault) = faults.into_iter().next() {
@@ -248,7 +267,12 @@ impl Store {
                     Err(fault)
                 } else {
                     let stamps = stamps.get_or_insert_with(|| {
-                        world.all::<Stamp>().map(|(entity, stamp)| (world.global(entity), stamp)).collect::<Vec<_>>()
+                        let mut all: Vec<_> =
+                            world.with_margin::<Stamp>().map(|(w, id, stamp)| (id, w.global(id), stamp)).collect();
+                        if world.has_margin() {
+                            all.sort_by_key(|(id, _, _)| *id);
+                        }
+                        all.into_iter().map(|(_, at, stamp)| (at, stamp)).collect::<Vec<_>>()
                     });
                     self.ordinary(land, base, back, image, stamps)
                 }
@@ -372,11 +396,11 @@ impl Store {
             Self::zone(world, entity, place, radius, area, radius.min(6.) * 0.25)
         });
         let name = world.name(entity).unwrap_or_default();
-        let tiled = ground.is_some_and(|g| g.field.tile.is_some());
+        let tiled = world.has_margin() || ground.is_some_and(|g| g.field.tile.is_some());
         let mut clearings: Vec<Zone> = world
-            .all::<Clearing>()
-            .filter(|(_, one)| one.of.is_empty() || one.of.iter().any(|of| of == name))
-            .map(|(there, one)| Self::zone(world, there, place, one.radius.into(), one.size, one.soft.into()))
+            .with_margin::<Clearing>()
+            .filter(|(_, _, one)| one.of.is_empty() || one.of.iter().any(|of| of == name))
+            .map(|(w, there, one)| Self::zone(w, there, place, one.radius.into(), one.size, one.soft.into()))
             .filter(|zone| !tiled || zone.reaches(size))
             .collect();
         let mut words = vec![ground.map_or(0, |g| g.hash), u64::from(size.x.to_bits()), size.y.to_bits().into()];

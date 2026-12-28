@@ -62,6 +62,8 @@ struct Slot {
 #[derive(Default)]
 pub struct World {
     types: Types,
+    /// File components of reserved entities whose influence can reach a neighbour.
+    margin: Option<Arc<World>>,
     slots: Vec<Slot>,
     /// Slots without an entity. The lowest is used first.
     free: std::collections::BTreeSet<u32>,
@@ -81,6 +83,7 @@ impl Clone for World {
     fn clone(&self) -> Self {
         Self {
             types: self.types.clone(),
+            margin: self.margin.clone(),
             slots: self.slots.clone(),
             free: self.free.clone(),
             reserved: self.reserved,
@@ -391,6 +394,29 @@ impl World {
         let column = self.column::<T>();
         column.into_iter().flat_map(|c| c.iter()).filter_map(|(index, item)| Some((self.at(index)?, item)))
     }
+    /// Supply file inputs for operations such as stamping terrain across cell
+    /// boundaries. Use the same reserved handles as this world. Like the type
+    /// table, restore these from the files, never from the saved state.
+    pub fn set_margin(&mut self, margin: Option<Arc<World>>) {
+        self.margin = margin;
+    }
+
+    /// Like [Self::all], also visiting the file versions of reserved entities.
+    /// The first item tells where to read the component's owner and transform.
+    /// Live edits and removals take precedence over file inputs.
+    pub fn with_margin<T: Component>(&self) -> impl Iterator<Item = (&World, Entity, &T)> + '_ {
+        let live = self.all::<T>().map(move |(id, value)| (self, id, value));
+        let away = self.margin.iter().flat_map(move |other| {
+            other.all::<T>().filter_map(move |(id, value)| self.is_reserved(id).then_some((other.as_ref(), id, value)))
+        });
+        live.chain(away)
+    }
+
+    /// Whether the world has file inputs outside the live set.
+    pub fn has_margin(&self) -> bool {
+        self.margin.is_some()
+    }
+
     /// The only one, or the first. For a player, a camera and the like.
     pub fn first<T: Component>(&self) -> Option<(Entity, &T)> {
         let (index, item) = self.column::<T>()?.first()?;

@@ -73,3 +73,20 @@ Ordinary entities spawned by the game are saved in full.
 keeps the last good state on failure. Edit the map too when deliberately removing a scene.
 A changed field in a file wins over an edit to that same field. Other game changes survive even in
 a cell that is away. A change of membership or budget can reschedule unfinished work.
+
+## Preparing a cell
+
+`map.prepare_cells(|files, cell| ...)` installs a pure function that returns
+`Result<Arc<T>>`. The cell job prepares the entities and this extra data together.
+`files.world([cell])` gives the file versions with the same handles they will have
+at installation. Include neighbouring cells for operations that need their edges.
+`files.margin` can select just the owners of stamps and their parents. A live entity
+or a permanent removal takes precedence over its entry in the margin.
+
+Before the first hold or step, `map.work(cell)` gives the collider count from the
+file. Use `map.set_work(cell.clone(), colliders, tiles)` to add an exact tile count.
+With the indexed count a collider shares its entity's tick. `map.installed(cell)`
+reports the prefix that belongs to this tick. `map.prepared::<T>()` includes a cell
+from its first arrival batch until its last departure batch. No result is published
+early. After restoring a save or accepting new files, attach the worker again.
+The game loop handles this for terrain, physics and navigation.

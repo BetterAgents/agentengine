@@ -72,7 +72,7 @@ fn named(world: &World, entity: Entity, fault: Fault) -> Fault {
 impl<'w> Sources<'w> {
     pub(crate) fn new(world: &'w World) -> Result<Self> {
         let mut sources = Self::default();
-        let mut add = |entity, tile, place: Transform3D, stamp: &Stamp| -> Result<()> {
+        let mut add = |world: &'w World, entity, tile, place: Transform3D, stamp: &Stamp| -> Result<()> {
             let along = place.basis * Vec3::RIGHT;
             let length = real::hypot(along.x.into(), along.z.into());
             if !place.is_finite() || length < 1e-9 {
@@ -96,10 +96,10 @@ impl<'w> Sources<'w> {
             Ok(())
         };
         let mut inline: Vec<_> = world
-            .all::<TerrainTile>()
-            .filter_map(|(entity, tile)| {
+            .with_margin::<TerrainTile>()
+            .filter_map(|(world, entity, tile)| {
                 let land = world.get::<Terrain>(entity)?;
-                (!land.stamps.is_empty()).then(|| (entity, tile, world.global(entity), land))
+                (!land.stamps.is_empty()).then(|| (entity, tile, world.global(entity), land, world))
             })
             .collect();
         inline.sort_by(|a, b| {
@@ -107,17 +107,17 @@ impl<'w> Sources<'w> {
                 .z
                 .total_cmp(&b.2.origin.z)
                 .then(a.2.origin.x.total_cmp(&b.2.origin.x))
-                .then_with(|| world.name(a.0).cmp(&world.name(b.0)))
+                .then_with(|| a.4.name(a.0).cmp(&b.4.name(b.0)))
         });
-        for (entity, tile, place, land) in inline {
+        for (entity, tile, place, land, world) in inline {
             for stamp in &land.stamps {
-                add(entity, Some(*tile), place, stamp)?;
+                add(world, entity, Some(*tile), place, stamp)?;
             }
         }
         // Named stamps follow their names. Even anonymous stamps can have
         // different slots in a worker's snapshot, so break ties by content.
-        for (entity, stamp) in world.all::<Stamp>() {
-            add(entity, None, world.global(entity), stamp)?;
+        for (world, entity, stamp) in world.with_margin::<Stamp>() {
+            add(world, entity, None, world.global(entity), stamp)?;
         }
         let start = sources.0.partition_point(|source| source.tile.is_some());
         sources.0[start..].sort_by_key(|source| (source.name, source.hash));

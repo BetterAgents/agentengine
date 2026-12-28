@@ -663,3 +663,91 @@ fn a_marker_on_a_game_spawn_keeps_its_parent_until_release() {
     }
     assert_eq!(map.world.parent(rider), Some(cart));
 }
+
+#[test]
+fn a_worker_uses_file_handles_and_only_publishes_at_the_scheduled_tick() {
+    let scenes = files(&MAP.replace("ahead = 2", "ahead = 2\nbudget.tiles = 3"));
+    let mut map = begin(&scenes);
+    map.set_work(A, 1, 5).unwrap();
+    let empty = save(&map);
+    let make = |source: &agentengine_scene::map::CellFiles, cell: &Cell| {
+        let world = source.world([cell, &B])?;
+        if *cell == A {
+            let cart = world.find("cart").unwrap();
+            assert_eq!(source.owner(cart), Some(&A));
+            assert_eq!(world.get::<Gun>(cart).unwrap().owner, world.find("lamp"));
+        }
+        Ok(Arc::new(world))
+    };
+    map.prepare_cells(make).unwrap();
+    assert_eq!(empty, save(&map));
+    let product = |map: &Map| map.prepared::<World>().find_map(|(cell, ready)| (*cell == A).then_some(ready));
+    step(&mut map, 0);
+    let mut copy = map.clone();
+    for tick in 1..=2 {
+        assert!(product(&map).is_none());
+        step(&mut map, tick);
+        step(&mut copy, tick);
+    }
+    let ready = product(&map).unwrap();
+    assert!(Arc::ptr_eq(&ready, &product(&copy).unwrap()));
+    assert_eq!(map.installed(&A).tiles, 3);
+    assert_eq!(ready.find("cart"), map.world.find("cart"));
+    assert!(map.world.find("lamp").is_none());
+    let mut restored = again(&map, &scenes);
+    assert!(!restored.has_worker());
+    restored.prepare_cells(make).unwrap();
+    assert_eq!(restored.installed(&A).tiles, 3);
+    assert_eq!(product(&restored).unwrap().find("cart"), ready.find("cart"));
+    for own in [&mut map, &mut restored] {
+        step(own, 3);
+        assert_eq!(own.installed(&A).tiles, 5);
+        eye(own, 350.);
+        step(own, 4);
+        assert_eq!(own.installed(&A).tiles, 2);
+        step(own, 5);
+        assert!(product(own).is_none());
+        assert_eq!(own.installed(&A).tiles, 0);
+    }
+    assert_eq!(state_hash(&map), state_hash(&restored));
+}
+
+#[test]
+fn a_failure_of_the_cell_worker_stops_before_the_first_entity_is_installed() {
+    let mut map = begin(&files(MAP));
+    map.prepare_cells(|_, cell| {
+        if *cell == A {
+            return Err(agentengine_core::Fault::new("bad field").fix("repair the field"));
+        }
+        Ok(Arc::new(()))
+    })
+    .unwrap();
+    step(&mut map, 0);
+    step(&mut map, 1);
+    let before = state_hash(&map);
+    assert_eq!(map.step(Tick(2)).unwrap_err().cause, "bad field");
+    assert_eq!(state_hash(&map), before);
+    assert!(map.world.find("cart").is_none());
+    map.prepare_cells(|_, _| Ok(Arc::new(()))).unwrap();
+    step(&mut map, 2);
+    assert!(map.world.find("cart").is_some());
+}
+
+#[test]
+fn indexed_colliders_arrive_with_their_entities_under_the_shared_limit() {
+    let mut scenes = files(&format!("budget = {{ colliders = 1 }}\n{MAP}"));
+    let extra = WEST
+        .replace("health.now = 50", "health.now = 50\nsolid = {}")
+        .replace("[entities.tree]", "[entities.tree]\nsolid = {}");
+    let mut map = begin(&scenes);
+    let old = map.work(&A).unwrap();
+    map.set_work(A, old.0, 0).unwrap();
+    scenes.reload_map(&mut map, &Edits::new().write("scenes/fields/0_0.toml", extra)).unwrap();
+    assert_eq!(map.work(&A).unwrap().0, 3);
+    for tick in 0..=4 {
+        step(&mut map, tick);
+        let seen = ["gate", "cart.wheel", "tree"].iter().filter(|name| map.world.find(name).is_some()).count();
+        assert_eq!(seen, tick.saturating_sub(1) as usize);
+        map = again(&map, &scenes);
+    }
+}

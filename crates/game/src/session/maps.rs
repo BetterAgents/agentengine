@@ -519,3 +519,6 @@ mod raw {
         Ok(())
     }
 }
+
+#[cfg(all(feature = "physics", not(feature = "packaged")))]
+mod streamed;

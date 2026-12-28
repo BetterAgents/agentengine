@@ -7,7 +7,7 @@ use crate::field::{cells, dimensions};
 use crate::noise::{mix, step};
 use crate::shape::Form;
 use crate::{Field, Landform, Picture, Terrain, TerrainTile};
-use agentengine_core::{Basis, Fault, Result, Transform3D, Vec2, Vec3, jobs};
+use agentengine_core::{Basis, Fault, Result, Transform3D, Vec2, Vec3};
 pub(crate) use stamps::{Sources, Stamps};
 
 type Point = [f64; 2];
@@ -230,7 +230,7 @@ impl Grid {
             tile: None,
         };
         let lines: Vec<_> = (0..=h).collect();
-        let made = jobs::map(&lines, |&j| (0..=w).map(|i| sample(i, j)).collect::<Vec<_>>());
+        let made = crate::grounds::rows(&lines, |&j| (0..=w).map(|i| sample(i, j)).collect::<Vec<_>>());
         field.heights.extend(made.iter().flatten().map(|v| v.0));
         field.paint.extend(made.into_iter().flatten().map(|v| v.1));
         let border = edge.north.iter().chain(&edge.south).chain(&edge.west).chain(&edge.east);

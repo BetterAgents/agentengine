@@ -211,9 +211,21 @@ impl Map {
         let source = &self.index.sources[&cell];
         let (colliders, tiles) = self.state.work.get(&cell).copied().unwrap_or((source.colliders, 0));
         self.budget().check_work(&cell, colliders, tiles)?;
+        // When the caller requests the indexed colliders, each one goes in
+        // with the entity that uses it. A different amount denotes independent
+        // work supplied by the caller, with its own index and batches.
+        let indexed = self.state.work.contains_key(&cell) && colliders == source.colliders;
+        let solid = |id: Entity| {
+            let (source, at) = self.index.source(id);
+            source.piece(at).is_some_and(super::files::Source::collider)
+        };
         let total = Budget {
             entities: ids.len() as u32,
-            colliders: colliders.saturating_sub(done.colliders),
+            colliders: if indexed {
+                ids.iter().filter(|&&id| solid(id)).count() as u32
+            } else {
+                colliders.saturating_sub(done.colliders)
+            },
             tiles: tiles.saturating_sub(done.tiles),
         };
         let limit = self.index.settings.budget;
@@ -225,7 +237,21 @@ impl Map {
             for batch in self.state.future.get(&at.0).into_iter().flatten() {
                 room = room.less(batch.count);
             }
-            let count = remaining.portion(room);
+            let mut count = remaining.portion(room);
+            if indexed && remaining.colliders > 0 {
+                let start = (total.entities - remaining.entities) as usize;
+                let mut used = 0;
+                for (i, &id) in ids[start..start + count.entities as usize].iter().enumerate() {
+                    if solid(id) {
+                        if used == room.colliders {
+                            count.entities = i as u32;
+                            break;
+                        }
+                        used += 1;
+                    }
+                }
+                count.colliders = used;
+            }
             if count != Budget::ZERO || remaining == Budget::ZERO {
                 let mut from = total.less(remaining);
                 let start = from.entities as usize;
