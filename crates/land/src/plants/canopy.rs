@@ -191,7 +191,7 @@ impl Maker {
         let (center, radius) = self.crown;
         let outside = (tip - center).normalized();
         let axis = (tip - start).normalized();
-        // Lead with three spreading shoots, then fill the spaces between. A far crown keeps the three.
+        // Lead with three spreading shoots, then fill the spaces between.
         for i in 0..8 {
             let pick = |n| unit(seed, i, 0, n);
             let root = tip.lerp(start, if i == 0 { 0. } else { pick(1) });
@@ -233,10 +233,11 @@ impl Maker {
             let quad = |a, b| [a, a + 1, b, b, a + 1, b + 1];
             self.form.levels[1].extend(quad(first, first + 2));
             self.form.levels[1].extend(quad(first + 2, first + 4));
-            for (level, count) in [(2, 5), (3, 3)] {
-                if i < count {
-                    self.form.levels[level].extend(quad(first, first + 4));
-                }
+            // Flatten the curl before shedding any shoots. Dropping both at
+            // once opens holes in the middle of a crown as the eye retreats.
+            self.form.levels[2].extend(quad(first, first + 4));
+            if i < 6 {
+                self.form.levels[3].extend(quad(first, first + 4));
             }
         }
     }
@@ -269,6 +270,13 @@ mod tests {
                         assert_eq!(made.colors[i as usize].a, 0.);
                     }
                 }
+                let tips = |level: usize| {
+                    let mut indices: Vec<_> = made.levels[level].iter().copied().filter(|&i| tip(i)).collect();
+                    indices.sort_unstable();
+                    indices.dedup();
+                    indices
+                };
+                assert_eq!(tips(1), tips(2));
                 let mut fine = made.levels[0].clone();
                 fine.sort_unstable();
                 assert!(made.levels[3].iter().all(|i| fine.binary_search(i).is_ok()));
