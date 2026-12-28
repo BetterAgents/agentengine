@@ -44,6 +44,27 @@ the cooker does not.
 to the last bit, no `mul_add`, nothing of `libm`, and nothing that depends on the number of threads. Tests hold the
 hashes. They are equal on ARM and, in an emulated processor, for x86-64. A real Windows computer has not run them yet.
 
+## Distant scenery
+
+`far_model(image, surfaces, max_edge)` makes one mesh for a group of stationary, opaque surfaces. It returns
+`None` for an empty group. Each `Stationary` borrows local positions and clockwise triangle indices. For a
+surface of a `Model`, use `points`, `directions`, `colors` and `corners` of the full surface. Empty indices take
+the positions in order. Empty normals give flat faces and empty vertex colors give white. Triangles with no
+area are omitted. A surface with none left gives a fault.
+
+- Give each surface a stable name within its material. Input order makes no difference. One material name
+  gives one surface in the result. Copies can use different colors. Give separate names to separate materials.
+- Supply a representative sRGB color for each placement. The atlas has one padded texel per distinct RGBA8
+  color, at most 4096. Each plain lit material names `image` as its texture. Keep the returned atlas with the
+  model under that path. Vertex colors multiply the swatch. Source pictures and shaders are up to the caller.
+- Place the originals relative to a common origin, for one cell or for several together. The transform includes
+  any parent transforms. A reflection reverses the winding and uneven scales use the inverse transpose for normals.
+- Open edges shared by different materials stay in place where their vertices coincide exactly after placement.
+  Include both sides in the same call to preserve that seam.
+- `max_edge` is in metres after placement. Zero only joins. Each material takes the coarsest version within
+  that error and keeps only its used vertices. `FarModel::edge` is the largest measured error among them,
+  zero if all geometry stayed. The choice of representative colors is outside that measurement.
+
 ## Pictures inside a model
 
 They are kept as they are, or with `compress = true` in blocks: BC5 for a picture that is only for bumps, BC7 for all

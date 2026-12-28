@@ -514,6 +514,7 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("cook.rs"),
         include_str!("cube.rs"),
         include_str!("dds.rs"),
+        include_str!("far.rs"),
         include_str!("figure.rs"),
         include_str!("font.rs"),
         include_str!("gltf.rs"),

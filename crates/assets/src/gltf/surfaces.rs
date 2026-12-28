@@ -6,7 +6,7 @@ use crate::model::{Lod, Mesh, Model, Surface, octahedral_encode, tangent_encode}
 use agentengine_core::{Aabb, Fault, Result, Vec3};
 
 #[derive(Default)]
-pub(super) struct Streams {
+pub(crate) struct Streams {
     positions: Vec<u8>,
     normals: Vec<u8>,
     /// Filled up with zeros where a surface has none.
@@ -27,6 +27,7 @@ pub(super) struct Streams {
 }
 
 /// The vertices of one surface, as far as the file has them.
+#[derive(Default)]
 struct Vertices {
     points: Vec<Vec3>,
     normals: Option<Vec<Vec3>>,
@@ -165,7 +166,7 @@ fn influences(
 }
 
 impl Streams {
-    pub fn add_mesh(&mut self, reader: &Reader, index: usize, mesh: &SourceMesh) -> Result<Mesh> {
+    pub(super) fn add_mesh(&mut self, reader: &Reader, index: usize, mesh: &SourceMesh) -> Result<Mesh> {
         let mut surfaces = Vec::with_capacity(mesh.primitives.len());
         let mut first = Vec::new();
         let targets = mesh.primitives.iter().map(|p| p.targets.len()).max().unwrap_or(0);
@@ -209,23 +210,42 @@ impl Streams {
                 lods = &[];
             }
         }
+        let mut surface = self.push_surface(from, primitive.material, corners)?;
+        surface.lods = lods
+            .iter()
+            .map(|lod| {
+                let corners = reader.corners(Some(lod.indices), 4, surface.vertices)?;
+                let (first_index, indices) = self.push_corners(corners);
+                Ok(Lod { edge: lod.edge, first_index, indices })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(surface))
+    }
+
+    /// Geometry made in code uses the same streams as a file.
+    pub(crate) fn rigid(
+        &mut self,
+        material: u32,
+        points: Vec<Vec3>,
+        normals: Vec<Vec3>,
+        colors: Vec<[u8; 4]>,
+        uvs: Vec<[f32; 2]>,
+        corners: Vec<u32>,
+    ) -> Result<Surface> {
+        let from =
+            Vertices { points, normals: Some(normals), colors: Some(colors), uvs: Some(uvs), ..Vertices::default() };
+        self.push_surface(from, Some(material), corners)
+    }
+
+    fn push_surface(&mut self, from: Vertices, material: Option<u32>, corners: Vec<u32>) -> Result<Surface> {
         let bounds =
             bounds(&from.points).ok_or_else(|| Fault::new("a surface without points, or with infinite ones"))?;
-
         let vertices = from.points.len() as u32;
         let first_vertex = self.attributes.len() as u32;
         self.push_vertices(from);
         self.wide |= vertices > 1 << 16;
         let (first_index, indices) = self.push_corners(corners);
-        let lods = lods
-            .iter()
-            .map(|lod| {
-                let corners = reader.corners(Some(lod.indices), 4, vertices)?;
-                let (first_index, indices) = self.push_corners(corners);
-                Ok(Lod { edge: lod.edge, first_index, indices })
-            })
-            .collect::<Result<_>>()?;
-        Ok(Some(Surface { material: primitive.material, bounds, first_vertex, vertices, first_index, indices, lods }))
+        Ok(Surface { material, bounds, first_vertex, vertices, first_index, indices, lods: Vec::new() })
     }
 
     fn push_vertices(&mut self, from: Vertices) {

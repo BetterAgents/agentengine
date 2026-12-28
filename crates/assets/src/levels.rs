@@ -128,6 +128,8 @@ struct Shape {
     source: Vec<u32>,
     faces: Vec<[u32; 3]>,
     fixed: Vec<bool>,
+    /// A small patch of a joined material can share an edge with an entirely different material.
+    keep_seams: bool,
     planes: Vec<Planes>,
     /// What each vertex has besides its place: `slides` lengths, for pictures and the bent pose, then normals and
     /// colors.
@@ -355,8 +357,10 @@ impl Shape {
     /// Whether a face still looks to the same side after a step.
     fn stays_up(&self, face: u32, from: u32, to: u32) -> bool {
         let [_, a, b] = self.turned(face, from);
-        if self.place[a as usize] == to || self.place[b as usize] == to {
-            return true;
+        let (u, v) = (self.place[a as usize], self.place[b as usize]);
+        if u == to || v == to {
+            // Even when both ends are fixed, the last triangle along their edge could shrink away.
+            return !(self.keep_seams && self.fixed[u as usize] && self.fixed[v as usize]);
         }
         let (p, q, a, b) = (self.at[from as usize], self.at[to as usize], self.point(a), self.point(b));
         let (old, new) = (cross(sub(a, p), sub(b, p)), cross(sub(a, q), sub(b, q)));
@@ -460,6 +464,14 @@ impl Shape {
             piece.2 += dot(normal, normal).sqrt() * 0.5;
         }
         let mut gone = vec![false; self.at.len()];
+        if self.keep_seams {
+            // Leave a piece that touches a neighbouring material out of the sweep.
+            for (root, fixed) in roots.iter().zip(&self.fixed) {
+                if *fixed {
+                    pieces[*root as usize].2 = 0.;
+                }
+            }
+        }
         for (i, (low, high, area)) in pieces.iter().enumerate().filter(|(_, piece)| piece.2 > 0.) {
             let across = sub(*high, *low);
             if dot(across, across) <= size * size && *area <= *spare {
@@ -759,6 +771,7 @@ fn shape(model: &Model, mesh: u32, index: usize, surface: &Surface, welded: &Wel
         base: Vec::new(),
         slopes: Vec::new(),
         fixed,
+        keep_seams: false,
         at,
         place: welded.place.clone(),
         source: welded.source.clone(),
@@ -768,14 +781,22 @@ fn shape(model: &Model, mesh: u32, index: usize, surface: &Surface, welded: &Wel
 }
 
 /// The levels of one surface: how far each is off, in the units of the mesh, and its corners.
-fn levels(shape: &mut Shape, size: f64) -> Vec<(f32, Vec<u32>)> {
+fn levels(shape: &mut Shape, size: f64, max_edge: Option<f32>) -> Vec<(f32, Vec<u32>)> {
+    // Two small objects of one material can be a kilometre apart. Keep the steps within the requested
+    // length even when the size of their joint box would put the very first step beyond it.
+    let mut steps = STEPS;
+    if let Some(limit) = max_edge {
+        shape.keep_seams = true;
+        let scale = (f64::from(limit) / size / STEPS[2]).min(1.);
+        steps = STEPS.map(|step| step * scale);
+    }
     let whole = shape.faces.clone();
     shape.weigh();
     let area = shape.area();
     let mut spare = area * CRUMBS;
     let mut found: Vec<(f32, Vec<u32>)> = Vec::new();
     let mut before = whole.len();
-    for step in STEPS {
+    for step in steps {
         shape.shrink(step * step);
         shape.sweep(step, &mut spare);
         let count = shape.faces.len();
@@ -789,6 +810,13 @@ fn levels(shape: &mut Shape, size: f64) -> Vec<(f32, Vec<u32>)> {
         // Not less than the one before, and never nothing: near it is the file that counts.
         let far = larger(far, step * 0.1) * size;
         let edge = larger(far, found.last().map_or(0., |level| f64::from(level.0) * 1.01)) as f32;
+        if let Some(limit) = max_edge {
+            // Measurements increase. A joined surface needs only the last one within its budget.
+            if !(edge > 0. && edge <= limit) {
+                break;
+            }
+            found.clear();
+        }
         let corners = shape.faces.iter().flatten().map(|v| shape.source[*v as usize]).collect();
         found.push((edge, corners));
         before = count;
@@ -819,6 +847,40 @@ pub(crate) fn make(model: &mut Model, asked: Option<bool>) {
         return;
     }
     let worth = WORTH[usize::from(asked == Some(true))];
+    let start = model.indices;
+    let mut corners = Vec::new();
+    for made in versions(model, worth, None) {
+        let mesh = &mut model.meshes[made.mesh as usize];
+        let surface = &mut mesh.surfaces[made.index];
+        if let Some(reason) = made.reason {
+            let (count, name) = (surface.indices / 3, &mesh.name);
+            model.notes.push(format!("{count} triangles of {name} have no coarser levels: {reason}"));
+        }
+        for (edge, level) in made.levels {
+            surface.lods.push(Lod { edge, first_index: start + corners.len() as u32, indices: level.len() as u32 });
+            corners.extend(level);
+        }
+    }
+    model.add_corners(&corners);
+}
+
+/// A joined model has a single mesh and keeps just one version of each surface.
+pub(crate) fn far(model: &Model, max_edge: f32) -> Vec<Option<(f32, Vec<u32>)>> {
+    let mut chosen = vec![None; model.meshes[0].surfaces.len()];
+    for mut made in versions(model, WORTH[1], Some(max_edge)) {
+        chosen[made.index] = made.levels.pop();
+    }
+    chosen
+}
+
+struct Versions {
+    mesh: u32,
+    index: usize,
+    levels: Vec<(f32, Vec<u32>)>,
+    reason: Option<&'static str>,
+}
+
+fn versions(model: &Model, worth: u32, max_edge: Option<f32>) -> Vec<Versions> {
     let mut list: Vec<(u32, usize)> = Vec::new();
     for (m, mesh) in model.meshes.iter().enumerate() {
         let worthy = mesh.surfaces.iter().enumerate().filter(|(_, surface)| surface.indices / 3 >= worth);
@@ -836,32 +898,35 @@ pub(crate) fn make(model: &mut Model, asked: Option<bool>) {
         let edge = welded.points.iter().zip(open).filter(|(_, open)| **open);
         edge.for_each(|(point, _)| *shared.entry(key(*point)).or_default() += 1);
     }
-    for surface in surfaces().filter(|surface| surface.indices / 3 < worth) {
+    let small = model.meshes.iter().flat_map(|mesh| &mesh.surfaces).filter(|surface| surface.indices / 3 < worth);
+    for surface in small {
         let points = model.points(surface);
         points.iter().for_each(|p| *shared.entry(key([p.x, p.y, p.z])).or_default() += 1);
     }
     let work: Vec<_> = list.iter().zip(&welded).collect();
-    let made = jobs::map(&work, |(id, (welded, open))| {
+    jobs::map(&work, |(id, (welded, open))| {
         let meets = |p: &[f32; 3]| shared.get(&key(*p)).is_some_and(|count| *count > 1);
         let fixed = welded.points.iter().zip(open).map(|(p, open)| *open && meets(p)).collect();
-        let (mut shape, size) = shape(model, id.0, id.1, of(**id), welded, fixed);
-        levels(&mut shape, size)
-    });
-    let start = model.indices;
-    let mut corners: Vec<u32> = Vec::new();
-    for (((mesh, index), made), (welded, open)) in list.into_iter().zip(made).zip(&welded) {
-        let mesh = &mut model.meshes[mesh as usize];
-        let surface = &mut mesh.surfaces[index];
-        if made.is_empty() && surface.indices / 3 >= NOTED {
-            let (count, name) = (surface.indices / 3, &mesh.name);
-            model.notes.push(format!("{count} triangles of {name} have no coarser levels: {}", reason(welded, open)));
-        }
-        for (edge, level) in made {
-            surface.lods.push(Lod { edge, first_index: start + corners.len() as u32, indices: level.len() as u32 });
-            corners.extend(level);
-        }
-    }
-    model.add_corners(&corners);
+        let surface = of(**id);
+        let (mut shape, size) = shape(model, id.0, id.1, surface, welded, fixed);
+        let levels = levels(&mut shape, size, max_edge);
+        let why = max_edge.is_none() && levels.is_empty() && surface.indices / 3 >= NOTED;
+        Versions { mesh: id.0, index: id.1, levels, reason: why.then(|| reason(welded, open)) }
+    })
+}
+
+/// The largest distance between two surfaces over the same points, seen from corners and middles.
+#[cfg(test)]
+pub(crate) fn gap(at: &[P], one: &[[u32; 3]], two: &[[u32; 3]]) -> f64 {
+    let of = |face: &[u32; 3]| face.map(|v| at[v as usize]);
+    let far = |from: &[[u32; 3]], to: &[[u32; 3]]| {
+        let points = from.iter().map(of).flat_map(|[a, b, c]| {
+            let sum: P = std::array::from_fn(|i| a[i] + b[i] + c[i]);
+            [a, b, c, times(sum, 1. / 3.)]
+        });
+        points.map(|p| to.iter().map(|face| to_face(p, of(face))).fold(f64::MAX, f64::min)).fold(0., f64::max)
+    };
+    far(one, two).max(far(two, one)).sqrt()
 }
 
 #[cfg(test)]
@@ -1034,19 +1099,6 @@ mod tests {
 
     fn faces(model: &Model, first: u32, count: u32) -> Vec<[u32; 3]> {
         model.corners(first, count).as_chunks::<3>().0.to_vec()
-    }
-
-    /// The largest distance between two surfaces over the same points, seen from corners and middles.
-    fn gap(at: &[P], one: &[[u32; 3]], two: &[[u32; 3]]) -> f64 {
-        let of = |face: &[u32; 3]| face.map(|v| at[v as usize]);
-        let far = |from: &[[u32; 3]], to: &[[u32; 3]]| {
-            let points = from.iter().map(of).flat_map(|[a, b, c]| {
-                let sum: P = std::array::from_fn(|i| a[i] + b[i] + c[i]);
-                [a, b, c, times(sum, 1. / 3.)]
-            });
-            points.map(|p| to.iter().map(|face| to_face(p, of(face))).fold(f64::MAX, f64::min)).fold(0., f64::max)
-        };
-        far(one, two).max(far(two, one)).sqrt()
     }
 
     #[test]

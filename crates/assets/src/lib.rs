@@ -10,6 +10,7 @@ mod blocks;
 mod cook;
 mod cube;
 mod dds;
+mod far;
 mod figure;
 mod font;
 mod gltf;
@@ -33,6 +34,7 @@ mod watch;
 pub use assets::{Asset, Assets, Handle};
 pub use blocks::decode;
 pub use cook::{Report, Root, Rules, cook};
+pub use far::{FarModel, Stationary, far_model};
 pub use figure::{
     Alpha, Animation, Channel, Event, Finish, Interpolation, Joint, Light, LightKind, Morph, Path, Skin, UvTransform,
 };
