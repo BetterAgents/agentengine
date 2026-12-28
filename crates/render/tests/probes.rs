@@ -520,6 +520,27 @@ fn local_grids_leave_the_open_air_and_its_reflection_alone() -> Result<()> {
 }
 
 #[test]
+fn the_first_box_keeps_some_sky_while_a_finer_room_stays_dark() -> Result<()> {
+    let mut stage = Stage::new()?;
+    let mut own = rooms(false, 0.)?;
+    own.scene.remove(own.lamp);
+    let (from, to) = DARK[0];
+    let mut look = view(from, to, 0., probes(1.));
+    assert_eq!(most(&stage.draw(&own.scene, &look)?), 0);
+    let first = stage.report();
+    look.environment.probe_sky = 0.38;
+    let part = mean(&stage.draw(&own.scene, &look)?);
+    look.environment.probe_sky = 1.;
+    let bright = mean(&stage.draw(&own.scene, &look)?);
+    assert!(part > 0. && part < bright);
+    assert_eq!((stage.report().bakes, stage.report().lit), (first.bakes, first.lit));
+    let fine = ProbeGrid { center: Vec3::new(2., 1.5, 0.), size: Vec3::new(4.4, 3.4, 4.4), spacing: 0.7 };
+    Arc::make_mut(look.environment.probes.as_mut().unwrap()).grids.push(fine);
+    assert_eq!(most(&stage.draw(&own.scene, &look)?), 0);
+    Ok(())
+}
+
+#[test]
 fn a_sky_that_changes_costs_nothing_and_is_as_bright_as_it_says() -> Result<()> {
     let mut stage = Stage::new()?;
     let mut own = view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., around(Vec3::splat(4.), 2.));

@@ -244,7 +244,7 @@ pub struct Composer {
     pub library: Library,
     pub stage: Stage,
     fonts: Option<Fonts>,
-    weather: Weather,
+    pub(crate) weather: Weather,
 }
 
 /// Of the interface in a window of this size, in units of the canvas.
@@ -332,7 +332,6 @@ impl Composer {
                 Some((Line { eye: one.eye.place.origin, feet, radius: radius.into() }, [target, one.camera]))
             });
             self.stage.scenery.tick = session.tick.0 as f64 - (1. - shot.weight);
-            self.stage.sync(world, &session.places, shot.weight, &shown, &self.library, shot.exact);
         }
         let art = self.library.art();
         let mut look = world.filter(|world| plane::has_plane(world)).map(|world| {
@@ -390,6 +389,11 @@ impl Composer {
             mut canvas, eye, mut sky, background, mut marks, images, mut flat, mut split, cursors, cursor, ..
         } = frame;
         let told = frame.faults;
+        // Game::draw may have supplied another sky. The geometry and lights must use
+        // the very same settings as the sky that appears in the picture.
+        if let Some(world) = scene {
+            self.stage.sync((world, &sky), &session.places, shot.weight, &shown, &self.library, shot.exact);
+        }
         if shot.bare && (scene.is_some() || look.is_some()) {
             canvas.clear();
             marks = Marks::default();
@@ -575,10 +579,6 @@ impl Composer {
         let mut lit = eye.as_ref().map(|eye| self.weather.light(&sky, eye, bounds, fine, grain, &self.library));
         if let (Some(lit), Some(world)) = (&mut lit, scene) {
             lit.environment.probes = probes::wanted(world, &session.places, shot.weight, &mut faults);
-            if lit.environment.probes.is_none() && shot.overlays.iter().any(|own| own == "probes") {
-                let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
-                faults.push(Fault::new("no probes are here to draw over the picture").fix(fix));
-            }
         }
         if let Some(lit) = &lit {
             let [radius, strength] = lit.contact;
@@ -606,19 +606,23 @@ impl Composer {
         });
         let images = images.into_iter().chain(drawn).filter(|name: &String| !portrait::is_alive(name)).collect();
         let mut seconds = Vec::new();
-        if let (Some(world), Some(lit)) = (scene, &lit) {
+        if let (Some(world), Some(lit)) = (scene, &mut lit) {
             let asked = portrait::asked(&canvas);
             let figures = portrait::figures(&asked, world);
             // Only now is it known who stands alone. It changes when a page opens or closes.
             if self.stage.alone != figures {
                 self.stage.alone.clone_from(&figures);
-                self.stage.sync(world, &session.places, shot.weight, &shown, &self.library, shot.exact);
+                self.stage.sync((world, &sky), &session.places, shot.weight, &shown, &self.library, shot.exact);
                 self.stage.faults.clear();
                 if let Some(eye) = &eye {
                     self.stage.look(eye, size);
                 }
             }
             self.stage.set_apart(world, &figures);
+            probes::outdoors(&mut self.stage, world, &sky, &self.library, &mut lit.environment, &mut faults);
+            if let Some(eye) = &eye {
+                probes::lamps(&mut self.stage, world, &sky, &self.library, eye.place.origin, &lit.environment);
+            }
             for (name, size) in asked {
                 let (places, items) = (&session.places, &self.stage.items);
                 match portrait::eye((&name, size), world, places, shot.weight, items, &self.library) {
@@ -634,6 +638,10 @@ impl Composer {
             }
         }
         if let (Some(lit), Some(eye)) = (&mut lit, &eye) {
+            if lit.environment.probes.is_none() && shot.overlays.iter().any(|own| own == "probes") {
+                let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
+                faults.push(Fault::new("no probes are here to draw over the picture").fix(fix));
+            }
             lit.environment.focus = focus(eye, &self.stage.items, &mut faults);
         }
         let spreads = lit.as_ref().is_some_and(|Lit { environment, .. }| {

@@ -14,9 +14,42 @@ are given, also those of a bake. A game does not load in advance: without a cach
 window with probes waits for its pipelines, 0.8 s on an M5 Pro, as the first one with `air` does. A small grid in the scene
 of the title takes that to the start.
 
+## From the ground up
+
+Set `sky.bounce = true` on the first sky. Run `agentengine call probes` with no arguments to see the
+grids, sky share, probe count, storage and [lamp settings](Lamps.md) for the current view. This also works
+with `--no-gpu`. The command returns scene text in `toml`. Copy it into the scene to take control of the
+boxes. Any explicit `probes` take precedence over placement, even when bounce is on.
+
+The wide grid covers terrain and floors. Short rays look for upward faces on still meshes at least
+75 cm across, then for headroom underneath. The spacing starts at 2 m and increases to fit 320 points.
+The same visibility tests as a suggested walk fit up to three finer grids under roofs at least 1 m
+across. They end at the eaves, within 512 points in all. A surface outside keeps its own sky.
+If there is no suitable floor there is no automatic grid.
+Use a hand box for a narrow bridge, a cave deep in one model or a small space on a very large map.
+
+In the wide grid `sky.probe_sky` keeps a share of ordinary sky light and reflection, 0.38 by default.
+The rest comes from what each probe sees through leaves and between trunks and what the ground throws
+back. With local grids and a nonzero sky share, this box blends light smoothly through foliage and
+fades to sky over one more cell. The closer grids still reject light through walls, so a closed room stays dark. To keep this mix when copying
+the boxes, also set `sky.probe_sky = 0.38` and `sky.local_probes = true`. The share applies to the first
+grid in scene order. Set it to 0 for full bounce or 1 for open sky. In the renderer the same switch is
+`view.environment.probe_sky`. It defaults to 0 and changing it reuses the bake.
+
+With `sky.bounce = true`, even hand boxes include still scattered meshes in the bake. Their transforms,
+shapes, surface colours and holes count. Wind and distance fades stay at rest. The placement cache
+changes with still geometry and the stored bake also accounts for materials and shaders. Camera motion,
+wind, the choice of lamp shadows and entities marked `movable` leave both alone. Light colours, energy
+and the sun follow the sky.
+
 ## A sun that moves
 
-On a sky with probes, set `sky.probe_suns = [[17, 75], [45, 107], [60, 148]]` before the first
+With automatic placement, the first bake prepares five directions for bounced sunlight, one at 30°
+elevation in each cardinal direction and one at the zenith. The sun can then move without a new indirect light
+calculation. The list in `call probes` uses degrees. To keep the same light after copying the boxes,
+copy that list into `sky.probe_suns`. A list on the sky takes precedence.
+
+For a closer match along a particular path, set `sky.probe_suns = [[17, 75], [45, 107], [60, 148]]` before the first
 picture. Keep the same list for the whole walk. Each pair has the elevation and heading in degrees
 of `sky.sun`. Include every place where the sun comes to rest. In the renderer give
 `view.environment.probe_suns` the corresponding vectors from the scene towards the sun.
@@ -29,7 +62,7 @@ approximate. Under a deep roof try extra directions near the point where the sun
 With just one, the bounce keeps that direction all day but follows the color and energy.
 
 Each direction costs one more source in the bake and the file. Up to 16 fit in the list.
-An empty list keeps the usual behavior, a new source for each new direction that shines.
+With manual grids an empty list gives a new source for each new direction that shines.
 Time a transition from a warm file too. If the file holds only the end points, preparing a new
 direction on the way between them can take longer than on a cold start with its geometry still
 in memory. Inspect `call drawn` before and after. Neither the geometry bake count nor the number
@@ -55,8 +88,8 @@ agentengine call probes 'samples=[[0,1,0],[3,1.5,2]]' budget=128
 ```
 
 The same preview in a test is `play.suggest_probes(&places, 128)?`. Give 1 to 256 positions, also on different floors.
-The tool looks for a roof within 5 m or walls on three sides within 4 m. Near an eave it also checks half a metre
-to either side along a clear path. It groups steps that see one another and saves room for later shelters. It tries
+The tool looks for a roof within 5 m, leaves within 8 m or walls on three sides within 4 m. Near an eave
+it also checks half a metre to either side along a clear path. It groups steps that see one another and saves room for later shelters. It tries
 wider spacings to fit the budget or avoid solids while keeping probes visible, then smaller boxes if needed.
 `budget` counts existing probes too and defaults to 512 in the command. The renderer checks each grid and the total.
 
@@ -72,9 +105,11 @@ wider spacings to fit the budget or avoid solids while keeping probes visible, t
   and `stats`. Remove these entities to go back. The game keeps the bake for the next start and for export.
 
 This is a geometric estimate before the baker moves any points. It uses the triangles of static meshes and a coarser
-surface for terrain. It skips movers and their children, glass, swaying meshes, cutout materials on entities and
-scattered plants. It does not sample texture alpha or evaluate shaders. The short rays can miss openings and thin or
-unclosed walls. Check a picture on each side.
+surface for terrain. Movers and their children, glass and solid meshes marked for sway are skipped.
+Cutouts sample texture alpha at the mesh UV, even when they sway. Model materials also apply the texture
+transform and the alphas of the material and vertices. The preview counts up to 4000 nearby shapes per
+scatter within 150 m of the centre of the walk. Leaves can give cover without being counted as walls.
+Rays do not evaluate shaders and can miss thin or unclosed walls. Check both sides.
 
 To test a ray the preview looks up nearby instances, then small groups of triangles in the original mesh.
 Copies share a search tree, built when a ray first reaches one. The preview reserves up to 48 MiB for tree nodes,

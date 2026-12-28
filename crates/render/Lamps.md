@@ -37,6 +37,31 @@ with a shadow moves both into the atlas, where the edges are softer.
 | `bias` | More against stripes on a surface, less against a gap at the foot of an object |
 | `opacity`, `importance` | How dark it is, and how early the lamp gets its map |
 
+## Lamps beside glowing surfaces
+
+Set `sky.auto_lamps = true` on the first sky. A lamp next to a glowing mesh gets a pool of light scaled
+to the glow, lamp colour and range, ambient light, sun and sky exposure. Put the lamp on the bulb or within
+5% of its range of the mesh, up to 35 cm. The default energy of 2 allows this adjustment. Any other
+energy, including zero, stays as written. `light.automatic = false` keeps all manual choices on a lamp,
+including an energy of exactly 2. Use `true` to opt in one lamp on a manual sky.
+
+The nearest four eligible lamps get shadows. Use `sky.lamp_shadows = 2` to choose another number or to
+request just the nearest shadows on a manual sky. Zero leaves only explicit `light.shadow = true` lamps.
+Each explicit shadow stays outside the automatic budget. Distance is measured to the main eye, with ties
+in entity order. Lamps with zero range or energy and hidden lamps consume no slots. The atlas limits below
+still apply. Run `agentengine call probes` to see the chosen energy, shadow and near distance per lamp.
+
+A bulb casting into its own housing can throw black spokes across the ground. An automatic lamp places
+the near plane just beyond the bulb and small touching parts, up to about a tenth of the range. Override
+with `light.shadow_near = 0.2` in metres. It is capped at half the range, and 0 restores the usual 64th.
+Keep it smaller than the distance to a nearby wall. The bulb size also gives a softer edge to the shadow.
+Set `light.shadow_softness = 0.012` to give the usual width per metre instead. Give a lamp in a large
+model its own glowing mesh or specify the distance by hand.
+
+The main eye, lamp and fixture transforms, material emission, sky lighting, exposure, lamp settings and
+roof fades can change a picture. Direct shadows follow the current eye without history. The same housing
+distance applies to bounced light whichever lamps hold direct shadows, so walking past them reuses the bake.
+
 ## Choosing the surfaces a lamp reaches
 
 By default a lamp and a surface share light when their `Node::layers` share a bit.

@@ -21,6 +21,7 @@ use things::Wood;
 /// The state of a world for one picture.
 pub struct Now<'a> {
     pub world: &'a World,
+    pub sky: &'a crate::Sky,
     pub places: &'a Places,
     pub weight: f64,
     pub library: &'a Library,
@@ -119,6 +120,16 @@ fn grows(world: &World) -> bool {
 }
 
 impl Scenery {
+    /// The terrain alone when grass and trees grow on the same entity.
+    pub(crate) fn terrain_items(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lands.iter().map(|land| land.shell().owner)
+    }
+
+    /// Instance groups and their owners, for a still copy of the canopy in the probe bake.
+    pub(crate) fn scattered(&mut self) -> impl Iterator<Item = (Entity, NodeId)> + '_ {
+        self.woods.iter_mut().filter_map(|wood| Some((wood.entity, (*wood.node())?)))
+    }
+
     /// Share the terrain textures with ordinary meshes that request a bank.
     pub fn bank(
         &mut self,
@@ -165,11 +176,14 @@ impl Scenery {
         let strength = f64::from(wind.strength);
         self.wind = Vec4::new((side * strength) as f32, (-ahead * strength) as f32, wind.gusts, 0.);
         let grounds = now.library.land().grounds(now.world, now.library);
+        let start = items.len();
         self.all(now, &grounds, scene, items, faults);
         if exact && !self.in_order(scene) {
             self.every_node(|node| _ = scene.remove(node));
             self.forget_nodes();
-            self.all(now, &grounds, scene, &mut Vec::new(), faults);
+            // Terrain, grass and trees keep their indices into the complete list for later queries.
+            items.truncate(start);
+            self.all(now, &grounds, scene, items, faults);
         }
     }
 

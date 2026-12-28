@@ -220,7 +220,7 @@ impl Plan {
             all: [HeadGrid { last: [-2.; 3], ..HeadGrid::default() }; GRIDS],
             // Baking always needs the full light field. Each view chooses how much to show.
             local_only: 0,
-            pad: 0,
+            sky: 0.,
         };
         for (to, grid) in head.all.iter_mut().zip(&self.grids) {
             *to = HeadGrid {
@@ -288,7 +288,7 @@ struct Head {
     grids: u32,
     texel: f32,
     local_only: u32,
-    pad: u32,
+    sky: f32,
     outside: Light,
     all: [HeadGrid; GRIDS],
 }
@@ -571,6 +571,7 @@ pub(super) struct Baker {
     light: Vec<Light>,
     outside: Light,
     local_only: bool,
+    sky: f32,
     /// What they are of, and how often they were new.
     colors: Vec<(Source, [f32; 3])>,
     edition: u64,
@@ -613,7 +614,8 @@ impl Baker {
         cache: &mut Resources,
     ) -> Result<()> {
         let from = &From { scene, env: &view.environment, wanted, pass };
-        self.local_only = view.environment.local_probes;
+        self.sky = view.environment.probe_sky.clamp(0., 1.);
+        self.local_only = view.environment.local_probes || self.sky > 0.;
         let still = Still::new(scene, wanted);
         (self.nodes, self.unused) = (still.nodes, 0);
         let text = self.tools(gpu, cache)?.text;
@@ -792,6 +794,7 @@ pub(super) struct Shown {
     /// Of the baker.
     edition: u64,
     local_only: bool,
+    sky: f32,
 }
 impl Shown {
     /// `white` stands for the depths of no probe.
@@ -806,10 +809,11 @@ impl Shown {
             lights: solid(gpu, "light of probes", plan.lights(), TextureFormat::Rgba16Float, TextureUsages::COPY_DST),
             edition: 0,
             local_only: false,
+            sky: 0.,
         }
     }
     fn write(&mut self, gpu: &Gpu, baker: &Baker) {
-        if self.edition == baker.edition && self.local_only == baker.local_only {
+        if self.edition == baker.edition && self.local_only == baker.local_only && self.sky == baker.sky {
             return;
         }
         let none = Plan::default();
@@ -817,6 +821,8 @@ impl Shown {
         let mut head = plan.head(roots_of(&baker.outside));
         self.local_only = baker.local_only;
         head.local_only = u32::from(self.local_only);
+        self.sky = baker.sky;
+        head.sky = self.sky;
         gpu.queue.write_buffer(&self.head, 0, bytemuck::bytes_of(&head));
         if self.edition == baker.edition {
             return;

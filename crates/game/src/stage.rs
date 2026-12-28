@@ -4,7 +4,7 @@ use crate::figures;
 use crate::library::Library;
 use crate::look::{Finish, Flash, Hidden, Light, Look, Material, Mesh, NoReflection};
 use crate::places::Places;
-use crate::probes::{self, Probes, Still};
+use crate::probes::{self, Still};
 use crate::scenery::{self, Scenery};
 use crate::shapes;
 use crate::surface::{self, Left, Rich, Sway};
@@ -343,8 +343,9 @@ pub struct Stage {
     outfits: HashMap<String, Vec<render::Material>>,
     figures: BTreeMap<Entity, Dressed>,
     /// The last is whether it stands still.
-    lights: Vec<(Entity, NodeId, Option<(Light, bool)>)>,
-    still: Still,
+    pub(crate) lights: Vec<(Entity, NodeId, Option<(Light, bool)>)>,
+    pub(crate) still: Still,
+    pub(crate) fixtures: Option<Box<probes::Fixtures>>,
     contact: Option<(NodeId, render::Material, [f32; 2])>,
     pub(crate) waters: Waters,
     trails: Trails,
@@ -396,6 +397,7 @@ impl Default for Stage {
             figures: BTreeMap::new(),
             lights: Vec::new(),
             still: Still::default(),
+            fixtures: None,
             contact: None,
             waters: Waters::default(),
             trails: Trails::default(),
@@ -434,7 +436,7 @@ impl Stage {
     /// alone, whatever was drawn before, so that equal states give equal pictures.
     pub fn sync(
         &mut self,
-        world: &World,
+        (world, sky): (&World, &crate::Sky),
         places: &Places,
         weight: f64,
         figures: &[(Entity, Shown)],
@@ -463,7 +465,7 @@ impl Stage {
         let hides = world.first::<Hidden>().is_some();
         let flashes = world.first::<Flash>().is_some();
         let painted = world.first::<agentengine_land::Decal>().is_some();
-        let probed = world.first::<Probes>().is_some();
+        let probed = probes::enabled(world, sky);
         let has_land = world.first::<TerrainLook>().is_some();
         let selective = world.first::<NoReflection>().is_some();
         let channels = world.first::<crate::LightChannels>().is_some();
@@ -473,7 +475,7 @@ impl Stage {
             let flames = world.all::<Emitter>().map(|(entity, _)| entity);
             self.gone = flames.filter(|one| self.over(places.global(world, *one, weight).origin) < 0.5).collect();
         }
-        let climate = self.weather.climate(world, places, weight);
+        let climate = self.weather.climate(world, places, weight, sky.weathering == Some(true));
         let mut faded = Vec::new();
         for (entity, mesh) in world.all::<Mesh>() {
             if hides && hidden(world, entity) {
@@ -522,6 +524,7 @@ impl Stage {
                 continue;
             }
             if !known {
+                self.fixtures = None;
                 let (material, look) = (world.get::<Material>(entity), world.get::<Look>(entity));
                 let sway = world.get::<Sway>(entity).copied();
                 if let Some(old) = self.seen[index].take() {
@@ -594,7 +597,7 @@ impl Stage {
             self.still.clear(&mut self.scene);
         }
         self.veil(faded, exact, library);
-        let now = scenery::Now { world, places, weight, library, hides, has_land, selective, channels };
+        let now = scenery::Now { world, sky, places, weight, library, hides, has_land, selective, channels };
         self.waters.sync(&now, &mut self.scene, &mut self.items);
         self.trails.sync(world, places, weight, self.unseen, &mut self.scene);
         let lamp = self.shine(world, places, weight, hides, probed);
@@ -1008,7 +1011,7 @@ impl Stage {
             if let Some((old, true)) = known
                 && stands
                 && way(old, &node.transform) != way(&light, &place)
-                && probes::reaches(world, places, weight, place.origin, light.range)
+                && probes::reaches(world, places, weight, place.origin, light.range, &self.still)
             {
                 gone = Some(*entity);
             }
@@ -1025,6 +1028,33 @@ impl Stage {
             });
         }
         gone
+    }
+
+    /// Light from the selected parts of this mesh, including material overrides and a worn look.
+    /// Use each part's own bounds. An unlit base and a bulb may be in a single model.
+    pub(crate) fn emitters<'a>(
+        &'a self,
+        item: &'a Item,
+        library: &'a Library,
+    ) -> impl Iterator<Item = (Aabb, [f32; 3])> + 'a {
+        let seen = self.seen.get(item.entity.index()).and_then(Option::as_ref).filter(|s| s.entity == item.entity);
+        seen.into_iter().flat_map(|s| s.parts.iter()).filter_map(move |part| {
+            let group = &self.groups[part.group];
+            let skin = &group.key.skin;
+            let light = if let Some((name, index)) = &skin.file {
+                let model = self.clothes.get(name).cloned().or_else(|| library.model(name))?;
+                surface::light(&still(&model, *index as usize))
+            } else if group.glass || skin.bank.is_some() {
+                return None;
+            } else {
+                // The original pigment, before a flash or a camera fade.
+                [part.custom[2], part.custom[3], part.color.a]
+            };
+            if light == [0.; 3] {
+                return None;
+            }
+            Some((around(item.place * part.place, group.mesh.bounds()), light))
+        })
     }
 
     /// The lamps of the last picture, each as strong as it was there. One that is hidden is none.
@@ -1105,6 +1135,11 @@ impl Stage {
         }
     }
 
+    /// Surface materials and their owners, so the probe rays can test imported cutouts.
+    pub(crate) fn probe_materials(&self) -> impl Iterator<Item = (&[usize], &render::Mesh, &render::Material)> {
+        self.groups.iter().map(|g| (g.owners.as_slice(), &g.mesh, &g.material))
+    }
+
     /// The programs on this entity's nodes after sync. A model can have one per surface, and a
     /// node can replace any of them. Which triangles are in the picture depends on the camera.
     #[cfg(not(feature = "packaged"))]
@@ -1147,8 +1182,16 @@ impl Stage {
     }
     /// The same with what is scattered near another place.
     pub fn surfaces_near(&self, at: Vec3) -> Vec<Shell<'_>> {
+        self.shells(at, false)
+    }
+    /// A roof between the camera and a player still stops light. Use the same opaque
+    /// parts as the baker, independent of the camera used to inspect this place.
+    pub(crate) fn probe_surfaces(&self, at: Vec3) -> Vec<Shell<'_>> {
+        self.shells(at, true)
+    }
+    fn shells(&self, at: Vec3, still: bool) -> Vec<Shell<'_>> {
         let mut all = Vec::new();
-        for group in self.groups.iter().filter(|group| !group.unseen) {
+        for group in self.groups.iter().filter(|group| still || !group.unseen) {
             for (owner, copy) in group.owners.iter().zip(&group.next) {
                 all.extend(group.mesh.surfaces().iter().map(|surface| Shell {
                     owner: *owner,
@@ -1158,6 +1201,10 @@ impl Stage {
                     glass: group.glass,
                 }));
             }
+        }
+        if still {
+            self.scenery.shells(at, &mut all);
+            return all;
         }
         for veil in self.veils.values() {
             all.extend(veil.mesh.surfaces().iter().map(|surface| Shell {
@@ -2053,7 +2100,7 @@ fn light_channels_split_shared_meshes_and_follow_the_nearest_parent() {
     let mut stage = Stage::default();
     let library = Library::new(Default::default());
     let mut groups = |world: &World| {
-        stage.sync(world, &Places::default(), 1., &[], &library, true);
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &[], &library, true);
         let mut masks: Vec<_> = stage.groups.iter().filter(|g| g.node.is_some()).map(|g| g.key.lamp_mask).collect();
         masks.sort();
         masks
@@ -2075,6 +2122,7 @@ fn light_channels_split_shared_meshes_and_follow_the_nearest_parent() {
 
 #[test]
 fn only_stationary_lamps_join_the_probe_layer_while_there_are_probes() {
+    use crate::probes::Probes;
     let mut world = World::new();
     let [still, moving, grid] = ["still", "moving", "grid"].map(|name| world.spawn(name));
     for lamp in [still, moving] {
@@ -2089,7 +2137,7 @@ fn only_stationary_lamps_join_the_probe_layer_while_there_are_probes() {
         } else {
             world.remove::<Probes>(grid);
         }
-        stage.sync(&world, &Places::default(), 1., &[], &library, true);
+        stage.sync((&world, &crate::Sky::default()), &Places::default(), 1., &[], &library, true);
         assert_eq!(stage.lights.len(), 2);
         for (entity, node, _) in &stage.lights {
             assert_eq!(stage.scene[*node].layers & probes::LAYER != 0, on && *entity == still);
@@ -2126,7 +2174,7 @@ fn the_box_around_a_thing_follows_it() {
     world.attach(load, Some(cart)).unwrap();
     let library = Library::new(std::env::temp_dir().join("no such folder"));
     let sync = |stage: &mut Stage, world: &World| {
-        stage.sync(world, &Places::default(), 1., &[], &library, false);
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &[], &library, false);
         stage.items.iter().map(|item| (item.entity, item.place, item.around())).collect::<Vec<_>>()
     };
     let mut kept = Stage::default();

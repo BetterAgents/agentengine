@@ -532,7 +532,7 @@ fn weather_follows_the_surface_and_the_nearest_water_and_can_be_removed() {
     assert!(differ(&inferred, &clear) > 800);
     // A reset keeps the grain of a stone aligned even though the sky still gives it moss.
     let state = &host.session.state;
-    let climate = crate::materials::Weather::default().climate(&state.game.world, &host.session.places, 1.);
+    let climate = crate::materials::Weather::default().climate(&state.game.world, &host.session.places, 1., true);
     let turns = |own: &Material| climate.on(floor, Vec3::ZERO, Some(own), None, &state.base.library).unwrap().stone;
     let mut stone = Material::like("stone");
     assert!(turns(&stone));

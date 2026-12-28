@@ -552,11 +552,31 @@ pub struct Light {
     /// Whether things in its light cast shadows. A lamp that shines to all sides needs six times the work of a
     /// spotlight.
     pub shadow: bool,
+    /// Override the sky's automatic lighting for this lamp. False keeps its own energy and shadow.
+    #[reflect(added)]
+    pub automatic: Option<bool>,
+    /// Metres around the lamp that cast no shadow. Zero chooses a 64th of the range.
+    /// Automatic lamps estimate it from the bulb and housing.
+    #[reflect(added, min = 0)]
+    pub shadow_near: Option<f32>,
+    /// Width of the soft edge to either side of a shadow per metre from the lamp.
+    /// Automatic lamps use the size of the bulb. Other lamps use 0.012.
+    #[reflect(added, min = 0, max = 1)]
+    pub shadow_softness: Option<f32>,
 }
 
 impl Default for Light {
     fn default() -> Self {
-        Self { color: Color::rgb(1., 0.93, 0.82), energy: 2., range: 8., spot: None, shadow: false }
+        Self {
+            color: Color::rgb(1., 0.93, 0.82),
+            energy: 2.,
+            range: 8.,
+            spot: None,
+            shadow: false,
+            automatic: None,
+            shadow_near: None,
+            shadow_softness: None,
+        }
     }
 }
 
@@ -565,7 +585,7 @@ impl Light {
         Self { color, energy, range, ..Self::default() }
     }
     pub fn spot(color: Color, energy: f32, range: f32, degrees: f32) -> Self {
-        Self { color, energy, range, spot: Some(degrees), shadow: true }
+        Self { color, energy, range, spot: Some(degrees), shadow: true, ..Self::default() }
     }
 }
 
@@ -706,6 +726,18 @@ pub struct Sky {
     /// Keep the sky light and reflections of the open air beyond the probe grids.
     #[reflect(added)]
     pub local_probes: bool,
+    /// Place bounce probes from walkable ground and shelter. Explicit probe grids take precedence.
+    #[reflect(added)]
+    pub bounce: Option<bool>,
+    /// Keep this share of sky light and reflection in the first grid. Outdoor bounce uses less sky in shelters.
+    #[reflect(added, min = 0, max = 1)]
+    pub probe_sky: Option<f32>,
+    /// Set the intensity of lamps near glowing surfaces to suit the exposure.
+    #[reflect(added)]
+    pub auto_lamps: Option<bool>,
+    /// Give up to this many nearby lamps shadows. Zero leaves only hand-picked shadows.
+    #[reflect(added, max = 256)]
+    pub lamp_shadows: Option<u32>,
     /// Prepare bounced sunlight in the probes for up to 16 directions, in the same degrees as
     /// `sun`. Give the same list on all skies from the beginning. The direct sun moves as usual.
     /// Without a list, a new sun direction may make the probes work out the light during play.
@@ -964,6 +996,10 @@ impl Default for Sky {
             ambient: 1.,
             ambient_color: None,
             local_probes: false,
+            bounce: None,
+            probe_sky: None,
+            auto_lamps: None,
+            lamp_shadows: None,
             probe_suns: Vec::new(),
             color: None,
             fog: None,

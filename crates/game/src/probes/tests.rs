@@ -568,6 +568,20 @@ fn an_export_has_the_light_of_the_walls_that_are_there() {
 }
 
 #[test]
+fn an_export_finds_the_same_automatic_grid_as_a_picture() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("assets/scenes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let field = "[entities.sky]\nsky = { bounce = true }\n[entities.floor]\nmesh.plane.size = [8, 8]\n\
+                 [entities.eye]\nat = [0, 1, 4]\ncamera = {}\n";
+    std::fs::write(folder.join("field.toml"), field).unwrap();
+    let planned = scenes(&Base::open::<House>(root.path()).unwrap());
+    assert_eq!(planned.len(), 1);
+    assert!(crate::export::light::<House>(root.path(), planned.clone()).is_empty());
+    assert!(has_light(&planned[0].1, &current(root.path())));
+}
+
+#[test]
 fn a_roof_at_the_shoulder_counts_only_on_this_side_of_a_wall() {
     let root = tempfile::tempdir().unwrap();
     let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
@@ -616,4 +630,135 @@ fn a_coarser_grid_can_avoid_a_solid_without_hiding_the_walk() {
     assert_eq!(grid["spacing"], 1.25, "{preview}");
     assert_eq!(grid["inside"], 0);
     assert!(preview["coverage"][0]["visible"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn a_cutout_shelters_the_walk_only_where_it_has_leaves() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("assets")).unwrap();
+    let rgba: Vec<_> = (0..256).flat_map(|i| [0, 255, 0, if i % 16 < 8 { 0 } else { 255 }]).collect();
+    Pixels { width: 16, height: 16, rgba }.write_png(root.path().join("assets/leaves.png")).unwrap();
+    let mut play = crate::Play::<House>::in_folder(root.path(), 1, None).unwrap();
+    let world = &mut play.game_mut().world;
+    let crown = world.spawn("crown");
+    let leaf = Material { cut: 0.5, tile: 8., texture: Some("leaves.png".into()), ..Default::default() };
+    world
+        .with(crown, Mesh::plane(8., 8.))
+        .with(crown, at(0., 6., 0.))
+        .with(crown, leaf)
+        .with(crown, crate::Sway::default());
+    let preview = play.suggest_probes(&[Vec3::LEFT * 2., Vec3::RIGHT * 2.], 160).unwrap();
+    assert_ne!(preview["coverage"][0]["sheltered"], preview["coverage"][1]["sheltered"], "{preview}");
+    assert!(preview["warnings"].as_array().unwrap().is_empty(), "{preview}");
+}
+
+#[test]
+fn automatic_lamps_follow_the_eye_and_exposure_and_restore_the_authored_light() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    host.without_card();
+    let [sky, lamp, eye] = ["sky", "lamp", "eye"].map(|name| entity(&host, name));
+    let world = &mut host.session.state.game.world;
+    let [other, dark, hand] = ["other", "unlit", "manual"].map(|name| world.spawn(name));
+    let mut day = Sky { auto_lamps: Some(true), lamp_shadows: Some(1), ..Sky::new(Mood::Day) };
+    world.with(sky, day.clone()).with(eye, at(0., 2.5, 1.));
+    let glow = Material { emission: Color::WHITE, energy: 4., ..Default::default() };
+    let bulb = world.spawn("bulb");
+    world.with(bulb, at(1., 2.5, 0.)).with(bulb, Mesh::ball(0.2)).with(bulb, glow.clone());
+    world.with(other, Light::lamp(Color::WHITE, 1., 6.)).with(other, at(-1., 2.5, 0.));
+    world.with(dark, Light::lamp(Color::WHITE, 0., 6.)).with(dark, at(0., 2.5, 1.));
+    world.with(hand, Light { shadow: true, shadow_near: Some(12.), ..Light::default() });
+    let before = host.probe_verb(&json!({})).unwrap();
+    assert_eq!(before, host.probe_verb(&json!({})).unwrap());
+    let lamps = &before["lamps"];
+    assert_eq!(lamps[0]["shadow"], true, "{before}");
+    assert!(lamps[0]["shadow_near"].as_f64().unwrap() > 0.2);
+    assert!(lamps[0]["shadow_softness"].as_f64().unwrap() > 0.02);
+    assert_eq!(lamps[1]["shadow"], false);
+    assert_eq!(lamps[2]["energy"], 0.);
+    assert_eq!(lamps[3]["shadow_near"], 4.);
+    let compose = |host: &mut Host<House>| {
+        host.composer.compose(&host.session, &Shot::new([320, 180]), &[]).unwrap();
+        host.composer.stage.lamps().map(|(_, lamp)| *lamp).collect::<Vec<_>>()
+    };
+    let initial = compose(&mut host);
+    // A separate shadow budget still clears the housing without changing the lamp's power.
+    let budget = Sky { auto_lamps: None, ..day.clone() };
+    host.session.state.game.world.with(sky, budget);
+    let shadow_only = compose(&mut host);
+    assert!(shadow_only[0].shadow && shadow_only[0].shadow_near.unwrap() > 0.2);
+    assert_eq!(shadow_only[0].energy, 2.);
+    day.exposure = 0.5;
+    host.session.state.game.world.with(sky, day.clone()).with(eye, at(-1., 2.5, 1.));
+    let next = compose(&mut host);
+    assert!(!next[0].shadow && next[0].energy < initial[0].energy);
+    assert!(next[1].shadow && next[1].energy == 1.);
+    day.lamp_shadows = Some(0);
+    host.session.state.game.world.with(sky, day);
+    assert!(!compose(&mut host)[1].shadow);
+    host.session.state.game.world.with(bulb, crate::Hidden);
+    assert_eq!(compose(&mut host)[0].energy, 2.);
+    host.session.state.game.world.remove::<crate::Hidden>(bulb);
+    assert_eq!(compose(&mut host)[0].energy, next[0].energy);
+    host.session.state.game.world.with(bulb, Material::default());
+    assert_eq!(compose(&mut host)[0].energy, 2.);
+    host.session.state.game.world.with(bulb, glow).with(lamp, at(0., 2.5, 0.));
+    assert_eq!(compose(&mut host)[0].energy, 2.);
+    host.session.state.game.world.with(lamp, at(1., 2.5, 0.));
+    assert_eq!(compose(&mut host)[0].energy, next[0].energy);
+    host.session.state.game.world.with(sky, Sky::new(Mood::Day));
+    let restored = compose(&mut host);
+    assert_eq!(restored[0], Light::lamp(Color::WHITE, 2., 8.));
+    assert!(restored[3].shadow);
+}
+
+#[test]
+fn a_walk_under_trees_keeps_the_bake_when_the_nearest_lamp_changes() {
+    use agentengine_land::{Landform, Scatter, Terrain};
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let [sky, eye, lamp, grid] = ["sky", "eye", "lamp", "probes"].map(|name| entity(&host, name));
+    let world = &mut host.session.state.game.world;
+    let [ground, other] = ["ground", "other"].map(|name| world.spawn(name));
+    let flat = Terrain { size: Vec2::splat(12.), kind: Landform::Flat, height: 0., ..Terrain::default() };
+    world.with(ground, flat).with(ground, at(0., -0.3, 0.));
+    world.with(ground, Scatter { density: 8., distance: 25., ..Default::default() });
+    world.with(other, Light::default()).with(other, at(-2., 2.5, 0.));
+    world.with(lamp, Mesh::ball(0.2)).with(lamp, Material { emission: Color::WHITE, ..Default::default() });
+    let day = Sky { bounce: Some(true), auto_lamps: Some(true), lamp_shadows: Some(1), ..Sky::new(Mood::Day) };
+    world.with(sky, day.clone());
+    let manual = host.probe_verb(&json!({})).unwrap();
+    assert_eq!(manual["probes"], 72);
+    assert_eq!(manual["probe_sky"], 0.);
+    host.session.state.game.world.remove::<Probes>(grid);
+    let automatic = host.probe_verb(&json!({})).unwrap();
+    assert!(automatic["probe_sky"].as_f64().unwrap() > 0.);
+    assert_eq!(automatic["grids"][0]["size"][0], 12.);
+    assert_eq!(automatic["probe_suns"], json!(outdoors::SUNS));
+    assert!(automatic["grids"].as_array().unwrap().len() >= 2, "{automatic}");
+    assert!(automatic["grids"][1]["size"][0].as_f64().unwrap() <= 6.41);
+    assert!(automatic["grids"][1]["size"][2].as_f64().unwrap() <= 4.41);
+    assert!(automatic["toml"].as_str().unwrap().contains("light_grid_1"));
+    take(&mut host);
+    let first = host.painter().unwrap().probes().unwrap();
+    assert_eq!(first.bakes, 1);
+    let field = host.composer.stage.still.field.as_ref().unwrap().plan.as_ref().unwrap().clone().unwrap();
+    let later = Sky { sun: Some([25., 147.]), ..day.clone() };
+    host.session.state.game.world.with(eye, at(-2., 1.6, 1.6)).with(sky, later);
+    host.step();
+    take(&mut host);
+    let next = host.painter().unwrap().probes().unwrap();
+    assert_eq!((next.bakes, next.lit), (1, first.lit));
+    let plan = host.composer.stage.still.field.as_ref().unwrap().plan.as_ref().unwrap().as_ref().unwrap();
+    assert!(Arc::ptr_eq(plan, &field));
+    host.session.state.game.world.with(sky, Sky::new(Mood::Day));
+    take(&mut host);
+    assert!(host.composer.stage.still.field.is_none());
+    assert!(host.composer.stage.still.bulbs.is_empty());
+    host.session.state.game.world.with(sky, day);
+    take(&mut host);
+    let stage = &host.composer.stage;
+    assert_eq!(stage.items[stage.scenery.terrain_items().next().unwrap()].entity, ground);
+    let again = stage.still.field.as_ref().unwrap().plan.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(again.grids, field.grids);
 }

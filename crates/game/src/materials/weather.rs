@@ -2,7 +2,7 @@
 //! completely clean on different entities. None of these choices change its asset, physics or saved state.
 use super::masks::Masks;
 use crate::library::Library;
-use crate::look::{Finish, Material, MaterialField, Sky, Weathering};
+use crate::look::{Finish, Material, MaterialField, Weathering};
 use crate::places::Places;
 use crate::surface::Sway;
 use crate::{scenery, water};
@@ -28,8 +28,7 @@ pub(crate) struct Climate<'a> {
 }
 
 impl Weather {
-    pub fn climate<'a>(&self, world: &'a World, places: &'a Places, weight: f64) -> Climate<'a> {
-        let automatic = world.first::<Sky>().is_some_and(|(_, sky)| sky.weathering == Some(true));
+    pub fn climate<'a>(&self, world: &'a World, places: &'a Places, weight: f64, automatic: bool) -> Climate<'a> {
         Climate { world, places, weight, automatic, sheets: OnceCell::new() }
     }
 

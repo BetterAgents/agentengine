@@ -101,6 +101,44 @@ fn holes_glass_and_both_sides_have_the_same_light_as_all_else() {
 
 #[cfg(not(feature = "packaged"))]
 #[test]
+fn unused_model_materials_cannot_turn_a_panel_into_a_bulb() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let (text, data) = square(json!({"doubleSided":true}));
+    let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    file["materials"].as_array_mut().unwrap().push(json!({"emissiveFactor": [1,1,1]}));
+    write(root, "models/panel.gltf", file.to_string());
+    write(root, "models/square.bin", data);
+    let image = Pixels { width: 2, height: 2, rgba: vec![255; 16] };
+    image.write_png(root.join("assets/models/leaf.png")).unwrap();
+    write(
+        root,
+        "scenes/main.toml",
+        r#"
+[entities.sky]
+sky = { mood = "day", auto_lamps = true }
+[entities.eye]
+at = [0, 1, 4]
+camera = {}
+[entities.panel]
+mesh.model.file = "models/panel.gltf"
+[entities.lamp]
+at = [0, 1, 0]
+light = {}
+"#,
+    );
+    let mut host = host(root);
+    host.compose(&with(&[])).unwrap();
+    assert_eq!(host.composer.stage.lamps().next().unwrap().1.energy, 2.);
+    let world = &mut host.session.state.game.world;
+    let panel = world.find("panel").unwrap();
+    world.with(panel, Material { emission: Color::WHITE, energy: 4., ..Default::default() });
+    host.compose(&with(&[])).unwrap();
+    assert_ne!(host.composer.stage.lamps().next().unwrap().1.energy, 2.);
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
 fn a_model_keeps_its_cutout_when_light_passes_through_it() {
     use agentengine_render::Uniform;
     let folder = tempfile::tempdir().unwrap();

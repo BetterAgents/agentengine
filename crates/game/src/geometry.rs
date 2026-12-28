@@ -1,14 +1,16 @@
 //! Short rays through still surfaces for offline inspections, even without physics.
 use crate::library::Library;
 use crate::places::Places;
+use crate::probes::Mask;
 use crate::stage::Stage;
 use crate::{Light, Material, Mesh, Sway};
-use agentengine_core::{Aabb, Basis, Fault, Result, Transform3D, Vec3};
-use agentengine_land::Terrain;
+use agentengine_core::{Aabb, Basis, Color, Fault, Result, Transform3D, Vec2, Vec3};
+use agentengine_land::{Scatter, Terrain};
 use agentengine_world::{Entity, World};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// Storage allowance for the two levels of search trees and their shape and instance records.
 /// Reserve the full trees even for the surfaces that may never be reached by a ray.
@@ -18,7 +20,8 @@ const BATCH: usize = 16;
 
 pub(super) fn stage(world: &World, library: &Library) -> Result<Stage> {
     let mut stage = Stage::default();
-    stage.sync(world, &Places::default(), 1., &[], library, true);
+    let sky = world.first::<crate::Sky>().map_or_else(crate::Sky::default, |(_, sky)| sky.clone());
+    stage.sync((world, &sky), &Places::default(), 1., &[], library, true);
     stage.faults.pop().map_or(Ok(stage), Err)
 }
 
@@ -78,6 +81,10 @@ impl Tree {
 struct Shape<'a> {
     points: Cow<'a, [Vec3]>,
     indices: &'a [u32],
+    uv: &'a [Vec2],
+    colors: &'a [Color],
+    /// The stage gives one box for a whole scatter. Index the actual copies for short rays.
+    bounds: Option<Aabb>,
     tree: OnceCell<Tree>,
 }
 impl Shape<'_> {
@@ -88,12 +95,15 @@ impl Shape<'_> {
         let first = i * BATCH;
         first..self.count().min(first + BATCH)
     }
-    fn corners(&self, i: usize) -> [Vec3; 3] {
-        // The stage holds validated render meshes.
+    fn indices(&self, i: usize) -> [usize; 3] {
         std::array::from_fn(|k| {
             let j = i * 3 + k;
-            self.points[if self.indices.is_empty() { j } else { self.indices[j] as usize }]
+            if self.indices.is_empty() { j } else { self.indices[j] as usize }
         })
+    }
+    fn corners(&self, i: usize) -> [Vec3; 3] {
+        // The stage holds validated render meshes.
+        self.indices(i).map(|j| self.points[j])
     }
     fn tree(&self) -> &Tree {
         self.tree.get_or_init(|| {
@@ -115,6 +125,8 @@ struct Instance {
     mirrored: bool,
     ground: bool,
     plane: bool,
+    foliage: bool,
+    mask: Option<Arc<Mask>>,
 }
 
 pub(super) struct Walls<'a> {
@@ -132,6 +144,7 @@ pub(super) struct Hit {
     pub back: bool,
     pub ground: bool,
     pub plane: bool,
+    pub foliage: bool,
 }
 
 impl<'a> Walls<'a> {
@@ -140,7 +153,7 @@ impl<'a> Walls<'a> {
     }
     fn build(stage: &'a Stage, world: &World, library: &Library, near: Aabb, limit: usize) -> Result<Self> {
         let help = ("probe preview", "ask about a shorter route or split a large mesh into separate nearby pieces");
-        Self::selected(stage, world, library, limit, help, |_, bounds| near.intersects(bounds))
+        Self::selected(stage, world, library, limit, help, Some(near.get_center()), |_, bounds| near.intersects(bounds))
     }
 
     #[cfg(not(feature = "packaged"))]
@@ -157,7 +170,7 @@ impl<'a> Walls<'a> {
         role: &str,
     ) -> Result<Self> {
         let help = ("footing", "select fewer ground surfaces or split a large mesh into smaller pieces");
-        let walls = Self::selected(stage, world, library, LIMIT, help, |owner, _| only.contains(&owner))?;
+        let walls = Self::selected(stage, world, library, LIMIT, help, None, |owner, _| only.contains(&owner))?;
         let seen: BTreeSet<_> = walls.items.iter().map(|i| i.owner).collect();
         if let Some(missing) = only.difference(&seen).next() {
             return Err(Fault::new(format!("no {role} triangles for `{}`", world.label(*missing)))
@@ -181,27 +194,49 @@ impl<'a> Walls<'a> {
         library: &Library,
         limit: usize,
         (label, fix): (&str, &str),
+        probes: Option<Vec3>,
         include: impl Fn(Entity, Aabb) -> bool,
     ) -> Result<Self> {
         let mut left = limit;
         let materials = library.materials();
+        let terrain = probes.map(|_| stage.scenery.terrain_items().collect::<BTreeSet<_>>());
+        let mut cuts = HashMap::new();
+        if probes.is_some() {
+            for (owners, mesh, material) in stage.probe_materials() {
+                if let Some(mask) = Mask::new(material) {
+                    for &owner in owners {
+                        for surface in mesh.surfaces() {
+                            cuts.insert((owner, std::ptr::from_ref(surface)), mask.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut checked = BTreeSet::new();
         let mut known = HashMap::new();
         let mut items = Vec::new();
         let mut shapes = Vec::new();
-        for shell in stage.surfaces() {
+        for shell in probes.map_or_else(|| stage.surfaces(), |at| stage.probe_surfaces(at)) {
             let item = stage.items[shell.owner];
             let owner = item.entity;
-            let ground = world.has::<Terrain>(owner);
+            let ground = terrain.as_ref().map_or_else(|| world.has::<Terrain>(owner), |ids| ids.contains(&shell.owner));
             let mesh = world.get::<Mesh>(owner);
-            // A card full of holes is a poor substitute for a roof. Wind is drawn in a shader.
+            let scattered = probes.is_some() && !ground && world.has::<Scatter>(owner);
             if shell.glass
                 || !include(owner, item.around())
-                || mesh.is_none() && !ground
+                || mesh.is_none() && !ground && !scattered
                 || world.has::<Light>(owner)
                 || crate::scenery::is_mover(world, owner)
-                || world.has::<Sway>(owner)
-                || world.get::<Material>(owner).is_some_and(|own| materials.whole(own).cut > 0.)
+            {
+                continue;
+            }
+            // A leaf catches light but cannot carry a foot. Keep the ground queries opaque.
+            let mut mask = cuts.get(&(shell.owner, std::ptr::from_ref(shell.surface))).cloned();
+            if scattered {
+                mask = shell.surface.material.as_ref().and_then(Mask::new);
+            }
+            if probes.is_none() && world.get::<Material>(owner).is_some_and(|own| materials.whole(own).cut > 0.)
+                || !scattered && mask.is_none() && world.has::<Sway>(owner)
             {
                 continue;
             }
@@ -223,13 +258,30 @@ impl<'a> Walls<'a> {
             let shape = if let Some(&id) = known.get(&key) {
                 id
             } else {
-                let shape = Shape { points: shell.points, indices: &shell.surface.indices, tree: OnceCell::new() };
+                let bounds = if scattered {
+                    let Some(&first) = shell.points.first() else { continue };
+                    Some(shell.points.iter().copied().fold(Aabb::new(first, Vec3::ZERO), Aabb::expand))
+                } else {
+                    None
+                };
+                let shape = Shape {
+                    points: shell.points,
+                    indices: &shell.surface.indices,
+                    uv: &shell.surface.uv,
+                    colors: &shell.surface.colors,
+                    bounds,
+                    tree: OnceCell::new(),
+                };
                 reserve(Tree::bytes(shape.count().div_ceil(BATCH)) + size_of::<Shape>())?;
                 let id = shapes.len();
                 shapes.push(shape);
                 known.insert(key, id);
                 id
             };
+            let bounds = shapes[shape].bounds.map_or_else(|| item.around(), |b| crate::stage::around(shell.place, b));
+            if !include(owner, bounds.grow(0.001)) {
+                continue;
+            }
             reserve(Tree::bytes(1) + size_of::<Instance>())?;
             // Imported sheets have slightly padded bounds. A thickness ray can start beyond a thin sheet.
             let width = |i: usize| f64::from(item.bounds.size[i]) * item.place.basis.column(i).length();
@@ -240,7 +292,9 @@ impl<'a> Walls<'a> {
             items.push(Instance {
                 owner,
                 shape,
-                bounds: item.around(),
+                bounds,
+                foliage: scattered || mask.is_some(),
+                mask,
                 place,
                 inverse,
                 mirrored: det < 0.,
@@ -254,10 +308,22 @@ impl<'a> Walls<'a> {
 
     /// First surface along a unit direction, counting both sides of each wall.
     pub fn hit(&self, at: Vec3, way: Vec3, far: f64) -> Option<Hit> {
+        self.trace(at, way, far, true)
+    }
+
+    /// Ignore leaves and loose scatter when finding places a walker can stand or a roof can fit.
+    pub fn solid(&self, at: Vec3, way: Vec3, far: f64) -> Option<Hit> {
+        self.trace(at, way, far, false)
+    }
+
+    fn trace(&self, at: Vec3, way: Vec3, far: f64, foliage: bool) -> Option<Hit> {
         let mut nearest = None;
         let mut end = far;
         self.tree.along(at, at + way * far, |i| {
             let item = &self.items[i];
+            if item.foliage && !foliage {
+                return;
+            }
             let shape = &self.shapes[item.shape];
             let to = at + way * end;
             let mut check = |triangle| {
@@ -265,7 +331,18 @@ impl<'a> Walls<'a> {
                 if item.mirrored {
                     corners.swap(1, 2);
                 }
-                if let Some(hit) = item.hit(corners, at, way, end) {
+                if let Some((hit, u, v)) = item.hit(corners, at, way, end) {
+                    if let Some(mask) = &item.mask {
+                        let indices = shape.indices(triangle);
+                        let [a, b, c] = indices.map(|j| shape.uv.get(j).copied().unwrap_or(Vec2::ZERO));
+                        let [x, y, z] = indices.map(|j| shape.colors.get(j).map_or(1., |c| c.a));
+                        let (u, v) = if item.mirrored { (v, u) } else { (u, v) };
+                        let uv = a + (b - a) * u + (c - a) * v;
+                        let alpha = x + (y - x) * u as f32 + (z - x) * v as f32;
+                        if !mask.covers(uv, alpha) {
+                            return;
+                        }
+                    }
                     end = hit.distance;
                     nearest = Some(hit);
                 }
@@ -290,7 +367,7 @@ impl<'a> Walls<'a> {
 }
 
 impl Instance {
-    fn hit(&self, corners: [Vec3; 3], at: Vec3, way: Vec3, end: f64) -> Option<Hit> {
+    fn hit(&self, corners: [Vec3; 3], at: Vec3, way: Vec3, end: f64) -> Option<(Hit, f64, f64)> {
         let [a, b, c] = corners.map(|point| self.place * point);
         let (edge, side, to) = (b - a, c - a, at - a);
         let across = way.cross(side);
@@ -306,13 +383,20 @@ impl Instance {
         let v = way.dot(over) / area;
         let distance = side.dot(over) / area;
         // Front faces go around clockwise, like those of the critic.
-        (v >= -1e-6 && u + v <= 1.000001 && distance > 0.0001 && distance < end).then(|| Hit {
-            owner: self.owner,
-            distance,
-            inward: edge.cross(side),
-            back: area > 0.,
-            ground: self.ground,
-            plane: self.plane,
+        (v >= -1e-6 && u + v <= 1.000001 && distance > 0.0001 && distance < end).then(|| {
+            (
+                Hit {
+                    owner: self.owner,
+                    distance,
+                    inward: edge.cross(side),
+                    back: area > 0.,
+                    ground: self.ground,
+                    plane: self.plane,
+                    foliage: self.foliage,
+                },
+                u,
+                v,
+            )
         })
     }
 }

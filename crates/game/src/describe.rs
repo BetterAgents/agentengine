@@ -134,6 +134,15 @@ const PROBES: &str = "\
 Light that goes from wall to wall: rooms without a lamp are dark, a red wall colors the white one beside it, and what
 lies in the shade of a yard takes its light from the walls around. It is worked out once, when the scene is first drawn.
 
+    [entities.day]
+    sky = { bounce = true, auto_lamps = true, lamp_shadows = 2 }
+
+Outdoors, `bounce` places probes on its own. `auto_lamps` adjusts lamps near a glowing surface for the exposure.
+`lamp_shadows` gives shadows to nearby lamps. Set `light.automatic = false` to keep one lamp as written, or
+`light.shadow_near = 0.15` to leave the first 15 cm around the bulb out of its shadow.
+
+A box of your own takes precedence over automatic placement.
+
     [entities.light]                                    # The middle of a box that ends in the outer walls.
     at = [0, 1.5, 0]
     probes = { size = [12, 3.4, 8], spacing = 1 }       # A point in every room at least, better three.
@@ -148,7 +157,8 @@ What stands still throws light and stops it: meshes, terrain, lamps, the sun and
 - A wall that comes, goes or gets another color: all is worked out again, in half a second for 500 points. The same
   for a door that the code turns, in every tick, and then a warning names it. Give it `movable = {}`: the light goes
   through it as if it were open. Or change it in one step, `open` or `closed`: both are kept.
-- Glass, water, plants of `scatter`, grass, figures and moving bodies stop none of it.
+- Outdoor bounce takes account of trunks and leaf cover. Glass, water, grass, figures and moving bodies let light
+  through.
 - What is rough also takes its sheen from there, and not from the sky above the roof. What is polished mirrors the sky.
 - The mesh of an entity with a `light` of its own is left out. Its lamp stands for it.
 

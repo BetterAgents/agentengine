@@ -322,6 +322,8 @@ pub struct Environment {
     pub probes: Option<Arc<Probes>>,
     /// Keep this view's ordinary ambient light and sky reflections outside its probe grids.
     pub local_probes: bool,
+    /// With local probes, keep this fraction of the sky in the first grid. Zero uses the full bake.
+    pub probe_sky: f32,
     /// Directions towards the sun in world space. With one to sixteen, probes prepare the bounced
     /// light for these directions together and blend it as the sun and fill move. Empty keeps the
     /// ordinary bake for each new direction. Direct light and shadows always follow the actual sun.
@@ -362,6 +364,7 @@ impl Default for Environment {
             air: None,
             probes: None,
             local_probes: false,
+            probe_sky: 0.,
             probe_suns: Vec::new(),
             range: Range::Display,
             halo: false,
@@ -527,6 +530,10 @@ impl View {
             && !(1..=10).contains(&tests)
         {
             return Err(Fault::new(format!("A soft sun shadow with {tests} samples")).fix("Give a count from 1 to 10"));
+        }
+        if !(0. ..=1.).contains(&self.environment.probe_sky) {
+            return Err(Fault::new(format!("A probe_sky share of {}", self.environment.probe_sky))
+                .fix("Give the share of sky light from 0 to 1"));
         }
         let suns = &self.environment.probe_suns;
         if suns.len() > PROBE_SUNS || suns.iter().any(|v| !v.is_finite() || *v == Vec3::ZERO) {

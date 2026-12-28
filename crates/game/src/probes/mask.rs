@@ -1,0 +1,79 @@
+//! A single alpha sample for a short ray. Keep compressed leaf textures in blocks.
+use agentengine_core::Vec2;
+use agentengine_render::{Format, Material, Pixels, Texture, Uniform};
+use std::sync::Arc;
+
+pub(crate) struct Mask {
+    picture: Option<Arc<Pixels>>,
+    threshold: f32,
+    /// Imported models can place the texture and give each vertex an alpha.
+    model: Option<[[f32; 4]; 2]>,
+}
+
+impl Mask {
+    /// Read the resolved surface. A cutout can come from a model file, a named material or the entity.
+    pub(crate) fn new(material: &Material) -> Option<Arc<Self>> {
+        if !material.shader().contains("_cut") {
+            return None;
+        }
+        let mut picture = None;
+        let (mut cut, mut alpha) = (0., 1.);
+        let mut model = None;
+        for (name, field) in material.fields() {
+            match (name.as_str(), field) {
+                ("alpha_cut", Uniform::Float(value)) => cut = value,
+                ("albedo", Uniform::Vec4(value)) => alpha = value[3],
+                ("albedo_texture", Uniform::Texture(Texture::Image(p) | Texture::Mipmapped(p, _))) => picture = Some(p),
+                ("uv_x" | "uv_y", Uniform::Vec4(value)) => {
+                    let transform = model.get_or_insert([[1., 0., 0., 0.], [0., 1., 0., 0.]]);
+                    transform[usize::from(name == "uv_y")] = value;
+                }
+                _ => {}
+            }
+        }
+        (cut > 0.).then(|| Arc::new(Self { picture, threshold: cut * 255. / alpha.max(f32::EPSILON), model }))
+    }
+
+    pub(crate) fn covers(&self, uv: Vec2, alpha: f32) -> bool {
+        let (uv, alpha) = match self.model {
+            Some(rows) => (Vec2::from(rows.map(|[x, y, offset, _]| x * uv.x + y * uv.y + offset)), alpha),
+            None => (uv, 1.),
+        };
+        let Some(picture) = &self.picture else { return alpha * 255. >= self.threshold };
+        let [wide, high, _] = picture.size;
+        let texel = |v: f32, n: u32| ((v.rem_euclid(1.) * n as f32) as usize).min(n as usize - 1);
+        let (x, y) = (texel(uv.x, wide), texel(uv.y, high));
+        let bytes = &picture.bytes;
+        let sample = match picture.format {
+            Format::Rgba8 | Format::Srgb8 => bytes[(y * wide as usize + x) * 4 + 3],
+            Format::Bc3 | Format::Bc7 => {
+                let index = (y / 4 * (wide as usize / 4) + x / 4) * 16;
+                let kind = if picture.format == Format::Bc3 {
+                    agentengine_assets::Format::Bc3
+                } else {
+                    agentengine_assets::Format::Bc7
+                };
+                let rgba = agentengine_assets::decode(kind, 4, 4, &bytes[index..index + 16]);
+                rgba[((y % 4) * 4 + x % 4) * 4 + 3]
+            }
+            _ => 255,
+        };
+        alpha * f32::from(sample) >= self.threshold
+    }
+}
+
+#[test]
+fn model_leaves_place_the_texture_and_multiply_both_alphas() {
+    use agentengine_core::{Color, Vec4};
+    let material = Material::new(agentengine_render::models::SoftCutLook {
+        albedo_texture: Texture::rgba8(2, 1, vec![0, 0, 0, 0, 0, 255, 0, 255]).unwrap(),
+        alpha_cut: 0.5,
+        albedo: Color::WHITE.with_alpha(0.75),
+        uv_x: Vec4::new(1., 0., 0.5, 0.),
+        ..Default::default()
+    });
+    let mask = Mask::new(&material).unwrap();
+    assert!(mask.covers(Vec2::new(0.25, 0.), 1.));
+    assert!(!mask.covers(Vec2::new(0.25, 0.), 0.6));
+    assert!(!mask.covers(Vec2::new(0.75, 0.), 1.));
+}
