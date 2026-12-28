@@ -38,6 +38,9 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
   returns a fault with `recovery_only() == true`. Only recovery ran. The fresh guest and
   dictionaries remain in sync and the failure count stays unchanged. Use the game's
   answers for the rest of this tick.
+- If recovery leaves too little room for a later question, earlier calls stay committed.
+  Use the game's answer for this and subsequent questions. `recovery_only()` stays false.
+  The guest keeps its state. Requests exceeding the limit even without Begin still fail.
 - After a deferred `tick`, retain the exact pending snapshot, even when empty. Retry it
   with `tick` on the next game tick even if the interval would skip it. A deferred
   `answer` needs no retry. Save the recovery status and any pending snapshot separately

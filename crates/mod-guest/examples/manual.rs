@@ -19,13 +19,17 @@ impl Mod for Count {
     fn tick(&mut self, game: &Game, act: &mut Acts) {
         self.0 += 1;
         if game.get("bad_save").is_some() {
+            act.tell("discard this action");
             act.keep(f64::NAN);
-        } else {
-            act.keep(self.0);
         }
+        // A later valid save cannot hide a serialization failure.
+        act.keep(self.0);
     }
 
-    fn answer(&mut self, _: &Game, question: &str, asked: Value) -> Value {
+    fn answer(&mut self, game: &Game, question: &str, asked: Value) -> Value {
+        if question == "score" {
+            return game.get("score").cloned().unwrap_or_default();
+        }
         if question == "increment" {
             self.0 += 1;
             return self.0.into();

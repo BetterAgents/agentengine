@@ -265,6 +265,54 @@ fn an_answer_only_recovery_preserves_the_budget_and_does_not_restart_again() {
 }
 
 #[test]
+fn recovery_overhead_cannot_discard_a_successful_tick_or_an_earlier_answer() {
+    // Tick saves 42. An answer returns its request length and saves 43.
+    let wasm = guest(
+        "local.get 0 i32.const 1 i32.eq if i64.const 0x4000000006 return end
+         i32.const 73 local.get 2 i32.store8 i64.const 0x4600000006",
+        r"\08\02\08\00\03\2a\08\02\03\00\03\2b",
+    );
+    let settings = json!({"s":"x".repeat(500_000)});
+    let saved = pack::encode(&json!(17)).unwrap();
+    let invalid: Map<_, _> = (0..10_001).map(|n| (n.to_string(), Value::Null)).collect();
+    for remaining in [6, 16] {
+        let reads = near_limit(&json!(17), &settings, remaining);
+        for engine in engines() {
+            let mut run =
+                Running::restore(engine, "test", &wasm, Limits::default(), &saved, settings.clone(), &reads).unwrap();
+            assert!(run.tick(&invalid).is_err());
+            assert!(run.tick(&reads).unwrap().is_empty());
+            assert_eq!(pack::decode(run.kept()).unwrap(), 42);
+            if remaining == 16 {
+                assert_eq!(run.answer("first", Value::Null).unwrap(), 10);
+                assert_eq!(pack::decode(run.kept()).unwrap(), 43);
+            }
+            let good = run.kept().to_vec();
+            let charged = run.spent();
+            let error = run.answer("probe", Value::Null).unwrap_err();
+            assert!(error.cause.contains("recovery") && !run.recovery_only(), "{error}");
+            assert!(run.answer("first", Value::Null).is_err());
+            assert_eq!(run.kept(), good);
+            assert_eq!(run.reads(), &reads);
+            assert_eq!(run.spent(), charged);
+            run.skip_tick().unwrap();
+            assert_eq!(run.spent().fuel, 0, "a skipped question must not force another restart");
+            assert_eq!(run.answer("probe", Value::Null).unwrap(), 10);
+            assert_eq!(run.answer("probe", Value::Null).unwrap(), 5);
+
+            // An answer that would exceed the budget even without Begin is
+            // still a normal failure. The tick's six bytes count either way.
+            assert!(run.tick(&invalid).is_err());
+            run.tick(&reads).unwrap();
+            let error = run.answer("a", "y".repeat(pack::MAX_BYTES - 10).into()).unwrap_err();
+            assert!(error.cause.contains("1 MiB of requests"), "{error}");
+            run.skip_tick().unwrap();
+            assert!(run.spent().fuel > 0);
+        }
+    }
+}
+
+#[test]
 fn dictionary_references_cannot_hide_too_much_expanded_text_in_begin() {
     let wasm = fixed(&pack::encode(&json!([[], null])).unwrap());
     let word = "x".repeat(128);

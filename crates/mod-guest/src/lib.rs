@@ -94,14 +94,14 @@ pub struct Try<T> {
     game: Game,
     begun: bool,
     staged: Option<Map<String, Value>>,
-    explicit: Option<Result<Value, String>>,
+    saved: Option<Result<Value, String>>,
 }
 
 impl<T: Mod> Try<T> {
     /// Begin on the first tick or question, after setting up the test.
     pub fn new(program: T) -> Self {
         let game = Game { reads: Map::new(), settings: Value::Object(Map::new()) };
-        Self { program, game, begun: false, staged: None, explicit: None }
+        Self { program, game, begun: false, staged: None, saved: None }
     }
 
     /// Stage a path for the first scheduled tick. Begin sees no initial reads.
@@ -112,7 +112,9 @@ impl<T: Mod> Try<T> {
 
     /// Give the mod a setting before play.
     pub fn setting(mut self, name: &str, value: impl Into<Value>) -> Self {
-        self.game.settings[name] = value.into();
+        if !self.failed() {
+            self.game.settings[name] = value.into();
+        }
         self
     }
 
@@ -122,12 +124,16 @@ impl<T: Mod> Try<T> {
 
     /// Change one path for the next scheduled tick.
     pub fn put(&mut self, path: &str, value: impl Into<Value>) {
-        self.staged().insert(path.to_owned(), value.into());
+        if !self.failed() {
+            self.staged().insert(path.to_owned(), value.into());
+        }
     }
 
     /// Remove a path at the next scheduled tick, distinct from setting it to null.
     pub fn remove(&mut self, path: &str) {
-        self.staged().shift_remove(path);
+        if !self.failed() {
+            self.staged().shift_remove(path);
+        }
     }
 
     fn begin(&mut self) {
@@ -137,29 +143,77 @@ impl<T: Mod> Try<T> {
         }
     }
 
-    /// Run a tick and inspect what the mod asked for.
-    pub fn tick(&mut self) -> Acts {
-        self.begin();
-        if let Some(mut reads) = self.staged.take() {
-            reads.sort_keys();
-            self.game.reads = reads;
-        }
-        let mut acts = Acts::default();
-        self.program.tick(&self.game, &mut acts);
-        self.explicit = acts.kept.take();
-        acts
+    fn failed(&self) -> bool {
+        matches!(self.saved, Some(Err(_)))
     }
 
-    /// Ask a question of the same instance.
-    pub fn answer(&mut self, question: &str, asked: Value) -> Value {
+    // Native and Wasm execution decide what to save in the same call. Wasm
+    // hands it to the host for validation, while Try holds onto the result.
+    fn run_tick(&mut self) -> Result<(Acts, Value), String> {
+        let mut acts = Acts::default();
+        self.program.tick(&self.game, &mut acts);
+        let kept = acts.kept.take().unwrap_or_else(|| self.program.keep())?;
+        Ok((acts, kept))
+    }
+
+    fn run_answer(&mut self, question: &str, asked: Value) -> Result<(Value, Value), String> {
+        let answer = self.program.answer(&self.game, question, asked);
+        Ok((answer, self.program.keep()?))
+    }
+
+    fn commit<R>(&mut self, result: Result<(R, Value), String>) -> Option<R> {
+        let result = result.and_then(|(reply, kept)| {
+            if !kept.is_null() && pack::encode(&kept).map_err(|e| e.to_string())?.len() > pack::MAX_KEEP {
+                return Err("mod keep exceeds 64 KiB".into());
+            }
+            Ok((reply, kept))
+        });
+        match result {
+            Ok((reply, kept)) => {
+                self.saved = Some(Ok(kept));
+                Some(reply)
+            }
+            Err(error) => {
+                self.saved = Some(Err(error));
+                None
+            }
+        }
+    }
+
+    /// Run a tick. A failed save discards the actions and new reads. Inspect
+    /// [`Self::kept`] for the error and [`Self::load`] a good save to continue.
+    pub fn tick(&mut self) -> Acts {
+        if self.failed() {
+            return Acts::default();
+        }
         self.begin();
-        self.explicit = None;
-        self.program.answer(&self.game, question, asked)
+        let previous = self.staged.take().map(|mut reads| {
+            reads.sort_keys();
+            std::mem::replace(&mut self.game.reads, reads)
+        });
+        let result = self.run_tick();
+        if let Some(acts) = self.commit(result) {
+            return acts;
+        }
+        if let Some(reads) = previous {
+            self.game.reads = reads;
+        }
+        Acts::default()
+    }
+
+    /// Ask a question. Return the original value if a save failed.
+    pub fn answer(&mut self, question: &str, asked: Value) -> Value {
+        if self.failed() {
+            return asked;
+        }
+        self.begin();
+        let result = self.run_answer(question, asked.clone());
+        self.commit(result).unwrap_or(asked)
     }
 
     /// What this mod would save now.
     pub fn kept(&self) -> Result<Value, String> {
-        if let Some(result) = &self.explicit {
+        if let Some(result) = &self.saved {
             return result.clone();
         }
         self.program.keep()
@@ -176,7 +230,7 @@ impl<T: Mod> Try<T> {
             fresh.restore(kept)?;
         }
         self.program = fresh;
-        self.explicit = None;
+        self.saved = None;
         self.begun = false;
         self.begin();
         Ok(())

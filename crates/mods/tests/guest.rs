@@ -189,14 +189,19 @@ fn an_explicit_nonfinite_save_cannot_clear_the_last_good_state() {
     let wasm = guest("manual");
     for engine in engines() {
         let mut run = Running::open(engine, "manual", &wasm, Limits::default(), &[], json!({})).unwrap();
-        run.tick(&Map::new()).unwrap();
         let mut reads = Map::new();
+        reads.insert("score".into(), 11.into());
+        run.tick(&reads).unwrap();
+        reads.insert("score".into(), 12.into());
         reads.insert("bad_save".into(), true.into());
         let fault = run.tick(&reads).unwrap_err();
         assert!(fault.cause.contains("cannot keep explicit value: expected a finite f64"), "{fault}");
         assert_eq!(pack::decode(run.kept()).unwrap(), 1);
-        assert!(run.reads().is_empty());
+        assert_eq!(run.reads()["score"], 11);
+        assert!(!run.reads().contains_key("bad_save"));
+        assert!(run.answer("increment", Value::Null).is_err());
         run.skip_tick().unwrap();
+        assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
         assert_eq!(run.answer("increment", Value::Null).unwrap(), 2);
         assert_eq!(pack::decode(run.kept()).unwrap(), 2);
     }

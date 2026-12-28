@@ -7,6 +7,8 @@ use std::fmt;
 
 /// Limit both the wire size and the expanded UTF-8 in a single value.
 pub const MAX_BYTES: usize = 1024 * 1024;
+/// Maximum independent save, in bytes.
+pub const MAX_KEEP: usize = 64 * 1024;
 const MAX_NODES: usize = 65_536;
 const MAX_DEPTH: usize = 64;
 const DICTIONARY: usize = 16_384;
@@ -154,12 +156,22 @@ impl Encoder {
     /// Pack a message if it fits the remaining allowance. A valid packet
     /// deferred until the next tick must not teach the sender any new words.
     pub fn encode_within(&mut self, value: &Value, remaining: usize) -> Result<Option<Vec<u8>>, Error> {
+        self.encode_after_begin(value, MAX_BYTES.saturating_sub(remaining), 0)
+    }
+
+    /// Allow fallback only if the message would fit without recovery. Count
+    /// earlier requests in this tick even when they were successful.
+    pub fn encode_after_begin(&mut self, value: &Value, begin: usize, sent: usize) -> Result<Option<Vec<u8>>, Error> {
         let before = self.texts.len();
         let bytes = self.encode(value)?;
-        if bytes.len() <= remaining {
+        let available = MAX_BYTES.saturating_sub(sent);
+        if bytes.len() <= available.saturating_sub(begin) {
             return Ok(Some(bytes));
         }
         self.texts.retain(|_, index| (*index as usize) < before);
+        if bytes.len() > available {
+            return Err(Error("more than 1 MiB of requests this tick"));
+        }
         Ok(None)
     }
 

@@ -66,7 +66,7 @@ impl<T: Mod + Default> Guest<T> {
         }
         let running = self.running.as_mut().ok_or("expected begin before the first tick or question")?;
         let [first, second] = fields(value)?;
-        let answer = if what == Call::Tick as i32 {
+        let (answer, kept) = if what == Call::Tick as i32 {
             let (Value::Object(changes), Value::Array(removed)) = (first, second) else {
                 return Err("expected changed paths and a list of removed paths".into());
             };
@@ -79,13 +79,14 @@ impl<T: Mod + Default> Guest<T> {
             if reads.len() != before {
                 reads.sort_keys();
             }
-            Value::Array(running.tick().items.into_iter().map(Act::into_value).collect())
+            let (acts, kept) = running.run_tick()?;
+            (Value::Array(acts.items.into_iter().map(Act::into_value).collect()), kept)
         } else if what == Call::Answer as i32 {
-            running.answer(first.as_str().ok_or("expected a question name")?, second)
+            running.run_answer(first.as_str().ok_or("expected a question name")?, second)?
         } else {
             return Err("unknown mod_call number".into());
         };
-        Ok(Value::Array(vec![answer, running.kept()?]))
+        Ok(Value::Array(vec![answer, kept]))
     }
 }
 

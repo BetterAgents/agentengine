@@ -54,6 +54,70 @@ fn an_invalid_explicit_save_reports_the_serialization_error() {
 }
 
 #[test]
+fn a_failed_save_hides_actions_and_blocks_changes_until_a_good_reload() {
+    let mut test = Try::new(Count::default()).set("score", 11);
+    test.tick();
+    let good = test.kept().unwrap();
+    test.put("score", 12);
+    test.put("bad_save", true);
+    assert!(test.tick().all().is_empty());
+    let failed = test.kept().unwrap_err();
+    assert!(failed.contains("expected a finite f64"));
+    assert_eq!(test.answer("increment", 99.into()), 99);
+    test.put("score", 13);
+    assert!(test.tick().all().is_empty());
+    assert!(test.load(json!("invalid")).is_err());
+    assert_eq!(test.kept().unwrap_err(), failed);
+    test.load(good).unwrap();
+    assert_eq!(test.answer("score", Value::Null), 11);
+    assert_eq!(test.answer("increment", Value::Null), 2);
+    test.tick();
+    assert_eq!(test.answer("score", Value::Null), 11);
+    assert_eq!(test.kept().unwrap(), 3);
+}
+
+#[test]
+fn derived_saves_guard_actions_and_mutating_answers_too() {
+    let mut test = Try::new(Counter::default()).set("score", 11).set("sample", -1);
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("finite f32"));
+    assert_eq!(test.answer("answers", 42.into()), 42);
+    test.load(Value::Null).unwrap();
+    assert_eq!(test.answer("score", Value::Null), Value::Null);
+
+    #[derive(Default, Keep)]
+    struct Reading {
+        value: f64,
+    }
+    impl Mod for Reading {
+        fn answer(&mut self, _: &Game, _: &str, _: Value) -> Value {
+            self.value = f64::INFINITY;
+            true.into()
+        }
+    }
+    let mut test = Try::new(Reading::default());
+    assert_eq!(test.answer("change", false.into()), false);
+    assert!(test.kept().unwrap_err().contains("finite f64"));
+    test.tick();
+    assert!(test.kept().unwrap_err().contains("finite f64"));
+}
+
+#[test]
+fn native_explicit_saves_observe_the_same_independent_byte_limit() {
+    #[derive(Keep)]
+    struct Large;
+    impl Mod for Large {
+        fn tick(&mut self, _: &Game, act: &mut Acts) {
+            act.keep("x".repeat(65_533));
+            act.tell("discard");
+        }
+    }
+    let mut test = Try::new(Large);
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("64 KiB"));
+}
+
+#[test]
 fn only_after_ten_points() {
     let mut test = Try::new(Counter::default()).set("score", 11);
     assert_eq!(test.tick().spawned(), ["light-0"]);

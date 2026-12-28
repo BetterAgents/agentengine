@@ -97,6 +97,9 @@ impl Acts {
     /// Supply this tick's save. Later answers use [`crate::Keep::keep`] again.
     /// A nonfinite float or other serialization error fails the tick.
     pub fn keep(&mut self, value: impl serde::Serialize) {
+        if matches!(self.kept, Some(Err(_))) {
+            return;
+        }
         self.kept = Some(crate::keep_field(&value).map_err(|e| format!("cannot keep explicit value: {e}")));
     }
 

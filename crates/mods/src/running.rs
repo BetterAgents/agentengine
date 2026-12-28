@@ -4,7 +4,6 @@
 use crate::{Act, Call, Fault, Instance, Limits, Map, Result, Sandbox, Spent, Value, pack};
 use agentengine_core::closest;
 
-const KEEP: usize = 64 * 1024;
 const READS: usize = 10_000;
 const ACTS: usize = 256;
 const STOP: u8 = 60;
@@ -17,9 +16,14 @@ enum Outcome {
     Idle,
     Ran,
     Failed,
-    // After a restart, Begin shares the first request's input budget.
-    Recovering(usize),
     RecoveryOnly,
+    NoMoreAnswers,
+}
+
+// Track Begin separately so only its overhead can trigger fallback.
+struct Recovery {
+    begin: usize,
+    sent: usize,
 }
 
 /// One named mod, its most recent good save and the snapshot it can currently read.
@@ -35,6 +39,7 @@ pub struct Running {
     send: pack::Encoder,
     receive: pack::Decoder,
     outcome: Outcome,
+    recovery: Option<Recovery>,
     failures: u8,
     last_log: String,
 }
@@ -49,7 +54,7 @@ fn named(name: &str, mut error: Fault) -> Fault {
 }
 
 fn saved(bytes: &[u8]) -> Result<Value> {
-    if bytes.len() > KEEP {
+    if bytes.len() > pack::MAX_KEEP {
         return Err(protocol("saved data exceeds 64 KiB"));
     }
     if bytes.is_empty() {
@@ -124,6 +129,7 @@ impl Running {
             send: pack::Encoder::default(),
             receive: pack::Decoder::default(),
             outcome: Outcome::Idle,
+            recovery: None,
             failures: 0,
             last_log: String::new(),
         };
@@ -142,6 +148,7 @@ impl Running {
     }
 
     fn next(&mut self) -> Result<()> {
+        self.recovery = None;
         if let Some(line) = self.guest.log().lines().next_back() {
             self.last_log = line.to_owned();
         }
@@ -149,11 +156,10 @@ impl Running {
             self.guest.restart()?;
             self.send = pack::Encoder::default();
             self.receive = pack::Decoder::default();
-            let used = self.begin(saved(&self.kept)?)?;
-            self.outcome = Outcome::Recovering(pack::MAX_BYTES - used);
-            return Ok(());
-        } else if self.outcome == Outcome::Ran {
-            // A whole tick succeeded, including all questions after tick().
+            let begin = self.begin(saved(&self.kept)?)?;
+            self.recovery = Some(Recovery { begin, sent: 0 });
+        } else if matches!(self.outcome, Outcome::Ran | Outcome::NoMoreAnswers) {
+            // At least one call succeeded and none failed inside the guest.
             self.failures = 0;
         }
         self.outcome = Outcome::Idle;
@@ -218,7 +224,7 @@ impl Running {
 
     /// Ask one question using the remainder of the current tick's budget.
     pub fn answer(&mut self, question: &str, asked: Value) -> Result<Value> {
-        if self.outcome == Outcome::Failed || self.recovery_only() {
+        if self.outcome == Outcome::Failed || self.fallback() {
             return Err(self.stopped());
         }
         self.ask(question, asked).map_err(|e| self.trap("answer", e))
@@ -235,10 +241,16 @@ impl Running {
     }
 
     fn exchange(&mut self, what: Call, request: &Value) -> Result<Value> {
-        let bytes = if let Outcome::Recovering(remaining) = self.outcome {
-            let Some(bytes) = self.send.encode_within(request, remaining).map_err(protocol)? else {
-                // No request crossed the boundary. Finish this tick without
-                // discarding the restarted store or resetting its charges.
+        let bytes = if let Some(recovery) = &mut self.recovery {
+            let Some(bytes) = self.send.encode_after_begin(request, recovery.begin, recovery.sent).map_err(protocol)?
+            else {
+                // Only this request was withheld. Preserve the guest, earlier
+                // calls, both dictionaries and all charges for the tick.
+                if self.outcome == Outcome::Ran {
+                    self.outcome = Outcome::NoMoreAnswers;
+                    return Err(Fault::new("recovery leaves too little space for another question this tick")
+                        .fix("keep the completed calls and use the game's own answer until the next tick"));
+                }
                 let fix = if what == Call::Tick {
                     self.guest.skip_tick()?;
                     "retry the same read snapshot on the next game tick"
@@ -248,6 +260,7 @@ impl Running {
                 self.outcome = Outcome::RecoveryOnly;
                 return Err(Fault::new("recovery-only tick: begin and the next request exceed 1 MiB").fix(fix));
             };
+            recovery.sent += bytes.len();
             bytes
         } else {
             self.send.encode(request).map_err(protocol)?
@@ -268,7 +281,7 @@ impl Running {
         } else {
             // A save cannot refer to any earlier message's dictionary.
             let bytes = pack::encode(&kept).map_err(protocol)?;
-            if bytes.len() > KEEP {
+            if bytes.len() > pack::MAX_KEEP {
                 return Err(Fault::new("mod keep exceeds 64 KiB").fix("save fewer fields or mark caches #[keep(skip)]"));
             }
             bytes
@@ -288,7 +301,7 @@ impl Running {
     }
 
     fn trap(&mut self, at: &str, mut error: Fault) -> Fault {
-        if self.recovery_only() {
+        if self.fallback() {
             return named(&self.name, error);
         }
         self.outcome = Outcome::Failed;
@@ -310,8 +323,9 @@ impl Running {
     fn stopped(&self) -> Fault {
         let error = if self.disabled() {
             Fault::new("disabled after 60 consecutive failed ticks").fix("repair and reload the mod")
-        } else if self.recovery_only() {
-            Fault::new("recovery-only tick").fix("use the game's own answer until the next tick")
+        } else if self.fallback() {
+            Fault::new("no more questions fit in the recovery tick")
+                .fix("use the game's own answer until the next tick")
         } else {
             Fault::new("an earlier call failed in this tick").fix("use the game's own answer until the next tick")
         };
@@ -335,6 +349,10 @@ impl Running {
     /// Use the game's answer for questions during this tick.
     pub fn recovery_only(&self) -> bool {
         self.outcome == Outcome::RecoveryOnly
+    }
+
+    fn fallback(&self) -> bool {
+        matches!(self.outcome, Outcome::RecoveryOnly | Outcome::NoMoreAnswers)
     }
 
     /// Cost of startup or the current tick, including all its answers.

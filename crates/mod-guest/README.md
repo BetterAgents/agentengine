@@ -38,6 +38,8 @@ assert_eq!(test.answer("lights", Value::Null), 2);
   `f32` falls back to zero. `setting` reads a count, defaulting to one. Use `settings()` for other types.
 - `Try::set`, `put` and `remove` stage reads for the next tick. A new mod sees no paths in
   `begin`. Questions and `Try::load` see the last scheduled snapshot until the next tick.
+  A failed save discards the actions and staged reads. `Try::kept()` keeps the error,
+  edits stop and answers fall back to their input until a successful `Try::load`.
 - The [host](../mods) checks the reply. The game decides which commands, writes, spawns, removals,
   sounds and messages it permits. A question can return a value but cannot issue actions.
 - Memory lasts between ticks. `Keep` saves named fields with Serde after each successful tick or
@@ -47,6 +49,7 @@ assert_eq!(test.answer("lights", Value::Null), 2);
 - For a [custom format](examples/manual.rs), implement `Keep::restore` and `Keep::keep`.
   `act.keep(value)` overrides only the tick's save. It checks Serde values for nonfinite
   floats. Each answer saves the current state via `Keep::keep`, including after loading.
+  A second `act.keep` cannot clear a serialization error in the same tick.
   A null value clears the save. The independent packet must fit in 64 KiB.
 - `log(text)` writes UTF-8 to the current diagnostic log. Include a newline between messages.
   No file, network, clock or random source is available to the Wasm mod.
