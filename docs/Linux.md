@@ -34,6 +34,21 @@ cargo run -- --export dist
 When the tool says a build goes on, `agentengine wait` gets the answer. `--no-gpu` is for steps without pictures.
 With software Vulkan, `critic` times simulation ticks. To judge how fast a card draws, run it on that card.
 
+## With little space
+
+On a fresh Ubuntu 24.04 ARM64 root filesystem, a game made with `agentengine new example --space` built,
+stepped 60 ticks and drew a 1280×720 picture. The limit was 8 GB of memory without swap, on a 10 GB disk.
+The peak memory charge was 5.25 GB. The system, Rust, Cargo, engine source, tool and game together took
+3.76 GB on disk after the picture. That is for one game, without the tests of the whole engine.
+
+Use the minimal rustup profile, the Rust version in `rust-toolchain.toml` and a copy of the engine source.
+The trial used these settings before installing the tool and building the game.
+
+```sh
+export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
+export AGENTENGINE_GPU=software LP_NUM_THREADS=3
+```
+
 ## On a desktop
 
 - For `agentengine run --window`, use Wayland or X11. On a small Ubuntu installation add
@@ -114,6 +129,9 @@ support. There, `ldd` should find every library. The window, driver, fonts and s
 
 Ubuntu 24.04.5 on ARM64 in a virtual machine with Mesa 25.2.8 and no graphics card. Both automatic selection
 and `AGENTENGINE_GPU=software` chose lavapipe. With the driver hidden, both named the missing packages.
+Without a display the workspace tests, physics with threads and the separate test of all starts passed.
+For each of the 16 starts a new game stepped 60 ticks, showed its state, drew a picture, recorded 30 ticks,
+played them back, ran its tests and produced an export.
 
 ## By hand
 
