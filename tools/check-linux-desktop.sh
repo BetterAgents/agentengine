@@ -39,6 +39,9 @@ frames() {
 		grep -m 3 -E "^[0-9]+,[0-9]+,[^,]+,$1,$2," | wc -l)
 	if [ "$count" -ne 3 ]; then
 		tail -n 3 "$dir/$desktop.csv" >&2
+		if [ "$desktop" = Wayland ]; then
+			grep -E 'toplevel.*\.configure\(|\.set_window_geometry\(' "$trace" | tail -n 10 >&2
+		fi
 		return 1
 	fi
 }
@@ -66,7 +69,8 @@ cat >"$dir/sway.conf" <<'CONFIG'
 xwayland disable
 output * mode 960x640
 focus_follows_mouse no
-default_floating_border none
+# Keep decorations on the server. With "none" a client may draw its own title bar inside the requested size.
+default_floating_border pixel 0
 for_window [title="^Cameras$"] floating enable, resize set 400 256, move position center
 exec echo "$WAYLAND_DISPLAY" "$SWAYSOCK" > "$XDG_RUNTIME_DIR/ready"
 CONFIG
