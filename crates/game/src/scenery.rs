@@ -16,7 +16,8 @@ use agentengine_world::{Entity, World};
 use decals::Decals;
 use grass::{Meadow, Plants};
 use std::sync::Arc;
-use terrain::{Grains, Land, Maps};
+pub(crate) use terrain::Maps;
+use terrain::{Grains, Land};
 use things::Wood;
 pub(crate) use things::distant;
 
@@ -234,7 +235,10 @@ impl Scenery {
             let maps = match self.maps.iter().find(|(hash, _)| *hash == ground.hash) {
                 Some((_, known)) => known.clone(),
                 None => {
-                    let made = Arc::new(Maps::new(&ground.field));
+                    let made = now
+                        .map
+                        .and_then(|map| crate::cell_jobs::terrain(map, ground.hash))
+                        .unwrap_or_else(|| Arc::new(Maps::new(&ground.field)));
                     self.maps.push((ground.hash, made.clone()));
                     made
                 }

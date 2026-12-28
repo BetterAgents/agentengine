@@ -43,7 +43,7 @@ struct Layout {
 
 struct Geometry {
     // Keep live fields and vegetation even when the store evicts a result.
-    _land: agentengine_land::Prepared,
+    land: agentengine_land::Prepared,
     #[cfg(feature = "physics")]
     solids: solids::Solids,
 }
@@ -52,6 +52,7 @@ struct Product {
     elapsed: std::time::Duration,
     #[cfg_attr(not(feature = "physics"), allow(dead_code))]
     geometry: Arc<Geometry>,
+    terrain: Vec<(u64, Arc<crate::scenery::Maps>)>,
     #[cfg(feature = "physics")]
     tiles: Option<agentengine_nav::PreparedTiles>,
     #[cfg(feature = "physics")]
@@ -61,6 +62,13 @@ struct Product {
 pub(crate) fn preparation_ms(map: &Map, cell: &Cell) -> Option<f64> {
     let (_, product) = map.prepared::<Product>().find(|(id, _)| *id == cell)?;
     Some(product.elapsed.as_secs_f64() * 1e3)
+}
+
+/// Only reuse the worker's textures while the live terrain and all its
+/// stamps still have the same inputs. A game can edit either during play.
+pub(crate) fn terrain(map: &Map, hash: u64) -> Option<Arc<crate::scenery::Maps>> {
+    map.prepared::<Product>()
+        .find_map(|(_, product)| product.terrain.iter().find(|(key, _)| *key == hash).map(|(_, maps)| maps.clone()))
 }
 
 #[cfg(feature = "physics")]
@@ -159,6 +167,15 @@ impl Layout {
     fn prepare(&self, files: &CellFiles, cell: &Cell) -> Result<Arc<Product>> {
         let start = std::time::Instant::now();
         let geometry = self.geometry(files, cell)?;
+        // Only a requested cell needs images. The neighbouring geometry
+        // included for walking supplies a margin of heights and colliders.
+        let terrain = geometry
+            .land
+            .grounds
+            .0
+            .iter()
+            .map(|ground| (ground.hash, Arc::new(crate::scenery::Maps::new(&ground.field))))
+            .collect();
         #[cfg(feature = "physics")]
         let tiles = match (&self.navigation, grid(cell)) {
             (Some(nav), Some(at)) => Some(self.tiles(files, nav, at)?),
@@ -167,6 +184,7 @@ impl Layout {
         Ok(Arc::new(Product {
             elapsed: start.elapsed(),
             geometry,
+            terrain,
             #[cfg(feature = "physics")]
             tiles,
             #[cfg(feature = "physics")]
@@ -197,7 +215,7 @@ impl Layout {
         #[cfg(feature = "physics")]
         let solids = solids::Solids::new(&mut world, &library, &land)?;
         let ready = Arc::new(Geometry {
-            _land: land,
+            land,
             #[cfg(feature = "physics")]
             solids,
         });
