@@ -476,6 +476,14 @@ fn a_report_says_why_nothing_is_seen() -> Result<()> {
 #[test]
 fn nonsense_is_survived() -> Result<()> {
     let (mut stage, mut particles, mut world, entity) = setup(EVERYTHING, [0.; 3])?;
+    // Keep the u32::MAX bursts even where the four full streams would exceed one Vulkan binding.
+    if cfg!(target_os = "linux") && stage.gpu.device.limits().max_storage_buffer_binding_size < 256 << 20 {
+        let mut bounded = effect(EVERYTHING);
+        for source in bounded.emitters.values_mut() {
+            source.limit = 1024;
+        }
+        particles.add("it", bounded);
+    }
     let mut said = |world: &World, tick: u64, what: &str| -> Result<()> {
         particles.follow(world, tick);
         stage.draw(&mut particles).map_err(|fault| Fault::new(format!("{what}: {fault}")))?;
