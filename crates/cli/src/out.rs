@@ -32,7 +32,7 @@ pub struct Context {
     /// The pictures of this call.
     pub pictures: Vec<PathBuf>,
     /// Those that `shot` has taken, with what a sheet writes below them.
-    pub shots: Vec<(String, PathBuf)>,
+    pub shots: Vec<crate::seen::Shot>,
     /// Whoever read the answers has closed the other end, such as `head`.
     unread: bool,
 }

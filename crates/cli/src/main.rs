@@ -36,11 +36,13 @@ mod process;
 mod recipe;
 mod recipes;
 mod reel;
+mod seen;
 mod setup;
 mod sheets;
 mod show;
 mod step;
 mod suite;
+mod sweep;
 mod told;
 mod tune;
 mod turn;
@@ -62,7 +64,8 @@ use words::Word;
 /// Every command that is not a step of a script.
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "critic", "test", "record", "replay", "compare", "playtest",
-    "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp", "help",
+    "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
+    "help",
 ];
 
 fn main() -> ExitCode {
@@ -82,7 +85,13 @@ fn main() -> ExitCode {
             // Whatever the command answers is the answer.
             std::process::exit(turn::run(&context, args)?);
         }
-        calls::execute(&mut context, &command, args)
+        let result = calls::execute(&mut context, &command, args);
+        if !json && context.shots.len() > 1 {
+            for note in seen::notes(&context.shots) {
+                context.say(&note);
+            }
+        }
+        result
     });
     let Err(problem) = result else { return ExitCode::SUCCESS };
     if problem.is_told() {
@@ -248,6 +257,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             let steps = script(context, args.left())?;
             play::attempt(&mut play::find(context)?, context, &steps, diff.as_deref())
         }
+        "sweep" => sweep::run(context, &mut args),
         // For `calls::begin`.
         "build" => {
             let built = compile::build(context, &compile::target(&mut args)?)?;

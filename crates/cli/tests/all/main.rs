@@ -7,6 +7,7 @@ mod mcp;
 mod new;
 mod play;
 mod processes;
+mod sweep;
 #[cfg(unix)]
 mod turns;
 #[cfg(target_os = "macos")]

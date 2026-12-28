@@ -1,0 +1,76 @@
+//! Run Cargo's test programs side by side. Only for this repository.
+mod cargo;
+mod run;
+
+use agentengine_core::{Fault, Result, closest};
+use agentengine_turns::{Line, inside};
+use std::process::ExitStatus;
+
+const HELP: &str = "agentengine-gate [--list] [-p PACKAGE]...
+  From the workspace root, run the tests of the workspace or the named packages.
+  Cargo builds them first and runs the documentation tests last.
+  --list passes --list to the same programs, as in cargo test --workspace -- --list.";
+
+#[derive(Default)]
+struct Options {
+    packages: Vec<String>,
+    list: bool,
+}
+
+fn main() {
+    std::process::exit(match gate() {
+        Ok(code) => code,
+        Err(fault) => {
+            eprintln!("{fault}");
+            2
+        }
+    })
+}
+
+fn gate() -> Result<i32> {
+    let mut words = std::env::args_os().skip(1);
+    let mut options = Options::default();
+    while let Some(word) = words.next() {
+        match word.to_str() {
+            Some("--record") if std::env::var_os(cargo::RECORD).is_some() => return cargo::record(words),
+            Some("-h" | "--help") => {
+                println!("{HELP}");
+                return Ok(0);
+            }
+            Some("-p" | "--package") => {
+                let name = words.next().and_then(|word| word.into_string().ok()).filter(|name| !name.starts_with('-'));
+                options
+                    .packages
+                    .push(name.ok_or_else(|| Fault::new("missing package").fix("try -p agentengine-gate"))?);
+            }
+            Some("--list") => options.list = true,
+            _ => {
+                let word = word.to_string_lossy();
+                let fix = closest(&word, ["--list", "--help", "--package", "-p"].into_iter());
+                return Err(Fault::new(format!("no option `{word}`")).fix(fix));
+            }
+        }
+    }
+    let line = Line::here();
+    let turn = if let Some(line) = line.as_ref().filter(|_| !inside()) {
+        let mut told = false;
+        line.long("agentengine-gate", |_| {
+            if !std::mem::replace(&mut told, true) {
+                eprintln!("Waiting for a long turn");
+            }
+            true
+        })
+        .map_err(|e| Fault::new(format!("cannot take a turn: {e}")).fix("check the folder of agentengine-turns"))?
+    } else {
+        None
+    };
+    cargo::test(&options, line.as_ref(), turn.as_ref())
+}
+
+fn code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
+}

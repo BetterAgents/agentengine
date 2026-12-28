@@ -5,7 +5,7 @@ use crate::problem::{Problem, Result};
 use crate::sheets;
 use crate::show;
 use serde_json::{Value, json};
-use std::io::BufReader;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
 /// Steps of one colour channel that nobody sees and that differ between graphics cards.
@@ -18,7 +18,8 @@ pub fn run(context: &mut Context, a: &str, b: &str, out: Option<&str>) -> Result
     if first.starts_with(b"\x89PNG") && second.starts_with(b"\x89PNG") {
         let root = kept::root(&context.folder).unwrap_or_else(|| context.folder.clone());
         let out = out.map(|file| sheets::place(&context.folder, &root, file)).transpose()?;
-        return pictures(context, (&a, &b), out.as_deref());
+        let (a, b) = (decode(&a, &first, usize::MAX)?, decode(&b, &second, usize::MAX)?);
+        return pictures(context, &a, &b, out.as_deref());
     }
     if first == second {
         context.answer(vec!["the files are equal".into()], &json!({"same": true}), "");
@@ -90,23 +91,26 @@ fn recordings(context: &mut Context, a: &[(u64, u64)], b: &[(u64, u64)]) -> Resu
     Err(Problem::no(format!("the recordings differ from tick {} on; {before}", both[wrong].0)))
 }
 
-struct Picture {
-    width: u32,
-    height: u32,
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
     /// Red, green, blue and alpha.
-    pixels: Vec<u8>,
+    pub pixels: Vec<u8>,
 }
 
-fn open(path: &Path) -> Result<Picture> {
+pub fn decode(path: &Path, bytes: &[u8], most: usize) -> Result<Picture> {
     let wrong = |cause: String| {
         let mut problem = Problem::no(cause);
         problem.place = path.display().to_string();
         problem
     };
-    let file = std::fs::File::open(path).map_err(|e| Problem::file(path, &e))?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().map_err(|e| wrong(e.to_string()))?;
+    let (width, height) = reader.info().size();
+    if u64::from(width) * u64::from(height) > (most / 4) as u64 {
+        return Err(wrong("the picture is too large".into()));
+    }
     let size = reader.output_buffer_size().ok_or_else(|| wrong("the picture is too large".into()))?;
     let mut bytes = vec![0; size];
     let info = reader.next_frame(&mut bytes).map_err(|e| wrong(e.to_string()))?;
@@ -118,15 +122,33 @@ fn open(path: &Path) -> Result<Picture> {
     Ok(Picture { width: info.width, height: info.height, pixels })
 }
 
-fn pictures(context: &mut Context, files: (&Path, &Path), out: Option<&Path>) -> Result<()> {
-    let (a, b) = (open(files.0)?, open(files.1)?);
+struct Difference {
+    count: u64,
+    most: u8,
+    area: [u32; 4],
+    marked: Vec<u8>,
+}
+
+/// The first and last changed pixel on each axis, as in `compare`.
+pub fn changed(a: &Picture, b: &Picture) -> Result<Option<[u32; 4]>> {
+    let diff = difference(a, b, false)?;
+    Ok((diff.count > 0).then_some(diff.area))
+}
+
+fn difference(a: &Picture, b: &Picture, mark: bool) -> Result<Difference> {
     if (a.width, a.height) != (b.width, b.height) {
         return Err(Problem::no(format!("the sizes differ: {}x{} and {}x{}", a.width, a.height, b.width, b.height)));
     }
     let (mut count, mut most) = (0_u64, 0);
     let mut area = [u32::MAX, u32::MAX, 0, 0];
     let mut marked = Vec::new();
+    if a.pixels == b.pixels {
+        return Ok(Difference { count, most, area, marked });
+    }
     for (i, (p, q)) in a.pixels.chunks_exact(4).zip(b.pixels.chunks_exact(4)).enumerate() {
+        if !mark && p == q {
+            continue;
+        }
         let far = p.iter().zip(q).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
         let differs = far > UNSEEN;
         if differs {
@@ -135,10 +157,15 @@ fn pictures(context: &mut Context, files: (&Path, &Path), out: Option<&Path>) ->
             count += 1;
             most = most.max(far);
         }
-        if out.is_some() {
+        if mark {
             marked.extend(if differs { [255, 0, 60, 255] } else { [q[0] / 3, q[1] / 3, q[2] / 3, 255] });
         }
     }
+    Ok(Difference { count, most, area, marked })
+}
+
+fn pictures(context: &mut Context, a: &Picture, b: &Picture, out: Option<&Path>) -> Result<()> {
+    let Difference { count, most, area, marked } = difference(a, b, out.is_some())?;
     if count == 0 {
         let text = if a.pixels == b.pixels { "the pictures are equal" } else { "the pictures look the same" };
         context.answer(vec![text.into()], &json!({"same": true}), "");
@@ -147,7 +174,8 @@ fn pictures(context: &mut Context, files: (&Path, &Path), out: Option<&Path>) ->
     let share = 100.0 * count as f64 / (f64::from(a.width) * f64::from(a.height));
     let [left, top, right, bottom] = area;
     if let Some(out) = out {
-        save(out, &a, &marked)?;
+        let file = std::fs::File::create(out).map_err(|e| Problem::file(out, &e))?;
+        write(file, a.width, a.height, &marked).map_err(|e| Problem::no(format!("{}: {e}", out.display())))?;
         context.pictures.push(out.to_owned());
     }
     let value = json!({"same": false, "pixels": count, "share": share, "most": most, "area": area, "file": out});
@@ -163,12 +191,10 @@ fn pictures(context: &mut Context, files: (&Path, &Path), out: Option<&Path>) ->
     Err(if out.is_some() { problem } else { problem.fix("`--out FILE.png` marks them in a picture") })
 }
 
-fn save(path: &Path, size: &Picture, pixels: &[u8]) -> Result<()> {
-    let wrong = |e: png::EncodingError| Problem::no(format!("{}: {e}", path.display()));
-    let file = std::fs::File::create(path).map_err(|e| Problem::file(path, &e))?;
-    let mut encoder = png::Encoder::new(file, size.width, size.height);
+pub fn write(out: impl Write, width: u32, height: u32, pixels: &[u8]) -> std::result::Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(out, width, height);
     encoder.set_color(png::ColorType::Rgba);
-    encoder.write_header().and_then(|mut writer| writer.write_image_data(pixels)).map_err(wrong)
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(pixels))
 }
 
 #[cfg(test)]

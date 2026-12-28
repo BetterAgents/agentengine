@@ -6,6 +6,7 @@ use crate::games::{self, Record};
 use crate::out::Context;
 use crate::pictures::Picture;
 use crate::problem::{Problem, Result, closest};
+use crate::seen::Seen;
 use crate::words::Word;
 use crate::{help, launch, show};
 use agentengine_remote::entries;
@@ -193,6 +194,7 @@ struct Session {
 
 impl Session {
     fn work(mut self, calls: &Receiver<Call>) {
+        let mut seen = Seen::default();
         for call in calls {
             let mut context = Context::new(lock(&self.shared.folder).clone(), None, PATIENCE);
             context.cancelled = call.cancelled.clone();
@@ -204,7 +206,7 @@ impl Session {
                 // The protocol wants no answer then.
                 continue;
             }
-            reply(&call.id, content(&mut context, result.err()), call.alone);
+            reply(&call.id, content(&mut context, result.err(), &mut seen), call.alone);
         }
         // A window can still be in use by a person.
         for (root, pid) in self.started {
@@ -239,11 +241,16 @@ impl Session {
         }
         let (command, words) = command(name, args)?;
         let before = context.folder.clone();
-        let result = crate::calls::execute(context, &command, words);
-        if ["run", "restart", "wait"].contains(&command.as_str()) && result.is_ok() {
+        let started = if command == "wait" && words.is_empty() {
+            crate::calls::wait(context)?
+        } else {
+            crate::calls::execute(context, &command, words)?;
+            matches!(command.as_str(), "run" | "restart")
+        };
+        if started {
             self.started(context, &before);
         }
-        result
+        Ok(())
     }
 
     /// Remember the game, and tell what it can be told to do, unless the client knows it.
@@ -372,6 +379,19 @@ fn checked(name: &str, args: &Value) -> Result<()> {
             }
         }
     }
+    if name == "play" {
+        if !args["sweep"].is_null() {
+            if !args["sweep"].as_array().is_some_and(|keys| (1..=2).contains(&keys.len())) {
+                return Err(Problem::usage("`sweep` needs one or two keys").fix("such as [\"player/jump=2..4/0.25\"]"));
+            }
+            clash(
+                "sweep",
+                &["try", "motion", "every_frame", "trace", "film", "clip", "last", "record", "replace", "won"],
+            )?;
+        } else if let Some(key) = ["measure", "jobs", "many"].into_iter().find(|key| given(&args[*key])) {
+            return Err(Problem::usage(format!("`{key}` needs `sweep`")).fix("give the key and its values in `sweep`"));
+        }
+    }
     if args["motion"] == true {
         clash("motion", &["try", "record"])?;
     } else if args["every_frame"] == true {
@@ -460,6 +480,15 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
             }
             action
         }
+        "play" if args["sweep"].is_array() => {
+            let script = text("script").ok_or_else(|| Problem::usage("`sweep` needs a `script`"))?;
+            words.extend(list("sweep").into_iter().map(|text| Word { text, quoted: true }));
+            words.push(Word { text: script + "\n", quoted: true });
+            option(&mut words, "--measure", numbers("measure").filter(|paths| !paths.is_empty()));
+            option(&mut words, "--jobs", text("jobs"));
+            words.extend((args["many"] == true).then(|| "--many".into()));
+            "sweep".into()
+        }
         "play" => {
             words.extend((args["clip"] == true).then(|| "--clip".into()));
             if let Some(last) = text("last") {
@@ -547,6 +576,7 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
                 option(&mut words, "--fine", text("fine"));
                 option(&mut words, "--overlay", numbers("overlays").filter(|names| !names.is_empty()));
                 option(&mut words, "--pass", numbers("passes").filter(|names| !names.is_empty()));
+                words.extend((args["full"] == true).then(|| "--full".into()));
                 "shot".into()
             }
         }
@@ -646,11 +676,11 @@ const LOOKS: [&str; 12] =
     ["state", "describe", "ui", "inspect", "log", "stats", "scenes", "scenarios", "controls", "player", "hash", "list"];
 
 /// The answer to a call: text, then the pictures themselves.
-fn content(context: &mut Context, problem: Option<Problem>) -> Value {
+fn content(context: &mut Context, problem: Option<Problem>, seen: &mut Seen) -> Value {
     let mut text = context.take();
-    // What is not done yet is no failure.
-    let problem = problem.filter(|problem| !problem.is_told());
-    if let Some(problem) = &problem {
+    // A table can already say which runs failed. Only a pending answer is no failure.
+    let failed = problem.as_ref().is_some_and(|p| !p.is_told() || p.kind != crate::problem::Kind::Late);
+    if let Some(problem) = problem.filter(|p| !p.is_told()) {
         text.push_str(&problem.to_string());
     }
     let mut pictures = Vec::new();
@@ -659,13 +689,13 @@ fn content(context: &mut Context, problem: Option<Problem>) -> Value {
         pictures.push(json!({"type": "image", "data": base64(&bytes), "mimeType": kind}));
     };
     let mut files = std::mem::take(&mut context.pictures);
+    let shots = std::mem::take(&mut context.shots);
     if files.len() > PICTURES {
         // Shots go into one sheet. Films and sheets are some already, and would be too small to read in another.
-        let shots: Vec<(String, PathBuf)> = std::mem::take(&mut context.shots);
         let (one, rest): (Vec<_>, Vec<_>) =
-            files.into_iter().partition(|file| shots.iter().any(|(_, shot)| shot == file));
+            files.into_iter().partition(|file| shots.iter().any(|shot| shot.file == *file));
         files = rest;
-        let named: Vec<(&str, PathBuf)> = shots.iter().map(|(name, file)| (name.as_str(), file.clone())).collect();
+        let named: Vec<(&str, PathBuf)> = shots.iter().map(|shot| (shot.name.as_str(), shot.file.clone())).collect();
         if !one.is_empty() {
             match crate::pictures::sheet(&named, true).and_then(|sheet| sheet.bytes(PICTURE)) {
                 Ok(bytes) => {
@@ -685,7 +715,15 @@ fn content(context: &mut Context, problem: Option<Problem>) -> Value {
             std::fs::read(file).map_err(|e| Problem::file(file, &e))
         };
         match bytes {
-            Ok(bytes) => add(bytes),
+            Ok(bytes) => {
+                let send = match shots.iter().find(|shot| shot.file == *file) {
+                    Some(shot) => seen.send(shot, bytes, large, PICTURE, &mut text),
+                    None => Some(bytes),
+                };
+                if let Some(bytes) = send {
+                    add(bytes);
+                }
+            }
             Err(problem) => text += &format!("\n{} does not come with this answer: {}", file.display(), problem.cause),
         }
         if large {
@@ -693,7 +731,7 @@ fn content(context: &mut Context, problem: Option<Problem>) -> Value {
         }
     }
     let parts: Vec<Value> = [json!({"type": "text", "text": text.trim_end()})].into_iter().chain(pictures).collect();
-    json!({"content": parts, "isError": problem.is_some()})
+    json!({"content": parts, "isError": failed})
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -752,6 +790,10 @@ fn tools(commands: &str) -> Value {
         tool("play", format!("Run steps in the game, separated by ; or lines, up to the first that fails. Pictures of `shot` come back too.\n{steps}{known}"), false, &[], json!({
             "script": text("Needed, except with `last`. Such as: send jump; step 20; expect player/on_floor == false; state player; shot"),
             "try": flag("Put everything back afterwards, and tell what the script has changed"),
+            "sweep": list("string", "Play the script from here in a fresh copy per value. One or two state or tuning keys, such as player/jump=2..4/0.25 and wind=0,3. Returns a table and one sheet of shots"),
+            "measure": list("string", "For sweep, state paths to read at the end of each run"),
+            "jobs": number("For sweep, how many games can run at once"),
+            "many": flag("For sweep, allow more than 64 runs"),
             "film": flag("Show what happens meanwhile as one strip of pictures with their ticks: the moments that differ most, and only where something moves. The step `film` has options"),
             "last": text("Instead of a script: the same of what has happened already, such as 10s, also when a person has played it in the window"),
             "clip": flag("With `film` or `last`: also a video (mp4, without sound), as a path"),
@@ -771,7 +813,8 @@ fn tools(commands: &str) -> Value {
             "since": number("log: only what happened after this tick"),
             "level": text("log: debug, info, warn or error"),
         })),
-        tool("picture", "Look at the game: returns the picture itself, and its path.".into(), true, &[], json!({
+        tool("picture", "Look at the game. Returns a picture and its path, just the changed part, or a note if the view looks the same.".into(), true, &[], json!({
+            "full": flag("Send the whole picture even when little or nothing has changed"),
             "view": text("A view of the game by its name, `orbit` for all sides, or one thing alone: `effect:fire` in moments of its life, `prefab:coin`, `model:fox`, `material:oak`"),
             "eye": list("number", "Instead: the place to look from, x y z"),
             "target": list("number", "and the place to look at"),
@@ -875,6 +918,7 @@ mod tests {
         bad("picture", json!({"views": ["a", "b"], "size": "9x9"}), ["`views`", "`size`"]);
         bad("picture", json!({"view": "orbit:hero", "size": "9x9"}), ["`orbit`", "`size`"]);
         bad("picture", json!({"eye": [1, "2", 3]}), ["`eye`", "each a number"]);
+        bad("picture", json!({"full": "yes"}), ["`full`", "boolean"]);
         bad("picture", json!({"crop": [1, 2, 3, 4], "around": "hero"}), ["`crop`", "`around`"]);
         bad("play", json!({"script": "step", "film": true, "motion": true}), ["`film`", "`motion`"]);
         bad("play", json!({"script": "step", "film": true, "trace": true}), ["`trace`", "`film`"]);
@@ -914,7 +958,7 @@ mod tests {
         context.collect();
         let shot = Picture { width: 64, height: 36, pixels: vec![90; 64 * 36 * 3] };
         let seen = |context: &mut Context| {
-            let content = content(context, None)["content"].as_array().unwrap().clone();
+            let content = content(context, None, &mut Seen::default())["content"].as_array().unwrap().clone();
             (content.len() - 1, content[0]["text"].as_str().unwrap().to_owned())
         };
         for count in [PICTURES, PICTURES + 3] {
@@ -922,7 +966,7 @@ mod tests {
                 let file = folder.path().join(format!("{i}.png"));
                 shot.write(&file).unwrap();
                 context.pictures.push(file.clone());
-                context.shots.push((format!("tick {i}"), file));
+                context.shots.push(crate::seen::Shot { name: format!("tick {i}"), file, view: json!(i), full: false });
             }
             // A film stays by itself, and one file is none.
             let (film, none) = (folder.path().join("film.png"), folder.path().join("none.png"));
@@ -999,6 +1043,7 @@ mod tests {
         assert_eq!(line("picture", json!({"passes": ["all"], "around": "a"})), "shot|--around|a|--pass|all");
         assert_eq!(line("picture", json!({"view": "orbit", "around": "a"})), "sheet|orbit|--around|a");
         assert_eq!(line("picture", json!({"view": "orbiter"})), "shot|--view|orbiter|--size|1024x576");
+        assert_eq!(line("picture", json!({"full": true})), "shot|--size|1024x576|--full");
         assert_eq!(
             line("picture", json!({"frame": "hero", "size": "close", "thirds": "left", "lens": 50})),
             "shot|--frame|hero|--thirds|left|--lens|50|--size|close|--size|1024x576"

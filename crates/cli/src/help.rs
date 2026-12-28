@@ -14,6 +14,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   restart [SCRIPT]             build again and go on from the present state; the old game stays if that fails
   do SCRIPT | FILE | -         steps separated by ; or lines, up to the first that fails. --sheet: all shots in one
   try SCRIPT [--diff PATH]     the same, tell what changed that matters (--all: everything), put all back
+  sweep KEY=VALUES SCRIPT      try each value from here in a copy. --measure PATH,.. for a table, shot for a sheet
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
@@ -36,7 +37,7 @@ Steps, alone as commands or in a SCRIPT:
   send jump | send move x=1 y=0 | send {move: {x: 1}} [--for N]     give a command; it counts in the next step
   expect PATH [OP VALUE] [--within X]     fail unless every match is so. let NAME PATH; ... $NAME keeps a value
   repeat N { STEPS }, if PATH [OP VALUE] { STEPS } [else { STEPS }], while PATH [OP VALUE] [--max N] { STEPS }
-  shot [FILE] [--view NAME | --eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..]     prints the path.
+  shot [FILE] [--view NAME | --eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..] [--full]
        [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N]  a part, large. --frame NAME finds a good place
   passes [FILE] ..                   what a picture is made of, normals, light, overdraw, and what is wrong with it
   sheet VIEW,VIEW | A.png B.png ..   views, orbit: four sides, pictures that exist; effect:, prefab:NAME alone
@@ -56,8 +57,7 @@ Steps, alone as commands or in a SCRIPT:
   player [PATH VALUE]                volume, keys and progress of the player, which are in no saved game
   record start|stop [FILE], hash, stats, log [--since TICK] [--level warn], pause, resume, wait 0.5s
 
-Everywhere: --json, --all or --lines N (longer answers), --timeout S (default 100), -C FOLDER,
-  --game NAME|PROCESS (only when several run; or AGENTENGINE_GAME)
+Everywhere: --json, --all or --lines N, --timeout S (default 100), -C FOLDER, --game NAME|PID or AGENTENGINE_GAME
 A PATH is world/player/health or distance(player, door). JSON may lack its quotes. Numbers have 7 digits.
 A game ends by itself 15 minutes after the last call (--keep 2h), and never because a call ended.
 Exit codes: 0 good, 1 the answer is no (refused, failed, different), 2 wrong usage, 3 no game runs,
@@ -149,6 +149,19 @@ try SCRIPT [--diff PATH]
   Saves the state, runs the script, and goes back to the state before, also after a failed step. A script
   that only sends, sets and steps is followed by what it has changed; --diff PATH asks for a part. Changes
   too small to matter and what the engine notes for itself are named in the last line; --all shows them."),
+    ("sweep", "\
+sweep KEY=VALUES [KEY=VALUES] SCRIPT [--measure PATH,..] [--jobs N] [--many]
+  agentengine sweep player/jump=2..4/0.25 \"send jump; step 120\" --measure player/on_floor,player/position
+  Saves the running game once. A fresh copy of that build starts there for each value, without a window or
+  the player's file. A key is a path for `set` or, when the state has no such path, for `tune PATH VALUE`.
+  Give a list like wind=low,high or a range like tune.toml/speed=2..4/0.5 including 4. Two keys try every
+  pair. More than 64 runs need --many. --jobs limits how many run at once.
+  SCRIPT works as in `do`, also from a file or stdin (-). Each row gives the final tick and the state paths
+  in --measure. An error ends that row only. The command exits with 1 if any row failed.
+  Pictures come in one sheet under .x/shots. Other outputs, including saves and recordings, go away with the
+  copy. Use relative names without .. and built-in steps. File-writing raw calls and `tune --save` are refused.
+  Copies use their own assets and TOML files. Custom game code that writes to fixed paths can still write there.
+  Over MCP use `play` with `script`, `sweep` (a list of KEY=VALUES) and `measure` (a list of paths)."),
     ("check", "\
 check [--types | --model FILE]
   Compiles everything including tests and shows errors and warnings, parses every .toml file, then starts
@@ -312,7 +325,7 @@ if PATH [OP VALUE] { STEPS } [else { STEPS }] | while PATH [OP VALUE] [--max N] 
   A rule of the game belongs in its code, and a plan to play it in `Game::playtest`."),
     ("shot", "\
 shot [FILE] [--view V] [--eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..]
-     [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N] [--pass NAME,..]
+     [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N] [--pass NAME,..] [--full]
 shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 35]
   Draws the present state and prints the path of the PNG, .x/shots/t<TICK>.png without a FILE. `shot before` is
   .x/shots/before.png, and a FILE with an ending or a folder is what it says, also for `film` and `sheet`. A view
@@ -324,6 +337,9 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   an entity with all that hangs on it, `--crop 400,200,320,180` a rectangle in the pixels of the whole picture, as
   `inspect` gives them in `rect`. Such a part has hardly any `occlusion`: judge that with `--size 2560x1440`.
   Behind the path is the size, and about how many tokens it costs to look at it.
+  The file is always whole. In one script a note tells when two pictures look the same. In an MCP session,
+  a repeated view comes as a note or just the changed part with its top left in pixels. `--full` or `full` in
+  `picture` asks for the whole picture again. More than four pictures in one answer still come as a sheet.
   `--pass normal,lighting` shows what the picture is made of, and tells what is wrong with it: `help passes`.
   --fine 16 is for one picture to show, not to work with: the mean of 16 pictures of the same moment, up to 64,
   each a part of a pixel beside the others, so that no edge has steps. It takes 16 times as long, and goes well
@@ -574,8 +590,8 @@ wait                      as a command: blocks until the call that was not done 
                           takes, and prints its whole answer, with its exit code. Let it run in the background, and
                           do something else. Nobody needs a loop. --timeout S says how far it is after that time
 wait 0.5s                 as a step: lets real time pass, for a game that runs in a window
-  run, restart, check, test, critic, playtest, replay, worktree and `record --again` can be not done yet, with exit
-  code 6: during a first build, or on a busy computer. What they do goes on. Ctrl-C ends it."),
+  run, restart, sweep, check, test, critic, playtest, replay, worktree and `record --again` can return exit code 6
+  during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("turn", "\
 turn [--long] -- COMMAND ..     run any command in the line of this computer, and pass its exit code on
 turn                            who builds and tests now, and who waits
