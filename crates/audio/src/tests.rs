@@ -1,6 +1,9 @@
 use super::*;
 use agentengine_core::Vec3;
 
+mod live;
+mod transport;
+
 /// 192 seconds of slowly swelling chords at 24 kHz, made for these tests.
 const STEMS: [&str; 4] = ["low", "high", "low", "high"];
 

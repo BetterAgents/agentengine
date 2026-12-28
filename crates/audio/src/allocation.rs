@@ -78,3 +78,125 @@ fn callback_neither_allocates_nor_frees() {
         assert_eq!(COUNT.replace(None), Some((0, 0)), "callback {round}");
     }
 }
+
+pub(crate) fn no_heap(callback: impl FnOnce()) {
+    COUNT.set(Some((0, 0)));
+    callback();
+    assert_eq!(COUNT.replace(None), Some((0, 0)));
+}
+
+#[test]
+fn two_responses_live_audio_and_taps_use_only_prepared_storage() {
+    use agentengine_core::{Basis, Vec3};
+
+    let table = Energy { early: [[[210; 4]; 20]; 4], late: [[200; 92]; 4], from: [0, 0, 0] };
+    let taps: [Bounce; 24] = std::array::from_fn(|i| Bounce {
+        delay: i as f32 / 115.,
+        gain: [0.04, 0.03, 0.025, 0.01],
+        from: if i % 2 == 0 { Vec3::RIGHT } else { Vec3::LEFT },
+    });
+    let full = Place::Response(Response::from_energy(&table, &taps, 48000, 6.).unwrap());
+    let short = full.limited(1.);
+    let (mut c, mut mixer) = Mixer::new(48000);
+    c.room(0, Some(full.clone())).unwrap();
+    c.room(1, Some(short.clone())).unwrap();
+    assert_eq!(c.response_stats(0), Some((6., false)));
+    assert_eq!(c.response_stats(1), Some((2., true)));
+
+    let (mut input, source) = live(44100, 0.05);
+    let air = Air { rooms: [1., 1.], ..Air::default() };
+    let play = c.play(Player { air, ..Default::default() }, source).unwrap();
+    let mut fast = c.tap();
+    let slow = c.tap();
+    let mut out = [[0.; 2]; 1583];
+    let mut mono = [0.; 1583];
+    // Run all eight phases of both tails. Then exercise both conversion
+    // directions with two full six-second responses, and change rates mid-fade.
+    let rates = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+    for i in 0..720 {
+        if i == 400 {
+            c.room(1, Some(full.clone())).unwrap();
+            assert_eq!(c.response_stats(1), Some((6., false)));
+        }
+        mixer.rate = match i {
+            420..552 => rates[(i - 420) / 4 % rates.len()],
+            580..614 => 44100,
+            614..650 => 96000,
+            _ => 48000,
+        };
+        let basis = if i % 7 < 3 { Basis::IDENTITY } else { Basis::FLIP_X };
+        c.listener(Listener { basis, ..Listener::default() }).unwrap();
+        if matches!(i, 574 | 600 | 603 | 606 | 637 | 680) {
+            let rooms = match i {
+                574 | 603 => [Some(short.clone()), Some(full.clone())],
+                600 | 637 => [Some(full.clone()), Some(short.clone())],
+                _ => [None, None],
+            };
+            for (slot, room) in rooms.into_iter().enumerate() {
+                c.room(slot, room).unwrap();
+                c.turn_room(slot, if i % 2 == 0 { Vec3::RIGHT } else { Vec3::LEFT }).unwrap();
+            }
+        }
+        if i % 53 == 0 {
+            input.clear();
+        }
+        input.push(&[0.01; 1500]);
+        play.set_air(Air { pitch: if i % 3 == 0 { 1.1 } else { 0.9 }, ..air });
+        let n = [441, 512, 1583, 1, 997, 128, 1536][i % 7];
+        no_heap(|| {
+            mixer.mix(&mut out[..n]);
+            mixer.measured(n, 0.0001);
+        });
+        assert!(out[..n].iter().flatten().all(|v| v.is_finite()));
+        assert_eq!(fast.read(&mut mono), n);
+    }
+    assert!(slow.lost() > 0);
+    assert!(c.load().is_finite() && c.load() > 0.);
+    drop((slow, fast, input));
+    c.stop(0).unwrap();
+    no_heap(|| mixer.mix(&mut out));
+    assert!(!play.playing());
+    c.collect();
+}
+
+#[test]
+fn every_return_slot_can_be_full_while_the_controller_is_away() {
+    let (mut c, mut mixer) = Mixer::new(48000);
+    let clip = Clip::generated(48000, vec![[0.25; 2]; 8]).unwrap();
+    let tap = c.tap();
+    // Queue 1024 objects without a single collection in between callbacks.
+    // Retire some by eviction and the rest by natural end.
+    for id in 0..1024 {
+        c.play(Player { id, ..Default::default() }, clip.clone()).unwrap();
+    }
+    assert!(c.play(Player::default(), clip.clone()).is_err());
+    let mut out = vec![[0.; 2]; 50000];
+    no_heap(|| mixer.mix(&mut out));
+    assert_eq!(tap.lost(), (out.len() - 16384) as u64);
+    drop(tap);
+    no_heap(|| mixer.mix(&mut out));
+    c.collect();
+    // All 1024 reservations must be usable again.
+    for id in 0..1024 {
+        c.play(Player { id, ..Default::default() }, clip.clone()).unwrap();
+    }
+    drop(c);
+    no_heap(|| mixer.mix(&mut out));
+}
+
+#[test]
+fn retiring_a_stream_and_disconnecting_live_input_defer_all_destruction() {
+    let (mut c, mut mixer) = Mixer::new(48000);
+    let source = Source::ogg(crate::tests::stem("low")[0].clone(), true, 0.).unwrap();
+    let song = c.play(Player::default(), source).unwrap();
+    let (mut input, source) = live(48000, 0.05);
+    input.push(&[0.05; 1000]);
+    let speech = c.play(Player { id: 1, ..Default::default() }, source).unwrap();
+    let mut out = [[0.; 2]; 1300];
+    no_heap(|| mixer.mix(&mut out));
+    c.stop(0).unwrap();
+    drop(input);
+    no_heap(|| mixer.mix(&mut out));
+    assert!(!song.playing() && !speech.playing());
+    c.collect();
+}

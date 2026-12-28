@@ -138,6 +138,11 @@ pub(crate) struct Filter {
     left: u32,
 }
 impl Filter {
+    /// A reused live input must not inherit the previous sound's delay lines.
+    pub fn clear_history(&mut self) {
+        self.history = [[0.; 2]; 4];
+    }
+
     pub fn configure(&mut self, coeff: Coeff, ramp: u32) {
         if self.target == coeff {
             return;
