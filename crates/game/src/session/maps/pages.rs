@@ -144,5 +144,27 @@ fn a_tiny_budget_can_pause_within_a_page_and_exact_views_finish_the_rest() -> Re
     assert!(renderer.stream_cells(&gpu, &scene, &[&view], true)?);
     renderer.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
     assert!(reference == renderer.read_back(&gpu)?);
+
+    // A short resident range of a large model. Its four packed index
+    // lists take memory but never cross the host upload queue.
+    let mut large = (*directory).clone();
+    large.pages = directory.pages.iter().cycle().take(1024).cloned().collect();
+    let joined = Mesh::from_pages(&assets, path, &large, 0..count)?;
+    scene[node].content = agentengine_render::Content::Mesh(joined.clone());
+    assert!(renderer.stream_cells(&gpu, &scene, &[&view], true)?);
+    let bytes = renderer.streamed().unwrap().by_kind[&StreamKind::Page];
+    assert_eq!(bytes.uploaded, done.resident);
+    assert!(bytes.resident >= 2 * done.resident + 4 * 4 * 3 * 96 * 64 * 2);
+    renderer.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert!(reference == renderer.read_back(&gpu)?);
+    // A second copy has its own transform and must not replace the first
+    // copy's selection with its empty list.
+    let other = add(&mut scene, joined);
+    scene[other].transform.origin.x += 100.;
+    scene.set_cell(other, Some(DrawCell { name: "test".into(), door: false }));
+    assert!(renderer.stream_cells(&gpu, &scene, &[&view], true)?);
+    assert_eq!(renderer.streamed().unwrap().by_kind[&StreamKind::Page].uploaded, 0);
+    renderer.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+    assert!(reference == renderer.read_back(&gpu)?);
     Ok(())
 }

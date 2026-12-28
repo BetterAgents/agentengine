@@ -74,7 +74,8 @@ let held: Vec<_> = directory.pages.iter()
 
 Version 2 of the directory and pages requires a fresh cook. Each `PageInfo` gives the exact counts needed
 to reserve space before loading a page. `vertices` counts stored rows once, even when several pieces share
-them. `indices` counts the `u16` indices of every level of every piece. Both counts are `u32`.
+them. `indices` counts the `u16` indices of every level. `original` counts just the finest level and
+`pieces` counts the independent choices on the page. All four counts are `u32`.
 `PageInfo::load` reads the page on the calling thread, shares the value through `Assets` and checks its
 content identity, counts and bounds against the directory. Use `PageInfo::read` for bytes stored elsewhere.
 

@@ -217,6 +217,7 @@ pub(crate) struct PageRange {
     pub pages: Vec<agentengine_assets::PageInfo>,
     pub vertices: u32,
     pub indices: u32,
+    pub join: bool,
 }
 
 #[cfg(feature = "models")]
@@ -274,7 +275,10 @@ impl Mesh {
         let mut vertices = 0u32;
         let mut indices = 0u32;
         for page in pages {
-            if (page.mesh, page.material) != (first.mesh, first.material) {
+            if (page.mesh, page.material) != (first.mesh, first.material)
+                || page.original > page.indices
+                || !(1..=page.original / 3).contains(&page.pieces)
+            {
                 return Err(invalid());
             }
             vertices = vertices.checked_add(page.vertices).ok_or_else(invalid)?;
@@ -289,7 +293,18 @@ impl Mesh {
         {
             return Err(invalid());
         }
-        let pages = PageRange { assets: assets.clone(), file: file.into(), pages: pages.to_vec(), vertices, indices };
+        // A long list of indirect draws can cost more than packing one
+        // index list per view. Small meshes keep the shorter selector.
+        let start = index.pages.partition_point(|p| p.mesh < first.mesh);
+        let join = index.pages[start..]
+            .iter()
+            .take_while(|p| p.mesh == first.mesh)
+            .take(1024)
+            .map(|p| u64::from(p.pieces))
+            .sum::<u64>()
+            >= 1024;
+        let pages =
+            PageRange { assets: assets.clone(), file: file.into(), pages: pages.to_vec(), vertices, indices, join };
         Ok(Self(Arc::new(Geometry {
             surfaces: vec![Surface::default()],
             bounds,

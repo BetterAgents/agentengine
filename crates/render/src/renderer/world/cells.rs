@@ -282,7 +282,7 @@ impl Gather<'_> {
             #[cfg(feature = "models")]
             if let Some(source) = mesh.pages() {
                 let gpu = self.gpu;
-                self.add(Source::Mesh(mesh.key(), i), r::Kind::Page, source.bytes() as usize, |_| {
+                self.add(Source::Mesh(mesh.key(), i), r::Kind::Page, source.resident(&gpu.device) as usize, |_| {
                     Ok(Data::Pages(Box::new(super::pages::Upload::new(mesh.clone(), gpu)?)))
                 })?;
             }

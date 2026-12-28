@@ -122,7 +122,9 @@ seen from outside. Files with authored levels keep those levels.
 The renderer prepares the selector during map loading. It reads the geometry
 on workers and charges uploads and resident buffers to `stream.kinds.page`.
 An incomplete arrival keeps its distant representation. Each material range
-shares a buffer of up to 16 MiB, and pieces share vertex data within a page.
+shares a geometry buffer of up to 16 MiB, and pieces share vertex data within a page.
+The largest meshes also reserve [index lists](../render/Drawing.md#stationary-model-pieces)
+in the same budget. They are written on the graphics card and count only towards residency.
 CPU queries such as picking can separately request the original triangles.
 
 ## Ground and walkers

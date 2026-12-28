@@ -1,6 +1,6 @@
 //! Pack adjacent pages of one material in one allocation. Decode pages
 //! separately, with a fixed number in flight regardless of model size.
-use super::{Attributes, Part, Triangles};
+use super::{Attributes, Part, Triangles, coalesce};
 use crate::{Mesh, PageRange};
 use agentengine_assets::{Assets, PageInfo, Piece};
 use agentengine_core::{Fault, Result, jobs};
@@ -16,6 +16,21 @@ const INDEX: usize = size_of::<u32>();
 impl PageRange {
     pub(super) fn bytes(&self) -> u64 {
         u64::from(self.vertices) * (POSITION + REST) as u64 + u64::from(self.indices) * INDEX as u64
+    }
+
+    fn output(&self, device: &Device) -> Option<coalesce::Size> {
+        if !self.join || self.bytes() > device.limits().max_storage_buffer_binding_size {
+            return None;
+        }
+        let size = coalesce::Size {
+            capacity: self.pages.iter().map(|p| p.original).sum(),
+            count: self.pages.iter().map(|p| p.pieces).sum(),
+        };
+        size.fits(device).then_some(size)
+    }
+
+    pub(super) fn resident(&self, device: &Device) -> u64 {
+        self.bytes() + self.output(device).map_or(0, |size| size.bytes())
     }
 
     fn check(&self, device: &Device) -> Result<()> {
@@ -101,7 +116,7 @@ impl Layout {
         self.indices += page.indices.len() as u32;
     }
 
-    fn part(self, geometry: Buffer) -> Arc<Part> {
+    fn part(self, device: &Device, source: &PageRange, geometry: Buffer) -> Arc<Part> {
         let count = u64::from(self.vertices);
         Arc::new(Part {
             geometry,
@@ -111,6 +126,7 @@ impl Layout {
             triangles: Triangles::default(),
             lods: Vec::new(),
             sections: self.sections,
+            output: source.output(device).map(|size| size.allocate(device)),
             figure: None,
         })
     }
@@ -146,7 +162,7 @@ pub(super) fn immediate(device: &Device, source: &PageRange) -> Result<Arc<Part>
         }
     }
     target.unmap();
-    Ok(layout.part(target))
+    Ok(layout.part(device, source, target))
 }
 
 pub(super) struct Upload {
@@ -156,6 +172,7 @@ pub(super) struct Upload {
     offset: usize,
     target: Option<Buffer>,
     layout: Layout,
+    resident: usize,
     pub geometry: Option<Arc<Part>>,
 }
 
@@ -163,7 +180,9 @@ impl Upload {
     pub fn new(mesh: Mesh, gpu: &Gpu) -> Result<Self> {
         let source = mesh.pages().expect("paged mesh");
         source.check(&gpu.device)?;
+        let resident = source.resident(&gpu.device) as usize;
         let mut upload = Self {
+            resident,
             mesh,
             tasks: VecDeque::new(),
             page: None,
@@ -209,7 +228,7 @@ impl Upload {
     }
 
     pub fn finish(&mut self, exact: bool) -> Result<Option<usize>> {
-        Ok(self.collect(exact)?.then(|| self.mesh.pages().expect("paged mesh").bytes() as usize))
+        Ok(self.collect(exact)?.then_some(self.resident))
     }
 
     pub fn write(&mut self, gpu: &Gpu, mut available: usize, exact: bool) -> Result<(u64, bool)> {
@@ -239,7 +258,7 @@ impl Upload {
             self.layout.append(self.page.take().expect("written"));
             if self.layout.sections.len() == source.pages.len() {
                 let target = self.target.take().expect("allocated");
-                self.geometry = Some(std::mem::take(&mut self.layout).part(target));
+                self.geometry = Some(std::mem::take(&mut self.layout).part(&gpu.device, source, target));
                 return Ok(((before - available) as u64, true));
             }
             self.start();

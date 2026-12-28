@@ -123,6 +123,8 @@ impl Upload {
                         lods: m.lods,
                         #[cfg(feature = "models")]
                         sections: Vec::new(),
+                        #[cfg(feature = "models")]
+                        output: None,
                         figure: None,
                     }));
                 }

@@ -175,7 +175,15 @@ impl Pages {
     }
     pub fn bytes(&self) -> u64 {
         let parts = self.surfaces.values().filter_map(Weak::upgrade).filter(|p| p.figure.is_none());
-        parts.map(|p| p.geometry.size()).sum::<u64>() + self.skins.bytes()
+        parts
+            .map(|p| {
+                let bytes = p.geometry.size();
+                #[cfg(feature = "models")]
+                let bytes = bytes + p.output.as_ref().map_or(0, coalesce::Output::bytes);
+                bytes
+            })
+            .sum::<u64>()
+            + self.skins.bytes()
     }
 }
 pub(super) struct Part {
@@ -187,6 +195,8 @@ pub(super) struct Part {
     lods: Vec<Lod>,
     #[cfg(feature = "models")]
     sections: Vec<pages::Section>,
+    #[cfg(feature = "models")]
+    output: Option<coalesce::Output>,
     /// Its place among the figures that share the buffer.
     pub figure: Option<super::skin::Place>,
 }
@@ -204,6 +214,8 @@ impl Part {
             lods,
             #[cfg(feature = "models")]
             sections: Vec::new(),
+            #[cfg(feature = "models")]
+            output: None,
             figure: Some(figure),
         }
     }
@@ -538,6 +550,8 @@ pub(super) fn upload_for(device: &Device, mut part: Loaded, usage: BufferUsages)
         lods,
         #[cfg(feature = "models")]
         sections: Vec::new(),
+        #[cfg(feature = "models")]
+        output: None,
         geometry,
         attributes,
         indices,
@@ -584,10 +598,12 @@ impl World {
         }
         let stride = self.pieces.as_ref().expect("piece commands").commands;
         let first = call.commands.start % stride;
-        let i = self.combined.binary_search_by_key(&first, |(k, _)| *k).expect("piece range");
+        let Ok(i) = self.combined.binary_search_by_key(&first, |(k, _)| *k) else { return false };
         let joined = &self.combined[i].1;
         pass.set_index_buffer(joined.indices.slice(..), IndexFormat::Uint32);
         pass.draw_indexed_indirect(&joined.indirect, u64::from(call.commands.start / stride) * 20);
+        let part = &self.parts[call.page];
+        pass.set_index_buffer(part.geometry.slice(part.indices..), IndexFormat::Uint32);
         true
     }
 
@@ -909,8 +925,15 @@ impl World {
         let combined = {
             let mut runs = Vec::new();
             if let (Some(selection), Some(programs)) = (&pieces, &pages.combine) {
+                let mut used = std::collections::HashSet::new();
                 for item in items.iter().filter(|item| item.bank == PIECES) {
                     let part = &parts[item.part];
+                    let Some(output) = &part.output else { continue };
+                    // Another occurrence in this view can select different levels.
+                    // Its original commands remain available without a second allocation.
+                    if !used.insert(Arc::as_ptr(part)) {
+                        continue;
+                    }
                     let input = coalesce::Input {
                         commands: &selection.indirect,
                         stride: selection.commands,
@@ -919,7 +942,7 @@ impl World {
                         index_word: (part.indices / 4) as u32,
                         capacity: part.sections.iter().flat_map(|s| &s.pieces).map(|p| p.levels[0].indices).sum(),
                     };
-                    runs.push((item.commands.start, coalesce::Joined::new(gpu, programs, input)?));
+                    runs.push((item.commands.start, coalesce::Joined::using(gpu, programs, input, Some(output))?));
                 }
             }
             runs

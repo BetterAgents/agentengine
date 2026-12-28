@@ -75,6 +75,66 @@ pub(in crate::renderer) struct Joined {
     scatter: [u32; 2],
 }
 
+/// Reuse the output of a resident range across topology changes and
+/// cameras. Each view prepares it immediately before its render passes.
+pub(super) struct Output {
+    indices: Buffer,
+    indirect: Buffer,
+    scratch: Buffer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Size {
+    pub count: u32,
+    pub capacity: u32,
+}
+
+impl Size {
+    fn indices(self) -> u64 {
+        u64::from(self.capacity) * 4 * u64::from(VIEWS)
+    }
+
+    fn scratch(self) -> u64 {
+        (u64::from(self.count) + u64::from(self.count.div_ceil(LANES))) * 4 * u64::from(VIEWS)
+    }
+
+    pub fn bytes(self) -> u64 {
+        self.indices() + self.scratch() + u64::from(VIEWS) * COMMAND
+    }
+
+    pub fn fits(self, device: &Device) -> bool {
+        let limits = device.limits();
+        let max = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
+        self.capacity <= u32::MAX / VIEWS && self.indices() <= max && self.scratch() <= max
+    }
+
+    pub fn allocate(self, device: &Device) -> Output {
+        let buffer = |label, size, usage| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: BufferUsages::STORAGE | usage,
+                mapped_at_creation: false,
+            })
+        };
+        Output {
+            indices: buffer("joined indices", self.indices(), BufferUsages::INDEX | BufferUsages::COPY_SRC),
+            indirect: buffer(
+                "joined commands",
+                u64::from(VIEWS) * COMMAND,
+                BufferUsages::INDIRECT | BufferUsages::COPY_SRC,
+            ),
+            scratch: buffer("piece offsets", self.scratch(), BufferUsages::empty()),
+        }
+    }
+}
+
+impl Output {
+    pub fn bytes(&self) -> u64 {
+        self.indices.size() + self.indirect.size() + self.scratch.size()
+    }
+}
+
 // Y is the view. Fold long lists over Z with at most one short row.
 fn grid(groups: u32, limit: u32) -> Result<[u32; 2]> {
     let limit = limit.min(65_535);
@@ -87,7 +147,12 @@ fn grid(groups: u32, limit: u32) -> Result<[u32; 2]> {
 }
 
 impl Joined {
-    pub(in crate::renderer) fn new(gpu: &Gpu, programs: &Programs, input: Input<'_>) -> Result<Self> {
+    #[cfg(test)]
+    fn new(gpu: &Gpu, programs: &Programs, input: Input<'_>) -> Result<Self> {
+        Self::using(gpu, programs, input, None)
+    }
+
+    pub(super) fn using(gpu: &Gpu, programs: &Programs, input: Input<'_>, output: Option<&Output>) -> Result<Self> {
         let Input { commands, stride, range, geometry, index_word, capacity } = input;
         if !gpu.features.contains(Features::INDIRECT_FIRST_INSTANCE) {
             return Err(Fault::new("Joined pieces require indirect first instance")
@@ -124,10 +189,9 @@ impl Joined {
         // The vertex streams can be large. Bind only the index stream and any leading alignment words.
         let start = u64::from(index_word) * 4;
         let offset = start - start % u64::from(limits.min_storage_buffer_offset_alignment);
-        let index_bytes = u64::from(capacity) * 4 * u64::from(VIEWS);
-        let scratch_bytes = u64::from(count + blocks) * 4 * u64::from(VIEWS);
+        let size = Size { count, capacity };
         let max = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
-        if [commands.size(), geometry.size() - offset, index_bytes, scratch_bytes].into_iter().any(|n| n > max) {
+        if commands.size() > max || geometry.size() - offset > max || !size.fits(&gpu.device) {
             return Err(Fault::new(format!(
                 "Joining piece run {range:?} exceeds the device's {max} byte storage limit"
             ))
@@ -136,19 +200,19 @@ impl Joined {
 
         let data = [stride, range.start, count, blocks, ((start - offset) / 4) as u32, capacity];
         let run = initialized(gpu, "piece run", bytemuck::cast_slice(&data), BufferUsages::UNIFORM)?;
-        let buffer = |label, size, usage| {
-            gpu.device.create_buffer(&BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: BufferUsages::STORAGE | usage,
-                mapped_at_creation: false,
-            })
+        let owned;
+        let Output { scratch, indices, indirect } = match output {
+            Some(ready) => ready,
+            None => {
+                owned = size.allocate(&gpu.device);
+                &owned
+            }
         };
-        let scratch = buffer("piece offsets", scratch_bytes, BufferUsages::empty());
-        let indices = buffer("joined indices", index_bytes, BufferUsages::INDEX | BufferUsages::COPY_SRC);
-        let indirect =
-            buffer("joined commands", u64::from(VIEWS) * COMMAND, BufferUsages::INDIRECT | BufferUsages::COPY_SRC);
-        let buffers = [&run, commands, geometry, &scratch, &indices, &indirect];
+        if scratch.size() != size.scratch() || indices.size() != size.indices() {
+            return Err(Fault::new("Piece counts differ from the resident allocation")
+                .fix("Cook the model again before loading its pages"));
+        }
+        let buffers = [&run, commands, geometry, scratch, indices, indirect];
         let mut entries = [0, 1, 2, 3, 4, 5]
             .map(|binding| BindGroupEntry { binding, resource: buffers[binding as usize].as_entire_binding() });
         entries[2].resource = BindingResource::Buffer(BufferBinding { buffer: geometry, offset, size: None });
@@ -158,7 +222,14 @@ impl Joined {
             entries: &entries,
         });
         gpu.check()?;
-        Ok(Self { indices, indirect, programs: programs.clone(), group, scan, scatter })
+        Ok(Self {
+            indices: indices.clone(),
+            indirect: indirect.clone(),
+            programs: programs.clone(),
+            group,
+            scan,
+            scatter,
+        })
     }
 
     /// Record after selection, in the same compute pass. Short runs already have their total after the first scan.

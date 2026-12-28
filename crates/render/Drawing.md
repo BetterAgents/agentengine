@@ -117,6 +117,14 @@ vertices must declare a conservative `extra_cull_margin` in world metres.
 Use ordinary meshes for skinning, foliage, cutouts, alpha blending and
 instancing. Both pieces and assemblies need `INDIRECT_FIRST_INSTANCE`.
 
+Meshes with at least 1,024 pieces can combine a material range into one
+indexed draw per view. A prefix sum preserves directory order. The output
+holds up to four lists of the original 32-bit indices, plus offsets and
+commands. It shares the lifetime and memory budget of the resident range.
+The upload count includes only the data sent from the host. A second copy
+in the same view, or a range over the device's storage limit, uses the
+selector's individual commands.
+
 ### Distant cells
 
 Give the near nodes of a cell one common name, its distant nodes a second

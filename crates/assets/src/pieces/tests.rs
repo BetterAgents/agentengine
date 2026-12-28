@@ -81,6 +81,8 @@ fn check_stream_counts(info: &PageInfo, page: &PiecePage) {
     assert_eq!(info.indices as usize * 2, streams.index_data().len());
     let levels = page.pieces.iter().flat_map(|p| &p.levels);
     assert_eq!(info.indices, levels.map(|level| level.indices).sum::<u32>());
+    assert_eq!(info.original, page.pieces.iter().map(|p| p.levels[0].indices).sum::<u32>());
+    assert_eq!(info.pieces as usize, page.pieces.len());
 }
 
 fn outline(faces: &[[u32; 3]]) -> BTreeSet<[u32; 2]> {
@@ -502,6 +504,8 @@ fn a_cached_page_must_still_match_the_directory() {
     };
     mismatch(PageInfo { vertices: info.vertices + 1, ..info.clone() });
     mismatch(PageInfo { indices: info.indices + 3, ..info.clone() });
+    mismatch(PageInfo { original: info.original + 3, ..info.clone() });
+    mismatch(PageInfo { pieces: info.pieces + 1, ..info.clone() });
     let mut bounds = info.bounds;
     bounds.size.x -= 1.;
     mismatch(PageInfo { bounds, ..info.clone() });
