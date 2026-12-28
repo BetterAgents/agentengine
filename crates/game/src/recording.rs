@@ -180,6 +180,9 @@ pub(crate) fn play<G: Game>(replay: &Replay) -> (Result<Option<Difference>>, Cou
         let mut player = Player::<State<G>>::new(replay)?;
         let mut hashes = replay.hashes.iter().peekable();
         loop {
+            if let Some(fault) = player.sim().map_fault() {
+                return Err(fault.clone());
+            }
             let tick = player.tick();
             course.look(tick, &player.sim().game);
             while difference.is_none()
@@ -216,6 +219,7 @@ pub(crate) fn again<G: Game>(old: &Replay, folder: &Path, out: &Path) -> Result<
     let begun = more.get("scene").map_or(Begun::Later, |scene| Begun::Anew(scene.as_str().map(str::to_owned)));
     let scenes_changed = !same_scenes(old, &base);
     let types = base.types.clone();
+    let scenes = base.scenes.clone();
     let (new, game, course) = guard(|| -> Result<(Replay, G, Course)> {
         let mut state = match &begun {
             // From the files, because they are a part of what is accepted.
@@ -237,6 +241,9 @@ pub(crate) fn again<G: Game>(old: &Replay, folder: &Path, out: &Path) -> Result<
             let commands = commands.map_err(|f| Fault { cause: format!("{} (in tick {})", f.cause, tick.0), ..f })?;
             guard(|| state.step(tick, &commands))
                 .map_err(|f| Fault { cause: format!("{} (in tick {})", f.cause, tick.0), ..f })?;
+            if let Some(fault) = state.map_fault() {
+                return Err(fault.clone());
+            }
             recorder.record(tick, &commands, &state);
             course.look(tick, &state.game);
         }
@@ -263,8 +270,10 @@ pub(crate) fn again<G: Game>(old: &Replay, folder: &Path, out: &Path) -> Result<
     let known = more.get("end").is_some();
     if differs.is_some() || mended {
         // Both take the same way, so that only what the game of now knows is compared.
-        let shown =
-            |bytes: &[u8]| agentengine_reflect::load_with::<G>(bytes, reader(&types)).map(|(game, _)| game.to_value());
+        let shown = |bytes: &[u8]| {
+            agentengine_reflect::load_with::<G>(bytes, reader(&types).give(scenes.clone()))
+                .map(|(game, _)| game.to_value())
+        };
         let before = more.get("end").and_then(|end| shown(end.to_string().as_bytes()).ok());
         if let Some(before) = before {
             answer["before"] = before;

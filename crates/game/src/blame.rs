@@ -206,12 +206,20 @@ fn search<G: Game>(replay: &Replay, until: Tick) -> Result<Option<Blame>> {
         let mut slow = pair.each_ref().map(State::beside);
         for tick in (from.0 + 1..=end.0).map(Tick) {
             let due = commands(tick)?;
-            pair.iter_mut().for_each(|state| state.step(tick, &due));
+            for state in &mut pair {
+                state.step(tick, &due);
+                if let Some(fault) = state.map_fault() {
+                    return Err(fault.clone());
+                }
+            }
         }
         if pair[0].state_hash() != pair[1].state_hash() {
             for tick in (from.0 + 1..=end.0).map(Tick) {
                 let due = commands(tick)?;
                 let blame = apart(&mut slow, |state| state, |state| state.step(tick, &due));
+                if let Some(fault) = slow.iter().find_map(State::map_fault) {
+                    return Err(fault.clone());
+                }
                 if blame.is_some() {
                     return Ok(blame);
                 }

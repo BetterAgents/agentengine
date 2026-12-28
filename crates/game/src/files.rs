@@ -85,7 +85,7 @@ fn stamps(assets: &Path, folders: &Folders) -> Vec<Stamp> {
 }
 /// The scene files as `agentengine_scene` finds them.
 fn scenes(assets: &Path) -> Vec<Stamp> {
-    let mut found = stamps(assets, &[("scenes", "toml"), ("prefabs", "toml")]);
+    let mut found = stamps(assets, &[("scenes", "toml"), ("prefabs", "toml"), ("maps", "toml")]);
     if let Ok(data) = std::fs::metadata(assets.join("values.toml")) {
         found.push((assets.join("values.toml"), data.modified().ok(), data.len()));
     }
@@ -233,6 +233,26 @@ mod tests {
     static PLACE: Mutex<Option<PathBuf>> = Mutex::new(None);
     static MEANWHILE: Mutex<Option<fn(&Path)>> = Mutex::new(None);
     static MADE: AtomicU32 = AtomicU32::new(0);
+
+    #[test]
+    #[cfg(not(feature = "packaged"))]
+    fn editing_only_the_map_requests_a_scene_reload() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let maps = root.path().join("assets/maps");
+        std::fs::create_dir_all(&maps)?;
+        let file = maps.join("coast.toml");
+        std::fs::write(&file, "near = 40")?;
+        let mut files = Files::new(root.path(), &[]);
+        assert!(files.read(false).is_empty());
+        assert!(!files.scenes_changed);
+        std::fs::write(&file, "near = 400")?;
+        assert!(files.read(false).is_empty());
+        assert!(std::mem::take(&mut files.scenes_changed));
+        std::fs::remove_file(&file)?;
+        assert!(files.read(false).is_empty());
+        assert!(files.scenes_changed);
+        Ok(())
+    }
 
     /// `assets/scenes` is a copy of `from`.
     fn make() {

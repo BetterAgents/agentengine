@@ -46,7 +46,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 [docs/Player.md](../../docs/Player.md). `fn playtest` tells bots what counts: [docs/Playtest.md](../../docs/Playtest.md).
 [F1](../../docs/Tuning.md) tunes. [Multiplayer](../../docs/Multiplayer.md) has `NetPlay` and `net::Room`. Export with `--export dist`.
 
-## What a scene file does alone
+## Scenes and [maps](Maps.md)
 
 `describe` has all components, `describe assets` all built-in files, `describe Step` what code calls, `describe keys`.
 

@@ -13,7 +13,8 @@ use crate::tuning::Tuning;
 use crate::view::View;
 use agentengine_core::{Color, Fault, Reload, Result, Tick, Vec2, Vec3};
 use agentengine_reflect::{Reflect, Value, closest};
-use agentengine_scene::{Changes, Scenes};
+use agentengine_scene::map::{Batch, Event};
+use agentengine_scene::{Changes, Map, Scenes};
 use agentengine_sprite::AnimationEvent;
 use agentengine_ui::{Theme, Ui};
 use agentengine_world::{Entity, Random, Types, World};
@@ -57,15 +58,26 @@ pub trait Game: Reflect + Clone + 'static {
     /// `HashMap`, no random numbers but those of the state.
     fn step(&mut self, step: &mut Step<Self::Command>);
 
+    /// A map owns its world. Return it here and in [`map_mut`](Self::map_mut) to let the
+    /// session advance cells before each game step and include them in edits and saves.
+    fn map(&self) -> Option<&Map> {
+        None
+    }
+
+    /// The same map to advance, reload and edit.
+    fn map_mut(&mut self) -> Option<&mut Map> {
+        None
+    }
+
     /// The entities to draw. A game that draws everything by itself has none.
     fn world(&self) -> Option<&World> {
-        None
+        self.map().map(|map| &map.world)
     }
 
     /// The same to change it. With this, figures and sprites move, cameras follow, effects end, and scene files change
     /// the entities while the game runs.
     fn world_mut(&mut self) -> Option<&mut World> {
-        None
+        self.map_mut().map(|map| &mut map.world)
     }
 
     /// Turn what the player does into commands. Called once before every tick. Nothing can be changed here,
@@ -300,6 +312,15 @@ impl Start {
         self.base.world()
     }
 
+    /// Read `assets/maps/NAME.toml` and load its permanent scenes. A map selected with
+    /// `--scene` takes precedence over the usual one. The session steps the map declared by
+    /// [`Game::map_mut`], including during replay.
+    pub fn map(&self, usual: &str) -> Result<Map> {
+        let scenes = &self.base.scenes;
+        let name = self.scene.as_deref().filter(|name| scenes.maps().any(|own| own == *name)).unwrap_or(usual);
+        scenes.map(&self.base.types, name).map_err(shown)
+    }
+
     /// A world with the entities of a scene file: the one that was asked for with `--scene`, or else
     /// `assets/scenes/<usual>.toml`.
     pub fn load(&self, usual: &str) -> Result<World> {
@@ -493,6 +514,7 @@ impl Ran {
 /// What a tick tells the outside. It is not part of the state, so a recording does not repeat it.
 #[derive(Clone, Default)]
 pub(crate) struct Told {
+    pub cells: Option<Box<CellStep>>,
     #[cfg(feature = "multiplayer")]
     pub emitted: Vec<crate::net::Emitted>,
     #[cfg(feature = "multiplayer")]
@@ -521,6 +543,39 @@ pub(crate) struct Told {
     pub ran: Ran,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct CellStep {
+    pub events: Vec<Event>,
+    pub batches: Vec<Batch>,
+}
+
+impl Told {
+    /// The scene decides all work by tick. Only the log sees how long a late result took.
+    pub(crate) fn advance_map(&mut self, map: &mut Map, tick: Tick) -> Result<()> {
+        let mut cells = CellStep::default();
+        let mut since = None;
+        cells.events = map.step_observed(
+            tick,
+            |batch| cells.batches.push(batch.clone()),
+            |cell, waiting| {
+                if waiting {
+                    since = Some(std::time::Instant::now());
+                } else if let Some(start) = since.take() {
+                    let ms = start.elapsed().as_secs_f64() * 1e3;
+                    self.log.push(serde_json::json!({
+                        "level": "warn", "text": format!("waited {ms:.3} ms for {cell} at tick {}", tick.0),
+                        "cell": cell.to_string(), "wait_ms": ms, "tick": tick.0
+                    }));
+                }
+            },
+        )?;
+        if !cells.batches.is_empty() || !cells.events.is_empty() {
+            self.cells = Some(Box::new(cells));
+        }
+        Ok(())
+    }
+}
+
 /// One tick of a game.
 pub struct Step<'a, C> {
     /// In the order in which they were given.
@@ -541,6 +596,16 @@ pub struct Step<'a, C> {
 }
 
 impl<C> Step<'_, C> {
+    /// Completed cell arrivals and departures in the order they happened at the start of this tick.
+    pub fn cells(&self) -> &[Event] {
+        self.told.cells.as_ref().map_or(&[], |cells| &cells.events)
+    }
+
+    /// Work applied this tick, including partial arrivals and departures.
+    pub fn cell_batches(&self) -> &[Batch] {
+        self.told.cells.as_ref().map_or(&[], |cells| &cells.batches)
+    }
+
     /// To begin again: `*self = Self::new(&mut step.start(self.random.bits(), None))?`. The ticks go on counting.
     pub fn start(&self, seed: u64, scene: Option<&str>) -> Start {
         Start::new(seed, scene, self.base, self.kept)

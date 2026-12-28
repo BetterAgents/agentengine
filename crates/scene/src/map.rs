@@ -345,7 +345,19 @@ impl Map {
     }
 
     /// As [`step`](Self::step), reporting each batch at its fixed boundary for other systems.
-    pub fn step_with(&mut self, tick: Tick, mut visit: impl FnMut(&Batch)) -> Result<Vec<Event>> {
+    pub fn step_with(&mut self, tick: Tick, visit: impl FnMut(&Batch)) -> Result<Vec<Event>> {
+        self.step_observed(tick, visit, |_, _| {})
+    }
+
+    /// As [`step_with`](Self::step_with), with a diagnostic callback around collection of
+    /// unfinished work. `waiting(cell, true)` begins an interval and `waiting(cell, false)`
+    /// ends it, including on failure. Never use these observations to choose simulation work.
+    pub fn step_observed(
+        &mut self,
+        tick: Tick,
+        mut visit: impl FnMut(&Batch),
+        mut waiting: impl FnMut(&Cell, bool),
+    ) -> Result<Vec<Event>> {
         if self.state.tick.is_some_and(|last| tick <= last)
             || self.state.future.first_key_value().is_some_and(|(at, _)| *at < tick.0)
         {
@@ -369,7 +381,15 @@ impl Map {
         }
         // Resolve all results due now before touching the world.
         for batch in self.state.future.get(&tick.0).into_iter().flatten().filter(|b| b.arriving) {
-            self.jobs[&batch.cell].collect()?;
+            let job = &self.jobs[&batch.cell];
+            if let Some(result) = job.result.get() {
+                result.as_ref().map_err(Clone::clone)?;
+            } else {
+                waiting(&batch.cell, true);
+                let result = job.collect();
+                waiting(&batch.cell, false);
+                result?;
+            }
         }
         let mut events = Vec::new();
         let mut room = self.budget();
@@ -448,5 +468,39 @@ impl State {
         } else {
             self.moved.insert(id, owner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unfinished_work_opens_a_wait_interval() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 1\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.box]\nat = [2, 0, 2]"),
+        ]);
+        let cell = Cell::Grid(0, 0);
+        let mut ready = scenes.map(&types, "test")?;
+        let due = ready.hold(cell.clone())?;
+        let mut late = ready.clone();
+        let job = &ready.jobs[&cell];
+        job.collect()?;
+        // Deterministic even on an idle pool. Nobody has started the second job.
+        late.jobs.insert(
+            cell.clone(),
+            Arc::new(Job { index: job.index.clone(), ids: job.ids.clone(), result: OnceLock::new() }),
+        );
+        let mut waits = Vec::new();
+        let mut observe = |at: &Cell, begin| waits.push((at.clone(), begin));
+        let a = ready.step_observed(due, |_| {}, &mut observe)?;
+        let b = late.step_observed(due, |_| {}, &mut observe)?;
+        assert_eq!(a, b);
+        assert_eq!(waits, [(cell.clone(), true), (cell, false)]);
+        assert_eq!(agentengine_reflect::state_hash(&ready), agentengine_reflect::state_hash(&late));
+        Ok(())
     }
 }

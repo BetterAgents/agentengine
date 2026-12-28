@@ -42,6 +42,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod maps;
+
 /// How many ticks lie between two hashes of a recording.
 pub(crate) const EVERY: u32 = 60;
 const LOG: usize = 10_000;
@@ -60,6 +63,8 @@ pub struct State<G: Game> {
     pub(crate) order: Order,
     /// Somebody wants to know what is refused.
     heeds: bool,
+    /// A simulation step has no return value. A failed batch must stop every later step too.
+    map_fault: Option<Box<Fault>>,
 }
 
 pub(crate) fn reader(types: &Arc<Types>) -> Reader {
@@ -68,14 +73,47 @@ pub(crate) fn reader(types: &Arc<Types>) -> Reader {
 
 impl<G: Game> State<G> {
     pub(crate) fn new(game: G, base: Base, kept: Kept) -> Self {
-        Self { game, told: Told::default(), ran: Ran::default(), base, kept, order: Order::default(), heeds: false }
+        Self {
+            game,
+            told: Told::default(),
+            ran: Ran::default(),
+            base,
+            kept,
+            order: Order::default(),
+            heeds: false,
+            map_fault: None,
+        }
     }
+
+    /// Why a map could not finish its tick, for callers stepping the simulation directly.
+    pub fn map_fault(&self) -> Option<&Fault> {
+        self.map_fault.as_deref()
+    }
+
+    fn from_recording(base: Base, state: &[u8]) -> Result<Self> {
+        let opened = unwrap(state).ok_or_else(|| Fault::new("the recording is of another version of the engine"))?;
+        let (game, _) = agentengine_reflect::load_with(opened.state, base.reader())?;
+        Ok(Self::new(game, base, opened.kept))
+    }
+
+    fn command(bytes: &[u8], mut reader: Reader) -> Result<G::Command> {
+        let value = agentengine_reflect::serde_json::from_slice(bytes)
+            .map_err(|e| Fault::new(format!("a command of the recording is damaged: {e}")))?;
+        let command = G::Command::from_value(&value, &mut reader);
+        reader.finish()?;
+        command.ok_or_else(|| Fault::new(format!("this game has no command {value}")))
+    }
+
     /// The same state for somebody else, with the fields that no save has. [`Session::copy`] leaves those out.
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn beside(&self) -> Self {
         let mut base = self.base.clone();
         base.library = base.library.for_copy();
-        Self { ran: self.ran, ..Self::new(self.game.clone(), base, self.kept.clone()) }
+        Self {
+            ran: self.ran,
+            map_fault: self.map_fault.clone(),
+            ..Self::new(self.game.clone(), base, self.kept.clone())
+        }
     }
 }
 
@@ -83,16 +121,32 @@ impl<G: Game> Simulation for State<G> {
     type Command = G::Command;
 
     fn restore(_seed: u64, state: &[u8]) -> Result<Self> {
-        let base = Base::known::<G>()?;
-        let opened = unwrap(state).ok_or_else(|| Fault::new("the recording is of another version of the engine"))?;
-        let (game, _) = agentengine_reflect::load_with(opened.state, reader(&base.types))?;
-        Ok(Self::new(game, base, opened.kept))
+        Self::from_recording(Base::known::<G>()?, state)
     }
     fn save(&self) -> Vec<u8> {
         wrap(self.base.scenes.hash(), &self.kept, &agentengine_reflect::save(&self.game))
     }
     fn step(&mut self, tick: Tick, commands: &[G::Command]) {
+        if self.map_fault.is_some() {
+            return;
+        }
         self.told = Told { refused: self.heeds.then(Vec::new), ..Told::default() };
+        if let Some(map) = self.game.map_mut() {
+            if let Err(mut fault) = self.told.advance_map(map, tick) {
+                if fault.file.is_empty() {
+                    fault.file = format!("maps/{}.toml", map.name());
+                }
+                if fault.fix.is_empty() {
+                    fault.fix = "correct the map and restart it, or load an earlier state".into();
+                }
+                fault.cause = format!("map `{}` at tick {}: {}", map.name(), tick.0, fault.cause);
+                self.map_fault = Some(Box::new(shown(fault)));
+                return;
+            }
+            if self.told.cells.is_some() {
+                crate::ground::settle(&mut map.world, &self.base);
+            }
+        }
         let library = &self.base.library;
         let sprite_events = match self.game.world_mut() {
             Some(world) if world.first::<SpriteAnimation>().is_some() && freeze::left(world) == 0 => {
@@ -151,12 +205,7 @@ impl<G: Game> Simulation for State<G> {
         out.extend(command.to_save().to_string().into_bytes());
     }
     fn read_command(bytes: &[u8]) -> Result<G::Command> {
-        let value = agentengine_reflect::serde_json::from_slice(bytes)
-            .map_err(|e| Fault::new(format!("a command of the recording is damaged: {e}")))?;
-        let mut reader = Reader::tolerant();
-        let command = G::Command::from_value(&value, &mut reader);
-        reader.finish()?;
-        command.ok_or_else(|| Fault::new(format!("this game has no command {value}")))
+        Self::command(bytes, Base::command_reader::<G>())
     }
 }
 
@@ -173,6 +222,8 @@ pub struct Moment<G: Game> {
     controls: std::sync::Mutex<Controls>,
     aimed: Option<Eye>,
     shutter: Option<crate::places::ShutterSample>,
+    /// A rewind can cross a reload. The map's differences still refer to the earlier files.
+    map_files: Option<(Arc<Types>, Arc<agentengine_scene::Scenes>)>,
     saves: Saves,
     /// A page of settings can change it, and then the interface is another one.
     profile: Profile,
@@ -569,6 +620,17 @@ impl<G: Game> Session<G> {
         if let Err(fault) = result {
             return self.stop(fault, tick, &commands);
         }
+        if let Some(fault) = self.state.map_fault().cloned() {
+            for event in std::mem::take(&mut self.state.told.log) {
+                self.remember(event);
+            }
+            self.fault(&fault);
+            self.broken = Some(fault);
+            self.black_box = None;
+            self.recording = None;
+            self.script = None;
+            return;
+        }
         self.tick = tick;
         // The new level may have an emitter with exactly the same identity as the old one.
         if self.state.told.cut_all {
@@ -689,11 +751,16 @@ impl<G: Game> Session<G> {
     /// Keep how the figures stand, to draw them between two ticks.
     fn pose(&mut self) {
         if self.smooth
-            && let Some(world) = self.state.game.world().filter(|world| world.first::<Animator>().is_some())
+            && let Some(world) = self.state.game.world()
         {
-            let library = &self.state.base.library;
-            library.prepare(world);
-            self.poses.update(world, &library.figures());
+            if world.first::<Animator>().is_some() {
+                let library = &self.state.base.library;
+                library.prepare(world);
+                self.poses.update(world, &library.figures());
+            } else if self.state.game.map().is_some() {
+                // Even the last figure can leave and return later with the same handle.
+                self.poses = Poses::new();
+            }
         }
     }
 
@@ -721,7 +788,7 @@ impl<G: Game> Session<G> {
         }
         self.files.scenes_changed = false;
         let State { game, base, .. } = &mut self.state;
-        let changes = base.reload::<G>(game.world_mut())?;
+        let changes = base.reload(game)?;
         if changes.is_empty() {
             return Ok(String::new());
         }
@@ -770,7 +837,7 @@ impl<G: Game> Session<G> {
                 while let Some((at, bytes)) = script.replay.commands.get(script.next)
                     && *at <= tick
                 {
-                    commands.extend(State::<G>::read_command(bytes));
+                    commands.extend(State::<G>::command(bytes, self.state.base.reader()));
                     script.next += 1;
                 }
             }
@@ -961,7 +1028,8 @@ impl<G: Game> Session<G> {
         self.edits += 1;
         self.edited_at = Some(self.tick);
         self.begun = Begun::Later;
-        self.broken = None;
+        // Changing a value cannot complete a missing batch.
+        self.broken = self.state.map_fault().cloned();
     }
     /// The state changed without a command, so what was recorded does not lead to it.
     pub fn edited(&mut self) {
@@ -985,7 +1053,7 @@ impl<G: Game> Session<G> {
     /// The same for a saved game of the player. Only a copy is made now, which takes a small part of the time.
     fn to_save(&self, saved: &Saved) -> Make {
         let head = self.head(Some(saved));
-        match agentengine_reflect::copy_with(&self.state.game, reader(&self.base().types)) {
+        match agentengine_reflect::copy_with(&self.state.game, self.base().reader()) {
             Ok((game, _)) => Box::new(move || whole(head, &game)),
             // Whoever loads it hears what is wrong with it.
             Err(_) => {
@@ -1016,6 +1084,7 @@ impl<G: Game> Session<G> {
     /// Go on from another state.
     fn jump(&mut self, game: G, kept: Option<Kept>, tick: Tick, seed: u64) {
         self.state.game = game;
+        self.state.map_fault = None;
         if let Some(kept) = kept {
             // `restart` of the tool comes this way with what the player has kept themselves.
             self.borrowed = kept != self.player.kept();
@@ -1031,6 +1100,9 @@ impl<G: Game> Session<G> {
         self.can_jump()?;
         self.state.ran = copy.state.ran;
         self.script = copy.script;
+        if copy.state.game.map().is_some() {
+            self.restore_map_files(copy.state.base.types, copy.state.base.scenes);
+        }
         self.jump(copy.state.game, Some(copy.state.kept), copy.tick, copy.seed);
         // A rewind comes with both samples of this tick. An ordinary load has only one.
         if copy.places.shutter.is_some() {
@@ -1038,6 +1110,15 @@ impl<G: Game> Session<G> {
             self.cuts = copy.cuts;
         }
         Ok(())
+    }
+
+    fn restore_map_files(&mut self, types: Arc<Types>, scenes: Arc<agentengine_scene::Scenes>) {
+        let base = &mut self.state.base;
+        if !Arc::ptr_eq(&base.scenes, &scenes) {
+            base.types = types;
+            base.scenes = scenes;
+            base.keep::<G>();
+        }
     }
 
     pub fn load(&mut self, bytes: &[u8]) -> Result<()> {
@@ -1050,7 +1131,7 @@ impl<G: Game> Session<G> {
             return Err(Fault::new(format!("the state belongs to the game `{game}`, not to `{}`", G::NAME))
                 .fix("use a file that `save` has written"));
         }
-        let mut reader = reader(&self.state.base.types);
+        let mut reader = self.base().reader();
         let state = G::from_value(&saved["state"].take(), &mut reader);
         let notes = reader.notes().to_vec();
         reader.finish()?;
@@ -1078,6 +1159,7 @@ impl<G: Game> Session<G> {
             controls: std::sync::Mutex::new(self.controls.clone()),
             aimed: self.aimed,
             shutter: self.places.sample(&self.cuts),
+            map_files: self.state.game.map().map(|_| (self.base().types.clone(), self.base().scenes.clone())),
             saves: self.saves.borrow().kept(),
             profile: self.player.profile.clone(),
         }
@@ -1085,7 +1167,11 @@ impl<G: Game> Session<G> {
     /// Go on from there. For somebody who only plays: nothing is recorded, and saved games stay in memory.
     #[cfg(not(feature = "packaged"))]
     pub fn back_to(&mut self, moment: &Moment<G>) {
+        if let Some((types, scenes)) = &moment.map_files {
+            self.restore_map_files(types.clone(), scenes.clone());
+        }
         self.state.game.clone_from(&moment.game);
+        self.state.map_fault = None;
         self.state.kept.clone_from(&moment.kept);
         self.state.told = Told::default();
         self.state.ran = moment.ran;
@@ -1122,6 +1208,7 @@ impl<G: Game> Session<G> {
         let (game, faults) = guard(|| first::<G>(self.seed, scene, &base, &kept))??;
         faults.iter().for_each(|fault| self.once(fault));
         self.files.scenes_changed = false;
+        base.keep::<G>();
         self.state = State::new(game, base, kept);
         self.borrowed = false;
         self.tick = Tick(0);
@@ -1137,6 +1224,10 @@ impl<G: Game> Session<G> {
     }
 
     fn loaded(&self) -> Vec<String> {
+        if let Some(map) = self.state.game.map() {
+            // Which cells happen to be present does not change the starting map.
+            return vec![map.name().to_owned()];
+        }
         let all = self.state.game.world().map(agentengine_scene::loaded).unwrap_or_default();
         all.into_iter().map(|(name, _)| name).collect()
     }
@@ -1187,7 +1278,7 @@ impl<G: Game> Session<G> {
         if !same_scenes(&replay, self.base()) {
             self.note("the scene files have changed since the recording");
         }
-        self.state = State::restore_replay(replay.seed, &replay.start)?;
+        self.state = State::from_recording(self.base().clone(), &replay.start)?;
         self.borrowed = true;
         (self.seed, self.tick) = (replay.seed, replay.from);
         self.edited();
@@ -1420,9 +1511,12 @@ impl<G: Game> Session<G> {
         self.again(|game, reader| agentengine_reflect::load_with(&agentengine_reflect::save(game), reader))
     }
     fn again(&self, make: impl FnOnce(&G, Reader) -> Result<(G, Vec<String>)>) -> Result<Self> {
+        if let Some(fault) = self.state.map_fault() {
+            return Err(fault.clone());
+        }
         let mut base = self.base().clone();
         base.library = base.library.for_copy();
-        let (game, _) = make(&self.state.game, reader(&base.types))?;
+        let (game, _) = make(&self.state.game, base.reader())?;
         let mut state = Self::from_state(State::new(game, base, self.state.kept.clone()), self);
         state.places = self.places.for_copy();
         if state.places.shutter.is_some() {
@@ -1531,18 +1625,29 @@ pub(crate) fn first<G: Game>(seed: u64, scene: Option<&str>, base: &Base, kept: 
     }
     let mut start = Start::new(seed, scene, base, kept);
     let mut game = G::new(&mut start).map_err(shown)?;
+    if game.map().is_some() != game.map_mut().is_some() {
+        return Err(Fault::new("the game gives the session only one of its map accessors")
+            .fix("return the same map from `Game::map` and `Game::map_mut`"));
+    }
     if let Some(world) = game.world_mut() {
         crate::ground::settle(world, base);
     }
     // The file was asked for, and the game has shown something else.
     if let Some(scene) = &start.scene
-        && base.has_scene(scene)
         && !base.own_names::<G>().contains(scene)
+        && !game.map().is_some_and(|map| map.name() == scene)
         && !game.world().is_some_and(|world| agentengine_scene::loaded(world).iter().any(|(name, _)| name == scene))
     {
-        return Err(Fault::new(format!("the game did not load the scene file `{scene}`")).fix(
-            "make the world in `Game::new` with `start.load(\"the usual scene\")`, which loads the one asked for",
-        ));
+        if base.scenes.maps().any(|name| name == scene) {
+            return Err(Fault::new(format!("the game did not load the map `{scene}`"))
+                .at(format!("assets/maps/{scene}.toml"), 0)
+                .fix("use `start.map(\"the usual map\")` and return it from `Game::map` and `Game::map_mut`"));
+        }
+        if base.has_scene(scene) {
+            return Err(Fault::new(format!("the game did not load the scene file `{scene}`")).fix(
+                "make the world in `Game::new` with `start.load(\"the usual scene\")`, which loads the one asked for",
+            ));
+        }
     }
     Ok((game, start.faults))
 }
