@@ -289,7 +289,7 @@ fn games_do_not_disturb_each_other() {
 fn a_name_belongs_to_one_server() {
     let folder = tempdir().unwrap();
     let running = start(folder.path());
-    let options = || agentengine_remote::Options { root: folder.path().to_owned(), build: String::new() };
+    let options = || agentengine_remote::Options { root: folder.path().to_owned(), build: String::new(), held: false };
     assert!(
         agentengine_remote::Server::start(options(), "ball").is_err_and(|f| f.cause.contains("already has a server"))
     );

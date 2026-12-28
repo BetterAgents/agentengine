@@ -7,7 +7,7 @@ listens on a local socket. `Client` is the other end.
 
 ```rust
 // Only with a feature that packaged builds do not have; it turns on `agentengine-remote/server`.
-let options = Options { root: worktree, build: commit };
+let options = Options { root: worktree, build: commit, held: false };
 let (server, sim_port, render_port) = Server::start(options, "my-game")?;
 
 // The simulation thread, before every tick. The render thread the same, before every frame.
@@ -18,7 +18,7 @@ render_port.serve(&mut screen);
 ```
 
 `SimSide` and `RenderSide` are what the game supplies. A game without a renderer drops the second port.
-`sim_port.hold()` before the first `serve` begins held. `tests/game/mod.rs` is a small complete example.
+With `held: true` it begins held, and the first client hears so. `tests/game/mod.rs` is a small complete example.
 Drop the server before the program ends: that removes its file, and `std::process::exit` would skip it.
 
 ## In a tool
