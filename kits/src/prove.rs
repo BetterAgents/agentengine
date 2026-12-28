@@ -44,6 +44,8 @@ pub fn all(words: &[String]) -> ExitCode {
     };
     let mut proof = Proof { folder, other: path(1), tool, report: Vec::new(), bad: 0 };
     proof.about();
+    #[cfg(target_os = "linux")]
+    proof.step("shadow-edges", &mut cargo(&["run", "--quiet", "-p", "agentengine-gpu", "--example", "shadow_edges"]));
     proof.hashes();
     GAMES.iter().for_each(|name| proof.game(name));
     for piece in crate::PIECES.iter().filter(|piece| crate::is_start(piece)) {

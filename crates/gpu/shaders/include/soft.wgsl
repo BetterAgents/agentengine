@@ -59,59 +59,66 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f) -> f32 {
             gap += ahead / metre.z;
         }
     }
+    // Keep one exit so the pixels that skip the filter rejoin the others before quad_mean takes derivatives.
+    var light: f32;
     if blocked == 0.0 {
-        return textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy, at.z + margin);
-    }
-    let blur = clamp(gap / blocked * WIDE, 1.2 * texel, reach);
-    var sum = 0.0;
-    if original {
-        for (var i = 0; i < 20; i++) {
-            let away = quad_disc(i, 20) * blur * metre.xy;
-            let uv = at.xy + away;
-            sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
-                                             at.z + dot(away, rise) + margin);
+        light = textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy, at.z + margin);
+    } else {
+        let blur = clamp(gap / blocked * WIDE, 1.2 * texel, reach);
+        var sum = 0.0;
+        if original {
+            for (var i = 0; i < 20; i++) {
+                let away = quad_disc(i, 20) * blur * metre.xy;
+                let uv = at.xy + away;
+                sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
+                                                 at.z + dot(away, rise) + margin);
+            }
+            light = sum / 20.0;
+        } else {
+            let taps = 2 * tests;
+            // The next sample of this pixel is four places further around the spiral.
+            // Rotate the ray for the filtered taps. Keep the direct angle in the
+            // blocker search above, where a small error can change the nearest texel.
+            let lane = quad_lane();
+            var ray = vec2f(cos(lane * GOLDEN_ANGLE), sin(lane * GOLDEN_ANGLE));
+            const STEP = vec2f(cos(4.0 * GOLDEN_ANGLE), sin(4.0 * GOLDEN_ANGLE));
+            for (var i = 0; i < taps; i++) {
+                let radius = sqrt((f32(i * 4) + lane + 0.5) / f32(taps * 4));
+                let away = ray * radius * blur * metre.xy;
+                ray = ray * STEP.x + vec2f(-ray.y, ray.x) * STEP.y;
+                let uv = at.xy + away;
+                sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
+                                                 at.z + dot(away, rise) + margin);
+            }
+            light = sum / f32(taps);
         }
-        return sum / 20.0;
     }
-    let taps = 2 * tests;
-    // The next sample of this pixel is four places further around the spiral.
-    // Rotate the ray for the filtered taps. Keep the direct angle in the
-    // blocker search above, where a small error can change the nearest texel.
-    let lane = quad_lane();
-    var ray = vec2f(cos(lane * GOLDEN_ANGLE), sin(lane * GOLDEN_ANGLE));
-    const STEP = vec2f(cos(4.0 * GOLDEN_ANGLE), sin(4.0 * GOLDEN_ANGLE));
-    for (var i = 0; i < taps; i++) {
-        let radius = sqrt((f32(i * 4) + lane + 0.5) / f32(taps * 4));
-        let away = ray * radius * blur * metre.xy;
-        ray = ray * STEP.x + vec2f(-ray.y, ray.x) * STEP.y;
-        let uv = at.xy + away;
-        sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
-                                         at.z + dot(away, rise) + margin);
-    }
-    return sum / f32(taps);
+    return light;
 }
 
 fn soft_shadow(normal: vec3f) -> f32 {
+    // Keep one exit here too. Even pixels outside the shadow maps take part in quad_mean.
     let depth = -VERTEX.z;
-    if depth >= frame.shadow_split.y || dot(normal, frame.fill) <= 0.0 {
-        return 1.0;
-    }
-    // With one map the near one is never looked at.
-    let single = frame.shadow_split.x <= 0.0;
-    let half_texel = 0.5 / f32(textureDimensions(shadow_atlas).y);
+    let skip = depth >= frame.shadow_split.y || dot(normal, frame.fill) <= 0.0;
     var shadow = 1.0;
-    if single || depth > frame.shadow_split.x * 0.8 {
-        shadow = soft_map(frame.shadow_far, vec2f(select(0.5, 0.0, single) + half_texel, 1.0 - half_texel), normal);
+    if !skip {
+        // With one map the near one is never looked at.
+        let single = frame.shadow_split.x <= 0.0;
+        let half_texel = 0.5 / f32(textureDimensions(shadow_atlas).y);
+        if single || depth > frame.shadow_split.x * 0.8 {
+            shadow = soft_map(frame.shadow_far, vec2f(select(0.5, 0.0, single) + half_texel, 1.0 - half_texel), normal);
+        }
+        if depth < frame.shadow_split.x {
+            let near = soft_map(frame.shadow_near, vec2f(half_texel, 0.5 - half_texel), normal);
+            shadow = mix(near, shadow, smoothstep(frame.shadow_split.x * 0.8, frame.shadow_split.x, depth));
+        }
+        if SMOKE {
+            shadow *= sun_through(VERTEX);
+        }
+        shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
+        shadow = mix(1.0, shadow, frame.shadow_opacity);
     }
-    if depth < frame.shadow_split.x {
-        let near = soft_map(frame.shadow_near, vec2f(half_texel, 0.5 - half_texel), normal);
-        shadow = mix(near, shadow, smoothstep(frame.shadow_split.x * 0.8, frame.shadow_split.x, depth));
-    }
-    if SMOKE {
-        shadow *= sun_through(VERTEX);
-    }
-    shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
-    return mix(1.0, shadow, frame.shadow_opacity);
+    return shadow;
 }
 
 // Straight up to 0.7, then slower and slower towards 1. In the range of the scene the curve of the lens does it.
