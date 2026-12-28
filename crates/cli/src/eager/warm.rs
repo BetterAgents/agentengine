@@ -5,6 +5,36 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// A literal diagnostic may include the time or the process number, but no calls to game code,
+/// even inside an argument to eprintln!. Unknown expressions make us skip the launch.
+fn diagnostic(line: &str) -> bool {
+    let Some(body) = line.strip_prefix("eprintln!(\"").and_then(|line| line.strip_suffix(");")) else {
+        return false;
+    };
+    let Some((text, args)) = body.split_once('"') else { return false };
+    if text.replace("{}", "").contains(['{', '}', '\\']) {
+        return false;
+    }
+    let Some(args) = args.strip_prefix(',') else { return args.is_empty() };
+    args.split(',').map(str::trim).all(|arg| {
+        arg == "std::process::id()"
+            || arg.parse::<u64>().is_ok()
+            || matches!(
+                arg.strip_prefix("std::time::UNIX_EPOCH.elapsed().unwrap()."),
+                Some("as_secs()" | "as_secs_f64()" | "as_millis()" | "as_micros()" | "as_nanos()")
+            )
+    })
+}
+
+fn declaration(line: &str) -> bool {
+    let line = line.split("//").next().unwrap_or("").trim();
+    if line.starts_with("#[cfg(") && line.ends_with(")]") {
+        return true;
+    }
+    let Some(name) = line.strip_prefix("mod ").and_then(|rest| rest.strip_suffix(';')) else { return false };
+    !matches!(name, "std" | "agentengine_game") && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 /// Only the standard game entry point. It checks --help before opening a player, a socket or a
 /// window. Allow a diagnostic at entry. Skip custom programs, including multiplayer lobbies.
 fn supports_help(built: &compile::Built, output: &Output) -> bool {
@@ -19,12 +49,11 @@ fn supports_help(built: &compile::Built, output: &Output) -> bool {
     }
     let Ok(source) = fs::read_to_string(main) else { return false };
     let mut lines = source.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("//"));
-    let declarations = |line: &&str| line.starts_with("mod ") || line.starts_with("#[cfg(");
-    if lines.by_ref().find(|line| !declarations(line)) != Some("fn main() {") {
+    if lines.by_ref().find(|line| !declaration(line)) != Some("fn main() {") {
         return false;
     }
     let mut body = lines.peekable();
-    body.next_if(|line| line.starts_with("eprintln!(") && line.ends_with(");") && line.matches(';').count() == 1);
+    body.next_if(|line| diagnostic(line));
     body.eq(["agentengine_game::run::<state::State>();", "}"])
 }
 
@@ -56,6 +85,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_message_can_only_print_known_values() {
+        assert!(diagnostic(r#"eprintln!("starting");"#));
+        assert!(diagnostic(
+            r#"eprintln!("{} at {}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64());"#
+        ));
+        assert!(!diagnostic(r#"eprintln!("starting {}", side_effect());"#));
+        assert!(!diagnostic(r#"eprintln!("{value}");"#));
+        assert!(!diagnostic(r#"eprintln!("hi"); side_effect();"#));
+        assert!(!declaration("mod agentengine_game;"));
+        assert!(!declaration("mod a; use b as std;"));
+    }
 
     #[test]
     fn only_a_standard_entry_point_is_started_and_it_uses_the_kept_program() {
