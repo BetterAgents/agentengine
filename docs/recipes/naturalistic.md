@@ -77,6 +77,13 @@ lamp's largest share of the light on visible surfaces. A dry edge note names a m
 water. Without ambient occlusion, contact shading can take an extra pass. The note then suggests
 `sky.occlusion = 0.75`. Try the suggested line on the named entity and check the picture again.
 
+For a larger example, open the [brook and stone shelter](../../kits/material/natural/demo/brook.toml).
+From the engine's `kits` directory run
+`agentengine run --scene material/natural-brook "step 60; shot"`.
+The two stream surfaces meet at different heights. Try lowering the upper one and check
+`agentengine call contacts` for the new fall and landing point. The boulder model belongs
+to the demo. In a game, use your own rock with the materials from `agentengine add material/natural`.
+
 ## Start with a walk
 
 The outdoor starts have their own hand-tuned light and quality profiles. The style flag on

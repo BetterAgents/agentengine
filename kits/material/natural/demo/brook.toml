@@ -1,68 +1,95 @@
 # Follow the right bank to a stone shelter. The stream falls at z = -6.
 [entities.sky]
-sky = { mood = "day", sun = [42, 125] }
-
+sky = { style = "naturalistic", mood = "day", sun = [45, 144], sun_color = "#ffedc1", ambient = 0.31, exposure = -0.42, air = { density = 0.011, height = 16 } }
 [entities.eye]
 at = [1.48, 1.54, 9.74]
 transform.rotation = [-4, 4, 0]
 camera.fov = 46
+[entities.verge]
+at = [1.45, 0, 9.7]
+clearing = { radius = 3.6, of = ["hazel", "trees"] }
 
 [entities.valley]
 terrain = { kind = "flat", size = [48, 48], cell = 0.15, height = 0, rough = 0, rim = 3, stamps = [
-  { raise = { at = [-14, -8], radius = 12, height = 6 } },
+  { raise = { at = [-14, -8], radius = 12, height = 6.5 } },
   { raise = { at = [15, -11], radius = 13, height = 8 } },
-  { raise = { at = [-4, -18], radius = 13, height = 5 } },
+  { raise = { at = [-4, -18], radius = 13, height = 5.9 } },
   { raise = { at = [-11, 8], radius = 10, height = 3.8 } },
   { raise = { at = [11, 7], radius = 8, height = 2.7 } },
   { raise = { at = [-6, -1], radius = 4, height = 1.35 } },
   { road = { points = [[-1.7,-6],[-1.5,-3],[-1.8,0],[-0.8,4],[-2.6,9],[-1.6,14],[0,18]],
              widths = [2.2,4.3,3.6,2.2,3,1.8,0.9], soft = 0.86, depth = 0.7, paint = "shore" } },
-  { flatten = { at = [-1.7,-10.7], size = [8,9], height = 1.98, soft = 2.7 } },
-  { flatten = { at = [-1.7,-9.8], size = [1.56,8.2], height = 1.12, soft = 0.7 } },
+  { flatten = { at = [-1.7,-10.7], size = [7,9], height = 2.59, soft = 3.9 } },
+  { road = { points = [[-1.7,-5.68],[-1.72,-7],[-1.32,-9],[-2.08,-11],[-1.58,-14]], widths = [2.32,1.91,1.54,1.35,1.06], soft = 0.59, depth = 0.96, paint = "shore" } },
   { flatten = { at = [-1.7,-4.34], radius = 1.56, height = -0.68, soft = 0.65 } },
   { flatten = { at = [3.65,-1.3], size = [4.3,4.2], height = 0, soft = 1.25 } },
   { road = { points = [[4.4,16],[2.6,9],[3.3,5],[2.95,3],[3.65,0],[3.65,-3.3]], widths = [1.1,1.4,1.8,1.5,1.6,1.9], soft = 0.52, depth = 0.03 } },
 ] }
-terrain_look = { ground = "natural-litter", path = "natural-earth", shore = "natural-gravel", cliff = "natural-stone" }
-grass = { height = 0.28, width = 0.008, density = 392, distance = 28, color = "#45471d", tips = "#acaf54", blade = { tufts = 0.8 }, limits = { clumps = 0.47, clump_width = 2.1, paths = 0.06 } }
+terrain_look.ground = { like = "natural-moss", color = "#a7a57a" }
+terrain_look.path = "natural-earth"
+terrain_look.shore = { like = "natural-gravel", color = "#d4c098" }
+terrain_look.cliff = { like = "natural-stone", color = "#82786b", second = "#494935" }
+terrain_look.steep = [34,62]
+grass = { height = 0.31, width = 0.006, density = 980, distance = 24, color = "#34401b", tips = "#a4b648", blade = { tufts = 0.75 },
+          flowers = 2.2, flower_colors = ["#d25726","#ffb938"], limits = { clumps = 0.66, clump_width = 2.1, paths = 0.24, height = [-0.14,9], habitat = {} } }
 wind = { strength = 0.36, toward = 122 }
 
 [entities.trees]
 parent = "valley"
-scatter = { plant = "tree", seed = 39, density = 9, spacing = 2.4, size = [0.82,1.63], limits = { paths = 1.4, slope = [0,56] } }
-
+scatter = { plant = "tree", seed = 39, density = 16, spacing = 2.24, size = [0.84,2.13], color = "#142e20", tops = "#8da344",
+            limits = { paths = 1.5, slope = [0,38] }, support = { radius = 0.37, tolerance = 0.24 } }
+[entities.hazel]
+parent = "valley"
+scatter = { plant = "bush", seed = 104, density = 46, spacing = 0.97, size = [0.65,1.36], color = "#224020", tops = "#849744", ages = 0.4,
+            limits = { paths = 0.39, slope = [0,57], clumps = 0.33, clump_width = 3.6 } }
+[entities.copper]
+parent = "valley"
+scatter = { plant = "bush", seed = 22, density = 8, spacing = 1.13, size = [0.41,1.13], color = "#401e17", tops = "#b35831",
+            limits = { paths = 0.45, slope = [15,54] } }
+[entities.sedges]
+parent = "valley"
+scatter = { plant = "sedge", density = 285, seed = 41, size = [0.35,0.96], spacing = 0.27,
+            limits = { paths = 0.2, height = [-0.23,0.26], habitat = { layers = [0.22,0,1,0.25,0], depth = 0.04 } } }
 [entities.ferns]
 parent = "valley"
-scatter = { plant = "fern", seed = 23, density = 122, spacing = 0.43, size = [0.48,1.33], limits = { clumps = 0.61, clump_width = 2.8, paths = 0.03, height = [-0.05,6] } }
-
+scatter = { plant = "fern", seed = 23, density = 410, spacing = 0.28, size = [0.41,1.08],
+            limits = { clumps = 0.55, clump_width = 2.6, paths = 0.09, height = [-0.17,9], slope = [0,64], habitat = { layers = [0.8,0,1,1,0] } } }
 [entities.shingle]
 parent = "valley"
-scatter = { models = ["models/natural-rock.glb"], density = 178, spacing = 0.24, size = [0.08,0.39], sink = 0.04, lean = 0.69, solid = false, limits = { paths = 0, slope = [0,65], height = [-0.7,-0.06] } }
+scatter = { models = ["models/natural-rock.glb"], density = 470, spacing = 0.16, size = [0.06,0.41], sink = 0.04, lean = 0.69, solid = false,
+            limits = { paths = 0, slope = [0,65], height = [-0.7,0.12], habitat = { layers = [0.45,0.42,1,1,0], depth = 1 } } }
 material = "natural-stone"
 
 [entities.headwater]
-at = [-1.7, 1.5, -10.2]
-clearing = { size = [3.65, 9.2], soft = 0.27 }
-water = { size = [2.55, 8.4], kind = "stream", flow = [1.6, 180] }
-
+at = [-1.7, 2.05, -10.2]
+clearing = { size = [2.66, 8.65], soft = 0.21 }
+water = { size = [2.55, 8.4], kind = "stream", flow = [1.86, 180] }
 [entities.brook]
 at = [-1.7, -0.2, 7.5]
-water = { size = [10, 27], kind = "stream", flow = [0.62, 180] }
+water = { size = [10, 27], kind = "stream", flow = [0.49, 180], waves = 0.009, foam = 0.083, mirror = true }
+water_optics = { half_distance = [0.97,1.88,1.5], scatter = "#14685b", caustics = 0.4, planar = { size = 512, distance = 38 } }
 
 [entities.bluff]
-at = [[-3.98,0.23,-5.87],[0.84,-0.56,-5.92],[-5.3,-0.43,-3.3],[6.55,-0.5,2.46],[-4.8,-0.33,3.11]]
-transform.scale = [3.22,3.46,2.58]
-transform.rotation = [-4, 42, 8]
+at = [[-4.12,0.85,-5.53],[0.44,0.77,-5.83],[-4.56,0.23,-3.59],[6.55,-0.5,2.46],[-4.8,-0.33,3.11],[-2.87,2.1,-13.5],[0.09,1.93,-11.5],[-2.5,2.73,-15.3],[2.48,1.07,-6.7]]
+transform = { scale = [3.22,3.46,2.58], rotation = [-4, 42, 8] }
 mesh.model.file = "models/natural-rock.glb"
-material = "natural-stone"
-
+material = { like = "natural-stone", color = "#aba992" }
+[entities.lip]
+at = [[-3.03,1.78,-6.17],[-0.17,1.84,-6.29],[-2.98,2.1,-8.54],[-0.64,2.13,-10.11],[-1.21,1.97,-13.16],[-4.12,-0.32,1.1],[-3.55,0.75,-5.53],[-1.92,1.5,-6.85]]
+transform = { scale = [1.57,1.44,1.92], rotation = [5,-31,-8] }
+mesh.model.file = "models/natural-rock.glb"
+material = { like = "natural-stone", color = "#8e8b7b" }
+[entities.outcrop]
+at = [[-4.4,-0.34,-1.35],[-3.96,-0.29,-3.68],[-3.39,-0.11,-5.11],[-0.12,-0.18,-4.62],[0.73,0.91,-6.9],[-4.68,-0.24,0.05],[1.21,1.12,-5.47]]
+transform = { scale = [1.9,2.24,1.74], rotation = [37, 49, -27] }
+mesh.model.file = "models/natural-rock.glb"
+material = { like = "natural-stone", color = "#99978c" }
 [entities.boulders]
-at = [[-3.7,-0.42,-2.51],[0.26,-0.63,-3.63],[-2.6,-0.68,0.82],[-3.24,-0.48,3.77],[0.24,-0.46,-0.06],[-4.45,-0.32,1.73],[0.32,-0.6,3.14],[-3.14,-0.53,5.4],[5.8,-0.17,4],[-3.67,-0.53,-4.54],[-3.21,-0.58,-5.19],[-0.36,-0.52,-5.39]]
-transform.scale = [1.26,1.36,1.45]
-transform.rotation = [7, -12, 6]
+at = [[-3.7,-0.42,-2.51],[0.26,-0.63,-3.63],[-2.6,-0.68,0.82],[-3.24,-0.48,3.77],[0.24,-0.46,-0.06],[-4.45,-0.32,1.73],
+      [0.32,-0.6,3.14],[-3.14,-0.53,5.4],[5.8,-0.17,4],[-2.95,-0.55,-4.1],[-0.36,-0.52,-5.39],[-3.47,1.03,-5.62]]
+transform = { scale = [1.26,1.36,1.45], rotation = [7, -12, 6] }
 mesh.model.file = "models/natural-rock.glb"
 material = { like = "natural-stone", color = "#c6bfb8" }
-
 [entities.steps]
 at = [[-1.56,-0.65,1.2],[-0.8,-0.65,1.88],[-0.03,-0.62,1.35],[0.86,-0.56,1.6]]
 transform.scale = [0.86,0.88,0.72]
@@ -74,34 +101,51 @@ at = [3.65, 0, -1.3]
 clearing = { size = [4.52,4.12], soft = 0.14 }
 mesh.rounded_box = { size = [4.4,0.38,3.96], radius = 0.06 }
 material = "natural-stone"
-
 [entities.columns]
 at = [[2.1,1.54,0],[5.2,1.54,0],[2.1,1.54,-2.6],[5.2,1.54,-2.6]]
 mesh.cylinder = { radius = 0.23, height = 2.7 }
 material = { like = "natural-stone", color = "#d2c6b3" }
-
+[entities.feet]
+at = [[2.1,0.33,0],[5.2,0.33,0],[2.1,0.33,-2.6],[5.2,0.33,-2.6]]
+mesh.rounded_box = { size = [0.64,0.31,0.64], radius = 0.055 }
+material = "natural-stone"
+[entities.collars]
+at = [[2.1,0.49,0],[5.2,0.49,0],[2.1,0.49,-2.6],[5.2,0.49,-2.6],[2.1,2.62,0],[5.2,2.62,0],[2.1,2.62,-2.6],[5.2,2.62,-2.6]]
+mesh.torus = { radius = 0.242, thickness = 0.043 }
+material = "natural-bronze"
 [entities.caps]
 at = [[2.1,2.78,0],[5.2,2.78,0],[2.1,2.78,-2.6],[5.2,2.78,-2.6]]
 mesh.rounded_box = { size = [0.76,0.3,0.76], radius = 0.06 }
 material = "natural-stone"
 
-[entities.roof]
-at = [3.65, 3.08, -1.3]
-mesh.rounded_box = { size = [4.78,0.38,4.32], radius = 0.07 }
-material = "natural-stone"
+[entities]
+eaves = { at = [3.65, 3, -1.3], mesh.rounded_box = { size = [5.02,0.22,4.52], radius = 0.035 }, material = "natural-timber" }
+front = { at = [3.65, 3.59, -0.14], mesh.wedge.size = [5.22,1.02,2.32], material = { like = "natural-stone", color = "#534e46" } }
+back = { at = [3.65, 3.59, -2.46], transform.rotation = [0,180,0], mesh.wedge.size = [5.22,1.02,2.32], material = { like = "natural-stone", color = "#534e46" } }
+ridge = { at = [3.65, 4.08, -1.3], mesh.rounded_box = { size = [5.39,0.19,0.41], radius = 0.076 }, material = "natural-stone" }
 
 [entities.brackets]
-at = [[2.1,1.84,0.26],[5.2,1.84,0.26]]
-mesh.rounded_box = { size = [0.32,0.08,0.58], radius = 0.018 }
-material = "natural-bronze"
-
+at = [[2.1,1.854,0.255],[5.2,1.854,0.255],[2.1,1.447,0.255],[5.2,1.447,0.255]]
+mesh.rounded_box = { size = [0.115,0.075,0.42], radius = 0.012 }
+material = { like = "natural-bronze", color = "#583d2e" }
 [entities.lanterns]
 at = [[2.1,1.65,0.43],[5.2,1.65,0.43]]
 mesh.cylinder = { radius = 0.101, height = 0.3 }
-material = { color = "#ffb759", emission = "#ffad41", energy = 5 }
-light = { color = "#ffad41", range = 6 }
-
+material = { color = "#ffb24f", emission = "#ff882d", energy = 3.9 }
+light = { color = "#ffb650", range = 4 }
 [entities.bases]
-at = [[2.1,1.47,0.43],[5.2,1.47,0.43]]
-mesh.cylinder = { radius = 0.141, height = 0.066 }
+at = [[2.1,1.47,0.43],[5.2,1.47,0.43],[2.1,1.83,0.43],[5.2,1.83,0.43]]
+mesh.cylinder = { radius = 0.141, height = 0.064 }
+material = "natural-bronze"
+[entities.ribs]
+at = [[2.22,1.65,0.43],[1.98,1.65,0.43],[2.1,1.65,0.31],[2.1,1.65,0.55],[5.32,1.65,0.43],[5.08,1.65,0.43],[5.2,1.65,0.31],[5.2,1.65,0.55]]
+mesh.cylinder = { radius = 0.012, height = 0.31 }
+material = { like = "natural-bronze", color = "#80572f" }
+[entities.hoops]
+at = [[2.1,1.534,0.43],[2.1,1.766,0.43],[5.2,1.534,0.43],[5.2,1.766,0.43],[2.1,1.65,0.43],[5.2,1.65,0.43]]
+mesh.torus = { radius = 0.117, thickness = 0.009 }
+material = "natural-bronze"
+[entities.finials]
+at = [[2.1,1.453,0.43],[5.2,1.453,0.43],[2.1,1.848,0.43],[5.2,1.848,0.43]]
+mesh.ball.radius = 0.075
 material = "natural-bronze"
