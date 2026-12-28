@@ -25,6 +25,7 @@ agentengine new example --start puzzle --engine "$engine"
 cd example
 agentengine run "step 60; inspect; shot"
 agentengine record first.replay "step 30"
+agentengine film "step 60" strip.png --clip video.mp4  # optional, needs ffmpeg
 agentengine quit
 agentengine replay first.replay
 agentengine test
@@ -56,7 +57,8 @@ export AGENTENGINE_GPU=software LP_NUM_THREADS=3
   `libx11-xcb1 libxkbcommon-x11-0 libxi6 libxcursor1 libxrandr2 libxfixes3 libxinerama1` for X11.
   The clipboard needs Wayland data control, XWayland or X11.
 - ALSA plays sound. With PipeWire use `pipewire-alsa`. Without an output the mixer advances in silence.
-  A controller needs access to its input device, including write access for rumble.
+  The player needs read and write access to the controller's input device. Some drivers expose only
+  `FF_RUMBLE`. The current version of gilrs does not enable the motors on those.
 - `fontconfig` supplies `fc-match` for letters missing from the fonts of the game.
   `agentengine film --clip` needs `ffmpeg` with `libx264`. A player needs no encoder.
 - Only the packaged game opens the player's data in `$XDG_DATA_HOME` or, when unset, empty or relative,
@@ -95,6 +97,7 @@ This opens X11 inside Xvfb and a Wayland desktop inside that. All key and mouse 
 ## A folder for players
 
 Send the whole `dist`, for example with `tar -czf player.tar.gz dist` to keep the program executable.
+For a game with maps, keep `map-shaders.json` and the `far` folder beside `assets.pack`.
 The program starts from any directory. The title comes from the game settings. The `identifier` under
 `[package.metadata.bundle]` in `Cargo.toml` names the desktop entry and the 512 pixel PNG. Give it a name
 such as `org.example.Game`. Put `icon.png` beside `Cargo.toml` or in `assets`, or let the engine make an icon.
@@ -120,10 +123,23 @@ filename for [`%k`](https://specifications.freedesktop.org/desktop-entry/latest/
 follows the link in `applications`. Remove both links to uninstall or make them again after a move.
 If nothing opens from the menu, start the program in a terminal to read its error and suggested fix.
 
-Run `sh tools/inspect-linux-export.sh dist/PROGRAM` with `binutils` installed. It reads the ELF header,
-the libraries linked directly and their required symbol versions. The highest numbered `GLIBC_` requirement
-is a lower bound for this particular build. Test the archive on the oldest distribution and processor you
-support. There, `ldd` should find every library. The window, driver, fonts and sound also load files at runtime.
+### Which systems can run it
+
+The computer that builds the game sets its library requirements. With `readelf` from `binutils` installed,
+the export tells the highest numbered `GLIBC_` version in the program. An older glibc cannot start it.
+Run `sh tools/inspect-linux-export.sh dist/PROGRAM` to see the processor, loader, libraries and symbol versions.
+
+The ARM64 player built on Ubuntu 24.04 needs **glibc 2.39 or newer**. It links to `libasound.so.2`,
+`libudev.so.1`, `libstdc++.so.6`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6` and the ARM64 loader.
+On Ubuntu, `libudev` also needs `libcap.so.2`. The window, Vulkan driver, fonts and sound load more files
+at runtime. Check the desktop packages above and run `ldd` on your own player on the destination system.
+
+[Debian 13](https://packages.debian.org/trixie/libc6) has glibc 2.41.
+[Debian 12](https://packages.debian.org/bookworm/libc6) has 2.36 and
+[Ubuntu 22.04](https://packages.ubuntu.com/jammy/arm64/libc6) has 2.35. Those last two are too old for
+this build. [Steam Linux Runtime 3 (sniper)](https://repo.steampowered.com/steamrt3/images/latest-public-stable/com.valvesoftware.SteamRuntime.Platform-amd64%2Ci386-sniper.manifest.dpkg)
+ships glibc 2.31 for x86. Build for the processor of the player, on the oldest system you support or
+in the matching [Steam Runtime SDK](https://github.com/ValveSoftware/steam-runtime), then try the archive there.
 
 ## What was tried
 
@@ -132,6 +148,22 @@ and `AGENTENGINE_GPU=software` chose lavapipe. With the driver hidden, both name
 Without a display the workspace tests, physics with threads and the separate test of all starts passed.
 For each of the 16 starts a new game stepped 60 ticks, showed its state, drew a picture, recorded 30 ticks,
 played them back, ran its tests and produced an export.
+
+On virtual screens, X11 with Openbox and native Wayland with Sway both resized, changed scale, went full
+screen and back, took and lost focus, captured and released the mouse, and closed. Clipboard text passed
+both ways on each. Fontconfig found a Cyrillic font. A virtual controller sent buttons, sticks and both
+triggers, including a first full press after plugging it in. It received rumble commands. Sound advanced
+in silence and played into ALSA and a PipeWire monitor at 48 kHz. A one-second H.264 clip had 60 frames
+at 1280×720.
+
+The same archive started on Ubuntu 24.04.5 and in a Debian 13 user space on the same ARM64 kernel.
+Both ran 60 ticks without a window, drew with lavapipe in X11 and launched from the menu with the icon.
+The exported player also drew on Wayland on Ubuntu. With the ARM64 libraries from Steam Linux Runtime 4
+it ran 60 ticks without graphics. The virtual machine denied the Steam launcher's request for a user
+namespace, so the Steam client and its container still need a trial.
+
+Linux on x86-64 has only been type checked. Rosetta translates instructions on ARM64 and cannot prove
+that a game works on an x86-64 processor. No real graphics card has been tested on Linux.
 
 ## By hand
 
