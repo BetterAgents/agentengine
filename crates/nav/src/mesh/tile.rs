@@ -67,7 +67,7 @@ pub(crate) struct Gate {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Portal {
     /// One of the four sides, or 4 for a way inside the same tile.
-    side: u8,
+    pub(super) side: u8,
     pub poly: u32,
     pub left: Vec3,
     pub right: Vec3,
@@ -101,13 +101,14 @@ pub(crate) struct Geometry {
     pub thin_of: Vec<u16>,
 }
 
-/// The same tile can have other neighbours in each copy of the mesh. Portals use
-/// directions so adding a distant tile only changes the numbers in `beside`.
+/// Portals use directions. A copy can change its neighbours or move this tile
+/// in world order without changing the geometry.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tile {
     pub geometry: Arc<Geometry>,
     pub links: Arc<Links>,
-    pub beside: [u32; 5],
+    /// Which neighbours were present when the connections were made.
+    pub joined: [bool; 4],
     pub areas: Option<Arc<[u8]>>,
 }
 
@@ -128,9 +129,6 @@ impl Tile {
     pub fn area(&self, poly: usize) -> usize {
         let area = self.polys[poly].area as usize;
         self.areas.as_ref().map_or(area, |map| map[area] as usize)
-    }
-    pub fn destination(&self, portal: &Portal) -> u32 {
-        self.beside[portal.side as usize]
     }
     pub fn portals_of(&self, poly: usize) -> &[Portal] {
         let first = &self.links.portal_first;

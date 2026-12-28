@@ -1,5 +1,5 @@
 //! Live changes are separate from the worker's input. Only touched tiles and their seams change.
-use super::{Batch, Cell, Link, NavMesh, Piece, Stream, Tile, check_link};
+use super::{Batch, Cell, Link, NavMesh, Piece, PreparedTiles, Stream, Tile, Tiles, check_link};
 use agentengine_core::{Fault, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -11,11 +11,12 @@ pub(super) struct Edited {
 }
 
 impl Stream {
-    pub(super) fn ground(&self) -> impl Iterator<Item = (&[Tile], &[String])> {
-        self.live.iter().map(|(cell, (ready, count))| match self.edited.get(cell) {
-            Some(edit) => (&edit.tiles[..*count], edit.areas.as_slice()),
-            None => (&ready.0.tiles[..*count], ready.0.areas.as_slice()),
-        })
+    /// The complete rectangle, including any tiles beyond the current prefix.
+    pub(super) fn ground<'a>(&'a self, batch: &'a PreparedTiles) -> (&'a Arc<[Tile]>, &'a [String]) {
+        match self.edited.get(&batch.cell()) {
+            Some(edit) => (&edit.tiles, &edit.areas),
+            None => (&batch.0.tiles, &batch.0.areas),
+        }
     }
 
     /// A change of prefix, here or next door, costs no rasterisation.
@@ -48,7 +49,7 @@ impl Stream {
             plan: base.plan,
             low: (x, z),
             count: (right - x, back - z),
-            tiles: base.tiles.clone(),
+            tiles: Tiles::Grid(base.tiles.clone()),
             areas: base.areas.clone(),
             ..NavMesh::default()
         };
@@ -91,7 +92,7 @@ impl Stream {
         let near: BTreeSet<usize> =
             again.iter().flat_map(|&i| work.around(i).into_iter().flatten().chain([i])).collect();
         work.connect(&near.into_iter().collect::<Vec<_>>());
-        Ok(Some(Edited { tiles: work.tiles, areas: work.areas }))
+        Ok(Some(Edited { tiles: work.tiles.into_grid(), areas: work.areas }))
     }
 
     pub(in crate::mesh) fn restore_edits(

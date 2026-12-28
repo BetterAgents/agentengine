@@ -241,7 +241,7 @@ impl NavMesh {
                 }
                 let (tile, local) = self.split(node.poly);
                 for portal in self.tiles[tile].portals_of(local) {
-                    let next = self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize);
+                    let next = self.number(self.destination(tile, portal) as usize, portal.poly as usize);
                     if next == node.behind || !is_open(next) {
                         continue;
                     }
@@ -306,10 +306,10 @@ impl NavMesh {
                 let is_back = came.is_some_and(|came| same(came.left, portal.right) && same(came.right, portal.left));
                 touches
                     && !is_back
-                    && is_open(self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize))
+                    && is_open(self.number(self.destination(tile, portal) as usize, portal.poly as usize))
             });
             let Some(next) = next else { return true };
-            (at, came) = (self.number(self.tiles[tile].destination(next) as usize, next.poly as usize), Some(*next));
+            (at, came) = (self.number(self.destination(tile, next) as usize, next.poly as usize), Some(*next));
             if at == poly {
                 return false;
             }

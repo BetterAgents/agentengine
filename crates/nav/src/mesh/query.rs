@@ -1,5 +1,5 @@
 //! Questions about places on a mesh.
-use super::{NavMesh, text};
+use super::{NavMesh, Tiles, text};
 use crate::{Costs, Ground, Link, NoPath, Path};
 use agentengine_core::{Fault, Vec2, Vec3};
 use agentengine_world::Random;
@@ -91,7 +91,7 @@ impl NavMesh {
     }
     /// The same on some of the polygons.
     pub(super) fn locate_on(&self, point: Vec3, within: f32, allowed: &dyn Fn(u32) -> bool) -> Option<Place> {
-        if !point.is_finite() || self.tiles.is_empty() {
+        if !point.is_finite() || self.tiles.len() == 0 {
             return None;
         }
         let tile_size = self.plan.tile();
@@ -109,13 +109,13 @@ impl NavMesh {
         let mut z = *rows.start();
         while z <= *rows.end() {
             let (left, right) = (*columns.start(), *columns.end() + 1);
-            let tiles = if self.stream.is_some() {
-                let edge = |x| {
-                    let key = (self.low.1 + z, self.low.0 + x);
-                    self.tiles.partition_point(|tile| (tile.at.1, tile.at.0) < key)
-                };
+            let tiles = if let Tiles::Rows(rows) = &self.tiles {
+                let edge = |x| rows.lower_bound(self.low.0 + x, self.low.1 + z);
                 let first = edge(left);
-                let Some(next) = self.tiles.get(first) else { break };
+                if first == rows.len() {
+                    break;
+                }
+                let next = &rows[first];
                 // Even a wide search need not visit the empty rows between islands.
                 if next.at.1 > self.low.1 + z {
                     z = next.at.1 - self.low.1;
@@ -279,7 +279,7 @@ impl NavMesh {
                 break;
             }
             for portal in self.tiles[tile].portals_of(poly) {
-                let other = (self.tiles[tile].destination(portal), portal.poly);
+                let other = (self.destination(tile, portal), portal.poly);
                 if meets(from.at, to, portal.left, portal.right)
                     && !seen.contains(&other)
                     && cost[self.tiles[other.0 as usize].area(other.1 as usize)].is_finite()
@@ -321,7 +321,7 @@ impl NavMesh {
             }
             for portal in self.tiles[tile].portals_of(poly) {
                 let near = nearest_on([portal.left, portal.right], center);
-                let other = (self.tiles[tile].destination(portal), portal.poly);
+                let other = (self.destination(tile, portal), portal.poly);
                 if level(near).distance_squared_to(level(center)) <= radius * radius && !seen.contains(&other) {
                     seen.push(other);
                 }

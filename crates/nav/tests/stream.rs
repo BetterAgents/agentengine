@@ -377,3 +377,76 @@ fn a_named_map_rejects_live_edits_atomically_and_keeps_loose_links_and_costs() {
     assert_eq!(mesh.links()["extra"], extra);
     assert_eq!(mesh.settings().areas["extra"], 3.);
 }
+
+#[test]
+fn edited_terrain_and_a_waiting_link_survive_cuts_in_both_directions() {
+    let cells = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    // The two sides of this map round to three tiles and two tiles.
+    let map = Arc::new(NavMap::new(settings(), 40., cells).unwrap());
+    let (start, goal) = (v(8., 8.), v(72., 56.));
+    let parts = cells.map(|cell| {
+        let at = Transform3D { origin: v(40., 40.), ..Transform3D::IDENTITY };
+        let heights = (0..81).map(|i| (i % 9 + i / 9) as f32 * 0.025).collect();
+        let land = Piece::heights(at, Vec2::splat(88.), 9, heights);
+        let links =
+            if cell == [0, 0] { [("cross".into(), Link::new(start, goal).wait())].into() } else { BTreeMap::new() };
+        map.prepare_scenery(cell, [("land".into(), land)], links, BTreeMap::new(), BTreeMap::new()).unwrap()
+    });
+    let mut mesh = map.mesh();
+    mesh.stream("terrain", &map, [(&parts[0], 1)]).unwrap();
+    let wall = Piece::block(Aabb::new(v(47., -2.), Vec3::new(2., 4., 84.)));
+    mesh.edit_stream([("wall".into(), Some(wall))].into(), Default::default(), Default::default(), Default::default())
+        .unwrap();
+    for counts in [[9, 6, 6, 4], [5, 3, 4, 1], [4, 0, 3, 2], [7, 4, 0, 3], [9, 6, 6, 4]] {
+        let prefixes = parts.iter().zip(counts).filter(|(_, n)| *n != 0);
+        mesh.stream("terrain", &map, prefixes.rev()).unwrap();
+        let bytes = save(&mesh);
+        let (restored, _): (NavMesh, _) = load_with(&bytes, Reader::tolerant().give(map.clone())).unwrap();
+        assert_eq!(save(&restored), bytes);
+        assert_eq!(state_hash(&mesh), state_hash(&restored));
+        assert_eq!(mesh.edges(), restored.edges());
+        assert_eq!(mesh.shapes(), restored.shapes());
+        assert_eq!(mesh.path(start, goal), restored.path(start, goal));
+        if counts[3] >= 2 {
+            let path = mesh.path(start, goal).unwrap();
+            assert!(path.stops.iter().any(|s| s.link.as_deref() == Some("cross")));
+            mesh.open_link("cross", false);
+            assert_eq!(mesh.reachable(start, goal), Err(NoPath::Islands));
+            mesh.open_link("cross", true);
+        } else {
+            assert_eq!(mesh.path(start, goal), Err(NoPath::NoGoal));
+        }
+    }
+}
+
+#[test]
+fn a_narrow_gap_and_a_small_landing_keep_their_distinct_connections() {
+    let settings = NavSettings { smallest: 16., ..NavSettings::default() };
+    let map = NavMap::new(settings, 25.6, [[0, 0], [0, 1]]).unwrap();
+    let (from, to) = (v(9., 4.), v(9., 32.));
+    let top = Vec3::new(20., 4., 44.);
+    let pieces = || {
+        [
+            ("floor", floor(0., 0., 25.6, 51.2)),
+            ("left", Piece::block(Aabb::new(v(-1., 25.), Vec3::new(10., 3., 1.)))),
+            ("right", Piece::block(Aabb::new(v(9.65, 25.), Vec3::new(17., 3., 1.)))),
+            ("landing", Piece::block(Aabb::new(Vec3::new(19., 3., 43.), Vec3::new(2., 1., 2.)))),
+        ]
+    };
+    let links = [("lift".into(), Link::new(from, top))].into();
+    let a = map.prepare([0, 0], pieces(), links).unwrap();
+    let b = map.prepare([0, 1], pieces(), BTreeMap::new()).unwrap();
+    let mut mesh = map.mesh();
+    mesh.install(&a).unwrap();
+    for n in [2, 4, 3, 4] {
+        mesh.install_prefix(&b, n).unwrap();
+        assert_eq!(mesh.reachable(from, to), Err(NoPath::TooNarrow));
+        assert_eq!(mesh.nearest(top).is_some(), n == 4);
+        if n == 4 {
+            assert_eq!(mesh.reachable(from, top), Ok(()));
+            mesh.open_link("lift", false);
+            assert!(mesh.nearest(top).is_none());
+            mesh.open_link("lift", true);
+        }
+    }
+}
