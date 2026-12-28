@@ -12,4 +12,13 @@ description = "The interface between a game mod and its host"
 workspace = true
 
 [dependencies]
+agentengine-mod-derive = { path = "../mod-derive" }
 serde_json.workspace = true
+
+[[example]]
+name = "counter"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "empty"
+crate-type = ["cdylib"]

@@ -1,0 +1,188 @@
+mod common;
+
+use agentengine_mod::json;
+use agentengine_mods::{Act, Limits, Map, Running, Sandbox, Value, pack};
+use common::engines;
+use std::fmt::Write;
+
+fn guest(code: &str, data: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module
+        (import "engine" "log" (func $log (param i32 i32)))
+        (memory (export "memory") 20)
+        (data (i32.const 64) "{data}")
+        (func (export "mod_abi") (result i32) i32.const 1)
+        (func (export "mod_space") (param i32) (result i32) i32.const 131072)
+        (func $run (export "mod_call") (param i32 i32 i32) (result i64)
+            local.get 0 i32.eqz if i64.const 1 return end
+            {code}))"#
+    ))
+    .unwrap()
+}
+
+fn fixed(reply: &[u8]) -> Vec<u8> {
+    let mut data = String::new();
+    for byte in reply {
+        write!(data, "\\{byte:02x}").unwrap();
+    }
+    guest(&format!("i64.const {}", (64u64 << 32) | reply.len() as u64), &data)
+}
+
+fn open(engine: &dyn Sandbox, wasm: &[u8], kept: &[u8]) -> Running {
+    Running::open(engine, "test-mod", wasm, Limits::default(), kept, json!({})).unwrap()
+}
+
+#[test]
+fn a_tick_sends_only_changed_paths_and_numbers_earlier_names() {
+    // The guest returns a single Send with the number of bytes it received.
+    let wasm =
+        guest("i32.const 77 local.get 2 i32.store8 i64.const 0x400000000f", r"\08\02\08\01\08\02\06\04send\03\00\00");
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        let mut reads = Map::new();
+        reads.insert("score".into(), 7.into());
+        assert_eq!(run.tick(&reads).unwrap(), [Act::Send(15.into())]);
+        assert_eq!(run.tick(&reads).unwrap(), [Act::Send(6.into())]);
+        reads.insert("score".into(), 0.into());
+        assert_eq!(run.tick(&reads).unwrap(), [Act::Send(10.into())]);
+        reads.insert("score".into(), Value::Null);
+        assert_eq!(run.tick(&reads).unwrap(), [Act::Send(9.into())]);
+        reads.clear();
+        assert_eq!(run.tick(&reads).unwrap(), [Act::Send(8.into())]);
+        assert_eq!(run.tick(&reads).unwrap(), [Act::Send(6.into())]);
+    }
+}
+
+#[test]
+fn exact_shapes_and_a_whole_valid_reply_before_any_change_is_committed() {
+    let old = pack::encode(&json!({"old":true})).unwrap();
+    let bad = [
+        json!(null),
+        json!([[]]),
+        json!([[], 1, 2]),
+        json!([false, 1]),
+        json!([[["tell", "would succeed"], ["spwan", "a", "b", [0, 1, 2]]], 1]),
+        json!([[["tell", 2]], 1]),
+        json!([[["remove"]], 1]),
+        json!([[["send", 1, 2]], 1]),
+        json!([[["write", false, 1]], 1]),
+        json!([[["spawn", "a", "b", [1, 2]]], 1]),
+        json!([[["play", "a", [1, 2, "x"]]], 1]),
+        json!([[["play", "a", [f64::MAX, 0, 0]]], 1]),
+        json!([vec![json!(["tell", "one"]); 257], 1]),
+        json!([[], "x".repeat(65_533)]),
+    ];
+    for value in bad {
+        let wasm = fixed(&pack::encode(&value).unwrap());
+        for engine in engines() {
+            let mut run = open(engine, &wasm, &old);
+            let error = run.tick(&Map::new()).unwrap_err();
+            assert!(error.cause.contains("test-mod") && !error.fix.is_empty(), "{error}");
+            if error.cause.contains("spwan") {
+                assert!(error.fix.contains("spawn"));
+            }
+            assert_eq!(run.kept(), old);
+        }
+    }
+    for reply in [&[][..], &[7, 0], &[6, 200], &[8, 2, 8, 0, 0, 0]] {
+        let wasm = fixed(reply);
+        for engine in engines() {
+            let mut run = open(engine, &wasm, &old);
+            assert!(run.tick(&Map::new()).is_err());
+            assert_eq!(run.kept(), old);
+        }
+    }
+}
+
+#[test]
+fn largest_allowed_keep_and_action_list_are_accepted() {
+    let kept = Value::from("x".repeat(65_532));
+    let actions = vec![json!(["play", "bell", [0, 1, 2]]); 256];
+    let wasm = fixed(&pack::encode(&json!([actions, kept])).unwrap());
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        let requests = run.tick(&Map::new()).unwrap();
+        assert_eq!(requests.len(), 256);
+        assert_eq!(requests[0].clone().into_value(), actions[0]);
+        assert_eq!(run.kept().len(), 65_536);
+        assert_eq!(pack::decode(run.kept()).unwrap(), kept);
+        let _restored = open(engine, &wasm, run.kept());
+    }
+}
+
+#[test]
+fn saves_settings_and_paths_are_bounded() {
+    let wasm = fixed(&pack::encode(&json!([[], null])).unwrap());
+    let mut reads: Map<_, _> = (0..10_000).map(|n| (n.to_string(), Value::from(n))).collect();
+    for engine in engines() {
+        for kept in [&[7, 0][..], &vec![0; 65_537]] {
+            let result = Running::open(engine, "broken", &wasm, Limits::default(), kept, json!({}));
+            assert!(result.is_err_and(|e| e.cause.contains("broken") && !e.fix.is_empty()));
+        }
+        assert!(Running::open(engine, "broken", &wasm, Limits::default(), &[], json!([])).is_err());
+        let mut run = open(engine, &wasm, &pack::encode(&json!(42)).unwrap());
+        run.tick(&reads).unwrap();
+        assert!(run.kept().is_empty());
+        reads.insert("extra".into(), 0.into());
+        assert!(run.tick(&reads).unwrap_err().cause.contains("10000"));
+        reads.remove("extra");
+    }
+}
+
+#[test]
+fn an_answer_trap_blocks_this_tick_and_sixty_failed_ticks_switch_the_mod_off() {
+    let wasm = guest(
+        r#"local.get 0 i32.const 1 i32.eq if i64.const 0x4000000005 return end
+        i32.const 69 i32.const 17 call $log unreachable"#,
+        r"\08\02\08\00\00first\0afinal entry",
+    );
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        for n in 1..=60 {
+            assert!(run.tick(&Map::new()).unwrap().is_empty());
+            let error = run.answer("ask", Value::Null).unwrap_err();
+            assert!(error.cause.contains("test-mod"), "{error}");
+            assert!(error.cause.contains("mod_call, run"), "{error}");
+            assert!(error.cause.contains("last log: final entry"), "{error}");
+            assert!(!error.fix.is_empty());
+            let cost = run.spent();
+            assert!(run.answer("ask", 0.into()).is_err());
+            assert_eq!(run.spent(), cost);
+            assert_eq!(run.disabled(), n == 60);
+            assert_eq!(error.cause.contains("disabled after 60"), n == 60);
+        }
+        assert!(run.tick(&Map::new()).unwrap_err().cause.contains("disabled"));
+        assert!(run.skip_tick().is_err());
+    }
+}
+
+#[test]
+fn skipped_ticks_without_questions_do_not_hide_a_mod_that_always_traps() {
+    let wasm = guest("unreachable", "");
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        for _ in 0..59 {
+            assert!(run.tick(&Map::new()).is_err());
+            run.skip_tick().unwrap();
+        }
+        assert!(!run.disabled());
+        assert!(run.tick(&Map::new()).is_err());
+        assert!(run.disabled());
+    }
+}
+
+#[test]
+fn a_good_tick_resets_the_failure_streak() {
+    let wasm = guest("local.get 0 i32.const 2 i32.eq if unreachable end i64.const 0x4000000005", r"\08\02\08\00\00");
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        for _ in 0..2 {
+            for _ in 0..35 {
+                run.skip_tick().unwrap();
+                assert!(run.answer("ask", Value::Null).is_err());
+            }
+            run.tick(&Map::new()).unwrap();
+            assert!(!run.disabled());
+        }
+    }
+}

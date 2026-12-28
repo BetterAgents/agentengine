@@ -1,8 +1,60 @@
 # agentengine-mods
 
-The host side of [agentengine-mod](../mod-guest). A sandbox receives bytes and a budget.
-The game checks requested actions against its permissions. A recording can keep actions, answers
-and saved values together in `Did` without keeping a running instance.
+The host for [agentengine-mod](../mod-guest). A mod runs beside the game. Only the game knows
+the permissions on paths, commands, actions and questions. It checks the requests before applying
+them and can record the accepted actions, answers and saved values together in `Did`.
 
-The runtime interfaces are present. Opening a module currently returns a fault.
-Run `cargo test -p agentengine-mods` and add `--features mods-fast` for Wasmtime.
+```rust
+use agentengine_mods::{Act, Limits, Map, Running, Value, Wasmi};
+
+fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
+    let settings = Value::Object(Map::new());
+    let mut guest = Running::open(&Wasmi, "lights", wasm, Limits::default(), saved, settings)?;
+    let mut reads = Map::new();
+    reads.insert("score".into(), 11.into());
+    guest.tick(&reads)
+}
+```
+
+## Running a mod
+
+- Keep one `Running` per enabled mod. Pass a complete snapshot of permitted reads to `tick`.
+  The guest receives only changes and the paths that disappeared. When a mod runs every few
+  ticks, use `skip_tick` on intervening ticks to start its budget for questions.
+- Call `answer` for each permitted question, passing the previous answer along. On error,
+  use the game's original value or the last successful answer. `spent` reports current linear
+  memory and total fuel since the tick started, including all questions.
+- Copy `kept()` into saves. Pass those bytes to `open` when loading, rewinding or replacing
+  a module. An empty slice means no saved state. Settings are an object.
+- A trap or malformed reply discards the whole call. The rest of that tick is blocked.
+  On the next tick a fresh store starts with the last good save and read snapshot. This
+  reuses the compiled module. After 60 consecutive failed ticks, `disabled()` is true.
+  An idle tick with no questions leaves the failure count unchanged.
+  The fault names the mod, its functions and the last available log line.
+- The lower-level `Sandbox` and `Instance` interfaces move bytes. `Running` owns the
+  [ABI 1](../mod-guest#abi-1) dictionaries, checks decoded results and handles recovery.
+
+## Limits
+
+Wasmi interprets by default. The `mods-fast` feature also offers Wasmtime, which needs the
+`com.apple.security.cs.allow-jit` entitlement in a hardened macOS application. Both validate
+the same scalar Wasm subset, canonicalize arithmetic NaNs and expose only `engine.log`.
+No WASI, filesystem, network, clock, randomness, shared memory, threads or SIMD is available.
+
+- The module is at most 8 MiB, including at most 4 MiB of code. [Module checks](src/module.rs)
+  bound the number and size of functions, locals, tables, initializers and other sections.
+- Default `Limits` allow one 16 MiB memory, 2,000,000 fuel per tick and 256 KiB per reply.
+  Startup, including any start function, ABI check and begin, runs on fuel. Recovery shares
+  the new tick's budget. Fuel units are specific to each engine.
+- Each tick allows 4 KiB of UTF-8 log text in up to 4096 writes, 258 calls including recovery, 1 MiB of
+  requests and 1 MiB of replies in total. There are at most 10,000 read paths, 256 actions
+  and 64 KiB of independent saved state.
+
+## Tests
+
+Run `cargo test -p agentengine-mods --all-features` to exercise both engines, including the
+Rust guests built for `wasm32-unknown-unknown`. Omit the feature flag to test Wasmi alone.
+
+The ignored `hundred_changes` test measures the whole host tick with an empty Rust mod and
+100 changed values. In a quiet turn, run
+`cargo test --release -p agentengine-mods --test guest -- --ignored --exact hundred_changes --nocapture`.
