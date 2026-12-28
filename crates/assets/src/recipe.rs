@@ -89,11 +89,20 @@ pub(crate) struct TextureSettings {
     /// Size of a vector image relative to its own.
     pub scale: f32,
     pub compress: Compress,
+    /// Part of the cook key only for pictures that can become BC7.
+    #[serde(skip)]
+    pub effort: pnblock::Effort,
 }
 
 impl Default for TextureSettings {
     fn default() -> Self {
-        Self { mipmaps: true, alpha_border: true, scale: 1.0, compress: Compress::None }
+        Self {
+            mipmaps: true,
+            alpha_border: true,
+            scale: 1.0,
+            compress: Compress::None,
+            effort: pnblock::Effort::Default,
+        }
     }
 }
 
@@ -122,6 +131,8 @@ pub(crate) struct ModelSettings {
     pub blockers: bool,
     /// Keep the images inside it in blocks, if they are large and their sides allow it.
     pub compress: bool,
+    #[serde(skip)]
+    pub effort: pnblock::Effort,
 }
 
 /// A recipe with the text it came from, for the lines in faults.

@@ -31,6 +31,10 @@ lto = "off"
 [profile.dev.package."*"]
 debug = false
 codegen-units = 1
+# Otherwise the encoder fits every block a second time to check its SIMD code.
+[profile.dev.package.pnblock]
+opt-level = 3
+debug-assertions = false
 
 # As fast as `--release`, with names and lines for `agentengine call hot`, and an edit is built in less time.
 [profile.measure]

@@ -3,7 +3,9 @@ use crate::figures::Figures;
 use crate::materials::Materials;
 use crate::textures::{convert, own};
 use agentengine_animation as animation;
-use agentengine_assets::{Asset, Assets, Kind, Model, Numbers, Root, Sound, Text, Texture as Stored, Watcher, cook};
+use agentengine_assets::{
+    Asset, Assets, Kind, Model, Numbers, Root, Sound, Text, Texture as Stored, Watcher, cook_for_edit as cook,
+};
 use agentengine_core::{Color, Fault, Result};
 use agentengine_reflect::closest;
 use agentengine_render::Texture;

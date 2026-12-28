@@ -10,6 +10,7 @@ use crate::sources::{self, Source, Stamps, hash, stamp};
 use crate::texture::Texture;
 use crate::{Pieces, cook_pieces, cube, font, gltf, levels, numbers, sound, store, text, texture};
 use agentengine_core::{Fault, Result, jobs};
+use pnblock::Effort;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -57,10 +58,10 @@ struct Done {
     /// The hash of all that went into it.
     inputs: String,
     blob: String,
-    /// Turning pages on or off leaves the ordinary model blob unchanged. Remember the directory
-    /// as well, so a cook interrupted between writing the manifest and the state is noticed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pieces: Option<String>,
+    /// A change of compression effort or of paging can leave the model blob unchanged.
+    /// Check its images and page directory too, in case only the new manifest made it to disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inside: Vec<String>,
 }
 
 enum Recipe {
@@ -105,6 +106,15 @@ struct Made {
 /// nothing could be done at all. Not to be called from a job, since it waits for
 /// jobs of its own while it holds the lock.
 pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
+    cook_with(roots, out, Effort::Default)
+}
+
+/// Like [`cook()`], with faster BC7 compression while editing. Run [`cook()`] before packing for players.
+pub fn cook_for_edit(roots: &[Root], out: &Path) -> Result<Report> {
+    cook_with(roots, out, Effort::Fast)
+}
+
+fn cook_with(roots: &[Root], out: &Path, effort: Effort) -> Result<Report> {
     let blobs = out.join("blobs");
     std::fs::create_dir_all(&blobs).map_err(|e| Fault::from(e).at(blobs.display().to_string(), 0))?;
     let _lock = store::lock(out)?;
@@ -118,7 +128,7 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
     let mut report = Report::default();
 
     let (files, recipes) = gather(roots, &mut report.faults)?;
-    let jobs = plan(&files, &recipes, &mut report.faults);
+    let jobs = plan(&files, &recipes, effort, &mut report.faults);
     let hashes = refresh_stamps(&files, &mut state.files);
     let made = jobs::map(&jobs, |job| {
         if !job.faults.is_empty() {
@@ -128,7 +138,7 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
         let known = old.assets.get(&job.path).filter(|entry| {
             let done = state.done.get(&job.path);
             done.is_some_and(|done| {
-                done.inputs == inputs && done.blob == entry.blob && done.pieces.as_deref() == job.directory(&old)
+                done.inputs == inputs && done.blob == entry.blob && done.inside.iter().eq(job.inside(entry, &old))
             }) && store::is_intact(&blobs, &entry.blob)
                 && entry
                     .uses
@@ -154,8 +164,8 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
                 } else {
                     report.unchanged += 1;
                 }
-                let pieces = job.directory(if fresh { &manifest } else { &old }).map(str::to_owned);
-                state.done.insert(job.path.clone(), Done { inputs, blob: entry.blob.clone(), pieces });
+                let inside = job.inside(&entry, if fresh { &manifest } else { &old }).cloned().collect();
+                state.done.insert(job.path.clone(), Done { inputs, blob: entry.blob.clone(), inside });
                 manifest.assets.insert(job.path.clone(), entry);
             }
             Err(faults) => {
@@ -269,9 +279,12 @@ fn gather(roots: &[Root], faults: &mut Vec<Fault>) -> Result<(Vec<Source>, Vec<R
     Ok((files, recipes))
 }
 
-fn model_settings(recipes: &[RecipeFile], name: &str) -> ModelSettings {
+fn model_settings(recipes: &[RecipeFile], name: &str, effort: Effort) -> ModelSettings {
     let mut settings = ModelSettings::default();
     recipes.iter().for_each(|r| r.adjust_model(name, &mut settings));
+    if settings.compress {
+        settings.effort = effort;
+    }
     settings
 }
 
@@ -296,12 +309,12 @@ impl Rules {
 
     /// Whether the pictures inside a model are kept in blocks, if that does them no harm.
     pub fn compresses(&self, model: &str) -> bool {
-        model_settings(&self.0, model).compress
+        model_settings(&self.0, model, Effort::Default).compress
     }
 }
 
 /// Which assets there are and which files each one needs.
-fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], faults: &mut Vec<Fault>) -> Vec<Job<'a>> {
+fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], effort: Effort, faults: &mut Vec<Fault>) -> Vec<Job<'a>> {
     let by_name: BTreeMap<&str, &Source> = files.iter().map(|f| (f.name.as_str(), f)).collect();
     let names: Vec<&str> = by_name.keys().copied().collect();
     let texture_settings = |name: &str| {
@@ -311,6 +324,9 @@ fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], faults: &mut Vec<Fault>
             settings.compress = Compress::Sky;
         }
         recipes.iter().for_each(|r| r.adjust_texture(name, &mut settings));
+        if matches!(settings.compress, Compress::Color | Compress::Sky) && !name.ends_with(".dds") {
+            settings.effort = effort;
+        }
         settings
     };
     let mut jobs = Vec::new();
@@ -361,9 +377,9 @@ fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], faults: &mut Vec<Fault>
             }
             "gltf" => {
                 inputs.extend(data_of.remove(&*file.name).unwrap_or_default());
-                Recipe::Model(model_settings(recipes, &file.name))
+                Recipe::Model(model_settings(recipes, &file.name, effort))
             }
-            "glb" => Recipe::Model(model_settings(recipes, &file.name)),
+            "glb" => Recipe::Model(model_settings(recipes, &file.name, effort)),
             "bin" if data.contains(&*file.name) => continue,
             "ttf" | "otf" => Recipe::Font,
             "npy" => Recipe::Numbers,
@@ -394,11 +410,15 @@ fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], faults: &mut Vec<Fault>
 }
 
 impl Job<'_> {
-    fn directory<'a>(&self, manifest: &'a Manifest) -> Option<&'a str> {
-        if !matches!(self.recipe, Recipe::Model(_)) {
-            return None;
-        }
-        manifest.assets.get(&Pieces::path(&self.path)).map(|e| e.blob.as_str())
+    fn inside<'a>(&'a self, entry: &'a Entry, manifest: &'a Manifest) -> impl Iterator<Item = &'a String> {
+        entry
+            .uses
+            .iter()
+            .filter(|name| is_inside(name, &self.path))
+            .filter_map(|name| manifest.assets.get(name))
+            // The directory already holds the hash of every page.
+            .filter(|asset| asset.kind != Kind::PiecePage)
+            .map(|asset| &asset.blob)
     }
 
     fn kind(&self) -> Kind {
@@ -503,7 +523,7 @@ impl Job<'_> {
                 }
                 let made = jobs::map(&images, |(path, bytes)| {
                     let compress = if settings.compress { blocks_for(&model, path) } else { Compress::None };
-                    let image = texture::embedded(bytes, compress)
+                    let image = texture::embedded(bytes, compress, settings.effort)
                         .map_err(|fault| Fault { cause: format!("the image {path}: {}", fault.cause), ..fault })?;
                     Ok((path.clone(), Kind::Texture, image.encode()?))
                 });
@@ -568,6 +588,7 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("pieces/build.rs"),
         include_str!("blockers.rs"),
         include_str!("qoa.rs"),
+        include_str!("recipe.rs"),
         include_str!("sound.rs"),
         include_str!("svg.rs"),
         include_str!("text.rs"),
