@@ -70,13 +70,23 @@ fn a_branch_is_checked_as_it_will_be_on_main() {
     }
     assert!(repo.join("target/check/tests.log").is_file());
 
-    write("one/src/lib.rs", "pub fn value() -> u32 {\n    9\n}\n");
+    // The one who asks goes on to another branch meanwhile. The answer names the commit that was checked.
+    let leaves = "#[test]
+fn leaves() {
+    let mut git = std::process::Command::new(\"git\");
+    git.args([\"-C\", \"../../game\", \"checkout\", \"--quiet\", \"main\"]);
+    assert!(git.status().unwrap().success());
+}
+";
+    write("one/src/lib.rs", &format!("pub fn value() -> u32 {{\n    9\n}}\n\n{leaves}"));
     git(&repo, "commit --quiet -am nine");
+    let checked = Command::new("git").args(["rev-parse", "--short=8", "HEAD"]).current_dir(&repo).output().unwrap();
+    let checked = String::from_utf8(checked.stdout).unwrap();
     let (code, said) = check(&repo, &[]);
     assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("{} on `main`", checked.trim())), "{said}");
     assert!(said.contains("no full check"), "{said}");
 
-    git(&repo, "checkout --quiet main");
     write("one/src/lib.rs", "pub fn value() -> u32 {\n    10\n}\n");
     git(&repo, "commit --quiet -am ten");
     git(&repo, "push --quiet origin main");
