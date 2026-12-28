@@ -107,6 +107,7 @@ mod water;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod work;
 
+pub use agentengine_render::PieceDetail;
 pub use args::{Args, HELP};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub use bodies::Solid;
@@ -199,8 +200,9 @@ pub mod prelude {
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
         Bindings, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light, Look, Map,
-        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Pages, Play, Preference, Preferences, Rig,
-        RigKind, RumbleCurve, Settings, Sky, SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
+        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Pages, PieceDetail, Play, Preference,
+        Preferences, Rig, RigKind, RumbleCurve, Settings, Sky, SoundSource, Sounds, Start, Step, Trail, Tuning, View,
+        WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
     pub use crate::{Multiplayer, net};

@@ -224,6 +224,8 @@ pub struct Settings {
     pub quick_effects: bool,
     /// Map uploads across all views of a picture and the memory reserved for their data.
     pub streaming: agentengine_render::StreamBudget,
+    /// The projected error budget for stationary models cooked in pieces.
+    pub piece_detail: crate::PieceDetail,
     /// Prepare walker tiles on the cell workers. Use the same settings as Navigation.
     #[cfg(feature = "physics")]
     pub map_navigation: Option<agentengine_nav::NavSettings>,
@@ -262,6 +264,7 @@ impl Settings {
             fine: true,
             quick_effects: false,
             streaming: Default::default(),
+            piece_detail: Default::default(),
             #[cfg(feature = "physics")]
             map_navigation: None,
             pauses: false,

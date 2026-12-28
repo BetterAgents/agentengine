@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub use build::cook_pieces;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const PER_PAGE: usize = 4;
 const TRIANGLES: usize = 2_000;
 /// Bisection rounds the number of pieces to the nearest integer. Even with three distinct vertices
@@ -74,6 +74,8 @@ pub struct Piece {
     pub bounds: Aabb,
     /// First the original triangles (error zero), then coarser versions with increasing measured errors.
     pub levels: Vec<Lod>,
+    /// One per level, in mesh units. Square root of the area integral of squared normal change.
+    pub normal_errors: Vec<f32>,
     /// Optional enclosing geometry. Absent on independent pieces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<PieceParent>,
@@ -290,6 +292,15 @@ impl PageInfo {
     }
 }
 
+impl Piece {
+    /// Check before drawing a piece supplied directly, without decoding a page.
+    pub fn valid_normal_errors(&self) -> bool {
+        self.normal_errors.len() == self.levels.len()
+            && self.normal_errors.first() == Some(&0.)
+            && self.normal_errors.windows(2).all(|w| w[1].is_finite() && w[1] >= w[0])
+    }
+}
+
 impl PiecePage {
     fn encode(self) -> Result<Vec<u8>> {
         self.check()?;
@@ -319,6 +330,9 @@ impl PiecePage {
             let Some(full) = piece.levels.first() else { return Err(damaged("missing full level")) };
             if full.indices as usize > LARGEST * 3 || full.edge != 0. {
                 return Err(damaged("bad full level"));
+            }
+            if !piece.valid_normal_errors() {
+                return Err(damaged("invalid normal errors"));
             }
             let mut previous: Option<&Lod> = None;
             for level in &piece.levels {

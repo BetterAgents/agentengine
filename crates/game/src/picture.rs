@@ -158,6 +158,7 @@ pub struct Composed {
     pub lit: Option<Lit>,
     /// `None` is up to the settings of the game.
     pub smoothing: Option<Smoothing>,
+    pub piece_detail: crate::PieceDetail,
     /// Upper bound on the 3D view alone, or zero for native.
     pub render_height: u32,
     /// Prepare on first load, even if this display is smaller or the player chose Native.
@@ -747,6 +748,7 @@ impl Composer {
             framed,
             lit,
             smoothing: preferences.smoothing.or(sky.smoothing),
+            piece_detail: session.settings.piece_detail,
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
             render_height: if shot.fine == 1 && shot.part.is_none() {
                 preferences.render_height.unwrap_or(sky.render_height)
@@ -1082,6 +1084,7 @@ impl Painter {
                     renderer.texture(&self.gpu, texture)?;
                 }
                 renderer.set_smoothing(quality.samples, quality.smoothing);
+                renderer.set_piece_detail(picture.piece_detail);
                 // A person rather sees a shadow of before for a moment, or the scene without the light of probes, than
                 // nothing. A picture on its own waits for both, and is the same whatever was drawn before.
                 let redraws = if window { LampQuality::default().redraws } else { u32::MAX };

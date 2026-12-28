@@ -1,5 +1,5 @@
 //! Per-piece draw selection for stationary geometry.
-use super::super::SPOT_SIZE;
+use super::super::{PieceDetail, SPOT_SIZE};
 use super::{Draw, Frame, View, compact::Lamps};
 use crate::pose::Plane;
 use agentengine_assets::Piece;
@@ -44,6 +44,7 @@ struct Level {
     first_index: u32,
     indices: u32,
     error: f32,
+    normal_error: f32,
 }
 
 #[derive(Default)]
@@ -107,6 +108,9 @@ impl Builder {
             if piece.levels.first().is_none_or(|l| l.edge != 0.) {
                 return Err(invalid("no original triangles at zero error"));
             }
+            if !piece.valid_normal_errors() {
+                return Err(invalid("invalid normal errors"));
+            }
             let mut previous = -1.;
             for level in &piece.levels {
                 if !level.edge.is_finite() || level.edge <= previous {
@@ -127,10 +131,11 @@ impl Builder {
         self.levels.try_reserve(levels as usize - self.levels.len()).map_err(|_| too_many())?;
         for piece in pieces {
             let first = self.levels.len() as u32;
-            self.levels.extend(piece.levels.iter().map(|l| Level {
+            self.levels.extend(piece.levels.iter().zip(&piece.normal_errors).map(|(l, &normal_error)| Level {
                 first_index: first_index + l.first_index,
                 indices: l.indices,
                 error: l.edge,
+                normal_error,
             }));
             let b = piece.bounds;
             let center = b.get_center();
@@ -236,6 +241,7 @@ struct Camera {
     commands: u32,
     stride: u32,
     planes: [[f32; 4]; 24],
+    errors: [f32; 4],
 }
 
 impl Selection {
@@ -249,6 +255,7 @@ impl Selection {
         frames: &[Frame; 4],
         shadow_lines: u32,
         lamps: &Lamps,
+        detail: PieceDetail,
     ) {
         let mut frustum = view.frustum(view.near, view.far);
         if let Some(level) = view.mirror {
@@ -258,6 +265,12 @@ impl Selection {
         for (i, planes) in [&frustum.planes[..], &casters[0], &casters[1], &casters[2]].into_iter().enumerate() {
             let camera = &mut data[i];
             camera.eye = frames[i].camera;
+            camera.errors = match detail {
+                PieceDetail::Shaded => [1., 0.5, 0., 0.],
+                PieceDetail::Pixel => [1., 0., 0., 0.],
+                PieceDetail::HalfPixel => [2., 0., 0., 0.],
+                PieceDetail::Original => [0.; 4],
+            };
             camera.focal = match i {
                 0 => (f64::from(width) / (2. * view.width)) as f32,
                 3 => frames[i].clip[1][1] * SPOT_SIZE as f32 * 0.5,

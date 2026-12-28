@@ -133,6 +133,7 @@ fn selection_and_join_share_one_pass() -> Result<()> {
     let piece = [Piece {
         bounds: Aabb::new(Vec3::new(-1., -1., -11.), Vec3::splat(2.)),
         levels: vec![Lod { edge: 0., first_index: 0, indices: 6 }, Lod { edge: 0.01, first_index: 6, indices: 3 }],
+        normal_errors: vec![0.; 2],
         parent: None,
     }];
     let mut builder = segments::Builder::default();
@@ -167,6 +168,7 @@ fn selection_and_join_share_one_pass() -> Result<()> {
                 &[Frame::default(); 4],
                 128,
                 &Default::default(),
+                crate::PieceDetail::Shaded,
             );
         })?;
         assert_eq!(draws[0], [n * 3, 1, 0, 0, 16]);

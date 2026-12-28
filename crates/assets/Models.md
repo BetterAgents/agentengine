@@ -64,6 +64,17 @@ piece, even across materials and split vertices. Both options use the same simpl
 as above. They also sample geometry and interpolated shading at face centres in both directions.
 If a piece cannot shrink it keeps its original triangles.
 
+A one-pixel limit on each face alone can smooth away a whole patch of fine relief. For each level
+the cooker sums the squared changes in interpolated normals multiplied by the area of each face.
+It takes the square root of the larger sum over the two directions, in mesh units. The running maximum
+in `piece.normal_errors` keeps a coarser level from hiding an earlier loss. The first error is zero.
+
+Set `Settings::piece_detail` in a game or `Quality::piece_detail` in the renderer. The default,
+`PieceDetail::Shaded`, limits local error to one projected pixel and the combined normal error to
+two. See the [comparison of detail settings](../../docs/benchmarks/2026-12-28-model-shading.md).
+`Pixel` and `HalfPixel` use just the local error with the indicated limit. `Original` keeps full detail.
+These limits describe the surface. Lighting can still amplify a small change in a normal.
+
 ```rust
 let directory = assets.get::<Pieces>(&Pieces::path(path))?;
 let held: Vec<_> = directory.pages.iter()
@@ -72,7 +83,7 @@ let held: Vec<_> = directory.pages.iter()
     .collect::<agentengine_core::Result<_>>()?;
 ```
 
-Version 2 of the directory and pages requires a fresh cook. Each `PageInfo` gives the exact counts needed
+Version 3 of the directory and pages requires a fresh cook. Each `PageInfo` gives the exact counts needed
 to reserve space before loading a page. `vertices` counts stored rows once, even when several pieces share
 them. `indices` counts the `u16` indices of every level. `original` counts just the finest level and
 `pieces` counts the independent choices on the page. All four counts are `u32`.

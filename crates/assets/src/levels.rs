@@ -501,7 +501,7 @@ impl Shape<'_> {
     }
 
     /// The largest distance between this and the `whole` surface, both ways, as it is and with bent joints.
-    fn distance(&mut self, whole: &[[u32; 3]], centres: bool) -> f64 {
+    fn distance(&mut self, whole: &[[u32; 3]], centres: bool) -> (f64, f64) {
         let far = self.distance_here(whole, centres);
         if self.bent.is_empty() {
             return far;
@@ -510,10 +510,10 @@ impl Shape<'_> {
         let more = self.distance_here(whole, centres);
         std::mem::swap(&mut self.at, &mut self.bent);
         // So bent it is about as far off as an elbow at 55 degrees, as the corners between two bones shrink together.
-        larger(far, more)
+        (larger(far.0, more.0), larger(far.1, more.1))
     }
 
-    fn distance_here(&self, whole: &[[u32; 3]], centres: bool) -> f64 {
+    fn distance_here(&self, whole: &[[u32; 3]], centres: bool) -> (f64, f64) {
         let own = Rings::new(&self.faces, &self.place, self.at.len());
         let first = Rings::new(whole, &self.place, self.at.len());
         let places: Vec<u32> = (0..self.at.len() as u32).collect();
@@ -534,22 +534,30 @@ impl Shape<'_> {
         };
         let there = jobs::map(&places.chunks(PART).collect::<Vec<_>>(), there).into_iter().fold(0., larger);
         let back = jobs::map(&self.faces.chunks(PART).collect::<Vec<_>>(), back).into_iter().fold(0., larger);
-        let mut worst = larger(there, back);
-        if centres {
-            // A long chain may bridge a hollow between samples on the edges. Check the interior
-            // of every triangle on both surfaces, including the shade interpolated across it.
-            let from =
-                |part: &&[[u32; 3]]| part.iter().map(|f| self.centre(*f, &self.faces, &own, true)).fold(0., larger);
-            let to = |part: &&[[u32; 3]]| part.iter().map(|f| self.centre(*f, whole, &first, false)).fold(0., larger);
-            worst = jobs::map(&whole.chunks(PART).collect::<Vec<_>>(), from).into_iter().fold(worst, larger);
-            worst = jobs::map(&self.faces.chunks(PART).collect::<Vec<_>>(), to).into_iter().fold(worst, larger);
+        let worst = larger(there, back);
+        if !centres {
+            return (worst.sqrt(), 0.);
         }
-        worst.sqrt()
+        // A long chain may bridge a hollow between samples on the edges. Check every
+        // triangle centre in both directions. Sum the squared change of the interpolated
+        // normals over the area where it shows. Lots of small losses on a patch of
+        // relief can matter even when the worst individual face is under a pixel.
+        let sample = |source: &[[u32; 3]], target: &[[u32; 3]], rings: &Rings, coarse| {
+            let gather = |(far, sum): (f64, f64), (gap, normal)| (larger(far, gap), sum + normal);
+            let part = |part: &&[[u32; 3]]| {
+                part.iter().map(|face| self.centre(*face, target, rings, coarse)).fold((0., 0.), gather)
+            };
+            // Fold the same chunks in the same order on every worker count.
+            jobs::map(&source.chunks(PART).collect::<Vec<_>>(), part).into_iter().fold((0., 0.), gather)
+        };
+        let (from, a) = sample(whole, &self.faces, &own, true);
+        let (to, b) = sample(&self.faces, whole, &first, false);
+        (larger(worst, larger(from, to)).sqrt(), larger(a, b).sqrt())
     }
 
     /// Measure at a face centre against the other surface. UV differences are already lengths.
     /// As in `miss`, a shade difference counts over the area on which it can be seen.
-    fn centre(&self, face: [u32; 3], faces: &[[u32; 3]], rings: &Rings, coarse: bool) -> f64 {
+    fn centre(&self, face: [u32; 3], faces: &[[u32; 3]], rings: &Rings, coarse: bool) -> (f64, f64) {
         let [a, b, c] = face.map(|v| self.point(v));
         let p = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
         let normal = self.normal(face);
@@ -560,7 +568,8 @@ impl Shape<'_> {
         });
         let at = |v: u32| v as usize * self.each;
         let [a, b, c] = face.map(at);
-        self.nearest(&start, faces, rings, f64::INFINITY, |other, best| {
+        let mut normal_error = 0.;
+        let far = self.nearest(&start, faces, rings, f64::INFINITY, |other, best| {
             let (gap, weights) = projection(p, other.map(|v| self.point(v)));
             if gap >= best {
                 return gap;
@@ -568,14 +577,24 @@ impl Shape<'_> {
             let [u, v, w] = other.map(at);
             let values = &self.values;
             let mut shade = 0.;
+            let mut turned = 0.;
             for k in 0..self.each {
                 let sample = (values[a + k] + values[b + k] + values[c + k]) / 3.;
                 let there = dot(weights, [values[u + k], values[v + k], values[w + k]]);
                 let delta = sample - there;
                 shade += delta * delta * if k < self.slides { 1. } else { area };
+                // The three channels after the lengths are normals weighted for simplification.
+                if (self.slides..self.slides + 3).contains(&k) {
+                    turned += delta * delta;
+                }
             }
-            larger(gap, shade)
-        })
+            let distance = larger(gap, shade);
+            if distance < best {
+                normal_error = turned * area / (NORMAL * NORMAL);
+            }
+            distance
+        });
+        (far, normal_error)
     }
 
     /// The squared distance from a point to a surface, or a bit more: walk from face to face while it gets nearer.
@@ -590,10 +609,10 @@ impl Shape<'_> {
         faces: &[[u32; 3]],
         rings: &Rings,
         mut best: f64,
-        measure: impl Fn([u32; 3], f64) -> f64,
+        mut measure: impl FnMut([u32; 3], f64) -> f64,
     ) -> f64 {
         let mut at = None;
-        let look = |places: &[u32], best: &mut f64, at: &mut Option<u32>| {
+        let mut look = |places: &[u32], best: &mut f64, at: &mut Option<u32>| {
             let mut nearer = false;
             for face in places.iter().flat_map(|place| rings.of(*place)) {
                 let far = measure(faces[*face as usize], *best);
@@ -887,7 +906,7 @@ fn levels(shape: &mut Shape<'_>, size: f64, max_edge: Option<f32>) -> Vec<(f32, 
         if count as f64 > GAIN * before as f64 {
             continue;
         }
-        let far = larger(shape.distance(&whole, false), shape.worst.sqrt());
+        let far = larger(shape.distance(&whole, false).0, shape.worst.sqrt());
         // Not less than the one before, and never nothing: near it is the file that counts.
         let far = larger(far, step * 0.1) * size;
         let edge = larger(far, found.last().map_or(0., |level| f64::from(level.0) * 1.01)) as f32;
@@ -905,40 +924,49 @@ fn levels(shape: &mut Shape<'_>, size: f64, max_edge: Option<f32>) -> Vec<(f32, 
     found
 }
 
+pub(crate) struct Half {
+    pub edge: f32,
+    pub normals: f32,
+    pub corners: Vec<u32>,
+}
+
 /// With a triangle target instead of a distance budget, keep the same tests on every step.
 /// If no safe step remains, end the chain. Never thin out the surface just to reach the next count.
-fn halves(shape: &mut Shape<'_>, size: f64) -> Vec<(f32, Vec<u32>)> {
+fn halves(shape: &mut Shape<'_>, size: f64) -> Vec<Half> {
     let mut found = Vec::new();
     shape.keep_seams = true;
     shape.weigh();
     let whole = shape.faces.clone();
     let area = shape.area();
     let mut edge = f32::EPSILON * size as f32;
+    let mut normals = 0_f32;
     while shape.faces.len() > 1 && area > 0. {
         let target = shape.faces.len().div_ceil(2);
         shape.shrink(f64::MAX, target);
         if shape.faces.is_empty() || shape.faces.len() > target || shape.area() < THIN * area {
             break;
         }
-        let measured = larger(shape.distance(&whole, true), shape.worst.sqrt()) * size;
+        let (distance, turn) = shape.distance(&whole, true);
+        let measured = larger(distance, shape.worst.sqrt()) * size;
+        let error = (turn * size) as f32;
+        if !error.is_finite() {
+            break;
+        }
+        normals = normals.max(error);
         // Round outwards even when two consecutive versions of a flat surface have the same error.
         edge = edge.max(measured as f32).next_up();
         if !measured.is_finite() || !edge.is_finite() {
             break;
         }
         let corners = shape.faces.iter().flatten().map(|v| shape.source[*v as usize]).collect();
-        found.push((edge, corners));
+        found.push(Half { edge, normals, corners });
     }
     found
 }
 
 /// A small rigid surface with local corners. Lock its outline and every place another piece uses,
 /// even where a split normal or a material change has given that place a different vertex.
-pub(crate) fn piece(
-    model: &Model,
-    surface: &Surface,
-    shared: impl Fn([u32; 3]) -> bool,
-) -> Option<Vec<(f32, Vec<u32>)>> {
+pub(crate) fn piece(model: &Model, surface: &Surface, shared: impl Fn([u32; 3]) -> bool) -> Option<Vec<Half>> {
     // A small trim of another material may have nothing but open edges. Keep it at full resolution.
     if surface.indices / 3 < WORTH[0] {
         return Some(Vec::new());
@@ -1091,7 +1119,7 @@ fn versions(model: &Model, worth: u32, goal: Goal) -> Vec<Versions> {
         let levels = match goal {
             Goal::Standard => levels(&mut shape, size, None),
             Goal::Far(limit) => levels(&mut shape, size, Some(limit)),
-            Goal::Halves => halves(&mut shape, size),
+            Goal::Halves => halves(&mut shape, size).into_iter().map(|l| (l.edge, l.corners)).collect(),
         };
         let why = !matches!(goal, Goal::Far(_)) && levels.is_empty() && surface.indices / 3 >= NOTED;
         Versions { mesh: id.0, index: id.1, levels, reason: why.then(|| reason(welded, open)) }

@@ -11,6 +11,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+// The settings callback runs before the game is created.
+static PIECE_DETAIL: std::sync::OnceLock<PieceDetail> = std::sync::OnceLock::new();
 const SEED: u64 = 7;
 const SIZE: [u32; 2] = [1920, 1080];
 const SETTLE: u64 = 46;
@@ -83,6 +85,7 @@ impl Game for Streamed {
 
     fn settings(settings: &mut Settings) {
         Visit::settings(settings);
+        settings.piece_detail = PIECE_DETAIL.get().copied().unwrap_or_default();
         settings.map_navigation = Some(Default::default());
     }
     fn new(start: &mut Start) -> Result<Self> {
@@ -123,7 +126,7 @@ fn advance(
     step.physics(world, physics);
 }
 
-const USAGE: &str = "world_walk plain|town [--map] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan]";
+const USAGE: &str = "world_walk plain|town [--map] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original]";
 
 struct Options {
     kind: Kind,
@@ -171,6 +174,15 @@ impl Options {
                 "--hall" => options.geometry.hall = value.parse()?,
                 "--scan" => options.geometry.scan = value.parse()?,
                 "--focus" => options.geometry.focus = Some(value.parse()?),
+                "--piece-detail" => {
+                    options.geometry.detail = match value.as_str() {
+                        "shaded" => PieceDetail::Shaded,
+                        "pixel" => PieceDetail::Pixel,
+                        "half" => PieceDetail::HalfPixel,
+                        "original" => PieceDetail::Original,
+                        _ => return Err(bad()),
+                    }
+                }
                 "--hashes" => options.hashes = Some(PathBuf::from(value)),
                 "--every" => options.every = number(&value)?,
                 "--detail" => options.detail = value.split(',').map(number).collect::<Result<Vec<_>>>()?,
@@ -183,7 +195,7 @@ impl Options {
         if options.geometry.focus.is_some() {
             options.every = 1;
             if options.pictures.is_some() && options.detail.is_empty() {
-                options.detail = (1..=100.min(options.until)).collect();
+                options.detail = (1..=options.geometry.poses().min(options.until)).collect();
             }
         }
         if options.pictures.is_some() && options.detail.is_empty() {
@@ -336,11 +348,13 @@ fn main() -> Result {
              Use --map to stream, or --hashes to write one little-endian u64 per tick without drawing.\n\
              --delay adds variable sleeps to the worker pool during a state trace.\n\
              Town models take --hall and --scan with full, default, halves or pieces (pieces needs --map).\n\
-             --focus keeps only one model and its ground for 100 measured views on a map."
+             --focus keeps one model and its ground for 100 views, or 60 for the slow approach to the scan.\n\
+             --piece-detail sets the error budget for pieces in the camera and shadow maps."
         );
         return Ok(());
     }
     let options = Options::parse(std::env::args().skip(1))?;
+    let _ = PIECE_DETAIL.set(options.geometry.detail);
     let mut fixture = fixture::generate(options.kind, SEED, !options.map);
     options.geometry.prepare(&mut fixture);
     let total: u32 = fixture.walk.iter().map(|leg| leg.ticks).sum();
@@ -451,6 +465,21 @@ mesh.box.size = [2, 2, 1]
             }
             assert_eq!((tick, visits, cuts), (ticks, 20, 1));
         }
+    }
+
+    #[test]
+    fn approach_saves_sixty_poses_at_walking_speed() -> Result {
+        let args =
+            ["town", "--map", "--focus", "approach", "--scan", "pieces", "--piece-detail", "half", "--pictures", "out"];
+        let options = Options::parse(args.map(str::to_owned).into_iter())?;
+        assert_eq!(options.geometry.detail, PieceDetail::HalfPixel);
+        assert_eq!(options.detail, (1..=60).collect::<Vec<_>>());
+        let mut fixtures = fixture::generate(Kind::Town, SEED, false);
+        options.geometry.prepare(&mut fixtures);
+        assert_eq!(fixtures.walk[0].ticks, 60);
+        assert_eq!(fixtures.models[0].file(), "models/scan.glb");
+        assert!((fixtures.walk[0].pose(30).position.z + 0.47).abs() < 1e-5);
+        Ok(())
     }
 
     #[test]

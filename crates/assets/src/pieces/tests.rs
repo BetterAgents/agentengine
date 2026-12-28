@@ -191,6 +191,24 @@ fn error_covers_both_directions_and_shading() {
         index.pages[0].read(&files[0]).unwrap().pieces[0].levels[1].edge
     };
     assert!(error(&colored) > error(&plain) * 100.);
+
+    // Identical flat positions and colours. Only the smooth normals change.
+    let mut lit = plain.clone();
+    for (i, row) in lit.data[n * 12..n * 16].chunks_exact_mut(4).enumerate() {
+        let x = (i * 113 % 257) as f32 / 256. - 0.5;
+        let packed = crate::model::octahedral_encode(Vec3::new(x, 0., 1.).normalized());
+        row.copy_from_slice(bytemuck::bytes_of(&packed));
+    }
+    let first = |model| {
+        let (index, files) = make(model);
+        index.pages[0].read(&files[0]).unwrap().pieces.remove(0)
+    };
+    let flat = first(&plain);
+    assert!(flat.normal_errors.iter().all(|e| *e < 1e-5));
+    let bumpy = first(&lit);
+    assert_eq!(bumpy.normal_errors[0], 0.);
+    assert!(bumpy.normal_errors[1] > bumpy.levels[1].edge);
+    assert!(bumpy.normal_errors.windows(2).all(|w| w[1] >= w[0]));
 }
 
 #[test]
@@ -200,7 +218,7 @@ fn the_same_bytes_with_different_workers() {
     assert_eq!(index.encode().unwrap(), other.0.encode().unwrap());
     assert!(files == &other.1);
     let hash = sources::hash(&index.encode().unwrap());
-    assert_eq!(hash, "3cff49a0eefee08a8608eec90c19bf40");
+    assert_eq!(hash, "4db14104c9386631201cc65cc117bf2d");
 }
 
 #[test]
@@ -434,7 +452,7 @@ fn directories_and_pages_refuse_wrong_versions_ranges_and_geometry() {
     let bytes = index.encode().unwrap();
     assert_eq!(&Pieces::decode("", &bytes).unwrap(), index);
     let mut wrong = index.clone();
-    for version in [1, VERSION + 1] {
+    for version in [1, VERSION - 1, VERSION + 1] {
         wrong.version = version;
         assert!(Pieces::decode("", &blob::pack(&wrong, vec![]).unwrap()).is_err());
     }
@@ -462,6 +480,11 @@ fn directories_and_pages_refuse_wrong_versions_ranges_and_geometry() {
     change(|h, _| h.vertices = u32::MAX);
     change(|h, _| h.indices = u32::MAX);
     change(|h, _| h.pieces[0].levels.clear());
+    change(|h, _| h.pieces[0].normal_errors.clear());
+    change(|h, _| h.pieces[0].normal_errors[0] = 0.01);
+    change(|h, _| h.pieces[0].normal_errors[1] = -1.);
+    change(|h, _| h.pieces[0].normal_errors[1] = 1.);
+    change(|h, _| h.pieces[0].normal_errors[1] = f32::NAN);
     change(|h, _| h.pieces[0].levels[0].indices = u32::MAX);
     change(|h, _| h.pieces[0].levels[1].first_index = 2);
     change(|h, _| h.pieces[0].levels[1].edge = 0.);

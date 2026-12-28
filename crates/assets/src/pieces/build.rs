@@ -256,11 +256,14 @@ fn page(
         let Some(made) = levels::piece(&copy, &surface, shared) else { return Ok(None) };
         let to_page: Vec<_> = local.source.iter().map(|v| vertices.add(*v)).collect();
         let mut levels = Vec::new();
-        for (edge, corners) in std::iter::once((0., full)).chain(made) {
+        let mut normal_errors = Vec::with_capacity(made.len() + 1);
+        let original = levels::Half { edge: 0., normals: 0., corners: full };
+        for levels::Half { edge, normals, corners } in std::iter::once(original).chain(made) {
+            normal_errors.push(normals);
             levels.push(Lod { edge, first_index: indices.len() as u32, indices: corners.len() as u32 });
             indices.extend(corners.into_iter().map(|v| to_page[v as usize]));
         }
-        pieces.push(Piece { bounds, levels, parent: None });
+        pieces.push(Piece { bounds, levels, normal_errors, parent: None });
     }
     let streams = vertices.gather(model, tangents, &indices);
     Ok(Some(PiecePage { streams, pieces }))

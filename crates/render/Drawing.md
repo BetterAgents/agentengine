@@ -111,7 +111,8 @@ and `models::page_surface` reads the full triangles for a CPU query.
 
 The selector tests each piece against each view, chooses a level by its
 measured error and writes an indirect command in directory order. A hidden
-piece has zero instances. The two sun maps get separate lists. Lamp faces
+piece has zero instances. `Quality::piece_detail` selects the [error limits](../assets/Models.md#large-models)
+for all views. The two sun maps get separate lists. Lamp faces
 sharing a list keep the detail needed by the closest lamp. A shader moving
 vertices must declare a conservative `extra_cull_margin` in world metres.
 Use ordinary meshes for skinning, foliage, cutouts, alpha blending and
