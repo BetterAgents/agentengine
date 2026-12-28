@@ -1,0 +1,71 @@
+# Walk from dry ground into the pool, turn back and inspect the arch at dusk.
+seed = 7
+size = [1280,720]
+setting = "woodland"
+variant = "first"
+
+[[view]]
+name = "path"
+play = "step 90"
+expect = ["contacts == 0", "passed == false", "hour == 1"]
+subjects = ["trail", "trail.gate", "trail.fallen", "trail.oak"]
+visible = ["trail.gate"]
+
+[[view]]
+name = "bark"
+play = "step 2"
+eye = [0.014,0.782,8.745]
+target = [-1.357,0.311,7.45]
+subjects = ["trail.fallen", "trail.beech"]
+expect = ["wet == 0"]
+
+[[view]]
+name = "morning"
+play = "hold w; step 156"
+subjects = ["trail.gate", "trail.gate.sun", "trail.bracken", "sun.cascade.upper"]
+expect = ["contacts > 4", "passed == false", "found == false"]
+
+[[view]]
+name = "sundial"
+play = "step 168"
+eye = [0.48,1.52,-4.06]
+target = [-0.32,2.31,-7.29]
+subjects = ["trail.gate", "trail.gate.ivy", "trail.gate.sun"]
+expect = ["passed == true", "hour == 2", "wet == 0"]
+
+[[view]]
+name = "pool"
+play = "step 111"
+subjects = ["sun.cascade.pool", "sun.cascade.lower", "sun.cascade.banks"]
+expect = ["passed == true", "found == false", "wet == 0"]
+
+[[view]]
+name = "wade"
+play = "step 53"
+subjects = ["sun.cascade", "sun.cascade.pool", "sun.cascade.middle", "sun.cascade.fronds"]
+expect = ["wet > 0", "found == true"]
+
+[[view]]
+name = "spray"
+play = "step 28"
+subjects = ["sun.cascade.lower", "sun.cascade.second", "sun.cascade.banks"]
+expect = ["wet >= 3", "found == true"]
+
+[[view]]
+name = "return"
+play = "step 30; release w; step 13; send look yaw=180 pitch=11; step 15"
+expect = ["wet >= 4"]
+subjects = ["trail.gate", "sun.cascade.pool"]
+visible = ["trail.gate"]
+
+[[view]]
+name = "dusk"
+play = "hold w; step 369; release w; step 15; press 3; step 174; send look yaw=180 pitch=-7; step 5"
+expect = ["hour == 3", "wet >= 7", "world/fireflies/emitter/on == true"]
+subjects = ["trail.gate", "trail.gate.sun", "fireflies", "reeds"]
+
+[[view]]
+name = "reset"
+play = "press r; step 90"
+expect = ["passed == false", "found == false", "contacts == 0", "wet == 0", "hour == 1"]
+subjects = ["trail", "trail.gate", "trail.fallen"]

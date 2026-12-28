@@ -1,0 +1,47 @@
+# Span from Z = 4.85 to -5.55. Footing lies on the planks, posts are solid.
+spawned = true
+mesh.model.file = "models/headland/planks.glb"
+material = { like = "headland/timber", wet = 0.22, color = "#ddd7ca" }
+collider.shape.box.size = [1.92, 0.25, 10.4]
+collider.offset = [0, 0.579, -0.35]
+surface = "wood"
+
+[parts.left]
+at = [-1.06, 0.43, -0.35]
+collider.shape.box.size = [0.23, 2.34, 10.42]
+
+[parts.right]
+at = [1.06, 0.43, -0.35]
+collider.shape.box.size = [0.23, 2.34, 10.42]
+
+[parts.piling]
+mesh.model.file = "models/headland/piling.glb"
+material = { like = "natural-bark", tile = 1.86, wet = 0.24, color = "#b39f87" }
+
+[parts.iron]
+mesh.model.file = "models/headland/iron.glb"
+material = { like = "natural-bronze", color = "#71695e", metallic = 0.73 }
+
+[parts.line]
+mesh.model.file = "models/headland/line.glb"
+material = { like = "natural-bark", color = "#b9ac96", tile = 0.45, roughness = 0.75 }
+
+[parts.tar]
+mesh.model.file = "models/headland/tar.glb"
+material = { like = "natural-bark", color = "#373738", wet = 0.33 }
+
+[parts.rings]
+mesh.model.file = "models/headland/canvas.glb"
+material = { like = "natural-stone", color = "#f64312", tile = 0.35, wet = 0.18 }
+
+[parts.straps]
+mesh.model.file = "models/headland/straps.glb"
+material = { like = "natural-stone", tile = 0.35, wet = 0.16 }
+
+[parts.lamps]
+mesh.model.file = "models/headland/lamps.glb"
+material = { emission = "#ff9c31", energy = 9, shadow = false }
+
+[parts.wick]
+at = [[1.045,1.996,4.75],[-1.045,1.996,-0.35],[1.045,1.996,-5.45]]
+light = { color = "#ffc277", energy = 1.47, range = 4.15 }

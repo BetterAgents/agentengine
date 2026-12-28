@@ -63,6 +63,8 @@ training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell u
   - material/ground: `textures/sand/`. Changed: evened, painted, 512 texels
 - [MetalPlates013](https://ambientcg.com/a/MetalPlates013), CC0-1.0, read on 2026-12-24
   - material/metal: `textures/metal-worn/`. Changed: evened, painted, 512 texels
+- [Moss 001](https://ambientcg.com/a/Moss001), CC0-1.0, read on 2026-12-27
+  - material/natural: `textures/natural/moss/`. Changed: cooler green, leveled normals, dampened recesses, packed properties
 - [Plaster003](https://ambientcg.com/a/Plaster003), CC0-1.0, read on 2026-12-24
   - material/building: `textures/plaster/`. Changed: evened, painted, 512 texels
 - [Rock030](https://ambientcg.com/a/Rock030), CC0-1.0, read on 2026-12-24
@@ -105,15 +107,30 @@ training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell u
 - [Laminate Floor 03](https://polyhaven.com/a/laminate_floor_03), CC0-1.0, read on 2026-12-24
   - material/floor: `textures/wood-floor/`. Changed: evened, painted, 512 texels
 
+**Dario Barresi, Dimitrios Savva**
+
+- [Leaves Forest Ground](https://polyhaven.com/a/leaves_forest_ground), CC0-1.0, read on 2026-12-27
+  - material/natural: `textures/natural/litter/`. Changed: leveled normals, reduced occlusion, packed properties
+- [Weathered Planks](https://polyhaven.com/a/weathered_planks), CC0-1.0, read on 2026-12-27
+  - material/natural: `textures/natural/timber/`. Changed: lighter wood with polished ridges, leveled normals, packed properties
+
+**Dario Barresi, Rico Cilliers**
+
+- [Rock Face 02](https://polyhaven.com/a/rock_face_02), CC0-1.0, read on 2026-12-27
+  - level/coast: `models/headland/face.glb`, `models/headland/contact-face.glb`. Changed: packed the maps at 1536 pixels and made a collision mesh
+
 **Dimitrios Savva**
 
-- [Pine Bark](https://polyhaven.com/a/pine_bark), CC0-1.0, read on 2026-12-24
+- [Pine Bark](https://polyhaven.com/a/pine_bark), CC0-1.0, read on 2026-12-24; CC0-1.0, read on 2026-12-27
   - material/ground: `textures/bark/`. Changed: evened, painted, 512 texels
+  - material/natural: `textures/natural/bark/`. Changed: leveled normals, reduced occlusion, packed properties
 
 **Dimitrios Savva, Rico Cilliers**
 
 - [Concrete Floor Worn 001](https://polyhaven.com/a/concrete_floor_worn_001), CC0-1.0, read on 2026-12-24
   - material/floor: `textures/concrete-floor/`. Changed: evened, painted, 512 texels
+- [Rock Boulder Dry](https://polyhaven.com/a/rock_boulder_dry), CC0-1.0, read on 2026-12-27
+  - material/natural: `textures/natural/stone/`. Changed: balanced color and normal, dampened recesses, packed properties
 - [Rust Coarse 01](https://polyhaven.com/a/rust_coarse_01), CC0-1.0, read on 2026-12-24
   - material/metal: `textures/rust/`. Changed: evened, painted, 512 texels
 
@@ -134,12 +151,16 @@ training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell u
 
 **Greg Zaal, Jarod Guest**
 
-- [Kloofendal 48d Partly Cloudy (Pure Sky)](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky), CC0-1.0, read on 2026-12-24
+- [Kloofendal 48d Partly Cloudy (Pure Sky)](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky), CC0-1.0, read on 2026-12-24; CC0-1.0, read on 2026-12-27
   - light/day: `skies/day.jpg`. Changed: brightness and colors, 2048 texels, JPEG
+  - light/landscape: `skies/landscape-day.jpg`. Changed: reduced the tonemapped sky to a 3072-pixel JPEG
 - [Kloppenheim 02 (Pure Sky)](https://polyhaven.com/a/kloppenheim_02_puresky), CC0-1.0, read on 2026-12-24
   - light/night: `skies/night.jpg`. Changed: brightness and colors, brighter stars, JPEG
-- [Kloppenheim 06 (Pure Sky)](https://polyhaven.com/a/kloppenheim_06_puresky), CC0-1.0, read on 2026-12-24
+- [Kloppenheim 06 (Pure Sky)](https://polyhaven.com/a/kloppenheim_06_puresky), CC0-1.0, read on 2026-12-24; CC0-1.0, read on 2026-12-27
   - light/golden: `skies/golden.jpg`. Changed: brightness and colors, 2048 texels, JPEG
+  - light/landscape: `skies/landscape-evening.jpg`. Changed: reduced the tonemapped sky to a 4096-pixel JPEG
+- [Qwantani Dusk 2 (Pure Sky)](https://polyhaven.com/a/qwantani_dusk_2_puresky), CC0-1.0, read on 2026-12-27
+  - light/landscape: `skies/landscape-dusk.jpg`. Changed: reduced the tonemapped sky to a 3072-pixel JPEG
 - [Qwantani Noon (Pure Sky)](https://polyhaven.com/a/qwantani_noon_puresky), CC0-1.0, read on 2026-12-24
   - light/noon: `skies/noon.jpg`. Changed: brightness and colors, 2048 texels, JPEG
 
@@ -259,6 +280,11 @@ training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell u
 - [UI Pack Adventure](https://opengameart.org/content/ui-pack-adventure), CC0-1.0, read on 2026-12-24
   - ui/adventure: `sprites/ui`. Changed: only its corners and its ribbon, in other colours and with another curve
 
+**Kless Gyzen**
+
+- [Rock Moss Set 01](https://polyhaven.com/a/rock_moss_set_01), CC0-1.0, read on 2026-12-27
+  - level/coast: `models/headland/stones.glb`, `models/headland/contact-stones-1.glb`, `models/headland/contact-stones-2.glb`, `models/headland/contact-stones-3.glb`, `models/headland/contact-stones-4.glb`, `models/headland/contact-stones-5.glb`, `models/headland/contact-stones-6.glb`. Changed: packed the maps at 1536 pixels and made a collision mesh per rock
+
 **lentikula**
 
 - [Sci-Fi Weapon Shots](https://lentikula.itch.io/sci-fi-weapon-shots-sfx-freecc0), CC0-1.0, read on 2026-12-24
@@ -340,8 +366,9 @@ training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell u
 
 - [Brown Mud 03](https://polyhaven.com/a/brown_mud_03), CC0-1.0, read on 2026-12-24
   - material/ground: `textures/mud/`. Changed: evened, painted, 512 texels
-- [Brown Mud Dry](https://polyhaven.com/a/brown_mud_dry), CC0-1.0, read on 2026-12-24
+- [Brown Mud Dry](https://polyhaven.com/a/brown_mud_dry), CC0-1.0, read on 2026-12-24; CC0-1.0, read on 2026-12-27
   - material/ground: `textures/dirt/`. Changed: evened, painted, 512 texels
+  - material/natural: `textures/natural/earth/`. Changed: leveled normals, raised roughness, packed properties
 - [Brown Planks 03](https://polyhaven.com/a/brown_planks_03), CC0-1.0, read on 2026-12-24
   - material/building: `textures/planks/`. Changed: evened, painted, 512 texels
 - [Cobblestone Floor 08](https://polyhaven.com/a/cobblestone_floor_08), CC0-1.0, read on 2026-12-24
@@ -354,11 +381,18 @@ training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell u
   - material/stone: `textures/castle/`. Changed: evened, painted, 512 texels
 - [Red Brick 03](https://polyhaven.com/a/red_brick_03), CC0-1.0, read on 2026-12-24
   - material/building: `textures/brick/`. Changed: evened, painted, 512 texels
+- [Rocks Ground 01](https://polyhaven.com/a/rocks_ground_01), CC0-1.0, read on 2026-12-27
+  - material/natural: `textures/natural/gravel/`. Changed: leveled normals, wet color and roughness by height, packed properties
 
 **Rob Tuytel, Dimitrios Savva**
 
 - [Forest Leaves 03](https://polyhaven.com/a/forest_leaves_03), CC0-1.0, read on 2026-12-24
   - material/ground: `textures/forest-floor/`. Changed: evened, painted, 512 texels
+
+**Rob Tuytel, Rico Cilliers**
+
+- [Coastal Cliff 04](https://polyhaven.com/a/coastal_cliff_04), CC0-1.0, read on 2026-12-27
+  - level/coast: `models/headland/bluff.glb`, `models/headland/contact-bluff.glb`. Changed: reduced the triangle count and packed the maps at 2048 pixels, with simplified collision
 
 **Tallbeard Studios, Abstraction (Ben Burnes)**
 

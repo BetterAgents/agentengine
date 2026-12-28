@@ -1,0 +1,42 @@
+# The join at x = 0 runs across the waterline. At the front the materials are dry.
+[entities.sky]
+sky = { mood = "day", sun = [32, 250], tone = "neutral", glow = 0, occlusion = 1, shadow_distance = 12 }
+
+[entities.eye]
+at = [0, 1.72, 2.45]
+transform.rotation = [-38, 0, 0]
+camera.fov = 43
+
+[entities.left]
+at = [-2, 0, 0]
+terrain = { kind = "flat", size = [4, 8], height = 0, rough = 0, cell = 0.125 }
+terrain_look = { ground = "natural-earth", shore = "natural-gravel", bank = { level = 0.03, center = [0, -2.5], size = [8, 3], shore = 2, damp = 0.6 } }
+
+[entities.right]
+at = [2, 0, 0]
+mesh.plane.size = [4, 8]
+terrain_look = { ground = "natural-earth", shore = "natural-gravel", bank = { level = 0.03, center = [0, -2.5], size = [8, 3], shore = 2, damp = 0.6 } }
+
+[entities.pool]
+at = [0, 0.03, -2.5]
+water = { size = [8, 3], kind = "calm", clear = 0.65, foam = 0, waves = 0.008 }
+
+[entities.rock]
+at = [-1.63, -0.2, -0.84]
+transform.rotation = [0, 117, 0]
+transform.scale = [1.18, 1.12, 1.32]
+mesh.model.file = "models/natural-rock.glb"
+terrain_look = { ground = "natural-moss", cliff = "natural-stone", shore = "natural-stone", steep = [14, 60], bank = { level = 0.03, center = [0, -2.5], size = [8, 3], shore = 0.36, damp = 0.16 } }
+
+[entities.ledge]
+at = [1.44, -0.2, -1.31]
+transform.rotation = [8, -26, -14]
+mesh.model.file = "models/natural-rock.glb"
+terrain_look = { ground = "natural-moss", cliff = "natural-stone", shore = "natural-stone", steep = [14, 60], bank = { level = 0.03, center = [0, -2.5], size = [8, 3], shore = 0.36, damp = 0.16 } }
+
+[entities.shingle]
+at = [[1.96, -0.12, -0.91], [1.19, -0.12, -0.79], [-1.11, -0.12, -1.23]]
+transform.scale = [0.55, 0.49, 0.6]
+transform.rotation = [0, -66, 0]
+mesh.model.file = "models/natural-rock.glb"
+terrain_look = { ground = "natural-stone", cliff = "natural-stone", shore = "natural-stone", bank = { level = 0.03, center = [0, -2.5], size = [8, 3], shore = 0.36, damp = 0.16 } }

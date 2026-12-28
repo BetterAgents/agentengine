@@ -1,7 +1,7 @@
 # Make it faster without a person
 
-Everything here works without a window, without a person, and while other programs keep the computer busy. The scene is
-the camp of `examples/pace`, which has what a normal game has. For a scene of a game see the end of this page.
+The comparisons below work without a window or a person. The scene is the camp of `examples/pace`, which has what
+a normal game has. For a scene of a game and an optional check in a real window see the end of this page.
 
 ```sh
 pace() { cargo run --profile measure -p agentengine-game --example pace -- "$@"; }
@@ -115,3 +115,35 @@ agentengine call work ticks=100 pictures=8 # what one of each costs, the hash of
 agentengine call card pictures=8           # the time of the graphics card, against fixed work
 agentengine call variants                  # with `run --features agentengine-game/variants`
 ```
+
+## How often does a game send a picture to a window?
+
+Run the game program with a short recording and a new file name. Keep the window visible, on the intended
+screen and at the same size. For example, from the game folder run the following.
+
+```sh
+cargo run --release -- --window --replay walk.replay --ticks 600 --frame-log walk.csv
+```
+
+Each row is one submission to the window. The file is written only on request. A name that already exists
+is an error. For normal play, omit `--replay walk.replay`. Keep the tick limit for a bounded sample.
+A logged replay leaves the system pointer free while the recording supplies the controls.
+
+- `frame` counts pictures starting at 1. `tick` and interpolation `weight` locate the moment in the game.
+  Several pictures can fall in one tick. A long gap can cover more than one tick.
+- `width` and `height` count output pixels. `scene_width` and `scene_height` count the 3D pixels before
+  enlargement. Both are zero for a flat picture.
+- `ahead` is the requested maximum number of pictures in flight. A second picture can recover
+  throughput when a one-picture queue keeps missing refreshes. It can also add input latency. A change
+  reconfigures the surface. Inspect the intervals on both sides of it.
+  On a 60 Hz screen three consecutive frames at about half rate, each waiting a full refresh for
+  a buffer, can trigger this change early. After 240 frames with spare time the player tries one again.
+  If the same stall returns in the first 30 frames, the next attempt waits at least 960 frames.
+  A fast screen (12 ms per refresh or less) uses one.
+- Times are in nanoseconds. `since_first_ns` starts at zero. Skip the first `gap_ns` when counting gaps
+  between calls to present. Inspect the long ones by tick. `acquire_ns` times the last request for a drawable
+  surface. It can include waiting for the screen. `refresh_ns` is the reported refresh period or zero if unknown.
+
+This measures when the application hands over a picture. The compositor, the GPU and the panel can keep
+working after that. The log has no measurement of when a pixel lights up. Writing one line per picture also
+costs time. Use a local file, keep a run without logging for comparison and use `passes` to investigate GPU work.

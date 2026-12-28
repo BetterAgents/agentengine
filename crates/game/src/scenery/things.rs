@@ -3,8 +3,9 @@
 use super::Now;
 use crate::dye;
 use crate::library::Library;
-use crate::look::Look;
+use crate::look::{Look, Material};
 use crate::stage::{Item, Shell, around, surface_mesh};
+use crate::surface::{self, Sway};
 use agentengine_core::{Aabb, Color, Fault, Transform3D, Vec3, Vec4};
 use agentengine_land::{FORMS, Grown, Palette, Plant, Scatter, Thing, form};
 use agentengine_render::{
@@ -37,11 +38,22 @@ struct Shape {
     bounds: Aabb,
 }
 
+struct Paint {
+    color: Color,
+    custom: [f32; 4],
+    shadow: bool,
+}
+
 pub struct Wood {
     pub entity: Entity,
     scatter: Scatter,
     /// Other colors for its models.
     look: Option<Look>,
+    /// An explicit material replaces the entire model, including its palette.
+    source: Option<Material>,
+    wind: Option<Sway>,
+    /// Keep the request also if an unsupported finish falls back to the model.
+    paint: Option<Paint>,
     hash: u64,
     library: u32,
     /// The ground, seen from the entity, so that both go together between two ticks.
@@ -84,18 +96,17 @@ fn made(plant: Plant, nth: u32, palette: Palette, material: &render::Material) -
     Ok(Shape { pieces: vec![(mesh, Transform3D::IDENTITY)], bounds })
 }
 
-/// The surfaces of a model, each with the look of its material, or of what it wears instead.
-fn loaded(
+/// Materials on an imported model when no explicit material takes their place.
+fn foliage(
     file: &str,
+    model: &agentengine_assets::Model,
     look: &Foliage,
     wears: Option<&Look>,
-    materials: &mut Vec<render::Material>,
     library: &Library,
     faults: &mut Vec<Fault>,
-) -> Option<Shape> {
-    let model = library.model(file)?;
+) -> (Vec<render::Material>, render::Material) {
     let worn = wears.map(|wears| {
-        let (worn, wrong) = dye::wear(file, &model, wears, library);
+        let (worn, wrong) = dye::wear(file, model, wears, library);
         // Of several models each takes what it has.
         faults.extend(wrong.into_values().filter(|_| !wears.shared));
         worn.materials
@@ -115,6 +126,21 @@ fn loaded(
         })
         .collect();
     let plain = render::Material::new(look.clone());
+    (own, plain)
+}
+
+/// A model takes one finish over all its pieces. Each piece can have its own transform in the file.
+fn loaded(
+    file: &str,
+    look: &Foliage,
+    wears: Option<&Look>,
+    paint: Option<(&Material, Option<&Sway>)>,
+    materials: &mut Vec<render::Material>,
+    library: &Library,
+    faults: &mut Vec<Fault>,
+) -> Option<Shape> {
+    let model = library.model(file)?;
+    let palette = paint.is_none().then(|| foliage(file, &model, look, wears, library, faults));
     let mut pieces = Vec::new();
     let mut bounds: Option<Aabb> = None;
     let mut places: Vec<Transform3D> = Vec::with_capacity(model.nodes.len());
@@ -126,21 +152,42 @@ fn loaded(
             continue;
         };
         for surface in &mesh.surfaces {
-            let Ok(made) = surface_mesh(&model, surface, false) else { continue };
-            let mut parts = made.surfaces().to_vec();
-            for part in &mut parts {
-                part.material = Some(surface.material.and_then(|m| own.get(m as usize)).unwrap_or(&plain).clone());
-                part.lods.truncate(3);
-            }
-            let Ok(made) = render::Mesh::new(parts) else { continue };
             let one = around(place, surface.bounds);
             bounds = Some(bounds.map_or(one, |all| all.merge(one)));
-            pieces.push((made, place));
+            pieces.push((surface, place));
         }
     }
-    materials.extend(own);
-    materials.push(plain);
-    Some(Shape { pieces, bounds: bounds? })
+    let bounds = bounds?;
+    let mut drawn = Vec::with_capacity(pieces.len());
+    for (surface, place) in pieces {
+        let material = match (&palette, paint) {
+            (Some((own, plain)), _) => surface.material.and_then(|m| own.get(m as usize)).unwrap_or(plain).clone(),
+            (_, Some((look, wind))) => {
+                let wind = wind.map(|s| (s, surface::rise(place, bounds.position.y.into(), bounds.size.y.into())));
+                crate::stage::coating(look, wind, library)
+            }
+            _ => continue,
+        };
+        let made = match surface_mesh(&model, surface, false) {
+            Ok(mesh) => mesh,
+            Err(fault) => {
+                faults.push(fault.at(format!("assets/{file}"), 0));
+                continue;
+            }
+        };
+        let mut parts = made.surfaces().to_vec();
+        for part in &mut parts {
+            part.material = Some(material.clone());
+            part.lods.truncate(3);
+        }
+        let Ok(made) = render::Mesh::new(parts) else { continue };
+        drawn.push((made, place));
+    }
+    if let Some((own, plain)) = palette {
+        materials.extend(own);
+        materials.push(plain);
+    }
+    Some(Shape { pieces: drawn, bounds })
 }
 
 impl Wood {
@@ -165,18 +212,27 @@ impl Wood {
         let look = Foliage {
             distance: scatter.distance,
             cover: scatter.cover_color.with_alpha(scatter.cover.into()),
-            through: if moves { 0.35 } else { 0. },
+            through: scatter.through.unwrap_or(if moves { 0.35 } else { 0. }),
             roughness: if scatter.plant == Plant::Rock { 0.85 } else { 0.95 },
             faceted: scatter.faceted,
             ..Foliage::default()
         };
         let mut materials = Vec::new();
         let mut shapes = Vec::new();
+        let source = crate::ground::scatter_material(now.world, entity, scatter);
+        let wind = source.and_then(|_| now.world.get::<Sway>(entity));
+        let whole = source.map(|own| library.materials().whole(own));
+        let opaque = whole.as_deref().filter(|m| !m.finish.transparent());
+        let paint = opaque.map(|look| {
+            let (color, custom) = crate::stage::pigment(look);
+            Paint { color, custom, shadow: look.shadow }
+        });
         if from_files {
             for file in &scatter.models {
                 // The library tells what is wrong with a file.
                 let look = Foliage { bend: 0.04, ..look.clone() };
-                let shape = loaded(file, &look, wears.as_ref(), &mut materials, library, faults);
+                let shape =
+                    loaded(file, &look, wears.as_ref(), opaque.map(|m| (m, wind)), &mut materials, library, faults);
                 shapes.push(shape.unwrap_or(Shape { pieces: Vec::new(), bounds: Aabb::default() }));
             }
         } else {
@@ -204,6 +260,9 @@ impl Wood {
             entity,
             scatter: scatter.clone(),
             look: wears,
+            source: source.cloned(),
+            wind: wind.copied(),
+            paint,
             hash: grown.hash,
             library: library.version(),
             offset: now.world.global(entity).affine_inverse() * grown.place,
@@ -222,6 +281,8 @@ impl Wood {
             && self.hash == hash
             && self.scatter == *scatter
             && self.look.as_ref() == now.world.get::<Look>(entity)
+            && self.source.as_ref() == crate::ground::scatter_material(now.world, entity, scatter)
+            && (self.source.is_none() || self.wind.as_ref() == now.world.get::<Sway>(entity))
             && self.library == now.library.version()
     }
 
@@ -244,7 +305,12 @@ impl Wood {
             let light = 1. + (light - 0.5) * 0.42 * variety;
             let warm = (warm - 0.5) * 0.36 * variety;
             let color = Color::new(light * (1. + warm), light, light * (1. - warm), 1.);
-            let custom = [thing.chance[0], thing.size, self.sway, 0.];
+            let (color, custom) = match &self.paint {
+                Some(p) => {
+                    (Color::new(color.r * p.color.r, color.g * p.color.g, color.b * p.color.b, p.color.a), p.custom)
+                }
+                None => (color, [thing.chance[0], thing.size, self.sway, 0.]),
+            };
             let own = thing.place();
             for (mesh, within) in &shape.pieces {
                 let instance = Instance { transform: own * *within, color, custom };
@@ -264,15 +330,34 @@ impl Wood {
         let Ok(assembly) = Assembly::new(parts) else { return };
         self.node = Some(scene.add(Node {
             transform: place,
-            shadow: if self.scatter.shadow { Shadow::On } else { Shadow::Off },
+            shadow: if self.scatter.shadow && self.paint.as_ref().is_none_or(|p| p.shadow) {
+                Shadow::On
+            } else {
+                Shadow::Off
+            },
             // What the wind moves stays in its place for whoever looks past it.
-            extra_cull_margin: if self.sway > 0. { 0.6 } else { 0. },
+            extra_cull_margin: if self.paint.is_some() {
+                self.wind.map_or(0., |s| 1.5 * f64::from(s.amount))
+            } else if self.sway > 0. {
+                0.6
+            } else {
+                0.
+            },
             ..Node::from(assembly)
         }));
     }
 
     pub fn look(&self, eye: Vec3, wind: Vec4) {
-        let wind = Vec4::new(wind.x * self.sway, wind.y * self.sway, wind.z, 0.);
+        // A plant's stiffness changes how far it bends, never the speed at which a gust
+        // travels to the next plant. Older settings had sway in the speed as well.
+        let herbs = self.scatter.models.is_empty() && matches!(self.scatter.plant, Plant::Fern | Plant::Sedge);
+        let wind = if herbs || self.scatter.limits.habitat.is_some() {
+            Vec4::new(wind.x, wind.y, wind.z, 1.)
+        } else {
+            // An explicit transmission setting can change the lighting on its own.
+            let light = if self.scatter.through.is_some() { -1. } else { 0. };
+            Vec4::new(wind.x * self.sway, wind.y * self.sway, wind.z, light)
+        };
         for material in &self.materials {
             let known = material.get::<Foliage>();
             // Without a distance nobody asks where the eye is.
@@ -285,6 +370,10 @@ impl Wood {
     }
     pub fn node(&mut self) -> &mut Option<NodeId> {
         &mut self.node
+    }
+    #[cfg(not(feature = "packaged"))]
+    pub(super) fn drawn(&self) -> Option<NodeId> {
+        self.node
     }
 
     /// Those near a place, with as few corners as they have.

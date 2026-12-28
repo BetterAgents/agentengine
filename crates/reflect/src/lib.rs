@@ -238,7 +238,29 @@ impl Given<String> for &str {
 
 /// The state as bytes. Read it with [`load`], also after the types have changed.
 pub fn save(state: &impl Reflect) -> Vec<u8> {
-    state.to_save().to_string().into_bytes()
+    let mut out = Save(Vec::new());
+    serde_json::to_writer(&mut out, &state.to_save()).expect("a JSON value can be written to memory");
+    out.0
+}
+
+// On a Mac, repeatedly reallocating a large buffer can leave each former allocation
+// resident even after the save is gone. Move to a fresh allocation for large writes.
+struct Save(Vec<u8>);
+impl std::io::Write for Save {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let used = self.0.len();
+        let capacity = self.0.capacity();
+        if used + bytes.len() > capacity && capacity >= 1024 * 1024 {
+            let mut next = Vec::with_capacity((2 * capacity).max(used + bytes.len()));
+            next.extend_from_slice(&self.0);
+            self.0 = next;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// State from the bytes of [`save`]. A field that is new since then gets its default, and one

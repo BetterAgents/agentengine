@@ -49,6 +49,8 @@ pub struct ShaderState {
     /// It casts none, and is in no picture of the depth alone: its vertices are not where the mesh has them.
     pub no_shadow: bool,
     pub black: Vec<String>,
+    /// Optional material members. Older sets of parameters leave their bytes at zero.
+    pub zero: Vec<String>,
     pub skip_vertex_transform: bool,
     pub unshaded: bool,
     pub fog: bool,
@@ -100,6 +102,7 @@ impl ShaderState {
             own_shadow: false,
             no_shadow: false,
             black: vec![],
+            zero: vec![],
             skip_vertex_transform: false,
             unshaded: false,
             fog: true,
@@ -134,6 +137,9 @@ impl ShaderState {
                 ("shadow", "shared") => s.own_shadow = false,
                 ("black", names) if names.split(',').all(|n| !n.is_empty()) => {
                     s.black = names.split(',').map(str::to_owned).collect()
+                }
+                ("zero", names) if names.split(',').all(|n| !n.is_empty()) => {
+                    s.zero = names.split(',').map(str::to_owned).collect()
                 }
                 ("vertex", "skip") => s.skip_vertex_transform = true,
                 ("lighting", "unshaded") => s.unshaded = true,
@@ -193,6 +199,10 @@ impl ShaderState {
         }
         Ok(s)
     }
+    /// The caller can omit a field if the layout has reserved a zero value or if a define owns it.
+    pub(crate) fn optional(&self, name: &str) -> bool {
+        self.zero.iter().any(|s| s == name) || self.defines.values().flatten().any(|f| f == name)
+    }
     pub(crate) fn validate(&self, m: &naga::Module) -> Result<()> {
         let fields = m
             .types
@@ -202,6 +212,17 @@ impl ShaderState {
                 _ => None,
             })
             .unwrap_or_default();
+        for (i, name) in self.zero.iter().enumerate() {
+            if self.zero[..i].contains(name)
+                || self.defines.values().flatten().any(|f| f == name)
+                || !fields.iter().any(|f| {
+                    f.name.as_ref() == Some(name) && matches!(m.types[f.ty].inner, Ty::Scalar(_) | Ty::Vector { .. })
+                })
+            {
+                return Err(Fault::new(format!("Invalid zero parameter {name}"))
+                    .fix("List each optional scalar or vector in Material once and leave out fields of a define"));
+            }
+        }
         for (name, params) in &self.defines {
             if !m.overrides.iter().any(|(_, o)| {
                 o.name.as_ref() == Some(name)
@@ -409,7 +430,7 @@ pub(crate) fn check(module: &naga::Module, fields: Vec<(&str, Uniform)>, state: 
         }
     }
     let mut require = |name: &str, ty| {
-        if !fields.contains_key(name) && state.defines.values().flatten().any(|f| f == name) {
+        if !fields.contains_key(name) && state.optional(name) {
             return Ok(());
         }
         let v = fields.remove(name).ok_or_else(|| Fault::new(format!("Missing parameter {name}")))?;

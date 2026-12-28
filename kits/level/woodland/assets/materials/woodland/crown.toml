@@ -1,0 +1,8 @@
+# Change the tint and the transmission together when the leaves turn.
+texture = "textures/woodland/sprays.webp"
+normal = "textures/woodland/nerves.jpg"
+color = "#c3d795"
+normal_strength = 0.61
+roughness = 0.84
+cut = 0.33
+through = 0.17

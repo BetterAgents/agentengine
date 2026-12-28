@@ -116,6 +116,66 @@ fn a_new_game_in_space_runs_at_once() {
 }
 
 #[test]
+fn a_style_selects_its_start_and_only_its_quality_prefab() {
+    let place = Project::empty();
+    let engine = Path::new(CRATES).join("..");
+    let from = &engine.to_string_lossy();
+    let make = |name: &str, flags: &[&str]| {
+        let args = [&["new", name, "--engine", from][..], flags].concat();
+        let said = place.good(&args);
+        let root = place.root.join(name);
+        assert!(root.join("routes/crossing.toml").is_file());
+        let profile = format!("quality/{name}");
+        says(&said, &["naturalistic", &profile, "critic --route crossing --release --check"]);
+        for tier in ["economy", "balanced", "high"] {
+            assert!(root.join(format!("assets/prefabs/quality/{tier}.toml")).is_file());
+        }
+        for sky in ["day", "evening", "dusk", "high", "economy"] {
+            let prefab = root.join(format!("assets/prefabs/landscape/{sky}.toml"));
+            assert!(!std::fs::read_to_string(prefab).unwrap().contains("water"));
+        }
+        let scene = std::fs::read_to_string(root.join("assets/scenes/main.toml")).unwrap();
+        let chosen = format!("prefab = \"{profile}\"");
+        assert_eq!(scene.matches(&chosen).count(), 1);
+        scene.replace(&chosen, "")
+    };
+    let ordinary = make("balanced", &["--style", "naturalistic"]);
+    assert_eq!(ordinary, make("economy", &["--start", "headland", "--quality", "economy"]));
+    assert_eq!(ordinary, make("high", &["--style", "naturalistic", "--quality", "high"]));
+    let grove = place.good(&[
+        "new",
+        "glade",
+        "--engine",
+        from,
+        "--style",
+        "naturalistic",
+        "--start",
+        "grove",
+        "--quality",
+        "high",
+    ]);
+    says(&grove, &["naturalistic", "quality/high", "critic --route spring --release --check"]);
+    let glade = place.root.join("glade");
+    assert!(glade.join("routes/spring.toml").is_file());
+    assert!(glade.join("assets/prefabs/woodland.toml").is_file());
+    assert!(glade.join("assets/prefabs/rill-valley.toml").is_file());
+    assert!(!glade.join("assets/prefabs/headland.toml").exists());
+    let scene = std::fs::read_to_string(glade.join("assets/scenes/main.toml")).unwrap();
+    assert_eq!(scene.matches("prefab = \"quality/high\"").count(), 1);
+    for (flags, why) in [
+        (&["--start", "adventure", "--style", "naturalistic"][..], "does not offer"),
+        (&["--quality", "high"], "no quality profiles"),
+        (&["--style", "naturalistic", "--quality", "middle"], "choose economy"),
+        (&["--style", "unknown"], "no style"),
+        (&["--flat", "--style", "naturalistic"], "flat"),
+    ] {
+        let args = [&["new", "refused", "--engine", from][..], flags].concat();
+        says(&place.bad(2, &args), &[why]);
+        assert!(!place.root.join("refused").exists());
+    }
+}
+
+#[test]
 fn only_multiplayer_games_include_a_transport() {
     let place = Project::empty();
     let engine = Path::new(CRATES).join("..");

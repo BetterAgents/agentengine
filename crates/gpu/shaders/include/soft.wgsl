@@ -7,10 +7,16 @@
 
 // Four neighbouring pixels share one spiral of points, a quarter each, and then take the mean of what they
 // found. That gives four times the points without grain, and equal scenes give equal pictures.
-fn quad_disc(i: i32, count: i32) -> vec2f {
+const GOLDEN_ANGLE = 2.39996323;
+
+fn quad_lane() -> f32 {
     let pixel = vec2i(FRAGCOORD.xy) & vec2i(1);
-    let n = f32(i * 4 + pixel.x + pixel.y * 2);
-    return sqrt((n + 0.5) / f32(count * 4)) * vec2f(cos(n * 2.39996323), sin(n * 2.39996323));
+    return f32(pixel.x + pixel.y * 2);
+}
+
+fn quad_disc(i: i32, count: i32) -> vec2f {
+    let n = f32(i * 4) + quad_lane();
+    return sqrt((n + 0.5) / f32(count * 4)) * vec2f(cos(n * GOLDEN_ANGLE), sin(n * GOLDEN_ANGLE));
 }
 
 fn quad_mean(value: f32) -> f32 {
@@ -40,8 +46,11 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f) -> f32 {
     let reach = clamp(0.5, 3.0 * texel, 24.0 * texel);
     var blocked = 0.0;
     var gap = 0.0;
-    for (var i = 0; i < 10; i++) {
-        let away = quad_disc(i, 10) * reach * metre.xy;
+    // Zero keeps the exact sample locations of skies authored before sampling was adjustable.
+    let original = frame.shadow_tests == 0u;
+    let tests = i32(select(frame.shadow_tests, 10u, original));
+    for (var i = 0; i < tests; i++) {
+        let away = quad_disc(i, tests) * reach * metre.xy;
         let uv = at.xy + away;
         let limited = vec2f(uv.x, clamp(uv.y, rows.x, rows.y));
         let ahead = textureLoad(shadow_atlas, vec2i(limited * size), 0) - at.z - dot(away, rise);
@@ -55,13 +64,31 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f) -> f32 {
     }
     let blur = clamp(gap / blocked * WIDE, 1.2 * texel, reach);
     var sum = 0.0;
-    for (var i = 0; i < 20; i++) {
-        let away = quad_disc(i, 20) * blur * metre.xy;
+    if original {
+        for (var i = 0; i < 20; i++) {
+            let away = quad_disc(i, 20) * blur * metre.xy;
+            let uv = at.xy + away;
+            sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
+                                             at.z + dot(away, rise) + margin);
+        }
+        return sum / 20.0;
+    }
+    let taps = 2 * tests;
+    // The next sample of this pixel is four places further around the spiral.
+    // Rotate the ray for the filtered taps. Keep the direct angle in the
+    // blocker search above, where a small error can change the nearest texel.
+    let lane = quad_lane();
+    var ray = vec2f(cos(lane * GOLDEN_ANGLE), sin(lane * GOLDEN_ANGLE));
+    const STEP = vec2f(cos(4.0 * GOLDEN_ANGLE), sin(4.0 * GOLDEN_ANGLE));
+    for (var i = 0; i < taps; i++) {
+        let radius = sqrt((f32(i * 4) + lane + 0.5) / f32(taps * 4));
+        let away = ray * radius * blur * metre.xy;
+        ray = ray * STEP.x + vec2f(-ray.y, ray.x) * STEP.y;
         let uv = at.xy + away;
         sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
                                          at.z + dot(away, rise) + margin);
     }
-    return sum / 20.0;
+    return sum / f32(taps);
 }
 
 fn soft_shadow(normal: vec3f) -> f32 {
@@ -120,9 +147,13 @@ fn own_light() -> vec3f {
 fn soft_surface(glow: vec3f) -> SurfaceLight {
     // Light from the sky above, and less from the ground.
     let up = dot(normalize(NORMAL), frame.view[1].xyz);
+    let material_ao = AO;
+    let sky_ao = AO * (0.72 + 0.28 * up);
     // Probes know what is above and below.
     if PROBES == 0u {
-        AO *= 0.72 + 0.28 * up;
+        AO = sky_ao;
+    } else {
+        SKY_FALLOFF = 0.72 + 0.28 * up;
     }
     let front = select(-normalize(NORMAL), normalize(NORMAL), FRONT_FACING);
     let albedo = srgb_to_linear(sound_color(ALBEDO));
@@ -133,17 +164,21 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
     if AIR != 0u {
         clear -= COVERED;
     }
-    var mirrored = vec3f(METALLIC * AO * (0.16 + 0.12 * up));
+    let sky_metal = METALLIC * sky_ao * (0.16 + 0.12 * up);
+    var mirrored = vec3f(sky_metal);
+    var sky = 1.0;
     if PROBES != 0u {
-        mirrored = MIRRORED * (METALLIC * AO * 0.6 * (1.0 - mirrors_around() * frame.reflection));
+        sky = OPEN_SKY;
+        let local = MIRRORED * (METALLIC * material_ao * 0.6 * (1.0 - probe_sheen() * frame.reflection));
+        mirrored = mix(local, mirrored, sky);
     }
     var calm = surface_seen(out) + albedo * (mirrored * clear);
-    if SKY_SIDES && PROBES == 0u {
+    if SKY_SIDES && sky > 0.0 {
         let to = mat3_from4(frame.inv_view) * normalize(NORMAL);
-        let more = (frame.ambient_along * to).rgb * AO * (1.0 - METALLIC);
-        out.diffuse += more;
+        let more = (frame.ambient_along * to).rgb * sky_ao * (1.0 - METALLIC);
+        out.diffuse += more * sky;
         // The picture of a sky is enough to mirror.
-        calm = max(calm + albedo * ((more - METALLIC * AO * (0.16 + 0.12 * up)) * clear), vec3f(0.0));
+        calm = max(calm + albedo * ((more - sky_metal) * (clear * sky)), vec3f(0.0));
     }
     var s: Surface;
     s.normal = normalize(NORMAL);
@@ -153,7 +188,13 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
     s.f90 = saturate(50.0 * s.f0.g);
     s.n_dot_v = max(dot(s.normal, s.view), 1e-4);
     var sun: Lit;
-    let shadow = quad_mean(soft_shadow(front));
+    // A lane pointing away from the sun skips both maps and returns one.
+    // Counting that as a sunlit neighbour puts sparks on a shaded branch
+    // or a normal map at a grazing angle. Average only actual receivers
+    // unless the sky keeps the original four-lane mean.
+    let receiver = dot(front, frame.fill) > 0.0 || -VERTEX.z >= frame.shadow_split.y;
+    let facing = select(0.0, 1.0, frame.shadow_tests == 0u || receiver);
+    let shadow = quad_mean(soft_shadow(front) * facing) / max(0.25, quad_mean(facing));
     if dot(front, frame.fill) > -0.05 {
         add_light(&sun, s, frame.fill, frame.fill_color * saturate(shadow), frame.fill_specular);
     }

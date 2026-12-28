@@ -1,0 +1,97 @@
+about = "Nine naturalistic materials at real scale. Seven scans of stone, wet gravel, dry earth, leaf litter, moss, pine bark and old timber, plus weathered bronze and a leaf cutout."
+world = "space"
+tags = ["natural", "realistic", "realism", "photogrammetry", "pbr", "rock", "stone", "gravel", "wet", "soil", "earth", "moss", "leaves", "foliage", "forest", "bark", "wood", "bronze", "terrain", "bank"]
+made = "art/make.py packs the scans and generates the bronze and leaf. art/demo.py makes the boulder and sprig."
+use = """
+# In assets/scenes/main.toml. The path stands 2 cm above a floor at y = 0.
+[entities.path]
+at = [0, -0.03, 0]
+mesh.box.size = [4, 0.1, 8]
+material = "natural-gravel"
+solid = {}
+
+[entities.ledge]
+at = [1.2, 0.18, -1]
+mesh.rounded_box = { size = [1.4, 0.55, 1], radius = 0.2 }
+material = { like = "natural-stone", over = { like = "natural-moss", by = "up", amount = 0.18 } }
+solid = {}
+
+[entities.leaf]
+at = [0.1, 0.023, 0.2]
+mesh.plane.size = [0.14, 0.14]
+material = "natural-leaf"
+
+# For a terrain, set the water level in world metres. Share the same look with a neighbouring mesh.
+# terrain_look = { ground = "natural-litter", path = "natural-earth", shore = "natural-gravel", cliff = "natural-stone", bank = { level = 0, center = [0, -2.5], size = [8, 3] } }
+
+# On a trunk, board or fitting use natural-bark, natural-timber or natural-bronze.
+# The files in assets/materials give the tile width and roughness range. For large, unbroken
+# areas of gravel try vary = "turn". Leave wet at zero under real water. The dark hollows
+# and smoother film are already in the maps. Preview one with sheet material:natural-gravel.
+"""
+
+[picture]
+script = "step 60"
+
+[[from]]
+files = ["assets/textures/natural/stone/"]
+title = "Rock Boulder Dry"
+author = "Dimitrios Savva, Rico Cilliers"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/rock_boulder_dry"
+date = "2026-12-27"
+changed = "balanced color and normal, dampened recesses, packed properties"
+
+[[from]]
+files = ["assets/textures/natural/gravel/"]
+title = "Rocks Ground 01"
+author = "Rob Tuytel"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/rocks_ground_01"
+date = "2026-12-27"
+changed = "leveled normals, wet color and roughness by height, packed properties"
+
+[[from]]
+files = ["assets/textures/natural/earth/"]
+title = "Brown Mud Dry"
+author = "Rob Tuytel"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/brown_mud_dry"
+date = "2026-12-27"
+changed = "leveled normals, raised roughness, packed properties"
+
+[[from]]
+files = ["assets/textures/natural/litter/"]
+title = "Leaves Forest Ground"
+author = "Dario Barresi, Dimitrios Savva"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/leaves_forest_ground"
+date = "2026-12-27"
+changed = "leveled normals, reduced occlusion, packed properties"
+
+[[from]]
+files = ["assets/textures/natural/moss/"]
+title = "Moss 001"
+author = "ambientCG"
+licence = "CC0-1.0"
+source = "https://ambientcg.com/a/Moss001"
+date = "2026-12-27"
+changed = "cooler green, leveled normals, dampened recesses, packed properties"
+
+[[from]]
+files = ["assets/textures/natural/bark/"]
+title = "Pine Bark"
+author = "Dimitrios Savva"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/pine_bark"
+date = "2026-12-27"
+changed = "leveled normals, reduced occlusion, packed properties"
+
+[[from]]
+files = ["assets/textures/natural/timber/"]
+title = "Weathered Planks"
+author = "Dario Barresi, Dimitrios Savva"
+licence = "CC0-1.0"
+source = "https://polyhaven.com/a/weathered_planks"
+date = "2026-12-27"
+changed = "lighter wood with polished ridges, leveled normals, packed properties"

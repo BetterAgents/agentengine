@@ -1,0 +1,11 @@
+# The short-lived, darker impression of a wet shoe. The code turns it along the slope and swaps feet.
+shape.foot = {}
+color = "#20190fc2"
+size = [0.132, 0.29]
+depth = 0.055
+soft = 0.004
+roughness = 0.33
+angle = 44
+life = 3.5
+fade = 2.5
+priority = 1

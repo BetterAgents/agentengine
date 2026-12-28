@@ -1,0 +1,17 @@
+# From kits run `agentengine run --scene material/natural-review`, then
+# `agentengine do material/natural/art/review.txt --sheet`.
+# Edit demo/materials/natural-test.toml and restart to try another material.
+step 60
+shot sun
+shot sun-low --eye 0,0.14,1.45 --target 0,0.08,-0.8
+shot sun-close --eye 0,0.46,0.95 --target 0,0,0.68
+shot sun-far --eye 0,2.4,5.6 --target 0,0.4,0
+set world/sky/sky/mood overcast
+set world/sky/sky/sun_energy 0
+set world/sky/sky/ambient 1.2
+shot overcast
+shot overcast-low --eye 0,0.14,1.45 --target 0,0.08,-0.8
+set world/sky/sky/ambient 0.16
+set world/lamp/light/energy 4
+shot warm
+shot warm-low --eye 0,0.14,1.45 --target 0,0.08,-0.8

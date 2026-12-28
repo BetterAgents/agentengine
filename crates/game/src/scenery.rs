@@ -25,6 +25,9 @@ pub struct Now<'a> {
     pub weight: f64,
     pub library: &'a Library,
     pub hides: bool,
+    pub has_land: bool,
+    pub selective: bool,
+    pub channels: bool,
 }
 impl Now<'_> {
     fn place(&self, entity: Entity) -> Transform3D {
@@ -34,6 +37,12 @@ impl Now<'_> {
     fn look(&self, entity: Entity) -> TerrainLook {
         let own = self.world.get::<TerrainLook>(entity);
         own.map(|own| crate::materials::of_terrain(own, self.library)).unwrap_or_default()
+    }
+    fn lamp_mask(&self, entity: Entity) -> Option<u32> {
+        crate::stage::lamp_mask(self.world, entity, self.channels)
+    }
+    fn reflects(&self, entity: Entity) -> bool {
+        !self.selective || !crate::stage::marked::<crate::NoReflection>(self.world, entity)
     }
     fn shows(&self, entity: Entity) -> bool {
         !(self.hides && crate::stage::hidden(self.world, entity))
@@ -110,6 +119,16 @@ fn grows(world: &World) -> bool {
 }
 
 impl Scenery {
+    /// Share the terrain textures with ordinary meshes that request a bank.
+    pub fn bank(
+        &mut self,
+        look: &TerrainLook,
+        library: &Library,
+        known: Option<&agentengine_render::Material>,
+    ) -> agentengine_render::Material {
+        self.grains.mesh(look, library, known)
+    }
+
     /// Take over what has changed, see [`Stage::sync`](crate::stage::Stage::sync). `others` are nodes that decals on
     /// scenery leave out, with the boxes around them.
     pub fn sync(
@@ -122,7 +141,7 @@ impl Scenery {
         exact: bool,
     ) {
         if !has_scenery(now.world) {
-            self.clear(scene);
+            self.clear(scene, now.has_land);
             return;
         }
         if now.world.first::<Terrain>().is_some() || grows(now.world) || !self.is_bare() {
@@ -181,6 +200,12 @@ impl Scenery {
                 None => Land::new(ground, look, maps, &mut self.grains, now),
             };
             land.sync(now, &ground.field, scene, items);
+            let reflected = now.reflects(ground.entity);
+            let mask = now.lamp_mask(ground.entity);
+            for &id in &land.nodes {
+                scene.set_reflected(id, reflected);
+                scene.set_lamp_mask(id, mask);
+            }
             self.lands.push(land);
         }
         for land in old {
@@ -208,6 +233,10 @@ impl Scenery {
                 None => Wood::new(entity, scatter, &grown, now, faults),
             };
             wood.sync(now, scene, items, faults);
+            if let Some(id) = *wood.node() {
+                scene.set_reflected(id, now.reflects(entity));
+                scene.set_lamp_mask(id, now.lamp_mask(entity));
+            }
             self.woods.push(wood);
         }
         for mut wood in old {
@@ -222,13 +251,12 @@ impl Scenery {
                 continue;
             }
             let Some(grown) = now.library.land().cover(now.world, entity, grounds, now.library) else { continue };
-            let ground =
-                grown.ground.as_ref().and_then(|own| grounds.0.iter().find(|one| Arc::ptr_eq(&one.field, own)));
+            let ground = grown.terrain.and_then(|entity| grounds.of(entity));
             let colors = ground.map(|ground| {
                 let named = now.world.get::<TerrainLook>(ground.entity).is_some_and(|look| look.ground.like.is_some());
                 let [ground, ..] = now.look(ground.entity).layers();
                 let picture = ground.texture.as_ref().filter(|_| named);
-                let mean = picture.map_or(Color::WHITE, |file| crate::materials::mean(file, now.library));
+                let mean = picture.map_or(Color::WHITE, |file| now.library.mean(file));
                 [ground.color, ground.second].map(|own| own * mean)
             });
             let mut meadow = match old.iter().position(|meadow| meadow.fits(entity, grass, &grown, colors)) {
@@ -242,21 +270,42 @@ impl Scenery {
             };
             let place = ground.map_or(grown.place, |ground| now.place(ground.entity));
             meadow.sync(place, scene);
+            let reflected = now.reflects(entity);
+            let mask = now.lamp_mask(entity);
+            meadow.nodes(&mut |node| {
+                scene.set_reflected(node, reflected);
+                scene.set_lamp_mask(node, mask);
+            });
             // Its ground tells more about where it is than the grass does.
             meadow.owner = items.len();
             items.push(Item::new(entity, place, meadow.bounds(), true));
             self.meadows.push(meadow);
         }
-        for mut meadow in old {
+        for meadow in old {
             meadow.nodes(&mut |node| _ = scene.remove(node));
         }
         self.movers = if self.meadows.is_empty() { Vec::new() } else { grass::movers(now) };
     }
 
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn nodes_of(&self, entity: Entity, visit: &mut dyn FnMut(NodeId)) {
+        for land in self.lands.iter().filter(|land| land.entity == entity) {
+            land.nodes.iter().copied().for_each(&mut *visit);
+        }
+        for wood in self.woods.iter().filter(|wood| wood.entity == entity) {
+            if let Some(node) = wood.drawn() {
+                visit(node);
+            }
+        }
+        for meadow in self.meadows.iter().filter(|meadow| meadow.entity == entity) {
+            meadow.nodes(visit);
+        }
+    }
+
     fn every_node(&mut self, mut visit: impl FnMut(NodeId)) {
         self.lands.iter().flat_map(|land| &land.nodes).for_each(|node| visit(*node));
         self.woods.iter_mut().filter_map(|wood| *wood.node()).for_each(&mut visit);
-        self.meadows.iter_mut().for_each(|meadow| meadow.nodes(&mut visit));
+        self.meadows.iter().for_each(|meadow| meadow.nodes(&mut visit));
         self.decals.nodes(&mut visit);
     }
     /// Whether the nodes lie in the scene as they would if all of them were new.
@@ -273,10 +322,12 @@ impl Scenery {
         self.meadows.iter_mut().for_each(Meadow::forget_nodes);
         self.decals.forget_nodes();
     }
-    fn clear(&mut self, scene: &mut Scene) {
+    fn clear(&mut self, scene: &mut Scene, has_land: bool) {
         self.every_node(|node| _ = scene.remove(node));
         scene.again.clear();
-        *self = Self::default();
+        // A model can still use the bank's packed textures in a scene without a height field.
+        let grains = if has_land { std::mem::take(&mut self.grains) } else { Grains::default() };
+        *self = Self { grains, ..Self::default() };
     }
 
     /// Before each picture: how fine everything has to be for this eye.

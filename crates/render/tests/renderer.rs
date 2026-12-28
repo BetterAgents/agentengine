@@ -121,6 +121,49 @@ fn two_scenes_share_a_view_texture() -> Result<()> {
 }
 
 #[test]
+fn a_mirror_clips_solids_keeps_the_sky_empty_and_never_draws_glass() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let green = Material::new(library::Unshaded { albedo: Color::rgb(0., 1., 0.) });
+    let pane = Material::new(library::Glass { albedo: Color::rgb(1., 0., 0.), unshaded: true, ..Default::default() });
+    let solid = scene.add(triangle(&green)?);
+    let glass = scene.add(triangle(&pane)?);
+    scene[glass].transform.origin.z = 0.2;
+    let mut main = View::default();
+    main.camera.origin[1] = 0.25;
+    main.environment.sky = Some(Material::new(library::GradientSky::default()));
+    let glass = Texture::target(64, 64)?;
+    let reflected = main.mirror([128, 128], 0., 20., 1., &glass)?.unwrap();
+    assert!(reflected.mirror([64, 64], -1., 20., 1., &glass)?.is_none());
+    r.load(&gpu, &scene, &reflected)?;
+    r.load(&gpu, &scene, &main)?;
+    r.finish_loading();
+    let made = r.pipeline_count();
+    for (height, reflected_node) in [(0., true), (-1.1, true), (0., false), (0., true)] {
+        scene[solid].transform.origin.y = height;
+        scene.set_reflected(solid, reflected_node);
+        let shown = height == 0. && reflected_node;
+        let (done, stats) = r.draw(&gpu, &mut graph, &scene, &reflected)?;
+        done.wait(&gpu)?;
+        assert_eq!(stats.visible, if shown { 1 } else { 0 });
+        assert_eq!(r.recorded_samples()?, 1);
+        let image = r.read_back(&gpu)?;
+        let pixel = |y: usize| &image[4 * (64 * y + 32)..][..4];
+        assert_eq!(pixel(20), if shown { [0, 255, 0, 255] } else { [0; 4] });
+        assert_eq!(pixel(32), [0; 4]);
+        assert_eq!(pixel(44), [0; 4]);
+        let (front, back) = r.record_reflected(&gpu, &mut graph, &scene, &main, &reflected, None)?;
+        graph.submit(&gpu)?.wait(&gpu)?;
+        assert_eq!(front.visible, 2);
+        assert_eq!((back.visible, back.shadow), (if shown { 1 } else { 0 }, 0));
+        assert_eq!(r.pipeline_count(), made);
+    }
+    Ok(())
+}
+
+#[test]
 fn one_thousand_frames_release_geometry() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
@@ -603,6 +646,32 @@ fn a_transparent_scene_loaded_after_the_registry_follows_the_sample_count() -> R
 }
 
 #[test]
+fn an_anticipated_shader_is_ready_in_each_loaded_view() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut scene = Scene::new();
+    let plain = View::default();
+    let mut air = View::default();
+    air.environment.air = Some(Air::default());
+    let id = scene.add(triangle(&Material::new(Standard::default()))?);
+    r.anticipate(&gpu, "standard_unshaded")?;
+    for view in [&plain, &air] {
+        r.load(&gpu, &scene, view)?;
+    }
+    r.finish_loading();
+    let before = gpu.pipelines_made();
+    r.anticipate(&gpu, "standard_unshaded")?;
+    assert!(r.anticipate(&gpu, "standard_glass").is_err());
+    scene[id].material_override = Some(Material::new(Unshaded::default()));
+    let mut graph = Graph::new(&gpu, 0)?;
+    for view in [&plain, &air] {
+        r.draw(&gpu, &mut graph, &scene, view)?.0.wait(&gpu)?;
+    }
+    assert_eq!(gpu.pipelines_made(), before);
+    Ok(())
+}
+
+#[test]
 fn a_preload_in_play_compiles_nothing() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut r = renderer(&gpu)?;
@@ -899,6 +968,13 @@ fn shadow_culling_and_directional_masks_change_the_image() -> Result<()> {
     assert!(center(&scene, &view)? > 100);
     view.environment.fill.as_mut().unwrap().layers = 2;
     assert!(center(&scene, &view)? < 20);
+    view.environment.sun = Some(Directional { energy: 0., ..Default::default() });
+    assert!(center(&scene, &view)? < 20);
+    view.environment.fill.as_mut().unwrap().layers = 1;
+    assert!(center(&scene, &view)? > 100);
+    view.environment.fill = None;
+    view.environment.sun = Some(Directional { color: Color::rgb(1., 0., 0.), ..Default::default() });
+    assert!(center(&scene, &view)? > 100);
     Ok(())
 }
 
@@ -961,6 +1037,115 @@ fn active_multimesh_transforms_set_bounds_after_edits() -> Result<()> {
         assert_eq!(stats.visible, visible);
         assert_eq!(r.rebuilds(), 1);
         assert_eq!(r.read_back(&gpu)?[(32 * 64 + 32) * 4] > 0, visible == 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn filtering_can_change_on_the_same_mesh_without_new_pipelines() -> Result<()> {
+    use agentengine_core::Vec2;
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut renderer = renderer(&gpu)?;
+    let mut view = View::default();
+    assert_eq!(view.environment.anisotropy, 4);
+    // Different colours at the mip levels reveal which footprint is used.
+    let mut bytes = vec![];
+    for i in 0..8 {
+        let n = 128usize >> i;
+        bytes.extend([i * 35, 255 - i * 35, 16, 255].repeat(n * n));
+    }
+    let pixels = Pixels { size: [128, 128, 1], kind: TextureKind::D2, format: Format::Rgba8, bytes };
+    let mesh =
+        triangle(&Material::new(Standard { albedo_texture: Texture::mipmapped(pixels, 8)?, ..Default::default() }))?;
+    let mut surface = mesh.surfaces()[0].clone();
+    surface.uv = vec![Vec2::new(0., 0.), Vec2::new(0.25, 5.), Vec2::new(0.5, 0.)];
+    let mut scene = Scene::new();
+    scene.add(Mesh::single(surface)?);
+    renderer.load(&gpu, &scene, &view)?;
+    renderer.finish_loading();
+    let count = renderer.pipeline_count();
+    let mut draw = |level| -> Result<_> {
+        view.environment.anisotropy = level;
+        renderer.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        renderer.read_back(&gpu)
+    };
+    let before = draw(4)?;
+    assert!(draw(0).is_err());
+    assert!(draw(17).is_err());
+    let linear = draw(1)?;
+    let more = draw(8)?;
+    assert!(linear != more);
+    assert!(before == draw(4)?);
+    assert_eq!(count, renderer.pipeline_count());
+    Ok(())
+}
+
+#[test]
+fn solid_copies_keep_their_instance_indices_and_shadow_after_culling() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut renderer = renderer(&gpu)?;
+    let mut view = View::default();
+    view.environment.sun = Some(Directional::default());
+    view.environment.shadows = Some(Shadows { distance: 12., split: 0.5, ..Default::default() });
+    let mut scene = Scene::new();
+    let mesh = triangle(&Material::new(Standard { vertex_color: true, ..Default::default() }))?;
+    let mut surface = mesh.surfaces()[0].clone();
+    surface.indices = [0, 1, 2].repeat(256);
+    let mut copies = vec![Instance::default(); 18];
+    for (i, copy) in copies.iter_mut().enumerate() {
+        copy.transform.origin.x = (i as f32 - 8.) * 40.;
+        copy.color = if i == 8 { Color::rgb(1., 0., 0.) } else { Color::rgb(0., 1., 0.) };
+    }
+    // The active subset, transformed through its parent, has only one in the camera.
+    let mut multi = MultiMesh::new(Mesh::single(surface)?, copies);
+    multi.visible = Some(17);
+    let id = scene.add(multi);
+    scene[id].shadow = Shadow::DoubleSided;
+    renderer.load(&gpu, &scene, &view)?;
+    renderer.finish_loading();
+    for x in [0., 40., 0.] {
+        scene[id].transform.origin.x = x;
+        let mut draw = |enabled| -> Result<_> {
+            view.environment.cull_instances = enabled;
+            let (frame, stats) = renderer.draw(&gpu, &mut graph, &scene, &view)?;
+            frame.wait(&gpu)?;
+            Ok((renderer.read_back(&gpu)?, stats))
+        };
+        let (before, whole) = draw(false)?;
+        let (after, few) = draw(true)?;
+        assert!(before == after);
+        assert_eq!((whole.visible, few.visible), (17 * 256, 256));
+        assert_eq!(few.sun_triangles, [256, 256]);
+        assert_eq!(few.sun_draws, [1, 1]);
+        assert!(whole.shadow > few.shadow);
+    }
+    Ok(())
+}
+
+#[test]
+fn sun_detail_does_not_change_the_camera_mesh() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut renderer = renderer(&gpu)?;
+    let mut view = View::default();
+    view.environment.sun = Some(Directional::default());
+    view.environment.shadows = Some(Shadows { distance: 30., split: 1., ..Default::default() });
+    let mut scene = Scene::new();
+    let mesh = triangle(&Material::new(Standard::default()))?;
+    let mut surface = mesh.surfaces()[0].clone();
+    surface.indices = [0, 1, 2].repeat(4);
+    surface.lods = vec![Lod { pixels: 10., indices: vec![0, 1, 2] }];
+    scene.add(Mesh::single(surface)?);
+    renderer.load(&gpu, &scene, &view)?;
+    renderer.finish_loading();
+    for (error, shadow) in [(0., 4), (0.5, 1), (0., 4)] {
+        view.environment.shadows.as_mut().unwrap().error = error;
+        let (frame, stats) = renderer.draw(&gpu, &mut graph, &scene, &view)?;
+        frame.wait(&gpu)?;
+        assert_eq!((stats.visible, stats.shadow), (4, shadow));
+        assert_eq!(stats.sun_triangles, [shadow, 0]);
     }
     Ok(())
 }
@@ -1432,6 +1617,43 @@ fn two_views_of_the_window_in_one_submission() -> Result<()> {
             graph.submit(&gpu)?.wait(&gpu)?;
         }
         assert_eq!((made, r.view_allocations()), (3, 3));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_capture_counts_assemblies_in_the_camera_sun_and_spotlight() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut renderer = renderer(&gpu)?;
+    let mut view = View::default();
+    view.environment.sun = Some(Directional::default());
+    view.environment.shadows = Some(Shadows { distance: 30., split: 1., ..Default::default() });
+    let mut scene = Scene::new();
+    let mesh = triangle(&Material::new(Standard::default()))?;
+    let lamp = scene.add(Light {
+        spot: Some(Spot { shadow: true, angle: 42., attenuation: 1. }),
+        range: 15.,
+        ..Default::default()
+    });
+    scene.add(mesh.clone());
+    let part = Part { mesh, instance: Instance::default() };
+    let group = scene.add(Assembly::new(vec![part; 3])?);
+    renderer.load(&gpu, &scene, &view)?;
+    renderer.finish_loading();
+    for (lit, copies) in [(true, true), (false, true), (false, false), (true, true)] {
+        scene[group].visible = copies;
+        scene[lamp].visible = lit;
+        let (frame, direct) = renderer.draw(&gpu, &mut graph, &scene, &view)?;
+        frame.wait(&gpu)?;
+        assert_eq!(direct.visible, 1);
+        let (all, mirror) = renderer.counts_with_assemblies(&gpu, direct, None)?;
+        let count = if copies { 4 } else { 1 };
+        assert!(mirror.is_none());
+        assert_eq!(all.visible, count);
+        assert_eq!(all.sun_triangles, [count, 0]);
+        assert_eq!(all.shadow, count * if lit { 2 } else { 1 });
+        assert_eq!(renderer.assembly_triangles(&gpu)?, [count - 1, count - 1, 0]);
     }
     Ok(())
 }

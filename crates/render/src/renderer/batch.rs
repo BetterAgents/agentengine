@@ -5,12 +5,17 @@ use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
-/// Local bounds of the active copies before applying the node transform.
-fn multimesh_bounds(mesh: &Mesh, items: &[Instance]) -> [f64; 6] {
+pub(super) fn mesh_bounds(mesh: &Mesh) -> [f64; 6] {
     let b = mesh.bounds();
     let mut base = [0.; 6];
     base[..3].copy_from_slice(&b.position.to_array().map(f64::from));
     base[3..].copy_from_slice(&b.size.to_array().map(f64::from));
+    base
+}
+
+/// Local bounds of the active copies before applying the node transform.
+fn multimesh_bounds(mesh: &Mesh, items: &[Instance]) -> [f64; 6] {
+    let mut base = mesh_bounds(mesh);
     if items.is_empty() {
         return base;
     }
@@ -57,6 +62,7 @@ pub struct Object {
     pub materials: Vec<Option<usize>>,
     pub aabb: [f64; 6],
     pub layers: u32,
+    pub lamp_mask: u32,
     pub cast_shadow: Shadow,
     pub plain_normals: bool,
     pub sorting_offset: f64,
@@ -77,8 +83,8 @@ pub struct Lamp {
     pub casts: Option<LampShadow>,
 }
 impl Lamp {
-    fn new(id: NodeId, node: &crate::Node, pose: Pose, light: &Light) -> Self {
-        Self { id, pose, layers: node.layers, light: *light, casts: node.casts }
+    fn new(scene: &Scene, id: NodeId, node: &crate::Node, pose: Pose, light: &Light) -> Self {
+        Self { id, pose, layers: scene.lamp_mask(id), light: *light, casts: node.casts }
     }
     /// The shadow it asks for in either way.
     pub fn shadow(&self) -> Option<LampShadow> {
@@ -123,6 +129,9 @@ impl Batch {
             })
         };
         scene.visit(view.layers, |id, node, pose| {
+            if view.environment.mirror.is_some() && !scene.reflected(id) {
+                return;
+            }
             if stream.sealed && asleep(node) {
                 return;
             }
@@ -151,7 +160,9 @@ impl Batch {
                     }
                 }
                 Content::Light(l) => {
-                    result.lamps.push(Lamp::new(id, node, pose, l));
+                    if view.environment.mirror.is_none() {
+                        result.lamps.push(Lamp::new(scene, id, node, pose, l));
+                    }
                     return;
                 }
                 _ => return,
@@ -201,6 +212,7 @@ impl Batch {
                         pose,
                         aabb,
                         layers: node.layers,
+                        lamp_mask: scene.lamp_mask(id),
                         cast_shadow: node.shadow,
                         plain_normals: node.plain_normals(),
                         sorting_offset: node.sorting_offset,
@@ -254,7 +266,7 @@ impl Batch {
         let mut lamps = 0;
         let mut valid = true;
         scene.visit(layers, |id, node, pose| {
-            if !valid {
+            if !valid || self.environment.mirror.is_some() && !scene.reflected(id) {
                 return;
             }
             // One that was listed when it fell asleep stays until the next list.
@@ -264,9 +276,10 @@ impl Batch {
             let pose = pose.relative(self.origin);
             match &node.content {
                 Content::Group => return,
+                Content::Light(_) if self.environment.mirror.is_some() => return,
                 Content::Light(l) => {
                     if let Some(entry) = self.lamps.get_mut(lamps) {
-                        let next = Lamp::new(id, node, pose, l);
+                        let next = Lamp::new(scene, id, node, pose, l);
                         // One more or one less can move all shadows to the atlas or back.
                         if entry.shadow().is_some() != next.shadow().is_some()
                             || entry.casts.is_some() != next.casts.is_some()
@@ -344,6 +357,7 @@ impl Batch {
                 if !same
                     || src.bounds_override != node.bounds
                     || src.layers != node.layers
+                    || src.lamp_mask != scene.lamp_mask(id)
                     || src.priority != node.priority
                     || src.cast_shadow != node.shadow
                     || src.plain_normals != node.plain_normals()

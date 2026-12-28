@@ -27,6 +27,8 @@ pub struct Args {
     pub window: bool,
     /// End after this many ticks.
     pub ticks: Option<u64>,
+    /// Record the timing of pictures submitted to a window to a new CSV file.
+    pub frame_log: Option<PathBuf>,
     /// Where `.x` goes: the socket, saves and recordings.
     pub root: Option<PathBuf>,
     pub speed: f64,
@@ -57,6 +59,7 @@ impl Default for Args {
             again: None,
             window: false,
             ticks: None,
+            frame_log: None,
             root: None,
             speed: 1.,
             mute: false,
@@ -69,7 +72,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 18] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -81,6 +84,7 @@ const NAMES: [&str; 17] = [
     "--replay",
     "--again",
     "--ticks",
+    "--frame-log",
     "--root",
     "--speed",
     "--mute",
@@ -104,6 +108,8 @@ pub const HELP: &str = "\
 --again FILE      with --replay: play the same commands in the game as it is now, whatever comes out, write that as
                   a new recording into this file, and print as JSON what is different
 --ticks N         end after N ticks. With --headless as fast as possible, and prints the result as JSON
+--frame-log FILE  record ticks, sizes and gaps between submissions to the window in a new CSV file
+                  use --window for a replay. These are application times, before the monitor shows each picture
 --speed X         how fast the game runs (default 1)
 --root FOLDER     where `.x` goes, with the socket, saves and recordings. The files of the game are then in the
                   present folder, and without this both are in that of its Cargo.toml
@@ -147,6 +153,7 @@ impl Args {
                         return Err(Fault::new("`--speed` needs a number above 0").fix("use --hold to stand still"));
                     }
                 }
+                "--frame-log" => out.frame_log = Some(value("a new CSV file")?.into()),
                 "--state" => out.state = Some(value("a file")?.into()),
                 "--player" => out.player = Some(value("a file")?.into()),
                 "--scene" => out.scene = Some(value("the name of a scene")?),
@@ -170,6 +177,16 @@ impl Args {
         }
         if out.headless && out.window {
             return Err(Fault::new("a game has a window or not").fix("leave out --headless or --window"));
+        }
+        if out.frame_log.is_some()
+            && (out.headless
+                || out.export.is_some()
+                || out.playtest.is_some()
+                || out.again.is_some()
+                || (out.replay.is_some() && !out.window && !out.hold))
+        {
+            return Err(Fault::new("`--frame-log` needs a game in a window")
+                .fix("use --window --frame-log walk.csv with the game or its replay, or leave out --frame-log"));
         }
         Ok(out)
     }
@@ -209,6 +226,23 @@ fn files_of(program: &Path) -> PathBuf {
 fn an_application_for_the_mac_has_its_files_in_its_resources() {
     assert_eq!(files_of(Path::new("/a/Hop.app/Contents/MacOS")), Path::new("/a/Hop.app/Contents/Resources"));
     assert_eq!(files_of(Path::new("/a/dist")), Path::new("/a/dist"));
+}
+
+#[test]
+fn a_frame_log_needs_a_window() {
+    let parse = |args: &str| Args::parse(args.split_whitespace().map(str::to_owned));
+    assert!(parse("--frame-log").is_err());
+    for mode in
+        ["--headless", "--no-gpu", "--playtest {}", "--replay a", "--export dist", "--replay a --again b --window"]
+    {
+        assert!(parse(&format!("{mode} --frame-log out.csv")).unwrap_err().fix.contains("--window"));
+    }
+    for mode in ["", "--window --replay a", "--ticks 30"] {
+        assert_eq!(
+            parse(&format!("{mode} --frame-log=out.csv")).unwrap().frame_log.as_deref(),
+            Some(Path::new("out.csv"))
+        );
+    }
 }
 
 #[test]

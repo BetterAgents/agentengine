@@ -10,6 +10,16 @@ use agentengine_render::{
 use agentengine_world::{Entity, World};
 use std::f64::consts::TAU;
 
+mod below;
+mod flow;
+mod mirror;
+mod optics;
+#[cfg(test)]
+mod pool;
+pub use flow::{WaterCurrent, WaterFlow, WaterWake};
+use optics::Optical;
+pub use optics::{WaterMirror, WaterOptics, WaterView};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect)]
 pub enum WaterKind {
     /// A pond: hardly any waves.
@@ -172,6 +182,7 @@ pub fn point(world: &World, at: Vec3, time: f64) -> Option<WaterPoint> {
         let normal = Vec3::new(-x as f32, 1., -z as f32).normalized();
         let [east, south] = water.towards();
         let flow = Vec3::new(east as f32, 0., south as f32) * f64::from(water.flow[0]);
+        let flow = world.get::<WaterFlow>(entity).map_or(flow, |local| local.sample(place, at, flow));
         let found = WaterPoint { entity, height, normal, flow };
         if best.as_ref().is_none_or(|best| away(&found) < away(best)) {
             best = Some(found);
@@ -232,8 +243,8 @@ fn grids() -> Surface {
     surface
 }
 
-/// Small waves in all directions that repeat without a seam, with all levels: their slope along both sides and their
-/// height, about between -1 and 1. Eight bits would show as steps where the eye is close.
+/// Small waves in all directions that repeat without a seam. The first three channels give the two slopes and
+/// the height, the last gives the divergence of the slopes per texel. Eight bits would show steps near the eye.
 fn ripples() -> Texture {
     const SIDE: usize = 256;
     let sine: Vec<f32> = (0..SIDE).map(|i| (i as f64 / SIDE as f64 * TAU).sin() as f32).collect();
@@ -253,7 +264,7 @@ fn ripples() -> Texture {
     }
     let point = |i: usize| {
         let (x, y) = ((i % SIDE) as i32, (i / SIDE) as i32);
-        let mut sum = [0f32; 3];
+        let mut sum = [0f32; 4];
         for (across, down, start, height) in &waves {
             let phase = (across * x + down * y + start) as usize & (SIDE - 1);
             let up = 0.5 + 0.5 * sine[phase];
@@ -261,17 +272,20 @@ fn ripples() -> Texture {
             sum[0] += rise * *across as f32;
             sum[1] += rise * *down as f32;
             sum[2] += height * (up * up - 0.375);
+            // The derivative of (0.5 + sin(t) / 2) * cos(t) in each direction.
+            let square = (across * across + down * down) as f32;
+            sum[3] += height * square * (0.5 - sine[phase] * (sine[phase] + 0.5));
         }
         sum
     };
-    let mut level: Vec<[f32; 3]> = (0..SIDE * SIDE).map(point).collect();
+    let mut level: Vec<[f32; 4]> = (0..SIDE * SIDE).map(point).collect();
     let most = |i: usize| level.iter().map(|p| p[i].abs()).fold(1e-6, f32::max);
     let steep = most(0).max(most(1));
-    let scale = [steep, steep, most(2)];
+    let scale = [steep, steep, most(2), steep * SIDE as f32 / std::f32::consts::TAU];
     level.iter_mut().for_each(|p| *p = std::array::from_fn(|i| p[i] / scale[i]));
     let (mut bytes, mut side, mut levels) = (Vec::new(), SIDE, 1);
     loop {
-        bytes.extend(level.iter().flat_map(|p| [p[0], p[1], p[2], 1.]).flat_map(|v| half(v).to_le_bytes()));
+        bytes.extend(level.iter().flatten().flat_map(|&v| half(v).to_le_bytes()));
         if side == 1 {
             break;
         }
@@ -301,9 +315,14 @@ fn half(v: f32) -> u16 {
 struct Sheet {
     entity: Entity,
     water: Water,
+    optics: Option<WaterOptics>,
+    flow: Option<WaterFlow>,
     half: Vec2,
     node: NodeId,
+    below: Option<below::Below>,
     material: Material,
+    capture: Option<Texture>,
+    active: bool,
     /// Its corners, for somebody who asks what is there.
     corners: Surface,
     owner: usize,
@@ -317,6 +336,14 @@ pub struct Waters {
 }
 
 impl Waters {
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn nodes_of(&self, entity: Entity) -> impl Iterator<Item = NodeId> {
+        self.sheets
+            .iter()
+            .filter(move |sheet| sheet.entity == entity)
+            .flat_map(|sheet| std::iter::once(sheet.node).chain(sheet.below.as_ref().map(|b| b.node)))
+    }
+
     /// The scene was made again.
     pub fn forget(&mut self) {
         self.sheets.clear();
@@ -325,6 +352,9 @@ impl Waters {
     fn clear(&mut self, scene: &mut Scene) {
         for one in self.sheets.drain(..) {
             scene.remove(one.node);
+            if let Some(below) = one.below {
+                scene.remove(below.node);
+            }
         }
     }
 
@@ -337,22 +367,48 @@ impl Waters {
         scene: &mut Scene,
         items: &mut Vec<Item>,
     ) {
-        let all: Vec<_> = world.all::<Water>().filter(|(entity, _)| !(hides && hidden(world, *entity))).collect();
-        if !self.sheets.iter().map(|one| one.entity).eq(all.iter().map(|(entity, _)| *entity)) {
+        let all: Vec<_> = world
+            .all::<Water>()
+            .filter(|(entity, _)| !(hides && hidden(world, *entity)))
+            .map(|(entity, water)| (entity, water, world.get::<WaterOptics>(entity).copied()))
+            .collect();
+        // Each choice has a different material or a different number of nodes.
+        let kind = |optics: Option<WaterOptics>| optics.map(|settings| settings.depth > 0.);
+        if !self
+            .sheets
+            .iter()
+            .map(|one| (one.entity, kind(one.optics)))
+            .eq(all.iter().map(|(entity, _, optics)| (*entity, kind(*optics))))
+        {
             self.clear(scene);
         }
         let fresh = self.sheets.is_empty();
-        for (i, (entity, water)) in all.into_iter().enumerate() {
+        for (i, (entity, water, optics)) in all.into_iter().enumerate() {
+            let flow = optics.and_then(|_| world.get::<WaterFlow>(entity));
             let place = places.global(world, entity, weight);
             if !place.is_finite() {
                 self.clear(scene);
                 return;
             }
             let (place, half) = sheet(water, place);
+            let optical = |surface, optics| Optical {
+                surface,
+                optics,
+                place,
+                flow: flow.cloned().unwrap_or_default(),
+                ..Optical::default()
+            };
             if fresh {
                 let (mesh, ripples) =
                     self.made.get_or_insert_with(|| (Mesh::single(grids()).expect("a grid is a mesh"), ripples()));
-                let material = Material::new(look(water, half, ripples.clone()));
+                let surface = look(water, half, ripples.clone());
+                let below = optics
+                    .filter(|settings| settings.depth > 0.)
+                    .map(|settings| below::Below::add(scene, place, &surface, settings));
+                let material = match optics {
+                    Some(settings) => Material::new(optical(surface, settings)),
+                    None => Material::new(surface),
+                };
                 let node = scene.add(Node {
                     // After the darkening of corners, before all else that blends.
                     priority: -900,
@@ -362,18 +418,54 @@ impl Waters {
                     ..Node::from(mesh.clone()).material(material.clone())
                 });
                 let corners = corners(half);
-                self.sheets.push(Sheet { entity, water: *water, half, node, material, corners, owner: 0 });
+                self.sheets.push(Sheet {
+                    entity,
+                    water: *water,
+                    optics,
+                    flow: flow.cloned(),
+                    half,
+                    node,
+                    below,
+                    material,
+                    capture: None,
+                    active: false,
+                    corners,
+                    owner: 0,
+                });
             }
             let one = &mut self.sheets[i];
-            if one.water != *water || one.half != half {
-                (one.water, one.half, one.corners) = (*water, half, corners(half));
+            let moved = scene[one.node].transform != place;
+            if one.water != *water
+                || one.half != half
+                || one.optics != optics
+                || one.flow.as_ref() != flow
+                || (moved && flow.is_some_and(|f| f.attached))
+            {
+                if one.half != half {
+                    one.corners = corners(half);
+                }
+                (one.water, one.half, one.optics, one.flow) = (*water, half, optics, flow.cloned());
                 let ripples = self.made.as_ref().map_or(Texture::White, |(_, ripples)| ripples.clone());
                 // It has the type that it was made with.
-                let _ = one.material.set(look(water, half, ripples));
+                let surface = look(water, half, ripples);
+                if let (Some(below), Some(settings)) = (&one.below, optics) {
+                    below.update(scene, &surface, settings);
+                }
+                let _ = match optics {
+                    Some(settings) => one.material.set(Optical {
+                        capture: one.capture.clone(),
+                        active: one.active,
+                        ..optical(surface, settings)
+                    }),
+                    None => one.material.set(surface),
+                };
                 scene[one.node].bounds = Some(bounds(water, half));
             }
-            if scene[one.node].transform != place {
+            if moved {
                 scene[one.node].transform = place;
+                if let Some(below) = &one.below {
+                    scene[below.node].transform = place;
+                }
             }
             one.owner = items.len();
             items.push(Item::new(entity, place, bounds(water, half), true));
@@ -463,6 +555,89 @@ mod tests {
         assert_eq!(at(&world, 100., 4., 0.), Some(high));
         // The corner of a pond is dry.
         assert_eq!(at(&world, 101.8, 5., 1.8), None);
+    }
+
+    #[test]
+    fn a_bend_changes_the_current_but_neither_the_waves_nor_another_sheet() {
+        let water = Water { flow: [2., 0.], ..Water::default() };
+        let (mut world, sheet) = world(water, Transform::at(Vec3::new(100., 0., -60.)));
+        let at = Vec3::new(99., 0., -57.);
+        let before = point(&world, at, 1.).unwrap();
+        let bend = WaterCurrent { at: Vec2::new(at.x, at.z), radius: 2., flow: [1., 90.], turbulence: 0. };
+        world.with(sheet, WaterFlow { currents: vec![bend], ..WaterFlow::default() });
+        let here = point(&world, at, 1.).unwrap();
+        assert_eq!((before.height, before.normal), (here.height, here.normal));
+        assert!(here.flow.distance_to(Vec3::RIGHT) < 1e-6);
+        let half = point(&world, at + Vec3::RIGHT, 1.).unwrap();
+        assert!(half.flow.distance_to(Vec3::new(0.5, 0., -1.)) < 1e-6);
+        assert_eq!(point(&world, at + Vec3::RIGHT * 2., 1.).unwrap().flow, before.flow);
+        let next = world.spawn("upper");
+        world.with(next, water).with(next, Transform::at(at + Vec3::UP * 3.));
+        assert_eq!(point(&world, at + Vec3::UP * 3., 1.).unwrap().flow, before.flow);
+    }
+
+    #[test]
+    fn current_centres_and_headings_can_follow_a_prefab_but_not_move_its_wakes() {
+        let middle = Vec3::new(12., 0., -8.);
+        let (mut world, sheet) =
+            world(Water { flow: [0.2, 0.], ..Water::default() }, Transform::at(middle).turned(Vec3::UP, 90.));
+        let bend = WaterCurrent { at: Vec2::new(2., 0.), radius: 1., flow: [1., 180.], turbulence: 0.6 };
+        let mut settings = WaterFlow { attached: true, currents: vec![bend], ..WaterFlow::default() };
+        settings.splash(middle, 0.1, 0.4);
+        world.with(sheet, settings);
+        let flow = |w: &World, p| point(w, p, 0.2).unwrap().flow;
+        let at = middle - Vec3::BACK * 2.;
+        assert!(flow(&world, at).distance_to(Vec3::RIGHT) < 1e-6);
+        world.with(sheet, Transform::at(middle));
+        assert!(flow(&world, at).distance_to(-Vec3::BACK * 0.2) < 1e-6);
+        assert!(flow(&world, middle + Vec3::RIGHT * 2.).distance_to(Vec3::BACK) < 1e-6);
+        assert_eq!(world.get::<WaterFlow>(sheet).unwrap().wakes[0].at, Vec2::new(middle.x, middle.z));
+    }
+
+    #[test]
+    fn settings_are_checked_and_only_four_impacts_are_kept_for_replay() {
+        use agentengine_reflect::{json, load, parse, save};
+
+        let wrong = parse::<WaterOptics>(&json!({"half_distance": [0.5, 0, 2]})).unwrap_err();
+        assert!(wrong.cause.contains("half_distance") && !wrong.fix.is_empty());
+        let tint = parse::<WaterOptics>(&json!({"scatter":"#142f29", "view":"confidence"})).unwrap();
+        assert_eq!(tint.view, WaterView::Confidence);
+        assert_eq!(tint.half_distance, None);
+        let currents = vec![json!({"at":[1,2], "flow":[0.4, 90]}); 9];
+        assert!(parse::<WaterFlow>(&json!({"currents":currents})).unwrap_err().cause.contains("currents"));
+        assert!(parse::<WaterFlow>(&json!({"currents":[{"flow":["nan", 0]}]})).is_err());
+        assert!(parse::<WaterFlow>(&json!({"wakes":[{"time":"inf"}]})).is_err());
+        let mut flow = WaterFlow::default();
+        for i in 0..6 {
+            flow.splash(Vec3::ZERO, f64::from(i), 3.);
+        }
+        flow.splash(Vec3::ZERO, f64::NAN, 0.5);
+        flow.splash(Vec3::ZERO, 7., f32::NAN);
+        assert_eq!(flow.wakes.len(), 4);
+        assert_eq!((flow.wakes[0].time, flow.wakes[3].strength), (2., 1.));
+        assert_eq!(load::<WaterFlow>(&save(&flow)).unwrap().0, flow);
+    }
+
+    #[test]
+    fn the_water_example_loads_as_a_scene() {
+        let text = include_str!("../Water.md")
+            .split("```toml\n")
+            .skip(1)
+            .map(|block| block.split("```").next().unwrap())
+            .collect::<String>();
+        let mut types = agentengine_world::Types::new();
+        crate::types(&mut types);
+        let scenes = agentengine_scene::Scenes::from_texts([("scenes/pool.toml", text)]);
+        let mut world = World::with_types(types);
+        scenes.load(&mut world, "pool").unwrap();
+        let basin = world.find("basin").unwrap();
+        let mirror = world.get::<WaterOptics>(basin).unwrap().planar.unwrap();
+        assert_eq!((mirror.size, mirror.distance), (384, 60.));
+        let sheet = world.find("pool").unwrap();
+        assert_eq!(world.get::<WaterOptics>(sheet).unwrap().view, WaterView::Surface);
+        assert_eq!(world.get::<WaterFlow>(sheet).unwrap().currents.len(), 2);
+        let still = point(&world, Vec3::new(0.8, 0., 1.), 0.).unwrap();
+        assert_eq!(still.flow, Vec3::ZERO);
     }
 
     /// The same bits on every computer, or a recording would go another way.

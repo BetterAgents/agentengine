@@ -1,0 +1,50 @@
+# The foot of the building is Y = 0, with piers down to Y = -2. Door on -Z.
+spawned = true
+collider.shape.box.size = [3.9, 5.45, 3.82]
+collider.offset = [0, 0.72, 0]
+surface = "wood"
+
+[parts.step]
+at = [-0.69, -0.116, -2.31]
+collider.shape.box.size = [1.31, 0.24, 0.67]
+surface = "stone"
+
+[parts.shine]
+at = [0.38, 1.57, -2.46]
+light = { color = "#ffb463", energy = 1.12, range = 4.8 }
+
+[parts.clapboard]
+mesh.model.file = "models/headland/hut-clapboard.glb"
+material = { like = "headland/timber", color = "#e3d6b9" }
+
+[parts.red]
+mesh.model.file = "models/headland/hut-red.glb"
+material = { like = "headland/timber", color = "#cf6644" }
+
+[parts.trim]
+mesh.model.file = "models/headland/hut-trim.glb"
+material = { like = "natural-stone", tile = 0.66, normal_strength = 0.25, color = "#fff7db" }
+
+[parts.frame]
+mesh.model.file = "models/headland/hut-frame.glb"
+material = { color = "#261b0f" }
+
+[parts.window]
+mesh.model.file = "models/headland/hut-window.glb"
+material = { emission = "#ffb962", energy = 2.8, shadow = false }
+
+[parts.slate]
+mesh.model.file = "models/headland/hut-slate.glb"
+material = { like = "natural-bronze", color = "#426059", tile = 1.28, metallic = 0.33 }
+
+[parts.sill]
+mesh.model.file = "models/headland/hut-sill.glb"
+material = { like = "natural-stone", tile = 0.95, color = "#a1998c" }
+
+[parts.hardware]
+mesh.model.file = "models/headland/hut-hardware.glb"
+material = { like = "natural-bronze", metallic = 0.61, color = "#494d46" }
+
+[parts.coils]
+mesh.model.file = "models/headland/hut-coils.glb"
+material = { like = "natural-bark", tile = 0.43, color = "#caaf82" }

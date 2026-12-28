@@ -14,6 +14,8 @@ cargo run -- --export dist
 - The `title` of the settings is its name, and `identifier` in `Cargo.toml` says to the Mac who it is: write a name of your
   own before the first player gets it.
 - `NOTICES.txt` has the licences of others and belongs to the game, and so does `CREDITS.md` if there is one.
+- Keep any custom shaders in `shaders/`. The export takes its WGSL files, their local includes and licence notices.
+  Use relative includes inside this folder. Edit the originals and export again to update or remove overrides.
 - Light of `probes` goes with it: each scene is drawn once for that. Take a `shot` of what comes later, such as an open door.
 - Before others can open it without a warning its owner signs it: on a Mac with `codesign --options runtime` and
   `notarytool`, on Windows with `signtool`.

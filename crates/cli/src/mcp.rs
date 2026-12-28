@@ -346,6 +346,13 @@ fn checked(name: &str, args: &Value) -> Result<()> {
         clash("orbit", &["eye", "target", "size"])?;
     }
     if name == "kits" {
+        if (args["preview"] == true || given(&args["patch"]) || args["force"] == true)
+            && args["update"] != true
+            && args["add"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Err(Problem::usage("a kit preview, patch or replacement needs pieces")
+                .fix("name them in add or preview all updates with update and preview"));
+        }
         for (one, others) in [("add", &["words", "sheet"][..]), ("update", &["add", "force", "words", "sheet"])] {
             if given(&args[one]) {
                 clash(one, others)?;
@@ -367,6 +374,8 @@ fn checked(name: &str, args: &Value) -> Result<()> {
     }
     if args["motion"] == true {
         clash("motion", &["try", "record"])?;
+    } else if args["every_frame"] == true {
+        return Err(Problem::usage("`every_frame` needs `motion`").fix("set motion to true to measure each tick"));
     }
     if args["trace"] == true {
         clash("trace", &["motion", "film", "clip", "try", "record"])?;
@@ -381,6 +390,18 @@ fn checked(name: &str, args: &Value) -> Result<()> {
     }
     if given(&args["crop"]) {
         clash("crop", &["around"])?;
+    }
+    if name == "check" {
+        if given(&args["route"]) {
+            clash("route", &["look", "critic", "types", "model", "script"])?;
+            if args["compare_art"] == true && !given(&args["against"]) {
+                return Err(Problem::usage("`compare_art` needs `against`").fix("give an earlier route directory"));
+            }
+        } else if let Some(key) =
+            ["out", "against", "compare_art", "strict", "release"].iter().find(|key| given(&args[**key]))
+        {
+            return Err(Problem::usage(format!("`{key}` needs a `route`")).fix("give the name or file of a route"));
+        }
     }
     if name == "check" && args["look"] == true {
         clash("look", &["types", "model"])?;
@@ -430,6 +451,8 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
                 words.extend((args["flat"] == true).then(|| "--flat".into()));
                 words.extend((args["multiplayer"] == true).then(|| "--multiplayer".into()));
                 option(&mut words, "--start", text("start"));
+                option(&mut words, "--style", text("style"));
+                option(&mut words, "--quality", text("quality"));
             }
             words.extend(text("options").iter().flat_map(|options| options.split_whitespace()).map(Word::from));
             if action == "run" || action == "restart" {
@@ -447,6 +470,7 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
             let command = if args["film"] == true {
                 "film"
             } else if args["motion"] == true {
+                words.extend((args["every_frame"] == true).then(|| "--every-frame".into()));
                 "motion"
             } else if args["trace"] == true {
                 "trace"
@@ -526,9 +550,10 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
                 "shot".into()
             }
         }
-        "kits" if args["update"] == true => "add".into(),
-        "kits" if !list("add").is_empty() => {
+        "kits" if args["update"] == true || !list("add").is_empty() => {
             words.extend((args["force"] == true).then(|| "--force".into()));
+            words.extend((args["preview"] == true).then(|| "--preview".into()));
+            option(&mut words, "--patch", text("patch"));
             words.extend(list("add").iter().map(|name| name.as_str().into()));
             "add".into()
         }
@@ -540,6 +565,15 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
         "recipes" => {
             words.extend(text("words").iter().flat_map(|words| words.split_whitespace()).map(Word::from));
             "recipes".into()
+        }
+        "check" if text("route").is_some() => {
+            for key in ["route", "out", "against"] {
+                option(&mut words, &format!("--{key}"), text(key));
+            }
+            words.extend((args["compare_art"] == true).then(|| "--compare-art".into()));
+            words.extend((args["strict"] == true).then(|| "--check".into()));
+            words.extend((args["release"] == true).then(|| "--release".into()));
+            "critic".into()
         }
         "check" if args["critic"] == true || args["look"] == true => {
             words.extend((args["look"] == true).then(|| "--look".into()));
@@ -710,6 +744,8 @@ fn tools(commands: &str) -> Value {
             "flat": flag("new: a game in two dimensions"),
             "multiplayer": flag("new: start with a co-op game with predicted movement and an invitation menu"),
             "start": text("new: begin with a finished small game, a piece of the group `start` of `kits`"),
+            "style": text("new: a visual style with a playable starting scene, such as naturalistic. Leave start empty to choose by style"),
+            "quality": text("new: economy, balanced (default) or high on a start with quality profiles"),
             "options": text("More options as on the command line, such as `--release --bin NAME`, or `--no-gpu` for many games at once that take no pictures"),
             "folder": folder,
         })),
@@ -720,6 +756,7 @@ fn tools(commands: &str) -> Value {
             "last": text("Instead of a script: the same of what has happened already, such as 10s, also when a person has played it in the window"),
             "clip": flag("With `film` or `last`: also a video (mp4, without sound), as a path"),
             "motion": flag("Measure how it all moves meanwhile: trembling, sliding feet, jumps, late answers. No picture shows that"),
+            "every_frame": flag("With motion, draw once per tick and keep slow frames. Needs GPU timers. Reports consecutive work in ms"),
             "trace": flag("Tell what came of each key, click and command of the script (or of `last`) and where its way ends: for one that does nothing"),
             "record": text("Keep it as a recording in this file, such as tests/jump.replay"),
             "replace": flag("With `record`, when there is already such a file"),
@@ -756,6 +793,8 @@ fn tools(commands: &str) -> Value {
             "sheet": flag("The pictures of those that fit, in one picture"),
             "add": list("string", "Instead: copy these pieces into the game, with what they need"),
             "force": flag("With `add`: also replace files that the game has changed"),
+            "preview": flag("With add or update, list the exact writes without installing anything"),
+            "patch": text("With add or update, save a reversible Git patch in .x/kits instead of installing. Give a new short name"),
             "update": flag("Instead: bring the pieces of the game up to date with its engine"),
             "folder": folder,
         })),
@@ -768,6 +807,12 @@ fn tools(commands: &str) -> Value {
             "model": text("Instead: what a .glb file is like, also before it is in the game: size, front, origin, triangles, draws, pictures, mistakes with fixes"),
             "critic": flag("Instead: play the game in copies and judge it: placeholders, texts that cannot be read, silent actions, stiff figures, dead keys, menus, speed. With places, fixes and a picture"),
             "look": flag("Instead: measure light, colors and how the player stands out against assets/lookdev.toml, and tell what to change"),
+            "route": text("Instead, play a camera route by name (routes/NAME.toml) or path. Record images, timing and checks in a new directory"),
+            "out": text("New directory for this route run, otherwise under .x/critic"),
+            "against": text("For a route, compare with an earlier result directory"),
+            "compare_art": flag("With against, report changed state hashes without failing on them. Check gameplay separately"),
+            "strict": flag("For a route, fail the call on failed checks"),
+            "release": flag("For a route, run the release build to measure performance"),
             "script": text("What is played, as in `play`: fights, menus, the end. Without it `critic` plays by itself, and `look` as that file says"),
             "folder": folder,
         })),
@@ -836,8 +881,17 @@ mod tests {
         bad("play", json!({"script": "step", "last": "5s"}), ["`last`", "`script`"]);
         bad("play", json!({"script": "step", "clip": true}), ["`clip`", "`film`"]);
         bad("game", json!({"action": "restart", "seed": 5}), ["`seed` is only for `run`", "`restart`"]);
+        bad("game", json!({"action": "run", "style": "naturalistic"}), ["`style`", "`new`"]);
         bad("kits", json!({"add": ["knight"], "words": "sword"}), ["`add`", "`words`"]);
         bad("kits", json!({"update": true, "add": ["knight"]}), ["`update`", "`add`"]);
+        for key in ["look", "critic", "types", "model", "script"] {
+            let value = if matches!(key, "model" | "script") { json!("x") } else { json!(true) };
+            bad("check", json!({"route": "path", key: value}), ["`route`", key]);
+        }
+        bad("check", json!({"against": "earlier"}), ["`against`", "`route`"]);
+        bad("check", json!({"compare_art": true}), ["`compare_art`", "`route`"]);
+        bad("check", json!({"route":"walk", "compare_art": true}), ["`compare_art`", "`against`"]);
+        bad("check", json!({"route": "path", "strict": "no"}), ["`strict`", "boolean"]);
         bad("game", json!(["run"]), ["have to be an object", "[\"run\"]"]);
         for (name, args) in [
             (
@@ -900,6 +954,10 @@ mod tests {
         );
         assert_eq!(line("play", json!({"script": "step", "try": true})), "try|step\n");
         assert_eq!(line("play", json!({"script": "step", "motion": true})), "motion|step\n");
+        assert_eq!(
+            line("play", json!({"script": "step", "motion": true, "every_frame": true})),
+            "motion|--every-frame|step\n"
+        );
         assert_eq!(line("play", json!({"script": "press a", "trace": true})), "trace|press a\n");
         assert_eq!(line("play", json!({"last": "5s", "trace": true})), "trace|--last|5s");
         assert_eq!(line("play", json!({"script": "step", "film": true})), "film|step\n");
@@ -910,6 +968,15 @@ mod tests {
         assert_eq!(line("check", json!({"critic": true})), "critic");
         assert_eq!(line("check", json!({"look": true, "script": "step"})), "critic|--look|step\n");
         assert_eq!(line("check", json!({"look": true})), "critic|--look");
+        let args = json!({"route": "slow pan", "against": "path/a", "out": "path/b", "strict": true, "release": true});
+        checked("check", &args).unwrap();
+        assert_eq!(line("check", args), "critic|--route|slow pan|--out|path/b|--against|path/a|--check|--release");
+        let art = json!({"route":"walk", "against":"old", "compare_art":true, "strict":true});
+        checked("check", &art).unwrap();
+        assert_eq!(line("check", art), "critic|--route|walk|--against|old|--compare-art|--check");
+        let args = json!({"action":"new","name":"coast","style":"naturalistic","quality":"high"});
+        checked("game", &args).unwrap();
+        assert_eq!(line("game", args), "new|coast|--style|naturalistic|--quality|high");
         assert!(checked("check", &json!({"look": true, "model": "a.glb"})).is_err());
         assert!(checked("check", &json!({"script": "step"})).is_err());
         assert!(checked("check", &json!({"critic": true, "types": true})).is_err());
@@ -943,6 +1010,8 @@ mod tests {
         assert_eq!(line("kits", json!({"words": "sword fight", "sheet": true})), "kits|--sheet|sword|fight");
         assert_eq!(line("kits", json!({"add": ["a/b", "c"], "force": true})), "add|--force|a/b|c");
         assert_eq!(line("kits", json!({"update": true})), "add");
+        assert_eq!(line("kits", json!({"update": true, "preview":true})), "add|--preview");
+        assert_eq!(line("kits", json!({"add":["light/studio"],"patch":"dawn"})), "add|--patch|dawn|light/studio");
         assert_eq!(line("recipes", json!({"words": "door key"})), "recipes|door|key");
         assert_eq!(
             line("watch", json!({"scene": "crypt", "seed": 3, "set": ["choice/hero=mage", "gold=5"]})),

@@ -1,0 +1,9 @@
+# Curling leaves on a forest floor.
+# Roughness 0.65 to 0.75 over the middle 98% of the map. roughness = 0.3 halves it.
+texture = "textures/natural/litter/color.webp"
+normal = "textures/natural/litter/normal.jpg"
+orm = "textures/natural/litter/orm.webp"
+height = "textures/natural/litter/height.webp"
+tile = 1.26  # metres
+normal_strength = 0.48
+mapping = "world"

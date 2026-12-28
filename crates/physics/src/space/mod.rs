@@ -38,4 +38,5 @@ pub use parts::{Axis, Body, Character, Collider, Joint, JointKind, Piece, Shape}
 pub use physics::Physics;
 pub use posts::Post;
 pub use scenery::{Scenery, Surface};
+pub use shape::ModelShapes;
 pub use stride::{Stride, Walking};

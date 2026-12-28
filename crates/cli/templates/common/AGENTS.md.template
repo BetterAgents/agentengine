@@ -4,9 +4,8 @@
 
 ## One round
 
-One command builds the game, plays it to a point and answers. There is no window, and time stands still between
-steps: `step 60` is one second. `.mcp.json`, `.cursor/mcp.json` and `.codex/config.toml` give the same as tools (MCP), for
-which your program may ask permission once.
+Commands play without a window. Only steps advance time. `step 60` is one game second.
+MCP tools use `.mcp.json`, `.cursor/mcp.json` or `.codex/config.toml`.
 
     agentengine run "step 60; state world/player; shot"          # from the beginning. `shot` prints the path of a picture: look
     agentengine do "reload; step 30; shot"                       # 0.1 s after a change of a file in `assets`: goes on
@@ -30,11 +29,13 @@ which your program may ask permission once.
 | | |
 | --- | --- |
 | Is there a finished one? | `agentengine kits sword fight`, then `add NAME`: figures, menus, light, sounds. It is yours then |
+| Try a piece first | `add NAME --preview` lists edits. `--patch trial` saves a reversible Git patch |
 | How is it done? | `agentengine recipes door key`: lines with their places, also by words of Unity or Godot |
 | What can I write here? | `agentengine describe character`, `describe Step sound`; `describe scenes`, `keys`, `assets` |
 | What does this game have? | `agentengine describe`: its commands, state and components. `agentengine state` |
 | Why does my key do nothing? | `agentengine trace "press space; step 30"`, or `trace --last 5s` |
 | Why does it look wrong? | `agentengine passes`: light, normals, what is wrong |
+| Compare views | `critic --route NAME --release` uses routes/NAME.toml. Repeat with `--against DIR` |
 | How does it move? | `agentengine film "press space; step 40"`: one strip. `film "bot 10s"`: a real fight |
 | How does a level play? | `agentengine watch --scene NAME`: a bot plays it and tells how. `--games 8`: how often it is won |
 | What has just happened? | `agentengine film --last 10s`, also of a person. `--clip` makes a video, `back 5s` goes back |
@@ -47,10 +48,8 @@ which your program may ask permission once.
   kept elsewhere, saves, recordings and `restart` need no code. Every value has a path: `world/player/player/speed`.
 - **Command**: whatever somebody can do. `controls` turns keys into commands, a button in `ui` sends one, an agent says
   `send jump`. `step` never asks for a key.
-- **Step**: `fn step` takes the state one tick further, 60 times a second, in the order in which you write it. Only here
-  something changes. A speed is multiplied by `step.seconds`, waiting is a number of ticks. No clock, no way through
-  a `HashMap`, no chance but a `Random` in the state, `math::real::sin` in place of `f64::sin`: then the same commands
-  give the same game.
+- **Step**: Only `fn step` changes state. It runs 60 times per second. Multiply speed by `step.seconds`, count delays in ticks.
+  For identical replays avoid clocks and `HashMap` iteration. Keep `Random` in state and use `math::real::sin` instead of `f64::sin`.
 - **Scene**: `assets/scenes/NAME.toml` says what stands where, `[entities.NAME]` with components, also yours.
   `assets/prefabs/NAME.toml` is a thing that is used more than once.
 - **Picture**: made from the state alone, also between two ticks. `ui` says each time what is on the screen, `draw` puts more
@@ -58,7 +57,7 @@ which your program may ask permission once.
 
 {{lines}}
 
-More calls, and `agentengine describe Step sound` tells every word about one of them:
+Use `agentengine describe Step sound` for the full call.
 
 - `Step`: `sound("coin", ()).volume = 0.5`, `effect`, `spawn`, `shake`, `freeze(&mut world, 4)`, `music("theme.ogg")`,
   `log(json!({"won": 3}))`, `refuse("dash", "cooldown")`, `save("auto")`, `keep("best", 3)` for the player and

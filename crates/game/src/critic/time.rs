@@ -136,7 +136,7 @@ impl<G: Game> Host<G> {
                 }
             }
         }
-        let drawn = self.painter()?.drawn();
+        let drawn = self.painter()?.counted()?;
         let world = self.session.world();
         let lamps = || world.into_iter().flat_map(|world| world.all::<Light>());
         Ok(Drawn {

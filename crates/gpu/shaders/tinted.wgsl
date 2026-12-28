@@ -1,4 +1,4 @@
-//! pass=transparent blend=none cull=back depth=write reads=scene
+//! pass=transparent blend=none cull=back depth=write reads=scene zero=waterline,water_area
 // Colored glass, ice or crystal, with every picture that `include/rich.wgsl` knows. It bends what is behind it, and
 // blurs it where it is rough.
 #include "include/rich.wgsl"

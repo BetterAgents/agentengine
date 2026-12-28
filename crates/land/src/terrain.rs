@@ -165,4 +165,6 @@ pub enum Stamp {
         #[reflect(default = 3.0, min = 0)]
         soft: f32,
     },
+    /// A path or channel with one full width per point. Use `Road::line` for the same bends in code.
+    Road(crate::Road),
 }

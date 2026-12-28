@@ -53,6 +53,9 @@ pub trait Pages {
     fn pressed(&mut self, action: &str) -> bool;
     /// A row for each of these: `ui.preferences(&Preference::ALL)`. `true` if the player has changed something.
     fn preferences(&mut self, rows: &[Preference]) -> bool;
+    /// A menu for the maximum height of the main 3D picture. Game follows the game settings
+    /// and Native always draws at full resolution. The interface keeps its resolution.
+    fn render_height(&mut self, label: &str) -> Response;
     /// One of the rows with a text of your own.
     fn preference(&mut self, label: &str, what: Preference) -> Response;
     /// What the player has chosen, for widgets of your own. [`set_player`](Self::set_player) takes it back.
@@ -83,7 +86,7 @@ pub trait Pages {
     fn grip(&self) -> Grip;
 }
 
-/// A row of [`ui.preferences`](Pages::preferences), one for each field of [`Preferences`].
+/// A row of [`ui.preferences`](Pages::preferences), for common settings in [`Preferences`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
 pub enum Preference {
     Volume,
@@ -179,6 +182,26 @@ impl Pages for Ui {
             changed |= self.preference(row.label(), *row).changed();
         }
         changed
+    }
+    fn render_height(&mut self, label: &str) -> Response {
+        let mut all = self.player();
+        const HEIGHTS: [Option<u32>; 6] = [None, Some(0), Some(1440), Some(1080), Some(900), Some(720)];
+        let mut at = HEIGHTS.iter().position(|h| *h == all.render_height).unwrap_or(HEIGHTS.len());
+        let mut labels = ["Game", "Native", "1440p", "1080p", "900p", "720p", ""];
+        let custom;
+        let options = if at == HEIGHTS.len() {
+            custom = format!("{}p", all.render_height.unwrap_or_default());
+            labels[at] = &custom;
+            &labels[..]
+        } else {
+            &labels[..HEIGHTS.len()]
+        };
+        let response = self.dropdown(label, &mut at, options);
+        if response.changed() && at < HEIGHTS.len() {
+            all.render_height = HEIGHTS[at];
+            self.set_player(all);
+        }
+        response
     }
     fn preference(&mut self, label: &str, what: Preference) -> Response {
         let mut all = self.player();

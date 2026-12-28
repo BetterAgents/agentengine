@@ -35,6 +35,8 @@ pub(crate) struct Track {
     pub until: Option<i64>,
     /// Its entity is gone, or runs something else now.
     pub gone: bool,
+    /// Stayed at one pose with the original settings, even before the kept history.
+    fixed: bool,
     tick: f64,
     paces: Vec<Pace>,
     stays: Vec<Stay>,
@@ -51,7 +53,16 @@ impl Track {
         let pace = Pace { tick: begin, time: 0., clock: 0., speed, on: emitter.on };
         let until = emitter.until.map(|t| t as i64);
         let stays = vec![Stay { from: now, to: now, pose, distance: 0. }];
-        Self { entity, emitter, flat, begin, until, gone: false, tick, paces: vec![pace], stays }
+        Self { entity, emitter, flat, begin, until, gone: false, fixed: true, tick, paces: vec![pace], stays }
+    }
+    /// Whether the particles of this track could have been born from a fresh track at the same place.
+    pub fn unchanged(&self, fresh: &Track) -> bool {
+        self.fixed
+            && !self.gone
+            && self.flat == fresh.flat
+            && self.begin == fresh.begin
+            && self.emitter == fresh.emitter
+            && self.stays[0].pose == fresh.stays[0].pose
     }
     /// Whether a component still means the same run of the same effect.
     pub fn continues(&self, emitter: &Emitter, flat: bool) -> bool {
@@ -70,12 +81,14 @@ impl Track {
         let emits = last.on && self.until.is_none_or(|t| t >= now);
         self.until = until;
         if self.emitter != *emitter {
+            self.fixed = false;
             self.emitter = emitter.clone();
         }
         let stay = self.stays.last_mut().expect("a track has a place");
         if stay.pose == pose {
             stay.to = now;
         } else {
+            self.fixed = false;
             let way: f64 = (0..3).map(|i| (pose.origin[i] - stay.pose.origin[i]).powi(2)).sum();
             let distance = stay.distance + if emits { way.sqrt() } else { 0. };
             let next = Stay { from: now, to: now, pose, distance };

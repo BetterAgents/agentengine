@@ -26,6 +26,64 @@ fn plot(curve: &[f64], unit: &str) -> Vec<String> {
     lines
 }
 
+struct Frames {
+    median: f64,
+    p95: f64,
+    p99: f64,
+    peak: f64,
+    cpu95: f64,
+    gpu95: f64,
+    peak_cpu: f64,
+    peak_gpu: f64,
+}
+
+/// Nearest ranks of unbroken work. In particular the p95 of the sum is not
+/// the sum of the two p95s. Do not fill in skipped or untimed pictures here.
+fn frames(beats: &[super::record::Beat]) -> Option<Frames> {
+    let size = beats.len();
+    if size == 0 || beats.first()?.gpu.is_none() {
+        return None;
+    }
+    let mut work = Vec::with_capacity(size);
+    let mut cpu = Vec::with_capacity(size);
+    let mut gpu = Vec::with_capacity(size);
+    for beat in beats {
+        let total = beat.step + beat.scene + beat.card?;
+        work.push(total);
+        cpu.push(total - beat.gpu?);
+        gpu.push(beat.gpu?);
+    }
+    let (slowest, _) = work.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+    let (peak_cpu, peak_gpu) = (cpu[slowest], gpu[slowest]);
+    for column in [&mut work, &mut cpu, &mut gpu] {
+        column.sort_unstable_by(f64::total_cmp);
+    }
+    let rank = |percent: usize| (size * percent).div_ceil(100) - 1;
+    Some(Frames {
+        median: work[rank(50)],
+        p95: work[rank(95)],
+        p99: work[rank(99)],
+        peak: work[size - 1],
+        cpu95: cpu[rank(95)],
+        gpu95: gpu[rank(95)],
+        peak_cpu,
+        peak_gpu,
+    })
+}
+
+#[test]
+fn percentiles_keep_the_worst_frame_together() {
+    use super::record::Beat;
+    let mut all: Vec<_> = (1..=100).map(|i| Beat { card: Some(i as f64), gpu: Some(1.), ..Beat::default() }).collect();
+    all[99].gpu = Some(94.);
+    all.reverse();
+    let f = frames(&all).unwrap();
+    assert_eq!([f.median, f.p95, f.p99, f.peak], [50., 95., 99., 100.]);
+    assert_eq!([f.cpu95, f.gpu95, f.peak_cpu, f.peak_gpu], [93., 1., 6., 94.]);
+    all[13].gpu = None;
+    assert!(frames(&all).is_none());
+}
+
 impl Motion {
     /// What is said about a part when nothing is wrong with it. Empty when it did not happen.
     fn fine(&self, about: About) -> Vec<String> {
@@ -104,9 +162,22 @@ impl Motion {
                     0 => " or at 120".to_owned(),
                     n => format!(", {n} of {} at 120", late.pictures * 2),
                 };
-                text += &format!("; the worst after tick {}: step {step:.1} ms, scene {scene:.1} ms", late.tick);
+                text += &format!(". Worst after tick {} with step {step:.1} ms, scene {scene:.1} ms", late.tick);
                 if late.drawn > 0 {
-                    text += &format!(", graphics card {card:.1} ms");
+                    text += &format!(", recording and drawing {card:.1} ms");
+                }
+                if late.drawn == 0 {
+                    text += ". CPU only, no pictures drawn";
+                } else if late.drawn < late.pictures {
+                    text += &format!(
+                        ". Estimated from {} draws over {} ticks. Check consecutive frames with `--every-frame`",
+                        late.drawn, late.pictures
+                    );
+                } else if let Some(f) = frames(&self.log.beats) {
+                    text += &format!(
+                        ". {} consecutive frames in ms, median {:.2}, p95 {:.2}, p99 {:.2}, peak {:.2} ({:.2} CPU + {:.2} GPU). CPU p95 {:.2}, GPU p95 {:.2}",
+                        late.drawn, f.median, f.p95, f.p99, f.peak, f.peak_cpu, f.peak_gpu, f.cpu95, f.gpu95
+                    );
                 }
                 vec![text]
             }
@@ -175,10 +246,18 @@ impl Motion {
         });
         let late = self.late.as_ref().map(|one| {
             let parts = |v: [f64; 3]| json!({"step": n(v[0]), "scene": n(v[1]), "graphics_card": n(v[2])});
+            let measured = frames(&self.log.beats).map(|f| {
+                json!({
+                    "p50": n(f.median), "p95": n(f.p95), "p99": n(f.p99), "max": n(f.peak),
+                    "cpu_p95": n(f.cpu95), "gpu_p95": n(f.gpu95),
+                    "cpu_at_max": n(f.peak_cpu), "gpu_at_max": n(f.peak_gpu),
+                })
+            });
             json!({
                 "pictures": one.pictures, "late_at_60": one.late60, "late_at_120": one.late120,
                 "usual_ms": parts(one.usual), "worst_ms": parts(one.worst), "worst_tick": one.tick, "most": one.part,
-                "drawn": one.drawn,
+                "drawn": one.drawn, "sampled": one.drawn > 0 && one.drawn < one.pictures, "cpu_only": one.drawn == 0,
+                "consecutive_ms": measured,
             })
         });
         json!({

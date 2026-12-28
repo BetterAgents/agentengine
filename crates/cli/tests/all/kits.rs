@@ -92,6 +92,68 @@ fn read(game: &Project, file: &str) -> String {
 }
 
 #[test]
+fn preview_install_and_revert_use_the_same_files() {
+    let (place, _) = engine();
+    let (game, _) = game(&place, &["engine", "--flat"]);
+    let root = &game.root;
+    let bytes = |name: &str| fs::read(root.join(name)).ok();
+    let files = [
+        "Cargo.lock",
+        "src/main.rs",
+        "src/kit.rs",
+        "src/kit/spring.rs",
+        "assets/textures/barrel.webp",
+        "assets/prefabs/barrel.toml",
+        "kits.toml",
+        "CREDITS.md",
+    ];
+    let snapshot = || files.map(bytes);
+    let prefab = "assets/prefabs/barrel.toml";
+    game.write(prefab, "body.mass = 8\n");
+    let old = snapshot();
+    let preview = game.good(&["add", "barrel", "--preview"]);
+    says(
+        &preview,
+        &["feel/spring", "No game files changed", "src/kit", "would leave local changes in assets/prefabs/barrel.toml"],
+    );
+    assert_eq!(old, snapshot());
+    let patch = ".x/kits/try-one.patch";
+    let trial = ["add", "barrel", "--force", "--patch", "try-one"];
+    let said = game.good(&trial);
+    says(&said, &["would replace local changes", "git apply -p2 .x/kits/try-one.patch", "--reverse"]);
+    let kept = bytes(patch).unwrap();
+    assert_eq!(old, snapshot());
+    says(&game.bad(1, &trial), &["exists"]);
+    assert_eq!(bytes(patch).unwrap(), kept);
+    let apply = |more: &[&str]| {
+        Command::new("git")
+            .current_dir(root)
+            .args(["apply", "-p2"])
+            .args(more)
+            .arg(patch)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(apply(&[]));
+    let installed = snapshot();
+    assert_eq!(bytes("assets/textures/barrel.webp").unwrap(), b"\0wood");
+    says(&read(&game, "src/kit.rs"), &["spring::types"]);
+    assert!(!apply(&[]));
+    game.write(prefab, "body.mass = 9\n");
+    assert!(!apply(&["--reverse"]));
+    assert_eq!(read(&game, prefab), "body.mass = 9\n");
+    assert!(bytes("src/kit/spring.rs").is_some());
+    game.write(prefab, "body = {}\n");
+    assert!(apply(&["--reverse"]));
+    assert_eq!(snapshot(), old);
+    game.good(&["add", "barrel", "--force"]);
+    assert_eq!(snapshot(), installed);
+    says(&game.good(&["add", "--preview"]), &["no files to write"]);
+}
+
+#[test]
 fn a_piece_belongs_to_the_game_that_added_it() {
     let (place, engine) = engine();
     let (game, _) = game(&place, &["engine", "--flat"]);
@@ -377,6 +439,17 @@ fn a_piece_compiles_however_a_game_has_the_engine() {
         game.root.push(name);
         game.builds = builds;
         game.lock();
+        if name == "by-address" {
+            // Preview uses the revision chosen by the game. A copied engine lock has none.
+            let copied = fs::read(game.root.join("Cargo.lock")).unwrap();
+            says(&game.bad(5, &["add", "transition", "--preview"]), &["agentengine check"]);
+            assert_eq!(fs::read(game.root.join("Cargo.lock")).unwrap(), copied);
+            game.good(&["check", "--timeout", "600"]);
+        }
+        let lock = fs::read(game.root.join("Cargo.lock")).unwrap();
+        says(&game.good(&["add", "transition", "--preview"]), &["No game files changed", "src/kit/transition.rs"]);
+        assert_eq!(fs::read(game.root.join("Cargo.lock")).unwrap(), lock);
+        assert!(!game.root.join("src/kit/transition.rs").exists());
         says(&game.good(&["add", "transition"]), &["the game has feel/transition", "copied: src/kit/transition.rs"]);
         let commit = if name == "by-folder" { "engine = \"0.1.0" } else { &rev[..12] };
         says(&read(&game, "kits.toml"), &[commit, "\"src/kit/transition.rs\" = "]);

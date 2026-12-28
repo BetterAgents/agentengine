@@ -1,0 +1,7 @@
+# Finer contact shadows and mist. Eightfold filtering on surfaces at a grazing angle.
+extends = "landscape/evening"
+spawned = true
+sky.shadow_quality = "high"
+sky.anisotropy = 8
+sky.occlusion_quality = "high"
+sky.air.quality = "high"

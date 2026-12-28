@@ -462,7 +462,11 @@ impl Physics {
         }
 
         let shaped = old.as_ref().is_some_and(|old| old.shape == shape && old.scale == scale);
-        let made = match build_if(handle.is_none() || !shaped, || build(&collider.shape, scale, &self.state.models)) {
+        let make = || match &self.work.shapes {
+            Some(shapes) => shapes.make(&collider.shape, scale, &self.state.models),
+            None => build(&collider.shape, scale, &self.state.models),
+        };
+        let made = match build_if(handle.is_none() || !shaped, make) {
             Ok(made) => made,
             Err((cause, fix)) => {
                 refuse(self, link, cause, fix, later);

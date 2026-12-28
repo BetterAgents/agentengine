@@ -1,0 +1,39 @@
+about = "Leaf fall from a pair of boughs. A few bright seeds turn in the shaft of light."
+warm_up = 6
+
+[emitters.leaves]
+rate = 2.24
+shape.box.size = [4.2, 1.25, 8.46]
+direction = [0.76, -0.47, 0.21]
+spread = 75
+speed = [0.16, 0.44]
+lifetime = [4.8, 6.3]
+angle = [-156, 174]
+spin = [-197, 201]
+gravity = 1.17
+drag = 1.13
+wind = [0.47, 0, 0.19]
+turbulence = { strength = 0.53, size = 1.16, change = 1.67 }
+size = [0.043, 0.108]
+color = ["#8a3c0f","#df9928"]
+alpha = { value = 0.99, over_life = [[0, 0], [0.08, 1], [0.85, 1], [1, 0]] }
+texture = "leaf"
+lit = true
+soft = 0.07
+
+[emitters.seeds]
+rate = 18
+offset = [0.93, -3.18, -0.6]
+shape.box.size = [6.7, 4.3, 10.75]
+speed = [0.01, 0.11]
+lifetime = [4.1, 8.3]
+drag = 0.74
+wind = [0.36, -0.018, 0.15]
+turbulence = { strength = 0.22, size = 1.7, change = 0.82 }
+size = [0.009, 0.026]
+texture = "soft"
+blend = "add"
+brightness = 1.12
+alpha = { value = 0.48, over_life = [0, 0.9, 0.41, 1, 0] }
+color = ["#ffc36d", "#fff5cc"]
+soft = 0.09

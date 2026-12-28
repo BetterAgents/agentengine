@@ -1,0 +1,45 @@
+about = "One sound and one local response when a foot lands. Gravel scatters, mud takes a print, shallow water sprays and ripples. Optional rain, drying, mist and gusts."
+tags = ["footstep", "contact", "walk", "footprint", "mud", "gravel", "water", "ripple", "splash", "gust", "weather", "naturalistic"]
+world = "space"
+needs = ["move/legs", "sound/steps"]
+use = """
+// In src/state.rs, in step, after step.physics(..), once per tick:
+let _ = crate::kit::footfalls::step(&mut self.world, step, &self.physics);
+// Keep the returned contacts for the tick, who, surface, place (at), ground, wetness and speed.
+
+# In assets/scenes/main.toml, on the player beside character. Replace the old sounds line, keeping any other events.
+[entities.player]
+sounds = { footstep = "", land = "" }
+footfalls = { priority = 1 }
+
+# On the entity with the solid ground. Try "mud", "dirt", "stone" or "wood" too.
+[entities.ground]
+surface = "gravel"
+
+# A shallow pool over that ground. Without the last two lines a pair of particle rings takes the place of a wake.
+[entities.pool]
+at = [0, 0.09, 0]
+water = { size = [3, 4], foam = 0.02 }
+water_optics = {}
+water_flow = {}
+
+# Optional. Place on dry land. Set shower.rain to 0 to let the ground dry.
+[entities.drizzle]
+at = [-3, 0, 2]
+prefab = "footfalls/shower"
+shower = { rain = 0.7 }
+[entities.leaves]
+at = [3, 0, 2]
+prefab = "footfalls/rustle"
+rustle = {}
+
+# With no figure, the distance walked sets the pace. Set footfalls.cadence = "distance" for a figure without events.
+# Clear any sounds.events.footstep and sounds.events.land overrides on the figure too.
+# With move/legs leave Step and Land out of legs::show for these walkers. Keep only one source of contacts.
+# footfalls.motion = false keeps still prints. footfalls.volume = 0 silences steps. footfalls.tracks = false hides prints.
+# Local mist at the foot of a fall, or in low shade, goes on its own entity with emitter.effect = "footfalls/mist".
+# agentengine recipes footfalls has a complete example, including how to tell a step of your own.
+"""
+
+[picture]
+script = "set world/camera/rig/solid false; set world/camera/rig/height 0.28; set world/camera/camera/fov 13; step 252"

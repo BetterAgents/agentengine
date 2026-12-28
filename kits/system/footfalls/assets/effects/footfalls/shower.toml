@@ -1,0 +1,31 @@
+about = "A small shower through a gap in the canopy, in a circle of two metres."
+duration = 1
+
+[emitters.drops]
+rate = 145
+shape.disc.radius = 2
+offset = [0, 4, 0]
+direction = [0, -1, 0]
+speed = [8, 10]
+lifetime = 0.58
+size = [0.008, 0.015]
+color = "#c9d9e2"
+alpha = 0.29
+collide = { planes = [{}], die = true }
+draw.stretched.by_speed = 0.028
+texture = "soft"
+fade = { near = [0.45, 1.3] }
+
+[emitters.hits]
+after = { emitter = "drops", on = "Hit", chance = 0.4 }
+offset = [0, 0.012, 0]
+direction = [0, 1, 0]
+spread = 38
+speed = [0.5, 1.1]
+gravity = 9.8
+lifetime = [0.1, 0.2]
+size = [0.012, 0.024]
+color = "#eaf7ff"
+alpha = { value = 0.46, over_life = [1, 0.64, 0] }
+texture = "disc"
+soft = 0

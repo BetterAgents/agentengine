@@ -1,0 +1,40 @@
+# Run material/natural-review from kits and use art/review.txt to see the light change.
+[entities.sky]
+sky = { mood = "day", sun = [32, 223], sun_energy = 1.35, ambient = 0.82, tone = "neutral", glow = 0, occlusion = 1, shadow_distance = 10 }
+
+[entities.eye]
+at = [0, 1.45, 3.6]
+transform.rotation = [-17, 0, 0]
+camera.fov = 36
+
+[entities.lamp]
+at = [0.21, 1.4, 0.96]
+light = { color = "#ffbd80", energy = 0, range = 4, shadow = true }
+
+[entities.table]
+at = [0, -0.23, 0]
+mesh.box.size = [18, 0.2, 18]
+material = { color = "#686b70", roughness = 0.98 }
+
+[entities.path]
+at = [0, -0.07, 0]
+mesh.box.size = [4.4, 0.14, 2.4]
+material = "natural-test"
+solid = {}
+
+[entities.ball]
+at = [-1.34, 0.54, -0.24]
+mesh.ball.radius = 0.54
+material = "natural-test"
+
+[entities.rock]
+at = [-0.06, -0.06, -0.25]
+transform.rotation = [0, 17, 0]
+transform.scale = [1.28, 1.28, 1.28]
+mesh.model.file = "models/natural-rock.glb"
+material = "natural-test"
+
+[entities.ramp]
+at = [1.35, 0.48, -0.14]
+mesh.wedge.size = [1.3, 0.96, 1.4]
+material = "natural-test"

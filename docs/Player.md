@@ -79,6 +79,11 @@ assert_eq!((play.game().level, play.preferences().music), (2, 0.5));
   `ui.preference("Lautstärke", Preference::Volume)` has a text of your own, and `ui.player()` with `ui.set_player(..)` is
   for other widgets. The engine heeds all of them. `Game::preferences` of a game is multiplied with them, for a scene
   that is quieter. A game that shakes something itself reads `frame.preferences`.
+- `ui.render_height("3D resolution")` lets a player limit the height of the main 3D picture.
+  Text, menus and flat sprites stay at the window size. Game follows `Game::preferences`, then
+  `sky.render_height`. Native draws at the window size. To measure it without a window, use
+  `player preferences/render_height 900`, then a full shot and `call drawn`. Zero selects Native
+  and `null` selects Game. See [the cost of a frame](recipes/slow-frame.md).
 - `ui.keys()` draws all actions and axes with a key, a second key and the gamepad. A click waits for the next key, Escape
   cancels, Delete, the right button or X on a gamepad empties. What does two things is told, unless the game itself has
   it so. An arrow brings back one action, `Reset all keys` everything. The file has only what the player has changed, so

@@ -1,0 +1,113 @@
+# Spring. Downstream is +Z along the two drops. The final pool is at Y = 0.
+spawned = true
+mesh.model.file = "models/rill/bed.glb"
+material = { like = "natural-gravel", color = "#554e47", tile = 0.86, wet = 0.17, roughness = 0.69 }
+collider.shape.model.name = "models/rill/contact-bed.glb"
+surface = "gravel"
+
+[parts.banks]
+mesh.model.file = "models/rill/walls.glb"
+terrain_look.bank = {level = 0, damp = 0.28, shore = 0.094, vertex_paint = true}
+terrain_look.ground = {like = "natural-stone", color = "#626157", roughness = 0.74, wet = 0.103, normal_strength = 1.62, size = 1.32}
+terrain_look.path = {like = "natural-moss", color = "#55612b", wet = 0.041, normal_strength = 0.46, size = 0.54}
+terrain_look.shore = {like = "natural-stone", color = "#545658", wet = 0.53, normal_strength = 1.14, size = 0.85}
+terrain_look.cliff = {like = "natural-stone", color = "#69615d", roughness = 0.75, wet = 0.077, normal_strength = 1.39, size = 1.97}
+terrain_look.steep = [51,78]
+terrain_look.peaks_from = 50
+collider.shape.model.name = "models/rill/contact-walls.glb"
+surface = "stone"
+
+[parts.shelf]
+mesh.model.file = "models/rill/shelf.glb"
+material = { like = "natural-stone", color = "#4a4949", wet = 0.215, roughness = 0.86, tile = 0.79, over = { like = "natural-moss", color = "#716f58", by = "low", amount = 0.14, soft = 0.36 } }
+collider.shape.model.name = "models/rill/contact-shelf.glb"
+surface = "stone"
+
+[parts.stones]
+mesh.model.file = "models/rill/shingle.glb"
+material = { like = "natural-stone", tile = 0.57, color = "#6a6458", roughness = 0.77, wet = 0.19 }
+
+# The surfaces abut without overlapping, so every position has one current.
+[parts.spring]
+at = [0, 2.61, -2.89]
+water = { size = [4.4,3.02], kind = "stream", waves = 0.018, clear = 0.72, color = "#2a5e50", shallow = "#668059", mirror = true, foam = 0.026 }
+water_optics = { half_distance = [0.45,0.91,0.73], scatter = "#172f29", caustics = 0.51, depth = 0.6 }
+water_flow = { attached = true, currents = [{at = [0,0.92], radius = 3.2, flow = [1.46,168], turbulence = 0.26}] }
+
+[parts.middle]
+at = [0, 1.16, -0.25]
+water = { size = [4.4,2.26], kind = "stream", waves = 0.022, clear = 0.72, color = "#2a5e50", shallow = "#668059", mirror = true, foam = 0.039 }
+water_optics = { half_distance = [0.45,0.91,0.73], scatter = "#172f29", caustics = 0.51, depth = 0.7 }
+water_flow.attached = true
+water_flow.currents = [
+  { at = [-0.19,0.89], radius = 2.2, flow = [1.34,191], turbulence = 0.29 },
+  { at = [0.37,-0.37], radius = 0.89, flow = [0.77,213], turbulence = 0.75 },
+  { at = [-0.47,-0.47], radius = 0.59, flow = [0.36,153], turbulence = 0.69 },
+]
+
+[parts.pool]
+at = [0, 0, 3.175]
+water = { size = [4.4,4.59], kind = "stream", waves = 0.014, clear = 0.72, color = "#2a5e50", shallow = "#668059", mirror = true, foam = 0.025 }
+water_optics = { half_distance = [0.68,0.92,0.84], scatter = "#162c27", caustics = 0.41, depth = 1.0 }
+water_flow.attached = true
+water_flow.currents = [
+  { at = [0.2,0.35], radius = 2.2, flow = [0.26,142], turbulence = 0.065 },
+  { at = [-0.31,-1.61], radius = 0.94, flow = [0.63,148], turbulence = 0.71 },
+  { at = [0.4,-1.69], radius = 0.56, flow = [0.53,135], turbulence = 0.64 },
+]
+
+# The V coordinate of the models is the time since leaving the ledge.
+[parts.upper]
+mesh.model.file = "models/rill/upper.glb"
+material = "rill-sheet"
+sway = { amount = 0.019, paint = true }
+
+[parts.lower]
+mesh.model.file = "models/rill/lower.glb"
+material = "rill-sheet"
+sway = { amount = 0.019, paint = true }
+
+[parts.upper-threads]
+mesh.model.file = "models/rill/upper-threads.glb"
+material = "rill-strands"
+sway = { amount = 0.025, paint = true }
+
+[parts.lower-threads]
+mesh.model.file = "models/rill/lower-threads.glb"
+material = "rill-strands"
+sway = { amount = 0.025, paint = true }
+
+[parts.upper-air]
+at = [0.37, 2.60, -1.38]
+emitter.effect = "rill-froth"
+
+[parts.lower-air]
+at = [-0.31, 1.155, 0.88]
+emitter.effect = "rill-froth"
+
+[parts.first]
+at = [0.37, 1.198, -0.62]
+emitter.effect = "rill-spray"
+air = { size = [2.6,1.81,1.7], density = 0.12, color = "#d0ebe6" }
+sound = { file = "waterfall", range = 19, volume = 0.47 }
+
+[parts.second]
+at = [-0.31, 0.026, 1.58]
+emitter.effect = "rill-spray"
+air = { size = [2.45,1.36,1.35], density = 0.086, color = "#d6e9f2" }
+sound = { file = "water", range = 12, volume = 0.41 }
+
+[parts.fronds]
+mesh.model.file = "models/rill/brake.glb"
+material = { like = "natural-leaf", color = "#a7bf95", normal_strength = 0.98, through = 0.27, cut = 0.41 }
+sway = { amount = 0.022, speed = 0.94, toward = 104 }
+
+[parts.rushes]
+mesh.model.file = "models/rill/rush.glb"
+material = { color = "#a28a66", cut = 0.3, through = 0.058, roughness = 0.89 }
+sway = { amount = 0.016, speed = 1.3, toward = 105, paint = true }
+
+[parts.stalks]
+mesh.model.file = "models/rill/stalks.glb"
+material = { color = "#b3c580", roughness = 0.84 }
+sway = { amount = 0.022, speed = 0.94, toward = 104 }

@@ -78,6 +78,30 @@ template of a new game, and adds what it `needs`.
 - Its scenes, scripts and tests are in `game/assets`, `game/tests` and in its code, as in any game. Its state replaces
   the example of the template with all scenes. What is in `game` belongs to the new game, and `add` never updates it.
 
+### Selecting a start by style
+
+A starting point can offer a style and three costs for drawing it. For example, these lines in a
+`kit.toml` let an agent use `agentengine new coast --style naturalistic --quality high`.
+
+```toml
+[style]
+name = "naturalistic"
+primary = true
+route = "crossing"
+economy = "Short shadows and no mirror."
+balanced = "Reflections and leaf edges at four samples."
+high = "Finer contact shadows and 8x texture filtering."
+```
+
+- Supply `game/routes/crossing.toml` as in [Routes](../docs/Routes.md). Exercise play, the view back, an
+  interaction and a recovery. Keep the checks true for every profile.
+- In `game/assets/scenes/main.toml` use a line `prefab = "quality/balanced"` on the environment.
+  Add `economy.toml`, `balanced.toml` and `high.toml` to `game/assets/prefabs/quality`. Each can
+  `extend` the same sky with `extends`. Only the prefab name changes when creating the game.
+- Describe the differences in words that help an agent choose. When several starts offer one style,
+  mark just one with `primary = true` to offer it for `--style` alone. Without a unique choice the
+  agent needs to give `--start` as well. An explicit start always wins. Existing games keep their choice.
+
 ### The order of systems
 
 A piece with a `step` says in its first line which others it has to come before and after. The log of a game tells then

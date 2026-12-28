@@ -343,8 +343,33 @@ impl Particles {
     /// Jump to a tick, forwards or backwards. The particles become those that playing until there would have given, if
     /// the emitters had always been where they are now.
     pub fn seek(&mut self, world: &World, tick: u64) {
-        self.clear();
-        self.follow(world, tick);
+        self.seek_emitters(&Emitters::of(world), tick);
+    }
+    /// The same jump using a saved set of emitters. All tracks start afresh. For a forward jump, a
+    /// stationary source with unchanged settings can keep the work already done on the card. A collision
+    /// with the last picture depends on the old camera, even when the emitter never moved.
+    pub fn seek_emitters(&mut self, emitters: &Emitters, tick: u64) {
+        let previous = std::mem::take(&mut self.runs);
+        self.now = None;
+        self.follow_emitters(emitters, tick);
+        if previous.is_empty() {
+            return;
+        }
+        let mut fresh: BTreeMap<_, _> = self.runs.iter_mut().map(|r| (r.track.entity, r)).collect();
+        for old in previous {
+            if old.done.is_some_and(|done| done <= tick as i64)
+                && let Some(next) = fresh.get_mut(&old.track.entity)
+                && old.track.unchanged(&next.track)
+                && let Some(baked) = self.effects.get(&old.track.emitter.effect)
+                && !baked.effect.emitters.values().any(|s| s.collide.as_ref().is_some_and(|c| c.depth))
+            {
+                next.streams = old.streams;
+                next.done = old.done;
+                next.anchor = old.anchor;
+            } else {
+                old.streams.into_iter().for_each(|stream| self.store.give(stream));
+            }
+        }
     }
     /// Forget all particles.
     pub fn clear(&mut self) {
@@ -1103,4 +1128,52 @@ fn shadows(all: &[(Item, Source)], sight: &Sight) -> Vec<Cast> {
         }
     }
     casts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Emitter;
+    use agentengine_core::Vec3;
+    use agentengine_world::Transform;
+
+    #[test]
+    fn a_jump_reuses_only_the_work_of_stationary_sources_independent_of_the_last_picture() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let mut particles = Particles::new(&gpu, 60)?;
+        for (name, depth) in [("stable", false), ("screen", true)] {
+            let source = format!("[emitters.a]\nrate = 60\nlifetime = 3\ncollide = {{ depth = {depth} }}\n");
+            particles.read(name, "one.toml", &source).unwrap();
+        }
+        let mut world = World::new();
+        let [steady, moved, changed, seen, gone] = ["steady", "moved", "changed", "seen", "gone"].map(|name| {
+            let id = world.spawn(name);
+            world.insert(id, Transform::at(Vec3::ZERO));
+            world.insert(id, Emitter::new(if name == "seen" { "screen" } else { "stable" }, 0));
+            id
+        });
+        particles.follow(&world, 10);
+        world.insert(moved, Transform::at(Vec3::new(1., 0., 0.)));
+        world.get_mut::<Emitter>(changed).unwrap().on = false;
+        particles.follow(&world, 30);
+        // The components match their originals again, but the live particles remember the detour.
+        world.insert(moved, Transform::at(Vec3::ZERO));
+        world.get_mut::<Emitter>(changed).unwrap().on = true;
+        particles.follow(&world, 40);
+        particles.update(&gpu)?;
+        assert!(particles.runs.iter().all(|run| run.done == Some(40)));
+        world.despawn(gone);
+        particles.seek(&world, 41);
+        let ready =
+            |p: &Particles| p.runs.iter().filter(|r| r.done.is_some()).map(|r| r.track.entity).collect::<Vec<_>>();
+        assert_eq!(ready(&particles), [steady]);
+        assert!(particles.runs.iter().all(|r| r.track.entity != gone));
+        particles.update(&gpu)?;
+        particles.seek(&world, 43);
+        assert_eq!(ready(&particles).len(), 3);
+        assert!(!ready(&particles).contains(&seen));
+        particles.seek(&world, 39);
+        assert!(ready(&particles).is_empty());
+        Ok(())
+    }
 }

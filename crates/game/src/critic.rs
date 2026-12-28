@@ -14,6 +14,8 @@ mod hands;
 mod look;
 #[cfg(not(feature = "packaged"))]
 pub(crate) mod lookdev;
+#[cfg(not(feature = "packaged"))]
+mod route;
 mod sheet;
 mod solid;
 mod sources;
@@ -327,6 +329,10 @@ impl Critique {
 impl<G: Game> Host<G> {
     /// `critic`: write down what the player does, play by itself, or judge what was played.
     pub(crate) fn critic_verb(&mut self, args: &Value) -> Result<Value> {
+        #[cfg(not(feature = "packaged"))]
+        if !args["route"].is_null() {
+            return self.route_verb(args);
+        }
         #[cfg(not(feature = "packaged"))]
         if ["limits", "look", "from"].iter().any(|key| !args[key].is_null()) {
             return self.lookdev_verb(args);

@@ -4,6 +4,7 @@
 #include "soft.wgsl"
 #include "floating_origin.wgsl"
 #include "noise.wgsl"
+#include "waterline.wgsl"
 
 struct Material {
     // These are constants of the pipeline too, so that a surface pays only for what it uses.
@@ -35,10 +36,13 @@ struct Material {
     sway: vec4f,
     // Its paint says it instead.
     painted: u32,
-    // Of glass: how much it bends what is behind it.
+    // Glass bends what is behind it. On a cut surface the same slot holds light through a leaf.
     bend: f32,
     // A pixel with less alpha is not there.
     alpha_cut: f32,
+    // The water level and damp reach, then centre XZ and half extents. Zero reach disables the band.
+    waterline: vec2f,
+    water_area: vec4f,
 }
 @group(1) @binding(0) var<storage, read> materials: array<Material>;
 @group(1) @binding(1) var albedo_texture: texture_2d<f32>;
@@ -448,14 +452,27 @@ fn rich_surface(in: Varyings) -> vec3f {
         let start = mod3(frame.origin, vec3f(256.0));
         let world = (mat3_from4(frame.inv_view) * in.view_position) + frame.camera + start;
         let low = 0.75 * hills2(world.xz / 4.0, 64) + 0.25 * hills2(world.xz, 256) + (found.height - 0.5) * 0.25;
-        let pool = smoothstep(0.0, 0.1, m.wet * 0.75 - low) * smoothstep(0.94, 0.985, up);
-        let damp = saturate(m.wet * 1.6) * (1.0 - metal);
+        var pool = smoothstep(0.0, 0.1, m.wet * 0.75 - low) * smoothstep(0.94, 0.985, up);
+        var moisture = saturate(m.wet * 1.6);
+        var inside = 0.0;
+        if m.waterline.y > 0.0 {
+            let at = (mat3_from4(frame.inv_view) * in.view_position) + frame.camera;
+            let away = water_distance(at, m.waterline.x, m.water_area);
+            inside = submerged(away) * (1.0 - metal);
+            let band = 1.0 - smoothstep(0.0, m.waterline.y, away);
+            moisture = max(moisture, 0.69 * band);
+            // Rain may leave puddles above the water. The waterline alone never makes them.
+            pool = select(0.0, pool * (1.0 - inside), m.wet > 0.0);
+        }
+        let damp = moisture * (1.0 - metal);
         color *= mix(1.0, 0.74, damp * saturate(rough * 1.5));
-        rough = mix(rough * mix(1.0, 0.55, saturate(m.wet * 1.6)), 0.07, pool);
+        rough = mix(rough * mix(1.0, 0.55, moisture), 0.07, pool);
         slope *= 1.0 - pool;
         // Standing water is dark and shows the sky. More of it than real water, so that one sees it from above.
         color *= mix(1.0, 0.62, pool);
         SPECULAR = mix(SPECULAR, 0.85, pool);
+        SPECULAR = mix(SPECULAR, 0.15, inside);
+        rough = max(rough, inside * 0.48);
         AO = mix(AO, 1.0, pool);
     }
 

@@ -1,0 +1,4 @@
+# Preserve the alpha channels of the cutouts as the distance changes.
+[[texture]]
+files = ["*.webp"]
+compress = "color"

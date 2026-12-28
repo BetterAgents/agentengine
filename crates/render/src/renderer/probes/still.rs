@@ -147,7 +147,15 @@ impl Names {
             };
             let mut look = Name::new(2);
             look.name(self.mesh(mesh, &old));
-            look.add(u64::from(node.shadow == crate::Shadow::Off) | u64::from(node.plain_normals()) << 1);
+            // The baker draws Shadow::Only like On. DoubleSided also casts from the backs of triangles.
+            look.add(
+                u64::from(node.shadow == crate::Shadow::Off)
+                    | u64::from(node.plain_normals()) << 1
+                    | u64::from(node.shadow == crate::Shadow::DoubleSided) << 2,
+            );
+            if node.lod_bias != 1. && mesh.surfaces().iter().any(|surface| !surface.lods.is_empty()) {
+                look.add(node.lod_bias.to_bits());
+            }
             for i in 0..mesh.surfaces().len() {
                 let Some(material) = node.surface_material(mesh, i) else {
                     look.add(0);
@@ -265,4 +273,43 @@ impl Names {
         self.textures.insert(key, (texture.clone(), name));
         name
     }
+}
+
+#[test]
+fn a_wall_that_starts_casting_from_the_back_needs_another_bake() {
+    use crate::Shadow;
+    let mut scene = Scene::new();
+    let wall = scene.add(crate::library::cuboid(agentengine_core::Vec3::ONE).unwrap());
+    let mut names = Names::default();
+    let mut key = |shadow| {
+        scene[wall].shadow = shadow;
+        names.of(&scene, &Probes::default(), 0, |_| Ok(0)).unwrap()
+    };
+    let ordinary = key(Shadow::On);
+    assert_ne!(ordinary, key(Shadow::DoubleSided));
+    assert_ne!(ordinary, key(Shadow::Off));
+    assert_eq!(ordinary, key(Shadow::Only));
+    assert_eq!(ordinary, key(Shadow::On));
+}
+
+#[test]
+fn changing_the_detail_of_a_wall_only_matters_if_it_has_another_level() {
+    use agentengine_core::Vec3;
+    let key = |mesh| {
+        let mut scene = Scene::new();
+        let wall = scene.add(mesh);
+        let mut names = Names::default();
+        let mut with = |bias| {
+            scene[wall].lod_bias = bias;
+            names.of(&scene, &Probes::default(), 0, |_| Ok(0)).unwrap()
+        };
+        (with(1.), with(2.))
+    };
+    let block = crate::library::cuboid(Vec3::ONE).unwrap();
+    let (a, b) = key(block.clone());
+    assert_eq!(a, b);
+    let mut face = block.surfaces()[0].clone();
+    face.lods.push(crate::Lod { pixels: 10., indices: vec![0, 1, 2] });
+    let (a, b) = key(Mesh::single(face).unwrap());
+    assert_ne!(a, b);
 }

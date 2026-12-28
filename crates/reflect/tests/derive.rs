@@ -4,6 +4,14 @@ use agentengine_reflect::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn large_saves_keep_the_same_json() {
+    let parts = vec!["s".repeat(1 << 20), "ø\n\\\"".repeat(297), "t".repeat(1 << 21)];
+    let bytes = save(&parts);
+    assert_eq!(bytes, parts.to_save().to_string().as_bytes());
+    assert_eq!(load::<Vec<String>>(&bytes).unwrap(), (parts, Vec::new()));
+}
+
 /// A living thing.
 #[derive(Clone, Debug, PartialEq, Reflect, Component)]
 struct HealthPoints {

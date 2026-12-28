@@ -1,0 +1,42 @@
+start --seed 7
+step 90
+expect contacts == 0
+expect world/trail.gate.sun/material/energy == 0
+expect passed == false
+expect hour == 1
+hold w
+step 285
+expect passed == false
+step 39
+expect passed == true
+expect hour == 2
+expect wet == 0
+press escape
+expect menu == true
+step 90
+expect found == false
+expect hour == 2
+press escape
+step 164
+expect found == true
+expect wet > 0
+step 58
+release w
+step 13
+expect wet >= 4
+send look yaw=180 pitch=11
+step 15
+hold w
+step 530
+release w
+step 15
+expect wet >= 7
+expect world/player/transform/position/z > 7
+expect found == true
+press r
+step 45
+expect contacts == 0
+expect wet == 0
+expect hour == 1
+expect passed == false
+expect found == false

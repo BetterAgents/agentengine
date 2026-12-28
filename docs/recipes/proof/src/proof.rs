@@ -144,6 +144,8 @@ fn merged(old: &str, new: &str) -> Result<String> {
 
 /// All that a script does with a game, without its type, so that the rest is compiled once.
 trait Player {
+    fn footing(&self, args: &Value) -> Result<()>;
+    fn bank_tint(&self, args: &Value) -> Result<()>;
     fn tick(&mut self);
     fn key(&mut self, name: &str, down: bool) -> Result<()>;
     fn axis(&mut self, name: &str, value: f64) -> Result<()>;
@@ -156,6 +158,12 @@ trait Player {
 }
 
 impl<G: Game> Player for Play<G> {
+    fn footing(&self, args: &Value) -> Result<()> {
+        Play::footing(self, args).map(drop).map_err(|fault| fault.to_string())
+    }
+    fn bank_tint(&self, args: &Value) -> Result<()> {
+        Play::bank_tint(self, args).map(drop).map_err(|fault| fault.to_string())
+    }
     fn tick(&mut self) {
         self.step(1);
     }
@@ -324,6 +332,8 @@ impl Script<'_> {
                 self.game.key(name, false)?;
             }
             Action::Call { verb, args } => match verb.as_str() {
+                "footing" => self.game.footing(args)?,
+                "bank_tint" => self.game.bank_tint(args)?,
                 "hold" => self.game.key(args["name"].as_str().unwrap_or_default(), true)?,
                 "release" => self.game.key(args["name"].as_str().unwrap_or_default(), false)?,
                 "axis" => {

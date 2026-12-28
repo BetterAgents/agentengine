@@ -1,0 +1,16 @@
+[entities.eye]
+at = [-0.455, 2.12, 10.4]
+transform.rotation = [-2.1, 0, 0]
+camera = { fov = 57, near = 0.04 }
+
+[entities.coast]
+prefab = "headland"
+
+[entities.gust]
+wind = { strength = 0.48, toward = 84, gusts = 0.83 }
+
+[entities.sun]
+prefab = "landscape/evening"
+
+[entities.tide]
+prefab = "headland/tide"

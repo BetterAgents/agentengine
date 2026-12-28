@@ -1,0 +1,9 @@
+# Wet coarse gravel. The high stones dry first. No puddle layer.
+# Roughness 0.21 to 0.59 over the middle 98% of the map. roughness = 0.3 halves it.
+texture = "textures/natural/gravel/color.webp"
+normal = "textures/natural/gravel/normal.jpg"
+orm = "textures/natural/gravel/orm.webp"
+height = "textures/natural/gravel/height.webp"
+tile = 2.0  # metres
+normal_strength = 0.54
+mapping = "world"

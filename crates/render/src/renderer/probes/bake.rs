@@ -280,7 +280,17 @@ impl Face {
         let (a, b) = (near / (far - near), near * far / (far - near));
         let clip = [[1. / wide, 0., 0., 0.], [0., 1. / wide, 0., 0.], [0., 0., a, -1.], [0., 0., b, 0.]];
         let [width, height] = [wide; 2];
-        let view = View { pose, near, far, width, height, shift: [0.; 2], parallel: false, shadow_anchor: [0.; 3] };
+        let view = View {
+            pose,
+            near,
+            far,
+            width,
+            height,
+            shift: [0.; 2],
+            parallel: false,
+            shadow_anchor: [0.; 3],
+            mirror: None,
+        };
         Self { frame: Self::frame(&pose, &clip, side), view, at, side }
     }
     fn frame(pose: &Pose, clip: &M4, side: u32) -> Frame {
@@ -507,7 +517,17 @@ impl Set {
         let place = [[0.5, 0., 0., 0.], [0., -0.5, 0., 0.], [0., 0., 1., 0.], [0.5, 0.5, 0., 1.]];
         let to_map = to_f32(&mul(&place, &mul(&clip, &Pose { axes, origin: eye }.inverse().matrix())));
         let pose = Pose { axes, origin: sub(eye, self.origin) };
-        let view = View { pose, near, far, width, height, shift: [0.; 2], parallel: true, shadow_anchor: [0.; 3] };
+        let view = View {
+            pose,
+            near,
+            far,
+            width,
+            height,
+            shift: [0.; 2],
+            parallel: true,
+            shadow_anchor: [0.; 3],
+            mirror: None,
+        };
         let face = Face { frame: Face::frame(&pose, &clip, SUN_SIDE), view, at: [0; 2], side: SUN_SIDE };
         (face, to_map, (2. * width.max(height) / f64::from(SUN_SIDE)) as f32)
     }
@@ -812,39 +832,71 @@ impl Going {
             return Ok(None);
         }
         let (depths, found) = self.set.measure(gpu, tools)?;
-        let within = |found: &[f32; 4]| found[3] > WITHIN || found[3] < 0.;
-        if self.has_moved {
-            for (place, found) in self.places.iter_mut().zip(&found) {
-                if within(found) {
-                    *place = NOWHERE;
-                }
-            }
-            let parts = self.set.sort(gpu, tools, &self.places, &depths)?;
-            return Ok(Some((std::mem::take(&mut self.places), depths, parts)));
-        }
-        self.has_moved = true;
-        let cells: Vec<V3> = self.set.plan.probes().map(|(grid, _)| grid.cell).collect();
-        for (i, found) in found.iter().enumerate().filter(|(_, found)| within(found)) {
-            // Out through the nearest wall, if that is not too far, or away from what it touches.
-            const BEYOND: f64 = 0.15;
-            const AWAY: f64 = 0.05;
-            let way: V3 = std::array::from_fn(|axis| f64::from(found[axis]));
-            let far = length(way).max(1e-6);
-            let out = scale(way, if found[3] < 0. { -AWAY / far } else { 1. + BEYOND / far });
-            let shift: V3 = std::array::from_fn(|axis| out[axis] * 2. / cells[i][axis]);
-            if shift.iter().all(|v| v.abs() < 0.95) {
-                self.places[i] = place_of(shift);
-                self.left.push(i);
+        if !self.has_moved {
+            self.left = move_out(&self.set.plan, &mut self.places, &found);
+            // Unless a point actually moved, measuring the same six faces again would give the same answer.
+            if !self.left.is_empty() {
+                self.has_moved = true;
+                self.set.homes = self.set.plan.homes(&self.places);
+                return Ok(None);
             }
         }
-        self.left.reverse();
-        self.set.homes = self.set.plan.homes(&self.places);
-        Ok(None)
+        for (place, found) in self.places.iter_mut().zip(&found) {
+            if within(found) {
+                *place = NOWHERE;
+            }
+        }
+        let parts = self.set.sort(gpu, tools, &self.places, &depths)?;
+        Ok(Some((std::mem::take(&mut self.places), depths, parts)))
     }
     /// What it was made with, and how many seconds ago it began.
     pub fn done(self) -> (String, Set, f64) {
         (self.key, self.set, self.began.elapsed().as_secs_f64())
     }
+}
+
+fn within(found: &[f32; 4]) -> bool {
+    found[3] > WITHIN || found[3] < 0.
+}
+
+/// Out through the nearest wall, if that is not too far, or away from what a probe touches.
+/// Only the probes at new positions need another picture.
+fn move_out(plan: &Plan, places: &mut [u32], found: &[[f32; 4]]) -> Vec<usize> {
+    const BEYOND: f64 = 0.15;
+    const AWAY: f64 = 0.05;
+    let mut moved = Vec::new();
+    for (i, (found, (grid, _))) in found.iter().zip(plan.probes()).enumerate() {
+        if !within(found) {
+            continue;
+        }
+        let way: V3 = std::array::from_fn(|axis| f64::from(found[axis]));
+        let far = length(way).max(1e-6);
+        let out = scale(way, if found[3] < 0. { -AWAY / far } else { 1. + BEYOND / far });
+        let shift: V3 = std::array::from_fn(|axis| out[axis] * 2. / grid.cell[axis]);
+        if shift.iter().all(|v| v.abs() < 0.95) {
+            places[i] = place_of(shift);
+            if places[i] != 0 {
+                moved.push(i);
+            }
+        }
+    }
+    moved.reverse();
+    moved
+}
+
+#[test]
+fn only_shifted_points_need_a_second_picture() {
+    use agentengine_core::Vec3;
+    let grid = crate::ProbeGrid { center: Vec3::ZERO, size: Vec3::new(4., 1., 1.), spacing: 1. };
+    let plan = Plan::new(&Probes { grids: vec![grid], ..Probes::default() }).unwrap();
+    let mut places = [0; 4];
+    let mut hits = [[0.; 4]; 4];
+    hits[1] = [0., 2., 0., 1.]; // Too deep within the wall.
+    assert!(move_out(&plan, &mut places, &hits).is_empty());
+    hits[0] = [0.1, 0., 0., 1.];
+    hits[3] = [0., 0.01, 0., -1.];
+    assert_eq!(move_out(&plan, &mut places, &hits), [3, 0]);
+    assert_eq!(places, [place_of([0.5, 0., 0.]), 0, 0, place_of([0., -0.1, 0.])]);
 }
 impl Set {
     pub fn plan(&self) -> &Plan {

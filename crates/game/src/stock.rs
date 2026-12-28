@@ -17,7 +17,7 @@ pub fn all(library: &Library) -> String {
     line("Graphs of an `animator`", "person (stand, walk, run, jump and fall, as its `character` moves)");
     line("Effects of an `emitter` or `step.effect`", &agentengine_particles::names().collect::<Vec<_>>().join(", "));
     line("Decals of `step.decal`", &agentengine_land::DECALS.join(", "));
-    line("Plants of a `scatter`", "tree, pine, birch, palm, dead_tree, bush, cactus, rock");
+    line("Plants of a `scatter`", "tree, pine, birch, palm, dead_tree, bush, cactus, rock, fern, sedge");
     line("Themes of a `terrain_look`", "meadow, forest, autumn, desert, snow, ash");
     let named = |all: &[(&str, &str)]| all.iter().map(|(name, what)| format!("{name} ({what})")).collect::<Vec<_>>();
     line("Sounds of `step.sound` and `sounds`", &named(&sound::SOUNDS).join(", "));

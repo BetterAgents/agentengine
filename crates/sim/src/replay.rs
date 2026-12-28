@@ -217,7 +217,12 @@ impl Replay {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
+        // Start and commands can be large. Reserve the header (five words), both
+        // counts, the checksum and two words per command or hash in the same allocation.
+        let commands: usize = self.commands.iter().map(|(_, bytes)| bytes.len() + 16).sum();
+        let size = MAGIC.len() + 8 * 8 + self.start.len() + commands + self.hashes.len() * 16;
+        let mut out = Vec::with_capacity(size);
+        out.extend(MAGIC);
         let word = |out: &mut Vec<u8>, word: u64| out.extend(word.to_le_bytes());
         for value in [VERSION, self.seed, self.from.0, self.until.0, self.start.len() as u64] {
             word(&mut out, value);
@@ -236,6 +241,7 @@ impl Replay {
         }
         let sum = checksum(&out);
         word(&mut out, sum);
+        debug_assert_eq!(out.len(), size);
         out
     }
 

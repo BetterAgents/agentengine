@@ -30,6 +30,13 @@ For a [multiplayer game](docs/Multiplayer.md), try `agentengine new glow --multi
 2D. Both starters include [predicted movement](docs/Prediction.md), a private room menu and a two-player
 test. Run `agentengine recipes multiplayer` for the first session.
 
+For a first-person walk in a [naturalistic environment](kits/start/headland), run
+`agentengine new coast --style naturalistic`. In that game, `agentengine critic --route crossing --release --check`
+plays the path, checks the goal and saves [the same views](docs/Routes.md) to compare after an edit.
+For [a forest trail with waterfalls](kits/start/grove), use `agentengine new glade --start grove`
+and then `agentengine critic --route spring --release --check` in the new game. Both walks have
+[three quality settings](docs/recipes/naturalistic.md).
+
 **Then read `AGENTS.md` of the new game.** It is the one page to begin with: where everything is, how a
 round goes, the lines that almost every game needs, and which command answers which question. An agent that starts in that
 folder has it before it, with the same commands as tools (MCP).

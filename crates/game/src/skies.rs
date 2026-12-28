@@ -65,25 +65,38 @@ impl Light {
 /// The light of each picture that was asked for, until a file changes.
 #[derive(Default)]
 pub struct Skies {
-    known: HashMap<(String, bool), Option<Light>>,
+    known: HashMap<String, Option<[Light; 2]>>,
     version: u32,
 }
 
 impl Skies {
-    /// Nothing if the picture is missing or has the wrong shape, which is told once. With `haze` one does not see
-    /// what the picture has below the horizon.
-    pub fn light(&mut self, file: &str, haze: bool, library: &Library) -> Option<Light> {
+    /// The light with a neutral ground and with the ground of the picture. Only the ambient
+    /// light differs. Measure both together so crossing the horizon costs no extra look at the sky.
+    pub fn light(&mut self, file: &str, ground: f32, library: &Library) -> Option<Light> {
         if self.version != library.version() {
             self.known.clear();
             self.version = library.version();
         }
-        if let Some(known) = self.known.get(&(file.to_owned(), haze)) {
-            return *known;
-        }
-        let made = library.find::<Stored>(file).and_then(|(path, stored)| measure(&path, &stored, haze));
-        let made = made.map_err(|fault| library.fault(fault)).ok();
-        self.known.insert((file.to_owned(), haze), made);
-        made
+        let [plain, full] = if let Some(known) = self.known.get(file) {
+            (*known)?
+        } else {
+            let made = library.find::<Stored>(file).and_then(|(path, stored)| measure(&path, &stored));
+            let made = made.map_err(|fault| library.fault(fault)).ok();
+            self.known.insert(file.to_owned(), made);
+            made?
+        };
+        Some(if ground <= 0. {
+            plain
+        } else if ground >= 1. {
+            full
+        } else {
+            let mix = |a: Vec3, b: Vec3| a + (b - a) * f64::from(ground);
+            Light {
+                ambient: mix(plain.ambient, full.ambient),
+                ambient_along: std::array::from_fn(|i| mix(plain.ambient_along[i], full.ambient_along[i])),
+                ..plain
+            }
+        })
     }
 }
 
@@ -103,10 +116,14 @@ fn spots(stored: &Stored, most: u32) -> Vec<Spot> {
     let level = (0..stored.levels).find(|level| stored.level_size(*level).0 <= most).unwrap_or(stored.levels - 1);
     let (width, height) = stored.level_size(level);
     let table: Vec<f32> = (0..=255).map(|v| Color::from_rgba8(v, 0, 0, 255).srgb_to_linear().r).collect();
+    let part = |at: u32, count: u32| (f64::from(at) + 0.5) / f64::from(count);
+    let around = |x| ((part(x, width) - 0.5) * std::f64::consts::TAU).sin_cos();
+    let rise = |y| (part(y, height) * std::f64::consts::PI).sin_cos();
+    let columns: Vec<_> = (0..width).map(around).collect();
+    let rows: Vec<_> = (0..height).map(rise).collect();
     let spot = |(texel, i): (&[u8; 4], u32)| {
-        let part = |at: u32, count: u32| (f64::from(at) + 0.5) / f64::from(count);
-        let (sin, cos) = ((part(i % width, width) - 0.5) * std::f64::consts::TAU).sin_cos();
-        let (flat, up) = (part(i / width, height) * std::f64::consts::PI).sin_cos();
+        let (sin, cos) = columns[(i % width) as usize];
+        let (flat, up) = rows[(i / width) as usize];
         let [r, g, b] = [texel[0], texel[1], texel[2]].map(|v| table[usize::from(v)]);
         Spot {
             to: Vec3::new((sin * flat) as f32, up as f32, (-cos * flat) as f32),
@@ -117,7 +134,7 @@ fn spots(stored: &Stored, most: u32) -> Vec<Spot> {
     stored.rgba(0, level).as_chunks().0.iter().zip(0u32..).map(spot).collect()
 }
 
-fn measure(path: &str, stored: &Stored, haze: bool) -> Result<Light> {
+fn measure(path: &str, stored: &Stored) -> Result<[Light; 2]> {
     if stored.width != stored.height * 2 || stored.layers != 1 {
         let cause = format!("the picture of a sky is {} x {} texels", stored.width, stored.height);
         let fix = "use an equirectangular one, which shows everything around and is twice as wide as high";
@@ -132,16 +149,10 @@ fn measure(path: &str, stored: &Stored, haze: bool) -> Result<Light> {
     };
     let sky = brightness(mean(&mut |s| (s.to.y > 0.).then(|| (s.light, s.size * f64::from(s.to.y)))));
     let ground = Vec3::splat((sky * 0.3) as f32);
-    let seen = |s: &Spot| if haze && s.to.y < 0. { ground } else { s.light };
-    let all = mean(&mut |s| Some((seen(s), s.size)));
-    let along: [Vec3; 3] =
-        std::array::from_fn(|i| mean(&mut |s| Some((seen(s) * f64::from(s.to.to_array()[i]), s.size))) * 2.);
     // From the horizon to six degrees above it.
     let far = |s: &Spot| (0. ..0.1).contains(&s.to.y);
     let side = |i: usize| mean(&mut |s| far(s).then(|| (s.light * f64::from(s.to.to_array()[i]), 1.))) * 2.;
-    // The shaders dim the light from below by themselves: to 1 above, 0.72 at the sides and 0.44 below.
-    let (top, bottom) = (all + along[1], (all - along[1]).max(Vec3::ZERO) / 0.44);
-    let (sun, sun_color, sun_energy) = find_sun(stored, sky);
+    let (sun, sun_color, sun_energy) = find_sun(stored, sky, &spots);
     let horizon = mean(&mut |s| far(s).then_some((s.light, 1.)));
     let mut horizon_along = [side(0), side(2)];
     // A side that is very bright would pull the opposite one below black. That one gets the darkest light that the
@@ -162,20 +173,28 @@ fn measure(path: &str, stored: &Stored, haze: bool) -> Result<Light> {
         let by = (0..3).map(fits).fold(1., f64::min).max(0.);
         horizon_along = horizon_along.map(|v| v * by);
     }
-    Ok(Light {
-        sun,
-        sun_color,
-        sun_energy,
-        ambient: (top + bottom) * 0.5,
-        ambient_along: [along[0] / 0.72, (top - bottom) * 0.5, along[2] / 0.72],
-        horizon,
-        horizon_along,
-    })
+    Ok([true, false].map(|haze| {
+        let seen = |s: &Spot| if haze && s.to.y < 0. { ground } else { s.light };
+        let all = mean(&mut |s| Some((seen(s), s.size)));
+        let along: [Vec3; 3] =
+            std::array::from_fn(|i| mean(&mut |s| Some((seen(s) * f64::from(s.to.to_array()[i]), s.size))) * 2.);
+        // The shaders dim the light from below by themselves: to 1 above, 0.72 at the sides and 0.44 below.
+        let (top, bottom) = (all + along[1], (all - along[1]).max(Vec3::ZERO) / 0.44);
+        Light {
+            sun,
+            sun_color,
+            sun_energy,
+            ambient: (top + bottom) * 0.5,
+            ambient_along: [along[0] / 0.72, (top - bottom) * 0.5, along[2] / 0.72],
+            horizon,
+            horizon_along,
+        }
+    }))
 }
 
 /// The middle of the brightest place in the sky, with a color and a strength like those of the moods. A picture with
 /// 8 bits does not say how bright a sun really is. `sky` is what a flat ground gets without it.
-fn find_sun(stored: &Stored, sky: f64) -> (Vec3, Vec3, f64) {
+fn find_sun(stored: &Stored, sky: f64, middle: &[Spot]) -> (Vec3, Vec3, f64) {
     let brightest = |spots: &[Spot]| {
         let above = spots.iter().filter(|s| s.to.y > -0.02).map(|s| (brightness(s.light), s.to));
         above.fold((1e-6, Vec3::UP), |most, spot| if spot.0 > most.0 { spot } else { most })
@@ -195,7 +214,7 @@ fn find_sun(stored: &Stored, sky: f64) -> (Vec3, Vec3, f64) {
         t * t * (3. - 2. * t)
     };
     // A sun is as bright as a picture can be, unless clouds hide it. A moon only stands out.
-    let most = brightest(&spots(stored, 256)).0;
+    let most = brightest(middle).0;
     let clear = step(0.92, 0.98, most).max(step(5., 10., most / sky.max(1e-4)));
     let strength = (0.35 + 0.95 * clear) * (sky / 0.25).clamp(0., 1.).powf(0.6);
     let mix = |a: Vec3, b: Vec3, by: f64| a + (b - a) * by;
@@ -228,7 +247,9 @@ mod tests {
 
     #[test]
     fn finds_the_sun_and_turns_everything_with_it() {
-        let light = measure("sky.png", &picture(), true).unwrap();
+        let [light, other] = measure("sky.png", &picture()).unwrap();
+        assert_eq!(light.sun, other.sun);
+        assert_ne!(light.ambient, other.ambient);
         let half = 0.5f32.sqrt();
         assert!(near(light.sun, Vec3::new(half, half, 0.)), "{:?}", light.sun);
         assert!(light.ambient.z > light.ambient.x, "blue light from a blue sky");
@@ -247,7 +268,7 @@ mod tests {
         // Dusk: a fifth of the horizon is as bright as can be, and the rest is a dark blue.
         let texel = |x: u32| if (52..76).contains(&x) { [255, 220, 160, 255] } else { [40, 50, 90, 255] };
         let data: Vec<u8> = (0..64).flat_map(|_| (0..128).flat_map(texel)).collect();
-        let light = measure("sky.png", &Stored::new(128, 64, data).unwrap(), true).unwrap();
+        let [light, _] = measure("sky.png", &Stored::new(128, 64, data).unwrap()).unwrap();
         let towards = |z: f64| light.horizon + light.horizon_along[1] * z;
         let (bright, dark) = (towards(-1.), towards(1.));
         let real = [40, 50, 90].map(|v| Color::from_rgba8(v, 0, 0, 255).srgb_to_linear().r);
@@ -258,6 +279,6 @@ mod tests {
     #[test]
     fn refuses_a_picture_that_does_not_go_around() {
         let square = Stored::new(4, 4, vec![9; 64]).unwrap();
-        assert!(measure("sky.png", &square, true).unwrap_err().to_string().contains("twice as wide as high"));
+        assert!(measure("sky.png", &square).unwrap_err().to_string().contains("twice as wide as high"));
     }
 }

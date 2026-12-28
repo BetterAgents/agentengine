@@ -127,6 +127,15 @@ pub enum Finish {
     /// Glass, ice or crystal with a color, pictures and bumps. It bends what is behind it, see `bend`, and blurs it
     /// where it is rough. It costs more than `glass`.
     Tinted,
+    /// A thin, flowing surface. The mesh UV carries the pictures along `flow`, texture alpha controls scattering
+    /// and `bend` refracts the background. For a sheet of falling water use the time since release as V.
+    Film,
+}
+
+impl Finish {
+    pub(crate) fn transparent(self) -> bool {
+        matches!(self, Self::Glass | Self::Tinted | Self::Film)
+    }
 }
 
 /// How the pictures of a material lie on a thing.
@@ -169,6 +178,16 @@ pub enum LayerBy {
     Mask,
 }
 
+/// The fields a second layer can take from a named material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub enum LayerField {
+    Color,
+    Texture,
+    Normal,
+    Tile,
+    Roughness,
+}
+
 /// A second layer on top of a [`Material`], such as snow. It has the same `mapping`.
 #[derive(Clone, Debug, PartialEq, Reflect)]
 #[reflect(default, text = "like", check = Self::told)]
@@ -176,6 +195,10 @@ pub struct Layer {
     /// The name of a file in `assets/materials`, which brings color, pictures, tile and roughness.
     #[reflect(added)]
     pub like: Option<String>,
+    /// Use this layer's defaults for these fields of `like`, such as `reset = ["tile", "normal"]`
+    /// for a one-metre tile with no normal map. Other values written here still take priority.
+    #[reflect(added)]
+    pub reset: Option<Vec<LayerField>>,
     pub by: LayerBy,
     pub color: Color,
     pub texture: Option<String>,
@@ -200,6 +223,7 @@ impl Default for Layer {
     fn default() -> Self {
         Self {
             like: None,
+            reset: None,
             by: LayerBy::Up,
             color: Color::WHITE,
             texture: None,
@@ -214,12 +238,41 @@ impl Default for Layer {
     }
 }
 
+/// The fields a material can take from another material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub enum MaterialField {
+    Color,
+    Metallic,
+    Roughness,
+    Emission,
+    Energy,
+    Finish,
+    Texture,
+    Normal,
+    Tile,
+    Shadow,
+    NormalStrength,
+    Orm,
+    EmissionTexture,
+    Height,
+    Mapping,
+    Vary,
+    Flow,
+    Over,
+    Wet,
+    Bend,
+    Cut,
+    Through,
+    Waterline,
+}
+
 /// The surface of a [`Mesh`]. An entity without one is almost white, and a plane is a darker grey, so that what
 /// stands on it can be seen.
 ///
 /// ```toml
 /// material = "oak"                                       # All that is in assets/materials/oak.toml.
 /// material = { like = "oak", color = "#ffd9b0", wet = 0.5 }
+/// material = { like = "oak", reset = ["tile", "wet"] }   # One metre per tile, dry.
 /// ```
 ///
 /// `describe materials` tells how such a file is written.
@@ -229,6 +282,10 @@ pub struct Material {
     /// The name of a file in `assets/materials`. What is as usual here is as in that file, and the rest is changed.
     #[reflect(added)]
     pub like: Option<String>,
+    /// Use the defaults for these fields of `like`. For example, `reset = ["tile", "wet", "shadow"]`
+    /// sets them to 1, 0 and true. Other values written here still take priority.
+    #[reflect(added)]
+    pub reset: Option<Vec<MaterialField>>,
     pub color: Color,
     /// 0 is paint, wood or stone, 1 is bare metal.
     #[reflect(min = 0, max = 1)]
@@ -277,19 +334,28 @@ pub struct Material {
     /// Above 0 it gets darker and smoother, and from 0.4 on puddles stand on what is level. 1 is under water.
     #[reflect(min = 0, max = 1, added)]
     pub wet: f32,
-    /// How much `tinted` bends what is behind it.
+    /// Darker where this surface meets water. The other side of the waterline has a much weaker
+    /// reflection. Use the same level and bounds as the nearby bank. The glass finish ignores this.
+    #[reflect(added)]
+    pub waterline: Option<agentengine_land::Waterline>,
+    /// How much `tinted` or `film` bends what is behind it.
     #[reflect(min = 0, added)]
     pub bend: f32,
-    /// Above 0 there are holes where the alpha of `texture` is lower, and it is seen from both sides. 0.5 is right for
-    /// leaves, grass and fences. The pictures lie on the UV of the mesh then.
+    /// On opaque material, above 0 there are holes where the alpha of `texture` is lower and the mesh is seen
+    /// from both sides. Try 0.5 for leaves and fences. On a transparent [film](Finish::Film) this breaks up
+    /// the flow with soft gaps. A painted film breaks up less at its pinned edge. Both use the UV of the mesh.
     #[reflect(min = 0, max = 1, added)]
     pub cut: f32,
+    /// How much sunlight passes through a thin cutout, such as a leaf. Needs `cut` above zero.
+    #[reflect(min = 0, max = 1, added)]
+    pub through: f32,
 }
 
 impl Default for Material {
     fn default() -> Self {
         Self {
             like: None,
+            reset: None,
             color: Color::rgb(0.86, 0.85, 0.83),
             metallic: 0.,
             roughness: 0.6,
@@ -309,8 +375,10 @@ impl Default for Material {
             flow: Vec2::ZERO,
             over: None,
             wet: 0.,
+            waterline: None,
             bend: 0.3,
             cut: 0.,
+            through: 0.,
         }
     }
 }
@@ -338,6 +406,10 @@ impl Material {
     /// Glass with a color, bumps and pictures, see [`Finish::Tinted`].
     pub fn tinted(color: Color) -> Self {
         Self { finish: Finish::Tinted, ..Self::glass(color) }
+    }
+    /// A transparent film. A unit of V takes a second at a tile of one.
+    pub fn film(color: Color) -> Self {
+        Self { finish: Finish::Film, flow: Vec2::new(0., 1.), roughness: 0.46, ..Self::glass(color) }
     }
     pub fn unshaded(color: Color) -> Self {
         Self { color, finish: Finish::Unshaded, shadow: false, ..Self::default() }
@@ -577,9 +649,14 @@ pub struct Sky {
     /// glow. Put it into the folder `skies`, where pictures take a quarter of the memory.
     #[reflect(added)]
     pub picture: Option<String>,
-    /// A second one, which `blend` fades to, such as the evening after the day.
+    /// A second one, which `blend` fades to, such as the evening after the day. Set it at the start
+    /// with blend 0 to have its picture and light ready for the transition.
     #[reflect(added)]
     pub next: Option<String>,
+    /// Load these other panoramas and measure their light with the first view of the scene.
+    /// This trades memory and loading time for a smoother change of time or weather.
+    #[reflect(added)]
+    pub prepare: Vec<String>,
     /// 0 is `picture`, 1 is `next`. Light and haze change with it.
     #[reflect(min = 0, max = 1, added)]
     pub blend: f32,
@@ -593,6 +670,10 @@ pub struct Sky {
     /// that the ground ends softly. 0 is for a picture with a ground or walls of its own.
     #[reflect(min = 0, max = 1, added)]
     pub haze: Option<f32>,
+    /// How much light the ground in the picture contributes. At 0 use a neutral bounce, at 1
+    /// use the photographed ground. By default use neutral for absent haze or haze above 0.5.
+    #[reflect(min = 0, max = 1, added)]
+    pub ground_light: Option<f32>,
     /// The direction to the sun: degrees above the horizon, and around from north (-Z) by east (+X).
     pub sun: Option<[f32; 2]>,
     /// Compared to the mood or the picture.
@@ -606,6 +687,14 @@ pub struct Sky {
     /// The same from all sides, and as bright as before.
     #[reflect(added)]
     pub ambient_color: Option<Color>,
+    /// Keep the sky light and reflections of the open air beyond the probe grids.
+    #[reflect(added)]
+    pub local_probes: bool,
+    /// Prepare bounced sunlight in the probes for up to 16 directions, in the same degrees as
+    /// `sun`. Give the same list on all skies from the beginning. The direct sun moves as usual.
+    /// Without a list, a new sun direction may make the probes work out the light during play.
+    #[reflect(added)]
+    pub probe_suns: Vec<[f32; 2]>,
     /// Of the background, or the horizon if there is a sky.
     pub color: Option<Color>,
     /// Where things vanish, in metres. 0 is no fog.
@@ -615,6 +704,28 @@ pub struct Sky {
     /// How far from the camera there are shadows, in metres. Less is sharper.
     #[reflect(min = 1)]
     pub shadow_distance: Option<f32>,
+    /// Skip expensive copies outside the camera and each shadow map. For a large landscape of
+    /// repeated models. Also draw plain solids before cutout and swaying surfaces.
+    /// Leave off if a custom shader moves copies outside their bounds.
+    #[reflect(added)]
+    pub cull_instances: bool,
+    /// On best smoothing, use a shared mip level for the four cutout alpha samples. Faster on
+    /// dense leaves. Inspect very slanted cards in motion. Doesn't change the surface maps.
+    #[reflect(added)]
+    pub fast_cutouts: bool,
+    /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. Try 0.5 on
+    /// detailed models. Zero uses the same mesh as the camera. Does not simplify cutout shadows.
+    #[reflect(added, min = 0, max = 2)]
+    pub shadow_error: f32,
+    /// Soft sun shadows. Pick high, medium or low to keep back-facing ridges from leaking
+    /// light into nearby shadows. They test ten, six or four places for blockers. Leaving
+    /// this out keeps the original ten-sample filter. Check leaf edges in motion.
+    #[reflect(added)]
+    pub shadow_quality: ShadowQuality,
+    /// Maximum anisotropy of filtered textures. Four is usual. Try eight for a road, wet
+    /// stones or boards seen at a low angle. Higher values can cost more in dense scenes.
+    #[reflect(added, min = 1, max = 16)]
+    pub anisotropy: u16,
     /// Brighter above 0. With a `tone` one more is twice the light, before the curve. Without one it multiplies the
     /// finished color, which is about twice as strong: 0.45 there looks like 0.9 with a tone.
     pub exposure: f32,
@@ -686,11 +797,30 @@ pub struct Sky {
     /// chooses, `Preferences::smoothing`, comes first.
     #[reflect(added)]
     pub smoothing: Option<Smoothing>,
+    /// Maximum height in pixels of the main 3D view. Zero draws at display size. The
+    /// interface stays sharp. Crops and fine reference pictures always use the requested size.
+    #[reflect(added, max = 16384)]
+    pub render_height: u32,
     /// The most lamps in one picture, the nearest first. Up to 32, a thing is lit by the first 8 that reach it, and all
     /// things with the same model and material count as one: a floor of many tiles gets 8. Above 32 every place has all
     /// lamps that reach it. A level with many lamps needs that, such as `lamps = 100`.
     #[reflect(added, min = 1, max = 4096)]
     pub lamps: u32,
+}
+
+/// Sampling of soft sun shadows. Keep the first three variant indices in the same order as
+/// [`Detail`] for recorded skies. An extra option tag would change their state hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub enum ShadowQuality {
+    /// Test four places for blockers.
+    Low,
+    /// Test six places.
+    Medium,
+    /// Test ten places.
+    High,
+    /// Keep the ten samples and back-face handling of a sky made before this setting.
+    #[default]
+    Original,
 }
 
 /// How finely something is worked out.
@@ -803,19 +933,28 @@ impl Default for Sky {
             mood: Mood::Studio,
             picture: None,
             next: None,
+            prepare: Vec::new(),
             blend: 0.,
             turn: 0.,
             strength: 1.,
             haze: None,
+            ground_light: None,
             sun: None,
             sun_energy: 1.,
             sun_color: None,
             ambient: 1.,
             ambient_color: None,
+            local_probes: false,
+            probe_suns: Vec::new(),
             color: None,
             fog: None,
             shadows: true,
             shadow_distance: None,
+            cull_instances: false,
+            fast_cutouts: false,
+            shadow_error: 0.,
+            shadow_quality: ShadowQuality::Original,
+            anisotropy: 4,
             exposure: 0.,
             tone: None,
             saturation: 1.,
@@ -834,6 +973,7 @@ impl Default for Sky {
             occlusion_quality: Detail::Medium,
             air: None,
             smoothing: None,
+            render_height: 0,
             lamps: 32,
         }
     }
@@ -852,6 +992,27 @@ impl Sky {
 /// Neither the entity nor what is attached to it is drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
 pub struct Hidden;
+
+/// Omit a mesh, figure, terrain, scatter or grass and its attached parts from a water mirror's extra camera.
+/// It still appears in the main view, the shadows and reflections traced on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
+pub struct NoReflection;
+
+/// A local light reaches a surface if their masks have a bit in common. The nearest
+/// ancestor with this component supplies it to children without their own. Without
+/// a mask, all channels are open. This leaves sunlight, fog and indirect light alone.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect, Component)]
+#[reflect(default)]
+pub struct LightChannels {
+    /// Up to 32 channels. For example 3 means the first and second, 0 means none.
+    pub mask: u32,
+}
+
+impl Default for LightChannels {
+    fn default() -> Self {
+        Self { mask: u32::MAX }
+    }
+}
 
 /// The components of this crate and the transforms, so that agents and files can name them.
 pub fn types(types: &mut Types) {
@@ -875,7 +1036,9 @@ pub fn types(types: &mut Types) {
     types.offer::<Look>().offer::<Flash>().offer::<crate::Freeze>().offer::<crate::Rig>();
     types.offer::<crate::Room>().offer::<crate::Hearing>().offer::<crate::Surface>().offer::<crate::Music>();
     types.add::<Mesh>().add::<Material>().add::<Light>().add::<Camera>().add::<Sky>().add::<Hidden>();
+    types.offer::<NoReflection>().offer::<LightChannels>();
     // Games may have had their own before.
-    types.offer::<crate::Sway>().offer::<crate::Water>().offer::<crate::Fades>().offer::<crate::Trail>().offer::<Air>();
+    types.offer::<crate::Sway>().offer::<crate::Water>().offer::<crate::WaterOptics>().offer::<crate::WaterFlow>();
+    types.offer::<crate::Fades>().offer::<crate::Trail>().offer::<Air>();
     types.offer::<crate::Probes>().offer::<crate::Movable>();
 }

@@ -252,7 +252,7 @@ pub fn light(name: &str, eye: &Eye, lit: &Lit, weather: &Weather) -> Lit {
     let Some(Alone { behind, .. }) = alone(name) else { return lit.clone() };
     let sun = eye.place.basis * Vec3::new(-0.55, 0.62, 0.9).normalized();
     let behind = behind.unwrap_or(Color::rgb(0.2, 0.22, 0.27));
-    Lit { environment: weather.studio(sun, behind), contact: [0.; 2] }
+    Lit { environment: weather.studio(sun, behind), contact: [0.; 2], prepared: Vec::new() }
 }
 
 #[cfg(test)]

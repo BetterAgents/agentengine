@@ -487,6 +487,39 @@ fn a_strong_lamp_far_away_does_not_shine_into_a_closed_house() -> Result<()> {
 }
 
 #[test]
+fn local_grids_leave_the_open_air_and_its_reflection_alone() -> Result<()> {
+    let mut stage = Stage::new()?;
+    let mut scene = Scene::new();
+    let wall = models::SoftLook { albedo: white(), metallic: 0.6, roughness: 0.8, ..Default::default() };
+    scene.add(Node::from(cuboid(Vec3::new(6., 4., 0.2))?).material(Material::new(wall)).at(at(0., 1.5, -2.)));
+    let mut view = view([0., 1.5, 1.], [0., 1.5, -2.], 0., None);
+    view.projection = Projection::Orthographic { height: 2. };
+    view.environment.ambient_along[2] = Vec3::new(0.2, 0.1, -0.1);
+    view.environment.sky = Some(Material::new(library::GradientSky::default()));
+    view.environment.reflection = true;
+    let open = stage.draw(&scene, &view)?;
+    let difference = |picture: &[[u8; 3]]| {
+        open.iter().flatten().zip(picture.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    };
+    let mut grids = Vec::new();
+    for x in [12., 16.] {
+        grids.push(ProbeGrid { center: Vec3::new(x, 1.5, 0.), size: Vec3::splat(2.), spacing: 1. });
+        view.environment.probes = Some(Arc::new(Probes { grids: grids.clone(), ..Default::default() }));
+        view.environment.local_probes = false;
+        let ordinary = stage.draw(&scene, &view)?;
+        assert!(difference(&ordinary) > 2);
+        let before = stage.report();
+        let made = stage.gpu.pipelines_made();
+        view.environment.local_probes = true;
+        assert!(difference(&stage.draw(&scene, &view)?) <= 1);
+        let after = stage.report();
+        assert_eq!((after.bakes, after.lit), (before.bakes, before.lit));
+        assert_eq!(stage.gpu.pipelines_made(), made);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_sky_that_changes_costs_nothing_and_is_as_bright_as_it_says() -> Result<()> {
     let mut stage = Stage::new()?;
     let mut own = view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., around(Vec3::splat(4.), 2.));
@@ -587,6 +620,48 @@ fn the_wall_around_a_door_has_the_light_of_outside() -> Result<()> {
         let rows = picture.chunks(SIZE[0] as usize);
         let (low, high) = rows.flat_map(|row| &row[6..180]).fold((255, 0), |(a, b), p| (p[1].min(a), p[1].max(b)));
         assert!(low > 0 && high - low <= 3, "from {low} to {high} with {spacing} m and {energy}");
+    }
+    Ok(())
+}
+
+#[test]
+fn moving_a_sun_between_prepared_directions_only_changes_the_sum() -> Result<()> {
+    let own = rooms(true, 0.)?;
+    let mut v = view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., probes(1.));
+    let files = Files::default();
+    let sun = |x: f32| Directional {
+        pose: Transform3D::IDENTITY.looking_at(-Vec3::new(x, 1., -1.), Vec3::UP).into(),
+        ..Default::default()
+    };
+    let directions = vec![Vec3::new(-1., 1., -1.), Vec3::new(1., 1., -1.)];
+    let mut original = Stage::new()?;
+    let mut ends = Vec::new();
+    for x in [-1., 1.] {
+        v.environment.fill = Some(sun(x));
+        ends.push(original.draw(&own.scene, &v)?);
+    }
+    v.environment.probe_suns = directions;
+    for cached in [false, true] {
+        let mut stage = Stage::new()?;
+        stage.renderer.keep_probes(Some(Box::new(files.clone())));
+        v.environment.fill = None;
+        stage.draw(&own.scene, &v)?;
+        let ready = stage.gpu.pipelines_made();
+        let lit = stage.report().lit;
+        assert_eq!(lit == 0, cached);
+        for x in [-1., -0.5, 0., 0.1, 0.4, 1., -1.] {
+            v.environment.fill = Some(sun(x));
+            let image = stage.draw(&own.scene, &v)?;
+            assert_eq!(stage.gpu.pipelines_made(), ready);
+            assert_eq!(stage.report().lit, lit);
+            if x.abs() == 1. {
+                assert!(image == ends[usize::from(x > 0.)], "wrong light at {x}, cached {cached}");
+            }
+        }
+    }
+    for invalid in [vec![Vec3::ZERO], vec![Vec3::UP; 17]] {
+        v.environment.probe_suns = invalid;
+        assert!(original.draw(&own.scene, &v).unwrap_err().to_string().contains("probe_suns"));
     }
     Ok(())
 }

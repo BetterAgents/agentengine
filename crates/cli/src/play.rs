@@ -270,7 +270,9 @@ impl<'a> Player<'a> {
                 }
             }
             Action::Trace { steps, past } => self.trace(steps, past),
-            Action::Motion { steps, plot, rate, check } => self.motion(steps, plot.as_deref(), *rate, *check),
+            Action::Motion { steps, plot, rate, check, every_frame } => {
+                self.motion(steps, plot.as_deref(), *rate, *check, *every_frame)
+            }
             Action::Shot { file, size, view, overlays, part, passes } if passes.is_empty() => {
                 self.shot(file.as_deref(), size, view, overlays, part)
             }
@@ -972,8 +974,18 @@ impl<'a> Player<'a> {
     }
 
     /// Play steps, and let the game tell how it has moved meanwhile.
-    fn motion(&mut self, steps: &[Step], plot: Option<&str>, rate: Option<u64>, check: bool) -> Result<Done> {
+    fn motion(
+        &mut self,
+        steps: &[Step],
+        plot: Option<&str>,
+        rate: Option<u64>,
+        check: bool,
+        every_frame: bool,
+    ) -> Result<Done> {
         let mut args = json!({"start": true});
+        if every_frame {
+            args["every_frame"] = true.into();
+        }
         if let Some(rate) = rate {
             args["rate"] = rate.into();
         }

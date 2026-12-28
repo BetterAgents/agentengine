@@ -1,0 +1,68 @@
+# The profile sets light, water and air. Switch it to quality/economy or quality/high.
+[entities.light]
+prefab = "quality/balanced"
+
+[entities.coast]
+prefab = "headland"
+
+[entities.switch]
+at = [7.8, 5.1, -29.76]
+
+[entities.player]
+at = [-0.455, 0.60, 10.4]
+first_person = { player = true, eyes = 1.52, dip = 0.035, lean = 1, wide = 0.98, legs = { walk = 1.21, run = 2.85, sprint = 4.7, gain = 10, brake = 18, slide = 0, dodge = 0 } }
+character = {}
+collider = {shape.capsule = {radius = 0.29, height = 1.66}, offset = [0, 0.83, 0]}
+sounds = { footstep = "", land = "" }
+footfalls = {}
+
+[entities.camera]
+prefab = "camera-eyes"
+camera.fov = 57
+rig.target = "player"
+rig.pitch = -2.1
+rig.rise = 0.11
+rig.bob = 0.007
+
+[entities.surf]
+prefab = "ambience-sea"
+sound.volume = 0.54
+
+[entities.wind]
+prefab = "ambience-wind"
+sound.volume = 0.24
+
+# Sea breeze. Each group hears the same front pass at its own location.
+[entities.gust]
+wind = { strength = 0.48, toward = 84, gusts = 0.83 }
+
+[entities.shoots]
+prefab = "footfalls/rustle"
+rustle = { volume = 0.22 }
+at = [[2.81,1.15,8.1],[4.43,1.07,-8.22],[10.13,3.84,-23.97]]
+
+# A nine-second rotation begins when the signal is given.
+[entities.signal]
+at = [7.8, 14.02, -32]
+light = { color = "#ffd289", energy = 0, range = 69, spot = 7 }
+
+
+# Three gliders in the updraft off the headland.
+[entities.gull]
+prefab = "headland/gull"
+movable = {}
+at = [-13, 7.2, -28]
+sea_bird = { center = [-13, 7.2, -12], period = 957, phase = 0 }
+
+[entities.mate]
+prefab = "headland/gull"
+movable = {}
+at = [-12, 8.1, -26]
+sea_bird = { center = [-12.2, 8.1, -10.8], period = 1017, phase = 0.038 }
+
+[entities.young]
+prefab = "headland/gull"
+movable = {}
+at = [-9.3, 7.7, -27.2]
+transform.scale = [0.87, 0.87, 0.87]
+sea_bird = { center = [-12.1, 7.7, -10.4], period = 932, phase = 0.054 }

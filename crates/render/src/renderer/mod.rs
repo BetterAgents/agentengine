@@ -5,6 +5,7 @@ mod batch;
 mod bloom;
 mod device;
 pub use device::{Preload, Renderer};
+mod enlarge;
 mod focus;
 mod guest;
 mod halves;
@@ -42,6 +43,46 @@ use agentengine_gpu::{Coming, Frame as Submitted, Gpu, Graph, wgpu::*};
 use bytemuck::{Pod, Zeroable};
 
 use std::{ops::Range, sync::Arc};
+
+enum MirrorPass<'a> {
+    Draw { pass: &'a mut ScenePass, camera: &'a crate::View, image: Texture, stats: &'a mut Stats },
+    Lit { source: &'a Frame, to_source: Pose },
+}
+
+impl Frame {
+    /// The shadow matrices take positions in the original camera's coordinates. Both eyes may have
+    /// their own floating origins, so compose the change of basis in double precision.
+    fn borrow_sun(&mut self, source: &Self, to_source: &Pose) {
+        let lookup = |matrix: [[f32; 4]; 4]| {
+            let precise = matrix.map(|column| column.map(f64::from));
+            to_f32(&mul(&precise, &to_source.matrix()))
+        };
+        self.shadow_near = lookup(source.shadow_near);
+        self.shadow_far = lookup(source.shadow_far);
+        self.shadow_split = source.shadow_split;
+        self.shadow_fade = source.shadow_fade;
+        self.shadow_pixel = source.shadow_pixel;
+        self.shadow_normal_bias = source.shadow_normal_bias;
+        self.shadow_opacity = source.shadow_opacity;
+        self.shadow_tests = source.shadow_tests;
+    }
+}
+
+fn sampler(device: &Device, smooth: bool, mips: bool, repeat: bool, anisotropy_clamp: u16) -> Sampler {
+    let address = if repeat { AddressMode::Repeat } else { AddressMode::ClampToEdge };
+    let filter = if smooth { FilterMode::Linear } else { FilterMode::Nearest };
+    device.create_sampler(&SamplerDescriptor {
+        address_mode_u: address,
+        address_mode_v: address,
+        address_mode_w: address,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: if mips { MipmapFilterMode::Linear } else { MipmapFilterMode::Nearest },
+        lod_max_clamp: if mips { 32.0 } else { 0.0 },
+        anisotropy_clamp,
+        ..Default::default()
+    })
+}
 
 const SPOT_SIZE: u32 = 1024;
 /// Edge of the cube of sky that polished metal reflects, if nobody asks for more.
@@ -139,6 +180,10 @@ pub struct Stats {
     pub draws: usize,
     pub visible: u64,
     pub shadow: u64,
+    /// Ordinary draw commands in the first and second sun maps. The second is zero with one map.
+    pub sun_draws: [usize; 2],
+    /// Triangles of those commands, excluding GPU-compacted assemblies like `shadow`.
+    pub sun_triangles: [u64; 2],
     /// What Godot counts as shadow but does not draw, see `Plan::clear`.
     pub clear: u64,
 }
@@ -234,6 +279,7 @@ struct ScenePass {
     copy: std::sync::Arc<util::TextureBlitter>,
     device: Device,
     samplers: [Sampler; 10],
+    anisotropy: u16,
     /// For the camera, the shadow maps and the camera at half size.
     frames: Buffer,
     lamps: Lamps,
@@ -505,32 +551,18 @@ impl ScenePass {
             .collect();
         let output = make("output", width, height, OUTPUT, 1, 1, 1, drawn | read | TextureUsages::COPY_SRC);
 
-        let sampler = |smooth: bool, mips: bool, repeat: bool, anisotropy_clamp| {
-            let address = if repeat { AddressMode::Repeat } else { AddressMode::ClampToEdge };
-            let filter = if smooth { FilterMode::Linear } else { FilterMode::Nearest };
-            device.create_sampler(&SamplerDescriptor {
-                address_mode_u: address,
-                address_mode_v: address,
-                address_mode_w: address,
-                mag_filter: filter,
-                min_filter: filter,
-                mipmap_filter: if mips { MipmapFilterMode::Linear } else { MipmapFilterMode::Nearest },
-                lod_max_clamp: if mips { 32.0 } else { 0.0 },
-                anisotropy_clamp,
-                ..Default::default()
-            })
-        };
+        let anisotropy = batch.environment.anisotropy;
         let samplers = [
-            sampler(false, false, false, 1),
-            sampler(false, false, true, 1),
-            sampler(true, false, false, 1),
-            sampler(true, false, true, 1),
-            sampler(false, true, false, 1),
-            sampler(false, true, true, 1),
-            sampler(true, true, false, 1),
-            sampler(true, true, true, 1),
-            sampler(true, true, false, 4),
-            sampler(true, true, true, 4),
+            sampler(device, false, false, false, 1),
+            sampler(device, false, false, true, 1),
+            sampler(device, true, false, false, 1),
+            sampler(device, true, false, true, 1),
+            sampler(device, false, true, false, 1),
+            sampler(device, false, true, true, 1),
+            sampler(device, true, true, false, 1),
+            sampler(device, true, true, true, 1),
+            sampler(device, true, true, false, anisotropy),
+            sampler(device, true, true, true, anisotropy),
         ];
         let buffer = |label, size: usize, usage| {
             device.create_buffer(&BufferDescriptor {
@@ -666,6 +698,7 @@ impl ScenePass {
             copy,
             device: gpu.device.clone(),
             samplers,
+            anisotropy,
             frames,
             lamps,
             layouts: [layouts.frame.clone(), layouts.light.clone()],
@@ -831,6 +864,7 @@ impl ScenePass {
             fill: [0.0, 1.0, 0.0],
             origin: v3(scene.origin),
             air: air::Numbers::new(env, view, scene.origin),
+            fast_cutouts: u32::from(env.fast_cutouts),
             ..Default::default()
         };
         if env.air.is_some() {
@@ -855,6 +889,7 @@ impl ScenePass {
         main.sun_specular = l.specular;
         let Some(shadows) = env.shadows.as_ref() else { return ([main; 3], Default::default()) };
         main.shadow_opacity = shadows.opacity;
+        main.shadow_tests = shadows.tests.unwrap_or(0);
         let limit = shadows.distance.min(far).max(near + 0.001);
         let split = near + shadows.split * (limit - near);
         let ends = if shadows.one_map() { vec![limit] } else { vec![split, limit] };
@@ -902,17 +937,17 @@ impl ScenePass {
         (frames, planes)
     }
 
-    /// Record and submit one frame into the output texture.
+    /// Record one frame into the output texture.
     fn encode(
         &mut self,
         gpu: &Gpu,
         graph: &mut Graph,
         camera: &crate::View,
-        time: f32,
         mut guest: Option<&mut dyn Guest>,
         merge: Option<&halves::Merge>,
         bloom: Option<&Arc<bloom::Tools>>,
         focus: Option<focus::Wanted>,
+        reflection: Option<MirrorPass<'_>>,
     ) -> Result<Stats> {
         camera.check()?;
         self.world.directional(gpu, &camera.environment);
@@ -925,7 +960,15 @@ impl ScenePass {
             None => self.world.choose(gpu, view),
         }
         self.world.range(view.pose.origin);
-        let ([mut main, near, far], [a, b]) = self.uniforms(view, time);
+        let ([mut main, near, far], [a, b]) = self.uniforms(view, camera.time);
+        if let Some(MirrorPass::Lit { source, to_source }) = &reflection {
+            main.borrow_sun(source, to_source);
+        }
+        if let Some(mirror) = camera.environment.mirror {
+            for (column, depth) in main.clip.iter_mut().zip(mirror.depth) {
+                column[2] = depth;
+            }
+        }
         main.bloom = self.bloom(gpu, camera.environment.spread().zip(bloom));
         self.focus(gpu, view, camera.environment.focus.as_ref().zip(focus));
         let mut frames = [main, near, far, main];
@@ -980,7 +1023,18 @@ impl ScenePass {
         self.shade(gpu, &camera.environment, &frames[0]);
         self.breathe(gpu, view);
         self.halo(gpu, camera.environment.halo && self.bloom.is_none());
-        let mut plan = self.world.plan(&self.materials, view, &casters, self.width);
+        let error = camera.environment.shadows.map_or(0., |s| f64::from(s.error.clamp(0., 2.)));
+        // The narrower texel is across the atlas, also when two cascades share its height.
+        let limits = [1, 2].map(|i| {
+            let scale = f64::from(frames[i].clip[0][0]);
+            if error > 0. && scale > 0. { 2. * error / (scale * f64::from(self.quality.shadow_size)) } else { 0. }
+        });
+        let copies = camera.environment.cull_instances.then_some(&self.batch);
+        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, copies, limits);
+        if camera.environment.mirror.is_some() {
+            // A mirror cannot look into itself or read another transparent surface.
+            plan.transparent.clear();
+        }
         if let Some(name) = &self.general
             && let Some(base) = self.materials.kinds.iter().position(|k| k.name == *name)
         {
@@ -1020,7 +1074,10 @@ impl ScenePass {
                 c.issued.clear();
                 c.prepare(gpu, &mut pass, view, &casters, self.width, &frames, lines, &lamps.reach);
             }
-            for cmd in plan.opaque.iter().chain(&plan.transparent).chain(plan.shadow[..2].iter().flatten()) {
+            // Each lamp face can issue the same commands. Count each use when a capture
+            // requests the GPU's triangle totals. Ordinary frames never read a buffer back.
+            let shadows = plan.shadow.iter().chain(&lamps.calls).flatten();
+            for cmd in plan.opaque.iter().chain(&plan.transparent).chain(shadows) {
                 if !cmd.commands.is_empty() {
                     self.world.compact[cmd.bank].issued.push(cmd.commands.clone());
                 }
@@ -1035,12 +1092,31 @@ impl ScenePass {
         if let Some(merge) = merge {
             self.make_halves(gpu, merge, &visit.steps)?;
         }
+        if camera.environment.mirror.is_none() {
+            self.sun_shadows(graph, &plan);
+        }
+        if let Some(MirrorPass::Draw { pass, camera, image, stats }) = reflection {
+            // Use this very frame's shadow atlas. A mirror never writes to it.
+            if pass.shadow != self.shadow {
+                pass.shadow = self.shadow.clone();
+                pass.relight();
+            }
+            let to_source = view.pose.inverse().mul(&camera.camera.relative(self.batch.origin));
+            let light = MirrorPass::Lit { source: &frames[0], to_source };
+            let mut reflected = camera.clone();
+            reflected.camera = reflected.camera.relative(pass.batch.origin);
+            *stats = pass.encode(gpu, graph, &reflected, None, None, None, None, Some(light))?;
+            graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), image.as_image_copy(), image.size());
+        }
         self.record(graph, &plan, &lamps, &visit, merge);
         let shadows = || plan.shadow.iter().chain(&lamps.calls);
+        let sun_triangles = [0, 1].map(|i| triangles(&plan.shadow[i]));
         let stats = Stats {
             draws: plan.opaque.len() + plan.transparent.len() + shadows().map(Vec::len).sum::<usize>(),
             visible: triangles(&plan.opaque) + triangles(&plan.transparent),
-            shadow: shadows().map(|s| triangles(s)).sum(),
+            shadow: sun_triangles.iter().sum::<u64>() + shadows().skip(2).map(|s| triangles(s)).sum::<u64>(),
+            sun_draws: [0, 1].map(|i| plan.shadow[i].len()),
+            sun_triangles,
             clear: plan.clear,
         };
         Ok(stats)
@@ -1057,7 +1133,13 @@ impl ScenePass {
         }
         let device = &gpu.device;
         let layout = &self.layouts[0];
-        if rebind.buffers {
+        let filtering = self.anisotropy != self.batch.environment.anisotropy;
+        if filtering {
+            self.anisotropy = self.batch.environment.anisotropy;
+            self.samplers[8] = sampler(device, true, true, false, self.anisotropy);
+            self.samplers[9] = sampler(device, true, true, true, self.anisotropy);
+        }
+        if rebind.buffers || filtering {
             self.frame_groups = Self::groups(gpu, layout, &self.frames, &self.lamps, &self.samplers, &mut self.world);
             self.lamps.groups.clear();
         }
@@ -1066,7 +1148,7 @@ impl ScenePass {
             let group = Self::group(device, layout, &lamps.faces, offset, lamps, &self.samplers, &self.world);
             self.lamps.groups.push(group);
         }
-        if rebind.atlas || rebind.buffers {
+        if rebind.atlas || rebind.buffers || filtering {
             self.stale_air();
         }
         Ok(drawn)
@@ -1104,14 +1186,7 @@ impl ScenePass {
         }
     }
 
-    fn record(
-        &self,
-        graph: &mut Graph,
-        plan: &Plan,
-        lamps: &Drawn,
-        visit: &guest::Visit,
-        merge: Option<&halves::Merge>,
-    ) {
+    fn sun_shadows(&self, graph: &mut Graph, plan: &Plan) {
         let (width, lines) = (self.quality.shadow_size, self.shadow_lines());
         {
             let mut pass = graph.render("shadow", &[], Some(depth(&self.shadow, LoadOp::Clear(0.0), StoreOp::Store)));
@@ -1124,6 +1199,15 @@ impl ScenePass {
                 self.calls(&mut pass, calls, true);
             }
         }
+    }
+    fn record(
+        &self,
+        graph: &mut Graph,
+        plan: &Plan,
+        lamps: &Drawn,
+        visit: &guest::Visit,
+        merge: Option<&halves::Merge>,
+    ) {
         if let Some(map) = &self.spot {
             let mut pass = graph.render("suit lamp", &[], Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)));
             pass.set_bind_group(0, &self.frame_groups[3], &[]);
@@ -1201,7 +1285,8 @@ impl ScenePass {
             };
             let kept = if self.focus.is_some() { StoreOp::Store } else { store };
             let depth = depth(&self.depth, LoadOp::Clear(0.0), kept);
-            let mut pass = graph.render("solid", &[Some(attachment)], Some(depth));
+            let label = if env.mirror.is_some() { "mirror" } else { "solid" };
+            let mut pass = graph.render(label, &[Some(attachment)], Some(depth));
             self.shared(&mut pass);
             pass.set_bind_group(3, &self.early_group, &[]);
             self.calls(&mut pass, &plan.opaque, false);
@@ -1214,6 +1299,11 @@ impl ScenePass {
         }
         if apart {
             self.over(graph, plan, visit, merge);
+        }
+        if self.batch.environment.mirror.is_some() {
+            // It only feeds a material on the next view. No blurred levels or lens will read this picture.
+            self.lens(graph, &self.output());
+            return;
         }
         self.blur_by_distance(graph, plan, visit);
         for (view, group) in self.screen[1..].iter().zip(&self.blur_groups) {
@@ -1470,10 +1560,10 @@ impl ScenePass {
 
     /// Exact counts after a completed frame. Ordinary stats skip indirect
     /// triangles so drawing never has to wait for the visibility pass.
-    pub fn assembly_triangles(&self, gpu: &Gpu) -> Result<[u64; 3]> {
+    fn indirect(&self, gpu: &Gpu) -> Result<[u64; 4]> {
         let size = self.world.compact.iter().map(|c| c.indirect.size()).sum::<u64>();
         if size == 0 {
-            return Ok([0; 3]);
+            return Ok([0; 4]);
         }
         let read = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("assembly counts"),
@@ -1489,7 +1579,7 @@ impl ScenePass {
         }
         let data = gpu.map_read(&read, gpu.submit(encoder)?)?;
         let draws: &[[u32; 5]] = bytemuck::cast_slice(&data);
-        let mut totals = [0; 3];
+        let mut totals = [0; 4];
         let mut first = 0;
         for c in &self.world.compact {
             for range in &c.issued {
@@ -1501,6 +1591,14 @@ impl ScenePass {
             first += 4 * c.commands as usize;
         }
         Ok(totals)
+    }
+    fn counted(&self, gpu: &Gpu, mut stats: Stats) -> Result<Stats> {
+        let [visible, near, far, lamps] = self.indirect(gpu)?;
+        stats.visible += visible;
+        stats.shadow += near + far + lamps;
+        stats.sun_triangles[0] += near;
+        stats.sun_triangles[1] += far;
+        Ok(stats)
     }
     /// Begin to bring the picture into main memory. Its alpha means nothing.
     pub fn bring(&self, gpu: &Gpu) -> Result<Coming> {

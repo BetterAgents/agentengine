@@ -153,6 +153,10 @@ pub struct Composed {
     pub lit: Option<Lit>,
     /// `None` is up to the settings of the game.
     pub smoothing: Option<Smoothing>,
+    /// Upper bound on the 3D view alone, or zero for native.
+    pub render_height: u32,
+    /// Prepare on first load, even if this display is smaller or the player chose Native.
+    prepare_enlargement: bool,
     /// See [`Sky::lamps`].
     pub lamps: u32,
     pub background: Color,
@@ -643,6 +647,7 @@ impl Composer {
             let [x, y, w, h] = [share(part.corner, 0), share(part.corner, 1), share(part.size, 0), share(part.size, 1)];
             self.weather.cut(lit, Vec4::new(x, y, w, h));
         }
+        let preferences = session.preferences();
         let mut composed = Composed {
             size,
             keep,
@@ -651,7 +656,13 @@ impl Composer {
             eye,
             framed,
             lit,
-            smoothing: session.preferences().smoothing.or(sky.smoothing),
+            smoothing: preferences.smoothing.or(sky.smoothing),
+            prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
+            render_height: if shot.fine == 1 && shot.part.is_none() {
+                preferences.render_height.unwrap_or(sky.render_height)
+            } else {
+                0
+            },
             lamps: sky.lamps,
             background,
             time: tick,
@@ -843,6 +854,7 @@ pub struct Painter {
     timings: Vec<(String, Duration)>,
     /// What the last picture of a scene was made of.
     drawn: Option<agentengine_render::Stats>,
+    mirror: Option<(agentengine_render::Stats, [u32; 2])>,
     pending: Vec<agentengine_gpu::Frame>,
     /// Work beside which the time of a picture is measured, while somebody does.
     #[cfg(all(feature = "remote", not(feature = "packaged")))]
@@ -855,7 +867,16 @@ pub struct Painter {
 /// Where the last picture is.
 pub enum Painted {
     Scene,
+    /// A separate full-size target, including enlarged scenes with native overlays.
     Flat,
+}
+
+fn scene_size([w, h]: [u32; 2], height: u32) -> [u32; 2] {
+    if height == 0 || h <= height {
+        return [w, h];
+    }
+    let width = (u64::from(w) * u64::from(height) + u64::from(h / 2)) / u64::from(h);
+    [width.max(1) as u32, height]
 }
 
 impl Painter {
@@ -877,6 +898,7 @@ impl Painter {
             fine,
             timings: Vec::new(),
             drawn: None,
+            mirror: None,
             pending: Vec::new(),
             #[cfg(all(feature = "remote", not(feature = "packaged")))]
             reference: None,
@@ -925,23 +947,36 @@ impl Painter {
         }
         if let Some(lit) = &mut picture.lit {
             // Also inside of it, where no particles are: otherwise its materials would be compiled once more in play.
-            let casts = self.effects.cast(&composer.library)?;
+            let casts = self.effects.shadows;
             let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([lit]);
             all.for_each(|lit| lit.environment.guest_shadows = casts);
         }
         let size = picture.size;
         self.drawn = None;
+        self.mirror = None;
         self.refer();
-        let (painted, view) = match (&picture.eye, &picture.lit) {
+        let (painted, view, mut load) = match (&picture.eye, &picture.lit) {
             (Some(eye), Some(lit)) => {
-                let target = self.target(size, window)?;
+                let scene_size = scene_size(size, picture.render_height);
+                let overlay =
+                    if scene_size != size { Some(self.flat(size)?.create_view(&Default::default())) } else { None };
+                let target = self.target(scene_size, window)?;
                 let view = View { projection: picture.projection(eye), ..seen(eye, lit, picture.time, target) };
                 let inside = self.inside(&picture)?;
-                let quality = self.quality(size, picture.smoothing);
+                let quality = self.quality(scene_size, picture.smoothing);
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
                     None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
                 };
+                if picture.prepare_enlargement {
+                    renderer.prepare_enlargement(&self.gpu)?;
+                }
+                if self.effects.decals {
+                    renderer.anticipate(&self.gpu, "decal")?;
+                }
+                for texture in &lit.prepared {
+                    renderer.texture(&self.gpu, texture)?;
+                }
                 renderer.set_smoothing(quality.samples, quality.smoothing);
                 // A person rather sees a shadow of before for a moment, or the scene without the light of probes, than
                 // nothing. A picture on its own waits for both, and is the same whatever was drawn before.
@@ -949,34 +984,49 @@ impl Painter {
                 renderer.set_lamp_quality(LampQuality { lamps: picture.lamps, redraws, ..LampQuality::default() });
                 renderer.wait_for_probes(!window);
                 if window {
-                    renderer.resize(size[0], size[1]);
+                    renderer.resize(scene_size[0], scene_size[1]);
                 }
                 let scene = &composer.stage.scene;
+                let waters = &mut composer.stage.waters;
+                if !inside.is_empty() {
+                    waters.reflection(scene, None)?;
+                }
                 for (image, target, view) in &inside {
                     renderer.record(&self.gpu, &mut self.graph, scene, view)?;
                     self.pass.image(&self.gpu, image.clone(), &renderer.texture(&self.gpu, target)?)?;
                 }
-                self.drawn =
-                    Some(match self.effects.scene(&self.gpu, renderer, quality.samples, &view.environment)? {
-                        Some(particles) => renderer.record_with(&self.gpu, &mut self.graph, scene, &view, particles)?,
-                        None => renderer.record(&self.gpu, &mut self.graph, scene, &view)?,
-                    });
+                let particles = self.effects.scene(&self.gpu, renderer, quality.samples, &view.environment)?;
+                self.drawn = Some(
+                    if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))?
+                        && let Target::Texture(image) = &capture.target
+                    {
+                        let guest = particles.map(|p| p as &mut dyn agentengine_render::Guest);
+                        let (main, reflected) =
+                            renderer.record_reflected(&self.gpu, &mut self.graph, scene, &view, &capture, guest)?;
+                        self.mirror = Some((reflected, image.size()));
+                        main
+                    } else if let Some(particles) = particles {
+                        renderer.record_with(&self.gpu, &mut self.graph, scene, &view, particles)?
+                    } else {
+                        renderer.record(&self.gpu, &mut self.graph, scene, &view)?
+                    },
+                );
                 if let Some(report) = renderer.probes().filter(|_| picture.shows_probes) {
                     let whole = picture.whole.map_or(size, |(whole, _)| whole);
                     probes::show(&report, eye, whole, &mut picture.canvas);
                 }
-                (Painted::Scene, renderer.output()?)
+                if let Some(view) = overlay {
+                    renderer.enlarge(&self.gpu, &mut self.graph, &view)?;
+                    (Painted::Flat, view, wgpu::LoadOp::Load)
+                } else {
+                    (Painted::Scene, renderer.output()?, wgpu::LoadOp::Load)
+                }
             }
             _ => {
                 let view = self.flat(size)?.create_view(&wgpu::TextureViewDescriptor::default());
-                (Painted::Flat, view)
-            }
-        };
-        let mut load = match painted {
-            Painted::Scene => wgpu::LoadOp::Load,
-            Painted::Flat => {
                 let c = picture.background;
-                wgpu::LoadOp::Clear(wgpu::Color { r: c.r.into(), g: c.g.into(), b: c.b.into(), a: 1. })
+                let clear = wgpu::Color { r: c.r.into(), g: c.g.into(), b: c.b.into(), a: 1. };
+                (Painted::Flat, view, wgpu::LoadOp::Clear(clear))
             }
         };
         let art = composer.library.art();
@@ -1236,19 +1286,59 @@ impl Painter {
     pub fn latest(&self) -> &[(String, Duration)] {
         &self.timings
     }
+    /// The last 3D picture, before enlargement. Flat pictures have no such size.
+    pub(crate) fn last_scene_size(&self) -> Option<[u32; 2]> {
+        self.drawn.as_ref()?;
+        self.renderer.as_ref().map(|r| [r.width, r.height])
+    }
     /// The name of the graphics card, how many pipelines were made on it so far, and how much it had to draw for the last
     /// picture. A flat one is not counted.
     pub fn drawn(&self) -> Value {
         let mut value = json!({"card": self.gpu.adapter.get_info().name, "pipelines": self.gpu.pipelines_made()});
         if let Some(stats) = &self.drawn {
+            value["triangle_counts"] = "direct".into();
             value["triangles"] = stats.visible.into();
             value["shadow_triangles"] = stats.shadow.into();
+            value["sun_triangles"] = stats.sun_triangles.into();
+            value["sun_draws"] = stats.sun_draws.into();
+            if let Some(renderer) = &self.renderer {
+                value["scene_size"] = json!([renderer.width, renderer.height]);
+                value["mesh_bytes"] = renderer.mesh_bytes().into();
+                value["view_allocations"] = renderer.view_allocations().into();
+                value["rebuilds"] = renderer.rebuilds().into();
+            }
             value["draws"] = stats.draws.into();
+            if let Some((reflected, size)) = &self.mirror {
+                value["mirror"] = json!({"size": size, "triangles": reflected.visible, "draws": reflected.draws});
+            }
             if let Some(report) = self.probes() {
                 value["probes"] = probes::told(&report).into();
+                value["probe_stats"] = json!({
+                    "ready":report.is_ready, "points":report.probes.len(), "nodes":report.nodes,
+                    "bakes":report.bakes, "lit":report.lit, "seconds":report.seconds,
+                });
             }
         }
         value
+    }
+    /// For a capture or an explicit request only. Wait until the copies in assemblies
+    /// have been culled and the card has picked a level of detail for each of them.
+    pub fn counted(&self) -> Result<Value> {
+        let mut value = self.drawn();
+        let (Some(renderer), Some(direct)) = (&self.renderer, self.drawn) else { return Ok(value) };
+        let (all, mirror) = renderer.counts_with_assemblies(&self.gpu, direct, self.mirror.map(|(stats, _)| stats))?;
+        value["triangle_counts"] = "including_assemblies".into();
+        value["triangles"] = all.visible.into();
+        value["shadow_triangles"] = all.shadow.into();
+        value["sun_triangles"] = all.sun_triangles.into();
+        value["assemblies"] = json!({"triangles": all.visible-direct.visible,
+            "shadow_triangles": all.shadow-direct.shadow,
+            "sun_triangles": ([0,1].map(|i| all.sun_triangles[i]-direct.sun_triangles[i]))});
+        if let (Some(count), Some((before, _))) = (mirror, self.mirror) {
+            value["mirror"]["triangles"] = count.visible.into();
+            value["mirror"]["assembly_triangles"] = (count.visible - before.visible).into();
+        }
+        Ok(value)
     }
     /// How long the passes of the last picture took on the graphics card.
     pub fn times(&mut self) -> Vec<(String, Duration)> {
@@ -1419,7 +1509,19 @@ mod tests {
         }
         fn step(&mut self, _: &mut Step<()>) {}
         fn draw(&self, frame: &mut Frame) {
-            if !self.page.is_empty() {
+            if self.page == "ruler" {
+                for i in 0..32 {
+                    let x = frame.size.x * i as f32 / 32.;
+                    let rect = Rect2::new(Vec2::new(x, 0.), Vec2::new(frame.size.x / 32., frame.size.y * 0.125));
+                    frame.canvas.draw_rect(
+                        rect,
+                        if i % 2 == 0 { Color::WHITE } else { Color::BLACK },
+                        true,
+                        -1.,
+                        false,
+                    );
+                }
+            } else if !self.page.is_empty() {
                 let page = Image::new(self.page.as_str(), 320, 180);
                 frame.canvas.draw_texture_rect(&page, Rect2::new(Vec2::ZERO, frame.size), false, Color::WHITE, false);
             }
@@ -1468,6 +1570,71 @@ mod tests {
     fn host(scene: &str) -> Host<Boxes> {
         let root = std::env::temp_dir().join("agentengine no such folder");
         Host::new(Session::new(1, Some(scene), root).unwrap())
+    }
+
+    #[test]
+    fn only_games_asking_for_a_scene_ceiling_load_the_filter() -> Result<()> {
+        let mut host = host("boxes");
+        let shot = Shot::new([240, 136]);
+        let native = host.take(&shot)?;
+        let original = host.painter()?.gpu.pipelines_made();
+        host.session.player.profile.preferences.render_height = Some(0);
+        assert!(native == host.take(&shot)?);
+        assert_eq!(host.painter()?.gpu.pipelines_made(), original + 1);
+        host.session.player.profile.preferences.render_height = Some(100);
+        host.take(&shot)?;
+        assert_eq!(host.painter()?.gpu.pipelines_made(), original + 1);
+        assert_eq!(host.painter()?.drawn()["scene_size"], json!([176, 100]));
+        Ok(())
+    }
+
+    #[test]
+    fn enlargement_keeps_the_interface_and_reference_pictures_at_full_resolution() -> Result<()> {
+        assert_eq!(scene_size([1397, 840], 720), [1197, 720]);
+        assert_eq!(scene_size([1280, 720], 900), [1280, 720]);
+        assert_eq!(scene_size([1, 991], 90), [1, 90]);
+        let mut host = host("boxes");
+        host.session.state.game.page = "ruler".into();
+        let sky = host.session.state.game.world.spawn("sky");
+        let mut daylight = Sky::new(Mood::Day);
+        daylight.render_height = 90;
+        host.session.state.game.world.with(sky, daylight);
+        let shot = Shot::new([320, 180]);
+        let player = |host: &mut Host<Boxes>, height| {
+            host.session.player.profile.preferences.render_height = height;
+        };
+        player(&mut host, Some(0));
+        let native = host.take(&shot)?;
+        assert_eq!(host.painter()?.drawn()["scene_size"], json!([320, 180]));
+        let ready = host.painter()?.gpu.pipelines_made();
+        player(&mut host, None);
+        let scaled = host.take(&shot)?;
+        assert_eq!(host.painter()?.drawn()["scene_size"], json!([160, 90]));
+        assert_eq!((scaled.width, scaled.height), (320, 180));
+        let strip = 320 * 4 * 18;
+        assert!(native.rgba[..strip].contains(&0) && native.rgba[..strip].contains(&255));
+        assert!(scaled.rgba[..strip] == native.rgba[..strip]);
+        assert!(scaled.mismatches(&native)? > 100);
+        let error: u64 = scaled.rgba.iter().zip(&native.rgba).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        assert!(error < 6 * 320 * 180 * 3, "scene shifted or orientation changed");
+        player(&mut host, Some(126));
+        let display = host.show(&shot)?;
+        assert_eq!(display.texture().width(), 320);
+        assert_eq!(host.painter()?.drawn()["scene_size"], json!([224, 126]));
+        assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+        player(&mut host, Some(1));
+        host.take(&shot)?;
+        assert_eq!(host.painter()?.drawn()["scene_size"], json!([2, 1]));
+        player(&mut host, Some(0));
+        assert!(host.take(&shot)? == native);
+        player(&mut host, None);
+        assert!(host.take(&shot)? == scaled);
+        let reference = Shot { fine: 4, ..Shot::new(shot.size) };
+        host.take(&reference)?;
+        assert_eq!(host.painter()?.drawn()["scene_size"], json!([320, 180]));
+        let crop = Shot { part: Some(Part { corner: [32, 24], size: [120, 108], zoom: 1. }), ..shot };
+        assert_eq!(host.prepare(&crop)?.render_height, 0);
+        Ok(())
     }
 
     /// Whatever was drawn before, and in whatever order the things came.

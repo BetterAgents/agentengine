@@ -1,5 +1,6 @@
 //! The land as numbers: heights and colors of a grid, and what lies between.
 use crate::noise::{layers, mix, step};
+use crate::road::{self, Road};
 use crate::shape::{Form, Picture};
 use crate::terrain::{Landform, Paint, Stamp, Terrain};
 use agentengine_core::math::real;
@@ -27,7 +28,10 @@ impl Placed {
         Self { stamp, at: [0.; 2], turn: [1., 0.], height: 0. }
     }
     fn place(&self, at: Vec2) -> [f64; 2] {
-        let ([x, z], [cos, sin]) = ([f64::from(at.x), f64::from(at.y)], self.turn);
+        self.transform([f64::from(at.x), f64::from(at.y)])
+    }
+    fn transform(&self, [x, z]: [f64; 2]) -> [f64; 2] {
+        let [cos, sin] = self.turn;
         [self.at[0] + x * cos + z * sin, self.at[1] - x * sin + z * cos]
     }
     /// The other way around, for a place on the terrain.
@@ -98,6 +102,13 @@ pub fn problem(land: &Terrain) -> Option<Fault> {
         return Some(
             fault.fix(format!("its cells are now {least:.2} m wide; write `cell = {least:.2}` or a smaller size")),
         );
+    }
+    for (i, stamp) in land.stamps.iter().enumerate() {
+        if let Stamp::Road(road) = stamp
+            && let Err(fault) = road.line()
+        {
+            return Some(Fault { cause: format!("stamps/{i}/road: {}", fault.cause), ..fault });
+        }
     }
     None
 }
@@ -242,6 +253,43 @@ impl Field {
         Some(Spot { height: height as f32, normal, paint })
     }
 
+    /// The same height and paint as `spot`, with a continuous normal for materials and
+    /// vegetation. Interpolate the normals at cell centres, clamping at the field edge.
+    /// For the exact triangle hit by a ray use `spot`.
+    pub fn surface(&self, x: f64, z: f64) -> Option<Spot> {
+        let mut spot = self.spot(x, z)?;
+        let (cell, [u, v]) = self.cell_at(x, z)?;
+        let between = |i: usize, part: f64, count: u32| {
+            let at = (i as f64 + part - 0.5).clamp(0., f64::from(count - 1));
+            let first = at.floor() as usize;
+            (first, (first + 1).min(count as usize - 1), at - first as f64)
+        };
+        let (left, right, u) = between(cell[0], u, self.columns);
+        let (top, bottom, v) = between(cell[1], v, self.rows);
+        let [wide, long] = self.cell();
+        let normal = |i, j| {
+            let [a, b, c, d] = self.four([i, j]);
+            Vec3::new(((a + c - b - d) / (2. * wide)) as f32, 1., ((a + b - c - d) / (2. * long)) as f32).normalized()
+        };
+        let row = |j| normal(left, j).lerp(normal(right, j), u);
+        spot.normal = row(top).lerp(row(bottom), v).normalized();
+        Some(spot)
+    }
+
+    /// How much rising land shuts out the sky, from 0 to 1. Sample four directions
+    /// at two distances in metres. The edge height continues past the last corner.
+    /// Like `spot`, this returns None for a query outside the field.
+    pub fn shelter(&self, x: f64, z: f64) -> Option<f32> {
+        let height = self.height(x, z)?;
+        let mut sum = 0.;
+        for [dx, dz] in [[1., 0.], [-1., 0.], [0., 1.], [0., -1.]] {
+            let rise = |r: f64| (self.nearest([x + r * dx, z + r * dz]) - height) / r;
+            let slope = rise(3.).max(rise(10.)).max(0.);
+            sum += slope / (1. + slope * slope).sqrt();
+        }
+        Some((sum * 0.25) as f32)
+    }
+
     /// Change the land. The order counts.
     pub fn stamp(&mut self, stamps: &[Placed]) {
         for one in stamps {
@@ -252,16 +300,20 @@ impl Field {
         }
     }
 
-    /// Visit the corners within some metres of a box, with their places.
-    fn near(&self, [low, high]: [[f64; 2]; 2], mut visit: impl FnMut(usize, [f64; 2])) {
+    fn ranges(&self, [low, high]: [[f64; 2]; 2]) -> [std::ops::Range<usize>; 2] {
         let range = |low: f64, high: f64, size: f32, n: u32| {
             let at = |v: f64| (v / f64::from(size) + 0.5) * f64::from(n);
             let first = at(low).ceil().clamp(0., f64::from(n) + 1.) as usize;
             let last = at(high).floor().clamp(-1., f64::from(n));
             first..(last + 1.) as usize
         };
-        for j in range(low[1], high[1], self.size.y, self.rows) {
-            for i in range(low[0], high[0], self.size.x, self.columns) {
+        [range(low[0], high[0], self.size.x, self.columns), range(low[1], high[1], self.size.y, self.rows)]
+    }
+    /// Visit the corners within some metres of a box, with their places.
+    fn near(&self, bounds: [[f64; 2]; 2], mut visit: impl FnMut(usize, [f64; 2])) {
+        let [across, rows] = self.ranges(bounds);
+        for j in rows {
+            for i in across.clone() {
                 let place = j * (self.columns as usize + 1) + i;
                 visit(place, self.corner(place));
             }
@@ -367,6 +419,7 @@ impl Field {
                 let points: Vec<[f64; 2]> = points.iter().map(|point| one.place(*point)).collect();
                 self.road(&points, f64::from(*width) / 2., f64::from(*soft), f64::from(*depth), *paint);
             }
+            Stamp::Road(road) => self.tapered(one, road),
             Stamp::Paint { at, radius, paint, soft } => {
                 let (at, radius, soft) = (one.place(*at), f64::from(*radius), f64::from(*soft));
                 let mut news = Vec::new();
@@ -387,6 +440,52 @@ impl Field {
         }
     }
 
+    fn tapered(&mut self, one: &Placed, road: &Road) {
+        // The reader and Store::problems report invalid stamps before drawing.
+        let Ok(line) = road.line() else { return };
+        let soft = f64::from(road.soft);
+        let half = f64::from(road.widths.iter().copied().fold(0., f32::max)) * 0.5;
+        let points: Vec<_> = line.points.iter().map(|&p| one.transform(p)).collect();
+        let heights = self.road_heights(&points, half, soft, road::SPACING);
+        // Bound the rows by the bends. Project each corner only once, even on a tight bend.
+        let mut spans = vec![None::<std::ops::Range<usize>>; self.rows as usize + 1];
+        let reach = half + soft + 1.;
+        for pair in points.windows(2) {
+            let low = std::array::from_fn(|i| pair[0][i].min(pair[1][i]) - reach);
+            let high = std::array::from_fn(|i| pair[0][i].max(pair[1][i]) + reach);
+            let [across, rows] = self.ranges([low, high]);
+            if !across.is_empty() {
+                for row in rows {
+                    let span = spans[row].get_or_insert_with(|| across.clone());
+                    span.start = span.start.min(across.start);
+                    span.end = span.end.max(across.end);
+                }
+            }
+        }
+        for (row, span) in spans.into_iter().enumerate() {
+            let Some(span) = span else { continue };
+            for i in span {
+                let place = row * (self.columns as usize + 1) + i;
+                let near = line.project(one.within(self.corner(place)));
+                let half = near.width * 0.5;
+                if near.distance <= half + soft + 1. {
+                    let h = mix(heights[near.segment], heights[near.segment + 1], near.t);
+                    self.pave(place, near.distance, h - f64::from(road.depth), half, soft, road.paint);
+                }
+            }
+        }
+    }
+
+    // The road goes up and down with the land, but not over each bump.
+    fn road_heights(&self, line: &[[f64; 2]], half: f64, soft: f64, spacing: f64) -> Vec<f64> {
+        let mut heights: Vec<f64> = line.iter().map(|p| self.nearest(*p)).collect();
+        let reach = ((half * 2. + soft * 2. + 4.) / spacing).ceil() as usize;
+        for _ in 0..3 {
+            heights = smoothed(&heights, reach);
+        }
+        heights
+    }
+
     fn road(&mut self, points: &[[f64; 2]], half: f64, soft: f64, depth: f64, paint: Paint) {
         let [wide, long] = self.cell();
         let short = wide.min(long) * 0.5;
@@ -394,12 +493,7 @@ impl Field {
         if line.is_empty() {
             return;
         }
-        // The road goes up and down with the land, but not over each bump.
-        let mut heights: Vec<f64> = line.iter().map(|p| self.nearest(*p)).collect();
-        let reach = ((half * 2. + soft * 2. + 4.) / short.max(0.25)).ceil() as usize;
-        for _ in 0..3 {
-            heights = smoothed(&heights, reach);
-        }
+        let heights = self.road_heights(&line, half, soft, short.max(0.25));
         let all = half + soft + 1.;
         let mut best: std::collections::BTreeMap<usize, (f64, f64)> = std::collections::BTreeMap::new();
         for i in 0..line.len().max(2) - 1 {
@@ -408,10 +502,7 @@ impl Field {
             let low = [a[0].min(b[0]) - all, a[1].min(b[1]) - all];
             let high = [a[0].max(b[0]) + all, a[1].max(b[1]) + all];
             self.near([low, high], |place, p| {
-                let along = [b[0] - a[0], b[1] - a[1]];
-                let length = (along[0] * along[0] + along[1] * along[1]).max(1e-12);
-                let t = (((p[0] - a[0]) * along[0] + (p[1] - a[1]) * along[1]) / length).clamp(0., 1.);
-                let away = distance([a[0] + along[0] * t, a[1] + along[1] * t], p);
+                let (t, away) = road::project(a, b, p);
                 let one = best.entry(place).or_insert((f64::MAX, 0.));
                 if away < one.0 {
                     *one = (away, mix(from, to, t));
@@ -419,17 +510,20 @@ impl Field {
             });
         }
         for (place, (away, height)) in best {
-            let p = self.corner(place);
-            let old = f64::from(self.heights[place]);
-            self.heights[place] = mix(height - depth, old, step(half, half + soft.max(1e-3), away)) as f32;
-            // Its edge is a little ragged, as if worn by feet.
-            let sway = 0.35 * half.min(1.5) * layers(977, p.map(|v| v / 3.), 2, 0.5);
-            self.color(place, paint, 1. - step(half * 0.75 - 0.3, half + 0.55, away + sway));
+            self.pave(place, away, height - depth, half, soft, paint);
         }
+    }
+
+    fn pave(&mut self, place: usize, away: f64, height: f64, half: f64, soft: f64, paint: Paint) {
+        let old = f64::from(self.heights[place]);
+        self.heights[place] = mix(height, old, step(half, half + soft.max(1e-3), away)) as f32;
+        // Its edge is a little ragged, as if worn by feet.
+        let sway = 0.35 * half.min(1.5) * layers(977, self.corner(place).map(|v| v / 3.), 2, 0.5);
+        self.color(place, paint, 1. - step(half * 0.75 - 0.3, half + 0.55, away + sway));
     }
 }
 
-fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
+pub(crate) fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     let (x, z) = (a[0] - b[0], a[1] - b[1]);
     (x * x + z * z).sqrt()
 }
@@ -447,14 +541,18 @@ fn smoothed(values: &[f64], reach: usize) -> Vec<f64> {
     (0..values.len()).map(mean).collect()
 }
 
-/// A smooth line through all points, with a point every `every` metres.
-fn curve(points: &[[f64; 2]], every: f64) -> Vec<[f64; 2]> {
+pub(crate) fn steps(a: [f64; 2], b: [f64; 2], every: f64) -> usize {
+    (distance(a, b) / every).ceil().clamp(1., 100_000.) as usize
+}
+
+/// A smooth line through all points. Subdivide each control span by its chord length.
+pub(crate) fn curve(points: &[[f64; 2]], every: f64) -> Vec<[f64; 2]> {
     let Some(first) = points.first() else { return Vec::new() };
     let mut line = vec![*first];
     for i in 0..points.len().saturating_sub(1) {
         let at = |k: isize| points[(i as isize + k).clamp(0, points.len() as isize - 1) as usize];
         let (a, b, c, d) = (at(-1), at(0), at(1), at(2));
-        let steps = (distance(b, c) / every).ceil().clamp(1., 100_000.) as usize;
+        let steps = steps(b, c, every);
         for k in 1..=steps {
             let t = k as f64 / steps as f64;
             line.push(std::array::from_fn(|n| {

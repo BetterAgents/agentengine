@@ -1,0 +1,13 @@
+# Through trees the sky fills a smaller arc than on open ground.
+extends = "landscape/dusk"
+spawned = true
+sky.shadow_distance = 40
+sky.cull_instances = true
+sky.shadow_error = 0.45
+sky.exposure = 0.38
+sky.strength = 0.37
+sky.ambient = 2.64
+sky.ambient_color = "#c5daff"
+sky.contrast = 1.13
+sky.air.scatter = 0.41
+sky.fog = 109

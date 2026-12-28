@@ -1,0 +1,33 @@
+about = "A few displaced grains, with just enough fine dust to catch the light."
+duration = 0.1
+loop = false
+
+[emitters.stones]
+burst = 10
+shape.disc = { radius = 0.085, hole = 0.45 }
+offset = [0, 0.018, 0]
+spread = 67
+lifetime = [0.19, 0.39]
+speed = [0.55, 1.35]
+gravity = 9.8
+size = [0.012, 0.031]
+color = { any = ["#715f4b", "#c3b79f", "#88765b", "#554f43"] }
+alpha = [[0, 1], [0.55, 1], [1, 0]]
+collide = { planes = [{}], bounce = 0.25, friction = 0.75 }
+texture = "disc"
+lit = true
+
+[emitters.fines]
+burst = 4
+shape.disc = { radius = 0.1, outwards = true }
+offset = [0, 0.046, 0]
+velocity = [0, 0.18, 0]
+lifetime = [0.26, 0.52]
+speed = [0.3, 0.7]
+drag = 2.6
+size = { value = [0.2, 0.35], over_life = [0.37, 0.9, 1.15] }
+color = ["#cabc9e", "#b79c78"]
+alpha = { value = 0.28, over_life = [[0, 0], [0.16, 1], [1, 0]] }
+angle = [0, 360]
+texture = "smoke"
+lit = true

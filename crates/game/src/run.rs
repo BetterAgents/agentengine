@@ -5,6 +5,7 @@ use crate::base::Base;
 use crate::blame;
 use crate::crash::{UNFINISHED, guard};
 use crate::files::{Files, Made};
+use crate::frame_log::{FrameLog, Picture};
 use crate::game::{Game, Mouse, Settings};
 use crate::host::Host;
 use crate::picture::{Pixels, Shot};
@@ -522,6 +523,7 @@ pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Live
         overlays: 0,
         photo: false,
         end: args.ticks,
+        frame_log: args.frame_log.as_deref().map(FrameLog::new).transpose()?,
         proof: args.proof.clone().map(Proof::new).transpose()?,
         failed: false,
     };
@@ -596,6 +598,7 @@ struct Screen<G: Game> {
     overlays: usize,
     photo: bool,
     end: Option<u64>,
+    frame_log: Option<FrameLog>,
     proof: Option<Proof>,
     failed: bool,
 }
@@ -789,6 +792,10 @@ impl<G: Game> Screen<G> {
         }
         let is_drawn = self.host.session.settings.cursors.is_some() && self.host.session.broken.is_none();
         desktop.mouse_mode(match mouse {
+            // The recording supplies the controls. A timed replay need not take the pointer from the person watching.
+            _ if self.frame_log.is_some() && (self.host.session.is_played() || self.proof.is_some()) => {
+                MouseMode::Visible
+            }
             Mouse::Visible if is_drawn => MouseMode::Hidden,
             Mouse::Visible => MouseMode::Visible,
             Mouse::Hidden => MouseMode::Hidden,
@@ -923,6 +930,20 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
+        if let Some(log) = &mut self.frame_log {
+            log.presented(
+                Instant::now(),
+                Picture {
+                    tick: self.host.session.tick.0,
+                    weight: shot.weight,
+                    size,
+                    scene: self.host.painter()?.last_scene_size(),
+                    waited: output.waited,
+                    refresh: self.screen.and_then(|(_, seconds)| seconds),
+                    ahead: output.config.desired_maximum_frame_latency,
+                },
+            )?;
+        }
         if let (Some(mut rgba), Some(proof)) = (shown, &mut self.proof) {
             if matches!(output.config.format, wgpu::TextureFormat::Bgra8Unorm) {
                 rgba.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));

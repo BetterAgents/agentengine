@@ -1,0 +1,19 @@
+# The broad broken end is at the origin, the shallower end 3.82 m along +X.
+spawned = true
+surface = "wood"
+mesh.model.file = "models/woodland/windfall.glb"
+collider.shape.model.name = "models/woodland/windfall-solid.glb"
+material = { like = "woodland/trunk", color = "#b8a898", wet = 0.13, over = { like = "natural-moss", by = "up", amount = 0.327, color = "#949946", roughness = 0.93 } }
+
+[parts.ends]
+mesh.model.file = "models/woodland/rings.glb"
+material = { texture = "textures/woodland/rings.webp", normal = "textures/woodland/ring-grooves.jpg", normal_strength = 0.91, roughness = 0.91 }
+
+[parts.brackets]
+mesh.model.file = "models/woodland/brackets.glb"
+material = { roughness = 0.71 }
+
+# Move the bare patch with the log so stems never grow out of its broken end.
+[parts.footprint]
+at = [1.57, 0, 0]
+clearing = { size = [3.96, 0.67], soft = 0.13 }

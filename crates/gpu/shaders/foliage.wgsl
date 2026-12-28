@@ -9,7 +9,8 @@ struct Material {
     // In the world, and where a copy has vanished. 0 is never.
     eye: vec3f,
     distance: f32,
-    // See `blown`.
+    // See `blown`. The w component selects the original look (0), leaf lighting (-1) or
+    // leaf lighting and a shared gust before each plant applies its own sway (1).
     wind: vec4f,
     tint: vec4f,
     // Of snow or sand on top. The alpha is how much of it there is.
@@ -51,13 +52,24 @@ fn place_plant(in: VertexIn) {
         shown = 1.0 - smoothstep(m.distance * 0.85, m.distance, distance(root, m.eye));
     }
     let high = max(VERTEX.y, 0.0) * INSTANCE_CUSTOM.y;
-    let soft = select(in.color.a * (0.35 + 0.12 * high), high * high * m.bend, m.bend >= 0.0);
+    var soft = select(in.color.a * (0.35 + 0.12 * high), high * high * m.bend, m.bend >= 0.0);
+    if m.wind.w > 0.0 {
+        // Pin the foot even when the first coloured corner belongs to a leaf.
+        soft *= INSTANCE_CUSTOM.z * smoothstep(0.0, 0.22, high);
+    }
     VERTEX *= shown;
     place_vertex();
     if soft > 0.0 {
-        let push = blown(root.xz, vec4f(m.wind.xyz, frame.time), INSTANCE_CUSTOM.x) * soft * shown;
+        var push = blown(root.xz, vec4f(m.wind.xyz, frame.time), INSTANCE_CUSTOM.x) * soft * shown;
         // Leaves tremble on their own.
-        let leaf = sin(frame.time * 4.1 + dot(in.position, vec3f(3.1, 2.3, 4.7))) * length(m.wind.xy) * 0.05 * soft;
+        var phase = frame.time * 4.1 + dot(in.position, vec3f(3.1, 2.3, 4.7));
+        var scale = soft;
+        if m.wind.w > 0.0 {
+            phase += INSTANCE_CUSTOM.x * 6.2831853;
+            scale *= shown;
+            push *= min(1.0, high * 0.75 * shown / max(length(push), 1e-6));
+        }
+        let leaf = sin(phase) * length(m.wind.xy) * 0.05 * scale;
         VERTEX += mat3_from4(frame.view) * vec3f(push.x, leaf - 0.12 * dot(push, push), push.y);
     }
 }
@@ -91,8 +103,21 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     ROUGHNESS = m.roughness;
     METALLIC = m.metallic;
     SPECULAR = 0.3;
-    // The few corners of a crown would draw the edge of its own shadow as a line, so leaves ask a step outside of it.
-    VERTEX += NORMAL * 0.35 * smoothstep(0.1, 0.6, in.mesh_color.a) * m.through;
-    BACKLIGHT = srgb_to_linear(ALBEDO) * m.through * smoothstep(0.1, 0.6, in.mesh_color.a);
-    return soft_lit(vec3f(0.0));
+    if m.wind.w != 0.0 {
+        // Keep the actual surface for shadows. At the base of a rosette very little light
+        // passes between the stems. A thin, exposed tip takes light from either side.
+        let leaf = smoothstep(0.025, 0.32, in.mesh_color.a);
+        if m.through > 0.0 {
+            AO *= mix(0.72, 1.0, leaf);
+            FRONT_FACING = dot(NORMAL, frame.fill) >= 0.0;
+        }
+        BACKLIGHT = mix(vec3f(1.0), saturate(ALBEDO), 0.35) * m.through * leaf;
+    } else {
+        // The few corners of a crown would draw its own shadow as a line. Sample outside it.
+        VERTEX += NORMAL * 0.35 * smoothstep(0.1, 0.6, in.mesh_color.a) * m.through;
+        BACKLIGHT = srgb_to_linear(ALBEDO) * m.through * smoothstep(0.1, 0.6, in.mesh_color.a);
+    }
+    let surface = soft_surface(vec3f(0.0));
+    FRONT_FACING = front;
+    return surface_exit(surface);
 }

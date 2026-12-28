@@ -1,0 +1,32 @@
+# The sun is low over a path looking north.
+spawned = true
+sky.shadow_quality = "medium"
+sky.picture = "skies/landscape-evening.jpg"
+sky.turn = -54
+sky.strength = 1.09
+sky.haze = 0.45
+sky.sun = [10, -16]
+sky.sun_color = "#ffdca5"
+sky.sun_energy = 3.68
+sky.ambient = 0.96
+sky.ambient_color = "#d4e3ff"
+sky.color = "#a8b3c2"
+sky.fog = 244
+sky.shadow_distance = 42
+sky.shadows = true
+sky.anisotropy = 4
+sky.occlusion = 1.36
+sky.occlusion_radius = 0.74
+sky.occlusion_quality = "medium"
+sky.smoothing = "best"
+sky.tone = "agx"
+sky.air = { density = 0.00135, height = 18, scatter = 0.51, quality = "medium" }
+sky.exposure = 0.08
+sky.contrast = 1.31
+sky.saturation = 1.096
+sky.vignette = 0.17
+sky.bloom = 0.093
+sky.halation = 0.043
+sky.tint_dark = "#e2f2ff"
+sky.tint_bright = "#fff6e4"
+sky.lamps = 8

@@ -69,6 +69,36 @@ impl Hit {
         let entity = Entity::from_bits(solid.user_data as u64);
         Self { entity, point: outward(point), normal: outward(normal), distance }
     }
+    fn on_ray(solid: &Solid, ray: &Ray, hit: RayIntersection) -> Self {
+        let distance = hit.time_of_impact;
+        let normal = if distance > 0. { hit.normal } else { Vector::ZERO };
+        Self::new(solid, ray.point_at(distance), normal, distance)
+    }
+}
+
+// Keep Rapier's traversal and filters. Only the ray test at a leaf differs.
+fn ray_at_leaf<'a>(
+    ask: &QueryPipeline<'a>,
+    index: u32,
+    ray: &Ray,
+    length: f32,
+) -> Option<(&'a Solid, RayIntersection)> {
+    let (solid, handle) = ask.colliders.get_unknown_gen(index)?;
+    if !ask.filter.test(ask.bodies, handle, solid) {
+        return None;
+    }
+    let pose = solid.position();
+    let hit = solid.shape().cast_ray_and_get_normal(pose, ray, length, true).or_else(|| {
+        // At a grid line, rounding can put the ray just outside the cell Parry chose.
+        // A vertical ray visits no further cells. Test the actual adjoining face.
+        let field = solid.shape().as_heightfield()?;
+        let local = ray.inverse_transform_by(pose);
+        if local.dir != Vector::Y * local.dir.y {
+            return None;
+        }
+        Some(ground_edge(field, &local, length)?.transform_by(pose))
+    })?;
+    Some((solid, hit))
 }
 
 impl Physics {
@@ -106,23 +136,26 @@ impl Physics {
     /// starts in is hit at once, so leave out who asks: `Filter::all().without(player)`.
     pub fn ray(&self, from: Point, direction: Point, length: f32, filter: &Filter) -> Option<Hit> {
         let ray = Ray::new(inward(from), inward(direction).try_normalize()?);
-        let from_solid = |(handle, hit): (ColliderHandle, rapier::parry::query::RayIntersection)| {
-            let distance = hit.time_of_impact;
-            let normal = if distance > 0. { hit.normal } else { Vector::ZERO };
-            Some(Hit::new(self.state.colliders.get(handle)?, ray.point_at(distance), normal, distance))
-        };
-        self.asking(filter, |ask| ask.cast_ray_and_get_normal(&ray, length, true).and_then(from_solid))
+        self.asking(filter, |ask| {
+            let (index, hit) = ask.bvh.find_best(
+                length,
+                |node, best| node.cast_ray(&ray, best),
+                |index, best| ray_at_leaf(&ask, index, &ray, best).map(|(_, hit)| hit),
+            )?;
+            Some(Hit::on_ray(ask.colliders.get_unknown_gen(index)?.0, &ray, hit))
+        })
     }
     /// Everything on a line, the nearest first.
     pub fn ray_all(&self, from: Point, direction: Point, length: f32, filter: &Filter) -> Vec<Hit> {
         let Some(direction) = inward(direction).try_normalize() else { return Vec::new() };
         let ray = Ray::new(inward(from), direction);
-        let hit = |(_, solid, hit): (_, &Solid, rapier::parry::query::RayIntersection)| {
-            let distance = hit.time_of_impact;
-            let normal = if distance > 0. { hit.normal } else { Vector::ZERO };
-            Hit::new(solid, ray.point_at(distance), normal, distance)
-        };
-        let mut all: Vec<_> = self.asking(filter, |ask| ask.intersect_ray(ray, length, true).map(hit).collect());
+        let mut all: Vec<_> = self.asking(filter, |ask| {
+            ask.bvh
+                .leaves(|node| node.aabb().intersects_local_ray(&ray, length))
+                .filter_map(|index| ray_at_leaf(&ask, index, &ray, length))
+                .map(|(solid, hit)| Hit::on_ray(solid, &ray, hit))
+                .collect()
+        });
         all.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.entity.cmp(&b.entity)));
         all
     }

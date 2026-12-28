@@ -151,9 +151,12 @@ pub(crate) fn complete<G: Game>(mut replay: Replay, begun: &Begun, end: &G) -> R
     }
     let mut more = more.to_string();
     more.pop();
-    let more = format!("{more},\"end\":{}}}", end.to_save());
     if replay.start.pop().is_some() {
-        replay.start.extend(format!("{MORE}{more}{BYTES}{:016x}\"}}", more.len()).into_bytes());
+        let head = format!("{more},\"end\":");
+        let end = agentengine_reflect::save(end);
+        let size = head.len() + end.len() + 1;
+        let tail = format!("}}{BYTES}{size:016x}\"}}");
+        replay.start = [&replay.start[..], MORE.as_bytes(), head.as_bytes(), &end, tail.as_bytes()].concat();
     }
     replay
 }
@@ -323,6 +326,19 @@ mod tests {
             bot.lost(self.at < 0);
             assert_ne!(self.at, 1, "nobody who plays well comes here");
         }
+    }
+
+    #[test]
+    fn the_recording_keeps_the_exact_state_and_counts_the_end_in_bytes() {
+        let replay = Replay { start: wrap(7, &Kept::default(), b"{}"), ..Replay::default() };
+        let begun = Begun::Anew(Some("é\"}".into()));
+        let replay = complete(replay, &begun, &Way { at: 3, speed: 2 });
+        let bytes = concat!(
+            r#"{"scenes":"0000000000000007","state":{},"more":"#,
+            r#"{"scene":"é\"}","won":true,"end":{"at":3,"speed":2}},"bytes":"0000000000000035"}"#,
+        );
+        assert_eq!(replay.start, bytes.as_bytes());
+        assert!(was_won(&replay));
     }
 
     #[test]

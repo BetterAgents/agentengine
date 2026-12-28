@@ -1,0 +1,9 @@
+# A shorter shadow range and one sample per pixel. Keep refraction and wakes.
+extends = "landscape/evening"
+spawned = true
+sky.shadow_quality = "low"
+sky.anisotropy = 2
+sky.shadow_distance = 28
+sky.smoothing = "soft"
+sky.occlusion_quality = "low"
+sky.air.quality = "low"

@@ -1,4 +1,4 @@
-//! pass=transparent blend=mix cull=back depth=read
+//! pass=transparent blend=mix cull=back depth=read zero=waterline,water_area
 // A solid surface that fades out of the way of the eye, with all that `include/rich.wgsl` knows. No wind blows on it:
 // the first number of that says how much of the surface is left. With the second it is not mixed with what is behind it:
 // so many of its pixels are there, and the others are not.

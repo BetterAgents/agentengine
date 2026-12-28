@@ -1,0 +1,49 @@
+# Base at the ground. Steps and door are on the +Z side.
+spawned = true
+mesh.model.file = "models/headland/lime.glb"
+material = { like = "natural-stone", color = "#fff2d8", tile = 1.75, normal_strength = 0.32 }
+collider = { shape.cylinder = { radius = 1.82, height = 9 }, offset = [0, 4.45, 0] }
+surface = "stone"
+
+[parts.red]
+mesh.model.file = "models/headland/paint.glb"
+material = { like = "natural-stone", color = "#ec301b", normal_strength = 0.35, wet = 0.19 }
+
+[parts.rail]
+mesh.model.file = "models/headland/rail.glb"
+material = { like = "natural-bronze", color = "#413f39", metallic = 0.71 }
+
+[parts.copper]
+mesh.model.file = "models/headland/copper.glb"
+material = "natural-bronze"
+
+[parts.door]
+mesh.model.file = "models/headland/doors.glb"
+material = { like = "headland/timber", color = "#df9774", wet = 0.08 }
+
+[parts.lens]
+mesh.model.file = "models/headland/lens.glb"
+material = { emission = "#ffae58", energy = 4, shadow = false }
+
+[parts.lamp]
+mesh.model.file = "models/headland/lamp.glb"
+material = { emission = "#ffcb88", energy = 0.84, shadow = false }
+
+[parts.entry]
+at = [0, 2.54, 2.32]
+light = { color = "#ffc686", energy = 0.88, range = 3.3 }
+
+[parts.lantern]
+at = [0,10.18,0]
+light = { color = "#ffbb62", energy = 6, range = 4 }
+
+[parts.stairs]
+at = [0, 0.04, 2.27]
+collider.shape.box.size = [1.89, 0.24, 1.17]
+surface = "stone"
+
+# This switch sits flush on the sloping door. The lever moves about the dial's local Z axis.
+[parts.switch]
+prefab = "headland/switch"
+at = [0, 1.802, 1.824]
+transform.rotation = [-4.23, 0, 0]

@@ -8,6 +8,8 @@ mod feet;
 mod judge;
 mod jump;
 mod late;
+#[cfg(test)]
+mod pan;
 mod path;
 mod plot;
 pub(crate) mod record;
@@ -32,10 +34,12 @@ pub(crate) struct Watching {
     pub rate: u32,
     /// Also how long the graphics card takes.
     pub card: bool,
+    /// Draw every tick once, keeping even the slowest times as measured.
+    pub every_frame: bool,
 }
 impl Default for Watching {
     fn default() -> Self {
-        Self { rate: 144, card: false }
+        Self { rate: 144, card: false, every_frame: false }
     }
 }
 
@@ -260,14 +264,18 @@ impl Motion {
 impl<G: Game> Host<G> {
     /// `motion`: begin to watch, or end that and tell.
     pub(crate) fn motion_verb(&mut self, args: &Value) -> Result<Value> {
-        known(args, "motion", &["start", "stop", "rate", "plot"])?;
+        known(args, "motion", &["start", "stop", "rate", "plot", "every_frame"])?;
         if args["start"] == true {
             let rate = args["rate"].as_u64().unwrap_or(144);
             if !(61..=1000).contains(&rate) {
                 return Err(Fault::new(format!("a screen with {rate} pictures a second is not what is meant"))
                     .fix("give the faster of two screens, such as 144 or 120; the other always has 60"));
             }
-            self.watch(Watching { rate: rate as u32, card: true })?;
+            let every_frame = args["every_frame"] == true;
+            if every_frame {
+                self.can_draw()?;
+            }
+            self.watch(Watching { rate: rate as u32, card: true, every_frame })?;
             return Ok(json!({"watching": true}));
         }
         if args["stop"] == true {

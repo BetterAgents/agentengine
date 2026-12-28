@@ -1,6 +1,6 @@
 //! The light and the background of a scene, from a mood.
 use crate::library::Library;
-use crate::look::{Air, Detail, Mood, Sky, SkyAir, Tone};
+use crate::look::{Air, Detail, Mood, ShadowQuality, Sky, SkyAir, Tone};
 use crate::places::Places;
 use crate::skies::{Light, Skies, brightness};
 use crate::stage::hidden;
@@ -170,6 +170,39 @@ fn usual(sky: &Sky) -> Numbers {
 }
 
 impl Sky {
+    fn ground(&self) -> f32 {
+        self.ground_light.unwrap_or_else(|| if self.haze.is_some_and(|value| value <= 0.5) { 1. } else { 0. })
+    }
+
+    /// Keep a player's drawing settings across a change of weather or time. Mist needs to be enabled
+    /// in both skies. Its density, hue and height still come from this sky.
+    pub fn use_quality_of(&mut self, profile: &Self) {
+        self.shadow_distance = profile.shadow_distance;
+        self.shadow_error = profile.shadow_error;
+        self.shadow_quality = profile.shadow_quality;
+        self.shadows = profile.shadows;
+        self.cull_instances = profile.cull_instances;
+        self.fast_cutouts = profile.fast_cutouts;
+        self.local_probes = profile.local_probes;
+        self.probe_suns.clone_from(&profile.probe_suns);
+        self.occlusion_quality = profile.occlusion_quality;
+        self.smoothing = profile.smoothing;
+        self.render_height = profile.render_height;
+        self.lamps = profile.lamps;
+        self.anisotropy = profile.anisotropy;
+        self.air = self.air.zip(profile.air).map(|(mut air, selected)| {
+            air.quality = selected.quality;
+            air
+        });
+    }
+
+    /// Like [Self::between], but let the sun travel through an arc longer than 45 degrees,
+    /// sweeping the shadows over the ground. A change from sun to moon still fades.
+    #[must_use]
+    pub fn time_lapse(from: &Self, to: &Self, by: f32) -> Self {
+        Self::transition(from, to, by, true)
+    }
+
     /// On the way from one sky to another: 0 is `from` and 1 is `to`. It is meant for skies with a `picture`, which fade
     /// into each other. Painted ones change half way. If the sun of the second stands elsewhere, or if one of the two has
     /// the mood `night` and thus a moon, the first goes out, and then the other comes up. What only one of them says, such
@@ -180,6 +213,10 @@ impl Sky {
     /// A `turn` is the same for both pictures. If the two differ, everything around turns on the way.
     #[must_use]
     pub fn between(from: &Self, to: &Self, by: f32) -> Self {
+        Self::transition(from, to, by, false)
+    }
+
+    fn transition(from: &Self, to: &Self, by: f32, travel: bool) -> Self {
         let by = by.clamp(0., 1.);
         if by == 0. || by == 1. {
             return if by == 0. { from.clone() } else { to.clone() };
@@ -214,7 +251,7 @@ impl Sky {
         let sun = match (from.sun, to.sun) {
             (Some(a), Some(b)) => {
                 let around = (b[1] - a[1] + 540.).rem_euclid(360.) - 180.;
-                if moon || around.abs().max((b[0] - a[0]).abs()) > 45. {
+                if moon || (!travel && around.abs().max((b[0] - a[0]).abs()) > 45.) {
                     energy = near.sun_energy * (1. - 2. * by).abs();
                     near.sun
                 } else {
@@ -230,18 +267,35 @@ impl Sky {
         Self {
             picture: if both { from.picture.clone() } else { near.picture.clone() },
             next: if both { to.picture.clone() } else { None },
+            prepare: near.prepare.clone(),
             blend: if both { by } else { 0. },
             turn: mix(from.turn, to.turn),
             strength: mix(from.strength, to.strength),
             haze: maybe(from.haze, to.haze),
+            // Crossing 0.5 in haze used to change the whole lower hemisphere in a single tick.
+            ground_light: if from.ground_light.is_some()
+                || to.ground_light.is_some()
+                || ((from.picture.is_some() || to.picture.is_some()) && from.ground() != to.ground())
+            {
+                Some(mix(from.ground(), to.ground()))
+            } else {
+                None
+            },
             sun,
             sun_energy: energy,
             sun_color: color(from.sun_color, to.sun_color),
             ambient: mix(from.ambient, to.ambient),
             ambient_color: color(from.ambient_color, to.ambient_color),
+            local_probes: near.local_probes,
+            probe_suns: near.probe_suns.clone(),
             color: color(from.color, to.color),
             fog: maybe(from.fog, to.fog),
             shadow_distance: maybe(from.shadow_distance, to.shadow_distance),
+            cull_instances: near.cull_instances,
+            fast_cutouts: near.fast_cutouts,
+            shadow_error: near.shadow_error,
+            shadow_quality: near.shadow_quality,
+            anisotropy: near.anisotropy,
             exposure,
             saturation: mix(first.saturation, last.saturation),
             glow: Some(shine(glow(from), glow(to))),
@@ -285,6 +339,7 @@ impl Sky {
                 }
             },
             smoothing: near.smoothing,
+            render_height: near.render_height,
             lamps: near.lamps,
         }
     }
@@ -412,6 +467,7 @@ impl Default for Weather {
 pub struct Lit {
     pub environment: Environment,
     pub contact: [f32; 2],
+    pub prepared: Vec<Texture>,
 }
 
 impl Weather {
@@ -557,6 +613,8 @@ impl Weather {
                 background: horizon,
                 ambient: sky.ambient_color.unwrap_or(own.ambient),
                 ambient_energy: own.ambient_energy * sky.ambient,
+                local_probes: sky.local_probes,
+                probe_suns: sky.probe_suns.iter().copied().map(towards).collect(),
                 sky: match sky.mood {
                     Mood::Space if sky.color.is_none() => Some(self.stars.clone()),
                     Mood::Studio | Mood::Space => Some(self.studio.clone()),
@@ -582,7 +640,17 @@ impl Weather {
                     bias: 0.012,
                     normal_bias: 1.,
                     opacity: 1.,
+                    error: sky.shadow_error,
+                    tests: match sky.shadow_quality {
+                        ShadowQuality::Original => None,
+                        ShadowQuality::Low => Some(4),
+                        ShadowQuality::Medium => Some(6),
+                        ShadowQuality::High => Some(10),
+                    },
                 }),
+                cull_instances: sky.cull_instances,
+                fast_cutouts: sky.fast_cutouts,
+                anisotropy: sky.anisotropy,
                 occlusion,
                 air: sky.air.map(|air| around(air, fine)),
                 range: match sky.tone {
@@ -598,6 +666,7 @@ impl Weather {
                 ..Environment::default()
             },
             contact,
+            prepared: self.prepare(sky, library),
         };
         if let Some(seen) = seen {
             self.show(sky, &seen, &mut lit.environment, library);
@@ -605,13 +674,25 @@ impl Weather {
         lit
     }
 
+    /// Only ask for the texture if the light succeeded, so a missing panorama gets one fault.
+    fn prepare(&mut self, sky: &Sky, library: &Library) -> Vec<Texture> {
+        sky.prepare
+            .iter()
+            .filter_map(|file| self.skies.light(file, 0., library).map(|_| library.texture(file)))
+            .collect()
+    }
+
     /// The light of the pictures, if there are any and they can be read.
     fn seen(&mut self, sky: &Sky, library: &Library) -> Option<Light> {
         let file = sky.picture.as_ref()?;
-        let haze = sky.haze.is_none_or(|haze| haze > 0.5);
-        let mut light = self.skies.light(file, haze, library)?;
-        if let Some(next) = sky.next.as_ref().filter(|_| sky.blend > 0.) {
-            light = light.mix(self.skies.light(next, haze, library)?, sky.blend.min(1.).into());
+        let ground = sky.ground();
+        let mut light = self.skies.light(file, ground, library)?;
+        if let Some(next) = &sky.next {
+            // The second texture is already bound even at zero. Prepare its light at the same time.
+            let second = self.skies.light(next, ground, library);
+            if sky.blend > 0. {
+                light = light.mix(second?, sky.blend.min(1.).into());
+            }
         }
         Some(light.turned(sky.turn).stronger(sky.strength.into()))
     }
@@ -678,6 +759,121 @@ fn shown(light: Vec3) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_initial_light_can_prepare_a_later_sky_without_showing_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let library = Library::new(folder.path().to_owned());
+        let mut weather = Weather::default();
+        let file = "skies/later.png";
+        let sky = Sky { prepare: vec![file.into()], ..Sky::default() };
+        assert!(weather.prepare(&sky, &library).is_empty());
+        assert!(weather.seen(&sky, &library).is_none());
+        assert!(library.take_faults().iter().any(|fault| fault.to_string().contains(file)));
+        let later = Sky::picture(file);
+        assert!(weather.seen(&later, &library).is_none());
+        assert!(library.take_faults().is_empty(), "the previous measurement is cached");
+        assert_eq!(Sky::between(&sky, &later, 0.2).prepare, sky.prepare);
+    }
+
+    #[test]
+    fn assigning_a_second_picture_prepares_its_light_even_at_zero_weight() {
+        let folder = tempfile::tempdir().unwrap();
+        let files = folder.path().join("assets/skies");
+        std::fs::create_dir_all(&files).unwrap();
+        let mut image = Vec::new();
+        let mut encoder = png::Encoder::new(&mut image, 8, 4);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&[170; 8 * 4 * 3]).unwrap();
+        std::fs::write(files.join("day.png"), &image).unwrap();
+        let library = Library::new(folder.path().to_owned());
+        let mut weather = Weather::default();
+        let mut sky = Sky::picture("skies/day.png");
+        let first = weather.seen(&sky, &library).unwrap();
+        sky.next = Some("skies/evening.png".to_owned());
+        assert_eq!(weather.seen(&sky, &library), Some(first));
+        let faults = library.take_faults();
+        assert!(faults.iter().any(|problem| problem.to_string().contains("evening.png")));
+        sky.blend = 0.5;
+        assert!(weather.seen(&sky, &library).is_none());
+        assert!(library.take_faults().is_empty(), "the missing picture was already reported");
+        std::fs::write(files.join("evening.png"), &image).unwrap();
+        library.reload();
+        sky.prepare.push("skies/evening.png".into());
+        let ready = weather.prepare(&sky, &library);
+        assert_eq!(ready.len(), 1);
+        assert!(ready[0].same(&library.texture("skies/evening.png")));
+        assert_eq!(weather.seen(&sky, &library).unwrap().ambient, first.ambient);
+        assert!(library.take_faults().is_empty());
+    }
+
+    #[test]
+    fn the_ground_of_a_picture_fades_with_the_sky() {
+        let mut a = Sky { haze: Some(0.45), ..Sky::picture("sky.png") };
+        let b = Sky { haze: Some(0.8), ..Sky::picture("sky.png") };
+        let grounds = |a: &Sky| [0., 0.25, 0.5, 0.75, 1.].map(|by| Sky::between(a, &b, by).ground());
+        assert_eq!(grounds(&a), [1., 0.75, 0.5, 0.25, 0.]);
+        a.ground_light = Some(0.5);
+        assert_eq!(grounds(&a), [0.5, 0.375, 0.25, 0.125, 0.]);
+        assert_eq!(Sky::between(&b, &b, 0.5).ground_light, None);
+    }
+
+    #[test]
+    fn a_time_lapse_keeps_the_sun_and_the_selected_quality() {
+        let mut dawn = Sky {
+            sun: Some([10., 350.]),
+            sun_energy: 4.,
+            anisotropy: 2,
+            air: Some(SkyAir { density: 0.04, ..Default::default() }),
+            ..Sky::default()
+        };
+        let mut noon = Sky {
+            sun: Some([70., 10.]),
+            sun_energy: 2.,
+            anisotropy: 8,
+            air: Some(SkyAir { density: 0.02, ..Default::default() }),
+            ..Sky::default()
+        };
+        noon.use_quality_of(&dawn);
+        assert_eq!(Sky::between(&dawn, &noon, 0.5).sun_energy, 0.);
+        let halfway = Sky::time_lapse(&dawn, &noon, 0.5);
+        assert_eq!(halfway.sun, Some([40., 360.]));
+        assert_eq!((halfway.sun_energy, halfway.anisotropy), (3., 2));
+        assert_eq!(noon.air.map(|a| a.density), Some(0.02));
+        assert_eq!(Sky::time_lapse(&dawn, &noon, 2.), noon);
+        dawn.mood = Mood::Night;
+        dawn.air = None;
+        noon.use_quality_of(&dawn);
+        assert!(noon.air.is_none());
+        assert_eq!(Sky::time_lapse(&dawn, &noon, 0.5).sun_energy, 0.);
+    }
+
+    #[test]
+    fn sun_directions_stay_prepared_across_a_change_of_weather() {
+        let east = Sky { sun: Some([15., 90.]), probe_suns: vec![[15., 90.], [65., 180.]], ..Sky::new(Mood::Day) };
+        let mut south = Sky { sun: Some([65., 180.]), ..Sky::new(Mood::Day) };
+        south.use_quality_of(&east);
+        let eye = Eye::looking(Vec3::new(0., 2., 8.), Vec3::ZERO, Default::default());
+        let library = Library::new(Default::default());
+        let mut weather = Weather::default();
+        for sky in [east.clone(), Sky::between(&east, &south, 0.7), Sky::time_lapse(&east, &south, 0.2), south] {
+            let lit = weather.light(&sky, &eye, None, true, Some(Tick(0)), &library);
+            assert_eq!(lit.environment.probe_suns, [towards([15., 90.]), towards([65., 180.])]);
+        }
+    }
+
+    #[test]
+    fn local_probes_follow_the_nearer_sky() {
+        let sky = Sky::new(Mood::Day);
+        let local = Sky { local_probes: true, ..sky.clone() };
+        let eye = Eye::looking(Vec3::new(0., 2., 8.), Vec3::ZERO, Default::default());
+        let library = Library::new(Default::default());
+        let flags = [0., 0.49, 0.51, 1.].map(|by| {
+            let chosen = Sky::between(&sky, &local, by);
+            Weather::default().light(&chosen, &eye, None, true, Some(Tick(0)), &library).environment.local_probes
+        });
+        assert_eq!(flags, [false, false, true, true]);
+    }
 
     #[test]
     fn one_sky_becomes_another() {

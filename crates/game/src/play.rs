@@ -421,6 +421,20 @@ impl<G: Game> Play<G> {
         self.host.values(&Shot { sight, ..Shot::new(self.host.size) }, asked)
     }
 
+    /// Test where the selected pieces meet the visible ground. Takes the object from
+    /// `call footing`, including `pieces` and `ground`. Works without a graphics card.
+    #[cfg(not(feature = "packaged"))]
+    pub fn footing(&self, args: &Value) -> Result<Value> {
+        self.host.footing(args)
+    }
+
+    /// Write a contact map to `.x/maps/tint-<name>.png`, replacing the previous preview.
+    /// Takes the object from `call bank_tint` and returns its coverage and placement.
+    #[cfg(not(feature = "packaged"))]
+    pub fn bank_tint(&self, args: &Value) -> Result<Value> {
+        self.host.bank_tint(args)
+    }
+
     /// Write what was played since the start as a recording. In `tests/` it is a test: `agentengine test` plays it, tells
     /// how it ends and fails when the game does anything else. An older file is replaced.
     ///

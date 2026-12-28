@@ -19,13 +19,20 @@ its color and strength, the light from all sides, the haze at the horizon, and w
   A sun behind clouds is weak and shines from their brightest place.
 - `haze = 0` keeps the ground of a picture that has one, such as a forest or a room. Without it and with `fog`, the
   lower half becomes the haze of the horizon, so that the ground ends softly.
-- `next = "skies/sunset.jpg"` and `blend` from 0 to 1 let the evening come. Light, haze and mirrors go with it.
+- `next = "skies/sunset.jpg"` and `blend` from 0 to 1 let the evening come. Set `next` at the start to
+  load its picture and measure its light before the sun moves. At zero only the first sky shows.
+- `ground_light` controls how much of the ambient light from below comes from the picture. Use 0 for a
+  neutral bounce and 1 for the photographed ground. Without a setting, haze at or below 0.5 gives 1
+  and everything else gives 0. Both `Sky` transitions blend the contribution between their end values.
 - `mood` still chooses what is not said, such as contrast and glow. Without `picture` a sky is painted as before.
 - `contrast`, `saturation`, `vignette`, `tint_dark` and `tint_bright` change the finished picture. A pale blue in the
   dark places and a pale orange in the bright ones make an evening.
 - `tone = "agx"` or `"neutral"` lets light go on above white and shows it with a curve, see below.
 - `Sky::between(&day, &night, by)` is a whole sky on the way from one to another. The sun goes out before the moon comes
   up. With `kits/light/clock` a day goes by itself.
+- `Sky::time_lapse(&dawn, &noon, by)` keeps the sun moving when the arc is over 45 degrees.
+  Call `noon.use_quality_of(&dawn)` first to keep the selected filtering, shadows, local probes,
+  contact shading, mist quality, lamp limit and smoothing through the change.
 
 Pictures in `assets/skies` are compressed by themselves: 11 MB on the card instead of 45 MB for 4096 x 2048.
 
@@ -134,7 +141,9 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
   where the mesh is painted red, `mask` where a picture is white.
 - `wet` makes it dark and smooth. From about 0.4 on there are puddles on level ground.
 - `flow = [0, 0.5]` moves the pictures. `emission_texture` says where it shines, together with `energy`.
-- `cut = 0.5` has holes where the alpha of `texture` is lower: leaves, grass, fences.
+- `cut = 0.5` makes holes where the alpha of `texture` is lower. Add `through = 0.38` for a thin leaf that lets
+  sunlight through from behind. Leave it at zero for a fence. `sky.smoothing = "best"` samples the holes four
+  times on still and swaying leaves. Use solid leaves, clear gaps and mipmaps.
 - `finish = "tinted"` is colored glass with bumps that bends what is behind it: `color = "#46b8ff66"`, `bend = 0.6`.
 
 ### With a name
@@ -160,6 +169,18 @@ In code it is `Material::like("oak")`. The component keeps the name, and the fil
 of the file is seen everywhere. `describe materials` lists them, and `sheet material:oak` shows one on a ball, a box, a
 floor and a wall.
 
+Beside `like`, a field at its usual value inherits from the file. List it in `reset` to use that exact
+default. This also clears a picture or a second layer. A different value written here still takes priority.
+
+```toml
+material = { like = "oak", reset = ["tile", "wet", "shadow"] }  # 1 metre, dry, casts a shadow.
+material = { like = "oak", reset = ["normal", "over"] }         # No normal map or second layer.
+material = { like = "oak", over = { like = "snow", reset = ["tile"] } }
+```
+
+On `over`, only `color`, `texture`, `normal`, `tile` and `roughness` come from the name and can be reset.
+On `terrain_look` layers, write the exact values directly, for example `ground = { like = "oak", size = 1 }`.
+
 A folder of materials brings its own `assets.toml`, so that the card needs a quarter of the memory:
 
 ```toml
@@ -171,11 +192,92 @@ files = ["*/normal.webp"]
 compress = "normal"
 ```
 
+### Natural surfaces
+
+`agentengine add material/natural` copies nine [materials](../../kits/material/natural/kit.toml) that work
+offline. Their files in `assets/materials` give metres per tile and the range of roughness. Try
+`sheet material:natural-gravel` before changing the scale. The stone is drier on exposed faces and the
+gravel holds moisture in its hollows. Neither needs `wet` beneath a body of water.
+
+```toml
+[entities.bank]
+terrain = { kind = "flat", size = [8, 8], cell = 0.125 }
+terrain_look = { ground = "natural-earth", shore = "natural-gravel", cliff = "natural-stone", bank = { level = 0, center = [0, -2.5], size = [8, 3], shore = 2, damp = 0.6 } }
+```
+
+To keep a separate model's material where it meets the same water, add this to its scene entry.
+
+```toml
+material = { like = "natural-stone", waterline = { level = 0, center = [0, -2.5], size = [8, 3], damp = 0.6 } }
+```
+
+Use the resting Y, centre XZ and full width and length in world metres. Omit `size` for an
+endless plane. `damp` measures how far moisture reaches above and beside the water (default 0.3 m).
+Below it, stone reflects less light and loses its sharp wet glints over the first 6.5 cm. This leaves
+the model's maps and vertex colour in place. Rain from `wet` can still make puddles above the line.
+The line itself never adds puddles. In Rust set `material.waterline = Some(bank.waterline())`.
+Update both if the level rises. To dry the model again, remove the field or reset `waterline`
+on an inherited material. The glass finish uses a different shader.
+
+For stains or contact shadows across adjoining opaque meshes, set the same map on each
+mesh that uses the bank layers. It uses no extra texture binding. Start with an image
+or generate one from the visible geometry with [bank_tint](../../docs/recipes/footing.md#bake-a-contact-map).
+
+```toml
+terrain_look.bank = { level = 0, size = [8, 6] }
+terrain_look.mesh_tint = { texture = "maps/silt.png", center = [0, -2], size = [4, 6] }
+```
+
+The first texel is at the smallest X and Z. White preserves the surface. RGB multiplies
+the pigment and alpha attenuates ambient light, leaving the ground solid. Leave a white
+border for a soft transition back to ordinary ground. The map covers a world rectangle
+once. It stays put when a model moves. It ignores UVs and leaves the grid, collision,
+navigation, layer weights, and direct shadow maps alone. Keep sun direction, moving
+props and reflections out of a static bake. See the [bank recipe](../land/Bank.md).
+
+Use the same `terrain_look` on a neighbouring opaque mesh with no `material` or `sway`. With `bank` both
+use world metres and take height, occlusion, roughness, normal strength and wetness from the named layers.
+They treat the ground as a dielectric. Without `bank`, terrain takes color, normal, scale and scalar roughness.
+On a mesh with `material`, only `over` and `wet` need the height map. A layer `over` takes color and normal
+maps, tile size and scalar roughness. Use the bronze as a base material to keep its metal map.
+
+For a scan of your own, export color and emission in sRGB. Keep normal, ORM, height and masks as linear data.
+Use tangent normals with green up (OpenGL). The rich shader follows UV derivatives, even on mirrored islands.
+The red of height and mask is enough. `compress = "normal"` keeps just red and green, so use `"color"` for
+ORM and cutouts. Leave mipmaps enabled for surfaces seen at a distance. `check` names missing maps in
+material files and channels that normal compression discards.
+
+From `kits`, run `agentengine run --scene material/natural-review` then
+`agentengine do material/natural/art/review.txt --sheet` for front and grazing views in three lights.
+[The optional map check](../../kits/material/natural/art/check.py) compares normal direction to height,
+looks for dark cavities and near-mirror roughness, and measures leaf coverage before block compression.
+
+### A single material for many models
+
+For stones, fallen leaves or other close detail on land, use a `material` alongside `scatter.models`.
+Each copy keeps its own position, size, turn and variation in colour. All surfaces of all the models in
+the list get this material, just as with one `mesh.model`. For example, after adding `material/natural`
+and supplying a model with UVs that run over the picture of one leaf, scatter it on an existing field.
+
+```toml
+[entities.leaves]
+parent = "field"
+scatter = { models = ["models/leaf.glb"], solid = false, lean = 1, spacing = 0.12, density = 420 }
+material = { like = "natural-leaf", through = 0.16, cut = 0.37 }
+```
+
+Put the scatter on an entity without a mesh or animator of its own. Use a `sway` component to move the
+tips. Either `scatter.shadow = false` or `material.shadow = false` drops the shadows. Leave out `material`
+to use the models' colours, `look` and the foliage controls `scatter.sway`, `through`, `cover`, `distance`
+and `faceted`. For glass or separate materials on different parts, use `scatter.prefabs`.
+
 ## Wind
 
 `sway = { amount = 0.3 }` bends the mesh of its entity, more towards its top, with gusts that cross the world. It takes
 shapes and models, also those whose leaves are holes in a picture, but no figures with bones and no glass.
 `paint = true` takes the red paint of the mesh instead of the height. Colliders stay where they are.
+On imported models, `sway.through = 0.38` lets sunlight through cutout leaves. With your own material, use
+`material.through` instead.
 
 ## Water
 
@@ -191,6 +293,9 @@ depth it foams at the shore. `mirror = true` also mirrors what stands beside it.
 
 `step.water(&self.world, place)` gives the height, the normal and the flow there, with the waves of the picture. What
 floats takes its height from that.
+
+Add [water_optics](Water.md) to the same entity for refraction through clear water, absorption by color and views
+of the light it reflects.
 
 ## What it costs
 

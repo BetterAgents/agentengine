@@ -1,0 +1,38 @@
+about = "A stream over two stone ledges. Three clear pools, falling water, spray, mossy rocks, ferns and spatial sound. The banks and bed have collision."
+tags = ["waterfall", "cascade", "rapids", "stream", "pool", "river", "water", "rocks", "foam", "spray", "sound", "underwater", "naturalistic"]
+world = "space"
+needs = ["material/natural", "light/landscape", "sound/ambience"]
+made = "art/rill.py builds the channel, simplified collision, stone and plants. It makes the two drops and draws the flow and normal maps. outcrop.py joins the ledges and erodes the seams. Uses forms.py, joints.py and land.py from level/coast."
+use = """
+# The lower pool is at y = 0. Water runs towards +Z. Move the whole prefab
+# or turn it about Y. Keep the scale and the three water levels together.
+# For a scene with terrain, use "rill-valley" instead. It stamps the banks,
+# cuts three basins and clears the channel for the spray. Start on level
+# ground with 0.25 m cells or finer. Walk into the pool from [0,0,6].
+[entities.rill]
+prefab = "rill"
+
+[entities.eye]
+at = [0.67, 1.74, 4.59]
+transform.rotation = [-7.8, 9.5, 0]
+camera = { fov = 50, near = 0.035 }
+
+[entities.sun]
+prefab = "landscape/day"
+sky.sun = [42, 114]
+sky.sun_energy = 5.12
+sky.ambient = 0.89
+sky.occlusion = 1.19
+sky.air.density = 0.0031
+sky.contrast = 1.25
+sky.shadow_distance = 19
+
+# To use just a fall, take the upper and upper-threads parts together.
+# V on the mesh is time in seconds. Keep flow in rill-sheet.toml at [0,1].
+# Set the surface below it to 1.16 m and put spray at [0.37,1.198,-0.62].
+# Lower the two rates in effects/rill-froth.toml for distant water.
+"""
+
+[picture]
+scene = "demo"
+script = "step 90"

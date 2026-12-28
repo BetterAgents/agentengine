@@ -80,6 +80,49 @@ pub fn find(context: &Context) -> Result<(Engine, Result<Game>)> {
     }
 }
 
+/// Even the first preview of a new game must leave Cargo.lock untouched. Read path dependencies
+/// separately so that a local game needs neither a lock file nor a download. At a Git address
+/// only the revision Cargo has already selected can tell us which pieces belong to the game.
+pub fn for_add(context: &Context, preview: bool) -> Result<(Engine, Game)> {
+    let locked = |simple: bool| -> Result<Value> {
+        let mut args = vec!["metadata", "--format-version", "1", "--locked", "--offline"];
+        if simple {
+            args.push("--no-deps");
+        }
+        let output = compile::cargo(context, &args)?;
+        if !output.success {
+            return Err(compile::failed(&output, &[])
+                .fix("check the game and engine with `agentengine check` before previewing their kits"));
+        }
+        serde_json::from_str(output.text.trim()).map_err(|e| Problem::no(format!("cargo metadata: {e}")))
+    };
+    let all = locked(true)?;
+    let (package, need) = select(context, &all)?;
+    if let Some(path) = need["path"].as_str() {
+        // A submodule may lack other workspace members. Cargo can use this dependency without
+        // loading them. Only the features of the one crate matter to a kit.
+        let path = Path::new(path);
+        let file = path.join("Cargo.toml");
+        let problem = |why: &str| {
+            Problem::no(format!("{}: {why}", file.display()))
+                .fix("check the path to agentengine-game in the game's Cargo.toml")
+        };
+        let text = fs::read_to_string(&file).map_err(|e| problem(&e.to_string()))?;
+        let manifest: Value = toml::from_str(&text).map_err(|e| problem(&e.to_string()))?;
+        let folder = path
+            .parent()
+            .and_then(Path::parent)
+            .filter(|_| manifest["package"]["name"] == CRATE)
+            .ok_or_else(|| problem("expected the engine crate at crates/game"))?;
+        return Ok((Engine { folder: folder.to_owned() }, files(package, &need, &manifest["features"])));
+    }
+    let source = if preview { locked(false)? } else { metadata(context)? };
+    let folder = folder_of(&source).ok_or_else(|| {
+        Problem::no("no folder for the engine dependency").fix("check the dependency on agentengine-game in Cargo.toml")
+    })?;
+    Ok((Engine { folder }, files(package, &need, engine_features(&source))))
+}
+
 /// The folder of an engine at an address: cargo fetches it, and keeps the whole repository.
 pub fn fetch(context: &Context, dependency: &str) -> Result<Engine> {
     let folder = std::env::temp_dir().join("agentengine").join(format!("engine-{}", std::process::id()));
@@ -122,6 +165,15 @@ fn folder_of(all: &Value) -> Option<PathBuf> {
 }
 
 fn game(context: &Context, all: &Value) -> Result<Game> {
+    let (package, need) = select(context, all)?;
+    Ok(files(package, &need, engine_features(all)))
+}
+
+fn engine_features(all: &Value) -> &Value {
+    packages(all).find(|p| p["name"] == CRATE).map_or(&Value::Null, |p| &p["features"])
+}
+
+fn select<'a>(context: &Context, all: &'a Value) -> Result<(&'a Value, Value)> {
     let root = |package: &Value| Path::new(package["manifest_path"].as_str().unwrap_or_default()).parent().map(real);
     let engine = |package: &Value| {
         let needs = package["dependencies"].as_array().into_iter().flatten();
@@ -158,7 +210,11 @@ fn game(context: &Context, all: &Value) -> Result<Game> {
         let name = package["name"].as_str().unwrap_or_default();
         return Err(Problem::usage(format!("`{name}` does not use {CRATE}")).fix("go to the folder of a game"));
     };
-    let root = root(package).unwrap_or_default();
+    Ok((package, need))
+}
+
+fn files(package: &Value, need: &Value, known: &Value) -> Game {
+    let root = Path::new(package["manifest_path"].as_str().unwrap_or_default()).parent().map(real).unwrap_or_default();
     let src = root.join("src");
     let starts = |target: &Value| {
         let kinds = target["kind"].as_array().into_iter().flatten();
@@ -167,7 +223,7 @@ fn game(context: &Context, all: &Value) -> Result<Game> {
     let targets = package["targets"].as_array().into_iter().flatten().filter(|target| starts(target));
     let files = targets.filter_map(|target| target["src_path"].as_str()).map(PathBuf::from);
     let crates = files.filter(|file| file.parent().map(real) == Some(src.clone())).collect();
-    Ok(Game { root, features: features(all, package, &need), crates })
+    Game { root, features: features(known, package, need), crates }
 }
 
 /// Cargo and this program can name the same folder differently, as with a link in between.
@@ -176,7 +232,7 @@ fn real(path: &Path) -> PathBuf {
 }
 
 /// All that the game switches on in the engine, by itself or by one of its own features.
-fn features(all: &Value, package: &Value, need: &Value) -> BTreeSet<String> {
+fn features(known: &Value, package: &Value, need: &Value) -> BTreeSet<String> {
     let texts = |value: &Value| {
         let items = value.as_array().into_iter().flatten();
         items.filter_map(|item| item.as_str().map(str::to_owned)).collect::<Vec<_>>()
@@ -188,10 +244,9 @@ fn features(all: &Value, package: &Value, need: &Value) -> BTreeSet<String> {
             texts(feature).iter().filter_map(|one| Some(one.strip_prefix(CRATE)?.strip_prefix('/')?.to_owned())),
         );
     }
-    let known = packages(all).find(|package| package["name"] == CRATE).map(|package| &package["features"]);
     let mut found = BTreeSet::new();
     while let Some(feature) = open.pop() {
-        if let Some(more) = known.and_then(|known| known.get(&feature)) {
+        if let Some(more) = known.get(&feature) {
             open.extend(texts(more).into_iter().filter(|one| !found.contains(one)));
         }
         found.insert(feature);

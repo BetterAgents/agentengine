@@ -39,6 +39,23 @@ pub fn spin_outward(radians: AngVector) -> Spin {
 pub fn level(v: Vector) -> Vector {
     v
 }
+/// Test just the neighbour across the rounded endpoint.
+pub fn ground_edge(field: &HeightField, ray: &Ray, length: f32) -> Option<RayIntersection> {
+    let i = field.cell_at_point(ray.origin)?;
+    let span = field.segment_at(i)?;
+    let j = if ray.origin.x < span.a.x {
+        i.checked_sub(1)?
+    } else if ray.origin.x > span.b.x {
+        i + 1
+    } else {
+        return None;
+    };
+    let span = field.segment_at(j)?;
+    let mut hit = span.cast_local_ray_and_get_normal(ray, length, true)?;
+    // The heightfield always uses the segment's own normal, even from behind.
+    hit.normal = span.normal()?;
+    Some(hit)
+}
 /// Half of the box around a shape, by its sides.
 pub fn sides(half: Vector) -> [Vector; 2] {
     [Vector::X * half.x, Vector::Y * half.y]

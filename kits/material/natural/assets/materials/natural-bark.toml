@@ -1,0 +1,9 @@
+# Pine bark. The grain runs along local Y.
+# Roughness 0.65 to 0.75 over the middle 98% of the map. roughness = 0.3 halves it.
+texture = "textures/natural/bark/color.webp"
+normal = "textures/natural/bark/normal.jpg"
+orm = "textures/natural/bark/orm.webp"
+height = "textures/natural/bark/height.webp"
+tile = 2.0  # metres
+normal_strength = 0.7
+mapping = "own"

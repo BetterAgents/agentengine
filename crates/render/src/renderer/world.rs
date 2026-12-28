@@ -72,9 +72,9 @@ pub struct Frame {
     pub tone: u32,
     /// Bit 0: smoke is in the map of the sun. Bit 1: in that of the single spotlight.
     pub smoke: u32,
-    pub rest: f32,
+    pub shadow_tests: u32,
     pub bloom: [f32; 3],
-    pub last: f32,
+    pub fast_cutouts: u32,
     pub air: super::air::Numbers,
 }
 
@@ -217,6 +217,7 @@ struct Node {
     scale: f64,
     lod_bias: f64,
     layers: u32,
+    lamp_mask: u32,
     cast_shadow: Shadow,
     sorting_offset: f64,
     range: [f64; 2],
@@ -323,6 +324,8 @@ pub struct View {
     pub shift: [f64; 2],
     pub parallel: bool,
     pub shadow_anchor: V3,
+    /// The surface replaces the camera's near plane for a reflection.
+    pub mirror: Option<f64>,
 }
 impl View {
     pub fn new(camera: &crate::View, size: [u32; 2]) -> Self {
@@ -337,6 +340,7 @@ impl View {
             shift,
             parallel,
             shadow_anchor: camera.shadow_anchor,
+            mirror: camera.environment.mirror.map(|m| camera.camera.origin[1] + m.lift),
         }
     }
     pub fn frustum(&self, near: f64, far: f64) -> Frustum {
@@ -669,6 +673,7 @@ impl World {
                 lod_bias: source.lod_bias,
                 pose,
                 layers: source.layers,
+                lamp_mask: source.lamp_mask,
                 cast_shadow: source.cast_shadow,
                 sorting_offset: source.sorting_offset,
                 range: source.range,
@@ -929,7 +934,7 @@ impl World {
         // With a grid only shaders with an older loop of their own look at these bits.
         for (i, lamp) in self.lit.iter().take(LAMPS).map(|&i| &self.lamps[i]).enumerate() {
             let left = &mut left[usize::from(lamp.spot)];
-            if *left > 0 && lamp.mask & node.layers != 0 && lamp.bounds.touches(&node.bounds) {
+            if *left > 0 && lamp.mask & node.lamp_mask != 0 && lamp.bounds.touches(&node.bounds) {
                 *left -= 1;
                 lights |= 1 << i;
             }
@@ -942,7 +947,7 @@ impl World {
                 | (u32::from(node.layers & self.masks[0] == 0) << 1)
                 | (u32::from(node.layers & self.masks[1] == 0) << 2)
                 | (u32::from(node.plain_normals) << 3),
-            layers: node.layers,
+            layers: node.lamp_mask,
         }
     }
 
@@ -959,7 +964,26 @@ impl World {
 
     /// Decide what to draw, after `range`. `casters` bounds the space of each shadow map.
     pub fn plan(&self, materials: &Materials, view: &View, casters: &[Vec<Plane>; 3], width: u32) -> Plan {
-        let frustum = view.frustum(view.near, view.far);
+        self.plan_for(materials, view, casters, width, None, [0.; 2])
+    }
+
+    /// `copies` supplies the individual transforms when the view wants finer culling. `errors`
+    /// are the optional simplification tolerances in metres on the two sun maps.
+    pub fn plan_for(
+        &self,
+        materials: &Materials,
+        view: &View,
+        casters: &[Vec<Plane>; 3],
+        width: u32,
+        copies: Option<&Batch>,
+        errors: [f64; 2],
+    ) -> Plan {
+        let mut frustum = view.frustum(view.near, view.far);
+        if let Some(level) = view.mirror {
+            // Reject submerged boxes before building the draw lists. The oblique projection
+            // clips the rest, including triangles that straddle the surface.
+            frustum.planes[0] = Plane { normal: [0., -1., 0.], d: -level };
+        }
         let eye = view.pose.origin;
         let mut plan = Plan::default();
         let mut transparent: Vec<(i32, f64, &Item, Call)> = Vec::new();
@@ -1018,6 +1042,9 @@ impl World {
                 own: materials.shadow.get(kind).is_some_and(Option::is_some),
             };
             let clear = state.is_some_and(|s| s.pass == Pass::Transparent);
+            let instances = copies
+                .filter(|_| !clear && !node.waves && item.commands.is_empty())
+                .and_then(|batch| separated(batch, item, &call));
             for (split, (list, seen)) in plan.shadow.iter_mut().zip(&seen[1..]).enumerate() {
                 if *seen && !clear {
                     let mut call = call.clone();
@@ -1027,8 +1054,18 @@ impl World {
                     }
                     if !call.own {
                         call.indices = triangles.shape.clone();
+                        if split < 2 && errors[split] > 0. && call.commands.is_empty() {
+                            for lod in &part.lods {
+                                if lod.edge_length * node.scale > errors[split] {
+                                    break;
+                                }
+                                if lod.triangles.shape.len() < call.indices.len() {
+                                    call.indices = lod.triangles.shape.clone();
+                                }
+                            }
+                        }
                     }
-                    append(list, call);
+                    visible(list, call, instances.as_deref(), &casters[split]);
                 } else if *seen && split < 2 {
                     plan.clear += self::triangles(std::slice::from_ref(&call));
                 }
@@ -1052,11 +1089,15 @@ impl World {
                     if let Some((_, priority)) = again {
                         transparent.push((*priority, 0., item, Call { sort: (*priority, 0.), ..call.clone() }));
                     }
-                    append(&mut plan.opaque, call);
+                    visible(&mut plan.opaque, call, instances.as_deref(), &frustum.planes);
                 }
             }
         }
-        plan.opaque.sort_by_key(|c| (c.kind, c.plain, c.group, c.row, c.page, c.indices.start));
+        // With fine culling, draw ordinary solids before surfaces that can cut
+        // holes or move their vertices. The solid depth then hides some of the
+        // costly leaves. Keep the material order within each group.
+        let fine = copies.is_some();
+        plan.opaque.sort_by_key(|c| (fine && c.own, c.kind, c.plain, c.group, c.row, c.page, c.indices.start));
         plan.shadow.iter_mut().for_each(|list| sort_shadow(list));
         transparent.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.order.cmp(&b.2.order)));
         plan.transparent = transparent.into_iter().map(|t| t.3).collect();
@@ -1094,6 +1135,39 @@ fn copies(pose: Pose, data: &[crate::Instance]) -> impl Iterator<Item = Instance
         custom: halves(&d.custom),
         ..Default::default()
     })
+}
+
+/// Splitting a draw costs more than drawing small things together. Leave grass, custom
+/// bounds, animated figures and very large sets (where an assembly is cheaper) together.
+fn separated(batch: &Batch, item: &Item, call: &Call) -> Option<Vec<Bounds>> {
+    if !(2..=4096).contains(&item.instances)
+        || call.indices.len() < 3 * 256
+        || call.indices.len() * call.instances.len() < 3 * 4096
+    {
+        return None;
+    }
+    let source = &batch.instances[item.node];
+    let mesh = &batch.meshes[source.mesh];
+    if source.bounds_override.is_some() || mesh.bent().is_some() || source.assembly {
+        return None;
+    }
+    let local = super::batch::mesh_bounds(mesh);
+    let items = source.multimesh.as_ref()?;
+    let bounds = items.iter().map(|copy| {
+        let transform = source.pose.mul(&Pose::from(copy.transform));
+        Bounds::new(&transform, &local, source.extra_cull_margin)
+    });
+    Some(bounds.collect())
+}
+
+/// Keep instance indices unchanged. Consecutive visible copies still share one command.
+fn visible(list: &mut Vec<Call>, call: Call, copies: Option<&[Bounds]>, planes: &[Plane]) {
+    let Some(copies) = copies else { return append(list, call) };
+    for (i, bounds) in call.instances.clone().zip(copies) {
+        if bounds.inside(planes) {
+            append(list, Call { instances: i..i + 1, ..call.clone() });
+        }
+    }
 }
 
 /// The draw lives on each instance. Adjacent copies of the same geometry and

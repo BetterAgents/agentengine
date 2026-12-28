@@ -1,0 +1,6 @@
+# UV on each folded spray. Thin tips transmit some direct light.
+texture = "textures/headland/thrift.webp"
+color = "#ffefc7"
+cut = 0.42
+through = 0.24
+roughness = 0.87

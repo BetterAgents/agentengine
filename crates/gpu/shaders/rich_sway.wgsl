@@ -1,4 +1,4 @@
-//! pass=opaque blend=none cull=back depth=write shadow=own
+//! pass=opaque blend=none cull=back depth=write shadow=own zero=waterline,water_area
 // The same, but the wind moves it.
 #include "include/rich.wgsl"
 

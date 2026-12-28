@@ -1,0 +1,9 @@
+# Bronze rubbed bright between patches of green patina.
+# Roughness 0.19 to 0.73 over the middle 98% of the map. roughness = 0.3 halves it.
+texture = "textures/natural/bronze/color.webp"
+normal = "textures/natural/bronze/normal.jpg"
+orm = "textures/natural/bronze/orm.webp"
+height = "textures/natural/bronze/height.webp"
+tile = 0.38  # metres
+normal_strength = 0.73
+mapping = "own"

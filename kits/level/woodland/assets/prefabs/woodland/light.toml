@@ -1,0 +1,17 @@
+extends = "landscape/day"
+spawned = true
+sky.sun = [22, 7]
+sky.sun_color = "#ffdaa2"
+sky.sun_energy = 4.84
+sky.ambient_color = "#e5f2ff"
+sky.ambient = 1.40
+sky.exposure = 0.187
+sky.strength = 0.85
+sky.shadow_distance = 40
+sky.cull_instances = true
+sky.shadow_error = 0.45
+sky.occlusion = 1.15
+sky.air.density = 0.0061
+sky.air.scatter = 0.46
+sky.contrast = 1.23
+sky.fog = 157

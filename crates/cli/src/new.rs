@@ -49,6 +49,8 @@ pub struct Wish {
     pub engine: Option<String>,
     /// A piece of the group `start`.
     pub start: Option<String>,
+    pub style: Option<String>,
+    pub quality: Option<String>,
     /// Do not begin to build it.
     pub waits: bool,
 }
@@ -115,7 +117,17 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
         let problem = Problem::usage(format!("there is no Agent Engine in {}", path.display()));
         return Err(problem.fix("name its folder, `git`, `submodule` or an address with `--engine`"));
     }
-    let start = wish.start.as_deref().map(|name| find_start(context, &engine, name)).transpose()?;
+    let start =
+        (wish.start.is_some() || wish.style.is_some()).then(|| find_start(context, &engine, wish)).transpose()?;
+    let style = start.as_ref().and_then(|s| s.kit().style.as_ref());
+    let quality = wish.quality.as_deref().unwrap_or("balanced");
+    if wish.quality.is_some() && style.is_none() {
+        return Err(Problem::usage("this starting point has no quality profiles")
+            .fix("leave out `--quality` or choose a style with `--style`"));
+    }
+    let profile = kit::QUALITIES.iter().position(|&q| q == quality).ok_or_else(|| {
+        Problem::usage(format!("no quality profile `{quality}`")).fix("choose economy, balanced or high")
+    })?;
     let flat = match (start.as_ref().map(|start| start.kit().world), wish.flat) {
         (Some(World::Space), Some(true)) | (Some(World::Flat), Some(false)) => {
             let world = if wish.flat == Some(true) { "space" } else { "flat" };
@@ -165,6 +177,8 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
             content = called(&String::from_utf8_lossy(&content), value("name"), value("title")).into_bytes();
         } else if file.to == "assets/menus.toml" {
             content = titled(&String::from_utf8_lossy(&content), value("title")).into_bytes();
+        } else if style.is_some() && file.to == "assets/scenes/main.toml" {
+            content = choose_quality(&content, quality)?;
         }
         put(&mut files, &file.to, content);
     }
@@ -205,7 +219,8 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
             crates: vec![folder.join("src").join("main.rs")],
         };
         let own = std::slice::from_ref(&start.name);
-        let done = add::copy(&start.engine, &game, &start.kits, &start.flaws, own, false, false)?;
+        let done = add::plan(&start.engine, &game, &start.kits, &start.flaws, own, false, false)?;
+        done.apply(&game.root)?;
         let needs: Vec<&str> = done.kits.iter().filter(|name| **name != start.name).map(String::as_str).collect();
         if !needs.is_empty() {
             let many = compile::many(needs.len(), "finished piece");
@@ -217,6 +232,15 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
         value["kits"] = json!(done.kits);
         value["copied"] = json!(done.copied);
         value["use"] = start.kit().usage.as_str().into();
+        if let Some(style) = style {
+            let edit = format!("assets/prefabs/quality/{quality}.toml");
+            let review = format!("agentengine critic --route {} --release --check", style.route);
+            text.push(format!("{} at {quality}. {}", style.name, style.profiles[profile]));
+            text.push(format!("edit {edit} or choose another prefab in assets/scenes/main.toml"));
+            text.push(format!("review with `{go}{review}`"));
+            value["style"] = json!({"name":style.name, "quality":quality, "profile":style.profiles[profile],
+                "file":edit, "route":style.route, "review":review});
+        }
     }
     if start.is_none() {
         text.extend(others(&engine));
@@ -329,19 +353,58 @@ fn others(engine: &Engine) -> Option<String> {
 }
 
 /// The starting point with this name, in the engine that the new game will have.
-fn find_start(context: &Context, engine: &Engine, name: &str) -> Result<Start> {
+fn find_start(context: &Context, engine: &Engine, wish: &Wish) -> Result<Start> {
     let engine = match engine {
         Engine::Path(folder) => engine::Engine { folder: folder.clone() },
         Engine::Git { .. } => engine::fetch(context, &source(engine, Path::new(""), "crates/game"))?,
     };
     let (all, flaws) = kit::all(&engine.kits()?);
     let (starts, others): (Vec<Kit>, Vec<Kit>) = all.into_iter().partition(Kit::is_start);
+    let name = match (wish.start.as_deref(), wish.style.as_deref()) {
+        (Some(name), _) => name,
+        (None, Some(style)) => {
+            let matching: Vec<_> =
+                starts.iter().filter(|k| k.style.as_ref().is_some_and(|s| s.name == style)).collect();
+            let preferred: Vec<_> =
+                matching.iter().copied().filter(|k| k.style.as_ref().is_some_and(|s| s.primary)).collect();
+            match (matching.as_slice(), preferred.as_slice()) {
+                ([only], _) | (_, [only]) => only.name.as_str(),
+                ([], _) => {
+                    let mut names =
+                        starts.iter().filter_map(|k| k.style.as_ref().map(|s| s.name.as_str())).collect::<Vec<_>>();
+                    names.sort_unstable();
+                    names.dedup();
+                    let fix = if names.is_empty() {
+                        "choose a start with `agentengine kits start`".to_owned()
+                    } else {
+                        format!("choose one of {}", names.join(", "))
+                    };
+                    return Err(Problem::usage(format!("no style `{style}` in this engine")).fix(fix));
+                }
+                _ => {
+                    return Err(Problem::usage(format!("several starts offer `{style}`")).fix(format!(
+                        "add `--start` with {}",
+                        matching.iter().map(|k| k.short()).collect::<Vec<_>>().join(" or ")
+                    )));
+                }
+            }
+        }
+        (None, None) => return Err(Problem::usage("no starting point").fix("give `--start` or `--style`")),
+    };
     if starts.is_empty() {
         return Err(Problem::no(format!("there is no starting point `{name}`, and no other"))
             .fix("leave out `--start`, and add pieces: `agentengine kits` lists them"));
     }
     let name = match kits::one(&starts, name) {
-        Ok(kit) => kit.name.clone(),
+        Ok(kit) => {
+            if let Some(style) = &wish.style
+                && kit.style.as_ref().is_none_or(|s| &s.name != style)
+            {
+                return Err(Problem::usage(format!("`{}` does not offer the `{style}` style", kit.name))
+                    .fix("leave out `--style` to keep this start, or use `--style` on its own"));
+            }
+            kit.name.clone()
+        }
         Err(problem) if problem.fix.starts_with("did you mean") => return Err(problem),
         Err(problem) => {
             let known: Vec<&str> = starts.iter().map(Kit::short).collect();
@@ -349,6 +412,30 @@ fn find_start(context: &Context, engine: &Engine, name: &str) -> Result<Start> {
         }
     };
     Ok(Start { engine, kits: starts.into_iter().chain(others).collect(), flaws, name })
+}
+
+/// Replace only the quality prefab on a new start. Keep the scene's comments and formatting.
+fn choose_quality(scene: &[u8], quality: &str) -> Result<Vec<u8>> {
+    let scene = String::from_utf8_lossy(scene);
+    let mut found = false;
+    let result = scene
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.split_once('=').is_some_and(|(key, value)| {
+                key.trim() == "prefab" && value.trim_start().starts_with("\"quality/balanced\"")
+            }) {
+                found = true;
+                line.replacen("\"quality/balanced\"", &format!("\"quality/{quality}\""), 1)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<String>();
+    if !found {
+        return Err(Problem::no("the start has no quality prefab in assets/scenes/main.toml")
+            .fix("give its environment entity `prefab = \"quality/balanced\"`"));
+    }
+    Ok(result.into_bytes())
 }
 
 fn is_engine(folder: &Path) -> bool {
@@ -488,6 +575,15 @@ fn claimed(folder: &Path) -> Option<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_selects_a_prefab_and_leaves_other_text_alone() {
+        let scene = "[entities.sky]\n  prefab = \"quality/balanced\" # profile\n# prefab = \"quality/balanced\"\n";
+        assert_eq!(choose_quality(scene.as_bytes(), "balanced").unwrap(), scene.as_bytes());
+        let high = choose_quality(scene.as_bytes(), "high").unwrap();
+        assert_eq!(high, scene.replacen("quality/balanced", "quality/high", 1).as_bytes());
+        assert!(choose_quality(b"[entities.sky]\nsky = {}", "high").is_err());
+    }
 
     #[test]
     fn ways_between_folders() {

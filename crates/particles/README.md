@@ -66,9 +66,9 @@ A number can be `0.5`, a range `[0.2, 0.5]` or a curve over life `[[0, 1], [1, 0
 
 ## Invariants
 
-- The state of a particle depends only on the effect, the seed, the tick and the way of its entity. After `seek` that way
-  is the present place. Only `collide.depth` breaks this, because it asks the last picture.
-- One tick is one step on the card. `follow` costs no work there: `update`, or the next picture, catches up.
+- The effect, seed, tick and path of the entity determine a particle. Only `collide.depth` reads the last picture.
+- `seek` takes a stationary path. A forward seek can reuse unchanged, stationary emitters without depth collisions.
+- One tick is one step on the card. After `follow`, `update` or the next picture catches up.
 - The box of an emitter holds all its particles, so what lies outside of the picture costs no drawing.
 - `lit` particles get the light of every lamp of the scene, and the shadows of lamps with `Node::casts`, with one
   look at the map per pixel. A `Spot { shadow: true }` without `Node::casts` lights them without its shadow.

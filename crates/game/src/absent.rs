@@ -86,13 +86,20 @@ fn files(base: &Base) -> Vec<Fault> {
             let Ok(value) = table::parse::<Value>(&path, &text) else { continue };
             let mut problems = Problems::default();
             each_text(&value, "", &mut |at, name| {
-                let key = at.rsplit('/').find(|key| key.parse::<usize>().is_err()).unwrap_or_default();
-                if !["texture", "picture", "normal"].contains(&key) {
+                let field = key(at);
+                let material = folder == crate::materials::FOLDER;
+                let map = material && matches!(field, "orm" | "height" | "mask" | "emission_texture");
+                if !map && !matches!(field, "texture" | "picture" | "normal") {
                     return;
                 }
                 let at = at.trim_start_matches('/').replace('/', ".");
                 if folder != crate::effects::FOLDER {
-                    if let Some(fault) = library.lacks_texture(name) {
+                    let fault = if material {
+                        crate::materials::map_fault(&library, &base.folder, field, name)
+                    } else {
+                        library.lacks_texture(name)
+                    };
+                    if let Some(fault) = fault {
                         problems.at(at, format!("`{name}`: {}", fault.cause), fault.fix);
                     }
                 } else if !agentengine_particles::textures().any(|own| own == name) {
@@ -394,6 +401,10 @@ material = { color = \"red\", texture = \"bricks.png\" }
             ("scenes/yard.toml", "[entities.a]\nmesh = { box = {} }\nmaterial = \"oak\"\n"),
             ("materials/oak.toml", "color = \"brown\"\n"),
             ("materials/moss.toml", "color = \"green\"\nover = { texture = \"moss.png\", amount = 1 }\n"),
+            (
+                "materials/silt.toml",
+                "orm = 'mud.png'\nheight = 'h.png'\nemission_texture = 'light.png'\nover = { by = 'mask', mask = 'cover.png' }\n",
+            ),
             ("effects/dust.toml", "[emitters.a]\nrate = 3\ntexture = \"smoke\"\n[emitters.b]\ntexture = \"smok\"\n"),
             ("effects/burn.toml", "[emitters.a]\nrat = 3\n"),
             ("decals/hole.toml", "size = [1, 1]\npicture = \"hole.png\"\n"),
@@ -405,6 +416,10 @@ material = { color = \"red\", texture = \"bricks.png\" }
         let all: Vec<String> = mistakes::<Empty>(&base).0.iter().map(ToString::to_string).collect();
         for (place, cause) in [
             ("materials/moss.toml:2", "moss.png"),
+            ("materials/silt.toml:1", "mud.png"),
+            ("materials/silt.toml:2", "h.png"),
+            ("materials/silt.toml:3", "light.png"),
+            ("materials/silt.toml:4", "cover.png"),
             ("effects/dust.toml:5", "there is no texture `smok`"),
             ("effects/burn.toml:2", "rat"),
             ("decals/hole.toml:2", "hole.png"),
@@ -416,6 +431,27 @@ material = { color = \"red\", texture = \"bricks.png\" }
             assert!(found, "{place}: {cause}\n{}", all.join("\n"));
         }
         assert!(!all.iter().any(|one| one.contains("oak")), "{}", all.join("\n"));
+    }
+
+    #[test]
+    fn normal_compression_can_drop_the_metal_of_a_material() {
+        let files = [
+            ("assets.toml", "[[texture]]\nfiles = ['*.png']\ncompress = 'normal'\n"),
+            ("materials/iron.toml", "normal = 'bump.png'\norm = 'metal.png'\n"),
+            ("materials/sand.toml", "orm = 'rough.png'\nheight = 'bump.png'\n"),
+        ];
+        let folder = folder(&files);
+        for (name, blue) in [("bump", 255), ("metal", 220), ("rough", 0)] {
+            let one = crate::picture::Pixels { width: 4, height: 4, rgba: [128, 128, blue, 255].repeat(16) };
+            one.write_png(folder.path().join(format!("assets/{name}.png"))).unwrap();
+        }
+        let base = Base::open::<Empty>(folder.path()).unwrap();
+        let all = mistakes::<Empty>(&base).0;
+        assert_eq!(all.len(), 1, "{all:?}");
+        let issue = &all[0];
+        assert!(issue.file.ends_with("materials/iron.toml") && issue.line == 2);
+        assert!(issue.cause.contains("metal.png") && issue.cause.contains("blue"));
+        assert!(issue.fix.contains("assets.toml") && issue.fix.contains("color"));
     }
 
     /// Without its rules nothing is cooked. That is one mistake, and no file is missing.

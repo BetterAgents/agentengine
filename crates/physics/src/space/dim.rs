@@ -38,6 +38,26 @@ pub fn spin_outward(radians: AngVector) -> Spin {
 pub fn level(v: Vector) -> Vector {
     Vector::new(v.x, 0., v.z)
 }
+/// If the ray lies just outside the chosen cell, look in its neighbour across X or Z or both.
+pub fn ground_edge(field: &HeightField, ray: &Ray, length: f32) -> Option<RayIntersection> {
+    let (i, j) = field.cell_at_point(ray.origin)?;
+    let next = |index: usize, x: f32, low: f32, high: f32| {
+        if x < low {
+            index.saturating_sub(1)
+        } else if x > high {
+            index + 1
+        } else {
+            index
+        }
+    };
+    let row = next(i, ray.origin.z, field.z_at(i), field.z_at(i + 1));
+    let column = next(j, ray.origin.x, field.x_at(j), field.x_at(j + 1));
+    if (row, column) == (i, j) {
+        return None;
+    }
+    let (a, b) = field.triangles_at(row, column);
+    [a, b].into_iter().flatten().find_map(|face| face.cast_local_ray_and_get_normal(ray, length, true))
+}
 /// Half of the box around a shape, by its sides.
 pub fn sides(half: Vector) -> [Vector; 3] {
     [Vector::X * half.x, Vector::Y * half.y, Vector::Z * half.z]
