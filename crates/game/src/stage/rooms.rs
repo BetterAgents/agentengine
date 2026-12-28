@@ -31,8 +31,9 @@ fn point(v: Vec3) -> [f64; 3] {
 
 impl Opening {
     fn rectangle(&self, place: Transform3D, rooms: [Option<usize>; 2]) -> render::Opening {
-        let (x, y) = (self.size.x / 2., self.size.y);
-        let corners = [[-x, 0.], [x, 0.], [x, y], [-x, y]].map(|[x, y]| point(place * Vec3::new(x, y, 0.)));
+        let place = render::Pose::from(place);
+        let (x, y) = (f64::from(self.size.x) / 2., f64::from(self.size.y));
+        let corners = [[-x, 0.], [x, 0.], [x, y], [-x, y]].map(|[x, y]| place.apply([x, y, 0.]));
         render::Opening { rooms, corners, open: self.open }
     }
 }
@@ -54,12 +55,26 @@ impl Stage {
         // named by an opening, or the unique sized room of a marked place.
         let include = |id, layout: &mut render::Rooms| {
             let size = world.get::<crate::Room>(id)?.size?;
-            let bounds = around(at(id), Aabb::new(size * -0.5, size));
+            if !size.is_finite() || size.x <= 0. || size.y <= 0. || size.z <= 0. {
+                return None;
+            }
+            // The corners of a rotated room's bounding box are outside
+            // its walls. Only allow roundoff within the edge tolerance.
+            let place = at(id);
+            for row in place.basis.rows {
+                if (0..3).filter(|&i| (row[i] * size[i]).abs() > 0.0005).count() != 1 {
+                    return None;
+                }
+            }
+            let bounds = around(place, Aabb::new(size * -0.5, size));
             let index = layout.boxes.len();
             layout.boxes.push(render::RoomBox { min: point(bounds.position), max: point(bounds.end()) });
             Some(index)
         };
         for (id, opening) in world.all::<Opening>() {
+            if !opening.size.is_finite() || opening.size.x <= 0. || opening.size.y <= 0. {
+                return None;
+            }
             if opening.rooms.is_empty() {
                 continue;
             }
@@ -75,8 +90,13 @@ impl Stage {
                     }
                 };
                 *sides.get_mut(side)? = Some(index);
-                if let Some(cell) = map.and_then(|map| map.owner(id)) {
-                    layout.walls.push((index, scenery::cell(cell).name));
+                if let Some(map) = map {
+                    for cell in [map.owner(id), map.owner(target)].into_iter().flatten() {
+                        if !map.fully_present(cell) {
+                            return None;
+                        }
+                        layout.walls.push(scenery::cell(cell).name);
+                    }
                 }
             }
             layout.openings.push(opening.rectangle(at(id), sides));
@@ -105,9 +125,9 @@ impl Stage {
                     continue;
                 }
                 let index = include(room, &mut layout)?;
-                enclosed.insert(cell, index);
+                enclosed.insert(scenery::cell(cell), index);
                 for id in doors {
-                    layout.walls.push((index, scenery::cell(map.owner(id)?).name));
+                    layout.walls.push(scenery::cell(map.owner(id)?).name);
                     layout.openings.push(world.get::<Opening>(id)?.rectangle(at(id), [Some(index), None]));
                 }
             }
@@ -116,20 +136,22 @@ impl Stage {
             return None;
         }
         let inside = |owner: &usize| {
-            let id = self.items[*owner].entity;
-            if !named.is_empty() {
-                let mut parent = world.parent(id);
-                while let Some(p) = parent {
-                    if let Some(&index) = named.get(&p) {
-                        return Some(index);
-                    }
-                    parent = world.parent(p);
+            let mut parent = world.parent(self.items[*owner].entity);
+            while let Some(p) = parent {
+                if let Some(&index) = named.get(&p) {
+                    return Some(index);
                 }
+                parent = world.parent(p);
             }
-            enclosed.get(map?.owner(id)?).copied()
+            None
         };
         for group in &self.groups {
-            if let Some(node) = group.node
+            let Some(node) = group.node else { continue };
+            // Groups already separate cells. A whole place only needs one
+            // lookup per draw, even for thousands of repeated props.
+            if let Some(&room) = group.key.cell.as_ref().and_then(|cell| enclosed.get(cell)) {
+                layout.members.insert(node, room);
+            } else if !named.is_empty()
                 && let Some((first, others)) = group.owners.split_first()
                 && let Some(room) = inside(first)
                 && others.iter().all(|owner| inside(owner) == Some(room))

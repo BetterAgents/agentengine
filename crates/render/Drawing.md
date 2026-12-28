@@ -99,6 +99,19 @@ allocation of each upload in progress. It excludes render targets, per-view
 draw buffers and worker scratch space. Pending commands pin their resources.
 On pressure the oldest unused data leaves first, including its idle views.
 
+### Enclosed spaces
+
+`Scene::set_rooms` takes axis-aligned room boxes, an opening between two
+rooms or between one and the outside, and a map from content nodes to room
+indices. List every entrance. Leave the shell outside that map. All its
+walls must be opaque. List their cell names in `Rooms::walls` if they
+stream. A change to an opening does not rebuild the geometry.
+
+Each perspective camera clips its view at the open rectangles. Only nodes
+wholly inside their assigned room can be omitted. Unsupported views,
+uncertain edges and excessively complex paths keep drawing. Mirrors and
+shadow maps keep their own visibility tests.
+
 ### Stationary model pieces
 
 With the `models` feature, call `renderer.load_pieces(&gpu)?` during loading.

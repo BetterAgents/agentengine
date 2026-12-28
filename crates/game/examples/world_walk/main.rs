@@ -173,7 +173,9 @@ impl Options {
                 continue;
             }
             if matches!(flag.as_str(), "--rooms" | "--no-rooms") {
-                options.rooms = Some(flag == "--rooms");
+                if options.rooms.replace(flag == "--rooms").is_some() {
+                    return Err(bad());
+                }
                 continue;
             }
             let value = args.next().ok_or_else(bad)?;

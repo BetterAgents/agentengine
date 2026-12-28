@@ -236,7 +236,7 @@ pub struct Rooms {
     pub openings: Vec<crate::Opening>,
     pub members: std::collections::HashMap<NodeId, usize>,
     /// The exact, opaque walls must all be on screen before a room can hide its contents.
-    pub walls: Vec<(usize, std::sync::Arc<str>)>,
+    pub walls: Vec<std::sync::Arc<str>>,
 }
 
 struct Entry {

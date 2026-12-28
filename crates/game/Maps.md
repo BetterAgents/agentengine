@@ -102,6 +102,39 @@ streamed cells. For a state comparison, add `--hashes FILE`. Each tick writes a 
 64-bit hash, starting with the setup ticks. `--delay` varies the time available to workers
 during that separate run. Start a new process for each value of `RAYON_NUM_THREADS`.
 
+## Closed rooms
+
+An opaque shell can hide the furniture inside it. Put the walls and the
+entry markers in the outer cell. Put one sized `room` inside the place.
+Its box covers the whole interior. For a room centred three metres behind
+its entrance, the file for the place could contain
+
+```toml
+[entities.chamber]
+at = [0, 1.5, -3]
+room = { size = [8, 3, 6], level = 0 }
+parts.table = { at = [0, -0.7, 0], mesh.box.size = [2, 0.1, 1] }
+```
+
+Mark **every** gap, including windows, in the map's list of doors. Put
+`opening = { size = [2, 2.5] }` on each marker. Its pivot is the bottom
+centre of the gap. Width runs along local X, height along local Y. The
+rectangle must cover the entire opening. Set `Opening::open` to false
+only once an opaque leaf fills it. Changing the flag affects visibility,
+leaving the leaf's motion and collision to the game.
+
+Outside a place, name the room in `opening.rooms = ["chamber"]`. A doorway
+between two rooms names both. Parent each room's contents to its marker.
+Keep walls outside that hierarchy. Use axis-aligned room boxes, permanent
+opaque walls and the same layers for walls and contents. Leave the markers
+off open roofs, glass walls and walls that turn transparent for the camera.
+A sound volume alone never enables clipping.
+
+Each camera follows the openings from its own position. A partial arrival,
+a dissolving shell or a view crossing a wall keeps the contents visible.
+Shadows still use all their casters. Set `Settings::cull_rooms = false` to
+compare pictures.
+
 ## Large stationary models
 
 Use a [model rule](../assets/Models.md#large-models) in `assets.toml`.
