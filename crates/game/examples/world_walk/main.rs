@@ -224,12 +224,16 @@ mod tests {
 [entities.player]
 at = [0, 0, 0]
 camera.fov = 65
+camera.far = 10
 [entities.near]
 at = [0, 0, -3]
 mesh.box.size = [2, 2, 0.1]
 [entities.far]
 at = [0, 0, -8]
 mesh.box.size = [1, 1, 1]
+[entities.beyond]
+at = [0, 0, -12]
+mesh.box.size = [2, 2, 1]
 "#,
         )?;
         let mut play = Play::<Visit>::in_folder(folder.path(), SEED, None)?.as_player();
@@ -238,6 +242,7 @@ mesh.box.size = [1, 1, 1]
         let detail = play.time_picture(true, true)?;
         assert!(!detail["cpu_ms"].as_array().unwrap().is_empty());
         assert_eq!(detail["coverage"]["hidden_items"], 1);
+        assert_eq!(detail["coverage"]["items"], 2);
         assert_eq!(detail["drawn"]["triangle_counts"], "including_assemblies");
         let regular = play.time_picture(false, false)?;
         assert!(regular.get("coverage").is_none() && regular.get("cpu_ms").is_none());

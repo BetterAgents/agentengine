@@ -44,7 +44,7 @@ impl<G: Game> crate::Play<G> {
             report["cpu_ms"] = json!(cpu.into_iter().map(|(name, t)| (name, ms(t))).collect::<Vec<_>>());
         }
         if coverage && let Some(eye) = eye {
-            let (seen, pixels) = crate::inspect::look(&host.composer.stage, &eye, shot.size);
+            let (seen, pixels) = crate::inspect::coverage(&host.composer.stage, &eye, shot.size);
             let hit = seen.iter().filter(|item| item.covered > 0);
             report["coverage"] = json!({
                 "pixels": pixels,
