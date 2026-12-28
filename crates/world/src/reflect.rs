@@ -277,6 +277,7 @@ impl Reflect for World {
         Some(Self {
             columns: self.columns.iter().map(copy).collect::<Option<_>>()?,
             types: self.types.clone(),
+            margin: self.margin.clone(),
             slots: self.slots.clone(),
             free: self.free.clone(),
             reserved: self.reserved,

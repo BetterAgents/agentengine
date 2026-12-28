@@ -176,7 +176,7 @@ impl NavMesh {
             for first in around(start.at, self.number(start.tile, start.poly)) {
                 search.push(from(start.at, first, 0., NONE, NONE), start.at.distance_to(goal.at) * least);
             }
-            let most = 1000 + self.doors[self.tiles.len()] as usize * 64;
+            let most = 1000 + self.index.doors[self.tiles.len()] as usize * 64;
             while let Some(Reverse((_, index))) = search.open.pop() {
                 let node = search.nodes[index as usize];
                 *work += 1;
@@ -222,8 +222,8 @@ impl NavMesh {
                         );
                     }
                 }
-                let joints = self.joints.partition_point(|joint| joint.from < node.poly);
-                for (i, joint) in self.joints.iter().enumerate().skip(joints) {
+                let joints = self.index.joints.partition_point(|joint| joint.from < node.poly);
+                for (i, joint) in self.index.joints.iter().enumerate().skip(joints) {
                     if joint.from != node.poly {
                         break;
                     }
@@ -328,7 +328,7 @@ impl NavMesh {
                 stops.push(Stop { at: self.on_ground(tile, local, node.corner), link: None });
             }
             if node.joint != NONE {
-                let Joint { start, link, .. } = self.joints[node.joint as usize];
+                let Joint { start, link, .. } = self.index.joints[node.joint as usize];
                 stops.push(Stop { at: start, link: self.links.keys().nth(link as usize).cloned() });
             }
             index = node.before;

@@ -139,7 +139,9 @@ fn vs(in: VertexIn) -> Varyings {
     if shown <= 0.0 {
         return nothing();
     }
-    let ground_normal = textureSampleLevel(normals, linear_clamp, part, 0.0);
+    let corners = all(textureDimensions(normals) == textureDimensions(heights));
+    let normal_uv = select(part, (at + 0.5) / (m.cells + 1.0), corners);
+    let ground_normal = textureSampleLevel(normals, linear_clamp, normal_uv, 0.0);
     let above = normalize(ground_normal.xyz);
 
     let a = chance(own, salt + 3u);

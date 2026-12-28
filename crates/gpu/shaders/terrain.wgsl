@@ -203,6 +203,12 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let m = materials[MATERIAL];
     var p: Place;
     p.local = in.local;
+    let tiled = (m.pictured & 64u) != 0u;
+    if tiled {
+        // Tile axes agree with the world. Keep derivatives in local metres.
+        let center = MODEL_MATRIX[3].xyz + frame.origin.xyz;
+        p.local += vec3f(center.x, 0.0, center.z);
+    }
     p.dx = dpdx(in.local);
     p.dy = dpdy(in.local);
     let turn = mat3_from4(frame.view) * cofactor(mat3_from4(MODEL_MATRIX));
@@ -221,7 +227,11 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     }
     var land: vec4f;
     var painted: vec4f;
-    if reach < 0.4 && !faceted {
+    if tiled {
+        let at = (uv * m.cells + 0.5) / (m.cells + 1.0);
+        land = textureSampleLevel(normals, linear_clamp, at, 0.0);
+        painted = textureSampleLevel(paint, linear_clamp, at, 0.0);
+    } else if reach < 0.4 && !faceted {
         let t = taps(uv, m.cells);
         let a = vec2f(t.high.x, t.low.y);
         let b = vec2f(t.low.x, t.high.y);
@@ -244,8 +254,8 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
         let flat_normal = normalize(transpose(mat3_from4(MODEL_MATRIX)) * (transpose(mat3_from4(frame.view)) * upright));
         p.normal = normalize(mix(flat_normal, p.normal, smoothstep(0.25, 0.5, reach)));
     }
-    let wide = spots(in.local.xz * 0.05 + 7.3) * 0.6 + spots(in.local.xz * 0.19) * 0.4;
-    let small = spots(in.local.xz * 0.83 + 3.1);
+    let wide = spots(p.local.xz * 0.05 + 7.3) * 0.6 + spots(p.local.xz * 0.19) * 0.4;
+    let small = spots(p.local.xz * 0.83 + 3.1);
     p.soft = smoothstep(0.3, 0.7, wide + (small - 0.5) * 0.16);
     AO = land.w;
 
@@ -277,14 +287,14 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     var bump = look.bump;
     ROUGHNESS = look.roughness;
     if m.faceted != 0u {
-        let place = floor(in.local.xz / cell);
+        let place = floor(p.local.xz / cell);
         let own = chance(vec2i(place), select(1u, 2u, fract(in.local.x / cell.x) + fract(in.local.z / cell.y) <= 1.0));
         color *= 1.0 + (own - 0.5) * 0.09 * smoothstep(0.5, 0.2, reach);
         bump = vec3f(0.0);
     }
     if in.under > 0.0 {
         // The side of a land that ends: earth in layers.
-        let bend = spots(vec2f(in.local.x + in.local.z, in.local.y) * 0.13) * 3.0;
+        let bend = spots(vec2f(p.local.x + p.local.z, p.local.y) * 0.13) * 3.0;
         let line = spots(vec2f(in.local.y * 0.9 + bend, 0.5));
         color = mix(m.colors[3].rgb, m.colors[1].rgb * 0.8, smoothstep(0.25, 0.75, line));
         color = mix(color, m.colors[0].rgb * 0.8, smoothstep(0.5, 0.2, in.under));

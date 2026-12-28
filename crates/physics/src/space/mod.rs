@@ -21,6 +21,7 @@ mod posts;
 mod prepared;
 #[path = "../shared/push.rs"]
 mod push;
+mod saved;
 mod scenery;
 #[path = "../shared/shape.rs"]
 mod shape;
@@ -40,6 +41,8 @@ pub use parts::{Axis, Body, Character, Collider, Joint, JointKind, Piece, Shape}
 pub use physics::Physics;
 pub use posts::Post;
 pub use prepared::PreparedColliders;
+pub use saved::ColliderResolver;
+use saved::ModelTable;
 pub use scenery::{Scenery, Surface};
 pub use shape::ModelShapes;
 pub use stride::{Stride, Walking};

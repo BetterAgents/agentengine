@@ -82,6 +82,7 @@ impl Game for Streamed {
 
     fn settings(settings: &mut Settings) {
         Visit::settings(settings);
+        settings.map_navigation = Some(Default::default());
     }
     fn new(start: &mut Start) -> Result<Self> {
         let map = start.map("plain")?;

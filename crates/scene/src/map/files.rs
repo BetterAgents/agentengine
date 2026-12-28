@@ -152,6 +152,9 @@ pub(super) struct Source {
 }
 
 impl Source {
+    pub fn collider(piece: &Piece) -> bool {
+        ["solid", "collider", "terrain", "scatter"].iter().any(|name| piece.get(name).is_some())
+    }
     pub fn marker(&self) -> String {
         format!("scene.{}", short(&self.template.file).replace('/', "_"))
     }
@@ -274,11 +277,7 @@ impl Index {
             let input = input.finish();
             hash.bytes(cell.text().as_bytes());
             hash.word(input);
-            let colliders = template
-                .pieces
-                .iter()
-                .filter(|piece| piece.get("solid").is_some() || piece.get("collider").is_some())
-                .count() as u32;
+            let colliders = template.pieces.iter().filter(|piece| Source::collider(piece)).count() as u32;
             sources.insert(cell, Source { template, hash: input, colliders, ids: Vec::new(), job: Mutex::default() });
         }
         let mut index = Self {

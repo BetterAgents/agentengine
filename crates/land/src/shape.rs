@@ -72,11 +72,11 @@ impl<'a> Form<'a> {
             }
             Landform::Hills => worn(seed, p, self.octaves, detail),
             Landform::Mountains => {
-                let bend = [layers(seed + 11, p, 2, 0.5), layers(seed + 13, p, 2, 0.5)];
+                let bend = [layers(seed.wrapping_add(11), p, 2, 0.5), layers(seed.wrapping_add(13), p, 2, 0.5)];
                 let q = [p[0] + 0.35 * bend[0], p[1] + 0.35 * bend[1]];
                 let sharp = crests(seed, q, self.octaves, 0.3 + 0.28 * self.rough);
-                let soft = 0.5 + 0.5 * worn(seed + 5, p, self.octaves, detail);
-                let mass = step(-0.35, 0.45, layers(seed + 9, p.map(|v| v * 0.45), 2, 0.5));
+                let soft = 0.5 + 0.5 * worn(seed.wrapping_add(5), p, self.octaves, detail);
+                let mass = step(-0.35, 0.45, layers(seed.wrapping_add(9), p.map(|v| v * 0.45), 2, 0.5));
                 mix(0.18 * soft, 0.1 * soft + sharp * (0.5 + 0.5 * sharp), 0.12 + 0.88 * mass)
             }
             Landform::Islands => {
@@ -87,7 +87,7 @@ impl<'a> Form<'a> {
             }
             Landform::Canyon => {
                 let river = layers(seed, p.map(|v| v * 0.7), 3, 0.35).abs();
-                let bumps = layers(seed + 3, p.map(|v| v * 3.), self.octaves.saturating_sub(1).max(1), 0.5);
+                let bumps = layers(seed.wrapping_add(3), p.map(|v| v * 3.), self.octaves.saturating_sub(1).max(1), 0.5);
                 let side = step(0.035, 0.5, river + 0.05 * bumps * (0.3 + self.rough));
                 let level = side * steps;
                 let (base, rest) = (level.floor(), level - level.floor());
@@ -97,10 +97,10 @@ impl<'a> Form<'a> {
             Landform::Plateaus => {
                 let level = (0.5 + 0.72 * worn(seed, p, 4.min(self.octaves), 0.34)).clamp(0., 1.) * steps;
                 let (base, rest) = (level.floor(), level - level.floor());
-                let ramp = step(0.12, 0.3, layers(seed + 77, p.map(|v| v * 1.3), 2, 0.4));
-                let edge = 0.5 + 0.12 * layers(seed + 5, p.map(|v| v * 9.), 3, 0.5) * (0.4 + self.rough);
+                let ramp = step(0.12, 0.3, layers(seed.wrapping_add(77), p.map(|v| v * 1.3), 2, 0.4));
+                let edge = 0.5 + 0.12 * layers(seed.wrapping_add(5), p.map(|v| v * 9.), 3, 0.5) * (0.4 + self.rough);
                 let cliff = step(edge - 0.07, edge + 0.07, rest);
-                let bumps = 0.05 * self.rough * layers(seed + 3, p.map(|v| v * 5.), 4, 0.5);
+                let bumps = 0.05 * self.rough * layers(seed.wrapping_add(3), p.map(|v| v * 5.), 4, 0.5);
                 ((base + mix(cliff, rest, ramp)) / steps).min(1.) + bumps / steps
             }
             Landform::Dunes => {
@@ -108,10 +108,11 @@ impl<'a> Form<'a> {
                     let along = p[0] + sway * layers(seed, [p[0] * 0.35, p[1] * 0.55], 3, 0.4);
                     let t = along - along.floor();
                     let side = if t < 0.7 { step(0., 1., t / 0.7).powi(1) } else { step(0., 1., (1. - t) / 0.3) };
-                    let high = 0.35 + 0.65 * step(-0.6, 0.6, layers(seed + 1, [p[0] * 0.45, p[1] * 0.4], 2, 0.5));
+                    let high =
+                        0.35 + 0.65 * step(-0.6, 0.6, layers(seed.wrapping_add(1), [p[0] * 0.45, p[1] * 0.4], 2, 0.5));
                     side * high
                 };
-                let small = wave(seed + 31, [p[0] * 2.7 + 0.3 * p[1], p[1] * 2.7 - 0.5 * p[0]], 1.5);
+                let small = wave(seed.wrapping_add(31), [p[0] * 2.7 + 0.3 * p[1], p[1] * 2.7 - 0.5 * p[0]], 1.5);
                 wave(seed, p, 1.7) + (0.08 + 0.2 * self.rough) * small
             }
         }

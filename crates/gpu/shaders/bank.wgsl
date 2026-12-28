@@ -116,11 +116,18 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     var normal = in.surface;
     var painted = vec4f(0.0);
     if m.water.w == 0.0 {
-        let land = textureSampleGrad(normals, linear_mipmap_anisotropic_clamp, uv, du, dv);
         // The first and last samples of paint lie exactly on the outermost corners of the land.
         let texel = 1.0 / (m.cells + 1.0);
         let span = m.cells * texel;
-        painted = textureSampleGrad(paint, linear_mipmap_anisotropic_clamp, uv * span + 0.5 * texel, du * span, dv * span);
+        var land: vec4f;
+        if (m.pictured & 64u) != 0u {
+            let at = uv * span + 0.5 * texel;
+            land = textureSampleLevel(normals, linear_clamp, at, 0.0);
+            painted = textureSampleLevel(paint, linear_clamp, at, 0.0);
+        } else {
+            land = textureSampleGrad(normals, linear_mipmap_anisotropic_clamp, uv, du, dv);
+            painted = textureSampleGrad(paint, linear_mipmap_anisotropic_clamp, uv * span + 0.5 * texel, du * span, dv * span);
+        }
         normal = cofactor(mat3_from4(MODEL_MATRIX)) * land.xyz;
         AO = land.w;
     } else if m.water.w == 2.0 {

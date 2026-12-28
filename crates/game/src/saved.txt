@@ -88,6 +88,7 @@ Sway2: amount speed toward paint
 Sway: lean speed
 Terrain: size cell kind picture height width rough steps seed flat rim stamps solid
 TerrainLook: theme ground path shore cliff peak steep peaks_from shore_to grain faceted
+TerrainTile: origin
 Text2: text size color font align pivot wrap outline outline_width layer order by_y blend lighting visible
 TileLayer: name cells layer order tint lighting visible
 Tilemap: sets tile_size layers shadow_tag

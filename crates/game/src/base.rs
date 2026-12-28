@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Base {
+    pub cells: crate::cell_jobs::Jobs,
     pub folder: PathBuf,
     pub types: Arc<Types>,
     pub scenes: Arc<Scenes>,
@@ -26,6 +27,7 @@ pub(crate) struct Base {
 /// What bases on several threads have in common.
 #[derive(Clone)]
 pub(crate) struct Common {
+    cells: crate::cell_jobs::Jobs,
     pub folder: PathBuf,
     types: Arc<Types>,
     scenes: Arc<Scenes>,
@@ -45,12 +47,14 @@ impl Base {
     }
     pub(crate) fn from_library<G: Game>(folder: &Path, library: Library) -> Result<Self> {
         let scenes = read(folder, &library)?;
+        let settings = Settings::of::<G>();
         let base = Self {
+            cells: crate::cell_jobs::Jobs::new(&settings, &scenes),
             folder: folder.to_owned(),
             types: types::<G>(&scenes),
             scenes: Arc::new(scenes),
             library,
-            title: Settings::of::<G>().title.into(),
+            title: settings.title.into(),
             assets: folder.join("assets").is_dir(),
         };
         // Whoever opens it asks for the mistakes with `check`.
@@ -77,12 +81,12 @@ impl Base {
     }
 
     pub fn common(&self) -> Common {
-        let Self { folder, types, scenes, library, title, assets } = self.clone();
-        Common { folder, types, scenes, library: library.common(), title, assets }
+        let Self { folder, types, scenes, library, title, assets, cells } = self.clone();
+        Common { folder, types, scenes, library: library.common(), title, assets, cells }
     }
     pub fn with<G: Game>(common: Common) -> Self {
-        let Common { folder, types, scenes, library, title, assets } = common;
-        let base = Self { folder, types, scenes, library: Library::with(library), title, assets };
+        let Common { folder, types, scenes, library, title, assets, cells } = common;
+        let base = Self { folder, types, scenes, library: Library::with(library), title, assets, cells };
         base.keep::<G>();
         base
     }
@@ -110,11 +114,15 @@ impl Base {
 
     /// A save can contain a world, or a map whose unchanged entities come from these files.
     pub(crate) fn reader(&self) -> Reader {
-        crate::session::reader(&self.types).give(self.scenes.clone())
+        let reader = crate::session::reader(&self.types).give(self.scenes.clone());
+        #[cfg(feature = "physics")]
+        let reader = self.cells.reader(self, reader);
+        reader
     }
 
     fn take_scenes<G: Game>(&mut self, scenes: Scenes) {
         if self.scenes.maps().next().is_some() != scenes.maps().next().is_some() {
+            self.cells = crate::cell_jobs::Jobs::new(&Settings::of::<G>(), &scenes);
             self.types = types::<G>(&scenes);
             self.read_files();
         }
@@ -144,7 +152,13 @@ impl Base {
         }
         let mut scenes = Scenes::clone(&self.scenes);
         let changes = if let Some(map) = game.map_mut() {
-            scenes.reload_map(map, &edits)
+            let mut next = map.clone();
+            let changes = scenes
+                .reload_map(&mut next, &edits)
+                .map_err(|faults| faults.into_iter().map(shown).collect::<Vec<_>>())?;
+            self.cells.attach(self, &mut next).map_err(one)?;
+            *map = next;
+            Ok(changes)
         } else {
             let mut empty = None;
             let world = game.world_mut().unwrap_or_else(|| empty.insert(self.world()));

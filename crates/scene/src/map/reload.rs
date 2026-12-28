@@ -131,6 +131,11 @@ impl Map {
         self.state.live.retain(|cell| index.sources.contains_key(cell));
         self.state.left.retain(|cell, _| index.sources.contains_key(cell));
         self.state.work.retain(|cell, _| index.sources.contains_key(cell));
+        for (cell, (amount, _)) in &mut self.state.work {
+            if old.sources.get(cell).is_some_and(|s| s.colliders == *amount) {
+                *amount = index.sources[cell].colliders;
+            }
+        }
         for (cell, &(colliders, tiles)) in &self.state.work {
             index.settings.budget.check_work(cell, colliders, tiles)?;
         }
@@ -140,6 +145,11 @@ impl Map {
         }
         structural |= !added.is_empty();
         self.index = Arc::new(index);
+        // The worker captures the immutable inputs of the old index. The game
+        // attaches a new one after accepting the edit and before the next step.
+        self.worker = None;
+        self.world.set_margin(None);
+        self.prepared.clear();
         for id in updated {
             let live = self.world.contains(id);
             if !live && !self.world.is_reserved(id) {

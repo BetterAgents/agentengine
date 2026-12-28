@@ -14,6 +14,7 @@ mod blame;
 mod bodies;
 mod bot;
 mod brief;
+mod cell_jobs;
 mod clip;
 mod closeup;
 mod controls;

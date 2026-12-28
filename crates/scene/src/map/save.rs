@@ -233,6 +233,8 @@ impl Reflect for Map {
             linked: self.linked.clone(),
             away: self.away.clone(),
             jobs: self.jobs.clone(),
+            worker: self.worker.clone(),
+            prepared: self.prepared.clone(),
             deadlines: self.deadlines.clone(),
         })
     }

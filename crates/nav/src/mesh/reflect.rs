@@ -1,11 +1,12 @@
 //! A mesh as state. It is saved as what it was built from, and built again when it is read. That gives the same
 //! mesh, because a mesh depends on nothing else.
 use super::piece::Grid;
-use super::stream::{NavMap, Saved, Stream};
+use super::stream::{Saved, Stream};
 use super::{Link, NavMesh, NavSettings, Piece, plan};
 use agentengine_core::{Color, Fault, Vec3};
 use agentengine_reflect::{Kind, Map, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 mod file {
     use super::*;
@@ -25,6 +26,12 @@ mod file {
         pub version: u64,
         #[reflect(added, default, memory)]
         pub map: Option<Saved>,
+        #[reflect(added, default, memory)]
+        pub source: Option<String>,
+        #[reflect(added, default, memory)]
+        pub hidden: BTreeSet<String>,
+        #[reflect(added, default, memory)]
+        pub costs: BTreeMap<String, f32>,
     }
 }
 
@@ -60,16 +67,20 @@ impl NavMesh {
             PieceView { triangles: piece.triangle_count(), area: piece.area.clone(), from, to }
         };
         let mut sizes: BTreeMap<u32, f32> = BTreeMap::new();
-        for (poly, island) in self.island.iter().enumerate().filter(|(_, island)| **island != 0) {
+        for (poly, island) in self.index.island.iter().enumerate().filter(|(_, island)| **island != 0) {
             let (tile, local) = self.split(poly as u32);
             *sizes.entry(*island).or_default() += self.tiles[tile].polys[local].size;
         }
         let mut islands: Vec<f32> = sizes.into_values().collect();
         islands.sort_by(|a, b| b.total_cmp(a));
+        let mut settings = self.settings.clone();
+        if let Some(stream) = &self.stream {
+            settings.areas.extend(stream.costs.clone());
+        }
         View {
-            settings: self.settings.clone(),
+            settings,
             pieces: self.pieces.iter().map(|(name, p)| (name.clone(), piece(p))).collect(),
-            links: self.links.clone(),
+            links: self.links().clone(),
             version: self.version,
             tiles: self.tiles.len(),
             polygons: self.polygon_count(),
@@ -79,22 +90,22 @@ impl NavMesh {
 
     fn from_file(mut file: file::NavMesh, reader: &mut Reader) -> Option<Self> {
         for (name, grid) in file.grounds {
-            file.pieces.entry(name).or_default().grid = Some(grid);
+            file.pieces.entry(name).or_default().grid = Some(grid.into());
         }
         let made = plan(&file.settings).and_then(|plan| {
-            let mut mesh = if let Some(saved) = file.map {
-                if !file.pieces.is_empty() {
-                    return Err(Fault::new("a navigation save mixes a map and loose pieces")
-                        .fix("restore the map from its prepared cells"));
-                }
-                Stream::restore(file.settings, saved, reader.context::<NavMap>())?
-            } else {
-                let mut mesh = Self { plan, settings: file.settings, ..Self::default() };
-                mesh.put_all(file.pieces.into_iter().map(|(name, piece)| (name, Some(piece))))?;
-                mesh
-            };
+            if let Some(saved) = file.map {
+                let (stream, mut links) = Stream::restore(file.settings, saved, file.source, reader)?;
+                links.extend(file.links);
+                return stream.restore_edits(file.pieces, file.hidden, links, file.costs, file.version);
+            }
+            if file.source.is_some() || !file.hidden.is_empty() || !file.costs.is_empty() {
+                return Err(Fault::new("a navigation source is missing its map")
+                    .fix("restore the map layout alongside its source"));
+            }
+            let mut mesh = Self { plan, settings: file.settings, ..Self::default() };
+            mesh.put_all(file.pieces.into_iter().map(|(name, piece)| (name, Some(piece))))?;
             // Also those that hang in the air, because their ground can come back.
-            mesh.links.extend(file.links);
+            Arc::make_mut(&mut mesh.links).extend(file.links);
             mesh.version = file.version;
             mesh.finish();
             Ok(mesh)
@@ -109,8 +120,7 @@ impl Reflect for NavMesh {
     }
     fn to_save(&self) -> Value {
         let (links, map) = if let Some(stream) = &self.stream {
-            let mut changes = self.links.clone();
-            let map = stream.save(&mut changes);
+            let (map, changes) = stream.save(self.links());
             (changes.to_save(), Some(map))
         } else {
             (self.links.to_save(), None)
@@ -129,6 +139,17 @@ impl Reflect for NavMesh {
         }
         if let Some(map) = map {
             parts.push(("map", map.to_save()));
+        }
+        if let Some(stream) = &self.stream
+            && let Some(source) = &stream.source
+        {
+            parts.push(("source", source.to_save()));
+            if !stream.removed.is_empty() {
+                parts.push(("hidden", stream.removed.to_save()));
+            }
+            if !stream.costs.is_empty() {
+                parts.push(("costs", stream.costs.to_save()));
+            }
         }
         Value::Object(parts.into_iter().map(|(name, value)| (name.to_owned(), value)).collect::<Map<_, _>>())
     }
@@ -160,10 +181,10 @@ impl Reflect for NavMesh {
                 }
             }
             ["links", rest @ ..] => {
-                let mut links = self.links.clone();
+                let mut links = self.links().clone();
                 reader.within("links", |reader| links.set_at(rest, value, reader));
                 if reader.problems().len() == before {
-                    self.links = links;
+                    self.links = Arc::new(links);
                     self.version = self.version.wrapping_add(1);
                     self.finish();
                 }

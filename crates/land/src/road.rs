@@ -58,14 +58,14 @@ fn vector([x, z]: [f64; 2]) -> Vec2 {
     Vec2::new(x as f32, z as f32)
 }
 
-fn validate(points: &[Vec2], widths: &[f32]) -> Result<()> {
+fn validate(points: &[Vec2], widths: &[f32], spacing: f64, limit: usize, path: bool) -> Result<()> {
     if points.len() < 2 || widths.len() != points.len() {
         return Err(Fault::new(format!("a road has {} points and {} widths", points.len(), widths.len()))
             .fix("give at least two XZ points and one full width per point"));
     }
     let mut count = 0;
     for (i, (&point, &width)) in points.iter().zip(widths).enumerate() {
-        if !point.is_finite() || !width.is_finite() || width <= 0. {
+        if !point.is_finite() || !width.is_finite() || width < 0. || (!path && width == 0.) {
             return Err(Fault::new(format!("invalid road point or width at index {i}"))
                 .fix("give finite XZ coordinates and a positive width in metres"));
         }
@@ -75,10 +75,10 @@ fn validate(points: &[Vec2], widths: &[f32]) -> Result<()> {
                 return Err(Fault::new(format!("road points {} and {i} coincide", i - 1))
                     .fix("remove the duplicate point and its width or separate them by at least 1 mm"));
             }
-            count += steps(a, b, SPACING);
-            if count > MOST {
-                return Err(Fault::new(format!("a road needs more than {MOST} segments"))
-                    .fix("split the road into shorter reaches, each about two kilometres or less"));
+            count += steps(a, b, spacing);
+            if count > limit {
+                return Err(Fault::new(format!("a road needs more than {limit} segments"))
+                    .fix("split the road into shorter reaches"));
             }
         }
     }
@@ -147,9 +147,20 @@ pub(crate) struct Projection {
 impl PathLine {
     /// Pass an XZ centreline and one positive full width for each control point.
     pub fn new(points: &[Vec2], widths: &[f32]) -> Result<Self> {
-        validate(points, widths)?;
+        validate(points, widths, SPACING, MOST, false)?;
+        Self::sampled(points, widths, SPACING)
+    }
+
+    /// A constant-width path follows the resolution of the terrain.
+    pub(crate) fn path(points: &[Vec2], width: f32, spacing: f64) -> Result<Self> {
+        let widths = vec![width; points.len()];
+        validate(points, &widths, spacing, 65_536, true)?;
+        Self::sampled(points, &widths, spacing)
+    }
+
+    fn sampled(points: &[Vec2], widths: &[f32], spacing: f64) -> Result<Self> {
         let controls: Vec<_> = points.iter().copied().map(pair).collect();
-        let points = curve(&controls, SPACING);
+        let points = curve(&controls, spacing);
         let mut along = Vec::with_capacity(points.len());
         along.push(0.);
         for (i, pair) in points.windows(2).enumerate() {
@@ -167,7 +178,7 @@ impl PathLine {
         sizes.push(f64::from(widths[0]));
         for (i, pair) in controls.windows(2).enumerate() {
             let first = sizes.len() - 1;
-            let last = first + steps(pair[0], pair[1], SPACING);
+            let last = first + steps(pair[0], pair[1], spacing);
             for j in first + 1..=last {
                 let t = (along[j] - along[first]) / (along[last] - along[first]);
                 sizes.push(mix(widths[i].into(), widths[i + 1].into(), t));

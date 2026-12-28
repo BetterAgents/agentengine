@@ -18,9 +18,41 @@ pub(crate) fn encode(state: &impl Serialize) -> Vec<u8> {
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Broken> {
-    let mut input = Input(bytes);
+    decode_with_shapes(bytes, None)
+}
+
+/// Rapier serializes its collider arena in the order of ColliderSet::iter. Leave just
+/// the indicated shape fields out. In particular, never call set_shape on a restored
+/// collider: that would change its flags and invalidate warm contacts.
+#[cfg(feature = "space")]
+pub(crate) fn encode_with_shapes(state: &impl Serialize, omit: &[bool]) -> Vec<u8> {
+    let mut size = Writer(Omitting { sink: 0_usize, omit });
+    state.serialize(&mut size).expect("the state of the physics has a size");
+    let mut writer = Writer(Omitting { sink: Vec::with_capacity(size.0.sink), omit });
+    state.serialize(&mut writer).expect("the state of the physics can be written");
+    debug_assert!(writer.0.omit.is_empty());
+    writer.0.sink
+}
+
+#[cfg(feature = "space")]
+pub(crate) fn prefix<T: DeserializeOwned>(bytes: &mut &[u8]) -> Result<T, Broken> {
+    let mut input = Input(bytes, None);
+    let part = T::deserialize(&mut input)?;
+    *bytes = input.0;
+    Ok(part)
+}
+
+/// One slot per live collider. None in a slot reads the shape from the save itself.
+type Shapes<'a> = &'a [Option<&'a [u8]>];
+
+pub(crate) fn decode_with_shapes<T: DeserializeOwned>(bytes: &[u8], shapes: Option<Shapes<'_>>) -> Result<T, Broken> {
+    let mut input = Input(bytes, shapes);
     let state = T::deserialize(&mut input)?;
-    if input.0.is_empty() { Ok(state) } else { Err(Broken("there is more than expected".into())) }
+    if input.0.is_empty() && input.1.is_none_or(|shapes| shapes.is_empty()) {
+        Ok(state)
+    } else {
+        Err(Broken("there is more than expected".into()))
+    }
 }
 
 /// Feed everything to a hash. Points and triangles are left out: the state has a hash of each
@@ -56,6 +88,29 @@ trait Sink {
     /// A number of so many bytes.
     fn number(&mut self, number: u64, size: usize);
     fn bytes(&mut self, bytes: &[u8]);
+    fn omit_shape(&mut self) -> bool {
+        false
+    }
+}
+
+#[cfg(feature = "space")]
+struct Omitting<'a, S> {
+    sink: S,
+    omit: &'a [bool],
+}
+
+#[cfg(feature = "space")]
+impl<S: Sink> Sink for Omitting<'_, S> {
+    const SKIPS_GEOMETRY: bool = S::SKIPS_GEOMETRY;
+    fn number(&mut self, number: u64, size: usize) {
+        self.sink.number(number, size);
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.sink.bytes(bytes);
+    }
+    fn omit_shape(&mut self) -> bool {
+        self.omit.split_off_first().copied().unwrap_or_default()
+    }
 }
 
 impl Sink for usize {
@@ -125,7 +180,7 @@ macro_rules! numbers {
     )*};
 }
 
-impl<S: Sink> ser::Serializer for &mut Writer<S> {
+impl<'a, S: Sink> ser::Serializer for &'a mut Writer<S> {
     type Ok = ();
     type Error = Broken;
     type SerializeSeq = Self;
@@ -133,7 +188,7 @@ impl<S: Sink> ser::Serializer for &mut Writer<S> {
     type SerializeTupleStruct = Self;
     type SerializeTupleVariant = Self;
     type SerializeMap = Self;
-    type SerializeStruct = Self;
+    type SerializeStruct = Fields<'a, S>;
     type SerializeStructVariant = Self;
 
     numbers! {
@@ -225,8 +280,9 @@ impl<S: Sink> ser::Serializer for &mut Writer<S> {
     fn serialize_map(self, length: Option<usize>) -> Result<Self, Broken> {
         self.serialize_seq(length)
     }
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Broken> {
-        Ok(self)
+    fn serialize_struct(self, name: &'static str, _: usize) -> Result<Self::SerializeStruct, Broken> {
+        let omit_shape = name == "Collider" && self.0.omit_shape();
+        Ok(Fields { writer: self, omit_shape })
     }
     fn serialize_struct_variant(
         self,
@@ -261,8 +317,22 @@ parts! {
     SerializeTuple::serialize_element();
     SerializeTupleStruct::serialize_field();
     SerializeTupleVariant::serialize_field();
-    SerializeStruct::serialize_field(key);
     SerializeStructVariant::serialize_field(key);
+}
+struct Fields<'a, S> {
+    writer: &'a mut Writer<S>,
+    omit_shape: bool,
+}
+
+impl<S: Sink> ser::SerializeStruct for Fields<'_, S> {
+    type Ok = ();
+    type Error = Broken;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), Broken> {
+        if self.omit_shape && key == "shape" { Ok(()) } else { value.serialize(&mut *self.writer) }
+    }
+    fn end(self) -> Result<(), Broken> {
+        Ok(())
+    }
 }
 impl<S: Sink> ser::SerializeMap for &mut Writer<S> {
     type Ok = ();
@@ -278,7 +348,7 @@ impl<S: Sink> ser::SerializeMap for &mut Writer<S> {
     }
 }
 
-struct Input<'a>(&'a [u8]);
+struct Input<'a>(&'a [u8], Option<Shapes<'a>>);
 
 impl<'a> Input<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], Broken> {
@@ -358,10 +428,10 @@ impl<'de> de::Deserializer<'de> for &mut Input<'de> {
     }
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Broken> {
         let length = self.length()?;
-        visitor.visit_seq(Items { input: self, left: length })
+        visitor.visit_seq(Items { input: self, left: length, shape: None })
     }
     fn deserialize_tuple<V: Visitor<'de>>(self, length: usize, visitor: V) -> Result<V::Value, Broken> {
-        visitor.visit_seq(Items { input: self, left: length })
+        visitor.visit_seq(Items { input: self, left: length, shape: None })
     }
     fn deserialize_tuple_struct<V: Visitor<'de>>(
         self,
@@ -373,14 +443,21 @@ impl<'de> de::Deserializer<'de> for &mut Input<'de> {
     }
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Broken> {
         let length = self.length()?;
-        visitor.visit_map(Items { input: self, left: length })
+        visitor.visit_map(Items { input: self, left: length, shape: None })
     }
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Broken> {
+        if name == "Collider"
+            && let Some(shapes) = &mut self.1
+            && let Some(bytes) = shapes.split_off_first().ok_or_else(|| Broken("extra collider".into()))?
+        {
+            let at = fields.iter().rev().position(|&f| f == "shape").ok_or_else(|| Broken("no shape field".into()))?;
+            return visitor.visit_seq(Items { input: self, left: fields.len(), shape: Some((at, bytes)) });
+        }
         self.deserialize_tuple(fields.len(), visitor)
     }
     fn deserialize_enum<V: Visitor<'de>>(
@@ -408,6 +485,7 @@ impl<'de> de::Deserializer<'de> for &mut Input<'de> {
 struct Items<'a, 'de> {
     input: &'a mut Input<'de>,
     left: usize,
+    shape: Option<(usize, &'de [u8])>,
 }
 
 impl<'de> de::SeqAccess<'de> for Items<'_, 'de> {
@@ -416,6 +494,16 @@ impl<'de> de::SeqAccess<'de> for Items<'_, 'de> {
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Broken> {
         let Some(left) = self.left.checked_sub(1) else { return Ok(None) };
         self.left = left;
+        if let Some((at, bytes)) = self.shape
+            && left == at
+        {
+            let mut input = Input(bytes, None);
+            let shape = seed.deserialize(&mut input)?;
+            if !input.0.is_empty() {
+                return Err(Broken("extra data in a collider shape".into()));
+            }
+            return Ok(Some(shape));
+        }
         seed.deserialize(&mut *self.input).map(Some)
     }
     fn size_hint(&self) -> Option<usize> {
@@ -493,8 +581,11 @@ pub(crate) fn unpack(text: &str) -> Option<Vec<u8>> {
             }
             word = word << 6 | u32::from(six);
         }
+        if group.len() == 1 || (group.len() == 2 && word & 15 != 0) || (group.len() == 3 && word & 3 != 0) {
+            return None;
+        }
         word <<= 6 * (4 - group.len());
-        small.extend_from_slice(&word.to_be_bytes()[1..group.len().max(1)]);
+        small.extend_from_slice(&word.to_be_bytes()[1..group.len()]);
     }
     let size = zstd::bulk::Decompressor::upper_bound(&small).filter(|size| *size <= 1 << 30)?;
     zstd::bulk::decompress(&small, size).ok()
@@ -523,7 +614,17 @@ mod tests {
     fn everything_comes_back() {
         for length in 0..9 {
             let bytes: Vec<u8> = (0..length).map(|i: u8| i.wrapping_mul(37)).collect();
-            assert_eq!(unpack(&pack(&bytes)), Some(bytes));
+            let mut text = pack(&bytes);
+            assert_eq!(unpack(&text), Some(bytes));
+            // Even changes in unused base64 bits and incomplete groups are damage.
+            if text.len().is_multiple_of(4) {
+                text.push('A');
+            } else {
+                let last = text.pop().unwrap() as u8;
+                let index = LETTERS.iter().position(|c| *c == last).unwrap();
+                text.push(LETTERS[index | 1].into());
+            }
+            assert!(unpack(&text).is_none());
         }
         let bytes = encode(&parts());
         let mut size = Writer(0_usize);

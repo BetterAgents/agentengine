@@ -44,10 +44,6 @@ impl Physics {
         let place = Transform3D::new(basis, outward(pose.translation));
         Some(Heights { place, size: Vec2::new(scale.x, scale.z), columns: columns as u32, heights })
     }
-    /// Forget the models that `keep` does not want. Colliders that name them go on as they are.
-    pub fn keep_models(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.state.models.retain(|name, _| keep(name));
-    }
 }
 
 /// The shape of a model from [`Physics::add_heights`]. Nothing for one with triangles.

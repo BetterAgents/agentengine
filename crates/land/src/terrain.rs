@@ -83,6 +83,16 @@ impl Default for Terrain {
     }
 }
 
+/// Make the terrain on this entity one tile of a continuous world. Give neighbours
+/// the same terrain settings and Y, without turning or scaling their transforms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
+#[reflect(default)]
+pub struct TerrainTile {
+    /// World XZ at the north-west corner of tile (0, 0). A tile's entity stands at
+    /// its centre, half a terrain size from a grid crossing in both directions.
+    pub origin: Vec2,
+}
+
 /// What the ground can be painted with, beside what comes from its slope and height.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 pub enum Paint {

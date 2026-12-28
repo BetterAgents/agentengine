@@ -1,6 +1,8 @@
 //! What a mesh is made from.
+mod crop;
 use agentengine_core::{Aabb, Fault, Result, Transform3D, Vec2, Vec3};
 use agentengine_reflect::Reflect;
+use std::sync::Arc;
 
 /// The area of everything that has no other.
 pub(crate) const GROUND: &str = "ground";
@@ -23,7 +25,7 @@ pub struct Piece {
     /// In place of vertices and triangles. The mesh hashes and saves it on its own, so that pieces without one keep
     /// their hash and their form.
     #[reflect(skip)]
-    pub(crate) grid: Option<Grid>,
+    pub(crate) grid: Option<Arc<Grid>>,
 }
 
 /// Heights in rows. As triangles a large terrain would be twenty times as much to save.
@@ -34,6 +36,10 @@ pub(crate) struct Grid {
     size: Vec2,
     columns: u32,
     heights: Vec<f32>,
+    /// A neighbour may need only a few rows. Keep the old indices so the same
+    /// sample still has exactly the same position after rounding.
+    #[reflect(added, default)]
+    window: Option<[u32; 4]>,
 }
 
 impl Grid {
@@ -43,7 +49,8 @@ impl Grid {
     fn corner(&self, column: u32, row: u32) -> Vec3 {
         let part = |at: u32, count: u32, size: f32| (at as f32 / (count - 1) as f32 - 0.5) * size;
         let height = self.heights[(row * self.columns + column) as usize];
-        let (x, z) = (part(column, self.columns, self.size.x), part(row, self.rows(), self.size.y));
+        let [left, top, columns, rows] = self.window.unwrap_or([0, 0, self.columns, self.rows()]);
+        let (x, z) = (part(column + left, columns, self.size.x), part(row + top, rows, self.size.y));
         self.place * Vec3::new(x, height, z)
     }
     fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
@@ -72,7 +79,7 @@ impl Piece {
     /// Ground from heights: rows from north to south with `columns` heights each, over `size` metres along x and z
     /// around a place.
     pub fn heights(place: Transform3D, size: Vec2, columns: u32, heights: Vec<f32>) -> Self {
-        Self { grid: Some(Grid { place, size, columns, heights }), ..Self::default() }
+        Self { grid: Some(Arc::new(Grid { place, size, columns, heights, window: None })), ..Self::default() }
     }
     /// A solid box, for walls, crates and closed doors. One can walk on top of it, if it is wide enough.
     pub fn block(space: Aabb) -> Self {
@@ -107,7 +114,7 @@ impl Piece {
 
     pub fn triangle_count(&self) -> usize {
         let cells = |grid: &Grid| (grid.rows().saturating_sub(1) * grid.columns.saturating_sub(1)) as usize;
-        self.triangles.len() / 3 + self.grid.as_ref().map_or(0, cells) * 2
+        self.triangles.len() / 3 + self.grid.as_deref().map_or(0, cells) * 2
     }
     pub(crate) fn vertex(&self, index: u32) -> Vec3 {
         let at = index as usize * 3;
@@ -115,7 +122,7 @@ impl Piece {
     }
     pub(crate) fn each_triangle(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
         let own = self.triangles.chunks_exact(3).map(|t| [self.vertex(t[0]), self.vertex(t[1]), self.vertex(t[2])]);
-        own.chain(self.grid.iter().flat_map(Grid::triangles))
+        own.chain(self.grid.iter().flat_map(|grid| grid.triangles()))
     }
     /// The lowest and the highest corner of the box around it. `None` if it is empty.
     pub(crate) fn bounds(&self) -> Option<(Vec3, Vec3)> {
@@ -140,7 +147,8 @@ impl Piece {
         if let Some(at) = self.vertices.iter().position(|n| !n.is_finite()) {
             return problem(format!("vertex {} is not finite", at / 3), "look for a division by zero before it");
         }
-        if let Some(Grid { columns, heights, size, place }) = &self.grid {
+        if let Some(grid) = &self.grid {
+            let Grid { columns, heights, size, place, window } = grid.as_ref();
             if !place.is_finite() {
                 return problem("the transform of the heights is not finite".into(), "use a finite place and scale");
             }
@@ -151,6 +159,11 @@ impl Piece {
             }
             if !heights.iter().chain(&size.to_array()).all(|n| n.is_finite()) {
                 return problem("a height is not finite".into(), "look for a division by zero before it");
+            }
+            if let Some([x, z, width, depth]) = *window
+                && (width.saturating_sub(x) < *columns || depth.saturating_sub(z) < grid.rows())
+            {
+                return problem("a part of the heights is outside its grid".into(), "check its offset and row lengths");
             }
         }
         Ok(())

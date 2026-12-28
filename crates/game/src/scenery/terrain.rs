@@ -70,7 +70,7 @@ impl render::Params for Banked {
 /// What the shaders know about the land, for the ground and for what grows on it.
 pub struct Maps {
     pub heights: Texture,
-    /// The normal, and how much of the sky is seen, in the middle of each cell.
+    /// Normal and sky visibility at cell centres, or at the shared corners of a tile.
     pub normals: Texture,
     /// Ordinary land uses cell centres. A bank uses corners. Only make what is drawn.
     paint: OnceLock<Texture>,
@@ -223,8 +223,21 @@ impl Maps {
             let shut = open.iter_mut().zip(around.iter().zip(heights));
             shut.for_each(|(open, (around, own))| *open += ((around - own) / metres).max(0.));
         }
-        let lines: Vec<usize> = (0..rows).collect();
+        let tiled = field.tile_center().is_some();
+        let lines: Vec<usize> = (0..rows + usize::from(tiled)).collect();
         let made = jobs::map(&lines, |j| {
+            if tiled {
+                return (0..=columns)
+                    .map(|i| {
+                        let n = field.corner_normal(i as u32, *j as u32);
+                        // A blur cannot see across a missing neighbour. Taper it
+                        // to the same open sky on both sides of the shared edge.
+                        let edge = i.min(columns - i).min(*j).min(rows - j);
+                        let shut = open[j * wide + i] * (edge as f32 / 8.).min(1.);
+                        [n.x, n.y, n.z, (-1.1 * shut).exp().max(0.3)]
+                    })
+                    .collect::<Vec<_>>();
+            }
             let four = |i: usize, from: &[f32]| {
                 let a = j * wide + i;
                 [from[a], from[a + 1], from[a + wide], from[a + wide + 1]]
@@ -238,9 +251,10 @@ impl Maps {
             (0..columns).map(one).collect::<Vec<[f32; 4]>>()
         });
         let mut normals: Vec<[f32; 4]> = made.into_iter().flatten().collect();
-        let levels = halved(&mut normals, [columns, rows]);
+        let (size, levels) =
+            if tiled { ([wide, rows + 1], 1) } else { ([columns, rows], halved(&mut normals, [columns, rows])) };
         let bytes = normals.iter().flatten().flat_map(|v| half(*v).to_le_bytes()).collect();
-        let normals = texture([columns, rows], Format::Rgba16Float, bytes, levels);
+        let normals = texture(size, Format::Rgba16Float, bytes, levels);
         let bytes = heights.iter().flat_map(|v| v.to_le_bytes()).collect();
         let heights = texture([wide, rows + 1], Format::R32Float, bytes, 1);
         Self {
@@ -429,7 +443,9 @@ impl Land {
             foot: foot(field),
             heights: maps.heights.clone(),
             normals: maps.normals.clone(),
-            paint: maps.mask(field, look.bank.is_some()),
+            paint: maps.mask(field, look.bank.is_some() || field.tile_center().is_some()),
+            // Bit 5 is mesh tint. Bit 6 selects shared corners and world-space patterns.
+            pictured: layers.pictured | (u32::from(field.tile_center().is_some()) << 6),
             ..layers
         };
         let material = |params| match look.bank {
@@ -545,6 +561,39 @@ impl Grains {
 mod tests {
     use super::*;
     use agentengine_land::Terrain;
+
+    #[test]
+    fn tiled_normals_and_paint_pack_the_same_bytes_on_both_sides() {
+        use agentengine_land::{Store, TerrainTile};
+        use agentengine_world::{Transform, World};
+
+        let mut world = World::new();
+        let library = Library::new(std::path::PathBuf::new());
+        for (name, x) in [("west", -16.), ("east", 16.)] {
+            let id = world.spawn(name);
+            world
+                .with(id, Transform::at(Vec3::new(x, 0., 16.)))
+                .with(id, Terrain { size: Vec2::splat(32.), seed: 23, ..Terrain::default() })
+                .with(id, TerrainTile::default());
+        }
+        let made = Store::default().prepare(&world, &library).unwrap();
+        let edge = |side: usize, column: usize| {
+            let field = &made.grounds.0[side].field;
+            let maps = Maps::new(field);
+            let take = |t: Texture, stride: usize| {
+                let (Texture::Image(image) | Texture::Mipmapped(image, _)) = t else { unreachable!() };
+                assert_eq!(image.size, [33, 33, 1]);
+                (0..33)
+                    .flat_map(|j| {
+                        let from = (j * 33 + column) * stride;
+                        image.bytes[from..from + stride].iter().copied()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (take(maps.normals.clone(), 8), take(maps.mask(field, true), 4))
+        };
+        assert_eq!(edge(0, 32), edge(1, 0));
+    }
 
     #[test]
     fn opposite_edges_keep_the_same_influence_on_distant_tiles() {

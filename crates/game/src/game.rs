@@ -21,6 +21,8 @@ use agentengine_world::{Entity, Random, Types, World};
 use std::fmt::Display;
 use std::panic::Location;
 use std::path::Path;
+#[cfg(feature = "physics")]
+use std::sync::Arc;
 
 /// A game: its state, what may be asked of it, and how it is shown.
 ///
@@ -222,6 +224,9 @@ pub struct Settings {
     pub quick_effects: bool,
     /// Map uploads across all views of a picture and the memory reserved for their data.
     pub streaming: agentengine_render::StreamBudget,
+    /// Prepare walker tiles on the cell workers. Use the same settings as Navigation.
+    #[cfg(feature = "physics")]
+    pub map_navigation: Option<agentengine_nav::NavSettings>,
     /// Stand still while the player looks at another window.
     pub pauses: bool,
     /// Colors and sizes of the interface: `Some(&THEME)` with
@@ -257,6 +262,8 @@ impl Settings {
             fine: true,
             quick_effects: false,
             streaming: Default::default(),
+            #[cfg(feature = "physics")]
+            map_navigation: None,
             pauses: false,
             theme: None,
             cursors: None,
@@ -273,11 +280,21 @@ impl Settings {
 }
 
 #[cfg(feature = "physics")]
-fn colliders(world: &mut World, physics: &mut crate::physics::Physics, base: &Base) {
+fn colliders(
+    world: &mut World,
+    physics: &mut crate::physics::Physics,
+    base: &Base,
+    active: Option<&crate::cell_jobs::Active>,
+    sync: bool,
+) {
     crate::ground::settle(world, base);
     crate::bodies::fit(world);
     crate::ground::fit(world, &base.library);
-    crate::bodies::give_models(world, physics, &base.library);
+    let prepared = active.filter(|_| sync).and_then(|cells| cells.install(physics, &base.library));
+    crate::bodies::give_models(world, physics, &base.library, None, active);
+    if let Some(prepared) = prepared {
+        physics.sync_prepared(world, &prepared);
+    }
 }
 
 /// Everything that a first state may depend on.
@@ -321,7 +338,9 @@ impl Start {
     pub fn map(&self, usual: &str) -> Result<Map> {
         let scenes = &self.base.scenes;
         let name = self.scene.as_deref().filter(|name| scenes.maps().any(|own| own == *name)).unwrap_or(usual);
-        scenes.map(&self.base.types, name).map_err(shown)
+        let mut map = scenes.map(&self.base.types, name).map_err(shown)?;
+        self.base.cells.attach(&self.base, &mut map)?;
+        Ok(map)
     }
 
     /// A world with the entities of a scene file: the one that was asked for with `--scene`, or else
@@ -356,7 +375,7 @@ impl Start {
         // The same order as starting a game and then taking the first step. A clearing can
         // belong to something placed on the ground when the initial scene settles.
         crate::ground::settle(&mut world, &base);
-        colliders(&mut world, &mut physics, &base);
+        colliders(&mut world, &mut physics, &base, None, false);
         physics.sync(&mut world);
     }
     /// Make an entity from `assets/prefabs/<prefab>.toml`, see [`Step::spawn`].
@@ -518,6 +537,8 @@ impl Ran {
 #[derive(Clone, Default)]
 pub(crate) struct Told {
     pub cells: Option<Box<CellStep>>,
+    #[cfg(feature = "physics")]
+    pub active: Option<Arc<crate::cell_jobs::Active>>,
     #[cfg(feature = "multiplayer")]
     pub emitted: Vec<crate::net::Emitted>,
     #[cfg(feature = "multiplayer")]
@@ -554,7 +575,8 @@ pub(crate) struct CellStep {
 
 impl Told {
     /// The scene decides all work by tick. Only the log sees how long a late result took.
-    pub(crate) fn advance_map(&mut self, map: &mut Map, tick: Tick) -> Result<()> {
+    pub(crate) fn advance_map(&mut self, map: &mut Map, tick: Tick, base: &Base) -> Result<()> {
+        let attached = base.cells.attach(base, map)?;
         let mut cells = CellStep::default();
         let mut since = None;
         cells.events = map.step_observed(
@@ -572,6 +594,12 @@ impl Told {
                 }
             },
         )?;
+        #[cfg(feature = "physics")]
+        {
+            self.active = crate::cell_jobs::Active::new(map, &cells.batches, attached || tick.0 <= 1);
+        }
+        #[cfg(not(feature = "physics"))]
+        let _ = attached;
         if !cells.batches.is_empty() || !cells.events.is_empty() {
             self.cells = Some(Box::new(cells));
         }
@@ -858,7 +886,7 @@ impl<C> Step<'_, C> {
         if self.is_frozen(world) {
             return physics.rest();
         }
-        colliders(world, physics, self.base);
+        colliders(world, physics, self.base, self.told.active.as_deref(), !self.told.ran.navigate);
         let before = crate::sound::standing(world);
         crate::bodies::step(world, physics, &self.base.library.figures());
         crate::sound::heard(world, physics, &before, (self.tick.0, &self.base.library), &mut self.told.sounds);
@@ -902,13 +930,18 @@ impl<C> Step<'_, C> {
         if self.is_frozen(world) {
             return Vec::new();
         }
-        if navigation.is_new() {
-            crate::bodies::fit(world);
-            crate::ground::fit(world, &self.base.library);
-            crate::bodies::give_models(world, physics, &self.base.library);
-            physics.sync(world);
+        if let Some(active) = self.told.active.as_deref() {
+            colliders(world, physics, self.base, Some(active), true);
+            self.told.faults.extend(active.look(world, physics, navigation, self.tick.0));
+        } else {
+            if navigation.is_new() {
+                crate::bodies::fit(world);
+                crate::ground::fit(world, &self.base.library);
+                crate::bodies::give_models(world, physics, &self.base.library, None, None);
+                physics.sync(world);
+            }
+            self.told.faults.extend(navigation.look(world, physics, self.tick.0));
         }
-        self.told.faults.extend(navigation.look(world, physics, self.tick.0));
         crate::walking::prepare(world, crate::walking::feet);
         let passing = crate::walking::passing(world, physics);
         let events = self.walk(world, &navigation.mesh, &passing);
