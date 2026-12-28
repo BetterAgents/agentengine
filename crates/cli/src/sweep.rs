@@ -1,4 +1,6 @@
 //! Play a script once for each value, from a single save. Even two values of the same table need separate processes.
+mod find;
+
 use crate::args::Args;
 use crate::compile::Built;
 use crate::games::{self, Game};
@@ -24,16 +26,21 @@ fn too_many() -> Problem {
 }
 
 impl Series {
+    fn parts(text: &str) -> Option<(&str, &str)> {
+        let (key, values) = text.split_once('=')?;
+        let (key, values) = (key.trim(), values.trim());
+        if key.is_empty() || key.contains(['*', '\n', '\r']) || values.is_empty() || values.ends_with(',') {
+            return None;
+        }
+        Some((key, values))
+    }
+
     fn read(text: &str, many: bool) -> Result<Self> {
         let wrong = || {
             Problem::usage(format!("`{text}` needs a path and its values"))
                 .fix("such as `player/jump=2..4/0.25` or `wind=low,high`")
         };
-        let (key, values) = text.split_once('=').ok_or_else(wrong)?;
-        let (key, values) = (key.trim(), values.trim());
-        if key.is_empty() || key.contains(['*', '\n', '\r']) || values.is_empty() || values.ends_with(',') {
-            return Err(wrong());
-        }
+        let (key, values) = Self::parts(text).ok_or_else(wrong)?;
         let values = if values.contains("..") && !values.starts_with(['"', '\'', '[', '{']) {
             range(values, many)?
         } else {
@@ -49,16 +56,23 @@ impl Series {
     }
 }
 
+fn bounds(text: &str) -> Option<(f64, f64, Option<f64>)> {
+    let number = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    let (from, rest) = text.split_once("..")?;
+    let (to, step) = match rest.split_once('/') {
+        Some((to, step)) => (to, Some(number(step)?)),
+        None => (rest, None),
+    };
+    Some((number(from)?, number(to)?, step))
+}
+
 /// Include the far end when a step lands on it. Calculate from the start each time so errors do not add up.
 fn range(text: &str, many: bool) -> Result<Vec<Value>> {
     let wrong = || {
         Problem::usage(format!("`{text}` is no range with a step towards its end"))
             .fix("give finite numbers, such as `2..4/0.25` or `4..2/-0.5`")
     };
-    let number = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(wrong);
-    let (from, rest) = text.split_once("..").ok_or_else(wrong)?;
-    let (to, step) = rest.split_once('/').ok_or_else(wrong)?;
-    let (from, to, step) = (number(from)?, number(to)?, number(step)?);
+    let Some((from, to, Some(step))) = bounds(text) else { return Err(wrong()) };
     let steps = (to - from) / step;
     if !steps.is_finite() || steps < 0. || (from != to && from + step == from) {
         return Err(wrong());
@@ -85,11 +99,13 @@ struct Sweep {
     steps: Vec<Step>,
     measure: Vec<String>,
     jobs: Option<usize>,
+    find: Option<find::Find>,
 }
 
 impl Sweep {
     fn read(context: &Context, args: &mut Args) -> Result<Self> {
         let (many, jobs, measure) = (args.flag("--many"), args.number("--jobs")?, args.list("--measure")?);
+        let (find, within) = (args.text("--find")?, args.number("--within")?);
         if jobs == Some(0) {
             return Err(args.wrong("`--jobs` needs at least one game".into()));
         }
@@ -98,7 +114,18 @@ impl Sweep {
         if !(1..=2).contains(&words.len()) {
             return Err(args.wrong("`sweep` needs one or two keys followed by a script in quotes".into()));
         }
-        let series = words.iter().map(|word| Series::read(&word.text, many)).collect::<Result<Vec<_>>>()?;
+        let (series, find) = if let Some(condition) = find {
+            let [one] = words.as_slice() else {
+                return Err(args.wrong("`--find` needs one numeric range".into()));
+            };
+            let (series, find) = find::Find::read(&one.text, &condition, within, many)?;
+            (vec![series], Some(find))
+        } else {
+            if within.is_some() {
+                return Err(args.wrong("`--within` needs `--find`".into()));
+            }
+            (words.iter().map(|word| Series::read(&word.text, many)).collect::<Result<Vec<_>>>()?, None)
+        };
         if series.len() == 2 && series[0].key == series[1].key {
             return Err(args.wrong(format!("`{}` is given twice", series[0].key)));
         }
@@ -115,7 +142,7 @@ impl Sweep {
                 "use relative filenames without `..` and built-in steps instead of raw file calls or `tune --save`",
             ));
         }
-        Ok(Self { series, steps, measure, jobs })
+        Ok(Self { series, steps, measure, jobs, find })
     }
 
     fn grid(&self) -> Result<Vec<Vec<Value>>> {
@@ -318,6 +345,7 @@ struct Row {
     values: Vec<Value>,
     tick: Option<u64>,
     measured: Vec<Value>,
+    passes: Option<bool>,
     failure: Option<Problem>,
     pictures: Vec<(String, PathBuf)>,
 }
@@ -348,8 +376,13 @@ impl Row {
         for (key, value) in sweep.series.iter().zip(&self.values) {
             change(game, own, &key.key, value)?;
         }
-        play::run(game, own, &sweep.steps)?;
-        if sweep.measure.is_empty() {
+        let mut player = play::Player::new(game, own);
+        player.script(&sweep.steps)?;
+        if let Some(find) = &sweep.find {
+            let (tick, passes) = player.matches(&find.condition)?;
+            self.tick = Some(tick);
+            self.passes = Some(passes);
+        } else if sweep.measure.is_empty() {
             self.tick = Some(game.call(own, "hash", Value::Null)?.tick);
         }
         for path in &sweep.measure {
@@ -366,8 +399,13 @@ impl Row {
         Ok(())
     }
 
+    fn labels(&self) -> Vec<String> {
+        // Two sides of a narrow threshold can agree to all seven digits of the usual table.
+        self.values.iter().map(|v| if self.passes.is_some() { v.to_string() } else { show::brief(v) }).collect()
+    }
+
     fn cells(&self, count: usize) -> Vec<String> {
-        let mut cells: Vec<_> = self.values.iter().map(show::brief).collect();
+        let mut cells = self.labels();
         cells.push(self.tick.map_or_else(|| "-".into(), |tick| tick.to_string()));
         cells.extend(self.measured.iter().map(show::brief));
         cells.resize(self.values.len() + 1 + count, "-".into());
@@ -377,22 +415,31 @@ impl Row {
                 problem.cause = problem.cause.lines().next().unwrap_or_default().to_owned();
                 problem.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
             }
-            None => "ok".into(),
+            None => match self.passes {
+                Some(true) => "pass",
+                Some(false) => "fail",
+                None => "ok",
+            }
+            .into(),
         };
         cells.push(result);
         cells
     }
 
-    fn data(&self) -> Value {
-        json!({"values": self.values, "tick": self.tick, "measured": self.measured,
-            "error": self.failure.as_ref().map(Problem::to_value)})
+    fn data(&self, finding: bool) -> Value {
+        let mut data = json!({"values": self.values, "tick": self.tick, "measured": self.measured,
+            "error": self.failure.as_ref().map(Problem::to_value)});
+        if finding {
+            data["passes"] = self.passes.filter(|_| self.failure.is_none()).into();
+        }
+        data
     }
 }
 
 fn sheet(context: &mut Context, root: &Path, rows: &[Row]) -> Result<Option<PathBuf>> {
     let mut all = Vec::new();
     for row in rows {
-        let values = row.values.iter().map(show::brief).collect::<Vec<_>>().join(", ");
+        let values = row.labels().join(", ");
         for (label, file) in &row.pictures {
             all.push((format!("{values}  {label}"), file.clone()));
         }
@@ -418,7 +465,11 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let sweep = Sweep::read(context, args)?;
     let grid = sweep.grid()?;
     let snapshot = Snapshot::take(context)?;
-    let rows = snapshot.rows(context, &sweep, &grid);
+    let mut rows = snapshot.rows(context, &sweep, &grid);
+    let result = sweep
+        .find
+        .as_ref()
+        .map(|find| find.narrow(&mut rows, |value| snapshot.rows(context, &sweep, &[vec![value]]).remove(0)));
     context.go_on()?;
     let keys = sweep.series.iter().map(|key| key.key.as_str()).collect::<Vec<_>>();
     let mut head = keys.clone();
@@ -428,13 +479,30 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let cells = rows.iter().map(|row| row.cells(sweep.measure.len())).collect::<Vec<_>>();
     let table = show::table(&head, &cells);
     let picture = sheet(context, &snapshot.root, &rows);
-    let data = json!({"keys": keys, "measure": sweep.measure, "rows": rows.iter().map(Row::data).collect::<Vec<_>>(),
+    let mut data = json!({"keys": keys, "measure": sweep.measure,
+        "rows": rows.iter().map(|row| row.data(result.is_some())).collect::<Vec<_>>(),
         "sheet": picture.as_ref().ok().and_then(Option::as_ref)});
+    match &result {
+        Some(Ok(found)) => data["find"] = found.data.clone(),
+        Some(Err(problem)) => data["error"] = problem.to_value(),
+        None => {}
+    }
     context.answer(table, &data, "use --all for every run");
+    if let Some(result) = &result
+        && !context.json
+    {
+        match result {
+            Ok(found) => context.say(&found.text),
+            Err(problem) => context.say(&problem.to_string()),
+        }
+    }
     if let Some(file) = picture?
         && !context.json
     {
         context.say(&format!("sheet {}", pictures::named(&file)));
+    }
+    if let Some(Err(problem)) = result {
+        return Err(Problem::told(problem.kind));
     }
     if rows.iter().any(|row| row.failure.is_some()) {
         return Err(Problem::told(Kind::No));
@@ -475,6 +543,32 @@ mod tests {
         for text in ["1..2", "1..2/0", "1..2/-1", "1..0/1", "1..1/NaN", "0..inf/1", "0..1/inf", "1..2/1e-90"] {
             assert!(range(text, false).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn find_needs_one_range_one_condition_and_positive_precision() {
+        for args in [
+            &["x=1", "step", "--within", "1"][..],
+            &["x=1,2", "step", "--find", "ok", "--within", "1"],
+            &["x=0..1", "y=1", "step", "--find", "ok", "--within", "1"],
+            &["x=0..1", "step", "--find", "ok"],
+            &["x=0..1/1", "step", "--find", ""],
+            &["x=0..1/1", "step", "--find", "ok; step"],
+            &["x=0..1/1", "step", "--find", "ok === yes"],
+            &["x=0..1/1", "step", "--find", "ok", "--within", "0"],
+            &["x=0..1/1", "step", "--find", "ok", "--within", "-1"],
+            &["x=0..1/1", "step", "--find", "ok", "--within", "NaN"],
+            &["x=0..1/1", "step", "--find", "ok", "--within", "inf"],
+            &["x=0..1/1", "step", "--find", "ok", "--jobs", "1", "--jobs", "8"],
+        ] {
+            assert!(read(args).is_err_and(|e| e.kind == Kind::Usage), "{args:?}");
+        }
+        for range in ["x=2..2", "x=1..inf", "x=NaN..5", "x=1..2/-1", "x=0..1/0", "x=1..1.0000000000000002"] {
+            assert!(read(&[range, "step", "--find", "ok", "--within", "1"]).is_err(), "{range}");
+        }
+        let sample = |range| read(&[range, "step", "--find", "ok"]).unwrap().grid().unwrap();
+        assert_eq!(json!(sample("x=4..-4/-0.01")), json!([[-4], [-2], [0], [2], [4]]));
+        assert_eq!(sample("x=-1e308..1e308/1")[2], [json!(0)]);
     }
 
     #[test]

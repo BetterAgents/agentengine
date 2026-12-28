@@ -14,11 +14,11 @@ agentengine trace "press space; step 30"            # why a key does nothing: me
 agentengine test && agentengine playtest            # its tests; bots play it, and `watch` tells how one has fared
 ```
 
-`agentengine help` lists commands and steps. `help sweep` shows how to try a grid of values in private copies.
+`agentengine help sweep` explains grids and `--find "player/cleared == true" --within 0.01` for a numeric range.
 
 ## As tools of an agent
 
-`agentengine mcp` has `play` with `sweep` and `measure`, and `test` with a [net script](../../docs/Multiplayer.md) or `net_replay`.
+`agentengine mcp` offers `play` with `sweep`, `measure`, `find` and `within`. Use `test` with a [net script](../../docs/Multiplayer.md) or `net_replay`.
 For a repeated view, MCP can send just the changes. `shot --full` or `full` in `picture` sends it whole, as on disk.
 When the client leaves, the server forgets the pictures and closes the headless games it started.
 `new` writes `.mcp.json` (Claude Code), `.cursor/mcp.json` and `.codex/config.toml` (read in a folder that Codex trusts),

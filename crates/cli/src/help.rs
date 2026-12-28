@@ -14,7 +14,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   restart [SCRIPT]             build again, go on from here and compare the last 5 s. --no-effect skips this
   do SCRIPT | FILE | -         steps separated by ; or lines, up to the first that fails. --sheet: all shots in one
   try SCRIPT [--diff PATH]     the same, tell what changed that matters (--all: everything), put all back
-  sweep KEY=VALUES SCRIPT      try each value from here in a copy. --measure PATH,.. for a table, shot for a sheet
+  sweep KEY=VALUES SCRIPT      try each value in a copy. --measure PATH,.. for a table, --find for a threshold
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
@@ -156,17 +156,25 @@ try SCRIPT [--diff PATH]
   too small to matter and what the engine notes for itself are named in the last line; --all shows them."),
     ("sweep", "\
 sweep KEY=VALUES [KEY=VALUES] SCRIPT [--measure PATH,..] [--jobs N] [--many]
+sweep KEY=LOW..HIGH SCRIPT --find \"PATH OP VALUE\" --within X [--measure PATH,..] [--jobs N] [--many]
   agentengine sweep player/jump=2..4/0.25 \"send jump; step 120\" --measure player/on_floor,player/position
+  agentengine sweep player/jump=2..4 \"send jump; step 120\" --find \"player/cleared == true\" --within 0.01
   Saves the running game once. A fresh copy of that build starts there for each value, without a window or
   the player's file. A key is a path for `set` or, when the state has no such path, for `tune PATH VALUE`.
   Give a list like wind=low,high or a range like tune.toml/speed=2..4/0.5 including 4. Two keys try every
   pair. More than 64 runs need --many. --jobs limits how many run at once.
   SCRIPT works as in `do`, also from a file or stdin (-). Each row gives the final tick and the state paths
   in --measure. An error ends that row only. The command exits with 1 if any row failed.
+  --find tests one condition as in `expect` after the script, for one numeric range. It tries five points
+  including both ends. If the answer changes once, it halves the gap between pass and fail until it is at
+  most --within X in units of the key. Give a positive X or use the range step as X. It reports the smallest
+  passing value tried. With no pass, more than one change or a failed run, it gives the table and exits 1.
+  Whole bounds and a whole X keep trials at integers if at least five fit. This search assumes a single
+  change. A narrow stretch between samples can be missed.
   Pictures come in one sheet under .x/shots. Other outputs, including saves and recordings, go away with the
   copy. Use relative names without .. and built-in steps. File-writing raw calls and `tune --save` are refused.
   Copies use their own assets and TOML files. Custom game code that writes to fixed paths can still write there.
-  Over MCP use `play` with `script`, `sweep` (a list of KEY=VALUES) and `measure` (a list of paths)."),
+  Over MCP use `play` with `script`, `sweep` (a list of KEY=VALUES), `measure` (paths), `find` and `within`."),
     ("check", "\
 check [--types | --model FILE]
   Compiles everything including tests and shows errors and warnings, parses every .toml file, then starts
