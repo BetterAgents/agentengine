@@ -50,6 +50,7 @@ mod inspect;
 mod last;
 mod library;
 mod look;
+mod map_shaders;
 mod materials;
 mod menu;
 pub mod motion;

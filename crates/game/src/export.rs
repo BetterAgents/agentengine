@@ -3,9 +3,10 @@
 use crate::base::Base;
 use crate::game::{Game, Settings};
 use crate::host::Host;
+use crate::library::{Library, Origin};
 use crate::picture::{Pixels, Shot};
 use crate::session::Session;
-use agentengine_assets::{Root, cook, write_pack};
+use agentengine_assets::{Assets, Root, cook, write_pack};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Value, serde_json};
 use std::path::{Path, PathBuf};
@@ -80,7 +81,7 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     let files = out.to_owned();
 
     let shaders = shaders::copy(folder, &files)?;
-    let pack = pack(folder, &files)?;
+    let pack = pack::<G>(&base, &files)?;
     let undrawn = light::<G>(folder, crate::probes::scenes(&base));
     let bakes = probes(folder, &files)?;
     beside(folder, &files, "input.toml")?;
@@ -151,12 +152,14 @@ fn fresh(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Everything below `assets`, as the program for players reads it.
-fn pack(folder: &Path, out: &Path) -> Result<Option<PathBuf>> {
+fn pack<G: Game>(base: &Base, out: &Path) -> Result<Option<PathBuf>> {
+    let folder = &base.folder;
     let assets = folder.join("assets");
     let file = out.join("assets.pack");
     if !assets.is_dir() {
         // One of an earlier export would still be read.
         let _ = std::fs::remove_file(&file);
+        crate::map_shaders::write(base, out)?;
         return Ok(None);
     }
     let cooked = folder.join(".x/assets");
@@ -165,6 +168,16 @@ fn pack(folder: &Path, out: &Path) -> Result<Option<PathBuf>> {
     if let Some(fault) = report.faults.into_iter().next() {
         return Err(fault);
     }
+    // An assets.toml can leave files out, including cells matched by a map's grid.
+    let packed;
+    let source = if base.scenes.maps().next().is_some() {
+        let library = Library::from_origin(folder.clone(), Origin::Cooked(Some(Assets::open(&cooked)?)));
+        packed = Base::from_library::<G>(folder, library)?;
+        &packed
+    } else {
+        base
+    };
+    crate::map_shaders::write(source, out)?;
     write_pack(&cooked, &file)?;
     Ok(Some(file))
 }
@@ -259,20 +272,59 @@ fn programs(messages: &str) -> Vec<PathBuf> {
 }
 
 #[test]
+fn map_shaders_follow_the_pack_without_the_source_folder() -> Result<()> {
+    use crate::alone::Stand;
+    let root = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    for (name, text) in [
+        ("assets.toml", "ignore = ['scenes/grid/3_0.toml']"),
+        ("maps/field.toml", "cell = 64\nnear = 1\nahead = 3\nalways = []\ncells = 'grid/*'\nplaces = {}"),
+        ("scenes/grid/3_0.toml", "[entities.spare]\ngrass = {}"),
+        ("scenes/grid/20_4.toml", "[entities.pool]\nprefab = 'pond'\n[entities.trees]\nscatter.prefabs = ['tree']"),
+        ("prefabs/pond.toml", "water = {}"),
+        ("prefabs/tree.toml", "mesh = 'box'"),
+    ] {
+        let path = assets.join(name);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+    }
+    let base = Base::open::<Stand>(root.path())?;
+    let file = pack::<Stand>(&base, out.path())?.unwrap();
+    let index = out.path().join("map-shaders.json");
+    std::fs::remove_dir_all(&assets)?;
+    let library = Library::from_origin(out.path().to_owned(), Origin::Cooked(Some(Assets::open(file)?)));
+    let cooked = Base::from_library::<Stand>(out.path(), library)?;
+    let map = cooked.scenes.map(&cooked.types, "field")?;
+    assert_ne!(map.files_hash(), base.scenes.map(&base.types, "field")?.files_hash());
+    let shaders = crate::map_shaders::read(&cooked, &map)?;
+    assert_eq!(shaders, crate::map_shaders::names(&cooked, &map)?);
+    assert!(shaders.iter().any(|name| name == "water"));
+    assert!(shaders.iter().any(|name| name == "soft"));
+    assert!(!shaders.iter().any(|name| name == "grass"));
+    assert!(pack::<Stand>(&Base::open::<Stand>(root.path())?, out.path())?.is_none());
+    assert!(!index.exists());
+    Ok(())
+}
+
+#[test]
 fn a_pack_has_the_files_and_a_mistake_ends_it() {
+    use crate::alone::Stand;
     let folder = tempfile::tempdir().unwrap();
     let (root, out) = (folder.path(), folder.path().join("dist"));
     std::fs::create_dir_all(root.join("assets/scenes")).unwrap();
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(root.join("assets/scenes/main.toml"), "[entities.a]\n").unwrap();
     std::fs::write(root.join("assets/look.cube"), format!("LUT_3D_SIZE 2\n{}", "1 0.5 0\n".repeat(8))).unwrap();
-    let file = pack(root, &out).unwrap().unwrap();
+    let base = Base::open::<Stand>(root).unwrap();
+    let file = pack::<Stand>(&base, &out).unwrap().unwrap();
+    assert!(!out.join("map-shaders.json").exists());
     let packed = agentengine_assets::Assets::open(file).unwrap();
     assert_eq!(packed.list(agentengine_assets::Kind::Text, ""), ["scenes/main.toml"]);
     let (_, side) = crate::textures::lut("look.cube", &packed.get("look.cube").unwrap()).unwrap();
     assert_eq!(side, 2.);
     std::fs::write(root.join("assets/broken.png"), "no picture").unwrap();
-    assert!(pack(root, &out).unwrap_err().file.contains("broken.png"));
+    assert!(pack::<Stand>(&base, &out).unwrap_err().file.contains("broken.png"));
 
     let bakes = crate::probes::below(root);
     std::fs::create_dir_all(&bakes).unwrap();
