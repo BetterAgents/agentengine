@@ -1,6 +1,6 @@
 //! Water, for the picture and for the rules of a game: both have the same waves.
-use crate::places::Places;
-use crate::stage::{Item, hidden};
+use crate::scenery::Now;
+use crate::stage::Item;
 use agentengine_core::math::real;
 use agentengine_core::{Aabb, Basis, Color, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_reflect::{Component, Reflect};
@@ -358,18 +358,11 @@ impl Waters {
         }
     }
 
-    pub fn sync(
-        &mut self,
-        world: &World,
-        places: &Places,
-        weight: f64,
-        hides: bool,
-        scene: &mut Scene,
-        items: &mut Vec<Item>,
-    ) {
+    pub fn sync(&mut self, now: &Now<'_>, scene: &mut Scene, items: &mut Vec<Item>) {
+        let world = now.world;
         let all: Vec<_> = world
             .all::<Water>()
-            .filter(|(entity, _)| !(hides && hidden(world, *entity)))
+            .filter(|(entity, _)| now.shows(*entity))
             .map(|(entity, water)| (entity, water, world.get::<WaterOptics>(entity).copied()))
             .collect();
         // Each choice has a different material or a different number of nodes.
@@ -385,7 +378,7 @@ impl Waters {
         let fresh = self.sheets.is_empty();
         for (i, (entity, water, optics)) in all.into_iter().enumerate() {
             let flow = optics.and_then(|_| world.get::<WaterFlow>(entity));
-            let place = places.global(world, entity, weight);
+            let place = now.place(entity);
             if !place.is_finite() {
                 self.clear(scene);
                 return;
@@ -434,6 +427,12 @@ impl Waters {
                 });
             }
             let one = &mut self.sheets[i];
+            // A channel can change on a parent without a change to the sheet or its material.
+            let mask = now.lamp_mask(entity);
+            scene.set_lamp_mask(one.node, mask);
+            if let Some(below) = &one.below {
+                scene.set_lamp_mask(below.node, mask);
+            }
             let moved = scene[one.node].transform != place;
             if one.water != *water
                 || one.half != half

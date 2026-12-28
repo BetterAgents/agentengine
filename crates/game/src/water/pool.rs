@@ -681,6 +681,45 @@ fn an_immersed_camera_in_fog_does_not_gain_a_second_layer_of_air() {
 }
 
 #[test]
+fn a_water_sheet_follows_the_channel_on_it_or_its_parent_after_loading() {
+    use crate::{Light, LightChannels};
+
+    let folder = tempfile::tempdir().unwrap();
+    for optical in [false, true] {
+        let (mut host, sheet) = pool(folder.path());
+        let world = &mut host.session.state.game.world;
+        let room = world.spawn("room");
+        world.attach(sheet, Some(room)).unwrap();
+        if optical {
+            world.with(sheet, WaterOptics { depth: 2., ..WaterOptics::default() });
+        }
+        // The tiles are unshaded. Only the water can catch this highlight.
+        let lamp = world.spawn("lamp");
+        world.with(lamp, Transform::at(Vec3::new(-1.5, 1.4, 0.25))).with(lamp, Light::lamp(Color::WHITE, 6., 4.));
+        let lit = shot(&mut host, "lit-water", Sight::Game);
+        let one = LightChannels { mask: 1 };
+        let two = LightChannels { mask: 2 };
+        host.session.state.game.world.with(lamp, two);
+        let open = shot(&mut host, "open-water", Sight::Game);
+        assert!(lit.rgba == open.rgba, "without a mask, the surface receives every channel");
+        host.session.state.game.world.with(room, one);
+        let dark = shot(&mut host, "other-room", Sight::Game);
+        assert!(dark.rgba.iter().zip(&lit.rgba).any(|(a, b)| *b > a.saturating_add(16)));
+        host.session.state.game.world.with(sheet, two);
+        let direct = shot(&mut host, "direct-water", Sight::Game);
+        assert!(direct.rgba == lit.rgba, "an explicit channel wins");
+        host.session.state.game.world.remove::<LightChannels>(sheet);
+        let inherited = shot(&mut host, "inherited-water", Sight::Game);
+        assert!(inherited.rgba == dark.rgba);
+        let world = &mut host.session.state.game.world;
+        world.remove::<LightChannels>(lamp);
+        world.remove::<LightChannels>(room);
+        let reset = shot(&mut host, "reset-water", Sight::Game);
+        assert!(reset.rgba == lit.rgba);
+    }
+}
+
+#[test]
 fn a_scatter_and_its_parent_can_leave_the_mirror_without_losing_their_main_view() {
     use agentengine_land::{Landform, Plant, Scatter, Terrain};
     let folder = tempfile::tempdir().unwrap();

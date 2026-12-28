@@ -30,7 +30,7 @@ pub struct Now<'a> {
     pub channels: bool,
 }
 impl Now<'_> {
-    fn place(&self, entity: Entity) -> Transform3D {
+    pub(crate) fn place(&self, entity: Entity) -> Transform3D {
         self.places.global(self.world, entity, self.weight)
     }
     /// What a terrain is made of.
@@ -38,13 +38,13 @@ impl Now<'_> {
         let own = self.world.get::<TerrainLook>(entity);
         own.map(|own| crate::materials::of_terrain(own, self.library)).unwrap_or_default()
     }
-    fn lamp_mask(&self, entity: Entity) -> Option<u32> {
+    pub(crate) fn lamp_mask(&self, entity: Entity) -> Option<u32> {
         crate::stage::lamp_mask(self.world, entity, self.channels)
     }
     fn reflects(&self, entity: Entity) -> bool {
         !self.selective || !crate::stage::marked::<crate::NoReflection>(self.world, entity)
     }
-    fn shows(&self, entity: Entity) -> bool {
+    pub(crate) fn shows(&self, entity: Entity) -> bool {
         !(self.hides && crate::stage::hidden(self.world, entity))
     }
 }

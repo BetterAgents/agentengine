@@ -54,8 +54,10 @@ Use 1, 2, 4, 8 and so on for up to 32 channels. Add **distinct** values to let m
 one group reach a surface. Zero blocks all direct local light. A child follows its nearest marked
 ancestor unless it has its own mask. With no mark, all channels are open.
 
-- Mark a mesh, figure, terrain, scatter or grass. Split a single mesh that spans both rooms.
+- Mark a mesh, figure, terrain, scatter, grass or water. Split a single mesh that spans both rooms.
   Copies with different masks need separate draw calls.
+- Give water and its bed separate masks to light the stones without a lamp glint on the surface.
+  Set the water mask to zero for a test. The water still transmits the lit bed and reflects its surroundings.
 - This changes direct lighting from lamps in 3D. It leaves the sun, the atmosphere, indirect light,
   visibility and shadow casting alone. If the surface stays bright with the mask set to zero,
   check emission, ambient light, [probes](light-in-rooms.md) and [fog](beams-of-light.md).

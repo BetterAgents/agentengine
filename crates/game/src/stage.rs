@@ -584,11 +584,11 @@ impl Stage {
             self.still.clear(&mut self.scene);
         }
         self.veil(faded, exact, library);
-        self.waters.sync(world, places, weight, hides, &mut self.scene, &mut self.items);
+        let now = scenery::Now { world, places, weight, library, hides, has_land, selective, channels };
+        self.waters.sync(&now, &mut self.scene, &mut self.items);
         self.trails.sync(world, places, weight, self.unseen, &mut self.scene);
         let lamp = self.shine(world, places, weight, hides, probed);
         self.faults.extend(self.still.watch(world, changed.or(lamp)));
-        let now = scenery::Now { world, places, weight, library, hides, has_land, selective, channels };
         let others = if painted { self.movers() } else { Vec::new() };
         self.scenery.sync(&now, &mut self.scene, &mut self.items, &mut self.faults, &others, exact);
     }
