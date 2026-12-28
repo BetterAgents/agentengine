@@ -180,6 +180,7 @@ pub use agentengine_physics as physics;
 pub use agentengine_reflect as reflect;
 /// Scenes and prefabs as files, see [`Start::load`].
 pub use agentengine_scene as scene;
+pub use agentengine_scene::{Cell as MapCell, Map, map::Event as MapEvent};
 /// Images, shapes, texts, tiles, lamps and cameras of a flat world.
 pub use agentengine_sprite as sprite;
 /// Widgets for [`Game::ui`].
@@ -194,9 +195,9 @@ pub mod prelude {
     #[cfg(feature = "physics-flat")]
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
-        Bindings, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light, Look, Material,
-        Mesh, Mood, Mouse, Music, Navigation2, Pages, Play, Preference, Preferences, Rig, RigKind, RumbleCurve,
-        Settings, Sky, SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
+        Bindings, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light, Look, Map,
+        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Pages, Play, Preference, Preferences, Rig,
+        RigKind, RumbleCurve, Settings, Sky, SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
     pub use crate::{Multiplayer, net};
