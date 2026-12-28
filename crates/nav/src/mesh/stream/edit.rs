@@ -3,7 +3,7 @@
 mod tests;
 
 use super::{Batch, Cell, Link, NavMesh, Piece, PreparedTiles, Stream, Tile, Tiles, check_link};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, jobs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -60,13 +60,24 @@ impl Stream {
             return Ok(());
         }
         self.edited.retain(|cell, _| self.live.contains_key(cell));
+        // An opening can touch several cells. Each builds against its own
+        // prepared border. Join the answers in cell order, even on failure.
+        let mut dirty = Vec::new();
         for (&cell, (batch, _)) in &self.live {
-            let previous = match refresh(cell, &batch.0) {
-                Refresh::Keep => continue,
-                Refresh::Rebuild => None,
-                Refresh::Patch(tiles) => self.edited.get(&cell).map(|old| (old.as_ref(), tiles)),
+            let change = refresh(cell, &batch.0);
+            if !matches!(change, Refresh::Keep) {
+                dirty.push((cell, &batch.0, change));
+            }
+        }
+        let edits = jobs::map(&dirty, |(cell, batch, change)| {
+            let previous = match change {
+                Refresh::Patch(tiles) => self.edited.get(cell).map(|old| (old.as_ref(), tiles.clone())),
+                _ => None,
             };
-            if let Some(edit) = self.rebuild(cell, &batch.0, pieces, previous)? {
+            self.rebuild(*cell, batch, pieces, previous)
+        });
+        for ((cell, _, _), edit) in dirty.into_iter().zip(edits) {
+            if let Some(edit) = edit? {
                 self.edited.insert(cell, Arc::new(edit));
             } else {
                 self.edited.remove(&cell);
