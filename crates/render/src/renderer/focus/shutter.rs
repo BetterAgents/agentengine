@@ -88,7 +88,7 @@ fn bound(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
 pub struct Shutter {
     tools: Arc<Tools>,
     uniform: Buffer,
-    /// GPU-only. The first word replaces the distance term of the existing lens uniform.
+    /// The first word replaces the distance term of the lens uniform.
     measured: Buffer,
     autofocus: Option<BindGroup>,
     exposure: Option<(BindGroup, BindGroup)>,
@@ -174,6 +174,32 @@ impl Moving {
             ],
         );
         Self { velocity, movers, write, longest, streak }
+    }
+}
+
+impl crate::Renderer {
+    /// Focus distance in metres and multiplier applied by the light meter for the most
+    /// recently submitted view. An inactive meter has no value, even if it ran before.
+    /// Only an inspector needs this wait. Drawing a picture never reads the meters back.
+    pub fn camera_readings(&self, gpu: &Gpu) -> Result<[Option<f32>; 2]> {
+        let pass = self.last()?;
+        let Some(s) = &pass.shutter else { return Ok([None; 2]) };
+        let env = &pass.batch.environment;
+        let focus = env.autofocus
+            && pass.focus.is_some()
+            && s.autofocus.is_some()
+            && !pass.skips("autofocus")
+            && !pass.skips("focus");
+        let light = env.auto_exposure && s.exposure.is_some() && !pass.skips("auto exposure");
+        if !focus && !light {
+            return Ok([None; 2]);
+        }
+        let copy = buffer(&gpu.device, 16, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&s.measured, 0, &copy, 0, 16);
+        let bytes = gpu.map_read(&copy, gpu.submit(encoder)?)?;
+        let [_, gain, metres, _]: [f32; 4] = bytemuck::pod_read_unaligned(&bytes);
+        Ok([focus.then_some(metres), light.then_some(gain)])
     }
 }
 

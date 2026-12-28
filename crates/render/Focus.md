@@ -22,6 +22,10 @@ the depth of solid things and writes straight to the lens. There is no delay or 
 With a renderer of your own, set both `environment.autofocus` and `environment.focus`. Its opening and part
 still apply and its distance is the fallback.
 
+To inspect the automatic values use `agentengine call appearance measure=true`. This draws a view without
+advancing the clock and reads `view.focus_m` and `view.exposure_gain` from the card. The gain is a multiplier
+on the picture's light. Ordinary inspection leaves the meters on the card.
+
 ## Motion during a tick
 
 `sky.motion_blur = 0.35` opens the shutter for 35% of one simulation step. A whole step is 1 and 0 turns it

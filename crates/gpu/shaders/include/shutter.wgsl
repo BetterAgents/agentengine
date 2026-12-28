@@ -19,6 +19,7 @@ struct Subject {
 struct Reading {
     focus: f32,
     gain: f32,
+    metres: f32,
 }
 @group(0) @binding(0) var<uniform> eye: Camera;
 @group(0) @binding(1) var picture: texture_2d<f32>;
@@ -62,6 +63,8 @@ fn autofocus(@builtin(local_invocation_id) p: vec3u, @builtin(local_invocation_i
     }
     if lane == 0u {
         reading.focus = eye.depth.w * patch_depth[0] / 32.0;
+        let depth = patch_depth[0] / 32.0;
+        reading.metres = 1.0 / mix(1.0 / eye.depth.y, 1.0 / eye.depth.x, depth);
     }
 }
 

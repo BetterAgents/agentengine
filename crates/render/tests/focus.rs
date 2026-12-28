@@ -263,6 +263,9 @@ fn a_still_view_loads_the_shutter_before_play() -> Result<()> {
     std::sync::Arc::make_mut(pan.environment.motion.as_mut().unwrap()).camera[0].origin[0] = 0.2;
     assert!(draw(&pan)? != still);
     assert!(draw(&view)? == still);
+    let [distance, gain] = renderer.camera_readings(gpu)?;
+    assert!(distance.is_some_and(|d| (2.9..3.1).contains(&d)), "{distance:?}");
+    assert!(gain.is_some_and(|g| g > 0.));
     assert_eq!(count, gpu.pipelines_made());
     Ok(())
 }
@@ -277,6 +280,12 @@ fn the_meter_keeps_both_the_lighting_and_the_exposure_offset() -> Result<()> {
         view.environment.auto_exposure = auto;
         let mut graph = Graph::new(&stage.gpu, 0)?;
         stage.renderer.draw(&stage.gpu, &mut graph, &stage.scene, &view)?.0.wait(&stage.gpu)?;
+        let [focus, gain] = stage.renderer.camera_readings(&stage.gpu)?;
+        assert_eq!(focus, None);
+        assert_eq!(gain.is_some(), auto);
+        if let Some(gain) = gain {
+            assert_eq!(gain > 1., grey < 0.145);
+        }
         Ok(stage.renderer.read_back(&stage.gpu)?[0])
     };
     let night = shot(0.1, true, 0.)?;

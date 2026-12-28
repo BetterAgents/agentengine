@@ -1294,6 +1294,12 @@ impl Painter {
         }
     }
 
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn camera_readings(&self) -> Result<[Option<f32>; 2]> {
+        let Some(renderer) = &self.renderer else { return Ok([None; 2]) };
+        renderer.camera_readings(&self.gpu)
+    }
+
     /// How the light of the probes was made, if the last scene has any.
     pub fn probes(&self) -> Option<agentengine_render::ProbeReport> {
         self.renderer.as_ref()?.probes()

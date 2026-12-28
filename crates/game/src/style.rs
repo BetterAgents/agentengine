@@ -36,6 +36,7 @@ crowns and a distant skyline. Light mist, ambient occlusion, smooth leaf edges a
 a lens that meters this view, follows its focus and opens for part of a tick.
 
 `call appearance` shows the sky settings and how to restore defaults. `state` still shows what you wrote.
+`call appearance measure=true` also draws this view and reads its focus distance and exposure gain.
 `call probes` explains grids and lamps. `call contacts` shows the water edges. `critic "step 60"` names
 weak lamps, meshes without a wet line and skies using the extra contact pass. These are optional edits.
 

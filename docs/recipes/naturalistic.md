@@ -54,7 +54,8 @@ agentengine run --scene pond "step 20; hold w; step 20; release w; expect world/
 ```
 
 In the running game, `agentengine call appearance` shows the sky the picture uses, the view and
-lines that undo the style's choices. `agentengine state world/day/sky` shows what you wrote.
+lines that undo the style's choices. Add `measure=true` to draw one view and read the focus in metres
+and the exposure multiplier. `agentengine state world/day/sky` shows what you wrote.
 `agentengine describe appearance` lists the overrides. Keep dotted keys together. If your sky is
 inline, put the fields inside the braces, as in `sky = { mood = "dusk", style = "naturalistic" }`.
 

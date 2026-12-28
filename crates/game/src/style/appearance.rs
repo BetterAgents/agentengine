@@ -1,4 +1,4 @@
-//! `call appearance` inspects the first sky and the game camera without taking a picture.
+//! `call appearance` inspects the first sky and camera. Only `measure=true` takes a picture.
 use crate::host::{Host, known};
 use crate::picture::Shot;
 use crate::{Game, Sky};
@@ -7,7 +7,14 @@ use agentengine_reflect::{Reflect, Value, json};
 
 impl<G: Game> Host<G> {
     pub(crate) fn appearance_verb(&mut self, args: &Value) -> Result<Value> {
-        known(args, "appearance", &[])?;
+        known(args, "appearance", &["measure"])?;
+        let measure = match args.get("measure") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                Fault::new("expected a boolean for `appearance measure`")
+                    .fix("use measure=true to read the camera meters, or leave it out")
+            })?,
+        };
         let world = self
             .session
             .world()
@@ -19,10 +26,10 @@ impl<G: Game> Host<G> {
         let mut out = settings(sky, super::inside(self, world, &name, "sky"));
         out["entity"] = name.into();
         // Compose with the camera and preferences of this tick, without touching the controls or menus.
-        let picture = self.composer.compose(&self.session, &Shot::new(self.size), &[])?;
-        self.tell(picture.faults);
-        if let Some(lit) = picture.lit {
-            let env = lit.environment;
+        let mut picture = self.composer.compose(&self.session, &Shot::new(self.size), &[])?;
+        self.tell(std::mem::take(&mut picture.faults));
+        if let Some(lit) = &picture.lit {
+            let env = &lit.environment;
             out["view"] = json!({
                 // Soft materials take their sun from the fill, as in Weather::light.
                 "sun_energy": env.fill.or(env.sun).map(|s| s.energy),
@@ -49,6 +56,14 @@ impl<G: Game> Host<G> {
                     "seed":seed, "center":layout.center.to_array(), "radius_m":layout.scale,
                     "ridges_m":layout.ridges, "fog_m":env.fog.map(|f| [f.begin, f.end]),
                 });
+            }
+            if measure && (env.autofocus || env.auto_exposure) {
+                self.paint(picture)?;
+                let [metres, gain] = self.painter()?.camera_readings()?;
+                if let Some(metres) = metres {
+                    out["view"]["focus_m"] = metres.into();
+                }
+                out["view"]["exposure_gain"] = gain.into();
             }
         }
         Ok(out)

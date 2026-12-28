@@ -125,6 +125,9 @@ fn a_style_explains_itself_without_changing_the_state() {
     let before = play.host.session.hash();
     let settings = play.host.appearance_verb(&json!({})).unwrap();
     assert_eq!(settings, play.host.appearance_verb(&json!({})).unwrap());
+    let measured = play.host.appearance_verb(&json!({"measure":true})).unwrap();
+    assert!(measured["view"]["focus_m"].as_f64().unwrap() > 0.);
+    assert!(measured["view"]["exposure_gain"].as_f64().unwrap() > 0.);
     assert_eq!(before, play.host.session.hash());
     assert_eq!(settings["entity"], "morning");
     let inline = POND.replace(r#"sky.mood = "day""#, r#"sky = { style = "naturalistic" }"#);
