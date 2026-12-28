@@ -1,8 +1,9 @@
 //! A mesh as state. It is saved as what it was built from, and built again when it is read. That gives the same
 //! mesh, because a mesh depends on nothing else.
 use super::piece::Grid;
+use super::stream::{NavMap, Saved, Stream};
 use super::{Link, NavMesh, NavSettings, Piece, plan};
-use agentengine_core::{Color, Vec3};
+use agentengine_core::{Color, Fault, Vec3};
 use agentengine_reflect::{Kind, Map, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
 use std::collections::BTreeMap;
 
@@ -22,6 +23,8 @@ mod file {
         pub links: BTreeMap<String, Link>,
         #[reflect(default, memory)]
         pub version: u64,
+        #[reflect(added, default, memory)]
+        pub map: Option<Saved>,
     }
 }
 
@@ -79,10 +82,19 @@ impl NavMesh {
             file.pieces.entry(name).or_default().grid = Some(grid);
         }
         let made = plan(&file.settings).and_then(|plan| {
-            let mut mesh = Self { plan, settings: file.settings, ..Self::default() };
-            mesh.put_all(file.pieces.into_iter().map(|(name, piece)| (name, Some(piece))))?;
+            let mut mesh = if let Some(saved) = file.map {
+                if !file.pieces.is_empty() {
+                    return Err(Fault::new("a navigation save mixes a map and loose pieces")
+                        .fix("restore the map from its prepared cells"));
+                }
+                Stream::restore(file.settings, saved, reader.context::<NavMap>())?
+            } else {
+                let mut mesh = Self { plan, settings: file.settings, ..Self::default() };
+                mesh.put_all(file.pieces.into_iter().map(|(name, piece)| (name, Some(piece))))?;
+                mesh
+            };
             // Also those that hang in the air, because their ground can come back.
-            mesh.links = file.links;
+            mesh.links.extend(file.links);
             mesh.version = file.version;
             mesh.finish();
             Ok(mesh)
@@ -96,10 +108,17 @@ impl Reflect for NavMesh {
         Kind::Object
     }
     fn to_save(&self) -> Value {
+        let (links, map) = if let Some(stream) = &self.stream {
+            let mut changes = self.links.clone();
+            let map = stream.save(&mut changes);
+            (changes.to_save(), Some(map))
+        } else {
+            (self.links.to_save(), None)
+        };
         let mut parts: Vec<(&str, Value)> = vec![
             ("settings", self.settings.to_save()),
             ("pieces", self.pieces.to_save()),
-            ("links", self.links.to_save()),
+            ("links", links),
             ("version", self.version.into()),
         ];
         let grounds =
@@ -107,6 +126,9 @@ impl Reflect for NavMesh {
         let grounds: Map<_, _> = grounds.collect();
         if !grounds.is_empty() {
             parts.push(("grounds", grounds.into()));
+        }
+        if let Some(map) = map {
+            parts.push(("map", map.to_save()));
         }
         Value::Object(parts.into_iter().map(|(name, value)| (name.to_owned(), value)).collect::<Map<_, _>>())
     }
@@ -142,7 +164,7 @@ impl Reflect for NavMesh {
                 reader.within("links", |reader| links.set_at(rest, value, reader));
                 if reader.problems().len() == before {
                     self.links = links;
-                    self.version += 1;
+                    self.version = self.version.wrapping_add(1);
                     self.finish();
                 }
             }

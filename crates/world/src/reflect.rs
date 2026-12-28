@@ -39,6 +39,102 @@ impl Reflect for View<'_> {
 }
 
 impl World {
+    /// The save without the live or reserved entities supplied by another source, such as a scene.
+    /// Keep their handles and give them to [`restore_with`](Self::restore_with) when loading.
+    pub fn save_except(&self, supplied: impl Fn(Entity) -> bool) -> Value {
+        let columns = self.sorted();
+        let entities: Vec<Value> = self
+            .entities()
+            .filter(|entity| !supplied(*entity))
+            .map(|entity| {
+                let mut one = Map::new();
+                one.insert("id".into(), entity.to_value());
+                if let Some(name) = self.name(entity) {
+                    one.insert("name".into(), name.into());
+                }
+                if let Some(parent) = self.parent(entity) {
+                    one.insert("parent".into(), parent.to_value());
+                }
+                let with = columns.iter().filter_map(|c| Some((c.name().to_owned(), c.item(entity.index)?.to_save())));
+                one.insert("with".into(), Value::Object(with.collect()));
+                Value::Object(one)
+            })
+            .collect();
+        let free: Vec<Value> = self
+            .free
+            .iter()
+            .map(|index| Entity { index: *index, generation: self.slots[*index as usize].generation }.to_value())
+            .collect();
+        let mut save = json!({"entities": entities, "free": free});
+        if self.reserved != 0 {
+            let reserved = self.slots.iter().enumerate().filter_map(|(index, slot)| {
+                let entity = Entity { index: index as u32, generation: slot.generation };
+                (!slot.alive && !self.free.contains(&entity.index) && !supplied(entity)).then(|| entity.to_save())
+            });
+            let reserved: Vec<_> = reserved.collect();
+            if !reserved.is_empty() {
+                save["reserved"] = Value::Array(reserved);
+            }
+        }
+        save
+    }
+
+    /// Read [`save_except`](Self::save_except). Each supplied handle is live and empty (`true`)
+    /// or reserved (`false`). An ordinary entity can already name one of them as its parent.
+    pub fn restore_with(value: &Value, reader: &mut Reader, supplied: &[(Entity, bool)]) -> Option<Self> {
+        let types = reader.context::<Types>().map(|types| (*types).clone()).unwrap_or_default();
+        let mut world = Self::with_types(types);
+        let Some(entities) = value.get("entities").and_then(Value::as_array) else {
+            if !supplied.is_empty() {
+                reader.problem("the saved entities are missing", "use a complete save");
+                return None;
+            }
+            // Written by hand.
+            world.set_at(&[], value, reader);
+            return Some(world);
+        };
+        let free = value.get("free").and_then(Value::as_array).into_iter().flatten();
+        let ids: Option<Vec<Entity>> = entities.iter().map(|e| Entity::from_value(&e["id"], reader)).collect();
+        let free: Option<Vec<Entity>> = free.map(|e| Entity::from_value(e, reader)).collect();
+        let (ids, free) = (ids?, free?);
+        let reserved = value.get("reserved").and_then(Value::as_array).into_iter().flatten();
+        let reserved: Vec<Entity> = reserved.map(|e| Entity::from_value(e, reader)).collect::<Option<_>>()?;
+        world.reserved = reserved.len() + supplied.iter().filter(|(_, live)| !live).count();
+        world.sparse = world.reserved > 0 || !supplied.is_empty();
+        // Every place is accounted for. A damaged file cannot ask for a huge world.
+        let mut slots = vec![None; ids.len() + free.len() + reserved.len() + supplied.len()];
+        let others = free.iter().chain(&reserved).map(|e| (e, false));
+        for (entity, alive) in ids.iter().map(|e| (e, true)).chain(others).chain(supplied.iter().map(|(e, a)| (e, *a)))
+        {
+            match slots.get_mut(entity.index as usize) {
+                Some(slot @ None) => *slot = Some(Slot { generation: entity.generation, alive, ..Slot::default() }),
+                _ => {
+                    reader.problem(format!("the place of entity {entity} is wrong or taken"), "");
+                    return None;
+                }
+            }
+        }
+        world.slots = slots.into_iter().flatten().collect();
+        world.free = free.iter().map(|e| e.index).collect();
+        for (entity, one) in ids.iter().zip(entities) {
+            reader.within(&entity.to_string(), |reader| {
+                if let Some(name) = one["name"].as_str() {
+                    world.rename(*entity, name);
+                }
+                if let Some(parent) = one.get("parent") {
+                    let parent = Entity::from_value(parent, reader);
+                    if let Err(fault) = world.attach(*entity, parent) {
+                        reader.problem(fault.cause, fault.fix);
+                    }
+                }
+                for (name, value) in one["with"].as_object().into_iter().flatten() {
+                    world.set_component(*entity, name, &[], value, reader);
+                }
+            });
+        }
+        Some(world)
+    }
+
     /// Change several components of one entity. `parent` attaches it.
     fn set_entity(&mut self, entity: Entity, value: &Value, reader: &mut Reader) {
         let Some(parts) = value.as_object() else {
@@ -104,37 +200,15 @@ impl Reflect for World {
         Kind::Object
     }
 
-    /// Exact, with the places that are free: the next entity gets the same id after a load.
     fn to_save(&self) -> Value {
-        let columns = self.sorted();
-        let entities: Vec<Value> = self
-            .entities()
-            .map(|entity| {
-                let mut one = Map::new();
-                one.insert("id".into(), entity.to_value());
-                if let Some(name) = self.name(entity) {
-                    one.insert("name".into(), name.into());
-                }
-                if let Some(parent) = self.parent(entity) {
-                    one.insert("parent".into(), parent.to_value());
-                }
-                let with = columns.iter().filter_map(|c| Some((c.name().to_owned(), c.item(entity.index)?.to_save())));
-                one.insert("with".into(), Value::Object(with.collect()));
-                Value::Object(one)
-            })
-            .collect();
-        let free: Vec<Value> = self
-            .free
-            .iter()
-            .map(|index| Entity { index: *index, generation: self.slots[*index as usize].generation }.to_value())
-            .collect();
-        json!({"entities": entities, "free": free})
+        self.save_except(|_| false)
     }
 
     fn hash_state(&self, hash: &mut StateHash) {
         hash.word(self.slots.len() as u64);
-        for slot in &self.slots {
-            hash.word(u64::from(slot.generation) << 1 | u64::from(slot.alive));
+        for (index, slot) in self.slots.iter().enumerate() {
+            let reserved = self.reserved != 0 && !slot.alive && !self.free.contains(&(index as u32));
+            hash.word(u64::from(reserved) << 33 | u64::from(slot.generation) << 1 | u64::from(slot.alive));
             if slot.alive {
                 hash.bytes(slot.name.as_deref().unwrap_or_default().as_bytes());
                 hash.word(slot.parent.map_or(u64::MAX, Entity::to_bits));
@@ -142,7 +216,7 @@ impl Reflect for World {
         }
         // A type without components counts as one that was never used.
         for column in self.sorted() {
-            if self.entities().any(|entity| column.item(entity.index).is_some()) {
+            if !column.is_empty() {
                 hash.bytes(column.name().as_bytes());
                 column.hash(hash);
             }
@@ -192,47 +266,7 @@ impl Reflect for World {
 
     /// Needs the `Types` of the game in the reader, see `Reader::give`.
     fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
-        let types = reader.context::<Types>().map(|types| (*types).clone()).unwrap_or_default();
-        let mut world = Self::with_types(types);
-        let Some(entities) = value.get("entities").and_then(Value::as_array) else {
-            // Written by hand.
-            world.set_at(&[], value, reader);
-            return Some(world);
-        };
-        let free = value.get("free").and_then(Value::as_array).into_iter().flatten();
-        let ids: Option<Vec<Entity>> = entities.iter().map(|e| Entity::from_value(&e["id"], reader)).collect();
-        let free: Option<Vec<Entity>> = free.map(|e| Entity::from_value(e, reader)).collect();
-        let (ids, free) = (ids?, free?);
-        // Every place is used or free, so a damaged file cannot ask for a huge world.
-        let mut slots = vec![None; ids.len() + free.len()];
-        for (entity, alive) in ids.iter().map(|e| (e, true)).chain(free.iter().map(|e| (e, false))) {
-            match slots.get_mut(entity.index as usize) {
-                Some(slot @ None) => *slot = Some(Slot { generation: entity.generation, alive, ..Slot::default() }),
-                _ => {
-                    reader.problem(format!("the place of entity {entity} is wrong or taken"), "");
-                    return None;
-                }
-            }
-        }
-        world.slots = slots.into_iter().flatten().collect();
-        world.free = free.iter().map(|e| e.index).collect();
-        for (entity, one) in ids.iter().zip(entities) {
-            reader.within(&entity.to_string(), |reader| {
-                if let Some(name) = one["name"].as_str() {
-                    world.rename(*entity, name);
-                }
-                if let Some(parent) = one.get("parent") {
-                    let parent = Entity::from_value(parent, reader);
-                    if let Err(fault) = world.attach(*entity, parent) {
-                        reader.problem(fault.cause, fault.fix);
-                    }
-                }
-                for (name, value) in one["with"].as_object().into_iter().flatten() {
-                    world.set_component(*entity, name, &[], value, reader);
-                }
-            });
-        }
-        Some(world)
+        Self::restore_with(value, reader, &[])
     }
 
     fn copy_state(&self, reader: &mut Reader) -> Option<Self> {
@@ -245,6 +279,8 @@ impl Reflect for World {
             types: self.types.clone(),
             slots: self.slots.clone(),
             free: self.free.clone(),
+            reserved: self.reserved,
+            sparse: self.sparse,
             names: self.names.clone(),
             numbers: self.numbers.clone(),
             by_type: self.by_type.clone(),

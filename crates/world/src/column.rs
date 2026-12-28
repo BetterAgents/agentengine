@@ -2,25 +2,36 @@
 use crate::{AnyComponent, Component};
 use agentengine_reflect::{Reader, Reflect, StateHash, Value};
 use std::any::Any;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// One page per word of the query mask. A clone can keep it until either copy writes.
+type Pages<T> = Vec<Option<Arc<Vec<Option<T>>>>>;
 
 /// A place for every entity, and a bit for every place that is in use.
 pub(crate) struct Column<T> {
     items: Vec<Option<T>>,
+    pages: Option<Pages<T>>,
     bits: Vec<u64>,
     version: u64,
     /// Another one has the same version, or it is empty. So the first change takes numbers that nobody else has.
     shared: bool,
 }
 
-impl<T> Default for Column<T> {
-    fn default() -> Self {
-        Self { items: Vec::new(), bits: Vec::new(), version: 0, shared: true }
+impl<T> Column<T> {
+    pub fn new(sparse: bool) -> Self {
+        Self { items: Vec::new(), pages: sparse.then(Vec::new), bits: Vec::new(), version: 0, shared: true }
     }
 }
 impl<T: Clone> Clone for Column<T> {
     fn clone(&self) -> Self {
-        Self { items: self.items.clone(), bits: self.bits.clone(), version: self.version, shared: true }
+        Self {
+            items: self.items.clone(),
+            pages: self.pages.clone(),
+            bits: self.bits.clone(),
+            version: self.version,
+            shared: true,
+        }
     }
 }
 
@@ -40,30 +51,65 @@ impl<T: Component> Column<T> {
     }
     pub fn insert(&mut self, index: u32, item: T) -> Option<T> {
         let place = index as usize;
-        if place >= self.items.len() {
-            self.items.resize_with(place + 1, || None);
+        if place / 64 >= self.bits.len() {
             self.bits.resize(place / 64 + 1, 0);
         }
         self.bits[place / 64] |= 1 << (place % 64);
         self.change();
+        if let Some(pages) = &mut self.pages {
+            if place / 64 >= pages.len() {
+                pages.resize_with(place / 64 + 1, || None);
+            }
+            let page = pages[place / 64].get_or_insert_with(|| Arc::new(vec![None; 64]));
+            return Arc::make_mut(page)[place % 64].replace(item);
+        }
+        if place >= self.items.len() {
+            self.items.resize_with(place + 1, || None);
+        }
         self.items[place].replace(item)
     }
     pub fn take(&mut self, index: u32) -> Option<T> {
         let place = index as usize;
-        let item = self.items.get_mut(place)?.take()?;
+        let item = if let Some(pages) = &mut self.pages {
+            let page = pages.get_mut(place / 64)?;
+            if self.bits[place / 64] & (1 << (place % 64)) == 0 {
+                return None;
+            }
+            let item = Arc::make_mut(page.as_mut()?)[place % 64].take()?;
+            if self.bits[place / 64].is_power_of_two() {
+                *page = None;
+            }
+            item
+        } else {
+            self.items.get_mut(place)?.take()?
+        };
         self.bits[place / 64] &= !(1 << (place % 64));
         self.change();
         Some(item)
     }
     pub fn get(&self, index: u32) -> Option<&T> {
-        self.items.get(index as usize)?.as_ref()
+        let place = index as usize;
+        if let Some(item) = self.items.get(place) {
+            return item.as_ref();
+        }
+        self.pages.as_ref()?.get(place / 64)?.as_ref()?[place % 64].as_ref()
     }
     pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
         self.change();
-        self.items.get_mut(index as usize)?.as_mut()
+        let place = index as usize;
+        if let Some(item) = self.items.get_mut(place) {
+            return item.as_mut();
+        }
+        let page = self.pages.as_mut()?.get_mut(place / 64)?.as_mut()?;
+        page[place % 64].as_ref()?;
+        Arc::make_mut(page)[place % 64].as_mut()
     }
     pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
-        self.items.iter().enumerate().filter_map(|(i, item)| Some((i as u32, item.as_ref()?)))
+        let dense = self.items.iter().enumerate().filter_map(|(i, item)| Some((i as u32, item.as_ref()?)));
+        let pages = self.pages.iter().flatten().enumerate().filter_map(|(word, page)| Some((word, page.as_ref()?)));
+        dense.chain(pages.flat_map(|(word, page)| {
+            page.iter().enumerate().filter_map(move |(bit, item)| Some(((word * 64 + bit) as u32, item.as_ref()?)))
+        }))
     }
     pub fn first(&self) -> Option<(u32, &T)> {
         let word = self.bits.iter().position(|bits| *bits != 0)?;
@@ -87,6 +133,7 @@ pub(crate) trait AnyColumn: Send + Sync {
     fn copy(&self) -> Box<dyn AnyColumn>;
     /// See [`Reflect::copy_state`].
     fn copy_state(&self, reader: &mut Reader) -> Option<Box<dyn AnyColumn>>;
+    fn is_empty(&self) -> bool;
     fn item(&self, index: u32) -> Option<&dyn Reflect>;
     fn each(&self, visit: &mut dyn FnMut(u32, &dyn Reflect));
     fn lift(&self, index: u32) -> Option<AnyComponent>;
@@ -113,9 +160,25 @@ impl<T: Component> AnyColumn for Column<T> {
         Box::new(self.clone())
     }
     fn copy_state(&self, reader: &mut Reader) -> Option<Box<dyn AnyColumn>> {
-        let copy = |item: &Option<T>| item.copy_state(reader);
-        let items = self.items.iter().map(copy).collect::<Option<_>>()?;
-        Some(Box::new(Self { items, bits: self.bits.clone(), version: self.version, shared: true }))
+        let mut copy = |item: &Option<T>| item.copy_state(reader);
+        let items = self.items.iter().map(&mut copy).collect::<Option<_>>()?;
+        let pages = match &self.pages {
+            None => None,
+            Some(pages) => {
+                let mut result = Vec::with_capacity(pages.len());
+                for page in pages {
+                    result.push(match page {
+                        Some(page) => Some(Arc::new(page.iter().map(&mut copy).collect::<Option<_>>()?)),
+                        None => None,
+                    });
+                }
+                Some(result)
+            }
+        };
+        Some(Box::new(Self { items, pages, bits: self.bits.clone(), version: self.version, shared: true }))
+    }
+    fn is_empty(&self) -> bool {
+        self.bits.iter().all(|bits| *bits == 0)
     }
     fn item(&self, index: u32) -> Option<&dyn Reflect> {
         self.get(index).map(|item| item as &dyn Reflect)

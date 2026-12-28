@@ -952,6 +952,10 @@ impl<'a> Builder<'a> {
             }
         }
         if is_scene {
+            if self.scenes.mapped.contains(&file.path) {
+                // The map checks these names across all its scenes. A separate load still needs them first.
+                self.out.needs.extend(missing.iter().map(|(_, _, name)| name.clone()));
+            }
             missing.retain(|(_, _, name)| !self.out.needs.contains(name));
             for (entity, path, name) in &missing {
                 self.unknown_entity(file, entity, path, name);

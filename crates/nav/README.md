@@ -1,7 +1,6 @@
 # agentengine-nav
 
-Paths over grids and navigation meshes, and walkers that follow them and get past each other. It needs no
-graphics card, no window and no clock: the same calls give the same steps on every computer.
+Paths on grids and meshes, and walkers that follow them. The same calls give the same steps on every computer.
 
 ```rust
 use agentengine_core::{Aabb, Vec3};
@@ -45,20 +44,28 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 # }
 ```
 
-- `Grid`: `block`, `open`, `set_cost`, `set_costs`, `path`, `distances`, `flow` for many with one goal,
-  `line_of_sight`, `smooth`.
-- `NavMesh`: `put` and `remove` pieces while the game runs, `Piece::zone` for areas such as mud, `put_link` for
-  doors, ladders and jumps. `path`, `path_near`, `path_for`, `reachable`, `nearest`, `ray`, `random_point`, `explain`,
-  `problems`.
+- For grids see also `open`, `set_costs`, `line_of_sight`, `smooth` and `flow` for many with one goal.
+- On a mesh `put` and `remove` pieces, including `Piece::zone` for areas such as mud. See also `path_near`,
+  `path_for`, `reachable`, `nearest`, `ray`, `random_point` and `problems` for links without ground.
 - `Walker` is somebody who walks to a point or an entity, `Obstacle` something else to go around. With
   `moves: false` the game moves the walker with the velocity `wanted`, for example with a physics engine. With
-  `approach: true` it goes as near as it can when there is no way to its goal: its state is `Approaching`, there it
-  is `Stuck`, and it goes on when a way opens. Without it, it stops where it is.
-- `navigate` works with a `&NavMesh` or a `&Grid`. `navigate_with` takes the `work` for each tick, what is `passing` by,
-  such as the bodies of a physics engine, and `only` for games with several meshes: people on one and giants on another.
+  `approach: true` it goes as near as it can before it is `Stuck`. It goes on when a way opens.
+- `navigate_with` takes the `work` for each tick, bodies `passing` by and `only` to choose who walks on each mesh.
   `explain` tells about all who are stuck.
 - `overlay()` of a mesh or a grid and `Overlay::walkers(&world)` give lines and labels to draw.
 - Call `types` at the start, so that scenes and saves know the components.
+
+## Ground in cells
+
+- `NavMap::new(settings, width, cells)` takes metres and known `[X, Z]` coordinates. Start with `map.mesh()`.
+  On workers call `map.prepare(cell, pieces, links)` with all geometry in `map.bounds(cell)`, including the margin
+  from neighbours. Give each link to one cell. Clones of the map share prepared work by input hash.
+- At planned ticks `install` the result or increase `install_prefix` by tile count. `uninstall` removes a cell
+  and its links. To change ground, prepare the affected cells again, including any overlapping margins.
+- `coarse_path` follows sides of known cells. Until the ground arrives walkers go to the edge and wait in
+  `Approaching(NoPath::Unloaded)` even without `approach`. The next install makes them look again.
+- Saves keep cell hashes, counts and link edits. Prepare the same inputs and hold the results while loading
+  with `load_with` and `Reader::tolerant().give(Arc::new(map))`. The map cache alone keeps no tiles alive.
 
 ## Rules
 
@@ -67,12 +74,9 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 - A position is at the feet. Set `lift` if the transform is somewhere else. A walker has no parent, or one at the
   origin without a turn, such as a level that holds it.
 - The mesh is made for one radius and height. A walker may be slimmer, not wider.
-- A mesh follows only from its settings, pieces and links, not from the order of changes. That is also what is
-  saved: loading builds it again. Only `version`, which the hash counts too, is the number of changes.
-  `problems()` names links without ground.
+- Without a map, a mesh saves its settings, pieces, links and `version` and rebuilds on load. The hash counts changes.
 - What walkers remember is in their component, so a save in the middle of a crowd goes on the same.
-- Searches are limited by `work`, never by time. Who gets no path in this tick has the state `Planning`, or goes
-  on along the old path.
+- Searches are limited by `work`. A queued walker can keep its old path until the set of loaded tiles changes.
 - Who is in a door goes first, and so does who comes out of it. Where nobody can get past anybody, such as in
   an alley, walkers squeeze past each other after their `patience`, and only there they overlap much.
 - Where all ground costs the same, a path is the shortest one on the map. With costs it can be a little longer.
@@ -89,7 +93,6 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 | 1,000 paths of 105 m across it | 21 ms |
 | a tick with 1,000 walkers | 1.1 ms, at most 3 ms |
 
-The examples `pictures` and `crowds` draw meshes and crowds to a folder. Look at them after a change:
-`crowds` also prints how many arrive, how long it takes and how far they overlap.
+The examples `pictures` and `crowds` draw to a folder. `crowds` also prints arrivals, times and overlap.
 
 `cargo test -p agentengine-nav`

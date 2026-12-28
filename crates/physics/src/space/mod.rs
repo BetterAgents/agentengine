@@ -17,6 +17,8 @@ mod parts;
 mod physics;
 #[path = "../shared/posts.rs"]
 mod posts;
+#[path = "../shared/prepared.rs"]
+mod prepared;
 #[path = "../shared/push.rs"]
 mod push;
 mod scenery;
@@ -37,6 +39,7 @@ pub use overlay::{Line, Show};
 pub use parts::{Axis, Body, Character, Collider, Joint, JointKind, Piece, Shape};
 pub use physics::Physics;
 pub use posts::Post;
+pub use prepared::PreparedColliders;
 pub use scenery::{Scenery, Surface};
 pub use shape::ModelShapes;
 pub use stride::{Stride, Walking};

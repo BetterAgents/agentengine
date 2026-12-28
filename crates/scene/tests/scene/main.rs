@@ -5,6 +5,7 @@ mod check;
 mod load;
 mod look;
 mod maker;
+mod map;
 mod put;
 mod random;
 mod reload;

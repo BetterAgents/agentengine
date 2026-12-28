@@ -1,17 +1,21 @@
 //! Meshes to walk on, built from the triangles of a level.
 mod exact;
+mod heights;
 mod outline;
 mod piece;
 mod query;
 mod reflect;
 mod regions;
 mod search;
+mod stream;
 mod tile;
 mod triangles;
 mod voxels;
 
 pub use piece::Piece;
 pub use query::RayHit;
+use stream::Stream;
+pub use stream::{NavMap, PreparedTiles};
 
 use crate::NoPath;
 use agentengine_core::math::real;
@@ -128,6 +132,7 @@ pub struct NavMesh {
     settings: NavSettings,
     pieces: BTreeMap<String, Piece>,
     links: BTreeMap<String, Link>,
+    stream: Option<Arc<Stream>>,
     version: u64,
 
     // Everything below follows from what is above, whatever happened before.
@@ -165,6 +170,7 @@ impl Default for NavMesh {
             settings,
             pieces: BTreeMap::new(),
             links: BTreeMap::new(),
+            stream: None,
             version: 0,
             plan,
             areas: vec![String::new(), GROUND.into()],
@@ -193,6 +199,7 @@ impl PartialEq for NavMesh {
             && self.settings == other.settings
             && self.links == other.links
             && self.pieces == other.pieces
+            && self.stream == other.stream
     }
 }
 
@@ -328,6 +335,10 @@ impl NavMesh {
 
     /// Change many pieces at once, which builds each tile only once. `None` takes one away.
     pub fn put_all<N: Into<String>>(&mut self, changes: impl IntoIterator<Item = (N, Option<Piece>)>) -> Result<()> {
+        if self.stream.is_some() {
+            return Err(Fault::new("a map gets its ground from prepared tiles")
+                .fix("prepare the affected cells with the changed pieces and install them again"));
+        }
         let changes: Vec<(String, Option<Piece>)> = changes.into_iter().map(|(name, p)| (name.into(), p)).collect();
         for (name, piece) in &changes {
             piece.as_ref().map_or(Ok(()), |piece| piece.check(name))?;
@@ -349,13 +360,17 @@ impl NavMesh {
         let areas = self.names(&pieces)?;
 
         self.pieces = pieces;
-        self.version += 1;
+        self.version = self.version.wrapping_add(1);
         let areas_before = std::mem::replace(&mut self.areas, areas);
         if areas_before != self.areas {
             let number = |name: &String| self.areas.iter().position(|new| new == name).unwrap_or(0) as u8;
-            let new: Vec<u8> = areas_before.iter().map(number).collect();
-            for poly in Arc::make_mut(&mut self.tiles).iter_mut().flat_map(|tile| &mut tile.polys) {
-                poly.area = new[poly.area as usize];
+            let new: Arc<[u8]> = areas_before.iter().map(number).collect();
+            // Translating the small table keeps all untouched geometry shared with copies.
+            for tile in Arc::make_mut(&mut self.tiles) {
+                tile.areas = Some(match &tile.areas {
+                    None => new.clone(),
+                    Some(old) => old.iter().map(|&i| new[i as usize]).collect(),
+                });
             }
         }
         let mut before = std::mem::take(&mut self.tiles);
@@ -385,13 +400,7 @@ impl NavMesh {
             }
         }
         let again: Vec<usize> = again.into_iter().collect();
-        let parts = self.parts(&again);
-        let work: Vec<(usize, &Vec<Part>)> = again.iter().copied().zip(&parts).collect();
-        let built = jobs::map(&work, |(tile, parts)| Tile::build(&self.plan, self.tiles[*tile].at, parts));
-        let tiles = Arc::make_mut(&mut self.tiles);
-        for (place, tile) in again.iter().zip(built) {
-            tiles[*place] = tile;
-        }
+        self.rebuild(&again);
         // The numbers of all tiles have changed when the mesh has grown.
         let near: BTreeSet<usize> = if moved {
             (0..self.tiles.len()).collect()
@@ -401,6 +410,16 @@ impl NavMesh {
         self.connect(&near.into_iter().collect::<Vec<_>>());
         self.finish();
         Ok(())
+    }
+
+    fn rebuild(&mut self, again: &[usize]) {
+        let parts = self.parts(again);
+        let work: Vec<(usize, &Vec<Part>)> = again.iter().copied().zip(&parts).collect();
+        let built = jobs::map(&work, |(tile, parts)| Tile::build(&self.plan, self.tiles[*tile].at, parts));
+        let tiles = Arc::make_mut(&mut self.tiles);
+        for (place, tile) in again.iter().zip(built) {
+            tiles[*place] = tile;
+        }
     }
 
     /// The tile of a point, moved by the border of a tile to the lower or the higher side.
@@ -443,7 +462,9 @@ impl NavMesh {
 
     /// All areas that something has, in an order that depends on nothing else.
     fn names(&self, pieces: &BTreeMap<String, Piece>) -> Result<Vec<String>> {
-        let used = pieces.values().map(|piece| &piece.area).chain(self.settings.areas.keys());
+        Self::area_names(pieces.values().map(|piece| &piece.area).chain(self.settings.areas.keys()))
+    }
+    fn area_names<'a>(used: impl Iterator<Item = &'a String>) -> Result<Vec<String>> {
         let used: BTreeSet<&String> = used.filter(|name| !matches!(name.as_str(), "" | GROUND | BLOCKED)).collect();
         if used.len() > 250 {
             return Err(Fault::new(format!("a mesh cannot have {} areas", used.len())).fix("use at most 250"));
@@ -466,8 +487,11 @@ impl NavMesh {
         // Which of them a box touches.
         let within = |low: Vec3, high: Vec3| {
             let (a, b) = (self.tile_at(low, 1), self.tile_at(high, -1));
-            let (x0, z0) = ((a.0 - self.low.0).max(0), (a.1 - self.low.1).max(0));
-            let (x1, z1) = ((b.0 - self.low.0).min(self.count.0 - 1), (b.1 - self.low.1).min(self.count.1 - 1));
+            let (x0, z0) = (a.0.saturating_sub(self.low.0).max(0), a.1.saturating_sub(self.low.1).max(0));
+            let (x1, z1) = (
+                b.0.saturating_sub(self.low.0).min(self.count.0 - 1),
+                b.1.saturating_sub(self.low.1).min(self.count.1 - 1),
+            );
             let count = self.count.0;
             (z0..=z1).flat_map(move |z| (x0..=x1).map(move |x| (z * count + x) as usize))
         };
@@ -510,12 +534,15 @@ impl NavMesh {
     }
     fn connect(&mut self, tiles: &[usize]) {
         let links = jobs::map(tiles, |tile| {
-            let around = self.around(*tile).map(|other| other.map(|other| (other as u32, &self.tiles[other])));
-            self.tiles[*tile].connect(*tile as u32, &self.plan, around)
+            let near = self.around(*tile);
+            let around = near.map(|other| other.map(|other| &self.tiles[other]));
+            let [a, b, c, d] = near.map(|n| n.map_or(u32::MAX, |i| i as u32));
+            ([a, b, c, d, *tile as u32], self.tiles[*tile].connect(&self.plan, around))
         });
         let own = Arc::make_mut(&mut self.tiles);
-        for (tile, links) in tiles.iter().zip(links) {
-            own[*tile].take(links);
+        for (tile, (beside, links)) in tiles.iter().zip(links) {
+            own[*tile].beside = beside;
+            own[*tile].links = links.into();
         }
     }
 
@@ -526,7 +553,10 @@ impl NavMesh {
         for (i, tile) in self.tiles.iter().enumerate() {
             self.tile_of.extend(std::iter::repeat_n(i as u32, tile.polys.len()));
             self.first.push(self.tile_of.len() as u32);
-            self.doors.push(self.doors[i] + tile.portals.len() as u32);
+            self.doors.push(self.doors[i] + tile.links.portals.len() as u32);
+        }
+        if self.tile_of.capacity() > self.tile_of.len() * 2 {
+            self.tile_of.shrink_to_fit();
         }
         let count = self.tile_of.len() as u32;
 
@@ -535,6 +565,9 @@ impl NavMesh {
         self.joints.clear();
         self.loose.clear();
         for (number, (name, link)) in self.links.iter().enumerate() {
+            if self.missing(link.from) || self.missing(link.to) {
+                continue;
+            }
             let ends = [(link.from, NoPath::NoStart), (link.to, NoPath::NoGoal)].map(|(end, why)| {
                 self.locate(end, self.within()).map(|place| (self.touching(place), place.at)).ok_or(why)
             });
@@ -556,12 +589,22 @@ impl NavMesh {
             }
         }
         self.joints.sort_by_key(|joint| (joint.from, joint.link));
+        if self.joints.capacity() > self.joints.len() * 2 {
+            self.joints.shrink_to_fit();
+        }
+        if self.loose.capacity() > self.loose.len() * 2 {
+            self.loose.shrink_to_fit();
+        }
 
         let mut island: Vec<u32> = (0..count).collect();
         for poly in 0..count {
             let (tile, local) = self.split(poly);
             for portal in self.tiles[tile].portals_of(local) {
-                unite(&mut island, poly, self.number(portal.tile as usize, portal.poly as usize));
+                unite(
+                    &mut island,
+                    poly,
+                    self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize),
+                );
             }
         }
         self.joints.iter().for_each(|joint| unite(&mut island, joint.from, joint.to));
@@ -584,6 +627,9 @@ impl NavMesh {
         self.pieces.hash_state(&mut hash);
         self.pieces.values().filter_map(|piece| piece.grid.as_ref()).for_each(|grid| grid.hash_state(&mut hash));
         self.links.hash_state(&mut hash);
+        if let Some(stream) = &self.stream {
+            stream.hash(&mut hash);
+        }
         hash.word(self.version);
         self.hash = hash.finish();
     }
@@ -593,17 +639,13 @@ impl NavMesh {
         // Each tile has its own numbers. Put them one after the other.
         let mut starts = vec![0u32];
         for tile in self.tiles.iter() {
-            let highest = tile.thin.iter().map(|thin| thin.number).chain(tile.thin_of.iter().copied()).max();
-            starts.push(starts[starts.len() - 1] + u32::from(highest.unwrap_or(0)) + 1);
+            starts.push(starts[starts.len() - 1] + u32::from(tile.highest_thin) + 1);
         }
         let mut parent: Vec<u32> = (0..starts[self.tiles.len()]).collect();
-        for tile in 0..self.tiles.len() {
-            let around = self.around(tile);
-            for side in [1, 2] {
-                let Some(other) = around[side as usize] else { continue };
-                for (a, b) in self.tiles[tile].thin_pairs(side, &self.tiles[other], self.plan.body.step) {
-                    unite(&mut parent, starts[tile] + u32::from(a), starts[other] + u32::from(b));
-                }
+        for (i, tile) in self.tiles.iter().enumerate() {
+            for &(side, a, b) in &tile.links.thin {
+                let other = tile.beside[side as usize] as usize;
+                unite(&mut parent, starts[i] + u32::from(a), starts[other] + u32::from(b));
             }
         }
         let of = |poly: u32| {
@@ -628,7 +670,7 @@ impl NavMesh {
     /// on at one of its ends. Walkers show the name while they are on it.
     pub fn put_link(&mut self, name: &str, link: Link) -> Result<()> {
         for (end, point, why) in [("start", link.from, NoPath::NoStart), ("end", link.to, NoPath::NoGoal)] {
-            if self.locate(point, self.within()).is_none() {
+            if self.missing(point) || self.locate(point, self.within()).is_none() {
                 let far = self.locate(point, self.within() * 20.);
                 let near = far.map_or(String::new(), |place| format!(". The nearest place is {}", text(place.at)));
                 let cause = format!("link `{name}`: no ground near its {end} at {}{near}", text(point));
@@ -636,14 +678,14 @@ impl NavMesh {
             }
         }
         self.links.insert(name.to_owned(), link);
-        self.version += 1;
+        self.version = self.version.wrapping_add(1);
         self.finish();
         Ok(())
     }
     pub fn remove_link(&mut self, name: &str) -> bool {
         let found = self.links.remove(name).is_some();
         if found {
-            self.version += 1;
+            self.version = self.version.wrapping_add(1);
             self.finish();
         }
         found
@@ -654,7 +696,7 @@ impl NavMesh {
         let Some(link) = self.links.get_mut(name) else { return false };
         if link.open != open {
             link.open = open;
-            self.version += 1;
+            self.version = self.version.wrapping_add(1);
             self.finish();
         }
         true
@@ -663,8 +705,8 @@ impl NavMesh {
     pub fn set_area_cost(&mut self, area: &str, cost: f32) {
         let area_is_new = !self.areas.iter().any(|known| known == area);
         self.settings.areas.insert(area.to_owned(), cost);
-        self.version += 1;
-        if !area_is_new || self.put_all(std::iter::empty::<(String, _)>()).is_err() {
+        self.version = self.version.wrapping_add(1);
+        if self.stream.is_some() || !area_is_new || self.put_all(std::iter::empty::<(String, _)>()).is_err() {
             self.finish();
         }
     }

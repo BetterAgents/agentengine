@@ -11,6 +11,7 @@ use toml::de::{DeInteger, DeString, DeTable, DeValue};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Scene,
+    Map,
     Prefab,
     /// `values.toml`: constants for all files.
     Values,
@@ -24,6 +25,7 @@ impl Kind {
         let rest = path.strip_suffix(".toml").filter(|rest| !rest.ends_with('/'))?;
         match rest.split_once('/') {
             Some(("scenes", _)) => Some(Self::Scene),
+            Some(("maps", _)) => Some(Self::Map),
             Some(("prefabs", _)) => Some(Self::Prefab),
             None if path == VALUES => Some(Self::Values),
             _ => None,
@@ -32,6 +34,7 @@ impl Kind {
     pub fn path(self, name: &str) -> String {
         match self {
             Self::Scene => format!("scenes/{name}.toml"),
+            Self::Map => format!("maps/{name}.toml"),
             Self::Prefab => format!("prefabs/{name}.toml"),
             Self::Values => VALUES.into(),
         }
@@ -41,7 +44,10 @@ impl Kind {
 /// The name that other files use: `level` for `scenes/level.toml`.
 pub(crate) fn short(path: &str) -> &str {
     let name = path.strip_suffix(".toml").unwrap_or(path);
-    name.strip_prefix("scenes/").or_else(|| name.strip_prefix("prefabs/")).unwrap_or(name)
+    name.strip_prefix("scenes/")
+        .or_else(|| name.strip_prefix("prefabs/"))
+        .or_else(|| name.strip_prefix("maps/"))
+        .unwrap_or(name)
 }
 
 #[derive(Clone, Debug)]

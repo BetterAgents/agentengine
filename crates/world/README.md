@@ -38,6 +38,11 @@ assert!(world.has::<Frozen>(player));
 - `spawn(name)`, `spawn_unnamed`, `despawn`, `insert`, `with`, `remove`, `get`, `get_mut`, `has`.
 - `each::<Q>(visit)` changes many at once, `all::<T>()` reads one type, `having::<Q>()` gives a list so that the
   world can change meanwhile, `first::<T>()` finds a singleton, `find(name)` an entity.
+- `World::sparse(types)` stores components in pages of 64 handles. Clones share a page until it changes.
+  Removing its last member frees the page. `World::with_types` keeps the ordinary dense columns.
+- `reserve` takes a handle without creating an entity. `suspend` empties one and detaches its children.
+  Both leave a handle that only `resume` can bring back. A game can still `despawn` a live entity permanently.
+  For file-backed state, pair `save_except` with `restore_with` and supply the omitted handles on load.
 - `attach(child, parent)`, `parent`, `children`, `global`. A child goes with its parent.
 - `Transform` for space, `Transform2` for flat games. `Random` for random numbers that a replay repeats.
 - `Types` are the components that scene files, saves and agents can name. What the program inserts is added
