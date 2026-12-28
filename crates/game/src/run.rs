@@ -919,8 +919,16 @@ impl<G: Game> Screen<G> {
         let next = output.next.take();
         let mut shot = self.shot(held);
         shot.size = size;
-        let shown =
-            if next.is_some() { self.host.show(&shot).map(Some) } else { self.host.prepare(&shot).map(|_| None) };
+        let mut timing = None;
+        let shown = if next.is_none() {
+            self.host.prepare(&shot).map(|_| None)
+        } else if self.frame_log.is_some() {
+            let (shown, cpu) = crate::pace::measure(|| self.host.show(&shot));
+            timing = Some(cpu);
+            shown.map(Some)
+        } else {
+            self.host.show(&shot).map(Some)
+        };
         let shown = match shown {
             Ok(shown) => shown,
             Err(fault) => {
@@ -941,7 +949,7 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
-        if let Some(log) = &mut self.frame_log {
+        if let (Some(log), Some(cpu)) = (&mut self.frame_log, timing) {
             log.presented(
                 Instant::now(),
                 Picture {
@@ -952,6 +960,7 @@ impl<G: Game> Screen<G> {
                     waited: output.waited,
                     refresh: self.screen.and_then(|(_, seconds)| seconds),
                     ahead: output.config.desired_maximum_frame_latency,
+                    cpu,
                 },
             )?;
         }

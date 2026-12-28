@@ -1255,7 +1255,7 @@ impl Painter {
             self.pass.draw_layer(&mut pass, 1);
         }
         self.refer();
-        self.pending.push(self.graph.submit(&self.gpu)?);
+        self.pending.push(Renderer::submit(&self.gpu, &mut self.graph)?);
         self.look_at_times()?;
         let Some(([x, y], size)) = picture.keep else { return Ok(painted) };
         let whole = view.texture().clone();
