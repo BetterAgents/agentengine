@@ -6,6 +6,7 @@ mod fixture;
 use agentengine_game::prelude::*;
 use fixture::{Action, HZ, Kind, Leg};
 use serde_json::json;
+use std::path::PathBuf;
 use std::time::Instant;
 
 const SEED: u64 = 7;
@@ -56,12 +57,13 @@ impl Game for Visit {
     }
 }
 
-const USAGE: &str = "world_walk plain|town [--every TICKS] [--detail TICK,TICK,...] [--until TICK]";
+const USAGE: &str = "world_walk plain|town [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK]";
 
 struct Options {
     kind: Kind,
     every: u32,
     detail: Vec<u32>,
+    pictures: Option<PathBuf>,
     until: u32,
 }
 
@@ -74,15 +76,19 @@ impl Options {
             Some("town") => Kind::Town,
             _ => return Err(bad()),
         };
-        let mut options = Self { kind, every: HZ, detail: Vec::new(), until: u32::MAX };
+        let mut options = Self { kind, every: HZ, detail: Vec::new(), pictures: None, until: u32::MAX };
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(bad)?;
             match flag.as_str() {
                 "--every" => options.every = number(&value)?,
                 "--detail" => options.detail = value.split(',').map(number).collect::<Result<Vec<_>>>()?,
+                "--pictures" => options.pictures = Some(PathBuf::from(value)),
                 "--until" => options.until = number(&value)?,
                 _ => return Err(bad()),
             }
+        }
+        if options.pictures.is_some() && options.detail.is_empty() {
+            return Err(Fault::new("no pictures selected").fix("choose their route ticks with --detail"));
         }
         Ok(options)
     }
@@ -133,6 +139,9 @@ fn walk(play: &mut Play<Visit>, legs: &[Leg], options: &Options) -> Result {
             if options.detail.contains(&tick) {
                 let detail = play.time_picture(true, true)?;
                 println!("{}", json!({"tick":tick, "detail":detail}));
+                if let Some(folder) = &options.pictures {
+                    play.shot(folder.join(format!("{}-{tick:05}.png", options.kind.name())))?;
+                }
             }
             if tick == options.until {
                 break;
@@ -161,7 +170,9 @@ fn walk(play: &mut Play<Visit>, legs: &[Leg], options: &Options) -> Result {
 fn main() -> Result {
     if std::env::args().nth(1).as_deref() == Some("--help") {
         println!(
-            "{USAGE}\nAdvance every tick. Draw every second by default and at leg ends.\nDetail draws again for counts and a visibility estimate. The first route tick is 1 after {SETTLE} setup ticks."
+            "{USAGE}\nAdvance every tick. Draw every second by default and at leg ends.\n\
+             Detail draws again for counts and a visibility estimate. Use --pictures to save those poses as PNGs.\n\
+             The first route tick is 1 after {SETTLE} setup ticks."
         );
         return Ok(());
     }
