@@ -1,7 +1,10 @@
 //! Pay for macOS's first launch without starting a second game. A program that only speaks
 //! agentengine-remote need not implement --help at all, and might open a window or save a game.
-use super::{Output, compile, launch, process};
+use super::{compile, launch, process};
+use crate::compile::Output;
+use crate::new::MAIN;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -28,42 +31,43 @@ fn diagnostic(line: &str) -> bool {
 
 fn declaration(line: &str) -> bool {
     let line = line.split("//").next().unwrap_or("").trim();
-    if line.starts_with("#[cfg(") && line.ends_with(")]") {
+    if line == "#[cfg(test)]" {
         return true;
     }
     let Some(name) = line.strip_prefix("mod ").and_then(|rest| rest.strip_suffix(';')) else { return false };
     !matches!(name, "std" | "agentengine_game") && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// Only the standard game entry point. It checks --help before opening a player, a socket or a
-/// window. Allow a diagnostic at entry. Skip custom programs, including multiplayer lobbies.
-fn supports_help(built: &compile::Built, output: &Output) -> bool {
-    let main = built.root.join("src/main.rs");
+/// Ordinary --help calls the game for its settings, types and scenes. Require the template's
+/// early return before doing even that. Check *before* the build, so a later edit can never
+/// grant permission to start an older program.
+pub fn entry(root: &Path) -> Option<PathBuf> {
+    let main = root.join("src/main.rs");
+    let source = fs::read_to_string(&main).ok()?;
+    let code = |line: &&str| !line.is_empty() && !line.starts_with("//");
+    let mut lines = source.lines().map(str::trim).filter(code);
+    if lines.by_ref().find(|line| !declaration(line)) != Some("fn main() {") {
+        return None;
+    }
+    let mut body = lines.peekable();
+    body.next_if(|line| diagnostic(line));
+    let (_, standard) = MAIN.split_once("fn main() {")?;
+    body.eq(standard.lines().map(str::trim).filter(code)).then_some(main)
+}
+
+pub fn prepare(built: &compile::Built, output: &Output, entry: Option<&Path>, active: &dyn Fn() -> bool) {
+    let Ok(program) = launch::program(built) else { return };
+    let Some(main) = entry else { return };
     let engine = output.messages.iter().any(|m| m["target"]["name"] == "agentengine_game");
     let target = output
         .messages
         .iter()
         .any(|m| m["executable"].as_str() == built.exe.to_str() && m["target"]["src_path"].as_str() == main.to_str());
-    if !engine || !target {
-        return false;
-    }
-    let Ok(source) = fs::read_to_string(main) else { return false };
-    let mut lines = source.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("//"));
-    if lines.by_ref().find(|line| !declaration(line)) != Some("fn main() {") {
-        return false;
-    }
-    let mut body = lines.peekable();
-    body.next_if(|line| diagnostic(line));
-    body.eq(["agentengine_game::run::<state::State>();", "}"])
-}
-
-pub fn prepare(built: &compile::Built, output: &Output, active: &dyn Fn() -> bool) {
-    let Ok(program) = launch::program(built) else { return };
-    if !supports_help(built, output) || !active() {
+    if !engine || !target || !active() {
         return;
     }
     let mut command = Command::new(&program.path);
-    command.arg("--help").current_dir(&built.root).env_remove("CARGO_MANIFEST_DIR");
+    command.args(["--help", "--agentengine-warm"]).current_dir(&built.root).env_remove("CARGO_MANIFEST_DIR");
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     process::detach(&mut command);
     let began = Instant::now();
@@ -115,17 +119,20 @@ mod tests {
             errors: String::new(),
             text: String::new(),
         };
-        let standard = "fn main() {\n    agentengine_game::run::<state::State>();\n}";
-        fs::write(&main, standard).unwrap();
-        prepare(&built, &output, &|| true);
+        fs::write(&main, MAIN).unwrap();
+        prepare(&built, &output, entry(root).as_deref(), &|| true);
         assert!(!root.join("called").exists());
         output.messages.push(json!({"target":{"name":"agentengine_game"}}));
         fs::write(&main, "fn main() {\n    custom();\n    agentengine_game::run::<state::State>();\n}").unwrap();
-        prepare(&built, &output, &|| true);
+        prepare(&built, &output, entry(root).as_deref(), &|| true);
         assert!(!root.join("called").exists());
-        fs::write(&main, standard).unwrap();
-        prepare(&built, &output, &|| true);
+        fs::write(&main, "fn main() {\n    agentengine_game::run::<state::State>();\n}").unwrap();
+        let old = entry(root);
+        fs::write(&main, MAIN.replace("fn main() {", "fn main() {\n    eprintln!(\"hi\");")).unwrap();
+        prepare(&built, &output, old.as_deref(), &|| true);
+        assert!(!root.join("called").exists());
+        prepare(&built, &output, entry(root).as_deref(), &|| true);
         let called = fs::read_to_string(root.join("called")).unwrap();
-        assert_eq!(called, format!("{} --help\n", launch::program(&built).unwrap().path.display()));
+        assert_eq!(called, format!("{} --help --agentengine-warm\n", launch::program(&built).unwrap().path.display()));
     }
 }

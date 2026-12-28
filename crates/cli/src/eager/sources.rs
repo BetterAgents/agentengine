@@ -23,18 +23,16 @@ pub fn environment() -> u64 {
 }
 
 fn build_settings(vars: impl Iterator<Item = (OsString, OsString)>) -> u64 {
+    // env! and option_env! may name any variable, including ones defined by the game.
     let matters = |(key, _): &(OsString, OsString)| {
-        let name = key.to_string_lossy().to_ascii_uppercase();
-        if matches!(name.as_str(), "CARGO_MAKEFLAGS" | "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS") {
+        // Cargo sets this for programs it runs. The system's nice strips it on macOS.
+        if cfg!(target_os = "macos") && key == "DYLD_FALLBACK_LIBRARY_PATH" {
             return false;
         }
-        ["CARGO", "RUST", "PKG_CONFIG", "CC", "CXX", "CFLAGS", "CMAKE", "LDFLAGS"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-            || matches!(
-                name.as_str(),
-                "PATH" | "HOME" | "AR" | "SDKROOT" | "CPATH" | "LIBRARY_PATH" | "MACOSX_DEPLOYMENT_TARGET"
-            )
+        !matches!(
+            key.to_str(),
+            Some("_" | "AGENTENGINE_TURN" | "CARGO_MAKEFLAGS" | "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS")
+        )
     };
     let mut values: Vec<_> = vars.filter(matters).collect();
     values.sort_unstable();
@@ -52,6 +50,24 @@ fn source(path: &Path) -> bool {
 
 fn ignored(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == "target" || name == ".x" || name == ".git" || name == "node_modules")
+}
+
+fn relevant(folders: &BTreeSet<PathBuf>, event: &Event) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    event.paths.is_empty()
+        || event.paths.iter().any(|path| {
+            if ignored(path) || !path.parent().is_some_and(|dir| folders.contains(dir)) {
+                return false;
+            }
+            // Watch entire source trees, including non-Rust files such as shader and include inputs.
+            let under_src = path.ancestors().any(|dir| dir.ends_with("src") && folders.contains(dir));
+            source(path) || under_src || folders.contains(path) || path.is_dir()
+        })
 }
 
 fn files(dir: &Path, all: bool, folders: &mut BTreeSet<PathBuf>, inputs: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -84,9 +100,34 @@ fn stamp(path: &Path, hash: &mut DefaultHasher) -> io::Result<SystemTime> {
     Ok(time)
 }
 
-pub fn executable(path: &Path) -> Option<u64> {
+/// A failed compilation need not produce its own dep-info. Cover the entire game as well as the
+/// inputs Cargo reported for the last good build, including files outside it. Save no file contents.
+/// If the list is missing or cannot be read, leave the answer to foreground Cargo.
+pub fn inputs(game: &Path, dependencies: &Path) -> Option<u64> {
+    let mut paths = Vec::new();
+    files(&kept::real(game)?, true, &mut BTreeSet::new(), &mut paths).ok()?;
+    let list = fs::read_to_string(dependencies).ok()?;
+    let (_, inputs) = list.trim_end().split_once(": ")?;
+    // Cargo's dep-info is one makefile rule, with spaces escaped in paths.
+    let mut path = String::new();
+    for word in inputs.split(' ') {
+        if let Some(part) = word.strip_suffix('\\') {
+            path.push_str(part);
+            path.push(' ');
+        } else {
+            path.push_str(word);
+            paths.push(game.join(std::mem::take(&mut path)));
+        }
+    }
+    if !path.is_empty() || inputs.is_empty() {
+        return None;
+    }
+    paths.sort_unstable();
+    paths.dedup();
     let mut hash = DefaultHasher::new();
-    stamp(path, &mut hash).ok()?;
+    for path in paths {
+        stamp(&path, &mut hash).ok()?;
+    }
     Some(hash.finish())
 }
 
@@ -155,14 +196,12 @@ impl Sources {
     /// Watch just the source folders. In particular, an inotify watch on every directory of target can
     /// exhaust the watches of the whole account. Editors replace files as often as they write them.
     pub fn watch(&self, send: SyncSender<()>) -> Option<RecommendedWatcher> {
+        // An unrelated writer in the game folder, such as a log, must not keep postponing an edit.
+        let folders = self.folders.clone();
         let changed = move |event: notify::Result<Event>| {
-            if event.is_ok_and(|event| {
-                !event.need_rescan()
-                    && (matches!(event.kind, EventKind::Access(_)) || event.paths.iter().all(|path| ignored(path)))
-            }) {
-                return;
+            if event.as_ref().map_or(true, |event| relevant(&folders, event)) {
+                let _ = send.try_send(());
             }
-            let _ = send.try_send(());
         };
         let mut watcher = RecommendedWatcher::new(changed, Config::default().with_follow_symlinks(false)).ok()?;
         let paths = self.folders.iter().map(PathOp::watch_non_recursive).collect();
@@ -219,10 +258,53 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_cover_the_game_and_its_external_dependencies() {
+        let folder = tempfile::tempdir().unwrap();
+        let game = folder.path().join("game");
+        fs::create_dir_all(game.join("assets")).unwrap();
+        let list = game.join("game.d");
+        let external = folder.path().join("other text");
+        let version = || inputs(&game, &list);
+        assert_eq!(version(), None);
+        fs::write(&list, r"game: ../other\ text").unwrap();
+        assert_eq!(version(), None);
+        fs::write(&external, "before").unwrap();
+        let first = version().unwrap();
+        fs::write(&external, "after").unwrap();
+        let next = version().unwrap();
+        assert_ne!(first, next);
+        fs::write(game.join("assets/input.txt"), "new").unwrap();
+        assert_ne!(next, version().unwrap());
+    }
+
+    #[test]
+    fn a_log_in_the_game_folder_does_not_reset_the_delay_for_an_edit() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        fs::create_dir(root.join("src")).unwrap();
+        let folders = BTreeSet::from([root.to_owned(), root.join("src")]);
+        let changed = |name: &str| relevant(&folders, &Event::new(EventKind::Any).add_path(root.join(name)));
+        assert!(!changed("events.log"));
+        assert!(!changed("messages"));
+        assert!(!changed("target/generated.rs"));
+        assert!(!changed(".x/temp.rs"));
+        assert!(changed("Cargo.toml"));
+        assert!(changed("src/code.inc"));
+        assert!(changed("build.rs"));
+    }
+
+    #[test]
     fn cargo_options_change_the_build_but_a_turn_does_not() {
         let key = |name: &str| build_settings(std::iter::once((name.into(), "x".into())));
         let none = build_settings(std::iter::empty());
-        for name in ["RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_PROFILE_DEV_DEBUG", "RUSTUP_TOOLCHAIN"] {
+        for name in [
+            "RUSTFLAGS",
+            "CARGO_TARGET_DIR",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "RUSTUP_TOOLCHAIN",
+            "AGENTENGINE_RELAY",
+            "CUSTOM",
+        ] {
             assert_ne!(none, key(name));
         }
         for name in ["AGENTENGINE_TURN", "CARGO_MAKEFLAGS", "CARGO_BUILD_JOBS"] {

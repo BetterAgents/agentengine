@@ -86,7 +86,7 @@ The last two are ranges with 8 jobs beside other builds (load 8 to 38 on 18 core
 to `~/Library/Caches/agentengine` (`%LOCALAPPDATA%`, `~/.cache`). `doctor` shows the size, `AGENTENGINE_CACHE` sets
 the folder. All starts use both kinds of physics so the same build fits. After a new game's first `run`, `ahead.rs`
 prepares `check` and `test`. While a game runs, `eager.rs` builds 200 ms after a source edit with spare processors.
-The next matching build uses the result if the files still match. `AGENTENGINE_EAGER=off` disables building on save.
+Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGER=off` disables building on save.
 `worktree` copies all of `target` that cargo can still use, 16 GB in 3 s for this repository. See `src/worktree.rs`.
 
 ## Limits and tests

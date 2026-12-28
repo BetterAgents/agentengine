@@ -140,11 +140,11 @@ pub fn program_of(name: &str) -> PathBuf {
 pub fn cargo(context: &Context, args: &[&str]) -> Result<Output> {
     // Metadata waits for no build.
     let front = args.first().filter(|what| **what != "metadata").and_then(|_| ahead::end(&context.folder));
-    if let Some(front) = &front
-        && let Some(output) = front.take(context, args)?
-    {
-        return Ok(output);
+    if let Some(front) = &front {
+        front.finish(context, args)?;
     }
+    // Only Cargo knows every build input. Let it recheck even a completed spare build, including
+    // files from include_str!, build scripts and environment variables read by the program.
     run(context, args, None)
 }
 
