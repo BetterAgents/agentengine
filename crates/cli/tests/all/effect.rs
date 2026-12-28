@@ -60,7 +60,7 @@ fn restart_checks_the_old_commands_without_accepting_any_recordings() {
     game.builds = "new-games";
     game.lock();
     game.write("src/main.rs", GAME);
-    game.good(&["run", "--no-gpu", "--timeout", "600"]);
+    crate::folders::first(|| game.good(&["run", "--no-gpu", "--timeout", "600"]));
     game.good(&["record", "start", "live.replay"]);
     game.good(&["step", "2"]);
     let old = game.games();
