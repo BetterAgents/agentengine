@@ -873,7 +873,7 @@ pub use agentengine_testkit::Image as Pixels;
 /// The half of the pictures that needs a graphics card.
 pub struct Painter {
     pub gpu: Arc<Gpu>,
-    graph: Graph,
+    pub(crate) graph: Graph,
     renderer: Option<Renderer>,
     pass: CanvasPass,
     tessellator: Tessellator,

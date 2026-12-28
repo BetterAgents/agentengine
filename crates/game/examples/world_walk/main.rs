@@ -1,0 +1,254 @@
+//! A fixed game route, one JSON record per line. Redirect stdout to keep every timing.
+//! Use the same seed and tick numbers to compare changes at identical camera poses.
+#[path = "../../../scene/examples/worlds/fixture/mod.rs"]
+mod fixture;
+
+use agentengine_game::prelude::*;
+use fixture::{Action, HZ, Kind, Leg};
+use serde_json::json;
+use std::time::Instant;
+
+const SEED: u64 = 7;
+const SIZE: [u32; 2] = [1920, 1080];
+const SETTLE: u64 = 46;
+
+#[derive(Clone, Reflect)]
+struct Visit {
+    world: World,
+    player: Entity,
+    physics: Physics,
+    navigation: Navigation,
+}
+
+#[derive(Clone, Reflect)]
+struct Move {
+    pose: Transform,
+    cut: bool,
+}
+
+impl Game for Visit {
+    const NAME: &str = "world-walk";
+    type Command = Move;
+
+    fn settings(settings: &mut Settings) {
+        settings.size = SIZE;
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        let world = start.load("plain-all")?;
+        let player = world.find("player").ok_or_else(|| Fault::new("missing player").fix("generate the walk again"))?;
+        Ok(Self { world, player, physics: Physics::new(), navigation: Navigation::default() })
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+    fn step(&mut self, step: &mut Step<Move>) {
+        for command in step.commands {
+            self.world.with(self.player, command.pose);
+            if command.cut {
+                step.cut(self.player);
+            }
+        }
+        step.navigate(&mut self.world, &mut self.navigation, &mut self.physics);
+        step.physics(&mut self.world, &mut self.physics);
+    }
+}
+
+const USAGE: &str = "world_walk plain|town [--every TICKS] [--detail TICK,TICK,...] [--until TICK]";
+
+struct Options {
+    kind: Kind,
+    every: u32,
+    detail: Vec<u32>,
+    until: u32,
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let bad = || Fault::new("invalid walk arguments").fix(USAGE);
+        let number = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(bad);
+        let kind = match args.next().as_deref() {
+            Some("plain") => Kind::Plain,
+            Some("town") => Kind::Town,
+            _ => return Err(bad()),
+        };
+        let mut options = Self { kind, every: HZ, detail: Vec::new(), until: u32::MAX };
+        while let Some(flag) = args.next() {
+            let value = args.next().ok_or_else(bad)?;
+            match flag.as_str() {
+                "--every" => options.every = number(&value)?,
+                "--detail" => options.detail = value.split(',').map(number).collect::<Result<Vec<_>>>()?,
+                "--until" => options.until = number(&value)?,
+                _ => return Err(bad()),
+            }
+        }
+        Ok(options)
+    }
+
+    fn picture(&self, tick: u32, end: bool) -> bool {
+        tick.is_multiple_of(self.every) || end || tick == 1 || tick == self.until
+    }
+}
+
+/// Resident bytes, sampled away from the timers. Absent when ps cannot tell them.
+fn rss() -> Option<u64> {
+    let output =
+        std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().ok()?;
+    let kib: u64 = std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+fn check(play: &Play<Visit>) -> Result {
+    let messages = play.log();
+    if let Some(error) = messages.iter().find(|line| line.starts_with("error:")) {
+        return Err(Fault::new(error).fix("check the world and its generated models"));
+    }
+    for message in messages.iter().take(3) {
+        eprintln!("{message}");
+    }
+    Ok(())
+}
+
+fn walk(play: &mut Play<Visit>, legs: &[Leg], options: &Options) -> Result {
+    let mut tick = 0;
+    for (index, leg) in legs.iter().enumerate() {
+        let mut steps = Vec::new();
+        let first = tick + 1;
+        for i in 1..=leg.ticks {
+            tick += 1;
+            play.send(Move { pose: leg.pose(i), cut: leg.action == Action::Teleport });
+            let start = Instant::now();
+            play.step(1);
+            steps.push(ms(start));
+            if options.picture(tick, i == leg.ticks) {
+                let frame = play.time_picture(false, false)?;
+                println!("{}", json!({"tick":tick, "frame":frame}));
+            }
+            if options.detail.contains(&tick) {
+                let detail = play.time_picture(true, true)?;
+                println!("{}", json!({"tick":tick, "detail":detail}));
+            }
+            if tick == options.until {
+                break;
+            }
+        }
+        println!(
+            "{}",
+            json!({
+                "leg":index, "action":leg.action.name(), "door":leg.action.door(),
+                "first":first, "last":tick, "step_ms":steps, "rss":rss()
+            })
+        );
+        if tick == options.until {
+            break;
+        }
+    }
+    if play.tick().0 != SETTLE + u64::from(tick) {
+        return Err(Fault::new("the game stopped during the walk").fix("check the game log"));
+    }
+    check(play)?;
+    let bytes = play.save_bytes().len();
+    println!("{}", json!({"ticks":tick, "save_bytes":bytes, "hash":play.hash()}));
+    Ok(())
+}
+
+fn main() -> Result {
+    if std::env::args().nth(1).as_deref() == Some("--help") {
+        println!(
+            "{USAGE}\nAdvance every tick. Draw every second by default and at leg ends.\nDetail draws again for counts and a visibility estimate. The first route tick is 1 after {SETTLE} setup ticks."
+        );
+        return Ok(());
+    }
+    let options = Options::parse(std::env::args().skip(1))?;
+    let fixture = fixture::generate(options.kind, SEED, true);
+    let total: u32 = fixture.walk.iter().map(|leg| leg.ticks).sum();
+    if options.detail.iter().any(|t| *t > total.min(options.until)) {
+        return Err(Fault::new("detail tick lies outside the walk").fix("choose a tick on the measured route"));
+    }
+    let folder = tempfile::tempdir()?;
+    fixture.write(&folder.path().join("assets"))?;
+    let name = options.kind.name();
+    let start = Instant::now();
+    let mut play = Play::<Visit>::in_folder(folder.path(), SEED, Some(&format!("{name}-all")))?.as_player();
+    let load = ms(start);
+    println!(
+        "{}",
+        json!({
+            "world":name, "seed":SEED, "hz":HZ, "size":SIZE, "every":options.every,
+            "load_ms":load, "entities":play.game().world.len(), "rss":rss()
+        })
+    );
+    let start = Instant::now();
+    play.step(1);
+    let initial = ms(start);
+    println!("{}", json!({"first_step_ms":initial, "rss":rss()}));
+    check(&play)?;
+    play.step(SETTLE - 1);
+    let first = play.time_picture(false, false)?;
+    println!("{}", json!({"first_picture":first, "rss":rss()}));
+    check(&play)?;
+    let warm = play.time_picture(true, false)?;
+    println!("{}", json!({"warm":warm, "rss":rss()}));
+    walk(&mut play, &fixture.walk, &options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_and_counting_leave_the_tick_and_the_game_unchanged() -> Result {
+        let folder = tempfile::tempdir()?;
+        let scenes = folder.path().join("assets/scenes");
+        std::fs::create_dir_all(&scenes)?;
+        std::fs::write(
+            scenes.join("plain-all.toml"),
+            r#"
+[entities.player]
+at = [0, 0, 0]
+camera.fov = 65
+[entities.near]
+at = [0, 0, -3]
+mesh.box.size = [2, 2, 0.1]
+[entities.far]
+at = [0, 0, -8]
+mesh.box.size = [1, 1, 1]
+"#,
+        )?;
+        let mut play = Play::<Visit>::in_folder(folder.path(), SEED, None)?.as_player();
+        play.step(1);
+        let before = (play.tick(), play.save_bytes());
+        let detail = play.time_picture(true, true)?;
+        assert!(!detail["cpu_ms"].as_array().unwrap().is_empty());
+        assert_eq!(detail["coverage"]["hidden_items"], 1);
+        assert_eq!(detail["drawn"]["triangle_counts"], "including_assemblies");
+        let regular = play.time_picture(false, false)?;
+        assert!(regular.get("coverage").is_none() && regular.get("cpu_ms").is_none());
+        assert_eq!((play.tick(), play.save_bytes()), before);
+        Ok(())
+    }
+
+    #[test]
+    fn every_leg_end_including_the_teleport_is_drawn_on_the_same_tick() {
+        for (name, ticks) in [("plain", 50_701), ("town", 24_881)] {
+            let options = Options::parse([name.to_owned()].into_iter()).unwrap();
+            let mut tick = 0;
+            let mut visits = 0;
+            let mut cuts = 0;
+            for leg in fixture::generate(options.kind, SEED, true).walk {
+                tick += leg.ticks;
+                assert!(options.picture(tick, true));
+                assert_eq!(leg.pose(leg.ticks).position, leg.to);
+                visits += usize::from(matches!(leg.action, Action::Enter(_)));
+                cuts += usize::from(leg.action == Action::Teleport);
+            }
+            assert_eq!((tick, visits, cuts), (ticks, 20, 1));
+        }
+    }
+}

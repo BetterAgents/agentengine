@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
+use std::time::{Duration, Instant};
 
 /// Metal has 32 of these for a whole program, and the device is lost with one more. Some are given back late.
 const COUNTERS: usize = 24;
@@ -39,6 +40,25 @@ pub struct Graph {
     pool: Vec<Transient>,
     recording: Arc<()>,
     used: usize,
+    recording_times: Option<RecordingTimes>,
+}
+
+/// For a single capture. Starting the next pass closes the previous interval, so setup in
+/// between belongs to the earlier pass. The first interval begins with the first pass.
+#[derive(Default)]
+struct RecordingTimes {
+    last: Option<(&'static str, Instant)>,
+    done: Vec<(&'static str, Duration)>,
+}
+
+impl RecordingTimes {
+    fn mark(&mut self, label: Option<&'static str>) {
+        let now = Instant::now();
+        if let Some((name, start)) = self.last.take() {
+            self.done.push((name, now - start));
+        }
+        self.last = label.map(|name| (name, now));
+    }
 }
 
 #[derive(Debug)]
@@ -68,6 +88,7 @@ impl Graph {
             timer,
             pool: Vec::new(),
             used: 0,
+            recording_times: None,
         };
         gpu.check()?;
         Ok(graph)
@@ -82,6 +103,15 @@ impl Graph {
             t.missed = false;
         }
         self.recycle();
+    }
+    /// Measure processor time from the start of each pass to the next, or to submission.
+    /// Includes the work in between. No processor clock is read outside a capture.
+    pub fn start_recording_times(&mut self) {
+        self.recording_times = Some(RecordingTimes::default());
+    }
+    /// End the capture, even when drawing failed.
+    pub fn take_recording_times(&mut self) -> Vec<(&'static str, Duration)> {
+        self.recording_times.take().map(|trace| trace.done).unwrap_or_default()
     }
     /// Remains live until the encoder is submitted, abandoned or dropped.
     pub fn recording(&self) -> std::sync::Weak<()> {
@@ -139,6 +169,9 @@ impl Graph {
         Ok(view)
     }
     pub fn compute(&mut self, label: &'static str) -> ComputePass<'_> {
+        if let Some(trace) = &mut self.recording_times {
+            trace.mark(Some(label));
+        }
         let timestamp_writes = self.timer.as_mut().and_then(|timer| {
             let (counters, i) = timer.start(label)?;
             Some(ComputePassTimestampWrites {
@@ -155,6 +188,9 @@ impl Graph {
         colors: &[Option<RenderPassColorAttachment<'_>>],
         depth: Option<RenderPassDepthStencilAttachment<'_>>,
     ) -> RenderPass<'_> {
+        if let Some(trace) = &mut self.recording_times {
+            trace.mark(Some(label));
+        }
         let timestamp_writes = self.timer.as_mut().and_then(|timer| {
             let (counters, i) = timer.start(label)?;
             Some(RenderPassTimestampWrites {
@@ -172,6 +208,9 @@ impl Graph {
         })
     }
     pub fn submit(&mut self, gpu: &Gpu) -> Result<Frame> {
+        if let Some(trace) = &mut self.recording_times {
+            trace.mark(None);
+        }
         let encoder = std::mem::replace(&mut self.encoder, gpu.device.create_command_encoder(&Default::default()));
         self.recycle();
         let index = gpu.submit(encoder).inspect_err(|_| {
@@ -352,6 +391,22 @@ mod tests {
     #[test]
     fn a_pass_does_not_count_the_wait_for_the_one_before() {
         assert_eq!(own(&[[10, 20], [12, 50], [15, 55], [60, 70], [61, 65]]), [10, 30, 5, 10, 0]);
+    }
+    #[test]
+    fn processor_capture_ends_at_submission_without_card_timestamps() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 0)?;
+        drop(graph.compute("before"));
+        graph.start_recording_times();
+        drop(graph.compute("one"));
+        drop(graph.compute("two"));
+        graph.submit(&gpu)?.wait(&gpu)?;
+        let names: Vec<_> = graph.take_recording_times().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["one", "two"]);
+        drop(graph.compute("after"));
+        graph.submit(&gpu)?.wait(&gpu)?;
+        assert!(graph.take_recording_times().is_empty());
+        Ok(())
     }
     #[test]
     fn one_slot_times_consecutive_frames_but_never_half_a_frame() -> Result<()> {
