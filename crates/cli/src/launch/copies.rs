@@ -4,12 +4,16 @@ use crate::problem::{Problem, Result};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub fn program(built: &Built) -> Result<Program> {
     let bin = folder(&built.root, "bin")?;
     keep(built, &bin).map_err(|error| {
-        Problem::file(&bin, &error).fix(format!("check that {} can be copied here and try again", built.exe.display()))
+        let problem = Problem::file(&bin, &error);
+        if error.kind() == io::ErrorKind::TimedOut {
+            return problem.fix("let the other launch finish or end it, then try again.");
+        }
+        problem.fix(format!("check that {} can be copied here and try again", built.exe.display()))
     })
 }
 
@@ -22,7 +26,16 @@ fn key(exe: &Path) -> io::Result<(u128, u64)> {
 fn keep(built: &Built, bin: &Path) -> io::Result<Program> {
     // Only the publication and cleanup exclude each other. Every caller can start the same program at once.
     let directory = File::open(bin)?;
-    directory.lock()?;
+    let began = Instant::now();
+    while let Err(error) = directory.try_lock() {
+        if let fs::TryLockError::Error(error) = error {
+            return Err(error);
+        }
+        if began.elapsed() >= Duration::from_millis(500) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "another launch still holds the folder"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let (time, size) = key(&built.exe)?;
     let path = bin.join(format!("{}-{time}-{size}", built.name));
     match path.symlink_metadata() {
@@ -48,7 +61,7 @@ fn keep(built: &Built, bin: &Path) -> io::Result<Program> {
     }
     let held = File::open(&path)?;
     held.try_lock_shared()?;
-    let _ = prune(&built.root, bin);
+    let _ = prune(&built.root, bin, directory);
     Ok(Program { path, _held: Some(held) })
 }
 
@@ -63,7 +76,7 @@ pub(super) fn parts(path: &Path) -> Option<(&str, u128)> {
     Some((name, time.parse().ok()?))
 }
 
-fn prune(root: &Path, bin: &Path) -> io::Result<()> {
+fn prune(root: &Path, bin: &Path, directory: File) -> io::Result<()> {
     let mut files = Vec::new();
     for entry in fs::read_dir(bin)? {
         let entry = entry?;
@@ -74,32 +87,66 @@ fn prune(root: &Path, bin: &Path) -> io::Result<()> {
             files.push((time, path));
         }
     }
+    if files.len() <= 3 {
+        return Ok(());
+    }
     files.sort_unstable_by(|a, b| b.cmp(a));
-    for (_, path) in files.into_iter().skip(3) {
-        // Check the records *after* taking the lock. The starter can release it as soon as it writes the record.
-        let file = File::open(&path)?;
-        if file.try_lock().is_ok() && !recorded(root, &path)? {
+    let old = &files[3..];
+    let names = |record: &Record, path: &Path| record.exe.file_name() == path.file_name();
+    let mut dead = records(root)?;
+    dead.retain(|record| old.iter().any(|(_, path)| names(record, path)));
+    if !dead.is_empty() {
+        // Games that ended on their own can leave a record. Ask once, without holding up other launches.
+        directory.unlock()?;
+        let pids = dead.iter().fold(std::process::id().to_string(), |mut text, record| {
+            text.push_str(&format!(",{}", record.pid));
+            text
+        });
+        let answer = crate::process::ask("ps", &["-o", "pid=", "-p", &pids]);
+        let live = answer.as_deref().and_then(living);
+        dead.retain(|record| live.as_ref().is_some_and(|live| !live.contains(&record.pid)));
+        directory.try_lock()?;
+    }
+    let mut idle = Vec::new();
+    for (_, path) in old {
+        if let Ok(file) = File::open(path)
+            && file.try_lock().is_ok()
+        {
+            idle.push((file, path));
+        }
+    }
+    // Check again *after* taking the locks. A game can have started even with a number that was free.
+    let current = records(root)?;
+    for (_held, path) in idle {
+        if !current.iter().any(|record| names(record, path) && !dead.contains(record)) {
             let _ = fs::remove_file(path);
         }
     }
     Ok(())
 }
 
-fn recorded(root: &Path, path: &Path) -> io::Result<bool> {
+/// Only trust a list that includes this process.
+fn living(answer: &str) -> Option<Vec<u32>> {
+    let pids = answer.split_whitespace().map(|word| word.parse().ok()).collect::<Option<Vec<_>>>()?;
+    pids.contains(&std::process::id()).then_some(pids)
+}
+
+fn records(root: &Path) -> io::Result<Vec<Record>> {
     let tool = root.join(".x/tool");
+    let mut records = Vec::new();
     if !tool.try_exists()? {
-        return Ok(false);
+        return Ok(records);
     }
     for entry in fs::read_dir(tool)? {
         let file = entry?.path();
         if file.extension().is_some_and(|ext| ext == "json")
             && let Some(pid) = file.file_stem().and_then(|stem| stem.to_str()?.parse().ok())
-            && Record::read(root, pid).is_some_and(|record| record.exe.file_name() == path.file_name())
+            && let Some(record) = Record::read(root, pid)
         {
-            return Ok(true);
+            records.push(record);
         }
     }
-    Ok(false)
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -109,7 +156,6 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::Command;
     use std::sync::Barrier;
-    use std::time::Duration;
 
     fn build(root: &Path) -> Built {
         let exe = root.join("ship-room-1-2");
@@ -161,6 +207,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_publisher_does_not_hold_up_a_launch_forever() {
+        let root = tempfile::tempdir().unwrap();
+        let built = build(root.path());
+        let directory = File::open(folder(root.path(), "bin").unwrap()).unwrap();
+        directory.try_lock().unwrap();
+        let (release, until) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let _ = until.recv_timeout(Duration::from_secs(5));
+            drop(directory);
+        });
+        let problem = program(&built).err().expect("the other launch still holds the folder");
+        drop(release);
+        other.join().unwrap();
+        assert!(problem.cause.contains("holds the folder") && problem.fix.contains("try again"));
+        assert!(program(&built).is_ok());
+    }
+
+    #[test]
     fn the_newest_three_and_every_game_in_use_stay() {
         let root = tempfile::tempdir().unwrap();
         let built = build(root.path());
@@ -175,6 +239,10 @@ mod tests {
         record.write(&built.root).unwrap();
         let starting = built_at(&built, 2);
         let old = built_at(&built, 3).path;
+        // The process ended by itself. Its record alone should not protect the copy.
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        Record { pid: child.id(), exe: old.clone(), ..record.clone() }.write(&built.root).unwrap();
         let bin = built.root.join(".x/bin");
         let other = bin.join("other");
         fs::write(&other, "").unwrap();
@@ -188,5 +256,14 @@ mod tests {
         program(&built).unwrap();
         assert_eq!(bin.read_dir().unwrap().count(), 4);
         assert!(other.is_file() && newest.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_answer_proves_no_process_dead() {
+        let own = std::process::id();
+        assert_eq!(living(""), None);
+        assert_eq!(living(" 0\n"), None);
+        assert_eq!(living(&format!("{own}\n?\n")), None);
+        assert_eq!(living(&format!("  {own}\n 123\n")), Some(vec![own, 123]));
     }
 }
