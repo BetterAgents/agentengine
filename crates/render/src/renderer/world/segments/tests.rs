@@ -85,6 +85,14 @@ fn four_lists_keep_page_order_and_draw_rows() -> Result<()> {
     assert_eq!(&all[6..9], &[[48, 0, 200, 37, 42], [3, 1, 383, 37, 42], [48, 0, 500, base, 17]]);
     assert_eq!(&all[9..], &[[48, 1, 200, 37, 42], [48, 0, 293, 37, 42], [12, 1, 572, base, 17]]);
 
+    // A caster just beyond the receiver planes can still affect the edge
+    // through the sun filter. At 64 texels/metre, keep 16 texels but not 48.
+    let edge = |d| [vec![Plane { d, ..front }], vec![], vec![Plane { d, ..front }]];
+    let near = commands(&gpu, &selection, &camera(), &edge(8.75), &frames, &Lamps::default())?;
+    let far = commands(&gpu, &selection, &camera(), &edge(8.25), &frames, &Lamps::default())?;
+    assert_eq!((near[4][1], far[4][1]), (1, 0));
+    assert_eq!(near[10][1], 0);
+    assert_eq!(&near[..3], &all[..3]);
     // A new draw row and an empty shadow set must both take effect without rebuilding the lists.
     let pose = Pose { origin: [0., 0., 20.], ..Pose::default() };
     let moved = Draw { model: pose.rows(), first_instance: 75, ..Default::default() };

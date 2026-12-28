@@ -267,9 +267,20 @@ impl Selection {
             camera.commands = self.commands;
             camera.stride = self.groups[0] * LANES;
             camera.count = planes.len().min(camera.planes.len()) as u32;
+            // The receiver frustum ends at the last visible point. A tap in
+            // soft.wgsl reaches 24 texels farther, plus the normal offset,
+            // comparison filter and rounding. Hard shadows can have a larger
+            // authored offset. Widen only rejection, never the detail error.
+            let margin = if matches!(i, 1 | 2) && camera.focal > 0. {
+                let texel = camera.focal.recip();
+                (28. * texel).max(frames[0].shadow_normal_bias[i - 1].abs() + 2. * texel)
+            } else {
+                0.
+            };
             for (out, plane) in camera.planes.iter_mut().zip(planes) {
                 let [x, y, z] = plane.normal;
                 *out = [x, y, z, plane.d].map(|v| v as f32);
+                out[3] += margin;
             }
         }
         if lamps.focal > 0. {
