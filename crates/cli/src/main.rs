@@ -14,6 +14,7 @@ mod compile;
 mod critic;
 mod digest;
 mod doctor;
+mod eager;
 mod effect;
 mod engine;
 mod film;
@@ -74,6 +75,10 @@ fn main() -> ExitCode {
     let mut own = std::env::args_os().skip(1);
     match own.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some(calls::WORK) => return calls::work(own.next().unwrap_or_default().into()),
+        Some(eager::WORK) => {
+            eager::work(own.next().and_then(|word| word.into_string().ok()));
+            return ExitCode::SUCCESS;
+        }
         Some(effect::WORK) => return effect::work(),
         _ => {}
     }

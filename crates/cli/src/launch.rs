@@ -126,6 +126,9 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     if !script.is_empty() {
         crate::play::run(&mut game, context, script)?;
     }
+    if !script.last().is_some_and(Step::quits) {
+        crate::eager::begin(&game);
+    }
     Ok(game)
 }
 
@@ -457,6 +460,9 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
     greet(context, &mut game, &start, &built, "goes on", &time, &note)?;
     if !script.is_empty() {
         crate::play::run(&mut game, context, script)?;
+    }
+    if !script.last().is_some_and(Step::quits) {
+        crate::eager::begin(&game);
     }
     Ok(game)
 }

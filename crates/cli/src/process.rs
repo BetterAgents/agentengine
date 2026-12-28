@@ -74,14 +74,19 @@ pub fn end_behind(pid: u32, words: &[&str]) {
     if !runs() {
         return;
     }
+    end_group(pid);
+    let began = Instant::now();
+    while runs() && began.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// For a verified process group, or our own detached child whose number is still ours until we wait for it.
+pub fn end_group(pid: u32) {
     if cfg!(windows) {
         ask("taskkill", &["/F", "/T", "/PID", &pid.to_string()]);
     } else {
         ask("kill", &["-9", "--", &format!("-{pid}")]);
-    }
-    let began = Instant::now();
-    while runs() && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
