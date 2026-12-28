@@ -15,7 +15,8 @@ turn --long -- target/debug/agentengine-gate --list
   argument still runs. The list includes ignored tests and doc tests.
 - The times on stderr are in order of completion. The programs' full output follows in Cargo's order.
   All programs run even after a failure. The first failure in Cargo's order sets the exit code.
-- The ordinary full check in [AGENTS.md](../../AGENTS.md) still applies before merging.
+- Before merging, the full run without options can replace the workspace test in [AGENTS.md](../../AGENTS.md).
+  Keep all the other checks, including the separate run of a game from every start.
 
 ## How it works
 

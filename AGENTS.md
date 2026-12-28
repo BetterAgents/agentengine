@@ -60,6 +60,16 @@ turn -- cargo test -p agentengine-physics --features threads
 turn --long -- cargo test -p agentengine-cli --test all -- --ignored   # a game from every start
 ```
 
+The [gate](crates/gate) runs the full workspace test in parallel, including doc tests. From the
+workspace root, these two commands together can replace `turn --long -- cargo test --workspace` above.
+
+```sh
+turn -- cargo build -p agentengine-gate
+turn --long -- target/debug/agentengine-gate
+```
+
+Use the full run without `-p` or `--list`. The other checks still apply.
+
 When you touch `gpu`, `platform`, `audio` or `cli`, type check both targets on a Mac with
 `turn --long -- sh tools/check-windows.sh` and `turn --long -- sh tools/check-linux.sh`.
 [docs/Windows.md](docs/Windows.md) proves the rest on a PC. The tests need a graphics card with Metal or Direct3D 12.

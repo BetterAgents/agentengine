@@ -11,6 +11,17 @@ fn project() -> Project {
 }
 
 #[test]
+fn timing_a_test_keeps_its_output_arguments_and_exit_code() {
+    let project = project();
+    let run = ["sh", "-c", "echo \"$1\"; exit 7", "test", "two words"];
+    let plain = project.bad(7, &[&["turn", "--tests"][..], &run].concat());
+    assert_eq!(plain, "two words\n");
+    let timed = project.bad(7, &[&["turn", "--tests", "--time"][..], &run].concat());
+    says(&timed, &["two words\n", "program ", " s  sh\n"]);
+    says(&project.bad(2, &["turn", "--tests", "--time"]), &["missing test program"]);
+}
+
+#[test]
 fn a_command_has_its_own_answer() {
     let project = project();
     let mut turn = project.command(&["turn", "--", "sh", "-c", "echo $RUST_TEST_THREADS $CARGO_MAKEFLAGS; exit 7"]);

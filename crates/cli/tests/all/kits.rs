@@ -347,6 +347,24 @@ fn address(folder: &Path) -> String {
     format!("file:///{}", path.trim_start_matches('/'))
 }
 
+/// The engine's lock names local packages without a source. Here all of them, including the
+/// patch for FreeType, come from the same Git commit. Otherwise Cargo can ask the registry
+/// for a crate the workspace only ever builds from its own copy.
+fn git_sources(game: &Project, address: &str, rev: &str) {
+    let source = format!("git+{address}?rev={rev}#{rev}");
+    let copied = read(game, "Cargo.lock");
+    let mut packages = copied.split("[[package]]");
+    let mut lock = packages.next().unwrap().to_owned();
+    for package in packages {
+        lock.push_str("[[package]]");
+        if !package.lines().any(|line| line.starts_with("source = ")) {
+            lock.push_str(&format!("\nsource = {source:?}"));
+        }
+        lock.push_str(package);
+    }
+    game.write("Cargo.lock", &lock);
+}
+
 /// Everything in this folder as a commit. The same files give the same one.
 fn commit(folder: &Path) -> String {
     let git = |words: &[&str]| {
@@ -438,6 +456,7 @@ fn a_piece_compiles_however_a_game_has_the_engine() {
             let copied = fs::read(game.root.join("Cargo.lock")).unwrap();
             says(&game.bad(5, &["add", "transition", "--preview"]), &["agentengine check"]);
             assert_eq!(fs::read(game.root.join("Cargo.lock")).unwrap(), copied);
+            git_sources(&game, &address, &rev);
             game.good(&["check", "--timeout", "600"]);
         }
         let lock = fs::read(game.root.join("Cargo.lock")).unwrap();

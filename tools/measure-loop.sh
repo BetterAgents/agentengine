@@ -3,18 +3,8 @@
 #   sh tools/measure-loop.sh [seconds between edit and restart]   # also with AGENTENGINE_EAGER=off
 #   sh tools/measure-loop.sh --tests [cargo test options]         # default: --workspace
 set -eu
-now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
 
 case ${1-} in
---program)
-	# Only the outer cargo gets this runner. Games built by the tests see the usual one.
-	cli=$2
-	shift 2
-	began=$(now)
-	code=0
-	"$cli" turn --tests "$@" || code=$?
-	awk -v name="${1##*/}" -v t="$began" -v end="$(now)" 'BEGIN {printf "program %8.3f s  %s\n", end-t, name}' >&2
-	exit "$code" ;;
 --inside) shift ;;
 *) unset CARGO_TARGET_DIR
 	exec cargo run -q -p agentengine-cli -- turn --long -- sh "$0" --inside "$@" ;;
@@ -27,8 +17,10 @@ if [ "${1-}" = --tests ]; then
 	shift
 	[ "$#" -gt 0 ] || set -- --workspace
 	host=$(rustc -vV | awk '/^host:/ {print $2}')
-	script=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-	exec /usr/bin/time -p cargo test --config "target.$host.runner=['sh','$script','--program','$cli']" "$@"
+	# Start the runner directly. On macOS, sh loses the library paths Cargo sets for the test.
+	# Only this Cargo gets the timing option. Games built by the tests see the usual runner.
+	runner=$(perl -MJSON::PP -e 'print encode_json(\@ARGV)' "$cli" turn --tests --time)
+	exec /usr/bin/time -p cargo test --config "target.$host.runner=$runner" "$@"
 fi
 
 delay=${1-0}

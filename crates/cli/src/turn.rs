@@ -133,6 +133,12 @@ pub fn equip(turn: &Turn, command: &mut Command) {
 }
 
 fn tests(words: &[Word]) -> Result<i32> {
+    let timed = words.first().is_some_and(|word| word.text == "--time");
+    let words = &words[usize::from(timed)..];
+    let Some(program) = words.first() else {
+        return Err(Problem::usage("missing test program").fix("use `agentengine turn -- cargo test`"));
+    };
+    let name = &program.text;
     let set = std::env::var("RUST_TEST_THREADS").ok().and_then(|text| text.parse::<usize>().ok());
     let mut command = command(words);
     let line = Line::here();
@@ -144,13 +150,17 @@ fn tests(words: &[Word]) -> Result<i32> {
         let threads = 1 + places.take(most.saturating_sub(1), !long, 0);
         command.env("RUST_TEST_THREADS", threads.max(least.min(most)).max(1).to_string());
     }
-    let name = words.first().map(|word| word.text.clone()).unwrap_or_default();
-    let child = started(&mut command, &name)?;
+    let began = std::time::Instant::now();
+    let child = started(&mut command, name)?;
     let ((end, ends), process) = (channel(), child.id());
     let follower = places.map(|places| std::thread::spawn(move || places.follow(process, &ends)));
-    let code = ended(child, &name);
+    let code = ended(child, name);
     drop(end);
     follower.map(JoinHandle::join);
+    if timed {
+        let file = Path::new(name).file_name().unwrap_or_default().to_string_lossy();
+        eprintln!("program {:8.3} s  {file}", began.elapsed().as_secs_f64());
+    }
     code
 }
 
