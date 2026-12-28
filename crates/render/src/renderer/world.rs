@@ -4,10 +4,12 @@ pub(super) mod cells;
 #[cfg(feature = "models")]
 pub(super) mod coalesce;
 pub mod compact;
+pub(super) mod covers;
 mod lamps;
 #[cfg(feature = "models")]
 mod pages;
 pub(super) mod residency;
+pub(super) mod rooms;
 #[cfg(feature = "models")]
 pub(super) mod segments;
 mod stream;
