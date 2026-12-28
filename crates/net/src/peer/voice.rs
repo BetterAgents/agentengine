@@ -1,34 +1,918 @@
-//! The host's listeners and the voice end of one connection. No traffic in this build.
-use super::Pipe;
+//! A host rewrites the sender on ingress. A roster, a listener's acknowledgement and
+//! the game's permission are all required before a packet goes to that listener.
+use super::{Chat, Identity, Invitation, Node, Pipe, Route, RouteStats};
+use crate::{DATAGRAM, HOST, PLAYERS, PeerId, VOICE};
+use agentengine_core::{Fault, Result};
+use iroh::{SecretKey, endpoint::Connection};
+use std::collections::VecDeque;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU8, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
 
-/// Shared by the host's connections.
+const HEADER: usize = 6;
+const EXTENDED: u8 = 0x80;
+const QUEUE: usize = 32;
+const SECOND: Duration = Duration::from_secs(1);
+
+type Key = [u8; 32];
+
+fn key(game: &Key, seed: Option<Key>) -> Result<SecretKey> {
+    // Never advertise the same profile identifier across games.
+    let bytes = match seed {
+        Some(seed) => *blake3::keyed_hash(&seed, game).as_bytes(),
+        None => {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).map_err(|_| super::problem("cannot create a temporary voice identity"))?;
+            bytes
+        }
+    };
+    Ok(SecretKey::from_bytes(&bytes))
+}
+
+impl Node {
+    /// Host a voice room. Supply a private, random seed for one game profile to keep
+    /// blocks across sessions, or None for a temporary key. A dedicated host passes false.
+    pub fn listen_voice(route: Route, identity: Identity, seed: Option<Key>, playing: bool) -> Result<Self> {
+        let secret = key(&identity.game, seed)?;
+        let switch = Switch::default();
+        if playing {
+            let mut state = switch.state();
+            state.roster.peers[0] = HOST;
+            state.roster.keys[0] = *secret.public().as_bytes();
+            state.changed();
+        }
+        Self::open(route, identity, None, Chat::Host(switch), |b| b.secret_key(secret))
+    }
+
+    /// Join a voice room, even if only listening. See [Node::listen_voice] for the profile seed.
+    pub fn join_voice(route: Route, identity: Identity, invite: &Invitation, seed: Option<Key>) -> Result<Self> {
+        let secret = key(&identity.game, seed)?;
+        let chat = Chat::Guest(*secret.public().as_bytes());
+        Self::open(route, identity, Some(invite), chat, |b| b.secret_key(secret))
+    }
+
+    /// The switch shared by the authenticated pipes of a voice host.
+    pub fn switch(&self) -> Option<Switch> {
+        self.switch.clone()
+    }
+}
+
+crate::message! {
+    /// Append to the reliable roster of a voice room. Each occupied slot names one live
+    /// membership. Guests learn other guests' public keys through the host.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub struct VoiceRoster {
+        /// Acknowledge this revision before relaying. It changes on each join and leave.
+        revision: u64,
+        /// Stable slots for the active players. Zero means vacant. Only the host can take slot 0.
+        peers: [PeerId; PLAYERS],
+        /// A bit stays set once a slot has lost its first occupant.
+        reused: u8,
+        /// Authenticated public endpoint keys in slot order. Vacant entries are zero.
+        keys: [[u8; 32]; PLAYERS],
+    }
+}
+
+impl VoiceRoster {
+    /// Find a player's slot without narrowing its membership number.
+    pub fn slot(&self, id: PeerId) -> Option<u8> {
+        self.peers.iter().position(|&peer| peer != 0 && peer == id).map(|i| i as u8)
+    }
+
+    /// Check that the slots name exactly the players in the game's active roster.
+    pub fn matches(&self, players: &[PeerId]) -> bool {
+        players.len() == self.peers.iter().filter(|&&id| id != 0).count()
+            && players.iter().enumerate().all(|(i, id)| !players[..i].contains(id) && self.slot(*id).is_some())
+    }
+
+    fn accepts(&self, next: &Self) -> bool {
+        if next.revision == 0
+            || next.revision < self.revision
+            || next.reused & 1 != 0
+            || self.reused & !next.reused != 0
+        {
+            return false;
+        }
+        if next.revision == self.revision {
+            return self == next;
+        }
+        for (i, &id) in next.peers.iter().enumerate() {
+            let previous = self.peers[i];
+            if previous != 0 && previous != id && next.reused & (1 << i) == 0 {
+                return false;
+            }
+            if id == 0 {
+                if next.keys[i] != [0; 32] {
+                    return false;
+                }
+            } else if (i == 0) != (id == HOST)
+                || next.peers[..i].contains(&id)
+                || next.keys[i] == [0; 32]
+                || next.keys[..i].contains(&next.keys[i])
+                || self.slot(id).is_some_and(|old| usize::from(old) != i || self.keys[i] != next.keys[i])
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Only host-to-guest packets from a reused slot carry the occupant, after the header.
+    fn relay(&self, slot: usize, packet: &[u8]) -> Vec<u8> {
+        let extended = self.reused & (1 << slot) != 0;
+        let mut bytes = Vec::with_capacity(packet.len() + 4 * usize::from(extended));
+        bytes.extend(&packet[..HEADER]);
+        bytes[2] = slot as u8;
+        if extended {
+            bytes[2] |= EXTENDED;
+            bytes.extend(self.peers[slot].to_le_bytes());
+        }
+        bytes.extend(&packet[HEADER..]);
+        bytes
+    }
+}
+
+fn valid(packet: &[u8], header: usize) -> bool {
+    packet.len() > header && packet.len() <= header + 250 && packet.starts_with(&[1, VOICE]) && packet[3] & 0x70 == 0
+}
+
 #[derive(Default)]
-pub struct Switch;
-
-impl Switch {
-    /// Speakers that this listener may hear, one bit per speaker.
-    pub fn allow(&self, _listener: u8, _speakers: u8) {}
+struct Inbox {
+    speakers: [VecDeque<Vec<u8>>; PLAYERS],
+    cursor: usize,
 }
-
-/// Nonblocking datagrams for a voice worker.
-pub struct VoiceEnd;
-
-impl Pipe {
-    pub fn voice(&self) -> VoiceEnd {
-        VoiceEnd
+impl Inbox {
+    fn push(&mut self, packet: Vec<u8>) -> bool {
+        let queue = &mut self.speakers[usize::from(packet[2])];
+        let full = queue.len() == QUEUE;
+        if full {
+            queue.pop_front();
+        }
+        queue.push_back(packet);
+        full
     }
-}
-
-impl VoiceEnd {
-    /// False when the datagram was dropped.
-    pub fn send(&self, _packet: &[u8]) -> bool {
-        false
-    }
-    pub fn next(&self) -> Option<Vec<u8>> {
+    fn next(&mut self) -> Option<Vec<u8>> {
+        for _ in 0..PLAYERS {
+            let slot = self.cursor;
+            self.cursor = (slot + 1) % PLAYERS;
+            if let Some(packet) = self.speakers[slot].pop_front() {
+                return Some(packet);
+            }
+        }
         None
     }
-    /// Fraction of datagrams lost.
+    fn clear(&mut self, slot: u8) {
+        if let Some(queue) = self.speakers.get_mut(usize::from(slot)) {
+            queue.clear();
+        }
+    }
+}
+
+// One rolling second per authenticated guest. Keep time injectable for burst and mute tests.
+#[derive(Default)]
+pub(super) struct Rate {
+    sent: VecDeque<Instant>,
+    excess: Option<(Instant, Instant)>,
+    muted: Option<Instant>,
+}
+impl Rate {
+    fn admit(&mut self, now: Instant) -> bool {
+        if self.muted.is_some_and(|end| now < end) {
+            return false;
+        }
+        if let Some((start, last)) = self.excess {
+            if now.duration_since(last) > SECOND {
+                self.excess = None;
+            } else if now.duration_since(start) >= 10 * SECOND {
+                self.muted = Some(now + 60 * SECOND);
+                self.excess = None;
+                return false;
+            }
+        }
+        while self.sent.front().is_some_and(|&then| now.duration_since(then) >= SECOND) {
+            self.sent.pop_front();
+        }
+        if self.sent.len() < 60 {
+            self.sent.push_back(now);
+            return true;
+        }
+        self.excess.get_or_insert((now, now)).1 = now;
+        false
+    }
+}
+
+fn space_for_voice(limit: Option<usize>, free: usize, size: usize) -> bool {
+    let max = limit.unwrap_or(0).min(DATAGRAM);
+    size <= max && free >= size + 4 * max
+}
+
+// No background queue in front of QUIC. Serialize its space check with *all* writers
+// on the same connection. A voice writer always drops on contention.
+struct Port {
+    conn: Connection,
+    sending: Mutex<()>,
+    sent: AtomicU64,
+    received: AtomicU64,
+    dropped: AtomicU64,
+    evicted: AtomicU64,
+    filtered: AtomicU64,
+}
+impl Port {
+    fn queue(&self, inbox: &mut Inbox, packet: Vec<u8>) {
+        if inbox.push(packet) {
+            self.evicted.fetch_add(1, Ordering::Relaxed);
+            self.drop_one();
+        }
+    }
+    fn drop_one(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+    fn send(&self, bytes: &[u8]) -> bool {
+        let accepted = self.sending.try_lock().is_ok_and(|_guard| {
+            space_for_voice(self.conn.max_datagram_size(), self.conn.datagram_send_buffer_space(), bytes.len())
+                && self.conn.send_datagram(bytes.to_vec().into()).is_ok()
+        });
+        if accepted {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.drop_one();
+        }
+        accepted
+    }
+    fn loss(&self) -> f32 {
+        let stats = self.conn.stats();
+        (stats.lost_packets as f32 / stats.sent_packets.max(1) as f32).min(1.)
+    }
+}
+
+// The game writes eight masks. Membership, acknowledgement and playout must change
+// together, so these share one short critical section with routing. No stream I/O here.
+#[derive(Default)]
+struct Board {
+    game: [AtomicU8; PLAYERS],
+    table: Mutex<Table>,
+}
+
+#[derive(Default)]
+struct Table {
+    roster: VoiceRoster,
+    ports: [Option<Arc<Port>>; PLAYERS],
+    ready: u8,
+    listen: [u8; PLAYERS],
+    block: [u8; PLAYERS],
+    levels: [[Option<Instant>; 16]; PLAYERS],
+    inbox: Inbox,
+}
+
+fn membership() -> Fault {
+    Fault::new("voice membership does not match the authenticated room")
+        .fix("bind each admitted player once and acknowledge the current roster before speaking")
+}
+
+impl Table {
+    fn changed(&mut self) {
+        self.roster.revision += 1;
+        self.ready = u8::from(self.roster.peers[0] == HOST);
+        self.listen = [0; PLAYERS];
+        self.listen[0] = u8::MAX;
+        self.block = [0; PLAYERS];
+        self.levels.fill([None; 16]);
+        self.inbox = Inbox::default();
+    }
+
+    fn join(&mut self, id: PeerId, key: Key) -> Result<usize> {
+        if id <= HOST || self.roster.peers.contains(&id) || self.roster.keys.contains(&key) {
+            return Err(membership());
+        }
+        let slot = (1..PLAYERS).find(|&i| self.roster.peers[i] == 0).ok_or_else(membership)?;
+        self.roster.peers[slot] = id;
+        self.roster.keys[slot] = key;
+        self.changed();
+        Ok(slot)
+    }
+
+    fn leave(&mut self, slot: usize) {
+        self.ports[slot] = None;
+        self.roster.peers[slot] = 0;
+        self.roster.keys[slot] = [0; 32];
+        self.roster.reused |= 1 << slot;
+        self.changed();
+    }
+
+    fn slot(&self, port: &Arc<Port>) -> Option<usize> {
+        self.ports.iter().position(|entry| entry.as_ref().is_some_and(|p| Arc::ptr_eq(p, port)))
+    }
+
+    fn confirm(&mut self, slot: usize, revision: u64, listen: u8, block: u8) -> Result<bool> {
+        if revision < self.roster.revision {
+            return Ok(false);
+        }
+        if revision != self.roster.revision {
+            return Err(membership());
+        }
+        self.ready |= 1 << slot;
+        self.listen[slot] = listen;
+        self.block[slot] = block;
+        if block & 1 != 0 {
+            self.inbox.clear(slot as u8);
+        }
+        Ok(true)
+    }
+
+    // Remember the last arrival at each of the 16 levels. This gives the exact
+    // maximum in the trailing 200 ms even if a quieter packet came afterwards.
+    fn louder(&mut self, speaker: usize, level: u8, now: Instant) -> u8 {
+        self.levels[speaker][usize::from(level)] = Some(now);
+        let recent = |i: usize| {
+            self.levels[i].iter().rposition(|at| at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(200)))
+        };
+        let current = recent(speaker);
+        let mut mask = 0;
+        for i in 0..PLAYERS {
+            let other = recent(i);
+            if other > current || (other == current && i < speaker) {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+
+    fn hears(&self, listener: usize, game: u8, speaker: usize, louder: u8) -> bool {
+        let bit = 1 << listener;
+        if self.ready & bit == 0 {
+            return false;
+        }
+        let mut allowed = self.ready & game & self.listen[listener] & !self.block[listener] & !bit;
+        for (i, block) in self.block.iter().enumerate() {
+            if block & bit != 0 {
+                allowed &= !(1 << i);
+            }
+        }
+        allowed & (1 << speaker) != 0 && (allowed & louder).count_ones() < 4
+    }
+}
+
+/// The host's shared routing policy. Get the room's handle from [Node::switch].
+#[derive(Clone, Default)]
+pub struct Switch(Arc<Board>);
+
+impl Switch {
+    fn state(&self) -> MutexGuard<'_, Table> {
+        self.0.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Bind after READY, using the full membership number assigned by the game.
+    /// Dropping the pipe releases the slot and both directions of its permissions.
+    pub fn bind(&self, pipe: &Pipe, id: PeerId) -> Result<u8> {
+        let channel = pipe.voice.as_ref().ok_or_else(membership)?;
+        let Side::Host(other) = &channel.side else { return Err(membership()) };
+        let mut table = self.state();
+        if !Arc::ptr_eq(&self.0, &other.0)
+            || table.slot(&channel.port).is_some()
+            || channel.port.conn.close_reason().is_some()
+        {
+            return Err(membership());
+        }
+        let slot = table.join(id, pipe.remote_key())?;
+        self.forget(slot);
+        table.ports[slot] = Some(channel.port.clone());
+        Ok(slot as u8)
+    }
+
+    fn forget(&self, slot: usize) {
+        self.0.game[slot].store(0, Ordering::Release);
+        for mask in &self.0.game {
+            mask.fetch_and(!(1 << slot), Ordering::AcqRel);
+        }
+    }
+
+    /// Snapshot to send over ordered control after a membership change.
+    pub fn roster(&self) -> VoiceRoster {
+        self.state().roster
+    }
+
+    /// Set the game's ceiling for one listener, one bit per speaker. A listener
+    /// can narrow it with a mute or a reciprocal block. Slot zero is the host.
+    pub fn allow(&self, listener: u8, speakers: u8) {
+        let Some(row) = self.0.game.get(usize::from(listener)) else { return };
+        let revoked = row.swap(speakers, Ordering::AcqRel) & !speakers;
+        if revoked != 0 {
+            // Finish any in-progress route before returning from a revocation.
+            let mut table = self.state();
+            if listener == 0 {
+                for i in 0..PLAYERS {
+                    if revoked & (1 << i) != 0 {
+                        table.inbox.clear(i as u8);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The playing host's own endpoint. A dedicated host never speaks or receives.
+    pub fn voice(&self) -> VoiceEnd {
+        VoiceEnd(Some(Side::Host(self.clone())))
+    }
+
+    // A guest arrives here directly on the receiving network task. None as a
+    // source is reserved for the local host. No voice passes through a game tick.
+    fn forward(&self, source: Option<&Arc<Port>>, packet: &[u8], now: Instant) -> Option<bool> {
+        let mut table = self.0.table.try_lock().ok()?;
+        let speaker = match source {
+            Some(port) => table.slot(port)?,
+            None => 0,
+        };
+        if table.ready & (1 << speaker) == 0 {
+            return None;
+        }
+        let louder = table.louder(speaker, packet[3] & 15, now);
+        let policy = |i: usize| self.0.game[i].load(Ordering::Acquire);
+        let mut sent = false;
+        if let Some(port) = source
+            && table.hears(0, policy(0), speaker, louder)
+        {
+            let mut local = packet.to_vec();
+            local[2] = speaker as u8;
+            port.queue(&mut table.inbox, local);
+            sent = true;
+        }
+        let mut relay = None;
+        for (i, listener) in table.ports.iter().enumerate() {
+            let Some(listener) = listener else { continue };
+            if i == speaker {
+                continue;
+            }
+            if table.hears(i, policy(i), speaker, louder) {
+                let bytes = relay.get_or_insert_with(|| table.roster.relay(speaker, packet));
+                sent |= listener.send(bytes);
+            } else {
+                listener.filtered.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Some(sent)
+    }
+}
+
+struct Client {
+    key: Key,
+    port: Arc<Port>,
+    state: Mutex<Listening>,
+}
+
+#[derive(Default)]
+struct Listening {
+    roster: VoiceRoster,
+    local: u8,
+    listen: u8,
+    inbox: Inbox,
+}
+impl Listening {
+    fn install(&mut self, next: &VoiceRoster, id: PeerId, key: Key, host: Key, listen: u8) -> Result<u8> {
+        let slot = next.slot(id).ok_or_else(membership)?;
+        if slot == 0
+            || next.keys[usize::from(slot)] != key
+            || (next.peers[0] != 0 && next.keys[0] != host)
+            || next.keys[1..].contains(&host)
+            || (self.local != 0 && (self.local != slot || self.roster.peers[usize::from(slot)] != id))
+            || !self.roster.accepts(next)
+        {
+            return Err(membership());
+        }
+        for i in 0..PLAYERS {
+            if self.roster.peers[i] != next.peers[i] || listen & (1 << i) == 0 {
+                self.inbox.clear(i as u8);
+            }
+        }
+        self.local = slot;
+        self.roster = *next;
+        self.listen = listen;
+        Ok(slot)
+    }
+
+    fn unpack(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let speaker = *bytes.get(2)? & !EXTENDED;
+        let peer = *self.roster.peers.get(usize::from(speaker))?;
+        if peer == 0 || speaker == self.local || self.listen & (1 << speaker) == 0 {
+            return None;
+        }
+        let extended = self.roster.reused & (1 << speaker) != 0;
+        let header = HEADER + 4 * usize::from(extended);
+        if !valid(bytes, header) || (bytes[2] & EXTENDED != 0) != extended {
+            return None;
+        }
+        if extended && bytes[HEADER..header] != peer.to_le_bytes() {
+            return None;
+        }
+        let mut packet = Vec::with_capacity(bytes.len() - header + HEADER);
+        packet.extend(&bytes[..HEADER]);
+        packet[2] = speaker;
+        packet.extend(&bytes[header..]);
+        Some(packet)
+    }
+}
+
+#[derive(Clone)]
+enum Side {
+    Host(Switch),
+    Guest(Arc<Client>),
+}
+
+pub(super) struct Channel {
+    side: Side,
+    port: Arc<Port>,
+}
+
+impl Channel {
+    pub(super) fn open(chat: Chat, conn: &Connection) -> Option<Arc<Self>> {
+        if matches!(chat, Chat::Off) {
+            return None;
+        }
+        let port = Arc::new(Port {
+            conn: conn.clone(),
+            sending: Mutex::default(),
+            sent: AtomicU64::default(),
+            received: AtomicU64::default(),
+            dropped: AtomicU64::default(),
+            evicted: AtomicU64::default(),
+            filtered: AtomicU64::default(),
+        });
+        let side = match chat {
+            Chat::Off => return None,
+            Chat::Host(switch) => Side::Host(switch),
+            Chat::Guest(key) => Side::Guest(Arc::new(Client { key, port: port.clone(), state: Mutex::default() })),
+        };
+        Some(Arc::new(Self { side, port }))
+    }
+
+    pub(super) fn leave(&self) {
+        match &self.side {
+            Side::Host(switch) => {
+                let mut table = switch.state();
+                if let Some(slot) = table.slot(&self.port) {
+                    switch.forget(slot);
+                    table.leave(slot);
+                }
+            }
+            Side::Guest(client) => {
+                *client.state.lock().unwrap_or_else(|e| e.into_inner()) = Listening::default();
+            }
+        }
+    }
+
+    pub(super) fn game_send(&self) -> MutexGuard<'_, ()> {
+        self.port.sending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn receive(&self, bytes: &[u8], rate: &mut Rate) {
+        self.port.received.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let accepted = match &self.side {
+            Side::Host(switch) => {
+                // The speaker byte is untrusted. Only this pipe's live binding identifies the sender.
+                rate.admit(now) && valid(bytes, HEADER) && switch.forward(Some(&self.port), bytes, now).is_some()
+            }
+            Side::Guest(client) => client.state.try_lock().is_ok_and(|mut state| {
+                let Some(packet) = state.unpack(bytes) else { return false };
+                self.port.queue(&mut state.inbox, packet);
+                true
+            }),
+        };
+        if !accepted {
+            self.port.drop_one();
+        }
+    }
+
+    pub(super) fn stats(&self, stats: &mut RouteStats) {
+        stats.voice_sent = self.port.sent.load(Ordering::Relaxed);
+        stats.voice_received = self.port.received.load(Ordering::Relaxed);
+        stats.voice_dropped = self.port.dropped.load(Ordering::Relaxed);
+        stats.voice_evicted = self.port.evicted.load(Ordering::Relaxed);
+        stats.voice_filtered = self.port.filtered.load(Ordering::Relaxed);
+    }
+}
+
+impl Pipe {
+    /// Install a validated roster on a guest and return its slot. Repeat at the same
+    /// revision for mute changes. Then send the revision, listen and block masks to
+    /// the host over reliable control. Exclude blocked speakers from `listen` locally.
+    pub fn set_voice(&self, roster: &VoiceRoster, local: PeerId, listen: u8) -> Result<u8> {
+        let channel = self.voice.as_ref().ok_or_else(membership)?;
+        let Side::Guest(client) = &channel.side else { return Err(membership()) };
+        let mut state = client.state.lock().map_err(|_| membership())?;
+        state.install(roster, local, client.key, self.remote_key(), listen)
+    }
+
+    /// On the host, confirm the roster for this pipe's listener. Old acknowledgements
+    /// return false. Mute excludes incoming speech, a block closes both directions.
+    pub fn confirm_voice(&self, revision: u64, listen: u8, block: u8) -> Result<bool> {
+        let channel = self.voice.as_ref().ok_or_else(membership)?;
+        let Side::Host(switch) = &channel.side else { return Err(membership()) };
+        let mut table = switch.state();
+        let slot = table.slot(&channel.port).ok_or_else(membership)?;
+        table.confirm(slot, revision, listen, block)
+    }
+
+    /// The guest's voice endpoint. Inactive for a plain pipe or the host side.
+    /// A playing host uses [Switch::voice] once for the whole room.
+    pub fn voice(&self) -> VoiceEnd {
+        let side = self.voice.as_ref().map(|channel| &channel.side);
+        VoiceEnd(side.filter(|s| matches!(s, Side::Guest(_))).cloned())
+    }
+}
+
+/// Nonblocking speech datagrams. Each speaker has a separate queue of 32 frames.
+#[derive(Clone)]
+pub struct VoiceEnd(Option<Side>);
+
+impl VoiceEnd {
+    /// Send one six-byte header and 1 to 250 bytes of speech. False on refusal or pressure.
+    pub fn send(&self, packet: &[u8]) -> bool {
+        let valid = valid(packet, HEADER) && usize::from(packet[2]) < PLAYERS;
+        match &self.0 {
+            Some(Side::Host(switch)) => valid && switch.forward(None, packet, Instant::now()).unwrap_or(false),
+            Some(Side::Guest(client)) => {
+                if valid
+                    && let Ok(state) = client.state.try_lock()
+                    && state.local != 0
+                {
+                    return client.port.send(packet);
+                }
+                client.port.drop_one();
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Take the next packet in round-robin order. Only the six-byte header reaches the codec.
+    pub fn next(&self) -> Option<Vec<u8>> {
+        match self.0.as_ref()? {
+            Side::Host(switch) => {
+                let mut table = switch.0.table.try_lock().ok()?;
+                let packet = table.inbox.next()?;
+                let port = table.ports[usize::from(packet[2])].as_ref()?;
+                port.conn.close_reason().is_none().then_some(packet)
+            }
+            Side::Guest(client) => {
+                if client.port.conn.close_reason().is_some() {
+                    return None;
+                }
+                client.state.try_lock().ok()?.inbox.next()
+            }
+        }
+    }
+
+    /// Discard buffered speech when muting or resetting a slot.
+    pub fn clear(&self, slot: u8) {
+        match &self.0 {
+            Some(Side::Host(switch)) => switch.state().inbox.clear(slot),
+            Some(Side::Guest(client)) => client.state.lock().unwrap_or_else(|e| e.into_inner()).inbox.clear(slot),
+            None => {}
+        }
+    }
+
+    /// Estimated fraction of outgoing QUIC packets lost. The host uses the worst
+    /// eligible listener's path. Local queue drops are reported separately in [RouteStats].
     pub fn loss(&self) -> f32 {
-        0.
+        match &self.0 {
+            Some(Side::Guest(client)) => client.port.loss(),
+            Some(Side::Host(switch)) => {
+                let Ok(table) = switch.0.table.try_lock() else { return 0. };
+                table
+                    .ports
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, port)| {
+                        let port = port.as_ref()?;
+                        table.hears(i, switch.0.game[i].load(Ordering::Acquire), 0, 0).then(|| port.loss())
+                    })
+                    .fold(0., f32::max)
+            }
+            None => 0.,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room() -> Table {
+        let mut table = Table::default();
+        table.roster.peers[0] = HOST;
+        table.roster.keys[0] = [1; 32];
+        table.changed();
+        table
+    }
+
+    #[test]
+    fn a_profile_is_stable_only_in_its_game() -> Result {
+        let seed = super::super::invite::random()?;
+        let public = |game, seed| key(&[game; 32], seed).map(|secret| secret.public());
+        let first = public(1, Some(seed))?;
+        assert!(first == public(1, Some(seed))?);
+        assert!(first != public(2, Some(seed))?);
+        assert!(public(1, None)? != public(1, None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_actual_active_roster_can_open_a_guest_endpoint() -> Result {
+        let mut table = room();
+        let mut guest = Listening::default();
+        assert!(table.join(HOST, [2; 32]).is_err());
+        assert!(table.join(0, [2; 32]).is_err());
+        table.join(257, [2; 32])?;
+        table.join(9, [3; 32])?;
+        assert!(table.join(257, [4; 32]).is_err());
+        assert!(table.join(4, [3; 32]).is_err());
+        let roster = table.roster;
+        assert!(roster.matches(&[HOST, 9, 257]));
+        assert!(!roster.matches(&[HOST, 9]));
+        assert!(!roster.matches(&[HOST, 9, 9]));
+        assert!(!roster.matches(&[HOST, 9, 3]));
+        assert!(guest.install(&roster, 257, [2; 32], [4; 32], 255).is_err());
+        assert!(guest.install(&roster, 9, [2; 32], [1; 32], 255).is_err());
+        assert_eq!(guest.install(&roster, 257, [2; 32], [1; 32], 255)?, 1);
+        let mut bad = roster;
+        bad.peers[2] = 10;
+        assert!(guest.install(&bad, 257, [2; 32], [1; 32], 255).is_err());
+        bad.revision += 1;
+        assert!(!roster.accepts(&bad)); // changing a slot requires the extension
+        bad.reused |= 4;
+        assert!(roster.accepts(&bad));
+        bad.peers[2] = 257;
+        assert!(!roster.accepts(&bad));
+        bad.peers[2] = 9;
+        bad.keys[2] = [4; 32];
+        assert!(!roster.accepts(&bad));
+        assert!(guest.roster == roster);
+        Ok(())
+    }
+
+    #[test]
+    fn old_datagrams_never_become_a_different_players_voice() -> Result {
+        let mut host = room();
+        let mut guest = Listening::default();
+        let packet = [1, VOICE, 2, 0x8f, 255, 255, 42];
+        host.join(2, [2; 32])?;
+        let mut delayed = Vec::<Vec<u8>>::new();
+        for id in 3..=303 {
+            assert_eq!(host.join(id, [3; 32])?, 2);
+            let next = host.roster;
+            let fresh = next.relay(2, &packet);
+            assert_eq!(fresh.len(), if id == 3 { 7 } else { 11 });
+            assert!(guest.unpack(&fresh).is_none());
+            assert_eq!(guest.install(&next, 2, [2; 32], [1; 32], 4)?, 1);
+            assert!(guest.inbox.next().is_none());
+            assert_eq!(guest.unpack(&fresh).as_deref(), Some(packet.as_slice()));
+            for old in delayed.iter().rev() {
+                assert!(guest.unpack(old).is_none());
+            }
+            guest.inbox.push(packet.to_vec());
+            delayed.push(fresh);
+            host.leave(2);
+            assert!(host.roster.reused & 4 != 0);
+            // Some listeners see a leave separately, others see a replacement immediately.
+            if id % 2 == 0 {
+                guest.install(&host.roster, 2, [2; 32], [1; 32], 4)?;
+                assert!(guest.unpack(delayed.last().unwrap()).is_none());
+                assert!(guest.inbox.next().is_none());
+            }
+            assert!(!host.confirm(1, next.revision, 255, 0)?);
+            assert!(!host.hears(1, 255, 0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_header_forms_reject_short_oversize_and_invalid_packets() -> Result {
+        let mut host = room();
+        host.join(2, [2; 32])?;
+        host.join(3, [3; 32])?;
+        let mut guest = Listening::default();
+        let mut packet = vec![1, VOICE, 2, 0x8f, 17, 0];
+        packet.extend([1; 250]);
+        for reused in [false, true] {
+            if reused {
+                host.leave(2);
+                host.join(259, [3; 32])?;
+            }
+            guest.install(&host.roster, 2, [2; 32], [1; 32], 4)?;
+            let wire = host.roster.relay(2, &packet);
+            assert_eq!(guest.unpack(&wire), Some(packet.clone()));
+            for n in 0..=wire.len() - 250 {
+                assert!(guest.unpack(&wire[..n]).is_none());
+            }
+            for (at, value) in [(0, 0), (1, 4), (2, 0), (2, 1), (2, 3), (2, 8), (2, 136), (3, 16), (3, 32), (3, 64)] {
+                let mut bad = wire.clone();
+                bad[at] = value;
+                assert!(guest.unpack(&bad).is_none());
+            }
+            let mut bad = wire.clone();
+            bad[2] ^= EXTENDED;
+            assert!(guest.unpack(&bad).is_none());
+            let mut bad = wire.clone();
+            bad.push(1);
+            assert!(guest.unpack(&bad).is_none());
+            if reused {
+                let mut bad = wire;
+                bad[7] = 0; // same low byte, different occupant
+                assert!(guest.unpack(&bad).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_loudest_four_are_selected_after_each_listeners_blocks_and_permissions() -> Result {
+        let mut table = room();
+        for byte in 2_u8..=8 {
+            table.join(PeerId::from(byte), [byte; 32])?;
+        }
+        assert!(table.join(9, [9; 32]).is_err());
+        let rev = table.roster.revision;
+        for slot in 1..8 {
+            table.confirm(slot, rev, 255, 0)?;
+        }
+        let now = Instant::now();
+        for i in 0..6 {
+            table.louder(i, i as u8 + 1, now);
+        }
+        let heard = |table: &mut Table, listener, game| {
+            (0..6)
+                .filter(|&i| {
+                    let louder = table.louder(i, 0, now + Duration::from_millis(199));
+                    table.hears(listener, game, i, louder)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(heard(&mut table, 0, 255), [2, 3, 4, 5]);
+        assert_eq!(heard(&mut table, 6, 255), [2, 3, 4, 5]);
+        assert_eq!(heard(&mut table, 7, 0b011111), [1, 2, 3, 4]);
+        table.confirm(6, rev, 255, 1 << 5)?;
+        table.confirm(4, rev, 255, 1 << 6)?;
+        assert_eq!(heard(&mut table, 6, 255), [0, 1, 2, 3]);
+        assert_eq!(heard(&mut table, 7, 255), [2, 3, 4, 5]);
+        assert!(heard(&mut table, 7, 0).is_empty());
+        table.confirm(7, rev, 0, 0)?;
+        assert!(heard(&mut table, 7, 255).is_empty());
+        assert!(!table.hears(4, 255, 4, 0));
+        assert_eq!(table.louder(0, 0, now + Duration::from_millis(200)), 0);
+        assert_eq!(table.louder(5, 0, now + Duration::from_millis(200)), 0b11111);
+        Ok(())
+    }
+
+    #[test]
+    fn each_speaker_keeps_its_latest_32_and_gets_a_turn() {
+        let mut inbox = Inbox::default();
+        inbox.push(vec![1, VOICE, 3, 0, 0, 0, 1]);
+        for n in 0..96 {
+            assert_eq!(inbox.push(vec![1, VOICE, 2, 0, n, 0, 1]), n >= 32);
+        }
+        assert_eq!(inbox.next().unwrap()[4], 64);
+        assert_eq!(inbox.next().unwrap()[2], 3);
+        for n in 65..96 {
+            assert_eq!(inbox.next().unwrap()[4], n);
+        }
+        assert!(inbox.next().is_none());
+        inbox.clear(255);
+    }
+
+    #[test]
+    fn a_voice_send_leaves_four_full_game_datagrams_free() {
+        for limit in [400, DATAGRAM, 1400] {
+            let minimum = 4 * limit.min(DATAGRAM) + 260;
+            assert!(space_for_voice(Some(limit), minimum, 260));
+            assert!(!space_for_voice(Some(limit), minimum - 1, 260));
+        }
+        assert!(!space_for_voice(None, 16 * DATAGRAM, 1));
+        assert!(!space_for_voice(Some(255), 16 * DATAGRAM, 256));
+    }
+
+    #[test]
+    fn ten_seconds_of_excess_mute_just_that_sender_for_a_minute() {
+        let now = Instant::now();
+        let mut rate = Rate::default();
+        for second in 0..10 {
+            let start = now + second * SECOND;
+            for _ in 0..60 {
+                assert!(rate.admit(start));
+            }
+            assert!(!rate.admit(start));
+            assert!(!rate.admit(start + Duration::from_millis(999)));
+        }
+        assert!(!rate.admit(now + 10 * SECOND));
+        assert!(!rate.admit(now + 69 * SECOND));
+        assert!(rate.admit(now + 70 * SECOND));
+        let mut occasional = Rate::default();
+        for second in (0..20).step_by(2) {
+            for _ in 0..60 {
+                assert!(occasional.admit(now + second * SECOND));
+            }
+            assert!(!occasional.admit(now + second * SECOND));
+        }
     }
 }

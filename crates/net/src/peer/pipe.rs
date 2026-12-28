@@ -1,6 +1,8 @@
 //! One long-lived ordered stream plus QUIC datagrams. Bounded queues in both directions.
 //! The game thread never waits for a write, an acknowledgement or the network runtime.
-use super::problem;
+#[cfg(feature = "voice")]
+use super::voice;
+use super::{Chat, problem};
 use crate::{
     DATAGRAM,
     stream::{BACKLOG, FRAME, MESSAGES, full, malformed},
@@ -44,6 +46,21 @@ pub struct RouteStats {
     pub received: u64,
     /// Old datagrams evicted from the receive queue to admit fresher ones.
     pub dropped: u64,
+    /// Outgoing voice datagrams accepted by QUIC, including host relays.
+    #[cfg(feature = "voice")]
+    pub voice_sent: u64,
+    /// Incoming voice datagrams before validation, including rejected frames.
+    #[cfg(feature = "voice")]
+    pub voice_received: u64,
+    /// Invalid, rate-limited or locally dropped voice datagrams, including evictions.
+    #[cfg(feature = "voice")]
+    pub voice_dropped: u64,
+    /// Of those drops, old frames evicted from a full speaker queue.
+    #[cfg(feature = "voice")]
+    pub voice_evicted: u64,
+    /// Frames withheld by the host from this listener by policy or loudness.
+    #[cfg(feature = "voice")]
+    pub voice_filtered: u64,
 }
 
 // A receiver can pause while the network thread keeps running. Preserve arrival
@@ -113,6 +130,8 @@ pub(super) fn gone() -> Fault {
 /// One authenticated connection for a single membership. Dropping it closes both directions.
 pub struct Pipe {
     pub(super) member: Option<OwnedSemaphorePermit>,
+    #[cfg(feature = "voice")]
+    pub(super) voice: Option<Arc<voice::Channel>>,
     conn: Connection,
     send: mpsc::Sender<Frame>,
     recv: mpsc::Receiver<Frame>,
@@ -126,6 +145,10 @@ pub struct Pipe {
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
+        #[cfg(feature = "voice")]
+        if let Some(channel) = &self.voice {
+            channel.leave();
+        }
         self.incoming.queue.close();
         self.conn.close(0u32.into(), b"left");
     }
@@ -135,7 +158,11 @@ impl Pipe {
     pub(super) fn has_direct_path(&self) -> bool {
         self.conn.paths().iter().any(|p| p.is_ip())
     }
-    pub(super) fn open(conn: Connection, mut send: SendStream, mut recv: RecvStream, host: bool) -> Self {
+    pub(super) fn open(conn: Connection, mut send: SendStream, mut recv: RecvStream, host: bool, _chat: Chat) -> Self {
+        #[cfg(feature = "voice")]
+        let voice = voice::Channel::open(_chat, &conn);
+        #[cfg(feature = "voice")]
+        let speech = voice.clone();
         let (tx, mut output) = mpsc::channel::<Frame>(MESSAGES);
         let (input, rx) = mpsc::channel(MESSAGES);
         let incoming = Arc::new(Datagrams::new());
@@ -183,8 +210,25 @@ impl Pipe {
                 }
             };
             let packets = async {
+                #[cfg(feature = "voice")]
+                let mut rate = voice::Rate::default();
+                let mut burst = 0;
                 loop {
                     let bytes = worker.read_datagram().await.map_err(|_| gone())?;
+                    // Even a malformed or unnegotiated voice packet must never displace input.
+                    if bytes.get(1) == Some(&crate::VOICE) {
+                        #[cfg(feature = "voice")]
+                        if let Some(channel) = &speech {
+                            channel.receive(&bytes, &mut rate);
+                        }
+                        burst += 1;
+                        if burst == 32 {
+                            // A stream of ready datagrams must yield to control and baselines.
+                            tokio::task::yield_now().await;
+                            burst = 0;
+                        }
+                        continue;
+                    }
                     fast.push(&bytes)?;
                 }
             };
@@ -202,6 +246,8 @@ impl Pipe {
         });
         Self {
             member: None,
+            #[cfg(feature = "voice")]
+            voice,
             bulk_send,
             baselines: 0,
             bulk_recv,
@@ -240,12 +286,18 @@ impl Pipe {
         Ok(())
     }
     pub fn datagram(&mut self, data: Vec<u8>) -> Result {
+        if data.get(1) == Some(&crate::VOICE) {
+            return Err(Fault::new("kind 40 is reserved for voice chat")
+                .fix("send game datagrams with their own kind, and speech through a negotiated voice endpoint"));
+        }
         let limit = self.conn.max_datagram_size().unwrap_or(0).min(DATAGRAM);
         if data.is_empty() || data.len() > limit {
             return Err(Fault::new(format!("this path allows {limit} bytes for a datagram, got {}", data.len()))
                 .fix("send a smaller input, view or motor checkpoint"));
         }
         let size = data.len();
+        #[cfg(feature = "voice")]
+        let _guard = self.voice.as_ref().map(|voice| voice.game_send());
         self.conn.send_datagram(data.into()).map_err(|_| gone())?;
         self.stats.sent += size as u64;
         Ok(())
@@ -288,7 +340,22 @@ impl Pipe {
         self.stats.lost_packets = counters.lost_packets;
         self.stats.queued = BACKLOG - self.space.available_permits();
         self.stats.dropped = self.incoming.dropped.load(Ordering::Relaxed);
+        #[cfg(feature = "voice")]
+        if let Some(channel) = &self.voice {
+            channel.stats(&mut self.stats);
+        }
         Ok(self.stats)
+    }
+
+    /// Public endpoint key authenticated by this connection. A temporary key lasts one room.
+    #[cfg(feature = "voice")]
+    pub fn remote_key(&self) -> [u8; 32] {
+        *self.conn.remote_id().as_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw_datagram(&self, data: Vec<u8>) -> Result {
+        self.conn.send_datagram(data.into()).map_err(|_| gone())
     }
 }
 

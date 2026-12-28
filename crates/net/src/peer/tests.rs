@@ -71,6 +71,36 @@ async fn two_workers_use_the_loopback_interface_and_notice_leaving() -> Result {
 }
 
 #[tokio::test]
+async fn plain_rooms_keep_speech_out_of_the_game_even_in_a_voice_build() -> Result {
+    let mut host = Node::listen(Route::local(), identity())?;
+    let pass = invite(&mut host).await?;
+    let mut guest = Node::join(Route::local(), identity(), &pass)?;
+    let mut server = until(|| host.poll()).await?;
+    let mut client = until(|| guest.poll()).await?;
+    let speech = vec![1, crate::VOICE, 1, 8, 0, 0, 1];
+    assert!(client.datagram(speech.clone()).is_err());
+    #[cfg(feature = "voice")]
+    {
+        assert!(host.switch().is_none());
+        assert!(!client.voice().send(&speech));
+        assert!(server.confirm_voice(1, 255, 0).is_err());
+        assert!(Switch::default().bind(&server, 2).is_err());
+    }
+    client.raw_datagram(speech)?;
+    client.raw_datagram(vec![0, crate::VOICE])?;
+    client.datagram(vec![1, 1, 3])?;
+    client.control(vec![4])?;
+    assert_eq!(until(|| Ok(server.read_datagram())).await?, [1, 1, 3]);
+    assert_eq!(until(|| Ok(server.read_control())).await?, [4]);
+    assert!(server.read_datagram().is_none());
+    assert_eq!(server.poll()?.received, 4);
+    drop((client, server));
+    guest.shutdown();
+    host.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn mismatches_and_spent_invitations_do_not_create_members() -> Result {
     let mut host = Node::listen(Route::local(), identity())?;
     let pass = invite(&mut host).await?;
@@ -223,9 +253,13 @@ async fn relay_traffic(peers: &mut [(Node, Pipe, Pipe)]) -> Result {
     for t in 0..60 {
         clock.tick().await;
         for (_, server, client) in &mut *peers {
-            client.datagram(vec![t; 32])?;
+            let mut input = vec![t; 32];
+            input[..2].copy_from_slice(&[1, 1]);
+            client.datagram(input)?;
             if t % 3 == 0 {
-                server.datagram(vec![t; DATAGRAM])?;
+                let mut snapshot = vec![t; DATAGRAM];
+                snapshot[..2].copy_from_slice(&[1, crate::SNAPSHOT]);
+                server.datagram(snapshot)?;
             }
         }
     }
@@ -238,4 +272,325 @@ async fn relay_traffic(peers: &mut [(Node, Pipe, Pipe)]) -> Result {
     assert_eq!(&diff[..2], &[140000, 13440]);
     println!("Seven relayed connections, 60 ticks, application and transport bytes by sender {diff:?}");
     Ok(())
+}
+
+#[cfg(feature = "voice")]
+mod chat {
+    use super::*;
+    use crate::{HOST, History, PeerId, SNAPSHOT, VOICE, encode};
+    use agentengine_core::Tick;
+
+    fn packet(slot: u8, number: u8) -> Vec<u8> {
+        vec![1, VOICE, slot, 0x89, number, 0, 1]
+    }
+
+    struct Guest {
+        node: Node,
+        server: Pipe,
+        client: Pipe,
+    }
+    impl Guest {
+        async fn connect(host: &mut Node, seed: Option<[u8; 32]>) -> Result<Self> {
+            let pass = invite(host).await?;
+            let mut node = Node::join_voice(Route::local(), identity(), &pass, seed)?;
+            let server = until(|| host.poll()).await?;
+            let client = until(|| node.poll()).await?;
+            Ok(Self { node, server, client })
+        }
+        async fn ready(&mut self, switch: &Switch, id: PeerId) -> Result<u8> {
+            self.client.control(vec![30])?;
+            assert_eq!(until(|| Ok(self.server.read_control())).await?, [30]);
+            switch.bind(&self.server, id)
+        }
+        async fn acknowledge(&mut self, current: &VoiceRoster, id: PeerId, listen: u8, block: u8) -> Result {
+            let mut announcement = vec![32];
+            current.write(&mut announcement)?;
+            self.server.control(announcement)?;
+            let data = until(|| Ok(self.client.read_control())).await?;
+            let mut bytes = data.as_slice();
+            assert_eq!(u8::read(&mut bytes)?, 32);
+            let roster = VoiceRoster::read(&mut bytes)?;
+            assert!(bytes.is_empty() && roster == *current);
+            let slot = self.client.set_voice(&roster, id, listen & !block)?;
+            assert_eq!(Some(slot), current.slot(id));
+            let mut ack = vec![VOICE];
+            roster.revision.write(&mut ack)?;
+            ack.extend([listen, block]);
+            self.client.control(ack)?;
+            let data = until(|| Ok(self.server.read_control())).await?;
+            let mut bytes = data.as_slice();
+            assert_eq!(u8::read(&mut bytes)?, VOICE);
+            let revision = u64::read(&mut bytes)?;
+            let (listen, block) = (u8::read(&mut bytes)?, u8::read(&mut bytes)?);
+            assert!(bytes.is_empty());
+            assert!(self.server.confirm_voice(revision, listen, block)?);
+            Ok(())
+        }
+        fn leave(self) {
+            drop((self.server, self.client));
+            self.node.shutdown();
+        }
+    }
+
+    async fn counts(pipe: &mut Pipe, ready: impl Fn(&RouteStats) -> bool) -> Result<RouteStats> {
+        until(|| Ok(Some(pipe.poll()?).filter(&ready))).await
+    }
+
+    #[tokio::test]
+    async fn capability_has_to_match_in_both_directions() -> Result {
+        for voice_host in [false, true] {
+            let mut host = if voice_host {
+                Node::listen_voice(Route::local(), identity(), None, true)?
+            } else {
+                Node::listen(Route::local(), identity())?
+            };
+            let pass = invite(&mut host).await?;
+            let mut other = if voice_host {
+                Node::join(Route::local(), identity(), &pass)?
+            } else {
+                Node::join_voice(Route::local(), identity(), &pass, None)?
+            };
+            let fault = until(|| Ok(other.poll().err())).await?;
+            assert!(fault.cause.contains("voice") && !fault.fix.is_empty());
+            assert!(host.poll()?.is_none());
+            other.shutdown();
+            host.shutdown();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_and_two_guests_need_a_binding_a_current_ack_and_an_explicit_grant() -> Result {
+        let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
+        let switch = host.switch().unwrap();
+        let local = switch.voice();
+        let seed = super::super::invite::random()?;
+        let mut a = Guest::connect(&mut host, Some(seed)).await?;
+        let mut b = Guest::connect(&mut host, None).await?;
+        let talk = a.client.voice();
+        let listen = b.client.voice();
+        assert!(!talk.send(&packet(1, 0)));
+        assert!(!a.server.voice().send(&packet(1, 0)));
+        assert!(a.server.confirm_voice(1, 255, 0).is_err());
+        a.client.raw_datagram(packet(2, 0))?;
+        counts(&mut a.server, |s| s.voice_dropped == 1).await?;
+        assert!(switch.bind(&a.client, 2).is_err());
+        assert!(Switch::default().bind(&a.server, 2).is_err());
+        assert_eq!(a.ready(&switch, 2).await?, 1);
+        assert!(switch.bind(&a.server, 3).is_err());
+        assert_eq!(b.ready(&switch, 257).await?, 2);
+        let roster = switch.roster();
+        assert_eq!(roster.slot(HOST), Some(0));
+        assert!(roster.matches(&[HOST, 2, 257]));
+        assert!(roster.keys[0] == a.client.remote_key());
+        assert!(roster.keys[1] == a.server.remote_key());
+        assert!(roster.keys[2] == b.server.remote_key());
+        assert!(a.client.set_voice(&roster, 257, 255).is_err());
+        assert!(a.server.confirm_voice(roster.revision + 1, 255, 0).is_err());
+        assert!(!a.server.confirm_voice(roster.revision - 1, 255, 0)?);
+        b.acknowledge(&roster, 257, 255, 0).await?;
+        switch.allow(2, 2);
+        a.client.raw_datagram(packet(2, 0))?;
+        counts(&mut a.server, |s| s.voice_dropped == 2).await?;
+        switch.allow(2, 0);
+        a.acknowledge(&roster, 2, 255, 0).await?;
+        // Even an all-ones preference grants nothing without host policy.
+        assert!(talk.send(&packet(2, 1)));
+        counts(&mut b.server, |s| s.voice_filtered == 1).await?;
+        assert_eq!(b.server.poll()?.voice_sent, 0);
+        assert!(local.next().is_none() && listen.next().is_none());
+        switch.allow(8, 255);
+        switch.allow(0, 0b110);
+        switch.allow(1, 0b101);
+        switch.allow(2, 0b011);
+        // No game poll drives this path. Both recipients get the authenticated slot.
+        assert!(talk.send(&packet(2, 2)));
+        assert_eq!(until(|| Ok(listen.next())).await?, packet(1, 2));
+        assert_eq!(until(|| Ok(local.next())).await?, packet(1, 2));
+        assert!(local.send(&packet(7, 3)));
+        assert_eq!(until(|| Ok(talk.next())).await?, packet(0, 3));
+        assert_eq!(until(|| Ok(listen.next())).await?, packet(0, 3));
+        assert!(listen.send(&packet(0, 4)));
+        assert_eq!(until(|| Ok(talk.next())).await?, packet(2, 4));
+        assert_eq!(until(|| Ok(local.next())).await?, packet(2, 4));
+        assert!(local.next().is_none() && talk.next().is_none() && listen.next().is_none());
+        assert!((0.0..=1.0).contains(&local.loss()) && (0.0..=1.0).contains(&listen.loss()));
+
+        // Same-revision mutes flush both the host and the listening guest immediately.
+        assert!(talk.send(&packet(1, 5)));
+        counts(&mut b.client, |s| s.voice_received == 3).await?;
+        switch.allow(0, 0b100);
+        b.client.set_voice(&roster, 257, 1)?;
+        b.server.confirm_voice(roster.revision, 1, 0)?;
+        assert!(local.next().is_none() && listen.next().is_none());
+        assert!(talk.send(&packet(1, 6)));
+        counts(&mut b.server, |s| s.voice_filtered == 2).await?;
+        assert_eq!(b.server.poll()?.voice_sent, 3);
+        b.server.confirm_voice(roster.revision, 255, 0b010)?;
+        assert!(listen.send(&packet(2, 7)));
+        assert_eq!(until(|| Ok(local.next())).await?, packet(2, 7));
+        counts(&mut a.server, |s| s.voice_filtered == 1).await?;
+        assert!(talk.next().is_none());
+        assert!(listen.send(&packet(2, 8)));
+        counts(&mut a.server, |s| s.voice_filtered == 2).await?;
+        b.server.confirm_voice(roster.revision, 255, 0b011)?;
+        assert!(local.next().is_none());
+
+        // Retiring the old pipe invalidates both directions, even with handles outstanding.
+        let retired = a.server.voice.as_ref().unwrap().clone();
+        a.leave();
+        assert!(!talk.send(&packet(1, 8)));
+        let mut c = Guest::connect(&mut host, Some(seed)).await?;
+        assert_eq!(c.ready(&switch, 258).await?, 1);
+        let next = switch.roster();
+        assert!(next.keys[1] == roster.keys[1]);
+        assert_eq!(next.reused, 2);
+        assert!(!b.server.confirm_voice(roster.revision, 255, 0)?);
+        c.acknowledge(&next, 258, 255, 0).await?;
+        let replacement = c.client.voice();
+        assert!(replacement.send(&packet(0, 9)));
+        counts(&mut b.server, |s| s.voice_filtered == 3).await?;
+        b.acknowledge(&next, 257, 255, 0).await?;
+        assert!(replacement.send(&packet(0, 10)));
+        counts(&mut b.server, |s| s.voice_filtered == 4).await?;
+        // An old, valid six-byte packet reaches the guest after the new roster.
+        b.server.raw_datagram(packet(1, 11))?;
+        counts(&mut b.client, |s| s.voice_dropped == 1).await?;
+        assert!(listen.next().is_none());
+        switch.allow(2, 2);
+        // The old network task wakes up after its slot and profile have been reused.
+        retired.receive(&packet(1, 11), &mut super::super::voice::Rate::default());
+        assert_eq!(b.server.poll()?.voice_sent, 3);
+        assert!(replacement.send(&packet(0, 12)));
+        assert_eq!(until(|| Ok(listen.next())).await?, packet(1, 12));
+        assert_eq!(b.client.poll()?.voice_received, 5);
+        assert_eq!(b.server.poll()?.voice_sent, 4);
+        b.leave();
+        c.leave();
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_small_quic_send_buffer_refuses_speech_and_still_accepts_a_full_game_datagram() -> Result {
+        let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
+        let switch = host.switch().unwrap();
+        let invitation = invite(&mut host).await?;
+        let secret = iroh::SecretKey::from_bytes(&super::super::invite::random()?);
+        let chat = Chat::Guest(*secret.public().as_bytes());
+        let buffer = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(4 * DATAGRAM).build();
+        let mut node = Node::open(Route::local(), identity(), Some(&invitation), chat, |builder| {
+            builder.secret_key(secret).transport_config(buffer)
+        })?;
+        let server = until(|| host.poll()).await?;
+        let client = until(|| node.poll()).await?;
+        let mut guest = Guest { node, server, client };
+        guest.ready(&switch, 2).await?;
+        guest.acknowledge(&switch.roster(), 2, 1, 0).await?;
+        switch.allow(0, 2);
+        assert!(!guest.client.voice().send(&packet(1, 1)));
+        assert_eq!(guest.client.poll()?.voice_dropped, 1);
+        assert_eq!(guest.client.poll()?.voice_sent, 0);
+        guest.client.datagram(vec![1; DATAGRAM])?;
+        assert_eq!(until(|| Ok(guest.server.read_datagram())).await?, vec![1; DATAGRAM]);
+        assert_eq!(guest.server.poll()?.voice_received, 0);
+        guest.leave();
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_flood_uses_only_voice_queues_while_a_dedicated_host_forwards() -> Result {
+        let mut host = Node::listen_voice(Route::local(), identity(), None, false)?;
+        let switch = host.switch().unwrap();
+        let mut a = Guest::connect(&mut host, None).await?;
+        let mut b = Guest::connect(&mut host, None).await?;
+        a.ready(&switch, 2).await?;
+        b.ready(&switch, 3).await?;
+        let roster = switch.roster();
+        assert!(roster.matches(&[2, 3]));
+        a.acknowledge(&roster, 2, 255, 0).await?;
+        b.acknowledge(&roster, 3, 255, 0).await?;
+        switch.allow(0, 255);
+        switch.allow(2, 255);
+        assert!(!switch.voice().send(&packet(0, 0)));
+        let talk = a.client.voice();
+        let ear = b.client.voice();
+        let input = History::new(2).packet(Tick(7), 14_u8)?;
+        let snapshot = encode(SNAPSHOT, Tick(7), &[7_u8; DATAGRAM - 10])?;
+        let update = encode(SNAPSHOT, Tick(8), &1_u8)?;
+        for flood in [false, true] {
+            let before = (a.server.poll()?.received, b.client.poll()?.received);
+            // 20 game packets + 48 voice packets would overflow a shared queue.
+            for _ in 0..20 {
+                a.client.datagram(input.clone())?;
+            }
+            b.server.datagram(snapshot.clone())?;
+            for _ in 0..19 {
+                b.server.datagram(update.clone())?;
+            }
+            a.client.control(vec![5; FRAME])?;
+            b.server.baseline(vec![6; FRAME])?;
+            if flood {
+                // The game has not drained any of its queues. Hold the send gate
+                // once to exercise contention without relying on a congested path.
+                {
+                    let _gate = a.client.voice.as_ref().unwrap().game_send();
+                    assert!(!talk.send(&packet(1, 0)));
+                }
+                for n in 0..48 {
+                    assert!(talk.send(&packet(1, n)));
+                }
+                counts(&mut b.client, |s| s.voice_evicted >= 16).await?;
+            }
+            let mut full_views = 0;
+            for _ in 0..20 {
+                assert_eq!(until(|| Ok(a.server.read_datagram())).await?, input);
+                let view = until(|| Ok(b.client.read_datagram())).await?;
+                assert!(view == update || view == snapshot);
+                full_views += usize::from(view == snapshot);
+            }
+            assert_eq!(full_views, 1);
+            assert_eq!(until(|| Ok(a.server.read_control())).await?, vec![5; FRAME]);
+            assert_eq!(until(|| Ok(b.client.read_baseline())).await?, vec![6; FRAME]);
+            assert!(a.server.read_datagram().is_none() && b.client.read_datagram().is_none());
+            assert_eq!(a.server.poll()?.dropped, 0);
+            assert_eq!(b.client.poll()?.dropped, 0);
+            assert_eq!(a.server.poll()?.received - before.0, (20 * input.len() + FRAME) as u64);
+            assert_eq!(b.client.poll()?.received - before.1, (snapshot.len() + 19 * update.len() + FRAME) as u64);
+        }
+        assert_eq!(a.client.poll()?.voice_dropped, 1);
+        assert_eq!(a.server.poll()?.voice_received, 48);
+        assert_eq!(b.server.poll()?.voice_sent, 48);
+        assert_eq!(b.client.poll()?.voice_dropped, 16);
+        assert!(switch.voice().next().is_none());
+        assert!(ear.next().is_some());
+        ear.clear(1);
+        assert!(ear.next().is_none());
+
+        // Even a peer bypassing the local encoder cannot place bad frames in
+        // either inbox or overwrite its own authenticated slot.
+        let mut oversized = packet(1, 0);
+        oversized.resize(257, 1);
+        for bad in [
+            vec![1, VOICE],
+            vec![2, VOICE, 1, 0, 0, 0, 1],
+            vec![1, VOICE, 1, 16, 0, 0, 1],
+            vec![1, VOICE, 1, 128, 0, 0],
+            oversized,
+        ] {
+            assert!(!talk.send(&bad));
+            a.client.raw_datagram(bad)?;
+        }
+        assert!(!talk.send(&packet(8, 0)));
+        counts(&mut a.server, |s| s.voice_dropped == 5).await?;
+        assert_eq!(b.server.poll()?.voice_sent, 48);
+        assert!(ear.next().is_none());
+        a.client.raw_datagram(packet(255, 88))?;
+        assert_eq!(until(|| Ok(ear.next())).await?, packet(1, 88));
+        a.leave();
+        b.leave();
+        host.shutdown();
+        Ok(())
+    }
 }
