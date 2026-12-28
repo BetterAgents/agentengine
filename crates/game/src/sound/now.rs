@@ -1,9 +1,11 @@
 //! What can be heard at the moment, for the loudspeaker and for somebody who has none.
 use super::motion::Motion;
 use super::names::{Turns, find, is_own, lasting};
+use super::rays::Rays;
 use super::score::{Score, Tune, VOLUME};
 use super::space::{Around, Whose};
-use super::{Music, SoundSource};
+use super::ways::Shared;
+use super::{Ear, Hearing, Music, SoundSource};
 use crate::game::{Place, Sound};
 use crate::inspect::round;
 use crate::library::Library;
@@ -91,6 +93,8 @@ pub struct Asked<'a> {
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
+    /// No solver is allocated until the scene asks for ways around walls.
+    pub(super) paths: Shared,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// The entities whose [`SoundSource`] plays, with its file.
@@ -119,6 +123,32 @@ impl Now {
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
         self.followers.clear();
+        self.forget_paths();
+    }
+
+    pub(crate) fn forget_paths(&mut self) {
+        *self.paths.get_mut() = None;
+    }
+
+    /// Bad marks are reported through the same log as bad sound names, even
+    /// when there is no device or the game is being tested without a window.
+    pub(crate) fn openings(&self, around: &Around) -> Vec<Fault> {
+        let ear = match around.ear {
+            Ear::Nowhere
+                if around
+                    .world
+                    .is_some_and(|w| w.first::<Transform2>().is_some() && w.first::<Transform>().is_none()) =>
+            {
+                Ear::Flat { center: Vec2::ZERO, height: 12. }
+            }
+            Ear::Nowhere => Ear::Space(agentengine_core::Transform3D::IDENTITY),
+            ear => ear,
+        };
+        let around = Around { ear, ..*around };
+        let mut cache = self.paths.borrow_mut();
+        let paths = cache.get_or_insert_with(Box::default);
+        paths.prepare(&Rays::limited(&around, &Cell::new(0), 0), &around.rooms());
+        paths.doors.take_faults()
     }
 
     /// After a jump to another moment: what plays there is not new.
@@ -139,6 +169,9 @@ impl Now {
         asked: Asked,
         library: &Library,
     ) -> (Vec<Cue>, Vec<Value>) {
+        if let Some(paths) = self.paths.get_mut() {
+            paths.current = false;
+        }
         let mut told = Vec::new();
         if let Some(music) = asked.music {
             self.asked.clone_from(music);
@@ -309,14 +342,86 @@ impl Now {
                 _ => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
             }
         }
+        let visit = |add: &mut dyn FnMut(&Sound, &str, (&str, Value))| {
+            for (entity, own) in world.into_iter().flat_map(World::all::<SoundSource>) {
+                if let Some(world) = world.filter(|_| own.repeat && own.plays()) {
+                    add(&source(world, entity, own), &world.label(entity), ("goes_on", true.into()));
+                }
+            }
+            if let Some(world) = world {
+                for (entity, sound) in crate::water::Falls::default().sounds(world, library) {
+                    add(&sound, &world.label(entity), ("goes_on", true.into()));
+                }
+            }
+            for (at, by, cue) in &self.recent {
+                let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
+                if let Some(place) = &cue.following {
+                    add(&Sound { place: place.get(), ..cue.sound.clone() }, by, when);
+                } else {
+                    add(&cue.sound, by, when);
+                }
+            }
+        };
         let hearing = around.hearing().filter(|hearing| hearing.walls);
+        let mut cache = hearing.filter(|h| h.routes()).map(|h| (h, self.paths.borrow_mut()));
+        let paths = cache.as_mut().map(|(hearing, held)| {
+            let paths = held.get_or_insert_with(Box::default);
+            let spent = Cell::new(0);
+            let ask = Rays::limited(around, &spent, hearing.rays);
+            let rooms = around.rooms();
+            paths.prepare(&ask, &rooms);
+            if !paths.fresh(around) {
+                let mut batch = Vec::new();
+                visit(&mut |sound, _, _| batch.push(sound.clone()));
+                paths.work(&ask, &rooms, batch.iter(), 1.);
+                paths.measured = if hearing.measure && ask.remaining() >= if ask.flat { 8 } else { 13 } {
+                    around.measure_with(&ask)
+                } else {
+                    None
+                };
+                paths.rays = spent.get();
+            }
+            &**paths
+        });
         let mut add = |sound: &Sound, by: &str, when: (&str, Value)| {
-            let heard = around.ear.hears(sound);
+            let track = paths.and_then(|paths| paths.get(sound));
+            let heard = if let Some(at) = track.and_then(|path| path.air.from) {
+                let place = match sound.place {
+                    Place::Flat(_) => Place::Flat(Vec2::new(at.x, at.y)),
+                    _ => Place::At(at),
+                };
+                around.ear.hears(&Sound { place, ..sound.clone() })
+            } else {
+                around.ear.hears(sound)
+            };
             let mut loud = heard.loud * all_of_it * f64::from(if sound.speech { speech } else { sounds });
-            let wall = if hearing.is_some() && loud > 0. { around.wall(sound.place, &Cell::new(0)) } else { 0. };
-            loud *= f64::from(agentengine_audio::db_to_linear(-14. * wall));
+            let wall = if paths.is_none() && hearing.is_some() && loud > 0. {
+                around.wall(sound.place, &Cell::new(0))
+            } else {
+                track.map_or(0., |track| track.wall)
+            };
+            loud *=
+                f64::from(track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain));
             let mut entry = json!({"sound": sound.name, "loud": round(loud, 3)});
-            if wall > 0.02 {
+            if let Some(paths) = paths {
+                entry["rays"] = json!(paths.rays);
+                if hearing.is_some_and(|h| h.echo == super::EchoMode::Scene) {
+                    entry["echo_rays"] = json!(paths.echo_rays);
+                }
+            }
+            if let Some(route) = track.and_then(|track| track.route.as_ref()) {
+                let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
+                entry["via"] = match via.as_slice() {
+                    [] => "gap".into(),
+                    [one] => one.as_str().into(),
+                    _ => json!(via),
+                };
+                entry["from"] = json!(route.from.to_array().map(|x| round(x.into(), 2)));
+                entry["way"] = json!(round(route.length.into(), 2));
+                entry["detour"] = json!(round(route.detour.into(), 2));
+                entry["open"] = json!(round(route.open.into(), 2));
+                entry["loss"] = json!(route.loss.map(|db| round(db.into(), 2)));
+            } else if wall > 0.02 {
                 entry["muffled"] = json!(round(wall.into(), 2));
             }
             if !by.is_empty() {
@@ -333,24 +438,7 @@ impl Now {
             entry[when.0] = when.1;
             all.push((loud, entry));
         };
-        for (entity, own) in world.into_iter().flat_map(World::all::<SoundSource>) {
-            if let Some(world) = world.filter(|_| own.repeat && own.plays()) {
-                add(&source(world, entity, own), &world.label(entity), ("goes_on", true.into()));
-            }
-        }
-        if let Some(world) = world {
-            for (entity, sound) in crate::water::Falls::default().sounds(world, library) {
-                add(&sound, &world.label(entity), ("goes_on", true.into()));
-            }
-        }
-        for (at, by, cue) in &self.recent {
-            let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
-            if let Some(place) = &cue.following {
-                add(&Sound { place: place.get(), ..cue.sound.clone() }, by, when);
-            } else {
-                add(&cue.sound, by, when);
-            }
-        }
+        visit(&mut add);
         // Equal ones stay in their order.
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
@@ -359,19 +447,35 @@ impl Now {
     /// The rooms that the ear is in, the one that is heard most first.
     pub fn echo(around: &Around) -> Vec<Value> {
         let measures = around.hearing().is_some_and(|hearing| hearing.measure);
-        let measured = if measures { around.measure(&Cell::new(0)) } else { None };
+        let routes = around.hearing().is_some_and(Hearing::routes);
+        let paths = around.now.filter(|_| routes).map(|now| now.paths.borrow());
+        let paths = paths.as_deref().and_then(|cache| cache.as_deref()).filter(|p| p.fresh(around));
+        let measured = if routes {
+            paths.and_then(|p| p.measured)
+        } else if measures {
+            around.measure(&Cell::new(0))
+        } else {
+            None
+        };
         let answers = around.answers(&around.rooms(), measured.map(|measured| (0, measured)));
         let told = answers.into_iter().map(|answer| {
             let name = match answer.whose {
                 Whose::Room(entity) => around.world.map(|world| world.label(entity)).unwrap_or_default(),
                 Whose::Measured(_) => "measured".into(),
             };
-            json!({
+            let mut room = json!({
                 "room": name,
                 "part": round(answer.part.into(), 2),
                 "seconds": round(answer.reverb.decay[1].into(), 2),
                 "size": answer.reverb.size.map(|side| round(side.into(), 1)),
-            })
+            });
+            if let (Some(paths), Some(world), Some((ear, _))) = (paths, around.world, around.head())
+                && let Some(next) = paths.doors.neighbor(ear)
+            {
+                room["neighbor"] = json!({"room": world.label(next.room), "via": world.label(next.opening),
+                    "open": round(next.open.into(), 2), "at": next.center.to_array().map(|x| round(x.into(), 2))});
+            }
+            room
         });
         told.collect()
     }
@@ -427,6 +531,8 @@ fn inspect_follows_a_flat_parent_and_keeps_the_last_place() -> agentengine_core:
             walls: &|_, _, _| None,
             hits: &|_, _, _, _| None,
             motion: None,
+            game: None,
+            now: None,
             usual: None,
         };
         now.list(&around, Tick(tick), &library, [1.; 4], 1)

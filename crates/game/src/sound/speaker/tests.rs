@@ -59,7 +59,16 @@ impl Stage {
         let walls = |from, to, flat| physics.wall_between(from, to, flat);
         let hits = |from, way, most, flat| physics.first_hit(from, way, most, flat);
         let ear = Ear::Space(Transform3D { origin: *ear, ..Transform3D::IDENTITY });
-        let around = Around { world: Some(world), ear, walls: &walls, hits: &hits, motion: None, usual: None };
+        let around = Around {
+            world: Some(world),
+            ear,
+            walls: &walls,
+            hits: &hits,
+            motion: None,
+            usual: None,
+            game: Some(physics),
+            now: None,
+        };
         ask(speaker, &around, wanted, library, now)
     }
     fn tick(&mut self, sounds: Vec<Sound>) -> Vec<Cue> {
@@ -500,7 +509,16 @@ fn what_is_left_over_of_the_rays_waits_for_the_next_picture() {
         };
         let ear = Ear::Space(Transform3D::IDENTITY);
         let hits = |from, way, most, flat| physics.first_hit(from, way, most, flat);
-        let around = Around { world: Some(world), ear, walls: &walls, hits: &hits, motion: None, usual: None };
+        let around = Around {
+            world: Some(world),
+            ear,
+            walls: &walls,
+            hits: &hits,
+            motion: None,
+            usual: None,
+            game: Some(physics),
+            now: None,
+        };
         speaker.listen(&around, wanted, library, 1. / 60.);
         // One that was begun is asked to the end.
         assert!(count.get() - before < 30 + 48, "{} rays", count.get() - before);
@@ -511,6 +529,279 @@ fn what_is_left_over_of_the_rays_waits_for_the_next_picture() {
         "{} {walls:?}",
         count.get()
     );
+}
+
+#[test]
+fn sixty_four_sounds_share_thirty_doors_from_the_first_picture() {
+    let mut stage = house();
+    for frame in 0..12 {
+        let (rays, straight) = house_picture(&mut stage, vec![]);
+        assert_eq!(stage.speaker.going.len(), 64);
+        assert!(rays <= 160, "picture {frame} used {rays} rays");
+        assert_eq!(stage.speaker.space.rays, rays);
+        if frame == 0 {
+            assert_eq!(straight, 64, "ask for every wall before any door");
+        }
+        stage.room.advance(PICTURE);
+        stage.room.frames.clear();
+    }
+    let mut via = std::collections::BTreeSet::new();
+    let paths = stage.speaker.paths.borrow();
+    for one in &stage.speaker.going {
+        let route = paths.as_ref().unwrap().get(&one.sound).unwrap().route.expect("every room has a way out");
+        via.insert(route.via[0].unwrap());
+        assert_eq!(route.open, 1.);
+    }
+    assert_eq!(via.len(), 30, "a busy door must not starve another one");
+
+    drop(paths);
+    // A whole burst of short cues before the next update shares that picture's budget too.
+    let cues =
+        stage.speaker.going.iter().take(AT_ONCE).map(|one| Cue::plain(one.sound.clone(), &stage.library)).collect();
+    let (rays, _) = house_picture(&mut stage, cues);
+    assert_eq!(stage.speaker.short.len(), AT_ONCE);
+    assert!(rays <= 160, "the starts and updates used {rays} rays");
+    assert_eq!(stage.speaker.space.rays, rays);
+}
+
+/// A row of rooms on a courtyard. The straight lines from the ear hit the walls
+/// between the openings. Two or three voices share each way out.
+fn house() -> Stage {
+    let mut stage = Stage::new();
+    stage.ear = Vec3::new(0., 1.5, 4.);
+    let sky = stage.world.spawn("courtyard");
+    stage.world.with(sky, Hearing { doors: true, ..Hearing::default() });
+    let at = |i: usize| ((i % 30) as f32 - 14.5) * 3.2;
+    for i in 0..30 {
+        let x = at(i);
+        let name = format!("room-{i}");
+        let room = stage.world.spawn(&name);
+        stage
+            .world
+            .with(room, Transform::at(Vec3::new(x, 1.5, -4.)))
+            .with(room, Room { size: Some(Vec3::new(3.2, 3., 8.)), ..Room::default() });
+        let door = stage.at(x, 0., 0.);
+        stage
+            .world
+            .with(door, crate::Opening { size: agentengine_core::Vec2::new(1., 2.5), rooms: vec![name], open: true });
+        for side in [-1., 1.] {
+            stage.wall([x + side * 1.05, 1.5, 0.], [1.1, 3., 0.04]);
+        }
+    }
+    stage.file("house.wav", wav(RATE, &tone(0.5, 480., 0.01)));
+    for i in 0..64 {
+        let who = stage.at(at(i), 1.5, -4.);
+        stage.world.with(who, SoundSource { range: Some(100.), ..SoundSource::new("house.wav") });
+    }
+    stage.physics.sync(&mut stage.world);
+    stage
+}
+
+/// Count outside the solver, including misses, the first plays and room measurement.
+fn house_picture(stage: &mut Stage, cues: Vec<Cue>) -> (u32, u32) {
+    let Stage { speaker, physics, world, ear, library, wanted, .. } = stage;
+    let (count, straight) = (Cell::new(0), Cell::new(0));
+    let cold = speaker.going.is_empty();
+    let walls = |from: Vec3, to: Vec3, flat| {
+        count.set(count.get() + 1);
+        if from == *ear && to.z == -4. {
+            straight.set(straight.get() + 1);
+        } else if (from.z - to.z).abs() < 0.61 && from.z * to.z < 0. {
+            assert!(!cold || straight.get() >= 64);
+        }
+        physics.wall_between(from, to, flat)
+    };
+    let hits = |from, way, most, flat| {
+        count.set(count.get() + 1);
+        physics.first_hit(from, way, most, flat)
+    };
+    let ear = Ear::Space(Transform3D { origin: *ear, ..Transform3D::IDENTITY });
+    let around = Around {
+        world: Some(world),
+        ear,
+        walls: &walls,
+        hits: &hits,
+        motion: None,
+        usual: None,
+        game: Some(physics),
+        now: None,
+    };
+    speaker.play(cues, &around, library);
+    speaker.listen(&around, wanted, library, 1. / 60.);
+    (count.get(), straight.get())
+}
+
+/// Build this test in release. Time the game thread, never offline mixing,
+/// asset decoding or scene construction. Include all 64 starts in the cold case.
+#[test]
+#[ignore = "for a quiet turn"]
+fn time_house() {
+    fn sample(stage: &mut Stage) -> (f64, u32) {
+        let start = Instant::now();
+        let (rays, _) = house_picture(stage, vec![]);
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        stage.room.advance(PICTURE);
+        stage.room.frames.clear();
+        stage.speaker.controller.collect();
+        (ms, rays)
+    }
+    fn report(what: &str, mut values: Vec<(f64, u32)>) {
+        values.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mean = values.iter().map(|v| v.0).sum::<f64>() / values.len() as f64;
+        let rays = values.iter().map(|v| v.1).max().unwrap();
+        let pct = |fraction: usize| values[(values.len() - 1) * fraction / 100].0;
+        eprintln!(
+            "{what} ({} pictures), mean {mean:.4} ms, p50 {:.4}, p95 {:.4}, p99 {:.4}, max {:.4}, at most {rays} rays",
+            values.len(),
+            pct(50),
+            pct(95),
+            pct(99),
+            pct(100)
+        );
+    }
+    let mut stage = house();
+    let clip = load("house.wav", &stage.library, true).unwrap();
+    let mut cold = Vec::new();
+    for _ in 0..40 {
+        let (controller, mixer) = Mixer::new(RATE);
+        stage.room = Offline::new(mixer);
+        stage.speaker = Speaker::with(controller, Device::Opening(None));
+        stage.speaker.refresh(&stage.library);
+        stage.speaker.clips.insert("house.wav goes on".into(), Some(clip.clone()));
+        cold.push(sample(&mut stage));
+        assert_eq!(stage.speaker.going.len(), 64);
+    }
+    report("first plays", cold);
+    for _ in 0..30 {
+        sample(&mut stage);
+    }
+    report("steady", (0..600).map(|_| sample(&mut stage)).collect());
+    report(
+        "walking",
+        (0..600)
+            .map(|i| {
+                stage.ear.x = ((i % 160) as f32 - 80.).abs() * 0.05 - 2.;
+                sample(&mut stage)
+            })
+            .collect(),
+    );
+    let sky = stage.world.find("courtyard").unwrap();
+    stage.world.get_mut::<Hearing>(sky).unwrap().doors = false;
+    for _ in 0..30 {
+        sample(&mut stage);
+    }
+    report("doors off", (0..600).map(|_| sample(&mut stage)).collect());
+}
+
+fn passage(doors: bool) -> (Stage, Entity, Entity) {
+    let mut stage = Stage::new();
+    stage.ear = Vec3::new(2.4, 1.5, 4.);
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, Hearing { doors, measure: false, ..Hearing::default() });
+    let hall = stage.world.spawn("hall");
+    stage
+        .world
+        .with(hall, Transform::at(Vec3::new(0., 1.5, -4.)))
+        .with(hall, Room { size: Some(Vec3::new(40., 3., 8.)), level: 0., ..Room::default() });
+    let mark = stage.world.spawn("hall-door");
+    stage.world.with(mark, Transform::default()).with(
+        mark,
+        crate::Opening { size: agentengine_core::Vec2::new(1.2, 3.), rooms: vec!["hall".into()], open: true },
+    );
+    for side in [-1., 1.] {
+        stage.wall([side * 10.3, 1.5, 0.], [19.4, 3., 0.6]);
+    }
+    stage.wall([0., 6., 0.], [40., 6., 0.6]);
+    let panel = stage.at(1.25, 1.5, 0.);
+    stage.world.with(panel, Collider::cuboid(Vec3::new(1.2, 3., 0.6)));
+    let source = stage.at(0., 1.5, -4.);
+    stage.world.with(source, SoundSource { range: Some(60.), ..SoundSource::new("notes.wav") });
+    // Integer numbers of periods in a second. The two high partials make the filter easy to hear.
+    let notes = (0..RATE)
+        .map(|i| {
+            let phase = f64::from(i) * std::f64::consts::TAU / f64::from(RATE);
+            let low = 0.27 * (phase * 250.).sin() + 0.14 * (phase * 500.).sin();
+            let high = 0.12 * (phase * 3000.).sin() + 0.08 * (phase * 4000.).sin();
+            ((low + high) * (0.75 - 0.25 * (phase * 2.).cos()) * 32767.).round() as i16
+        })
+        .collect::<Vec<_>>();
+    stage.file("assets.toml", r#"sound = [{ files = ["notes.wav"], compress = false }]"#);
+    stage.file("notes.wav", wav(RATE, &notes));
+    stage.physics.sync(&mut stage.world);
+    (stage, sky, panel)
+}
+
+#[test]
+fn walls_off_ignore_doors_bit_for_bit() {
+    let play = |doors| {
+        let (mut stage, sky, _) = passage(doors);
+        stage.world.get_mut::<Hearing>(sky).unwrap().walls = false;
+        stage.play(Sound::new("click", Vec3::new(0., 1.5, -4.)));
+        let heard = stage.listen(24);
+        assert!(stage.speaker.paths.borrow().is_none());
+        assert_eq!(stage.speaker.space.rays, 0);
+        assert!(loud(&heard) > 0.01);
+        heard
+    };
+    assert_eq!(play(false), play(true));
+}
+
+#[test]
+#[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
+fn capture_doors() -> agentengine_core::Result<()> {
+    let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
+        .ok_or_else(|| agentengine_core::Fault::new("no output directory").fix("set AGENTENGINE_SOUND_DIR"))?;
+    let path = Path::new(&path);
+    std::fs::create_dir_all(path)?;
+    for (name, factor, closing) in [
+        ("door-past-old", None, false),
+        ("door-past-06", Some(0.6), false),
+        ("door-past-10", Some(1.), false),
+        ("door-close-old", None, true),
+        ("door-close-06", Some(0.6), true),
+    ] {
+        let (mut stage, _, panel) = passage(factor.is_some());
+        if factor.is_some() {
+            stage.speaker.paths.get_mut().get_or_insert_with(Box::default).factor = factor;
+        }
+        let mut frames = Vec::with_capacity(10 * RATE as usize);
+        let mut max_rays = 0;
+        for frame in 0..600 {
+            if closing {
+                // Close over half a second at 3 s and reopen at 7 s.
+                let x = ((frame as f32 - 300.).abs() - 90.).clamp(0., 30.) / 30.;
+                stage.world.get_mut::<Transform>(panel).unwrap().position.x = x * 1.25;
+                stage.physics.sync(&mut stage.world);
+            } else {
+                stage.ear.x = -6. + frame as f32 * 0.02;
+            }
+            frames.extend(stage.listen(1));
+            max_rays = max_rays.max(stage.speaker.space.rays);
+        }
+        assert_eq!(frames.len(), 10 * RATE as usize);
+        assert!(loud(&frames) > 0.01 && frames.iter().flatten().all(|x| x.is_finite()));
+        let size = frames.len() as u32 * 4;
+        let mut out = b"RIFF".to_vec();
+        out.extend((36 + size).to_le_bytes());
+        out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        out.extend(RATE.to_le_bytes());
+        out.extend((RATE * 4).to_le_bytes());
+        out.extend(b"\x04\0\x10\0data");
+        out.extend(size.to_le_bytes());
+        for &x in frames.iter().flatten() {
+            out.extend(((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
+        }
+        let file = path.join(format!("{name}.wav"));
+        std::fs::write(&file, out)?;
+        eprintln!(
+            "{}  {RATE} Hz, {} frames, RMS {:.5}, largest sample step {:.5}, max routed rays {max_rays}",
+            file.display(),
+            frames.len(),
+            loud(&frames),
+            jump(&frames)
+        );
+    }
+    Ok(())
 }
 
 /// A short bang in a cave goes on for seconds, and outside of it does not.

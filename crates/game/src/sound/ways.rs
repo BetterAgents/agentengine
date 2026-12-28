@@ -1,27 +1,148 @@
 //! Ways to the ear through marked openings, gaps and the walking mesh.
+mod doors;
+mod paths;
+
 use super::rays::Rays;
+use agentengine_audio::Air;
 use agentengine_core::Vec3;
 use agentengine_world::Entity;
+pub use doors::Doors;
+pub use paths::{Shared, Track};
+
+/// At most this many turns on a marked path.
+const BENDS: usize = 8;
+const LOSS: f32 = 0.6;
 
 /// Where a sound seems to be and how it got there. Distances in metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Route {
+    /// The apparent world position, as far away as the whole path.
     pub from: Vec3,
     pub length: f32,
     pub detour: f32,
     pub open: f32,
+    /// The first four openings, starting at the ear.
     pub via: [Option<Entity>; 4],
+    /// Unit directions, both pointing along the path from ear to source.
+    pub first: Vec3,
+    pub last: Vec3,
+    /// Loss in dB at 500 Hz and 4 kHz, after adding the powers.
+    pub loss: [f32; 2],
+    line: [Vec3; BENDS + 2],
+    count: u8,
 }
 
+impl Route {
+    /// Build a path from world points, excluding the two ends from `bends`.
+    pub fn through(ear: Vec3, bends: &[Vec3], sound: Vec3, metre: f32, open: f32) -> Option<Self> {
+        if bends.len() > BENDS || !(0. < open && open <= 1.) || !metre.is_finite() || metre <= 0. {
+            return None;
+        }
+        let mut line = [Vec3::ZERO; BENDS + 2];
+        line[0] = ear;
+        line[1..1 + bends.len()].copy_from_slice(bends);
+        let count = bends.len() + 2;
+        line[count - 1] = sound;
+        let legs = line[..count].windows(2).map(|ends| ends[1] - ends[0]);
+        let length = legs.clone().map(Vec3::length).sum::<f64>() as f32 / metre;
+        if !length.is_finite() || length <= 0. {
+            return None;
+        }
+        let mut nonzero = legs.filter(|leg| leg.length_squared() > 0.);
+        let first = nonzero.next()?.normalized();
+        let last = nonzero.next_back().map_or(first, Vec3::normalized);
+        let detour = (length - ear.distance_to(sound) as f32 / metre).max(0.);
+        let from = ear + first * f64::from(length * metre);
+        from.is_finite().then(|| Self {
+            from,
+            length,
+            detour,
+            open,
+            via: [None; 4],
+            first,
+            last,
+            loss: loss(detour, open, LOSS),
+            line,
+            count: count as u8,
+        })
+    }
+
+    /// The actual polyline of the strongest way in world units, including both ends.
+    pub fn points(&self) -> &[Vec3] {
+        &self.line[..self.count as usize]
+    }
+
+    /// A second way carries more energy, never a second copy of the sample.
+    fn together(self, other: Self, metre: f32) -> Self {
+        let [a, high_a] = self.power();
+        let [b, high_b] = other.power();
+        let (left, right) = (a + high_a, b + high_b);
+        let mut main = if left >= right { self } else { other };
+        main.open = (left * self.open + right * other.open) / (left + right);
+        main.mix(self, other, right / (left + right), [a + b, high_a + high_b], metre);
+        main
+    }
+
+    /// Sound transmitted through the wall keeps the old response. As the opening
+    /// closes it takes over the direction and distance as well as both bands.
+    fn and_wall(mut self, wall: f32, metre: f32) -> Self {
+        let air = Air::behind(wall);
+        let through = air.gain * air.gain;
+        let high = through / (1. + (4000. / air.cutoff_hz).powi(4));
+        let [a, high_a] = self.power();
+        let line = self.points();
+        let (ear, sound) = (line[0], line[line.len() - 1]);
+        let straight = ear.direction_to(sound);
+        let direct =
+            Self { first: straight, last: straight, length: ear.distance_to(sound) as f32 / metre, detour: 0., ..self };
+        // Both measured bands carry directional information.
+        let part = (through + high) / (a + high_a + through + high);
+        self.mix(self, direct, part, [a + through, high_a + high], metre);
+        self.loss = self.loss.map(|db| db.max(0.));
+        self
+    }
+
+    fn mix(&mut self, a: Self, b: Self, part: f32, power: [f32; 2], metre: f32) {
+        let lean = |a: Vec3, b: Vec3| {
+            let v = a.lerp(b, f64::from(part));
+            if v.length_squared() < 1e-10 { a } else { v.normalized() }
+        };
+        self.first = lean(a.first, b.first);
+        self.last = lean(a.last, b.last);
+        self.length = a.length + (b.length - a.length) * part;
+        self.detour = a.detour + (b.detour - a.detour) * part;
+        self.from = self.line[0] + self.first * f64::from(self.length * metre);
+        self.loss = power.map(|p| -10. * p.log10());
+    }
+
+    fn power(&self) -> [f32; 2] {
+        self.loss.map(|db| 10f32.powf(-db / 10.))
+    }
+
+    fn air(&self) -> Air {
+        let [low, high] = self.power();
+        let excess = (low / high - 1.).max(0.);
+        Air {
+            gain: low.min(1.).sqrt(),
+            cutoff_hz: 4000. / excess.sqrt().sqrt(),
+            from: Some(self.from),
+            ..Air::default()
+        }
+    }
+}
+
+fn loss(detour: f32, open: f32, factor: f32) -> [f32; 2] {
+    let opening = -10. * open.log10();
+    [500., 4000.].map(|hz| {
+        let n = 2. * detour * hz / 343.;
+        (10. * (1. + 20. * n).log10()).min(25.) * factor + opening
+    })
+}
+
+/// Find the way around a known obstruction, within the remaining ray allowance.
 pub trait Finder {
     fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route>;
 }
 
-#[derive(Default)]
-pub struct Doors;
-
-impl Finder for Doors {
-    fn routes(&mut self, _ask: &Rays, _ear: Vec3, _sound: Vec3, _range: f32) -> Option<Route> {
-        None
-    }
-}
+#[cfg(test)]
+mod tests;

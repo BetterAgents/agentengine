@@ -18,10 +18,14 @@ pub type Walls<'a> = &'a dyn Fn(Vec3, Vec3, bool) -> Option<Wall>;
 pub type Hits<'a> = &'a dyn Fn(Vec3, Vec3, f32, bool) -> Option<Hit>;
 
 /// The physics can be any part of the state, or a part of one.
-fn each(game: &dyn Reflect, mut ask: impl FnMut(&dyn Reflect)) {
+pub(super) fn each(game: &dyn Reflect, mut ask: impl FnMut(&dyn Reflect)) {
     game.each_part(&mut |part| {
         ask(part.item);
-        part.item.each_part(&mut |part| ask(part.item));
+        // A world exposes all its entities and the physics all its contacts. Neither
+        // holds another physics world. Only descend into containers of game state.
+        if part.item.as_any().is_none() {
+            part.item.each_part(&mut |part| ask(part.item));
+        }
     });
 }
 
@@ -77,6 +81,10 @@ pub struct Around<'a> {
     pub walls: Walls<'a>,
     pub hits: Hits<'a>,
     pub motion: Option<&'a Motion>,
+    /// Only the listeners that need physical distances look for the scale of the physics.
+    pub game: Option<&'a dyn Reflect>,
+    /// The last paths are also what a query or an overlay sees without sending more rays.
+    pub now: Option<&'a super::Now>,
     /// Of the game, for scenes that say nothing.
     pub usual: Option<Hearing>,
 }
@@ -112,12 +120,12 @@ pub struct Measured {
 
 /// A room with everything that has to be known to find out who is in it.
 pub struct Box3 {
-    entity: Entity,
-    inverse: Transform3D,
+    pub(super) entity: Entity,
+    pub(super) inverse: Transform3D,
     /// Half of the size, or nothing for the whole scene.
-    half: Option<Vec3>,
+    pub(super) half: Option<Vec3>,
     edge: f32,
-    volume: f32,
+    pub(super) volume: f32,
     answer: Answer,
 }
 
@@ -176,6 +184,11 @@ impl<'a> Around<'a> {
     /// All rooms, the smallest first.
     pub fn rooms(&self) -> Vec<Box3> {
         let (Some(world), Some((_, flat))) = (self.world, self.head()) else { return Vec::new() };
+        let metre = if self.hearing().is_some_and(Hearing::routes) {
+            self.unit().unwrap_or_else(|| self.metre())
+        } else {
+            self.metre()
+        };
         let mut all: Vec<Box3> = Vec::new();
         for (entity, room) in world.all::<Room>() {
             // One with a place belongs to that kind of world, and one without to both.
@@ -188,7 +201,6 @@ impl<'a> Around<'a> {
             let mut volume = f32::INFINITY;
             if let Some(size) = room.size {
                 let grown = [place.basis.x(), place.basis.y(), place.basis.z()].map(|axis| axis.length() as f32);
-                let metre = if flat { metre(&self.ear) } else { 1. };
                 let mut own = [size.x * grown[0], size.y * grown[1], size.z * grown[2]].map(|side| side.abs() / metre);
                 if flat {
                     // As deep as it is wide or high, whichever is less.
@@ -249,8 +261,11 @@ impl<'a> Around<'a> {
 
     /// The size of the place from the distances to its walls. `None` outside.
     pub fn measure(&self, spent: &Cell<u32>) -> Option<Measured> {
+        self.measure_with(&Rays::new(self, spent))
+    }
+
+    pub(super) fn measure_with(&self, rays: &Rays) -> Option<Measured> {
         let (head, flat) = self.head()?;
-        let rays = Rays::new(self, spent);
         let ask = |way: Vec3, reach: f32| rays.wall_between(head, head + way * f64::from(reach * rays.metre));
         // Across, around and up. In a flat world around is up and down too.
         let around = |i: usize| {
@@ -306,7 +321,7 @@ impl<'a> Around<'a> {
 }
 
 /// The place of an entity of a flat world in space.
-fn in_space(world: &World, entity: Entity) -> Transform3D {
+pub(super) fn in_space(world: &World, entity: Entity) -> Transform3D {
     let mut place = Transform3D::IDENTITY;
     let mut above = Some(entity);
     while let Some(one) = above {
@@ -393,8 +408,13 @@ impl Measured {
 }
 
 /// How far beside a wall a door is looked for, in metres, and how far above for the top of a fence.
-const ASIDE: [f64; 9] = [0.5, 1., 1.6, 2.3, 3.1, 4., 5., 6.2, 7.5];
-const ABOVE: [f64; 5] = [0.7, 1.4, 2.2, 3.2, 4.5];
+pub(super) const ASIDE: [f64; 9] = [0.5, 1., 1.6, 2.3, 3.1, 4., 5., 6.2, 7.5];
+pub(super) const ABOVE: [f64; 5] = [0.7, 1.4, 2.2, 3.2, 4.5];
+
+pub(super) fn solid(wall: Wall, length: f32) -> f32 {
+    let thick = ((length - wall.near - wall.far) / wall.unit.max(1e-6)).max(0.);
+    0.6 + 0.4 * (thick / 0.6).min(1.)
+}
 
 fn between(ask: &dyn Fn(Vec3, Vec3) -> Option<Wall>, ear: Vec3, sound: Vec3, flat: bool) -> f32 {
     let Some(wall) = ask(ear, sound).filter(Wall::parts) else { return 0. };
@@ -402,8 +422,7 @@ fn between(ask: &dyn Fn(Vec3, Vec3) -> Option<Wall>, ear: Vec3, sound: Vec3, fla
     let length = way.length() as f32;
     let ahead = way * (1. / f64::from(length.max(1e-6)));
     let unit = wall.unit.max(1e-6);
-    let thick = ((length - wall.near - wall.far) / unit).max(0.);
-    let solid = 0.6 + 0.4 * (thick / 0.6).min(1.);
+    let solid = solid(wall, length);
     let side = if flat { Vec3::new(-ahead.y, ahead.x, 0.) } else { ahead.cross(Vec3::UP) };
     let side = if side.length() < 1e-3 { Vec3::RIGHT } else { side.normalized() };
     let mut ways: Vec<Vec3> = ASIDE.iter().flat_map(|far| [side * *far, side * -*far]).collect();
@@ -487,6 +506,8 @@ mod tests {
             walls: &room,
             hits: &|_, _, _, _| None,
             motion: None,
+            game: None,
+            now: None,
             usual: Some(Hearing::default()),
         };
         let found = around.measure(&spent).unwrap();

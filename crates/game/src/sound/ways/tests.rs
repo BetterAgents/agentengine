@@ -1,0 +1,449 @@
+use super::paths::Paths;
+use super::*;
+use crate::Opening;
+use crate::game::Sound;
+use crate::sound::{Around, Ear, Hearing, Now, Room, SoundSource};
+use agentengine_core::{Tick, Transform3D, Vec2};
+use agentengine_physics::{Collider, Physics};
+use agentengine_reflect::Reflect;
+use agentengine_world::{Transform, World};
+use std::cell::Cell;
+
+const SOURCE: Vec3 = Vec3::new(0., 1.5, -4.);
+
+fn ear(x: f32) -> Vec3 {
+    Vec3::new(x, 1.5, 4.)
+}
+
+fn space(at: Vec3) -> Ear {
+    Ear::Space(Transform3D { origin: at, ..Transform3D::IDENTITY })
+}
+
+fn scene<'a>(world: &'a World, ear: Ear) -> Around<'a> {
+    Around {
+        world: Some(world),
+        ear,
+        walls: &|_, _, _| None,
+        hits: &|_, _, _, _| None,
+        motion: None,
+        game: None,
+        now: None,
+        usual: Some(Hearing { doors: true, measure: false, ..Hearing::default() }),
+    }
+}
+
+fn room(world: &mut World, name: &str, at: Vec3, size: Vec3) -> Entity {
+    let entity = world.spawn(name);
+    world.with(entity, Transform::at(at)).with(entity, Room { size: Some(size), ..Room::default() });
+    entity
+}
+
+fn opening(world: &mut World, name: &str, at: Vec3, rooms: &[&str]) -> Entity {
+    let entity = world.spawn(name);
+    let rooms = rooms.iter().map(|name| name.to_string()).collect();
+    world.with(entity, Transform::at(at)).with(entity, Opening { size: Vec2::new(1.2, 3.), rooms, open: true });
+    entity
+}
+
+fn box_at(world: &mut World, at: Vec3, size: Vec3) -> Entity {
+    let entity = world.spawn("wall");
+    world.with(entity, Transform::at(at)).with(entity, Collider::cuboid(size));
+    entity
+}
+
+fn door(marked: bool) -> (World, Physics) {
+    let mut world = World::new();
+    room(&mut world, "hall", SOURCE, Vec3::new(40., 3., 8.));
+    room(&mut world, "court", ear(0.), Vec3::new(40., 3., 8.));
+    if marked {
+        opening(&mut world, "door", Vec3::ZERO, &[]);
+    }
+    for side in [-1., 1.] {
+        box_at(&mut world, Vec3::new(side * 10.3, 1.5, 0.), Vec3::new(19.4, 3., 0.6));
+    }
+    box_at(&mut world, Vec3::new(0., 6., 0.), Vec3::new(40., 6., 0.6));
+    let mut physics = Physics::new();
+    physics.sync(&mut world);
+    (world, physics)
+}
+
+fn hear(paths: &mut Paths, around: &Around, sound: &Sound, glide: f32) -> (Option<Route>, Air, u32) {
+    let count = Cell::new(0);
+    let ask = Rays::limited(around, &count, around.hearing().unwrap().rays);
+    paths.work(&ask, &around.rooms(), std::iter::once(sound), glide);
+    let found = paths.get(sound).unwrap();
+    (found.route, found.air, count.get())
+}
+
+fn here(paths: &mut Paths, world: &World, physics: &Physics, x: f32, glide: f32) -> (Option<Route>, Air, u32) {
+    let walls = |from, to, flat| physics.wall_between(from, to, flat);
+    let around = Around { game: Some(physics), walls: &walls, ..scene(world, space(ear(x))) };
+    hear(paths, &around, &Sound::new("bell", SOURCE), glide)
+}
+
+#[test]
+fn the_filter_reproduces_the_two_losses_and_a_closed_path_hands_over_to_the_wall() {
+    let a = ear(3.);
+    let path = |open| Route::through(a, &[Vec3::new(0.6, 1.5, 0.)], SOURCE, 1., open).unwrap();
+    let route = path(1.);
+    let air = route.air();
+    let [low, high] = route.loss;
+    assert!((low - 6.16).abs() < 0.02 && (high - 11.35).abs() < 0.05, "{route:?}");
+    let four = air.gain.powi(2) / (1. + (4000. / air.cutoff_hz).powi(4));
+    assert!((-10. * four.log10() - high).abs() < 0.001);
+    let half = path(0.5).air();
+    assert!((half.gain / air.gain - 0.5f32.sqrt()).abs() < 1e-5);
+    let closed = path(1e-8).and_wall(1., 1.);
+    let wall = Air::behind(1.);
+    assert!((closed.air().gain - wall.gain).abs() < 1e-5);
+    assert!((closed.air().cutoff_hz - wall.cutoff_hz).abs() < 0.1);
+    assert!(closed.from.distance_to(SOURCE) < 1e-4);
+    assert!(Route::through(a, &[], SOURCE, 1., 0.).is_none());
+    assert!(Route::through(a, &[Vec3::INF], SOURCE, 1., 1.).is_none());
+    assert!(Route::through(a, &[], SOURCE, f32::NAN, 1.).is_none());
+}
+
+#[test]
+fn five_centimetres_past_the_edge_with_and_without_a_mark() {
+    for marked in [true, false] {
+        let (world, physics) = door(marked);
+        let mut paths = Paths::default();
+        let mut before = (0f32, Vec3::FORWARD);
+        let (mut db, mut degrees, mut aim) = (0f32, 0f64, 0f64);
+        for step in 0..=80 {
+            let x = step as f32 * 0.05;
+            let (route, air, count) = here(&mut paths, &world, &physics, x, 1. - (-1f32 / (60. * 0.09)).exp());
+            let from = air.from.unwrap_or(SOURCE);
+            let direction = ear(x).direction_to(from);
+            let loss = -20. * air.gain.log10();
+            db = db.max((loss - before.0).abs());
+            degrees = degrees.max(before.1.angle_to(direction).to_degrees());
+            before = (loss, direction);
+            if x <= 1. {
+                assert_eq!((route, air, count), (None, Air::default(), 1));
+            }
+            if x >= 1.3 {
+                let route = route.expect("a way through the doorway");
+                assert_eq!(route.via[0], world.find("door"));
+                let gap = Vec3::new(0.6, 1.5, 0.);
+                if marked {
+                    assert!(route.points()[1].distance_to(gap) < 1e-4);
+                }
+                let target = ear(x).direction_to(gap);
+                aim = aim.max(direction.angle_to(target).to_degrees()).max(route.first.angle_to(target).to_degrees());
+                assert!((route.from.distance_to(ear(x)) - f64::from(route.length)).abs() < 1e-4);
+                assert!(route.loss[1] >= route.loss[0] && route.detour >= 0.);
+            }
+        }
+        eprintln!("marked {marked}, largest 5 cm step {db:.3} dB, {degrees:.3} degrees, gap error {aim:.3} degrees");
+        assert!(db < 1. && degrees < 1. && aim < 3.);
+        assert!(before.0 > 4., "walking into shadow must be audible");
+    }
+}
+
+#[test]
+fn an_opening_closes_and_reopens_within_half_a_second() {
+    let (mut world, mut physics) = door(true);
+    let panel = box_at(&mut world, Vec3::new(1.25, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
+    // A mark may still say closed after its panel has been knocked down.
+    let mark = world.find("door").unwrap();
+    world.get_mut::<Opening>(mark).unwrap().open = false;
+    let mut paths = Paths::default();
+    let mut levels = Vec::new();
+    let mut partial = false;
+    let mut generation = 0;
+    for frame in 0..=60 {
+        let x = (frame as f32 - 30.).abs() * (1.25 / 30.);
+        world.get_mut::<Transform>(panel).unwrap().position.x = x;
+        physics.sync(&mut world);
+        let (route, air, count) = here(&mut paths, &world, &physics, 2.4, 1. - (-1f32 / (60. * 0.09)).exp());
+        if frame == 0 {
+            assert_eq!(route.unwrap().open, 1.);
+            generation = paths.doors.generation();
+        } else if frame == 30 {
+            assert!(route.is_none());
+            assert!(paths.doors.generation() > generation);
+        }
+        partial |= route.is_some_and(|r| r.open > 0. && r.open < 1.);
+        assert!(count <= 160);
+        levels.push(air.gain);
+    }
+    assert!(partial && levels[30] < 0.6 * levels[0] && levels[60] > 1.5 * levels[30], "{levels:?}");
+    assert!(levels.windows(2).all(|v| (v[0] - v[1]).abs() < 0.1), "{levels:?}");
+}
+
+#[test]
+fn a_single_ray_can_finish_a_set_of_probes_over_several_pictures() {
+    let (world, physics) = door(true);
+    let calls = Cell::new(0);
+    let walls = |from, to, flat| {
+        calls.set(calls.get() + 1);
+        physics.wall_between(from, to, flat)
+    };
+    let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(3.))) };
+    let sound = Sound::new("bell", SOURCE);
+    let mut paths = Paths::default();
+    around.usual.as_mut().unwrap().rays = 0;
+    assert_eq!(hear(&mut paths, &around, &sound, 1.).2, 0);
+    assert_eq!(calls.get(), 0);
+    around.usual.as_mut().unwrap().rays = 1;
+    let mut way = None;
+    for picture in 1..=10 {
+        let (route, _, rays) = hear(&mut paths, &around, &sound, 1.);
+        assert_eq!((rays, calls.get()), (1, picture));
+        if route.is_some() {
+            way = route;
+            break;
+        }
+    }
+    assert_eq!(way.unwrap().via[0], world.find("door"));
+    assert!(calls.get() >= 6);
+}
+
+#[test]
+fn a_changed_collider_invalidates_a_gap_even_when_the_straight_ray_hits_the_same_wall() {
+    let (mut world, mut physics) = door(false);
+    let mut paths = Paths::default();
+    assert!(here(&mut paths, &world, &physics, 3., 1.).0.is_some());
+    let panel = box_at(&mut world, Vec3::new(0., 1.5, 0.), Vec3::new(1.2, 3., 0.6));
+    physics.sync(&mut world);
+    let (route, air, _) = here(&mut paths, &world, &physics, 3., 1.);
+    assert!(route.is_none());
+    assert_eq!(air, Air::behind(1.));
+    world.despawn(panel);
+    physics.sync(&mut world);
+    assert!(here(&mut paths, &world, &physics, 3., 1.).0.is_some());
+}
+
+#[test]
+fn a_detached_ear_returns_to_the_camera_even_when_its_slot_is_reused() {
+    let (mut world, physics) = door(true);
+    let listener = world.spawn("listener");
+    world.with(listener, Transform::at(ear(3.)));
+    let walls = |from, to, flat| physics.wall_between(from, to, flat);
+    let mut paths = Paths::default();
+    let mut listen = |world: &World| {
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(world, space(ear(0.))) };
+        around.usual.as_mut().unwrap().ear = Some(listener);
+        hear(&mut paths, &around, &Sound::new("bell", SOURCE), 1.)
+    };
+    assert!(listen(&world).0.is_some());
+    world.despawn(listener);
+    let other = world.spawn("other");
+    world.with(other, Transform::at(ear(-3.)));
+    assert_eq!(listen(&world), (None, Air::default(), 1));
+}
+
+#[test]
+fn the_smallest_box_places_an_opening_and_the_largest_open_neighbor_gets_the_echo() {
+    let mut world = World::new();
+    let large = room(&mut world, "hall", SOURCE, Vec3::new(30., 3., 8.));
+    let small = room(&mut world, "stall", SOURCE, Vec3::new(4., 3., 8.));
+    let narrow = opening(&mut world, "near", Vec3::ZERO, &[]);
+    let wide = opening(&mut world, "far", Vec3::new(5., 0., 0.), &[]);
+    let mut paths = Paths::default();
+    let sound = Sound::new("chime", SOURCE);
+    let ask = |paths: &mut Paths, world: &World| hear(paths, &scene(world, space(ear(0.))), &sound, 1.).0.unwrap();
+    assert_eq!(ask(&mut paths, &world).via[0], Some(narrow));
+    let next = paths.doors.neighbor(ear(0.)).unwrap();
+    assert_eq!((next.room, next.opening), (large, wide));
+    let generation = paths.doors.generation();
+    let actor = world.spawn("actor");
+    world.with(actor, Transform::at(ear(3.)));
+    ask(&mut paths, &world);
+    assert_eq!(paths.doors.generation(), generation);
+    world.get_mut::<Opening>(wide).unwrap().open = false;
+    ask(&mut paths, &world);
+    assert_eq!(paths.doors.neighbor(ear(0.)).unwrap().room, small);
+}
+
+#[test]
+fn equal_ways_mix_and_only_a_change_of_geometry_rebuilds_the_graph() {
+    let mut world = World::new();
+    let hall = room(&mut world, "hall", SOURCE, Vec3::new(30., 3., 8.));
+    let a = opening(&mut world, "left", Vec3::new(-2., 0., 0.), &["hall"]);
+    let b = opening(&mut world, "right", Vec3::new(2., 0., 0.), &["hall"]);
+    let mut paths = Paths::default();
+    let sound = Sound::new("chime", SOURCE);
+    let ask = |paths: &mut Paths, world: &World, x| hear(paths, &scene(world, space(ear(x))), &sound, 1.).0.unwrap();
+    let both = ask(&mut paths, &world, 0.);
+    assert!(both.first.x.abs() < 1e-5 && both.last.x.abs() < 1e-5);
+    let generation = paths.doors.generation();
+    let left = ask(&mut paths, &world, -0.001);
+    let right = ask(&mut paths, &world, 0.001);
+    assert!(left.first.angle_to(right.first).to_degrees() < 0.1);
+    assert_eq!(paths.doors.generation(), generation);
+    world.get_mut::<Opening>(b).unwrap().open = false;
+    let one = ask(&mut paths, &world, 0.);
+    assert_eq!(one.via[0], Some(a));
+    assert!(one.first.x < -0.15 && one.last.x > 0.15 && one.loss[0] > both.loss[0]);
+    let neighbor = paths.doors.neighbor(ear(0.)).unwrap();
+    assert_eq!((neighbor.room, neighbor.opening), (hall, a));
+    let parent = world.spawn("frame");
+    world.with(parent, Transform::at(Vec3::RIGHT * 4.));
+    world.attach(a, Some(parent)).unwrap();
+    assert!(ask(&mut paths, &world, 0.).first.x > 0.15);
+    world.despawn(a);
+    let (route, air, _) = hear(&mut paths, &scene(&world, space(ear(0.))), &sound, 1.);
+    assert!(route.is_none());
+    assert_eq!(air, Air::behind(1.));
+}
+
+#[test]
+fn follow_all_the_openings_but_never_more_than_eight_or_beyond_range() {
+    let mut world = World::new();
+    let mut ids = Vec::new();
+    for i in 0..=9 {
+        let z = -4. * i as f32;
+        room(&mut world, &format!("r{i}"), Vec3::new(0., 1.5, z), Vec3::new(12., 3., 4.));
+        if i > 0 {
+            let x = if i % 2 == 0 { 2. } else { -2. };
+            ids.push(opening(&mut world, "passage", Vec3::new(x, 0., z + 2.), &[]));
+        }
+    }
+    let mut paths = Paths::default();
+    let around = scene(&world, space(Vec3::new(0., 1.5, 0.)));
+    let ask = |paths: &mut Paths, i: usize, range| {
+        let sound = Sound { range: Some(range), ..Sound::new("note", Vec3::new(0., 1.5, -4. * i as f32)) };
+        hear(paths, &around, &sound, 1.).0
+    };
+    let way = ask(&mut paths, 8, 70.).unwrap();
+    assert_eq!(way.via, [Some(ids[0]), Some(ids[1]), Some(ids[2]), Some(ids[3])]);
+    assert_eq!(way.points().len(), 10);
+    assert!(way.first.x < 0. && way.last.x < 0. && way.detour > 0.1);
+    assert!(ask(&mut paths, 9, 70.).is_none());
+    assert!(ask(&mut paths, 2, 8.5).is_none());
+}
+
+#[test]
+fn a_closed_middle_door_keeps_its_turn_at_the_probes() {
+    let mut world = World::new();
+    for i in 0..4 {
+        let z = -4. * i as f32;
+        room(&mut world, "room", Vec3::new(0., 1.5, z), Vec3::new(12., 3., 4.));
+        if i > 0 {
+            opening(&mut world, "passage", Vec3::new(0., 0., z + 2.), &[]);
+        }
+    }
+    let ear = Vec3::new(0., 1.5, 0.);
+    let sound = Vec3::new(0., 1.5, -12.);
+    let physics = Physics::new();
+    let closed = Cell::new(true);
+    let walls = |a: Vec3, b: Vec3, _| {
+        (closed.get() && (a.z + b.z + 12.).abs() < 0.1).then_some(agentengine_reflect::Wall {
+            entity: 1,
+            unit: 1.,
+            near: 0.1,
+            far: 0.1,
+        })
+    };
+    let around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear)) };
+    let mut doors = Doors::default();
+    for picture in 1..=3 {
+        let spent = Cell::new(0);
+        let rays = Rays::limited(&around, &spent, 160);
+        doors.refresh(&rays, &around.rooms());
+        doors.start(ear, 30., false);
+        assert!(doors.want(sound));
+        doors.measure(&rays, picture);
+        assert_eq!(spent.get(), 15);
+        assert_eq!(doors.routes(&rays, ear, sound, 30.).is_none(), closed.get());
+        if picture == 2 {
+            closed.set(false);
+        }
+    }
+}
+
+#[test]
+fn faults_name_the_mark_the_closest_room_and_the_orientation() {
+    let mut world = World::new();
+    let hall = room(&mut world, "kitchen", SOURCE, Vec3::new(12., 3., 8.));
+    let mark = opening(&mut world, "hatch", Vec3::ZERO, &["kichen"]);
+    let now = Now::default();
+    let faults = |world: &World| now.openings(&scene(world, space(ear(0.))));
+    let first = faults(&world);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].cause.contains("hatch") && first[0].cause.contains("kichen") && first[0].fix.contains("kitchen"));
+    assert!(faults(&world).is_empty(), "report an unchanged problem only once");
+    world.get_mut::<Opening>(mark).unwrap().rooms = vec!["kitchen".into(), "kitchen".into()];
+    assert!(faults(&world)[0].fix.contains("local X"));
+    world.get_mut::<Opening>(mark).unwrap().rooms = vec!["kitchen".into()];
+    assert!(faults(&world).is_empty());
+    world.rename(hall, "Kitchen");
+    assert!(faults(&world)[0].fix.contains("Kitchen"));
+    world.despawn(hall);
+    assert!(!faults(&world)[0].fix.is_empty());
+    world.get_mut::<Opening>(mark).unwrap().rooms.clear();
+    assert!(faults(&world)[0].fix.contains("local X"));
+    world.get_mut::<Opening>(mark).unwrap().size.x = f32::NAN;
+    assert!(faults(&world)[0].cause.contains("size"));
+}
+
+#[test]
+fn inspect_reuses_the_same_answers_and_a_world_cut_forgets_them() {
+    let (mut world, physics) = door(true);
+    let who = world.spawn("bell");
+    world.with(who, Transform::at(SOURCE)).with(who, SoundSource::new("click"));
+    let folder = tempfile::tempdir().unwrap();
+    let library = crate::library::Library::new(folder.path().to_owned());
+    let calls = Cell::new(0);
+    let walls = |from, to, flat| {
+        calls.set(calls.get() + 1);
+        physics.wall_between(from, to, flat)
+    };
+    let mut now = Now::default();
+    let inspect = |now: &Now, world: &World| {
+        let around = Around { game: Some(&physics), walls: &walls, now: Some(now), ..scene(world, space(ear(3.))) };
+        let list = now.list(&around, Tick(1), &library, [1.; 4], 10);
+        let _ = Now::echo(&around);
+        list
+    };
+    let first = inspect(&now, &world);
+    assert_eq!(first[0]["via"], "door");
+    assert_eq!(first[0]["rays"], 6);
+    assert!(first[0]["from"].is_array() && first[0]["way"].as_f64().unwrap() > 8.);
+    assert!(first[0]["loss"].is_array() && first[0]["detour"].as_f64().unwrap() > 0.);
+    assert_eq!(first, inspect(&now, &world));
+    assert_eq!(calls.get(), 6);
+    now.jump(None);
+    let mut next = World::new();
+    let other = next.spawn("bell");
+    next.with(other, Transform::at(SOURCE)).with(other, SoundSource::new("click"));
+    let next_ear = scene(&next, space(ear(3.)));
+    let list = now.list(&next_ear, Tick(2), &library, [1.; 4], 10);
+    assert!(list[0].get("via").is_none());
+}
+
+#[cfg(feature = "physics-flat")]
+#[test]
+fn a_flat_segment_uses_the_physics_scale_even_when_the_camera_zooms() {
+    use agentengine_physics::{Collider2, Physics2};
+    use agentengine_world::Transform2;
+    let mut world = World::new();
+    let room = world.spawn("box");
+    world
+        .with(room, Transform2::at(Vec2::new(0., -400.)))
+        .with(room, Room { size: Some(Vec3::new(4000., 800., 0.)), ..Room::default() });
+    let mark = world.spawn("door");
+    world.with(mark, Transform2::default()).with(mark, Opening { size: Vec2::new(120., 1.), ..Opening::default() });
+    for sign in [-1., 1.] {
+        let wall = world.spawn("partition");
+        world
+            .with(wall, Transform2::at(Vec2::new(sign * 1030., 0.)))
+            .with(wall, Collider2::rect(Vec2::new(1940., 60.)));
+    }
+    let mut physics = Physics2::with_unit(100.);
+    physics.sync(&mut world);
+    let walls = |from, to, flat| physics.wall_between(from, to, flat);
+    let mut paths = Paths::default();
+    for height in [800., 2000.] {
+        let flat = Ear::Flat { center: Vec2::new(300., 400.), height };
+        let around = Around { walls: &walls, game: Some(&physics), ..scene(&world, flat) };
+        let sound = Sound::new("key", Vec2::new(0., -400.));
+        let way = hear(&mut paths, &around, &sound, 1.).0.unwrap();
+        assert_eq!(way.via[0], Some(mark));
+        assert!(way.points()[1].distance_to(Vec3::new(60., 0., 0.)) < 0.01);
+        assert!((8.54..8.72).contains(&way.length), "{way:?}");
+        assert_eq!(way.from.z, 0.);
+    }
+}
