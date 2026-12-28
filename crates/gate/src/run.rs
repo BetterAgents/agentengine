@@ -7,9 +7,10 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
+use std::panic::{UnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,13 +48,7 @@ pub fn programs(tests: &[Test], line: Option<&Line>, list: bool) -> Result<i32> 
         while finished.len() < tests.len() {
             while let Some((index, share)) = budget.next(&mut pending, tests, &times, list) {
                 let test = &tests[index];
-                let send = send.clone();
-                scope.spawn(move || {
-                    let began = Instant::now();
-                    let threads = share.threads;
-                    let output = start(test, share);
-                    let _ = send.send((index, threads, began.elapsed(), output));
-                });
+                worker(scope, &send, index, share.threads, move || start(test, share));
             }
             // The places of a program can come back before the program ends.
             let Ok((index, threads, elapsed, output)) = receive.recv_timeout(Duration::from_secs(1)) else { continue };
@@ -93,7 +88,7 @@ pub fn programs(tests: &[Test], line: Option<&Line>, list: bool) -> Result<i32> 
                 eprintln!(
                     "{}",
                     Fault::new(format!("could not run {name}: {error}"))
-                        .fix("rebuild with `cargo test --workspace --no-run`")
+                        .fix("run `cargo test --workspace` or retry with fewer jobs using `CARGO_BUILD_JOBS=1`")
                 );
                 1
             }
@@ -110,21 +105,47 @@ struct Share {
     extra: Option<Places>,
 }
 
+type Finished = (usize, usize, Duration, io::Result<Output>);
+
+/// The scheduler needs exactly one answer for every share it gives out, even if the thread
+/// cannot start or unwinds before it can return its result.
+fn worker<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    send: &'scope Sender<Finished>,
+    index: usize,
+    threads: usize,
+    run: impl FnOnce() -> io::Result<Output> + Send + UnwindSafe + 'scope,
+) {
+    let began = Instant::now();
+    let finish = move |output| {
+        let _ = send.send((index, threads, began.elapsed(), output));
+    };
+    let started = thread::Builder::new().spawn_scoped(scope, move || {
+        finish(catch_unwind(run).unwrap_or_else(|_| Err(io::Error::other("the test worker panicked"))));
+    });
+    if let Err(error) = started {
+        finish(Err(io::Error::other(format!("cannot start a test worker: {error}"))));
+    }
+}
+
 fn start(test: &Test, share: Share) -> io::Result<Output> {
-    let child = test
-        .call
-        .command()
-        .env("RUST_TEST_THREADS", share.threads.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let process = child.id();
+    let mut command = test.call.command();
+    command.env("RUST_TEST_THREADS", share.threads.to_string());
+    let Some(places) = share.extra.filter(|places| places.held() > 0) else { return command.output() };
     thread::scope(|scope| {
+        // Start the follower first. If a thread cannot be created there is no child to lose.
+        // If the program fails to start, dropping the sender releases the follower and its places.
+        let (started, process) = channel();
         let (end, ends) = channel();
-        if let Some(places) = share.extra {
-            scope.spawn(move || places.follow(process, &ends));
-        }
+        thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                if let Ok(id) = process.recv() {
+                    places.follow(id, &ends);
+                }
+            })
+            .map_err(|error| io::Error::other(format!("cannot start the thread that follows the program: {error}")))?;
+        let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let _ = started.send(child.id());
         let output = child.wait_with_output();
         drop(end);
         output
@@ -194,6 +215,51 @@ impl<'a> Budget<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_that_panics_or_cannot_start_a_program_still_answers_once_and_returns_its_places() {
+        let folder = tempfile::tempdir().unwrap();
+        let line = Line::at(folder.path(), 6).unwrap();
+        let tests = [Test::default(), Test::default()];
+        let mut budget = Budget {
+            line: Some(&line),
+            places: Some(line.places()),
+            limit: 6,
+            most: 2,
+            running: 0,
+            drawing: 0,
+            assigned: 0,
+        };
+        let mut queue = vec![0, 1];
+        let times = Times::new();
+        let (send, receive) = channel();
+        thread::scope(|scope| {
+            while let Some((index, share)) = budget.next(&mut queue, &tests, &times, false) {
+                let test = &tests[index];
+                worker(scope, &send, index, share.threads, move || {
+                    if index == 0 {
+                        panic!("a test worker failed");
+                    }
+                    // An empty program path fails after the follower has started.
+                    start(test, share)
+                });
+            }
+            assert!(queue.is_empty());
+            let mut seen = [false; 2];
+            for _ in &tests {
+                let (index, threads, _, result) = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(!std::mem::replace(&mut seen[index], true));
+                assert_eq!(threads, 2);
+                let error = result.unwrap_err();
+                if index == 0 {
+                    assert!(error.to_string().contains("panicked"), "{error}");
+                }
+                budget.give(&tests[index], threads);
+            }
+        });
+        assert!(receive.try_recv().is_err());
+        assert_eq!((budget.running, budget.assigned, line.places().free()), (0, 0, 6));
+    }
 
     #[test]
     fn two_drawing_programs_leave_room_for_one_without_a_card() {
