@@ -597,7 +597,7 @@ impl Told {
                 } else if let Some(start) = since.take() {
                     let ms = start.elapsed().as_secs_f64() * 1e3;
                     self.log.push(serde_json::json!({
-                        "level": "warn", "text": format!("waited {ms:.3} ms for {cell} at tick {}", tick.0),
+                        "level": "info", "text": format!("waited {ms:.3} ms for {cell} at tick {}", tick.0),
                         "cell": cell.to_string(), "wait_ms": ms, "tick": tick.0
                     }));
                 }
