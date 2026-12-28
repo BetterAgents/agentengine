@@ -82,7 +82,7 @@ struct Known {
 impl<G: Game> Host<G> {
     /// Play for about so many ticks, and return the script. The tape has it too.
     pub(super) fn play_alone(&mut self, ticks: u64) -> Result<Vec<String>> {
-        self.tape = Some(Box::new(Tape::new()));
+        self.tape.put(Box::new(Tape::<G>::new()));
         let mut script: Vec<String> = Vec::new();
         let mut known = Known::default();
         let begun = Instant::now();

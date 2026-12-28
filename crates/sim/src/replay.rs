@@ -35,33 +35,46 @@ impl Recorder {
     /// `every` is the number of ticks between two hashes. 1 finds the exact
     /// tick of a difference, a larger number costs less.
     pub fn new<S: Simulation>(seed: u64, from: Tick, sim: &S, every: u32) -> Self {
-        let hashes = vec![(from, sim.state_hash())];
-        let replay = Replay { seed, from, start: sim.save(), until: from, commands: Vec::new(), hashes };
+        Self::begin(seed, from, sim.save(), sim.state_hash(), every)
+    }
+    /// The same for somebody who has the saved state and its hash, and no [`Simulation`] at hand.
+    pub fn begin(seed: u64, from: Tick, start: Vec<u8>, hash: u64, every: u32) -> Self {
+        let replay = Replay { seed, from, start, until: from, commands: Vec::new(), hashes: vec![(from, hash)] };
         Self { replay, every: u64::from(every.max(1)) }
     }
 
     /// Call after each step with the commands it was given.
     pub fn record<S: Simulation>(&mut self, tick: Tick, commands: &[S::Command], sim: &S) {
+        let write = |command: &S::Command| {
+            let mut bytes = Vec::new();
+            S::write_command(command, &mut bytes);
+            bytes
+        };
+        let result = sim.recorded_result();
+        self.record_bytes(tick, commands.iter().chain(result.iter()).map(write), || sim.state_hash());
+    }
+    /// The same with commands that are written already. `hash` is only asked for when it is time for one.
+    pub fn record_bytes(&mut self, tick: Tick, commands: impl Iterator<Item = Vec<u8>>, hash: impl FnOnce() -> u64) {
         if self.replay.length() >= LONGEST {
             return;
         }
         debug_assert_eq!(tick, self.replay.until.next(), "a step was not recorded");
         self.replay.until = tick;
-        for command in commands.iter().chain(sim.recorded_result().iter()) {
-            let mut bytes = Vec::new();
-            S::write_command(command, &mut bytes);
-            self.replay.commands.push((tick, bytes));
-        }
+        self.replay.commands.extend(commands.map(|bytes| (tick, bytes)));
         let length = self.replay.length();
         if length.is_multiple_of(self.every) || length == LONGEST {
-            self.replay.hashes.push((tick, sim.state_hash()));
+            self.replay.hashes.push((tick, hash()));
         }
     }
 
-    pub fn finish<S: Simulation>(mut self, sim: &S) -> Replay {
+    pub fn finish<S: Simulation>(self, sim: &S) -> Replay {
+        self.end(|| sim.state_hash())
+    }
+    /// The same for somebody who can tell the hash of the state.
+    pub fn end(mut self, hash: impl FnOnce() -> u64) -> Replay {
         let end = self.replay.until;
         if self.replay.hashes.last().is_none_or(|(tick, _)| *tick != end) {
-            self.replay.hashes.push((end, sim.state_hash()));
+            self.replay.hashes.push((end, hash()));
         }
         self.replay
     }

@@ -1,5 +1,5 @@
 //! A game that runs: its state, the keys, and what is remembered of it. No window, no picture, no clock.
-use crate::any::{AnyGame, Commands};
+use crate::any::{AnyGame, Commands, one_game};
 use crate::base::{Base, shown};
 #[cfg(not(feature = "packaged"))]
 use crate::controls::Heard;
@@ -34,7 +34,7 @@ use agentengine_animation::{Animator, Poses};
 use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
 use agentengine_reflect::{Reader, Reflect, Shape, Shapes, TypeKind, Value, closest, json, state_hash};
 use agentengine_sim::{Recorder, Replay, Simulation};
-use agentengine_sprite::{self as sprite, Camera2, Past, SpriteAnimation, View2};
+use agentengine_sprite::{self as sprite, AnimationEvent, Camera2, Past, SpriteAnimation, View2};
 use agentengine_world::{Entity, Types, World};
 use std::any::Any;
 use std::cell::RefCell;
@@ -91,12 +91,12 @@ impl<G: Game> State<G> {
     }
 
     fn from_recording(base: Base, state: &[u8]) -> Result<Self> {
-        let opened = unwrap(state).ok_or_else(|| Fault::new("the recording is of another version of the engine"))?;
+        let opened = opened(state)?;
         let (game, _) = agentengine_reflect::load_with(opened.state, base.reader())?;
         Ok(Self::new(game, base, opened.kept))
     }
 
-    fn command(bytes: &[u8], mut reader: Reader) -> Result<G::Command> {
+    pub(crate) fn command(bytes: &[u8], mut reader: Reader) -> Result<G::Command> {
         let value = agentengine_reflect::serde_json::from_slice(bytes)
             .map_err(|e| Fault::new(format!("a command of the recording is damaged: {e}")))?;
         let command = G::Command::from_value(&value, &mut reader);
@@ -124,18 +124,11 @@ impl<G: ?Sized> State<G> {
     }
 }
 
-impl<G: Game> Simulation for State<G> {
-    type Command = G::Command;
-
-    fn restore(_seed: u64, state: &[u8]) -> Result<Self> {
-        Self::from_recording(Base::known::<G>()?, state)
-    }
-    fn save(&self) -> Vec<u8> {
-        wrap(self.base.scenes.hash(), &self.kept, &agentengine_reflect::save(&self.game))
-    }
-    fn step(&mut self, tick: Tick, commands: &[G::Command]) {
+impl State<dyn AnyGame> {
+    /// What comes before the step of the game. Returns what the sprites have reached, or nothing if there is no step.
+    fn before_step(&mut self, tick: Tick) -> Option<Vec<AnimationEvent>> {
         if self.map_fault.is_some() {
-            return;
+            return None;
         }
         self.told = Told { refused: self.heeds.then(Vec::new), ..Told::default() };
         if let Some(map) = self.game.map_mut() {
@@ -148,40 +141,40 @@ impl<G: Game> Simulation for State<G> {
                 }
                 fault.cause = format!("map `{}` at tick {}: {}", map.name(), tick.0, fault.cause);
                 self.map_fault = Some(Box::new(shown(fault)));
-                return;
+                return None;
             }
             if self.told.cells.is_some() {
                 crate::ground::settle(&mut map.world, &self.base);
             }
         }
         let library = &self.base.library;
-        let sprite_events = match self.game.world_mut() {
+        Some(match self.game.world_mut() {
             Some(world) if world.first::<SpriteAnimation>().is_some() && freeze::left(world) == 0 => {
                 sprite::animate(world, &library.art(), Tick::DT)
             }
             _ => Vec::new(),
-        };
+        })
+    }
+    /// The step of a [`Simulation`], with commands whose type nobody knows here.
+    fn step(&mut self, tick: Tick, commands: &Commands) {
+        let Some(sprite_events) = self.before_step(tick) else { return };
         #[cfg(not(feature = "packaged"))]
         if let Some(sight) = &mut self.order.sight {
-            sight.begin(tick, commands);
+            sight.begin(tick, commands.to_values());
         }
-        self.game.step(&mut Step {
-            commands,
-            tick,
-            seconds: Tick::DT,
-            time: tick.seconds(),
-            sprite_events: &sprite_events,
-            told: &mut self.told,
-            base: &self.base,
-            kept: &mut self.kept,
-            order: &mut self.order,
-        });
+        let Self { game, told, base, kept, order, .. } = self;
+        game.step(commands, Step::empty(tick, &sprite_events, told, base, kept, order));
+        self.after_step(tick, &sprite_events);
+    }
+    /// What the engine does after the game: figures, cameras, sounds.
+    fn after_step(&mut self, tick: Tick, sprite_events: &[AnimationEvent]) {
         #[cfg(not(feature = "packaged"))]
         if let Some(sight) = &mut self.order.sight {
             sight.end(&self.game);
         }
         self.order.look(&mut self.told.warnings);
         self.ran.add(self.told.ran);
+        let library = &self.base.library;
         hints::look(&mut self.game, self.ran, tick.0, library, &mut self.told.warnings);
         let Some(world) = self.game.world_mut() else { return };
         let still = !self.told.animated && freeze::left(world) > 0;
@@ -200,10 +193,54 @@ impl<G: Game> Simulation for State<G> {
         rig::follow(&mut self.game, library, &self.told.cuts);
         let Some(world) = self.game.world_mut() else { return };
         trail::pass(world, &self.told.cuts, still);
-        sound::figures(world, &sprite_events, tick.0, library, &mut self.told.sounds);
+        sound::figures(world, sprite_events, tick.0, library, &mut self.told.sounds);
         agentengine_particles::sweep(world, tick.0);
         agentengine_land::sweep(world, tick.0);
         crate::ground::settle(world, &self.base);
+    }
+    fn hash(&self) -> u64 {
+        state_hash(&self.game)
+    }
+    fn save(&self) -> Vec<u8> {
+        wrap(self.base.scenes.hash(), &self.kept, &agentengine_reflect::save(&self.game))
+    }
+    fn recorder(&self, seed: u64, tick: Tick, every: u32) -> Recorder {
+        Recorder::begin(seed, tick, self.save(), self.hash(), every)
+    }
+    /// Begin with another state of the same game.
+    fn begin(&mut self, game: Box<dyn AnyGame>, base: Base, kept: Kept) {
+        (self.told, self.ran, self.order, self.heeds) = (Told::default(), Ran::default(), Order::default(), false);
+        self.game.put(game);
+        (self.base, self.kept) = (base, kept);
+        self.attach();
+    }
+    fn attach(&mut self) {
+        let Self { game, base, .. } = self;
+        self.map_fault = game.map_mut().and_then(|map| base.cells.attach(base, map).err()).map(Box::new);
+    }
+}
+
+impl<G: Game> Simulation for State<G> {
+    type Command = G::Command;
+
+    fn restore(_seed: u64, state: &[u8]) -> Result<Self> {
+        Self::from_recording(Base::known::<G>()?, state)
+    }
+    fn save(&self) -> Vec<u8> {
+        let any: &State<dyn AnyGame> = self;
+        any.save()
+    }
+    fn step(&mut self, tick: Tick, commands: &[G::Command]) {
+        let any: &mut State<dyn AnyGame> = self;
+        let Some(sprite_events) = any.before_step(tick) else { return };
+        #[cfg(not(feature = "packaged"))]
+        if let Some(sight) = &mut self.order.sight {
+            sight.begin(tick, commands.iter().map(Reflect::to_value).collect());
+        }
+        let Self { game, told, base, kept, order, .. } = self;
+        game.step(&mut Step::empty(tick, &sprite_events, told, base, kept, order).with(commands));
+        let any: &mut State<dyn AnyGame> = self;
+        any.after_step(tick, &sprite_events);
     }
     fn state_hash(&self) -> u64 {
         state_hash(&self.game)
@@ -383,7 +420,7 @@ impl<G: Game> Session<G> {
         faults.extend(base.check());
         faults.append(&mut player.faults);
         let kept = player.kept();
-        let (first, told) = first::<G>(seed, scene, &base, &kept).map_err(|fault| {
+        let (first, told) = first(seed, scene, &base, &kept, |start| Ok(Box::new(G::new(start)?))).map_err(|fault| {
             // It names only one of the mistakes, or several in one text. Here is each by itself.
             let known = |line: &str| faults.iter().any(|other| line.contains(&other.cause));
             let at = faults.iter().rposition(|other| fault.cause.contains(&other.cause));
@@ -392,7 +429,7 @@ impl<G: Game> Session<G> {
             last.unwrap_or(fault)
         })?;
         faults.extend(told);
-        let mut session = Self::with(State::new(first, base, kept), settings, controls, files, folder);
+        let mut session = Self::with(State::new(one_game(first), base, kept), settings, controls, files, folder);
         session.seed = seed;
         session.player = player;
         session.read_bindings();
@@ -612,10 +649,10 @@ impl Session<dyn AnyGame> {
     }
 }
 
-impl<G: Game> Session<G> {
+impl Session<dyn AnyGame> {
     #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
     pub(crate) fn record_each_tick(&mut self) {
-        self.black_box = Some(Recorder::new(self.seed, self.tick, &self.state, 1));
+        self.black_box = Some(self.state.recorder(self.seed, self.tick, 1));
     }
 
     /// Compute one tick, if the game can go on.
@@ -624,7 +661,7 @@ impl<G: Game> Session<G> {
     }
 
     /// A host has already sampled every player's controls and ordered their commands.
-    pub(crate) fn advance(&mut self, supplied: Option<Vec<G::Command>>) {
+    pub(crate) fn advance(&mut self, supplied: Option<Commands>) {
         if self.broken.is_some() {
             return;
         }
@@ -639,7 +676,7 @@ impl<G: Game> Session<G> {
             self.take_scenes();
         }
         if self.keeps && self.black_box.is_none() {
-            self.black_box = Some(Recorder::new(self.seed, self.tick, &self.state, EVERY));
+            self.black_box = Some(self.state.recorder(self.seed, self.tick, EVERY));
         }
         self.look_at_files();
         self.places.for_picture(self.state.game.world(), self.smooth);
@@ -647,12 +684,12 @@ impl<G: Game> Session<G> {
             if let Some(world) = self.state.game.world() {
                 self.past.remember(world);
             }
-            self.previous = self.state.game.previous().map(|game| Box::new(game) as Box<dyn Any>);
+            self.previous = self.state.game.previous();
             self.view = self.state.game.view();
         }
         let tick = self.tick.next();
         let sample = supplied.is_none();
-        let mut commands = supplied.unwrap_or_else(|| std::mem::take(self.queue.list_mut()));
+        let mut commands = supplied.unwrap_or_else(|| self.queue.take());
         let began = Instant::now();
         let result = if self.loud {
             self.compute(tick, &mut commands, sample);
@@ -688,11 +725,11 @@ impl<G: Game> Session<G> {
         self.pose();
         self.compare();
         if let Some((recorder, _, course)) = &mut self.recording {
-            recorder.record(tick, &commands, &self.state);
+            recorder.record_bytes(tick, commands.to_bytes().into_iter(), || self.state.hash());
             course.look(tick, &self.state.game);
         }
         if let Some(recorder) = &mut self.black_box {
-            recorder.record(tick, &commands, &self.state);
+            recorder.record_bytes(tick, commands.to_bytes().into_iter(), || self.state.hash());
         }
         self.controls.end_tick();
         self.listen(sample);
@@ -874,8 +911,8 @@ impl Session<dyn AnyGame> {
     }
 }
 
-impl<G: Game> Session<G> {
-    fn compute(&mut self, tick: Tick, commands: &mut Vec<G::Command>, sample: bool) {
+impl Session<dyn AnyGame> {
+    fn compute(&mut self, tick: Tick, commands: &mut Commands, sample: bool) {
         if self.controls.eye.is_none() {
             self.aim();
         }
@@ -888,7 +925,7 @@ impl<G: Game> Session<G> {
                 while let Some((at, bytes)) = script.replay.commands.get(script.next)
                     && *at <= tick
                 {
-                    commands.extend(State::<G>::command(bytes, self.state.base.reader()));
+                    self.state.game.read_command(bytes, self.state.base.reader(), commands);
                     script.next += 1;
                 }
             }
@@ -897,10 +934,10 @@ impl<G: Game> Session<G> {
         }
         #[cfg(not(feature = "packaged"))]
         if let Some(heeded) = &mut self.heeded {
-            heeded.commands = commands.iter().map(Reflect::to_value).collect();
+            heeded.commands = commands.to_values();
         }
         if let Some(counted) = &mut self.counted {
-            for name in commands.iter().filter_map(|command| agentengine_reflect::variant(command)) {
+            for name in commands.names() {
                 *counted.entry(name).or_default() += 1;
             }
         }
@@ -1138,9 +1175,7 @@ impl Session<dyn AnyGame> {
     /// Go on from another state.
     fn jump(&mut self, game: Box<dyn AnyGame>, kept: Option<Kept>, tick: Tick, seed: u64) {
         self.state.game.put(game);
-        let base = &self.state.base;
-        self.state.map_fault =
-            self.state.game.map_mut().and_then(|map| base.cells.attach(base, map).err()).map(Box::new);
+        self.state.attach();
         if let Some(kept) = kept {
             // `restart` of the tool comes this way with what the player has kept themselves.
             self.borrowed = kept != self.player.kept();
@@ -1257,7 +1292,9 @@ impl<G: Game> Session<G> {
         self.log.clear();
         self.forget_told();
     }
+}
 
+impl Session<dyn AnyGame> {
     /// Start again in one of the scenes, or at the beginning.
     pub fn restart(&mut self, scene: Option<&str>) -> Result<()> {
         self.can_jump()?;
@@ -1269,11 +1306,12 @@ impl<G: Game> Session<G> {
             self.once(&fault);
         }
         let kept = self.player.kept();
-        let (game, faults) = guard(|| first::<G>(self.seed, scene, &base, &kept))??;
+        let own = &self.state.game;
+        let (game, faults) = guard(|| first(self.seed, scene, &base, &kept, |start| own.start(start)))??;
         faults.iter().for_each(|fault| self.once(fault));
         self.files.scenes_changed = false;
         base.keep();
-        self.state = State::new(game, base, kept);
+        self.state.begin(game, base, kept);
         self.borrowed = false;
         self.tick = Tick(0);
         self.edited();
@@ -1286,9 +1324,6 @@ impl<G: Game> Session<G> {
         self.now = Now::default();
         Ok(())
     }
-}
-
-impl Session<dyn AnyGame> {
     fn loaded(&self) -> Vec<String> {
         if let Some(map) = self.state.game.map() {
             // Which cells happen to be present does not change the starting map.
@@ -1314,7 +1349,7 @@ impl Session<dyn AnyGame> {
     }
 }
 
-impl<G: Game> Session<G> {
+impl Session<dyn AnyGame> {
     pub fn record(&mut self) -> Result<()> {
         if self.broken.is_some() {
             return Err(Fault::new("the game has stopped").fix("load a state or a scenario first"));
@@ -1322,12 +1357,12 @@ impl<G: Game> Session<G> {
         let begun = if self.tick == Tick(0) { self.begun.clone() } else { Begun::Later };
         let mut course = Course::default();
         course.look(self.tick, &self.state.game);
-        self.recording = Some((Recorder::new(self.seed, self.tick, &self.state, EVERY), begun, course));
+        self.recording = Some((self.state.recorder(self.seed, self.tick, EVERY), begun, course));
         Ok(())
     }
     pub fn finish(&mut self) -> Result<Replay> {
         let (recorder, begun, _) = self.recording.take().ok_or_else(|| Fault::new("no recording is running"))?;
-        Ok(recording::complete(recorder.finish(&self.state), &begun, &self.state.game))
+        Ok(recording::complete(recorder.end(|| self.state.hash()), &begun, &self.state.game))
     }
 }
 
@@ -1338,10 +1373,10 @@ impl Session<dyn AnyGame> {
     }
 }
 
-impl<G: Game> Session<G> {
+impl Session<dyn AnyGame> {
     /// Everything since the start or the last edit.
     pub fn recorded(&self) -> Option<Replay> {
-        let replay = self.black_box.clone()?.finish(&self.state);
+        let replay = self.black_box.clone()?.end(|| self.state.hash());
         let begun = if replay.from == Tick(0) { self.begun.clone() } else { Begun::Later };
         Some(recording::complete(replay, &begun, &self.state.game))
     }
@@ -1352,7 +1387,10 @@ impl<G: Game> Session<G> {
         if !same_scenes(&replay, self.base()) {
             self.note("the scene files have changed since the recording");
         }
-        self.state = State::from_recording(self.base().clone(), &replay.start)?;
+        let opened = opened(&replay.start)?;
+        let base = self.base().clone();
+        let game = self.state.game.load_with(opened.state, base.reader())?;
+        self.state.begin(game, base, opened.kept);
         self.borrowed = true;
         (self.seed, self.tick) = (replay.seed, replay.from);
         self.edited();
@@ -1361,20 +1399,16 @@ impl<G: Game> Session<G> {
         Ok(())
     }
     /// The step of `tick` did not come back. Leave everything that helps to find out why.
-    fn stop(&mut self, fault: Fault, tick: Tick, commands: &[G::Command]) {
+    fn stop(&mut self, fault: Fault, tick: Tick, commands: &Commands) {
         let recording = self.recording.take().map(|(recorder, ..)| recorder);
         let replay = self.black_box.take().or(recording).map(|recorder| {
-            let mut replay = recorder.finish(&self.state);
+            let mut replay = recorder.end(|| self.state.hash());
             // The last hash is that of the half changed state, under the number of the last good tick.
             let from = replay.from;
             replay.hashes.retain(|(at, _)| at.next() < tick || *at == from);
             replay.until = tick;
             replay.hashes.push((tick, UNFINISHED));
-            for command in commands {
-                let mut bytes = Vec::new();
-                State::<G>::write_command(command, &mut bytes);
-                replay.commands.push((tick, bytes));
-            }
+            replay.commands.extend(commands.to_bytes().into_iter().map(|bytes| (tick, bytes)));
             replay
         });
         let files = replay.map(|replay| self.leave(&replay, tick, &fault));
@@ -1396,22 +1430,17 @@ impl<G: Game> Session<G> {
     fn leave(&self, replay: &Replay, tick: Tick, fault: &Fault) -> Result<(String, Option<String>)> {
         let folder = self.root.join(".x/crash");
         std::fs::create_dir_all(&folder)?;
-        let name = format!("{}-{}-tick{}", G::NAME, std::process::id(), tick.0);
+        let name = format!("{}-{}-tick{}", self.base().kind.name, std::process::id(), tick.0);
         let file = folder.join(format!("{name}.replay"));
         std::fs::write(&file, replay.to_bytes())?;
         std::fs::write(folder.join(format!("{name}.txt")), format!("{fault}\n"))?;
         // The state in memory is half changed. Play up to the last good one, unless that takes too long.
         let began = Instant::now();
         let before = guard(|| {
-            let mut player = agentengine_sim::Player::<State<G>>::new(replay).ok()?;
-            while player.tick().next() < tick {
-                player.step().ok()?;
-                if began.elapsed() > Duration::from_secs(2) {
-                    return None;
-                }
-            }
-            Some(json!({"game": G::NAME, "tick": player.tick().0, "seed": self.seed,
-                "kept": player.sim().kept.to_json(), "state": player.sim().game.to_save()}))
+            let mut goes_on = || began.elapsed() <= Duration::from_secs(2);
+            let (last, kept, state) = self.state.game.play_until(replay, tick, &mut goes_on)?;
+            let game = self.base().kind.name;
+            Some(json!({"game": game, "tick": last.0, "seed": self.seed, "kept": kept, "state": state}))
         });
         let state = before.ok().flatten().and_then(|state| {
             let file = folder.join(format!("{name}.state.json"));
@@ -1695,8 +1724,18 @@ fn event_of(fault: &Fault) -> Value {
     json!({"level": level, "text": fault.to_string()})
 }
 
-/// The first state of a game, and what else was wrong.
-pub(crate) fn first<G: Game>(seed: u64, scene: Option<&str>, base: &Base, kept: &Kept) -> Result<(G, Vec<Fault>)> {
+fn opened(start: &[u8]) -> Result<recording::Opened<'_>> {
+    unwrap(start).ok_or_else(|| Fault::new("the recording is of another version of the engine"))
+}
+
+/// The first state of a game that `make` makes, and what else was wrong.
+pub(crate) fn first(
+    seed: u64,
+    scene: Option<&str>,
+    base: &Base,
+    kept: &Kept,
+    make: impl FnOnce(&mut Start) -> Result<Box<dyn AnyGame>>,
+) -> Result<(Box<dyn AnyGame>, Vec<Fault>)> {
     if let Some(scene) = scene {
         let known = base.names();
         if !known.iter().any(|name| name == scene) {
@@ -1709,7 +1748,7 @@ pub(crate) fn first<G: Game>(seed: u64, scene: Option<&str>, base: &Base, kept: 
         }
     }
     let mut start = Start::new(seed, scene, base, kept);
-    let mut game = G::new(&mut start).map_err(shown)?;
+    let mut game = make(&mut start).map_err(shown)?;
     if game.map().is_some() != game.map_mut().is_some() {
         return Err(Fault::new("the game gives the session only one of its map accessors")
             .fix("return the same map from `Game::map` and `Game::map_mut`"));

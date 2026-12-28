@@ -1,4 +1,5 @@
 //! Tests of everything that a game gets from the other crates by a line in a scene file.
+use crate::any::AnyGame;
 use crate::host::Host;
 use crate::picture::{Pixels, Shot};
 use crate::prelude::*;
@@ -349,7 +350,8 @@ fn a_game_has_kinds_of_files_of_its_own() {
 
     // Each of them is something to begin with, as `start.scene`.
     assert_eq!(host.session.base().names(), ["lemon", "small/plum", "main"]);
-    assert!(crate::session::first::<Parts>(1, Some("lemon"), host.session.base(), &Default::default()).is_ok());
+    let new = |start: &mut Start| Ok(Box::new(Parts::new(start)?) as Box<dyn AnyGame>);
+    assert!(crate::session::first(1, Some("lemon"), host.session.base(), &Default::default(), new).is_ok());
 
     // A change counts in the running game, also with `reload`, and a mistake keeps the last good one.
     write(root, "cakes/lemon.toml", "slices = 12");

@@ -494,21 +494,21 @@ impl<G: Game> Host<G> {
         if film.wants(self.session.tick.0) {
             film.keep(self)?;
         }
-        self.film = Some(Box::new(film));
+        self.film.put(Box::new(film));
         Ok(())
     }
 
     /// After a tick that was no [`step`](Self::step), such as one of a bot that goes back in time.
     pub fn film_now(&mut self) {
-        if let Some(mut film) = self.film.take() {
+        if let Some(mut film) = self.film.take::<Film<G>>() {
             film.after(self);
-            self.film = Some(film);
+            self.film.put(film);
         }
     }
 
     /// The strip of what has happened since [`film`](Self::film).
     pub fn filmed(&mut self) -> Result<Strip> {
-        let mut film = self.film.take().ok_or_else(|| Fault::new("nobody has begun to film"))?;
+        let mut film = self.film.take::<Film<G>>().ok_or_else(|| Fault::new("nobody has begun to film"))?;
         if let Some(fault) = film.fault.take().filter(|_| film.moments.len() < 2) {
             return Err(fault);
         }
@@ -658,17 +658,17 @@ impl<G: Game> Host<G> {
             self.can_draw()?;
             let wish = self.filming(args)?;
             self.film(wish)?;
-            if self.history.is_none() && args["clip"] == true {
+            if !self.history.is_some() && args["clip"] == true {
                 self.remember();
             }
             return Ok(json!({"filming": true}));
         }
         if args["stop"] == true {
-            self.film = None;
+            self.film.clear();
             return Ok(json!({"filming": false}));
         }
         let Some(file) = args["file"].as_str() else {
-            let ticks = self.film.as_ref().map(|film| film.ticks);
+            let ticks = self.film.get::<Film<G>>().map(|film| film.ticks);
             return Ok(json!({"filming": ticks.is_some(), "ticks": ticks}));
         };
         self.can_draw()?;

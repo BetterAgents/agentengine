@@ -3,7 +3,7 @@
 //! The game keeps a copy of itself every few seconds, and what the hands did before each tick. That is enough to compute
 //! the last ticks once more, aside and bit for bit, while the game itself stays where it is.
 use crate::controls::Controls;
-use crate::film::{Filming, Strip};
+use crate::film::{Film, Filming, Strip};
 use crate::game::Game;
 use crate::host::{Host, known, whole};
 use crate::tape::{Hands, Tape};
@@ -96,12 +96,12 @@ fn names(controls: &Controls) -> Vec<String> {
 impl<G: Game> Host<G> {
     /// From now on the last ticks can be seen again.
     pub fn remember(&mut self) {
-        self.history = Some(Box::new(Tape::of_the_last()));
+        self.history.put(Box::new(Tape::<G>::of_the_last()));
     }
 
     /// Do something with the history, and with no more ticks than it has.
     fn recall<T>(&mut self, ticks: u64, what: impl FnOnce(&mut Self, &mut Tape<G>, usize) -> Result<T>) -> Result<T> {
-        let Some(mut tape) = self.history.take() else {
+        let Some(mut tape) = self.history.take::<Tape<G>>() else {
             return Err(Fault::new("this game does not remember its last ticks")
                 .fix("a game that `agentengine run` or `play` has started does"));
         };
@@ -112,7 +112,7 @@ impl<G: Game> Host<G> {
         } else {
             what(self, &mut tape, ticks)
         };
-        self.history = Some(tape);
+        self.history.put(tape);
         done
     }
 
@@ -207,17 +207,17 @@ impl<G: Game> Host<G> {
                 },
                 &mut |host, moment| {
                     if moment.left < there
-                        && let Some(mut film) = host.film.take()
+                        && let Some(mut film) = host.film.take::<Film<G>>()
                     {
                         film.after(host);
-                        host.film = Some(film);
+                        host.film.put(film);
                     }
                     Ok(true)
                 },
             );
-            let astray = played.inspect_err(|_| host.film = None)?;
-            if let Some(name) = host.film.as_ref().and_then(|film| film.lacks()) {
-                host.film = None;
+            let astray = played.inspect_err(|_| host.film.clear())?;
+            if let Some(name) = host.film.get::<Film<G>>().and_then(|film| film.lacks()) {
+                host.film.clear();
                 // It says which names there are.
                 host.entity(&name)?;
                 return Err(Fault::new(format!("`{name}` was not there in the last {}", seconds(there))));

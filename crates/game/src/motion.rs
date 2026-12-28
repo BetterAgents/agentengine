@@ -280,7 +280,7 @@ impl<G: Game> Host<G> {
         }
         if args["stop"] == true {
             // Its script has failed, and nobody wants to know.
-            if let Some(watch) = self.watch.take() {
+            if let Some(watch) = self.watch.take::<Watch<G>>() {
                 let _ = watch.end(self);
             }
             return Ok(json!({"watching": false}));
@@ -299,15 +299,16 @@ impl<G: Game> Host<G> {
     }
     /// From now on look at everything that moves.
     pub(crate) fn watch(&mut self, options: Watching) -> Result<()> {
-        if let Some(old) = self.watch.take() {
+        if let Some(old) = self.watch.take::<Watch<G>>() {
             // One that was never asked for its end, because its script has failed.
             let _ = old.end(self);
         }
-        self.watch = Some(Box::new(Watch::new(self, options)?));
+        let watch = Watch::new(self, options)?;
+        self.watch.put(Box::new(watch));
         Ok(())
     }
     pub(crate) fn watched(&mut self) -> Result<Motion> {
-        let watch = self.watch.take().ok_or_else(|| Fault::new("nobody has begun to watch"))?;
+        let watch = self.watch.take::<Watch<G>>().ok_or_else(|| Fault::new("nobody has begun to watch"))?;
         Motion::of(watch.end(self)?)
     }
 }

@@ -392,7 +392,7 @@ mod tests {
     }
     fn yard(root: &std::path::Path, text: &str) -> Host<Yard> {
         write(root, text);
-        let mut host = Host::new(Session::new(1, None, root.into()).unwrap());
+        let mut host = Host::<Yard>::new(Session::new(1, None, root.into()).unwrap());
         (0..20).for_each(|_| host.session.step());
         host
     }

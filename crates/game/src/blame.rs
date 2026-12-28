@@ -4,6 +4,7 @@
 //! [`Step::system`](crate::Step::system) keeps the world that it finds. What lies outside of the world, such as a field
 //! of the game or the physics, can only be compared after the step.
 use crate::crash::guard;
+use crate::any::AnyGame;
 use crate::game::Game;
 use crate::order::called;
 use crate::session::{EVERY, State};
@@ -71,13 +72,13 @@ pub(crate) struct Sight {
 }
 
 impl Sight {
-    pub fn begin(&mut self, tick: Tick, commands: &[impl Reflect]) {
-        (self.tick, self.commands) = (tick, commands.iter().map(Reflect::to_value).collect());
+    pub fn begin(&mut self, tick: Tick, commands: Vec<Value>) {
+        (self.tick, self.commands) = (tick, commands);
     }
     pub fn system(&mut self, name: &'static str, at: &'static Location<'static>, world: &World) {
         self.found.push(Found { name, at, world: world.clone() });
     }
-    pub fn end(&mut self, game: &impl Game) {
+    pub fn end(&mut self, game: &dyn AnyGame) {
         self.end = Some((state_hash(game), game.world().map(|world| state_hash(world))));
     }
 }

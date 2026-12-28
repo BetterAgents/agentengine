@@ -1,5 +1,6 @@
 //! One game without a window that a bot has for itself: to play a move in it, to look, and to go back.
 use super::moves::{Move, Name};
+use crate::any::one_game;
 use crate::base::Base;
 use crate::controls::Heard;
 use crate::crash::guard;
@@ -90,9 +91,9 @@ pub struct Usable {
 impl<G: Game> Runner<G> {
     /// In the first state of the game, or of one of its scenes.
     pub fn begin(base: Base, scene: Option<&str>, seed: u64) -> Result<Self> {
-        let (game, _) = guard(|| session::first::<G>(seed, scene, &base, &Default::default()))
+        let (game, _) = guard(|| session::first(seed, scene, &base, &Default::default(), |start| Ok(Box::new(G::new(start)?))))
             .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
-        let mut runner = Self::around(game, base, seed)?;
+        let mut runner = Self::around(one_game(game), base, seed)?;
         runner.host.session.begins(scene);
         Ok(runner)
     }

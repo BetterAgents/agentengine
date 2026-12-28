@@ -348,7 +348,7 @@ impl<G: Game> Play<G> {
         parts: &[crate::critic::Part],
         act: impl FnOnce(&mut Self),
     ) -> Result<crate::critic::Critique> {
-        self.host.tape = Some(Box::new(crate::tape::Tape::new()));
+        self.host.tape.put(Box::new(crate::tape::Tape::<G>::new()));
         act(self);
         self.host.judge(parts)
     }
@@ -539,13 +539,13 @@ impl<G: Game> Play<G> {
             Ok([copy, session.saved()?.saved()?])
         };
         let mut both = pair()?;
-        (0..60).for_each(|_| both.iter_mut().for_each(Session::step));
+        (0..60).for_each(|_| both.iter_mut().for_each(|one| one.step()));
         if both[0].hash() != both[1].hash() {
             let cause = "a loaded state goes on in another way";
             #[cfg(not(feature = "packaged"))]
             if let Ok(Some(blame)) = pair().map(|mut pair| {
                 let begun = blame::begun(&pair[0].state.game, &pair[1].state.game);
-                begun.or_else(|| (0..60).find_map(|_| blame::apart(&mut pair, |one| &mut one.state, Session::step)))
+                begun.or_else(|| (0..60).find_map(|_| blame::apart(&mut pair, |one| &mut one.state, |one| one.step())))
             }) {
                 let cause = format!("{cause}: it parts from the one that was saved {blame}");
                 return Err(Fault::new(cause).fix(blame.fix(blame::UNSAVED)));

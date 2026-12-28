@@ -45,7 +45,7 @@ fn continuous_motion_counts_every_tick_or_explains_a_missing_timer() {
     let smooth = host.session.smooth;
     let fault = host.motion_verb(&start).unwrap_err();
     assert!(fault.cause.contains("no frame time") && fault.fix.contains("--every-frame"));
-    assert!(host.watch.is_none() && host.session.smooth == smooth);
+    assert!(!host.watch.is_some() && host.session.smooth == smooth);
 }
 #[test]
 fn a_clock_for_a_moving_frame_also_works_without_card_counters() {

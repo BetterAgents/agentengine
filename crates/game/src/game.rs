@@ -650,6 +650,23 @@ pub struct Step<'a, C> {
     pub(crate) order: &'a mut Order,
 }
 
+impl<'a> Step<'a, ()> {
+    pub(crate) fn empty(
+        tick: Tick,
+        sprite_events: &'a [AnimationEvent],
+        told: &'a mut Told,
+        base: &'a Base,
+        kept: &'a mut Kept,
+        order: &'a mut Order,
+    ) -> Self {
+        Self { commands: &[], tick, seconds: Tick::DT, time: tick.seconds(), sprite_events, told, base, kept, order }
+    }
+    pub(crate) fn with<C>(self, commands: &'a [C]) -> Step<'a, C> {
+        let Self { commands: _, tick, seconds, time, sprite_events, told, base, kept, order } = self;
+        Step { commands, tick, seconds, time, sprite_events, told, base, kept, order }
+    }
+}
+
 impl<C> Step<'_, C> {
     /// Completed cell arrivals and departures in the order they happened at the start of this tick.
     pub fn cells(&self) -> &[Event] {
