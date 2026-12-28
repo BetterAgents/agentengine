@@ -306,13 +306,15 @@ fn a_moving_subject_carries_its_coverage_over_transparent_black() -> Result<()> 
     let bounds = agentengine_core::Aabb::new(Vec3::splat(-0.1), Vec3::splat(0.2));
     let movers = vec![Mover { bounds, place, samples: [earlier, place] }];
     let mut view = View { projection: stage.projection, ..Default::default() };
-    view.environment.background = Color::TRANSPARENT;
+    // The background of a view texture is premultiplied. TRANSPARENT is white at zero alpha.
+    view.environment.background = Color::ZERO;
     view.environment.motion = Some(Motion { camera: [view.camera; 2], movers, fraction: 1., part: 1. }.into());
     let mut graph = Graph::new(&stage.gpu, 0)?;
     stage.renderer.draw(&stage.gpu, &mut graph, &stage.scene, &view)?.0.wait(&stage.gpu)?;
     let pixels = stage.renderer.read_back(&stage.gpu)?;
     let mut rgba = pixels.chunks_exact(4);
-    assert!(rgba.clone().any(|p| (8..248).contains(&p[3])));
+    assert_eq!(pixels[..4], [0; 4]);
+    assert!(rgba.clone().any(|p| (8..248).contains(&p[3]) && p[0].abs_diff(p[3]) <= 1));
     assert!(rgba.all(|p| p[..3].iter().all(|&c| c <= p[3].saturating_add(1))));
     Ok(())
 }
