@@ -28,7 +28,8 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 - Soft bodies, cloth and water in the physics. Four rays carry the cars of `move/car`.
 - Animation with more than four joints for a vertex, dual quaternions, motion matching.
 - Hexagonal and isometric tile maps, compressed layers and Wang sets from Tiled, shaders of a game for sprites.
-- Streaming of large worlds, occlusion culling. Terrain with caves, and more than one square of 2 km.
+- Terrain with caves, [maps](crates/game/Maps.md) beyond 8 km from the origin and endless worlds
+  generated during play.
 - Scripting or mods in a sandbox.
 
 ## Later: reach

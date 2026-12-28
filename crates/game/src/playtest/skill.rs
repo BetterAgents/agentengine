@@ -17,6 +17,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod cells;
+
 /// The number of a skill by its name.
 pub fn skill(name: &str) -> Result<usize> {
     let names = SKILLS.map(|skill| skill.name);
@@ -882,6 +884,7 @@ pub struct Play<'a, G: Game> {
     views: Option<Vec<String>>,
     /// For somebody who has a place to go to.
     walk: Walk,
+    trip: cells::Trip,
     /// For so many ticks nothing has come of what the hands do.
     idle: u32,
     planned: bool,
@@ -907,6 +910,7 @@ impl<'a, G: Game> Play<'a, G> {
             slow,
             knows_pages,
             walk,
+            trip: cells::Trip::default(),
             idle,
             planned,
             is_there,
@@ -1139,7 +1143,7 @@ impl<'a, G: Game> Play<'a, G> {
             self.slow.extend(pages.iter().cloned());
             self.knows_pages = true;
         }
-        let mut way = plan(explorer.runner.game(), self.last.place, &mut explorer.policy.random);
+        let mut way = self.plan_for(explorer, self.last.place);
         self.planned |= !way.is_empty();
         // Only somebody who gets on can tell which axes have a part in it.
         if way.go.is_some() && self.views.is_none() && self.walk.fast > 0. {
@@ -1179,9 +1183,23 @@ impl<'a, G: Game> Play<'a, G> {
         self.decide_with(explorer, hands, &way)
     }
 
+    fn plan_for(&mut self, explorer: &mut Explorer<G>, at: Option<Vec3>) -> Plan {
+        let game = explorer.runner.game();
+        let random = &mut explorer.policy.random;
+        let mut way = plan(game, at, random);
+        if way.visit_cells
+            && way.go.is_none()
+            && let Some((map, at)) = game.map().zip(at)
+        {
+            way.go = self.trip.next(map, at, random);
+            way.wait |= way.go.is_none();
+        }
+        way
+    }
+
     /// What somebody does who only looks around, but knows the plan of the game. `None` if that has none here.
     pub fn follow(&mut self, explorer: &mut Explorer<G>, seen: &Seen, hands: Option<&Move>) -> Option<Move> {
-        let plan = plan(explorer.runner.game(), seen.place, &mut explorer.policy.random);
+        let plan = self.plan_for(explorer, seen.place);
         if plan.is_empty() {
             return None;
         }

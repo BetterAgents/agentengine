@@ -549,7 +549,7 @@ fn running(level: &str, folder: &std::path::Path) -> Host<Hop> {
     Runner::begin(base, Some(level), 1).unwrap().host
 }
 /// The step `bot` of a script, in parts as long as `ms`.
-fn bot(host: &mut Host<Hop>, mut ask: Value, ms: Option<u64>) -> Value {
+fn bot<G: Game>(host: &mut Host<G>, mut ask: Value, ms: Option<u64>) -> Value {
     loop {
         ask["ms"] = json!(ms);
         let told = host.other("bot", &ask).unwrap().unwrap();
@@ -559,6 +559,8 @@ fn bot(host: &mut Host<Hop>, mut ask: Value, ms: Option<u64>) -> Value {
         ask = json!({});
     }
 }
+
+mod cells;
 
 #[test]
 fn a_bot_plays_on_in_a_game_that_runs() {

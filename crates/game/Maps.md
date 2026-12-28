@@ -220,3 +220,11 @@ for the whole index or `cell=0_-1` for one square. Each entry explains what
 keeps the cell nearby and shows the next batch, the completion tick, how
 much work is installed and the bytes used in the last picture. A far group
 can appear in several entries. Use `picture_bytes` for the total.
+
+In `Game::playtest`, call `bot.player(player, &self.map.world)` and
+`bot.plan(Bot::visit_cells)` to exercise travel in both directions. The
+bot uses movement controls to visit a random connected square and return
+along the same route. It skips isolated squares and changes its goal only
+when the next square is live. For barriers inside a square, use `bot.follow`
+with a path instead. [Multiplayer](../../docs/Multiplayer.md#stream-a-map-for-each-player)
+uses one map on each machine.
