@@ -615,11 +615,9 @@ impl Map {
                     events.push(Event::Came { cell: cell.clone(), ticks_away });
                 }
             } else {
-                for id in batch.entities() {
-                    if !kept.contains(&id) && self.owner(id) == Some(cell) {
-                        self.suspend(id);
-                    }
-                }
+                let leaving: Vec<_> =
+                    batch.entities().filter(|id| !kept.contains(id) && self.owner(*id) == Some(cell)).collect();
+                self.suspend_batch(&leaving);
                 if batch.last {
                     self.prepared.remove(cell);
                     self.state.live.remove(cell);
@@ -629,9 +627,7 @@ impl Map {
             }
             visit(&batch);
         }
-        for id in self.strays(room, &kept) {
-            self.suspend(id);
-        }
+        self.suspend_batch(&self.strays(room, &kept));
         self.bind()?;
         self.state.tick = Some(tick);
         Ok(events)

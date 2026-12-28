@@ -306,9 +306,34 @@ impl Map {
         Ok(())
     }
 
+    /// A parent that leaves first is still the saved parent of its children,
+    /// via `waiting`. Compute the whole batch against that same attachment
+    /// tree, then detach and change the records in the promised order.
+    pub(super) fn suspend_batch(&mut self, ids: &[Entity]) {
+        if ids.len() < 32 {
+            for &id in ids {
+                self.suspend(id);
+            }
+            return;
+        }
+        let patches = agentengine_core::jobs::map(ids, |&id| {
+            self.active.get(&id).map(|original| self.difference(id, original, true))
+        });
+        for (&id, patch) in ids.iter().zip(patches) {
+            if let Some(patch) = patch {
+                self.detach(id, patch);
+            }
+        }
+    }
+
     pub(super) fn suspend(&mut self, id: Entity) {
-        let Some(original) = self.active.remove(&id) else { return };
-        let patch = self.difference(id, &original, true);
+        if let Some(original) = self.active.get(&id) {
+            self.detach(id, self.difference(id, original, true));
+        }
+    }
+
+    fn detach(&mut self, id: Entity, patch: Patch) {
+        self.active.remove(&id);
         if !patch.edits.is_empty() {
             self.away.insert(id, Arc::new(patch));
         }
@@ -383,6 +408,45 @@ mod tests {
     use crate::{Cell, Scenes, Stays};
     use agentengine_core::Tick;
     use agentengine_reflect::save;
+
+    #[test]
+    fn a_departing_family_saves_the_same_edits_in_a_batch_or_one_at_a_time() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let mut file = String::from("[entities.root]\n[entities.other]\n");
+        for i in 0..48 {
+            file.push_str(&format!("[entities.part{i}]\nparent = \"root\"\nat = [{i}, 0, 0]\n"));
+        }
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", &file),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.step(Tick(0))?;
+        let root = map.world.find("root").unwrap();
+        let other = map.world.find("other").unwrap();
+        let mut ids = vec![root];
+        for i in 0..48 {
+            let id = map.world.find(&format!("part{i}")).unwrap();
+            if i % 2 == 0 {
+                map.world.attach(id, Some(other))?;
+            }
+            if i % 3 == 0 {
+                map.world.get_mut::<Transform>(id).unwrap().position.y = 2.;
+            }
+            ids.push(id);
+        }
+        ids.push(other);
+        let mut serial = map.clone();
+        for &id in &ids {
+            serial.suspend(id);
+        }
+        map.suspend_batch(&ids);
+        assert!(!map.away.is_empty());
+        assert_eq!(save(&map), save(&serial));
+        Ok(())
+    }
 
     #[test]
     fn departure_edits_match_the_whole_entity_byte_for_byte() -> Result<()> {
