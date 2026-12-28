@@ -29,6 +29,8 @@ jobs:
         include:
           - part: crates
             tests: --workspace --exclude agentengine-cli --exclude kits --exclude recipes --no-fail-fast
+          - part: kits
+            tests: -p kits -p recipes --no-fail-fast
           # With a game from every start.
           - part: cli
             tests: -p agentengine-cli --test all --no-fail-fast -- --include-ignored

@@ -26,12 +26,13 @@ env:
   # A runner promises 14 GB of disk, and nothing here builds twice.
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
-  # These run every night. Without a card each of them takes 20 seconds or up to 4 minutes, and the one about voices
-  # measures the speed of the computer.
+  # These run every night. Without a card most of them take 20 seconds or up to 4 minutes. In `demos::start_` bots play
+  # whole games, and the one about voices measures the speed of the computer.
   SLOW: >-
     --skip critic::tests::
     --skip critic::lookdev::tests::
     --skip each_mistake_is_found
+    --skip demos::start_
     --skip a_new_shape_and_one_that_is_gone_have_their_own_light
     --skip a_walk_under_trees_keeps_the_bake
     --skip large_boxes_are_baked_as_they_were_promised
