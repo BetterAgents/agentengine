@@ -152,7 +152,12 @@ impl Pipes {
                         topology: PrimitiveTopology::TriangleStrip,
                         targets,
                         depth: false,
-                        constants: vec![("PLAIN", f64::from(u8::from(plain))), ("LINEAR", linear)],
+                        constants: vec![
+                            ("PLAIN", f64::from(u8::from(plain))),
+                            ("LINEAR", linear),
+                            #[cfg(target_os = "linux")]
+                            ("VULKAN", 1.),
+                        ],
                     });
                 }
             }

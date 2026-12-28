@@ -6,6 +6,7 @@ diagnostic(off, derivative_uniformity);
 override PLAIN: bool = false;
 // The target stores linear light, so the colours have to be made linear first.
 override LINEAR: bool = false;
+override VULKAN: bool = false;
 
 struct Frame {
     size: vec2f,
@@ -366,7 +367,10 @@ fn tiles(v: Point) -> Surface {
     let extra = extras[v.extra - 1u];
     let map = extra.colors.z;
     let place = v.at * extra.a.xy;
-    if any(place < vec2f(0)) || any(place >= extra.a.xy) { return Surface(); }
+    // Vulkan can give a pixel to a row but interpolate it just beyond the shared edge.
+    // Only the quads enlarged in quad() have extra pixels to throw away.
+    let enlarged = (v.flags & (TURNED | HARD)) == TURNED;
+    if (!VULKAN || enlarged) && (any(place < vec2f(0)) || any(place >= extra.a.xy)) { return Surface(); }
     let whole = vec2i(floor(place));
     let at = place - floor(place);
     let cell = vec2i(bitcast<i32>(extra.colors.x) + whole.x, bitcast<i32>(extra.colors.y) - 1 - whole.y);
