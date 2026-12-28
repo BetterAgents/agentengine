@@ -117,6 +117,15 @@ impl<G: Game> Play<G> {
     pub fn save_bytes(&self) -> Vec<u8> {
         self.host.session.save()
     }
+    /// Resume a complete save from [`save_bytes`](Self::save_bytes). The game
+    /// and its files must match. Forget sounds and rumbles of the old run.
+    pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.host.session.load(bytes)?;
+        self.host.menu = crate::menu::Menu::default();
+        self.sounds.clear();
+        self.rumbles.clear();
+        Ok(())
+    }
 
     /// The game as it is now, to go [`back`](Self::back) to it. A search for a way through a level makes thousands.
     #[cfg(not(feature = "packaged"))]
@@ -299,6 +308,11 @@ impl<G: Game> Play<G> {
         };
         events.filter(|event| event["level"] != "debug").map(text).collect()
     }
+    /// Entries still in the game log, including their structured fields and
+    /// debug messages. The first requested tick is included.
+    pub fn log_since(&self, first: Tick) -> Vec<(Tick, Value)> {
+        self.host.session.log(first)
+    }
     /// The names of all sounds so far. Those that go on are in `inspect`.
     pub fn sounds(&self) -> Vec<&str> {
         self.sounds.iter().map(|(_, sound)| sound.name.as_str()).collect()
@@ -408,6 +422,10 @@ impl<G: Game> Play<G> {
     /// Write what the player sees as a PNG, to look at. `agentengine sheet "shots/*.png"` puts several on one.
     pub fn shot(&mut self, file: impl AsRef<Path>) -> Result<()> {
         self.shot_of(file, "game")
+    }
+    /// The same picture as [`shot`](Self::shot) in memory, before encoding.
+    pub fn pixels(&mut self) -> Result<agentengine_testkit::Image> {
+        self.host.take(&Shot::new(self.host.size))
     }
     /// From a side, `iso`, `top` and so on, or near an entity.
     pub fn shot_of(&mut self, file: impl AsRef<Path>, view: &str) -> Result<()> {
