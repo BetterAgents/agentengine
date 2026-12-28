@@ -31,9 +31,9 @@ jobs:
             tests: --workspace --exclude agentengine-cli --exclude kits --exclude recipes --no-fail-fast
           - part: kits
             tests: -p kits -p recipes --no-fail-fast
-          # With a game from every start.
+          # A game from every start. The quick tests run on `main`, because builds beside them make them too slow.
           - part: cli
-            tests: -p agentengine-cli --test all --no-fail-fast -- --include-ignored
+            tests: -p agentengine-cli --test all -- --ignored
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -48,6 +48,8 @@ jobs:
       # The tests build new games without the network.
       - run: cargo fetch --locked
       - run: cargo test ${{ matrix.tests }}
+      - if: matrix.part == 'cli'
+        run: cargo test -p agentengine-cli --test all -- restart_checks_the_old_commands
 
   # What needs no card. The virtual one of GitHub's Macs draws some pictures wrong.
   macos:
