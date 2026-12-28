@@ -1,6 +1,7 @@
 # agentengine-gate
 
 Check a pull request before the merge, and all of `main` after several of them.
+GitHub does this for each pull request, see [AGENTS.md](../../AGENTS.md). This is for when it cannot.
 
 ```sh
 target/debug/agentengine-gate check          # the last commit of this branch, joined with `main`

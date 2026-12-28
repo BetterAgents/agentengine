@@ -49,26 +49,28 @@ descriptive filename. Keep earlier reports for comparison.
 
 ## Before a merge
 
-Commit, then run the check once. Individual commits do not need it.
+Push the branch and open the pull request. GitHub checks it joined with `main`, on its own computers and at no cost,
+so run no full check here. Wait with `gh pr checks --watch --fail-fast` in the background. Merge when `passed` is green,
+also if `main` has moved meanwhile. After a failure read `gh run view --log-failed`, run that one test here and push the
+repair. Add no further checks, and write no script around it.
+
+[The checks](.github/workflows/ci.yml) are the format, clippy for Linux and Windows, and the tests on Linux with
+pictures from lavapipe. A merge queue and `main` add the tests on Windows that need no card. The tests of `cli`, `kits`
+and the recipes run when a pull request changes them, and always on `main`.
+[Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, a
+game from every start, and what needs no card on a Mac. So a mistake can reach `main` and show later. Then repair it in
+a new pull request, before other work. No Mac there draws, so look at pictures on a real one when you change `gpu` or
+`render`.
+
+[The gate](crates/gate) checks the same on this computer, for when GitHub cannot. Use it only then:
 
 ```sh
 turn -- cargo build -p agentengine-gate
 target/debug/agentengine-gate check
 ```
 
-It checks your last commit joined with the newest `main`, in a folder of its own. You can go on editing, and you need
-no rebase unless it reports a conflict. It runs what your files reach. A report needs no build, a crate brings the
-tests of those that use it, and a piece brings its own. The tests of `cli`, `kits` and the recipes take minutes and run
-only when they are changed themselves. Merge when it passes, also if `main` has moved meanwhile. Add no further
-checks, and write no script around it.
-
-**The full check is for several merges at once.** Run `target/debug/agentengine-gate check --full` after a merge when the
-check says that it is time. It takes all of `main` through the whole workspace, both other systems and a game from
-every start. So a mistake can reach `main` and show some merges later. Then repair it in a new pull request, before
-other work. [The gate](crates/gate) has the details.
-
-The check also type checks Windows and Linux when a changed file has code for one system. To do that alone on a Mac, use
-`turn --long -- sh tools/check-windows.sh` and `turn --long -- sh tools/check-linux.sh`.
+To type check another system alone, use `turn --long -- sh tools/check-windows.sh` or
+`turn --long -- sh tools/check-linux.sh`.
 [docs/Windows.md](docs/Windows.md) and [docs/Linux.md](docs/Linux.md) have the commands for each system.
 Pictures use Metal, Direct3D 12 or Vulkan. `AGENTENGINE_GPU=software` uses WARP on Windows and lavapipe on Linux.
 
