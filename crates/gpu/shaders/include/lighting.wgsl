@@ -83,7 +83,9 @@ fn sun_shadow(normal: vec3f) -> f32 {
         let near = (frame.shadow_near * vec4f(VERTEX + lift * frame.shadow_normal_bias.x, 1.0)).xyz;
         shadow = mix(shadow_tap(near), shadow, smoothstep(0.0, frame.shadow_split.x, depth));
     }
-    if SMOKE || COVER {
+    if SMOKE {
+        shadow *= sun_through(VERTEX);
+    } else if COVER {
         shadow *= sun_through(VERTEX);
     }
     shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
@@ -261,7 +263,7 @@ fn lit_surface() -> SurfaceLight {
     if PROBES != 0u {
         base.specular = mix(base.specular, MIRRORED * frame.reflection, own_mirror);
     }
-    if ROOMS || POLISH {
+    if POLISH {
         MIRROR_LEFT = 1.0;
     }
     if ROOMS {

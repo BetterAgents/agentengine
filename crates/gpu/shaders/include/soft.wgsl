@@ -112,7 +112,9 @@ fn soft_shadow(normal: vec3f) -> f32 {
             let near = soft_map(frame.shadow_near, vec2f(half_texel, 0.5 - half_texel), normal);
             shadow = mix(near, shadow, smoothstep(frame.shadow_split.x * 0.8, frame.shadow_split.x, depth));
         }
-        if SMOKE || COVER {
+        if SMOKE {
+            shadow *= sun_through(VERTEX);
+        } else if COVER {
             shadow *= sun_through(VERTEX);
         }
         shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
@@ -181,7 +183,10 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
     }
     // lit_surface has already traced and shaded the reflection. Only the part that
     // still comes from sky or probes gets the extra light, including its correction below.
-    if ROOMS || POLISH {
+    if ROOMS {
+        mirrored *= MIRROR_LEFT;
+        sky_metal *= MIRROR_LEFT;
+    } else if POLISH {
         mirrored *= MIRROR_LEFT;
         sky_metal *= MIRROR_LEFT;
     }

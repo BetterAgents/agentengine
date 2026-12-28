@@ -33,7 +33,6 @@ impl Known<'_> {
             E::Binary { op, left, right } => {
                 let (a, b) = (self.value(all, left)?, self.value(all, right)?);
                 f64::from(match op {
-                    Op::LogicalOr => a != 0. || b != 0.,
                     Op::Equal => a == b,
                     Op::NotEqual => a != b,
                     Op::Less => a < b,
@@ -240,6 +239,23 @@ mod tests {
             let body = format!("{:?}", left.entry_points[0].function.body);
             assert!(body.contains("[Kill, Break]") && body.contains("Kill, Emit") && body.contains("Return"), "{body}");
         }
+    }
+    #[test]
+    fn smoke_and_clouds_can_each_shade_the_sun_or_share_it() -> Result<()> {
+        let whole = reflect("bank.wgsl")?.module;
+        for smoke in [false, true] {
+            for cover in [false, true] {
+                let flags = [("SMOKE", f64::from(smoke)), ("COVER", f64::from(cover))];
+                let left = settled(&whole, &[&flags]);
+                let [functions, globals] = names(&left);
+                assert_eq!(functions.contains(&"sun_through"), smoke || cover);
+                assert_eq!(functions.contains(&"smoke_through"), smoke);
+                assert_eq!(functions.contains(&"cover_through"), cover);
+                assert_eq!(globals.contains(&"sun_smoke"), smoke);
+                assert!(!globals.contains(&"MIRROR_LEFT"));
+            }
+        }
+        Ok(())
     }
     /// So a game pays nothing for what it does not use. A new part of all surfaces needs an `if` with its constant alone,
     /// its name in [`PARTS`] and a line here.
