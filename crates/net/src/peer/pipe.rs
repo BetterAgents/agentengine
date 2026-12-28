@@ -296,10 +296,18 @@ impl Pipe {
                 .fix("send a smaller input, view or motor checkpoint"));
         }
         let size = data.len();
-        #[cfg(feature = "voice")]
-        let _guard = self.voice.as_ref().map(|voice| voice.game_send());
-        self.conn.send_datagram(data.into()).map_err(|_| gone())?;
+        self.send_packet(data)?;
         self.stats.sent += size as u64;
+        Ok(())
+    }
+    fn send_packet(&self, data: Vec<u8>) -> Result {
+        #[cfg(feature = "voice")]
+        let guard = self.voice.as_ref().map(|voice| voice.game_send());
+        self.conn.send_datagram(data.into()).map_err(|_| gone())?;
+        #[cfg(feature = "voice")]
+        if let Some(mut submitted) = guard {
+            *submitted = submitted.saturating_add(1);
+        }
         Ok(())
     }
     pub fn read_control(&mut self) -> Option<Vec<u8>> {
@@ -355,7 +363,12 @@ impl Pipe {
 
     #[cfg(test)]
     pub(super) fn raw_datagram(&self, data: Vec<u8>) -> Result {
-        self.conn.send_datagram(data.into()).map_err(|_| gone())
+        self.send_packet(data)
+    }
+
+    #[cfg(all(test, feature = "voice"))]
+    pub(super) fn closed(&self) -> bool {
+        self.conn.close_reason().is_some()
     }
 }
 

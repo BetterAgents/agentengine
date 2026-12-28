@@ -418,11 +418,13 @@ mod chat {
 
         // Same-revision mutes flush both the host and the listening guest immediately.
         assert!(talk.send(&packet(1, 5)));
-        counts(&mut b.client, |s| s.voice_received == 3).await?;
+        let inbox = b.client.voice.as_ref().unwrap();
+        until(|| Ok((inbox.enqueued() == 3).then_some(()))).await?;
+        assert_eq!((local.queued(1), listen.queued(1)), (1, 1));
         switch.allow(0, 0b100);
         b.client.set_voice(&roster, 257, 1)?;
         b.server.confirm_voice(roster.revision, 1, 0)?;
-        assert!(local.next().is_none() && listen.next().is_none());
+        assert_eq!((local.queued(1), listen.queued(1)), (0, 0));
         assert!(talk.send(&packet(1, 6)));
         counts(&mut b.server, |s| s.voice_filtered == 2).await?;
         assert_eq!(b.server.poll()?.voice_sent, 3);
@@ -433,8 +435,9 @@ mod chat {
         assert!(talk.next().is_none());
         assert!(listen.send(&packet(2, 8)));
         counts(&mut a.server, |s| s.voice_filtered == 2).await?;
+        assert_eq!(local.queued(2), 1);
         b.server.confirm_voice(roster.revision, 255, 0b011)?;
-        assert!(local.next().is_none());
+        assert_eq!(local.queued(2), 0);
 
         // Retiring the old pipe invalidates both directions, even with handles outstanding.
         let retired = a.server.voice.as_ref().unwrap().clone();
@@ -468,6 +471,103 @@ mod chat {
         b.leave();
         c.leave();
         host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_closed_source_cannot_relay_backlogged_frames_before_the_game_drops_its_pipe() -> Result {
+        let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
+        let switch = host.switch().unwrap();
+        let mut a = Guest::connect(&mut host, None).await?;
+        let mut b = Guest::connect(&mut host, None).await?;
+        a.ready(&switch, 2).await?;
+        b.ready(&switch, 3).await?;
+        let roster = switch.roster();
+        a.acknowledge(&roster, 2, 255, 0).await?;
+        b.acknowledge(&roster, 3, 255, 0).await?;
+        switch.allow(0, 2);
+        switch.allow(2, 2);
+        assert!(a.client.voice().send(&packet(1, 1)));
+        assert_eq!(until(|| Ok(b.client.voice().next())).await?, packet(1, 1));
+        assert_eq!(until(|| Ok(switch.voice().next())).await?, packet(1, 1));
+        drop(a.client);
+        until(|| Ok(a.server.closed().then_some(()))).await?;
+        assert_eq!(switch.roster().slot(2), Some(1));
+        // The network worker may finish a buffered read before observing closure.
+        let source = a.server.voice.as_ref().unwrap();
+        source.receive(&packet(1, 2), &mut super::super::voice::Rate::default());
+        let mut stats = RouteStats::default();
+        source.stats(&mut stats);
+        assert_eq!((stats.voice_received, stats.voice_dropped), (2, 1));
+        assert_eq!(switch.voice().queued(1), 0);
+        assert_eq!(b.server.poll()?.voice_sent, 1);
+        drop(a.server);
+        a.node.shutdown();
+        b.leave();
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn congested_quic_keeps_an_earlier_input_and_four_later_snapshots()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Use one runtime for both endpoints. Between awaits the QUIC driver
+        // cannot drain the queue, so we can check its exact contents by byte count.
+        let capacity = 6 * DATAGRAM;
+        let buffer = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(capacity).build();
+        let host = Route::local().builder()?.bind().await?;
+        let guest = Route::local().builder()?.transport_config(buffer).bind().await?;
+        let (outgoing, incoming) = timeout(HANDSHAKE, async {
+            tokio::join!(guest.connect(host.addr(), PROTOCOL), async { host.accept().await.unwrap().await })
+        })
+        .await?;
+        let conn = outgoing?;
+        let receiver = incoming?;
+        let (tx, rx) = conn.open_bi().await?;
+        let guest_key = *guest.id().as_bytes();
+        let mut pipe = Pipe::open(conn.clone(), tx, rx, false, Chat::Guest(guest_key));
+        let mut roster = VoiceRoster { revision: 1, ..VoiceRoster::default() };
+        roster.peers[..2].copy_from_slice(&[HOST, 2]);
+        roster.keys[..2].copy_from_slice(&[*host.id().as_bytes(), guest_key]);
+        pipe.set_voice(&roster, 2, 1)?;
+        let speech = pipe.voice();
+        let input = History::new(2).packet(Tick(7), 14_u8)?;
+        let snapshot = encode(SNAPSHOT, Tick(8), &[7_u8; DATAGRAM - 10])?;
+        let frame = packet(1, 1);
+        let empty = conn.datagram_send_buffer_space();
+        let descriptor = capacity - empty;
+        pipe.datagram(input.clone())?;
+        let accepted = (0..512).filter(|_| speech.send(&frame)).count();
+        let reserved = 4 * (DATAGRAM + descriptor);
+        let expected = (capacity - input.len() - descriptor - reserved) / (frame.len() + descriptor);
+        assert_eq!(accepted, expected);
+        assert!(accepted > 0 && accepted < 512);
+        for _ in 0..4 {
+            pipe.datagram(snapshot.clone())?;
+        }
+        assert_eq!(conn.stats().frame_tx.datagram, 0);
+        let queued = empty - conn.datagram_send_buffer_space();
+        assert_eq!(queued, input.len() + accepted * frame.len() + 4 * DATAGRAM);
+        // Resume the driver and check what really crossed the connection.
+        let mut inputs = 0;
+        let mut snapshots = 0;
+        timeout(HANDSHAKE, async {
+            for _ in 0..accepted + 5 {
+                let packet = receiver.read_datagram().await.unwrap();
+                if packet.as_ref() == input {
+                    inputs += 1;
+                } else if packet.as_ref() == snapshot {
+                    snapshots += 1;
+                } else {
+                    assert_eq!(packet.as_ref(), frame);
+                }
+            }
+        })
+        .await?;
+        assert_eq!((inputs, snapshots), (1, 4));
+        drop(pipe);
+        guest.close().await;
+        host.close().await;
         Ok(())
     }
 

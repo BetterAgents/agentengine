@@ -5,10 +5,12 @@ use crate::{DATAGRAM, HOST, PLAYERS, PeerId, VOICE};
 use agentengine_core::{Fault, Result};
 use iroh::{SecretKey, endpoint::Connection};
 use std::collections::VecDeque;
+use std::pin::pin;
 use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 const HEADER: usize = 6;
@@ -203,18 +205,31 @@ impl Rate {
     }
 }
 
-fn space_for_voice(limit: Option<usize>, free: usize, size: usize) -> bool {
+fn space_for_voice(limit: Option<usize>, free: usize, size: usize, queued: u64, descriptor: usize) -> bool {
     let max = limit.unwrap_or(0).min(DATAGRAM);
-    size <= max && free >= size + 4 * max
+    // noq 1.7 reports capacity minus queued payloads and ONE descriptor. Admission
+    // charges every entry. Keep the reported descriptor for the new voice frame and
+    // budget separately for queued entries and four future full game datagrams.
+    let occupied = usize::try_from(queued).unwrap_or(usize::MAX).saturating_mul(descriptor);
+    size <= max && free.saturating_sub(occupied) >= size + 4 * (max + descriptor)
+}
+
+fn try_once<E>(send: impl Future<Output = std::result::Result<(), E>>) -> bool {
+    // This is QUIC's non-evicting send path. Drop a pending send immediately.
+    matches!(pin!(send).poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Ok(())))
 }
 
 // No background queue in front of QUIC. Serialize its space check with *all* writers
 // on the same connection. A voice writer always drops on contention.
 struct Port {
     conn: Connection,
-    sending: Mutex<()>,
+    empty_space: usize,
+    // Submitted game and voice datagrams, including those still waiting for QUIC.
+    sending: Mutex<u64>,
     sent: AtomicU64,
     received: AtomicU64,
+    #[cfg(test)]
+    enqueued: AtomicU64,
     dropped: AtomicU64,
     evicted: AtomicU64,
     filtered: AtomicU64,
@@ -225,14 +240,32 @@ impl Port {
             self.evicted.fetch_add(1, Ordering::Relaxed);
             self.drop_one();
         }
+        #[cfg(test)]
+        self.enqueued.fetch_add(1, Ordering::Release);
     }
     fn drop_one(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
     fn send(&self, bytes: &[u8]) -> bool {
-        let accepted = self.sending.try_lock().is_ok_and(|_guard| {
-            space_for_voice(self.conn.max_datagram_size(), self.conn.datagram_send_buffer_space(), bytes.len())
-                && self.conn.send_datagram(bytes.to_vec().into()).is_ok()
+        let accepted = self.sending.try_lock().is_ok_and(|mut submitted| {
+            let free = self.conn.datagram_send_buffer_space();
+            let sent = self.conn.stats().frame_tx.datagram;
+            // Only the driver can drain the queue while we hold this guard. Game
+            // evictions can overstate the count until the queue next drains.
+            if free == self.empty_space {
+                *submitted = sent;
+            }
+            let Some(queued) = submitted.checked_sub(sent) else { return false };
+            let data = bytes.to_vec().into();
+            // A queued noq Datagram holds one Bytes handle.
+            let descriptor = std::mem::size_of_val(&data);
+            if !space_for_voice(self.conn.max_datagram_size(), free, bytes.len(), queued, descriptor)
+                || !try_once(self.conn.send_datagram_wait(data))
+            {
+                return false;
+            }
+            *submitted = submitted.saturating_add(1);
+            true
         });
         if accepted {
             self.sent.fetch_add(1, Ordering::Relaxed);
@@ -421,6 +454,8 @@ impl Switch {
     fn forward(&self, source: Option<&Arc<Port>>, packet: &[u8], now: Instant) -> Option<bool> {
         let mut table = self.0.table.try_lock().ok()?;
         let speaker = match source {
+            // QUIC can deliver buffered datagrams after closure, before Pipe drops.
+            Some(port) if port.conn.close_reason().is_some() => return None,
             Some(port) => table.slot(port)?,
             None => 0,
         };
@@ -531,9 +566,12 @@ impl Channel {
         }
         let port = Arc::new(Port {
             conn: conn.clone(),
+            empty_space: conn.datagram_send_buffer_space(),
             sending: Mutex::default(),
             sent: AtomicU64::default(),
             received: AtomicU64::default(),
+            #[cfg(test)]
+            enqueued: AtomicU64::default(),
             dropped: AtomicU64::default(),
             evicted: AtomicU64::default(),
             filtered: AtomicU64::default(),
@@ -561,8 +599,14 @@ impl Channel {
         }
     }
 
-    pub(super) fn game_send(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn game_send(&self) -> MutexGuard<'_, u64> {
         self.port.sending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Poll without contending with the receive worker's try_lock.
+    #[cfg(test)]
+    pub(super) fn enqueued(&self) -> u64 {
+        self.port.enqueued.load(Ordering::Acquire)
     }
 
     pub(super) fn receive(&self, bytes: &[u8], rate: &mut Rate) {
@@ -670,6 +714,15 @@ impl VoiceEnd {
             Some(Side::Host(switch)) => switch.state().inbox.clear(slot),
             Some(Side::Guest(client)) => client.state.lock().unwrap_or_else(|e| e.into_inner()).inbox.clear(slot),
             None => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued(&self, slot: usize) -> usize {
+        match &self.0 {
+            Some(Side::Host(switch)) => switch.state().inbox.speakers[slot].len(),
+            Some(Side::Guest(client)) => client.state.lock().unwrap().inbox.speakers[slot].len(),
+            None => 0,
         }
     }
 
@@ -883,13 +936,28 @@ mod tests {
 
     #[test]
     fn a_voice_send_leaves_four_full_game_datagrams_free() {
+        let descriptor = 32;
         for limit in [400, DATAGRAM, 1400] {
-            let minimum = 4 * limit.min(DATAGRAM) + 260;
-            assert!(space_for_voice(Some(limit), minimum, 260));
-            assert!(!space_for_voice(Some(limit), minimum - 1, 260));
+            let minimum = 4 * (limit.min(DATAGRAM) + descriptor) + 260;
+            assert!(space_for_voice(Some(limit), minimum, 260, 0, descriptor));
+            assert!(!space_for_voice(Some(limit), minimum - 1, 260, 0, descriptor));
+            assert!(!space_for_voice(Some(limit), minimum, 260, 1, descriptor));
+            assert!(space_for_voice(Some(limit), minimum + 8 * descriptor, 260, 8, descriptor));
         }
-        assert!(!space_for_voice(None, 16 * DATAGRAM, 1));
-        assert!(!space_for_voice(Some(255), 16 * DATAGRAM, 256));
+        assert!(!space_for_voice(None, 16 * DATAGRAM, 1, 0, descriptor));
+        assert!(!space_for_voice(Some(255), 16 * DATAGRAM, 256, 0, descriptor));
+        assert!(!space_for_voice(Some(DATAGRAM), 16 * DATAGRAM, 7, u64::MAX, descriptor));
+    }
+
+    #[test]
+    fn a_blocked_send_is_never_polled_again() {
+        let mut polls = 0;
+        assert!(!try_once(std::future::poll_fn(|_| {
+            polls += 1;
+            Poll::Pending::<std::result::Result<(), ()>>
+        })));
+        assert_eq!(polls, 1);
+        assert!(!try_once(std::future::ready(Err(()))));
     }
 
     #[test]
