@@ -48,8 +48,8 @@ pub enum WalkerState {
     Arrived,
     /// It does not get any nearer. It keeps trying, so this can end by itself.
     Stuck(Stuck),
-    /// There is no path to its goal, for this reason, so it goes as near as it can. There it is `Stuck` until a way
-    /// opens. Only with [`Walker::approach`].
+    /// It goes as near as it can. For [`NoPath::Unloaded`] it waits there in this state for more ground.
+    /// For other reasons it needs [`Walker::approach`] and becomes `Stuck` when it gets there.
     Approaching(NoPath),
 }
 
@@ -121,7 +121,7 @@ pub struct Walker {
     #[reflect(min = 0)]
     pub patience: f32,
     /// Whether it goes as near as it can when there is no way to its goal, and waits there until one opens. If not, it
-    /// stops where it is.
+    /// stops where it is. On a map it always goes towards cells that have not arrived yet.
     #[reflect(added)]
     pub approach: bool,
     /// What areas and links cost for this one, if that is not what they cost for all. `inf` forbids one.

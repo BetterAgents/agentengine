@@ -15,6 +15,8 @@ mod parts;
 mod physics;
 #[path = "../shared/posts.rs"]
 mod posts;
+#[path = "../shared/prepared.rs"]
+mod prepared;
 #[path = "../shared/push.rs"]
 mod push;
 mod scenery;
@@ -38,6 +40,7 @@ use parts::{
 };
 pub use physics::Physics;
 pub use posts::Post;
+pub use prepared::PreparedColliders;
 pub use scenery::{Block, Scenery, block, moving, scenery};
 pub use shape::ModelShapes;
 pub use stride::{Stride, Walking};

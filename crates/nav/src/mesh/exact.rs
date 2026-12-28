@@ -149,7 +149,7 @@ impl NavMesh {
         let slack = 0.01 * metre;
         let is_open = |poly: u32| {
             let (tile, local) = self.split(poly);
-            costs[self.tiles[tile].polys[local].area as usize].is_finite()
+            costs[self.tiles[tile].area(local)].is_finite()
         };
         let around = |at: Vec3, poly: u32| {
             let (tile, poly) = self.split(poly);
@@ -241,7 +241,7 @@ impl NavMesh {
                 }
                 let (tile, local) = self.split(node.poly);
                 for portal in self.tiles[tile].portals_of(local) {
-                    let next = self.number(portal.tile as usize, portal.poly as usize);
+                    let next = self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize);
                     if next == node.behind || !is_open(next) {
                         continue;
                     }
@@ -304,10 +304,12 @@ impl NavMesh {
                 let touches = same(portal.left, corner) || same(portal.right, corner);
                 // Two polygons can have two doors in a row between them, so it is the door that must be another one.
                 let is_back = came.is_some_and(|came| same(came.left, portal.right) && same(came.right, portal.left));
-                touches && !is_back && is_open(self.number(portal.tile as usize, portal.poly as usize))
+                touches
+                    && !is_back
+                    && is_open(self.number(self.tiles[tile].destination(portal) as usize, portal.poly as usize))
             });
             let Some(next) = next else { return true };
-            (at, came) = (self.number(next.tile as usize, next.poly as usize), Some(*next));
+            (at, came) = (self.number(self.tiles[tile].destination(next) as usize, next.poly as usize), Some(*next));
             if at == poly {
                 return false;
             }

@@ -3,7 +3,7 @@
 use super::dim::*;
 use super::physics::{Link, Outfit, Physics, State};
 use super::shape::{build, is_near, scaled};
-use super::{Body, Character, Collider, Joint, Shape};
+use super::{Body, Character, Collider, Joint, PreparedColliders, Shape};
 use crate::common::BodyKind;
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_world::{AnyOf, Entity, World};
@@ -124,12 +124,19 @@ impl Physics {
     /// Joints and bodies that are gone wait in the state for the step: Rapier keeps a list of such
     /// changes that it does not save, so a save made here would lose them.
     pub fn sync(&mut self, world: &mut World) {
+        self.sync_prepared(world, &PreparedColliders::default());
+    }
+
+    /// The same as [`sync`](Self::sync), with shapes built earlier on a worker. What changed
+    /// since [`prepare_colliders`](Self::prepare_colliders) or was left out is built here.
+    /// Put the components and any models into place first. No work is kept for a later step.
+    pub fn sync_prepared(&mut self, world: &mut World, prepared: &PreparedColliders) {
         let careful = self.colliders_seen != Some(world.version::<Collider>());
         let (todo, gone) = self.compare(world, careful);
         gone.into_iter().for_each(|index| self.forget(index));
         let mut later = Later::default();
         todo.iter().for_each(|entity| self.adopt(world, *entity, &mut later));
-        todo.iter().for_each(|entity| self.dress(world, *entity, careful, &mut later));
+        todo.iter().for_each(|entity| self.dress(world, *entity, careful, prepared, &mut later));
         for index in std::mem::take(&mut later.heavy) {
             self.weigh(index);
         }
@@ -226,12 +233,34 @@ impl Physics {
         (todo, gone)
     }
 
-    fn full_figure(&self, shape: &Shape) -> u64 {
-        let model = match shape {
-            Shape::Model { name, .. } => self.state.models.get(name).map_or(0, |model| model.hash),
-            _ => 0,
-        };
-        figure(shape, false) ^ model
+    pub(super) fn full_figure(&self, shape: &Shape) -> u64 {
+        let model = |name: &str| self.state.models.get(name).map_or(0, |model| model.hash);
+        let figure = figure(shape, false);
+        match shape {
+            Shape::Model { name, .. } => figure ^ model(name),
+            // A compound may use hulls of named models. Replacing one must also
+            // invalidate an existing collider, even without a component edit.
+            Shape::Compound { parts } => {
+                let mut hash = StateHash::new();
+                hash.word(figure);
+                let mut named = false;
+                for part in parts {
+                    if let Shape::Model { name, .. } = &part.shape {
+                        named = true;
+                        hash.word(model(name));
+                    }
+                }
+                if named { hash.finish() } else { figure }
+            }
+            _ => figure,
+        }
+    }
+
+    pub(super) fn make_shape(&self, shape: &Shape, scale: Vector) -> Result<SharedShape, crate::common::Refusal> {
+        match &self.work.shapes {
+            Some(shapes) => shapes.make(shape, scale, &self.state.models),
+            None => build(shape, scale, &self.state.models),
+        }
     }
 
     /// Remove all that stands for an entity.
@@ -392,7 +421,14 @@ impl Physics {
     }
 
     /// The collider of an entity.
-    fn dress(&mut self, world: &mut World, entity: Entity, careful: bool, later: &mut Later) {
+    fn dress(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        careful: bool,
+        prepared: &PreparedColliders,
+        later: &mut Later,
+    ) {
         let carrier = self.carrier(world, entity);
         let rigid = carrier.and_then(|carrier| self.link(carrier)?.rigid);
         let index = entity.index();
@@ -403,7 +439,8 @@ impl Physics {
         let mut outfit = link.collider.take();
         if let Some(collider) = world.get::<Collider>(entity) {
             let place = carrier.map_or_else(|| (link.pose, link.scale), |carrier| relative(world, entity, carrier));
-            link.collider = Some(self.fit(&mut link, collider, outfit.take(), (carrier, rigid), place, careful, later));
+            link.collider =
+                Some(self.fit(&mut link, collider, outfit.take(), (carrier, rigid), place, careful, prepared, later));
         }
         // It has no collider any more.
         if let Some(old) = outfit {
@@ -430,6 +467,7 @@ impl Physics {
         (carrier, rigid): (Option<Entity>, Option<RigidBodyHandle>),
         (seen, scale): (Pose, Vector),
         careful: bool,
+        prepared: &PreparedColliders,
         later: &mut Later,
     ) -> Outfit {
         let (within, scale) = scaled(scale, &offset(collider));
@@ -462,9 +500,10 @@ impl Physics {
         }
 
         let shaped = old.as_ref().is_some_and(|old| old.shape == shape && old.scale == scale);
-        let make = || match &self.work.shapes {
-            Some(shapes) => shapes.make(&collider.shape, scale, &self.state.models),
-            None => build(&collider.shape, scale, &self.state.models),
+        let make = || {
+            prepared
+                .get(&collider.shape, shape, scale, &self.state.models)
+                .map_or_else(|| self.make_shape(&collider.shape, scale), Ok)
         };
         let made = match build_if(handle.is_none() || !shaped, make) {
             Ok(made) => made,

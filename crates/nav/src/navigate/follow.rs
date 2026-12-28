@@ -60,8 +60,14 @@ impl Member {
     }
 
     /// Look at the goal, and whether a new path is needed.
-    fn look(&mut self, goal: Option<(Vec3, f32)>, version: u64, seconds: f64, events: &mut Vec<Event>) {
+    fn look(&mut self, goal: Option<(Vec3, f32)>, ground: &dyn Ground, seconds: f64, events: &mut Vec<Event>) {
+        let version = ground.version();
         if self.is_crossing() {
+            // A crossing already begun is committed. Discard every step after its landing.
+            let memory = &mut self.walker.memory;
+            if ground.is_streamed() && memory.version != version {
+                memory.stops.truncate(memory.next as usize + 2);
+            }
             return;
         }
         let Some(wanted) = self.walker.goal else {
@@ -92,9 +98,15 @@ impl Member {
             }
             _ => moved || memory.version != version,
         };
-        if begin || again && self.walker.state == WalkerState::Arrived {
+        // A queued search can wait several ticks. Do not enter a link or follow
+        // a corner from an older set of tiles in the meantime.
+        let stale = ground.is_streamed() && memory.version != version && !memory.stops.is_empty();
+        if begin || again && (stale || self.walker.state == WalkerState::Arrived) {
             self.lose();
-            self.walker.state = WalkerState::Planning;
+            // Remember which link was waiting until the new path can confirm it.
+            if begin || !matches!(self.walker.state, WalkerState::Link { waiting: true, .. }) {
+                self.walker.state = WalkerState::Planning;
+            }
             let memory = &mut self.walker.memory;
             (memory.goal, memory.queued) = (Some(wanted), memory.queued.max(1));
             (memory.stalled, memory.nearest, memory.pace, memory.near) = (0., None, 1., None);
@@ -113,9 +125,10 @@ impl Member {
         path: Result<Path, NoPath>,
         near: Option<Path>,
         goal: Vec3,
-        version: u64,
+        ground: &dyn Ground,
         events: &mut Vec<Event>,
     ) {
+        let version = ground.version();
         if let (Err(why), Some(end)) = (&path, near.as_ref().and_then(|path| path.stops.last())) {
             // It stands there already, or beside others who do.
             let hold = if matches!(self.walker.state, WalkerState::Stuck(Stuck::NoPath(_)))
@@ -129,6 +142,9 @@ impl Member {
             if self.far(end.at) <= f64::from(hold) {
                 let memory = &mut self.walker.memory;
                 (memory.queued, memory.planned, memory.version, memory.stalled) = (0, goal, version, 0.);
+                if *why == NoPath::Unloaded {
+                    return self.halt(end.at, *why, events);
+                }
                 self.lose();
                 return self.give_up(Stuck::NoPath(*why), events);
             }
@@ -143,8 +159,16 @@ impl Member {
         (memory.queued, memory.planned, memory.version) = (0, goal, version);
         match path {
             Ok(path) => {
-                memory.next = 1.min(path.stops.len() as u32 - 1);
+                // A newly arrived link can begin exactly where the walker was waiting.
+                let on_link = ground.is_streamed() && path.stops.first().is_some_and(|stop| stop.link.is_some());
+                memory.next = u32::from(path.stops.len() > 1 && !on_link);
                 memory.stops = path.stops;
+                if ground.is_streamed()
+                    && let WalkerState::Link { name, waiting: true } = &self.walker.state
+                    && memory.stops.get(memory.next as usize).and_then(|stop| stop.link.as_ref()) == Some(name)
+                {
+                    return;
+                }
                 // One who is held up by others stays so with a new path.
                 if self.walker.state != WalkerState::Stuck(Stuck::Blocked) {
                     if matches!(self.walker.state, WalkerState::Stuck(_)) {
@@ -171,10 +195,9 @@ pub(super) fn plan(
     most: u32,
     events: &mut Vec<Event>,
 ) {
-    let version = ground.version();
     let mut queue = Vec::new();
     for (i, member) in members.iter_mut().enumerate() {
-        member.look(goals[i], version, seconds, events);
+        member.look(goals[i], ground, seconds, events);
         let queued = &mut member.walker.memory.queued;
         if *queued > 0 {
             queue.push((u32::MAX - *queued, i));
@@ -206,21 +229,27 @@ pub(super) fn plan(
         let starts: Vec<(Vec3, f32)> =
             group.iter().map(|i| &members[queue[*i].1]).map(|member| (member.at, member.walker.radius)).collect();
         let paths = ground.find_paths(&starts, goal, &costs, &mut work, most);
-        for (i, path) in group.into_iter().zip(paths) {
+        for (i, mut path) in group.into_iter().zip(paths) {
             done[i] = true;
             let member = &mut members[queue[i].1];
             let mut near = None;
-            if member.walker.approach
-                && let Err(why) = path
-                && why != NoPath::NoStart
+            if let Err(why) = path
+                && (ground.is_streamed() || member.walker.approach && why != NoPath::NoStart)
             {
                 if work >= most && found {
                     continue; // It stays in the queue.
                 }
-                near = ground.find_nearest(member.at, goal, member.walker.radius, &costs, &mut work);
+                if ground.is_streamed() {
+                    near = ground.frontier(member.at, goal, why, &costs, &mut work);
+                }
+                if near.is_some() {
+                    path = Err(NoPath::Unloaded);
+                } else if member.walker.approach && why != NoPath::NoStart {
+                    near = ground.find_nearest(member.at, goal, member.walker.radius, &costs, &mut work);
+                }
             }
             found = true;
-            member.take(path, near, goal, version, events);
+            member.take(path, near, goal, ground, events);
         }
     }
 }
@@ -263,6 +292,10 @@ impl Member {
             return self.cross(seconds, events);
         }
         if self.walker.memory.stops.is_empty() || self.walker.state == WalkerState::Arrived {
+            if ground.is_streamed() && self.walker.memory.queued > 0 {
+                self.wanted = Vec2::ZERO;
+                self.walker.memory.velocity = Vec3::ZERO;
+            }
             return;
         }
         self.walker.memory.ticks = self.walker.memory.ticks.wrapping_add(1);
@@ -419,7 +452,11 @@ impl Member {
         self.walker.memory.hold = self.far(place) as f32;
         (self.walker.memory.queued, self.walker.memory.stalled) = (0, 0.);
         self.lose();
-        self.give_up(Stuck::NoPath(why), events);
+        if why == NoPath::Unloaded {
+            self.walker.state = WalkerState::Approaching(why);
+        } else {
+            self.give_up(Stuck::NoPath(why), events);
+        }
     }
 
     /// Go straight to the other end of a link.
@@ -503,6 +540,7 @@ fn settle(members: &mut [Member], goals: &[Option<(Vec3, f32)>], events: &mut Ve
 fn settle_near(members: &mut [Member], goals: &[Option<(Vec3, f32)>], events: &mut Vec<Event>) {
     let stands = |member: &Member| {
         matches!(member.walker.state, WalkerState::Stuck(Stuck::NoPath(_))) && member.walker.memory.near.is_some()
+            || member.walker.state == WalkerState::Approaching(NoPath::Unloaded) && member.walker.ahead().is_empty()
     };
     let there: Vec<_> =
         (0..members.len()).filter(|i| stands(&members[*i])).filter_map(|i| Some((i, goals[i]?.0))).collect();

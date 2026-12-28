@@ -1,8 +1,7 @@
 # agentengine-physics
 
-Bodies, colliders, joints and characters in space and in the plane. They are components of a
-[`World`](../world), and `Physics` is a part of the state of the game: it is saved, hashed and replayed
-like the rest, and the same steps give the same bits.
+Bodies, colliders, joints and characters are components of a [`World`](../world). Save, hash and replay
+`Physics` with it. The same steps give the same bits in space and in the plane.
 
 ```rust
 use agentengine_core::{Vec2, Vec3};
@@ -38,9 +37,7 @@ assert_eq!(physics.problems(), []); // What could not be done, with a fix. Look 
 let hit = physics.ray(Vec3::new(0., 5., 9.), Vec3::DOWN, 100., &Filter::all().without(player)).unwrap();
 assert_eq!((hit.entity, hit.distance), (floor, 5.));
 physics.hit(crate_, Vec3::new(0., 100., 0.)); // Works in the next step, as do `push`, `turn` and `explode`.
-for line in physics.overlay(&Show::default()) {
-    let _ = (line.from, line.to, line.color); // Give these to whatever draws lines.
-}
+let lines = physics.overlay(&Show::default()); // Give these to whatever draws lines.
 
 // A flat game: the same names with a 2, Y up, angles in degrees. Here 100 units are a metre.
 let (mut world, mut physics) = (World::new(), Physics2::with_unit(100.));
@@ -64,9 +61,11 @@ physics.step(&mut world);
 
 ## Rules
 
-- The components decide. What the game or an agent changes between two steps counts: a place, a velocity, a
-  mass, a shape. Then the step writes places and velocities back. `sync` takes changes over without a step, for
-  a question about something that was just made.
+- Each step reads component changes and writes places and velocities back. `sync` takes changes over without a step.
+- On a worker, `physics.prepare_colliders(&world)` builds shapes from a local world and its models. Combine
+  batches with `PreparedColliders::extend`. On the chosen tick, put components in place, call
+  `batch.install_models(&mut physics)` if needed, then `physics.sync_prepared(&mut world, &batch)`.
+  It assigns handles as in `sync` and rebuilds missing or changed shapes. Copies share the prepared shapes.
 - A collider attached below a body belongs to it, however deep. A body stays where it is in the world when an
   entity above it moves. The scale counts for shapes. A round shape takes the largest one.
 - `Physics` is all that is needed to go on in the same way, so save it with the world. A save of another

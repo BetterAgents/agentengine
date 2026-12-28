@@ -29,6 +29,8 @@ pub enum NoPath {
     TooNarrow,
     /// The only ways lead through areas or links that this walker must not use.
     Forbidden,
+    /// The way over the map needs ground that has not arrived yet.
+    Unloaded,
 }
 
 impl fmt::Display for NoPath {
@@ -38,6 +40,7 @@ impl fmt::Display for NoPath {
             Self::NoGoal => "there is nothing to walk on near the goal",
             Self::Islands => "start and goal are on two islands that nothing connects",
             Self::TooNarrow => "the only ways between start and goal are too narrow",
+            Self::Unloaded => "some ground on the way is not loaded yet",
             Self::Forbidden => "the only ways between start and goal lead through what this walker must not use",
         })
     }
@@ -54,6 +57,7 @@ impl NoPath {
             }
             Self::Islands => "add a link between them, remove what blocks the way, or choose another goal",
             Self::TooNarrow => "make the way wider, or the radius of the mesh or grid smaller",
+            Self::Unloaded => "install the next tiles on the way to the goal",
             Self::Forbidden => "take the infinite cost out of the `costs` of the walker, or open another way",
         }
     }
@@ -105,6 +109,14 @@ pub trait Ground: Sync {
     /// Whether it knows no heights, so that the height of a walker is left to the game.
     fn is_flat(&self) -> bool {
         false
+    }
+    /// Whether ground can come and go in cells. Discard stale paths even while waiting for a search.
+    fn is_streamed(&self) -> bool {
+        false
+    }
+    /// After a failed search, the part of the way one can walk until the next cells arrive.
+    fn frontier(&self, _from: Vec3, _to: Vec3, _why: NoPath, _costs: &Costs, _work: &mut u32) -> Option<Path> {
+        None
     }
     /// The nearest place where one can walk. `None` if it is farther than a step or two away.
     fn nearest(&self, point: Vec3) -> Option<Vec3>;

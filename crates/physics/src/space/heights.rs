@@ -1,7 +1,7 @@
 //! Ground from heights that belongs to no component: a large terrain would make every look at its collider slow.
 use super::Physics;
 use super::dim::*;
-use crate::common::{Model, Refusal, refuse};
+use crate::common::{Model, Refusal, positive, refuse};
 use agentengine_core::{Basis, Transform3D, Vec2, Vec3};
 use agentengine_world::Entity;
 use rapier::parry::shape::HeightFieldFlags;
@@ -55,6 +55,9 @@ pub fn ground(model: &Model<Point>, scale: Vector) -> Option<Result<SharedShape,
     let [[columns, rows, HEIGHTS]] = model.triangles[..] else { return None };
     let (columns, rows) = (columns as usize, rows as usize);
     let (size, heights) = model.points.split_first()?;
+    if let Err(why) = positive("width", size.x).and_then(|_| positive("depth", size.z)) {
+        return Some(Err(why));
+    }
     let heights: Vec<f32> = heights.iter().flat_map(|three| three.to_array()).take(columns * rows).collect();
     if columns < 2 || rows < 2 || heights.len() < columns * rows || !heights.iter().all(|height| height.is_finite()) {
         return Some(refuse("the heights of the ground do not fill it", "check how they are made"));

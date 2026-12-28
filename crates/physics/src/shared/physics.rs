@@ -295,9 +295,12 @@ impl Physics {
     pub fn add_model(&mut self, name: &str, points: Vec<Point>, triangles: Vec<[u32; 3]>) {
         let mut hash = StateHash::new();
         crate::codec::hash(&(&points, &triangles), &mut hash);
-        let hash = hash.finish();
-        if self.state.models.get(name).is_none_or(|known| known.hash != hash) {
-            self.state.models.insert(name.to_owned(), Model { points, triangles, hash });
+        self.put_model(name, Model { points, triangles, hash: hash.finish() }.into());
+    }
+
+    pub(super) fn put_model(&mut self, name: &str, model: std::sync::Arc<Model<Point>>) {
+        if self.state.models.get(name).is_none_or(|known| known.hash != model.hash) {
+            self.state.models.insert(name.to_owned(), model);
             // Look at every collider again.
             self.state
                 .links

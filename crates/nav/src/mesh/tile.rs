@@ -1,4 +1,5 @@
 //! A square of the mesh, which can be built again without the rest.
+use super::heights::Heights;
 use super::outline::{Corner, Edge, OUTSIDE, WALL, outlines};
 use super::regions::{Inside, NOWHERE, Regions, thin};
 use super::triangles::{Beside, polygons};
@@ -8,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Everything that a tile needs to know about the mesh.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Plan {
     pub body: Body,
     pub cell: f32,
@@ -65,31 +66,24 @@ pub(crate) struct Gate {
 /// The way from one polygon to another, with its left and its right end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Portal {
-    pub tile: u32,
+    /// One of the four sides, or 4 for a way inside the same tile.
+    side: u8,
     pub poly: u32,
     pub left: Vec3,
     pub right: Vec3,
-}
-
-/// Heights of the ground, for the cells of a tile and one around it.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Heights {
-    first: Vec<u32>,
-    region: Vec<u16>,
-    floor: Vec<f32>,
 }
 
 /// How a cell at the side of a tile is connected when nobody has a width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Thin {
     side: u8,
-    along: i32,
+    along: u8,
     floor: f32,
     pub number: u16,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Tile {
+pub(crate) struct Geometry {
     pub at: (i32, i32),
     pub corners: Vec<Vec3>,
     pub polys: Vec<Poly>,
@@ -98,28 +92,59 @@ pub(crate) struct Tile {
     /// Walls, by polygon.
     solid: Vec<(u32, [Vec3; 2])>,
     pub gates: Vec<Gate>,
-    /// Most of the memory. A copy of the mesh shares it.
-    heights: Arc<Heights>,
+    heights: Heights,
     /// The height of each region that is flat.
     flat: Vec<Option<f32>>,
-    pub thin: Vec<Thin>,
+    thin: Vec<Thin>,
+    pub highest_thin: u16,
     /// For each polygon the number that `thin` has for it.
     pub thin_of: Vec<u16>,
+}
 
-    // From here on it depends on the tiles around: see `NavMesh::connect`.
-    pub portals: Vec<Portal>,
-    /// Where those of a polygon start. One more than there are polygons.
-    pub portal_first: Vec<u32>,
-    pub walls: Vec<[Vec3; 2]>,
-    pub wall_first: Vec<u32>,
+/// The same tile can have other neighbours in each copy of the mesh. Portals use
+/// directions so adding a distant tile only changes the numbers in `beside`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Tile {
+    pub geometry: Arc<Geometry>,
+    pub links: Arc<Links>,
+    pub beside: [u32; 5],
+    pub areas: Option<Arc<[u8]>>,
+}
+
+impl std::ops::Deref for Tile {
+    type Target = Geometry;
+    fn deref(&self) -> &Geometry {
+        &self.geometry
+    }
 }
 
 impl Tile {
     pub fn empty(at: (i32, i32)) -> Self {
-        Self { at, portal_first: vec![0], wall_first: vec![0], ..Self::default() }
+        Self { geometry: Arc::new(Geometry { at, ..Geometry::default() }), ..Self::default() }
     }
     pub fn build(plan: &Plan, at: (i32, i32), parts: &[Part]) -> Self {
-        let mut tile = Self::empty(at);
+        Self { geometry: Geometry::build(plan, at, parts).into(), ..Self::default() }
+    }
+    pub fn area(&self, poly: usize) -> usize {
+        let area = self.polys[poly].area as usize;
+        self.areas.as_ref().map_or(area, |map| map[area] as usize)
+    }
+    pub fn destination(&self, portal: &Portal) -> u32 {
+        self.beside[portal.side as usize]
+    }
+    pub fn portals_of(&self, poly: usize) -> &[Portal] {
+        let first = &self.links.portal_first;
+        &self.links.portals[first[poly] as usize..first[poly + 1] as usize]
+    }
+    pub fn walls_of(&self, poly: usize) -> &[[Vec3; 2]] {
+        let first = &self.links.wall_first;
+        &self.links.walls[first[poly] as usize..first[poly + 1] as usize]
+    }
+}
+
+impl Geometry {
+    fn build(plan: &Plan, at: (i32, i32), parts: &[Part]) -> Self {
+        let mut tile = Self { at, ..Self::default() };
         let width = plan.size + 2 * plan.border;
         let corner = plan.reach(at).0;
         let mut solid = Solid::new((corner.x, corner.y), plan.cell, width as usize, plan.body);
@@ -145,6 +170,15 @@ impl Tile {
         tile.keep_thin(&places, &regions, inside);
         tile.keep_heights(&places, &regions, inside);
         tile.make_polygons(plan, &outlines(&places, &regions, inside), &regions, &places, inside);
+        tile.highest_thin = tile.thin.iter().map(|t| t.number).chain(tile.thin_of.iter().copied()).max().unwrap_or(0);
+        tile.thin.sort_unstable_by_key(|t| (t.side, t.along));
+        tile.thin.shrink_to_fit();
+        tile.thin_of.shrink_to_fit();
+        tile.gates.shrink_to_fit();
+        tile.corners.shrink_to_fit();
+        tile.polys.shrink_to_fit();
+        tile.solid.shrink_to_fit();
+        tile.inner.shrink_to_fit();
         tile
     }
 
@@ -158,14 +192,13 @@ impl Tile {
             for (side, (edge, along)) in [(x == 0, z), (z == last, x), (x == last, z), (z == 0, x)].iter().enumerate() {
                 if *edge {
                     let (side, floor, number) = (side as u8, places.floor[place], regions.thin[place]);
-                    self.thin.push(Thin { side, along: *along, floor, number });
+                    self.thin.push(Thin { side, along: *along as u8, floor, number });
                 }
             }
         }
     }
 
     fn keep_heights(&mut self, places: &Places, regions: &Regions, inside: Inside) {
-        let mut heights = Heights::default();
         let mut ranges = vec![(f32::INFINITY, f32::NEG_INFINITY); regions.areas.len()];
         for (region, floor) in regions.near.iter().zip(&places.floor) {
             let range = &mut ranges[*region as usize];
@@ -175,23 +208,7 @@ impl Tile {
         if self.flat.iter().skip(1).all(Option::is_some) {
             return;
         }
-        for z in -1..=inside.size {
-            for x in -1..=inside.size {
-                heights.first.push(heights.floor.len() as u32);
-                for place in places.at(x + inside.border, z + inside.border) {
-                    let region = regions.near[place];
-                    if region != NOWHERE && self.flat[region as usize].is_none() {
-                        heights.region.push(region);
-                        heights.floor.push(places.floor[place]);
-                    }
-                }
-            }
-        }
-        heights.first.push(heights.floor.len() as u32);
-        heights.first.shrink_to_fit();
-        heights.region.shrink_to_fit();
-        heights.floor.shrink_to_fit();
-        self.heights = heights.into();
+        self.heights = Heights::new(places, regions, inside, &self.flat);
     }
 
     /// The height of a region in a cell.
@@ -202,10 +219,7 @@ impl Tile {
         if x < -1 || z < -1 || x > size || z > size {
             return None;
         }
-        let cell = (z + 1) as usize * (size + 2) as usize + (x + 1) as usize;
-        let range = self.heights.first[cell] as usize..self.heights.first[cell + 1] as usize;
-        let at = self.heights.region[range.clone()].iter().position(|r| *r == region)?;
-        Some(self.heights.floor[range.start + at])
+        self.heights.floor(region, x, z)
     }
 
     /// The height of the ground at a point of a polygon, from the four cells around it.
@@ -300,7 +314,7 @@ impl Tile {
                     // Seen from inside, the edge goes against the clock in X and Z. With Z towards the viewer
                     // that is with the clock, so it starts at the left.
                     let (left, right) = (points[i], points[(i + 1) % count]);
-                    let to = |poly: u32| Portal { tile: u32::MAX, poly, left, right };
+                    let to = |poly: u32| Portal { side: 4, poly, left, right };
                     match *beside {
                         Beside::Polygon(other) => self.inner.push((number, to(base + other as u32))),
                         Beside::Edge(WALL) => self.solid.push((number, [left, right])),
@@ -342,17 +356,10 @@ impl Tile {
         let poly = &self.polys[poly];
         &self.corners[poly.first as usize..(poly.first + poly.count) as usize]
     }
-    pub fn portals_of(&self, poly: usize) -> &[Portal] {
-        &self.portals[self.portal_first[poly] as usize..self.portal_first[poly + 1] as usize]
-    }
-    pub fn walls_of(&self, poly: usize) -> &[[Vec3; 2]] {
-        &self.walls[self.wall_first[poly] as usize..self.wall_first[poly + 1] as usize]
-    }
 
-    /// Find the ways to the tiles around, which are given in the order of `SIDES` with their numbers.
-    pub fn connect(&self, own: u32, plan: &Plan, around: [Option<(u32, &Self)>; 4]) -> Links {
-        let mut portals: Vec<(u32, Portal)> =
-            self.inner.iter().map(|(poly, portal)| (*poly, Portal { tile: own, ..*portal })).collect();
+    /// Find the ways to the tiles around, in the order of `SIDES`.
+    pub fn connect(&self, plan: &Plan, around: [Option<&Tile>; 4]) -> Links {
+        let mut portals = self.inner.clone();
         let mut walls = self.solid.clone();
         let last = plan.size - 1;
         let base = Vec2::new(self.at.0 as f32, self.at.1 as f32) * f64::from(plan.tile());
@@ -380,7 +387,7 @@ impl Tile {
                 if gate.side < 2 { (high, low) } else { (low, high) }
             };
             let mut covered = Vec::new();
-            if let Some((number, tile)) = around[gate.side as usize] {
+            if let Some(tile) = around[gate.side as usize] {
                 for other in tile.gates.iter().filter(|other| other.side == (gate.side + 2) % 4) {
                     let (from, to) = (gate.from.max(other.from), gate.to.min(other.to));
                     if from >= to {
@@ -391,7 +398,7 @@ impl Tile {
                     let there = tile.floor(plan.size, other.region, ox, oz);
                     if here.zip(there).is_some_and(|(a, b)| (a - b).abs() <= plan.body.step + 0.001) {
                         let (left, right) = edge(from, to);
-                        portals.push((gate.poly, Portal { tile: number, poly: other.poly, left, right }));
+                        portals.push((gate.poly, Portal { side: gate.side, poly: other.poly, left, right }));
                         covered.push((from, to));
                     }
                 }
@@ -409,29 +416,41 @@ impl Tile {
         }
         let (portals, portal_first) = by_polygon(portals, self.polys.len());
         let (walls, wall_first) = by_polygon(walls, self.polys.len());
-        Links { portals, portal_first, walls, wall_first }
-    }
-    pub fn take(&mut self, links: Links) {
-        (self.portals, self.portal_first) = (links.portals, links.portal_first);
-        (self.walls, self.wall_first) = (links.walls, links.wall_first);
+        // A width test uses only which regions meet. Keep a pair once, even
+        // where dozens of cells along a side say the same thing.
+        let mut thin = Vec::new();
+        for side in [1, 2] {
+            let Some(other) = around[side as usize] else { continue };
+            let mut theirs = other.side((side + 2) % 4);
+            for a in self.side(side) {
+                while theirs.first().is_some_and(|b| b.along < a.along) {
+                    theirs = &theirs[1..];
+                }
+                for b in theirs.iter().take_while(|b| b.along == a.along) {
+                    let pair = (side, a.number, b.number);
+                    if (a.floor - b.floor).abs() <= plan.body.step + 0.001 && thin.last() != Some(&pair) {
+                        thin.push(pair);
+                    }
+                }
+            }
+        }
+        Links { portals, portal_first, walls, wall_first, thin }
     }
 
-    /// Pairs of numbers of `thin` that belong together here and in the tile to the right or behind.
-    pub fn thin_pairs<'a>(&'a self, side: u8, other: &'a Self, step: f32) -> impl Iterator<Item = (u16, u16)> + 'a {
-        let ours = self.thin.iter().filter(move |thin| thin.side == side);
-        ours.flat_map(move |a| {
-            let theirs = other.thin.iter().filter(move |b| b.side == (side + 2) % 4 && b.along == a.along);
-            theirs.filter(move |b| (a.floor - b.floor).abs() <= step + 0.001).map(|b| (a.number, b.number))
-        })
+    fn side(&self, side: u8) -> &[Thin] {
+        let first = self.thin.partition_point(|t| t.side < side);
+        &self.thin[first..self.thin.partition_point(|t| t.side <= side)]
     }
 }
 
-/// What [`Tile::connect`] finds.
+/// What [`Geometry::connect`] finds.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Links {
-    portals: Vec<Portal>,
-    portal_first: Vec<u32>,
+    pub portals: Vec<Portal>,
+    pub portal_first: Vec<u32>,
     walls: Vec<[Vec3; 2]>,
     wall_first: Vec<u32>,
+    pub thin: Vec<(u8, u16, u16)>,
 }
 
 /// Sort by polygon, and note where each starts.
@@ -444,3 +463,6 @@ fn by_polygon<T: Clone>(mut items: Vec<(u32, T)>, polys: usize) -> (Vec<T>, Vec<
     }
     (items.into_iter().map(|(_, item)| item).collect(), first)
 }
+
+#[cfg(test)]
+mod memory;

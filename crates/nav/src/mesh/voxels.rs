@@ -12,7 +12,7 @@ pub(crate) const SIDES: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
 const EPSILON: f32 = 0.001;
 
 /// Who walks here, in metres.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Body {
     pub radius: f32,
     pub height: f32,

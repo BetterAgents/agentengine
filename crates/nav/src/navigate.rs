@@ -278,6 +278,7 @@ pub fn explain(world: &World, ground: &dyn Ground) -> Vec<Fault> {
                     .fix(format!("{}. With `approach = true` it goes as near as it can meanwhile", why.fix())),
                 _ => (*why).into(),
             }),
+            WalkerState::Approaching(NoPath::Unloaded) => continue,
             WalkerState::Approaching(why) => {
                 tell(Fault::new(format!("{why}, so it goes as near as it can")).fix(why.fix()));
             }

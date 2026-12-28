@@ -9,7 +9,7 @@ mod walker;
 
 pub use grid::{Distances, FlowField, Grid, MAX_COST, Neighbours};
 pub use ground::{Costs, Ground, NoPath, Path, Stop, flat, ground};
-pub use mesh::{Link, NavMesh, NavSettings, Piece, RayHit};
+pub use mesh::{Link, NavMap, NavMesh, NavSettings, Piece, PreparedTiles, RayHit};
 pub use navigate::{Event, Happened, Options, Passing, explain, navigate, navigate_with};
 pub use overlay::{Label, Line, Overlay};
 pub use walker::{Goal, Memory, Obstacle, Stuck, Walker, WalkerState};

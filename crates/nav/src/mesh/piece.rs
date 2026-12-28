@@ -140,7 +140,10 @@ impl Piece {
         if let Some(at) = self.vertices.iter().position(|n| !n.is_finite()) {
             return problem(format!("vertex {} is not finite", at / 3), "look for a division by zero before it");
         }
-        if let Some(Grid { columns, heights, size, .. }) = &self.grid {
+        if let Some(Grid { columns, heights, size, place }) = &self.grid {
+            if !place.is_finite() {
+                return problem("the transform of the heights is not finite".into(), "use a finite place and scale");
+            }
             if *columns < 2 || heights.len() < *columns as usize * 2 || !heights.len().is_multiple_of(*columns as usize)
             {
                 let cause = format!("{} heights are not at least two whole rows of {columns}", heights.len());

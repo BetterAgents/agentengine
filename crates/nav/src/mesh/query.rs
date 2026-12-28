@@ -64,7 +64,7 @@ impl NavMesh {
             let (tile, local) = self.split(poly);
             let tile = &self.tiles[tile];
             let portals: Vec<_> = tile.portals_of(local).iter().map(|portal| (portal.left, portal.right)).collect();
-            visit(tile.shape(local), tile.walls_of(local), &portals, tile.polys[local].area.into());
+            visit(tile.shape(local), tile.walls_of(local), &portals, tile.area(local));
         }
     }
 
@@ -96,14 +96,38 @@ impl NavMesh {
         }
         let tile_size = self.plan.tile();
         let range = |v: f32, low: i32, count: i32| {
-            let at = |v: f32| (v / tile_size).floor() as i32 - low;
+            let at = |v: f32| ((v / tile_size).floor() as i32).saturating_sub(low);
             at(v - within).max(0)..=at(v + within).min(count - 1)
         };
         let mut best: Option<(f64, Place)> = None;
         let mut limit = f64::from(within) * f64::from(within);
-        for z in range(point.z, self.low.1, self.count.1) {
-            for x in range(point.x, self.low.0, self.count.0) {
-                let tile = (z * self.count.0 + x) as usize;
+        let columns = range(point.x, self.low.0, self.count.0);
+        if columns.is_empty() {
+            return None;
+        }
+        let rows = range(point.z, self.low.1, self.count.1);
+        let mut z = *rows.start();
+        while z <= *rows.end() {
+            let (left, right) = (*columns.start(), *columns.end() + 1);
+            let tiles = if self.stream.is_some() {
+                let edge = |x| {
+                    let key = (self.low.1 + z, self.low.0 + x);
+                    self.tiles.partition_point(|tile| (tile.at.1, tile.at.0) < key)
+                };
+                let first = edge(left);
+                let Some(next) = self.tiles.get(first) else { break };
+                // Even a wide search need not visit the empty rows between islands.
+                if next.at.1 > self.low.1 + z {
+                    z = next.at.1 - self.low.1;
+                    continue;
+                }
+                first..edge(right)
+            } else {
+                let base = z * self.count.0;
+                (base + left) as usize..(base + right) as usize
+            };
+            z += 1;
+            for tile in tiles {
                 for (poly, shape) in self.tiles[tile].polys.iter().enumerate() {
                     let gap = (shape.low - point).max(point - shape.high).max(Vec3::ZERO);
                     let number = self.number(tile, poly);
@@ -142,6 +166,9 @@ impl NavMesh {
 
     pub(super) fn ends(&self, from: Vec3, to: Vec3) -> Result<(Place, Place), NoPath> {
         let start = self.locate(from, self.within()).ok_or(NoPath::NoStart)?;
+        if self.missing(to) {
+            return Err(NoPath::NoGoal);
+        }
         let goal = self.locate(to, self.within()).ok_or(NoPath::NoGoal)?;
         let (a, b) = (self.number(start.tile, start.poly) as usize, self.number(goal.tile, goal.poly) as usize);
         if self.island[a] != self.island[b] {
@@ -239,9 +266,7 @@ impl NavMesh {
             if leave < enter {
                 continue;
             }
-            cast.cost += (leave - enter.max(done)).max(0.)
-                * length
-                * f64::from(cost[self.tiles[tile].polys[poly].area as usize]);
+            cast.cost += (leave - enter.max(done)).max(0.) * length * f64::from(cost[self.tiles[tile].area(poly)]);
             done = done.max(leave);
             if leave > cast.part {
                 let at = from.at + (to - from.at) * leave;
@@ -254,10 +279,10 @@ impl NavMesh {
                 break;
             }
             for portal in self.tiles[tile].portals_of(poly) {
-                let other = (portal.tile, portal.poly);
+                let other = (self.tiles[tile].destination(portal), portal.poly);
                 if meets(from.at, to, portal.left, portal.right)
                     && !seen.contains(&other)
-                    && cost[self.tiles[other.0 as usize].polys[other.1 as usize].area as usize].is_finite()
+                    && cost[self.tiles[other.0 as usize].area(other.1 as usize)].is_finite()
                 {
                     seen.push(other);
                 }
@@ -296,7 +321,7 @@ impl NavMesh {
             }
             for portal in self.tiles[tile].portals_of(poly) {
                 let near = nearest_on([portal.left, portal.right], center);
-                let other = (portal.tile, portal.poly);
+                let other = (self.tiles[tile].destination(portal), portal.poly);
                 if level(near).distance_squared_to(level(center)) <= radius * radius && !seen.contains(&other) {
                     seen.push(other);
                 }
@@ -391,6 +416,12 @@ impl Ground for NavMesh {
     }
     fn radius(&self) -> f32 {
         self.plan.body.radius
+    }
+    fn is_streamed(&self) -> bool {
+        self.stream.is_some()
+    }
+    fn frontier(&self, from: Vec3, to: Vec3, why: NoPath, costs: &Costs, work: &mut u32) -> Option<Path> {
+        self.approach(from, to, why, costs, work)
     }
     fn nearest(&self, point: Vec3) -> Option<Vec3> {
         self.nearest(point)
