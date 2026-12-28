@@ -239,6 +239,27 @@ pub struct Rooms {
     pub walls: Vec<(usize, std::sync::Arc<str>)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockerBox {
+    pub pose: crate::Pose,
+    /// Full extents about the pose's origin.
+    pub size: [f64; 3],
+    /// True for a box inside a larger solid, false for a box drawn as is.
+    pub inset: bool,
+}
+
+/// Shapes known to lie inside the opaque parts drawn by their owning nodes.
+/// Use world space with the same origin as the scene. Keep a shape only
+/// while its entire surface is present and opaque.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Blockers {
+    /// One solid box per copy. A mesh with an inset box must stay entirely beyond the near plane.
+    pub boxes: std::collections::HashMap<NodeId, Vec<BlockerBox>>,
+    /// Grid patches with opaque top surfaces spanning their complete XZ
+    /// rectangles. Their bounds must include every height at every level.
+    pub ground: std::collections::HashSet<NodeId>,
+}
+
 struct Entry {
     revision: u64,
     id: NodeId,
@@ -258,6 +279,7 @@ pub struct Scene {
     cells: Option<std::collections::HashMap<NodeId, DrawCell>>,
     pub(crate) distant: Option<std::sync::Arc<[crate::DistantBlock]>>,
     pub(crate) rooms: Option<std::sync::Arc<Rooms>>,
+    pub(crate) blockers: Option<std::sync::Arc<Blockers>>,
     revision: u64,
     topology: u64,
     /// Solid nodes that are drawn once more among what blends, at this priority. They cover what was painted on the
@@ -285,6 +307,7 @@ impl Scene {
         self.cells = None;
         self.distant = None;
         self.rooms = None;
+        self.blockers = None;
         self.again.clear();
     }
     fn entry(&self, id: NodeId) -> Option<&Entry> {
@@ -383,6 +406,14 @@ impl Scene {
         let rooms = rooms.filter(|r| !r.members.is_empty());
         if self.rooms.as_deref() != rooms.as_ref() {
             self.rooms = rooms.map(std::sync::Arc::new);
+            self.revision += 1;
+        }
+    }
+    /// Replace the current opaque blockers without rebuilding the draw lists.
+    pub fn set_blockers(&mut self, blockers: Option<Blockers>) {
+        let blockers = blockers.filter(|b| !b.boxes.is_empty() || !b.ground.is_empty());
+        if self.blockers.as_deref() != blockers.as_ref() {
+            self.blockers = blockers.map(std::sync::Arc::new);
             self.revision += 1;
         }
     }

@@ -108,6 +108,7 @@ impl Lists {
 #[derive(Default)]
 pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
+    pub blockers: Option<Arc<crate::Blockers>>,
     pub lists: Option<Box<Lists>>,
     pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
@@ -138,6 +139,7 @@ impl Batch {
         let instances = Vec::with_capacity(previous.map_or(0, |b| b.instances.len() + 8));
         let mut result = Self {
             rooms: scene.rooms.clone(),
+            blockers: scene.blockers.clone(),
             cells: stream.cells.clone(),
             origin,
             environment: view.environment.clone(),

@@ -23,6 +23,28 @@ fn around(p: V3, half: V3) -> Bounds {
 }
 
 #[test]
+fn ground_requires_a_complete_crossing_between_both_extreme_heights() {
+    let land = Bounds { min: [-4., 0., -12.], max: [4., 1., -4.] };
+    let mut view = camera();
+    view.pose.origin = [0., 2., 0.];
+    let mut depth = Depth::new(&view, 1920).unwrap();
+    depth.ground(&land);
+    assert!(depth.hides(&around([2., -2., -20.], [0.03; 3])));
+    // This ray touches the lower rectangle but may entirely miss a ridge on its front edge.
+    assert!(!depth.hides(&around([2., -2., -12.], [0.03; 3])));
+    assert!(!depth.hides(&around([2., 1., -20.], [0.03; 3])));
+    view.pose.origin[1] = 0.9;
+    let mut below = Depth::new(&view, 1920).unwrap();
+    below.ground(&land);
+    assert!(below.values().iter().all(|z| z.is_infinite()));
+    view.pose.origin[1] = 2.;
+    view.near = 7.;
+    let mut cut = Depth::new(&view, 1920).unwrap();
+    cut.ground(&land);
+    assert!(cut.values().iter().all(|z| z.is_infinite()));
+}
+
+#[test]
 fn a_face_has_no_diagonal_gap_and_never_hides_its_own_depth() {
     let mut depth = Depth::new(&camera(), 1280).unwrap();
     assert_eq!(depth.values().len(), WIDTH * HEIGHT);

@@ -113,6 +113,7 @@ impl Slot {
         // count only if they draw: many are hidden or still wait for their mesh.
         if self.stamp.2 != stamp.2 || self.pending != 0 {
             self.pass.batch.rooms.clone_from(&scene.rooms);
+            self.pass.batch.blockers.clone_from(&scene.blockers);
             if !self.pass.batch.moves(scene, view.layers, stream) {
                 return false;
             }

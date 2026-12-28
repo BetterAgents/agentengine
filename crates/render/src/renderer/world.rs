@@ -4,6 +4,7 @@ pub(super) mod cells;
 #[cfg(feature = "models")]
 pub(super) mod coalesce;
 pub mod compact;
+pub(super) mod covers;
 mod lamps;
 #[cfg(feature = "models")]
 mod pages;
@@ -295,6 +296,7 @@ pub struct Call {
 /// All draw calls of one frame.
 #[derive(Default)]
 pub struct Plan {
+    pub depth: Option<covers::Depth>,
     pub shadow: [Vec<Call>; 3],
     pub opaque: Vec<Call>,
     pub transparent: Vec<Call>,
@@ -1253,7 +1255,7 @@ impl World {
         let mut plan = Plan::default();
         let mut transparent: Vec<(i32, f64, &Item, Call)> = Vec::new();
         // Which passes see a node: the camera, then the two shadow maps.
-        let seen: Vec<[bool; 4]> = self
+        let mut seen: Vec<[bool; 4]> = self
             .nodes
             .iter()
             .map(|n| {
@@ -1274,6 +1276,16 @@ impl World {
                 ]
             })
             .collect();
+        if let Some(blockers) = batch.filter(|b| b.origin == [0.; 3]).and_then(|b| b.blockers.as_deref())
+            && let Some(depth) = covers::raster(view, width, blockers, &self.nodes, &seen)
+        {
+            for (node, passes) in self.nodes.iter().zip(&mut seen) {
+                if passes[0] && depth.hides(&node.bounds) {
+                    passes[0] = false;
+                }
+            }
+            plan.depth = Some(depth);
+        }
         for (item, draw) in self.items.iter().zip(&self.draws) {
             let seen = seen[item.node];
             if seen == [false; 4] {

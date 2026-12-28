@@ -428,7 +428,7 @@ impl Composer {
         // the very same settings as the sky that appears in the picture.
         if let Some(world) = scene {
             self.stage.sync_map(
-                (world, &sky, game.map(), session.settings.cull_rooms),
+                (world, &sky, game.map(), [session.settings.cull_rooms, session.settings.map_occlusion]),
                 &session.places,
                 shot.weight,
                 &shown,
@@ -667,7 +667,7 @@ impl Composer {
             if self.stage.alone != figures {
                 self.stage.alone.clone_from(&figures);
                 self.stage.sync_map(
-                    (world, &sky, game.map(), session.settings.cull_rooms),
+                    (world, &sky, game.map(), [session.settings.cull_rooms, session.settings.map_occlusion]),
                     &session.places,
                     shot.weight,
                     &shown,

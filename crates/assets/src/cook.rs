@@ -498,6 +498,9 @@ impl Job<'_> {
                 } else {
                     levels::make(&mut model, settings.lods);
                 }
+                if settings.blockers && !settings.pieces {
+                    model.blockers = crate::blocker_boxes(&model)?;
+                }
                 let made = jobs::map(&images, |(path, bytes)| {
                     let compress = if settings.compress { blocks_for(&model, path) } else { Compress::None };
                     let image = texture::embedded(bytes, compress)
@@ -563,6 +566,7 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("ogg.rs"),
         include_str!("pieces.rs"),
         include_str!("pieces/build.rs"),
+        include_str!("blockers.rs"),
         include_str!("qoa.rs"),
         include_str!("sound.rs"),
         include_str!("svg.rs"),

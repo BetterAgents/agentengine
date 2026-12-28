@@ -88,6 +88,7 @@ impl Game for Streamed {
         settings.piece_detail = PIECE_DETAIL.get().copied().unwrap_or_default();
         settings.map_navigation = Some(Default::default());
         settings.cull_rooms = !std::env::args_os().any(|s| s == "--no-rooms");
+        settings.map_occlusion = !std::env::args_os().any(|s| s == "--no-depth");
     }
     fn new(start: &mut Start) -> Result<Self> {
         let map = start.map("plain")?;
@@ -127,13 +128,14 @@ fn advance(
     step.physics(world, physics);
 }
 
-const USAGE: &str = "world_walk plain|town [--map] [--rooms|--no-rooms] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original]";
+const USAGE: &str = "world_walk plain|town [--map] [--rooms|--no-rooms] [--no-depth] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original]";
 
 struct Options {
     kind: Kind,
     geometry: geometry::Study,
     map: bool,
     rooms: Option<bool>,
+    depth: bool,
     hashes: Option<PathBuf>,
     delay: bool,
     every: u32,
@@ -156,6 +158,7 @@ impl Options {
             geometry: geometry::Study::default(),
             map: false,
             rooms: None,
+            depth: true,
             hashes: None,
             delay: false,
             every: HZ,
@@ -166,6 +169,10 @@ impl Options {
         while let Some(flag) = args.next() {
             if flag == "--map" {
                 options.map = true;
+                continue;
+            }
+            if flag == "--no-depth" {
+                options.depth = false;
                 continue;
             }
             if flag == "--delay" {
@@ -359,6 +366,7 @@ fn main() -> Result {
             "{USAGE}\nAdvance every tick. Draw every second by default and at leg ends.\n\
              Detail draws again for counts and a visibility estimate. --pictures saves those poses, or all samples.\n\
              --rooms and --no-rooms mark the same interiors and switch room clipping on and off.\n\
+             --no-depth disables the current camera's small occlusion map.\n\
              The first route tick is 1 after {SETTLE} setup ticks.\n\
              Use --map to stream, or --hashes to write one little-endian u64 per tick without drawing.\n\
              --delay adds variable sleeps to the worker pool during a state trace.\n\
@@ -407,7 +415,7 @@ fn run<G: Route>(folder: &Path, legs: &[Leg], options: &Options) -> Result {
         "{}",
         json!({
             "world":name, "map":options.map, "seed":SEED, "hz":HZ, "size":SIZE, "every":options.every,
-            "models": options.geometry.description(), "rooms":options.rooms,
+            "models": options.geometry.description(), "rooms":options.rooms, "depth":options.map && options.depth,
             "load_ms":load, "entities":play.game().world().map(World::len), "rss":rss()
         })
     );

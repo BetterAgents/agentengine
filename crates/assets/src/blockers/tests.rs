@@ -11,6 +11,21 @@ fn cube() -> Vec<Vec3> {
     (0..8).map(|i| bounds.get_endpoint(i)).collect()
 }
 
+#[test]
+fn an_inner_box_survives_a_cooked_model_and_rejects_invalid_extents() {
+    use crate::Asset;
+    let mut mesh = model(&cube(), &[&CUBE]);
+    mesh.blockers = blocker_boxes(&mesh).unwrap();
+    assert_eq!(mesh.blockers.len(), 1);
+    let read = |m: &Model| Model::decode("solid", &m.clone().encode().unwrap());
+    assert_eq!(read(&mesh).unwrap().blockers, mesh.blockers);
+    mesh.blockers.get_mut(&0).unwrap().size.x = 12.;
+    assert!(read(&mesh).is_err());
+    mesh.blockers.clear();
+    mesh.blockers.insert(99, Aabb::new(Vec3::ZERO, Vec3::ONE));
+    assert!(read(&mesh).is_err());
+}
+
 fn model(points: &[Vec3], parts: &[&[u32]]) -> Model {
     let mut streams = Streams::default();
     let mut model = Model::default();

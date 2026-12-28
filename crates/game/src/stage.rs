@@ -1,4 +1,5 @@
 //! Keeps the scene of the renderer like the world. Needs no graphics card.
+mod blockers;
 mod pages;
 mod rooms;
 use crate::dye;
@@ -167,6 +168,7 @@ pub(crate) fn pigment(look: &Material) -> (Color, [f32; 4]) {
 
 struct Group {
     key: Key,
+    blocker: Option<Aabb>,
     /// How many entities have parts here.
     users: usize,
     glass: bool,
@@ -465,12 +467,12 @@ impl Stage {
         library: &Library,
         exact: bool,
     ) {
-        self.sync_map((world, sky, None, true), places, weight, figures, library, exact);
+        self.sync_map((world, sky, None, [true, false]), places, weight, figures, library, exact);
     }
 
     pub(crate) fn sync_map(
         &mut self,
-        (world, sky, map, cull_rooms): (&World, &crate::Sky, Option<&agentengine_scene::Map>, bool),
+        (world, sky, map, [cull_rooms, cull_hidden]): (&World, &crate::Sky, Option<&agentengine_scene::Map>, [bool; 2]),
         places: &Places,
         weight: f64,
         figures: &[(Entity, Shown)],
@@ -687,6 +689,8 @@ impl Stage {
         let others = if painted { self.movers() } else { Vec::new() };
         let ground = scenery::Now { water: water.map(|_| &self.waters), ..now };
         self.scenery.sync(&ground, &mut self.scene, &mut self.items, &mut self.faults, &others, exact);
+        let blockers = (cull_hidden && map.is_some()).then(|| self.blockers(world));
+        self.scene.set_blockers(blockers);
         if water.is_some() {
             self.waters.shore(&now, &mut self.scene, self.scenery.stones(), &mut self.faults);
         }
@@ -1694,6 +1698,7 @@ impl Stage {
         let levels = has_levels(&key.form, &mesh);
         self.keys.insert(key.clone(), index);
         self.groups.push(Group {
+            blocker: blockers::interior(&key, &mesh, library),
             key,
             users: 0,
             glass,

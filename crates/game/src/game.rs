@@ -228,6 +228,8 @@ pub struct Settings {
     pub piece_detail: crate::PieceDetail,
     /// Clip enclosed room contents to the openings marked with [`crate::Opening`].
     pub cull_rooms: bool,
+    /// Let opaque geometry in a map hide objects behind it in the current picture.
+    pub map_occlusion: bool,
     /// Prepare walker tiles on the cell workers. Use the same settings as Navigation.
     #[cfg(feature = "physics")]
     pub map_navigation: Option<agentengine_nav::NavSettings>,
@@ -268,6 +270,7 @@ impl Settings {
             streaming: Default::default(),
             piece_detail: Default::default(),
             cull_rooms: true,
+            map_occlusion: true,
             #[cfg(feature = "physics")]
             map_navigation: None,
             pauses: false,

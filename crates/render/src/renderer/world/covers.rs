@@ -10,6 +10,71 @@ pub const HEIGHT: usize = 144;
 // Allow for narrowing, the model and view products, projection and depth interpolation.
 const ROUND: f64 = 32. * f32::EPSILON as f64;
 
+/// Pick a bounded set of large faces, after frustum, room and range tests.
+/// Repeated objects use their own positions, even when sharing a draw.
+pub(super) fn raster(
+    view: &View,
+    pixels: u32,
+    blockers: &crate::Blockers,
+    nodes: &[super::Node],
+    seen: &[[bool; 4]],
+) -> Option<Depth> {
+    enum Face<'a> {
+        Box(&'a crate::BlockerBox),
+        Ground(&'a Bounds),
+    }
+    const LIMIT: usize = 64;
+    let eye = view.pose.origin;
+    let axis = view.pose.axes[2];
+    let mut candidates = Vec::new();
+    let frustum = view.frustum(view.near, view.far);
+    for (node, passes) in nodes.iter().zip(seen) {
+        if !passes[0] || node.coverage != 0 || node.followup {
+            continue;
+        }
+        let bounds = &node.bounds;
+        if blockers.ground.contains(&node.id) && eye[1] > bounds.max[1] {
+            let size = sub(bounds.max, bounds.min);
+            let score = size[0] * size[2] / bounds.distance(eye).max(1.).powi(2);
+            candidates.push((score, Face::Ground(bounds)));
+        }
+        let Some(boxes) = blockers.boxes.get(&node.id) else { continue };
+        let nearest =
+            -dot(axis, sub(bounds.center(), eye)) - 0.5 * dot(axis.map(f64::abs), sub(bounds.max, bounds.min));
+        for shape in boxes {
+            if shape.inset && nearest <= view.near + 0.01 {
+                continue;
+            }
+            let [x, y, z] = shape.size;
+            let b = Bounds::new(&shape.pose, &[-x * 0.5, -y * 0.5, -z * 0.5, x, y, z], 0.);
+            if !b.inside(&frustum.planes) {
+                continue;
+            }
+            let [a, b, c] = sub(b.max, b.min);
+            let delta = sub(shape.pose.origin, eye);
+            let score = (a * b).max(b * c).max(a * c) / dot(delta, delta).max(1.);
+            if score > 0.001 {
+                candidates.push((score, Face::Box(shape)));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() > LIMIT {
+        candidates.select_nth_unstable_by(LIMIT, |a, b| b.0.total_cmp(&a.0));
+        candidates.truncate(LIMIT);
+    }
+    let mut depth = Depth::new(view, pixels)?;
+    for (_, face) in candidates {
+        match face {
+            Face::Box(b) => depth.block(&b.pose, b.size),
+            Face::Ground(b) => depth.ground(b),
+        }
+    }
+    depth.values().iter().any(|z| z.is_finite()).then_some(depth)
+}
+
 fn fits_f32(p: V3) -> bool {
     p.into_iter().all(|v| (v as f32).is_finite())
 }
@@ -66,6 +131,35 @@ impl Depth {
     fn point(&self, p: V3) -> V3 {
         let relative = sub(p, self.eye.origin);
         self.eye.axes.map(|axis| dot(axis, relative))
+    }
+
+    /// Project a rectangle below a continuous height field. Both the
+    /// highest and lowest crossing on each ray must lie within this
+    /// patch. Somewhere between them the ray meets the ground.
+    fn ground(&mut self, bounds: &Bounds) {
+        let eye = self.eye.origin;
+        let error = self.error + ROUND * (1. + length(sub(bounds.max, bounds.min)) + length(sub(bounds.center(), eye)));
+        let high = bounds.max[1] + error;
+        let low = bounds.min[1] - error;
+        let t = (eye[1] - high) / (eye[1] - low);
+        if !(eye[1] > high && low < high && t > 0. && t < 1.) {
+            return;
+        }
+        let span = |i: usize| {
+            let (a, b) = (bounds.min[i] + error, bounds.max[i] - error);
+            (a.max(eye[i] + (a - eye[i]) / t), b.min(eye[i] + (b - eye[i]) / t))
+        };
+        let ((x, right), (z, back)) = (span(0), span(2));
+        if x >= right || z >= back {
+            return;
+        }
+        let points = [[x, low, z], [right, low, z], [right, low, back], [x, low, back]];
+        if points.iter().any(|&p| -self.point(p)[2] * t <= self.near + error) {
+            return;
+        }
+        let [a, b, c, d] = points;
+        self.triangle([a, b, c]);
+        self.triangle([a, c, d]);
     }
 
     /// A solid box of full local extents `size` around the origin of `pose`.
