@@ -461,9 +461,20 @@ pub(crate) fn step(
                 return false;
             }
             if row.clip != set.frames[i].clip {
-                // Mirrored starts can win on alternating searches. Finish
-                // the chosen step before trading it for another lead-in.
-                return !stop && set.lead_in(start) && set.lead_in(next) && set.excursion(i) > SWAY_SQUARED;
+                // The opposite foot can win on every search. Avoid replaying
+                // the opening of the same step, even when it moves at once.
+                if stop || set.excursion(i) <= SWAY_SQUARED {
+                    return false;
+                }
+                if set.lead_in(start) && set.lead_in(next) {
+                    return true;
+                }
+                let old = matched.clips[usize::from(cut.clip)].directions(set, start);
+                let new = matched.clips[usize::from(row.clip)].directions(set, next);
+                return old.into_iter().zip(new).all(|(a, b)| {
+                    let d = Vec3::new(a.x.abs() - b.x.abs(), a.y.abs() - b.y.abs(), a.z - b.z);
+                    d.dot(d) <= f64::from(SWAY_SQUARED)
+                });
             }
             if next > i {
                 return false;

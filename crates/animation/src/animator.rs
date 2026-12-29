@@ -559,6 +559,8 @@ impl Animator {
         self.down = machine.find(&self.state).is_some_and(|state| machine.states[state].stays);
         // A gait on a layer follows the feet of the matched base, including a change of clip.
         time.phase = told.phase;
+        // Only the base can hand the figure over, even when a bone plays a base state.
+        let limp = told.limp;
         for (name, track) in &mut self.layers {
             let waits = machine.layers.get(name).is_some_and(|layer| !layer.during.is_empty());
             if self.down && !track.state.is_empty() && !waits {
@@ -568,7 +570,6 @@ impl Animator {
             let mut slot = Slot { layer: name, state: &mut track.state, playing: &mut track.playing };
             slot.step(machine, given, fade, time, &mut told);
         }
-        let limp = told.limp;
         for closed in before.iter().filter(|window| !self.open.contains(window)) {
             self.fired.push(format!("{closed}.end"));
         }

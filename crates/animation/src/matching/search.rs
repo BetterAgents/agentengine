@@ -151,15 +151,22 @@ impl Motions {
     pub(super) fn closer_pace(&self, from: usize, next: usize, wish: &Wish) -> bool {
         // A request to turn while moving does not request a faster step.
         let horizontal = |p: Vec3| Vec3::new(p.x, 0., p.z).length();
+        let (offset, heading) = wish.path.map_or((wish.speed, wish.heading), |path| path[2]);
+        // For a turn in place compare angular progress instead. Two turns can
+        // cover exactly the same ground and finish at very different headings.
+        let mut wanted = horizontal(offset);
+        let turning = wanted * wanted <= f64::from(SWAY_SQUARED) && heading != 0.;
+        if turning {
+            wanted = (heading + PI).rem_euclid(TAU) - PI;
+        }
         let pace = |i: usize| {
             let start = self.frames.get(i)?;
             let end = self.frames.get(i + 30).filter(|f| f.clip == start.clip)?;
-            Some(horizontal(end.root - start.root))
+            Some(if turning { f64::from(end.yaw - start.yaw) } else { horizontal(end.root - start.root) })
         };
         let (Some(old), Some(new)) = (pace(from), pace(next)) else { return false };
-        let wanted = horizontal(wish.path.map_or(wish.speed, |path| path[2].0));
         // Save at least one search interval's travel out of a second.
-        (wanted - new).abs() + old.max(new) * EVERY as f64 * Tick::DT < (wanted - old).abs()
+        (wanted - new).abs() + old.abs().max(new.abs()) * EVERY as f64 * Tick::DT < (wanted - old).abs()
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {

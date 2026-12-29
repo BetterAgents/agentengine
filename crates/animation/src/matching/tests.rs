@@ -535,6 +535,15 @@ fn a_matching_state_hands_over_at_the_same_time_as_the_recorded_beat() {
 }
 
 #[test]
+fn a_matching_state_on_a_bone_cannot_hand_over_the_whole_figure() {
+    let (mut world, lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
+    world.get_mut::<Animator>(who).unwrap().play("idle", 0.).play_once_on("chest", "move", 0.);
+    let handovers = lib.animate_collect(&mut world, 0.1, 1);
+    assert!(world.get::<Animator>(who).unwrap().has_fired("beat"));
+    assert!(handovers.is_empty());
+}
+
+#[test]
 fn jumping_past_a_handover_keeps_the_figure_on_its_feet() {
     let (mut world, mut lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
     let mut set = walks();
