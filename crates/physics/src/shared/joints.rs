@@ -42,20 +42,31 @@ fn same_place(a: &Joint, b: &Joint) -> bool {
 
 impl Physics {
     /// Make, change and remove joints until they are like the components.
-    pub(super) fn fasten(&mut self, world: &mut World) {
+    pub(super) fn fasten(&mut self, world: &mut World) -> bool {
+        let mut unchanged = true;
         for index in 0..self.state.links.len() {
             let Some(link) = &self.state.links[index] else { continue };
-            let known = link.joint.is_some() || link.fastened.is_some();
-            if !known && !world.has::<Joint>(Entity::from_bits(link.entity)) {
+            let entity = Entity::from_bits(link.entity);
+            let wanted = world.get::<Joint>(entity);
+            if wanted.is_none() && link.joint.is_none() && link.fastened.is_none() {
                 continue;
             }
+            // A joint on the body itself, still going to the same body, needs
+            // no work. In particular this leaves sleeping chains alone.
+            if let Some(wanted) = wanted
+                && let Some(held) = link.fastened.and_then(|handle| self.state.joints.get(handle))
+                && link.rigid == Some(held.body2())
+                && link.joint.as_deref() == Some(wanted)
+                && wanted.to.map_or(self.state.world, |to| self.link(to)?.rigid) == Some(held.body1())
+            {
+                continue;
+            }
+            // Look up both bodies before taking the link out of the table.
+            unchanged = false;
+            let carrier = self.carrier(world, entity);
+            let other = wanted.and_then(|joint| joint.to).and_then(|to| self.carrier(world, to));
             let mut link = self.state.links[index].take().expect("it was just there");
-            let entity = Entity::from_bits(link.entity);
-            let wanted = world.get::<Joint>(entity).cloned();
-            // Its own body is found through the link, so that has to be there.
-            let rigid = link.rigid;
-            self.state.links[index] = Some(Box::new(Link { rigid, ..Link::new(entity) }));
-            let made = wanted.as_ref().map(|wanted| self.join(world, &mut link, entity, wanted));
+            let made = wanted.map(|wanted| self.join(world, &mut link, entity, wanted, carrier, other));
             match made {
                 Some(Ok(())) => {}
                 Some(Err((cause, fix))) => {
@@ -65,7 +76,13 @@ impl Physics {
                 }
                 None => self.loosen(&mut link),
             }
-            link.joint = wanted;
+            match wanted {
+                Some(wanted) if link.joint.as_deref() != Some(wanted) => {
+                    **link.joint.get_or_insert_default() = wanted.clone();
+                }
+                None => link.joint = None,
+                _ => {}
+            }
             // It broke because the other one is gone.
             if link.joint.is_some() && link.fastened.is_none() && link.length < 0. {
                 world.remove::<Joint>(entity);
@@ -75,19 +92,29 @@ impl Physics {
             }
             self.state.links[index] = Some(link);
         }
+        unchanged
     }
 
     fn loosen(&mut self, link: &mut Link) {
         if let Some(handle) = link.fastened.take() {
-            self.state.joints.remove(handle, true);
+            remove_joint(&mut self.state.joints, handle);
+            self.forget_steps(link.entity);
         }
     }
 
-    fn join(&mut self, world: &World, link: &mut Link, entity: Entity, wanted: &Joint) -> Result<(), Refusal> {
-        let Some(carrier) = self.carrier(world, entity) else {
+    fn join(
+        &mut self,
+        world: &World,
+        link: &mut Link,
+        entity: Entity,
+        wanted: &Joint,
+        carrier: Option<Entity>,
+        other: Option<Entity>,
+    ) -> Result<(), Refusal> {
+        let Some(carrier) = carrier else {
             return refuse("its joint has nothing to hold", "give the entity, or one above it, a `Body`");
         };
-        let this = self.link(carrier).and_then(|link| link.rigid).expect("a carrier has a body");
+        let this = link.rigid.or_else(|| self.link(carrier)?.rigid).expect("a carrier has a body");
         let there = wanted.to.filter(|to| world.contains(*to));
         if wanted.to.is_some() && there.is_none() {
             if link.fastened.is_some() {
@@ -98,7 +125,6 @@ impl Physics {
             }
             return refuse("its joint goes to an entity that does not exist", "set `to` to an entity, or remove it");
         }
-        let other = there.and_then(|to| self.carrier(world, to));
         if other == Some(carrier) {
             return refuse("its joint holds a body to itself", "set `to` to an entity with another `Body`");
         }
@@ -121,15 +147,18 @@ impl Physics {
         let old = link.fastened.and_then(|handle| Some((handle, state.joints.get(handle)?)));
         let old = old.filter(|(_, joint)| (joint.body1(), joint.body2()) == (that, this));
         let holds = link.joint.as_ref().is_some_and(|seen| same_place(seen, wanted));
-        if let Some((handle, _)) = old
+        if let Some((handle, joint)) = old
             && holds
         {
-            if link.joint.as_ref() != Some(wanted) {
-                let length = link.length;
-                let joint = state.joints.get_mut(handle, true).expect("it was just there");
-                let mut data = rule(wanted, length)?;
+            if link.joint.as_deref() != Some(wanted) {
+                let mut data = rule(wanted, link.length)?;
                 (data.local_frame1, data.local_frame2) = (joint.data.local_frame1, joint.data.local_frame2);
-                joint.data = data;
+                data.user_data = joint.data.user_data;
+                if data.user_data != 0 {
+                    data.limits = joint.data.limits;
+                }
+                configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+                state.joints.get_mut(handle, true).expect("it was just there").data = data;
             }
             return Ok(());
         }
@@ -150,11 +179,16 @@ impl Physics {
         let length = (this_pose * own.translation).distance(that_pose * anchor);
         let mut data = rule(wanted, length)?;
         (data.local_frame1, data.local_frame2) = (far, own);
-        if let Some(old) = link.fastened.take() {
-            state.joints.remove(old, true);
+        configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+        let previous = link.fastened.take();
+        if let Some(old) = previous {
+            remove_joint(&mut state.joints, old);
         }
         (link.length, link.drive) = (length, None);
         link.fastened = Some(state.joints.insert(that, this, data, true));
+        if previous.is_some() {
+            self.forget_steps(link.entity);
+        }
         Ok(())
     }
 
@@ -176,17 +210,23 @@ impl Physics {
     /// Motors with a target get their speed from what is left of the way. A load makes every motor
     /// a little slower than it was told, so add what was missing in the last step.
     pub(super) fn steer(&mut self) {
-        let small_step = Self::SECONDS / self.parameters().num_solver_iterations as f32;
+        let iterations = self.parameters().num_solver_iterations;
         for index in 0..self.state.links.len() {
             let Some(link) = &self.state.links[index] else { continue };
-            let Some((axis, motor)) = link.joint.as_ref().and_then(|joint| motor(&joint.kind)) else { continue };
+            let Some(joint) = link.joint.as_deref() else { continue };
+            let Some((axis, motor)) = motor(&joint.kind) else {
+                if let Some(handle) = link.fastened {
+                    steer_limb(&joint.kind, handle, &self.state.bodies, &mut self.state.joints);
+                }
+                continue;
+            };
             let (Some(now), Some(handle)) = (self.joint_at(link), link.fastened) else { continue };
             let turns = axis == JointAxis::AngX;
             let short = |angle: f32| if turns { (angle + 180.).rem_euclid(360.) - 180. } else { angle };
             let wish = match motor.target {
                 Some(target) => {
                     let fastest = if motor.speed.abs() > 0. { motor.speed.abs() } else { f32::INFINITY };
-                    let limited = limits(link.joint.as_ref()).is_some();
+                    let limited = limits(Some(joint)).is_some();
                     let left = if limited { target - now } else { short(target - now) };
                     // Near enough. Looking for the last bit would keep it awake for ever.
                     let there = left.abs() < if turns { 0.05 } else { 1e-3 * self.unit };
@@ -194,7 +234,9 @@ impl Physics {
                 }
                 None => motor.speed,
             };
-            let data = &self.state.joints.get(handle).expect("it has a place").data.motors[axis as usize];
+            let joint = self.state.joints.get(handle).expect("it has a place");
+            let small_step = Self::SECONDS / self.solved_steps(link.entity, iterations) as f32;
+            let data = &joint.data.motors[axis as usize];
             // One that already does what it can must not store up more.
             let tired = data.impulse.abs() > 0.9 * data.max_force * small_step;
             let mut extra = 0.;
@@ -240,7 +282,13 @@ impl Physics {
             pull[axis] = joint.impulses[axis] + joint.data.motors[axis].impulse + joint.data.limits[axis].impulse;
         }
         // Each iteration is a small step of its own, and this is the impulse of the last one.
-        Some(pull.length() * self.parameters().num_solver_iterations as f32 / Self::SECONDS)
+        let iterations = self.solved_steps(entity.to_bits(), self.parameters().num_solver_iterations);
+        Some(pull.length() * iterations as f32 / Self::SECONDS)
+    }
+
+    pub(super) fn largest_extra(&self) -> u32 {
+        self.state.links.iter().flatten().filter_map(|link| link.body.as_ref()).map(extra_iterations).max().unwrap_or(0)
+            as u32
     }
 }
 

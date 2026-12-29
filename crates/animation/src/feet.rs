@@ -140,6 +140,9 @@ pub fn plant_feet_on(
     mut ground: impl FnMut(Entity, Vec3, f64) -> Option<Floor>,
 ) {
     for entity in world.having::<(&Animator, &Feet)>() {
+        if crate::doll::on_ground(world, entity) {
+            continue;
+        }
         let (Some(animator), Some(feet)) = (world.get::<Animator>(entity), world.get::<Feet>(entity)) else { continue };
         let Ok(machine) = library.machine(&animator.model, &animator.graph) else { continue };
         let soles: Vec<Foot> = machine.rig.all_feet().collect();
