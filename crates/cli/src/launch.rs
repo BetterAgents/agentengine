@@ -2,6 +2,8 @@
 #[cfg(target_os = "macos")]
 mod copies;
 #[cfg(target_os = "macos")]
+pub mod identity;
+#[cfg(target_os = "macos")]
 pub use copies::program;
 
 use crate::args::{Args, duration};
@@ -102,6 +104,10 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     context.is_built();
     let time = took(began);
     let old = if start.beside { Vec::new() } else { same(&built) };
+    #[cfg(target_os = "macos")]
+    if old.is_empty() {
+        identity::tidy(&identity::Identity::of(&built.root, &built.name).id);
+    }
     let mut start = start.clone();
     absolute(&mut start.args, &context.folder);
     let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
@@ -149,7 +155,7 @@ fn same(built: &Built) -> Vec<Game> {
 /// A kept copy of `ship-room` must never be mistaken for a copy of `ship`.
 pub fn program_name(exe: &Path) -> &std::ffi::OsStr {
     #[cfg(target_os = "macos")]
-    if let Some((name, _)) = copies::parts(exe) {
+    if let Some((name, ..)) = copies::parts(exe) {
         return name.as_ref();
     }
     exe.file_stem().unwrap_or_default()

@@ -46,7 +46,9 @@ fn a_restart_keeps_the_situation() {
         let file = game.root.join(format!(".x/tool/{pid}.json"));
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
         let path = std::path::Path::new(record["exe"].as_str().unwrap());
-        assert_eq!(path.parent().unwrap(), game.root.join(".x/bin"));
+        assert!(
+            path.starts_with(game.root.join(".x/bin/local.ball.development")) && path.ends_with("Contents/MacOS/ball")
+        );
         path.metadata().unwrap().ino()
     };
     #[cfg(target_os = "macos")]
