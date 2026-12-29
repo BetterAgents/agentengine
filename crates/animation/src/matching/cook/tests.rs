@@ -136,6 +136,24 @@ fn stopping_during_a_stride_finds_the_quiet_part_of_the_recording() {
 }
 
 #[test]
+fn a_tiny_sway_at_rest_does_not_start_a_step() {
+    let text = recording(36, |i| {
+        let sway = match i {
+            6 => 0.1,
+            7 => -0.1,
+            _ => 0.,
+        };
+        (sway, -4. * i.saturating_sub(10).min(7) as f32, 0.)
+    });
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    for ticks in [60, 240] {
+        let at = travel(set.clone(), |_| crate::Wish::default(), ticks);
+        assert!(at.length() < 0.001, "{ticks}: {at:?}");
+    }
+}
+
+#[test]
 fn a_stop_lets_a_recorded_brake_reach_its_slow_part() {
     let text = recording(111, |i| {
         let stride = i.saturating_sub(40).min(20) - i.saturating_sub(60).min(7);
@@ -175,6 +193,16 @@ fn a_step_can_start_from_rest_in_the_middle_of_a_recording() {
     for end in [1, 2, 5, 6, 14, 32, 59, 60, 61, 120, 180] {
         let at = travel(set.clone(), |tick| if tick < end { crate::Wish::default() } else { moving }, end + 20);
         assert!((at - path[0].0).length() < 0.001, "at {end}: {at:?} vs {:?}", path[0].0);
+        // The first hint of motion still selects idle. A stronger request one tick
+        // later must be able to start the step from the same place.
+        let gentle = crate::Wish { path: Some(path.map(|(d, a)| (d * 0.01, a))), ..Default::default() };
+        let wish = |tick| match tick {
+            t if t < end => crate::Wish::default(),
+            t if t == end => gentle,
+            _ => moving,
+        };
+        let at = travel(set.clone(), wish, end + 21);
+        assert!((at - path[0].0).length() < 0.001, "gradual at {end}: {at:?} vs {:?}", path[0].0);
     }
 }
 

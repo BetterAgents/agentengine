@@ -9,7 +9,7 @@ const UNIT: f32 = 4096.0;
 const SMALL: usize = 16;
 const LARGE: usize = 64;
 pub(super) const EVERY: u64 = 6;
-const ROWS: usize = (EVERY * 30).div_ceil(Tick::RATE as u64) as usize;
+pub(super) const ROWS: usize = (EVERY * 30).div_ceil(Tick::RATE as u64) as usize;
 
 // Squared displacement, including the turn at a metre's reach.
 fn displacement(a: &Frame, b: &Frame) -> f32 {
@@ -128,7 +128,13 @@ impl Motions {
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
-        self.pauses_for(i, ROWS)
+        // Allow up to a millimetre of sway in a recorded pause.
+        let start = &self.frames[i];
+        self.frames[i + 1..]
+            .iter()
+            .take(ROWS)
+            .take_while(|row| row.clip == start.clip)
+            .all(|row| displacement(start, row) <= 0.001 * 0.001)
     }
 
     pub(super) fn pauses_for(&self, i: usize, rows: usize) -> bool {

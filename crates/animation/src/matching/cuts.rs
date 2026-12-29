@@ -357,9 +357,10 @@ pub(crate) fn step(
         let stop = wish.stops();
         // Compare a replacement with how far the current step still has to go. When
         // the feet have stopped, the same starting row can be a genuinely new step.
-        let left = current.filter(|&i| set.frames[i].last && (stop || new_wish)).map(|i| set.excursion(i));
+        let left = current.filter(|&i| if stop { set.frames[i].last } else { new_wish }).map(|i| set.excursion(i));
         // A new step can start anywhere, even halfway through a recording. A shorter
         // smoothing window over identical samples can also change the last bit.
+        // A gentle first input can leave the idle playing, even before the tail.
         let restart = !stop && new_wish && current.is_some() && (was_stopped || left.is_some_and(|d| d <= 1e-12));
         let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
@@ -406,6 +407,11 @@ pub(crate) fn step(
     // The playhead is independent of how much of this pose was already visible.
     let from = if switched { cut.time } else { playing.time }.min(length);
     let to = (from + elapsed).min(length);
+    let paused = matched.lead == Lead::Clip
+        && wish.stops()
+        && !once
+        && to - cut.time <= super::search::ROWS as f64 / HZ + 1e-9
+        && set.pauses(sequence.row(cut.time));
     for cut in &mut playing.cuts {
         cut.since += elapsed;
     }
@@ -428,7 +434,9 @@ pub(crate) fn step(
             }
         }
     }
-    if matched.lead == Lead::Clip {
+    // Submillimetre sway around a stop belongs to the pose. Repeating it at
+    // each search must not slowly carry the figure across the floor.
+    if matched.lead == Lead::Clip && !paused {
         // Both samples belong to the new clip. Its recording origin must never move the entity.
         let (a, yaw) = sequence.ground(set, from);
         let (b, end) = sequence.ground(set, to);
