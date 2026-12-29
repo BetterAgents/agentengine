@@ -701,6 +701,13 @@ impl Admission {
 }
 
 impl Controller {
+    /// How many more voices can fit without eviction. Queued, waiting and
+    /// fading plays still count. This conservative estimate does not check
+    /// command queue space or the polyphony of individual players.
+    pub fn free_voices(&self) -> usize {
+        VOICES.saturating_sub(self.admission.plays.iter().filter(|play| play.present()).count())
+    }
+
     /// Reclaim voices and room effects returned by the mixer.
     pub fn collect(&mut self) {
         let mut retired = false;

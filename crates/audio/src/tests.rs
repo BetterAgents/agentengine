@@ -53,6 +53,32 @@ fn ramps_seek_polyphony_and_buses() {
 }
 
 #[test]
+fn free_voices_counts_pending_starts_and_fades_until_their_last_block() {
+    let (mut c, mut m) = Mixer::new(48000);
+    assert_eq!(c.free_voices(), VOICES);
+    let clip = constant();
+    let player = |id| Player { id, ..Player::default() };
+    let loops = c.play_together((1..=VOICES as u32).map(|id| (player(id), clip.clone().into()))).unwrap();
+    assert_eq!(c.free_voices(), 0);
+    m.mix(&mut [[0.; 2]; 64]);
+    let short = c.play(player(0), Clip::generated(48000, vec![[0.; 2]; 8]).unwrap()).unwrap();
+    assert_eq!(c.free_voices(), 0);
+    m.mix(&mut [[0.; 2]; 64]);
+    assert!(!loops[0].playing() && !short.playing());
+    // The mixer has returned both voices, but the controller has yet to collect them.
+    assert_eq!(c.free_voices(), 1);
+    let at = Some(Moment { id: 2, seconds: 0.05 });
+    let waiting = c.play(Player { at, ..player(1) }, clip).unwrap();
+    assert_eq!(c.free_voices(), 0);
+    c.stop(3).unwrap();
+    m.mix(&mut [[0.; 2]; 511]);
+    assert_eq!(c.free_voices(), 0);
+    m.mix(&mut [[0.; 2]; 1]);
+    assert!(waiting.waiting() && !loops[2].playing());
+    assert_eq!(c.free_voices(), 1);
+}
+
+#[test]
 fn pressure_reclaims_and_recovers() {
     let (mut c, mut m) = Mixer::new(48000);
     let clip = constant();
