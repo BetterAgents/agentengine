@@ -326,14 +326,12 @@ fn a_roof_over_the_light_of_the_sky() -> Result<()> {
     travel("roof", root.path())
 }
 
-/// Solid, polished, glowing, clear, wet and growing things below a sky, with a lamp and one grid of probes.
+/// Solid, polished and glowing things below a sky, with a lamp and one grid of probes. The ground is last, so that
+/// [`GREENERY`] can go on with it.
 const GARDEN: &str = r##"[entities.eye]
 at = [8, 1.6, 9]
 transform.rotation = [-14, 0, 0]
 camera = {}
-[entities.ground]
-terrain = { kind = "flat", size = [40, 40], cell = 0.5, height = 0, rough = 0 }
-grass = {}
 [entities.paving]
 at = [8, 0.1, 3]
 mesh.box.size = [5, 0.2, 6]
@@ -347,6 +345,13 @@ at = [8, 2.4, 5]
 mesh.ball.radius = 0.1
 material = { emission = "#ffcc88", energy = 3 }
 light = { energy = 5, range = 8, shadow = true }
+[entities.hall]
+at = [8, 1.5, 4]
+probes = { size = [9, 3, 9], spacing = 1.5 }
+[entities.ground]
+terrain = { kind = "flat", size = [40, 40], cell = 0.5, height = 0, rough = 0 }
+"##;
+const GREENERY: &str = r##"grass = {}
 [entities.glass]
 at = [7.2, 0.8, 5.5]
 mesh.box.size = [0.8, 1.2, 0.1]
@@ -355,15 +360,13 @@ material.finish = "glass"
 at = [11.5, 0.15, 5]
 water = { size = [3, 4], waves = 0.02 }
 water_optics = { depth = 1 }
-[entities.hall]
-at = [8, 1.5, 4]
-probes = { size = [9, 3, 9], spacing = 1.5 }
 "##;
 
-/// The garden below a sky, with `more` that stays and a cell in a far corner.
-fn garden(sky: &str, more: &str, cell: &str) -> Result<(tempfile::TempDir, Host<Field>)> {
+/// The garden below a sky, for `all` with its greenery, with `more` that stays and a cell in a far corner.
+fn garden(all: bool, sky: &str, more: &str, cell: &str) -> Result<(tempfile::TempDir, Host<Field>)> {
     let root = files("", "");
-    write(root.path(), "scenes/base.toml", &format!("{GARDEN}[entities.day]\nsky = {{ {sky} }}\n{more}"));
+    let greenery = if all { GREENERY } else { "" };
+    write(root.path(), "scenes/base.toml", &format!("{GARDEN}{greenery}[entities.day]\nsky = {{ {sky} }}\n{more}"));
     write(root.path(), "scenes/grid/0_0.toml", &format!("[entities.other]\nat = [80, 2, 80]\n{cell}"));
     let host = open(root.path())?;
     Ok((root, host))
@@ -379,20 +382,20 @@ fn coming(host: &Host<Field>, sky: &str) -> Result<[bool; 2]> {
 }
 
 /// One set of pipelines for a scene with and without rooms, and for one and for several grids, draws the same as those
-/// that know what is there. A software card draws what is away below one sky. How a compiler rounds is a matter of real
-/// cards, and they do all of it.
+/// that know what is there. How a compiler rounds is a matter of real cards, and they do all of it. A software card, which
+/// needs half a minute and gigabytes for the whole garden, draws a part of it once with what is away.
 #[test]
 fn what_may_come_changes_no_picture() -> Result<()> {
     let software = software_world();
     let all = software.is_none();
     if !all {
-        left_out("one sample, the second sky, and the pictures with a second grid or a room that came");
+        left_out("one sample, the second sky, grass, glass and water, and the pictures with what came");
     }
     let still = format!("[entities.still]\nat = [80, 2, 80]\n{PROBES}");
     let den = "[entities.den]\nat = [8, 2, 6]\nmirror_room = { size = [10, 4, 10] }\n";
     for sky in SKIES {
         let see = |more: &str, cell: &str, may_come: [bool; 2], is_there: bool| -> Result<Vec<Pixels>> {
-            let (_root, mut host) = garden(sky, more, cell)?;
+            let (_root, mut host) = garden(all, sky, more, cell)?;
             assert_eq!(coming(&host, sky)?, may_come);
             host.take(&shot())?;
             if is_there {
@@ -401,11 +404,12 @@ fn what_may_come_changes_no_picture() -> Result<()> {
             game(&mut host, all)
         };
         let one = see("", "", [false; 2], false)?;
-        assert!(one == see("", PROBES, [false, true], false)?, "one grid, {sky}");
-        assert!(one == see("", ROOM, [true, false], false)?, "no room, {sky}");
         if !all {
+            assert!(one == see("", &format!("{PROBES}{den}"), [true; 2], false)?, "one grid and no room, {sky}");
             break;
         }
+        assert!(one == see("", PROBES, [false, true], false)?, "one grid, {sky}");
+        assert!(one == see("", ROOM, [true, false], false)?, "no room, {sky}");
         let two = see(&still, "", [false; 2], true)?;
         assert!(two == see("", PROBES, [false, true], true)?, "two grids, {sky}");
         let one = see(den, "", [false; 2], true)?;
