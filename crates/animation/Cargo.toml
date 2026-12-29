@@ -26,3 +26,7 @@ agentengine-testkit.workspace = true
 [[example]]
 name = "tidy"
 test = true
+
+[[example]]
+name = "face"
+test = true

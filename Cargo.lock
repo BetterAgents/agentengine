@@ -158,6 +158,7 @@ name = "agentengine-cli"
 version = "0.1.0"
 dependencies = [
  "agentengine-core",
+ "agentengine-mouth",
  "agentengine-remote",
  "agentengine-sim",
  "agentengine-turns",
@@ -251,6 +252,18 @@ dependencies = [
  "agentengine-reflect",
  "agentengine-testkit",
  "agentengine-world",
+]
+
+[[package]]
+name = "agentengine-mouth"
+version = "0.1.0"
+dependencies = [
+ "agentengine-core",
+ "blake3",
+ "lewton",
+ "piper-plus-g2p",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -4459,6 +4472,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "piper-plus-g2p"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce115711122cbc25e472d3ab1568deba8cb16557bc03f3943cb2cbf853245cd8"
+dependencies = [
+ "quick-xml 0.41.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "pkcs8"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4895,6 +4922,18 @@ checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]
