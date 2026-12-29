@@ -44,6 +44,7 @@ fn a_moving_door_has_the_light_of_a_fresh_bake_of_its_mesh() -> Result<()> {
         let picture = live.draw(&own.scene, &with(&view, &[b]))?;
         let report = live.report();
         assert_eq!((report.blockers, report.bakes, report.rays), (1, 1, 1536));
+        assert_eq!(report.bounce_rays, 1536);
         let now = receiving(&report);
         assert!(!now.is_empty());
         light.push(now.iter().sum::<f32>());
@@ -114,7 +115,8 @@ fn two_directions_keep_their_colors_in_both_grids() -> Result<()> {
     scene.add(block([-4., -0.2, -3.], [4., 0., 3.], white())?);
     let mut v = with(&floor(), &[door(0.)]);
     let broad = ProbeGrid { center: Vec3::new(1., 1., 0.), size: Vec3::new(4., 2., 4.), spacing: 1. };
-    let fine = ProbeGrid { center: Vec3::new(-1., 1., 0.), size: Vec3::splat(2.), spacing: 0.5 };
+    // Both grids alone fit the full budget. Together they take every other ray on later bounces.
+    let fine = ProbeGrid { center: Vec3::new(-1., 1., 0.), size: Vec3::new(3., 2., 5.), spacing: 0.5 };
     v.environment.probes = Some(Arc::new(Probes { grids: vec![broad, fine], ..Default::default() }));
     let [left, right] = [-1., 1.].map(|x| Vec3::new(x, 1., -1.));
     v.environment.probe_suns = vec![left, right];
@@ -129,7 +131,8 @@ fn two_directions_keep_their_colors_in_both_grids() -> Result<()> {
         v.environment.fill = Some(source(right, Color::rgb(0., 0., 1.), blue));
         stage.draw(&scene, &v)?;
         let report = stage.report();
-        assert_eq!((report.bakes, report.points), (1, 96));
+        assert_eq!((report.bakes, report.points), (1, 272));
+        assert_eq!((report.rays, report.bounce_rays), (1536, 768));
         Ok(report.probes.into_iter().map(|p| p.light.unwrap_or_default()).collect::<Vec<_>>())
     };
     let both = draw(1., 1.)?;
@@ -344,6 +347,7 @@ fn a_large_live_grid_uses_a_quarter_of_the_rays_and_keeps_all_points() -> Result
     stage.draw(&scene, &live)?;
     let report = stage.report();
     assert_eq!((report.points, report.probes.len(), report.rays), (1001, 1001, 384));
+    assert_eq!(report.bounce_rays, 384);
     assert!(report.inside > 0);
     let light = report.probes.iter().filter_map(|p| p.light).collect::<Vec<_>>();
     assert!(light.iter().all(|v| v.is_finite() && v.x > 0.));

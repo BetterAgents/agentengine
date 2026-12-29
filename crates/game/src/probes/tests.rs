@@ -90,6 +90,7 @@ fn a_moving_box_keeps_one_bake_and_both_overlays_see_its_new_place() {
     assert_eq!(report["blockers"]["boxes"], 1);
     assert_eq!(report["blockers"]["updates"], 1);
     assert_eq!(report["blockers"]["rays_per_probe"], 1536);
+    assert_eq!(report["blockers"]["bounce_rays_per_probe"], 1536);
     let mut shot = Shot::new([320, 180]);
     shot.overlays.push("blockers".into());
     let overlay = host.take(&shot).unwrap();
@@ -110,6 +111,9 @@ fn a_moving_box_keeps_one_bake_and_both_overlays_see_its_new_place() {
     host.session.state.game.world.with(panel, crate::Hidden);
     take(&mut host);
     assert!(host.painter().unwrap().drawn()["blockers"].is_null());
+    assert_eq!(bakes(&mut host), 1);
+    host.session.state.game.world.remove::<crate::Hidden>(panel);
+    assert!(take(&mut host).rgba == after.rgba);
     assert_eq!(bakes(&mut host), 1);
 }
 

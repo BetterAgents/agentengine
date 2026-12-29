@@ -138,7 +138,10 @@ Up to 64 boxes fit. Each must reach a grid. Each grid uses the 32 boxes nearest 
 closest point on the box, with ties broken by key. On a change of boxes, lamp, sky or color the card works
 out the light in that picture. A probe covered by a moving box takes no part until the box clears it.
 
-The total number of probes across all grids in this view sets the work per point.
+The total number of probes across all grids in this view sets the work per point. Even a distant grid
+can change the ray count of a small one. In a game, `Hidden` on a box or its parent stops that box from
+blocking light. A `Probes` component still defines a grid when hidden. Remove the component or its entity
+to take the grid out of the total. In a renderer, remove it from `Probes::grids`.
 
 | Points | Visibility and first light | Each of the three later bounces |
 | --- | --- | --- |
@@ -159,7 +162,8 @@ and throws that light three more times. The file keeps only the still scene.
 
 Use `shot --overlay blockers` to check the fit. `call drawn` gives the box count and number of updates.
 `rays_per_probe` counts the direct rays and `bounce_rays_per_probe` counts each later bounce.
-`rays` gives the total direct ray budget for this picture, zero when the light stayed the same. When the latest finished picture has timings for these passes, `blockers.latest_gpu_ms`
+`rays` gives the total direct ray budget for this picture, zero when the light stayed the same.
+When the latest finished picture has timings for these passes, `blockers.latest_gpu_ms`
 adds up `measure blockers`, `sort blockers`, `light blockers` and `bounce blockers` across its views.
 `Renderer::probe_stats` gives the counts without waiting. `Renderer::probes` reads the individual live
 values after submission. Only an overlay that needs those values before submission should turn on
