@@ -212,8 +212,7 @@ fn a_short_turn_warns_and_a_long_turn_refuses_before_the_command_starts() {
     }
 }
 
-#[test]
-fn a_long_turn_checks_again_when_an_earlier_job_fills_the_disk() {
+fn disk_fills_during_quiet(kind: &[&str]) -> std::process::Output {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
@@ -224,13 +223,13 @@ fn a_long_turn_checks_again_when_an_earlier_job_fills_the_disk() {
     let line = agentengine_turns::Line::at(&folder.join("line"), 4).unwrap();
     let quiet = line.quiet("measure", Duration::from_secs(30), |_| false).unwrap().unwrap();
     let script = r#"#!/bin/sh
-if [ -f seen ]; then free=1000; else free=41943040; fi
-echo yes >seen
+if [ -f full ]; then free=1000; else free=41943040; fi
 printf 'header\ndisk 50000000 5000 %s 10%% /\n' "$free"
 "#;
     project.write("df", script);
     fs::set_permissions(project.root.join("df"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut command = project.command(&["-C", "nested", "turn", "--long", "--", "sh", "-c", "echo started"]);
+    let words = [&["-C", "nested", "turn"], kind, &["--", "sh", "-c", "echo started; exit 7"]].concat();
+    let mut command = project.command(&words);
     let path = std::env::var_os("PATH").unwrap();
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_agentengine")).parent().unwrap();
     let first = [project.root.clone(), bin.to_owned()];
@@ -238,16 +237,33 @@ printf 'header\ndisk 50000000 5000 %s 10%% /\n' "$free"
     command.env("PATH", path).env_remove("AGENTENGINE_TURN").env("AGENTENGINE_TURNS", "line");
     let child =
         command.env_remove("AGENTENGINE_FREE_GB").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    wait_until("the long job waits for quiet", || line.jobs().len() == 2);
+    wait_until("the job waits for quiet", || line.jobs().len() == 2);
     let rows = project.command(&["-C", "nested", "turn", "--json"]).env("AGENTENGINE_TURNS", "line").output().unwrap();
     let value: serde_json::Value = serde_json::from_slice(&rows.stdout).unwrap();
     assert_eq!(value["jobs"][1]["state"], "waiting");
+    fs::write(folder.join("full"), "").unwrap();
     drop(quiet);
     let result = finish(child, &["turn"]);
+    assert!(line.jobs().is_empty());
+    result
+}
+
+#[test]
+fn a_long_turn_checks_again_when_an_earlier_job_fills_the_disk() {
+    let result = disk_fills_during_quiet(&["--long"]);
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
     says(&String::from_utf8(result.stderr).unwrap(), &["measures", "GB are free", "long job needs 15 GB"]);
-    assert!(line.jobs().is_empty());
+}
+
+#[test]
+fn a_short_turn_warns_if_the_disk_fills_while_it_waits_for_quiet() {
+    let result = disk_fills_during_quiet(&[]);
+    assert_eq!(result.status.code(), Some(7));
+    assert_eq!(result.stdout, b"started\n");
+    let text = String::from_utf8(result.stderr).unwrap();
+    says(&text, &["measures", "warning:", "GB are free"]);
+    assert_eq!(text.matches("warning:").count(), 1);
 }
 
 #[test]

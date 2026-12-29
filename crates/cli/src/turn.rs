@@ -248,11 +248,18 @@ pub fn active(folder: &Path) -> Result<Vec<std::fs::File>> {
 
 /// A turn in the line, or `None` when there is no line, or this process runs in a turn already.
 pub fn take(what: &str, kind: Kind, folder: &Path) -> Result<Option<Turn>> {
-    if matches!(kind, Kind::Long | Kind::Short) {
+    // Refuse a long job before it queues. For a short job the warning
+    // belongs at the start of the command, after any wait for quiet.
+    if kind == Kind::Long {
         space(kind, folder)?;
     }
     // One that nobody waits for lives longer than the turn in which it was started.
-    let Some(line) = Line::here().filter(|_| kind == Kind::Spare || !inside()) else { return Ok(None) };
+    let Some(line) = Line::here().filter(|_| kind == Kind::Spare || !inside()) else {
+        if kind == Kind::Short {
+            space(kind, folder)?;
+        }
+        return Ok(None);
+    };
     let mut waited = false;
     let turn = match kind {
         Kind::Short => line.short(what).map(Some),
@@ -271,7 +278,7 @@ pub fn take(what: &str, kind: Kind, folder: &Path) -> Result<Option<Turn>> {
             .fix("check the line folder and try again when it can be locked")
     })?;
     // An earlier build can have filled the disk since this job joined the line.
-    if waited {
+    if waited || kind == Kind::Short {
         space(kind, folder)?;
     }
     Ok(turn)

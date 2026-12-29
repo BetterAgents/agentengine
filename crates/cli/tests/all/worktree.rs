@@ -425,8 +425,8 @@ fn clean_rechecks_the_checkout_after_inspecting_the_build() {
     let root = &one.root;
     let two = finished(root, "two");
     let tools = root.with_file_name("tools");
-    // Return the original list, then change the checkout just as the build walk
-    // starts. None of these changes touches the target folder.
+    // Change the checkout after Git lists it, or overwrite a nested artifact
+    // during the final Git checks. The target folder's own timestamp stays put.
     write(
         &tools,
         "git",
@@ -434,25 +434,30 @@ fn clean_rechecks_the_checkout_after_inspecting_the_build() {
 set -e
 PATH="$REAL_PATH"
 git "$@"
-if [ "$3 $4" = "worktree list" ]; then
-    if [ ! -f "$POINT" ]; then
-        echo listed > "$POINT"
-    elif [ "$(cat "$POINT")" = listed ]; then
-        case "$CHANGE" in
-            branch) git -C "$TREE" switch -qc other ;;
-            lock) git -C "$TREE" worktree lock . ;;
-            dirty) echo changed > "$TREE/note.txt" ;;
-            marker) cp "$TREE/.git" "$TREE/copy" && mv "$TREE/copy" "$TREE/.git" ;;
-        esac
-        echo changed > "$POINT"
-    fi
+if [ "$CHANGE" = output ]; then
+    [ "$4" = ls-files ] || exit 0
+else
+    [ "$3 $4" = "worktree list" ] || exit 0
+fi
+if [ ! -f "$POINT" ]; then
+    echo listed > "$POINT"
+elif [ "$(cat "$POINT")" = listed ]; then
+    case "$CHANGE" in
+        branch) git -C "$TREE" switch -qc other ;;
+        lock) git -C "$TREE" worktree lock . ;;
+        dirty) echo changed > "$TREE/note.txt" ;;
+        marker) cp "$TREE/.git" "$TREE/copy" && mv "$TREE/copy" "$TREE/.git" ;;
+        output) printf redo > "$TREE/target/debug/deps/code.o" ;;
+    esac
+    echo changed > "$POINT"
 fi
 "#,
     );
     fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var_os("PATH").unwrap();
     let with_tools = std::env::join_paths([tools.clone()].into_iter().chain(std::env::split_paths(&path))).unwrap();
-    for change in ["branch", "lock", "dirty", "marker"] {
+    let artifact = two.join("target/debug/deps/code.o");
+    for change in ["branch", "lock", "dirty", "marker", "output"] {
         let point = tools.join(change);
         let out = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN)
             .env("PATH", &with_tools)
@@ -464,12 +469,19 @@ fi
             .unwrap();
         assert_eq!(fs::read_to_string(point).unwrap(), "changed\n");
         assert_eq!(out.status.code(), Some(1), "{change}: {out:?}");
-        says(&String::from_utf8(out.stderr).unwrap(), &["kept"]);
-        assert!(two.join("target/debug/deps/code.o").is_file());
+        let error = String::from_utf8(out.stderr).unwrap();
+        says(&error, &["kept"]);
+        assert!(artifact.is_file());
         match change {
             "branch" => good(&two, "git", &["switch", "-q", "two"]),
             "lock" => good(&two, "git", &["worktree", "unlock", "."]),
             "dirty" => good(&two, "git", &["restore", "note.txt"]),
+            "output" => {
+                says(&error, &["code.o", "last 24 hours"]);
+                assert_eq!(fs::read_to_string(&artifact).unwrap(), "redo");
+                age(&artifact);
+                continue;
+            }
             _ => continue,
         };
     }

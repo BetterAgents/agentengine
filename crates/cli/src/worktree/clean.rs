@@ -6,16 +6,17 @@ use crate::problem::{Problem, Result};
 use agentengine_turns::{Job, snapshot};
 use serde_json::json;
 use std::fs::{self, File, Metadata};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const DAY: Duration = Duration::from_hours(24);
 
 /// Keep Cargo out of the profiles we inspected until the whole build is gone.
-#[derive(Default)]
 struct Build {
     bytes: u64,
     locks: Vec<File>,
+    #[cfg(target_os = "linux")]
+    mount: u64,
 }
 
 fn line(folder: &Path) -> Result<Vec<Job>> {
@@ -144,6 +145,25 @@ fn no_mounts(_: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A case-folding file system can spell a directory differently in mountinfo.
+/// Check the mount of each open directory against the checkout before descending.
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Result<u64> {
+    use std::os::fd::AsRawFd;
+    let folder = File::open(path).map_err(|e| Problem::file(path, &e))?;
+    let info = format!("/proc/self/fdinfo/{}", folder.as_raw_fd());
+    fs::read_to_string(info).ok().and_then(|text| mount_number(&text)).ok_or_else(|| {
+        Problem::no(format!("cannot check the mount of {}", path.display())).fix("check access to /proc/self/fdinfo")
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mount_number(info: &str) -> Option<u64> {
+    let mut ids = info.lines().filter_map(|line| line.strip_prefix("mnt_id:"));
+    let id = ids.next()?.trim().parse().ok()?;
+    ids.next().is_none().then_some(id)
+}
+
 fn linked(data: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -186,16 +206,32 @@ fn old(path: &Path, data: &Metadata, now: SystemTime) -> Result<()> {
     Ok(())
 }
 
-fn old_build(target: &Path) -> Result<Build> {
+impl Build {
+    fn entry(&self, path: &Path, now: SystemTime) -> Result<Metadata> {
+        let data = checked(path)?;
+        old(path, &data, now)?;
+        #[cfg(target_os = "linux")]
+        if data.is_dir() && mount_id(path)? != self.mount {
+            return Err(Problem::no("a file system is mounted in the build folder").fix("choose another build"));
+        }
+        Ok(data)
+    }
+}
+
+fn old_build(target: &Path, mut remember: impl FnMut(PathBuf, Metadata)) -> Result<Build> {
     no_mounts(target)?;
     let now = SystemTime::now();
-    let mut build = Build::default();
+    let mut build = Build {
+        bytes: 0,
+        locks: Vec::new(),
+        #[cfg(target_os = "linux")]
+        mount: mount_id(target.parent().unwrap_or(target))?,
+    };
     let mut open = vec![target.to_owned()];
     let mut tagged = false;
     while let Some(path) = open.pop() {
         let fail = |e| Problem::file(&path, &e);
-        let data = checked(&path)?;
-        old(&path, &data, now)?;
+        let data = build.entry(&path, now)?;
         if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(Problem::no(format!("{} belongs to a repository", path.display())).fix("choose another build"));
         }
@@ -218,6 +254,7 @@ fn old_build(target: &Path) -> Result<Build> {
                 tagged = fs::read_to_string(&path).map_err(fail)?.lines().next() == kept::TAG.lines().next();
             }
         }
+        remember(path, data);
     }
     if !tagged && build.locks.is_empty() {
         return Err(Problem::no("no Cargo build lock or cache tag identifies this target")
@@ -316,11 +353,22 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         };
         unchanged()?;
         let lock = exclusive(&one.place)?;
-        let mut build = old_build(&target)?;
+        let mut entries = Vec::new();
+        let mut build = old_build(&target, |path, data| entries.push((path, data)))?;
         build.locks.push(lock);
         // Git can still switch or lock this checkout while we walk a large build.
         unchanged()?;
         idle(&one.place, &line(&context.folder)?)?;
+        // Git ignores build output. A write deep in the tree need not change
+        // the target folder. Check children before their parents, still locked.
+        let now = SystemTime::now();
+        for (path, before) in entries.into_iter().rev() {
+            let after = build.entry(&path, now)?;
+            if !same_entry(&before, &after) || before.len() != after.len() {
+                return Err(Problem::no(format!("{} changed during the check", path.display()))
+                    .fix("try again when the build is idle"));
+            }
+        }
         no_mounts(&target)?;
         Ok(build)
     };
@@ -360,7 +408,7 @@ pub fn room(folder: &Path) -> String {
             }
             if finished(&here, &trees[0].place, one, &jobs).is_ok()
                 && exclusive(&one.place).is_ok()
-                && let Ok(build) = old_build(&one.place.join("target"))
+                && let Ok(build) = old_build(&one.place.join("target"), |_, _| {})
             {
                 found.push((build.bytes, name));
             }
@@ -396,4 +444,28 @@ fn bind_mounts_inside_a_build_are_boundaries_even_on_the_same_device() {
     assert_eq!(mounted(target, &table(r"/repo\040space/target/debug/linked")), Some(true));
     assert_eq!(mounted(target, b""), None);
     assert_eq!(mounted(target, &table(r"/bad\escape")), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_directory_needs_one_unambiguous_mount_number() {
+    assert_eq!(mount_number("pos:\t0\nflags:\t0100000\nmnt_id:\t74\nino:\t19\n"), Some(74));
+    for bad in ["", "ino:\t19\n", "mnt_id:\tbad\n", "mnt_id: 1\nmnt_id: 2\n"] {
+        assert_eq!(mount_number(bad), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_different_mount_is_refused_even_if_the_path_check_misses_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("Target/debug/linked");
+    fs::create_dir_all(&dir).unwrap();
+    let mut build = Build { bytes: 0, locks: Vec::new(), mount: mount_id(root.path()).unwrap() };
+    let later = dir.metadata().unwrap().modified().unwrap() + DAY;
+    assert!(same_disk(root.path(), &dir));
+    build.entry(&dir, later).unwrap();
+    // Model a bind on the same device, where only the mount number differs.
+    build.mount ^= 1;
+    assert!(build.entry(&dir, later).unwrap_err().cause.contains("mounted in the build folder"));
 }
