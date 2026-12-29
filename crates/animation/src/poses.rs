@@ -12,9 +12,8 @@ use std::sync::Arc;
 /// Keeps the poses of the last two steps. It belongs to the picture and not to the state.
 ///
 /// Call [`update`](Self::update) after each step and [`figures`](Self::figures) for each picture.
-/// A clone is cheap until one of them is updated.
-#[derive(Clone, Default)]
-pub struct Poses(Arc<BTreeMap<Entity, Kept>>);
+#[derive(Default)]
+pub struct Poses(BTreeMap<Entity, Kept>);
 
 /// With the mannequin, waking a busy pool can cost more than posing even 256 figures.
 const FEW: usize = 256;
@@ -24,7 +23,6 @@ fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> V
     if items.len() <= FEW { items.iter().map(work).collect() } else { jobs::map(items, work) }
 }
 
-#[derive(Clone)]
 struct Kept {
     machine: Arc<Machine>,
     before: Pose,
@@ -78,8 +76,7 @@ impl Poses {
     pub fn update_at(&mut self, world: &World, library: &Library, tick: u64) {
         let figures = prepare(world, library, tick);
         let poses = map(&figures, |(_, animator, machine, own)| machine.pose(animator, own));
-        let mut old = Arc::unwrap_or_clone(std::mem::take(&mut self.0));
-        let mut next = BTreeMap::new();
+        let mut old = std::mem::take(&mut self.0);
         for ((entity, _, machine, ..), now) in figures.into_iter().zip(poses) {
             let before = old.remove(&entity).filter(|kept| {
                 let (from, to) = (&kept.machine.rig, &machine.rig);
@@ -88,9 +85,8 @@ impl Poses {
                 Arc::ptr_eq(from, to) || (from.skeleton == to.skeleton && from.morphs == to.morphs)
             });
             let before = before.map_or_else(|| now.clone(), |kept| kept.now);
-            next.insert(entity, Kept { machine, before, now });
+            self.0.insert(entity, Kept { machine, before, now });
         }
-        self.0 = Arc::new(next);
     }
 
     /// The pose of an entity between the last two steps. `weight` is 0 for the earlier and 1 for the last.

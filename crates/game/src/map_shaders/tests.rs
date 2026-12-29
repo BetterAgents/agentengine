@@ -2,6 +2,7 @@ use super::*;
 use crate::alone::Stand;
 use crate::host::Host;
 use crate::picture::Shot;
+use crate::prelude::{Transform, Vec3, World};
 use crate::session::Session;
 use crate::{Game, Start, Step};
 use agentengine_scene::{Cell, Scenes};
@@ -256,5 +257,53 @@ fn an_edit_during_a_recording_does_not_change_the_skin_of_a_cell_to_come() -> Re
     host.session.base().library.refresh();
     host.take(&Shot::new(SHOT))?;
     assert!(host.painter()?.gpu.pipelines_made() > ready);
+    Ok(())
+}
+
+/// No map says here what will come.
+#[derive(Clone, Reflect)]
+struct Hall {
+    world: World,
+}
+impl Game for Hall {
+    const NAME: &str = "hall";
+    type Command = ();
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let [eye, first] = ["eye", "first"].map(|name| world.spawn(name));
+        world.with(eye, Camera::default()).with(eye, Transform::at(Vec3::new(0., 1., 4.)));
+        world.with(first, Animator::playing("mannequin", "run"));
+        Ok(Self { world })
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        let next = self.world.spawn("next");
+        self.world.with(next, Animator::with_graph("mannequin", "bend"));
+        step.animate(&mut self.world);
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+}
+
+#[test]
+fn a_figure_that_comes_later_without_a_map_compiles_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("assets/animations");
+    std::fs::create_dir_all(&folder)?;
+    let mut made = Vec::new();
+    for graph in [PLAIN, MIXED] {
+        std::fs::write(folder.join("bend.toml"), graph)?;
+        let mut host = Host::new(Session::<Hall>::new(1, None, root.path().into())?);
+        host.take(&Shot::new(SHOT))?;
+        let ready = host.painter()?.gpu.pipelines_made();
+        host.session.step();
+        host.take(&Shot::new(SHOT))?;
+        assert!(host.composer.stage.faults.is_empty(), "{:?}", host.composer.stage.faults);
+        assert_eq!(host.composer.stage.dressed().count(), 2);
+        assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+        made.push(ready);
+    }
+    // Four and eight joints with dual quaternions. A linear figure needs neither.
+    assert_eq!(made[1], made[0] + 2);
     Ok(())
 }

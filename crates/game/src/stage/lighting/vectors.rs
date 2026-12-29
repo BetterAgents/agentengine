@@ -32,7 +32,7 @@ pub(crate) type Figures = HashMap<NodeId, Shown>;
 /// needed. A player without a recorder can still take a single picture.
 #[derive(Default)]
 pub(crate) struct History {
-    /// The figures of the last presented picture, if it asked for motion.
+    /// The figures of the last presented picture, if it had vectors.
     figures: Figures,
     /// Those of a picture that is drawn and may be presented.
     pub drawn: Figures,
@@ -47,19 +47,20 @@ impl History {
     }
 
     pub fn cut(&mut self, cuts: &[Entity]) {
-        if self.shown || !self.figures.is_empty() {
+        if self.shown {
             self.cuts.extend_from_slice(cuts);
         }
     }
 
     pub fn missed(&mut self) {
+        self.shown = false;
+        self.figures.clear();
         self.drawn.clear();
-        self.presented(false);
+        self.cuts.clear();
     }
 
-    /// `traced` if the picture had vectors that the next one can go on from.
-    pub fn presented(&mut self, traced: bool) {
-        self.shown = traced;
+    pub fn presented(&mut self) {
+        self.shown = true;
         self.figures = std::mem::take(&mut self.drawn);
         self.cuts.clear();
     }

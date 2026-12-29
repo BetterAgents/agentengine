@@ -958,8 +958,12 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
-        let traced = motion.map(|motion| motion.presented()).is_some();
-        self.host.session.motion_history.presented(traced);
+        if let Some(motion) = motion {
+            motion.presented();
+            self.host.session.motion_history.presented();
+        } else {
+            self.host.session.motion_history.missed();
+        }
         if let (Some(log), Some(cpu)) = (&mut self.frame_log, timing) {
             log.presented(
                 Instant::now(),

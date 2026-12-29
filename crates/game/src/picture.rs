@@ -164,7 +164,7 @@ fn widened(part: Part, whole: [u32; 2], moving: bool) -> Part {
 
 /// Everything that makes a picture, before the graphics card.
 pub struct Composed {
-    /// The poses of a picture for the window, if it asks for motion.
+    /// The poses of a picture for the window, if it has vectors.
     pub(crate) figures: vectors::Figures,
     /// What is drawn.
     pub size: [u32; 2],
@@ -814,17 +814,15 @@ impl Composer {
             env.focus = auto.or_else(|| focus(eye, &self.stage.items, &mut faults));
             env.auto_exposure = !far && sky.auto_exposure == Some(true);
             env.motion = focus::motion(session, shot, eye, &self.stage, &self.library, motion, sky.motion_blur);
-            let traced = motion_overlay
-                || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size);
-            if env.motion.is_some() || traced {
+            if motion_overlay
+                || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
+            {
                 let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
                 let earlier = own.then_some(window);
                 faults.extend(vectors::bend(session, &self.stage, earlier).err());
                 if earlier == Some(true) {
                     moved = self.stage.poses(shown);
                 }
-            }
-            if traced {
                 env.vectors = Some(vectors::request(
                     session,
                     shot,
@@ -1215,7 +1213,16 @@ impl Painter {
                 }
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
-                    None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
+                    None => {
+                        let mut new = renderer(&self.gpu, &self.shaders, quality)?;
+                        // A figure can come later also without a map, which prepares its own below.
+                        if composer.map.is_none() {
+                            for (blend, eight) in figures::skins(&composer.library) {
+                                new.anticipate_skin(&self.gpu, blend, eight)?;
+                            }
+                        }
+                        self.renderer.insert(new)
+                    }
                 };
                 renderer.set_ray_overlay(false);
                 if view.environment.rays.is_some() {

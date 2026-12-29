@@ -267,7 +267,6 @@ pub struct Moment<G: Game> {
     controls: std::sync::Mutex<Controls>,
     aimed: Option<Eye>,
     shutter: Option<crate::places::ShutterSample>,
-    poses: Poses,
     /// A rewind can cross a reload. The map's differences still refer to the earlier files.
     map_files: Option<(Arc<Types>, Arc<agentengine_scene::Scenes>)>,
     saves: Saves,
@@ -856,8 +855,9 @@ impl Session<dyn AnyGame> {
     }
     /// Keep how the figures stand, to draw them between two ticks.
     fn pose(&mut self) {
-        let Some(world) = self.state.game.world() else { return };
-        if self.smooth || crate::focus::shutter_camera(world).is_some() {
+        if self.smooth
+            && let Some(world) = self.state.game.world()
+        {
             if world.first::<Animator>().is_some() {
                 let library = &self.state.base.library;
                 library.prepare(world);
@@ -866,8 +866,6 @@ impl Session<dyn AnyGame> {
                 // Even the last figure can leave and return later with the same handle.
                 self.poses = Poses::new();
             }
-        } else {
-            self.poses = Poses::new();
         }
     }
 
@@ -1263,7 +1261,6 @@ impl<G: Game> Session<G> {
         if copy.places.shutter.is_some() {
             self.places = copy.places;
             self.cuts = copy.cuts;
-            self.poses = copy.poses;
         }
         Ok(())
     }
@@ -1320,7 +1317,6 @@ impl<G: Game> Session<G> {
             controls: std::sync::Mutex::new(self.controls.clone()),
             aimed: self.aimed,
             shutter: self.places.sample(&self.cuts),
-            poses: self.poses.clone(),
             map_files: self.state.game.map().map(|_| (self.base().types.clone(), self.base().scenes.clone())),
             saves: self.saves.borrow().kept(),
             profile: self.player.profile.clone(),
@@ -1348,7 +1344,6 @@ impl<G: Game> Session<G> {
         self.edited();
         if let Some(sample) = &moment.shutter {
             self.places.restore(sample, &mut self.cuts);
-            self.poses = moment.poses.clone();
         }
         self.trail.begin(self.state.game.world(), self.tick);
         self.now.leave_world();
@@ -1694,7 +1689,6 @@ impl<G: Game> Session<G> {
         state.places = self.places.for_copy();
         if state.places.shutter.is_some() {
             state.cuts.clone_from(&self.cuts);
-            state.poses = self.poses.clone();
         }
         state.queue.list_mut().clone_from(self.queue.list::<G::Command>());
         Ok(state)
