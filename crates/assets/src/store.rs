@@ -7,10 +7,12 @@
 //! The name of a blob is the hash of its bytes. Checking it costs a fifth of the
 //! time to load everything. A folder is checked on every read, because tools and
 //! interrupted copies change it. A pack is checked as a whole when it is new.
+mod mods;
 use crate::manifest::{Entry, Kind, Manifest};
 use crate::names::Names;
 use crate::sources::{self, hash};
 use agentengine_core::{Fault, Result, jobs};
+pub use mods::{hidden, shown};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -36,6 +38,8 @@ enum Place {
     Folder(PathBuf),
     /// The file, its path, and where each blob starts in it.
     Pack(File, PathBuf, BTreeMap<String, u64>),
+    // A mod keeps exactly the bytes that passed validation, even across edits to its original file.
+    Mod(Vec<u8>, BTreeMap<String, std::ops::Range<usize>>),
 }
 
 fn damaged_pack(path: &Path) -> Fault {
@@ -108,6 +112,10 @@ impl Store {
 
     pub fn read(&self, entry: &Entry) -> Result<Vec<u8>> {
         let (bytes, damaged) = match &self.source {
+            Place::Mod(bytes, ranges) => {
+                let data = ranges.get(&entry.blob).and_then(|range| bytes.get(range.clone()));
+                return data.map(<[u8]>::to_vec).ok_or_else(|| Fault::new("missing blob in a mod pack"));
+            }
             Place::Folder(folder) => {
                 let path = folder.join("blobs").join(&entry.blob);
                 let named = |fault: Fault| fault.at(path.display().to_string(), 0).fix("cook the assets again");
