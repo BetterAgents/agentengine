@@ -633,6 +633,110 @@ fn a_partial_turn_after_a_costly_approach_keeps_the_next_full_turn() {
 }
 
 #[test]
+fn partial_voice_turn_keeps_the_clear_entrance_with_21_rays() {
+    // Four straight lines and ten probes leave seven approach checks.
+    following_voices(false, false, false, 0, &[7]);
+}
+
+#[test]
+fn partial_voice_turn_keeps_the_clear_entrance_with_160_rays() {
+    // Twenty-eight straight lines and 125 probes leave the same seven.
+    following_voices(true, false, false, 0, &[7]);
+}
+
+#[test]
+fn partial_voice_turns_with_changing_approach_budgets() {
+    for reverse in [false, true] {
+        for swap in [false, true] {
+            for checks in 3..=14 {
+                following_voices(false, reverse, swap, 0, &[checks]);
+            }
+            for phase in 0..8 {
+                for checks in [&[6, 7][..], &[7, 8], &[3, 7, 4, 8], &[3, 4, 5, 6, 7, 8, 9, 10]] {
+                    following_voices(false, reverse, swap, phase, checks);
+                }
+            }
+        }
+    }
+}
+
+fn following_voices(large: bool, reverse: bool, swap: bool, phase: usize, checks: &[u32]) {
+    let (mut world, mut physics) = if reverse { parallel_openings(5., -5.) } else { parallel_openings(-5., 5.) };
+    let right = world.find(if reverse { "first" } else { "second" }).unwrap();
+    // Only the first source's approach through the left opening is blocked.
+    box_at(&mut world, Vec3::new(-2.5, 1.5, -2.), Vec3::new(2., 3., 0.3));
+    let mut places =
+        vec![Vec3::new(0., 1.7, -4.), Vec3::new(4., 2.1, -4.), Vec3::new(1., 1.5, 5.), Vec3::new(2., 1.5, 5.)];
+    if swap {
+        places.swap(0, 1);
+    }
+    if large {
+        for i in 0..23 {
+            let x = 18. + 3. * i as f32;
+            let at = Vec3::new(x, 1.5, -4.);
+            room(&mut world, "side", at, Vec3::new(2.5, 3., 8.));
+            opening(&mut world, "sealed", Vec3::new(x, 0., 0.), &[]);
+            places.push(at);
+        }
+        box_at(&mut world, Vec3::new(47., 1.5, 0.), Vec3::new(78., 3., 0.4));
+        places.push(Vec3::new(3., 1.5, 5.));
+    }
+    let voices: Vec<_> = places.iter().map(|_| world.spawn("voice")).collect();
+    physics.sync(&mut world);
+    let straight = places.len() as u32;
+    let fixed = straight + if large { 125 } else { 10 };
+    let calls = Cell::new(0);
+    let walls = |a: Vec3, b: Vec3, flat| {
+        if calls.get() < straight {
+            assert_eq!(a, ear(0.));
+            assert!(b.z == -4. || b.z == 5.);
+        } else if calls.get() < fixed {
+            assert!(a.z * b.z < 0. && (a.z - b.z).abs() < 0.61);
+        }
+        calls.set(calls.get() + 1);
+        physics.wall_between(a, b, flat)
+    };
+    let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+    let mut paths = Paths::default();
+    let mut waiting = [0; 2];
+    for picture in 0..48 {
+        let h = Vec3::UP * (0.005 * (picture % 8) as f64);
+        let sounds: Vec<_> = places
+            .iter()
+            .zip(&voices)
+            .map(|(&at, &by)| Sound {
+                by: Some(by),
+                follows: true,
+                range: (at.x >= 18.).then_some(120.),
+                ..Sound::new("bell", at + h)
+            })
+            .collect();
+        let budget = fixed + checks[(picture + phase) % checks.len()];
+        around.usual.as_mut().unwrap().rays = budget;
+        let spent = Cell::new(0);
+        calls.set(0);
+        paths.work(&Rays::limited(&around, &spent, budget), &around.rooms(), sounds.iter(), 1.);
+        assert_eq!(spent.get(), calls.get());
+        assert!((fixed..=budget).contains(&spent.get()) && paths.doors.attempts <= voices.len() + 256);
+        for i in 0..2 {
+            let via = paths.get(&sounds[i]).unwrap().route.and_then(|way| way.via[0]);
+            if let Some(mark) = via {
+                if places[i].x == 0. {
+                    assert_eq!(mark, right);
+                }
+                waiting[i] = 0;
+            } else {
+                waiting[i] += 1;
+                assert!(
+                    waiting[i] < 8,
+                    "{budget} rays, checks {checks:?}, phase {phase}, reverse {reverse}, swap {swap}, picture {picture}: {waiting:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_single_ray_keeps_both_known_ways_but_never_an_invalidated_one() {
     for first in [0., -5.] {
         let (mut world, mut physics) = parallel_openings(first, 5.);

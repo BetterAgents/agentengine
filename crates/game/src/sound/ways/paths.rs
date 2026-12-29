@@ -337,7 +337,8 @@ impl Paths {
         } else {
             0
         };
-        let legs = ask.share(left - reserve);
+        let allowance = left - reserve;
+        let legs = ask.share(allowance);
         // A turn spent entirely on probes or gaps has not given the
         // approach a chance. Even a blocked approach yields after one.
         if let Some(index) = owner
@@ -355,7 +356,7 @@ impl Paths {
             let track = &mut self.tracks[index];
             let before = legs.remaining();
             track.route = if track.marked {
-                let route = self.doors.for_voice(&legs, ear, track.at, track.reach, &mut track.choice);
+                let route = self.doors.for_voice(&legs, allowance, ear, track.at, track.reach, &mut track.choice);
                 if self.doors.limited() {
                     limited.get_or_insert(index + 1);
                 }
@@ -366,7 +367,7 @@ impl Paths {
             if legs.remaining() < before {
                 // A voice that got only the tail of another's turn gets
                 // first use of the next one. Never hold a whole turn twice.
-                check = if before < left - reserve && legs.remaining() == 0 && track.route.is_none() {
+                check = if before < allowance && legs.remaining() == 0 && track.route.is_none() {
                     index
                 } else {
                     index + 1

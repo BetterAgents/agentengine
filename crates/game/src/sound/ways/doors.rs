@@ -987,6 +987,7 @@ impl Doors {
     pub(super) fn for_voice(
         &mut self,
         ask: &Rays,
+        allowance: u32,
         ear: Vec3,
         sound: Vec3,
         range: f32,
@@ -1021,7 +1022,6 @@ impl Doors {
         let mut more = Alternatives { left: limit, sweep: choice.sweep, ..Alternatives::default() };
         let mut best = [None; 2];
         let mut tried = 0;
-        let allowance = ask.remaining();
         let mut previous = choice.previous.into_iter().flatten();
         loop {
             // Give the selected approach first use of the rays. Then prove
@@ -1065,8 +1065,9 @@ impl Doors {
             let before = ask.remaining();
             let first = self.first_possible_join(&chain, ear, sound, range);
             let result = if first == 0 { self.try_chain(ask, chain, ear, sound, range) } else { Ok(None) };
-            // Keep a turn cut short by an earlier candidate. An approach
-            // that used the whole allowance must yield, even if unfinished.
+            // A previous voice or an earlier entrance can leave just a
+            // fraction of a turn. Keep the unfinished entrance in that
+            // case. One that used the whole allowance must yield.
             if let Some(index) = primary
                 && (!self.physics || before > 0)
                 && (result.is_ok() || before == allowance)
@@ -1109,7 +1110,7 @@ impl Doors {
 impl Finder for Doors {
     fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
         let mut choice = std::mem::take(&mut self.single);
-        let route = self.for_voice(ask, ear, sound, range, &mut choice);
+        let route = self.for_voice(ask, ask.remaining(), ear, sound, range, &mut choice);
         self.single = choice;
         route
     }
