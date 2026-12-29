@@ -177,6 +177,7 @@ impl State<dyn AnyGame> {
         let library = &self.base.library;
         hints::look(&mut self.game, self.ran, tick.0, library, &mut self.told.warnings);
         let Some(world) = self.game.world_mut() else { return };
+        crate::speak::advance(world, library, tick);
         let still = !self.told.animated && freeze::left(world) > 0;
         if !still && !self.told.animated && figures::moves(world) {
             Step::empty(tick, sprite_events, &mut self.told, &self.base, &mut self.kept, &mut self.order)
@@ -660,7 +661,7 @@ impl Session<dyn AnyGame> {
     pub(crate) fn presented(&mut self, tick: Tick) {
         self.tick = tick;
         if let Some(guest) = &mut self.guest_speech
-            && let Some(world) = self.state.game.world()
+            && let Some(world) = self.state.game.world_mut()
         {
             guest.present(world, &self.state.base.library, tick, &mut self.now, &mut self.sounds);
         }
@@ -1023,6 +1024,7 @@ impl Session<dyn AnyGame> {
         let library = &self.state.base.library;
         let asked = Asked { music: told.music.as_ref(), heat: told.heat, stingers: &told.stingers, said: &told.said };
         let sounds = std::mem::take(&mut told.sounds);
+        let speaking = self.now.speaking();
         let (cues, heard) = self.now.hear(world, self.tick, sounds, asked, library);
         let missing = self.now.problems(world, &cues, &told.stingers, library);
         heard.into_iter().for_each(|event| self.remember(event));
@@ -1040,7 +1042,7 @@ impl Session<dyn AnyGame> {
             }
         }
         // Nobody may listen for hours.
-        if !told.said.is_empty() || told.cut_all {
+        if speaking || !told.said.is_empty() || told.cut_all {
             self.sounds.retain(Cue::current);
         }
         if self.sounds.len() < 256 {

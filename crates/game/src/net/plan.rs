@@ -119,7 +119,7 @@ impl Prefab {
                     if from_parent && actor == entity {
                         return Err(malformed());
                     }
-                    crate::speak::assign(world, actor, saying, from_parent);
+                    crate::speak::install(world, actor, saying, from_parent);
                     Ok(())
                 }))
             }),

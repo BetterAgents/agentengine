@@ -634,6 +634,81 @@ fn a_said_line_waits_for_the_listener_and_begins_muted_when_requested() {
     assert!(side(&heard, 0) > 0.01 && side(&heard, 0) > 1.5 * side(&heard, 1));
 }
 
+fn first_muted_picture(stage: &mut Stage, master: bool, updates: usize) {
+    if master {
+        stage.wanted.volume = 0.;
+    } else {
+        stage.wanted.speech = 0.;
+    }
+    for _ in 0..updates {
+        stage.around(|speaker, around, wanted, library, _| speaker.listen(around, wanted, library, 1. / 60.));
+    }
+    stage.room.advance(PICTURE);
+    assert!(stage.room.frames.iter().all(|frame| *frame == [0.; 2]));
+    stage.wanted = Preferences::default();
+}
+
+#[test]
+fn a_said_line_stays_muted_across_updates_before_the_first_pull() {
+    let hear = |master: bool, updates: usize| {
+        let mut stage = Stage::new();
+        stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+        let who = stage.at(-4., 0., 0.);
+        let voice = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
+        let asked = Asked { said: &[0], ..Default::default() };
+        let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![voice], asked, &stage.library);
+        stage.begin(cues);
+        first_muted_picture(&mut stage, master, updates);
+        let frames = stage.listen(3);
+        assert!(loud(&frames[2 * PICTURE..]) > 0.01);
+        frames
+    };
+    for master in [false, true] {
+        let reference = hear(master, 1);
+        assert!(reference == hear(master, 2));
+        assert!(reference == hear(master, 4));
+    }
+}
+
+#[cfg(feature = "multiplayer")]
+#[test]
+fn a_said_line_queued_on_a_guest_starts_at_the_presented_sample() {
+    use crate::animation::{Face, Saying};
+    use crate::speak::Guest;
+
+    let samples: Vec<i16> = (0..RATE).map(|i| ((i * 73) % 32000) as i16 - 16000).collect();
+    let hear = |first, last, pcm: &[i16], mute: Option<bool>| {
+        let mut stage = Stage::new();
+        stage.file("assets.toml", r#"sound = [{ files = ["word.wav"], compress = false }]"#);
+        stage.file("word.wav", wav(RATE, pcm));
+        stage.file("word.mouth.toml", "keys = '0 aa'");
+        let who = stage.at(4., 0., 0.);
+        let says = Some(Saying { line: "word.wav".into(), began: 1 });
+        stage.world.insert(who, Face { says, ..Face::default() });
+        let mut guest = Guest::default();
+        guest.installed(vec![who], &[]);
+        let mut cues = Vec::new();
+        for tick in [first, last] {
+            guest.present(&mut stage.world, &stage.library, Tick(tick), &mut stage.now, &mut cues);
+        }
+        stage.begin(cues);
+        if let Some(master) = mute {
+            first_muted_picture(&mut stage, master, 2);
+        }
+        stage.listen(2)
+    };
+    // Tick 32 needs exactly 24,800 samples. Multiplication of 31 / 60 by 48 kHz can round down.
+    for mute in [None, Some(false), Some(true)] {
+        let expected = hear(1, 1, &samples[31 * PICTURE..], mute);
+        assert!(loud(&expected) > 0.01);
+        for first in [1, 17, 32] {
+            let heard = hear(first, 32, &samples, mute);
+            assert!(heard == expected, "installed at tick {first}, mute {mute:?}");
+        }
+    }
+    assert!(hear(60, 62, &samples, None).iter().all(|frame| *frame == [0.; 2]));
+}
+
 #[test]
 fn loading_a_said_line_twice_stops_only_the_replaced_voice_even_when_the_queue_fills() {
     use crate::animation::{Face, Saying};

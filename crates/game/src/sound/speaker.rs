@@ -5,7 +5,7 @@ use super::far::Mesh;
 use super::gaps::Gaps;
 use super::made::{RATE, make};
 use super::names::{find, is_own, lasting};
-use super::now::{Cue, Following, source};
+use super::now::{Cue, Following, Line, source};
 use super::parts::{Change, EchoMode, Hearing};
 use super::rays::Rays;
 use super::score::{Piece, Score, Tune, VOLUME};
@@ -100,6 +100,12 @@ struct Level {
     under: [f32; 2],
 }
 
+/// Bus changes fade over a block. A muted first syllable must stay silent from sample zero,
+/// even when several pictures update its place before the mixer reads the first sample.
+fn line_gain(buses: &[Level; 4], bus: usize, tagged: bool) -> f32 {
+    if tagged && (buses[0].volume == 0. || buses[bus].volume == 0.) { 0. } else { 1. }
+}
+
 /// A short sound that still needs its way to the ear.
 struct Short {
     play: Playback,
@@ -107,14 +113,15 @@ struct Short {
     bus: usize,
     sound: Sound,
     following: Option<Following>,
-    line: Option<Rc<Cell<bool>>>,
+    line: Option<Rc<Line>>,
     way: Way,
 }
 
 impl Short {
     /// A full queue leaves the old voice here to be stopped again on the next picture.
     fn replaced(&self, controller: &mut Controller) -> bool {
-        self.line.as_ref().is_some_and(|line| !line.get()) && (!self.play.playing() || controller.stop(self.id).is_ok())
+        self.line.as_ref().is_some_and(|line| line.offset().is_none())
+            && (!self.play.playing() || controller.stop(self.id).is_ok())
     }
 }
 
@@ -305,6 +312,10 @@ impl Speaker {
                 continue;
             }
             let Cue { mut sound, file, following, line } = cue;
+            if let Some(line) = &line {
+                let Some(from) = line.offset() else { continue };
+                sound.from = from;
+            }
             // A missing file was told by the session.
             let clip = self.clips.entry(file.clone()).or_insert_with(|| load(&file, library, false).ok());
             // A seek past the end would play the tail of the clip.
@@ -327,9 +338,8 @@ impl Speaker {
                 *self.ids.entry(file).or_insert(next)
             };
             let bus = self.bus(&sound);
-            // Bus changes fade over a block. A muted first syllable must be silent from sample zero.
-            let muted = line.is_some() && (self.buses[0].volume == 0. || self.buses[bus].volume == 0.);
-            let mut own = Player { polyphony: 8, bus, ..player(id, &sound, if muted { 0. } else { 1. }, &self.ear) };
+            let gain = line_gain(&self.buses, bus, line.is_some());
+            let mut own = Player { polyphony: 8, bus, ..player(id, &sound, gain, &self.ear) };
             if sound.from > 0. {
                 // The cursor rounds down. Recover a whole sample when dividing by the rate rounded it just below.
                 let rate = f64::from(clip.rate());
@@ -416,7 +426,8 @@ impl Speaker {
             }
             if let Some(place) = &one.following {
                 one.sound.place = place.get();
-                let own = Player { bus: one.bus, ..player(one.id, &one.sound, 1., &self.ear) };
+                let gain = line_gain(&self.buses, one.bus, one.line.is_some());
+                let own = Player { bus: one.bus, ..player(one.id, &one.sound, gain, &self.ear) };
                 let _ = self.controller.update(own);
             }
             true

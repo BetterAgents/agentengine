@@ -5,7 +5,7 @@ use crate::library::Library;
 use crate::{Sound, Step, sound};
 use agentengine_assets::Kind;
 use agentengine_core::{Fault, Result, Tick, closest, table::Problems};
-use agentengine_reflect::json;
+use agentengine_reflect::{Component, Reflect, json};
 use agentengine_world::{Entity, World};
 use std::collections::BTreeMap;
 
@@ -121,29 +121,32 @@ pub(crate) fn load(library: &Library, figures: &mut Figures, line: &str) -> Opti
     if !own && library.path(Kind::Sound, line).as_deref() != Some(line) {
         return None;
     }
-    let mut prepare = || -> Result<Option<u64>> {
+    let mut prepare = || -> Result {
         let mut path = format!("{}{ENDING}", stem(line));
         let mut text = library.text(&path)?;
         if text.is_none() && own {
             path = format!("sounds/{path}");
             text = library.text(&path)?;
         }
-        let Some(text) = text else { return Ok(None) };
-        let (mouth, _) = read(&format!("assets/{path}"), &text)?;
-        let end = if own {
-            let Some(seconds) = sound::duration(line, library) else { return Ok(None) };
-            (seconds * f64::from(Tick::RATE)).ceil() as u64
-        } else {
-            let sound = library.sound(line)?;
-            (u64::from(sound.frames) * u64::from(Tick::RATE)).div_ceil(u64::from(sound.rate))
-        };
-        figures.library.add_mouth(line, mouth);
-        Ok(Some(end))
+        if let Some(text) = text {
+            let (mouth, _) = read(&format!("assets/{path}"), &text)?;
+            figures.library.add_mouth(line, mouth);
+        }
+        Ok(())
     };
-    let end = prepare().unwrap_or_else(|fault| {
+    if let Err(fault) = prepare() {
         library.fault(fault);
-        None
-    });
+    }
+    // A recording also has a lifetime when there are no keys or the figure has no mouth.
+    let end = if own {
+        sound::duration(line, library).map(|seconds| (seconds * f64::from(Tick::RATE)).ceil() as u64)
+    } else {
+        library
+            .sound(line)
+            .map_err(|fault| library.fault(fault))
+            .ok()
+            .map(|sound| (u64::from(sound.frames) * u64::from(Tick::RATE)).div_ceil(u64::from(sound.rate)))
+    };
     figures.ends.insert(line.into(), end);
     end
 }
@@ -156,14 +159,53 @@ pub(crate) fn figure(world: &World, speaker: Entity) -> Entity {
         .unwrap_or(speaker)
 }
 
-fn source(world: &World, actor: Entity, face: &Face) -> Entity {
-    if face.voice_from_parent
+fn source(world: &World, actor: Entity, from_parent: bool) -> Entity {
+    if from_parent
         && let Some(parent) = world.parent(actor)
         && figure(world, parent) == actor
     {
         return parent;
     }
     actor
+}
+
+/// A recording without a moving mouth, or the next recording while a guest still shows this one.
+/// The bool in each pair says whether it comes from the parent, as on Face.
+#[derive(Clone, Default, Component, Reflect)]
+#[reflect(default)]
+pub(crate) struct SpokenLine {
+    current: Option<(Saying, bool)>,
+    next: Option<(Saying, bool)>,
+}
+
+fn available<T: Component>(world: &World) -> bool {
+    !world.types().contains(T::NAME) || crate::brief::is_known(world.types(), T::NAME)
+}
+
+fn current(world: &World, actor: Entity) -> Option<(Entity, &Saying)> {
+    if let Some(face) = world.get::<Face>(actor)
+        && let Some(saying) = &face.says
+    {
+        return Some((source(world, actor, face.voice_from_parent), saying));
+    }
+    let (saying, parent) = world.get::<SpokenLine>(actor)?.current.as_ref()?;
+    Some((source(world, actor, *parent), saying))
+}
+
+/// The last installed value is what must round-trip through wire verification, even before its tick.
+fn latest(world: &World, actor: Entity) -> Option<(Entity, &Saying)> {
+    if let Some((saying, parent)) = world.get::<SpokenLine>(actor).and_then(|line| line.next.as_ref()) {
+        return Some((source(world, actor, *parent), saying));
+    }
+    current(world, actor)
+}
+
+fn speakers(world: &World) -> impl Iterator<Item = Entity> + '_ {
+    let faces = world.all::<Face>().filter_map(|(actor, face)| face.says.is_some().then_some(actor));
+    let other = world
+        .all::<SpokenLine>()
+        .filter_map(|(actor, _)| world.get::<Face>(actor).is_none_or(|face| face.says.is_none()).then_some(actor));
+    faces.chain(other)
 }
 
 /// The game may already own the name `face`. Leave that component alone, also on a guest.
@@ -173,7 +215,7 @@ pub(crate) fn assign(world: &mut World, figure: Entity, saying: Option<Saying>, 
         face.says = saying;
         face.voice_from_parent = voice_from_parent;
     } else if saying.is_some() {
-        if world.types().contains("face") && !crate::brief::is_known(world.types(), "face") {
+        if !available::<Face>(world) {
             return false;
         }
         world.insert(figure, Face { says: saying, voice_from_parent, ..Face::default() });
@@ -181,9 +223,75 @@ pub(crate) fn assign(world: &mut World, figure: Entity, saying: Option<Saying>, 
     true
 }
 
+/// Return the reason for speaking without a mouth, if any. Keep just one voice per figure.
+fn begin(world: &mut World, library: &Library, actor: Entity, saying: Saying, parent: bool) -> Option<String> {
+    world.remove::<SpokenLine>(actor);
+    let end = library.prepare_mouth(&saying.line);
+    let moves = world.get::<Animator>(actor).is_some_and(|a| library.figures_of(world).can_speak(&a.model, &a.graph));
+    let why = if !moves {
+        "the figure has no face with a movable mouth".into()
+    } else if library.figures().mouth(&saying.line).is_none() {
+        format!("there is no `{}{ENDING}`", stem(&saying.line))
+    } else if !available::<Face>(world) {
+        "the game has its own `face` component".into()
+    } else {
+        assign(world, actor, Some(saying), parent);
+        return None;
+    };
+    assign(world, actor, None, false);
+    if end.is_some() && available::<SpokenLine>(world) {
+        world.insert(actor, SpokenLine { current: Some((saying, parent)), next: None });
+    }
+    Some(why)
+}
+
+#[cfg(feature = "multiplayer")]
+pub(crate) fn install(world: &mut World, actor: Entity, saying: Option<Saying>, parent: bool) {
+    let Some(saying) = saying else {
+        world.remove::<SpokenLine>(actor);
+        assign(world, actor, None, false);
+        return;
+    };
+    if latest(world, actor) == Some((source(world, actor, parent), &saying)) {
+        return;
+    }
+    if let Some(line) = world.get_mut::<SpokenLine>(actor) {
+        line.next = Some((saying, parent));
+    } else if available::<SpokenLine>(world) {
+        world.insert(actor, SpokenLine { current: None, next: Some((saying, parent)) });
+    } else {
+        assign(world, actor, Some(saying), parent);
+    }
+}
+
 fn active(library: &Library, saying: &Saying, tick: Tick) -> bool {
     let Some(age) = tick.0.checked_sub(saying.began) else { return true };
     library.prepare_mouth(&saying.line).is_some_and(|end| age < end)
+}
+
+/// A speaker need not have an animator. Run on saved games and on guests before posing the new tick.
+pub(crate) fn advance(world: &mut World, library: &Library, tick: Tick) {
+    let mut changes = Vec::new();
+    for (actor, line) in world.all::<SpokenLine>() {
+        if line.next.as_ref().is_some_and(|(saying, _)| saying.began <= tick.0)
+            || current(world, actor).is_some_and(|(_, saying)| !active(library, saying, tick))
+        {
+            changes.push(actor);
+        }
+    }
+    for actor in changes {
+        if let Some((saying, parent)) = world.remove::<SpokenLine>(actor).and_then(|line| line.next) {
+            if saying.began > tick.0 {
+                // The previous recording ended in the gap between two words.
+                assign(world, actor, None, false);
+                world.insert(actor, SpokenLine { current: None, next: Some((saying, parent)) });
+            } else if active(library, &saying, tick) {
+                begin(world, library, actor, saying, parent);
+            } else {
+                assign(world, actor, None, false);
+            }
+        }
+    }
 }
 
 impl<C> Step<'_, C> {
@@ -217,19 +325,8 @@ impl<C> Step<'_, C> {
         voice.by = Some(who);
         voice.follows = true;
         let figure = figure(world, who);
-        let speaker = world
-            .get::<Animator>(figure)
-            .is_some_and(|a| self.base.library.figures_of(world).can_speak(&a.model, &a.graph));
-        let why = if !speaker {
-            "the figure has no face with a movable mouth".into()
-        } else if self.base.library.prepare_mouth(&file).is_none() {
-            format!("there is no `{}{ENDING}`", stem(&file))
-        } else if assign(world, figure, Some(Saying { line: file, began: self.tick.0 }), figure != who) {
-            return;
-        } else {
-            "the game has its own `face` component".into()
-        };
-        assign(world, figure, None, false);
+        let saying = Saying { line: file, began: self.tick.0 };
+        let Some(why) = begin(world, &self.base.library, figure, saying, figure != who) else { return };
         let who = world.label(who);
         let text = format!("{who} speaks `{line}` without moving the mouth because {why}");
         self.log(json!({"level": "info", "text": text}));
@@ -251,19 +348,20 @@ impl<C> Step<'_, C> {
     }
 }
 
-fn voice(world: &World, library: &Library, who: Entity, saying: &Saying, tick: Tick) -> Option<Sound> {
+fn voice(world: &World, library: &Library, who: Entity, saying: &Saying, tick: Tick) -> Option<(Sound, u64)> {
     let age = tick.0.checked_sub(saying.began)?;
     if !active(library, saying, tick) {
         return None;
     }
-    Some(Sound {
+    let sound = Sound {
         by: Some(who),
         speech: true,
         follows: true,
         // Multiplication by a rounded tick length can seek one sample early, even at exactly the end.
         from: age as f64 / f64::from(Tick::RATE),
         ..Sound::new(&saying.line, sound::place_of(world, who))
-    })
+    };
+    Some((sound, saying.began))
 }
 
 /// Only these voices start. Running the rest of Now::hear here would start unrelated sound sources.
@@ -273,15 +371,14 @@ fn enqueue(
     tick: Tick,
     now: &mut sound::Now,
     sounds: &mut Vec<sound::Cue>,
-    voices: Vec<Sound>,
+    voices: Vec<(Sound, u64)>,
 ) {
+    let wanted = voices.into_iter().map(|(sound, began)| (sound, Some(began)));
+    let cues = now.collect_cues(Some(world), tick, wanted, library, &mut Vec::new());
+    // A previous word on this figure may have been queued for the very same picture.
     sounds.retain(sound::Cue::current);
     let available = 256usize.saturating_sub(sounds.len());
-    if available != 0 && !voices.is_empty() {
-        let wanted = voices.into_iter().take(available).map(|sound| (sound, true));
-        let cues = now.collect_cues(Some(world), tick, wanted, library, &mut Vec::new());
-        sounds.extend(cues.into_iter().filter(sound::Cue::current));
-    }
+    sounds.extend(cues.into_iter().filter(sound::Cue::current).take(available));
 }
 
 /// A restored voice must enter the ordinary follower list, just like one begun by Step::say.
@@ -293,36 +390,41 @@ pub(crate) fn resume(
     sounds: &mut Vec<sound::Cue>,
 ) {
     let Some(world) = world else { return sounds.retain(sound::Cue::current) };
-    let voices = world
-        .all::<Face>()
-        .filter_map(|(actor, face)| {
-            let saying = face.says.as_ref()?;
-            let who = source(world, actor, face);
-            if tick.0 < saying.began {
-                now.waiting.insert(who, (actor, saying.clone()));
-                return None;
-            }
-            voice(world, library, who, saying, tick)
-        })
-        .take(256)
-        .collect();
+    let mut voices = Vec::new();
+    let mut waiting = BTreeMap::new();
+    for actor in speakers(world) {
+        let Some((who, saying)) = latest(world, actor) else { continue };
+        let playing = if tick.0 < saying.began {
+            waiting.insert(actor, (who, saying.clone()));
+            current(world, actor)
+        } else {
+            Some((who, saying))
+        };
+        if voices.len() < 256
+            && let Some((by, line)) = playing
+            && let Some(found) = voice(world, library, by, line, tick)
+        {
+            voices.push(found);
+        }
+    }
     enqueue(world, library, tick, now, sounds, voices);
+    // Starting the previous word must not revoke a later word on the same figure.
+    now.waiting = waiting;
 }
 
 /// A reliable change can arrive before the snapshot that reaches its tick. A save or recording
 /// taken in between must still hear it once, even if the next picture comes several ticks late.
 pub(crate) fn due(world: &World, library: &Library, tick: Tick, now: &mut sound::Now, sounds: &mut Vec<sound::Cue>) {
     let mut voices = Vec::new();
-    now.waiting.retain(|&who, (actor, saying)| {
-        let Some(face) = world.get::<Face>(*actor) else { return false };
-        if face.says.as_ref() != Some(saying) || source(world, *actor, face) != who {
+    now.waiting.retain(|&actor, (who, saying)| {
+        if latest(world, actor) != Some((*who, &*saying)) {
             return false;
         }
         if tick.0 < saying.began {
             return true;
         }
         if voices.len() < 256
-            && let Some(sound) = voice(world, library, who, saying, tick)
+            && let Some(sound) = voice(world, library, *who, saying, tick)
         {
             voices.push(sound);
         }
@@ -340,7 +442,7 @@ pub(crate) fn due(world: &World, library: &Library, tick: Tick, now: &mut sound:
 pub(crate) struct Guest {
     pending: std::collections::BTreeSet<Entity>,
     /// Lines already started or waiting in Now after a restore. Repeated installs do not restart them.
-    heard: BTreeMap<Entity, (Entity, Saying)>,
+    heard: BTreeMap<Entity, (Entity, Entity, Saying)>,
     last: Option<Tick>,
 }
 
@@ -356,26 +458,27 @@ impl Guest {
         let mut roots = std::mem::take(&mut self.pending);
         roots.extend(std::mem::take(&mut self.heard).into_keys());
         let Some(world) = world else { return };
-        for (actor, face) in world.all::<Face>() {
-            if let Some(saying) = &face.says {
-                let who = source(world, actor, face);
+        for actor in speakers(world) {
+            if let Some((who, saying)) = latest(world, actor) {
                 let root =
                     world.parent(actor).filter(|p| roots.contains(p) && figure(world, *p) == actor).unwrap_or(who);
-                self.heard.insert(root, (who, saying.clone()));
+                self.heard.insert(root, (actor, who, saying.clone()));
             }
         }
     }
 
     pub(crate) fn present(
         &mut self,
-        world: &World,
+        world: &mut World,
         library: &Library,
         tick: Tick,
         now: &mut sound::Now,
         sounds: &mut Vec<sound::Cue>,
     ) {
+        advance(world, library, tick);
         if self.last.replace(tick) != Some(tick) {
             now.advance_cues(Some(world), tick);
+            sounds.retain(sound::Cue::current);
         }
         if self.pending.is_empty() {
             return;
@@ -383,23 +486,26 @@ impl Guest {
         let mut voices = Vec::new();
         self.pending.retain(|&root| {
             let actor = figure(world, root);
-            let next =
-                world.get::<Face>(actor).and_then(|face| Some((source(world, actor, face), face.says.as_ref()?)));
+            let next = latest(world, actor);
             if let Some((who, saying)) = next {
                 if tick.0 < saying.began {
                     return true;
                 }
-                if self.heard.get(&root).is_some_and(|(by, previous)| *by == who && previous == saying) {
+                if self
+                    .heard
+                    .get(&root)
+                    .is_some_and(|(part, by, previous)| *part == actor && *by == who && previous == saying)
+                {
                     return false;
                 }
             }
-            if let Some((by, _)) = self.heard.remove(&root) {
-                now.end_line(by);
+            if let Some((part, ..)) = self.heard.remove(&root) {
+                now.end_line(part);
             }
             if let Some((who, saying)) = next
                 && let Some(sound) = voice(world, library, who, saying, tick)
             {
-                self.heard.insert(root, (who, saying.clone()));
+                self.heard.insert(root, (actor, who, saying.clone()));
                 if voices.len() < 256 {
                     voices.push(sound);
                 }
@@ -415,11 +521,11 @@ pub(crate) fn encode(world: &World, root: Entity) -> Result<Vec<u8>> {
     use agentengine_net::{Wire, stream::put};
     let mut bytes = Vec::new();
     let actor = figure(world, root);
-    let saying = world.get::<Face>(actor).and_then(|face| Some((face.says.as_ref()?, face)));
+    let saying = latest(world, actor);
     saying.is_some().write(&mut bytes)?;
-    if let Some((saying, face)) = saying {
+    if let Some((by, saying)) = saying {
         saying.began.write(&mut bytes)?;
-        (actor != root && source(world, actor, face) == root).write(&mut bytes)?;
+        (actor != root && by == root).write(&mut bytes)?;
         put(&mut bytes, saying.line.as_bytes())?;
     }
     Ok(bytes)

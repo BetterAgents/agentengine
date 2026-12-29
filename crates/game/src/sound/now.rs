@@ -57,6 +57,22 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
 /// Shared by inspection, queued sounds and the loudspeaker. The mixer only gets the value.
 pub(super) type Following = Rc<Cell<Place>>;
 
+/// A queued line can wait several ticks for its first picture. After playback starts only
+/// revocation matters, so following a moving speaker never seeks a running voice.
+#[derive(Debug)]
+pub(super) struct Line {
+    by: Entity,
+    began: u64,
+    duration: u64,
+    age: Cell<Option<u64>>,
+}
+
+impl Line {
+    pub fn offset(&self) -> Option<f64> {
+        self.age.get().map(|age| age as f64 / f64::from(Tick::RATE))
+    }
+}
+
 fn follow(world: Option<&World>, entity: Entity, place: &Weak<Cell<Place>>) -> bool {
     let Some(place) = place.upgrade() else { return false };
     let Some(world) = world.filter(|world| world.contains(entity)) else { return false };
@@ -72,7 +88,7 @@ pub struct Cue {
     pub file: String,
     pub(super) following: Option<Following>,
     /// Shared with the loudspeaker, never sent to the mixer. Only Step::say can replace a line.
-    pub(super) line: Option<Rc<Cell<bool>>>,
+    pub(super) line: Option<Rc<Line>>,
 }
 impl Cue {
     /// One of the interface.
@@ -82,7 +98,7 @@ impl Cue {
     }
 
     pub(crate) fn current(&self) -> bool {
-        self.line.as_ref().is_none_or(|line| line.get())
+        self.line.as_ref().is_none_or(|line| line.age.get().is_some())
     }
 }
 
@@ -105,8 +121,9 @@ pub struct Now {
     recent: VecDeque<(Tick, String, Cue)>,
     /// One place per moving entity, only while somebody can still hear it.
     followers: BTreeMap<Entity, Weak<Cell<Place>>>,
-    lines: BTreeMap<Entity, Weak<Cell<bool>>>,
-    /// A restored speaker whose line begins after the saved tick, with its animated part.
+    /// Keyed by the animated part. Its parent and the part can both speak through this mouth.
+    lines: BTreeMap<Entity, Weak<Line>>,
+    /// A restored figure whose line begins after the saved tick, with its emitter.
     pub(crate) waiting: BTreeMap<Entity, (Entity, crate::animation::Saying)>,
     turns: Turns,
     /// What the scene wants to be played, or else the code.
@@ -131,15 +148,19 @@ impl Now {
         self.followers.clear();
         self.waiting.clear();
         for line in std::mem::take(&mut self.lines).into_values().filter_map(|weak| weak.upgrade()) {
-            line.set(false);
+            line.age.set(None);
         }
     }
 
-    /// Revoke this speaker's line, even after its cue has left the session.
-    pub(crate) fn end_line(&mut self, speaker: Entity) {
-        self.waiting.remove(&speaker);
-        if let Some(line) = self.lines.remove(&speaker).and_then(|weak| weak.upgrade()) {
-            line.set(false);
+    pub(crate) fn speaking(&self) -> bool {
+        !self.lines.is_empty()
+    }
+
+    /// Revoke this figure's line, even after its cue has left the session.
+    pub(crate) fn end_line(&mut self, actor: Entity) {
+        self.waiting.remove(&actor);
+        if let Some(line) = self.lines.remove(&actor).and_then(|weak| weak.upgrade()) {
+            line.age.set(None);
         }
     }
 
@@ -199,7 +220,10 @@ impl Now {
             self.playing = now;
         }
         self.advance_cues(world, tick);
-        let sounds = sounds.into_iter().enumerate().map(|(i, sound)| (sound, asked.said.binary_search(&i).is_ok()));
+        let sounds = sounds
+            .into_iter()
+            .enumerate()
+            .map(|(i, sound)| (sound, asked.said.binary_search(&i).is_ok().then_some(tick.0)));
         let cues = self.collect_cues(world, tick, sounds, library, &mut told);
         (cues, told)
     }
@@ -215,11 +239,11 @@ impl Now {
         }
         self.lines.retain(|entity, weak| {
             let Some(line) = weak.upgrade() else { return false };
-            if world.is_some_and(|world| world.contains(*entity)) {
-                return true;
-            }
-            line.set(false);
-            false
+            let age = tick.0.checked_sub(line.began).filter(|&age| {
+                age < line.duration && world.is_some_and(|world| world.contains(*entity) && world.contains(line.by))
+            });
+            line.age.set(age);
+            age.is_some()
         });
     }
 
@@ -227,22 +251,25 @@ impl Now {
         &mut self,
         world: Option<&World>,
         tick: Tick,
-        sounds: impl ExactSizeIterator<Item = (Sound, bool)>,
+        sounds: impl ExactSizeIterator<Item = (Sound, Option<u64>)>,
         library: &Library,
         told: &mut Vec<Value>,
     ) -> Vec<Cue> {
         let mut cues = Vec::with_capacity(sounds.len());
-        for (mut sound, said) in sounds {
+        for (mut sound, began) in sounds {
             let file = self.turns.next(&sound.name, library);
             if sound.from > 0. && duration(&file, library).is_some_and(|end| sound.from >= end) {
                 continue;
             }
             let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
-            let line = if said {
-                let Some((speaker, _)) = by else { continue };
-                self.end_line(speaker);
-                let line = Rc::new(Cell::new(true));
-                self.lines.insert(speaker, Rc::downgrade(&line));
+            let line = if let Some(began) = began {
+                let Some((speaker, world)) = by else { continue };
+                let actor = crate::speak::figure(world, speaker);
+                self.end_line(actor);
+                let Some(duration) = library.prepare_mouth(&file) else { continue };
+                let Some(age) = tick.0.checked_sub(began).filter(|&age| age < duration) else { continue };
+                let line = Rc::new(Line { by: speaker, began, duration, age: Cell::new(Some(age)) });
+                self.lines.insert(actor, Rc::downgrade(&line));
                 Some(line)
             } else {
                 None

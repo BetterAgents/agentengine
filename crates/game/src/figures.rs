@@ -21,7 +21,7 @@ pub const TOLD: [&str; 8] = ["speed", "grounded", "ahead", "side", "turning", "r
 
 pub struct Figures {
     pub library: animation::Library,
-    /// The first silent tick after each recording, or a missing companion. Cleared with the graphs on edits.
+    /// The first silent tick after each recording, also for a speaker without keys. Cleared on edits.
     pub(crate) ends: BTreeMap<String, Option<u64>>,
     faces: u64,
     models: BTreeSet<String>,
