@@ -25,7 +25,7 @@ use walk::Round;
 const FIRST: u32 = 64;
 const PARTS: usize = 4;
 pub(super) const SPEED: f32 = 343.;
-const FAR: f32 = 120.;
+pub(super) const FAR: f32 = 120.;
 const TAPS: usize = 24;
 // Approximate indoor air attenuation in dB per metre, in order of BANDS.
 const AIR: [f32; 4] = [0.0004, 0.001, 0.004, 0.025];

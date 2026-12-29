@@ -258,7 +258,8 @@ fn main() {
     let answer = concat!(
         r#"{"at":[-1.0,1.5,3.0],"bands":[125.0,500.0],"bytes":732,"decay":[2.5,1.25],"#,
         r#""early":[{"by":"floor","db":-9.8,"from":"below","ms":8.7}],"file":"assets/echo/hall.echo","#,
-        r#""hears":[{"part":1.0,"plays":"scene","why":"it says so"}],"open":0.25,"rays":4000,"response":"hall","#,
+        r#""hears":[{"part":1.0,"plays":"scene","why":"it says so"}],"missing":["1_0","1_1"],"#,
+        r#""open":0.25,"rays":4000,"response":"hall","#,
         r#""size":[8.0,4.0,10.0],"tail":"all around"}"#
     );
     project.write("answer", answer);
@@ -266,7 +267,8 @@ fn main() {
         &project.good(&words),
         &[
             "at -1,1.5,3\nsize    8 x 4 x 10 m along X, Y and Z, 25 % open\ndecay   2.5 s at 125 Hz, 1.25 s at 500 Hz,",
-            "tail    from all around\nrays    4000\nhears   scene, 100 %: it says so\n",
+            "tail    from all around\nrays    4000\nmissing 1_0, 1_1: cells of the map",
+            "\nhears   scene, 100 %: it says so\n",
             "baked   assets/echo/hall.echo, 732 bytes. Play it with room = { response = \"hall\" }\n",
             "first echoes: 1, in dB against the sound from one metre away\n     8.7 ms   -9.8 dB  below  floor",
         ],

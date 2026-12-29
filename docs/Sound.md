@@ -137,8 +137,10 @@ ground still gives one reflection. `seconds` is the time in which it falls by 60
 ## Ask how a place sounds, and bake it
 
 You need no ears for it. `agentengine echo` starts the game without a window and measures from a point of the world
-after one step. A map gets the steps its cells need to arrive, at most 600, and `--ticks N` takes more. A point in a
-cell that is not there is a fault. In the example of the engine, a closed stone chamber of 8 by 4 by 10 metres:
+after one step, or after at least N with `--ticks N`. A map also gets the steps its cells need to arrive, at most 600.
+A point in a cell that is not there is a fault. Another cell within 120 m that is not there, though rays reach it,
+stands under `missing`, and then nothing is baked: start nearer, or give the map a larger `near`. In the example of the
+engine, a closed stone chamber of 8 by 4 by 10 metres:
 
 ```sh
 agentengine echo -p agentengine-game --example echo --at 0,1.5,3

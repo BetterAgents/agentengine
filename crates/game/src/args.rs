@@ -39,7 +39,7 @@ pub struct Args {
     pub cook_far: bool,
     /// Make the search table of one set of movements, or all sets for `*`.
     pub cook_motions: Option<String>,
-    /// Tell how the scene sounds at this point, and end. With `ticks` after so many, otherwise once it is there.
+    /// Tell how the scene sounds at this point, and end. After at least `ticks`, and once its map is there.
     pub echo_at: Option<Vec3>,
     /// With `echo_at`: write that echo into `assets/echo` under this name.
     pub bake: Option<String>,
@@ -134,7 +134,7 @@ pub const HELP: &str = "\
                   the easy way to it
 --cook-far        prepare distant scenery for every map, without a window
 --cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
---echo-at X,Y,Z   print how the scene sounds at a point, with --ticks after so many. `agentengine echo` is easier
+--echo-at X,Y,Z   print how the scene sounds at a point, after at least --ticks. `agentengine echo` is easier
 --bake NAME       with --echo-at: write that echo into assets/echo/NAME.echo for a room
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
                   Cargo.toml becomes its icon";

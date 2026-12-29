@@ -197,7 +197,8 @@ echo --at X,Y,Z [--bake NAME] [--scene NAME] [--seed N] [--ticks N] [-p PACKAGE]
   what a player there hears now and why: the scene, a room, the response that a room names, or nothing.
   --bake NAME   25 times as many rays, and the echo as assets/echo/NAME.echo. It replaces an old bake of that name,
                 never a recording NAME.wav. After --bake hall a room plays it: room = { response = \"hall\" }
-  --ticks N     after so many steps, not after one and the arrival of a map, for which it waits up to 600
+  --ticks N     at least N steps, not one. A map also gets those that its cells need to arrive, up to 600. A cell
+                that is still not there is told under `missing`, and nothing is baked
   A decay of 0 s means that nothing comes back in that band after the first echoes. describe hearing, room"),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]

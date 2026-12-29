@@ -499,3 +499,17 @@ fn seen_from_above_all_directions_are_alike() {
     // Without it a tree beside it is a wall, and a box above it one too.
     assert!(go(Vec2::new(1., 0.), false)[0][0] < 1.5);
 }
+
+#[test]
+fn a_place_in_a_wall_or_under_ground_is_buried_in_the_plane_too() {
+    let mut game = Game::new(100.);
+    let wall = game.add("wall", at(500., 200.), None, Collider2::rect(Vec2::new(200., 400.)));
+    game.add("lift", at(-500., 200.), Some(Body2::default()), Collider2::rect(Vec2::new(200., 400.)));
+    let hill = game.add("hill", at(0., 900.), None, Shape2::Heights { width: 400., heights: vec![0.; 5] }.into());
+    game.physics.sync(&mut game.world);
+    for (x, y, found) in
+        [(500., 200., Some(wall)), (-500., 200., None), (30., 700., Some(hill)), (30., 1000., None), (300., 100., None)]
+    {
+        assert_eq!(game.physics.buried(Vec2::new(x, y)), found, "{x} {y}");
+    }
+}

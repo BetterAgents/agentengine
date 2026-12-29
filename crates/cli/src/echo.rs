@@ -56,6 +56,12 @@ fn lines(answer: &Value) -> Option<Vec<String>> {
         format!("tail    from {}", answer["tail"].as_str()?),
         format!("rays    {}", answer["rays"].as_u64()?),
     ];
+    if let Some(cells) = answer["missing"].as_array() {
+        let cells = cells.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join(", ");
+        lines.push(format!(
+            "missing {cells}: cells of the map that rays reach and that are not there. Do not trust `open`"
+        ));
+    }
     for one in answer["hears"].as_array()? {
         let (plays, why) = (one["plays"].as_str()?, one["why"].as_str()?);
         let because = one["problem"].as_str().or(one["because"].as_str()).map(|more| format!(" ({more})"));

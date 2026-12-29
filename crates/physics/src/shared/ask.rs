@@ -252,7 +252,9 @@ impl Physics {
     }
 
     /// The scenery that a place is in or under: a solid shape around it, ground above it, or a closed mesh with all of
-    /// its faces turned away. What can move does not count, nor what [`wall`](Self::wall) leaves out.
+    /// its faces turned away. What can move does not count, nor what [`wall`](Self::wall) leaves out, and ground that
+    /// is turned upside down is a ceiling. It does not find a place under terrain that is one open mesh, in rock made
+    /// of several meshes, or within a closed `Line` of the plane.
     pub fn buried(&self, at: Point) -> Option<Entity> {
         let state = &self.state;
         let still = |_: ColliderHandle, solid: &Solid| {
@@ -279,8 +281,9 @@ impl Physics {
                 is_back && solid.user_data == own
             })
         };
+        let is_below = (above.position().rotation.inverse() * inward(UP)).y > 0.;
         let is_in = hit.time_of_impact <= 0.
-            || above.shape().as_heightfield().is_some()
+            || above.shape().as_heightfield().is_some() && is_below
             || sides(Vector::ONE).into_iter().all(|axis| behind(axis) && behind(-axis));
         is_in.then(|| Entity::from_bits(own as u64))
     }

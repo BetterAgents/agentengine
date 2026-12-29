@@ -54,7 +54,7 @@ physics.step(&mut world);
 | `Character` | Walks, jumps, crouches, slopes, steps, corners, lifts, a pull of its own; pushes bodies |
 
 - Use `ray`, `ray_all`, `cast`, `overlap`, `closest` for shapes and `events`, `entered`, `left`, `contacts`, `touching` for contacts.
-  Also `is_asleep`, `mass`, `joint_position`, `joint_force`. For sound, `wall` checks a ray and `sound_walls` visits obstacles in a box.
+  Also `is_asleep`, `mass`, `joint_position`, `joint_force`. For sound, `wall` checks a ray, `sound_walls` visits obstacles in a box and `buried` names the scenery that a place is in or under.
   Paths use `scenery` with `surface` for fixed obstacles and `moving` for others. In the plane use `scenery2`, `block2`, `moving2`.
 - `types(&mut types)` registers the components. Agents read `physics/counts`, `physics/contacts`,
   `physics/problems` and `physics/bodies/<name>`, and write `physics/gravity`.

@@ -205,17 +205,40 @@ fn a_map_is_measured_once_its_cells_have_come_and_never_without_them() -> Result
     let walls = walls.replace("[[-4.1, 2, 0], [4.1, 2, 0]]", "[[45.9, 2, 50], [54.1, 2, 50]]");
     let walls = walls.replace("[[0, 2, -5.1], [0, 2, 5.1]]", "[[50, 2, 44.9], [50, 2, 55.1]]");
     put("scenes/row/0_0.toml", &format!("[entities.slabs]{walls}"));
+    // The square beside it, with a wall. Nobody asks for it, and a closed chamber does not need it.
+    let ground =
+        |x: f32| format!("[entities.ground{x}]\nat = [{x}, -0.5, 50]\nmesh.box.size = [100, 1, 100]\nsolid = {{}}\n");
+    let wall = "[entities.wall]\nat = [120, 5, 50]\nmesh.box.size = [1, 10, 100]\nsolid = {}\n";
+    put("scenes/row/1_0.toml", &(ground(150.) + wall));
     let ask = |player: f32, ticks| {
         put("scenes/base.toml", &format!("[entities.player]\nat = [{player}, 0, 50]\nanchor = {{}}"));
         let mut session = Session::<Valley>::new(1, None, folder.path().to_owned())?;
-        measure(&mut session, Vec3::new(50., 1.5, 53.), None, ticks).map(|told| (told, session.tick.0))
+        measure(&mut session, Vec3::new(50., 1.5, 53.), Some("room"), ticks).map(|told| (told, session.tick.0))
     };
     let (told, ticks) = ask(40., None)?;
-    assert_eq!(told["size"], json!([8., 4., 10.]));
+    assert_eq!((&told["size"], &told["missing"]), (&json!([8., 4., 10.]), &Value::Null));
     assert!((18..60).contains(&ticks), "{ticks}");
     assert_eq!(ask(40., Some(90))?.1, 90);
     let fault = ask(600., None).unwrap_err();
     assert!(fault.cause.contains("the cell `0_0`") && fault.fix.contains("--ticks"), "{fault}");
+
+    // On open ground its wall is 25 m away. The other sides end the map.
+    put("scenes/row/0_0.toml", &ground(50.));
+    let ask = |player: f32, bake| {
+        put("scenes/base.toml", &format!("[entities.player]\nat = [{player}, 0, 50]\nanchor = {{}}"));
+        let mut session = Session::<Valley>::new(1, None, folder.path().to_owned())?;
+        measure(&mut session, Vec3::new(95., 1.5, 50.), bake, None)
+    };
+    let told = ask(10., None)?;
+    assert_eq!(told["missing"], json!(["1_0"]));
+    let fault = ask(10., Some("gap")).unwrap_err();
+    assert!(fault.cause.contains("1_0") && fault.fix.contains("assets/maps/valley.toml"), "{fault}");
+    assert!(!folder.path().join("assets/echo/gap.echo").exists());
+    let whole = ask(99.5, Some("whole"))?;
+    assert_eq!(whole["missing"], Value::Null);
+    assert!(whole["open"].as_f64() < told["open"].as_f64(), "{whole} {told}");
+    std::fs::remove_file(folder.path().join("assets/scenes/row/1_0.toml"))?;
+    assert_eq!(ask(10., Some("alone"))?["missing"], Value::Null);
     Ok(())
 }
 
@@ -244,7 +267,7 @@ fn a_place_under_ground_is_refused_and_one_in_a_car_is_not() -> Result<()> {
         world.with(hill, Transform::default()).with(hill, Collider::from(heights.clone()));
     };
     let fault = ask_with(folder.path(), "chamber", Vec3::new(0., 18., 0.), None, hill).unwrap_err();
-    assert!(fault.cause.contains("`hill`") && fault.fix.contains("in the open"), "{fault}");
+    assert!(fault.cause.contains("`hill`") && fault.fix.contains("A cave needs a ceiling of its own"), "{fault}");
     // The chamber below it has a roof of its own.
     assert_eq!(ask_with(folder.path(), "chamber", AT, None, hill)?["size"], json!([8., 4., 10.]));
 
@@ -274,5 +297,21 @@ fn many_sounds_behind_walls_leave_the_room_to_a_later_picture() -> Result<()> {
     };
     let told = ask_with(folder.path(), "chamber", AT, None, loops)?;
     assert_eq!(told["hears"][0]["room"], "measured", "{}", told["hears"]);
+
+    // With so few rays every third picture has none left for the room, which stays all the same.
+    for pictures in 58..=60 {
+        let mut session = Session::<Chamber>::new(1, Some("chamber"), folder.path().to_owned())?;
+        loops(&mut session.state.game.world);
+        let world = &mut session.state.game.world;
+        let camera = world.find("camera").unwrap();
+        world.with(camera, Hearing { doors: true, rays: 16, ..Hearing::default() });
+        session.step();
+        let base = session.base();
+        let heard = session.heard_from(Ear::Space(Transform3D { origin: AT, ..Transform3D::IDENTITY }), |around| {
+            around.now.unwrap().settle(pictures, around, session.tick, &base.library);
+            Now::echo(around, &base.library)
+        });
+        assert!(heard.iter().any(|one| one["room"] == "measured"), "{pictures}: {heard:?}");
+    }
     Ok(())
 }

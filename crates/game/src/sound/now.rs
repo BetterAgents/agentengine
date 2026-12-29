@@ -723,15 +723,21 @@ impl Now {
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
     }
 
-    /// Without a speaker: go on as one does in the pictures of a second. The sounds, the doors and the room share the
+    /// Without a speaker: go on as one does in so many pictures. The sounds, the doors and the room share the
     /// rays of a picture, so the first one does not know everything.
     #[cfg(not(feature = "packaged"))]
-    pub(super) fn settle(&self, around: &Around, tick: Tick, library: &Library) {
-        for _ in 0..60 {
+    pub(super) fn settle(&self, pictures: u32, around: &Around, tick: Tick, library: &Library) {
+        let mut measured = None;
+        for _ in 0..pictures {
             if let Some(paths) = self.preview.borrow_mut().as_deref_mut() {
                 paths.current = false;
             }
             drop(self.list(around, tick, library, [1.; 4], 1));
+            if let Some(paths) = self.preview.borrow_mut().as_deref_mut() {
+                // As the speaker, which keeps the room in a picture that has no rays left for it.
+                measured = paths.measured.or(measured);
+                paths.measured = measured;
+            }
         }
     }
 

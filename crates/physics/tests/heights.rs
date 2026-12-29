@@ -183,10 +183,15 @@ fn a_place_under_ground_or_in_a_wall_is_buried_and_one_in_a_room_or_a_car_is_not
     let ground = Shape::Heights { size: Vec2::new(20., 20.), columns: 3, heights: vec![0.; 9] };
     let cube = Shape::Box { size: Vec3::splat(3.) };
     let below = Vec3::new(0.3, -2., 0.4);
+    // Turned upside down it is the ceiling of a cave.
+    let mut cave = Scene::new();
+    cave.add("ceiling", Transform::default().turned(Vec3::RIGHT, 180.), None, ground.clone().into());
+    cave.physics.sync(&mut cave.world);
+    assert_eq!(cave.physics.buried(below), None);
     for (name, shape, kind, place, is_in) in [
         ("under the ground", ground.clone(), None, below, true),
         ("on a line of the ground", ground.clone(), None, Vec3::DOWN * 2., true),
-        ("on the ground", ground, None, -below, false),
+        ("on the ground", ground.clone(), None, -below, false),
         ("in a mesh", block.clone(), None, Vec3::new(0.3, 0.2, 0.4), true),
         ("beside a mesh", block, None, Vec3::RIGHT * 2.5, false),
         ("in a room", room, None, Vec3::new(0.3, 0.2, 0.4), false),
