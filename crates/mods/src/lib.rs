@@ -6,7 +6,7 @@ mod runtime;
 
 use agentengine_core::{Fault, Result};
 pub use agentengine_mod::{ABI, Act, Call, Map, Value, pack};
-pub use running::Running;
+pub use running::{Running, action};
 
 /// A runtime that opens a guest module with explicit limits.
 pub trait Sandbox {
@@ -76,7 +76,7 @@ impl Default for Limits {
 /// An answer recorded in the order in which the game asked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
-    /// Hash of the question and its position in the tick.
+    /// Hash of the name and the value of the question. Equal ones in a tick are told apart by their order.
     pub asked: u64,
     /// Final value after all mods have answered.
     pub value: Value,

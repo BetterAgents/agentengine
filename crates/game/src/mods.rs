@@ -14,8 +14,11 @@
 #[cfg(not(feature = "packaged"))]
 mod author;
 mod choose;
+pub(crate) mod code;
+mod log;
 mod manifest;
 mod package;
+pub(crate) mod record;
 mod saves;
 mod tables;
 
