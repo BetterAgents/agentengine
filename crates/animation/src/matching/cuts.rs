@@ -100,6 +100,18 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
     Ok(sequences)
 }
 
+// Compare directions at matching times. A step that starts later or changes
+// speed can still point the same way. Look for more across than along.
+fn across(path: [Vec3; 3], other: [Vec3; 3]) -> bool {
+    let mut alignment = 0.;
+    let mut weight = 0.;
+    for (old, new) in path.into_iter().zip(other) {
+        alignment += old.dot(new);
+        weight += old.length() * new.length();
+    }
+    weight > f64::from(SWAY_SQUARED) && alignment < std::f64::consts::FRAC_1_SQRT_2 * weight
+}
+
 impl Sequence {
     fn row(&self, second: f64) -> usize {
         // A sum of sixtieths can fall just short of an exact frame.
@@ -114,26 +126,16 @@ impl Sequence {
         set.quiet(self.row(origin), i, rows)
     }
 
-    // Compare directions at matching times, including yaw at a metre's reach.
-    // A step that starts later or changes speed can still point the same way.
-    fn changes_direction(&self, set: &Motions, i: usize, wish: &Wish) -> bool {
+    // Sample in the frame's own space, including yaw at a metre's reach.
+    fn directions(&self, set: &Motions, i: usize) -> [Vec3; 3] {
         let start = &set.frames[i];
         let back = Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw));
-        let mut alignment = 0.;
-        let mut weight = 0.;
-        let path = wish.search_trajectory(set.velocity(i as u32));
         let end = self.start + self.count - 1;
-        for (ahead, (offset, heading)) in [10, 20, 30].into_iter().zip(path) {
+        [10, 20, 30].map(|ahead| {
             let row = &set.frames[(i + ahead).min(end)];
             let delta = space::turn(back, row.root - start.root);
-            let turn = (heading + PI).rem_euclid(TAU) - PI;
-            let old = Vec3::new(delta.x, row.yaw - start.yaw, delta.z);
-            let new = Vec3::new(offset.x, turn as f32, offset.z);
-            alignment += old.dot(new);
-            weight += old.length() * new.length();
-        }
-        // Open the cut once the path points more across the step than along it.
-        weight > f64::from(SWAY_SQUARED) && alignment < std::f64::consts::FRAC_1_SQRT_2 * weight
+            Vec3::new(delta.x, row.yaw - start.yaw, delta.z)
+        })
     }
 
     fn ground(&self, set: &Motions, second: f64) -> (Vec3, f32) {
@@ -398,10 +400,18 @@ pub(crate) fn step(
                     || left.is_some_and(|d| d <= SWAY_SQUARED)
                     || playing.cuts.last().is_some_and(|cut| {
                         let sequence = &matched.clips[usize::from(cut.clip)];
-                        set.quiet(sequence.row(cut.time), i, 32) || sequence.changes_direction(set, i, &wish)
+                        set.quiet(sequence.row(cut.time), i, 32)
                     })
             });
-        let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
+        let turn = current.filter(|_| !stop && new_wish && !restart).and_then(|i| {
+            let ahead = matched.clips[usize::from(set.frames[i].clip)].directions(set, i);
+            let wanted = wish.search_trajectory(set.velocity(i as u32)).map(|(offset, heading)| {
+                let turn = (heading + PI).rem_euclid(TAU) - PI;
+                Vec3::new(offset.x, turn as f32, offset.z)
+            });
+            across(ahead, wanted).then_some(ahead)
+        });
+        let seed = if restart || turn.is_some() { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
         // a brake at full speed or play only the first beat of a stationary gesture.
@@ -429,18 +439,23 @@ pub(crate) fn step(
             if stop && !pause && prediction.is_some() {
                 return true;
             }
-            let row = &set.frames[next];
-            if next > i || row.clip != set.frames[i].clip {
-                return false;
-            }
             // A held stop can finish a quiet gesture, even past the predicted second.
             // Return to a pause if the recording would move before the next search.
             if pause {
-                let sequence = &matched.clips[usize::from(row.clip)];
+                let sequence = &matched.clips[usize::from(set.frames[i].clip)];
                 return playing.time < f64::from(sequence.clip.length)
                     && playing.cuts.last().is_some_and(|cut| {
                         sequence.quiet(set, cut.time, playing.time, playing.time + elapsed * EVERY as f64)
                     });
+            }
+            let row = &set.frames[next];
+            if next > i || row.clip != set.frames[i].clip {
+                return false;
+            }
+            // An imperfect recording can miss the desired heading on every tick.
+            // Rewind for a turn only if the replacement actually turns as well.
+            if turn.is_some_and(|ahead| across(ahead, matched.clips[usize::from(row.clip)].directions(set, next))) {
+                return false;
             }
             prediction.is_some_and(|cut| !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
         };

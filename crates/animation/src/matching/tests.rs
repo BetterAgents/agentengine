@@ -1028,11 +1028,12 @@ fn a_stop_keeps_its_discount_while_finishing_the_gesture() {
 #[test]
 fn a_stationary_gesture_finishes_its_beats_without_a_stay_discount() {
     for sway in [0., 0.0001, 0.00075] {
-        gesture_beats(sway);
+        gesture_beats(sway, false);
+        gesture_beats(sway, true);
     }
 }
 
-fn gesture_beats(sway: f32) {
+fn gesture_beats(sway: f32, mirror: bool) {
     let (mut world, mut lib, who) = stage(GRAPH);
     let mut set = walks();
     set.feel = 0.;
@@ -1055,10 +1056,25 @@ fn gesture_beats(sway: f32) {
             _ => 0.,
         };
     }
+    if mirror {
+        // At the next search the other clip's opening matches the foot
+        // velocity of the current pose better than its own opening does.
+        for (row, speed) in set.features.iter_mut().zip([1000, 3000, 3000, -1000]) {
+            row[6] = speed;
+        }
+        set.clips.push(set.clips[0].clone());
+        set.frames.extend_from_within(..);
+        set.features.extend_from_within(..);
+        for (frame, row) in set.frames[36..].iter_mut().zip(&mut set.features[36..]) {
+            frame.clip = 1;
+            row[6] = -row[6];
+        }
+    }
     index(&mut set);
     lib.add_motions("walks", set);
     let mut beats = Vec::new();
-    for tick in 0..70 {
+    let start = who.index() as u64 + 6;
+    for tick in start..start + 70 {
         go(&mut world, &lib, who, tick, DT, 0.);
         beats.extend_from_slice(&world.get::<Animator>(who).unwrap().fired);
     }
