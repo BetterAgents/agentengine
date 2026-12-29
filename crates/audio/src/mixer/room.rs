@@ -1,0 +1,413 @@
+//! A slot runs at most two effects at a time. A third request during a
+//! crossfade replaces the waiting one, never an effect that can still be heard.
+use super::{BLOCK, Frame, LEAVE, Listener, Producer, Ramp, Spent, Unit, Vec3};
+
+#[derive(Default)]
+enum Change {
+    #[default]
+    Steady,
+    /// Keep the original twelve-block fade between delay networks.
+    Leave,
+    /// A response and its replacement share the same input for 150 ms.
+    Cross { at: usize, length: usize },
+}
+
+pub(super) struct Slot {
+    unit: Option<Box<Unit>>,
+    next: Option<Box<Unit>>,
+    pending: Option<Option<Box<Unit>>>,
+    change: Change,
+    gain: Ramp,
+    fed: Ramp,
+    next_fed: Ramp,
+    pan: Ramp,
+    pub from: Vec3,
+    pub input: [f32; BLOCK],
+}
+
+fn unity() -> Ramp {
+    Ramp { value: [1.; 2], target: [1.; 2], ..Ramp::default() }
+}
+
+/// The first reflection arrives a block later, when a crossfade is already
+/// audible. Ramp each new unit's input without changing the other one's send.
+fn feed(unit: &mut Unit, ramp: &mut Ramp, input: &[f32], output: &mut [Frame]) {
+    if ramp.left == 0 {
+        unit.process(input, output);
+        return;
+    }
+    let mut rising = [0.; BLOCK];
+    for (out, sample) in rising.iter_mut().zip(input) {
+        *out = sample * ramp.next()[0];
+    }
+    unit.process(&rising[..input.len()], output);
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            unit: None,
+            next: None,
+            pending: None,
+            change: Change::Steady,
+            gain: unity(),
+            fed: Ramp::default(),
+            next_fed: Ramp::default(),
+            pan: unity(),
+            from: Vec3::ZERO,
+            input: [0.; BLOCK],
+        }
+    }
+}
+
+impl Slot {
+    /// Return any displaced, unheard unit for destruction by the controller.
+    pub fn enter(&mut self, unit: Option<Box<Unit>>) -> Option<Box<Unit>> {
+        if self.unit.is_none() {
+            self.unit = unit;
+            self.fed = Ramp::default();
+            self.fed.to([1.; 2]);
+            return None;
+        }
+        if matches!(self.change, Change::Cross { at: 1.., .. }) {
+            return self.pending.replace(unit).flatten();
+        }
+        let response = |unit: &Option<Box<Unit>>| matches!(unit.as_deref(), Some(Unit::Response(_)));
+        if response(&self.unit) || response(&unit) {
+            // A response can also replace a network already on its way out.
+            // Keep its current level as the starting point.
+            self.gain.left = 0;
+            self.gain.target = self.gain.value;
+            self.next_fed = Ramp::default();
+            self.next_fed.to([1.; 2]);
+            self.change = Change::Cross { at: 0, length: 0 };
+        } else {
+            self.change = Change::Leave;
+            self.gain.within([0.; 2], LEAVE * BLOCK);
+        }
+        std::mem::replace(&mut self.next, unit)
+    }
+
+    pub fn answer(&mut self, output: &mut [Frame], listener: Listener, rate: u32, returned: &mut Producer<Spent>) {
+        if self.unit.is_none() {
+            return;
+        }
+        if self.from == Vec3::ZERO {
+            self.pan.to([1.; 2]);
+        } else {
+            let side = (self.from.dot(listener.basis.x()) as f32).clamp(-1., 1.);
+            self.pan.to([(1. - side).sqrt(), (1. + side).sqrt()]);
+        }
+        let mut offset = 0;
+        while offset < output.len() {
+            let Some(unit) = self.unit.as_mut() else { break };
+            let mut n = output.len() - offset;
+            if let Change::Cross { at, length } = &mut self.change {
+                let frames = (f64::from(rate) * 0.15).round().max(1.) as usize;
+                if frames != *length {
+                    // The device can change in the middle of a fade.
+                    *at = (*at as f64 * frames as f64 / (*length).max(1) as f64).round() as usize;
+                    *at = (*at).min(frames - 1);
+                    *length = frames;
+                }
+                n = n.min(*length - *at);
+            }
+            let input = &self.input[offset..offset + n];
+            let mut wet = [[0.; 2]; BLOCK];
+            unit.listen(listener, rate);
+            feed(unit, &mut self.fed, input, &mut wet[..n]);
+            let dest = &mut output[offset..offset + n];
+            if let Change::Cross { at, length } = &mut self.change {
+                let mut new = [[0.; 2]; BLOCK];
+                if let Some(next) = &mut self.next {
+                    next.listen(listener, rate);
+                    feed(next, &mut self.next_fed, input, &mut new[..n]);
+                }
+                for ((out, old), new) in dest.iter_mut().zip(&wet).zip(&new) {
+                    let part = *at as f32 / *length as f32;
+                    let gain = self.pan.next();
+                    let before = self.gain.value[0] * (1. - part);
+                    for i in 0..2 {
+                        out[i] += (old[i] * before + new[i] * part) * gain[i];
+                    }
+                    *at += 1;
+                }
+                if *at == *length {
+                    self.finish(returned, true);
+                }
+            } else {
+                if self.pan.left == 0 && self.pan.value == [1.; 2] {
+                    // Keep the original loop when the room has no direction.
+                    for (out, wet) in dest.iter_mut().zip(&wet) {
+                        let gain = self.gain.next()[0];
+                        out[0] += wet[0] * gain;
+                        out[1] += wet[1] * gain;
+                    }
+                } else {
+                    for (out, wet) in dest.iter_mut().zip(&wet) {
+                        let gain = self.gain.next()[0];
+                        let pan = self.pan.next();
+                        out[0] += wet[0] * gain * pan[0];
+                        out[1] += wet[1] * gain * pan[1];
+                    }
+                }
+                if matches!(self.change, Change::Leave) && self.gain.left == 0 {
+                    self.finish(returned, false);
+                }
+            }
+            offset += n;
+        }
+    }
+
+    fn finish(&mut self, returned: &mut Producer<Spent>, heard: bool) {
+        let old = self.unit.take().expect("only a sounding room fades");
+        assert!(returned.push(Spent::Room(old)).is_ok());
+        self.change = Change::Steady;
+        self.gain = unity();
+        self.unit = self.next.take();
+        // An effect that was already sounding keeps its history and full feed.
+        if heard {
+            self.fed = std::mem::take(&mut self.next_fed);
+        } else {
+            self.fed = Ramp::default();
+            self.fed.to([1.; 2]);
+        }
+        if let Some(unit) = self.pending.take() {
+            let spent = self.enter(unit);
+            debug_assert!(spent.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Air, Clip, Controller, Mixer, Place, Player, Response, Reverb};
+    use agentengine_core::Basis;
+
+    const RATE: u32 = 48000;
+
+    fn response(frame: Frame) -> Place {
+        Place::Response(Response::from_samples(&[frame], RATE).unwrap())
+    }
+
+    fn steady() -> (Controller, Mixer) {
+        let (mut c, m) = Mixer::new(RATE);
+        let clip = Clip::generated(RATE, vec![[0.125; 2]; 64000]).unwrap();
+        let air = Air { rooms: [1., 0.], ..Default::default() };
+        c.play(Player { air, ..Default::default() }, clip).unwrap();
+        (c, m)
+    }
+
+    #[test]
+    fn spatial_sends_keep_both_filters_and_ramps_in_step_when_rooms_fade() {
+        use crate::{Attenuation, Spatial, allocation::no_heap};
+
+        let data = (0..4096).map(|i| [(i % 37) as f32 / 130., (i % 17) as f32 / -80.]).collect::<Vec<_>>();
+        let clip = Clip::generated(RATE, data).unwrap();
+        let render = |spatial: bool, rooms: bool| {
+            let (mut c, mut mixer) = Mixer::new(RATE);
+            // At either extreme of the pan the two gains have exactly the
+            // original magnitude, so a non-spatial play sends the same amount.
+            let spatial =
+                spatial.then_some(Spatial { model: Attenuation::Disabled, panning_strength: 2., ..Spatial::default() });
+            let player = Player { spatial, volume_db: -6., ..Player::default() };
+            let play = c.play(player, clip.clone()).unwrap();
+            let (mut direct, mut sends) = (Vec::new(), Vec::new());
+            let mut out = [[0.; 2]; BLOCK];
+            for (n, wall, part) in [
+                (83, 0.4, 0.),
+                (337, 0.8, 1.),
+                (173, 0., 0.5),
+                (512, 0.2, 0.),
+                (288, 0., 0.),
+                (91, 0.4, 0.),
+                (441, 0.7, 0.75),
+                (288, 0., 0.33),
+            ] {
+                let from = Some(if n % 2 == 0 { Vec3::LEFT } else { Vec3::RIGHT });
+                let rooms = if rooms { [part, part * 0.37] } else { [0.; 2] };
+                play.set_air(Air { from, rooms, ..Air::behind(wall) });
+                no_heap(|| mixer.mix(&mut out[..n]));
+                direct.extend(out[..n].iter().map(|frame| frame.map(f32::to_bits)));
+                for room in mixer.rooms.iter() {
+                    sends.extend(room.input[..n].iter().map(|x| x.to_bits()));
+                }
+            }
+            (direct, sends)
+        };
+        let (direct, sends) = render(true, true);
+        assert!(sends.iter().any(|&bits| f32::from_bits(bits) != 0.));
+        for (i, (actual, expected)) in direct.into_iter().zip(render(true, false).0).enumerate() {
+            assert_eq!(actual, expected, "dry frame {i}");
+        }
+        for (i, (actual, expected)) in sends.into_iter().zip(render(false, true).1).enumerate() {
+            assert_eq!(actual, expected, "room input {i}");
+        }
+    }
+
+    #[test]
+    fn a_room_turns_with_the_listener_without_moving_the_dry_sound() {
+        let (mut c, mut m) = steady();
+        c.room(0, Some(response([1., 1.]))).unwrap();
+        c.turn_room(0, Vec3::RIGHT).unwrap();
+        let mut out = [[0.; 2]; 1500];
+        m.mix(&mut out);
+        let right = out[1499];
+        assert_eq!(right[0], 0.125);
+        assert!((right[1] - 0.1875).abs() < 1e-6);
+
+        c.listener(Listener { basis: Basis::FLIP_X, ..Default::default() }).unwrap();
+        for part in out.chunks_mut(71) {
+            m.mix(part);
+        }
+        assert_eq!(out[0], right);
+        assert!((out[256][0] - out[256][1]).abs() < 1e-6);
+        assert_eq!(out[512][1], 0.125);
+        assert!((out[512][0] - right[1]).abs() < 1e-6);
+        assert!(out.windows(2).all(|pair| (pair[1][0] - pair[0][0]).abs() < 0.00013));
+        assert!(c.turn_room(0, Vec3::RIGHT * 2.).is_err());
+        assert!(c.turn_room(0, Vec3::new(f32::NAN, 0., 1.)).is_err());
+        assert!(c.turn_room(2, Vec3::ZERO).is_err());
+        c.turn_room(0, Vec3::ZERO).unwrap();
+        m.mix(&mut out);
+        assert!((out[512][0] - out[512][1]).abs() < 1e-6);
+        assert!(out[512][1] > 0.16);
+    }
+
+    #[test]
+    fn both_responses_start_with_independent_input_ramps() {
+        for elapsed in [0, 83, 257] {
+            let (mut c, mut m) = steady();
+            c.room(0, Some(response([1., 0.]))).unwrap();
+            m.mix(&mut [[0.; 2]; BLOCK][..elapsed]);
+            c.room(0, Some(response([0., 1.]))).unwrap();
+            let mut out = [[0.; 2]; 2 * BLOCK];
+            for block in out.chunks_mut(73) {
+                m.mix(block);
+            }
+            // One block of latency, then each channel has its own ramp and
+            // its own share of the 150 ms crossfade. Both get the dry send.
+            for i in 2..BLOCK {
+                let part = (i + BLOCK) as f32 / 7200.;
+                let old = (elapsed + i).min(BLOCK) as f32 / BLOCK as f32;
+                let new = i as f32 / BLOCK as f32;
+                let [left, right] = out[BLOCK + i];
+                assert!((left - (0.125 + 0.0625 * old * (1. - part))).abs() < 1e-6);
+                assert!((right - (0.125 + 0.0625 * new * part)).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn both_responses_sound_for_exactly_150_ms_across_callback_splits() {
+        for split in [29, 441, 8192] {
+            let (mut c, mut m) = steady();
+            c.room(0, Some(response([1., 0.]))).unwrap();
+            m.mix(&mut [[0.; 2]; 1600]);
+            c.room(0, Some(response([0., 1.]))).unwrap();
+            let mut out = vec![[0.; 2]; 7201];
+            for part in out.chunks_mut(split) {
+                m.mix(part);
+            }
+            assert!((out[0][0] - 0.1875).abs() < 1e-6);
+            assert!(out[3600].iter().all(|&x| (x - 0.15625).abs() < 1e-6));
+            assert!(out[7199][0] > 0.125 && out[7200][0] == 0.125);
+            assert!((out[7200][1] - 0.1875).abs() < 1e-6);
+            c.collect();
+            assert_eq!(c.responses, 1);
+        }
+    }
+
+    #[test]
+    fn interrupted_fades_keep_only_the_latest_request_and_reclaim_every_unit() {
+        let (mut c, mut m) = steady();
+        c.room(0, Some(response([1., 0.]))).unwrap();
+        m.mix(&mut [[0.; 2]; 2000]);
+        c.room(0, Some(response([0., 1.]))).unwrap();
+        let mut out = vec![[0.; 2]; 18000];
+        m.mix(&mut out[..1800]);
+        // Supersede a waiting removal and a network while both responses sound.
+        c.room(0, None).unwrap();
+        c.room(0, Some(Place::Network(Reverb::CAVE))).unwrap();
+        c.room(0, Some(response([1., 0.]))).unwrap();
+        m.mix(&mut out[1800..7200]);
+        c.collect();
+        assert_eq!(c.responses, 2);
+        assert_eq!(c.outstanding, 3);
+        assert!((out[7199][1] - 0.1875).abs() < 0.00001);
+        m.mix(&mut out[7200..]);
+        assert!(out.windows(2).all(|pair| (0..2).all(|i| (pair[1][i] - pair[0][i]).abs() < 0.0002)));
+        assert!((out[17999][0] - 0.1875).abs() < 1e-6 && out[17999][1] == 0.125);
+        c.room(0, None).unwrap();
+        c.stop(0).unwrap();
+        m.mix(&mut out);
+        c.collect();
+        assert_eq!((c.responses, c.outstanding), (0, 0));
+        assert_eq!(out.last(), Some(&[0.; 2]));
+    }
+
+    #[test]
+    fn rejected_requests_leave_the_key_and_accepted_length_intact() {
+        let (mut c, mut m) = Mixer::new(RATE);
+        assert_eq!(c.response_stats(2), None);
+        for n in 1..=super::super::RESPONSES {
+            let place = Place::Response(Response::from_samples(&vec![[1., 0.]; n], RATE).unwrap());
+            c.room(n % 2, Some(place)).unwrap();
+        }
+        let next = response([0., 1.]);
+        let stats = c.response_stats(0);
+        assert_eq!(stats, Some((8. / RATE as f32, false)));
+        assert!(!c.room(0, Some(next.clone())).unwrap_err().fix.is_empty());
+        assert_eq!(c.response_stats(0), stats);
+        m.mix(&mut [[0.; 2]; 512]);
+        c.room(0, Some(next)).unwrap();
+        assert_eq!(c.response_stats(0), Some((1. / RATE as f32, false)));
+        c.room(0, None).unwrap();
+        c.room(1, None).unwrap();
+        m.mix(&mut vec![[0.; 2]; 20000]);
+        c.collect();
+        assert_eq!((c.responses, c.outstanding), (0, 0));
+        assert_eq!(c.response_stats(0), None);
+    }
+
+    #[test]
+    fn a_full_command_queue_preserves_the_previous_response_until_retry() {
+        let (mut c, mut m) = Mixer::new(RATE);
+        c.room(0, Some(response([1., 0.]))).unwrap();
+        m.mix(&mut [[0.; 2]; 1]);
+        for _ in 0..super::super::COMMANDS {
+            c.listener(Listener::default()).unwrap();
+        }
+        assert!(c.room(0, None).is_err());
+        assert_eq!(c.response_stats(0), Some((1. / RATE as f32, false)));
+        m.mix(&mut [[0.; 2]; 1]);
+        c.room(0, None).unwrap();
+        assert_eq!(c.response_stats(0), None);
+        m.mix(&mut [[0.; 2]; 7200]);
+        c.collect();
+        assert_eq!(c.outstanding, 0);
+    }
+
+    #[test]
+    fn load_at_acceptance_caps_the_response_until_the_place_or_device_changes() {
+        let (mut c, mut m) = Mixer::new(RATE);
+        let long = Place::Response(Response::from_samples(&vec![[0.1; 2]; 144000], RATE).unwrap());
+        assert_eq!(c.load(), 0.);
+        c.monitor.measure(48000, 1.);
+        assert!(c.load() > 0.5);
+        c.room(0, Some(long.clone())).unwrap();
+        assert_eq!(c.response_stats(0), Some((2., true)));
+        c.monitor.measure(48000, 0.);
+        assert!(c.load() < 0.5);
+        c.room(0, Some(long.clone())).unwrap();
+        assert_eq!(c.response_stats(0), Some((2., true)));
+        assert_eq!(c.responses, 1);
+        m.rate = 44100;
+        m.mix(&mut [[0.; 2]; 512]);
+        c.room(0, Some(long)).unwrap();
+        assert_eq!(c.response_stats(0), Some((3., false)));
+        c.room(0, Some(Place::Network(Reverb::HALL))).unwrap();
+        assert_eq!(c.response_stats(0), None);
+    }
+}

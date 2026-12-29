@@ -301,6 +301,7 @@ impl Recipe {
             (holds_light(format), "SCENE_LIGHT", 1.),
             (extra.sides, "SKY_SIDES", 1.),
             (extra.smoke, "SMOKE", 1.),
+            (extra.air && look == Look::Surface, "AIR", 1.),
             (extra.rooms, "ROOMS", 1.),
             (extra.cover, "COVER", 1.),
             (extra.probes > 0, "PROBES", f64::from(extra.probes)),

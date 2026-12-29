@@ -4,18 +4,26 @@ use crate::{
     db_to_linear,
     dsp::{Coeff, Filter},
     respond::Unit,
-    source::Cursor,
+    source::{Cursor, OFFLINE_BLOCK},
+    tap::Monitor,
 };
 use agentengine_core::{Fault, Result, Vec3};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
+
+mod room;
+mod transport;
+use room::Slot;
+use transport::{Delay, Pitch, When};
 
 const VOICES: usize = 256;
 const COMMANDS: usize = 1024;
 const BLOCK: usize = 512;
+/// Include both sides of each fade, their successors and units awaiting collection.
+const RESPONSES: usize = 8;
 pub const BUSES: usize = 16;
 /// How many places can answer at once.
 pub const ROOMS: usize = 2;
@@ -38,7 +46,8 @@ pub struct Player {
     pub polyphony: usize,
     /// Per-play offset in seconds. Updates leave running voices in place.
     pub start_seconds: Option<f64>,
-    /// Delay before the first sample, in seconds from 0 to 10.
+    /// Delay before the first sample, in seconds from 0 to 10. Counts down
+    /// after [`Self::at`] is reached. Updates leave a running delay alone.
     pub after: f32,
     pub volume_db: f32,
     pub pitch: f32,
@@ -115,7 +124,7 @@ pub struct Playback {
     duration: f64,
 }
 impl Playback {
-    /// Source length in seconds at the original pitch, before any looping.
+    /// Source length at the original pitch in seconds, or infinity for live input.
     pub fn duration(&self) -> f64 {
         self.duration
     }
@@ -127,7 +136,8 @@ impl Playback {
         (bits != u64::MAX).then(|| f64::from_bits(bits))
     }
     /// What lies between this play and the ear from now on. It takes no command, so it can change
-    /// for each sound in each picture. The change is smooth over 512 frames.
+    /// for each sound in each picture. Pitch glides over 1024 frames.
+    /// Gains and filters glide over 512 frames unless the player requests a longer volume glide.
     /// Out-of-range values leave the previous settings in place.
     pub fn set_air(&self, air: Air) {
         if air.good() {
@@ -139,7 +149,8 @@ impl Playback {
 enum Command {
     Play(Box<Voice>),
     Update(Player),
-    Stop(u32, Option<Moment>, f32),
+    Stop(u32, Option<When>, f32),
+    Turn(usize, Vec3),
     Room(usize, Option<Box<Unit>>),
     Pause(u32, bool),
     Seek(u32, f64),
@@ -149,21 +160,26 @@ enum Command {
 
 /// What the callback is done with. It is destroyed on the other side.
 enum Spent {
-    Voice(#[expect(dead_code)] Box<Voice>),
-    Room(#[expect(dead_code)] Box<Unit>),
+    Voice(Box<Voice>),
+    Room(Box<Unit>),
 }
 
 /// Single producer. Resources returned by the callback are destroyed here.
 pub struct Controller {
-    queue: Producer<Command>,
+    queue: Option<Producer<Command>>,
     returned: Consumer<Spent>,
     outstanding: usize,
-    rate: Arc<AtomicU32>,
+    responses: usize,
+    monitor: Arc<Monitor>,
+    stats: [Option<(f32, bool)>; ROOMS],
     rooms: [Option<(Place, u32)>; ROOMS],
 }
 
 fn full() -> Fault {
     Fault::new("Audio command queue full").fix("Retry next frame")
+}
+fn closed() -> Fault {
+    Fault::new("the audio mixer has closed").fix("create a new mixer and use its controller")
 }
 fn validate(p: Player) -> Result<()> {
     if p.bus >= BUSES
@@ -203,14 +219,31 @@ fn valid_volume(v: f32) -> bool {
 }
 
 impl Controller {
+    /// Reclaim voices and room effects returned by the mixer.
     pub fn collect(&mut self) {
-        while self.returned.pop().is_ok() {
+        while let Ok(spent) = self.returned.pop() {
+            match spent {
+                Spent::Voice(voice) => drop(voice),
+                Spent::Room(unit) => self.responses -= usize::from(matches!(*unit, Unit::Response(_))),
+            }
             self.outstanding -= 1;
         }
     }
+    fn queue(&mut self) -> Result<&mut Producer<Command>> {
+        self.queue.as_mut().filter(|q| !q.is_abandoned()).ok_or_else(closed)
+    }
+    /// A play or room that lost a race with the final drain must not keep
+    /// its source or effect alive in an abandoned ring.
+    fn published(&mut self) -> Result<()> {
+        if !self.monitor.published() {
+            self.queue = None;
+            return Err(closed());
+        }
+        Ok(())
+    }
     fn send(&mut self, cmd: Command) -> Result<()> {
         self.collect();
-        self.queue.push(cmd).map_err(|_| full())
+        self.queue()?.push(cmd).map_err(|_| full())
     }
     pub fn play(&mut self, player: Player, source: impl Into<Source>) -> Result<Playback> {
         let mut handles = self.play_together([(player, source.into())])?;
@@ -220,11 +253,13 @@ impl Controller {
     /// Publish all voices in one SPSC commit. Use for the four score stems.
     pub fn play_together(&mut self, group: impl IntoIterator<Item = (Player, Source)>) -> Result<Vec<Playback>> {
         self.collect();
+        let available = COMMANDS - self.outstanding;
+        let queue = self.queue()?;
         let mut handles = Vec::new();
         let mut commands = Vec::new();
         for (player, mut source) in group {
             validate(player)?;
-            if self.outstanding + commands.len() >= COMMANDS {
+            if commands.len() >= available {
                 return Err(full());
             }
             let cursor = source.start(player.start_seconds);
@@ -246,17 +281,23 @@ impl Controller {
                 version: 0,
                 filtered: false,
                 sent: Ramp::default(),
+                pitch: Pitch::new(air.pitch),
+                delay: Delay(f64::from(player.after)),
                 begin: 0,
                 end: None,
                 stopping: false,
+                arrival_fade: false,
                 paused: false,
                 first: true,
             })));
             handles.push(handle);
         }
         if !commands.is_empty() {
-            let chunk = self.queue.write_chunk_uninit(commands.len()).map_err(|_| full())?;
+            let chunk = queue.write_chunk_uninit(commands.len()).map_err(|_| full())?;
+            // A final callback can consume and return the play even if
+            // shutdown wins the publication check.
             self.outstanding += chunk.fill_from_iter(commands);
+            self.published()?;
         }
         Ok(handles)
     }
@@ -270,43 +311,77 @@ impl Controller {
     pub fn stop(&mut self, id: u32) -> Result<()> {
         self.send(Command::Stop(id, None, 0.))
     }
+    /// Begin fading this player's current voices `after` seconds from now.
+    /// The countdown continues during pause, even for a sound yet to arrive.
+    /// A later [`Self::stop`] overrides the delay. Both times are in seconds.
+    pub fn stop_after(&mut self, id: u32, after: f32, fade: f32) -> Result<()> {
+        if !(0. ..=10.).contains(&after) || !(0. ..=600.).contains(&fade) {
+            return Err(Fault::new(format!("invalid stop time for player {id}"))
+                .fix("use a delay from 0 to 10 seconds and a fade from 0 to 600 seconds"));
+        }
+        self.send(Command::Stop(id, Some(When::After(Delay(f64::from(after)))), fade))
+    }
+
     /// Lets players fall silent within `fade` seconds, from a moment on. All of them at the same sample.
     pub fn stop_at(&mut self, ids: &[u32], at: Option<Moment>, fade: f32) -> Result<()> {
         if !(0. ..=600.).contains(&fade) || at.is_some_and(|at| !valid_moment(at)) {
             return Err(Fault::new("Invalid time to stop"));
         }
         self.collect();
+        let queue = self.queue()?;
         if !ids.is_empty() {
-            let chunk = self.queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
-            chunk.fill_from_iter(ids.iter().map(|&id| Command::Stop(id, at, fade)));
+            let chunk = queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
+            chunk.fill_from_iter(ids.iter().map(|&id| Command::Stop(id, at.map(When::At), fade)));
         }
         Ok(())
     }
     /// What answers in one of the [`ROOMS`] slots: each play says with [`Air::rooms`] how much it sends
-    /// there. A slot that sounds falls silent before it becomes another place, so use the two in turns to
-    /// go from one place to the next. Call it as often as you like: the same place again costs nothing.
+    /// there. Responses crossfade over 150 ms. Changes between networks fade
+    /// out first. Repeating an accepted request leaves the current echo alone.
     pub fn room(&mut self, slot: usize, room: Option<Place>) -> Result<()> {
         if slot >= ROOMS {
             return Err(Fault::new(format!("there is no room {slot}")).fix(format!("use a slot below {ROOMS}")));
         }
         room.iter().try_for_each(Place::check)?;
+        self.collect();
+        let queue_full = self.queue()?.is_full();
         // The device can have changed. Then the delays have to be made for its rate.
-        let rate = self.rate.load(Ordering::Relaxed);
+        let rate = self.monitor.rate();
         let wanted = room.map(|room| (room, rate));
         if self.rooms[slot] == wanted {
             return Ok(());
         }
-        self.collect();
-        if self.outstanding >= COMMANDS || self.queue.is_full() {
+        if queue_full || wanted.is_some() && self.outstanding >= COMMANDS {
             return Err(full());
         }
-        let unit = wanted.as_ref().map(|(room, rate)| Box::new(Unit::new(room, *rate)));
-        let more = usize::from(unit.is_some());
-        self.queue.push(Command::Room(slot, unit)).map_err(|_| full())?;
-        self.outstanding += more;
+        if matches!(wanted, Some((Place::Response(_), _))) && self.responses >= RESPONSES {
+            return Err(Fault::new(format!("all {RESPONSES} room responses are in use"))
+                .fix("keep the current room and retry next frame after mixing"));
+        }
+        // Keep the original request as the key. A fluctuation in load alone
+        // must never start a second fade or change the reported length.
+        let mut stats = None;
+        let unit = wanted.as_ref().map(|(room, rate)| {
+            let room = room.limited(self.load());
+            if let Place::Response(response) = &room {
+                stats = Some((response.seconds(), response.limited()));
+            }
+            Box::new(Unit::new(&room, *rate))
+        });
+        self.queue()?.push(Command::Room(slot, unit)).map_err(|_| full())?;
+        self.outstanding += usize::from(wanted.is_some());
+        self.responses += usize::from(stats.is_some());
+        self.published()?;
+        self.stats[slot] = stats;
         self.rooms[slot] = wanted;
         Ok(())
     }
+    /// Seconds and load limit flag of the last accepted response in this
+    /// slot. Empty slots, networks and unknown slots return `None`.
+    pub fn response_stats(&self, slot: usize) -> Option<(f32, bool)> {
+        self.stats.get(slot).copied().flatten()
+    }
+
     /// Direction of a room's answer. Zero is all around, unit length is entirely from that direction.
     pub fn turn_room(&mut self, slot: usize, from: Vec3) -> Result<()> {
         if slot >= ROOMS {
@@ -315,15 +390,16 @@ impl Controller {
         if !from.is_finite() || from.length() > 1.000001 {
             return Err(Fault::new("invalid direction of the room").fix("use a finite vector of length at most 1"));
         }
-        Err(Fault::new("turning a room is not built yet").fix("leave the echo all around"))
+        self.send(Command::Turn(slot, from))
     }
-    /// A mono copy of the output. Reads are empty in this build.
+    /// Begin a new, independent mono copy of the final output.
     pub fn tap(&mut self) -> Tap {
-        Tap { rate: self.rate.load(Ordering::Relaxed) }
+        self.monitor.tap()
     }
-    /// Share of a block's time used for mixing. Zero until measured.
+    /// Smoothed share of a device block spent mixing. Zero until a device
+    /// callback runs. Silent and offline rendering never sample a clock.
     pub fn load(&self) -> f32 {
-        0.
+        self.monitor.load()
     }
     pub fn seek(&mut self, id: u32, seconds: f64) -> Result<()> {
         self.seek_together(&[id], seconds)
@@ -334,8 +410,9 @@ impl Controller {
             return Err(Fault::new("Invalid playback time"));
         }
         self.collect();
+        let queue = self.queue()?;
         if !ids.is_empty() {
-            let chunk = self.queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
+            let chunk = queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
             chunk.fill_from_iter(ids.iter().map(|&id| Command::Seek(id, seconds.max(0.))));
         }
         Ok(())
@@ -361,7 +438,7 @@ impl Controller {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Ramp {
     value: Frame,
     target: Frame,
@@ -377,8 +454,12 @@ impl Ramp {
             return;
         }
         self.target = target;
-        self.left = frames.max(BLOCK);
-        self.step = std::array::from_fn(|i| (target[i] - self.value[i]) / self.left as f32);
+        self.retime(frames.max(BLOCK));
+    }
+    /// Continue from the audible value without restarting the minimum ramp.
+    fn retime(&mut self, frames: usize) {
+        self.left = frames.max(1);
+        self.step = std::array::from_fn(|i| (self.target[i] - self.value[i]) / self.left as f32);
     }
     /// At its end at once.
     fn jump(&mut self) {
@@ -387,6 +468,19 @@ impl Ramp {
     }
     fn silent(&self) -> bool {
         self.left == 0 && self.value == [0.; 2]
+    }
+    #[inline]
+    fn scale(&mut self, frame: &mut Frame) {
+        let gain = self.next();
+        frame[0] *= gain[0];
+        frame[1] *= gain[1];
+    }
+    #[inline]
+    fn send(&mut self, frame: Frame, one: &mut f32, other: &mut f32) {
+        let middle = 0.5 * (frame[0] + frame[1]);
+        let sent = self.next();
+        *one += middle * sent[0];
+        *other += middle * sent[1];
     }
     #[inline]
     fn next(&mut self) -> Frame {
@@ -425,65 +519,97 @@ struct Voice {
     version: u64,
     filtered: bool,
     sent: Ramp,
+    pitch: Pitch,
+    delay: Delay,
     /// Where in the block it begins, while it waits for its moment.
     begin: usize,
     /// When it stops, how fast, and where in the block that is.
-    end: Option<(Moment, f32, usize)>,
+    end: Option<(When, f32, usize)>,
     stopping: bool,
+    /// Only a fade begun by stop_after can be cut short by a forced stop.
+    arrival_fade: bool,
     paused: bool,
     first: bool,
 }
 impl Voice {
-    fn stop(&mut self, frames: usize) {
+    fn stop(&mut self, when: Option<When>, frames: usize) {
+        // A volume glide or an earlier stop may already be heading to zero.
+        // In that case the new command did not start the fade.
+        let arrival_fade = matches!(when, Some(When::After(_))) && self.gain.target != [0.; 2];
         self.stopping = true;
-        self.gain.within([0.; 2], frames);
-        self.sent.within([0.; 2], frames);
+        self.end = None;
+        for ramp in [&mut self.gain, &mut self.sent] {
+            if self.arrival_fade && ramp.left > frames.max(BLOCK) {
+                ramp.retime(frames.max(BLOCK));
+            } else {
+                ramp.within([0.; 2], frames);
+            }
+        }
+        self.arrival_fade |= arrival_fade;
+    }
+    fn finish(&self) {
+        self.source.stop();
+        self.handle.position.store(u64::MAX, Ordering::Relaxed);
     }
     /// The whole block, with a beginning or an end somewhere in it.
-    fn run(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around) -> bool {
+    fn run(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around, scratch: &mut [Frame]) -> bool {
         let n = output.len();
-        if self.player.at.is_some() {
-            if self.begin >= n {
-                return !self.stopping;
-            }
-            self.player.at = None;
-        } else {
-            self.begin = 0;
+        let end = self.end.map_or(n, |(.., end)| end.min(n));
+        if self.stopping && self.gain.left == 0 {
+            return false;
         }
-        let from = self.begin;
+        // A gated or paused voice cannot discover EOF by reading samples.
+        // A started voice still needs to play its gap fade and cubic tail.
+        let waiting = self.first || self.player.at.is_some() || self.paused && self.gain.left == 0;
+        if waiting && self.source.live_drained() {
+            return false;
+        }
+        let mut from = self.begin;
+        if from < n {
+            self.player.at = None;
+            self.begin = 0;
+            if self.paused && self.first {
+                return end == n;
+            }
+            from += self.delay.take(n - from, around.rate);
+        }
+        // A stop may arrive before the start gate opens, or during the
+        // propagation delay. It must not be lost on the next scheduling pass.
+        if self.first && from >= end {
+            return end == n;
+        }
         let [one, other] = sent;
-        let end = self.end.map_or(n, |(.., end)| end.clamp(from, n));
         if end > from {
             let rooms = [&mut one[from..end], &mut other[from..end]];
-            if !self.mix(&mut output[from..end], rooms, around) {
+            if !self.mix(&mut output[from..end], rooms, around, scratch) {
                 return false;
             }
         }
         if end < n
-            && let Some((_, fade, _)) = self.end.take()
+            && let Some((when, fade, _)) = self.end.take()
         {
             if self.first {
                 return false;
             }
-            self.stop((fade * around.rate as f32) as usize);
-            return self.mix(&mut output[end..], [&mut one[end..], &mut other[end..]], around);
+            self.stop(Some(when), (fade * around.rate as f32) as usize);
+            return self.mix(&mut output[end..], [&mut one[end..], &mut other[end..]], around, scratch);
         }
         true
     }
-    fn mix(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around) -> bool {
+    fn mix(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around, scratch: &mut [Frame]) -> bool {
         let Around { rate, listener, bus } = around;
         if self.paused && self.gain.left == 0 {
             return !self.stopping;
         }
         let p = self.player;
-        if let Some(air) = self.handle.air.changed(&mut self.version) {
-            self.air = air;
-        }
         let air = self.air;
         if !self.stopping && !self.paused {
             let frames = (p.glide * rate as f32) as usize;
             let volume = db_to_linear(p.volume_db);
-            let (mut gain, near) = if let Some(spatial) = p.spatial {
+            let (mut gain, near) = if let Some(mut spatial) = p.spatial {
+                if let Some(from) = air.from {
+                    spatial.position = from;
+                }
                 let (gain, shelf) = spatial.gains(listener, p.volume_db);
                 self.shelf.configure(Coeff::shelf(rate, spatial.cutoff_hz, shelf), BLOCK as u32);
                 // An echo comes from everywhere, so it falls more slowly with the distance.
@@ -518,90 +644,92 @@ impl Voice {
         if self.filtered {
             self.muffle.configure(air.filter(rate), BLOCK as u32);
         }
-        let heard = !self.sent.silent() || self.sent.target != [0.; 2];
-        let step = Cursor::step(self.source.rate, p.pitch, rate);
-        let [one, other] = sent;
-        for (index, out) in output.iter_mut().enumerate() {
-            if (self.stopping || self.paused) && self.gain.left == 0 {
-                break;
-            }
-            let Some(mut frame) = self.cursor.sample(&mut self.source, step) else {
-                return false;
-            };
+        // A pause or stop can shorten a block. Advance the source only
+        // as far as the gain will run, including the last frame of a fade.
+        let n = if self.stopping || self.paused { self.gain.left.min(output.len()) } else { output.len() };
+        let frames = self.read(&mut scratch[..n], rate);
+        let samples = &mut scratch[..frames];
+        let sending = !self.sent.silent() || self.sent.target != [0.; 2];
+        if self.filtered && p.spatial.is_some() && sending {
+            self.mix_spatial_sends(samples, sent);
+        } else {
             if self.filtered {
-                frame = self.muffle.process(frame);
+                self.muffle.apply(samples);
             }
-            if heard {
-                let middle = 0.5 * (frame[0] + frame[1]);
-                let sent = self.sent.next();
-                one[index] += middle * sent[0];
-                other[index] += middle * sent[1];
+            if sending {
+                let [one, other] = sent;
+                for ((&frame, one), other) in samples.iter().zip(one).zip(other) {
+                    self.sent.send(frame, one, other);
+                }
             }
-            let gain = self.gain.next();
-            let mut value = [frame[0] * gain[0], frame[1] * gain[1]];
+            for frame in samples.iter_mut() {
+                self.gain.scale(frame);
+            }
             if p.spatial.is_some() {
-                value = self.shelf.process(value);
+                self.shelf.apply(samples);
             }
-            out[0] += value[0];
-            out[1] += value[1];
+        }
+        for (out, frame) in output.iter_mut().zip(samples) {
+            out[0] += frame[0];
+            out[1] += frame[1];
+        }
+        if frames < n {
+            return false;
+        }
+        if self.paused && self.gain.left == 0 {
+            self.begin_live(true);
+            if self.source.live_drained() {
+                return false;
+            }
         }
         self.handle.position.store(self.cursor.position(self.source.rate).to_bits(), Ordering::Relaxed);
         !(self.stopping && self.gain.left == 0)
     }
-}
 
-/// A slot for a place that answers.
-struct Slot {
-    unit: Option<Box<Unit>>,
-    /// Who takes over once the present one is silent, which can be nobody.
-    next: Option<Box<Unit>>,
-    leaving: bool,
-    gain: Ramp,
-    fed: Ramp,
-    input: [f32; BLOCK],
-}
-impl Default for Slot {
-    fn default() -> Self {
-        Self { unit: None, next: None, leaving: false, gain: Ramp::default(), fed: Ramp::default(), input: [0.; BLOCK] }
+    /// The rooms hear the sound after the wall and before panning. In one
+    /// loop the two filters can work on successive frames at the same time.
+    /// Keeping the loop separate lets the compiler hold the previous outputs
+    /// and both gain ramps in registers.
+    #[inline(never)]
+    fn mix_spatial_sends(&mut self, samples: &mut [Frame], sent: [&mut [f32]; ROOMS]) {
+        let [one, other] = sent;
+        let (mut sends, mut gain) = (self.sent, self.gain);
+        for ((frame, one), other) in samples.iter_mut().zip(one).zip(other) {
+            let mut value = self.muffle.process(*frame);
+            sends.send(value, one, other);
+            gain.scale(&mut value);
+            let [left, right] = self.shelf.process(value);
+            frame[0] = left;
+            frame[1] = right;
+        }
+        (self.sent, self.gain) = (sends, gain);
     }
-}
-impl Slot {
-    /// Lets another one in, and returns the one that is out of use.
-    fn enter(&mut self, unit: Option<Box<Unit>>) -> Option<Box<Unit>> {
-        if self.unit.is_some() {
-            self.leaving = true;
-            self.gain.within([0.; 2], LEAVE * BLOCK);
-            return std::mem::replace(&mut self.next, unit);
+
+    fn read(&mut self, output: &mut [Frame], rate: u32) -> usize {
+        let source = self.source.rate;
+        let pitch = self.player.pitch;
+        let live = self.source.is_live();
+        if !live && self.pitch.left == 0 {
+            let step = Cursor::step(source, pitch * self.pitch.current(), rate);
+            if self.cursor.clip_block(&self.source, output, step) {
+                return output.len();
+            }
+            return Self::fill(output, || self.cursor.sample(&mut self.source, step));
         }
-        self.install(unit)
+        Self::fill(output, || {
+            let ratio = pitch * self.pitch.next();
+            let step =
+                if live { self.cursor.live_step(source, ratio, rate) } else { Cursor::step(source, ratio, rate) };
+            self.cursor.sample(&mut self.source, step)
+        })
     }
-    fn install(&mut self, unit: Option<Box<Unit>>) -> Option<Box<Unit>> {
-        self.leaving = false;
-        self.gain = Ramp { value: [1.; 2], target: [1.; 2], ..Ramp::default() };
-        // The sounds are in the middle of something. To begin with them at once would click.
-        self.fed = Ramp::default();
-        self.fed.to([1.; 2]);
-        std::mem::replace(&mut self.unit, unit)
-    }
-    /// Adds the echo, and returns a place that has fallen silent.
-    fn answer(&mut self, output: &mut [Frame]) -> Option<Box<Unit>> {
-        let unit = self.unit.as_mut()?;
-        let input = &mut self.input[..output.len()];
-        if self.fed.left != 0 {
-            input.iter_mut().for_each(|x| *x *= self.fed.next()[0]);
+
+    fn fill(output: &mut [Frame], mut sample: impl FnMut() -> Option<Frame>) -> usize {
+        for (i, frame) in output.iter_mut().enumerate() {
+            let Some(value) = sample() else { return i };
+            *frame = value;
         }
-        let mut wet = [[0.; 2]; BLOCK];
-        unit.process(input, &mut wet[..output.len()]);
-        for (out, wet) in output.iter_mut().zip(&wet) {
-            let gain = self.gain.next()[0];
-            out[0] += wet[0] * gain;
-            out[1] += wet[1] * gain;
-        }
-        if self.leaving && self.gain.left == 0 {
-            let next = self.next.take();
-            return self.install(next);
-        }
-        None
+        output.len()
     }
 }
 
@@ -668,7 +796,7 @@ pub struct Mixer {
     listener: Listener,
     queue: Consumer<Command>,
     returned: Producer<Spent>,
-    told: Arc<AtomicU32>,
+    monitor: Arc<Monitor>,
     // Moving ownership through the queues must never move or free sample buffers.
     #[allow(clippy::vec_box)]
     voices: Vec<Box<Voice>>,
@@ -685,12 +813,20 @@ impl Mixer {
         let (tx, queue) = RingBuffer::new(COMMANDS);
         let (returned, rx) = RingBuffer::new(COMMANDS);
         let rate = rate.max(1);
-        let told = Arc::new(AtomicU32::new(rate));
+        let monitor = Arc::new(Monitor::new(rate));
         (
-            Controller { queue: tx, returned: rx, outstanding: 0, rate: told.clone(), rooms: Default::default() },
+            Controller {
+                queue: Some(tx),
+                returned: rx,
+                outstanding: 0,
+                responses: 0,
+                monitor: monitor.clone(),
+                rooms: Default::default(),
+                stats: [None; ROOMS],
+            },
             Self {
                 rate,
-                told,
+                monitor,
                 listener: Listener::default(),
                 queue,
                 returned,
@@ -706,7 +842,7 @@ impl Mixer {
     }
     fn retire(&mut self, index: usize) {
         let voice = self.voices.remove(index);
-        voice.handle.position.store(u64::MAX, Ordering::Relaxed);
+        voice.finish();
         // Every play reserves one return slot until the controller reclaims it.
         assert!(self.returned.push(Spent::Voice(voice)).is_ok());
     }
@@ -723,7 +859,7 @@ impl Mixer {
                 for v in self.voices.iter_mut().rev().filter(|v| v.player.id == p.id && !v.stopping) {
                     count += 1;
                     if count > p.polyphony {
-                        v.stop(BLOCK);
+                        v.stop(None, BLOCK);
                     }
                 }
                 if self.voices.len() == VOICES {
@@ -741,33 +877,42 @@ impl Mixer {
             Command::Update(p) => {
                 for v in &mut self.voices {
                     if v.player.id == p.id && !v.stopping {
-                        v.player = Player { at: v.player.at, ..p };
+                        v.player = Player { at: v.player.at, after: v.player.after, ..p };
                     }
                 }
             }
             Command::Pause(id, paused) => {
                 for v in &mut self.voices {
                     if v.player.id == id && !v.stopping {
+                        if v.paused && !paused {
+                            // Include input queued after the last paused block.
+                            v.begin_live(true);
+                        }
                         v.paused = paused;
                         if paused {
                             // Consume one fade block before freezing the transport.
                             v.gain.to([0.; 2]);
                             v.sent.to([0.; 2]);
-                            v.first = false;
+                            // A play resumes from zero even when paused before
+                            // its first block. Only a travel delay keeps the attack.
+                            if v.player.after == 0. {
+                                v.first = false;
+                            }
                         }
                     }
                 }
             }
             Command::Stop(id, at, fade) => {
+                let immediate = at.is_none() || matches!(at, Some(When::After(delay)) if delay.0 == 0.);
                 for v in self.voices.iter_mut().filter(|v| v.player.id == id) {
-                    match at {
-                        // One that already fades goes on with it.
-                        Some(at) if !v.stopping => v.end = Some((at, fade, 0)),
-                        Some(_) => {}
-                        None => v.stop((fade * self.rate as f32) as usize),
+                    if immediate {
+                        v.stop(at, (fade * self.rate as f32) as usize);
+                    } else if !v.stopping {
+                        v.end = at.map(|when| (when, fade, 0));
                     }
                 }
             }
+            Command::Turn(slot, from) => self.rooms[slot].from = from,
             Command::Room(slot, unit) => {
                 let spent = self.rooms[slot].enter(unit);
                 self.give_back(spent);
@@ -788,18 +933,30 @@ impl Mixer {
             }
         }
     }
-    pub(crate) fn offline(&mut self, output: &mut [Frame]) {
-        self.told.store(self.rate, Ordering::Relaxed);
-        // 128 frames at the highest supported ratio fit the decode ring.
-        for block in output.chunks_mut(128) {
-            self.commands();
-            for voice in &mut self.voices {
-                if voice.paused && voice.gain.left == 0 {
-                    continue;
+    /// Only stop_after fades follow the device clock. Convert the remaining
+    /// time before applying commands already expressed at the new rate.
+    fn sync_rate(&mut self) {
+        let old = self.monitor.rate();
+        if old == self.rate {
+            return;
+        }
+        self.monitor.set_rate(self.rate);
+        for voice in self.voices.iter_mut().filter(|v| v.arrival_fade) {
+            for ramp in [&mut voice.gain, &mut voice.sent] {
+                if ramp.left != 0 {
+                    let remaining = ramp.left as f64 * f64::from(self.rate) / f64::from(old);
+                    ramp.retime(remaining.round() as usize);
                 }
-                let step = Cursor::step(voice.source.rate, voice.player.pitch, self.rate);
-                let needed = (step * block.len() as u64).div_ceil(65536) as usize;
-                voice.source.prefetch(needed.max(1));
+            }
+        }
+    }
+    pub(crate) fn offline(&mut self, output: &mut [Frame]) {
+        self.sync_rate();
+        // 128 frames at the highest supported ratio fit the decode ring.
+        for block in output.chunks_mut(OFFLINE_BLOCK) {
+            self.schedule(block.len());
+            for voice in &mut self.voices {
+                voice.prefetch(block.len(), self.rate);
             }
             self.render(block);
         }
@@ -807,35 +964,47 @@ impl Mixer {
     /// Bounded callback work. All queues, voices, filters and bus storage
     /// are provisioned off this thread, including places to return dead voices.
     pub fn mix(&mut self, output: &mut [Frame]) {
-        self.told.store(self.rate, Ordering::Relaxed);
+        self.sync_rate();
         for block in output.chunks_mut(BLOCK) {
-            self.commands();
+            self.schedule(block.len());
             self.render(block);
         }
     }
-    /// Finds where in the next block the moments are for which voices wait.
-    fn moments(&mut self) {
+
+    pub(crate) fn measured(&self, frames: usize, seconds: f32) {
+        self.monitor.measure(frames, seconds);
+    }
+
+    /// Capture one pitch per voice before either prefetch or moment prediction.
+    fn schedule(&mut self, n: usize) {
+        self.commands();
+        for voice in &mut self.voices {
+            voice.listen();
+        }
         for index in 0..self.voices.len() {
             let voice = &self.voices[index];
             if voice.player.at.is_none() && voice.end.is_none() {
                 continue;
             }
             let until = |at: Moment| {
-                let other = self.voices.iter().rev().find(|v| v.player.id == at.id && v.player.at.is_none())?;
-                let step = Cursor::step(other.source.rate, other.player.pitch, self.rate);
-                // One that stands still does not get there.
-                let still = other.paused && !other.stopping;
-                Some(if still { usize::MAX } else { other.cursor.until(&other.source, at.seconds, step) })
+                let other = self.voices.iter().rev().find(|v| v.player.id == at.id && v.player.at.is_none());
+                other.map_or(0, |other| other.until(at, n, self.rate))
             };
-            let begin = voice.player.at.and_then(until).unwrap_or(0);
-            let end = voice.end.map(|(at, fade, _)| (at, fade, until(at).unwrap_or(0)));
+            let begin = voice.player.at.map_or(0, until);
+            let end = voice.end.map(|(mut when, fade, _)| {
+                let end = match &mut when {
+                    When::At(at) => until(*at),
+                    When::After(delay) => delay.take(n, self.rate),
+                };
+                (when, fade, end)
+            });
             let voice = &mut self.voices[index];
             (voice.begin, voice.end) = (begin, end);
         }
     }
+
     fn render(&mut self, block: &mut [Frame]) {
         let n = block.len();
-        self.moments();
         for place in self.rooms.iter_mut() {
             place.input[..n].fill(0.);
         }
@@ -852,7 +1021,9 @@ impl Mixer {
             let dest = &mut self.buses[voice.player.bus].frames[..n];
             let [one, other] = &mut *self.rooms;
             let around = Around { rate: self.rate, listener: self.listener, bus: through[voice.player.bus] };
-            if voice.run(dest, [&mut one.input[..n], &mut other.input[..n]], around) {
+            // The master replaces the whole output below. Until then each
+            // voice can use it for the samples it feeds to the buses and rooms.
+            if voice.run(dest, [&mut one.input[..n], &mut other.input[..n]], around, block) {
                 index += 1;
             } else {
                 self.retire(index);
@@ -874,12 +1045,12 @@ impl Mixer {
             }
         }
         for slot in 0..ROOMS {
-            let spent = self.rooms[slot].answer(&mut self.buses[0].frames[..n]);
-            self.give_back(spent);
+            self.rooms[slot].answer(&mut self.buses[0].frames[..n], self.listener, self.rate, &mut self.returned);
         }
         self.buses[0].process(n, self.rate);
         block.copy_from_slice(&self.buses[0].frames[..n]);
         self.hold(block);
+        self.monitor.write(block);
     }
     /// Many loud sounds at once go over 1, where a device cuts them off with a crackle. Then everything together is turned
     /// down for a moment, before the first sample that would be too loud. What stays below 1 is not touched.
@@ -900,5 +1071,20 @@ impl Mixer {
             *frame = frame.map(|value| (value * gain).clamp(-1., 1.));
         }
         self.held = new;
+    }
+}
+
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        self.monitor.disconnect();
+        for voice in &self.voices {
+            voice.finish();
+        }
+        // The controller can outlive its mixer, even with pending plays.
+        for _ in 0..self.queue.slots() {
+            if let Ok(Command::Play(voice)) = self.queue.pop() {
+                voice.finish();
+            }
+        }
     }
 }

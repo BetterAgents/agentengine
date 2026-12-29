@@ -1593,6 +1593,12 @@ impl Painter {
                 if let Some(report) = renderer.streamed() {
                     value["stream"] = streamed(report);
                 }
+                if let Some(report) = renderer.cloud_shadows() {
+                    value["cloud_shadows"] = json!({
+                        "clouds": report.clouds, "sun": report.sun, "lamps": report.lamps, "draws": report.draws,
+                        "upload_bytes": report.uploaded, "shared_map_bytes": report.maps, "mist_sun": report.mist,
+                    });
+                }
                 if let Some(report) = renderer.motion_report() {
                     value["motion"] = crate::overlays::motion::report(report, self.latest());
                 }

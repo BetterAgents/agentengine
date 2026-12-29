@@ -212,7 +212,10 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
     // unless the sky keeps the original four-lane mean.
     let receiver = dot(front, frame.fill) > 0.0 || -VERTEX.z >= frame.shadow_split.y;
     let facing = select(0.0, 1.0, frame.shadow_tests == 0u || receiver);
-    let shadow = quad_mean(soft_shadow(front) * facing) / max(0.25, quad_mean(facing));
+    var shadow = quad_mean(soft_shadow(front) * facing) / max(0.25, quad_mean(facing));
+    if AIR != 0u {
+        shadow *= mist_through(VERTEX);
+    }
     if dot(front, frame.fill) > -0.05 {
         add_light(&sun, s, frame.fill, frame.fill_color * saturate(shadow), frame.fill_specular);
     }
