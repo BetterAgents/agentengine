@@ -19,6 +19,14 @@ fn spring(t: f64) -> (f64, f64) {
 }
 
 impl Wish {
+    pub(super) fn stops(&self) -> bool {
+        let still = |(v, turn): (Vec3, f64)| v.x == 0. && v.z == 0. && turn == 0.;
+        match self.path {
+            Some(path) => path.into_iter().all(still),
+            None => still((self.speed, self.heading)),
+        }
+    }
+
     /// Offsets and headings at 1/3, 2/3 and 1 second, starting now, without the search lead.
     pub fn trajectory(&self, velocity: Vec3) -> [(Vec3, f64); 3] {
         self.ahead(velocity, 0.)
@@ -86,13 +94,13 @@ impl Motions {
     /// At a forced exit the last eligible row can otherwise win over and over, playing
     /// just one recorded interval. Prefer enough room to reach the next regular search,
     /// also when the closest two ends belong to different clips. Short sets still play.
-    pub(super) fn choose(&self, query: &[i16; 32], current: Option<u32>) -> Option<u32> {
+    pub(super) fn choose(&self, query: &[i16; 32], current: Option<u32>, stop: bool) -> Option<u32> {
         let best = self.search(query, current)?;
-        if current.and_then(|i| self.frames.get(i as usize)).is_some_and(|f| f.last)
-            && !self.room(best as usize)
-            && !self.still(best as usize)
-        {
-            return self.nearest(query, None, |i| self.room(i)).or(Some(best));
+        let end = current.and_then(|i| self.frames.get(i as usize)).is_some_and(|f| f.last);
+        if (end || stop) && !self.room(best as usize) && !self.still(best as usize) {
+            // A short stand can hold through the entire tail. When a step was
+            // requested, keep it playable even if it is the only moving row.
+            return self.nearest(query, current, |i| self.room(i) || stop && self.still(i)).or(Some(best));
         }
         Some(best)
     }
@@ -117,7 +125,7 @@ impl Motions {
     fn nearest(&self, query: &[i16; 32], current: Option<u32>, allow: impl Fn(usize) -> bool) -> Option<u32> {
         let n = self.frames.len().min(self.features.len());
         let mut best = (i64::MAX, usize::MAX);
-        if let Some(i) = current.map(|i| i as usize).filter(|&i| i < n && !self.frames[i].last) {
+        if let Some(i) = current.map(|i| i as usize).filter(|&i| i < n && !self.frames[i].last && allow(i)) {
             let stay = (self.feel.clamp(0., 1.) * UNIT * UNIT).round() as i64;
             best = (distance(query, &self.features[i]) - stay, i);
         }

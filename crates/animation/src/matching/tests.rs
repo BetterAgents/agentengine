@@ -96,7 +96,7 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
             let raw = plain(&set, &q, current);
             assert_eq!(set.search(&q, current), raw, "query {i}, {rows} rows");
             if current.is_some_and(|n| set.frames[n as usize].last) {
-                assert_eq!(set.choose(&q, current), plain(&eligible, &q, None).or(raw));
+                assert_eq!(set.choose(&q, current, false), plain(&eligible, &q, None).or(raw));
             }
         }
     }
@@ -120,10 +120,10 @@ fn a_forced_exit_breaks_ties_by_row_across_large_boxes() {
     index(&mut set);
     let end = Some(141);
     assert_eq!(set.search(&q, end), Some(100 * 173 + 140));
-    assert_eq!(set.choose(&q, end), Some(100 * 173 + 137));
-    assert_eq!(set.choose(&q, None), plain(&set, &q, None));
+    assert_eq!(set.choose(&q, end, false), Some(100 * 173 + 137));
+    assert_eq!(set.choose(&q, None, false), plain(&set, &q, None));
     // A later seed cannot win a tie when the discount is zero.
-    assert_eq!(set.choose(&q, Some(311 * 173 + 140)), Some(100 * 173 + 140));
+    assert_eq!(set.choose(&q, Some(311 * 173 + 140), false), Some(100 * 173 + 140));
 }
 
 #[test]
@@ -527,13 +527,115 @@ fn a_change_to_just_the_middle_waypoint_wakes_the_search() {
 }
 
 #[test]
-fn restarting_the_only_eligible_row_still_lets_the_first_pose_fade() {
-    let (mut world, mut lib, who) = stage(GRAPH);
+fn a_short_transfer_does_not_keep_the_layer_stepping_in_a_long_hold() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}{SWING}"));
+    let mut set = walks();
+    Arc::make_mut(&mut set.clips[0]).events.clear();
+    for row in &mut set.frames[..121] {
+        row.planted = [row.index != 1, row.index != 0];
+    }
+    lib.add_motions("walks", set);
+    go(&mut world, &lib, who, 1, 0.1, 0.);
+    let phase = current(&world, who).phase;
+    for tick in 2..=120 {
+        go(&mut world, &lib, who, tick, DT, 0.);
+        assert_eq!(current(&world, who).phase, phase);
+        assert!(!world.get::<Animator>(who).unwrap().has_fired("footstep"));
+    }
+}
+
+#[test]
+fn overlapping_holds_do_not_make_a_standing_layer_walk() {
+    for delay in [0, 1, 2, 15] {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}{SWING}"));
+        let mut set = walks();
+        Arc::make_mut(&mut set.clips[0]).events.clear();
+        for row in &mut set.frames[..121] {
+            row.planted = [true, row.index >= delay];
+        }
+        lib.add_motions("walks", set);
+        for tick in 1..=180 {
+            go(&mut world, &lib, who, tick, DT, 0.);
+            assert!(!world.get::<Animator>(who).unwrap().has_fired("footstep"), "delay {delay}, tick {tick}");
+        }
+    }
+}
+
+fn short_step() -> Motions {
     let mut short = walks();
     short.clips.truncate(2);
     Arc::make_mut(&mut short.clips[1]).length = 32. / 30.;
     short.frames.truncate(121 + 33);
     short.features.truncate(short.frames.len());
+    for frame in &mut short.frames[121..] {
+        frame.last = frame.index != 0;
+    }
+    short
+}
+
+#[test]
+fn a_stationary_gesture_can_give_way_to_a_short_step_right_away() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = short_step();
+    for (row, features) in set.frames[..121].iter_mut().zip(&mut set.features) {
+        row.planted = [true; 2];
+        if row.index < 88 {
+            features[15] = 10000;
+        }
+    }
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let off = who.index() as u64 + 7;
+    go(&mut world, &lib, who, off - 1, 0.25, 0.);
+    assert!(current(&world, who).time > 3.);
+    go(&mut world, &lib, who, off, DT, 1.);
+    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+}
+
+#[test]
+fn a_stop_discounts_only_a_current_frame_that_can_keep_playing() {
+    let mut set = walks();
+    set.feel = 8. / (4096. * 4096.);
+    set.features.fill([0; 32]);
+    for row in &mut set.features {
+        row[0] = 20;
+    }
+    set.features[0][..2].copy_from_slice(&[3, 1]);
+    set.features[1][..3].copy_from_slice(&[2, 1, 1]);
+    set.features[88][0] = 0;
+    index(&mut set);
+    let query = [0; 32];
+    assert_eq!(set.search(&query, Some(0)), Some(88));
+    assert_eq!(set.choose(&query, Some(0), true), Some(0));
+    assert_eq!(set.choose(&query, Some(88), true), Some(1));
+}
+
+#[test]
+fn an_explicit_stop_does_not_repeat_a_short_step_forever() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n"));
+    let mut set = short_step();
+    set.frames.drain(33..121);
+    set.features.drain(33..121);
+    Arc::make_mut(&mut set.clips[0]).length = 32. / 30.;
+    for (row, features) in set.frames[..33].iter_mut().zip(&mut set.features) {
+        row.last = row.index != 0;
+        row.planted = [true; 2];
+        features[0] = 6000;
+    }
+    index(&mut set);
+    lib.add_motions("walks", set);
+    go(&mut world, &lib, who, 0, 2. * DT, 1.);
+    let stopped = world.global(who);
+    for tick in 1..=240 {
+        go(&mut world, &lib, who, tick, DT, 0.);
+        assert_eq!(world.global(who), stopped);
+    }
+}
+
+#[test]
+fn restarting_the_only_eligible_row_still_lets_the_first_pose_fade() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut short = short_step();
     // Neither clip has room for a whole search interval. The only moving row must still play.
     short.frames.drain(33..121);
     short.features.drain(33..121);
@@ -545,7 +647,7 @@ fn restarting_the_only_eligible_row_still_lets_the_first_pose_fade() {
             let q = &short.features[winner];
             let best = plain(&short, q, Some(end));
             assert_eq!(best, Some(winner as u32));
-            assert_eq!(short.choose(q, Some(end)), best);
+            assert_eq!(short.choose(q, Some(end), false), best);
         }
     }
     lib.add_motions("walks", short);
@@ -714,7 +816,7 @@ fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
     let q = [0; 32];
     for end in [89, 121 + 89] {
         assert_eq!(set.search(&q, Some(end)), Some(88));
-        assert_eq!(set.choose(&q, Some(end)), Some(85));
+        assert_eq!(set.choose(&q, Some(end), false), Some(85));
     }
     // Now each terminal pose matches the last playable row of the other clip.
     set.features[89][0] = 10;
@@ -724,14 +826,14 @@ fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
     for (end, best) in [(89, 121 + 88), (121 + 89, 88)] {
         let pose = &set.features[end as usize];
         assert_eq!(set.search(pose, Some(end)), Some(best));
-        assert_eq!(set.choose(pose, Some(end)), Some(85));
+        assert_eq!(set.choose(pose, Some(end), false), Some(85));
     }
     // The first choice and ordinary searches keep the exact optimum, even near the end.
-    assert_eq!(set.choose(&q, None), Some(88));
-    assert_eq!(set.choose(&q, Some(88)), Some(88));
+    assert_eq!(set.choose(&q, None, false), Some(88));
+    assert_eq!(set.choose(&q, Some(88), false), Some(88));
     set.features[0][0] = 0;
     index(&mut set);
-    assert_eq!(set.choose(&q, Some(89)), Some(0));
+    assert_eq!(set.choose(&q, Some(89), false), Some(0));
 }
 
 #[test]
@@ -774,12 +876,12 @@ fn a_stationary_tail_keeps_its_gesture_and_beats_and_can_leave_on_a_wish() {
         vec![Event { time: at, name: "footstep".into() }, Event { time: at + 0.25, name: "beat".into() }];
     index(&mut set);
     let q = set.features[88];
-    assert_eq!(set.choose(&q, Some(89)), Some(88));
+    assert_eq!(set.choose(&q, Some(89), false), Some(88));
     set.frames[100].planted.swap(0, 1);
-    assert_ne!(set.choose(&q, Some(89)), Some(88));
+    assert_ne!(set.choose(&q, Some(89), false), Some(88));
     set.frames[100].planted = stance;
     set.frames[105].yaw += 0.01;
-    assert_ne!(set.choose(&q, Some(89)), Some(88));
+    assert_ne!(set.choose(&q, Some(89), false), Some(88));
     set.frames[105].yaw = set.frames[88].yaw;
     lib.add_motions("walks", set);
     let place = world.global(who);

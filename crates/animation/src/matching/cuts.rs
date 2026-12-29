@@ -22,6 +22,7 @@ pub(super) struct Sequence {
     count: usize,
     rest: Option<usize>,
     stances: Vec<(f64, usize)>,
+    support: [f64; 2],
 }
 
 pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Result<Vec<Sequence>> {
@@ -39,11 +40,19 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
             return Err(wrong());
         }
         let mut stances = Vec::new();
+        let mut support = [count, 0];
         for foot in 0..2 {
             let mut at = 0;
             for run in rows.chunk_by(|a, b| a.planted[foot] == b.planted[foot]) {
-                if run[0].planted[foot] {
-                    stances.push(((at as f64 + 0.5 * run.len() as f64) / HZ, foot));
+                // A foot held entirely within the other foot's stance is not a step.
+                // The two centres of a long double support may be only half a frame apart.
+                let alone = |row: &Frame| !row.planted[1 - foot];
+                if run[0].planted[foot]
+                    && let (Some(first), Some(last)) = (run.iter().position(alone), run.iter().rposition(alone))
+                {
+                    let (a, b) = (at + first, at + last + 1);
+                    support = [support[0].min(a), support[1].max(b)];
+                    stances.push((0.5 * (a + b) as f64 / HZ, foot));
                 }
                 at += run.len();
             }
@@ -56,7 +65,7 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
             stances[i].1 = previous + if previous % 2 == stances[i].1 { 2 } else { 1 };
         }
         let rest = rows.iter().rposition(|f| !f.last).map(|i| start + i).filter(|&i| set.still(i));
-        sequences.push(Sequence { clip, start, count, rest, stances });
+        sequences.push(Sequence { clip, start, count, rest, stances, support: support.map(|i| i as f64 / HZ) });
         start += count;
     }
     if start != set.frames.len() {
@@ -82,8 +91,10 @@ impl Sequence {
     /// Keep whole cycles too: a layer can play a full stride and end at the same phase.
     fn strides(&self, second: f64) -> f64 {
         if self.stances.len() < 2 {
-            return second / f64::from(self.clip.length).max(1e-3);
+            return self.stances.first().map_or(0., |&(_, foot)| 0.5 * foot as f64);
         }
+        // A double hold before the first step or after the last one has no cadence of its own.
+        let second = second.clamp(self.support[0], self.support[1]);
         let next = self.stances.partition_point(|&(at, _)| at <= second).clamp(1, self.stances.len() - 1);
         let ((a, start), (b, end)) = (self.stances[next - 1], self.stances[next]);
         0.5 * (start as f64 + (end - start) as f64 * (second - a) / (b - a))
@@ -271,8 +282,14 @@ pub(crate) fn step(
     if current.is_none_or(|i| !once && (due || (set.frames[i].last && resting.is_none()))) {
         let row = current.map(|i| i as u32);
         let query = set.query(row, &wish);
-        if let Some(next) = set.choose(&query, row).filter(|&next| Some(next) != row && Some(next as usize) != resting)
-        {
+        let stop = wish.stops();
+        let next = if resting.is_some() && !stop {
+            // There is no forced exit. A changed wish may start even a very short move.
+            set.search(&query, row)
+        } else {
+            set.choose(&query, row, stop)
+        };
+        if let Some(next) = next.filter(|&next| Some(next) != row && Some(next as usize) != resting) {
             push(&mut playing.cuts, &set.frames[next as usize], |cut| {
                 let mut pose = machine.rig.skeleton.rest.clone();
                 matched.clips[usize::from(cut.clip)].clip.sample(cut.time as f32, &mut pose);
