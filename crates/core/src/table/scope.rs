@@ -31,6 +31,10 @@ thread_local! {
     static ACTIVE: RefCell<Option<Scope>> = const { RefCell::new(None) };
 }
 
+/// Whether any thread has ever selected a set. Without one, a read costs no look at the thread-local. Relaxed is enough:
+/// a thread sees its own store, and a job that carries a set enters it itself.
+static USED: AtomicBool = AtomicBool::new(false);
+
 /// Restore the calling game's tables on return or panic. Do not move it to another thread.
 #[must_use]
 pub struct Entered {
@@ -88,6 +92,9 @@ impl Scope {
 
     /// Select a snapshot for a call, or select the game's ordinary tables with `None`.
     pub fn enter(scope: Option<&Self>) -> Entered {
+        if scope.is_some() {
+            USED.store(true, Ordering::Relaxed);
+        }
         // A final global read can also happen during thread-local teardown.
         let previous = ACTIVE
             .try_with(|active| {
@@ -105,7 +112,14 @@ impl Scope {
 
     /// Look up a table for `get` or dereference. Only requests for a permanent reference
     /// retain a version beyond the lifetime of the last scope that uses it.
+    #[inline]
     pub fn get<T: 'static>(table: &impl Sized) -> Option<&'static T> {
+        if USED.load(Ordering::Relaxed) { Self::selected(table) } else { None }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn selected<T: 'static>(table: &impl Sized) -> Option<&'static T> {
         ACTIVE
             .try_with(|active| {
                 let active = active.borrow();
@@ -249,6 +263,18 @@ mod tests {
             assert_eq!(TOOL.get(), "tin");
         }
         assert_eq!(TOOL.get(), "iron");
+    }
+
+    #[test]
+    fn a_table_read_before_any_scope_still_shows_the_value_of_one() {
+        static RATE: Table<u32> = Table::new("early.json", "1");
+        let before = RATE.get();
+        let scope = Scope::build(&[(&RATE, "2")]).unwrap();
+        {
+            let _selected = Scope::enter(Some(&scope));
+            assert_eq!(*RATE.get(), 2);
+        }
+        assert!(std::ptr::eq(RATE.get(), before));
     }
 
     #[test]

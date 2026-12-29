@@ -40,12 +40,13 @@ pub struct Table<T: 'static> {
     text: &'static str,
     check: fn(&T, &mut Problems),
     first: OnceLock<T>,
-    newer: AtomicPtr<T>,
+    /// What everybody reads: the value in `first`, or that of the last reload. Null before the first use.
+    current: AtomicPtr<T>,
 }
 
 impl<T: DeserializeOwned + Send + Sync> Table<T> {
     pub const fn new(path: &'static str, text: &'static str) -> Self {
-        Self { path, text, check: |_, _| {}, first: OnceLock::new(), newer: AtomicPtr::new(std::ptr::null_mut()) }
+        Self { path, text, check: |_, _| {}, first: OnceLock::new(), current: AtomicPtr::new(std::ptr::null_mut()) }
     }
 
     /// Add rules that [`Reload::check`] and a reload apply. They may read other tables.
@@ -57,26 +58,38 @@ impl<T: DeserializeOwned + Send + Sync> Table<T> {
     /// The current contents. Panics on the first use when the compiled-in file does not fit its type,
     /// which a test of every table must rule out with [`Reload::check`]. Does not apply the rules of
     /// [`Table::checked`], so two tables may refer to each other.
+    #[inline]
     pub fn get(&'static self) -> &'static T {
         #[cfg(feature = "table-scopes")]
         if let Some(value) = Scope::get(self) {
             return value;
         }
-        let newer = self.newer.load(Ordering::Acquire);
-        if newer.is_null() {
-            return self.first.get_or_init(|| {
-                // This value serves every session. A serde default may read
-                // other tables, including on a worker, while initializing it.
-                #[cfg(feature = "table-scopes")]
-                let _global = Scope::enter(None);
-                parse(self.path, self.text).unwrap_or_else(|faults| panic!("{}", list(&faults)))
-            });
+        let mut current = self.current.load(Ordering::Acquire);
+        if current.is_null() {
+            current = self.start();
         }
-        // SAFETY: only `reload` stores here, always a leaked `Box<T>` that is never freed or changed.
+        // SAFETY: `current` holds a leaked `Box<T>`, or the value inside `first` of this `&'static self`. Neither is ever
+        // moved, changed or freed.
         #[allow(unsafe_code)]
         unsafe {
-            &*newer
+            &*current
         }
+    }
+
+    /// Read the compiled-in file. A reload that came in between wins.
+    #[cold]
+    #[inline(never)]
+    fn start(&'static self) -> *mut T {
+        let first = self.first.get_or_init(|| {
+            // This value serves every session. A serde default may read
+            // other tables, including on a worker, while initializing it.
+            #[cfg(feature = "table-scopes")]
+            let _global = Scope::enter(None);
+            parse(self.path, self.text).unwrap_or_else(|faults| panic!("{}", list(&faults)))
+        });
+        let first = std::ptr::from_ref(first).cast_mut();
+        let before = self.current.compare_exchange(std::ptr::null_mut(), first, Ordering::Release, Ordering::Acquire);
+        before.err().unwrap_or(first)
     }
 }
 
@@ -144,7 +157,7 @@ impl<T: DeserializeOwned + Send + Sync> Reload for Table<T> {
         #[cfg(feature = "table-scopes")]
         let _global = Scope::enter(None);
         let next = self.read(text)?;
-        self.newer.store(Box::leak(Box::new(next)), Ordering::Release);
+        self.current.store(Box::leak(Box::new(next)), Ordering::Release);
         Ok(())
     }
 
@@ -403,6 +416,41 @@ mod tests {
         assert_eq!(fault.fix, "did you mean `thrust`?");
         assert_eq!(TUNING.get().thrust, 3.0);
     }
+
+    #[test]
+    fn a_reload_before_or_during_the_first_read_wins() {
+        static EARLY: Table<Tuning> = Table::new("data/early.json", r#"{"thrust": 1.0}"#);
+        EARLY.reload(r#"{"thrust": 4.0}"#).unwrap();
+        assert_eq!(EARLY.get().thrust, 4.0);
+
+        #[derive(serde::Deserialize)]
+        struct Late {
+            #[serde(default = "reload_late")]
+            rate: u32,
+        }
+        fn reload_late() -> u32 {
+            LATE.reload(r#"{"rate": 2}"#).unwrap();
+            1
+        }
+        static LATE: Table<Late> = Table::new("data/late.json", "{}");
+        assert_eq!((LATE.get().rate, LATE.get().rate), (2, 2));
+    }
+
+    #[test]
+    fn all_threads_get_the_same_first_value() {
+        static SHARED: Table<Tuning> = Table::new("data/shared.json", r#"{"thrust": 1.0}"#);
+        let start = std::sync::Barrier::new(16);
+        let read = || {
+            start.wait();
+            std::ptr::from_ref(SHARED.get()) as usize
+        };
+        let seen: Vec<_> = std::thread::scope(|threads| {
+            let all: Vec<_> = (0..16).map(|_| threads.spawn(read)).collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        assert_eq!(seen, [std::ptr::from_ref(SHARED.get()) as usize; 16]);
+    }
+
     #[test]
     fn toml_faults_name_the_line() {
         static NOTED: Table<Tuning> = Table::new("data/noted.toml", "# Newtons\nthrust = 1.0\n");
