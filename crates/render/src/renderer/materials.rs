@@ -90,7 +90,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         air: env.air.is_some(),
         smoke: env.smoke(),
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
-        cover: env.cover.is_some(),
+        cover: env.has_cover(),
         polish: false,
         polish_fine: false,
         motion,
@@ -2040,7 +2040,7 @@ impl Programs {
             }
         }
         if mirror {
-            let key = (1, OUTPUT, Extra { sides: extra.sides, ..Default::default() });
+            let key = (1, OUTPUT, Extra { sides: extra.sides, cover: extra.cover, ..Default::default() });
             self.ensure(gpu, shaders, layouts, key, &requested)?;
         }
         Ok(())
@@ -2262,7 +2262,16 @@ mod tests {
     fn check_standard(programs: &Programs, made: &Draft) {
         let whole = &programs.sources["standard"].module;
         let left = &made.part("standard").expect("it draws with that").functions;
-        for off in ["air_and_fog", "scene_alpha", "sun_through", "water_trace", "screen_crossing", "polished_hit"] {
+        let off = [
+            "air_and_fog",
+            "scene_alpha",
+            "smoke_through",
+            "cover_through",
+            "water_trace",
+            "screen_crossing",
+            "polished_hit",
+        ];
+        for off in off {
             assert!(whole.functions.iter().any(|(_, f)| f.name.as_deref() == Some(off)), "{off}");
             assert!(left.iter().all(|name| name != off), "{off}");
         }

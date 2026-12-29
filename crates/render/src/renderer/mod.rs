@@ -3,6 +3,8 @@
 mod air;
 mod batch;
 mod bloom;
+mod cover;
+pub use cover::CoverReport;
 mod device;
 pub use device::{Preload, Renderer};
 mod enlarge;
@@ -671,7 +673,7 @@ impl ScenePass {
         let white = cache.textures.views[white].clone();
         let spot = Self::lamp_map(device, batch.spot().is_some());
         let no_air = air::nothing(device);
-        let fog = air::variant(batch.environment.smoke(), batch.environment.cover.is_some());
+        let fog = air::variant(batch.environment.smoke(), batch.environment.has_cover());
         let air_tools = cache.programs.air[fog].clone();
         let lamp = spot.as_ref().unwrap_or(&shadow);
         let nothing = probes::Shown::new(gpu, None, &white);
@@ -952,6 +954,7 @@ impl ScenePass {
             fast_cutouts: u32::from(env.fast_cutouts),
             ..Default::default()
         };
+        main.set_cover(env, scene.origin);
         if env.air.is_some() {
             // The surfaces look for both at once.
             main.fog = 1.;
@@ -1585,6 +1588,11 @@ impl ScenePass {
         Some(self.materials.bound[material].as_ref()?.kind)
     }
     fn sky_pass(&self, pass: &mut RenderPass) {
+        // With only cloud shadows, the plain sky is prepared in case drawing is switched on later.
+        let env = &self.batch.environment;
+        if env.sky.is_none() && env.air.is_none() && env.cover.is_some_and(|c| !c.draw) {
+            return;
+        }
         if self.skips_material(self.batch.sky) {
             return;
         }

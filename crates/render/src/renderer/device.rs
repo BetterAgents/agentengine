@@ -26,6 +26,7 @@ pub(super) struct Resources {
     pub rays: super::rays::Cache,
     pub programs: materials::Programs,
     pub textures: materials::Textures,
+    pub covers: super::cover::Tiles,
     pub copy: Arc<TextureBlitter>,
 }
 type Stamp = (u64, u64, u64);
@@ -223,6 +224,7 @@ impl Renderer {
             layouts: Layouts::new(&gpu.device),
             programs: Default::default(),
             textures: Default::default(),
+            covers: Default::default(),
             copy: Arc::new(gpu.blitter(OUTPUT)),
         };
         gpu.check()?;
@@ -558,6 +560,11 @@ impl Renderer {
         })
     }
     fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
+        let i = self.prepare_scene(gpu, scene, view)?;
+        self.slots[i].pass.prepare_cover(gpu, &mut self.resources.covers, &view.environment)?;
+        Ok(i)
+    }
+    fn prepare_scene(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
         self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
         let quality = self.view_quality(view);

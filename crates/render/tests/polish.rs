@@ -770,3 +770,50 @@ fn a_lit_shader_with_early_parts_loads_beside_a_polished_floor() -> Result<()> {
     std::fs::remove_dir_all(folder)?;
     Ok(())
 }
+
+#[test]
+fn a_cloud_shades_the_sun_on_a_polished_floor_but_not_its_reflection() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    for samples in [1, 4] {
+        // Only the sun makes this floor blue. All of its red is a reflection, of the post or of the sky.
+        let (mut scene, floor, _) = floor()?;
+        let mut blue = Material::new(Standard {
+            albedo: Color::rgb(0., 0., 1.),
+            metallic_specular: 1.,
+            roughness: 0.06,
+            ..Default::default()
+        });
+        blue.polish = true;
+        scene[floor].material_override = Some(blue);
+        let mut view = camera(false);
+        let env = &mut view.environment;
+        env.ambient_energy = 0.;
+        env.sky = Some(Material::new(GradientSky::default()));
+        env.reflection = true;
+        let sun = Transform3D::IDENTITY.looking_at(Vec3::new(-0.3, -1., 0.2), Vec3::UP);
+        env.sun = Some(Directional { pose: sun.into(), energy: 0.6, specular: 0., ..Default::default() });
+        let clouds = Cover { amount: 1., size: 600., height: 300., shade: 0.9, draw: true, ..Default::default() };
+        let mut cloudy = view.clone();
+        cloudy.environment.cover = Some(clouds);
+        let mut r = Renderer::new(&gpu, "", quality(samples))?;
+        r.load(&gpu, &scene, &view)?;
+        r.load(&gpu, &scene, &cloudy)?;
+        r.finish_loading();
+        let ready = gpu.pipelines_made();
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &cloudy, true)?;
+        let [clear, shaded] = [&view, &cloudy].map(|v| draw(&gpu, &mut graph, &mut r, &scene, v, false));
+        let (clear, shaded) = (clear?, shaded?);
+        assert!(r.polish().is_some() && r.cover().is_some());
+        assert_eq!(gpu.pipelines_made(), ready);
+        // The post ends in row 116, and below it lies nothing but the floor.
+        for i in W * 120..W * H {
+            let [clear, shaded] = [&clear, &shaded].map(|p| [p[4 * i], p[4 * i + 2]]);
+            assert!(clear[0].abs_diff(shaded[0]) <= 1, "{samples}x: the mirror goes from {clear:?} to {shaded:?}");
+            assert!(shaded[1] + 60 < clear[1], "{samples}x: the floor goes from {clear:?} to {shaded:?}");
+        }
+        let post = |p: &[u8]| p[4 * (W * 130 + W / 2)];
+        assert!(post(&shaded) > post(&plain) + 10, "{samples}x: {} and {}", post(&shaded), post(&plain));
+    }
+    Ok(())
+}
