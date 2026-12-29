@@ -564,6 +564,11 @@ fn check<G: Game>(
             }
         }
     })?;
+    // An incomplete search could otherwise pass a test expecting no findings.
+    #[cfg(test)]
+    if options.tries.is_some() {
+        assert!(Instant::now() <= until, "the playtest checks ran out of time");
+    }
     let mut found = found.into_inner().unwrap_or_default();
     found.sort_by_key(|(number, _)| *number);
     report.take(found.into_iter().map(|(_, finding)| finding));
