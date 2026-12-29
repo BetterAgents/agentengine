@@ -96,15 +96,17 @@ pub(crate) fn bend(session: &Session<dyn AnyGame>, stage: &Stage, window: Option
     let history = &session.motion_history;
     let cuts = if window == Some(true) { &history.cuts } else { &session.cuts };
     let window = window.filter(|_| identity(world).is_some_and(|id| !starts(world, cuts, id)));
+    let mut result = Ok(());
     for (entity, node, figure) in stage.dressed() {
         let earlier = match window {
             Some(true) => history.figure(world, node, entity).map(Cow::Borrowed),
             Some(false) if !cut(world, cuts, entity) => session.poses.figure(entity, 0.).map(Cow::Owned),
             _ => None,
         };
-        figure.previous_pose(earlier.as_ref().map(|pose| (&*pose.matrices, &*pose.morphs)))?;
+        // One refused pose does not keep the others from theirs.
+        result = result.and(figure.previous_pose(earlier.as_ref().map(|pose| (&*pose.matrices, &*pose.morphs))));
     }
-    Ok(())
+    result
 }
 
 // The rig moves the camera after interpolation. Its children travel with its
