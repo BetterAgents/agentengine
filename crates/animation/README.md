@@ -71,10 +71,10 @@ turn = 180
 - `Graph::parse` tells all faults with their lines, `library.check(model, graph)` what the model does not have.
 - `events(&world)` lists what happened in the last step, `animator.has_fired("footstep")` asks one figure.
 - `Feet` with `plant_feet(&mut world, &library, seconds, ground)` puts feet on slopes and stairs.
-- `attach_to_bone(&mut world, sword, player, "hand.r")?` lets a figure carry something. Without a dynamic
-  `Body`: that would go on falling, faster and faster, while `animate` puts it back.
+- `attach_to_bone(&mut world, sword, player, "hand.r")?` lets a figure carry a thing. A dynamic `Body` would fall on.
 - [People that share their clips, walk everywhere and fight](Moving.md): `clips_from` for one file of clips for all,
   `pace` with two names, `feet.stay`, windows in which a blow hits, pauses, death, aiming, both hands, `build`.
+- [Walking, turning and stopping from recordings](Matching.md): `match = "walks"` in a state, wishes and limits.
 - [tidy](Tidy.md) makes small files with few keys out of what artists and their tools leave.
 - `library.add_clips("hero.glb", "run.glb", &model)?` takes clips for one model alone.
 - `describe(&model)` is a model in words, `review` what is wrong with it and a fix. `overlay` draws bones and names.
