@@ -71,8 +71,9 @@ impl Pitch {
 impl Voice {
     /// Read once, before scheduling anything that depends on this block's pitch.
     pub(super) fn listen(&mut self) {
-        if let Some(air) = self.handle.air.changed(&mut self.version) {
+        if let Some((air, falloff)) = self.handle.air.changed(&mut self.version) {
             self.air = air;
+            self.falloff = falloff;
             if self.first {
                 self.pitch = Pitch::new(air.pitch);
             } else {

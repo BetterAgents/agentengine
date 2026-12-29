@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+pub(crate) mod blockers;
 mod lamps;
 mod mask;
 mod outdoors;
@@ -25,7 +26,7 @@ pub(crate) use outdoors::outdoors;
 
 /// Whether to keep a second, still set of meshes for the baker.
 pub(crate) fn enabled(world: &World, sky: &crate::Sky) -> bool {
-    world.first::<Probes>().is_some() || sky.bounce == Some(true)
+    world.first::<Probes>().is_some() || sky.bounce == Some(true) || world.first::<crate::MirrorRoom>().is_some()
 }
 
 #[cfg(test)]
@@ -37,7 +38,7 @@ mod tests;
 /// in each picture. `describe probes` has an example, and what to do when something is too dark.
 ///
 /// All that stands still throws light: meshes, terrain, lamps, the sun and the sky. Figures, moving bodies and whatever
-/// has [`Movable`] only take it.
+/// has [`Movable`] only take it. Give a moving wall [`BlocksLight`](crate::BlocksLight) to stop and reflect it too.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Component)]
 #[reflect(default)]
 pub struct Probes {
@@ -56,7 +57,7 @@ impl Default for Probes {
 
 /// The code moves it, changes its look or takes it away and brings it back. Then the light of [`Probes`] goes through it
 /// and through all that is attached to it, and a [`Decal`](crate::land::Decal) on the ground is not drawn on it. A body
-/// that moves, a `character` and whoever has an `animator` need no such mark.
+/// that moves, a `character` and whoever has an `animator` or [`BlocksLight`](crate::BlocksLight) need no such mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
 pub struct Movable;
 
@@ -218,11 +219,15 @@ impl Still {
 
 /// How they were made, in a line.
 pub fn told(report: &ProbeReport) -> String {
-    let within = report.probes.iter().filter(|one| one.light.is_none()).count();
-    let mut line = format!("{} probes with the light of {} lamps and suns", report.probes.len(), report.lamps);
+    let within = report.inside;
+    let mut line = format!("{} probes with the light of {} lamps and suns", report.points, report.lamps);
     match report.seconds {
         Some(seconds) => line += &format!(", worked out in {seconds:.2} s"),
         None => line += ", from a file of `.x/probes`",
+    }
+    if report.blockers > 0 {
+        let state = if report.changed { "updated" } else { "unchanged" };
+        line += &format!(", {} moving boxes at {} rays per probe ({state})", report.blockers, report.rays);
     }
     if within > 0 {
         line += &format!(". {within} lie within something solid and count for nothing");
