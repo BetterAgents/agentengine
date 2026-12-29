@@ -23,6 +23,7 @@ impl Ray {
     pub fn back(&self) -> bool {
         self.way[3] >= 2.
     }
+    #[track_caller]
     pub fn check(&self, distance: f32, blocked: bool) {
         assert!((self.normal_distance[3] - distance).abs() < 0.001, "wanted {distance} m, got {self:?}");
         assert_eq!(self.way[3] % 2. != 0., blocked, "{self:?}");
