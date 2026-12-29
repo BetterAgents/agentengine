@@ -248,6 +248,27 @@ impl Library {
         if faults.is_empty() { Ok(()) } else { Err(faults) }
     }
 
+    /// Inspect the given mesh with its registered model and graph, including the clips fitted for play.
+    pub fn review_model(
+        &self,
+        model: &str,
+        graph: &str,
+        mesh: &Model,
+        pictures: &BTreeMap<String, crate::Picture>,
+    ) -> Result<String> {
+        let source = self.graphs.get(graph).ok_or_else(|| self.no_graph(graph))?;
+        let mut problems = Problems::default();
+        let rig = self.rig_for(model, &source.graph, &mut problems)?;
+        if rig.joints.as_ref() != mesh.joints() || *rig.skeleton != crate::Skeleton::of(mesh) {
+            return Err(Fault::new(format!("the mesh does not match the skeleton registered for `{model}`"))
+                .fix(format!("pass the same model as in `Library::add(\"{model}\", ...)`")));
+        }
+        if let Some(fault) = problems.faults(&source.path, &source.text).into_iter().next() {
+            return Err(fault);
+        }
+        Ok(crate::review::fitted_text(model, mesh, pictures, &rig, Some(&source.graph)))
+    }
+
     pub fn rig(&self, model: &str) -> Option<&Rig> {
         self.rigs.get(model).map(|rig| &**rig)
     }
@@ -558,6 +579,15 @@ impl<'a> Own<'a> {
             place: world.global(entity),
         }
     }
+}
+
+#[test]
+fn a_model_report_checks_that_the_mesh_belongs_to_the_registered_rig() {
+    let mut lib = Library::default();
+    lib.add("prop", &Model::default());
+    lib.add_graph("idle", "idle.toml", "[states.idle]\nclip = 'idle'").unwrap();
+    let fault = lib.review_model("prop", "idle", crate::mannequin(), &BTreeMap::new()).unwrap_err();
+    assert!(fault.to_string().contains("prop"), "{fault}");
 }
 
 #[test]

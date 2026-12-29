@@ -5,7 +5,7 @@ use crate::animation::{
     doll::{DollStart, Rules},
 };
 use crate::library::Library;
-use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics};
+use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics, Shape};
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use agentengine_world::{Entity, Transform, World};
 
@@ -112,12 +112,17 @@ impl<C> Step<'_, C> {
     pub(crate) fn step_bodies(&mut self, world: &mut World, physics: &mut Physics) {
         // A save can resume here before animation has loaded a single graph.
         let library = &self.base.library;
-        let figures = if world.first::<Doll>().is_some() || world.first::<Limb>().is_some() {
-            library.figures_of(world)
-        } else {
-            library.figures()
-        };
+        let active = world.first::<Doll>().is_some();
+        let figures =
+            if active || world.first::<Limb>().is_some() { library.figures_of(world) } else { library.figures() };
+        let mut recording = self.order.dolls.as_deref_mut().filter(|_| active);
+        if let Some(watch) = recording.as_deref_mut() {
+            watch.before(world, &figures);
+        }
         step(world, physics, &figures, self.told.animated, self.tick.0);
+        if let Some(watch) = recording {
+            watch.after(world, physics);
+        }
     }
 
     pub(crate) fn animate_dolls(&mut self, world: &mut World, ready: Vec<Entity>) {
@@ -337,51 +342,86 @@ fn follow(world: &mut World, physics: &Physics, carrier: Entity, doll: &mut Doll
     true
 }
 
-// A fast sweep can stop just one limb. Keep the joint attached, carrying the
-// correction down its branch so no new gap opens at the next joint.
-fn constrain(world: &mut World, figures: &animation::Library, entity: Entity, doll: &Doll) -> bool {
+/// The live collider already includes the scale of the animated pose at handover.
+pub(crate) fn capsule(here: &Transform, collider: &Collider) -> Option<(Vec3, Vec3, f32)> {
+    let Shape::Capsule { radius, height } = collider.shape else { return None };
+    let middle = here.position + here.rotation * collider.offset;
+    let half = here.rotation * collider.rotation * Vec3::UP * f64::from((height * 0.5 - radius).max(0.));
+    Some((middle - half, middle + half, radius))
+}
+
+fn blocked(physics: &Physics, limb: Entity, here: &Transform, shape: &Collider, travel: Vec3) -> bool {
+    let Some((a, b, radius)) = capsule(here, shape) else { return false };
+    let reach = travel.length() as f32 + radius;
+    [a, b, (a + b) * 0.5]
+        .into_iter()
+        .any(|point| physics.ray_for(limb, point, travel, reach, &Filter::all().still()).is_some())
+}
+
+// A fast sweep can stop just one limb. Keep each joint attached to the corrected
+// parent while leaving a child on the floor whenever its solved pose still fits.
+fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library, entity: Entity, doll: &Doll) -> bool {
     let resting = doll.phase == DollPhase::Lying;
     let Some(a) = world.get::<Animator>(entity) else { return false };
     let Some(plan) = figures.doll_plan(&a.model, &a.graph) else { return false };
-    let mut old = [Transform::default(); 24];
-    if old.len() < doll.limbs.len() || plan.limbs.len() != doll.limbs.len() {
+    let mut poses = [Transform::default(); 24];
+    if poses.len() < doll.limbs.len() || plan.limbs.len() != doll.limbs.len() {
         return false;
     }
-    for (was, &limb) in old.iter_mut().zip(&doll.limbs) {
+    for (was, &limb) in poses.iter_mut().zip(&doll.limbs) {
         let Some(place) = world.get::<Transform>(limb) else { return false };
         *was = *place;
     }
-    let mut moved = [false; 24];
-    let mut edited = false;
     // As the body settles, the slack shrinks with the increase in damping.
     // Leave a little room between corrections so a resting contact stays still.
     let quiet = if resting || doll.since >= 359 { 1. } else { doll.quiet.min(30) as f32 / 30. };
     let elapsed = if resting || doll.resumed { 60 } else { doll.since };
     let space = 0.002 + 0.038 * (1. - f64::from(quiet));
     let span = space + 0.0015 * f64::from(quiet);
+    // If pulling the child back would force it through the surface that stopped
+    // it, take up the slack towards the hips first. Only the part of the pull
+    // that cannot fit in the next joint has to go any farther up the chain.
+    let mut moved = [false; 24];
+    for (i, (p, &limb)) in plan.limbs.iter().zip(&doll.limbs).enumerate().rev() {
+        let Some(parent) = p.parent.map(usize::from).filter(|&j| j < i) else { continue };
+        let Some(anchor) = world.get::<Joint>(limb).and_then(|j| j.to_anchor) else { continue };
+        let up = poses[parent];
+        let gap = poses[i].position - up.position - up.rotation * anchor;
+        if gap.length_squared() <= span * span {
+            continue;
+        }
+        let push = gap - gap.normalized() * space;
+        if moved[i] || world.get::<Collider>(limb).is_some_and(|shape| blocked(physics, limb, &poses[i], shape, -push))
+        {
+            poses[parent].position += push;
+            moved[parent] = true;
+        }
+    }
     for (i, (p, &limb)) in plan.limbs.iter().zip(&doll.limbs).enumerate() {
         let Some(parent) = p.parent.map(usize::from).filter(|&j| j < i) else { continue };
         let Some(Joint { kind: JointKind::Limb { aim, .. }, to_anchor: Some(anchor), .. }) = world.get::<Joint>(limb)
         else {
             continue;
         };
-        let (a, b) = (old[parent], old[i]);
-        let Some(&up) = world.get::<Transform>(doll.limbs[parent]) else { continue };
-        let gap = b.position - a.position - a.rotation * *anchor;
-        let angle = turn_back(p, a.rotation.inverse() * b.rotation, *aim, elapsed, quiet);
-        if !moved[parent] && angle.is_none() && gap.length_squared() <= span * span {
+        let b = poses[i];
+        let up = poses[parent];
+        let gap = b.position - up.position - up.rotation * *anchor;
+        let angle = turn_back(p, up.rotation.inverse() * b.rotation, *aim, elapsed, quiet);
+        if angle.is_none() && gap.length_squared() <= span * span {
             continue;
         }
-        let delta = up.rotation * a.rotation.inverse();
-        let rotation = match angle {
-            Some(turn) => (up.rotation * turn).normalized(),
-            None => (delta * b.rotation).normalized(),
-        };
+        let rotation = angle.map_or(b.rotation, |turn| (up.rotation * turn).normalized());
         let remaining = if gap.length_squared() > space * space { gap.normalized() * space } else { gap };
-        let position = up.position + up.rotation * *anchor + delta * remaining;
-        world.insert(limb, Transform { position, rotation, ..b });
+        let position = up.position + up.rotation * *anchor + remaining;
+        poses[i] = Transform { position, rotation, ..b };
         moved[i] = true;
-        edited = true;
+    }
+    let mut edited = false;
+    for (i, &limb) in doll.limbs.iter().enumerate() {
+        if moved[i] {
+            world.insert(limb, poses[i]);
+            edited = true;
+        }
     }
     edited
 }
@@ -727,7 +767,6 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         super::step(world, physics, figures);
     }
     let mut edited = false;
-    let mut resting = Vec::new();
     let mut falling = moving.iter().filter(|(_, _, _, d)| d.phase == DollPhase::Falling).count();
     for (entity, carrier, _, doll) in &mut moving {
         if doll.phase == DollPhase::Lying {
@@ -743,7 +782,6 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
                 // A lost floor will not wake these bodies a second time.
                 // Retry as soon as a place opens, unless support returns.
                 doll.resumed = !supported;
-                resting.push(*entity);
             } else {
                 falling += 1;
                 doll.phase = DollPhase::Falling;
@@ -754,7 +792,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
             }
         }
         if matches!(doll.phase, DollPhase::Falling | DollPhase::Lying) {
-            edited |= constrain(world, figures, *entity, doll);
+            edited |= constrain(world, physics, figures, *entity, doll);
             // Move the carrier while its colliders are still sensors and the
             // character is set aside, so the same sync catches both edits.
             edited |= follow(world, physics, *carrier, doll);
@@ -791,7 +829,9 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
             character.jump = 0.;
             world.insert(carrier, character);
         }
-        if resting.contains(&entity) {
+        // Syncing a corrected neighbour can wake a limb after the first pass.
+        // Genuine wakes have already returned to Falling.
+        if doll.phase == DollPhase::Lying && doll.limbs.iter().any(|&limb| !physics.is_asleep(limb)) {
             sleep(world, physics, &doll);
         }
         if doll.phase == DollPhase::Falling && calm(world, physics, &mut doll) {

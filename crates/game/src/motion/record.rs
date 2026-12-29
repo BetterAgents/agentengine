@@ -154,6 +154,8 @@ pub struct Stand {
     pub graph: String,
     /// It sits, lies, hangs or swims.
     pub rests: bool,
+    /// Its limbs are moving it. Motion before and after this has to be judged separately.
+    pub physical: bool,
     /// It adapts its feet to the ground.
     pub plants: bool,
     /// Two or four, or none.
@@ -204,6 +206,8 @@ pub struct Log {
     /// Who stood where before the first tick.
     pub start: Vec<Stand>,
     pub beats: Vec<Beat>,
+    #[cfg(feature = "physics")]
+    pub(super) dolls: super::dolls::Falls,
     pub answers: Vec<Answer>,
     /// Every key with the last tick before it.
     pub pressed: Vec<(String, u64)>,
@@ -424,6 +428,10 @@ impl<G: Game> Watch<G> {
     /// Give the session back as it was.
     pub fn end(mut self, host: &mut Host<G>) -> Result<Log> {
         host.session.smooth = self.smooth;
+        #[cfg(feature = "physics")]
+        {
+            host.session.state.order.dolls = None;
+        }
         self.play_again();
         let mut log = self.log;
         (log.answers, log.pressed) = self.answers.done();
@@ -504,6 +512,8 @@ impl<G: Game> Watch<G> {
             return;
         }
         self.answers.before(session, self.log.size);
+        #[cfg(feature = "physics")]
+        session.state.order.dolls.get_or_insert_with(Default::default).clear();
         if self.options.every_frame {
             // Replaying and keeping the quicker of two times would hide hitches.
             return;
@@ -566,6 +576,13 @@ impl<G: Game> Watch<G> {
         };
         if let Some(world) = session.world() {
             beat.stands = self.stands(host, world, passed.is_multiple_of(SELDOM));
+            #[cfg(feature = "physics")]
+            if world.first::<agentengine_animation::Doll>().is_some()
+                || session.state.order.dolls.as_deref().is_some_and(super::DollObservation::lost_joint)
+            {
+                let figures = host.composer.library.figures();
+                self.log.dolls.record(world, &figures, session.state.order.dolls.as_deref(), &beat);
+            }
             let own = lens(world).filter(|lens| {
                 let place = session.places.global(world, *lens, END);
                 matches!(self.log.views[beat.picture], View::Space(eye) if eye.place == place)
@@ -643,6 +660,10 @@ impl<G: Game> Watch<G> {
         let weight = picture.weight;
         for (entity, walks) in figures.iter().filter(|(entity, _)| !world.has::<Hidden>(*entity)) {
             let (entity, walks) = (*entity, *walks);
+            // A falling figure's carrier is projected onto the floor. Its path no longer describes the hips.
+            if world.get::<agentengine_animation::Doll>(entity).is_some_and(|doll| doll.physical()) {
+                continue;
+            }
             let place = if world.has::<Transform2>(entity) {
                 space(flat_place(session, world, entity, weight))
             } else {
@@ -765,6 +786,7 @@ impl<G: Game> Watch<G> {
                 pace: None,
                 graph: String::new(),
                 rests: false,
+                physical: false,
                 plants: world.has::<agentengine_animation::Feet>(*entity),
                 feet: Vec::new(),
                 gaps: None,
@@ -773,6 +795,12 @@ impl<G: Game> Watch<G> {
             stand.state = animator.playing.last().map_or(&animator.state, |playing| &playing.state).clone();
             stand.settled = animator.playing.len() < 2;
             stand.graph.clone_from(&animator.graph);
+            // A limp foot can slide with its whole body. It is no longer a planted step.
+            if world.get::<agentengine_animation::Doll>(*entity).is_some_and(|doll| doll.physical()) {
+                stand.physical = true;
+                stand.walk = None;
+                return stand;
+            }
             // Who falls, lies, gets up, climbs out of the ground or strikes with a step does not stand on both feet, and
             // who sits or hangs does not either.
             let mut stands = !animator.down && !animator.playing.last().is_some_and(|playing| playing.once);

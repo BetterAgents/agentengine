@@ -1,0 +1,717 @@
+use super::*;
+use crate::prelude::*;
+use agentengine_animation::mannequin;
+
+#[derive(Clone, Copy, PartialEq, Reflect)]
+enum Case {
+    Fall,
+    PullHead,
+    RemoveJoint,
+    RemoveFigure,
+    FromHeight,
+    Replace,
+    Leap,
+}
+
+#[derive(Clone, Reflect)]
+struct DropTest {
+    world: World,
+    // Reflection alone cannot tell which solver has the limbs.
+    unused: Physics,
+    physics: Physics,
+    case: Case,
+}
+
+fn turn_head(world: &mut World) -> Entity {
+    let (head, rotation) = world
+        .all::<Joint>()
+        .find_map(|(child, joint)| {
+            let JointKind::Limb { middle, axis, twist, .. } = &joint.kind else { return None };
+            let up = world.get::<Transform>(joint.to?)?;
+            let turn = Quat::from_axis_angle(*axis, -95_f64.to_radians());
+            (*twist == [-8., 17.]).then_some((child, up.rotation * *middle * turn))
+        })
+        .unwrap();
+    world.get_mut::<Transform>(head).unwrap().rotation = rotation;
+    head
+}
+
+impl Game for DropTest {
+    const NAME: &str = "drop";
+    type Command = ();
+
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let floor = world.spawn("floor");
+        world
+            .with(floor, Transform::at(Vec3::DOWN * 0.5))
+            .with(floor, Collider::cuboid(Vec3::new(20., 1., 20.)))
+            .with(floor, Mesh::cuboid(20., 1., 20.))
+            .with(floor, Material::color(Color::rgb(0.2, 0.24, 0.3)));
+        let camera = world.spawn("eye");
+        world.with(camera, Transform::at(Vec3::new(1.3, 1.45, -3.)).look_at(Vec3::UP)).with(camera, Camera::fov(40.));
+        let sky = world.spawn("sky");
+        world.with(sky, Sky::new(Mood::Day));
+        let figure = world.spawn("figure");
+        world.with(figure, Transform::at(Vec3::UP * 0.05)).with(figure, Animator::with_graph("mannequin", "fit"));
+        Ok(Self { world, unused: Physics::new(), physics: Physics::new(), case: Case::Fall })
+    }
+
+    fn step(&mut self, step: &mut Step<()>) {
+        let world = &mut self.world;
+        let tick = step.tick.0;
+        if let Some(figure) = world.find("figure") {
+            match (self.case, tick) {
+                (Case::Leap, 3) => world.get_mut::<Transform>(figure).unwrap().position.y += 1.,
+                (Case::FromHeight, 3) => step.limp(world, figure, Blow { at: Vec3::UP, way: Vec3::ZERO }),
+                (Case::Leap | Case::FromHeight, _) => {}
+                (Case::RemoveJoint, 7) => {
+                    let head = turn_head(world);
+                    world.remove::<Joint>(head);
+                }
+                (Case::RemoveFigure, 7) => {
+                    world.despawn(figure);
+                }
+                (Case::Replace, 3) => {
+                    world.remove::<Doll>(figure);
+                    step.limp(world, figure, Blow { at: Vec3::UP, way: Vec3::ZERO });
+                }
+                (_, 2) => step.limp(world, figure, Blow { at: Vec3::UP * 1.3, way: Vec3::RIGHT * 22. }),
+                _ => {}
+            }
+        }
+        step.physics(world, &mut self.physics);
+        if self.case == Case::PullHead && tick == 7 {
+            // Corrupt the handover after the solver so the diagnosis must come from the observed state.
+            let head = turn_head(world);
+            world.get_mut::<Transform>(head).unwrap().position.y += 0.15;
+        }
+    }
+
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+}
+
+fn start() -> (tempfile::TempDir, Play<DropTest>) {
+    let folder = tempfile::tempdir().unwrap();
+    let graphs = folder.path().join("assets/animations");
+    std::fs::create_dir_all(&graphs).unwrap();
+    std::fs::write(
+        graphs.join("fit.toml"),
+        "[states.ready]\nclip = 'idle'\n[doll.limits]\nhead = { twist = [-8, 17] }",
+    )
+    .unwrap();
+    let play = Play::in_folder(folder.path(), 1, None).unwrap().still();
+    (folder, play)
+}
+
+#[test]
+fn a_broken_joint_is_named_with_angle_bone_and_tick() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::PullHead;
+    let report = play
+        .motion(|p| {
+            p.step(7);
+        })
+        .unwrap();
+    let fault = report.check().unwrap_err();
+    let bad = report.find(About::Dolls).unwrap();
+    assert_eq!((&*bad.entity, bad.fault, bad.ticks), ("figure", "angle", [7, 7]));
+    for detail in ["head", "twist", "-95.0°", "87.0°", "tick 7", "[doll.limits]"] {
+        assert!(fault.cause.contains(detail), "{detail} missing in {fault}");
+    }
+    let value = report.to_value();
+    let fall = &value["dolls"][0];
+    assert_eq!(fall["angle"]["bone"], "head");
+    assert_eq!(fall["angle"]["tick"], 7);
+    assert_eq!(fall["angle"]["over_degrees"], 87.);
+    assert_eq!(fall["gap"]["bone"], "head");
+    assert_eq!(fall["gap"]["tick"], 7);
+    assert!(fall["gap"]["mm"].as_f64().unwrap() > 100.);
+    assert_eq!(value["good"], false);
+    assert!(fall["rest_s"].is_null());
+    if let Some(folder) = std::env::var_os("MOTION_PLOTS") {
+        use crate::picture::Shot;
+        let folder = std::path::PathBuf::from(folder);
+        let shot = Shot::new([960, 720]);
+        let plain = play.host.take(&shot).unwrap();
+        let overlay = play.host.take(&Shot { overlays: vec!["dolls".into()], ..shot.clone() }).unwrap();
+        assert!(plain != overlay);
+        assert!(plain == play.host.take(&shot).unwrap());
+        plain.write_png(folder.join("head.png")).unwrap();
+        overlay.write_png(folder.join("head-dolls.png")).unwrap();
+        println!("{report}");
+    }
+}
+
+#[test]
+fn a_joint_lost_before_physics_is_reported_even_if_the_solver_removes_every_limb() {
+    for skip in [0, 6] {
+        let (_folder, mut play) = start();
+        play.game_mut().case = Case::RemoveJoint;
+        play.step(skip);
+        let report = play
+            .motion(|p| {
+                p.step(9 - skip);
+            })
+            .unwrap();
+        assert!(play.game().world.first::<Doll>().is_none());
+        assert!(play.game().world.first::<Limb>().is_none());
+        assert_eq!(report.dolls.len(), 1);
+        assert_eq!(report.dolls[0].ticks, [if skip == 0 { 2 } else { 7 }, 7]);
+        let bad = report.find(About::Dolls).unwrap();
+        assert_eq!((&*bad.entity, bad.fault, bad.ticks), ("figure", "broken", [7; 2]));
+        let fault = report.check().unwrap_err();
+        for detail in ["head", "swing", "twist -95.0°", "tick 7"] {
+            assert!(fault.cause.contains(detail), "{detail} missing in {fault}");
+        }
+        assert!(play.host.session.state.order.dolls.is_none());
+    }
+}
+
+#[test]
+fn the_report_names_an_invalid_limb_before_the_solver_drops_its_chain() {
+    for change in ["attached", "dynamic body", "character controller"] {
+        let (_folder, mut play) = start();
+        play.step(6);
+        let world = &mut play.game_mut().world;
+        let head = turn_head(world);
+        match change {
+            "attached" => world.attach(head, world.find("figure")).unwrap(),
+            "dynamic body" => world.get_mut::<Body>(head).unwrap().kind = BodyKind::Kinematic,
+            _ => {
+                world.insert(head, Character::default());
+            }
+        }
+        let report = play
+            .motion(|p| {
+                p.step(1);
+            })
+            .unwrap();
+        assert!(play.game().world.first::<Doll>().is_none());
+        let bad = report.find(About::Dolls).unwrap();
+        assert_eq!((bad.fault, bad.ticks), ("broken", [7; 2]));
+        assert!(bad.what.contains("head") && bad.what.contains(change), "{report}");
+        assert_eq!(bad.what.contains("twist -95.0°"), change != "attached");
+    }
+}
+
+#[test]
+fn removing_the_figure_ends_the_fall_without_a_broken_joint() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::RemoveFigure;
+    let report = play
+        .motion(|p| {
+            p.step(9);
+        })
+        .unwrap();
+    assert!(play.game().world.first::<Limb>().is_none());
+    assert_eq!(report.dolls[0].ticks, [2, 6]);
+    assert!(report.find(About::Dolls).is_none(), "{report}");
+}
+
+#[test]
+fn a_carrier_projected_down_to_the_floor_is_not_a_visible_leap() {
+    let (_folder, mut play) = start();
+    let game = play.game_mut();
+    game.case = Case::FromHeight;
+    let figure = game.world.find("figure").unwrap();
+    game.world.get_mut::<Transform>(figure).unwrap().position = Vec3::UP;
+    let report = play
+        .motion(|p| {
+            p.step(12);
+        })
+        .unwrap();
+    assert_eq!(report.dolls[0].ticks, [3, 12]);
+    assert!(play.game().world.get::<Transform>(figure).unwrap().position.y < 0.1);
+    assert!(report.jumps.is_empty());
+    assert!(report.find(About::Figures).is_none(), "{report}");
+    report.check().unwrap();
+
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::Leap;
+    let report = play
+        .motion(|p| {
+            p.step(12);
+        })
+        .unwrap();
+    assert_eq!(report.find(About::Figures).unwrap().fault, "leaps");
+    assert!(report.dolls.is_empty());
+}
+
+#[test]
+fn replacing_a_doll_after_one_step_starts_an_independent_fall() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::Replace;
+    let report = play
+        .motion(|p| {
+            p.step(4);
+        })
+        .unwrap();
+    assert_eq!(report.dolls.iter().map(|f| (f.ticks, f.steps)).collect::<Vec<_>>(), [([2, 2], 1), ([3, 4], 2)]);
+    assert!(report.find(About::Dolls).is_none(), "{report}");
+}
+
+#[test]
+fn a_real_fall_has_the_same_bits_and_rest_time_with_a_watcher() {
+    let (folder, mut play) = start();
+    let before = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    assert!(before.to_value().get("dolls").is_none());
+    assert!(!before.to_string().contains("dolls"));
+    let report = play
+        .motion(|p| {
+            p.step(360);
+        })
+        .unwrap();
+    assert!(report.find(About::Dolls).is_none(), "{report}");
+    assert!(report.feet.is_empty(), "{report}");
+    assert_eq!(report.dolls.len(), 1);
+    let fall = &report.dolls[0];
+    assert_eq!(fall.ticks, [2, 361]);
+    assert!(fall.gap.as_ref().unwrap().size < GAP && fall.rest_gap.as_ref().unwrap().size < 5.);
+    assert!(fall.rest_angle.as_ref().is_none_or(|a| a.over < 5.));
+    assert_eq!(fall.rest_s.unwrap(), (fall.rest_tick.unwrap() - 1) as f64 * Tick::DT);
+    assert!(fall.rest_s.unwrap() <= 6.);
+    let mut plain = Play::<DropTest>::in_folder(folder.path(), 1, None).unwrap().still();
+    plain.step(361);
+    assert_eq!(plain.hash(), play.hash());
+    let game = play.game();
+    let (body, _) = game.world.first::<Limb>().unwrap();
+    assert!(!game.unused.is_asleep(body));
+    assert!(game.physics.is_asleep(body));
+    assert!(play.host.session.state.order.dolls.is_none());
+    let after = play
+        .motion(|p| {
+            p.step(2);
+        })
+        .unwrap();
+    assert!(after.dolls[0].rest_s.is_none());
+    assert!(after.to_string().contains("already lying"));
+    if std::env::var_os("MOTION_PLOTS").is_some() {
+        println!("{report}");
+    }
+}
+
+#[test]
+fn a_settled_overlay_uses_the_baked_colliders_even_if_the_figure_changes_scale() {
+    let (_folder, mut play) = start();
+    play.step(361);
+    let mut world = play.game().world.clone();
+    let library = play.host.composer.library.figures();
+    let (figure, doll) = world.first::<Doll>().unwrap();
+    assert_eq!(doll.phase, DollPhase::Lying);
+    let limb = doll.limbs[0];
+    let original = doll_overlay(&world, &library);
+    assert!(!original.lines.is_empty());
+    world.get_mut::<Transform>(figure).unwrap().scale = Vec3::ONE * 2.;
+    assert_eq!(original, doll_overlay(&world, &library));
+    let collider = world.get_mut::<Collider>(limb).unwrap();
+    collider.offset += Vec3::RIGHT;
+    collider.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
+    collider.shape = Collider::capsule(0.35, 1.2).shape;
+    assert_ne!(original, doll_overlay(&world, &library));
+}
+
+/// A joint with known axes. No step between measurements can put a broken one back together.
+struct Sample {
+    world: World,
+    library: Library,
+    figure: Entity,
+    limbs: [Entity; 3],
+    falls: Falls,
+}
+
+impl Sample {
+    fn new() -> Self {
+        Self::with_model("model")
+    }
+
+    fn with_model(model: &str) -> Self {
+        let mut library = Library::new();
+        library.add(model, mannequin());
+        library.add_graph("test", "test.toml", "[doll]").unwrap();
+        let mut plan = library.make_doll_plan(model, "test", mannequin()).unwrap();
+        plan.limbs.truncate(3);
+        let mut world = World::new();
+        let figure = world.spawn("figure");
+        world.with(figure, Animator::with_graph(model, "test"));
+        let limbs = std::array::from_fn(|_| world.spawn_unnamed());
+        for (i, (&entity, part)) in limbs.iter().zip(&mut plan.limbs).enumerate() {
+            world.with(entity, Transform::default()).with(entity, Limb { of: figure, part: i as u16 });
+            if i == 0 {
+                continue;
+            }
+            part.parent = Some(0);
+            part.axis = Vec3::UP;
+            part.middle = Quat::IDENTITY;
+            part.swing = 10.;
+            part.twist = [-10., 20.];
+            let kind = JointKind::Limb {
+                middle: part.middle,
+                axis: part.axis,
+                swing: part.swing,
+                twist: part.twist,
+                aim: Quat::IDENTITY,
+                tone: [0., 0.],
+            };
+            world.insert(entity, Joint { to_anchor: Some(Vec3::ZERO), ..Joint::new(kind, limbs[0]) });
+        }
+        library.add_doll_plan(model, "test", plan);
+        let plan = library.doll_plan(model, "test").unwrap().id;
+        world.with(figure, Doll { phase: DollPhase::Falling, plan, limbs: limbs.to_vec(), ..Doll::default() });
+        Self { world, library, figure, limbs, falls: Falls::default() }
+    }
+
+    fn initial(&mut self, degrees: f32) {
+        let joint = self.world.get_mut::<Joint>(self.limbs[1]).unwrap();
+        let JointKind::Limb { aim, .. } = &mut joint.kind else { unreachable!() };
+        *aim = Transform::default().turned(Vec3::UP, degrees).rotation;
+    }
+
+    fn pose(&mut self, tick: u32, twist: f32) {
+        self.pose_at(100 + u64::from(tick), tick, twist);
+    }
+
+    fn pose_at(&mut self, tick: u64, age: u32, twist: f32) {
+        self.world.insert(self.limbs[1], Transform::default().turned(Vec3::UP, twist));
+        self.world.get_mut::<Doll>(self.figure).unwrap().since = age;
+        let beat = Beat { tick, ..Beat::default() };
+        self.falls.record(&self.world, &self.library, None, &beat);
+    }
+
+    fn finish(self) -> (Fall, Vec<Finding>) {
+        let mut findings = Vec::new();
+        let fall = self.falls.judge(&mut findings).remove(0);
+        (fall, findings)
+    }
+}
+
+#[test]
+fn the_first_solve_is_checked_even_when_most_of_the_twist_was_inherited() {
+    let mut sample = Sample::new();
+    sample.initial(-55.);
+    for (i, degrees) in [-61., -46., -50., -38., -35.5, -26., -21., -18., -13., -10.].into_iter().enumerate() {
+        sample.pose(i as u32 + 1, degrees);
+    }
+    let (fall, findings) = sample.finish();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!((findings[0].fault, findings[0].ticks), ("angle", [101; 2]));
+    assert!((findings[0].size - 51.).abs() < 0.001);
+    let near = |a: Option<JointAngle>, over: f32, tick: u64| {
+        let a = a.unwrap();
+        assert_eq!(a.tick, tick);
+        assert!((a.over - over).abs() < 0.001, "{a:?}");
+    };
+    near(fall.initial, 45_f32, 101);
+    near(fall.first, 51., 101);
+    near(fall.angle, 51., 101);
+    let added = fall.added.unwrap();
+    assert!((added.added - 6.).abs() < 0.001);
+    assert!((added.initial.unwrap() - 45.).abs() < 0.001);
+    near(Some(added), 51., 101);
+    near(fall.after_six, 11., 107);
+    assert_eq!(fall.under_25, Some(Recovery { tick: 106, steps: 6 }));
+    assert_eq!(fall.under_5, Some(Recovery { tick: 109, steps: 9 }));
+}
+
+#[test]
+fn the_whole_first_peak_counts_even_if_the_clip_started_farther_out() {
+    for (model, bound) in [("model", 25.), ("mannequin", 40.)] {
+        for delta in [-0.1, 0.1] {
+            let mut sample = Sample::with_model(model);
+            sample.initial(-70.);
+            sample.pose(1, -10. - bound - delta);
+            sample.pose(2, 0.);
+            let (fall, findings) = sample.finish();
+            assert!(fall.added.is_none());
+            assert_eq!(findings.is_empty(), delta < 0., "{model} {delta}: {fall:?}");
+            if let Some(bad) = findings.first() {
+                assert_eq!((bad.fault, bad.ticks), ("angle", [101; 2]));
+            }
+        }
+    }
+}
+
+#[test]
+fn every_originally_affected_side_must_be_back_at_the_same_time() {
+    let mut sample = Sample::new();
+    sample.initial(-20.);
+    let other = sample.limbs[2];
+    let joint = sample.world.get_mut::<Joint>(other).unwrap();
+    let JointKind::Limb { aim, .. } = &mut joint.kind else { unreachable!() };
+    *aim = Transform::default().turned(Vec3::UP, 30.).rotation;
+    for (i, (a, b)) in [(0., 28.), (-20., 0.), (0., 0.)].into_iter().enumerate() {
+        sample.world.insert(other, Transform::default().turned(Vec3::UP, b));
+        sample.pose(i as u32 + 1, a);
+    }
+    let (fall, findings) = sample.finish();
+    assert!(findings.is_empty());
+    assert_eq!(fall.under_5, Some(Recovery { tick: 103, steps: 3 }));
+    assert_eq!(fall.added.unwrap().tick, 102);
+}
+
+#[test]
+fn the_initial_pose_and_first_solve_share_a_tick_and_a_freeze_does_not_age_the_fall() {
+    let mut sample = Sample::new();
+    sample.initial(-55.);
+    for tick in 101..=109 {
+        sample.pose_at(tick, 1, -31.);
+    }
+    sample.pose_at(110, 2, -11.);
+    assert_eq!(sample.falls.seen.len(), 1);
+    let (fall, findings) = sample.finish();
+    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(fall.under_25, Some(Recovery { tick: 101, steps: 1 }));
+    assert_eq!(fall.under_5, Some(Recovery { tick: 110, steps: 2 }));
+    let value = super::super::text::fall_value(&fall);
+    assert_eq!(value["initial"]["tick"], 101);
+    assert_eq!(value["first"]["tick"], 101);
+    assert_eq!(value["under_5_steps"], 2);
+    assert_eq!(value["under_5_tick"], 110);
+    assert_eq!(value["steps"], 2);
+    assert!(fall.after_six.is_none());
+}
+
+#[test]
+fn no_inheritance_for_the_other_side_axis_bone_or_a_second_excursion() {
+    for which in ["opposite", "swing", "other", "again"] {
+        let mut sample = Sample::new();
+        sample.initial(-70.);
+        sample.pose(1, if which == "again" { 0. } else { -30. });
+        let other = sample.limbs[2];
+        if which == "other" {
+            sample.world.insert(other, Transform::default().turned(Vec3::UP, -45.));
+        }
+        if which == "swing" {
+            sample.world.insert(sample.limbs[0], Transform::default().turned(Vec3::RIGHT, 45.));
+            sample.world.insert(other, Transform::default().turned(Vec3::RIGHT, 45.));
+        }
+        sample.pose(
+            2,
+            match which {
+                "opposite" => 55.,
+                "again" => -45.,
+                _ => -30.,
+            },
+        );
+        let (fall, findings) = sample.finish();
+        assert_eq!(findings.len(), 1, "{which}: {fall:?}");
+        assert_eq!(findings[0].fault, "angle");
+        assert_eq!(findings[0].ticks, [102; 2], "{which}");
+        assert!((fall.added.unwrap().added - 35.).abs() < 0.001, "{which}");
+        if which == "swing" {
+            assert!(findings[0].what.contains("swing"));
+        }
+    }
+}
+
+#[test]
+fn a_short_script_cannot_hide_a_bad_rest_or_a_missing_joint() {
+    let mut sample = Sample::new();
+    sample.pose(1, 42.);
+    sample.world.get_mut::<Doll>(sample.figure).unwrap().phase = DollPhase::Lying;
+    sample.world.get_mut::<Transform>(sample.limbs[2]).unwrap().position.x = 0.009;
+    sample.pose(2, 27.);
+    let (fall, findings) = sample.finish();
+    assert!(fall.angle.unwrap().over > 21.);
+    assert!(fall.rest_angle.unwrap().over < 8.);
+    for fault in ["angle", "gap"] {
+        assert!(findings.iter().any(|f| f.fault == fault && f.ticks == [102; 2] && f.what.contains("at rest")));
+    }
+    let mut sample = Sample::new();
+    sample.world.remove::<Joint>(sample.limbs[1]);
+    sample.pose(1, 0.);
+    assert_eq!(sample.finish().1[0].fault, "broken");
+}
+
+#[test]
+fn sinking_uses_the_solid_floor_and_not_the_world_origin_or_another_limb() {
+    let mut sample = Sample::new();
+    let mut physics = Physics::new();
+    let floor = sample.world.spawn("floor");
+    sample.world.with(floor, Transform::at(Vec3::UP * 3.5)).with(floor, Collider::cuboid(Vec3::new(10., 1., 10.)));
+    let sensor = sample.world.spawn("sensor");
+    sample.world.with(sensor, Transform::at(Vec3::UP * 4.2)).with(sensor, Collider::ball(1.).sensor());
+    let wall = sample.world.spawn("wall");
+    sample
+        .world
+        .with(wall, Transform::at(Vec3::new(0.51, 4., 0.)))
+        .with(wall, Collider::cuboid(Vec3::new(1., 4., 10.)));
+    let shape = Collider::capsule(0.15, 0.4);
+    let fast = Body { velocity: Vec3::UP * 90., ..Body::dynamic() };
+    let root = sample.limbs[0];
+    sample.world.with(root, shape.clone()).with(root, fast);
+    for entity in sample.limbs {
+        sample.world.insert(entity, Transform::at(Vec3::UP * 4.1));
+    }
+    physics.sync(&mut sample.world);
+    assert!(depth(&physics, &Transform::at(Vec3::UP * 4.3), &shape).is_none());
+    let beat = Beat { tick: 51, ..Beat::default() };
+    let mut observation = DollObservation::default();
+    observation.after(&sample.world, &physics);
+    sample.falls.record(&sample.world, &sample.library, Some(&observation), &beat);
+    let (fall, findings) = sample.finish();
+    assert!((fall.sank.unwrap().size - 100.).abs() < 0.1);
+    for fault in ["sank", "flew"] {
+        assert!(findings.iter().any(|f| f.fault == fault && f.ticks == [51; 2]), "{findings:?}");
+    }
+}
+
+#[test]
+fn the_inside_probe_is_measured_to_the_floor_even_with_a_shelf_over_it() {
+    let mut world = World::new();
+    let floor = world.spawn("floor");
+    world.with(floor, Transform::at(Vec3::DOWN * 0.5)).with(floor, Collider::cuboid(Vec3::new(2., 1., 2.)));
+    let shelf = world.spawn("shelf");
+    world.with(shelf, Transform::at(Vec3::UP * 0.25)).with(shelf, Collider::cuboid(Vec3::new(2., 0.1, 2.)));
+    let mut physics = Physics::new();
+    physics.sync(&mut world);
+    // The lower cap centre is 50 mm below the floor and the cap reaches 150 mm farther.
+    let sank = depth(&physics, &Transform::default(), &Collider::capsule(0.15, 0.4)).unwrap();
+    assert!((sank - 0.2).abs() < 1e-5, "{sank}");
+}
+
+#[test]
+fn sinking_is_perpendicular_to_a_slope_on_both_sides_of_its_surface() {
+    let mut world = World::new();
+    let floor = world.spawn("slope");
+    let slope = Transform::default().turned(Vec3::RIGHT, 30.);
+    let normal = slope.rotation * Vec3::UP;
+    world.with(floor, slope).with(floor, Collider::cuboid(Vec3::new(4., 1., 4.)));
+    let mut physics = Physics::new();
+    physics.sync(&mut world);
+    let shape = Collider::capsule(0.15, 0.4);
+    for (distance, expected) in [(0.60, 0.10), (0.50, 0.20)] {
+        let place = Transform { position: normal * distance, ..slope };
+        let sank = depth(&physics, &place, &shape).unwrap();
+        assert!((sank - expected).abs() < 1e-5, "{sank}");
+    }
+}
+
+#[test]
+fn the_twelfth_tick_is_the_last_one_with_an_allowance() {
+    let mut sample = Sample::new();
+    sample.initial(-30.);
+    for tick in 1..=12 {
+        sample.pose(tick, -30.);
+    }
+    assert!(sample.falls.seen[0].fall.added.is_none());
+    sample.pose(13, -30.);
+    let (fall, findings) = sample.finish();
+    assert!(findings.is_empty());
+    let added = fall.added.unwrap();
+    assert_eq!(added.tick, 113);
+    assert!((added.over - 20.).abs() < 0.001);
+    assert!(fall.under_5.is_none());
+
+    // A watcher that joined halfway through cannot know how far the joint has already returned.
+    let mut sample = Sample::new();
+    sample.initial(-55.);
+    sample.pose(3, -55.);
+    let (fall, findings) = sample.finish();
+    assert!(fall.initial.is_none() && fall.first.is_none());
+    assert_eq!(fall.angle, fall.added);
+    assert_eq!(findings[0].ticks, [103; 2]);
+}
+
+#[test]
+fn waking_does_not_restore_an_allowance_from_the_original_pose() {
+    let mut sample = Sample::new();
+    sample.initial(-55.);
+    sample.world.get_mut::<Doll>(sample.figure).unwrap().resumed = true;
+    sample.pose(1, -55.);
+    let (fall, findings) = sample.finish();
+    assert!(fall.initial.is_none());
+    assert_eq!(fall.first, fall.added);
+    assert_eq!(findings[0].fault, "angle");
+}
+
+#[test]
+fn the_limbs_of_a_replaced_plan_cannot_be_attributed_to_the_new_one() {
+    let mut sample = Sample::new();
+    sample.world.get_mut::<Doll>(sample.figure).unwrap().plan = 0;
+    sample.pose(1, -55.);
+    assert!(sample.falls.seen.is_empty());
+}
+
+#[test]
+fn a_wake_an_edit_and_a_rewind_start_separate_observations() {
+    let mut sample = Sample::new();
+    sample.pose(1, 0.);
+    sample.world.get_mut::<Doll>(sample.figure).unwrap().phase = DollPhase::Lying;
+    sample.pose(2, 0.);
+    sample.world.get_mut::<Doll>(sample.figure).unwrap().phase = DollPhase::Falling;
+    sample.pose(3, 0.);
+    for (tick, broken) in [(104, true), (99, false)] {
+        let beat = Beat { tick, broken, ..Beat::default() };
+        sample.falls.record(&sample.world, &sample.library, None, &beat);
+    }
+    let mut findings = Vec::new();
+    let falls = sample.falls.judge(&mut findings);
+    assert!(findings.is_empty());
+    assert_eq!(falls.iter().map(|f| f.ticks).collect::<Vec<_>>(), [[101, 102], [103; 2], [104; 2], [99; 2]]);
+    assert_eq!(falls[0].rest_tick, Some(102));
+    assert!(falls[1..].iter().all(|f| f.rest_tick.is_none()));
+}
+
+#[test]
+fn an_unfinished_fall_is_only_bad_at_the_deadline() {
+    let mut sample = Sample::new();
+    sample.pose(359, 0.);
+    assert!(sample.finish().1.is_empty());
+    let mut sample = Sample::new();
+    sample.pose(360, 0.);
+    let (_, findings) = sample.finish();
+    assert_eq!(findings[0].fault, "awake");
+    assert_eq!(findings[0].ticks, [460; 2]);
+}
+
+#[test]
+fn the_worst_angle_can_be_improving_while_another_joint_gets_worse() {
+    let mut sample = Sample::new();
+    sample.initial(-55.);
+    sample.world.insert(sample.limbs[2], Transform::default().turned(Vec3::RIGHT, 21.));
+    sample.pose(1, -34.);
+    sample.pose(2, -15.);
+    let (fall, findings) = sample.finish();
+    assert!(findings.is_empty());
+    let raw = fall.angle.as_ref().unwrap();
+    assert_eq!(raw.axis, "twist");
+    assert!((raw.initial.unwrap() - 45.).abs() < 0.001);
+    assert!((raw.over - 24.).abs() < 0.001);
+    assert_eq!(raw.added, 0.);
+    let added = fall.added.as_ref().unwrap();
+    assert_ne!(raw.bone, added.bone);
+    assert_eq!(added.axis, "swing");
+    assert_eq!(added.initial, Some(0.));
+    assert!((added.added - 11.).abs() < 0.001);
+    let report = super::super::text::fall_value(&fall);
+    assert_eq!(report["angle"]["initial_degrees"], 45.);
+    assert_eq!(report["angle"]["added_degrees"], 0.);
+    assert_eq!(report["added"]["added_degrees"], 11.);
+}
+
+#[test]
+fn checking_a_file_before_adding_it_to_a_game_lists_its_limbs() {
+    let (folder, mut play) = start();
+    let path = folder.path().join("figure.glb");
+    std::fs::write(&path, agentengine_animation::MANNEQUIN).unwrap();
+    let report = play.host.scene_verb("check", &json!({"model": path})).unwrap().unwrap();
+    let text = report["model"].as_str().unwrap();
+    let table = text.split_once("doll, ").unwrap().1;
+    assert!(table.contains("limits from 6 clips"));
+    assert!(table.contains("head"));
+    assert!(table.contains("mass kg"));
+    if std::env::var_os("MOTION_PLOTS").is_some() {
+        println!("doll, {table}");
+    }
+}

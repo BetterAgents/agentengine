@@ -356,12 +356,52 @@ fn a_limb_stopped_by_the_floor_takes_its_children_with_it() {
     let root = doll.limbs[plan.limbs[index].parent.unwrap() as usize];
     world.get_mut::<Transform>(root).unwrap().position += Vec3::UP * 0.2;
     let first = Doll { since: 0, ..doll };
-    assert!(constrain(world, &figures, figure, &first));
+    assert!(constrain(world, &scene.solver, &figures, figure, &first));
     let place = |e| world.get::<Transform>(e).unwrap().matrix();
     let anchor = |e| world.get::<Joint>(e).unwrap().to_anchor.unwrap();
     assert!(place(parent).origin.distance_to(place(root) * anchor(parent)) < 0.041);
     assert!(place(child).origin.distance_to(place(parent) * anchor(child)) < 0.041);
     assert!(place(child).origin.distance_to(before) > 0.1);
+}
+
+#[test]
+fn a_stopped_limb_pushes_back_only_against_ground_it_can_hit() {
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(2);
+    plan.apart = vec![(0, 1)];
+    figures.add_doll_plan("mannequin", "move", plan);
+    for (hits, stopped) in [("figure", true), ("floor", false)] {
+        let mut scene = Scene::new();
+        let figure = scene.figure("move");
+        let world = &mut scene.world;
+        let floor = world.find("floor").unwrap();
+        let ground = world.get_mut::<Collider>(floor).unwrap();
+        ground.layers = "floor".into();
+        ground.hits = hits.into();
+        let actor = world.get_mut::<Collider>(figure).unwrap();
+        actor.layers = "figure".into();
+        actor.hits = "floor".into();
+        begin(world, &figures, figure, Blow::default()).unwrap();
+        scene.tick(&figures);
+        let world = &mut scene.world;
+        let doll = world.get::<Doll>(figure).unwrap().clone();
+        let (root, foot) = (doll.limbs[0], doll.limbs[1]);
+        // The foot caught the floor while the hips continued another 20 cm.
+        let sole = world.get_mut::<Collider>(foot).unwrap();
+        sole.shape = Collider::capsule(0.04, 0.10).shape;
+        sole.offset = Vec3::ZERO;
+        sole.rotation = Quat::IDENTITY;
+        world.insert(foot, Transform::at(Vec3::UP * 0.05));
+        world.insert(root, Transform::at(Vec3::UP * 0.4));
+        let anchor = Vec3::DOWN * 0.55;
+        world.get_mut::<Joint>(foot).unwrap().to_anchor = Some(anchor);
+        scene.solver.sync(world);
+        assert!(constrain(world, &scene.solver, &figures, figure, &doll));
+        let at = world.global(foot).origin;
+        assert!(at.distance_to(world.global(root) * anchor) < 0.041);
+        assert_eq!(at.y > 0.049, stopped, "{hits} {at:?}");
+    }
 }
 
 #[test]

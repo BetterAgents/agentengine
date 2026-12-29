@@ -1,0 +1,497 @@
+//! One sample per physics tick, even off camera. Keep the peaks, not a copy of every limb at every tick.
+use super::record::Beat;
+use super::{About, Fall, Finding, JointAngle, LimbPeak, Recovery};
+use crate::bodies::doll::capsule;
+use crate::physics::{Body, BodyKind, Character, Collider, Filter, Joint, JointKind, Physics};
+use agentengine_animation::{Animator, Doll, DollPhase, Library, Limb, LimbPlan, Overlay};
+use agentengine_core::{Tick, Vec3};
+use agentengine_world::{Entity, Transform, World};
+use std::collections::BTreeMap;
+
+#[cfg(test)]
+mod tests;
+
+const REST: u32 = 360;
+const END: f32 = 5.;
+const GAP: f64 = 80.;
+/// A limb that moves almost a metre in a single tick may have been shot away at handover.
+const FAST: f64 = 50.;
+
+/// What can only be seen inside Step::physics. These samples belong to one tick, never to a save.
+#[derive(Default)]
+pub(crate) struct DollObservation {
+    lost: Vec<Lost>,
+    solved: BTreeMap<Entity, Solved>,
+}
+
+struct Solved {
+    asleep: bool,
+    depth: Option<f64>,
+}
+
+struct Lost {
+    figure: Entity,
+    plan: u64,
+    limbs: Vec<Entity>,
+    joint: Missing,
+}
+
+#[derive(Clone, Debug)]
+struct Missing {
+    bone: String,
+    problem: &'static str,
+    angles: Option<(f32, f32)>,
+}
+
+const DISCONNECTED: &str = "is missing or disconnected";
+
+fn observed(doll: &Doll) -> bool {
+    doll.physical() && matches!(doll.phase, DollPhase::Falling | DollPhase::Lying)
+}
+
+fn limb(world: &World, figure: Entity, doll: &Doll, i: usize) -> Option<(Entity, Transform)> {
+    let entity = *doll.limbs.get(i)?;
+    let tag = world.get::<Limb>(entity)?;
+    if tag.of != figure || usize::from(tag.part) != i {
+        return None;
+    }
+    Some((entity, *world.get::<Transform>(entity)?))
+}
+
+fn disconnected(world: &World, figure: Entity, doll: &Doll, i: usize, part: &LimbPlan) -> Option<&'static str> {
+    let Some((entity, _)) = limb(world, figure, doll, i) else { return Some(DISCONNECTED) };
+    if world.parent(entity).is_some() {
+        return Some("has a limb attached to another entity");
+    }
+    if world.has::<Character>(entity) {
+        return Some("has a limb driven by a character controller");
+    }
+    if world.get::<Body>(entity).is_none_or(|b| b.group != Some(figure) || b.kind != BodyKind::Dynamic) {
+        return Some("has lost its dynamic body");
+    }
+    if !world.has::<Collider>(entity) {
+        return Some("has lost its collider");
+    }
+    let parent = part.parent?;
+    let connected = world.get::<Joint>(entity).is_some_and(|joint| {
+        matches!(joint.kind, JointKind::Limb { .. })
+            && joint.to.is_some()
+            && joint.to.as_ref() == doll.limbs.get(usize::from(parent))
+    });
+    (!connected).then_some(DISCONNECTED)
+}
+
+impl DollObservation {
+    pub(super) fn clear(&mut self) {
+        self.lost.clear();
+        self.solved.clear();
+    }
+
+    pub(super) fn lost_joint(&self) -> bool {
+        !self.lost.is_empty()
+    }
+
+    /// A broken chain is discarded before the solver runs. A removed figure has no chain to check.
+    pub(crate) fn before(&mut self, world: &World, library: &Library) {
+        for (figure, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
+            let Some(animator) = world.get::<Animator>(figure) else { continue };
+            let Some(plan) = library.doll_plan(&animator.model, &animator.graph).filter(|p| p.id == doll.plan) else {
+                continue;
+            };
+            let place = |i| limb(world, figure, doll, i);
+            for (i, part) in plan.limbs.iter().enumerate() {
+                let Some(problem) = disconnected(world, figure, doll, i, part) else { continue };
+                let here = place(i);
+                let up = part.parent.and_then(|p| place(usize::from(p)));
+                let Some(bone) = library.rig(&animator.model).and_then(|r| r.skeleton.bones.get(part.bone)) else {
+                    break;
+                };
+                // Only unparented limb transforms are in the same space.
+                let angles = here
+                    .zip(up)
+                    .filter(|((child, _), (parent, _))| {
+                        world.parent(*child).is_none() && world.parent(*parent).is_none()
+                    })
+                    .map(|((_, here), (_, up))| part.angles(up.rotation.inverse() * here.rotation));
+                let joint = Missing { bone: bone.name.clone(), problem, angles };
+                self.lost.push(Lost { figure, plan: plan.id, limbs: doll.limbs.clone(), joint });
+                break;
+            }
+        }
+    }
+
+    /// Use the solver that actually stepped the limbs. A game can own several.
+    pub(crate) fn after(&mut self, world: &World, physics: &Physics) {
+        for (_, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
+            for &entity in &doll.limbs {
+                let Some(here) = world.get::<Transform>(entity) else { continue };
+                let asleep = physics.is_asleep(entity);
+                let depth = world.get::<Collider>(entity).and_then(|shape| depth(physics, here, shape));
+                self.solved.insert(entity, Solved { asleep, depth });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Falls {
+    last: BTreeMap<Entity, usize>,
+    seen: Vec<Observed>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Observed {
+    fall: Fall,
+    plan: u64,
+    limbs: Vec<Entity>,
+    limit: f32,
+    inherited: Vec<Handover>,
+    broken: Option<(Missing, u64)>,
+    awake: Option<(String, u64)>,
+}
+
+/// Keep the start and what is still left of it, separately for swing and each end of the twist.
+#[derive(Clone, Copy, Debug, Default)]
+struct Handover {
+    start: Option<[f32; 3]>,
+    left: [f32; 3],
+}
+
+fn peak(best: &mut Option<LimbPeak>, bone: &str, tick: u64, size: f64) {
+    if best.as_ref().is_none_or(|old| size > old.size) {
+        *best = Some(LimbPeak { bone: bone.to_owned(), tick, size });
+    }
+}
+
+impl Falls {
+    fn previous(&self, figure: Entity, plan: u64, limbs: &[Entity], beat: &Beat) -> Option<usize> {
+        self.last.get(&figure).copied().filter(|&i| {
+            let old = &self.seen[i];
+            !beat.broken
+                && old.fall.ticks[1].checked_add(1) == Some(beat.tick)
+                && old.plan == plan
+                && old.limbs == limbs
+        })
+    }
+
+    pub(super) fn record(
+        &mut self,
+        world: &World,
+        library: &Library,
+        observation: Option<&DollObservation>,
+        beat: &Beat,
+    ) {
+        let tick = beat.tick;
+        for lost in observation.into_iter().flat_map(|o| &o.lost) {
+            if !world.has::<Animator>(lost.figure) {
+                continue;
+            }
+            let broken = (lost.joint.clone(), tick);
+            if let Some(i) = self.previous(lost.figure, lost.plan, &lost.limbs, beat) {
+                self.seen[i].fall.ticks[1] = tick;
+                self.seen[i].broken.get_or_insert(broken);
+            } else {
+                // Recording may have begun on the very tick that lost the joint.
+                self.seen.push(Observed {
+                    fall: Fall { name: world.label(lost.figure), ticks: [tick; 2], ..Fall::default() },
+                    broken: Some(broken),
+                    ..Observed::default()
+                });
+            }
+        }
+        for (figure, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
+            let Some(animator) = world.get::<Animator>(figure) else { continue };
+            let Some(plan) = library.doll_plan(&animator.model, &animator.graph) else { continue };
+            if doll.plan != plan.id {
+                continue;
+            }
+            let Some(rig) = library.rig(&animator.model) else { continue };
+            let lying = doll.phase == DollPhase::Lying;
+            let previous = self.previous(figure, plan.id, &doll.limbs, beat).filter(|&i| {
+                let old = &self.seen[i];
+                (lying || old.fall.rest_tick.is_none() && old.fall.steps <= doll.since)
+                    && old.inherited.len() == plan.limbs.len()
+            });
+            let index = previous.unwrap_or_else(|| {
+                let index = self.seen.len();
+                self.last.insert(figure, index);
+                self.seen.push(Observed {
+                    fall: Fall { name: world.label(figure), ticks: [tick; 2], ..Fall::default() },
+                    plan: plan.id,
+                    limbs: doll.limbs.clone(),
+                    inherited: vec![Handover::default(); plan.limbs.len()],
+                    limit: if animator.model == "mannequin" { 40. } else { 25. },
+                    ..Observed::default()
+                });
+                index
+            });
+            let own = &mut self.seen[index];
+            let first = previous.is_none() && !lying && doll.since == 1;
+            let fall = &mut own.fall;
+            fall.ticks[1] = tick;
+            if lying && fall.rest_tick.is_none() {
+                fall.rest_tick = Some(tick);
+                if previous.is_some() {
+                    fall.steps = fall.steps.saturating_add(1);
+                    fall.rest_s = Some(f64::from(fall.steps) * Tick::DT);
+                }
+            } else if !lying {
+                fall.steps = doll.since;
+            }
+
+            let mut remaining = 0_f32;
+            let place = |i| limb(world, figure, doll, i);
+            for (i, part) in plan.limbs.iter().enumerate() {
+                let Some(bone) = rig.skeleton.bones.get(part.bone).map(|bone| bone.name.as_str()) else { continue };
+                let broken = |angles| (Missing { bone: bone.to_owned(), problem: DISCONNECTED, angles }, tick);
+                let Some((entity, here)) = place(i) else {
+                    own.broken.get_or_insert_with(|| broken(None));
+                    continue;
+                };
+                if let Some(body) = world.get::<Body>(entity) {
+                    peak(&mut fall.speed, bone, tick, body.velocity.length());
+                }
+                if let Some(solved) = observation.and_then(|o| o.solved.get(&entity)) {
+                    if lying && !solved.asleep {
+                        own.awake.get_or_insert_with(|| (bone.to_owned(), tick));
+                    }
+                    if let Some(depth) = solved.depth {
+                        peak(&mut fall.sank, bone, tick, depth * 1e3);
+                    }
+                }
+                let Some((parent, up)) = part.parent.and_then(|p| place(usize::from(p))) else { continue };
+                let relative = up.rotation.inverse() * here.rotation;
+                let joint = world.get::<Joint>(entity).filter(|joint| joint.to == Some(parent));
+                if let Some(Joint { anchor, to_anchor: Some(other), kind: JointKind::Limb { aim, .. }, .. }) = joint {
+                    let gap = (here.matrix() * *anchor).distance_to(up.matrix() * *other) * 1e3;
+                    peak(&mut fall.gap, bone, tick, gap);
+                    if lying {
+                        peak(&mut fall.rest_gap, bone, tick, gap);
+                    }
+                    // Waking resets the clock, but the motor still holds the original handover pose.
+                    if first && !doll.resumed {
+                        let start = part.excess(*aim);
+                        own.inherited[i] = Handover { start: Some(start), left: start };
+                    }
+                } else {
+                    own.broken.get_or_insert_with(|| broken(Some(part.angles(relative))));
+                }
+                let outside = part.excess(relative);
+                for (side, raw) in outside.into_iter().enumerate() {
+                    let initial = own.inherited[i].start.map(|start| start[side]);
+                    let left = &mut own.inherited[i].left[side];
+                    if initial.is_some_and(|start| start > 0.) {
+                        remaining = remaining.max(raw);
+                    }
+                    // An excursion that has already shrunk cannot grow back for free.
+                    *left = left.min(raw);
+                    let credit = if !lying && fall.steps <= 12 { *left } else { 0. };
+                    let angle = Angle { part, bone, tick, side, initial, over: raw, added: raw - credit };
+                    if first {
+                        if let Some(over) = initial {
+                            Angle { over, added: 0., ..angle }.peak(&mut fall.initial);
+                        }
+                        angle.peak(&mut fall.first);
+                    }
+                    angle.peak(&mut fall.angle);
+                    if angle.added > fall.added.as_ref().map_or(0., |a| a.added) {
+                        fall.added = Some(angle.detail());
+                    }
+                    if fall.steps > 6 || lying {
+                        angle.peak(&mut fall.after_six);
+                    }
+                    if lying {
+                        angle.peak(&mut fall.rest_angle);
+                    }
+                }
+            }
+            if fall.initial.is_some() && own.broken.is_none() {
+                let now = Recovery { tick, steps: fall.steps };
+                if remaining < 25. {
+                    fall.under_25.get_or_insert(now);
+                }
+                if remaining < END {
+                    fall.under_5.get_or_insert(now);
+                }
+            }
+        }
+    }
+
+    pub(super) fn judge(self, findings: &mut Vec<Finding>) -> Vec<Fall> {
+        self.seen.into_iter().map(|seen| seen.judge(findings)).collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Angle<'a> {
+    part: &'a LimbPlan,
+    bone: &'a str,
+    tick: u64,
+    side: usize,
+    over: f32,
+    initial: Option<f32>,
+    added: f32,
+}
+
+impl Angle<'_> {
+    fn peak(self, best: &mut Option<JointAngle>) {
+        if self.over > best.as_ref().map_or(0., |old| old.over) {
+            *best = Some(self.detail());
+        }
+    }
+
+    fn detail(self) -> JointAngle {
+        let Self { part, bone, tick, side, over, initial, added } = self;
+        let axis = if side == 0 { "swing" } else { "twist" };
+        let limit = [part.swing, part.twist[0], part.twist[1]][side];
+        let degrees = if side == 1 { limit - over } else { limit + over };
+        JointAngle { bone: bone.into(), tick, axis, degrees, limit, over, initial, added }
+    }
+}
+
+pub(crate) fn doll_overlay(world: &World, library: &Library) -> Overlay {
+    let mut out = Overlay::default();
+    agentengine_animation::doll::overlay_with(world, library, &mut out, |entity, here| {
+        capsule(here, world.get::<Collider>(entity)?)
+    });
+    out
+}
+
+/// Test the end caps and the middle against scenery. A slope's normal gives the depth,
+/// and the other limbs of a pile cannot be mistaken for the floor.
+fn depth(physics: &Physics, here: &Transform, collider: &Collider) -> Option<f64> {
+    let (a, b, radius) = capsule(here, collider)?;
+    let below = |point: Vec3| {
+        let mut filter = Filter::all().still();
+        let mut deepest = None;
+        while let Some(hit) = physics.closest(point, radius, &filter) {
+            if hit.distance > 0. {
+                if hit.normal.y > 0.5 {
+                    // Every remaining surface is farther away.
+                    return Some(deepest.unwrap_or(f64::from((radius - hit.distance).max(0.))));
+                }
+            } else {
+                // Inside a solid, measure back to its own upper face. A shelf above it can be nearer to the ray.
+                let up = radius.max(0.5);
+                let top = physics.ray_all(point + Vec3::UP * f64::from(up), Vec3::DOWN, up, &filter);
+                if let Some(face) = top.iter().find(|h| h.entity == hit.entity && h.normal.y > 0.5) {
+                    let amount = f64::from(radius) + (face.point - point).dot(face.normal);
+                    deepest = Some(amount.max(deepest.unwrap_or(0.)));
+                }
+            }
+            // A nearby wall can hide the floor from the first closest-point query.
+            filter = filter.without(hit.entity);
+        }
+        deepest
+    };
+    [a, (a + b) * 0.5, b].into_iter().filter_map(below).reduce(f64::max)
+}
+
+impl Observed {
+    fn judge(self, findings: &mut Vec<Finding>) -> Fall {
+        let fall = self.fall;
+        let mut bad = |fault, tick, size, unit, what, cause: &str, fix: &str| {
+            findings.push(Finding {
+                about: About::Dolls,
+                bad: true,
+                fault,
+                entity: fall.name.clone(),
+                ticks: [tick; 2],
+                size,
+                unit,
+                what,
+                cause: cause.into(),
+                fix: fix.into(),
+            });
+        };
+        if let Some((Missing { bone, problem, angles }, tick)) = self.broken {
+            let measured =
+                angles.map_or_else(String::new, |(swing, twist)| format!(", swing {swing:.1}°, twist {twist:.1}°"));
+            bad(
+                "broken",
+                tick,
+                1.,
+                "joint",
+                format!("the joint at `{bone}` {problem}{measured}"),
+                "the limb no longer belongs to an intact chain of bodies",
+                "keep each limb as a separate dynamic body with its collider and joint until the figure gets up",
+            );
+        }
+        // The handover explains a peak. Every solved pose must still respect the limit.
+        let moving = fall.angle.as_ref().filter(|a| a.over >= self.limit);
+        let rest = fall.rest_angle.as_ref().filter(|a| a.over >= END);
+        if let Some(a) = rest.or(moving) {
+            let when = if rest.is_some() { "at rest" } else { "in the fall" };
+            let what = format!(
+                "{} of `{}` reaches {:.1}°, {:.1}° past its {:.1}° limit {when}",
+                a.axis, a.bone, a.degrees, a.over, a.limit,
+            );
+            bad(
+                "angle",
+                a.tick,
+                f64::from(a.over),
+                "degrees",
+                what,
+                "the joint went outside the range learned from the clips or set in the graph",
+                "look at the `dolls` overlay, check this bone in `[doll.limits]` and move the blow closer to the body",
+            );
+        }
+        let rest = fall.rest_gap.as_ref().filter(|g| g.size >= f64::from(END));
+        if let Some(gap) = rest.or_else(|| fall.gap.as_ref().filter(|g| g.size >= GAP)) {
+            let when = if rest.is_some() { "at rest" } else { "in the fall" };
+            bad(
+                "gap",
+                gap.tick,
+                gap.size,
+                "mm",
+                format!("a gap of {:.1} mm at `{}` {when}", gap.size, gap.bone),
+                "the two anchors of the joint are apart",
+                "check the anchors and the starting pose for a limb caught in a wall or another body",
+            );
+        }
+        if let Some(depth) = fall.sank.as_ref().filter(|d| d.size >= GAP) {
+            bad(
+                "sank",
+                depth.tick,
+                depth.size,
+                "mm",
+                format!("`{}` sank {:.1} mm into the ground", depth.bone, depth.size),
+                "a limb capsule reaches far into a solid surface",
+                "look at `dolls` and `physics` together and start the fall clear of the ground",
+            );
+        }
+        if let Some(speed) = fall.speed.as_ref().filter(|s| s.size >= FAST) {
+            bad(
+                "flew",
+                speed.tick,
+                speed.size,
+                "m/s",
+                format!("`{}` flew at {:.1} m/s", speed.bone, speed.size),
+                "the limb is moving unusually fast for a fall",
+                "check the speed at handover and the impulse in newton seconds against the mass in kilograms",
+            );
+        }
+        if let Some((bone, tick)) = self.awake {
+            bad(
+                "awake",
+                tick,
+                1.,
+                "limb",
+                format!("`{bone}` is still awake while the figure lies"),
+                "the solver and the figure disagree about rest",
+                "check for another body pushing this limb and keep stepping the physics",
+            );
+        } else if fall.rest_tick.is_none() && fall.steps >= REST {
+            bad(
+                "awake",
+                fall.ticks[1],
+                f64::from(fall.steps) * Tick::DT,
+                "s",
+                "still falling after 6 s".into(),
+                "the limbs have not come to rest",
+                "check for ground below the figure and call `step.physics` once per tick",
+            );
+        }
+        fall
+    }
+}
