@@ -4,23 +4,34 @@ use super::rays::{Exhausted, Rays};
 use super::ways::{BENDS, Route};
 use agentengine_core::{Aabb, Vec3};
 use agentengine_nav::NavMesh;
-use agentengine_reflect::state_hash;
+use agentengine_reflect::{Kind, Reflect, state_hash};
 
 /// Searches of the mesh in one picture, for all voices together.
 const SEARCHES: u8 = 2;
+/// How many places one search looks at. Afterwards the wall has to do.
+const STEPS: u32 = 1000;
 
-/// The mesh may be a part of the game or inside its `Navigation`. Borrow it
-/// just for the question.
+/// Look for the mesh in the fields of the game, down to `level.navigation.mesh`.
+/// Lists can be long, and a world or the physics holds none.
+fn find(item: &dyn Reflect, deep: u8, found: &mut dyn FnMut(&NavMesh)) {
+    if let Some(any) = item.as_any() {
+        if let Some(mesh) = any.downcast_ref() {
+            found(mesh);
+        }
+    } else if deep > 0 && item.part_kind() == Kind::Object {
+        item.each_part(&mut |part| find(part.item, deep - 1, found));
+    }
+}
+
+/// Borrow the mesh of the game just for the question.
 fn with_mesh<T>(ask: &Rays, question: impl FnOnce(&NavMesh) -> T) -> Option<T> {
     if !ask.physics || ask.flat {
         return None;
     }
     let mut question = Some(question);
     let mut answer = None;
-    super::space::each(ask.around.game?, |item| {
-        if let Some(mesh) = item.as_any().and_then(|any| any.downcast_ref::<NavMesh>())
-            && let Some(question) = question.take()
-        {
+    find(ask.around.game?, 3, &mut |mesh| {
+        if let Some(question) = question.take() {
             answer = Some(question(mesh));
         }
     });
@@ -53,18 +64,33 @@ impl Mesh {
     }
 
     /// Search again once an end has moved a metre from where it was at the
-    /// last search. Until this voice has its turn, the old way will do, as
-    /// its legs are checked in any case.
+    /// last search, or four if that has found nothing. Until this voice has
+    /// its turn, the old way will do, as its legs are checked in any case.
     pub fn route(&mut self, ask: &Rays, trail: &mut Trail, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
         let ground = (*self.ground.get_or_insert_with(|| ground(ask)))?;
         let ends = [ear, sound];
-        let old = trail.0.as_ref().filter(|old| old.ground == ground && !moved(old.origin, ends, ask.metre));
-        if old.is_none() && self.searches < SEARCHES && ask.remaining() > 0 {
+        let known = trail.search.as_ref().is_some_and(|old| {
+            let least = if old.status == Status::Blocked { 4. } else { 1. };
+            old.ground == ground && !moved(old.origin, ends, least * ask.metre)
+        });
+        if !known && self.searches < SEARCHES && ask.remaining() > 0 {
             self.searches += 1;
-            let points = with_mesh(ask, |mesh| turns(mesh, ear, sound, ask.metre)).flatten().unwrap_or_default();
-            trail.0 = Some(Box::new(Search::new(ground, ends, points)));
+            let points = with_mesh(ask, |mesh| turns(mesh, ear, sound, range, ask.metre)).flatten().unwrap_or_default();
+            let last = trail.search.replace(Box::new(Search::new(ground, ends, points)));
+            trail.proven = last
+                .filter(|last| last.status == Status::Clear)
+                .or(trail.proven.take())
+                .filter(|last| last.ground == ground);
         }
-        trail.0.as_mut()?.route(ask, ends).ok()?.filter(|way| way.length <= range)
+        trail.route(ask, ends).filter(|way| way.length <= range)
+    }
+
+    /// Whether the mesh has yet to say if there is a way. Ask after `route`.
+    pub fn waits(&self, trail: &Trail) -> bool {
+        self.ground.flatten().is_some_and(|ground| {
+            trail.proven.is_none()
+                && trail.search.as_ref().is_none_or(|last| last.ground != ground || last.status == Status::Looking)
+        })
     }
 }
 
@@ -74,13 +100,14 @@ fn moved(from: [Vec3; 2], to: [Vec3; 2], least: f32) -> bool {
 
 /// The corners of the walking path, as high above it as the ear is above its
 /// own ground. Stay within the room that a walker needs, so that a camera
-/// above the head still fits through a door.
-fn turns(mesh: &NavMesh, ear: Vec3, sound: Vec3, metre: f32) -> Option<Vec<Vec3>> {
+/// above the head still fits through a door. Nothing for a path that is
+/// longer than the range in metres.
+fn turns(mesh: &NavMesh, ear: Vec3, sound: Vec3, range: f32, metre: f32) -> Option<Vec<Vec3>> {
     let unit = f64::from(metre);
     // From a little below, so that no floor above is nearer.
     let below = |at: Vec3| mesh.nearest_within(at - Vec3::UP * unit, 5. * metre);
     let from = below(ear)?;
-    let path = mesh.path(from, below(sound)?).ok()?;
+    let path = mesh.shortest(from, below(sound)?, range * metre, STEPS)?;
     let body = mesh.settings();
     let lift = (ear.y - from.y).clamp(body.height * 0.5, body.height * 0.9);
     let mut line: Vec<Vec3> = Vec::new();
@@ -122,22 +149,47 @@ fn fold(hill: &[Vec3], step: f32, line: &mut Vec<Vec3>) {
 /// What one voice knows about its way. Empty unless the source is hidden and
 /// the other finders have failed.
 #[derive(Default)]
-pub struct Trail(Option<Box<Search>>);
+pub struct Trail {
+    search: Option<Box<Search>>,
+    /// The way before that search, until the new one is known to be clear.
+    proven: Option<Box<Search>>,
+}
 
 impl Trail {
     /// Whether a way is known, and only its two ends have to be checked.
     pub fn is_open(&self) -> bool {
-        self.0.as_ref().is_some_and(|search| search.status == Status::Clear)
+        self.proven.is_some() || self.search.as_ref().is_some_and(|search| search.status == Status::Clear)
     }
 
+    /// Without a point there is no leg that a wall could open.
     pub fn area(&self) -> Option<Aabb> {
-        self.0.as_ref().map(|search| search.area)
+        let all = self.proven.iter().chain(&self.search).filter(|search| !search.points.is_empty());
+        all.map(|search| search.area).reduce(Aabb::merge)
+    }
+
+    fn route(&mut self, ask: &Rays, ends: [Vec3; 2]) -> Option<Route> {
+        let old = self.proven.as_mut().and_then(|old| old.route(ask, ends).ok()?);
+        let new = self.search.as_mut()?;
+        let way = new.route(ask, ends).ok().flatten();
+        if way.is_some() || self.proven.as_ref().is_some_and(|old| old.status != Status::Clear) {
+            self.proven = None;
+        } else if new.status == Status::Blocked
+            && let Some(mut old) = self.proven.take()
+        {
+            // It is the only one. Ask the mesh again after the next metre.
+            old.origin = new.origin;
+            self.search = Some(old);
+        }
+        way.or(old)
     }
 
     /// Only a wall on one of the checked legs makes a difference. A closed
     /// door can be there without a change of the mesh.
     pub fn invalidate(&mut self, changes: &[Aabb]) {
-        if let Some(search) = &mut self.0
+        if self.proven.as_ref().is_some_and(|old| old.touched(changes)) {
+            self.proven = None;
+        }
+        if let Some(search) = &mut self.search
             && search.touched(changes)
         {
             search.restart(search.ends);

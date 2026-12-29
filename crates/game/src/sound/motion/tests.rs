@@ -337,7 +337,8 @@ fn inaudible_loops_cannot_take_the_history_of_a_nearby_sound() {
     }
     let heard = motion.heard(near, None);
     close(heard.pitch, 343. / 313.);
-    close(heard.place.x, 85. + 30. * 85. / 343.);
+    // At 85 metres 0.7 of the delay counts.
+    close(heard.place.x, 85. + 30. * 85. / 343. * 0.7);
 }
 
 #[test]
@@ -425,6 +426,35 @@ fn a_near_source_uses_its_current_place_and_a_cut_discards_the_past() {
     street.world.get_mut::<SoundSource>(street.source).unwrap().on = false;
     street.tick(2., 0.);
     assert!(street.motion.places.is_empty());
+}
+
+#[test]
+fn the_place_of_a_car_that_drives_away_does_not_jump_at_any_distance() {
+    let mut street = Street::new();
+    street.hearing.late = true;
+    let mut last = 0.;
+    for tick in 0..=300 {
+        let x = 0.5 * tick as f32;
+        let heard = street.tick(x, 0.);
+        assert!((0. ..=0.51).contains(&(heard.place.x - last)), "from {last} to {} at {x} m", heard.place.x);
+        last = heard.place.x;
+        if x <= 50. {
+            assert_eq!(last, x);
+        } else if x >= 100. {
+            assert!((last - (x - 30. * x / 343.)).abs() < 0.001, "{last} at {x} m");
+        }
+    }
+}
+
+#[test]
+fn a_negative_range_is_heard_everywhere_and_so_takes_no_time() {
+    let mut street = Street::new();
+    street.hearing.late = true;
+    street.tick(100., 0.);
+    for (range, late) in [(-1., false), (0., false), (2000., true)] {
+        let sound = Sound { range: Some(range), ..Sound::new("bell", Vec3::RIGHT * 100.) };
+        assert_eq!(street.motion.delayed(&sound), late, "{range}");
+    }
 }
 
 #[test]

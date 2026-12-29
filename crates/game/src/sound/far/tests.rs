@@ -50,6 +50,17 @@ fn sound(at: Vec3) -> Sound {
 }
 
 fn with_rays<T>(hall: &Hall, world: &World, ear: Vec3, limit: u32, ask: impl FnOnce(&Rays) -> T) -> (T, u32) {
+    with_game(hall, hall, world, ear, limit, ask)
+}
+
+fn with_game<T>(
+    game: &dyn Reflect,
+    hall: &Hall,
+    world: &World,
+    ear: Vec3,
+    limit: u32,
+    ask: impl FnOnce(&Rays) -> T,
+) -> (T, u32) {
     let actual = Cell::new(0);
     let walls = |from, to, flat| {
         actual.set(actual.get() + 1);
@@ -61,7 +72,7 @@ fn with_rays<T>(hall: &Hall, world: &World, ear: Vec3, limit: u32, ask: impl FnO
         walls: &walls,
         hits: &|_, _, _, _| None,
         motion: None,
-        game: Some(hall),
+        game: Some(game),
         now: None,
         usual: Some(Hearing { doors: true, measure: false, rays: limit, ..Hearing::default() }),
     };
@@ -335,6 +346,81 @@ fn movement_is_counted_from_the_last_search_in_physical_metres() {
             }
         }
     }
+}
+
+#[test]
+fn a_path_longer_than_the_range_leaves_nothing_behind() {
+    let (world, hall) = corner();
+    for (range, open) in [(25., false), (100., true)] {
+        let mut trail = Trail::default();
+        let mut mesh = Mesh::default();
+        let (way, _) = with_rays(&hall, &world, EAR, 160, |ask| mesh.route(ask, &mut trail, EAR, SOURCE, range));
+        assert_eq!((way.is_some(), trail.area().is_some(), mesh.searches), (open, open, 1), "range {range}");
+        assert!(!mesh.waits(&trail));
+    }
+}
+
+#[test]
+fn a_walk_without_any_way_asks_the_mesh_only_every_four_metres() {
+    let (world, mut hall) = corner();
+    hall.navigation.mesh = divided();
+    let mut trail = Trail::default();
+    let mut searches = 0;
+    for step in 0..=48 {
+        let ear = EAR + Vec3::LEFT * (0.25 * step as f32);
+        searches += alone(&hall, &world, &mut trail, ear, SOURCE).1;
+    }
+    assert_eq!(searches, 4);
+}
+
+#[test]
+fn a_mesh_inside_a_level_of_the_game_is_found() {
+    #[derive(Reflect)]
+    struct Campaign {
+        level: Hall,
+    }
+    let (world, hall) = corner();
+    let game = Campaign { level: hall };
+    let mut trail = Trail::default();
+    let route = |ask: &Rays| Mesh::default().route(ask, &mut trail, EAR, SOURCE, 100.);
+    assert!(with_game(&game, &game.level, &world, EAR, 160, route).0.is_some());
+}
+
+/// A wall with a door at each end.
+fn two_doors() -> (World, Hall) {
+    hall(&[[-24., -1., -12., 24., 0., 12.], [-18., 0., -0.5, 18., 24., 0.5]], None)
+}
+
+#[test]
+fn a_fire_in_the_nearest_door_does_not_send_the_sound_to_the_other() {
+    let (world, mut hall) = two_doors();
+    let ear = EAR + Vec3::RIGHT * 6.;
+    let fire = Aabb::new(Vec3::new(18., -1., -2.), Vec3::new(6., 3., 4.));
+    hall.navigation.mesh.put("fire", Piece::zone(fire, "fire")).unwrap();
+    for cost in [1000., f32::INFINITY] {
+        hall.navigation.mesh.set_area_cost("fire", cost);
+        assert!(hall.navigation.mesh.path(ear, SOURCE).unwrap().points().any(|at| at.x < -18.));
+        let way = alone(&hall, &world, &mut Trail::default(), ear, SOURCE).0.unwrap();
+        assert!(way.points()[1..way.points().len() - 1].iter().all(|at| at.x > 17.), "{:?}", way.points());
+    }
+}
+
+#[test]
+fn between_two_equal_doors_the_old_way_stays_until_the_new_one_is_proven() {
+    let (world, hall) = two_doors();
+    let mut trail = Trail::default();
+    let mut sides = Vec::new();
+    for step in 0..=60 {
+        let ear = EAR + Vec3::RIGHT * (0.1 * step as f32 - 3.);
+        // One ray looks after the old way, and only two are left for the new one.
+        let rays = if step == 0 { 160 } else { 3 };
+        let mut mesh = Mesh::default();
+        let (way, _) = with_rays(&hall, &world, ear, rays, |ask| mesh.route(ask, &mut trail, ear, SOURCE, 500.));
+        let way = way.unwrap_or_else(|| panic!("no way in step {step}"));
+        sides.push(way.points()[1].x > 0.);
+    }
+    sides.dedup();
+    assert_eq!(sides, [false, true]);
 }
 
 fn divided() -> NavMesh {

@@ -23,6 +23,9 @@ enum Action {
     Pause,
     On(bool),
     Click,
+    Shot,
+    Rattle(u32),
+    Splash(Entity),
 }
 
 impl Game for Pass {
@@ -58,6 +61,18 @@ impl Game for Pass {
                 Action::Click => {
                     step.sound("click", Vec3::RIGHT * 34.3);
                 }
+                Action::Shot => {
+                    step.sound("note.wav", Vec3::RIGHT * 343.).range = Some(2000.);
+                }
+                // Too far away for anybody to hear.
+                Action::Rattle(count) => {
+                    for _ in 0..count {
+                        step.sound("click", Vec3::LEFT * 343.).range = Some(20.);
+                    }
+                }
+                Action::Splash(water) => {
+                    step.sound("click", Vec3::RIGHT).by = Some(water);
+                }
             }
         }
     }
@@ -70,16 +85,17 @@ fn pass(late: bool, x: f32) -> (Stage, Play<Pass>) {
     let mut play = Play::<Pass>::in_folder(stage.folder.path(), 1, None).unwrap().still();
     play.host.session.settings.hearing = Some(hearing(late));
     let game = play.game_mut();
-    game.world.get_mut::<Transform>(game.source).unwrap().position.x = x;
+    let source = game.source;
+    game.world.get_mut::<Transform>(source).unwrap().position.x = x;
+    // The loop begins with the next tick. One that is there from the start is heard at once.
+    game.world.get_mut::<SoundSource>(source).unwrap().on = false;
+    play.host.step();
+    play.game_mut().world.get_mut::<SoundSource>(source).unwrap().on = true;
     (stage, play)
 }
 
 fn picture(stage: &mut Stage, play: &mut Play<Pass>) -> Vec<Frame> {
     play.host.step();
-    present(stage, play)
-}
-
-fn present(stage: &mut Stage, play: &mut Play<Pass>) -> Vec<Frame> {
     let session = &mut play.host.session;
     let cues = std::mem::take(&mut session.sounds);
     session.heard_from(Ear::Space(Transform3D::IDENTITY), |around| {
@@ -109,24 +125,32 @@ fn hertz(heard: &[Frame]) -> f32 {
 }
 
 #[test]
-fn a_picture_before_the_first_tick_or_after_loading_keeps_its_entire_delay() -> Result<()> {
-    for reload in [false, true] {
-        let (mut stage, mut play) = pass(true, 343.);
-        if reload {
+fn only_a_loop_that_begins_is_late_and_not_one_after_loading_or_coming_near() -> Result<()> {
+    for case in ["begins", "loaded", "comes near"] {
+        let (mut stage, mut play) = pass(true, if case == "comes near" { 2400. } else { 343. });
+        if case != "begins" {
+            picture(&mut stage, &mut play);
+        }
+        if case == "loaded" {
             let save = play.save_bytes();
             picture(&mut stage, &mut play);
             play.load_bytes(&save)?;
+        } else if case == "comes near" {
+            assert!(stage.speaker.going.is_empty());
+            play.send(Action::Move(-2057.));
         }
-        let mut heard = present(&mut stage, &mut play);
+        let mut heard = picture(&mut stage, &mut play);
         assert_eq!(stage.speaker.going.len(), 1);
-        let id = stage.speaker.going[0].id;
-        assert_eq!(stage.speaker.going[0].way.after, 1.);
+        let one = &stage.speaker.going[0];
+        // The end of it is late in any case.
+        assert!(one.way.flight.is_some() && one.way.after == 1., "{case}");
+        let id = one.id;
         for _ in 1..62 {
             heard.extend(picture(&mut stage, &mut play));
             assert_eq!(stage.speaker.going[0].id, id);
         }
-        assert_eq!(loud(&heard[..RATE as usize]), 0.);
-        assert!(loud(&heard[RATE as usize..]) > 0.01);
+        assert_eq!(loud(&heard[..RATE as usize]) > 0., case != "begins", "{case}");
+        assert!(loud(&heard[RATE as usize..]) > 0.01, "{case}");
     }
     Ok(())
 }
@@ -140,7 +164,7 @@ fn a_camera_cut_lets_a_delayed_click_arrive_and_a_load_does_not() -> Result<()> 
         let save = play.save_bytes();
         play.send(Action::Click);
         let mut heard = picture(&mut stage, &mut play);
-        assert_eq!(stage.speaker.short.len(), 1);
+        assert_eq!(stage.speaker.starting.len(), 1);
         if load {
             play.load_bytes(&save)?;
         } else {
@@ -315,13 +339,13 @@ fn replacing_a_loop_keeps_an_independent_clip_moving_on_the_same_entity() {
         stage.world.with(sky, Hearing { walls: true, doors, ..hearing(true) });
         stage.file("assets.toml", r#"sound = [{ files = ["note.wav", "quiet.wav"], compress = false }]"#);
         stage.file("note.wav", wav(RATE, &tone(4., 1000., 0.25)));
-        stage.file("quiet.wav", wav(RATE, &vec![0; PICTURE]));
+        stage.file("quiet.wav", wav(RATE, &[0; PICTURE]));
         let car = stage.at(403., 0., 0.);
         stage.world.with(car, SoundSource { range: Some(2000.), ..SoundSource::new("quiet.wav") });
         let tone = Sound { by: Some(car), follows: true, range: Some(2000.), ..Sound::new("note.wav", ()) };
         let cues = observe(&mut stage, Told { sounds: vec![tone], ..Told::default() });
         listen(&mut stage, cues);
-        let first = stage.speaker.short[0].id;
+        let first = stage.speaker.starting[0].own.id;
         for _ in 1..120 {
             stage.world.get_mut::<Transform>(car).unwrap().position.x -= 0.5;
             let cues = observe(&mut stage, Told::default());
@@ -463,7 +487,11 @@ fn only_another_world_stops_a_loop_that_is_still_on_its_way() -> Result<()> {
         for action in ["cut", "jump", "camera", "dash", "mute", "load"] {
             let case = format!("{action}, ending={ending}");
             let (mut stage, mut play) = pass(true, 343.);
+            let game = play.game_mut();
+            let source = game.source;
+            game.world.get_mut::<SoundSource>(source).unwrap().on = false;
             let saved = play.save_bytes();
+            play.game_mut().world.get_mut::<SoundSource>(source).unwrap().on = true;
             let mut heard = picture(&mut stage, &mut play);
             let (old, id) = (stage.speaker.going[0].play.clone(), stage.speaker.going[0].id);
             if ending {
@@ -492,8 +520,8 @@ fn only_another_world_stops_a_loop_that_is_still_on_its_way() -> Result<()> {
             // It arrives after the second it needs, as if nothing had happened.
             assert_eq!(loud(&heard[..60 * PICTURE]), 0., "{case}");
             assert_eq!(loud(&heard[60 * PICTURE..]) > 0., action != "load", "{case}");
-            assert_eq!(stage.speaker.going.len(), 1, "{case}");
-            assert_eq!(stage.speaker.going[0].id == id, action != "load", "{case}");
+            let left: Vec<_> = stage.speaker.going.iter().map(|one| one.id).collect();
+            assert_eq!(left, if action == "load" { vec![] } else { vec![id] }, "{case}");
         }
     }
     Ok(())
@@ -574,8 +602,8 @@ fn deep_hall(end_z: f32) -> (Stage, Entity, Entity) {
 
 #[test]
 fn a_route_to_the_earlier_position_does_not_drop_the_speed_at_emission() {
-    let (mut stage, source, _) = deep_hall(-47.);
-    assert!(stage.ear.distance_to(stage.world.global(source).origin) > 50.);
+    // Some 74 metres away, where half of the delay counts.
+    let (mut stage, ..) = deep_hall(-70.);
     let mut heard = Vec::new();
     for _ in 0..3 {
         let cues = observe(&mut stage, Told::default());
@@ -583,7 +611,6 @@ fn a_route_to_the_earlier_position_does_not_drop_the_speed_at_emission() {
     }
     let entry = live_entry(&mut stage);
     assert_eq!(entry["via"], "hall-door");
-    assert!(entry["way"].as_f64().unwrap() < 50.);
     let hz = hertz(&heard);
     assert!((hz / 920. - 1.).abs() < 0.002, "{hz} Hz, {entry}");
     assert!((entry["speed"].as_f64().unwrap() + 30.).abs() < 0.1, "{entry}");
@@ -625,7 +652,7 @@ fn crossing(change: Crossing) -> Stage {
     let (mut stage, sky, _) = passage(true);
     stage.file("assets.toml", r#"sound = [{ files = ["notes.wav", "quiet.wav"], compress = false }]"#);
     stage.file("notes.wav", wav(RATE, &tone(1., 1000., 0.25)));
-    stage.file("quiet.wav", wav(RATE, &vec![0; PICTURE]));
+    stage.file("quiet.wav", wav(RATE, &[0; PICTURE]));
     stage.ear = Vec3::new(4., 1.5, 100.);
     let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
     hearing.late = true;
@@ -693,16 +720,17 @@ fn a_new_play_after_crossing_a_door_starts_with_the_path_of_its_first_emission()
     assert!(reference > 104. / 343. + 0.0001);
     for change in [Crossing::Replace, Crossing::Cue] {
         let mut stage = crossing(change);
-        {
-            let mut new = stage.speaker.going.iter().filter(|one| !one.ends).map(|one| (one.id, &one.sound, &one.way));
-            let mut short = stage.speaker.short.iter().map(|one| (one.id, &one.sound, &one.way));
-            let (id, sound, way) = if change == Crossing::Cue { short.next() } else { new.next() }.unwrap();
+        if change == Crossing::Cue {
+            // It takes no voice before it arrives.
+            assert!(stage.speaker.short.is_empty() && stage.speaker.starting.len() == 1);
+        } else {
+            let Going { id, sound, way, .. } = stage.speaker.going.iter().find(|one| !one.ends).unwrap();
             let delay = way.after;
             assert!((delay - reference).abs() < 1. / RATE as f32, "start {delay} s, final room {reference} s");
             let paths = stage.now.paths.borrow();
             let paths = paths.as_ref().unwrap();
             // The loop of the same thing has another way.
-            let route = paths.get_play(sound, way.play(id)).unwrap().route.as_ref().unwrap();
+            let route = paths.get_play(sound, own_play(*id, &way.flight), &mut 0).unwrap().route.as_ref().unwrap();
             assert_eq!(route.length / 343., delay);
             assert_eq!(route.points().last(), Some(&Vec3::new(4., 1.5, -4.)));
             if let Some(old) = stage.speaker.going.iter().find(|one| one.ends) {
@@ -863,17 +891,21 @@ fn a_delayed_flat_cue_uses_the_zoom_when_it_arrives() {
             speaker.play(cues, &live, library);
             speaker.listen(&live, wanted, library, 1. / 60.);
         });
-        assert!((stage.speaker.short[0].way.after - 0.1).abs() < 1e-5);
+        assert!((stage.speaker.starting[0].coming.as_ref().unwrap().late - 0.1).abs() < 1e-5);
         stage.room.advance(PICTURE);
         let tick = stage.tick;
-        let audible = stage.around(|speaker, around, wanted, library, now| {
-            let ear = Ear::Flat { center: Vec2::ZERO, height };
-            let live = Around { ear, game: Some(&physics), now: Some(now), motion: now.motion.as_deref(), ..*around };
-            speaker.listen(&live, wanted, library, 1. / 60.);
-            let entry = now.list(&live, tick, library, [1.; 4], 1).remove(0);
-            entry["loud"].as_f64().unwrap() > 0.
-        });
-        stage.room.advance(9 * PICTURE);
+        let mut audible = false;
+        for _ in 0..9 {
+            audible = stage.around(|speaker, around, wanted, library, now| {
+                let ear = Ear::Flat { center: Vec2::ZERO, height };
+                let motion = now.motion.as_deref();
+                let live = Around { ear, game: Some(&physics), now: Some(now), motion, ..*around };
+                speaker.listen(&live, wanted, library, 1. / 60.);
+                let entry = now.list(&live, tick, library, [1.; 4], 1).remove(0);
+                entry["loud"].as_f64().unwrap() > 0.
+            });
+            stage.room.advance(PICTURE);
+        }
         assert_eq!(audible, height == 40.);
         assert_eq!(loud(&stage.room.frames[..6 * PICTURE]), 0.);
         assert_eq!(loud(&stage.room.frames[6 * PICTURE..]) > 0., audible, "height {height}");
@@ -903,14 +935,16 @@ fn the_first_flat_cue_after_a_scene_change_uses_the_new_plane() {
     stage.now.motion = Some(motion);
     let cues = stage.tick(told.sounds);
     assert!(cues[0].flight.is_some());
-    stage.around(|speaker, around, wanted, library, now| {
-        let live = Around { now: Some(now), motion: now.motion.as_deref(), game: Some(&physics), ..*around };
-        speaker.play(cues, &live, library);
-        let ear = Ear::Flat { center: Vec2::ZERO, height: 1200. };
-        speaker.listen(&Around { ear, ..live }, wanted, library, 1. / 60.);
-    });
-    assert!((stage.speaker.short[0].way.after - 0.1).abs() < 1e-5);
-    stage.room.advance(8 * PICTURE);
+    let mut cues = Some(cues);
+    for _ in 0..8 {
+        stage.around(|speaker, around, wanted, library, now| {
+            let live = Around { now: Some(now), motion: now.motion.as_deref(), game: Some(&physics), ..*around };
+            speaker.play(cues.take().unwrap_or_default(), &live, library);
+            let ear = Ear::Flat { center: Vec2::ZERO, height: 1200. };
+            speaker.listen(&Around { ear, ..live }, wanted, library, 1. / 60.);
+        });
+        stage.room.advance(PICTURE);
+    }
     let start = stage.room.frames.iter().position(|&f| f != [0.; 2]).unwrap();
     assert!(start.abs_diff(6 * PICTURE) < 8, "frame {start}");
 }
@@ -975,7 +1009,7 @@ fn a_cut_before_the_first_picture_keeps_every_cue() {
     let mut cues = observe(&mut stage, Told { sounds: vec![sound.clone()], ..Told::default() });
     cues.extend(observe(&mut stage, Told { cuts: vec![who], sounds: vec![sound], ..Told::default() }));
     assert_eq!(loud(&listen(&mut stage, cues)), 0.);
-    assert_eq!(stage.speaker.short.len(), 2);
+    assert_eq!(stage.speaker.starting.len(), 2);
     let mut heard = Vec::new();
     for _ in 0..6 {
         heard.extend(listen(&mut stage, vec![]));
@@ -1171,29 +1205,30 @@ fn a_disabled_scene_and_sounds_without_a_place_keep_the_same_samples() {
     assert_eq!(render(None, true), render(Some(hearing(true)), true));
 }
 
+/// One picture of a hall that has a mesh.
+#[cfg(feature = "physics")]
+fn behind_a_wall(stage: &mut Stage, hall: &crate::sound::far::tests::Hall, told: Told) -> Vec<Frame> {
+    let cues = observe(stage, told);
+    stage.around(|speaker, around, wanted, library, now| {
+        let actual = Cell::new(0);
+        let walls = |from, to, flat| {
+            actual.set(actual.get() + 1);
+            hall.physics.wall_between(from, to, flat)
+        };
+        let live = Around { game: Some(hall), motion: now.motion.as_deref(), now: Some(now), walls: &walls, ..*around };
+        speaker.play(cues, &live, library);
+        speaker.listen(&live, wanted, library, 1. / 60.);
+        assert_eq!(speaker.space.rays, actual.get());
+        assert!(actual.get() <= live.hearing().unwrap().rays);
+    });
+    stage.room.advance(PICTURE);
+    std::mem::take(&mut stage.room.frames)
+}
+
 #[test]
 #[cfg(feature = "physics")]
 fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
-    use crate::sound::far::tests::{EAR, Hall, SOURCE, corner};
-
-    fn picture(stage: &mut Stage, hall: &Hall) -> Vec<Frame> {
-        let cues = observe(stage, Told::default());
-        stage.around(|speaker, around, wanted, library, now| {
-            let actual = Cell::new(0);
-            let walls = |from, to, flat| {
-                actual.set(actual.get() + 1);
-                hall.physics.wall_between(from, to, flat)
-            };
-            let live =
-                Around { game: Some(hall), motion: now.motion.as_deref(), now: Some(now), walls: &walls, ..*around };
-            speaker.play(cues, &live, library);
-            speaker.listen(&live, wanted, library, 1. / 60.);
-            assert_eq!(speaker.space.rays, actual.get());
-            assert!(actual.get() <= 160);
-        });
-        stage.room.advance(PICTURE);
-        std::mem::take(&mut stage.room.frames)
-    }
+    use crate::sound::far::tests::{EAR, SOURCE, corner};
 
     let mut stage = Stage::new();
     let (world, mut hall) = corner();
@@ -1204,8 +1239,9 @@ fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
     stage.file("assets.toml", r#"sound = [{ files = ["note.wav"], compress = false }]"#);
     stage.file("note.wav", wav(RATE, &tone(1., 1000., 0.25)));
     let who = stage.at(SOURCE.x, SOURCE.y, SOURCE.z);
+    observe(&mut stage, Told::default());
     stage.world.with(who, SoundSource { range: Some(150.), ..SoundSource::new("note.wav") });
-    let mut frames = picture(&mut stage, &hall);
+    let mut frames = behind_a_wall(&mut stage, &hall, Told::default());
     let delay = stage.speaker.going[0].way.after;
     {
         let paths = stage.now.paths.borrow();
@@ -1215,7 +1251,7 @@ fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
         assert!(delay > EAR.distance_to(SOURCE) as f32 / 343.);
     }
     for _ in 1..18 {
-        frames.extend(picture(&mut stage, &hall));
+        frames.extend(behind_a_wall(&mut stage, &hall, Told::default()));
     }
     let first = frames.iter().position(|&sample| sample != [0.; 2]).unwrap();
     assert!(first.abs_diff((delay * RATE as f32).round() as usize) < 8, "first frame {first}, delay {delay}");
@@ -1225,7 +1261,7 @@ fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
     let mut expected = 0.;
     for frame in 0..10 {
         stage.world.get_mut::<Transform>(who).unwrap().position.x += 0.5;
-        let samples = picture(&mut stage, &hall);
+        let samples = behind_a_wall(&mut stage, &hall, Told::default());
         if frame >= 4 {
             let paths = stage.now.paths.borrow();
             let path = paths.as_ref().unwrap().get(&stage.speaker.going[0].sound).unwrap();
@@ -1245,7 +1281,7 @@ fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
     stage.wall([21., 12., 0.], [6., 24., 0.25]);
     hall.physics.sync(&mut stage.world);
     stage.world.get_mut::<SoundSource>(who).unwrap().on = false;
-    let mut tail = picture(&mut stage, &hall);
+    let mut tail = behind_a_wall(&mut stage, &hall, Told::default());
     let after = (EAR.distance_to(stage.world.global(who).origin) as f32 + detour) / 343.;
     {
         let one = &stage.speaker.going[0];
@@ -1255,7 +1291,7 @@ fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
         assert!((one.way.after - after).abs() < 1. / RATE as f32);
     }
     for _ in 1..24 {
-        tail.extend(picture(&mut stage, &hall));
+        tail.extend(behind_a_wall(&mut stage, &hall, Told::default()));
     }
     let last = tail.iter().rposition(|&frame| frame != [0.; 2]).unwrap();
     let expected = ((after + FADE) * RATE as f32).round() as usize;
@@ -1264,54 +1300,149 @@ fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
 }
 
 #[test]
-#[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
-fn capture_car() -> Result<()> {
-    let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
-        .ok_or_else(|| agentengine_core::Fault::new("no output directory").fix("set AGENTENGINE_SOUND_DIR"))?;
-    let path = Path::new(&path);
-    std::fs::create_dir_all(path)?;
-    for (name, moving) in [("car-before.wav", false), ("car-after.wav", true)] {
-        let (mut stage, mut play) = pass(moving, -150.);
-        play.host.session.settings.hearing = moving.then(|| hearing(true));
-        let game = play.game_mut();
-        game.world.get_mut::<Transform>(game.source).unwrap().position.z = -6.;
-        let car = game.world.get_mut::<SoundSource>(game.source).unwrap();
-        *car = SoundSource { pitch: 2.5, range: Some(170.), ..SoundSource::new("engine") };
-        let mut frames = Vec::with_capacity(10 * RATE as usize);
-        for tick in 0..600 {
-            if tick != 0 {
-                play.send(Action::Move(0.5));
-            }
-            frames.extend(picture(&mut stage, &mut play));
-            if moving && (tick == 240 || tick == 360) {
-                let heard = inspect(&stage, &play);
-                eprintln!("at {} s, {heard}", tick / 60);
-                let ratio = heard["pitch"].as_f64().unwrap();
-                assert!(if tick < 300 { ratio > 1.08 } else { ratio < 0.93 });
-            }
+#[cfg(feature = "physics")]
+fn each_of_many_hidden_shots_waits_for_its_way_over_the_mesh() {
+    use crate::sound::far::tests::{EAR, SOURCE, corner};
+
+    // When the last of so many shots is heard. A picture searches the mesh for two of them.
+    let arrival = |count: usize| {
+        let mut stage = Stage::new();
+        let (world, hall) = corner();
+        stage.world = world;
+        stage.ear = EAR;
+        let sky = stage.world.spawn("sky");
+        stage.world.with(sky, Hearing { walls: true, doors: true, rays: 400, ..hearing(true) });
+        stage.file("assets.toml", r#"sound = [{ files = ["note.wav", "quiet.wav"], compress = false }]"#);
+        stage.file("note.wav", wav(RATE, &tone(0.1, 1000., 0.25)));
+        stage.file("quiet.wav", wav(RATE, &[0; PICTURE]));
+        let shot = |i: usize| {
+            let file = if i == 0 { "note.wav" } else { "quiet.wav" };
+            Sound { range: Some(150.), ..Sound::new(file, SOURCE + Vec3::RIGHT * (i as f32 * 0.5)) }
+        };
+        let mut told = Told { sounds: (0..count).rev().map(shot).collect(), ..Told::default() };
+        let mut frames = Vec::new();
+        for _ in 0..20 {
+            frames.extend(behind_a_wall(&mut stage, &hall, std::mem::take(&mut told)));
         }
-        assert_eq!(frames.len(), 10 * RATE as usize);
-        assert!(loud(&frames) > 0.01 && frames.iter().flatten().all(|x| x.is_finite()));
-        let (left, right) = frames.split_at(5 * RATE as usize);
-        assert!(side(left, 0) > side(left, 1) && side(right, 1) > side(right, 0));
-        let size = frames.len() as u32 * 4;
-        let mut out = b"RIFF".to_vec();
-        out.extend((36 + size).to_le_bytes());
-        out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-        out.extend(RATE.to_le_bytes());
-        out.extend((RATE * 4).to_le_bytes());
-        out.extend(b"\x04\0\x10\0data");
-        out.extend(size.to_le_bytes());
-        for &value in frames.iter().flatten() {
-            out.extend(((value.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
-        }
-        std::fs::write(path.join(name), out)?;
-        eprintln!(
-            "{name}, {} frames at {RATE} Hz, RMS {:.5}, largest step {:.5}",
-            frames.len(),
-            loud(&frames),
-            jump(&frames)
-        );
+        frames.iter().position(|&frame| frame != [0.; 2]).unwrap()
+    };
+    let alone = arrival(1);
+    let straight = EAR.distance_to(SOURCE) as f32 / 343.;
+    assert!(alone as f32 > 1.5 * straight * RATE as f32, "frame {alone}");
+    for count in [3, 8] {
+        assert!(arrival(count).abs_diff(alone) < 8, "frame {} among {count}, {alone} alone", arrival(count));
     }
-    Ok(())
+}
+
+#[test]
+fn sounds_out_of_range_leave_a_distant_shot_its_voice() {
+    for rattle in [0, 20] {
+        let (mut stage, mut play) = pass(true, 0.);
+        let game = play.game_mut();
+        game.world.get_mut::<SoundSource>(game.source).unwrap().on = false;
+        play.send(Action::Shot);
+        let mut heard = picture(&mut stage, &mut play);
+        for _ in 0..15 {
+            play.send(Action::Rattle(rattle));
+            heard.extend(picture(&mut stage, &mut play));
+            // The shot, and nothing that nobody can hear.
+            assert_eq!(stage.speaker.starting.len(), 1);
+        }
+        for _ in 0..64 {
+            heard.extend(picture(&mut stage, &mut play));
+        }
+        assert!(loud(&heard[62 * PICTURE..]) > 0., "the shot never came with {rattle} others in a tick");
+    }
+}
+
+#[test]
+fn steady_fire_a_kilometre_away_is_heard_and_takes_no_voice_from_a_near_line() {
+    let mut stage = Stage::new();
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, hearing(true));
+    stage.file("line.wav", wav(RATE, &tone(1., 1000., 0.25)));
+    let shot = Sound { range: Some(2000.), ..Sound::new("click", Vec3::RIGHT * 1000.) };
+    let line = Sound { speech: true, ..Sound::new("line.wav", Vec3::LEFT) };
+    let mut heard = Vec::new();
+    for tick in 0..230 {
+        let mut sounds = vec![shot.clone(); 2];
+        if tick == 200 {
+            sounds.push(line.clone());
+        }
+        let cues = observe(&mut stage, Told { sounds, ..Told::default() });
+        heard.extend(listen(&mut stage, cues));
+        let clicks = stage.speaker.short.iter().filter(|one| !one.sound.speech).count();
+        assert!(clicks <= 16, "{clicks} clicks have a voice");
+    }
+    assert_eq!(loud(&heard[..174 * PICTURE]), 0.);
+    for picture in [176, 185, 199] {
+        assert!(loud(&heard[picture * PICTURE..][..PICTURE]) > 0., "no fire in picture {picture}");
+    }
+    assert!(stage.speaker.short.iter().any(|one| one.sound.speech && one.play.playing()));
+}
+
+#[test]
+fn a_full_list_leaves_out_what_would_arrive_last() {
+    let mut stage = Stage::new();
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, hearing(true));
+    stage.file("line.wav", wav(RATE, &tone(1., 1000., 0.25)));
+    let shot = Sound { range: Some(2000.), ..Sound::new("click", Vec3::RIGHT * 1000.) };
+    let line = Sound { speech: true, ..Sound::new("line.wav", Vec3::LEFT * 20.) };
+    for tick in 0..50 {
+        let sounds = if tick == 40 { vec![line.clone()] } else { vec![shot.clone(); AT_ONCE] };
+        let cues = observe(&mut stage, Told { sounds, ..Told::default() });
+        listen(&mut stage, cues);
+        assert!(stage.speaker.starting.len() <= COMING);
+    }
+    assert_eq!(stage.speaker.starting.len(), COMING);
+    assert!(stage.speaker.short.iter().any(|one| one.sound.speech && one.play.playing()));
+}
+
+#[test]
+fn a_splash_does_not_start_a_waterfall_again() {
+    use crate::Water;
+    use agentengine_core::Vec2;
+    for late in [false, true] {
+        let (mut stage, mut play) = pass(late, 0.);
+        let game = play.game_mut();
+        game.world.get_mut::<SoundSource>(game.source).unwrap().on = false;
+        let water = Water { size: Vec2::splat(2.), contact: Some(true), flow: [1., 90.], ..Water::default() };
+        let upper = game.world.spawn("upper");
+        let lower = game.world.spawn("lower");
+        game.world.with(upper, water).with(upper, Transform::at(Vec3::UP));
+        game.world.with(lower, water).with(lower, Transform::at(Vec3::RIGHT * 2.));
+        for _ in 0..10 {
+            picture(&mut stage, &mut play);
+        }
+        let voices = |stage: &Stage| -> Vec<u32> {
+            stage.speaker.going.iter().filter(|one| one.entity == upper && !one.ends).map(|one| one.id).collect()
+        };
+        let before = voices(&stage);
+        assert_eq!(before.len(), 1, "no waterfall to test");
+        play.send(Action::Splash(upper));
+        for _ in 0..5 {
+            picture(&mut stage, &mut play);
+            assert_eq!(voices(&stage), before, "late = {late}");
+        }
+    }
+}
+
+#[test]
+fn a_tail_on_its_way_ends_as_before_when_the_scene_switches_the_delay_off() {
+    let (mut stage, mut play) = approaching(true, false, false);
+    play.send(Action::Move(-0.5)).send(Action::On(false));
+    picture(&mut stage, &mut play);
+    play.host.session.settings.hearing = None;
+    let mut tail = Vec::new();
+    for _ in 0..50 {
+        tail.extend(picture(&mut stage, &mut play));
+        assert_eq!(stage.speaker.going.len(), 1);
+    }
+    let hz = hertz(&tail[2 * PICTURE..]);
+    assert!((hz / 1096. - 1.).abs() < 0.002, "tail at {hz} Hz");
+    for _ in 0..30 {
+        picture(&mut stage, &mut play);
+    }
+    assert!(stage.speaker.going.is_empty());
 }

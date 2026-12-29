@@ -1,4 +1,5 @@
 //! One observation per game tick, even when several pass between two pictures.
+use super::ear::is_everywhere;
 use super::space::point;
 use super::ways::Route;
 use super::{Around, Ear, Hearing, SoundSource, place_of};
@@ -166,6 +167,12 @@ fn cut(world: &World, mut who: Entity, told: &Told) -> bool {
     }
 }
 
+/// How much of its delay a moving sound lags behind its source: nothing up to
+/// 50 metres and all of it from 100 metres on, without a step in between.
+fn lag(metres: f32) -> f32 {
+    ((metres - 50.) / 50.).clamp(0., 1.)
+}
+
 #[derive(Default)]
 struct Emitter {
     travel: Option<Travel>,
@@ -236,8 +243,7 @@ impl Departure {
     }
 
     fn sample(&self) -> Sample {
-        let travel = &self.end.travel;
-        if self.delay * SOUND_SPEED > 50. { travel.ago(self.remaining()) } else { travel.now }
+        self.end.travel.ago(self.remaining() * lag(self.delay * SOUND_SPEED))
     }
 
     pub(super) fn heard(&self, motion: &Motion, head: Vec3, route: Option<&Route>) -> Moving {
@@ -284,8 +290,16 @@ impl Motion {
     pub(super) fn delayed(&self, sound: &Sound) -> bool {
         self.hearing.late
             && self.metre.is_some()
-            && sound.range != Some(0.)
+            && !is_everywhere(sound.range)
             && point(sound.place).is_some_and(|(_, flat)| flat == self.listener.flat)
+    }
+
+    /// The seconds that a sound from this place takes, if there is an ear for it.
+    pub(super) fn delay(&self, from: Place, head: Option<(Vec3, bool)>, route: Option<&Route>) -> Option<f32> {
+        let ((from, flat), (head, plane)) = point(from).zip(head)?;
+        let metre = self.metre.filter(|_| self.hearing.late && flat == plane)?;
+        let length = route.map_or(head.distance_to(from) as f32 / metre, |way| way.length);
+        length.is_finite().then(|| (length / SOUND_SPEED).min(10.))
     }
 
     pub(super) fn playing<'a>(&self, loops: impl Iterator<Item = (Entity, u32, &'a str)>) {
@@ -412,7 +426,7 @@ impl Motion {
         let camera = picture.listener().position;
         let playing = self.playing.get_mut();
         let loops = world.all::<SoundSource>().filter_map(|(id, own)| {
-            if !own.repeat || !own.plays() || own.volume <= 0. || own.range == Some(0.) {
+            if !own.repeat || !own.plays() || own.volume <= 0. || is_everywhere(own.range) {
                 return None;
             }
             if picture != Ear::Nowhere && playing.binary_search(&id).is_err() {
@@ -426,7 +440,7 @@ impl Motion {
         });
         let following = around.now.into_iter().flat_map(super::Now::followed);
         let cues = told.sounds.iter().filter_map(|sound| {
-            if sound.range == Some(0.) || !sound.follows && point(sound.place).is_none() { None } else { sound.by }
+            if is_everywhere(sound.range) || !sound.follows && point(sound.place).is_none() { None } else { sound.by }
         });
         // Keep the tick that requested a cue and the one in which the
         // presentation takes it up. Labels on their own never persist.
@@ -488,7 +502,7 @@ impl Motion {
             || flat != self.listener.flat
             || !at.is_finite()
             || !head.is_finite()
-            || sound.range.is_some_and(|range| range <= 0.)
+            || is_everywhere(sound.range)
         {
             return None;
         }
@@ -512,12 +526,15 @@ impl Motion {
             && let Some((at, _)) = point(sound.place)
             && heard.place != at
         {
-            let place = located(sound.place, heard.place);
-            // A distance query only needs the spatial fields. Do not copy
-            // a file name for every moving sound in every picture.
-            return Cow::Owned(Sound { volume: sound.volume, range: sound.range, ..Sound::new("", place) });
+            return Cow::Owned(Self::elsewhere(sound, located(sound.place, heard.place)));
         }
         Cow::Borrowed(sound)
+    }
+
+    /// A distance query only needs the spatial fields. Do not copy a file
+    /// name for every moving sound in every picture.
+    pub(super) fn elsewhere(sound: &Sound, place: Place) -> Sound {
+        Sound { volume: sound.volume, range: sound.range, ..Sound::new("", place) }
     }
 
     fn arrival(
@@ -540,8 +557,8 @@ impl Motion {
         }
         let then = source.map_or(Sample { at, velocity: Vec3::ZERO }, |source| {
             // A route already aimed at the historical position may be
-            // shorter than 50 m even when the emitter is now farther away.
-            if self.hearing.late && (direct > 50. || length > 50.) { source.ago(heard.late) } else { source.now }
+            // shorter than the line to where the emitter is now.
+            source.ago(heard.late * lag(direct.max(length)))
         });
         self.at_emission(then, strength, head, route, heard.late)
     }

@@ -70,8 +70,13 @@ Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Eac
   position keep their pitch.
 - With `late = true`, sound travels at 343 metres a second, with a delay of at most ten seconds.
   Thunder a kilometre away arrives about 2.92 seconds after the flash. The end of a loop travels
-  too. Beyond 50 metres, a moving sound comes from an earlier position, with up to three seconds
-  of history.
+  too. Between 50 and 100 metres, a moving sound begins to come from an earlier position, with up to
+  three seconds of history.
+- Only a loop that begins while the game runs is late. One that already sounds is heard at once, for
+  example after a load or when the listener comes into range. A loop that lost its voice to others
+  returns when there is room.
+- Up to 512 short sounds can be on their way. Of more, those that would arrive last are left out.
+  A short sound that begins while there is no camera is not heard later either.
 
 Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
 speed of that one. A sound already on its way still arrives, also after a cut to another camera. Only

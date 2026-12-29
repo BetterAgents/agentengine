@@ -1,4 +1,5 @@
 //! What can be heard at the moment, for the loudspeaker and for somebody who has none.
+use super::ear::is_everywhere;
 use super::motion::{Flight, Motion};
 use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
@@ -115,14 +116,16 @@ pub struct Now {
     responses: RefCell<Option<[Option<Playing>; ROOMS]>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
-    /// A first picture, or a load, can start a loop before any tick runs.
-    before_tick: OnceCell<Box<Motion>>,
     /// Every sound on its way holds this weakly. Another world drops it.
     scene: Rc<()>,
     /// Whether any individual source asks for Doppler, by component version.
     source_motion: (u64, bool),
     /// The entities whose [`SoundSource`] plays, with its file.
     playing: BTreeMap<Entity, String>,
+    /// Whose loop has begun since the last picture. Only that takes time to arrive.
+    pub(super) begun: RefCell<BTreeSet<Entity>>,
+    /// Whether a tick of this world was heard. What its first one finds has sounded before.
+    runs: bool,
     recent: VecDeque<(Tick, String, Cue)>,
     /// One place per moving entity, only while somebody can still hear it.
     followers: BTreeMap<Entity, Weak<Cell<Place>>>,
@@ -137,26 +140,6 @@ pub struct Now {
 }
 
 impl Now {
-    /// One initial observation, shared by the first picture and the next
-    /// tick. That tick must not cancel a start already on its way.
-    pub(crate) fn at_picture(&self, around: &Around) -> Option<&Motion> {
-        if let Some(motion) = self.motion.as_deref() {
-            return Some(motion);
-        }
-        if !around.hearing().is_some_and(|hearing| hearing.late) {
-            return None;
-        }
-        Some(self.before_tick.get_or_init(|| {
-            let mut motion = Box::<Motion>::default();
-            motion.tick(around, &crate::game::Told::default());
-            motion
-        }))
-    }
-
-    pub(crate) fn take_motion(&mut self) -> Option<Box<Motion>> {
-        self.motion.take().or(self.before_tick.take())
-    }
-
     /// Only `cut_all`, a load or another world ends it early.
     pub(super) fn flight(&self) -> Flight {
         Flight::new(&self.scene)
@@ -167,7 +150,7 @@ impl Now {
         let version = world.version::<SoundSource>();
         if self.source_motion.0 != version {
             let active = world.all::<SoundSource>().any(|(_, own)| {
-                own.plays() && own.range != Some(0.) && own.doppler.is_some_and(|strength| strength > 0.)
+                own.plays() && !is_everywhere(own.range) && own.doppler.is_some_and(|strength| strength > 0.)
             });
             self.source_motion = (version, active);
         }
@@ -203,7 +186,9 @@ impl Now {
 
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
-        drop(self.take_motion());
+        self.motion = None;
+        self.begun.get_mut().clear();
+        self.runs = false;
         self.scene = Rc::default();
         self.followers.clear();
         self.room_world = OnceCell::new();
@@ -316,6 +301,9 @@ impl Now {
                     let mut event = event(&sound, &world.label(*entity));
                     event["goes_on"] = true.into();
                     told.push(event);
+                    if self.runs && self.motion.is_some() {
+                        self.begun.get_mut().insert(*entity);
+                    }
                 } else {
                     debug_assert_eq!(sound.name, *file);
                     sounds.push(sound);
@@ -325,8 +313,10 @@ impl Now {
                 let name = if world.contains(*entity) { world.label(*entity) } else { "an entity that is gone".into() };
                 told.push(json!({"level": "debug", "sound": file, "by": name, "ends": true}));
             }
+            self.begun.get_mut().retain(|entity| now.contains_key(entity));
             self.playing = now;
         }
+        self.runs = true;
         while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
             self.recent.pop_front();
         }

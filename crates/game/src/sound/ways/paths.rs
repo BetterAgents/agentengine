@@ -70,6 +70,8 @@ pub struct Track {
     trail: Trail,
     /// Whether the route comes from the walking mesh.
     pub via_mesh: bool,
+    /// Whether somebody still looks for a way, so that the wall is not the last word.
+    pub waits: bool,
     pub wall: f32,
     pub route: Option<Route>,
     pub air: Air,
@@ -99,8 +101,15 @@ impl Paths {
         self.tracks.iter().find(|track| track.matches(sound))
     }
 
-    pub(in crate::sound) fn get_play(&self, sound: &Sound, play: Option<u32>) -> Option<&Track> {
-        self.tracks.iter().find(|track| track.play == play && track.matches(sound))
+    /// The same for a play. The answers have the order of the question, so the
+    /// next one is nearly always at `next`.
+    pub(in crate::sound) fn get_play(&self, sound: &Sound, play: Option<u32>, next: &mut usize) -> Option<&Track> {
+        let fits = |track: &Track| track.play == play && track.matches(sound);
+        if !self.tracks.get(*next).is_some_and(fits) {
+            *next = self.tracks.iter().position(fits)?;
+        }
+        *next += 1;
+        self.tracks.get(*next - 1)
     }
 
     /// Reparenting doesn't write a transform. Include even the sources that
@@ -153,15 +162,17 @@ impl Paths {
     /// metre from the new endpoints.
     fn area(&self, ask: &Rays, ear: Vec3, range: f32, echo: bool) -> Aabb {
         let mut area = Aabb::new(ear, Vec3::ZERO);
+        let mut trails = None;
         if !self.tracks.is_empty() {
             for track in &self.tracks {
                 area = area.expand(track.at);
+                trails = trails.into_iter().chain(track.trail.area()).reduce(Aabb::merge);
             }
             let margin = ASIDE[ASIDE.len() - 1].max(ABOVE[ABOVE.len() - 1]) + 0.25;
             area = area.grow(margin * f64::from(ask.metre));
         }
-        for trail in self.tracks.iter().filter_map(|track| track.trail.area()) {
-            area = area.merge(trail);
+        if let Some(trails) = trails {
+            area = area.merge(trails);
         }
         self.doors.area(area, ear, range, echo)
     }
@@ -190,15 +201,16 @@ impl Paths {
     /// Ask about all starts and updates together. A glide of one gives the
     /// instantaneous answer for inspection without a speaker.
     pub fn work<'a>(&mut self, ask: &Rays, rooms: &[Box3], sounds: impl Iterator<Item = &'a Sound>, glide: f32) {
-        self.work_plays(ask, rooms, sounds.map(|sound| (sound, None, false)), glide);
+        self.work_plays(ask, rooms, sounds.map(|sound| (sound, None, None)), glide);
     }
 
-    /// The same for plays. The last value says whether one only begins now.
+    /// The same for plays. The last value is for one that is still on its way:
+    /// the place that its first sample left, wherever the source is by now.
     pub(in crate::sound) fn work_plays<'a>(
         &mut self,
         ask: &Rays,
         rooms: &[Box3],
-        sounds: impl Iterator<Item = (&'a Sound, Option<u32>, bool)>,
+        sounds: impl Iterator<Item = (&'a Sound, Option<u32>, Option<Place>)>,
         glide: f32,
     ) {
         let around = ask.around;
@@ -222,9 +234,12 @@ impl Paths {
         // A reused entity slot has a different generation.
         let mut count = 0;
         let mut range = 0f32;
-        for (sound, play, begins) in sounds {
-            // Its first sample leaves from here, wherever the source was before.
-            let heard = if begins { Cow::Borrowed(sound) } else { Motion::sounding(around, sound, self.head) };
+        for (sound, play, from) in sounds {
+            let heard = match from {
+                None => Motion::sounding(around, sound, self.head),
+                Some(from) if from == sound.place => Cow::Borrowed(sound),
+                Some(from) => Cow::Owned(Motion::elsewhere(sound, from)),
+            };
             let Some(source) = around.ear.spatial(&heard) else { continue };
             let at = source.position;
             let far = match around.ear {
@@ -257,6 +272,8 @@ impl Paths {
             }
             let track = &mut self.tracks[count];
             track.play = play;
+            // Nothing has to glide before somebody hears it.
+            track.started &= from.is_none();
             (track.by, track.place, track.range) = (sound.by, sound.place, sound.range);
             track.follows = sound.follows;
             (track.at, track.reach) = (at, reach);
@@ -473,6 +490,14 @@ impl Paths {
             if let (Some(route), Some(factor)) = (&mut path, self.factor) {
                 (route.loss, route.treble) = super::loss(route.detour, route.open, factor);
             }
+            track.waits = path.is_none()
+                && if track.direct.is_none() {
+                    ask.physics
+                } else {
+                    !track.marked
+                        && (track.gaps.needs_checks(ear, track.at)
+                            || track.gaps.failed() && self.mesh.waits(&track.trail))
+                };
             track.route = path.map(|way| way.and_wall(track.wall, ask.metre));
             track.follow(glide);
         }

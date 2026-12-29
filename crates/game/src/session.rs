@@ -592,11 +592,6 @@ impl Session<dyn AnyGame> {
     }
     /// Ask what somebody hears from a place: `ask` gets the world with its walls and rooms.
     pub fn heard_from<R>(&self, ear: Ear, ask: impl FnOnce(&Around) -> R) -> R {
-        self.surroundings(ear, |around| ask(&Around { motion: self.now.at_picture(around), ..*around }))
-    }
-
-    /// Taking the observation for a tick must not create a picture first.
-    fn surroundings<R>(&self, ear: Ear, ask: impl FnOnce(&Around) -> R) -> R {
         let game = &self.state.game;
         let world = game.world();
         self.now.refresh_followers(world);
@@ -607,7 +602,7 @@ impl Session<dyn AnyGame> {
             ear,
             walls: &walls,
             hits: &hits,
-            motion: None,
+            motion: self.now.motion.as_deref(),
             game: Some(game),
             now: Some(&self.now),
             usual: self.settings.hearing,
@@ -1001,17 +996,17 @@ impl Session<dyn AnyGame> {
                 _ => Ear::Nowhere,
             };
             if routes {
-                told.faults.extend(self.surroundings(ear, |around| self.now.openings(around)));
+                told.faults.extend(self.heard_from(ear, |around| self.now.openings(around)));
             }
             if moving {
-                let mut motion = self.now.take_motion().unwrap_or_default();
-                self.surroundings(ear, |around| motion.tick(around, &told));
+                let mut motion = self.now.motion.take().unwrap_or_default();
+                self.heard_from(ear, |around| motion.tick(around, &told));
                 told.faults.extend(motion.problem());
                 self.now.motion = Some(motion);
             }
         }
         if !moving {
-            drop(self.now.take_motion());
+            self.now.motion = None;
         }
         #[cfg(feature = "multiplayer")]
         {
