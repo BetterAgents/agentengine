@@ -142,6 +142,66 @@ fn five_centimetres_past_the_edge_with_and_without_a_mark() {
 }
 
 #[test]
+fn five_centimetres_across_the_edge_of_a_partly_open_panel() {
+    let (mut world, mut physics) = door(true);
+    box_at(&mut world, Vec3::new(0.59, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
+    physics.sync(&mut world);
+    let glide = 1. - (-1f32 / (60. * 0.09)).exp();
+    for sign in [1., -1.] {
+        let mut paths = Paths::default();
+        let (mut db, mut degrees) = (0f32, 0f64);
+        let mut before: Option<(f32, Vec3)> = None;
+        for i in 0..=60 {
+            // Start just in shadow and cross into the clear on the first step.
+            // Walk back through the same opening in the other direction too.
+            let x = if sign > 0. { -0.05 * i as f32 } else { -3. + 0.05 * i as f32 };
+            let (path, air, rays) = here(&mut paths, &world, &physics, x, glide);
+            assert!(rays <= 160);
+            if x == 0. {
+                let path = path.unwrap();
+                assert_eq!(path.open, 0.4);
+                assert!(path.points()[1].x < -0.01);
+            } else if x > -1. {
+                assert_eq!(path, None);
+            }
+            let direction = ear(x).direction_to(air.from.unwrap_or(SOURCE));
+            if let Some((gain, last)) = before {
+                db = db.max((20. * (air.gain / gain).log10()).abs());
+                degrees = degrees.max(last.angle_to(direction).to_degrees());
+            }
+            before = Some((air.gain, direction));
+        }
+        eprintln!("partial opening, largest 5 cm step {db:.3} dB, {degrees:.3} degrees");
+        assert!(db < 1. && degrees < 1.);
+    }
+}
+
+#[test]
+fn a_partial_bend_can_reuse_its_checked_edge_until_the_panel_moves() {
+    let (mut world, mut physics) = door(true);
+    let panel = box_at(&mut world, Vec3::new(0.59, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
+    physics.sync(&mut world);
+    let mut paths = Paths::default();
+    let sample = |paths: &mut Paths, world: &World, physics: &Physics, budget| {
+        let walls = |a, b, flat| physics.wall_between(a, b, flat);
+        let mut around = Around { game: Some(physics), walls: &walls, ..scene(world, space(ear(0.))) };
+        around.usual.as_mut().unwrap().rays = budget;
+        let (route, _, rays) = hear(paths, &around, &Sound::new("bell", SOURCE), 1.);
+        assert!(rays <= budget);
+        route
+    };
+    let edge = sample(&mut paths, &world, &physics, 160).unwrap();
+    assert!((-0.04..-0.01).contains(&edge.points()[1].x));
+    for _ in 0..8 {
+        assert_eq!(sample(&mut paths, &world, &physics, 0), Some(edge));
+    }
+    world.get_mut::<Transform>(panel).unwrap().position.x = 0.;
+    physics.sync(&mut world);
+    assert_eq!(sample(&mut paths, &world, &physics, 0), None);
+    assert_eq!(sample(&mut paths, &world, &physics, 160), None);
+}
+
+#[test]
 fn an_opening_closes_and_reopens_within_half_a_second() {
     let (mut world, mut physics) = door(true);
     let panel = box_at(&mut world, Vec3::new(1.25, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
@@ -152,23 +212,35 @@ fn an_opening_closes_and_reopens_within_half_a_second() {
     let mut levels = Vec::new();
     let mut partial = false;
     let mut generation = 0;
+    let glide = 1. - (-1f32 / (60. * 0.09)).exp();
     for frame in 0..=60 {
         let x = (frame as f32 - 30.).abs() * (1.25 / 30.);
         world.get_mut::<Transform>(panel).unwrap().position.x = x;
         physics.sync(&mut world);
-        let (route, air, count) = here(&mut paths, &world, &physics, 2.4, 1. - (-1f32 / (60. * 0.09)).exp());
+        let (route, air, count) = here(&mut paths, &world, &physics, 2.4, glide);
+        levels.push(air.gain);
         if frame == 0 {
             assert_eq!(route.unwrap().open, 1.);
             generation = paths.doors.generation();
         } else if frame == 30 {
             assert!(route.is_none());
             assert!(paths.doors.generation() > generation);
+            let direct = ear(2.4).direction_to(SOURCE);
+            let mut previous = ear(2.4).direction_to(air.from.unwrap_or(SOURCE)).angle_to(direct);
+            for _ in 0..30 {
+                let (way, held, rays) = here(&mut paths, &world, &physics, 2.4, glide);
+                levels.push(held.gain);
+                assert!(way.is_none() && rays <= 160);
+                let error = ear(2.4).direction_to(held.from.unwrap_or(SOURCE)).angle_to(direct);
+                assert!(error <= previous + 1e-6);
+                previous = error;
+            }
+            assert!(previous.to_degrees() < 1.);
         }
         partial |= route.is_some_and(|r| r.open > 0. && r.open < 1.);
         assert!(count <= 160);
-        levels.push(air.gain);
     }
-    assert!(partial && levels[30] < 0.6 * levels[0] && levels[60] > 1.5 * levels[30], "{levels:?}");
+    assert!(partial && levels[30] < 0.6 * levels[0] && levels[90] > 1.5 * levels[30], "{levels:?}");
     assert!(levels.windows(2).all(|v| (v[0] - v[1]).abs() < 0.1), "{levels:?}");
 }
 
@@ -363,7 +435,7 @@ fn a_sliding_panel_moves_the_way_into_the_clear_part_of_the_opening() {
 }
 
 #[test]
-fn eight_rays_leave_room_for_a_new_bend_as_the_ear_moves() {
+fn renewals_leave_room_for_a_new_bend_as_the_ear_moves() {
     let (world, physics) = door(true);
     let sound = Sound::new("bell", SOURCE);
     let mut paths = Paths::default();
@@ -371,9 +443,12 @@ fn eight_rays_leave_room_for_a_new_bend_as_the_ear_moves() {
         let at = ear(3.) + Vec3::UP * (0.01 * f64::from(picture));
         let walls = |a, b, flat| physics.wall_between(a, b, flat);
         let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(at)) };
-        around.usual.as_mut().unwrap().rays = 8;
+        // Once warm even a fresh direct ray and exactly three approach
+        // checks are enough. A renewal must never take their place.
+        let budget = if picture < 12 { 8 } else { 4 };
+        around.usual.as_mut().unwrap().rays = budget;
         let (route, _, rays) = hear(&mut paths, &around, &sound, 1.);
-        assert!(rays <= 8);
+        assert!(rays <= budget);
         if picture != 0 {
             assert_eq!(route.and_then(|way| way.via[0]), world.find("door"), "picture {picture}");
         }

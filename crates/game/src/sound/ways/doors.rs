@@ -35,6 +35,8 @@ pub struct Doors {
     warmup: bool,
     probe_turn: bool,
     approach: u32,
+    /// Checks for one open approach per distinct destination.
+    active: u32,
     extra: usize,
     single: Choice,
     generation: u64,
@@ -424,6 +426,7 @@ impl Doors {
         self.later.clear();
         self.priority = None;
         self.approach = 0;
+        self.active = 0;
         self.extra = EXTRA_PER_PICTURE;
         #[cfg(test)]
         {
@@ -497,13 +500,16 @@ impl Doors {
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
         let mut first = ways.chains.iter().map(|way| (room, way));
+        let mut active = 0;
         while let Some((mut end, way)) = first.next().or_else(|| pending.pop()) {
             // One leg between each pair of bends and one at either end.
             // A changed aperture can prove fully open in this very picture.
             // Leave a crossing for it until a partial set says otherwise.
             let mut checks = way.count as u32 + 1;
+            let mut open = true;
             for &index in way.steps().iter().rev() {
                 let door = &mut self.doors[index];
+                open &= door.open != Some(0.);
                 checks += u32::from(door.open.is_none_or(|open| open == 1.));
                 door.wanted = true;
                 ways.probes.push(index);
@@ -517,7 +523,11 @@ impl Doors {
                 end = door.other(end);
             }
             self.approach = self.approach.max(checks);
+            if open {
+                active = active.max(checks);
+            }
         }
+        self.active += active;
         !ways.probes.is_empty()
     }
 
@@ -600,14 +610,19 @@ impl Doors {
     /// Leave room for the legs leading to and from openings, and for unmarked
     /// gaps. Under a very small allowance finish a first set one ray at a time.
     pub(super) fn allowance(&mut self, left: u32, picture: u64, owner: impl FnOnce() -> Option<(Vec3, usize)>) -> u32 {
-        let mut wanted = self.doors.iter().filter(|door| door.wanted);
+        let wanted = self.doors.iter().filter(|door| door.wanted);
         let need = wanted.clone().count() as u32 * 5;
         if need == 0 || left == 0 {
             return 0;
         }
+        let pending = wanted.filter(|door| door.open.is_none()).map(|door| 5 - u32::from(door.partial)).sum::<u32>();
+        let missing = pending != 0;
+        // Changed apertures were invalidated before this pass. Renewing
+        // unchanged ones must leave room to prove the moving approaches
+        // to all the rooms in use. Voices at the same place share legs.
         let legs = self.approach.max(2);
+        let legs = if !missing || pending + self.active <= left { legs.max(self.active) } else { legs };
         let full = need + legs <= left;
-        let missing = wanted.any(|door| door.open.is_none());
         // Select just one full way, before filtering out missing probes or
         // separating the two expanded entrances from the deferred ones.
         let cold = !full && missing;
@@ -647,7 +662,7 @@ impl Doors {
             if self.probe_turn {
                 return probes;
             }
-        } else if left <= legs && picture.is_multiple_of(8) {
+        } else if self.active == 0 && left <= legs && picture.is_multiple_of(8) {
             // Spend the renewal turn together. A short approach on every
             // eighth picture could always cut off the same voice's way.
             return left;
@@ -882,6 +897,56 @@ impl Doors {
         }
         let route = Route::through(line[0], &line[1..=chain.count], line[chain.count + 1], ask.metre, ideal.open);
         Ok(route.map(|route| Route { via: ideal.via, ..route }))
+    }
+
+    /// A clear probe is a safe first answer, but it can be much farther
+    /// from the panel's edge than the ear. Pull a single proven bend back
+    /// towards the straight line. Never replace a blend of two ways here.
+    pub(super) fn refine(&mut self, ask: &Rays, choice: &Choice, route: &mut Route) {
+        let [Some(chain), None] = choice.previous else { return };
+        let &[index] = chain.steps() else { return };
+        let shape = &self.doors[index].shape;
+        let [ear, mut point, sound] = [route.line[0], route.line[1], route.line[2]];
+        let ideal = shape.between(ear, sound);
+        if point == ideal {
+            return;
+        }
+        let mut clear = |at: Vec3| -> Result<bool, Exhausted> {
+            let (into, out) = shape.faces(at, ear, ask.metre);
+            Ok(self.legs.clear(ask, into, out, End::Inside)?
+                && self.legs.clear(ask, out, sound, End::Source)?
+                && self.legs.clear(ask, ear, into, End::Ear)?)
+        };
+        // Start just inside the frame, as in the main approach check.
+        let mut blocked = ideal.lerp(shape.center, 0.001);
+        match clear(blocked) {
+            Ok(true) => point = blocked,
+            Err(_) => return,
+            Ok(false) => {
+                // Try the ideal height at the clear probe's horizontal
+                // coordinate first, including on a skewed rectangle.
+                if shape.y != Vec3::ZERO {
+                    let across = shape.y.cross(shape.normal);
+                    let aligned = ideal + shape.x * ((point - ideal).dot(across) / shape.x.dot(across));
+                    if matches!(clear(aligned), Ok(true)) {
+                        point = aligned;
+                    }
+                }
+                for _ in 0..5 {
+                    let mid = point.lerp(blocked, 0.5);
+                    match clear(mid) {
+                        Ok(true) => point = mid,
+                        Ok(false) => blocked = mid,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        if let Some(better) = Route::through(ear, &[point], sound, self.metre, route.open)
+            && better.length < route.length
+        {
+            *route = Route { via: route.via, ..better };
+        }
     }
 
     /// The nearest points of successive boxes give a lower bound on the

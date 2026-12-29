@@ -609,6 +609,54 @@ fn sixty_four_sounds_share_thirty_doors_from_the_first_picture() {
 }
 
 #[test]
+fn the_full_house_keeps_every_proven_way_while_the_listener_moves() {
+    let mut stage = house();
+    stage.listen(60);
+    let door = stage.world.first::<crate::Opening>().unwrap().0;
+    let mut previous = Vec::new();
+    let mut largest = 0f64;
+    let mut dropped = 0;
+    for picture in 0..=60 {
+        if picture > 0 {
+            stage.ear.y += 0.005;
+        }
+        // A single changed mark still fits alongside the 30 approaches.
+        if picture > 30 {
+            stage.world.get_mut::<Transform>(door).unwrap().position.y = (picture % 2) as f32 * 0.02;
+        }
+        let (rays, straight) = house_picture(&mut stage, vec![]);
+        assert_eq!(rays, stage.speaker.space.rays);
+        assert!(rays <= 160);
+        if picture > 0 {
+            assert_eq!(straight, 64);
+        }
+        assert_eq!(stage.speaker.going.len(), 64);
+        let paths = stage.speaker.paths.borrow();
+        for (i, one) in stage.speaker.going.iter().enumerate() {
+            let track = paths.as_ref().unwrap().get(&one.sound).unwrap();
+            let source = at(one.sound.place);
+            if let Some(mark) = track.route.and_then(|route| route.via[0]) {
+                assert_eq!(stage.world.global(mark).origin.x, source.x);
+            } else {
+                dropped += 1;
+            }
+            let direction = stage.ear.direction_to(track.air.from.unwrap_or(source));
+            if picture == 0 {
+                previous.push(direction);
+            } else {
+                largest = largest.max(previous[i].angle_to(direction).to_degrees());
+                previous[i] = direction;
+            }
+        }
+        stage.room.advance(PICTURE);
+        stage.room.frames.clear();
+    }
+    eprintln!("{dropped} dropped ways, largest change {largest:.3} degrees");
+    assert_eq!(dropped, 0);
+    assert!(largest < 1.);
+}
+
+#[test]
 fn walking_every_picture_leaves_time_for_every_source_and_door() {
     check_house(false);
 }
@@ -1002,6 +1050,74 @@ fn passage(doors: bool) -> (Stage, Entity, Entity) {
     stage.file("notes.wav", wav(RATE, &notes));
     stage.physics.sync(&mut stage.world);
     (stage, sky, panel)
+}
+
+#[test]
+fn the_full_recorded_walk_points_to_the_gap_in_both_directions() {
+    let source = Vec3::new(0., 1.5, -4.);
+    for (steps, marked) in [(240, true), (600, true), (240, false), (600, false)] {
+        let (mut stage, _, _) = passage(true);
+        if !marked {
+            stage.world.despawn(stage.world.find("hall-door").unwrap());
+        }
+        let (mut db, mut degrees, mut measured, mut glided) = (0f32, 0f64, 0f64, 0f64);
+        let mut before: Option<(f32, Vec3)> = None;
+        for i in (0..=steps).chain((0..steps).rev()) {
+            stage.ear.x = -6. + 12. * i as f32 / steps as f32;
+            stage.listen(1);
+            assert!(stage.speaker.space.rays <= 160);
+            let paths = stage.speaker.paths.borrow();
+            let track = paths.as_ref().unwrap().get(&stage.speaker.going[0].sound).unwrap();
+            let direction = stage.ear.direction_to(track.air.from.unwrap_or(source));
+            if let Some(route) = track.route {
+                let gap = Vec3::new(0.6 * stage.ear.x.signum(), 1.5, 0.);
+                let target = stage.ear.direction_to(gap);
+                assert_eq!(route.via[0], stage.world.find("hall-door"));
+                measured = measured.max(route.first.angle_to(target).to_degrees());
+                glided = glided.max(direction.angle_to(target).to_degrees());
+            } else {
+                assert!(stage.ear.x.abs() < 1.2);
+            }
+            if let Some((gain, last)) = before {
+                db = db.max((20. * (track.air.gain / gain).log10()).abs());
+                degrees = degrees.max(last.angle_to(direction).to_degrees());
+            }
+            before = Some((track.air.gain, direction));
+        }
+        eprintln!(
+            "marked {marked}, {steps} steps each way, largest change {db:.3} dB, {degrees:.3} degrees, \
+             gap error {measured:.3} degrees measured, {glided:.3} glided"
+        );
+        assert!(db < 1. && degrees < 1. && measured < 3. && glided < 3.);
+    }
+}
+
+#[test]
+fn turning_off_doors_keeps_the_sealed_wall_on_loops_and_short_sounds() {
+    for pictures in [24, 1] {
+        let (mut stage, sky, panel) = passage(true);
+        stage.world.get_mut::<Transform>(panel).unwrap().position.x = 0.;
+        stage.physics.sync(&mut stage.world);
+        stage.play(Sound::new("notes.wav", Vec3::new(0., 1.5, -4.)));
+        stage.listen(pictures);
+        let sealed = Air::behind(1.);
+        {
+            let paths = stage.speaker.paths.borrow();
+            for sound in [&stage.speaker.going[0].sound, &stage.speaker.short[0].sound] {
+                let track = paths.as_ref().unwrap().get(sound).unwrap();
+                assert_eq!(track.route, None);
+                assert_eq!(track.air, sealed);
+            }
+        }
+        stage.world.get_mut::<Hearing>(sky).unwrap().doors = false;
+        for _ in 0..4 {
+            stage.listen(1);
+            assert!(stage.speaker.paths.borrow().is_none());
+            for way in [stage.speaker.going[0].way, stage.speaker.short[0].way] {
+                assert_eq!(Air::behind(way.wall), sealed, "after {pictures} pictures, {way:?}");
+            }
+        }
+    }
 }
 
 #[test]

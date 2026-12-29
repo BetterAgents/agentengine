@@ -97,8 +97,10 @@ impl Route {
         let straight = ear.direction_to(sound);
         let direct =
             Self { first: straight, last: straight, length: ear.distance_to(sound) as f32 / metre, detour: 0., ..self };
-        // Both measured bands carry directional information.
-        let part = (through + high) / (a + high_a + through + high);
+        // At the ear the wall has already filtered the 500 Hz cue too.
+        // Keep its broadband gain for the mixer, which applies that filter.
+        let low = through / (1. + (500. / air.cutoff_hz).powi(4));
+        let part = (low + high) / (a + high_a + low + high);
         self.mix(self, direct, part, [a + through, high_a + high], metre);
         self.loss = self.loss.map(|db| db.max(0.));
         self

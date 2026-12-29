@@ -146,6 +146,13 @@ struct Way {
 }
 
 impl Way {
+    /// Start the ordinary wall glide at the gain already reaching the ear
+    /// if doors are switched off. A full wall in Air::behind takes 14 dB.
+    fn routed(track: Option<&Track>, ear: Ear) -> Self {
+        let wall = track.map_or(0., |path| (-linear_to_db(path.air.gain) / 14.).clamp(0., 1.));
+        Self { wall, goal: wall, follows_zoom: matches!(ear, Ear::Flat { .. }), ..Self::default() }
+    }
+
     fn publish(&self, play: &Playback, sound: &Sound, ear: Ear, air: Air) {
         // Fixed cues sharing a file also share their player ID, but not
         // their falloff. Send the camera scale with this individual play.
@@ -516,13 +523,10 @@ impl Speaker {
         let short = self.short.iter_mut().map(|one| (&one.play, &one.sound, &mut one.way));
         let going = self.going.iter_mut().map(|one| (&one.play, &one.sound, &mut one.way));
         for (play, sound, way) in short.chain(going) {
-            let (air, _) = self.space.arrival(around, rooms, sound, 0., paths.get(sound));
-            way.follows_zoom = matches!(around.ear, Ear::Flat { .. });
+            let track = paths.get(sound);
+            let (air, _) = self.space.arrival(around, rooms, sound, 0., track);
+            *way = Way::routed(track, around.ear);
             way.publish(play, sound, around.ear, air);
-        }
-        for start in &mut self.starting {
-            let track = paths.get(&start.sound);
-            (start.own.air, start.own.after) = self.space.arrival(around, rooms, &start.sound, 0., track);
         }
         drop(held);
         self.start(around, rooms, true);
@@ -533,8 +537,13 @@ impl Speaker {
             let (id, bus) = (own.id, own.bus);
             // The camera or the scene may have changed between the tick and the picture.
             own.spatial = around.ear.spatial(&sound);
-            let mut way = Way { follows_zoom: routed && matches!(around.ear, Ear::Flat { .. }), ..Way::default() };
-            if !routed {
+            let mut way = Way::default();
+            if routed {
+                let paths = around.now.map_or(&self.paths, |now| &now.paths).borrow();
+                let track = paths.as_ref().and_then(|paths| paths.get(&sound));
+                way = Way::routed(track, around.ear);
+                (own.air, own.after) = self.space.arrival(around, rooms, &sound, 0., track);
+            } else {
                 if around.hearing().is_some_and(|hearing| hearing.walls) && self.ear.hears(&sound).loud > QUIET {
                     let wall = around.wall(sound.place, &Cell::new(0));
                     way = Way { wall, goal: wall, asked: self.space.picture, ..way };

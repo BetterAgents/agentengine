@@ -25,7 +25,10 @@ struct Search {
     aside: usize,
     above: usize,
     /// The last blocked and the first clear offsets in metres, along this axis.
-    axis: Vec3,
+    axis: usize,
+    /// Where the last blocked trial hit the wall, on each side and above.
+    /// Keep its leg and fraction so the bend lies on the clear trial.
+    edge: [Option<(usize, f64)>; 3],
     low: f64,
     high: f64,
     clear: bool,
@@ -106,7 +109,8 @@ impl Search {
             side,
             aside: 0,
             above: if flat { ABOVE.len() } else { 0 },
-            axis: Vec3::ZERO,
+            axis: 0,
+            edge: [None; 3],
             low: 0.,
             high: 0.,
             clear: false,
@@ -124,12 +128,12 @@ impl Search {
         let aside = ASIDE.get(self.aside / 2).copied().unwrap_or(f64::INFINITY);
         let above = ABOVE.get(self.above).copied().unwrap_or(f64::INFINITY);
         if above < aside {
-            self.axis = Vec3::UP;
+            self.axis = 2;
             self.low = if self.above == 0 { 0. } else { ABOVE[self.above - 1] };
             self.high = above;
             self.above += 1;
         } else if aside.is_finite() {
-            self.axis = if self.aside.is_multiple_of(2) { self.side } else { -self.side };
+            self.axis = self.aside % 2;
             self.low = if self.aside < 2 { 0. } else { ASIDE[self.aside / 2 - 1] };
             self.high = aside;
             self.aside += 1;
@@ -139,18 +143,27 @@ impl Search {
     }
 
     fn points(&self, offset: f64) -> [Vec3; 2] {
-        let aside = self.axis * (offset * f64::from(self.wall.unit));
+        let axis = [self.side, -self.side, Vec3::UP][self.axis];
+        let aside = axis * (offset * f64::from(self.wall.unit));
         self.ends.map(|point| point + aside)
     }
 
     fn clear_leg(&mut self, ask: &Rays, leg: u8, from: Vec3, to: Vec3) -> Result<bool, Exhausted> {
         let hit = ask.try_wall_between(from, to)?;
         self.tested = self.tested.expand(from).expand(to);
-        Ok(hit.is_none_or(|wall| match leg {
+        let Some(wall) = hit else { return Ok(true) };
+        let free = match leg {
             0 => wall.near <= 0. && wall.far > 0.,
             2 => wall.far <= 0. && wall.near > 0.,
             _ => false,
-        }))
+        };
+        if !free {
+            let part = f64::from(wall.near) / from.distance_to(to);
+            if part.is_finite() {
+                self.edge[self.axis] = Some((leg as usize, part.clamp(0., 1.)));
+            }
+        }
+        Ok(free)
     }
 
     /// A nearby endpoint keeps the edge, but it may have crossed a post.
@@ -227,7 +240,19 @@ impl Finder for Gaps {
         if search.status != Status::Found {
             return None;
         }
-        let path = Route::through(ear, &search.points(search.high), sound, ask.metre, 1.)?;
+        let mut path = Route::through(ear, &search.points(search.high), sound, ask.metre, 1.)?;
+        // The probe starts before the wall. On a slant even its second
+        // endpoint may be in front of the opening. Aim at the edge on
+        // the verified way, keeping all three legs for distance and loss.
+        if let Some((leg, part)) = search.edge[search.axis] {
+            let line = path.points();
+            let bend = line[leg].lerp(line[leg + 1], part);
+            if bend != ear && bend != sound {
+                path.first = ear.direction_to(bend);
+                path.last = bend.direction_to(sound);
+                path.from = ear + path.first * f64::from(path.length * ask.metre);
+            }
+        }
         (path.length <= range).then_some(path)
     }
 }

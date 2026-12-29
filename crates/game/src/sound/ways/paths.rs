@@ -388,6 +388,13 @@ impl Paths {
             let index = (self.gap + n) % count;
             let track = &mut self.tracks[index];
             let mut path = track.route.take();
+            // Spend only spare approach rays on the precise edge of a
+            // shutter. All voices have had their ordinary turn by now.
+            if let Some(route) = &mut path
+                && route.open < 1.
+            {
+                self.doors.refine(&legs, &track.choice, route);
+            }
             if path.is_none()
                 && (!track.marked || self.doors.measured(track.at) && legs.remaining() > 0)
                 && let Some(wall) = track.direct.and_then(|d| d.wall)
