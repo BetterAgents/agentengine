@@ -173,10 +173,13 @@ impl Joint {
     }
 }
 
-/// Equal source weights can round differently in the two quartets. Record a range
-/// only if keeping four or eight joints would cut it in two.
+/// Equal source weights can round differently. Keep only the ties that affect
+/// the strongest joint or which joints survive a cutoff.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct JointTie {
+    /// Number tied for first, only when the tie ends within the first quartet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strongest: Option<u8>,
     /// Half-open range in the eight stored slots. A tie spanning both cuts uses `eight` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub four: Option<[u8; 2]>,
@@ -187,6 +190,23 @@ pub(crate) struct JointTie {
 
 pub(crate) type JointTies = std::collections::BTreeMap<u32, JointTie>;
 pub(crate) const MAX_INFLUENCES: usize = 256;
+
+impl JointTie {
+    fn cutoffs(&self, joints: &mut [u16; 8], palette: &[Joint], tied: &mut Vec<u16>) {
+        let binding = |&i: &u16| (palette.get(usize::from(i)).map(Joint::binding), i);
+        if let Some([start, end]) = self.four {
+            joints[usize::from(start)..usize::from(end)].sort_unstable_by_key(binding);
+        }
+        if let Some((start, extra)) = &self.eight {
+            let slots = &mut joints[usize::from(*start)..];
+            tied.clear();
+            tied.extend_from_slice(slots);
+            tied.extend_from_slice(extra);
+            tied.sort_unstable_by_key(binding);
+            slots.copy_from_slice(&tied[..slots.len()]);
+        }
+    }
+}
 
 fn quartet(row: &[u8; 16]) -> ([u16; 4], [f32; 4]) {
     let [a, b, c, d, w, x, y, z] = bytemuck::pod_read_unaligned::<[u16; 8]>(row).map(u16::from_le);
@@ -234,10 +254,39 @@ impl Model {
         rows[start..start + surface.vertices as usize].iter().map(quartet).collect()
     }
 
+    /// Only the vertices where exact source ties affect the strongest or fourth joint.
+    /// Their four IDs in binding order within each tie, using the palette of [`Self::influences8_for`].
+    pub fn tied_quartets<'a>(
+        &'a self,
+        surface: &Surface,
+        palette: &'a [Joint],
+    ) -> impl Iterator<Item = (usize, [u16; 4])> + 'a {
+        let first = surface.first_vertex;
+        let rows = self.influence_data().as_chunks::<16>().0;
+        let extra_rows = self.extra_influence_data().as_chunks::<16>().0;
+        let mut tied = Vec::new();
+        self.joint_ties.range(first..first + surface.vertices).filter_map(move |(&vertex, tie)| {
+            if tie.strongest.is_none() && tie.four.is_none() && tie.eight.as_ref().is_none_or(|(start, _)| *start >= 4)
+            {
+                return None;
+            }
+            let i = vertex as usize;
+            let first_four = quartet(&rows[i]).0;
+            let extra = extra_rows.get(i).map_or([0; 4], |r| quartet(r).0);
+            let mut joints = bytemuck::cast([first_four, extra]);
+            tie.cutoffs(&mut joints, palette, &mut tied);
+            if let Some(n) = tie.strongest {
+                joints[..usize::from(n)]
+                    .sort_unstable_by_key(|&j| (palette.get(usize::from(j)).map(Joint::binding), j));
+            }
+            Some(((vertex - first) as usize, std::array::from_fn(|k| joints[k])))
+        })
+    }
+
     /// As [`Self::influences`], with up to eight joints. The first skin of this surface
     /// breaks ties across fourth and eighth place. Empty for models without a second quartet.
     pub fn influences8(&self, surface: &Surface) -> Vec<([u16; 8], [f32; 8])> {
-        if self.joint_ties.is_empty() {
+        if !self.eight_joints || self.joint_ties.is_empty() {
             return self.quartets(surface);
         }
         let first = self.nodes.iter().enumerate().find_map(|(i, node)| {
@@ -253,22 +302,14 @@ impl Model {
     /// fourth-place ties for this palette. [`Self::influences`] keeps the original order.
     pub fn influences8_for(&self, surface: &Surface, palette: &[Joint]) -> Vec<([u16; 8], [f32; 8])> {
         let mut rows = self.quartets(surface);
+        if rows.is_empty() {
+            return rows;
+        }
         let first = surface.first_vertex;
         let mut tied = Vec::new();
-        let binding = |&i: &u16| (palette.get(usize::from(i)).map(Joint::binding), i);
         for (&vertex, tie) in self.joint_ties.range(first..first + surface.vertices) {
             let joints = &mut rows[(vertex - first) as usize].0;
-            if let Some([start, end]) = tie.four {
-                joints[usize::from(start)..usize::from(end)].sort_unstable_by_key(binding);
-            }
-            if let Some((start, extra)) = &tie.eight {
-                let slots = &mut joints[usize::from(*start)..];
-                tied.clear();
-                tied.extend_from_slice(slots);
-                tied.extend_from_slice(extra);
-                tied.sort_unstable_by_key(binding);
-                slots.copy_from_slice(&tied[..slots.len()]);
-            }
+            tie.cutoffs(joints, palette, &mut tied);
         }
         rows
     }
@@ -349,9 +390,13 @@ impl Model {
         }
         for (&vertex, tie) in &self.joint_ties {
             let last = tie.eight.as_ref().map_or(8, |(start, _)| *start);
-            if !self.eight_joints
+            let cut = tie.four.is_some() || tie.eight.is_some();
+            let end = tie.four.map_or(last, |[start, _]| start);
+            if !self.bends
                 || vertex >= self.vertices
-                || (tie.four.is_none() && tie.eight.is_none())
+                || (cut && !self.eight_joints)
+                || (!cut && tie.strongest.is_none())
+                || tie.strongest.is_some_and(|n| !(2..=4).contains(&n) || n > end)
                 || tie.four.is_some_and(|[start, end]| start >= 4 || end <= 4 || end > last)
                 || tie
                     .eight

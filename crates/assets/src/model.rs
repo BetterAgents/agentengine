@@ -120,7 +120,7 @@ pub struct Model {
     /// At least one vertex has more than four influences. The second quartet has a stream of its own.
     #[serde(default, rename = "extra_influences", skip_serializing_if = "std::ops::Not::not")]
     pub eight_joints: bool,
-    /// Only where an exact tie crosses the fourth or eighth joint.
+    /// Only where an exact tie affects the strongest, fourth or eighth joint.
     /// A mesh can be worn with several palettes, each with a different order of joints.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) joint_ties: crate::figure::JointTies,

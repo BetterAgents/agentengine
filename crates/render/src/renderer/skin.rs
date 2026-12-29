@@ -700,58 +700,96 @@ mod tests {
             .collect())
     }
 
+    #[cfg(feature = "models")]
     #[test]
-    fn rounding_near_ties_keeps_the_source_hemisphere_on_the_processor_and_card() -> Result<()> {
-        use crate::models::{Skinning, near_tie_model, skin_with};
-        let model = near_tie_model()?;
+    fn exact_and_near_ties_keep_the_source_hemisphere_on_the_processor_and_card() -> Result<()> {
+        use crate::models::{Skinning, pivot_model, skin_with};
         let gpu = Gpu::headless()?;
         let mut graph = Graph::new(&gpu, 0)?;
         let pipeline = reader(&gpu);
         let mut skins = Skins::default();
-        let mut pose = vec![Transform3D::IDENTITY; model.joints().len()];
-        for (joint, angle) in [(1, 120_f64), (2, -120_f64)] {
-            pose[joint].basis = Quat::from_axis_angle(Vec3::RIGHT, angle.to_radians()).into();
-        }
-        for limit in [4, 8] {
-            let suit = skin_with(&model, &[], Skinning::Dual, limit, None)?;
-            let shape = &suit.mesh().surfaces()[0];
-            let kept = load_apart(shape, true, &[])?.kept;
-            let a = shape.positions.iter().position(|&p| p == Vec3::UP).unwrap();
-            let b = shape.positions.iter().position(|p| p.x > 0.).unwrap();
-            // Reproduce the split from choosing the largest already rounded weight.
-            let rounded = Skin::new(suit.mesh().clone(), suit.surfaces().to_vec(), suit.joints())?.blend(Blend::Dual);
-            let old = rounded.figure();
-            old.pose(&pose, &[])?;
-            let mesh = old.mesh();
-            let points = mesh.points(0);
-            let split = (points[a] - points[b]).length();
-            assert!(split > 1.3, "{split}");
+        for exact in [false, true] {
+            let mut model = pivot_model(exact)?;
+            // The same mesh again with its first four bindings in reverse order.
+            // A different inverse bind keeps the seam pass from joining the two copies.
+            let mut other = model.skins[0].clone();
+            other.nodes = vec![model.nodes.len() as u32];
+            other.joints[..4].reverse();
+            other.inverse_binds[..4].reverse();
+            other.inverse_binds[0].origin.x = 0.25;
+            model.nodes.push(model.nodes[0].clone());
+            model.skins.push(other);
+            let pose: Vec<_> = model
+                .joints()
+                .iter()
+                .map(|joint| {
+                    let degrees: f64 = match joint.node {
+                        2 => 120.,
+                        3 => -120.,
+                        _ => 0.,
+                    };
+                    let basis = Quat::from_axis_angle(Vec3::RIGHT, degrees.to_radians()).into();
+                    Transform3D { basis, origin: Vec3::ZERO }
+                })
+                .collect();
+            for limit in [4, 8] {
+                let suit = skin_with(&model, &[], Skinning::Dual, limit, None)?;
+                let shape = &suit.mesh().surfaces()[0];
+                let apart = weld::same(shape.positions.len(), |i| suit.surfaces()[0].joints[i]);
+                let kept = load_apart(shape, true, &apart)?.kept;
+                let a = shape.positions.iter().position(|&p| p == Vec3::UP).unwrap();
+                let b = shape.positions.iter().position(|p| p.x > 0.).unwrap();
+                // Reproduce both old decisions: the first file slot for an exact tie,
+                // and the largest rounded weight for a unique source winner.
+                let control = if exact {
+                    let plain = skin_with(&model, &[], Skinning::Linear, limit, None)?;
+                    assert_eq!(plain.surfaces()[0].joints[a], [0, 3, 1, 2]);
+                    assert_eq!(plain.surfaces()[0].joints[b], [1, 3, 0, 2]);
+                    assert_eq!(plain.surfaces()[0].weights, suit.surfaces()[0].weights);
+                    let switched = plain.clone().blend(Blend::Dual);
+                    assert_eq!(switched.surfaces()[0].joints, suit.surfaces()[0].joints);
+                    assert_eq!(switched.blend(Blend::Linear).surfaces()[0].joints, plain.surfaces()[0].joints);
+                    Skin::prepare(plain.mesh().clone(), plain.surfaces().to_vec(), plain.joints(), Some(Vec::new()))?
+                } else {
+                    Skin::new(suit.mesh().clone(), suit.surfaces().to_vec(), suit.joints())?
+                };
+                let old = control.blend(Blend::Dual).figure();
+                old.pose(&pose, &[])?;
+                let mesh = old.mesh();
+                let points = mesh.points(0);
 
-            let figure = suit.figure();
-            figure.pose(&pose, &[])?;
-            figure.previous_pose(None)?;
-            let bent = figure.mesh();
-            skins.prepare(&gpu, std::slice::from_ref(&bent))?;
-            let part = skins.add(&gpu, &bent, 0, true)?;
-            let place = part.figure.as_ref().unwrap();
-            bend(&gpu, &mut graph, vec![place])?;
-            let got = read(&gpu, &mut graph, &pipeline, place)?;
-            assert_eq!(got.len(), 3);
-            let cpu = bent.points(0);
-            let mut card = [Vec3::ZERO; 3];
-            for ([now, before], &i) in got.into_iter().zip(&kept) {
-                let i = i as usize;
-                card[i] = now;
-                assert_eq!(now, before);
-                assert!((now - cpu[i]).length() < 1e-5);
-                assert!((now - shape.positions[i]).length() < 1e-5);
+                let figure = suit.figure();
+                figure.pose(&pose, &[])?;
+                figure.previous_pose(None)?;
+                let bent = figure.mesh();
+                skins.prepare(&gpu, std::slice::from_ref(&bent))?;
+                let part = skins.add(&gpu, &bent, 0, true)?;
+                let place = part.figure.as_ref().unwrap();
+                bend(&gpu, &mut graph, vec![place])?;
+                let got = read(&gpu, &mut graph, &pipeline, place)?;
+                assert_eq!(got.len(), 6);
+                let cpu = bent.points(0);
+                let mut card = [Vec3::ZERO; 6];
+                for ([now, before], &i) in got.into_iter().zip(&kept) {
+                    let i = i as usize;
+                    card[i] = now;
+                    assert_eq!(now, before);
+                    assert!((now - cpu[i]).length() < 1e-5);
+                    assert!((now - shape.positions[i]).length() < 1e-5);
+                }
+                for (base, pivot) in [(0, 0), (3, if exact { 8 } else { 5 })] {
+                    let (a, b) = (base + a, base + b);
+                    assert_eq!([suit.0.pivot(0, a), suit.0.pivot(0, b)], [pivot; 2]);
+                    let split = (points[a] - points[b]).length();
+                    assert!(split > 1.3, "{split}");
+                    let processor = (cpu[a] - cpu[b]).length();
+                    let graphics = (card[a] - card[b]).length();
+                    eprintln!(
+                        "{limit} joints, exact={exact}, pivot={pivot}, 1 mm at rest: old {split} m, CPU {processor} m, GPU {graphics} m"
+                    );
+                    assert!((processor - 0.001).abs() < 1e-6 && (graphics - 0.001).abs() < 1e-6);
+                }
             }
-            let processor = (cpu[a] - cpu[b]).length();
-            let graphics = (card[a] - card[b]).length();
-            eprintln!(
-                "{limit} joints, 1 mm apart at rest: rounded pivot {split} m, source pivot CPU {processor} m, GPU {graphics} m"
-            );
-            assert!((processor - 0.001).abs() < 1e-6 && (graphics - 0.001).abs() < 1e-6);
         }
         Ok(())
     }

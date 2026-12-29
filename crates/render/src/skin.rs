@@ -128,6 +128,8 @@ pub(crate) struct Rest {
     /// Imported rows are sorted before rounding. Only a palette can change their weights.
     /// No mask is needed without a palette. Procedural skins have no source order.
     redistributed: Option<Vec<Vec<bool>>>,
+    /// The other joint order, only for tied rows that change with the blend.
+    ties: Box<[(usize, usize, [u16; 4])]>,
     /// What each joint moves: the lowest and the highest corner before it is bent.
     boxes: Vec<Option<[Vec3; 2]>>,
     /// The points bent by the same joints, with the strongest joint first. Only for dual blending.
@@ -213,10 +215,7 @@ impl Skin {
                 } else {
                     (own.weights[k], own.joints[k]) = ([1., 0., 0., 0.], [0; 4]);
                 }
-                for (joint, _) in own.parts(k) {
-                    let known = boxes[usize::from(joint)].get_or_insert([*point; 2]);
-                    *known = [known[0].min(*point), known[1].max(*point)];
-                }
+                include(&mut boxes, own, k, *point);
             }
             for (reach, offsets) in reach.iter_mut().zip(&own.morphs) {
                 *reach = offsets.iter().fold(*reach, |[low, high], (offset, _)| [low.min(*offset), high.max(*offset)]);
@@ -230,10 +229,19 @@ impl Skin {
             targets,
             blend: Blend::Linear,
             redistributed,
+            ties: Box::default(),
             boxes,
             shared: BTreeMap::new(),
             reach,
         })))
+    }
+
+    #[cfg(feature = "models")]
+    pub(crate) fn with_ties(mut self, ties: Vec<(usize, usize, [u16; 4])>) -> Self {
+        if !ties.is_empty() {
+            Arc::make_mut(&mut self.0).ties = ties.into_boxed_slice();
+        }
+        self
     }
 
     /// Choose the blend when preparing the skin, before making its figures.
@@ -242,6 +250,18 @@ impl Skin {
             let rest = Arc::make_mut(&mut self.0);
             rest.blend = blend;
             rest.shared.clear();
+            if !rest.ties.is_empty() {
+                for (s, i, other) in rest.ties.iter_mut() {
+                    std::mem::swap(&mut rest.surfaces[*s].joints[*i], other);
+                }
+                // A tie across fourth place can change the set of bones, too.
+                rest.boxes.fill(None);
+                for (own, shape) in rest.surfaces.iter().zip(rest.mesh.surfaces()) {
+                    for (i, &p) in shape.positions.iter().enumerate() {
+                        include(&mut rest.boxes, own, i, p);
+                    }
+                }
+            }
             if blend == Blend::Dual {
                 for (s, (own, shape)) in rest.surfaces.iter().zip(rest.mesh.surfaces()).enumerate() {
                     for (i, &p) in shape.positions.iter().enumerate().filter(|(i, _)| own.share(*i) != 0) {
@@ -287,6 +307,13 @@ impl Skin {
     /// How many weights of morph targets a pose can have.
     pub fn targets(&self) -> usize {
         self.0.targets
+    }
+}
+
+fn include(boxes: &mut [Option<[Vec3; 2]>], own: &Bends, i: usize, point: Vec3) {
+    for (joint, _) in own.parts(i) {
+        let known = boxes[usize::from(joint)].get_or_insert([point; 2]);
+        *known = [known[0].min(point), known[1].max(point)];
     }
 }
 

@@ -172,13 +172,20 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
     let mut more = Vec::new();
     let mut ties = JointTies::new();
     let has_more = all.iter().any(|list| list.len() > 4);
-    let reduce = |mut list: Vec<(u16, f32)>| {
+    let reduce = |(vertex, mut list): (usize, Vec<(u16, f32)>)| {
         let whole: f32 = list.iter().map(|(_, weight)| weight).sum();
         many += usize::from(list.len() > 4);
         dropped += usize::from(list.len() > 8);
         uneven += usize::from(!list.is_empty() && (whole - 1.0).abs() > 0.02);
         // The first of equal ones stays first.
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // The rounding residual can turn an exact tie into an apparent winner.
+        // Longer ties already have a range recorded at the fourth or eighth slot.
+        let strongest = list.first().and_then(|&(_, weight)| {
+            let n = list.partition_point(|&(_, w)| w == weight);
+            (2..=4).contains(&n).then_some(n as u8)
+        });
+        let (mut four, mut eight) = (None, None);
         if has_more {
             // Decide equality before the two quartets round separately. The skin that
             // supplies the actual bindings is known only when instancing the mesh.
@@ -187,11 +194,8 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
                 (list[cut - 1].1 == weight)
                     .then(|| (list.partition_point(|&(_, w)| w > weight), list.partition_point(|&(_, w)| w >= weight)))
             };
-            let four = crossing(4).filter(|&(_, end)| end <= 8).map(|(start, end)| [start as u8, end as u8]);
-            let eight = crossing(8).map(|(start, end)| (start as u8, list[8..end].iter().map(|&(j, _)| j).collect()));
-            if four.is_some() || eight.is_some() {
-                ties.insert(more.len() as u32, JointTie { four, eight });
-            }
+            four = crossing(4).filter(|&(_, end)| end <= 8).map(|(start, end)| [start as u8, end as u8]);
+            eight = crossing(8).map(|(start, end)| (start as u8, list[8..end].iter().map(|&(j, _)| j).collect()));
             list.truncate(8);
             let sum = list.iter().map(|(_, weight)| weight).sum::<f32>();
             let (mut joints, mut weights) = ([0; 4], [0.; 4]);
@@ -200,6 +204,9 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
                 weights[i] = weight / sum;
             }
             more.push((joints, weights));
+        }
+        if strongest.is_some() || four.is_some() || eight.is_some() {
+            ties.insert(vertex as u32, JointTie { strongest, four, eight });
         }
         list.truncate(4);
         let kept: f32 = list.iter().map(|(_, weight)| weight).sum();
@@ -214,7 +221,7 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
         }
         (joints, weights)
     };
-    let first = all.into_iter().map(reduce).collect();
+    let first = all.into_iter().enumerate().map(reduce).collect();
     if many > 0 {
         reader.note(format!(
             "{many} vertices of {mesh} hang on more than 4 joints, set figure.joints = 8 to use up to 8"
@@ -339,15 +346,16 @@ impl Streams {
             row[12..].copy_from_slice(&pair(&from.uvs2, i));
             self.attributes.push(row);
         }
-        if let Some(own) = from.influences.as_ref().filter(|own| !own.more.is_empty()) {
+        if let Some(own) = &from.influences {
             let first = (self.influences.len() / 16) as u32;
             self.ties.extend(own.ties.iter().map(|(&i, tie)| (first + i, tie.clone())));
-            self.more.resize(self.influences.len(), 0);
-            self.more.extend(own.more.iter().flat_map(|row| influence_code(row, false)));
-        }
-        match &from.influences {
-            Some(own) => self.influences.extend(own.first.iter().flat_map(|row| influence_code(row, true))),
-            None => self.influences.resize(self.influences.len() + 16 * count, 0),
+            if !own.more.is_empty() {
+                self.more.resize(self.influences.len(), 0);
+                self.more.extend(own.more.iter().flat_map(|row| influence_code(row, false)));
+            }
+            self.influences.extend(own.first.iter().flat_map(|row| influence_code(row, true)));
+        } else {
+            self.influences.resize(self.influences.len() + 16 * count, 0);
         }
         self.bends |= from.influences.is_some();
         self.offsets.extend(from.targets.into_iter().flatten());
@@ -462,6 +470,53 @@ fn skin_reads_the_original_four_joint_blob_with_offsets_and_keys() -> Result<()>
 }
 
 #[test]
+fn skin_keeps_exact_strongest_ties_in_a_single_quartet() -> Result<()> {
+    use crate::{Asset, read_gltf};
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{}],
+        "skins":[{"joints":[1,2,3,4]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}},
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":60}],
+        "bufferViews":[{"buffer":0,"byteLength":60,"byteStride":20}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":3,"normalized":true}]
+    }"#;
+    let mut data = Vec::new();
+    let weights = [[100, 100, 35, 20], [80, 80, 80, 15], [64; 4]];
+    for (p, w) in [Vec3::ZERO, Vec3::UP, Vec3::RIGHT].into_iter().zip(weights) {
+        data.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+        data.extend([2, 3, 1, 0]);
+        data.extend(w);
+    }
+    let model = read_gltf("ties.gltf", text, |_| Some(data.clone()))?.model;
+    let model = Model::decode("", &model.encode()?)?;
+    let surfaces = &model.meshes[0].surfaces;
+    let joints = model.joints();
+    assert_eq!(model.tied_quartets(&surfaces[0], &joints).count(), 0);
+    let surface = &surfaces[1];
+    // Flattening the face reverses the last two corners.
+    assert_eq!(
+        model.tied_quartets(surface, &joints).collect::<Vec<_>>(),
+        [(0, [2, 3, 1, 0]), (1, [0, 1, 2, 3]), (2, [1, 2, 3, 0])]
+    );
+    assert!(model.influences(surface).iter().all(|(j, _)| *j == [2, 3, 1, 0]));
+    assert_eq!(model.influence_data().len(), 6 * 16);
+    assert!(model.extra_influence_data().is_empty());
+    assert!(model.influences8(surface).is_empty());
+    assert!(model.influences8_for(surface, &model.joints()).is_empty());
+    for n in [0, 1, 5] {
+        let mut bad = model.clone();
+        bad.joint_ties.get_mut(&surface.first_vertex).unwrap().strongest = Some(n);
+        assert!(!bad.checked().unwrap_err().fix.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn skin_keeps_eighth_place_ties_across_sets_for_each_palette() -> Result<()> {
     use crate::{Asset, read_gltf};
     let text = r#"{
@@ -530,7 +585,7 @@ fn skin_keeps_eighth_place_ties_across_sets_for_each_palette() -> Result<()> {
     assert_eq!(header["extra_influences"], true);
     let broken = |four, eight| {
         let mut bad = model.clone();
-        bad.joint_ties.insert(surface.first_vertex, JointTie { four, eight });
+        bad.joint_ties.insert(surface.first_vertex, JointTie { strongest: None, four, eight });
         assert!(!bad.checked().unwrap_err().fix.is_empty());
     };
     broken(None, None);
