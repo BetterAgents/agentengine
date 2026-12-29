@@ -1298,3 +1298,57 @@ fn a_foot_that_a_recording_holds_for_too_long_takes_a_step() {
     );
     assert!(steps == [true; 2] && most < 1., "{steps:?} {most}");
 }
+
+#[test]
+fn why_tells_what_the_next_tick_does_and_which_group_decides() {
+    let ahead = |speed: f32| Wish {
+        path: Some([1., 2., 3.].map(|k| (Vec3::new(0., 0., -speed * k / 3.), 0.))),
+        ..Wish::default()
+    };
+    for (feel, speed, verdict, clip) in [
+        (0.5, 1.3, Verdict::Playing, "step"),
+        (0.5, 1.6, Verdict::Feel, "hurry"),
+        (0., 1.55, Verdict::Second, "hurry"),
+        (0., 2., Verdict::Taken, "hurry"),
+    ] {
+        let (mut world, mut lib, who) = stage(GRAPH);
+        lib.add_motions("walks", Motions { feel, ..walks() });
+        go(&mut world, &lib, who, 0, DT, 0.);
+        let before = world.get::<Animator>(who).unwrap().clone();
+        let why = lib.why(&world, who, Some(&ahead(1.)), 1).unwrap();
+        assert_eq!((why.best.clip.as_str(), why.best.second, why.verdict), ("step", 0., Verdict::Taken));
+        assert_eq!((why.playing.as_ref().unwrap().clip.as_str(), why.decided()), ("stand", Some("path")));
+        assert!((why.playing.as_ref().unwrap().cost() - 14. / 9.).abs() < 1e-3, "{why}");
+        assert_eq!(world.get::<Animator>(who).unwrap(), &before);
+        go(&mut world, &lib, who, 1, DT, 1.);
+        assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+
+        // The same wish waits for the turn of this figure.
+        let turn = who.index() as u64 % 6;
+        assert!(lib.why(&world, who, Some(&ahead(1.)), 12 + turn).is_some());
+        assert_eq!(lib.why(&world, who, Some(&ahead(1.)), 13 + turn), None);
+
+        let why = lib.why(&world, who, Some(&ahead(speed)), 2).unwrap();
+        assert_eq!((why.verdict, why.best.clip.as_str()), (verdict, clip), "{speed}: {why}");
+        assert!(why.others.len() == 3 && why.to_string().lines().count() <= 8, "{why}");
+        if clip == "hurry" {
+            assert_eq!(why.decided(), Some("path"));
+        }
+        go(&mut world, &lib, who, 2, DT, speed);
+        let taken = current(&world, who).cuts.last().unwrap().clip == 2;
+        assert_eq!(taken, verdict == Verdict::Taken);
+    }
+}
+
+#[test]
+fn the_overlay_draws_the_wish_and_the_way_of_the_frame_with_its_name() {
+    let (mut world, lib, who) = stage(GRAPH);
+    go(&mut world, &lib, who, 0, DT, 1.);
+    let path = [1., 2., 3.].map(|k| (Vec3::new(k / 3., 0., -k / 3.), 0.));
+    let wishes = BTreeMap::from([(who, Wish { path: Some(path), ..Wish::default() })]);
+    let drawn = crate::overlay_named(&world, &lib, &wishes, "matching").unwrap();
+    let ends = [2, drawn.lines.len() - 1].map(|i| drawn.lines[i].1);
+    assert!(ends[0].distance_to(Vec3::new(1., 0.03, -1.)) < 1e-4, "{ends:?}");
+    assert!(ends[1].distance_to(Vec3::new(0., 0.03, -1.)) < 1e-4, "{ends:?}");
+    assert!(drawn.labels[0].1.starts_with("step 0.0"), "{:?}", drawn.labels);
+}

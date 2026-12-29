@@ -4,7 +4,7 @@ use crate::clip::{Travel, between_times};
 use crate::condition::Situation;
 use crate::graph::{FADE, Root};
 use crate::machine::{ClipFacts, Machine, Pace, Ready, weights};
-use crate::matching::{self, Cut, Wish};
+use crate::matching::{self, Cut, Why, Wish};
 use crate::space::By;
 use crate::value::{Beginning, Parameter};
 use agentengine_core::math::real;
@@ -509,6 +509,16 @@ impl Animator {
         tick: u64,
         wish: Option<&Wish>,
     ) -> (Travel, bool) {
+        self.pass(machine, Passed::new(self, seconds, size, entity, tick, wish), None)
+    }
+
+    /// As [`Self::step`]. The place for `why` is filled if the base searches among recordings.
+    pub(crate) fn pass(
+        &mut self,
+        machine: &Machine,
+        mut time: Passed<'_>,
+        why: Option<&mut Option<Why>>,
+    ) -> (Travel, bool) {
         self.fired.clear();
         self.problem.clear();
         if self.paused > 0 {
@@ -542,7 +552,7 @@ impl Animator {
             }
         }
 
-        let (fade, passed) = (self.fade, seconds * self.speed);
+        let (fade, seconds) = (self.fade, time.seconds);
         let before = std::mem::take(&mut self.open);
         let mut told = Told {
             fired: &mut self.fired,
@@ -551,14 +561,15 @@ impl Animator {
             problem: &mut problem,
             limp: false,
             phase: None,
+            why,
         };
-        let mut time = Passed { seconds, clip: passed, size, entity, tick, wish, phase: None };
         let given = &self.parameters;
         let mut slot = Slot { layer: "", state: &mut self.state, playing: &mut self.playing };
         let travel = slot.step(machine, given, fade, time, &mut told);
         self.down = machine.find(&self.state).is_some_and(|state| machine.states[state].stays);
         // A gait on a layer follows the feet of the matched base, including a change of clip.
         time.phase = told.phase;
+        told.why = None;
         // Only the base can hand the figure over, even when a bone plays a base state.
         let limp = told.limp;
         for (name, track) in &mut self.layers {
@@ -617,6 +628,19 @@ pub(crate) struct Passed<'a> {
     pub phase: Option<[f64; 2]>,
 }
 
+impl<'a> Passed<'a> {
+    pub fn new(
+        animator: &Animator,
+        seconds: f64,
+        size: f64,
+        entity: Entity,
+        tick: u64,
+        wish: Option<&'a Wish>,
+    ) -> Self {
+        Self { seconds, clip: seconds * animator.speed, size, entity, tick, wish, phase: None }
+    }
+}
+
 /// What a step has to say.
 pub(crate) struct Told<'a> {
     pub fired: &'a mut Vec<String>,
@@ -627,6 +651,8 @@ pub(crate) struct Told<'a> {
     pub limp: bool,
     /// A cut skips to the first of these phases without playing the intervening events.
     pub phase: Option<[f64; 2]>,
+    /// For somebody who asks why the base plays this frame of a recording.
+    pub why: Option<&'a mut Option<Why>>,
 }
 
 impl Slot<'_> {

@@ -2,18 +2,20 @@
 pub mod cook;
 mod cuts;
 mod search;
+mod why;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cuts::{base, first, left, planted, step};
+pub(crate) use cuts::{base, first, left, step};
+pub use why::{Choice, Verdict, Why};
+pub(crate) use why::{overlay, planted};
 
-use crate::{Clip, Graph, Library, Overlay, Rig, State, mannequin, retarget};
+use crate::{Clip, Graph, Library, Rig, State, mannequin, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::{Reflect, closest};
-use agentengine_world::World;
 use std::sync::{Arc, LazyLock};
 
 /// What moves the figure over the ground in a matching state.
@@ -58,15 +60,6 @@ pub struct Wish {
     pub heading: f64,
     /// Explicit offsets and headings after 1/3, 2/3 and 1 second, in place of the spring.
     pub path: Option<[(Vec3, f64); 3]>,
-}
-
-/// Why a frame won. Costs are for the feet, hips, path and heading, in that order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Why {
-    pub frame: u32,
-    pub parts: [i64; 4],
-    pub others: Vec<(u32, [i64; 4])>,
-    pub stayed: bool,
 }
 
 impl Library {
@@ -153,8 +146,6 @@ pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, p
 pub(crate) fn tell(_: &Model, _: &Rig, _: Option<&Graph>) -> Vec<String> {
     Vec::new()
 }
-
-pub(crate) fn overlay(_: &World, _: &Library, _: &mut Overlay) {}
 
 pub(crate) fn check(_: &State, _: &Rig) -> Vec<Fault> {
     Vec::new()

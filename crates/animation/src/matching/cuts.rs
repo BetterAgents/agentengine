@@ -1,18 +1,16 @@
 //! A cut starts at a frame of a clip. Its predecessor tells where the bones were at that instant.
-use super::search::{EVERY, ROWS, SWAY_SQUARED};
+use super::search::{EVERY, HZ, ROWS, SWAY_SQUARED};
 use super::{Cut, Frame, Lead, Matched, Motions, Wish};
 use crate::animator::{Passed, Told};
 use crate::clip::Travel;
 use crate::machine::Machine;
 use crate::space::{self, By};
-use crate::{Animator, Clip, Parameter, Playing, Pose};
+use crate::{Clip, Parameter, Playing, Pose};
 use agentengine_core::math::real;
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use std::collections::BTreeMap;
 use std::f64::consts::LN_2;
 use std::sync::Arc;
-
-const HZ: f64 = 30.;
 
 /// Clip and table rows for this skeleton. Each stance is a time and a number of half strides.
 #[derive(Debug)]
@@ -101,7 +99,7 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
 }
 
 impl Sequence {
-    fn row(&self, second: f64) -> usize {
+    pub(super) fn row(&self, second: f64) -> usize {
         // A sum of sixtieths can fall just short of an exact frame.
         self.start + (((second * HZ + 1e-9) as usize).min(self.count - 1))
     }
@@ -136,7 +134,7 @@ impl Sequence {
 }
 
 impl Matched {
-    fn wish(&self, machine: &Machine, given: &BTreeMap<String, Parameter>) -> Wish {
+    pub(super) fn wish(&self, machine: &Machine, given: &BTreeMap<String, Parameter>) -> Wish {
         let value = |name: &str| machine.parameter(name, given);
         let (side, ahead) = match self.pace.as_slice() {
             [side, ahead] => (value(side), value(ahead)),
@@ -305,7 +303,7 @@ pub(crate) fn step(
     playing: &mut Playing,
     given: &BTreeMap<String, Parameter>,
     time: Passed<'_>,
-    told: Option<&mut Told>,
+    mut told: Option<&mut Told>,
     travel: &mut Travel,
 ) {
     let Some(set) = matched.motions.as_deref().filter(|_| matched.problem.is_empty()) else {
@@ -424,7 +422,12 @@ pub(crate) fn step(
         };
         // The anchor only discounts the search. Repeating it can still rewind
         // the playhead, including when it is the only searchable row.
-        if let Some(next) = next.filter(|&next| Some(next as usize) != current && !replay(next)) {
+        let other = next.filter(|&next| Some(next as usize) != current);
+        let kept = other.is_some_and(replay);
+        if let Some(why) = told.as_mut().and_then(|told| told.why.as_mut()) {
+            **why = next.map(|next| set.explain(&query, current, &wish, next as usize, kept));
+        }
+        if let Some(next) = other.filter(|_| !kept) {
             push(&mut playing.cuts, playing.time, &set.frames[next as usize], |cut| {
                 let mut pose = machine.rig.skeleton.rest.clone();
                 matched.clips[usize::from(cut.clip)].clip.sample(cut.time as f32, &mut pose);
@@ -494,14 +497,6 @@ pub(crate) fn step(
     while playing.cuts.len() > 1 && playing.cuts[0].since >= 10. * HALF_LIFE {
         forget_first(&mut playing.cuts);
     }
-}
-
-/// Which feet stand at this moment of the recording, if a recording is played.
-pub(crate) fn planted(machine: &Machine, animator: &Animator) -> Option<[bool; 2]> {
-    let playing = animator.current()?;
-    let matched = machine.states[machine.find(&playing.state)?].matching.as_ref()?;
-    let sequence = matched.clips.get(usize::from(playing.cuts.last()?.clip))?;
-    Some(matched.motions.as_ref()?.frames[sequence.row(playing.time)].planted)
 }
 
 pub(crate) fn left(matched: &Matched, playing: &Playing) -> f64 {

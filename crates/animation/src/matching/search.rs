@@ -8,6 +8,8 @@ use std::f64::consts::{PI, TAU};
 // Treat the same millimetre of recorded sway as quiet on selection,
 // continuation and restart. Displacements include yaw at a metre's reach.
 pub(super) const SWAY_SQUARED: f32 = 0.001 * 0.001;
+/// Rows a second.
+pub(super) const HZ: f64 = 30.;
 const UNIT: f32 = 4096.0;
 const SMALL: usize = 16;
 const LARGE: usize = 64;
