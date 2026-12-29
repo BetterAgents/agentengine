@@ -128,22 +128,20 @@ impl Node {
     }
     /// The last value on the way to `path`.
     pub fn below(&self, path: &str) -> &Self {
-        let mut node = self;
-        for step in path.split('/').filter(|step| !step.is_empty()) {
-            match node.step(step) {
-                Some(next) => node = next,
-                None => break,
-            }
-        }
-        node
+        self.problem(path, None).0
     }
     /// The place of a problem that a `Reader` found below this value.
     pub fn locate(&self, path: &str, key: Option<&str>) -> u32 {
-        let steps = path.split('/').filter(|step| !step.is_empty());
-        match steps.into_iter().try_fold(self, |node, step| node.step(step)) {
-            Some(node) => key.and_then(|key| node.get(key)).map_or(node.at, |wrong| wrong.key),
-            None => self.below(path).key,
+        self.problem(path, key).1
+    }
+    /// Keep the node as well as its offset for source lookup through a constant.
+    pub fn problem(&self, path: &str, key: Option<&str>) -> (&Self, u32) {
+        let mut node = self;
+        for step in path.split('/').filter(|step| !step.is_empty()) {
+            let Some(next) = node.step(step) else { return (node, node.key) };
+            node = next;
         }
+        key.and_then(|key| node.get(key)).map_or((node, node.at), |wrong| (wrong, wrong.key))
     }
     pub fn hash(&self, hash: &mut StateHash) {
         match &self.data {

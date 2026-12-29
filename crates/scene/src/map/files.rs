@@ -273,7 +273,7 @@ impl Index {
             for used in &template.uses {
                 input.bytes(used.as_bytes());
                 if let Some(file) = scenes.files.get(used) {
-                    file.root.hash(&mut input);
+                    scenes.hash_file(file, &mut input);
                 }
             }
             let input = input.finish();

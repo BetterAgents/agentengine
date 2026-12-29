@@ -119,13 +119,30 @@ pub enum Score {
     Piece(Box<Piece>),
 }
 
+/// Scores prefer a direct stock recording even if the same folder also
+/// has numbered takes. A higher layer supplying a take still wins.
+#[cfg(feature = "mods")]
+fn recording(name: &str, library: &Library) -> String {
+    let take = super::names::lasting(name, None, library);
+    if take != name && library.is_sound(name) && !library.sound_source(&take).is_some_and(|(_, supplied)| supplied) {
+        return name.to_owned();
+    }
+    take
+}
+
 impl Score {
     /// `forest` is `music/forest.toml`, and everything else a sound.
     pub fn read(name: &str, library: &Library) -> Result<Self, Vec<Fault>> {
         let texts = library.texts(FOLDER).map_err(|fault| vec![fault])?;
         let Some((_, path, text)) = texts.iter().find(|(own, ..)| own == name) else {
             return match find(name, library) {
-                Ok(()) => Ok(Self::File(name.to_owned())),
+                Ok(()) => {
+                    #[cfg(feature = "mods")]
+                    if library.has_file_mods() {
+                        return Ok(Self::File(recording(name, library)));
+                    }
+                    Ok(Self::File(name.to_owned()))
+                }
                 Err(_) if !name.contains('.') => {
                     let known = texts.iter().map(|(name, ..)| name.as_str());
                     let advice = closest(name, known);
@@ -174,6 +191,15 @@ pub fn has_stinger(name: &str, library: &Library) -> Result<(), Fault> {
 pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Fault>> {
     let name = format!("assets/{path}");
     let value: Value = table::parse(&name, text)?;
+    if let Some(layers) = value.get("layers").and_then(Value::as_object)
+        && layers.len() > agentengine_audio::VOICES
+    {
+        return Err(vec![
+            Fault::new(format!("the piece has {} layers", layers.len()))
+                .at(&name, 0)
+                .fix(format!("use at most {} layers in one piece", agentengine_audio::VOICES)),
+        ]);
+    }
     let mut reader = Reader::strict();
     let piece = Piece::from_value(&value, &mut reader);
     let mut problems = Problems::default();
@@ -196,7 +222,7 @@ pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Faul
             );
         }
         let beside = format!("{folder}/{file}");
-        if library.is_sound(&beside) {
+        if library.sound_beside(&beside, file) {
             *file = beside;
         } else if let Err(fault) = find(file, library) {
             problems.at(key, format!("`{file}`: {}", fault.cause), fault.fix);
@@ -204,6 +230,12 @@ pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Faul
     };
     for (own, layer) in &mut piece.layers {
         place(format!("layers.{own}.file"), &mut layer.file);
+        // Resolve once, so length validation, revision comparison and the
+        // decoder all use the same numbered recording.
+        #[cfg(feature = "mods")]
+        if library.has_file_mods() {
+            layer.file = recording(&layer.file, library);
+        }
     }
     for (own, file) in &mut piece.stingers {
         place(format!("stingers.{own}"), file);
@@ -288,6 +320,20 @@ mod tests {
         assert_eq!(at(&[0.5, 0.5], [0., 0.4, 0.5, 1.]), [0., 0., 1., 1.]);
         assert_eq!(at(&[0., 0., 0.5, 0.8], [0., 0.5, 0.65, 0.9]), [1., 1., 0.5, 0.]);
         assert_eq!(at(&[0., 0., 1., 1.], [0., 0.5, 0.9, 1.]), [1.; 4]);
+    }
+
+    #[test]
+    fn a_score_over_the_voice_limit_fails_before_resolving_any_recordings() {
+        let folder = tempfile::tempdir().unwrap();
+        let library = Library::new(folder.path().into());
+        let limit = agentengine_audio::VOICES;
+        let mut text = (0..limit).map(|n| format!("layers.part{n}.file='absent.wav'\n")).collect::<String>();
+        text.push_str("layers.extra.file='absent.wav'");
+        let faults = read("music/many.toml", &text, &library).unwrap_err();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].file, "assets/music/many.toml");
+        assert!(faults[0].cause.contains(&(limit + 1).to_string()));
+        assert!(faults[0].fix.contains(&limit.to_string()));
     }
 
     #[test]

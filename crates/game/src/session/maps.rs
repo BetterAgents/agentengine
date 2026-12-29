@@ -476,7 +476,7 @@ mod raw {
         let out = root.path().join("again");
         let fault = crate::recording::play::<Walk>(&replay).0.err().unwrap();
         assert!(fault.cause.contains("skip cell work"), "{fault}");
-        let again = crate::recording::again::<Walk>(&replay, root.path(), &out).unwrap_err();
+        let again = crate::recording::again::<Walk>(&replay, Base::open::<Walk>(root.path())?, &out).unwrap_err();
         assert_eq!(again, fault);
         assert!(!out.exists());
         let twice = crate::blame::twice::<Walk>(&replay, replay.until).err().unwrap();

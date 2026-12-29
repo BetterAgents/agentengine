@@ -1,0 +1,788 @@
+//! The same ACP1 layout, with a stricter reader for files supplied by players.
+//! Check the index, extents and total expanded size before decompressing even the first asset.
+use super::{MAGIC, Place, Store, hash, lock, manifest_text};
+use crate::{Asset, Assets, Codec, Entry, Kind, Manifest, Model, Numbers, Sound, Texture, blob};
+use agentengine_core::{Fault, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::Path;
+
+const LIMIT: usize = 512 << 20;
+const INDEX: usize = 4 << 20;
+const HEADER: usize = 8 << 20;
+const TEXT: usize = 16 << 20;
+const SIDE: u32 = 8192;
+const TRIANGLES: u64 = 2_000_000;
+
+fn bad(why: impl Into<String>) -> Fault {
+    Fault::new(why).fix("correct the source and pack the mod again")
+}
+
+fn too_large() -> Fault {
+    bad("the mod needs more than 512 MiB, packed or expanded")
+}
+
+impl Assets {
+    /// Pack a freshly cooked **authoring** folder. All sounds are stored as PCM, so installed
+    /// mods need neither a stream decoder nor a second, unbounded expansion step.
+    pub fn pack_mod(folder: &Path) -> Result<Vec<u8>> {
+        let _lock = lock(folder)?;
+        let store = Store::open(folder)?;
+        let mut manifest = store.manifest.clone();
+        let mut blobs = BTreeMap::new();
+        let mut left = LIMIT;
+        for (path, entry) in &mut manifest.assets {
+            if !super::is_blob(&entry.blob) || entry.bytes > LIMIT as u64 {
+                return Err(bad("invalid cooked blob").at(path, 0));
+            }
+            let mut bytes = store.read(entry)?;
+            if entry.kind == Kind::Sound {
+                let sound = Sound::decode(path, &bytes).map_err(|f| f.at(path, 0))?;
+                let size = sound_bytes(&sound).map_err(|f| f.at(path, 0))?;
+                if sound.codec != Codec::Pcm16 {
+                    let mut pcm = Vec::with_capacity(size);
+                    for block in sound.stream()? {
+                        let samples = block?;
+                        if samples.len() > (size - pcm.len()) / 2 {
+                            return Err(bad("too many sound samples").at(path, 0));
+                        }
+                        pcm.extend(samples.into_iter().flat_map(i16::to_le_bytes));
+                    }
+                    if pcm.len() != size {
+                        return Err(bad("too few sound samples").at(path, 0));
+                    }
+                    let mut header = sound;
+                    header.codec = Codec::Pcm16;
+                    bytes = blob::pack(&header, pcm)?;
+                    entry.blob = hash(&bytes);
+                    entry.bytes = bytes.len() as u64;
+                }
+            }
+            if !blobs.contains_key(&entry.blob) {
+                left = left.checked_sub(bytes.len()).ok_or_else(too_large)?;
+                blobs.insert(entry.blob.clone(), bytes);
+            }
+        }
+        let index = manifest_text(&manifest)?;
+        if index.len() > INDEX || index.len() + 12 > left {
+            return Err(too_large());
+        }
+        let mut out = Vec::with_capacity(LIMIT - left + 12 + index.len());
+        out.extend(MAGIC);
+        out.extend((index.len() as u64).to_le_bytes());
+        out.extend(index);
+        for bytes in blobs.into_values() {
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    /// Validate all bytes of an installed mod and keep an immutable snapshot. No paths in
+    /// the manifest are opened on disk. `allowance` is the remaining expanded byte budget.
+    pub fn from_mod_pack(bytes: Vec<u8>, allowance: &mut usize) -> Result<Self> {
+        let mut left = (*allowance).min(LIMIT);
+        let mut debit = |n: usize| -> Result<()> {
+            left = left.checked_sub(n).ok_or_else(too_large)?;
+            Ok(())
+        };
+        if bytes.len() > LIMIT {
+            return Err(too_large());
+        }
+        let head = bytes.strip_prefix(MAGIC).and_then(|rest| rest.split_first_chunk::<8>());
+        let (len, rest) = head.ok_or_else(|| bad("missing ACP1 mod assets"))?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok().filter(|&n| n <= INDEX);
+        let index = len.and_then(|n| rest.get(..n)).ok_or_else(|| bad("invalid length of the mod index"))?;
+        debit(index.len() + 12)?;
+        let manifest: Manifest = serde_json::from_slice(index).map_err(|e| bad(format!("invalid mod index: {e}")))?;
+        // Also rejects repeated JSON keys, ignored fields and alternate spellings of an entry.
+        if manifest.assets.len() > 32_768 || manifest_text(&manifest)? != index {
+            return Err(bad("expected one canonical mod index with at most 32768 entries"));
+        }
+        let mut names = BTreeSet::new();
+        let mut unique = BTreeMap::new();
+        for (path, entry) in &manifest.assets {
+            let named = |f: Fault| f.at(path, 0);
+            validate_path(path, entry.kind).map_err(named)?;
+            if !names.insert(path.to_lowercase()) {
+                return Err(named(bad("two assets have the same name ignoring case")));
+            }
+            if !super::is_blob(&entry.blob) || entry.bytes == 0 || entry.bytes > LIMIT as u64 {
+                return Err(named(bad("invalid blob name or size")));
+            }
+            if !entry.shaders.is_empty() {
+                return Err(named(bad("mods cannot provide shaders")));
+            }
+            for image in &entry.uses {
+                if !manifest.assets.get(image).is_some_and(|e| e.kind == Kind::Texture) {
+                    return Err(named(bad(format!("missing image `{image}`"))));
+                }
+            }
+            let (first, name, count) = unique.entry(&entry.blob).or_insert((entry, path, 0usize));
+            if first.bytes != entry.bytes || first.kind != entry.kind {
+                return Err(named(bad("aliases disagree about the kind or size of a blob")));
+            }
+            // Decode once, under the stricter name if a table also serves as a height image.
+            if entry.kind == Kind::Numbers && path.ends_with(".png") {
+                *name = path;
+            }
+            *count += 1;
+        }
+        let mut start = 12 + index.len();
+        let mut ranges = BTreeMap::new();
+        let mut work = Vec::new();
+        for (key, (entry, path, count)) in unique {
+            let end = start.checked_add(entry.bytes as usize).ok_or_else(too_large)?;
+            let data = bytes.get(start..end).ok_or_else(|| bad("truncated mod asset").at(path, 0))?;
+            if hash(data) != *key {
+                return Err(bad("damaged mod asset").at(path, 0));
+            }
+            let frame = data.strip_prefix(b"ACB1").ok_or_else(|| bad("missing ACB1 header").at(path, 0))?;
+            let size = zstd::bulk::Decompressor::upper_bound(frame)
+                .filter(|&n| (4..=LIMIT).contains(&n) && (entry.kind != Kind::Text || n <= TEXT + 8))
+                .filter(|_| zstd::zstd_safe::find_frame_compressed_size(frame) == Ok(frame.len()))
+                .ok_or_else(|| bad("invalid or oversized compressed asset").at(path, 0))?;
+            // An alias may be read as another scene or uploaded as another image.
+            debit(size.checked_mul(count).ok_or_else(too_large)?).map_err(|f| f.at(path, 0))?;
+            ranges.insert(key.clone(), start..end);
+            work.push((path, entry, data, size, count));
+            start = end;
+        }
+        if start != bytes.len() {
+            return Err(bad("extra bytes after the last mod asset"));
+        }
+        for (path, entry, data, size, count) in work {
+            let extra = check_asset(path, entry, data, size).map_err(|mut f| {
+                if f.fix.is_empty() {
+                    f.fix = "correct the source and pack the mod again".into();
+                }
+                f.at(path, 0)
+            })?;
+            debit(extra.checked_mul(count).ok_or_else(too_large)?).map_err(|f| f.at(path, 0))?;
+        }
+        *allowance -= (*allowance).min(LIMIT) - left;
+        Ok(Self::new(Path::new(""), Store::new(manifest, Place::Mod(bytes, ranges))))
+    }
+
+    /// Check an asset-relative name before staging authoring files or reading a packed index.
+    pub fn check_mod_path(path: &str) -> Result<()> {
+        let wrong = |part: &str| {
+            part.is_empty()
+                || part.starts_with('.')
+                || part.ends_with([' ', '.'])
+                || part.chars().any(|c| c.is_control() || "\\:*?\"<>|".contains(c))
+                || matches!(part.to_ascii_lowercase().as_str(), "src" | "target" | "build" | "keys" | "assets")
+                || matches!(
+                    part.split('.').next().unwrap_or("").to_ascii_lowercase().as_str(),
+                    "con"
+                        | "prn"
+                        | "aux"
+                        | "nul"
+                        | "com1"
+                        | "com2"
+                        | "com3"
+                        | "com4"
+                        | "com5"
+                        | "com6"
+                        | "com7"
+                        | "com8"
+                        | "com9"
+                        | "lpt1"
+                        | "lpt2"
+                        | "lpt3"
+                        | "lpt4"
+                        | "lpt5"
+                        | "lpt6"
+                        | "lpt7"
+                        | "lpt8"
+                        | "lpt9"
+                )
+        };
+        if path.len() > 512 || path.split('/').count() > 16 || path.split('/').any(wrong) {
+            return Err(bad("unsafe or ambiguous asset path").at(path, 0));
+        }
+        let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        if matches!(
+            file.as_str(),
+            "mod.toml" | "cargo.toml" | "rust-toolchain.toml" | "mod-api.json" | "manifest.json" | "package.json"
+        ) || matches!(
+            file.rsplit('.').next(),
+            Some("svg" | "wgsl" | "glsl" | "spv" | "ttf" | "otf" | "ttc" | "woff" | "woff2" | "wasm" | "pem" | "key")
+        ) {
+            return Err(bad("manifests, keys, code, shaders, fonts and SVG are not mod assets").at(path, 0));
+        }
+        Ok(())
+    }
+}
+
+fn validate_path(path: &str, kind: Kind) -> Result<()> {
+    Assets::check_mod_path(path)?;
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    let allowed = match kind {
+        Kind::Text => matches!(ext, "toml" | "json" | "tmj" | "tsj" | "csv" | "txt"),
+        Kind::Model => matches!(ext, "glb" | "gltf"),
+        Kind::Numbers => matches!(ext, "npy" | "cube") || path.starts_with("heights/") && ext == "png",
+        Kind::Sound => matches!(ext, "wav" | "qoa" | "ogg"),
+        Kind::Texture => {
+            matches!(ext, "png" | "jpeg" | "jpg" | "webp" | "dds" | "atlas" | "array")
+                || path.split_once('#').is_some_and(|(model, image)| {
+                    (model.ends_with(".glb") || model.ends_with(".gltf")) && !image.is_empty()
+                })
+        }
+        _ => false,
+    };
+    if allowed { Ok(()) } else { Err(bad(format!("unsupported mod asset or wrong extension for {kind:?}"))) }
+}
+
+fn sound_bytes(sound: &Sound) -> Result<usize> {
+    if !(1..=2).contains(&sound.channels)
+        || !(1..=192_000).contains(&sound.rate)
+        || sound.frames == 0
+        || u64::from(sound.frames) > u64::from(sound.rate) * 600
+    {
+        return Err(bad("a mod sound needs one or two channels, at most 192000 Hz and at most 10 minutes"));
+    }
+    Ok(sound.frames as usize * sound.channels as usize * 2)
+}
+
+fn metadata<T: serde::de::DeserializeOwned + serde::Serialize>(header: &[u8]) -> Result<T> {
+    let malformed = |e| bad(format!("invalid asset metadata: {e}"));
+    let parsed: T = serde_json::from_slice(header).map_err(malformed)?;
+    if serde_json::to_vec(&parsed).map_err(malformed)? != header {
+        return Err(bad("unexpected fields or non-canonical asset metadata"));
+    }
+    Ok(parsed)
+}
+
+/// No format-specific decoder gets a length until the frame, metadata and individual bounds agree.
+fn check_asset(path: &str, entry: &Entry, bytes: &[u8], size: usize) -> Result<usize> {
+    let mut frame = zstd::stream::read::Decoder::with_buffer(&bytes[4..])?;
+    frame.window_log_max(27)?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(size).map_err(|_| too_large())?;
+    frame.by_ref().take(size as u64).read_to_end(&mut raw)?;
+    if raw.len() != size || frame.read(&mut [0])? != 0 {
+        return Err(bad("compressed asset length does not match its header"));
+    }
+    let (part, len) = raw.split_last_chunk::<4>().ok_or_else(|| bad("missing asset header"))?;
+    let len = u32::from_le_bytes(*len) as usize;
+    let at = part.len().checked_sub(len).filter(|_| len <= HEADER).ok_or_else(|| bad("invalid asset header length"))?;
+    let (data, header) = part.split_at(at);
+    match entry.kind {
+        Kind::Text => {
+            if header != b"null" || std::str::from_utf8(data).is_err() {
+                return Err(bad("invalid UTF-8 text asset"));
+            }
+        }
+        Kind::Sound => {
+            let sound: Sound = metadata(header)?;
+            if sound.codec != Codec::Pcm16
+                || sound_bytes(&sound)? != data.len()
+                || sound.looped.is_some_and(|[a, b]| a >= b || b > sound.frames)
+            {
+                return Err(bad("expected a cooked PCM sound with matching samples and loop"));
+            }
+            // Playback retains stereo f32 frames even for mono PCM. They
+            // coexist with the source samples while a clip is prepared.
+            return (sound.frames as usize).checked_mul(size_of::<[f32; 2]>()).ok_or_else(too_large);
+        }
+        Kind::Texture => {
+            let image: Texture = metadata(header)?;
+            if !(1..=SIDE).contains(&image.width)
+                || !(1..=SIDE).contains(&image.height)
+                || !(1..=2048).contains(&image.layers)
+                || !(1..=1 + image.width.max(image.height).ilog2()).contains(&image.levels)
+            {
+                return Err(bad(
+                    "a mod picture may have at most 8192 texels along each side, 2048 layers and a valid mip chain",
+                ));
+            }
+            let rgba: usize = (0..image.levels)
+                .map(|level| {
+                    let (w, h) = image.level_size(level);
+                    w as usize * h as usize * 4 * image.layers as usize
+                })
+                .sum();
+            if rgba > LIMIT {
+                return Err(too_large());
+            }
+            let size = (0..image.levels)
+                .map(|level| {
+                    let (w, h) = image.level_size(level);
+                    image.format.size(w, h) * image.layers as usize
+                })
+                .sum::<usize>();
+            if size != data.len() {
+                return Err(bad("the picture's size does not match its pixels"));
+            }
+            for (name, region) in &image.regions {
+                let inside = |from: i64, size: i64, side: u32| {
+                    from >= 0 && size > 0 && from.checked_add(size).is_some_and(|end| end <= i64::from(side))
+                };
+                let (from, size) = (region.rect.position, region.rect.size);
+                if region.layer >= image.layers
+                    || !inside(from.x(), size.x(), image.width)
+                    || !inside(from.y(), size.y(), image.height)
+                {
+                    return Err(bad(format!("region `{name}` lies outside the picture")));
+                }
+            }
+            return Ok(rgba.saturating_sub(data.len()));
+        }
+        Kind::Numbers => {
+            let numbers: Numbers = metadata(header)?;
+            if path.ends_with(".png") && numbers.shape.iter().any(|&d| d > SIDE as usize) {
+                return Err(bad("a mod height image may have at most 8192 texels along each side"));
+            }
+            let n = numbers.shape.iter().try_fold(4usize, |n, &d| n.checked_mul(d));
+            if numbers.shape.is_empty()
+                || numbers.shape.len() > 16
+                || numbers.shape.contains(&0)
+                || n != Some(data.len())
+                || numbers.kind == crate::NumberType::F32
+                    && data.as_chunks::<4>().0.iter().any(|v| !f32::from_le_bytes(*v).is_finite())
+            {
+                return Err(bad("invalid shape, size or non-finite value in a mod table"));
+            }
+        }
+        Kind::Model => {
+            let mut model: Model = metadata(header)?;
+            raw.truncate(at);
+            model.data = raw;
+            check_model(&model)?;
+        }
+        _ => return Err(bad("unsupported kind of mod asset")),
+    }
+    Ok(0)
+}
+
+#[derive(Default)]
+struct Geometry {
+    indices: u64,
+    vertices: u64,
+    lods: u64,
+}
+
+impl Geometry {
+    fn add(&mut self, mesh: &Self) -> Result<()> {
+        self.indices += mesh.indices;
+        self.vertices += mesh.vertices;
+        self.lods += mesh.lods;
+        if self.indices > 3 * TRIANGLES || self.vertices > 3 * TRIANGLES || self.lods > 9 * TRIANGLES {
+            return Err(bad("a mod model may have at most 2 million triangles"));
+        }
+        Ok(())
+    }
+}
+
+fn check_model(model: &Model) -> Result<()> {
+    if u64::from(model.indices) > 12 * TRIANGLES || u64::from(model.vertices) > 3 * TRIANGLES {
+        return Err(bad("a mod model may have at most 2 million triangles"));
+    }
+    if model.materials.iter().any(|m| m.shader.is_some()) {
+        return Err(bad("a mod model cannot select a shader"));
+    }
+    // A mesh is stored once but copied into a solid or a picture for each visible node.
+    // Sum its surfaces once, even when many nodes point to it.
+    let mut stored = Geometry::default();
+    let mut sizes = Vec::with_capacity(model.meshes.len());
+    for mesh in &model.meshes {
+        let mut size = Geometry::default();
+        for surface in &mesh.surfaces {
+            let mut largest = surface.indices;
+            for level in &surface.lods {
+                largest = largest.max(level.indices);
+                size.lods += u64::from(level.indices);
+            }
+            size.indices += u64::from(largest);
+            size.vertices += u64::from(surface.vertices);
+        }
+        stored.add(&size)?;
+        sizes.push(size);
+    }
+    let mut shown = Geometry::default();
+    for mesh in model.nodes.iter().filter(|node| node.visible).filter_map(|node| node.mesh) {
+        shown.add(sizes.get(mesh as usize).ok_or_else(|| bad("missing mesh for a visible node"))?)?;
+    }
+    // The geometry checker visits the vertices once for each skinned node. Bound that work too.
+    let mut visits = 0u64;
+    for &node in model.skins.iter().flat_map(|s| &s.nodes) {
+        let size = model.nodes.get(node as usize).and_then(|n| n.mesh).and_then(|id| sizes.get(id as usize));
+        visits += size.ok_or_else(|| bad("missing mesh for a skinned node"))?.vertices;
+        if visits > 3 * TRIANGLES {
+            return Err(bad("too many skinned vertices in a mod model"));
+        }
+    }
+    model.check_geometry()?;
+    if model.key_data().as_chunks::<4>().0.iter().any(|v| !f32::from_le_bytes(*v).is_finite()) {
+        return Err(bad("non-finite animation key in a mod model"));
+    }
+    Ok(())
+}
+
+impl Assets {
+    /// Bound a source before the authoring cooker sees it. The companion callback can read
+    /// only other staged mod files, never arbitrary paths named in a model.
+    pub fn mod_source_size(path: &str, bytes: &[u8], companion: impl Fn(&str) -> Option<Vec<u8>>) -> Result<usize> {
+        let ext = path.rsplit('.').next().unwrap_or("");
+        let picture = |w: u32, h: u32| {
+            if !(1..=SIDE).contains(&w) || !(1..=SIDE).contains(&h) {
+                return Err(bad("a mod picture must fit in 8192 by 8192 texels"));
+            }
+            Ok(w as usize * h as usize * 4)
+        };
+        let size = |bytes: &[u8]| {
+            let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+            let (w, h) = reader.into_dimensions().map_err(|e| bad(e.to_string()))?;
+            picture(w, h)
+        };
+        match ext {
+            "png" | "jpg" | "jpeg" | "webp" => size(bytes),
+            "dds" => {
+                let word = |at: usize| {
+                    bytes
+                        .get(at..)
+                        .and_then(|data| data.first_chunk::<4>())
+                        .map(|b| u32::from_le_bytes(*b))
+                        .ok_or_else(|| bad("short DDS header"))
+                };
+                picture(word(16)?, word(12)?)
+            }
+            "wav" | "qoa" | "ogg" => crate::sound::mod_size(ext, bytes),
+            "glb" | "gltf" => crate::gltf::mod_size(path, bytes, &companion, size),
+            "toml" | "json" | "tmj" | "tsj" | "csv" | "txt" if bytes.len() > TEXT => {
+                Err(bad("a mod text exceeds 16 MiB"))
+            }
+            _ => Ok(bytes.len()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Format, Text};
+    use serde_json::json;
+
+    fn entry(kind: Kind, bytes: &[u8]) -> Entry {
+        Entry { kind, blob: hash(bytes), bytes: bytes.len() as u64, uses: Vec::new(), shaders: Vec::new() }
+    }
+
+    fn pack(index: &[u8], bytes: &[u8]) -> Vec<u8> {
+        [MAGIC.as_slice(), &(index.len() as u64).to_le_bytes(), index, bytes].concat()
+    }
+
+    fn one(name: &str, kind: Kind, data: &[u8]) -> Vec<u8> {
+        let assets = [(name.into(), entry(kind, data))].into();
+        pack(&manifest_text(&Manifest { assets }).unwrap(), data)
+    }
+
+    fn read(bytes: Vec<u8>) -> Result<Assets> {
+        let mut remaining = LIMIT;
+        Assets::from_mod_pack(bytes, &mut remaining)
+    }
+
+    fn problem(bytes: Vec<u8>) -> Fault {
+        let fault = read(bytes).err().expect("expected a bad pack");
+        assert!(!fault.fix.is_empty(), "{fault}");
+        fault
+    }
+
+    #[test]
+    fn strict_indexes_and_immutable_asset_bytes() -> Result<()> {
+        let data = blob::pack(&(), b"hello".to_vec())?;
+        let bytes = one("dialog.txt", Kind::Text, &data);
+        let layer = read(bytes.clone())?;
+        assert_eq!(layer.get::<Text>("dialog.txt")?.0, "hello");
+        assert!(layer.refresh().is_err());
+        assert_eq!(layer.get::<Text>("dialog.txt")?.0, "hello");
+        for len in 0..bytes.len() {
+            problem(bytes[..len].to_vec());
+        }
+        let mut broken = bytes.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        assert_eq!(problem(broken).file, "dialog.txt");
+        let mut broken = bytes.clone();
+        broken.push(0);
+        problem(broken);
+        let mut broken = bytes;
+        broken[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        problem(broken);
+        for index in [r#"{"assets":{},"assets":{}}"#, r#"{"assets":{},"more":1}"#, r#"{"assets":{}}"#] {
+            problem(pack(index.as_bytes(), &[]));
+        }
+        for n in 0..5 {
+            let mut e = entry(Kind::Text, &data);
+            match n {
+                0 => e.bytes = u64::MAX,
+                1 => e.bytes = 0,
+                2 => e.blob = "../x".into(),
+                3 => e.uses.push("absent.png".into()),
+                _ => e.shaders.push("other".into()),
+            }
+            let index = manifest_text(&Manifest { assets: [("a.txt".into(), e)].into() })?;
+            assert_eq!(problem(pack(&index, &data)).file, "a.txt");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_is_charged_for_each_alias_before_use() -> Result<()> {
+        let data = blob::pack(&(), vec![b'x'; 8192])?;
+        let a = entry(Kind::Text, &data);
+        let b = a.clone();
+        let manifest = Manifest { assets: [("a.txt".into(), a), ("b.txt".into(), b)].into() };
+        let index = manifest_text(&manifest)?;
+        let bytes = pack(&index, &data);
+        let required = 12 + index.len() + 2 * (8192 + 8);
+        assert!(bytes.len() < required);
+        let mut left = required - 1;
+        assert!(Assets::from_mod_pack(bytes.clone(), &mut left).is_err());
+        assert_eq!(left, required - 1);
+        let mut left = required;
+        let layer = Assets::from_mod_pack(bytes, &mut left)?;
+        assert_eq!(left, 0);
+        assert_eq!(layer.get::<Text>("b.txt")?.0.len(), 8192);
+        let mut indexes = manifest;
+        indexes.assets.get_mut("b.txt").unwrap().bytes -= 1;
+        problem(pack(&manifest_text(&indexes)?, &data));
+        let entry = indexes.assets.remove("b.txt").unwrap();
+        indexes.assets.insert("A.txt".into(), entry);
+        assert!(problem(pack(&manifest_text(&indexes)?, &data)).cause.contains("case"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_height_image_keeps_its_side_limit_under_a_table_alias() -> Result<()> {
+        let height = "heights/a.png";
+        for width in [8192, 8193] {
+            let data = Numbers::of(vec![1, width], vec![0.; width])?.encode()?;
+            read(one("a.npy", Kind::Numbers, &data))?;
+            let table = entry(Kind::Numbers, &data);
+            let assets = [("a.npy".into(), table.clone()), (height.into(), table)].into();
+            let bytes = pack(&manifest_text(&Manifest { assets })?, &data);
+            if width == 8192 {
+                assert_eq!(read(bytes)?.get::<Numbers>(height)?.shape, [1, width]);
+            } else {
+                let fault = problem(bytes);
+                assert_eq!(fault.file, height);
+                assert!(fault.cause.contains("8192"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_counts_triangles_for_each_visible_instance() -> Result<()> {
+        let (text, data) = crate::gltf::tests::triangle();
+        let mut model = crate::gltf::tests::cook("tri.gltf", text.as_bytes(), &data)?;
+        model.add_corners(&[0, 2, 1].repeat(999));
+        model.meshes[0].surfaces[0].indices = 3000;
+        let mut node = model.nodes[0].clone();
+        node.visible = true;
+        model.nodes = vec![node; 2001];
+        model.nodes[0].visible = false;
+        read(one("tri.glb", Kind::Model, &model.clone().encode()?))?;
+        model.nodes[0].visible = true;
+        let fault = problem(one("tri.glb", Kind::Model, &model.clone().encode()?));
+        assert_eq!(fault.file, "tri.glb");
+        assert!(fault.cause.contains("2 million"));
+        // A supplied level can have more corners than the default surface.
+        let surface = &mut model.meshes[0].surfaces[0];
+        surface.indices = 3;
+        surface.lods.push(crate::Lod { edge: 1., first_index: 0, indices: 3000 });
+        assert!(problem(one("tri.glb", Kind::Model, &model.encode()?)).cause.contains("2 million"));
+        Ok(())
+    }
+
+    #[test]
+    fn valid_hashes_do_not_excuse_malformed_frames_and_headers() -> Result<()> {
+        let good = blob::pack(&(), b"ok".to_vec())?;
+        let frame = |data: &[u8]| [b"ACB1".as_slice(), &zstd::bulk::compress(data, 1).unwrap()].concat();
+        for bytes in [
+            b"ACB1".to_vec(),
+            b"ACB1bad".to_vec(),
+            frame(&u32::MAX.to_le_bytes()),
+            frame(b"abcd\x04\0\0\0"),
+            blob::pack(&(), vec![255])?,
+            [good.as_slice(), &good[4..]].concat(),
+            [good.as_slice(), b"extra"].concat(),
+        ] {
+            assert_eq!(problem(one("name.txt", Kind::Text, &bytes)).file, "name.txt");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paths_cannot_escape_or_introduce_foreign_formats() -> Result<()> {
+        let text = blob::pack(&(), b"ok".to_vec())?;
+        for path in [
+            "",
+            "/a.txt",
+            "a//b.txt",
+            "../b.txt",
+            "a/../b.txt",
+            "a/./b.txt",
+            "a\\b.txt",
+            "C:/b.txt",
+            "nul.txt",
+            "aux/a.txt",
+            "a. /b.txt",
+            ".hidden/a.txt",
+            "src/code.toml",
+            "assets/a.txt",
+            "Cargo.toml",
+            "mod.toml",
+            "keys/private.txt",
+            "font.ttf",
+            "font.OTF",
+            "draw.wgsl",
+            "program.wasm",
+            "pic.svg",
+            "shader.spv",
+            "picture.png",
+            "unsupported.abc",
+        ] {
+            assert!(read(one(path, Kind::Text, &text)).is_err(), "{path}");
+        }
+        for kind in [Kind::Font, Kind::Pieces, Kind::PiecePage] {
+            problem(one("a.txt", kind, &text));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_sound_allowance_includes_stereo_playback_even_for_mono() -> Result<()> {
+        for channels in [1, 2] {
+            let header = json!({"codec":"pcm16","rate":48000,"channels":channels,"frames":1024});
+            let data = blob::pack(&header, vec![0; 1024 * 2 * channels])?;
+            let bytes = one("beat.wav", Kind::Sound, &data);
+            let mut left = LIMIT;
+            Assets::from_mod_pack(bytes.clone(), &mut left)?;
+            let required = LIMIT - left;
+            assert!(required >= 1024 * (2 * channels + size_of::<[f32; 2]>()));
+            let mut short = required - 1;
+            let fault = Assets::from_mod_pack(bytes.clone(), &mut short).err().unwrap();
+            assert_eq!(fault.file, "beat.wav");
+            assert_eq!(short, required - 1);
+            let mut exact = required;
+            Assets::from_mod_pack(bytes, &mut exact)?;
+            assert_eq!(exact, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_data_and_exact_decoded_lengths() -> Result<()> {
+        let header = json!({"codec":"pcm16","rate":1,"channels":1,"frames":600});
+        let data = blob::pack(&header, vec![0; 1200])?;
+        let asset = read(one("sound.wav", Kind::Sound, &data))?;
+        assert_eq!(asset.get::<Sound>("sound.wav")?.samples()?.len(), 600);
+        for (key, value) in [
+            ("frames", json!(601)),
+            ("channels", json!(0)),
+            ("rate", json!(0)),
+            ("codec", json!("qoa")),
+            ("loop", json!([5, 601])),
+            ("extra", json!(1)),
+        ] {
+            let mut changed = header.clone();
+            changed[key] = value;
+            let data = blob::pack(&changed, vec![0; 1200])?;
+            problem(one("sound.wav", Kind::Sound, &data));
+        }
+        let image = Texture::new(2, 1, vec![1; 8])?;
+        let good = blob::pack(&image, image.data().to_vec())?;
+        assert_eq!(*read(one("a.png", Kind::Texture, &good))?.get::<Texture>("a.png")?, image);
+        for (key, size) in [("width", 8193), ("height", 0), ("levels", 32), ("layers", 2049), ("width", 3)] {
+            let mut changed = serde_json::to_value(&image).unwrap();
+            changed[key] = size.into();
+            let data = blob::pack(&changed, image.data().to_vec())?;
+            problem(one("a.png", Kind::Texture, &data));
+        }
+        let mut large = image;
+        large.width = SIDE;
+        large.height = SIDE;
+        large.layers = 3;
+        large.format = Format::Bc7;
+        assert!(problem(one("a.png", Kind::Texture, &blob::pack(&large, vec![])?)).cause.contains("512"));
+        let numbers = Numbers::of(vec![1, 2], [3., 4.])?.encode()?;
+        assert_eq!(read(one("n.npy", Kind::Numbers, &numbers))?.get::<Numbers>("n.npy")?.floats(), Some(vec![3., 4.]));
+        for shape in [json!([usize::MAX, 3]), json!([0]), json!([1])] {
+            let data = blob::pack(&json!({"kind":"f32","shape":shape}), f32::NAN.to_le_bytes().to_vec())?;
+            problem(one("n.npy", Kind::Numbers, &data));
+        }
+        let model = Model { vertices: 6_000_001, ..Default::default() };
+        let data = blob::pack(&model, vec![])?;
+        assert!(problem(one("a.glb", Kind::Model, &data)).cause.contains("2 million"));
+        Ok(())
+    }
+
+    #[test]
+    fn authoring_limits_are_checked_before_decoding() {
+        let estimate = |name, bytes: &[u8]| Assets::mod_source_size(name, bytes, |_| None);
+        let mut wave = crate::sound::tests::wave(&[0; 601], &[]);
+        wave[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert!(estimate("a.wav", &wave).unwrap_err().cause.contains("10 minutes"));
+        let mut dds = [0; 20];
+        dds[12..16].copy_from_slice(&1u32.to_le_bytes());
+        dds[16..20].copy_from_slice(&8193u32.to_le_bytes());
+        assert!(estimate("a.dds", &dds).unwrap_err().cause.contains("8192"));
+        let gltf = br#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"type":"VEC3","count":6000003}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        assert!(estimate("a.gltf", gltf).unwrap_err().cause.contains("2 million"));
+    }
+
+    #[test]
+    fn flat_mod_surfaces_charge_vertices_and_morphs_per_corner() {
+        // Accessor counts suffice. No vertex or index buffers need to be allocated.
+        let estimate = |mode: u32, indices: usize, normals: bool, targets: usize| {
+            let mut attributes = json!({"POSITION": 0});
+            if normals {
+                attributes["NORMAL"] = json!(0);
+            }
+            let model = json!({
+                "accessors": [
+                    {"componentType": 5126, "type": "VEC3", "count": 400_000},
+                    {"componentType": 5125, "type": "SCALAR", "count": indices}
+                ],
+                "meshes": [{"primitives": [{
+                    "mode": mode, "attributes": attributes, "indices": 1,
+                    "targets": vec![json!({"POSITION": 0}); targets]
+                }]}]
+            });
+            Assets::mod_source_size("flat.gltf", &serde_json::to_vec(&model).unwrap(), |_| None)
+        };
+        for (mode, indices) in [(4, 2_400_000), (5, 800_002), (6, 800_002)] {
+            assert!(estimate(mode, indices, false, 10).unwrap_err().cause.contains("512 MiB"));
+            assert_eq!(estimate(mode, indices, false, 1).unwrap(), 2_400_000 * (28 + 24 + 4));
+            assert_eq!(estimate(mode, indices, true, 10).unwrap(), 400_000 * (28 + 10 * 24) + 2_400_000 * 4);
+        }
+        // Even a single triangle reads all the source positions and offsets before flattening.
+        assert_eq!(estimate(4, 3, false, 1).unwrap(), 400_000 * (28 + 24) + 3 * 4);
+    }
+
+    #[test]
+    fn flat_mod_surfaces_include_padded_streams_and_targets() -> Result<()> {
+        // Only the second surface supplies these attributes, but the first gets a row per corner too.
+        let text = json!({
+            "accessors": [
+                {"componentType": 5126, "type": "VEC3", "count": 3},
+                {"componentType": 5125, "type": "SCALAR", "count": 30},
+                {"componentType": 5126, "type": "VEC2", "count": 3},
+                {"componentType": 5126, "type": "VEC4", "count": 3},
+                {"componentType": 5121, "type": "VEC4", "count": 3}
+            ],
+            "meshes": [{"primitives": [
+                {"attributes": {"POSITION": 0}, "indices": 1},
+                {"attributes": {
+                    "POSITION": 0, "NORMAL": 0, "TEXCOORD_1": 2, "TANGENT": 3, "JOINTS_0": 4, "WEIGHTS_0": 3
+                }, "targets": [{"POSITION": 0}]}
+            ]}]
+        });
+        let bytes = crate::gltf::tests::glb(&text.to_string(), &[]);
+        let estimate = Assets::mod_source_size("flat.glb", &bytes, |_| None)?;
+        let model = crate::read_gltf("flat.glb", &bytes, |_| None)?.model;
+        assert_eq!(model.offsets, 33);
+        assert!(estimate >= model.data.len(), "{estimate} bytes estimated for {} bytes of data", model.data.len());
+        Ok(())
+    }
+}

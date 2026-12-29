@@ -48,6 +48,8 @@ pub(crate) struct Page {
     expect(clippy::extra_unused_type_parameters, reason = "only development builds check the game's lookdev rules")
 )]
 pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
+    #[cfg(feature = "mods")]
+    let _tables = base.tables();
     // Then no file is cooked, and each one would be missing that lies there.
     let rules = agentengine_assets::Rules::mistakes(&base.folder.join("assets"));
     if !rules.is_empty() {
@@ -69,9 +71,17 @@ pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
     (errors, warnings)
 }
 
+fn isolated(base: &Base) -> Library {
+    #[cfg(feature = "mods")]
+    if base.library.mods().is_some() {
+        return Library::with(base.library.common());
+    }
+    Library::new(base.folder.clone())
+}
+
 /// What is wrong in the other files, also in those that no scene asks for: the code of a game can ask for them later.
 fn files(base: &Base) -> Vec<Fault> {
-    let library = Library::new(base.folder.clone());
+    let library = isolated(base);
     let mut all = crate::effects::mistakes(&library);
     all.extend(crate::sound::mistakes(&library));
     all.extend(crate::ground::mistakes(&library));
@@ -132,7 +142,7 @@ pub(crate) fn pages(base: &Base) -> Vec<Page> {
 fn look(base: &Base) -> Vec<Fault> {
     // A library tells of each file once, and that of the game has told already.
     let mut base = base.clone();
-    base.library = Library::new(base.folder.clone());
+    base.library = isolated(&base);
     let mut composer = Composer::new(base.library.clone());
     let (pages, mut found) = (pages(&base), Vec::new());
     for (page, one) in pages.iter().enumerate() {

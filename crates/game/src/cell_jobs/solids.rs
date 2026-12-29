@@ -105,6 +105,93 @@ impl Active {
         Some(Arc::new(Self { layout, cells, moved, changed: first || !batches.is_empty() }))
     }
 
+    /// Update saved sources on the edit tick. No physics step or navigation
+    /// lookup may be required between accepting a map and saving it.
+    #[cfg(feature = "mods")]
+    pub(crate) fn replace(
+        game: &mut dyn crate::any::AnyGame,
+        previous: Option<Arc<Self>>,
+        mut map: Map,
+        base: &Base,
+    ) -> Result<()> {
+        let next = Self::new(&map, &[], true).ok_or_else(wrong)?;
+        let Some(old) = previous else {
+            *game.map_mut().ok_or_else(wrong)? = map;
+            return Ok(());
+        };
+        // A scene can keep the same paths and placements while the model
+        // itself changes. An unchanged source keeps any runtime replacement.
+        let was: BTreeMap<_, _> =
+            old.cells.iter().map(|(cell, _, _)| (cell.key.as_str(), &cell.geometry.solids.ready)).collect();
+        let changed: Vec<_> = next
+            .cells
+            .iter()
+            .filter_map(|(cell, _, _)| {
+                let before = was.get(cell.key.as_str());
+                before.is_none_or(|batch| !batch.same_models(&cell.geometry.solids.ready)).then_some(&cell.key)
+            })
+            .collect();
+
+        // Preparing a set of navigation prefixes can fail. Check every stream
+        // on a copy first, retaining game-owned links and the live tick state.
+        let belongs = |nav: &Navigation| nav.mesh.stream_source() == Some(&old.layout.key);
+        let mut replacements = Vec::new();
+        let mut physics_count = 0;
+        game.visit_mut(&mut |item| {
+            if item.is::<Physics>() {
+                physics_count += 1;
+            }
+            if let Some(nav) = item.downcast_ref::<Navigation>().filter(|nav| belongs(nav)) {
+                replacements.push(next.streamed_mesh(nav));
+            }
+        });
+        // Box-only cells have no model keys. A navigation already streaming
+        // this map also identifies its physics when the game has just one.
+        let single = physics_count == 1 && !replacements.is_empty();
+        let mut replacements = replacements.into_iter().collect::<Result<Vec<_>>>()?.into_iter();
+        // While frozen, a physics can still own the last model of a cell
+        // that has already departed. Its source still identifies this map.
+        let supplied = |key: &str| {
+            was.contains_key(key)
+                || key
+                    .strip_prefix("map/")
+                    .and_then(|text| serde_json::from_str::<[String; 2]>(text).ok())
+                    .is_some_and(|[layout, _]| layout == old.layout.key)
+        };
+        game.visit_mut(&mut |item| {
+            if let Some(nav) = item.downcast_mut::<Navigation>().filter(|nav| belongs(nav))
+                && let Some(mesh) = replacements.next()
+            {
+                nav.mesh = mesh;
+            }
+            if let Some(physics) = item.downcast_mut::<Physics>()
+                && (single || physics.model_sources().any(supplied))
+            {
+                for key in &changed {
+                    physics.release_models_from(key);
+                }
+                // The navigation lookup can precede the next physics step.
+                // Fit new solids and terrain before synchronizing the batch,
+                // exactly as on the first tick of a freshly loaded map.
+                crate::game::colliders(&mut map.world, physics, base, Some(&next), true);
+            }
+        });
+        *game.map_mut().ok_or_else(wrong)? = map;
+        Ok(())
+    }
+
+    #[cfg(feature = "mods")]
+    fn streamed_mesh(&self, navigation: &Navigation) -> Result<agentengine_nav::NavMesh> {
+        let nav = self.layout.navigation.as_ref().ok_or_else(wrong)?;
+        let mut mesh = navigation.mesh.clone();
+        let batches = self.cells.iter().filter_map(|(product, count, _)| {
+            let tiles = product.tiles.as_ref()?;
+            (*count > 0).then_some((tiles, *count))
+        });
+        mesh.stream(&self.layout.key, nav, batches)?;
+        Ok(mesh)
+    }
+
     pub fn keeps(&self, name: &str) -> bool {
         self.cells.iter().any(|(product, _, _)| product.geometry.solids.names.contains(name))
     }
@@ -132,6 +219,13 @@ impl Active {
         let mut ready = PreparedColliders::default();
         for (product, _, _) in &self.cells {
             let solids = &product.geometry.solids;
+            #[cfg(feature = "mods")]
+            if library.mods().is_some() {
+                solids.ready.install_models_from_preserving(physics, &product.key, |name| library.gave(name));
+            } else {
+                solids.ready.install_models_from(physics, &product.key);
+            }
+            #[cfg(not(feature = "mods"))]
             solids.ready.install_models_from(physics, &product.key);
             for name in &solids.names {
                 library.give(name);

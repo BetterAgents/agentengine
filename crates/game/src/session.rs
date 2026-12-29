@@ -91,8 +91,16 @@ impl<G: Game> State<G> {
     }
 
     fn from_recording(base: Base, state: &[u8]) -> Result<Self> {
+        #[cfg(feature = "mods")]
+        let _tables = base.tables();
         let opened = opened(state)?;
         let (game, _) = agentengine_reflect::load_with(opened.state, base.reader())?;
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        let game = {
+            let mut game: G = game;
+            base.library.restore_models(&mut game, opened.file_models()?.as_ref());
+            game
+        };
         Ok(Self::new(game, base, opened.kept))
     }
 
@@ -107,13 +115,15 @@ impl<G: Game> State<G> {
     /// The same state for somebody else, with the fields that no save has. [`Session::copy`] leaves those out.
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn beside(&self) -> Self {
-        let mut base = self.base.clone();
-        base.library = base.library.for_copy();
-        Self {
-            ran: self.ran,
-            map_fault: self.map_fault.clone(),
-            ..Self::new(self.game.clone(), base, self.kept.clone())
-        }
+        let base = self.base.for_copy();
+        let mut state = Self::new(self.game.clone(), base, self.kept.clone());
+        #[cfg(feature = "mods")]
+        state.base.connect_files(&mut state.game);
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        state.base.library.inherit_models(&mut state.game, &self.base.library);
+        state.ran = self.ran;
+        state.map_fault = self.map_fault.clone();
+        state
     }
 }
 
@@ -203,7 +213,10 @@ impl State<dyn AnyGame> {
         state_hash(&self.game)
     }
     fn save(&self) -> Vec<u8> {
-        wrap(self.base.scenes.hash(), &self.kept, &agentengine_reflect::save(&self.game))
+        let start = wrap(self.base.scenes.hash(), &self.kept, &agentengine_reflect::save(&self.game));
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        let start = recording::with_models(start, self.base.library.recording_models(self.game.world()));
+        start
     }
     fn recorder(&self, seed: u64, tick: Tick, every: u32) -> Recorder {
         Recorder::begin(seed, tick, self.save(), self.hash(), every)
@@ -232,6 +245,8 @@ impl<G: Game> Simulation for State<G> {
         any.save()
     }
     fn step(&mut self, tick: Tick, commands: &[G::Command]) {
+        #[cfg(feature = "mods")]
+        let _tables = self.base.tables();
         let any: &mut State<dyn AnyGame> = self;
         let Some(sprite_events) = any.before_step(tick) else { return };
         #[cfg(not(feature = "packaged"))]
@@ -254,6 +269,25 @@ impl<G: Game> Simulation for State<G> {
     }
 }
 
+/// The map's differences and installed cells still refer to these files after a rewind.
+struct MapFiles {
+    types: Arc<Types>,
+    scenes: Arc<agentengine_scene::Scenes>,
+    #[cfg(feature = "mods")]
+    selected: Option<(Arc<crate::mods::Layers>, crate::cell_jobs::Jobs)>,
+}
+
+impl MapFiles {
+    fn of(base: &Base) -> Self {
+        Self {
+            types: base.types.clone(),
+            scenes: base.scenes.clone(),
+            #[cfg(feature = "mods")]
+            selected: base.layers.as_ref().map(|layers| (layers.clone(), base.cells.clone())),
+        }
+    }
+}
+
 /// A state to which a session can come back, as often as it likes and on any thread. Much faster than a saved one. See
 /// [`Play::copy`](crate::Play::copy).
 #[cfg(not(feature = "packaged"))]
@@ -267,8 +301,13 @@ pub struct Moment<G: Game> {
     controls: std::sync::Mutex<Controls>,
     aimed: Option<Eye>,
     shutter: Option<crate::places::ShutterSample>,
-    /// A rewind can cross a reload. The map's differences still refer to the earlier files.
-    map_files: Option<(Arc<Types>, Arc<agentengine_scene::Scenes>)>,
+    map_files: Option<MapFiles>,
+    #[cfg(feature = "mods")]
+    scenes: Arc<agentengine_scene::Scenes>,
+    #[cfg(feature = "mods")]
+    layers: Option<Arc<crate::mods::Layers>>,
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    models: Option<crate::mods::FileModels>,
     saves: Saves,
     /// A page of settings can change it, and then the interface is another one.
     profile: Profile,
@@ -298,6 +337,9 @@ pub(crate) struct Session<G: ?Sized> {
     /// Where `.x` goes.
     pub root: PathBuf,
     pub files: Files,
+    /// A copy carries the original snapshot but never publishes a reload of its own.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    owns_layers: bool,
     /// The transforms of the tick before, when somebody draws between two ticks.
     pub places: Places,
     pub(crate) motion_history: crate::stage::lighting::vectors::History,
@@ -393,7 +435,73 @@ impl<G: Game> Session<G> {
     }
     /// The same for a player who may be known.
     pub fn begin(seed: u64, scene: Option<&str>, folder: PathBuf, player: Player) -> Result<Self> {
-        let mut settings = Settings::of::<G>();
+        #[cfg(feature = "mods")]
+        let _stock = agentengine_core::table::Scope::enter(None);
+        let settings = Settings::of::<G>();
+        #[cfg(feature = "mods")]
+        if (settings.mods.files || settings.mods.code)
+            && let Some(root) = player.file().and_then(|file| file.parent())
+        {
+            let choices = crate::mods::Selection::load(root, G::NAME)?;
+            if !choices.active.is_empty() {
+                return Self::selected(seed, scene, folder, player, &choices);
+            }
+        }
+        Self::stock(seed, scene, folder, player, settings)
+    }
+
+    #[cfg(feature = "mods")]
+    pub(crate) fn selected(
+        seed: u64,
+        scene: Option<&str>,
+        folder: PathBuf,
+        player: Player,
+        choices: &crate::mods::Selection,
+    ) -> Result<Self> {
+        let _stock = agentengine_core::table::Scope::enter(None);
+        let settings = Settings::of::<G>();
+        // An explicitly isolated run needs its own table snapshot even with no files selected.
+        if choices.active.is_empty() && settings.tables.is_empty() && !settings.mods.files {
+            return Self::stock(seed, scene, folder, player, settings);
+        }
+        let home = player.file().and_then(|file| file.parent());
+        let (base, files, faults) = Self::selected_files(&folder, home, choices, &settings)?;
+        let _tables = base.tables();
+        let mut current = Settings::of::<G>();
+        // A table may configure gameplay. It cannot grant extra permissions to its own mod.
+        current.mods = settings.mods;
+        current.tables = settings.tables;
+        Self::from_base(seed, scene, player, current, base, files, faults)
+    }
+
+    /// Fast replay needs the very same validation, without starting an extra game.
+    #[cfg(feature = "mods")]
+    pub(crate) fn selected_files(
+        folder: &std::path::Path,
+        home: Option<&std::path::Path>,
+        choices: &crate::mods::Selection,
+        settings: &Settings,
+    ) -> Result<(Base, Files, Vec<Fault>)> {
+        let mut layers = choices.resolve(folder, home, G::NAME, settings.mods)?;
+        let mut files = Files::new(folder, &settings.tables);
+        #[cfg(not(feature = "packaged"))]
+        files.mount(layers.watch(folder));
+        let library = crate::library::Library::new(folder.to_owned());
+        layers.resolve_texts(folder, &library, &settings.tables)?;
+        layers.prepare_tables(folder, &settings.tables).map_err(|faults| {
+            faults.into_iter().next().unwrap_or_else(|| {
+                Fault::new("a mod table failed validation").fix("correct the mod table or disable the mod")
+            })
+        })?;
+        let _tables = agentengine_core::table::Scope::enter(Some(&layers.tables));
+        let faults = layers.hints.clone();
+        library.mount(Arc::new(layers));
+        let base = Base::from_library::<G>(folder, library)?;
+        files.watch(base.types.folders().map(|name| (name, base.types.ending_of_files(name))).collect());
+        Ok((base, files, faults))
+    }
+
+    fn stock(seed: u64, scene: Option<&str>, folder: PathBuf, player: Player, mut settings: Settings) -> Result<Self> {
         if crate::files::read_tables(&folder, &settings.tables) {
             // They can say which theme or keys there are, and a file can be newer than the program.
             settings = Settings::of::<G>();
@@ -415,6 +523,8 @@ impl<G: Game> Session<G> {
         files: Files,
         mut faults: Vec<Fault>,
     ) -> Result<Self> {
+        #[cfg(feature = "mods")]
+        let _tables = base.tables();
         let mut controls = Controls::new(settings.bindings.clone())
             .map_err(|f| Fault { cause: format!("{} in the settings of the game", f.cause), ..f })?;
         controls.resize(settings.size, settings.canvas.into());
@@ -433,6 +543,10 @@ impl<G: Game> Session<G> {
             })?;
         faults.extend(told);
         let mut session = Self::with(State::new(one_game(first), base, kept), settings, controls, files, folder);
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        {
+            session.owns_layers = session.files.mods.is_some();
+        }
         session.seed = seed;
         session.player = player;
         session.read_bindings();
@@ -446,6 +560,8 @@ impl<G: Game> Session<G> {
     }
     /// A state that is only looked at. It knows the files of the game and watches none of them.
     pub fn around(game: G, base: Base, settings: Settings) -> Result<Self> {
+        #[cfg(feature = "mods")]
+        let _tables = base.tables();
         let (controls, folder) = (Controls::new(settings.bindings.clone())?, base.folder.join(".x/alone"));
         let files = Files::new(&folder, &[]);
         let mut session = Self::with(State::new(game, base, Kept::default()), settings, controls, files, folder);
@@ -476,6 +592,8 @@ impl<G: Game> Session<G> {
             unseen: Vec::new(),
             root: folder,
             files,
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            owns_layers: false,
             places: Places::default(),
             past: Past::default(),
             aimed: None,
@@ -537,6 +655,8 @@ impl Session<dyn AnyGame> {
     }
     /// How loud and so on it is now: what the game and the player say.
     pub fn preferences(&self) -> Preferences {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         self.state.game.preferences().with(self.player.profile.preferences)
     }
 
@@ -678,6 +798,43 @@ impl Session<dyn AnyGame> {
 
     /// A host has already sampled every player's controls and ordered their commands.
     pub(crate) fn advance(&mut self, supplied: Option<Commands>) {
+        let Some(tick) = self.next_tick() else { return };
+        let prepared = self.prepare_layers();
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
+        self.advance_prepared(tick, supplied, prepared);
+    }
+
+    /// An exhausted save must never wrap to the first tick or reach a recorder.
+    pub(crate) fn next_tick(&mut self) -> Option<Tick> {
+        if let Some(tick) = self.tick.0.checked_add(1) {
+            return Some(Tick(tick));
+        }
+        if self.broken.is_none() {
+            let fault =
+                Fault::new("the last possible tick has been reached").fix("load an earlier save or start a new game");
+            self.fault(&fault);
+            self.broken = Some(fault);
+        }
+        None
+    }
+
+    /// An authoring session must see a layer change before a tape captures its first tick.
+    /// Select the old tables while polling and the newly accepted ones for the step.
+    pub(crate) fn prepare_layers(&mut self) -> bool {
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if self.files.mods.is_some() {
+            let _tables = self.base().tables();
+            self.prepare_step();
+            if self.broken.is_none() {
+                self.look_at_files();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn prepare_step(&mut self) {
         if self.broken.is_some() {
             return;
         }
@@ -691,10 +848,21 @@ impl Session<dyn AnyGame> {
         if self.files.scenes_changed {
             self.take_scenes();
         }
+    }
+
+    pub(crate) fn advance_prepared(&mut self, tick: Tick, supplied: Option<Commands>, prepared: bool) {
+        if !prepared {
+            self.prepare_step();
+        }
+        if self.broken.is_some() {
+            return;
+        }
         if self.keeps && self.black_box.is_none() {
             self.black_box = Some(self.state.recorder(self.seed, self.tick, EVERY));
         }
-        self.look_at_files();
+        if !prepared {
+            self.look_at_files();
+        }
         self.places.for_picture(self.state.game.world(), self.smooth);
         self.motion_history.remember(self.state.game.world(), self.smooth || self.places.shutter.is_some());
         if self.smooth {
@@ -704,7 +872,6 @@ impl Session<dyn AnyGame> {
             self.previous = self.state.game.previous();
             self.view = self.state.game.view();
         }
-        let tick = self.tick.next();
         let sample = supplied.is_none();
         let mut commands = supplied.unwrap_or_else(|| self.queue.take());
         let began = Instant::now();
@@ -793,6 +960,8 @@ impl Session<dyn AnyGame> {
     /// What the entities ask for and cannot have: missing images, clips, effects and bones, and bodies that the physics
     /// refuses. Without `all` only what is quick to find.
     pub fn problems(&self, all: bool) -> Vec<Fault> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         let mut faults = Vec::new();
         let game = &self.state.game;
         let mut told = |item: &dyn Reflect| {
@@ -849,6 +1018,10 @@ impl Session<dyn AnyGame> {
             library.refresh();
         }
         library.poll();
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if self.files.mods.is_some() && library.take_geometry_change(self.files.retry.is_some()) {
+            self.take_scenes();
+        }
         let wrong = if texts { self.state.base.read_files() } else { Vec::new() };
         wrong.iter().for_each(|fault| self.fault(fault));
     }
@@ -892,10 +1065,44 @@ impl Session<dyn AnyGame> {
         }
         self.files.scenes_changed = false;
         let State { game, base, .. } = &mut self.state;
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        let changes = if let Some(current) = base.layers.clone().filter(|_| self.owns_layers) {
+            let mut next = current.reread().map_err(|f| vec![f])?;
+            self.files.retry = self.files.mods.as_ref().map(|_| next.watch(&base.folder));
+            next.resolve_texts(&base.folder, &base.library, &self.settings.tables).map_err(|f| vec![f])?;
+            next.prepare_tables(&base.folder, &self.settings.tables)?;
+            let changed =
+                !next.tables.same(&current.tables) || next.digest() != current.digest() || next.texts != current.texts;
+            let next = Arc::new(next);
+            let before = base.scenes.hash();
+            let (changes, geometry_changed) = base.reload_layers(game, next.clone(), &self.settings)?;
+            // A prefab can be used by a later command even when no instance is alive now.
+            let changed = changed
+                || geometry_changed
+                || before != base.scenes.hash()
+                || next.gameplay.get() != current.gameplay.get();
+            self.files.mods = self.files.retry.take();
+            for hint in &next.hints {
+                base.library.fault(hint.clone());
+            }
+            self.files.texts_changed = false;
+            if changes.is_empty() {
+                if changed {
+                    self.edited();
+                }
+                return Ok(String::new());
+            }
+            changes
+        } else {
+            base.reload(game)?
+        };
+        #[cfg(not(all(feature = "mods", not(feature = "packaged"))))]
         let changes = base.reload(game)?;
         if changes.is_empty() {
             return Ok(String::new());
         }
+        #[cfg(feature = "mods")]
+        let _tables = base.tables();
         if let Some(world) = game.world_mut() {
             crate::ground::settle(world, base);
         }
@@ -1077,13 +1284,15 @@ impl Session<dyn AnyGame> {
                     Ok(())
                 }
                 Ask::Delete(name) => self.saves.borrow_mut().delete(&name),
-                Ask::Load(_) if !can_load => Err(Fault::new("a network game cannot load another state")
+                Ask::Load { .. } if !can_load => Err(Fault::new("a network game cannot load another state")
                     .fix("leave the room before loading a saved game")),
-                Ask::Load(name) => match self.read_save(&name) {
+                Ask::Load { name, allow_missing } => match self.read_save(&name) {
                     Some(bytes) => {
-                        let done = self.load(&bytes);
+                        let done = self.load_files(&bytes, allow_missing).map(drop);
                         if let Err(fault) = &done {
                             self.saves.borrow_mut().fail(&name, &fault.cause);
+                        } else if allow_missing {
+                            self.saves.borrow_mut().fail(&name, "");
                         }
                         done
                     }
@@ -1196,6 +1405,8 @@ impl Session<dyn AnyGame> {
 
     /// The state with its tick and what the game has kept for the player. [`load`](Self::load) and `--state` take it.
     pub fn save(&self) -> Vec<u8> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         whole(self.head(None), &self.state.game)
     }
     /// The same for a saved game of the player. Only a copy is made now, which takes a small part of the time.
@@ -1210,11 +1421,31 @@ impl Session<dyn AnyGame> {
             }
         }
     }
+    /// A crash report reconstructs an earlier tick, with the same accepted file requirements.
+    fn save_header(&self, tick: Tick) -> Value {
+        let scenes = format!("{:016x}", self.base().scenes.hash());
+        let header = json!({"game": self.base().kind.name, "tick": tick.0, "seed": self.seed, "scenes": scenes});
+        #[cfg(feature = "mods")]
+        if let Some(layers) = &self.base().layers {
+            let mut header = header;
+            layers.save_requirements(self.base(), &mut header);
+            return header;
+        }
+        header
+    }
+
     /// What comes before the state. A game that a player has saved takes nothing back that the game has kept since.
     fn head(&self, saved: Option<&Saved>) -> String {
-        let scenes = format!("{:016x}", self.base().scenes.hash());
-        let mut text = json!({"game": self.base().kind.name, "tick": self.tick.0, "seed": self.seed, "scenes": scenes})
-            .to_string();
+        let header = self.save_header(self.tick);
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        let header = {
+            let mut header = header;
+            if let Some(models) = self.base().library.file_models(self.state.game.world()) {
+                header["file_models"] = json!(models);
+            }
+            header
+        };
+        let mut text = header.to_string();
         // Not through a value: a world can be large.
         text.pop();
         match saved {
@@ -1231,8 +1462,19 @@ impl Session<dyn AnyGame> {
         Err(Fault::new("a recording is running, and it cannot jump to another state").fix("stop it first"))
     }
     /// Go on from another state.
-    fn jump(&mut self, game: Box<dyn AnyGame>, kept: Option<Kept>, tick: Tick, seed: u64) {
+    fn jump(
+        &mut self,
+        game: Box<dyn AnyGame>,
+        kept: Option<Kept>,
+        tick: Tick,
+        seed: u64,
+        #[cfg(all(feature = "mods", feature = "physics"))] restore: impl FnOnce(&crate::library::Library, &mut dyn AnyGame),
+    ) {
         self.state.game.put(game);
+        #[cfg(feature = "mods")]
+        self.state.base.connect_files(&mut self.state.game);
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        restore(&self.state.base.library, &mut self.state.game);
         self.state.attach();
         if let Some(kept) = kept {
             // `restart` of the tool comes this way with what the player has kept themselves.
@@ -1250,12 +1492,30 @@ impl<G: Game> Session<G> {
     /// Go on from where a copy of this session is.
     pub fn go_to(&mut self, copy: Self) -> Result<()> {
         self.can_jump()?;
+        let files = copy.state.game.map().map(|_| MapFiles::of(&copy.state.base));
+        #[cfg(feature = "mods")]
+        let mut copy = copy;
+        #[cfg(feature = "mods")]
+        let mixed = self.mixed_files(copy.base().layers.as_deref());
+        #[cfg(feature = "mods")]
+        if mixed {
+            self.base().rebind(&mut copy.state.game, &copy.state.base.scenes)?;
+        }
+        if let Some(files) = &files {
+            self.restore_map_files(files);
+        }
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        let models = if mixed { None } else { copy.base().library.model_snapshot(copy.state.game.world()) };
         self.state.ran = copy.state.ran;
         self.script = copy.script;
-        if copy.state.game.map().is_some() {
-            self.restore_map_files(copy.state.base.types, copy.state.base.scenes);
-        }
-        self.jump(Box::new(copy.state.game), Some(copy.state.kept), copy.tick, copy.seed);
+        self.jump(
+            Box::new(copy.state.game),
+            Some(copy.state.kept),
+            copy.tick,
+            copy.seed,
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            |library, game| library.restore_snapshot(game, models.as_ref()),
+        );
         // A rewind comes with both samples of this tick. An ordinary load has only one.
         if copy.places.shutter.is_some() {
             self.places = copy.places;
@@ -1266,16 +1526,47 @@ impl<G: Game> Session<G> {
 }
 
 impl Session<dyn AnyGame> {
-    fn restore_map_files(&mut self, types: Arc<Types>, scenes: Arc<agentengine_scene::Scenes>) {
+    #[cfg(feature = "mods")]
+    fn mixed_files(&self, donor: Option<&crate::mods::Layers>) -> bool {
+        // Ordinary scenes can also use stock models. Two installations
+        // with identical mods can have different files under those mods.
+        match (self.base().layers.as_deref(), donor) {
+            (Some(current), Some(donor)) => !current.same_selection(donor),
+            (None, None) => false,
+            _ => true,
+        }
+    }
+
+    fn restore_map_files(&mut self, files: &MapFiles) {
         let base = &mut self.state.base;
-        if !Arc::ptr_eq(&base.scenes, &scenes) {
-            base.types = types;
-            base.scenes = scenes;
+        #[cfg(feature = "mods")]
+        if let (Some((layers, cells)), Some(current)) = (&files.selected, &base.layers) {
+            if current.same_selection(layers)
+                && (!Arc::ptr_eq(current, layers) || !Arc::ptr_eq(&base.scenes, &files.scenes))
+            {
+                base.restore_layers(files.scenes.clone(), layers.clone(), cells.clone());
+            }
+            return;
+        }
+        // A mixed copy has already been staged against the receiver's files.
+        #[cfg(feature = "mods")]
+        if base.layers.is_some() || files.selected.is_some() {
+            return;
+        }
+        if !Arc::ptr_eq(&base.scenes, &files.scenes) {
+            base.types = files.types.clone();
+            base.scenes = files.scenes.clone();
             base.keep();
         }
     }
 
     pub fn load(&mut self, bytes: &[u8]) -> Result<()> {
+        self.load_files(bytes, false).map(drop)
+    }
+
+    pub(crate) fn load_files(&mut self, bytes: &[u8], allow_missing: bool) -> Result<Vec<String>> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         self.can_jump()?;
         let mut saved: Value = agentengine_reflect::serde_json::from_slice(bytes).map_err(|e| {
             Fault::new(format!("this is no saved state: {e}")).fix("use a file that `save` has written")
@@ -1286,20 +1577,80 @@ impl Session<dyn AnyGame> {
             return Err(Fault::new(format!("the state belongs to the game `{game}`, not to `{own}`"))
                 .fix("use a file that `save` has written"));
         }
+        let invalid = |key: &str| Fault::new(format!("invalid `{key}` in the saved state")).fix("use an intact save");
+        let number =
+            |key: &str, default| saved.get(key).map_or(Ok(default), |v| v.as_u64().ok_or_else(|| invalid(key)));
+        let (tick, seed) = (number("tick", 0)?, number("seed", self.seed)?);
+        if tick == u64::MAX {
+            return Err(invalid("tick"));
+        }
+        let kept = saved.get("kept").map(|v| Kept::from_json(v).ok_or_else(|| invalid("kept"))).transpose()?;
+        #[cfg(feature = "mods")]
+        let mut recovery = crate::mods::requirements(&mut saved, &self.base().file_mods(), allow_missing)?;
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        let models = saved
+            .get_mut("file_models")
+            .map(|value| crate::mods::FileModels::decode(serde_json::from_value(value.take())))
+            .transpose()?;
+        #[cfg(not(feature = "mods"))]
+        let omissions: Vec<String> = {
+            let _ = allow_missing;
+            if let Some(mods) = saved.get("file_mods")
+                && !mods.as_array().is_some_and(Vec::is_empty)
+            {
+                let name = mods[0]["name"].as_str().unwrap_or("unknown");
+                let version = mods[0]["version"].as_str().unwrap_or("unknown");
+                return Err(Fault::new(format!("this save needs file mod `{name}` version {version}"))
+                    .fix("open it in a build with its original file mods enabled"));
+            }
+            Vec::new()
+        };
+        #[cfg(feature = "mods")]
+        if !recovery.omissions.is_empty()
+            && saved.get("state").is_none_or(|v| v.is_null() && !self.state.game.to_value().is_null())
+        {
+            return Err(Fault::new("missing game state in this save").fix("use an intact save"));
+        }
         let mut reader = self.base().reader();
         let state = self.state.game.read(&saved["state"].take(), &mut reader);
         let notes = reader.notes().to_vec();
         reader.finish()?;
         let state = state.ok_or_else(|| Fault::new("the saved state does not fit this game"))?;
-        let (tick, seed) = (saved["tick"].as_u64().unwrap_or(0), saved["seed"].as_u64().unwrap_or(self.seed));
-        self.jump(state, Kept::from_json(&saved["kept"]), Tick(tick), seed);
-        notes.iter().for_each(|note| self.note(note));
+        #[cfg(feature = "mods")]
+        let (state, mut omissions) = {
+            let mut state = state;
+            if !recovery.omissions.is_empty() {
+                #[cfg(feature = "physics")]
+                let before = crate::mods::PreviousColliders::of(state.world());
+                crate::mods::omit_unknown(self.base(), &mut *state, &mut recovery)?;
+                #[cfg(feature = "physics")]
+                {
+                    crate::mods::omit_models(self.base(), &mut *state, models.as_ref(), &mut recovery)?;
+                    before.retire(&mut *state);
+                    self.base().library.forget_models();
+                }
+            }
+            (state, recovery.omissions)
+        };
+        self.jump(
+            state,
+            kept,
+            Tick(tick),
+            seed,
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            |library, game| library.restore_models(game, models.as_ref()),
+        );
+        notes.iter().chain(&omissions).for_each(|note| self.note(note));
+        #[cfg(feature = "mods")]
+        if !omissions.is_empty() {
+            omissions.extend(notes);
+        }
         let scenes = saved["scenes"].as_str().and_then(|hash| u64::from_str_radix(hash, 16).ok());
         if scenes.is_some_and(|hash| hash != self.base().scenes.hash()) {
             let cause = "warning: the scene files have changed since this state was saved, and it goes on without that";
             self.fault(&Fault::new(cause).fix("`scene NAME` or `run` begins anew with them"));
         }
-        Ok(())
+        Ok(omissions)
     }
 }
 
@@ -1316,7 +1667,13 @@ impl<G: Game> Session<G> {
             controls: std::sync::Mutex::new(self.controls.clone()),
             aimed: self.aimed,
             shutter: self.places.sample(&self.cuts),
-            map_files: self.state.game.map().map(|_| (self.base().types.clone(), self.base().scenes.clone())),
+            map_files: self.state.game.map().map(|_| MapFiles::of(self.base())),
+            #[cfg(feature = "mods")]
+            scenes: self.base().scenes.clone(),
+            #[cfg(feature = "mods")]
+            layers: self.base().layers.clone(),
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            models: self.base().library.model_snapshot(self.state.game.world()),
             saves: self.saves.borrow().kept(),
             profile: self.player.profile.clone(),
         }
@@ -1324,10 +1681,31 @@ impl<G: Game> Session<G> {
     /// Go on from there. For somebody who only plays: nothing is recorded, and saved games stay in memory.
     #[cfg(not(feature = "packaged"))]
     pub fn back_to(&mut self, moment: &Moment<G>) {
-        if let Some((types, scenes)) = &moment.map_files {
-            self.restore_map_files(types.clone(), scenes.clone());
+        if let Some(files) = &moment.map_files {
+            self.restore_map_files(files);
         }
+        #[cfg(not(feature = "mods"))]
         self.state.game.clone_from(&moment.game);
+        #[cfg(feature = "mods")]
+        let mixed = self.mixed_files(moment.layers.as_deref());
+        #[cfg(feature = "mods")]
+        if mixed {
+            let mut game = moment.game.clone();
+            if let Err(fault) = self.base().rebind(&mut game, &moment.scenes) {
+                self.fault(&fault);
+                return;
+            }
+            self.state.game = game;
+            #[cfg(feature = "physics")]
+            self.base().library.forget_models();
+        } else {
+            self.state.game.clone_from(&moment.game);
+            self.state.base.connect_files(&mut self.state.game);
+        }
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        if !mixed {
+            self.state.base.library.restore_snapshot(&mut self.state.game, moment.models.as_ref());
+        }
         self.state.map_fault = None;
         self.state.kept.clone_from(&moment.kept);
         self.state.told = Told::default();
@@ -1357,9 +1735,17 @@ impl Session<dyn AnyGame> {
     /// Start again in one of the scenes, or at the beginning.
     pub fn restart(&mut self, scene: Option<&str>) -> Result<()> {
         self.can_jump()?;
+        #[cfg(feature = "mods")]
+        let _before = self.base().tables();
         for fault in self.files.read(false) {
             self.fault(&fault);
         }
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if self.owns_layers && self.files.scenes_changed {
+            self.reload_scenes().map_err(|mut faults| faults.remove(0))?;
+        }
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         let base = self.state.base.again()?;
         for fault in base.check() {
             self.once(&fault);
@@ -1371,6 +1757,8 @@ impl Session<dyn AnyGame> {
         self.files.scenes_changed = false;
         base.keep();
         self.state.begin(game, base, kept);
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        self.state.base.library.restore_models(&mut self.state.game, None);
         self.borrowed = false;
         self.tick = Tick(0);
         self.edited();
@@ -1410,6 +1798,8 @@ impl Session<dyn AnyGame> {
 
 impl Session<dyn AnyGame> {
     pub fn record(&mut self) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         if self.broken.is_some() {
             return Err(Fault::new("the game has stopped").fix("load a state or a scenario first"));
         }
@@ -1420,6 +1810,8 @@ impl Session<dyn AnyGame> {
         Ok(())
     }
     pub fn finish(&mut self) -> Result<Replay> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         let (recorder, begun, _) = self.recording.take().ok_or_else(|| Fault::new("no recording is running"))?;
         Ok(recording::complete(recorder.end(|| self.state.hash()), &begun, &self.state.game))
     }
@@ -1435,6 +1827,8 @@ impl Session<dyn AnyGame> {
 impl Session<dyn AnyGame> {
     /// Everything since the start or the last edit.
     pub fn recorded(&self) -> Option<Replay> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         let replay = self.black_box.clone()?.end(|| self.state.hash());
         let begun = if replay.from == Tick(0) { self.begun.clone() } else { Begun::Later };
         Some(recording::complete(replay, &begun, &self.state.game))
@@ -1442,6 +1836,8 @@ impl Session<dyn AnyGame> {
 
     /// Play the commands of a recording instead of listening to the keys.
     pub fn play(&mut self, replay: Replay) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         replay.verify()?;
         if !same_scenes(&replay, self.base()) {
             self.note("the scene files have changed since the recording");
@@ -1449,6 +1845,12 @@ impl Session<dyn AnyGame> {
         let opened = opened(&replay.start)?;
         let base = self.base().clone();
         let game = self.state.game.load_with(opened.state, base.reader())?;
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        let game = {
+            let mut game = game;
+            base.library.restore_models(&mut *game, opened.file_models()?.as_ref());
+            game
+        };
         self.state.begin(game, base, opened.kept);
         self.borrowed = true;
         (self.seed, self.tick) = (replay.seed, replay.from);
@@ -1496,11 +1898,19 @@ impl Session<dyn AnyGame> {
         std::fs::write(folder.join(format!("{name}.txt")), format!("{fault}\n"))?;
         // The state in memory is half changed. Play up to the last good one, unless that takes too long.
         let began = Instant::now();
+        #[cfg(feature = "mods")]
+        let _known = self.base().for_replay();
         let before = guard(|| {
             let mut goes_on = || began.elapsed() <= Duration::from_secs(2);
-            let (last, kept, state) = self.state.game.play_until(replay, tick, &mut goes_on)?;
-            let game = self.base().kind.name;
-            Some(json!({"game": game, "tick": last.0, "seed": self.seed, "kept": kept, "state": state}))
+            let before = self.state.game.play_until(replay, tick, &mut goes_on)?;
+            let mut header = self.save_header(before.tick);
+            header["kept"] = before.kept;
+            header["state"] = before.state;
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            if let Some(models) = before.models {
+                header["file_models"] = json!(models);
+            }
+            Some(header)
         });
         let state = before.ok().flatten().and_then(|state| {
             let file = folder.join(format!("{name}.state.json"));
@@ -1678,13 +2088,18 @@ impl<G: Game> Session<G> {
         self.again(|game, reader| agentengine_reflect::load_with(&agentengine_reflect::save(game), reader))
     }
     fn again(&self, make: impl FnOnce(&G, Reader) -> Result<(G, Vec<String>)>) -> Result<Self> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
         if let Some(fault) = self.state.map_fault() {
             return Err(fault.clone());
         }
-        let mut base = self.base().clone();
-        base.library = base.library.for_copy();
+        let base = self.base().for_copy();
         let (game, _) = make(&self.state.game, base.reader())?;
         let mut state = Self::from_state(State::new(game, base, self.state.kept.clone()), self);
+        #[cfg(feature = "mods")]
+        state.state.base.connect_files(&mut state.state.game);
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        state.state.base.library.inherit_models(&mut state.state.game, &self.base().library);
         state.places = self.places.for_copy();
         if state.places.shutter.is_some() {
             state.cuts.clone_from(&self.cuts);
@@ -1726,6 +2141,8 @@ impl<G: Game> Session<G> {
             controls: other.controls.clone(),
             root: other.root.clone(),
             files: Files::none(),
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            owns_layers: false,
             places: Places::default(),
             past: Past::default(),
             aimed: None,

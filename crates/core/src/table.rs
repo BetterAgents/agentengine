@@ -1,4 +1,9 @@
 //! Tuning tables: TOML or JSON data files compiled into the program, replaceable while it runs.
+#[cfg(feature = "table-scopes")]
+mod scope;
+#[cfg(feature = "table-scopes")]
+pub use scope::{Entered, Scope};
+
 use crate::{Fault, Result};
 use serde::de::DeserializeOwned;
 use std::ops::RangeInclusive;
@@ -53,11 +58,19 @@ impl<T: DeserializeOwned + Send + Sync> Table<T> {
     /// which a test of every table must rule out with [`Reload::check`]. Does not apply the rules of
     /// [`Table::checked`], so two tables may refer to each other.
     pub fn get(&'static self) -> &'static T {
+        #[cfg(feature = "table-scopes")]
+        if let Some(value) = Scope::get(self) {
+            return value;
+        }
         let newer = self.newer.load(Ordering::Acquire);
         if newer.is_null() {
-            return self
-                .first
-                .get_or_init(|| parse(self.path, self.text).unwrap_or_else(|faults| panic!("{}", list(&faults))));
+            return self.first.get_or_init(|| {
+                // This value serves every session. A serde default may read
+                // other tables, including on a worker, while initializing it.
+                #[cfg(feature = "table-scopes")]
+                let _global = Scope::enter(None);
+                parse(self.path, self.text).unwrap_or_else(|faults| panic!("{}", list(&faults)))
+            });
         }
         // SAFETY: only `reload` stores here, always a leaked `Box<T>` that is never freed or changed.
         #[allow(unsafe_code)]
@@ -79,6 +92,29 @@ pub trait Reload: Sync {
     fn check(&self) -> Vec<Fault>;
     /// Check and take over new contents. Keeps the old ones on any fault, and returns all of them.
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>>;
+    /// Check a proposed replacement without publishing it. Call the returned closure
+    /// only once every file in the same change has passed its checks.
+    fn prepare(&self, _text: &str) -> Result<Box<dyn FnOnce() + '_>, Vec<Fault>> {
+        Err(vec![
+            Fault::new("this table cannot stage a change")
+                .at(self.path(), 0)
+                .fix("implement Reload::prepare to support changes together with other files"),
+        ])
+    }
+    /// Parse one input of a complete snapshot, without checking references or publishing it.
+    #[cfg(feature = "table-scopes")]
+    fn stage(&'static self, _text: &str, _scope: &mut Scope) -> Result<(), Vec<Fault>> {
+        Err(vec![
+            Fault::new("this table cannot be scoped to a session")
+                .at(self.path(), 0)
+                .fix("implement Reload::stage or disable file mods"),
+        ])
+    }
+    /// Check the parsed value after every registered input is visible to the checking code.
+    #[cfg(feature = "table-scopes")]
+    fn validate(&'static self, _text: &str, _scope: &Scope) -> Vec<Fault> {
+        Vec::new()
+    }
     /// The types behind the values with their comments and limits, for a tool that knows this form. `None` if the table
     /// cannot tell.
     fn shape(&self) -> Option<Box<dyn std::any::Any>> {
@@ -91,6 +127,14 @@ pub trait Reload: Sync {
 }
 
 impl<T: DeserializeOwned + Send + Sync> Table<T> {
+    // Defaults and cross-table checks of a global replacement must agree
+    // with the first global read, even when publication happens later.
+    fn for_publication(&self, text: &str) -> Result<T, Vec<Fault>> {
+        #[cfg(feature = "table-scopes")]
+        let _global = Scope::enter(None);
+        self.read(text)
+    }
+
     fn read(&self, text: &str) -> Result<T, Vec<Fault>> {
         let value = parse(self.path, text)?;
         let mut problems = Problems::default();
@@ -113,9 +157,28 @@ impl<T: DeserializeOwned + Send + Sync> Reload for Table<T> {
     }
 
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>> {
-        let next = self.read(text)?;
+        let next = self.for_publication(text)?;
         self.newer.store(Box::leak(Box::new(next)), Ordering::Release);
         Ok(())
+    }
+
+    #[cfg(feature = "table-scopes")]
+    fn stage(&'static self, text: &str, scope: &mut Scope) -> Result<(), Vec<Fault>> {
+        scope.stage(self, text, || parse::<T>(self.path, text))
+    }
+
+    #[cfg(feature = "table-scopes")]
+    fn validate(&'static self, text: &str, scope: &Scope) -> Vec<Fault> {
+        let mut problems = Problems::default();
+        if let Some(value) = scope.value(self) {
+            (self.check)(value, &mut problems);
+        }
+        problems.faults(self.path, text)
+    }
+
+    fn prepare(&self, text: &str) -> Result<Box<dyn FnOnce() + '_>, Vec<Fault>> {
+        let next = self.for_publication(text)?;
+        Ok(Box::new(move || self.newer.store(Box::leak(Box::new(next)), Ordering::Release)))
     }
 }
 
@@ -407,6 +470,19 @@ zinc = 2
 
     fn lines(table: &'static dyn Reload, text: &str) -> Vec<(u32, String)> {
         table.replace(text).unwrap_err().into_iter().map(|fault| (fault.line, fault.cause)).collect()
+    }
+
+    #[test]
+    fn prepared_changes_are_checked_and_only_published_on_request() {
+        static TABLE: Table<Parts> = Table::new("data/parts.toml", PARTS_TOML).checked(rules);
+        let change = PARTS_TOML.replace("mass = 12", "mass = 24");
+        drop(TABLE.prepare(&change).unwrap());
+        assert_eq!(TABLE.get().part[0].mass, 12.);
+        assert!(TABLE.prepare(&change.replace("24", "-2")).is_err());
+        let publish = TABLE.prepare(&change).unwrap();
+        assert_eq!(TABLE.get().part[0].mass, 12.);
+        publish();
+        assert_eq!(TABLE.get().part[0].mass, 24.);
     }
 
     #[test]

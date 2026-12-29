@@ -87,12 +87,14 @@ fn earlier(session: &Session<dyn AnyGame>) -> Option<Box<dyn AnyGame>> {
     if replay.from >= session.tick {
         return None;
     }
-    let (at, _, saved) = session.state.game.play_until(&replay, session.tick, &mut || true)?;
-    if at.next() != session.tick {
+    #[cfg(feature = "mods")]
+    let _known = session.base().for_replay();
+    let before = session.state.game.play_until(&replay, session.tick, &mut || true)?;
+    if before.tick.next() != session.tick {
         return None;
     }
     let mut reader = session.base().reader();
-    let game = session.state.game.read(&saved, &mut reader)?;
+    let game = session.state.game.read(&before.state, &mut reader)?;
     reader.finish().ok()?;
     Some(game)
 }

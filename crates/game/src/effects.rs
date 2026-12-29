@@ -167,15 +167,36 @@ pub struct Effects {
     epoch: u64,
     reached: u64,
     version: Option<u32>,
+    #[cfg(feature = "mods")]
+    selection: Option<std::sync::Weak<crate::mods::Layers>>,
     /// Can a mark appear, or smoke throw a shadow, even when there are none in this picture?
     pub decals: bool,
     pub shadows: bool,
 }
 
 impl Effects {
+    /// Re-read the definitions and seek the recorded emitters on the next
+    /// picture. Keep the allocated particle pipelines and buffers.
+    #[cfg(feature = "mods")]
+    fn change_selection(&mut self) -> Result<()> {
+        if let Some(particles) = &mut self.particles {
+            particles.reset_effects()?;
+        }
+        // The next follow applies the game's files and any active overrides
+        // before seeking the emitters, even for equal library versions.
+        self.version = None;
+        self.epoch = 0;
+        Ok(())
+    }
+
     /// Bring the particles to the moment of a picture. How they are depends on what is kept and not on what was drawn
     /// before.
     pub fn follow(&mut self, gpu: &Gpu, trail: &Trail, library: &Library, weight: f64) -> Result<()> {
+        // A preview asks for the bounds before drawing its first picture.
+        #[cfg(feature = "mods")]
+        if library.selection_changed(&mut self.selection) {
+            self.change_selection()?;
+        }
         let version = library.version();
         let files = if self.version != Some(version) {
             self.decals = !library.texts(crate::ground::FOLDER)?.is_empty();
@@ -191,9 +212,31 @@ impl Effects {
         particles.set_halves(self.quick);
         if let Some(files) = files {
             self.shadows = false;
+            #[cfg(feature = "mods")]
+            let mut stock = library.stock_effects();
+            #[cfg(feature = "mods")]
+            let mut previous = stock.as_deref_mut().map(std::mem::take);
             for (name, path, text) in files {
                 if let Err(faults) = particles.read(&name, &format!("assets/{path}"), &text) {
                     faults.into_iter().for_each(|fault| library.fault(fault));
+                    // A fresh renderer or a different selection starts with
+                    // engine defaults. Keep a running emitter intact in place.
+                    #[cfg(feature = "mods")]
+                    if let Some(stock) = &mut stock
+                        && let Some(effect) = previous.as_mut().and_then(|last| last.remove(&name))
+                    {
+                        if particles.effect(&name) != Some(&effect) {
+                            particles.add(&name, effect.clone());
+                        }
+                        stock.insert(name.clone(), effect);
+                    }
+                } else {
+                    #[cfg(feature = "mods")]
+                    if let Some(stock) = &mut stock
+                        && let Some(effect) = particles.effect(&name)
+                    {
+                        stock.insert(name.clone(), effect.clone());
+                    }
                 }
                 // A broken edit leaves the last good effect in place.
                 self.shadows |= particles

@@ -230,6 +230,7 @@ dependencies = [
  "agentengine-world",
  "blake3",
  "png",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

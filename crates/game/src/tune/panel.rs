@@ -318,6 +318,8 @@ impl Host<dyn AnyGame> {
                     self.panel.pick = Some(self.panel.pointer);
                     return true;
                 }
+                #[cfg(feature = "mods")]
+                let _tables = self.session.base().tables();
                 if self.session.state.game.mouse() == Mouse::Captured && !self.panel.held {
                     self.give(Hands::Game, Device::Mouse);
                     return true;
@@ -372,6 +374,8 @@ impl Host<dyn AnyGame> {
         let live: Vec<_> = self.tune.changes.iter().map(|change| change.spot.clone()).collect();
         let live: Vec<_> = live.iter().map(|spot| self.tune.row(&self.session, spot).map(|row| row.value)).collect();
         let Self { panel, tune, session, composer, .. } = self;
+        #[cfg(feature = "mods")]
+        let _tables = session.base().tables();
         let captures = session.state.game.mouse() == Mouse::Captured;
         let look = Look { tune, session, dials: &dials, live: &live, hands: panel.hands, held: panel.held, captures };
         let (menu, view) = (&mut panel.menu, &mut panel.view);

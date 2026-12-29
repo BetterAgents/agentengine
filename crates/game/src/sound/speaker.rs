@@ -26,23 +26,179 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-/// A file below `assets`, or a sound of the engine.
-fn load(name: &str, library: &Library, looping: bool) -> Result<Clip> {
-    let own = if is_own(name, library) { make(name) } else { None };
-    let clip = if let Some(samples) = own {
-        Clip::generated(RATE, samples.into_iter().map(|s| [s; 2]).collect::<Vec<_>>())?
+/// A one-shot and any number of loops share the same frames. A compressed
+/// score remains a stream even if a short cue used that recording before it.
+enum Recording {
+    Samples(Clip),
+    Vorbis {
+        sound: Arc<agentengine_assets::Sound>,
+        music: agentengine_audio::Music,
+        short: std::sync::OnceLock<Option<Clip>>,
+    },
+}
+
+impl Recording {
+    #[cfg(feature = "mods")]
+    fn shared(&self) -> bool {
+        match self {
+            Self::Samples(clip) => clip.shared(),
+            Self::Vorbis { short, .. } => short.get().and_then(Option::as_ref).is_some_and(Clip::shared),
+        }
+    }
+
+    fn short(&self) -> Option<Clip> {
+        match self {
+            Self::Samples(clip) => Some(clip.clone()),
+            Self::Vorbis { sound, short, .. } => short.get_or_init(|| samples(sound).ok()).clone(),
+        }
+    }
+}
+
+/// A cache hit by name never needs to open a stock file. When layers are
+/// active the resolved blob joins different spellings of the same sound.
+#[derive(Default)]
+struct Clips {
+    names: HashMap<String, Option<Arc<Recording>>>,
+    // Stream decoders keep the compressed bytes they need. Only short
+    // clips should remain in the cache between pictures.
+    streams: Vec<String>,
+    #[cfg(feature = "mods")]
+    sounding: Vec<Arc<Recording>>,
+    #[cfg(feature = "mods")]
+    blobs: HashMap<String, std::sync::Weak<Recording>>,
+}
+impl Clips {
+    fn get(&mut self, file: &str, library: &Library) -> Option<&Recording> {
+        self.names
+            .entry(file.to_owned())
+            .or_insert_with(|| {
+                let open = || load(file, library).ok().map(Arc::new);
+                #[cfg(feature = "mods")]
+                let blob =
+                    if self.blobs.is_empty() && !library.has_file_mods() { None } else { library.sound_blob(file) };
+                #[cfg(feature = "mods")]
+                let recording = if let Some(blob) = blob {
+                    if let Some(saved) = self.blobs.get(&blob).and_then(std::sync::Weak::upgrade) {
+                        saved
+                    } else {
+                        let sound = open()?;
+                        self.blobs.insert(blob, Arc::downgrade(&sound));
+                        sound
+                    }
+                } else {
+                    open()?
+                };
+                #[cfg(not(feature = "mods"))]
+                let recording = open()?;
+                if matches!(recording.as_ref(), Recording::Vorbis { .. }) {
+                    self.streams.push(file.to_owned());
+                }
+                Some(recording)
+            })
+            .as_deref()
+    }
+
+    /// A stock one-shot or stinger may be the first voice still playing
+    /// when a layer is mounted. Once indexed, get reuses the same frames.
+    fn short(&mut self, file: &str, library: &Library) -> Option<Clip> {
+        let clip = self.get(file, library)?.short()?;
+        #[cfg(feature = "mods")]
+        if self.blobs.is_empty() {
+            self.remember(file, &library.sound_blob(file));
+        }
+        Some(clip)
+    }
+
+    /// Long-lived stock voices may be the first thing carried into a
+    /// layered host. Reuse the identity already resolved for playback.
+    #[cfg(feature = "mods")]
+    fn remember(&mut self, file: &str, blob: &Option<String>) {
+        if let Some(blob) = blob
+            && let Some(Some(recording)) = self.names.get(file)
+            && recording.shared()
+            && !self.blobs.contains_key(blob)
+        {
+            self.blobs.insert(blob.clone(), Arc::downgrade(recording));
+        }
+    }
+
+    fn collect(&mut self) {
+        for file in self.streams.drain(..) {
+            if let Some(Recording::Vorbis { short, .. }) = self.names.get(&file).and_then(Option::as_deref)
+                && short.get().is_none()
+            {
+                self.names.remove(&file);
+            }
+        }
+        #[cfg(feature = "mods")]
+        self.sounding.retain(|saved| Arc::strong_count(saved) == 1 && saved.shared());
+    }
+
+    fn refresh(&mut self, _library: &Library) {
+        self.collect();
+        #[cfg(feature = "mods")]
+        {
+            if !_library.has_file_mods()
+                && self.sounding.is_empty()
+                && (self.blobs.is_empty() || !self.names.values().flatten().any(|recording| recording.shared()))
+            {
+                self.names.clear();
+                self.blobs.clear();
+                return;
+            }
+            self.names.retain(|file, saved| {
+                let Some(saved) = saved else { return false };
+                let same = _library
+                    .sound_blob(file)
+                    .and_then(|blob| self.blobs.get(&blob))
+                    .is_some_and(|old| std::ptr::eq(old.as_ptr(), Arc::as_ptr(saved)));
+                // A numbered take can be renamed while a voice still owns
+                // its samples. Keep one link from the blob to those frames
+                // until another name takes over or the last voice retires.
+                if !same && Arc::strong_count(saved) == 1 && saved.shared() {
+                    self.sounding.push(saved.clone());
+                }
+                same
+            });
+            self.blobs.retain(|_, saved| saved.strong_count() > 0);
+        }
+        #[cfg(not(feature = "mods"))]
+        self.names.clear();
+    }
+}
+
+fn samples(sound: &agentengine_assets::Sound) -> Result<Clip> {
+    let value = |s: i16| f32::from(s) / 32768.;
+    let channels = sound.channels as usize;
+    let frames: Arc<[[f32; 2]]> = if sound.codec == agentengine_assets::Codec::Pcm16 {
+        // Decode directly into the shared stereo storage. The layer budget
+        // already includes both the source PCM and these frames.
+        let sample = |bytes: &[u8]| value(i16::from_le_bytes([bytes[0], bytes[1]]));
+        sound
+            .data()
+            .chunks_exact(2 * channels)
+            .map(|frame| [sample(frame), sample(&frame[frame.len() - 2..])])
+            .collect()
     } else {
-        find(name, library)?;
-        let sound = library.sound(name)?;
-        let samples = sound.samples()?;
-        let channels = sound.channels.max(1) as usize;
-        let value = |s: i16| f32::from(s) / 32768.;
-        let frames: Vec<[f32; 2]> =
-            samples.chunks_exact(channels).map(|f| [value(f[0]), value(f[channels.min(2) - 1])]).collect();
-        Clip::generated(sound.rate, frames)?
+        sound.samples()?.chunks_exact(channels).map(|f| [value(f[0]), value(f[channels - 1])]).collect()
     };
-    let count = clip.frames().len();
-    if looping { clip.looping(LoopMode::Forward, 0, count) } else { Ok(clip) }
+    Clip::generated(sound.rate, frames)
+}
+
+/// A file below `assets`, or a sound of the engine.
+fn load(name: &str, library: &Library) -> Result<Recording> {
+    if is_own(name, library)
+        && let Some(samples) = make(name)
+    {
+        let frames: Arc<[[f32; 2]]> = samples.into_iter().map(|s| [s; 2]).collect();
+        return Ok(Recording::Samples(Clip::generated(RATE, frames)?));
+    }
+    let sound = library.sound(name).map_err(|fault| find(name, library).err().unwrap_or(fault))?;
+    if sound.codec == agentengine_assets::Codec::Vorbis {
+        Ok(Recording::Vorbis { music: sound.clone().into(), sound, short: Default::default() })
+    } else {
+        Ok(Recording::Samples(samples(&sound)?))
+    }
 }
 
 /// The sounds of one round are few. A game that starts hundreds in a tick would only be loud.
@@ -70,10 +226,12 @@ const ENTERS: f32 = 0.2;
 pub struct Speaker {
     controller: Controller,
     output: Device,
-    clips: HashMap<String, Option<Clip>>,
+    clips: Clips,
     ids: BTreeMap<String, u32>,
     band: Band,
     library: u32,
+    #[cfg(feature = "mods")]
+    selection: Option<std::sync::Weak<crate::mods::Layers>>,
     ear: Ear,
     going: Vec<Going>,
     falls: crate::water::Falls,
@@ -99,11 +257,17 @@ struct Level {
     under: [f32; 2],
 }
 
+struct Repeat {
+    entity: Entity,
+    #[cfg(feature = "mods")]
+    blob: Option<String>,
+}
+
 struct Start {
     sound: Sound,
     own: Player,
     source: Source,
-    looping: Option<Entity>,
+    looping: Option<Repeat>,
     following: Option<Following>,
 }
 
@@ -122,6 +286,8 @@ struct Going {
     entity: Entity,
     id: u32,
     name: String,
+    #[cfg(feature = "mods")]
+    blob: Option<String>,
     /// From 0 to 1, and then back to 0 before it ends.
     level: f32,
     sound: Sound,
@@ -208,10 +374,12 @@ impl Speaker {
         Self {
             controller,
             output,
-            clips: HashMap::new(),
+            clips: Clips::default(),
             ids: BTreeMap::new(),
             band: Band::default(),
             library: 0,
+            #[cfg(feature = "mods")]
+            selection: None,
             ear: Ear::Nowhere,
             going: Vec::new(),
             falls: crate::water::Falls::default(),
@@ -279,9 +447,26 @@ impl Speaker {
 
     /// Files that have changed are read again.
     fn refresh(&mut self, library: &Library) {
-        if self.library != library.version() {
+        // A window can keep its speaker across hosts. Separate libraries
+        // can have the same numeric version, even on the return to stock.
+        #[cfg(feature = "mods")]
+        let switched = library.selection_changed(&mut self.selection);
+        #[cfg(not(feature = "mods"))]
+        let switched = false;
+        if !switched && self.library == library.version() {
+            self.clips.collect();
+        } else {
             self.library = library.version();
-            self.clips.clear();
+            self.clips.refresh(library);
+            #[cfg(feature = "mods")]
+            if switched || library.has_file_mods() {
+                self.band.switch_library(library);
+                for one in self.going.iter_mut().filter(|one| !one.ends) {
+                    let file = lasting(&one.name, Some(one.entity), library);
+                    // The existing fade will retire just the changed voice.
+                    one.ends = one.blob != library.sound_blob(&file);
+                }
+            }
         }
     }
 
@@ -318,14 +503,14 @@ impl Speaker {
                 break;
             }
             // A missing file was told by the session.
-            let clip = self.clips.entry(file.clone()).or_insert_with(|| load(&file, library, false).ok());
+            let clip = self.clips.short(&file, library);
             // A seek past the end would play the tail of the clip.
             if sound.from > 0. && clip.as_ref().is_some_and(|clip| sound.from >= clip.duration()) {
                 continue;
             }
             // Missing recordings and a full queue still cost an attempt.
             attempts += 1;
-            let Some(clip) = clip.clone() else { continue };
+            let Some(clip) = clip else { continue };
             self.speaks |= sound.speech;
             let id = if let Some(place) = &following {
                 // Updates reach every voice with the same id, even when another entity plays the same file.
@@ -551,9 +736,21 @@ impl Speaker {
                 (own.air, own.after) = self.space.arrival(around, rooms, &sound, way.wall, None);
             }
             let Ok(play) = self.controller.play(own, source) else { continue };
-            if let Some(entity) = looping {
+            if let Some(repeat) = looping {
                 let name = sound.name.clone();
-                self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus });
+                self.going.push(Going {
+                    entity: repeat.entity,
+                    id,
+                    name,
+                    #[cfg(feature = "mods")]
+                    blob: repeat.blob,
+                    level: 0.,
+                    sound,
+                    ends: false,
+                    play,
+                    way,
+                    bus,
+                });
             } else if following.is_some() || self.short.len() < 128 {
                 self.short.push(Short { play, id, bus, sound, following, way });
             }
@@ -578,32 +775,42 @@ impl Speaker {
             wanted.extend(falls);
         }
         let apart = self.bus(&Sound::new("", ()));
-        for one in &mut self.going {
-            match wanted.get(&one.entity).filter(|sound| sound.name == one.name && !one.ends) {
-                Some(sound) => {
-                    let new = one.level < 1. || *sound != one.sound || one.bus != apart;
-                    one.level = (one.level + seconds / FADE).min(1.);
-                    if new {
-                        one.sound = sound.clone();
-                        one.bus = apart;
-                        let own = Player { bus: apart, ..player(one.id, &one.sound, one.level, &self.ear) };
-                        let _ = self.controller.update(own);
-                    }
-                    wanted.remove(&one.entity);
-                }
-                None => {
-                    one.ends = true;
-                    one.level -= seconds / FADE;
-                    let _ = if one.level > 0. {
-                        let own = Player { bus: one.bus, ..player(one.id, &one.sound, one.level, &self.ear) };
-                        self.controller.update(own)
-                    } else {
-                        self.controller.stop(one.id)
-                    };
-                }
+        self.going.retain_mut(|one| {
+            // A closed mixer or a stolen voice has already stopped. Leave
+            // a still wanted source in the set so it can start again.
+            if !one.play.playing() {
+                return false;
             }
-        }
-        self.going.retain(|one| !one.ends || one.level > 0.);
+            if !one.ends
+                && let std::collections::btree_map::Entry::Occupied(wanted) = wanted.entry(one.entity)
+                && wanted.get().name == one.name
+            {
+                let sound = wanted.remove();
+                if one.level < 1. || sound != one.sound || one.bus != apart {
+                    let level = (one.level + seconds / FADE).min(1.);
+                    let own = Player { bus: apart, ..player(one.id, &sound, level, &self.ear) };
+                    if self.controller.update(own).is_ok() {
+                        one.sound = sound;
+                        one.bus = apart;
+                        one.level = level;
+                    }
+                }
+                return true;
+            }
+            one.ends = true;
+            let level = one.level - seconds / FADE;
+            if level <= 0. {
+                // A full queue still owns a playing voice. Keep its ID and
+                // retry the stop before forgetting it, even on a short frame.
+                one.level = 0.;
+                return self.controller.stop(one.id).is_err();
+            }
+            let own = Player { bus: one.bus, ..player(one.id, &one.sound, level, &self.ear) };
+            if self.controller.update(own).is_ok() {
+                one.level = level;
+            }
+            true
+        });
         let mut queued = 0;
         for (entity, sound) in wanted {
             // Nobody hears one that is too far away. It begins when somebody comes near.
@@ -619,7 +826,12 @@ impl Speaker {
             if self.space.used {
                 let hearing = around.hearing();
                 if hearing.is_some_and(Hearing::routes) {
-                    self.starting.push(Start { sound, own, source, looping: Some(entity), following: None });
+                    let looping = Some(Repeat {
+                        entity,
+                        #[cfg(feature = "mods")]
+                        blob: library.sound_blob(&file),
+                    });
+                    self.starting.push(Start { sound, own, source, looping, following: None });
                     queued += 1;
                     continue;
                 }
@@ -632,7 +844,23 @@ impl Speaker {
             }
             if let Ok(play) = self.controller.play(own, source) {
                 let name = sound.name.clone();
-                self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus: apart });
+                self.going.push(Going {
+                    entity,
+                    id,
+                    name,
+                    #[cfg(feature = "mods")]
+                    blob: {
+                        let blob = library.sound_blob(&file);
+                        self.clips.remember(&file, &blob);
+                        blob
+                    },
+                    level: 0.,
+                    sound,
+                    ends: false,
+                    play,
+                    way,
+                    bus: apart,
+                });
             }
         }
     }
@@ -764,23 +992,136 @@ impl Space {
 #[derive(Default)]
 struct Band {
     playing: Option<Playing>,
+    /// A full queue has not yet accepted the stop for the playing group.
+    stopping: Option<(Option<Moment>, f32)>,
     /// Its files are being opened.
-    coming: Option<(Tune, Piece, Receiver<Result<Vec<Source>>>)>,
+    coming: Option<Opening>,
+    /// A complete transition waiting for queue and return slots.
+    ready: Option<Transition>,
     /// What cannot be played, so that nobody tries again in each picture.
     failed: Option<(String, u32)>,
+    // A transition that cannot overlap the current group can still start
+    // by itself after silence, or immediately under another change policy.
+    blocked: Option<(String, u32, Change)>,
     next: u32,
+}
+
+struct Transition {
+    tune: Tune,
+    piece: Piece,
+    files: MusicFiles,
+    at: Option<Moment>,
+    fade: f32,
+    group: Vec<(Player, Source)>,
+    levels: Vec<f32>,
+    ids: Vec<u32>,
+}
+
+struct Opening {
+    tune: Tune,
+    piece: Piece,
+    sources: Receiver<Result<Vec<Source>>>,
+    /// Decoded layers and their positions among the streaming layers.
+    samples: Vec<(usize, Source)>,
+    files: MusicFiles,
+}
+
+/// Identity at the time of opening, even for a group that arrives later.
+struct MusicFiles {
+    version: u32,
+    #[cfg(feature = "mods")]
+    layered: bool,
+    /// A layer supplied the score or one of the recordings it uses.
+    #[cfg(feature = "mods")]
+    selected: bool,
+    #[cfg(feature = "mods")]
+    blobs: Vec<Option<String>>,
+}
+
+impl MusicFiles {
+    fn of(_name: &str, _files: &[&str], library: &Library) -> Self {
+        #[cfg(feature = "mods")]
+        let mut selected = library
+            .mods()
+            .is_some_and(|layers| layers.texts.contains_key(&format!("{}/{_name}.toml", super::score::FOLDER)));
+        #[cfg(feature = "mods")]
+        let blobs = _files
+            .iter()
+            .map(|name| {
+                let (blob, supplied) = library.sound_source(name)?;
+                selected |= supplied;
+                Some(blob)
+            })
+            .collect();
+        Self {
+            version: library.version(),
+            #[cfg(feature = "mods")]
+            layered: library.has_file_mods(),
+            #[cfg(feature = "mods")]
+            selected,
+            #[cfg(feature = "mods")]
+            blobs,
+        }
+    }
+
+    /// Resolve aliases by content when crossing a layer. Plain stock uses
+    /// the original path comparison and keeps the identities it opened.
+    fn keep(&mut self, old: &Piece, new: &Piece, _name: &str, _library: &Library) -> bool {
+        let (before, after) = (Playing::files(old), Playing::files(new));
+        #[cfg(feature = "mods")]
+        if self.layered || _library.has_file_mods() {
+            let next = Self::of(_name, &after, _library);
+            if self.blobs.len() != next.blobs.len() {
+                return false;
+            }
+            for (((a, b), old), new) in self.blobs.iter().zip(&next.blobs).zip(before).zip(after) {
+                // Engine-generated sounds have no blob.
+                if a != b || (a.is_none() && old != new) {
+                    return false;
+                }
+            }
+            *self = next;
+            return true;
+        }
+        before == after
+    }
+
+    /// A full command queue may have deferred a switch to a bar that is
+    /// already too close to schedule again. Keep its exact sample clock
+    /// only if the score and all its recordings still agree.
+    #[cfg(feature = "mods")]
+    fn current(&mut self, tune: &Tune, piece: &mut Piece, library: &Library) -> bool {
+        let Ok(score) = Score::read(&tune.name, library) else { return false };
+        let next = score.piece();
+        if !self.keep(piece, &next, &tune.name, library) {
+            return false;
+        }
+        // A new spelling of the same recording does not move the attack.
+        for (old, new) in piece.layers.values_mut().zip(next.layers.values()) {
+            old.file.clone_from(&new.file);
+        }
+        self.version = library.version();
+        *piece == next
+    }
 }
 
 struct Playing {
     tune: Tune,
     piece: Piece,
-    /// The files were read at this state of the library.
-    version: u32,
+    files: MusicFiles,
     ids: Vec<u32>,
     plays: Vec<Playback>,
     levels: Vec<f32>,
-    /// It has been given to the mixer, and its bar has not come.
-    waits: bool,
+    /// A new host can reuse the previous library's version number.
+    recheck: bool,
+    /// The preceding group still owns the clock until this one starts.
+    gate: Option<Gate>,
+}
+
+struct Gate {
+    at: Moment,
+    ids: Vec<u32>,
+    plays: Vec<Playback>,
 }
 
 fn level(volume: f32) -> f32 {
@@ -793,6 +1134,9 @@ impl Playing {
     }
     /// The moment of the next beat or bar.
     fn moment(&self, change: Change) -> Option<Moment> {
+        if let Some(gate) = &self.gate {
+            return Some(gate.at);
+        }
         let (id, play) = (*self.ids.first()?, self.plays.first()?);
         let seconds = self.piece.next(change, play.position()?, play.duration())?;
         Some(Moment { id, seconds })
@@ -821,6 +1165,19 @@ impl Playing {
 }
 
 impl Band {
+    /// A decoder or a deferred group belongs to its resolved inputs.
+    /// A previous admission failure can be retried in the new library.
+    #[cfg(feature = "mods")]
+    fn switch_library(&mut self, library: &Library) {
+        self.coming.take_if(|next| !next.files.current(&next.tune, &mut next.piece, library));
+        self.ready.take_if(|next| !next.files.current(&next.tune, &mut next.piece, library));
+        self.failed = None;
+        self.blocked = None;
+        if let Some(own) = &mut self.playing {
+            own.recheck = true;
+        }
+    }
+
     /// How far the music gives way to sounds and to speech, in decibels.
     fn duck(&self, speaks: bool) -> [f32; 2] {
         let duck = self.playing.as_ref().map_or(0., |own| own.piece.duck);
@@ -833,50 +1190,117 @@ impl Band {
         ids
     }
 
-    fn follow(
-        &mut self,
-        wanted: Option<&Tune>,
-        controller: &mut Controller,
-        library: &Library,
-        clips: &mut HashMap<String, Option<Clip>>,
-    ) {
-        if let Some(own) = &mut self.playing
-            && own.waits
+    fn follow(&mut self, wanted: Option<&Tune>, controller: &mut Controller, library: &Library, clips: &mut Clips) {
+        if let Some((at, fade)) = self.stopping
+            && !self.stop(controller, at, fade)
         {
-            // One that waits is at the beginning, whoever goes on is not.
-            own.waits = own.plays.first().is_some_and(|play| play.position() == Some(0.));
-            if own.waits {
+            return;
+        }
+        let Some(wanted) = wanted else {
+            self.blocked = None;
+            self.ready = None;
+            self.coming = None;
+            return self.end(controller);
+        };
+        if self.playing.is_some()
+            && self.blocked.as_ref().is_some_and(|(name, version, change)| {
+                name == &wanted.name && *version == library.version() && *change == wanted.change
+            })
+        {
+            return;
+        }
+        self.blocked = None;
+        if let Some(mut ready) = self.ready.take()
+            && ready.files.version == library.version()
+            && wanted.name == ready.tune.name
+        {
+            if ready.tune != *wanted {
+                if ready.tune.change != wanted.change {
+                    // The controller has not accepted this group yet. Move
+                    // its attacks and the old group's stops together.
+                    (ready.at, ready.fade) = self.timing(wanted.change, ready.group.len());
+                }
+                ready.tune.clone_from(wanted);
+                for (((own, _), volume), (_, gain)) in
+                    ready.group.iter_mut().zip(&mut ready.levels).zip(ready.piece.levels(wanted.heat))
+                {
+                    *volume = gain * wanted.volume;
+                    own.volume_db = level(*volume);
+                    own.at = ready.at;
+                }
+            }
+            self.publish(ready, controller);
+            return;
+        }
+        if let Some(own) = &mut self.playing
+            && own.gate.is_some()
+        {
+            if !own.plays.iter().any(Playback::waiting) {
+                own.gate = None;
+            }
+            #[cfg(feature = "mods")]
+            let changed = own.recheck || (own.files.layered && own.files.version != library.version());
+            #[cfg(not(feature = "mods"))]
+            let changed = false;
+            if own.gate.is_some() && !changed && self.coming.is_none() {
+                if own.tune.name == wanted.name {
+                    own.tune.clone_from(wanted);
+                    own.heat(controller);
+                }
                 return;
             }
         }
+        #[cfg(feature = "mods")]
+        if self.coming.as_ref().is_some_and(|next| next.files.layered && next.files.version != library.version()) {
+            // Never publish a decoder result from a superseded selection.
+            self.coming = None;
+        }
+        if self.coming.as_ref().is_some_and(|next| next.tune.name != wanted.name) {
+            self.coming = None;
+        }
+        if let Some(next) = &mut self.coming {
+            next.tune.clone_from(wanted);
+        }
         self.arrive(controller);
-        let name = |tune: Option<&Tune>| tune.map(|tune| tune.name.clone());
-        let now = self.coming.as_ref().map(|(tune, ..)| tune).or(self.playing.as_ref().map(|own| &own.tune));
-        if name(wanted) == name(now) {
-            if let (Some((tune, ..)), Some(wanted)) = (&mut self.coming, wanted) {
-                tune.clone_from(wanted);
-            }
-            if let (Some(own), None, Some(wanted)) = (&mut self.playing, &self.coming, wanted) {
-                own.tune.clone_from(wanted);
-                if own.version != library.version() {
-                    own.version = library.version();
-                    // New numbers count at once. Other files are another piece.
-                    if let Ok(piece) = Score::read(&wanted.name, library).map(|score| score.piece()) {
-                        if Playing::files(&piece) != Playing::files(&own.piece) {
-                            let tune = wanted.clone();
-                            return self.begin(tune, piece, controller, library, clips);
-                        }
-                        own.piece = piece;
-                    }
-                }
-                own.heat(controller);
-            }
+        if self.stopping.is_some() || self.ready.is_some() || self.coming.is_some() {
             return;
         }
-        self.coming = None;
-        let Some(wanted) = wanted else { return self.end(controller) };
+        if let Some(own) = &mut self.playing
+            && own.tune.name == wanted.name
+        {
+            own.tune.clone_from(wanted);
+            let version = library.version();
+            if (own.recheck || own.files.version != version)
+                && !self.failed.as_ref().is_some_and(|(name, failed)| *failed == version && name == &wanted.name)
+            {
+                // New numbers count at once. Other files are another piece.
+                if let Ok(piece) = Score::read(&wanted.name, library).map(|score| score.piece()) {
+                    if !own.files.keep(&own.piece, &piece, &wanted.name, library) {
+                        let tune = wanted.clone();
+                        return self.begin(tune, piece, controller, library, clips);
+                    }
+                    own.piece = piece;
+                } else {
+                    #[cfg(feature = "mods")]
+                    if own.recheck || own.files.layered {
+                        self.failed = Some((wanted.name.clone(), library.version()));
+                        return self.end(controller);
+                    }
+                }
+                // A replacement keeps its own revision until its decoders
+                // arrive. Only an unchanged recording has advanced here.
+                own.files.version = version;
+                own.recheck = false;
+            }
+            own.heat(controller);
+            return;
+        }
         let failed = (wanted.name.clone(), library.version());
         if self.failed.as_ref() == Some(&failed) {
+            #[cfg(feature = "mods")]
+            if library.has_file_mods() {
+                self.end(controller);
+            }
             return;
         }
         match Score::read(&wanted.name, library) {
@@ -889,84 +1313,129 @@ impl Band {
         }
     }
 
-    fn end(&mut self, controller: &mut Controller) {
-        if let Some(own) = self.playing.take() {
-            let _ = controller.stop_at(&own.ids, None, if own.piece.tempo.is_some() { own.piece.fade } else { 0. });
+    /// Keep the group and its scheduled fade until all its voices can stop
+    /// together. At most one group needs a retry on the next picture.
+    fn stop(&mut self, controller: &mut Controller, at: Option<Moment>, fade: f32) -> bool {
+        if let Some(own) = &self.playing {
+            let group = own.ids.iter().zip(&own.plays);
+            let preceding = own.gate.iter().flat_map(|gate| gate.ids.iter().zip(&gate.plays));
+            let ids: Vec<_> = group.chain(preceding).filter_map(|(&id, play)| play.playing().then_some(id)).collect();
+            if !ids.is_empty() && controller.stop_at(&ids, at, fade).is_err() {
+                self.stopping = Some((at, fade));
+                return false;
+            }
         }
+        self.playing = None;
+        self.stopping = None;
+        true
+    }
+
+    fn end_fade(&self) -> f32 {
+        let Some(own) = &self.playing else { return 0. };
+        let fade = own.piece.tempo.is_some();
+        #[cfg(feature = "mods")]
+        let fade = fade || own.files.selected;
+        if fade { own.piece.fade } else { 0. }
+    }
+    fn end(&mut self, controller: &mut Controller) {
+        self.stop(controller, None, self.end_fade());
     }
 
     /// Open the files of a piece. A single one plays at once.
-    fn begin(
-        &mut self,
-        tune: Tune,
-        piece: Piece,
-        controller: &mut Controller,
-        library: &Library,
-        clips: &mut HashMap<String, Option<Clip>>,
-    ) {
+    fn begin(&mut self, tune: Tune, piece: Piece, controller: &mut Controller, library: &Library, clips: &mut Clips) {
         let files = Playing::files(&piece);
-        let waits = self.playing.as_ref().is_some_and(|own| own.piece.tempo.is_some()) && tune.change != Change::Now;
+        let identity = MusicFiles::of(&tune.name, &files, library);
+        let waits = self
+            .playing
+            .as_ref()
+            .is_some_and(|own| own.gate.is_some() || (own.piece.tempo.is_some() && tune.change != Change::Now));
         if files.len() == 1 && !waits {
-            self.end(controller);
             if let Some(source) = going(files[0], library, clips) {
-                self.start(tune, piece, vec![source], None, controller, library.version());
+                #[cfg(feature = "mods")]
+                clips.remember(files[0], &identity.blobs[0]);
+                let fade = self.end_fade();
+                self.start(tune, piece, vec![source], (None, fade), controller, identity);
             } else {
                 self.failed = Some((tune.name, library.version()));
+                self.end(controller);
             }
             return;
         }
-        let music = |file: &str| library.sound(file).ok().map(|sound| sound.data().to_vec());
-        let streams: Option<Vec<_>> =
-            files
-                .iter()
-                .map(|file| {
-                    if is_stream(file, library) {
-                        music(file).map(|bytes| Arc::<[u8]>::from(bytes).into())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-        let sources = match streams {
-            Some(streams) => Source::ogg_group(streams, true, 0.),
-            None => {
-                // Recordings without compression are there at once.
-                let all: Vec<_> = files.iter().filter_map(|file| going(file, library, clips)).collect();
-                let (send, receive) = std::sync::mpsc::channel();
-                let _ = send.send(Ok(all));
-                Ok(receive)
+        let (mut streams, mut samples) = (Vec::new(), Vec::new());
+        for (position, file) in files.iter().enumerate() {
+            match clips.get(file, library) {
+                Some(Recording::Vorbis { music, .. }) => streams.push(music.clone()),
+                Some(Recording::Samples(clip)) => {
+                    let Some(source) = repeating(clip) else {
+                        return self.failed_open(tune.name, &identity, controller);
+                    };
+                    samples.push((position, source));
+                }
+                None => return self.failed_open(tune.name, &identity, controller),
             }
+            #[cfg(feature = "mods")]
+            clips.remember(file, &identity.blobs[position]);
+        }
+        // Even one compressed stem needs its first block before the whole
+        // group goes live. A layer of samples must not bypass that wait.
+        let sources = if streams.is_empty() {
+            let (send, receive) = std::sync::mpsc::channel();
+            let _ = send.send(Ok(Vec::new()));
+            Ok(receive)
+        } else {
+            Source::ogg_group(streams, true, 0.)
         };
         match sources {
-            Ok(sources) => self.coming = Some((tune, piece, sources)),
-            Err(_) => self.failed = Some((tune.name, library.version())),
+            Ok(sources) => self.coming = Some(Opening { tune, piece, sources, samples, files: identity }),
+            Err(_) => self.failed_open(tune.name, &identity, controller),
         }
-        self.arrive_from(library.version(), controller);
+        self.arrive(controller);
     }
 
-    fn arrive(&mut self, controller: &mut Controller) {
-        let version = self.playing.as_ref().map_or(0, |own| own.version);
-        self.arrive_from(version, controller);
+    fn timing(&self, change: Change, count: usize) -> (Option<Moment>, f32) {
+        let at = self.playing.as_ref().and_then(|own| own.moment(change));
+        let fade = if count == 1 && at.is_none() {
+            self.end_fade()
+        } else {
+            self.playing
+                .as_ref()
+                .map_or(0., |old| if at.is_some() || old.piece.tempo.is_none() { old.piece.leaves() } else { 0.5 })
+        };
+        (at, fade)
     }
+
     /// If the files are open, let them begin with the next bar.
-    fn arrive_from(&mut self, version: u32, controller: &mut Controller) {
-        let Some((tune, piece, sources)) = &self.coming else { return };
-        match sources.try_recv() {
-            Ok(Ok(sources)) if sources.len() == piece.layers.len() => {
-                let (tune, piece) = (tune.clone(), piece.clone());
-                self.coming = None;
-                let at = self.playing.as_ref().and_then(|own| own.moment(tune.change));
-                if let Some(old) = self.playing.take() {
-                    let fade = if at.is_some() || old.piece.tempo.is_none() { old.piece.leaves() } else { 0.5 };
-                    let _ = controller.stop_at(&old.ids, at, fade);
+    fn arrive(&mut self, controller: &mut Controller) {
+        let Some(opening) = self.coming.take() else { return };
+        match opening.sources.try_recv() {
+            Ok(Ok(mut sources)) if sources.len() + opening.samples.len() == opening.piece.layers.len() => {
+                let Opening { tune, piece, files, samples, .. } = opening;
+                for (position, source) in samples {
+                    sources.insert(position, source);
                 }
-                self.start(tune, piece, sources, at, controller, version);
+                let when = self.timing(tune.change, sources.len());
+                self.start(tune, piece, sources, when, controller, files);
             }
-            Err(TryRecvError::Empty) => {}
-            _ => {
-                self.failed = Some((tune.name.clone(), version));
-                self.coming = None;
-            }
+            Err(TryRecvError::Empty) => self.coming = Some(opening),
+            _ => self.failed_open(opening.tune.name, &opening.files, controller),
+        }
+    }
+
+    /// On the return to stock the outgoing group can still own samples
+    /// from a layer that has gone away. Retire it even if the new group
+    /// cannot open or both groups cannot fit at once.
+    #[cfg(feature = "mods")]
+    fn replaces_layer(&self, next: &MusicFiles) -> bool {
+        next.selected || self.playing.as_ref().is_some_and(|own| own.files.selected)
+    }
+
+    fn failed_open(&mut self, name: String, files: &MusicFiles, _controller: &mut Controller) {
+        self.failed = Some((name, files.version));
+        // Neither a partial group nor the superseded recording should keep
+        // playing after a failed replacement. Retry only on the next revision.
+        #[cfg(feature = "mods")]
+        if self.replaces_layer(files) {
+            self.end(_controller);
         }
     }
 
@@ -975,34 +1444,49 @@ impl Band {
         tune: Tune,
         piece: Piece,
         sources: Vec<Source>,
-        at: Option<Moment>,
+        (at, fade): (Option<Moment>, f32),
         controller: &mut Controller,
-        version: u32,
+        files: MusicFiles,
     ) {
         let ids = self.ids(sources.len());
         let levels: Vec<f32> = piece.levels(tune.heat).map(|(_, own)| own * tune.volume).collect();
         let one = |((id, volume), source): ((&u32, &f32), Source)| {
             (Player { id: *id, volume_db: level(*volume), bus: MUSIC_BUS, at, ..Player::default() }, source)
         };
-        if let Ok(plays) = controller.play_together(ids.iter().zip(&levels).zip(sources).map(one)) {
-            self.playing = Some(Playing { tune, piece, version, ids, plays, levels, waits: at.is_some() });
+        let group = ids.iter().zip(&levels).zip(sources).map(one).collect();
+        self.publish(Transition { tune, piece, files, at, fade, group, levels, ids }, controller);
+    }
+
+    fn publish(&mut self, mut next: Transition, controller: &mut Controller) {
+        let stop = self.playing.as_ref().map_or(&[][..], |own| &own.ids[..]);
+        match controller.replace_together(stop, next.at, next.fade, &mut next.group) {
+            Ok(None) => self.ready = Some(next),
+            Ok(Some(plays)) => {
+                let Transition { tune, piece, files, at, levels, ids, .. } = next;
+                let gate = at.and_then(|at| {
+                    self.playing.take().map(|old| old.gate.unwrap_or(Gate { at, ids: old.ids, plays: old.plays }))
+                });
+                self.playing = Some(Playing { tune, piece, files, ids, plays, levels, gate, recheck: false });
+            }
+            Err(_) if next.at.is_some() && next.group.len() <= agentengine_audio::VOICES => {
+                self.blocked = Some((next.tune.name, next.files.version, next.tune.change));
+                #[cfg(feature = "mods")]
+                if self.replaces_layer(&next.files) {
+                    self.end(controller);
+                }
+            }
+            Err(_) => self.failed_open(next.tune.name, &next.files, controller),
         }
     }
 
     /// A short sound on the next beat of what plays.
-    fn sting(
-        &mut self,
-        name: &str,
-        controller: &mut Controller,
-        library: &Library,
-        clips: &mut HashMap<String, Option<Clip>>,
-    ) {
+    fn sting(&mut self, name: &str, controller: &mut Controller, library: &Library, clips: &mut Clips) {
         let own = self.playing.as_ref();
         let file = own.and_then(|own| own.piece.stingers.get(name)).cloned().unwrap_or_else(|| name.to_owned());
-        let at = own.filter(|own| !own.waits).and_then(|own| own.moment(Change::Beat));
+        let at = own.filter(|own| own.gate.is_none()).and_then(|own| own.moment(Change::Beat));
         let volume = own.map_or(1., |own| own.piece.volume * own.tune.volume);
         let file = lasting(&file, None, library);
-        let clip = clips.entry(file.clone()).or_insert_with(|| load(&file, library, false).ok()).clone();
+        let clip = clips.short(&file, library);
         if let Some(clip) = clip {
             let id = self.ids(1)[0];
             // It has to stand out from the layers.
@@ -1022,29 +1506,533 @@ fn player(id: u32, sound: &Sound, level: f32, ear: &Ear) -> Player {
     }
 }
 
-/// Whether a file is decoded while it plays.
-fn is_stream(file: &str, library: &Library) -> bool {
-    file.ends_with(".ogg") || !file.contains('.') && !is_own(file, library) && library.is_stream(file)
+/// Something without an end.
+fn going(file: &str, library: &Library, clips: &mut Clips) -> Option<Source> {
+    match clips.get(file, library)? {
+        Recording::Vorbis { music, .. } => Source::ogg(music.clone(), true, 0.).ok(),
+        Recording::Samples(clip) => repeating(clip),
+    }
 }
 
-/// Something without an end.
-fn going(file: &str, library: &Library, clips: &mut HashMap<String, Option<Clip>>) -> Option<Source> {
-    if is_stream(file, library) {
-        // Decoded while it plays.
-        let bytes: Arc<[u8]> = library.sound(file).ok()?.data().into();
-        return Source::ogg(bytes, true, 0.).ok();
-    }
-    // Under another name than the short one of the same file.
-    let clip = clips.entry(format!("{file} goes on")).or_insert_with(|| load(file, library, true).ok());
-    clip.clone().map(Source::from)
+fn repeating(clip: &Clip) -> Option<Source> {
+    Some(clip.clone().looping(LoopMode::Forward, 0, clip.frames().len()).ok()?.into())
 }
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "mods", not(feature = "packaged")))]
+#[test]
+fn a_renamed_numbered_take_reuses_live_sample_storage() -> Result<()> {
+    use crate::mods::{Choice, Selection};
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("mods/motors");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("mod.toml"), "name='motors'\ngame='sample'\nversion='1.0.0'")?;
+    let library = Library::new(root.path().to_owned());
+    let mut clips = Clips::default();
+    let (mut controller, mut mixer) = Mixer::new(RATE);
+    let mut first = None;
+    let mut plays = Vec::new();
+    for id in 1..=3 {
+        let name = format!("motor-{id}.wav");
+        if id == 1 {
+            fs::write(folder.join(&name), super::wav(RATE, &[5000; 2048]))?;
+        } else {
+            fs::rename(folder.join(format!("motor-{}.wav", id - 1)), folder.join(&name))?;
+        }
+        let choices = Selection { active: vec![Choice::files("motors")] };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        library.mount(Arc::new(choices.resolve(root.path(), None, "sample", settings)?));
+        clips.refresh(&library);
+        let file = lasting("motor", None, &library);
+        let source = going(&file, &library, &mut clips).unwrap();
+        plays.push(controller.play(Player { id, ..Player::default() }, source)?);
+        mixer.mix(&mut [[0.; 2]; 256]);
+        let frames = clips.get(&file, &library).unwrap().short().unwrap().frames().as_ptr();
+        assert_eq!(*first.get_or_insert(frames), frames);
+        assert!(plays.iter().all(Playback::playing));
+    }
+    assert_eq!(library.sound_reads(), 1);
+    fs::remove_file(folder.join("motor-3.wav"))?;
+    let choices = Selection { active: vec![Choice::files("motors")] };
+    let settings = crate::Mods { files: true, ..crate::Mods::off() };
+    library.mount(Arc::new(choices.resolve(root.path(), None, "sample", settings)?));
+    clips.refresh(&library);
+    assert_eq!(clips.sounding.len(), 1);
+    for id in 1..=3 {
+        controller.stop(id)?;
+    }
+    mixer.mix(&mut [[0.; 2]; 2048]);
+    controller.collect();
+    clips.collect();
+    assert!(clips.sounding.is_empty());
+    assert!(clips.blobs.values().all(|saved| saved.strong_count() == 0));
+    Ok(())
+}
+
+#[cfg(all(test, not(feature = "packaged")))]
+#[test]
+fn a_valid_score_can_restart_after_an_impossible_overlap_and_silence() -> Result<()> {
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let music = root.path().join("assets/music");
+    fs::create_dir_all(&music)?;
+    fs::write(music.join("tone.wav"), super::wav(RATE, &[2000; 4096]))?;
+    fs::write(music.join("solo.toml"), "tempo = 60\nfade = 0.02\nlayers.a.file = 'tone.wav'")?;
+    let layers: String = (0..256).map(|i| format!("layers.v{i}.file = 'tone.wav'\n")).collect();
+    fs::write(music.join("many.toml"), layers)?;
+    let library = Library::new(root.path().to_owned());
+    let (controller, mut mixer) = Mixer::new(RATE);
+    let mut speaker = Speaker::with(controller, Device::Opening(None));
+    let solo = Tune::new("solo".into());
+    let many = Tune::new("many".into());
+    speaker.music(Some(&solo), Vec::new(), &library);
+    mixer.mix(&mut [[0.; 2]; 256]);
+    assert_eq!(speaker.band.playing.as_ref().unwrap().plays.len(), 1);
+    speaker.music(Some(&many), Vec::new(), &library);
+    assert_eq!(speaker.band.playing.as_ref().unwrap().plays.len(), 1);
+    assert!(speaker.band.failed.is_none());
+    let reads = library.sound_reads();
+    speaker.music(Some(&many), Vec::new(), &library);
+    assert_eq!(library.sound_reads(), reads);
+    speaker.music(None, Vec::new(), &library);
+    mixer.mix(&mut [[0.; 2]; 2048]);
+    speaker.controller.collect();
+    speaker.music(Some(&many), Vec::new(), &library);
+    mixer.mix(&mut [[0.; 2]; 64]);
+    let playing = speaker.band.playing.as_ref().unwrap();
+    assert_eq!(playing.plays.len(), 256);
+    assert!(playing.plays.iter().all(Playback::playing));
+    Ok(())
+}
+
+#[cfg(all(test, not(feature = "packaged")))]
+#[test]
+fn a_stopped_stock_stream_is_not_kept_by_the_clip_cache() -> Result<()> {
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    fs::create_dir_all(&assets)?;
+    for (name, data) in [
+        ("low", &include_bytes!("../../../audio/fixtures/low.ogg")[..]),
+        ("high", &include_bytes!("../../../audio/fixtures/high.ogg")[..]),
+    ] {
+        fs::write(assets.join(format!("{name}.ogg")), data)?;
+    }
+    let library = Library::new(root.path().to_owned());
+    let (controller, mut mixer) = Mixer::new(RATE);
+    let mut speaker = Speaker::with(controller, Device::Opening(None));
+    for name in ["low", "high"] {
+        let tune = Tune::new(name.into());
+        speaker.music(Some(&tune), Vec::new(), &library);
+        mixer.mix(&mut [[0.; 2]; 256]);
+        assert!(speaker.band.playing.is_some());
+        speaker.music(None, Vec::new(), &library);
+        mixer.mix(&mut [[0.; 2]; 4096]);
+        speaker.controller.collect();
+        speaker.music(None, Vec::new(), &library);
+        assert!(
+            !speaker.clips.names.values().flatten().any(|saved| matches!(saved.as_ref(), Recording::Vorbis { .. }))
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mods", not(feature = "packaged")))]
+#[test]
+fn four_score_aliases_and_one_shot_share_the_resolved_pcm_even_after_a_rebuild() -> Result<()> {
+    use super::score::Layer;
+    use crate::mods::{Choice, Selection};
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("mods/voices");
+    fs::create_dir_all(folder.join("s"))?;
+    fs::write(folder.join("mod.toml"), "name='voices'\ngame='sample'\nversion='1.0.0'")?;
+    let library = Library::new(root.path().to_owned());
+    let update = |sample| -> Result<()> {
+        fs::write(folder.join("s/lead.wav"), super::wav(RATE, &[sample; 2048]))?;
+        let choices = Selection { active: vec![Choice::files("voices")] };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        library.mount(Arc::new(choices.resolve(root.path(), None, "sample", settings)?));
+        Ok(())
+    };
+    update(9000)?;
+    let aliases = ["lead", "lead.wav", "s/lead", "s/lead.wav"];
+    let mut piece = Piece::default();
+    for file in aliases {
+        piece.layers.insert(file.into(), Layer { file: file.into(), ..Layer::default() });
+    }
+    let mut clips = Clips::default();
+    let (mut controller, mut mixer) = Mixer::new(RATE);
+    let mut band = Band::default();
+    band.begin(Tune::new("chord".into()), piece, &mut controller, &library, &mut clips);
+    mixer.mix(&mut [[0.; 2]; 512]);
+    assert_eq!(band.playing.as_ref().unwrap().plays.len(), 4);
+    let first = clips.get(aliases[0], &library).unwrap().short().unwrap();
+    for file in aliases {
+        let clip = clips.get(file, &library).unwrap().short().unwrap();
+        assert!(std::ptr::eq(first.frames(), clip.frames()));
+    }
+    assert_eq!(library.sound_reads(), 1);
+    update(9000)?;
+    clips.refresh(&library);
+    let same = clips.get("lead.wav", &library).unwrap().short().unwrap();
+    assert!(std::ptr::eq(first.frames(), same.frames()));
+    assert_eq!(library.sound_reads(), 1);
+    update(-9000)?;
+    clips.refresh(&library);
+    let other = clips.get("s/lead", &library).unwrap().short().unwrap();
+    assert!(other.frames()[100][0] < 0. && first.frames()[100][0] > 0.);
+    assert_eq!(library.sound_reads(), 2);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mods", not(feature = "packaged")))]
+#[test]
+fn an_ogg_replacement_plays_as_samples_alone_and_in_a_group() -> Result<()> {
+    use super::score::Layer;
+    use crate::mods::{Choice, Selection};
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("mods/bells");
+    let file = "music/theme.ogg";
+    let music = include_bytes!("../../../audio/fixtures/low.ogg");
+    for path in [root.path().join("assets"), folder.clone()] {
+        fs::create_dir_all(path.join("music"))?;
+        fs::write(path.join(file), music)?;
+    }
+    fs::write(root.path().join("assets/music/second.ogg"), include_bytes!("../../../audio/fixtures/high.ogg"))?;
+    fs::write(folder.join("mod.toml"), "name = 'bells'\ngame = 'sample'\nversion = '1.0.0'")?;
+    let library = Library::new(root.path().to_owned());
+    assert!(matches!(load("theme", &library)?, Recording::Vorbis { .. }));
+    let choices = Selection { active: vec![Choice::files("bells")] };
+    let settings = crate::Mods { files: true, ..crate::Mods::off() };
+    library.mount(Arc::new(choices.resolve(root.path(), None, "sample", settings)?));
+    let mut clips = Clips::default();
+    let mut piece = Piece::default();
+    for name in ["theme", file] {
+        assert!(matches!(clips.get(name, &library), Some(Recording::Samples(_))));
+        assert!(going(name, &library, &mut clips).is_some());
+        piece.layers.insert(name.to_owned(), Layer { file: name.to_owned(), ..Layer::default() });
+    }
+    let (mut controller, _mixer) = Mixer::new(RATE);
+    let mut band = Band::default();
+    band.begin(Tune::new("theme".into()), piece, &mut controller, &library, &mut clips);
+    assert_eq!(band.playing.unwrap().ids.len(), 2);
+
+    // A live callback must get exactly the same first block as a reference
+    // group primed explicitly. Put a compressed stem between two PCM stems.
+    let (mut controller, mut mixer) = Mixer::new(RATE);
+    let mut band = Band::default();
+    let mut piece = Piece::default();
+    for (name, file, volume) in [("a", "theme", 0.2), ("b", "second", 1.), ("c", "theme", 0.7)] {
+        piece.layers.insert(name.into(), Layer { file: file.into(), volume, ..Layer::default() });
+    }
+    band.begin(Tune::new("trio".into()), piece, &mut controller, &library, &mut clips);
+    if let Some(opening) = &mut band.coming {
+        let group = opening.sources.recv_timeout(std::time::Duration::from_secs(10)).unwrap()?;
+        assert_eq!(group.len(), 1);
+        assert_eq!(opening.samples.iter().map(|(index, _)| *index).collect::<Vec<_>>(), [0, 2]);
+        let (send, receive) = std::sync::mpsc::channel();
+        send.send(Ok(group)).unwrap();
+        opening.sources = receive;
+        band.arrive(&mut controller);
+    }
+    let mut heard = [[0.; 2]; 2048];
+    mixer.mix(&mut heard);
+    let (mut control, mut reference) = Mixer::new(RATE);
+    let compressed = library.sound("second")?;
+    let mut primed = Source::ogg_group(vec![compressed.into()], true, 0.)?.recv().unwrap()?;
+    let a = going("theme", &library, &mut clips).unwrap();
+    let c = going("theme", &library, &mut clips).unwrap();
+    control.play_together([a, primed.remove(0), c].into_iter().zip([0.2, 1., 0.7]).enumerate().map(
+        |(index, (source, volume))| {
+            (Player { id: index as u32, volume_db: level(volume), bus: MUSIC_BUS, ..Player::default() }, source)
+        },
+    ))?;
+    let mut wanted = [[0.; 2]; 2048];
+    reference.mix(&mut wanted);
+    assert!(wanted.iter().any(|f| *f != [0.; 2]));
+    assert!(heard == wanted);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mods", not(feature = "packaged")))]
+#[test]
+fn numbered_music_keeps_phase_and_a_failed_group_retires_the_old_voices() -> Result<()> {
+    use crate::mods::{Choice, Selection};
+    use agentengine_audio::Offline;
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let layer = root.path().join("mods/voices");
+    fs::create_dir_all(&layer)?;
+    fs::write(layer.join("mod.toml"), "name = 'voices'\ngame = 'sample'\nversion = '1.0.0'")?;
+    let music = root.path().join("assets/music");
+    fs::create_dir_all(&music)?;
+    fs::write(music.join("duet.toml"), "fade = 0.02\nlayers.a.file = 'lead'\nlayers.b.file = 'beat'")?;
+    let library = Library::new(root.path().to_owned());
+    let rebuild = || -> Result<()> {
+        let choices = Selection { active: vec![Choice::files("voices")] };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        library.mount(Arc::new(choices.resolve(root.path(), None, "sample", settings)?));
+        Ok(())
+    };
+    let wave = |level: i16| {
+        let samples = (0..RATE).map(|i| if i % 48 < 24 { level } else { -level }).collect::<Vec<_>>();
+        super::wav(RATE, &samples)
+    };
+    // A direct recording on the winning layer masks numbered takes below it.
+    fs::write(music.join("lead.wav"), wave(400))?;
+    fs::write(music.join("lead-1.wav"), wave(300))?;
+    fs::write(layer.join("lead.wav"), wave(5000))?;
+    fs::write(layer.join("beat.wav"), wave(2500))?;
+    let (controller, mixer) = Mixer::new(RATE);
+    let mut speaker = Speaker::with(controller, Device::Opening(None));
+    let mut room = Offline::new(mixer);
+    let tune = Tune::new("duet".into());
+    let play = |speaker: &mut Speaker| speaker.music(Some(&tune), Vec::new(), &library);
+    rebuild()?;
+    play(&mut speaker);
+    room.advance(1800);
+    let first = speaker.band.playing.as_ref().unwrap();
+    assert_eq!(first.piece.layers["a"].file, "lead");
+    assert_eq!(Score::read("lead", &library).unwrap().piece().layers["all"].file, "lead");
+    // Qualification also applies to a neighboring stinger or a complete
+    // filename. A path that includes its folder is still explicit.
+    let score =
+        super::score::read("music/duet.toml", "layers.a.file='lead.wav'\nstingers.found='lead'", &library).unwrap();
+    assert_eq!(score.layers["a"].file, "lead.wav");
+    assert_eq!(score.stingers["found"], "lead");
+    let score = super::score::read("music/duet.toml", "layers.a.file='music/lead.wav'", &library).unwrap();
+    assert_eq!(score.layers["a"].file, "music/lead.wav");
+    let ids = first.ids.clone();
+    let phase = first.plays[0].position();
+    assert_eq!(ids.len(), 2);
+
+    fs::rename(layer.join("lead.wav"), layer.join("lead-1.wav"))?;
+    rebuild()?;
+    play(&mut speaker);
+    let same = speaker.band.playing.as_ref().unwrap();
+    assert_eq!(same.ids, ids);
+    assert_eq!(same.plays[0].position(), phase);
+    assert_eq!(same.piece.layers["a"].file, "lead-1.wav");
+    assert_eq!(Score::read("lead", &library).unwrap().piece().layers["all"].file, "lead-1.wav");
+
+    fs::write(layer.join("lead-1.wav"), wave(9000))?;
+    rebuild()?;
+    play(&mut speaker);
+    let different = speaker.band.playing.as_ref().unwrap();
+    assert_ne!(different.ids, ids);
+    assert_eq!(different.ids.len(), 2);
+    room.advance(1800);
+    assert!(room.frames.iter().rev().take(512).any(|f| *f != [0., 0.]));
+
+    // A decoder can deliver an incomplete group after validation succeeded.
+    fs::write(layer.join("lead-1.wav"), wave(2000))?;
+    rebuild()?;
+    let (send, sources) = std::sync::mpsc::channel();
+    send.send(Ok(Vec::new())).unwrap();
+    let piece = Score::read(&tune.name, &library).unwrap().piece();
+    let files = MusicFiles::of(&tune.name, &Playing::files(&piece), &library);
+    speaker.band.coming = Some(Opening { tune: tune.clone(), piece, sources, samples: Vec::new(), files });
+    // Fill the offline queue. No stop command can get through until the mixer runs.
+    assert!((0..4096).any(|_| speaker.controller.pause(0, false).is_err()));
+    play(&mut speaker);
+    room.advance(256);
+    assert!(room.frames.iter().rev().take(128).any(|f| *f != [0., 0.]));
+    play(&mut speaker);
+    assert!(speaker.band.playing.is_none() && speaker.band.coming.is_none());
+    assert_eq!(speaker.band.failed, Some((tune.name.clone(), library.version())));
+    room.advance(RATE as usize);
+    assert!(room.frames.iter().rev().take(512).all(|f| *f == [0., 0.]));
+    speaker.music(Some(&Tune::new("lead".into())), Vec::new(), &library);
+    let lead = speaker.band.playing.as_ref().unwrap().plays[0].clone();
+    room.advance(1800);
+    assert!(lead.playing());
+    play(&mut speaker);
+    play(&mut speaker);
+    assert!(speaker.band.playing.is_none() && speaker.band.coming.is_none());
+    room.advance(RATE as usize * 3);
+    assert!(!lead.playing());
+    rebuild()?;
+    play(&mut speaker);
+    assert_eq!(speaker.band.playing.as_ref().unwrap().ids.len(), 2);
+    fs::create_dir_all(layer.join("music"))?;
+    fs::write(layer.join("music/lead.wav"), wave(1350))?;
+    rebuild()?;
+    assert_eq!(Score::read("duet", &library).unwrap().piece().layers["a"].file, "music/lead");
+    // Only the stock layer now supplies lead. Its neighboring numbered
+    // take has priority over a short-name match from a different folder.
+    fs::remove_file(layer.join("music/lead.wav"))?;
+    fs::remove_file(layer.join("lead-1.wav"))?;
+    fs::remove_file(music.join("lead.wav"))?;
+    fs::create_dir_all(root.path().join("assets/foley"))?;
+    fs::write(root.path().join("assets/foley/lead-2.wav"), wave(1500))?;
+    library.reload();
+    rebuild()?;
+    let stock = Score::read("duet", &library).unwrap().piece();
+    assert_eq!(stock.layers["a"].file, "music/lead-1.wav");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mods", not(feature = "packaged")))]
+#[test]
+fn a_rebuild_keeps_phase_and_only_changed_or_removed_audio_leaves() -> Result<()> {
+    use crate::mods::{Choice, Selection};
+    use agentengine_audio::Offline;
+    use agentengine_world::World;
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("mods/voices");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("mod.toml"), "name = 'voices'\ngame = 'sample'\nversion = '1.0.0'")?;
+    let library = Library::new(root.path().to_owned());
+    let rebuild = || -> Result<()> {
+        let choices = Selection { active: vec![Choice::files("voices")] };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        library.mount(Arc::new(choices.resolve(root.path(), None, "sample", settings)?));
+        Ok(())
+    };
+    let write = |name: &str, loud: i16| {
+        let samples: Vec<_> = (0..RATE).map(|i| if i % 48 < 24 { loud } else { -loud }).collect();
+        fs::write(folder.join(name), super::wav(RATE, &samples))
+    };
+    write("motor.wav", 8000)?;
+    write("theme.wav", 4000)?;
+    rebuild()?;
+    let mut world = World::new();
+    let motor = world.spawn("motor");
+    world.with(motor, SoundSource::new("motor"));
+    let around = Around {
+        world: Some(&world),
+        ear: Ear::Nowhere,
+        walls: &|_, _, _| None,
+        hits: &|_, _, _, _| None,
+        motion: None,
+        game: None,
+        now: None,
+        usual: None,
+    };
+    let (controller, mixer) = Mixer::new(RATE);
+    let mut speaker = Speaker::with(controller, Device::Opening(None));
+    let mut room = Offline::new(mixer);
+    let tune = Tune::new("theme".into());
+    let picture = |speaker: &mut Speaker, seconds| {
+        speaker.music(Some(&tune), Vec::new(), &library);
+        speaker.go_on(&around, &[], &library, seconds);
+    };
+    picture(&mut speaker, 0.);
+    assert!((0..4096).any(|_| speaker.controller.pause(0, false).is_err()));
+    picture(&mut speaker, FADE);
+    assert_eq!(speaker.going[0].level, 0.);
+    room.advance(256);
+    picture(&mut speaker, FADE);
+    assert_eq!(speaker.going[0].level, 1.);
+    room.advance(1200);
+    let voice = speaker.going[0].id;
+    let music = speaker.band.playing.as_ref().unwrap().ids[0];
+    let position = speaker.band.playing.as_ref().unwrap().plays[0].position().unwrap();
+    assert!(position > 0.);
+    fs::write(folder.join("notes.txt"), "another edit")?;
+    rebuild()?;
+    picture(&mut speaker, 0.01);
+    assert_eq!(speaker.going.len(), 1);
+    assert_eq!(speaker.going[0].id, voice);
+    assert_eq!(speaker.band.playing.as_ref().unwrap().ids, [music]);
+    assert_eq!(speaker.band.playing.as_ref().unwrap().plays[0].position(), Some(position));
+    write("motor.wav", 3000)?;
+    rebuild()?;
+    picture(&mut speaker, FADE * 0.5);
+    assert_eq!(speaker.going.len(), 2);
+    assert!(speaker.going[0].ends && speaker.going[0].level == 0.5);
+    assert!(!speaker.going[1].ends && speaker.going[1].level == 0.);
+    let replacement = speaker.going[1].id;
+    assert_ne!(voice, replacement);
+    assert_eq!(speaker.band.playing.as_ref().unwrap().ids, [music]);
+    // A decoder that finished just before publication still belongs to the
+    // earlier selection. Only the freshly resolved voice may reach the mixer.
+    let (send, sources) = std::sync::mpsc::channel();
+    let previous = going("theme", &library, &mut speaker.clips).unwrap();
+    send.send(Ok(vec![previous])).unwrap();
+    speaker.band.coming = Some(Opening {
+        tune: tune.clone(),
+        piece: Score::File("theme".into()).piece(),
+        sources,
+        samples: Vec::new(),
+        files: MusicFiles::of(&tune.name, &["theme"], &library),
+    });
+    write("theme.wav", 12000)?;
+    rebuild()?;
+    picture(&mut speaker, FADE);
+    assert_eq!(speaker.band.next, 2);
+    assert_eq!(speaker.going.len(), 1);
+    assert_eq!(speaker.going[0].id, replacement);
+    assert_ne!(speaker.band.playing.as_ref().unwrap().ids, [music]);
+    room.advance(1200);
+    fs::remove_file(folder.join("motor.wav"))?;
+    fs::remove_file(folder.join("theme.wav"))?;
+    rebuild()?;
+    picture(&mut speaker, FADE * 0.5);
+    assert!(speaker.band.playing.is_none());
+    assert!(speaker.going[0].ends && speaker.going[0].level == 0.5);
+    assert!((0..4096).any(|_| speaker.controller.pause(0, false).is_err()));
+    picture(&mut speaker, FADE);
+    assert_eq!(speaker.going[0].id, replacement);
+    room.advance(256);
+    picture(&mut speaker, 0.);
+    assert!(speaker.going.is_empty());
+    room.advance(RATE as usize);
+    assert!(room.frames.iter().rev().take(512).all(|frame| *frame == [0., 0.]));
+    Ok(())
+}
+
+#[cfg(all(test, not(feature = "packaged")))]
+#[test]
+fn a_stock_group_with_one_failed_replacement_opens_only_once_per_revision() -> Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    fs::create_dir_all(assets.join("music"))?;
+    for name in ["old.wav", "next-1.wav", "beat.wav"] {
+        fs::write(assets.join(name), super::wav(RATE, &[1000; 512]))?;
+    }
+    let write =
+        |name| fs::write(assets.join("music/duet.toml"), format!("layers.a.file = '{name}'\nlayers.b.file = 'beat'"));
+    write("old")?;
+    let library = Library::new(root.path().to_owned());
+    let (controller, _mixer) = Mixer::new(RATE);
+    let mut speaker = Speaker::with(controller, Device::Opening(None));
+    let tune = Tune::new("duet".into());
+    let play = |speaker: &mut Speaker| speaker.music(Some(&tune), Vec::new(), &library);
+    play(&mut speaker);
+    let ids = speaker.band.playing.as_ref().unwrap().ids.clone();
+    write("next")?;
+    library.refresh();
+    play(&mut speaker);
+    assert_eq!(speaker.band.failed, Some((tune.name.clone(), library.version())));
+    assert_eq!(speaker.band.playing.as_ref().unwrap().ids, ids);
+    assert!(speaker.clips.names.remove("next").is_some());
+    play(&mut speaker);
+    assert!(!speaker.clips.names.contains_key("next"));
+    write("next-1.wav")?;
+    library.refresh();
+    play(&mut speaker);
+    assert_ne!(speaker.band.playing.as_ref().unwrap().ids, ids);
+    Ok(())
+}
+
 #[test]
 fn a_misspelt_sound_is_told_with_the_right_one() {
     let library = Library::new(std::env::temp_dir().join("no such folder"));
-    assert!(load("expolsion", &library, false).err().unwrap().fix.contains("`explosion`"));
-    assert!(load("frie", &library, false).err().unwrap().fix.contains("`fire`"));
+    assert!(load("expolsion", &library).err().unwrap().fix.contains("`explosion`"));
+    assert!(load("frie", &library).err().unwrap().fix.contains("`fire`"));
 }

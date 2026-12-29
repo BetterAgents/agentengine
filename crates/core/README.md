@@ -74,6 +74,15 @@ All types are `#[repr(C)]` with an alignment of 4 and no padding. The feature `b
 Bytes: Vec2 8, Vec3 12, Vec4 16 (integers the same), Color, Quat, Plane, Rect2, Rect2i 16, Aabb and Transform2D 24, Basis 36,
 Transform3D 48. `Basis` is stored by rows, `Transform2D` by columns.
 
+## Tables
+
+`Reload::prepare` checks a single change without publishing it. Dropping it leaves the live value alone.
+With `table-scopes`, `table::Scope::build` parses a complete set before checking references between tables.
+Hold the guard from `Scope::enter` during a call. Nested calls restore the previous snapshot, also on panic.
+A table can retain 1024 versions and 64 MiB of source text. Repeated input shares a version. The limit
+applies when admitting a new version. Old references and already accepted snapshots stay valid.
+Run `cargo test -p agentengine-core --features table-scopes --lib -- table::` for both kinds of reload.
+
 ## Tests
 
 `cargo test -p agentengine-core`. `tests/math_data.rs` checks sizes and pins the portable functions, so running it on Windows proves that they agree there.

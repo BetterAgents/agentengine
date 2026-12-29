@@ -3,7 +3,7 @@ use super::files::{Index, absolute};
 use super::{Map, Origin};
 use crate::build::value_at;
 use crate::links::{Target, replace_entities};
-use crate::reload::compare_with;
+use crate::reload::{compare_with, same_save};
 use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::{Component, Reader, Reflect, Value, json};
 use agentengine_world::{AnyComponent, Entity, Transform, Types, World};
@@ -152,17 +152,6 @@ fn unchanged(world: &World, id: Entity, original: &AnyComponent) -> bool {
         return world.get::<Transform>(id).is_some_and(|now| bits(now) == bits(transform));
     }
     false
-}
-
-/// Avoid building a path for every unchanged field. Different key order falls through to compare_with.
-fn same_save(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_save(a, b)),
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|((key, a), (other, b))| key == other && same_save(a, b))
-        }
-        _ => a == b && (!a.is_f64() || a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)),
-    }
 }
 
 impl Patch {

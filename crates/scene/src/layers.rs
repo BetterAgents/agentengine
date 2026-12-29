@@ -39,8 +39,14 @@ fn search<'a>(scenes: &'a Scenes, path: &str, steps: &[&str], lists: &mut Lists<
     match Kind::of(path) {
         Some(Kind::Scene) => {
             for file in scene_files(scenes, path) {
-                if let Some(entities) = file.root.get("entities").filter(|_| !steps.is_empty()) {
-                    among(scenes, file, entities, steps, 0, lists, &mut found);
+                let Some(entities) = file.root.get("entities").filter(|_| !steps.is_empty()) else { continue };
+                if among(scenes, file, entities, steps, 0, lists, &mut found)
+                    || scenes.recreated(&file.path).is_some_and(|names| {
+                        names.contains(steps[0])
+                            || lists.lists[0] && copy_number(steps[0]).is_some_and(|(base, _)| names.contains(base))
+                    })
+                {
+                    break;
                 }
             }
         }
@@ -75,6 +81,10 @@ pub(crate) fn included<'a>(scenes: &'a Scenes, file: &File, name: &'a str) -> Ve
 /// A scene and what it includes, the last word first.
 pub(crate) fn scene_files<'a>(scenes: &'a Scenes, path: &str) -> Vec<&'a File> {
     fn collect<'a>(scenes: &'a Scenes, path: &str, above: &mut Vec<String>, files: &mut Vec<&'a File>) {
+        // Match the builder's depth bound even when inspecting a file before it is checked.
+        if scenes.sources.is_some() && above.len() >= DEEPEST {
+            return;
+        }
         let is_known = above.iter().any(|known| known == path) || files.iter().any(|known| known.path == path);
         let Some(file) = scenes.files.get(path).filter(|_| !is_known) else { return };
         above.push(path.to_owned());
@@ -124,6 +134,8 @@ pub(crate) fn means_all(node: &Node) -> bool {
 /// More prefabs inside each other than this are a circle, which the builder tells of.
 const DEEPEST: usize = 64;
 
+/// Return true when this declaration reset the requested entity or an
+/// ancestor. Older prefab and include layers can no longer supply a field.
 fn among<'a>(
     scenes: &'a Scenes,
     file: &'a File,
@@ -132,10 +144,12 @@ fn among<'a>(
     depth: usize,
     lists: &mut Lists<'_>,
     found: &mut Vec<Layer<'a>>,
-) {
-    let Some((name, rest)) = steps.split_first() else { return };
-    if let Some(node) = table.get(name).filter(|node| !makes_copies(node)) {
-        body(scenes, Layer { file, node, copy: None }, rest, depth, lists, found);
+) -> bool {
+    let Some((name, rest)) = steps.split_first() else { return false };
+    if let Some(node) = table.get(name).filter(|node| !makes_copies(node))
+        && body(scenes, Layer { file, node, copy: None }, rest, depth, lists, found)
+    {
+        return true;
     }
     if let Some((base, index)) = copy_number(name) {
         let makes_it = |node: &&Node| makes_copies(node) && node.get("at").is_some_and(|at| index < copies(at));
@@ -144,9 +158,24 @@ fn among<'a>(
         lists.lists[step] |= list.is_some();
         let all = table.get(base).filter(|node| lists.all && lists.lists[step] && means_all(node));
         if let Some(node) = list.or(all) {
-            body(scenes, Layer { file, node, copy: Some(index) }, rest, depth, lists, found);
+            return body(scenes, Layer { file, node, copy: Some(index) }, rest, depth, lists, found);
         }
     }
+    false
+}
+
+fn reset_part(node: &Node, rest: &[&str], lists: &Lists<'_>) -> bool {
+    let Some(removed) = node.get("remove") else { return false };
+    let listed = &lists.lists[lists.lists.len() - rest.len()..];
+    let matches = |path: &str| {
+        let Some(path) = path.strip_prefix("parts.") else { return false };
+        let path = path.replace(".parts.", ".");
+        let mut names = rest.iter().zip(listed);
+        path.split('.')
+            .all(|step| names.next().is_some_and(|(name, list)| *name == step || *list && is_copy_of(name, step)))
+    };
+    removed.text().is_some_and(matches)
+        || removed.list().is_some_and(|names| names.iter().filter_map(Node::text).any(matches))
 }
 
 fn body<'a>(
@@ -156,17 +185,23 @@ fn body<'a>(
     depth: usize,
     lists: &mut Lists<'_>,
     found: &mut Vec<Layer<'a>>,
-) {
+) -> bool {
     if depth > DEEPEST {
-        return;
+        return false;
     }
     if rest.is_empty() {
         found.push(layer);
-    } else if let Some(parts) = layer.node.get("parts") {
-        among(scenes, layer.file, parts, rest, depth + 1, lists, found);
+    } else if layer
+        .node
+        .get("parts")
+        .is_some_and(|parts| among(scenes, layer.file, parts, rest, depth + 1, lists, found))
+        || reset_part(layer.node, rest, lists)
+    {
+        return true;
     }
     let base = layer.node.get("prefab").or_else(|| layer.node.get("extends")).and_then(Node::text);
     if let Some(file) = base.and_then(|name| scenes.files.get(&Kind::Prefab.path(name))) {
-        body(scenes, Layer { file, node: &file.root, copy: None }, rest, depth + 1, lists, found);
+        return body(scenes, Layer { file, node: &file.root, copy: None }, rest, depth + 1, lists, found);
     }
+    false
 }

@@ -206,6 +206,9 @@ pub enum Mouse {
 /// Which files and actions a game allows mods to supply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
+    /// The game's version for `needs` in mod.toml. Set this to `env!("CARGO_PKG_VERSION")` in the game.
+    /// An empty version accepts only mods with no version requirement.
+    pub version: &'static str,
     /// Load files from enabled mods.
     pub files: bool,
     /// Let enabled mods run code.
@@ -357,7 +360,7 @@ impl Settings {
 }
 
 #[cfg(feature = "physics")]
-fn colliders(
+pub(crate) fn colliders(
     world: &mut World,
     physics: &mut crate::physics::Physics,
     base: &Base,
@@ -371,6 +374,15 @@ fn colliders(
     crate::bodies::give_models(world, physics, &base.library, None, active);
     if let Some(prepared) = prepared {
         physics.sync_prepared(world, &prepared);
+        return;
+    }
+    // A replacement can be the first solid of a map with no named models.
+    // Only this caller knows which physics belongs to the map. Always show
+    // navigation the current poses, including a move just after a rewind.
+    // Physics can decide internally how much work the sync needs.
+    #[cfg(feature = "mods")]
+    if sync && active.is_some() && base.layers.as_ref().is_some_and(|layers| layers.active().next().is_some()) {
+        physics.sync(world);
     }
 }
 
@@ -480,6 +492,24 @@ impl Start {
     /// A text file in the folder of the game, for a level or a dialogue. Name it `assets/<name>.toml`, or a build for
     /// players will not have it.
     pub fn read(&self, path: &str) -> Result<String> {
+        #[cfg(feature = "mods")]
+        if let Some(key) = path.strip_prefix("assets/")
+            && let Some(layers) = self.base.library.mods()
+        {
+            if let Some(text) = layers.text(key) {
+                return Ok(text.clone());
+            }
+            if let Some(text) = self.base.scenes.text(key) {
+                return Ok(text.to_owned());
+            }
+            // Absence is part of the accepted revision too. A new scene on
+            // disk may belong to an edit rejected by another file.
+            if layers.watched(key) || agentengine_scene::Scenes::owns(key) {
+                return Err(Fault::new("the selected files do not contain this text")
+                    .at(path, 0)
+                    .fix("check its name and correct any errors reported on reload"));
+            }
+        }
         // In the build for players the texts are in the pack.
         if let Some(asset) = path.strip_prefix("assets/")
             && cfg!(feature = "packaged")
@@ -595,7 +625,7 @@ impl Sound {
 pub(crate) enum Ask {
     Save { name: String, about: Value, picture: bool },
     Delete(String),
-    Load(String),
+    Load { name: String, allow_missing: bool },
     Quit,
 }
 
@@ -1236,7 +1266,13 @@ impl<C> Step<'_, C> {
     /// Go on from a saved state after this tick. If there is none, nothing happens. One that is damaged or does not fit
     /// changes nothing either: the log tells it, and [`Saved::fault`](crate::Saved::fault).
     pub fn load(&mut self, name: &str) {
-        self.told.asks.push(Ask::Load(name.into()));
+        self.told.asks.push(Ask::Load { name: name.into(), allow_missing: false });
+    }
+    /// After the player's explicit choice, continue without missing file mods. The log lists
+    /// omissions. Damaged saves, changed files and a different order still fail.
+    #[cfg(feature = "mods")]
+    pub fn load_without_missing_mods(&mut self, name: &str) {
+        self.told.asks.push(Ask::Load { name: name.into(), allow_missing: true });
     }
     /// End the program after this tick.
     pub fn quit(&mut self) {

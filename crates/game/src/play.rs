@@ -121,10 +121,23 @@ impl<G: Game> Play<G> {
     /// and its files must match. Forget sounds and rumbles of the old run.
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.host.session.load(bytes)?;
+        self.after_load();
+        Ok(())
+    }
+
+    /// Explicitly continue without missing file mods, returning every omission. A changed
+    /// version, digest, order or damaged state still fails without changing this run.
+    #[cfg(feature = "mods")]
+    pub fn load_without_missing_mods(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
+        let omissions = self.host.session.load_files(bytes, true)?;
+        self.after_load();
+        Ok(omissions)
+    }
+
+    fn after_load(&mut self) {
         self.host.menu = crate::menu::Menu::default();
         self.sounds.clear();
         self.rumbles.clear();
-        Ok(())
     }
 
     /// The game as it is now, to go [`back`](Self::back) to it. A search for a way through a level makes thousands.
@@ -496,6 +509,8 @@ impl<G: Game> Play<G> {
     /// The same for a game that is won now, and a fault for any other. [`Game::playtest`] has to say what won is. From then
     /// on `agentengine test` fails when this is not won any more.
     pub fn record_win(&self, file: impl AsRef<Path>) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let _tables = self.host.session.base().tables();
         let now = self.tick().0;
         match Standing::of(self.game()) {
             Some(Standing::Won) => self.record(file),
@@ -514,6 +529,8 @@ impl<G: Game> Play<G> {
     /// `HashMap`, or a field with `#[reflect(skip)]`. The fault names the first tick, the values that differ, and the
     /// [`system`](crate::Step::system) that had begun before.
     pub fn check(&mut self) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let (_known, _tables) = (self.host.session.base().for_replay(), self.host.session.base().tables());
         let Some(replay) = self.host.session.recorded() else { return Ok(()) };
         let result = check::<State<G>>(&replay)?;
         if let Some(difference) = result.difference {

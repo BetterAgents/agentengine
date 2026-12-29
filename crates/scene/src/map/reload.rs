@@ -1,10 +1,11 @@
 //! Replace the map atomically. File changes override the same fields in sleeping and live entities.
 use super::files::Index;
 use super::{Budget, Cell, Map, Scenes};
+use crate::reload::{Derived, obsolete, same_save};
 use crate::{Edits, is_warning};
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_reflect::{Change, Value};
-use agentengine_world::Entity;
+use agentengine_world::{AnyComponent, Entity};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -12,7 +13,18 @@ impl Scenes {
     /// Apply edits to a running map. The old files, world, promises and worker results survive a bad edit.
     /// Removing a cell intentionally requires changing the map in the same edit.
     pub fn reload_map(&mut self, map: &mut Map, edits: &Edits) -> Result<Vec<Change>, Vec<Fault>> {
-        let new = self.with(edits.0.clone());
+        self.reload_map_with_derived(map, edits, |_, _| None)
+    }
+
+    /// Like [Self::reload_map], applying [Self::reload_with_derived] to
+    /// both live entities and their saved changes in sleeping cells.
+    pub fn reload_map_with_derived(
+        &mut self,
+        map: &mut Map,
+        edits: &Edits,
+        derive: fn(&[AnyComponent], &[AnyComponent]) -> Option<AnyComponent>,
+    ) -> Result<Vec<Change>, Vec<Fault>> {
+        let new = self.edited(edits)?;
         let types = map.world.types();
         let mut faults: Vec<_> = new.check_files(types, false).into_iter().filter(|fault| !is_warning(fault)).collect();
         for name in new.maps().filter(|&name| name != map.name()) {
@@ -95,7 +107,7 @@ impl Scenes {
             changes.push(Change { path, before: map.files_hash().into(), after: index.hash.into() });
         }
         let mut staged = map.clone();
-        staged.replace(index, &changed).map_err(|fault| vec![fault])?;
+        staged.replace(index, &changed, derive).map_err(|fault| vec![fault])?;
         *map = staged;
         *self = new;
         Ok(changes)
@@ -103,7 +115,7 @@ impl Scenes {
 }
 
 impl Map {
-    fn replace(&mut self, mut index: Index, changed: &BTreeSet<Cell>) -> Result<()> {
+    fn replace(&mut self, mut index: Index, changed: &BTreeSet<Cell>, derive: Derived) -> Result<()> {
         index.assign(|name| self.index.names.get(name).copied().or_else(|| Some(self.world.reserve())))?;
         index.locate_doors();
         let old = self.index.clone();
@@ -171,7 +183,18 @@ impl Map {
             };
             let current = self.index.original(id)?;
             if let Some(mut patch) = self.away.remove(&id) {
-                Arc::make_mut(&mut patch).rebase(&old.original(id)?, &current);
+                let before = old.original(id)?;
+                let changes = Arc::make_mut(&mut patch);
+                changes.rebase(&before, &current);
+                // A generated component absent from the file is a single
+                // addition. Preserve all other edits, including overrides.
+                if let Some((name, value)) = obsolete(derive, &before.components, &current.components) {
+                    changes.edits.retain(|edit| {
+                        edit.remove
+                            || !same_save(&edit.value, &value)
+                            || !matches!(edit.path.as_slice(), [section, part] if section == "with" && part == name)
+                    });
+                }
                 if !patch.edits.is_empty() {
                     current.changed(self.world.types(), &patch)?;
                     self.away.insert(id, patch);

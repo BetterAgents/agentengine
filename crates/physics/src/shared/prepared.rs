@@ -80,6 +80,13 @@ impl PreparedColliders {
         Ok(())
     }
 
+    /// Whether both batches supply the same named points and triangles.
+    /// A reloaded batch can keep its active model sources only in that case.
+    pub fn same_models(&self, other: &Self) -> bool {
+        self.models.len() == other.models.len()
+            && self.models.iter().all(|(name, model)| other.models.get(name).is_some_and(|it| same_model(model, it)))
+    }
+
     /// Give a physics the named models used here. Like [`Physics::add_model`], this replaces
     /// an older model of the same name. Omit this when the physics already has its own models.
     pub fn install_models(&self, physics: &mut Physics) {
@@ -152,6 +159,23 @@ mod tests {
             assert!(!Arc::ptr_eq(&held.0, &installed(&physics, entity).0));
         }
         assert_eq!(save(&physics), save(&other));
+    }
+
+    #[test]
+    fn model_equality_checks_names_points_and_triangle_order() {
+        let batch = |name: &str, width, triangle| {
+            let mut physics = Physics::new();
+            physics.add_model(name, vec![Point::ZERO, Point::RIGHT * width, Point::UP], vec![triangle]);
+            let mut ready = PreparedColliders::default();
+            ready.models.insert(name.to_owned(), physics.state.models[name].clone());
+            ready
+        };
+        let first = batch("floor", 1., [0, 1, 2]);
+        assert!(first.same_models(&batch("floor", 1., [0, 1, 2])));
+        assert!(!first.same_models(&batch("wall", 1., [0, 1, 2])));
+        assert!(!first.same_models(&batch("floor", 2., [0, 1, 2])));
+        assert!(!first.same_models(&batch("floor", 1., [0, 2, 1])));
+        assert!(!first.same_models(&PreparedColliders::default()));
     }
 
     #[test]

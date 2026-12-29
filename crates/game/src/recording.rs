@@ -4,8 +4,7 @@ use crate::base::Base;
 use crate::bot::Bot;
 use crate::brief;
 use crate::crash::{UNFINISHED, guard};
-use crate::files::Files;
-use crate::game::{Game, Settings};
+use crate::game::Game;
 use crate::player::Kept;
 use crate::session::{EVERY, State, first, reader};
 use agentengine_core::{Fault, Result, Tick};
@@ -27,12 +26,42 @@ const AFTER: &str = "},\"state\":";
 const MORE: &str = ",\"more\":";
 const BYTES: &str = ",\"bytes\":\"";
 
+// The optional delivery record lies between the state and the optional
+// ending. Like the ending it can be found without decoding the game.
+#[cfg(all(feature = "mods", feature = "physics"))]
+const MODELS: &str = ",\"file_models\":";
+#[cfg(all(feature = "mods", feature = "physics"))]
+const MODEL_BYTES: &str = ",\"file_model_bytes\":\"";
+#[cfg(all(feature = "mods", feature = "physics"))]
+const MAX_MODEL_BYTES: usize = 16 << 20;
+
 pub(crate) struct Opened<'a> {
     /// The hash of the scene files.
     pub scenes: u64,
     pub kept: Kept,
     pub state: &'a [u8],
     more: &'a [u8],
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    models: Option<&'a [u8]>,
+}
+
+#[cfg(all(feature = "mods", feature = "physics"))]
+impl Opened<'_> {
+    pub(crate) fn file_models(&self) -> Result<Option<crate::mods::FileModels>> {
+        self.models.map(|bytes| crate::mods::FileModels::recorded(from_slice(bytes))).transpose()
+    }
+}
+
+#[cfg(all(feature = "mods", feature = "physics"))]
+pub(crate) fn with_models(mut start: Vec<u8>, models: Option<crate::mods::FileModels>) -> Vec<u8> {
+    if let Some(models) = models {
+        let value = json!(models).to_string();
+        start.pop();
+        start.extend_from_slice(MODELS.as_bytes());
+        start.extend_from_slice(value.as_bytes());
+        start.extend_from_slice(format!("{MODEL_BYTES}{:016x}\"}}", value.len()).as_bytes());
+    }
+    start
 }
 
 pub(crate) fn wrap(scenes: u64, kept: &Kept, state: &[u8]) -> Vec<u8> {
@@ -67,7 +96,28 @@ pub(crate) fn unwrap(bytes: &[u8]) -> Option<Opened<'_>> {
         Some((state.strip_suffix(MORE.as_bytes())?, more))
     };
     let (state, more) = split().unwrap_or((state, b""));
-    Some(Opened { scenes: number(scenes)?, kept, state, more })
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    let (state, models) = if let Some((before, digits)) =
+        state.strip_suffix(b"\"").and_then(|rest| rest.split_last_chunk::<16>())
+        && let Some(before) = before.strip_suffix(MODEL_BYTES.as_bytes())
+    {
+        let size = usize::try_from(number(digits)?).ok()?;
+        if size > MAX_MODEL_BYTES {
+            return None;
+        }
+        let (body, value) = before.split_at_checked(before.len().checked_sub(size)?)?;
+        (body.strip_suffix(MODELS.as_bytes())?, Some(value))
+    } else {
+        (state, None)
+    };
+    Some(Opened {
+        scenes: number(scenes)?,
+        kept,
+        state,
+        more,
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        models,
+    })
 }
 
 /// Where a recording has begun.
@@ -211,10 +261,8 @@ pub(crate) fn play<G: Game>(replay: &Replay) -> (Result<Option<Difference>>, Cou
 
 /// Play the commands of a recording in the game as it is now, and write what comes out into `out`. The answer tells
 /// what is different. Nothing is written when nothing is, or when the game breaks.
-pub(crate) fn again<G: Game>(old: &Replay, folder: &Path, out: &Path) -> Result<Value> {
+pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Value> {
     old.verify()?;
-    let base = Base::open::<G>(folder)?;
-    Files::new(folder, &Settings::of::<G>().tables).read(true);
     let opened = unwrap(&old.start).ok_or_else(|| Fault::new("the recording is of another version of the engine"))?;
     let more: Value = from_slice(opened.more).unwrap_or_default();
     let begun = more.get("scene").map_or(Begun::Later, |scene| Begun::Anew(scene.as_str().map(str::to_owned)));
@@ -317,6 +365,31 @@ mod tests {
         assert!(unwrap(b"{\"scenes\":\"").is_none() && unwrap(b"").is_none());
     }
 
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    #[test]
+    fn optional_deliveries_are_bounded_and_leave_the_state_and_ending_exact() {
+        use crate::mods::FileModels;
+        let state = br#"{"file_models":[0],"last":"a string"}"#;
+        let start = wrap(7, &Kept::default(), state);
+        assert_eq!(with_models(start.clone(), None), start);
+        let names = ["a.glb#é".to_owned(), "b\\\".glb".to_owned()];
+        let start = with_models(start, FileModels::capture(|_| [1; 32], names.iter().map(|name| (name, true))));
+        let opened = unwrap(&start).unwrap();
+        assert_eq!(opened.state, state);
+        assert_eq!(opened.file_models().unwrap().unwrap().names, names);
+        let count = start.len() - 18;
+        for bad in [b"ffffffffffffffff", b"0000000000000001", b"0000000000000z01"] {
+            let mut damaged = start.clone();
+            damaged[count..count + 16].copy_from_slice(bad);
+            assert!(unwrap(&damaged).is_none());
+        }
+        let replay = complete(Replay { start, ..Replay::default() }, &Begun::Later, &Way { at: 3, speed: 1 });
+        let opened = unwrap(&replay.start).unwrap();
+        assert_eq!(opened.state, state);
+        assert_eq!(opened.file_models().unwrap().unwrap().names, names);
+        assert!(was_won(&replay));
+    }
+
     /// Three steps to the right win. Whoever takes one to the left has lost.
     #[derive(Clone, agentengine_reflect::Reflect)]
     struct Way {
@@ -380,13 +453,13 @@ mod tests {
 
         // The same steps in a game in which they lead to the left.
         let (mut other, new) = (won.clone(), folder.path().join("new"));
-        assert_eq!(again::<Way>(&won, folder.path(), &new).unwrap()["end"], "won");
+        assert_eq!(again::<Way>(&won, Base::open::<Way>(folder.path()).unwrap(), &new).unwrap()["end"], "won");
         for (_, bytes) in &mut other.commands {
             *bytes = b"-1".to_vec();
         }
         let (at, end, since) = end(&other);
         assert!(at.is_some() && end == "lost" && since == Some(5));
-        let fault = again::<Way>(&other, folder.path(), &new).unwrap_err().to_string();
+        let fault = again::<Way>(&other, Base::open::<Way>(folder.path()).unwrap(), &new).unwrap_err().to_string();
         assert!(fault.contains("lost at tick 5") && fault.contains("--won") && !new.exists(), "{fault}");
     }
 }

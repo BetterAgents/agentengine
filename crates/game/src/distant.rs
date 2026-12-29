@@ -70,6 +70,8 @@ struct Inputs {
     root: PathBuf,
     requests: Vec<Request>,
     packed: bool,
+    /// A stock export cannot contain tiles for files installed later.
+    layered: bool,
 }
 
 struct Picture {
@@ -107,29 +109,54 @@ impl Inputs {
         }
         let root = if packed { base.folder.clone() } else { base.folder.join(".x") };
         let root = folder(&root, files.name());
+        #[cfg(feature = "mods")]
+        let layers = base.library.mods().and_then(|layers| layers.digest());
+        #[cfg(feature = "mods")]
+        let layered = layers.is_some();
+        #[cfg(not(feature = "mods"))]
+        let layered = false;
         let mut common = StateHash::new();
         common.word(VERSION);
+        // Two layers can both answer the same short name from different paths.
+        // Sorted file lists alone cannot say which of them won.
+        #[cfg(feature = "mods")]
+        if let Some(digest) = layers {
+            common.bytes(&digest);
+        }
         common.word(files.cell_size().to_bits());
         common.word(margin_hash);
         let doors: Vec<_> = files.doors().collect();
         // A named finish or a change to a model, its pictures or a height
         // field can affect more than one cell. Scene inputs are local below.
         if !tiles.is_empty() {
-            if let Some(assets) = base.library.assets() {
-                for kind in [Kind::Model, Kind::Texture, Kind::Numbers] {
-                    for path in assets.list(kind, "") {
-                        common.bytes(path.as_bytes());
-                        let blob = assets.blob(&path).ok_or_else(|| {
-                            Fault::new(format!("asset {path} changed during the cook of map {}", files.name()))
-                                .fix("finish saving the assets and run the cook again")
-                        })?;
-                        common.bytes(blob.as_bytes());
-                    }
+            for kind in [Kind::Model, Kind::Texture, Kind::Numbers] {
+                for path in base.library.list(kind, "") {
+                    common.bytes(path.as_bytes());
+                    let blob = base.library.asset_blob(kind, &path).ok_or_else(|| {
+                        Fault::new(format!("asset {path} changed during the cook of map {}", files.name()))
+                            .fix("finish saving the assets and run the cook again")
+                    })?;
+                    common.bytes(blob.as_bytes());
                 }
             }
-            for (_, name, text) in base.library.texts("materials")?.into_iter().chain(base.library.texts("prefabs")?) {
-                common.bytes(name.as_bytes());
+            let mut include = |path: &str, text: &str| {
+                common.bytes(path.as_bytes());
                 common.bytes(text.as_bytes());
+            };
+            for (_, path, text) in base.library.texts("materials")? {
+                include(&path, &text);
+            }
+            if layered {
+                for name in base.scenes.prefabs() {
+                    let path = format!("prefabs/{name}.toml");
+                    if let Some(text) = base.scenes.text(&path) {
+                        include(&path, text);
+                    }
+                }
+            } else {
+                for (_, path, text) in base.library.texts("prefabs")? {
+                    include(&path, &text);
+                }
             }
         }
         let common = common.finish();
@@ -163,6 +190,7 @@ impl Inputs {
             root,
             requests,
             packed,
+            layered,
         })
     }
 }

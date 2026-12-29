@@ -62,7 +62,7 @@ pub use matching::cook_motions;
 mod materials;
 mod menu;
 #[cfg(feature = "mods")]
-mod mods;
+pub mod mods;
 pub mod motion;
 mod names;
 #[cfg(feature = "multiplayer")]
@@ -244,6 +244,10 @@ pub mod prelude {
 #[doc = include_str!("../../../docs/Playtest.md")]
 #[doc = include_str!("../../../docs/Tuning.md")]
 mod interface {}
+
+#[cfg(all(doctest, feature = "mods", not(feature = "packaged")))]
+#[doc = include_str!("../../../docs/Mods.md")]
+mod file_mods {}
 
 #[cfg(all(doctest, feature = "multiplayer", not(feature = "packaged")))]
 #[doc = include_str!("../../../docs/Multiplayer.md")]

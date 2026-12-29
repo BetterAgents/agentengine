@@ -145,16 +145,10 @@ fn start<G: Game>(
         return Ok(answer["fault"].is_null());
     }
     let replay = args.replay.as_deref().map(read_replay).transpose()?;
-    if let (Some(replay), Some(out)) = (&replay, &args.again) {
-        let answer = again::<G>(replay, &args.folder(), out);
-        println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
-        return Ok(answer.is_ok());
-    }
     if let Some(replay) = &replay
-        && !args.hold
-        && !args.window
+        && (args.again.is_some() || !args.hold && !args.window)
     {
-        return verify::<G>(replay, &args.folder());
+        return fast_replay::<G>(replay, args);
     }
     let root = args.root.as_ref().map(std::path::absolute).transpose()?;
     // Players have their own folder, and nobody else may write into it.
@@ -211,11 +205,42 @@ const SINCE: &str = "two runs are the same here, so the game, its files or the e
                      it was made on another computer. Only what is different at each start of the program would not show, \
                      such as the environment";
 
+/// Only an explicit profile can opt a recording into installed layers.
+fn replay_base<G: Game>(args: &Args) -> Result<Base> {
+    let folder = args.folder();
+    #[cfg(feature = "mods")]
+    if let Some(profile) = &args.player {
+        let _stock = agentengine_core::table::Scope::enter(None);
+        let settings = Settings::of::<G>();
+        if (settings.mods.files || settings.mods.code)
+            && let Some(home) = std::path::absolute(profile)?.parent()
+        {
+            let choices = crate::mods::Selection::load(home, G::NAME)?;
+            if !choices.active.is_empty() {
+                return Session::<G>::selected_files(&folder, Some(home), &choices, &settings).map(|(base, _, _)| base);
+            }
+        }
+    }
+    let base = Base::open::<G>(&folder)?;
+    Files::new(&folder, &Settings::of::<G>().tables).read(true);
+    Ok(base)
+}
+
 /// Play a recording as fast as possible and compare. One line of JSON tells the result.
-fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
-    let base = Base::open::<G>(folder)?;
-    // As at any other start.
-    Files::new(folder, &Settings::of::<G>().tables).read(true);
+pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool> {
+    let loaded = replay_base::<G>(args);
+    #[cfg(feature = "mods")]
+    let _selected = loaded
+        .as_ref()
+        .ok()
+        .filter(|base| base.library.mods().is_some())
+        .map(|base| (base.for_replay(), base.tables()));
+    if let Some(out) = &args.again {
+        let answer = loaded.and_then(|base| again::<G>(replay, base, out));
+        println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
+        return Ok(answer.is_ok());
+    }
+    let base = loaded?;
     let began = Instant::now();
     let (played, course) = play::<G>(replay);
     let seconds = began.elapsed().as_secs_f64();
@@ -358,7 +383,7 @@ mod socket {
                 continue;
             }
             let now = Instant::now();
-            let speed = speed * pace(&host.session.state.game);
+            let speed = speed * pace(&host.session);
             for _ in 0..clock.advance((now - last).mul_f64(speed)).steps {
                 host.step();
             }
@@ -486,8 +511,10 @@ mod no_socket {
 use no_socket::{Socket, headless};
 
 /// How fast the game lets its time go. It never stands still, or no step could start it again.
-fn pace(game: &impl Game) -> f64 {
-    let speed = game.speed();
+fn pace<G: Game>(session: &Session<G>) -> f64 {
+    #[cfg(feature = "mods")]
+    let _tables = session.base().tables();
+    let speed = session.state.game.speed();
     if speed.is_finite() { speed.clamp(0.01, 10.) } else { 1. }
 }
 
@@ -796,7 +823,13 @@ impl<G: Game> Screen<G> {
         if ends {
             return Ok(false);
         }
-        let mouse = if held || session.broken.is_some() { Mouse::Visible } else { session.state.game.mouse() };
+        let mouse = if held || session.broken.is_some() {
+            Mouse::Visible
+        } else {
+            #[cfg(feature = "mods")]
+            let _tables = session.base().tables();
+            session.state.game.mouse()
+        };
         let mouse = self.host.panel.mouse(mouse);
         self.host.session.controls.capture(mouse == Mouse::Captured);
         let menu = if self.host.panel.is_used() { &mut self.host.panel.menu } else { &mut self.host.menu };
@@ -868,7 +901,7 @@ impl<G: Game> Screen<G> {
                 host.step();
             }
         } else {
-            let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session.state.game);
+            let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session);
             for _ in 0..self.clock.advance(elapsed.mul_f64(speed)).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;

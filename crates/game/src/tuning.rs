@@ -112,16 +112,48 @@ impl<T: Reflect> Tuning<T> {
     ///
     /// Panics if the text in the program is wrong, which every test of the game shows.
     pub fn get(&'static self) -> &'static T {
+        self.current()
+    }
+    fn current(&self) -> &T {
         if let Some(newer) = self.newer() {
             return newer;
         }
         self.first.get_or_init(|| {
-            read(self.path, self.text).unwrap_or_else(|faults| {
+            // This initial value is shared even when the first caller is
+            // running with private replacements on its own thread.
+            struct Restore(Option<Apart>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    go_on_with(self.0.take());
+                }
+            }
+            let _local = Restore(APART.replace(None));
+            self.for_publication(self.text).unwrap_or_else(|faults| {
                 panic!("{}", faults.iter().map(Fault::to_string).collect::<Vec<_>>().join("\n"))
             })
         })
     }
+    fn for_publication(&self, text: &str) -> Result<T, Vec<Fault>> {
+        // A reflected default may read a different tuning table. A global
+        // value must not capture an arbitrary session's selection.
+        #[cfg(feature = "mods")]
+        let _global = agentengine_core::table::Scope::enter(None);
+        read(self.path, text)
+    }
+    fn publish(&self, value: T) {
+        let next: &'static T = Box::leak(Box::new(value));
+        let key = std::ptr::from_ref(self) as usize;
+        if APART.with_borrow_mut(|own| own.as_mut().map(|own| own.insert(key, next)).is_none())
+            && let Ok(mut newer) = self.newer.write()
+        {
+            *newer = Some(next);
+        }
+    }
     fn newer(&self) -> Option<&'static T> {
+        #[cfg(feature = "mods")]
+        if let Some(value) = agentengine_core::table::Scope::get(self) {
+            return Some(value);
+        }
         let key = std::ptr::from_ref(self) as usize;
         let own = APART.try_with(|own| Some(*own.borrow().as_ref()?.get(&key)?)).ok().flatten();
         own.and_then(|own| own.downcast_ref()).or_else(|| self.newer.read().ok().and_then(|newer| *newer))
@@ -139,14 +171,7 @@ where
 {
     type Target = T;
     fn deref(&self) -> &T {
-        if let Some(newer) = self.newer() {
-            return newer;
-        }
-        self.first.get_or_init(|| {
-            read(self.path, self.text).unwrap_or_else(|faults| {
-                panic!("{}", faults.iter().map(Fault::to_string).collect::<Vec<_>>().join("\n"))
-            })
-        })
+        self.current()
     }
 }
 
@@ -161,15 +186,16 @@ impl<T: Reflect> Reload for Tuning<T> {
         read::<T>(self.path, self.text).err().unwrap_or_default()
     }
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>> {
-        let next: &'static T = Box::leak(Box::new(read(self.path, text)?));
-        let key = std::ptr::from_ref(self) as usize;
-        if APART.with_borrow_mut(|own| own.as_mut().map(|own| own.insert(key, next)).is_some()) {
-            return Ok(());
-        }
-        if let Ok(mut newer) = self.newer.write() {
-            *newer = Some(next);
-        }
+        self.publish(self.for_publication(text)?);
         Ok(())
+    }
+    fn prepare(&self, text: &str) -> Result<Box<dyn FnOnce() + '_>, Vec<Fault>> {
+        let value = self.for_publication(text)?;
+        Ok(Box::new(move || self.publish(value)))
+    }
+    #[cfg(feature = "mods")]
+    fn stage(&'static self, text: &str, scope: &mut agentengine_core::table::Scope) -> Result<(), Vec<Fault>> {
+        scope.stage(self, text, || read::<T>(self.path, text))
     }
     /// A `(Shape, Shapes)`.
     fn shape(&self) -> Option<Box<dyn Any>> {
@@ -189,6 +215,59 @@ mod tests {
         lives: Vec<u32>,
     }
     static TUNE: Tuning<Tune> = Tuning::new("tune.toml", "speed = 2.5\nlives = [1, 2]");
+
+    #[cfg(feature = "mods")]
+    #[test]
+    fn global_tuning_defaults_ignore_the_current_session() {
+        use agentengine_core::table::Scope;
+        static BASE: Tuning<Tune> = Tuning::new("base.toml", "speed = 1\nlives = []");
+        #[derive(Reflect)]
+        struct FromBase {
+            #[reflect(default = BASE.speed)]
+            speed: f32,
+        }
+        static FIRST: Tuning<FromBase> = Tuning::new("first.toml", "");
+        static LATER: Tuning<FromBase> = Tuning::new("later.toml", "");
+        let scope = Scope::build(&[(&BASE, "speed = 3\nlives = []")]).unwrap();
+        let publish = {
+            let _entered = Scope::enter(Some(&scope));
+            assert_eq!((FIRST.speed, LATER.get().speed), (1., 1.));
+            let publish = FIRST.prepare("").unwrap();
+            LATER.replace("").unwrap();
+            assert_eq!(BASE.speed, 3.);
+            publish
+        };
+        publish();
+        assert_eq!((BASE.speed, FIRST.speed, LATER.speed), (1., 1., 1.));
+    }
+
+    #[test]
+    fn the_first_shared_default_never_captures_thread_local_replacements() {
+        static BASE: Tuning<Tune> = Tuning::new("base.toml", "speed = 1\nlives = []");
+        #[derive(Reflect)]
+        struct FromBase {
+            #[reflect(default = BASE.speed)]
+            speed: f32,
+        }
+        static FIRST: Tuning<FromBase> = Tuning::new("first.toml", "");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    keep_apart();
+                    BASE.replace("speed = 7\nlives = []").unwrap();
+                    assert_eq!((BASE.speed, FIRST.speed), (7., 1.));
+                    FIRST.replace("").unwrap();
+                    assert_eq!(FIRST.speed, 7.);
+                    FIRST.prepare("").unwrap()();
+                    assert_eq!(FIRST.speed, 7.);
+                    assert!(FIRST.prepare("speed = 'bad'").is_err());
+                    assert_eq!(BASE.speed, 7.);
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!((BASE.speed, FIRST.get().speed), (1., 1.));
+    }
 
     #[test]
     fn values_change_and_mistakes_keep_the_old_ones() {

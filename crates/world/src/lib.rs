@@ -65,6 +65,8 @@ pub struct World {
     /// File components of reserved entities whose influence can reach a neighbour.
     margin: Option<Arc<World>>,
     slots: Vec<Slot>,
+    /// Optional provenance for file-backed instances. Empty worlds allocate nothing for it.
+    sources: Option<Box<BTreeMap<Entity, u64>>>,
     /// Slots without an entity. The lowest is used first.
     free: std::collections::BTreeSet<u32>,
     /// Neither alive nor free. Their owners can bring them back with the same handle.
@@ -85,6 +87,7 @@ impl Clone for World {
             types: self.types.clone(),
             margin: self.margin.clone(),
             slots: self.slots.clone(),
+            sources: self.sources.clone(),
             free: self.free.clone(),
             reserved: self.reserved,
             sparse: self.sparse,
@@ -134,6 +137,32 @@ impl World {
         Entity { index, generation: slot.generation }
     }
 
+    /// A stamp assigned by the file loader to this particular instance. It follows saves
+    /// and copies and is cleared when the instance is removed or suspended.
+    pub fn source_stamp(&self, entity: Entity) -> Option<u64> {
+        self.sources.as_deref()?.get(&entity).copied()
+    }
+
+    /// Record the source of a live instance, or clear it when the entity is adopted elsewhere.
+    pub fn set_source_stamp(&mut self, entity: Entity, stamp: Option<u64>) {
+        if let Some(stamp) = stamp {
+            if self.contains(entity) {
+                self.sources.get_or_insert_with(Box::default).insert(entity, stamp);
+            }
+        } else {
+            self.clear_source(entity);
+        }
+    }
+
+    fn clear_source(&mut self, entity: Entity) {
+        if let Some(sources) = &mut self.sources {
+            sources.remove(&entity);
+            if sources.is_empty() {
+                self.sources = None;
+            }
+        }
+    }
+
     /// Set aside the next handle without making a live entity. It cannot be taken by a spawn.
     pub fn reserve(&mut self) -> Entity {
         let entity = self.spawn_unnamed();
@@ -155,6 +184,7 @@ impl World {
             return false;
         }
         self.detach(entity);
+        self.clear_source(entity);
         let slot = &mut self.slots[entity.index()];
         slot.alive = false;
         let name = slot.name.take();
@@ -187,6 +217,7 @@ impl World {
         self.detach(entity);
         let mut gone = vec![entity];
         while let Some(entity) = gone.pop() {
+            self.clear_source(entity);
             let slot = &mut self.slots[entity.index as usize];
             gone.append(&mut slot.children);
             let name = slot.name.take();

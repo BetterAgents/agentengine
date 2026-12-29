@@ -96,6 +96,9 @@ impl Scenes {
         let scene = world.spawn(&format!("scene.{scene}"));
         world.insert(scene, Origin { file: path.clone(), name: String::new(), prefab: None, group: scene });
         let entities = instantiate(world, &template, &path, Names::Scene, Some(scene))?;
+        if self.sources.is_some() {
+            self.mark_instances(world, std::iter::once(scene).chain(entities.iter().copied()));
+        }
         let renamed = template.pieces.iter().zip(&entities).filter_map(|(piece, entity)| {
             let name = world.name(*entity).unwrap_or_default();
             (name != piece.name).then(|| (piece.name.clone(), name.to_owned()))
@@ -130,7 +133,11 @@ impl Scenes {
             }
             template = Cow::Owned(builder.out);
         }
-        let root = instantiate(world, &template, &path, Names::Root(name), None)?[0];
+        let instances = instantiate(world, &template, &path, Names::Root(name), None)?;
+        if self.sources.is_some() {
+            self.mark_instances(world, instances.iter().copied());
+        }
+        let root = instances[0];
         match changes {
             Changes::At(position) => match world.get_mut::<Transform>(root) {
                 Some(transform) => transform.position = position,
@@ -329,6 +336,7 @@ pub fn adopt(world: &mut World, entity: Entity, scene: &str) -> Result<()> {
             world.rename(root, &unique);
         }
         if root == entity && prefab.is_none() {
+            world.set_source_stamp(entity, None);
             world.insert(entity, Origin { file: file.clone(), name: unique, prefab, group });
             continue;
         }
@@ -338,6 +346,7 @@ pub fn adopt(world: &mut World, entity: Entity, scene: &str) -> Result<()> {
             if !is_root {
                 world.rename(entity, &name);
             }
+            world.set_source_stamp(entity, None);
             world.insert(entity, Origin { file: file.clone(), name, prefab: old.prefab, group });
         }
     }

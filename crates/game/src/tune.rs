@@ -183,11 +183,28 @@ const ASSETS: &str = "assets/";
 impl Tune {
     /// All files with values, from the folder of the game.
     pub fn files(&self, session: &Session<dyn AnyGame>) -> Vec<String> {
-        let folder = &session.base().folder;
-        let tables = session.settings.tables.iter().map(|table| table.path().to_owned());
-        let mut all: Vec<String> =
-            tables.filter(|path| path.ends_with(".toml") && folder.join(path).is_file()).collect();
-        all.extend(session.base().library.drafts().into_iter().map(|path| format!("{ASSETS}{path}")));
+        let base = session.base();
+        let mut all = Vec::new();
+        for &table in &session.settings.tables {
+            let path = table.path();
+            #[cfg(feature = "mods")]
+            let mounted = base.table_text(table).is_some();
+            #[cfg(not(feature = "mods"))]
+            let mounted = false;
+            if path.ends_with(".toml") && (mounted || base.folder.join(path).is_file()) {
+                all.push(path.to_owned());
+            }
+        }
+        for path in base.library.drafts() {
+            #[cfg(feature = "mods")]
+            if session.settings.tables.iter().any(|&table| {
+                let file = table.path();
+                file.strip_prefix(ASSETS).unwrap_or(file) == path && base.table_text(table).is_some()
+            }) {
+                continue;
+            }
+            all.push(format!("{ASSETS}{path}"));
+        }
         all
     }
 
@@ -323,12 +340,34 @@ impl Tune {
     }
 
     fn open(&mut self, session: &Session<dyn AnyGame>, file: &str) -> Result<()> {
-        if self.drafts.contains_key(file) {
+        // A mounted layer may change on reload. Keep inspection on the resolved text.
+        let base = session.base();
+        let place = base.folder.join(file);
+        let table = session.settings.tables.iter().copied().find(|table| table.path() == file);
+        let read = || std::fs::read_to_string(&place).map_err(|e| Fault::from(e).at(file, 0));
+        #[cfg(feature = "mods")]
+        let layers = base.library.mods();
+        #[cfg(not(feature = "mods"))]
+        let layered = false;
+        #[cfg(feature = "mods")]
+        let layered = layers.is_some();
+        if !layered && self.drafts.contains_key(file) {
             return Ok(());
         }
-        let place = session.base().folder.join(file);
-        let disk = std::fs::read_to_string(&place).map_err(|e| Fault::from(e).at(file, 0))?;
-        let table = session.settings.tables.iter().copied().find(|table| table.path() == file);
+        #[cfg(feature = "mods")]
+        let disk = match table
+            .and_then(|table| base.table_text(table))
+            .or_else(|| layers.as_ref()?.text(file.strip_prefix(ASSETS).unwrap_or(file)).map(String::as_str))
+        {
+            Some(text) if self.drafts.get(file).is_some_and(|draft| draft.disk == text) => return Ok(()),
+            Some(text) => text.to_owned(),
+            None => read()?,
+        };
+        #[cfg(not(feature = "mods"))]
+        let disk = read()?;
+        if self.drafts.get(file).is_some_and(|draft| draft.disk == disk) {
+            return Ok(());
+        }
         let (seen, text) = (changed(&place), disk.clone());
         let mut draft = Draft { table, disk, text, seen, notes: BTreeMap::new(), value: Value::Null, waits: false };
         draft.read().map_err(|fault| Fault { file: file.into(), ..fault })?;
@@ -412,6 +451,10 @@ impl Tune {
 
     /// Change a value. All calls until [`settle`](Self::settle) that mean the same value are one step for undo.
     pub fn set(&mut self, session: &mut Session<dyn AnyGame>, spot: &Spot, value: &Value) -> Result<()> {
+        #[cfg(feature = "mods")]
+        if matches!(spot, Spot::File(..)) {
+            session.base().library.allow_stock_edit()?;
+        }
         let (spot, value) = self.whole(session, spot, value);
         self.allowed(session)?;
         self.compare(session, false)?;
@@ -541,6 +584,8 @@ impl Tune {
                 session.tuned();
             }
             Spot::File(file, inside) => {
+                #[cfg(feature = "mods")]
+                session.base().library.allow_stock_edit()?;
                 self.open(session, file)?;
                 let Some(draft) = self.drafts.get_mut(file) else { return Err(gone(spot)) };
                 let steps: Vec<&str> = inside.split('/').filter(|step| !step.is_empty()).collect();
@@ -572,7 +617,7 @@ impl Tune {
             match draft.table {
                 Some(table) => {
                     draft.waits = false;
-                    if let Err(faults) = table.replace(&draft.text) {
+                    if let Err(faults) = publish(session, table, &draft.text) {
                         faults.into_iter().for_each(|fault| library.fault(fault));
                     }
                     session.edits += 1;
@@ -703,6 +748,8 @@ impl Tune {
     /// Write all changes to where they come from. `every` answers for all changes whether the place that several
     /// entities share is meant, or only the one that was changed.
     pub fn save(&mut self, session: &mut Session<dyn AnyGame>, every: Option<bool>) -> Result<Report> {
+        #[cfg(feature = "mods")]
+        session.base().library.allow_stock_edit()?;
         self.settle();
         self.compare(session, false)?;
         if cfg!(feature = "packaged") {
@@ -870,6 +917,13 @@ impl Tune {
 
     /// Somebody else has written a file. The changes go into its new text.
     fn look_at_files(&mut self, session: &mut Session<dyn AnyGame>) {
+        #[cfg(feature = "mods")]
+        if session.base().library.mods().is_some() {
+            for file in self.drafts.keys().cloned().collect::<Vec<_>>() {
+                let _ = self.open(session, &file);
+            }
+            return;
+        }
         let folder = session.base().folder.clone();
         for (file, draft) in &mut self.drafts {
             let place = folder.join(file);
@@ -1158,10 +1212,27 @@ fn kind_of(shape: Shape, shapes: &Shapes, steps: &[&str]) -> Option<String> {
     Some(name)
 }
 
+fn publish(_session: &mut Session<dyn AnyGame>, table: &'static dyn Reload, text: &str) -> Result<(), Vec<Fault>> {
+    #[cfg(feature = "mods")]
+    return _session.state.base.tune_table(&_session.settings.tables, table, text);
+    #[cfg(not(feature = "mods"))]
+    table.replace(text)
+}
+
 /// Read a changed text before the game does.
-fn check(session: &Session<dyn AnyGame>, file: &str, table: Option<&'static dyn Reload>, text: &str) -> Result<()> {
+fn check(session: &mut Session<dyn AnyGame>, file: &str, table: Option<&'static dyn Reload>, text: &str) -> Result<()> {
+    if let Some(table) = table {
+        #[cfg(feature = "mods")]
+        if session.base().layers.is_some() {
+            return publish(session, table, text).map_err(|faults| {
+                faults.into_iter().next().unwrap_or_else(|| {
+                    Fault::new("the table edit was rejected").at(file, 0).fix("check its fields and references")
+                })
+            });
+        }
+        return table.reload(text);
+    }
     let faults = match file.strip_prefix(ASSETS).and_then(|file| file.split_once('/')) {
-        _ if table.is_some() => return table.map_or(Ok(()), |table| table.reload(text)),
         Some((crate::effects::FOLDER, _)) => agentengine_particles::read(file, text).err(),
         Some((crate::ground::FOLDER, _)) => crate::library::read::<agentengine_land::Decal>(file, text).err(),
         Some((crate::sound::MUSIC, _)) => crate::sound::read(file, text, &session.base().library).err(),

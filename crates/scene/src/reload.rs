@@ -6,7 +6,7 @@ use crate::spawn::{connect, fill, linked, nobody};
 use crate::{Origin, Scenes, is_warning};
 use agentengine_core::Fault;
 use agentengine_reflect::{Change, Key, Reader, StateHash, Value};
-use agentengine_world::{Entity, World};
+use agentengine_world::{AnyComponent, Entity, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -33,6 +33,19 @@ impl Edits {
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
     }
+}
+
+pub(crate) type Derived = fn(&[AnyComponent], &[AnyComponent]) -> Option<AnyComponent>;
+
+/// The caller recognizes a value generated from the old file. A component
+/// written in either version follows the normal file comparison instead.
+pub(crate) fn obsolete(derive: Derived, old: &[AnyComponent], new: &[AnyComponent]) -> Option<(&'static str, Value)> {
+    let fitted = derive(old, new)?;
+    let name = fitted.name();
+    if old.iter().chain(new).any(|part| part.name() == name) {
+        return None;
+    }
+    Some((name, fitted.item().to_save()))
 }
 
 /// What one `load` or `spawn` has made, as far as it lives.
@@ -67,20 +80,62 @@ impl Scenes {
     /// This changes the state without a command, as `set` does. So a recording that runs meanwhile
     /// is only true up to here, unless the list of changes is empty: then the state is untouched.
     pub fn reload(&mut self, world: &mut World, edits: &Edits) -> Result<Vec<Change>, Vec<Fault>> {
-        let new = self.with(edits.0.clone());
+        self.reload_with_derived(world, edits, |_, _| None)
+    }
+
+    /// Like [Self::reload], with cleanup for a component derived from the old file.
+    /// Return its old value when the new file no longer asks for it. Only an
+    /// unchanged value absent from both files is removed.
+    pub fn reload_with_derived(
+        &mut self,
+        world: &mut World,
+        edits: &Edits,
+        derive: fn(&[AnyComponent], &[AnyComponent]) -> Option<AnyComponent>,
+    ) -> Result<Vec<Change>, Vec<Fault>> {
+        let new = self.edited(edits)?;
         let mut faults = new.check(world.types());
         faults.retain(|fault| !is_warning(fault));
         if !faults.is_empty() {
             return Err(faults);
         }
         let mut changes = Vec::new();
+        // A child can have been attached to a parent from a different load.
+        // Determine ownership across all groups before removing the first one.
+        let mut protected = BTreeSet::new();
+        let before = self.introduced(world.types());
+        let after = new.introduced(world.types());
+        if let Some(added) = &before {
+            protected.extend(world.all::<Origin>().filter_map(|(id, _)| added.replaced(world, id).then_some(id)));
+        }
         for group in groups(world) {
+            let scenes = &new;
             let templates =
                 (self.template_in(world.types(), &group.file, &[]), new.template_in(world.types(), &group.file, &[]));
             // Without a file there is nothing to compare with, so what lives goes on.
             let (Some(old), Some(new)) = templates else { continue };
+            if before.is_some() || after.is_some() {
+                // An adopted entity can share a name with a new declaration.
+                // Transfer ownership only for instances of both templates.
+                let kept = group.living.iter().filter_map(|(name, &entity)| {
+                    (old.find(name).is_some() && new.find(name).is_some()).then_some(entity)
+                });
+                let marker = (Kind::of(&group.file) == Some(Kind::Scene)).then_some(group.id);
+                for entity in kept.chain(marker).filter(|id| !protected.contains(id)) {
+                    changes.extend(crate::add::transfer(world, entity, before.as_deref(), after.as_deref()));
+                }
+            }
             if !Arc::ptr_eq(&old, &new) {
-                Update { world, group, old: &old, new: &new, freed: BTreeSet::new(), changes: &mut changes }.run();
+                let update = Update {
+                    world,
+                    scenes,
+                    group,
+                    derive,
+                    old: &old,
+                    new: &new,
+                    freed: BTreeSet::new(),
+                    changes: &mut changes,
+                };
+                update.run(&protected);
             }
         }
         *self = new;
@@ -90,7 +145,9 @@ impl Scenes {
 
 struct Update<'a> {
     world: &'a mut World,
+    scenes: &'a Scenes,
     group: Group,
+    derive: Derived,
     old: &'a Template,
     new: &'a Template,
     /// Those that stay although what they were attached to goes.
@@ -103,9 +160,17 @@ impl Update<'_> {
         self.group.living.get(name).copied().filter(|entity| self.world.contains(*entity))
     }
 
-    fn run(mut self) {
-        let gone: Vec<_> = self.old.pieces.iter().filter(|piece| self.new.find(&piece.name).is_none()).collect();
-        self.free(&gone);
+    fn run(mut self, protected: &BTreeSet<Entity>) {
+        let gone: Vec<_> = self
+            .old
+            .pieces
+            .iter()
+            .filter(|piece| {
+                self.new.find(&piece.name).is_none()
+                    && !self.alive(&piece.name).is_some_and(|id| protected.contains(&id))
+            })
+            .collect();
+        self.free(&gone, protected);
         for piece in gone {
             if let Some(entity) = self.alive(&piece.name) {
                 let path = self.world.label(entity);
@@ -133,6 +198,9 @@ impl Update<'_> {
             self.changes.push(Change { path: self.world.label(entity), before: Value::Null, after: describe(piece) });
             born.push((piece, entity));
         }
+        if !born.is_empty() && self.scenes.sources.is_some() {
+            self.scenes.mark_instances(self.world, born.iter().map(|(_, id)| *id));
+        }
         // Every entity exists now, so the names lead somewhere.
         let living: Vec<Option<Entity>> = self.new.pieces.iter().map(|piece| self.alive(&piece.name)).collect();
         for (piece, entity) in born {
@@ -140,20 +208,22 @@ impl Update<'_> {
             debug_assert!(done.is_ok(), "{done:?}");
         }
         for piece in &self.new.pieces {
-            if let (Some(old), Some(entity)) = (self.old.find(&piece.name), self.alive(&piece.name)) {
+            if let (Some(old), Some(entity)) = (self.old.find(&piece.name), self.alive(&piece.name))
+                && !protected.contains(&entity)
+            {
                 self.update(entity, old, piece);
             }
         }
     }
 
     /// An entity goes with its parent, so take off those that the new file still has. `update` attaches them.
-    fn free(&mut self, gone: &[&Piece]) {
+    fn free(&mut self, gone: &[&Piece], protected: &BTreeSet<Entity>) {
         let gone: BTreeSet<Entity> = gone.iter().filter_map(|piece| self.alive(&piece.name)).collect();
         if gone.is_empty() {
             return;
         }
         let kept: Vec<Entity> = self.new.pieces.iter().filter_map(|piece| self.alive(&piece.name)).collect();
-        for entity in kept {
+        for entity in kept.into_iter().chain(protected.iter().copied()) {
             let mut above = std::iter::successors(self.world.parent(entity), |parent| self.world.parent(*parent));
             if above.any(|parent| gone.contains(&parent)) && self.world.attach(entity, None).is_ok() {
                 self.freed.insert(entity);
@@ -175,6 +245,13 @@ impl Update<'_> {
                 let path = format!("{}/parent", self.world.label(entity));
                 self.changes.push(Change { path, before: was.into(), after: is.into() });
             }
+        }
+        if let Some((name, before)) = obsolete(self.derive, &old.components, &new.components)
+            && self.world.component(entity, name).is_some_and(|now| same_save(&now.to_save(), &before))
+            && self.set(entity, name, &[], &Value::Null)
+        {
+            let path = format!("{}/{name}", self.world.label(entity));
+            self.changes.push(Change { path, before, after: Value::Null });
         }
         for component in &old.components {
             let name = component.name();
@@ -313,6 +390,17 @@ pub(crate) fn named(template: &Template, piece: &Piece, name: &str) -> Value {
             Target::Outside(name) => name.clone(),
         })
     })
+}
+
+/// Avoid building a path for every unchanged field. Different key order falls through to compare_with.
+pub(crate) fn same_save(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_save(a, b)),
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|((key, a), (other, b))| key == other && same_save(a, b))
+        }
+        _ => a == b && (!a.is_f64() || a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)),
+    }
 }
 
 /// The paths of the smallest parts that differ. A list of numbers is one part.

@@ -84,6 +84,13 @@ pub trait Reflect: Send + Sync {
     /// Visit every part, always in the same order.
     fn each_part(&self, _visit: &mut dyn FnMut(Part<'_>)) {}
 
+    /// Visit mutable values that opt in by type, for example to reconnect the
+    /// worlds of a copied game to its own files without saving and loading it.
+    /// Derives and containers descend through visible fields in declaration or
+    /// iteration order, including transient fields. A typed struct is one leaf.
+    /// Hand-written implementations can expose themselves or forward to children.
+    fn visit_mut(&mut self, _visit: &mut dyn FnMut(&mut dyn std::any::Any)) {}
+
     /// The names of all variants if this is an enum, also when it is an `Option` without one. Otherwise nothing.
     fn variants(&self) -> &'static [&'static str] {
         &[]
@@ -305,4 +312,101 @@ pub fn parse<T: Reflect>(value: &Value) -> Result<T> {
     let state = T::from_value(value, &mut reader);
     reader.finish()?;
     state.ok_or_else(|| Fault::new("the value does not fit"))
+}
+
+#[cfg(test)]
+mod visits {
+    use super::*;
+    use std::collections::{BTreeMap, VecDeque};
+
+    #[derive(Default, Reflect)]
+    #[reflect(typed)]
+    struct Leaf {
+        number: u32,
+    }
+
+    #[derive(Reflect)]
+    struct Wrapper<T>(T);
+
+    #[derive(Reflect)]
+    enum Branch {
+        Empty,
+        Single(Leaf),
+        Pair { first: Leaf, second: Option<Box<Leaf>> },
+    }
+
+    #[test]
+    fn visit_typed_leaves_without_changing_what_is_reflected_or_saved() {
+        #[derive(Reflect)]
+        struct Tree {
+            branches: Wrapper<Vec<Branch>>,
+            rows: BTreeMap<String, [Leaf; 1]>,
+            tail: (Leaf, VecDeque<Leaf>),
+            #[reflect(transient, default)]
+            spare: Leaf,
+            #[reflect(skip)]
+            hidden: Leaf,
+        }
+        let leaf = |number| Leaf { number };
+        let mut tree = Tree {
+            branches: Wrapper(vec![
+                Branch::Empty,
+                Branch::Single(leaf(1)),
+                Branch::Pair { first: leaf(2), second: Some(Box::new(leaf(3))) },
+            ]),
+            rows: BTreeMap::from([("row".to_owned(), [leaf(4)])]),
+            tail: (leaf(5), VecDeque::from([leaf(6)])),
+            spare: leaf(7),
+            hidden: leaf(8),
+        };
+        let old = state_hash(&tree);
+        assert_eq!(old, state_hash(&parse::<Tree>(&tree.to_save()).unwrap()));
+        assert_eq!(tree.to_value()["spare"], json!({"number": 7}));
+        assert!(tree.to_value().get("hidden").is_none());
+        assert!(tree.to_save().get("spare").is_none());
+        let mut order = Vec::new();
+        let object: &mut dyn Reflect = &mut tree;
+        object.visit_mut(&mut |item| {
+            let leaf = item.downcast_mut::<Leaf>().unwrap();
+            order.push(leaf.number);
+            leaf.number += 10;
+        });
+        assert_eq!(order, [1, 2, 3, 4, 5, 6, 7]);
+        assert_ne!(state_hash(&tree), old);
+        assert_eq!(tree.to_save()["branches"][2]["pair"]["second"]["number"], 13);
+        assert_eq!(tree.hidden.number, 8);
+        assert_eq!(tree.spare.number, 17);
+        let after = state_hash(&tree);
+        tree.spare.number = 9;
+        tree.hidden.number = 10;
+        assert_eq!(state_hash(&tree), after);
+    }
+
+    #[test]
+    fn generic_typed_leaves_work_inside_generic_containers() {
+        #[derive(Reflect)]
+        #[reflect(typed)]
+        struct Leaf<T>(T);
+        let mut values = Wrapper(vec![Leaf(3u32), Leaf(7)]);
+        values.visit_mut(&mut |value| value.downcast_mut::<Leaf<u32>>().unwrap().0 += 1);
+        assert_eq!(values.to_save(), json!([4, 8]));
+    }
+
+    #[test]
+    fn a_typed_struct_is_one_leaf_and_handwritten_borrowed_views_need_no_visitor() {
+        #[derive(Reflect)]
+        #[reflect(typed)]
+        struct Pair {
+            left: Leaf,
+            right: Leaf,
+        }
+        let mut pair = Pair { left: Leaf { number: 3 }, right: Leaf { number: 7 } };
+        pair.visit_mut(&mut |item| item.downcast_mut::<Pair>().unwrap().right.number = 4);
+        assert_eq!(pair.to_value(), json!({"left": {"number":3}, "right":{"number":4}}));
+        assert_eq!(pair.to_save(), pair.to_value());
+        assert!(pair.as_any().is_none());
+        let mut view = Group { list: false, parts: &[Part { key: "pair", item: &pair, saved: true }] };
+        view.visit_mut(&mut |_| panic!("a borrowed view has no mutable leaves"));
+        assert_eq!(view.to_save()["pair"], pair.to_save());
+    }
 }

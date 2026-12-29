@@ -41,6 +41,7 @@ assert!(notes.is_empty());
 
 | Attribute | On | Effect |
 |---|---|---|
+| `#[reflect(typed)]` | struct | `visit_mut` visits the whole struct as `Any`. Reading, saving and hashing still use its fields |
 | `#[reflect(default)]` | type | A file may leave out any field; `Default` of the type fills it |
 | `#[reflect(text = "like")]` | struct | A text alone is this field, with the default for all others: `"oak"` is `{"like": "oak"}` |
 | `#[reflect(check = function)]` | struct | `fn(&Self, &Value, &mut Reader)` sees what was read, and tells what is wrong with it as a whole |

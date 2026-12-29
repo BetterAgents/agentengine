@@ -49,6 +49,9 @@ impl World {
             .map(|entity| {
                 let mut one = Map::new();
                 one.insert("id".into(), entity.to_value());
+                if let Some(stamp) = self.source_stamp(entity) {
+                    one.insert("source_stamp".into(), stamp.into());
+                }
                 if let Some(name) = self.name(entity) {
                     one.insert("name".into(), name.into());
                 }
@@ -118,6 +121,13 @@ impl World {
         world.free = free.iter().map(|e| e.index).collect();
         for (entity, one) in ids.iter().zip(entities) {
             reader.within(&entity.to_string(), |reader| {
+                if let Some(stamp) = one.get("source_stamp") {
+                    let Some(stamp) = stamp.as_u64() else {
+                        reader.problem("invalid source stamp", "use an intact save");
+                        return;
+                    };
+                    world.set_source_stamp(*entity, Some(stamp));
+                }
                 if let Some(name) = one["name"].as_str() {
                     world.rename(*entity, name);
                 }
@@ -193,6 +203,9 @@ impl World {
 }
 
 impl Reflect for World {
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        visit(self);
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -212,6 +225,15 @@ impl Reflect for World {
             if slot.alive {
                 hash.bytes(slot.name.as_deref().unwrap_or_default().as_bytes());
                 hash.word(slot.parent.map_or(u64::MAX, Entity::to_bits));
+            }
+        }
+        // Leave the fingerprint of a world without provenance unchanged.
+        if let Some(sources) = self.sources.as_deref() {
+            hash.bytes(b"source_stamps");
+            hash.word(sources.len() as u64);
+            for (entity, stamp) in sources {
+                hash.word(entity.to_bits());
+                hash.word(*stamp);
             }
         }
         // A type without components counts as one that was never used.
@@ -279,6 +301,7 @@ impl Reflect for World {
             types: self.types.clone(),
             margin: self.margin.clone(),
             slots: self.slots.clone(),
+            sources: self.sources.clone(),
             free: self.free.clone(),
             reserved: self.reserved,
             sparse: self.sparse,
@@ -295,4 +318,49 @@ impl Reflect for World {
     fn describe(_: &mut Shapes) -> Shape {
         Shape::Map(Box::new(Shape::Any))
     }
+}
+
+#[test]
+fn source_stamps_follow_the_saved_instance_and_never_follow_a_reused_slot() {
+    let mut world = World::new();
+    let root = world.spawn("root");
+    let child = world.spawn("child");
+    world.attach(child, Some(root)).unwrap();
+    let hash = |world: &World| {
+        let mut hash = StateHash::new();
+        world.hash_state(&mut hash);
+        hash.finish()
+    };
+    let stock = world.clone();
+    assert!(world.to_save()["entities"][0].get("source_stamp").is_none());
+    assert!(world.sources.is_none());
+    world.set_source_stamp(root, Some(u64::MAX));
+    world.set_source_stamp(child, Some(6));
+    assert_ne!(hash(&world), hash(&stock));
+    let mut reader = Reader::strict();
+    for mut copy in [
+        world.clone(),
+        world.copy_state(&mut reader).unwrap(),
+        World::from_value(&world.to_save(), &mut reader).unwrap(),
+    ] {
+        assert_eq!(hash(&copy), hash(&world));
+        assert_eq!(copy.source_stamp(root), Some(u64::MAX));
+        copy.despawn(root);
+        let fresh = copy.spawn("root");
+        assert_eq!(fresh.index(), root.index());
+        assert_ne!(fresh, root);
+        copy.set_source_stamp(root, Some(1));
+        assert_eq!(copy.source_stamp(fresh), None);
+        assert_eq!(copy.source_stamp(child), None);
+        assert!(copy.sources.is_none());
+    }
+    world.set_source_stamp(child, None);
+    world.set_source_stamp(root, None);
+    assert!(world.sources.is_none());
+    assert_eq!(world.to_save(), stock.to_save());
+    assert_eq!(hash(&world), hash(&stock));
+    world.set_source_stamp(root, Some(7));
+    assert!(world.suspend(root) && world.resume(root));
+    assert_eq!(world.source_stamp(root), None);
+    assert!(reader.take_problems().is_empty());
 }

@@ -200,13 +200,13 @@ impl Heeded {
         let ask = |ask: &Ask| match ask {
             Ask::Save { name, .. } => format!("saves `{name}`"),
             Ask::Delete(name) => format!("deletes the saved game `{name}`"),
-            Ask::Load(name) => format!("loads the saved game `{name}`"),
+            Ask::Load { name, .. } => format!("loads the saved game `{name}`"),
             Ask::Quit => "ends the program".into(),
         };
         self.asks = told.asks.iter().map(ask).collect();
         self.music =
             told.music.as_ref().map(|name| name.as_ref().map_or("silence".into(), |name| format!("music {name}")));
-        self.loads = told.asks.iter().any(|ask| matches!(ask, Ask::Load(_)));
+        self.loads = told.asks.iter().any(|ask| matches!(ask, Ask::Load { .. }));
         let text = |event: &Value| match (event["text"].as_str(), event.as_str()) {
             (Some(text), _) | (_, Some(text)) => format!("log {text:?}"),
             _ => format!("log {event}"),

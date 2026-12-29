@@ -242,6 +242,10 @@ impl<G: Game> Host<G> {
         self.step_from(None);
     }
     pub(crate) fn step_from(&mut self, commands: Option<Commands>) {
+        let Some(tick) = self.session.next_tick() else { return };
+        let prepared = self.session.prepare_layers();
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         #[cfg(not(feature = "packaged"))]
         {
             self.note_aside();
@@ -260,11 +264,11 @@ impl<G: Game> Host<G> {
         if let Some(mut watch) = self.watch.take::<Watch<G>>() {
             watch.before(&mut self.session);
             let began = Instant::now();
-            self.session.advance(commands);
+            self.session.advance_prepared(tick, commands, prepared);
             watch.after(self, began.elapsed());
             self.watch.put(watch);
         } else {
-            self.session.advance(commands);
+            self.session.advance_prepared(tick, commands, prepared);
         }
         self.tune.stepped(&mut self.session);
         self.film_now();
@@ -432,6 +436,17 @@ impl Host<dyn AnyGame> {
 
     /// Draw another world than the one of the game.
     pub fn draw(&mut self, other: &Session<dyn AnyGame>, shot: &Shot) -> Result<Pixels> {
+        #[cfg(feature = "mods")]
+        let original = self.composer.select(&other.base().library);
+        let picture = self.draw_session(other, shot);
+        #[cfg(feature = "mods")]
+        if let Some(original) = original {
+            self.composer = original;
+        }
+        picture
+    }
+
+    fn draw_session(&mut self, other: &Session<dyn AnyGame>, shot: &Shot) -> Result<Pixels> {
         let mut picture = self.composer.compose(other, shot, &[])?;
         self.tell(std::mem::take(&mut picture.faults));
         self.painter()?;
@@ -567,7 +582,18 @@ impl Host<dyn AnyGame> {
 
     /// Read tables, shaders, models and pictures again.
     pub fn reload(&mut self) -> Vec<Fault> {
+        #[cfg(feature = "mods")]
+        let _before = self.session.base().tables();
         let mut faults = self.session.files.read(true);
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if self.session.files.mods.is_some()
+            && let Err(problems) = self.session.reload_scenes()
+        {
+            faults.extend(problems);
+            return faults;
+        }
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         self.session.read_bindings();
         self.composer.library.reload();
         if let Graphics::Open(painter) = &mut self.graphics
@@ -812,6 +838,8 @@ impl Host<dyn AnyGame> {
     /// Move the pointer to a pixel.
     pub fn pointer(&mut self, at: Vec2) -> Result<()> {
         // No window tells it if there is none, and whoever looks around by hand asks for it.
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         let captured = self.session.state.game.mouse() == Mouse::Captured;
         self.session.controls.capture(captured);
         if !self.session.smooth && !captured {
@@ -828,6 +856,8 @@ impl Host<dyn AnyGame> {
     /// Move the mouse by so many points. While the game has captured it, that turns the view, and otherwise it moves the
     /// pointer.
     pub fn turn(&mut self, by: Vec2) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         let captured = self.session.state.game.mouse() == Mouse::Captured;
         if captured {
             self.session.controls.capture(true);

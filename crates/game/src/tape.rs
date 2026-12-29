@@ -141,6 +141,12 @@ impl<G: Game> Tape<G> {
     pub fn of_the_last() -> Self {
         Self { least: Some(KEPT), ..Self::new() }
     }
+    #[cfg(all(test, feature = "mods", not(feature = "packaged")))]
+    pub(crate) fn simulate_copy_cost(&mut self, cost: Duration) {
+        self.budget = Budget::new();
+        self.budget.spend(cost);
+    }
+
     /// Somebody needs so many of the last ticks, or as many as usual.
     pub fn needs(&mut self, ticks: usize) {
         self.least = self.least.map(|_| ticks.max(KEPT));
@@ -290,6 +296,8 @@ impl<G: Game> Tape<G> {
             go_on()?;
             crate::tuning::go_on_with(tables);
             let base = crate::base::Base::with(common);
+            #[cfg(feature = "mods")]
+            let _tables = base.tables();
             let mut copy = Session::around(start.game.clone(), base, crate::game::Settings::of::<G>())?;
             copy.back_to(&start);
             copy.files = crate::files::Files::none();
@@ -334,6 +342,12 @@ impl<G: Game> Tape<G> {
             run.hands.truncate(left - ticks);
         }
         (self.edits, self.lost) = (session.edits, 0);
+        // The files used by the resumed game can differ from the ones at the start of the run.
+        // Keep the old run for playback and force a new starting copy at the next tick.
+        #[cfg(feature = "mods")]
+        if self.runs.back().is_some_and(|run| !run.start.base().same_recording_files(session.base())) {
+            self.edits = session.edits.wrapping_sub(1);
+        }
     }
 }
 
@@ -364,6 +378,8 @@ impl<G: Game> Host<G> {
             for (at, run) in tape.runs.iter().enumerate().skip(first) {
                 let mut session = run.start.copy()?;
                 std::mem::swap(&mut session, &mut host.session);
+                #[cfg(feature = "mods")]
+                let original = host.composer.select(&host.session.base().library);
                 let mut played = Ok(true);
                 for (i, hand) in run.hands.iter().enumerate() {
                     if left == ticks {
@@ -390,6 +406,10 @@ impl<G: Game> Host<G> {
                     if !matches!(played, Ok(true)) {
                         break;
                     }
+                }
+                #[cfg(feature = "mods")]
+                if let Some(original) = original {
+                    host.composer = original;
                 }
                 std::mem::swap(&mut session, &mut host.session);
                 if !played? {

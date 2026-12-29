@@ -51,6 +51,11 @@ impl Clip {
     pub fn frames(&self) -> &[Frame] {
         &self.frames
     }
+    /// Whether another handle currently retains the sample buffer. This is
+    /// a snapshot for cache eviction only. It can change immediately.
+    pub fn shared(&self) -> bool {
+        Arc::strong_count(&self.frames) > 1
+    }
     pub fn duration(&self) -> f64 {
         self.frames.len() as f64 / self.rate as f64
     }

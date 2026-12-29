@@ -7,8 +7,7 @@ listener transforms. The simulation has no audio dependency.
   Send `play`, `update`, `pause`, `seek`, `stop`, `listener` and `bus` from presentation.
   A `Playback` reports playing state and source position in seconds. Use
   `play_together` and `seek_together` to keep score stems on the same sample.
-  Set `Player.start_seconds` when submitting a play with an offset. The first
-  mix preserves the attack. Later gain changes ramp over 512 frames.
+  `Player.start_seconds` sets an offset. The first mix keeps the attack. Later gain changes ramp over 512 frames.
 - `Clip::wav` reads RIFF PCM including smpl loops. `Clip::pcm` takes signed
   8-bit or little-endian 16-bit AudioStreamWAV bytes. `Clip::qoa` takes the
   complete imported QOA payload. `Clip::generated` takes stereo f32 frames.
@@ -25,8 +24,8 @@ listener transforms. The simulation has no audio dependency.
   rendering waits for the decoder outside the callback.
 - `Spatial` uses a 0.5 global panning strength. Supply an orthonormal
   listener basis. `Bus` zero is master. Each other bus sends to an earlier
-  bus. There are 16 buses, 256 voices and 1024 command slots. Full queues
-  return a Fault. Overlapping plays of one ID fade the oldest voices first.
+  bus. There are 16 buses, 256 voices and 1024 command slots. Full queues and groups that
+  displace a pending transition get a fault. Overlapping plays of one ID fade the oldest first.
 - `Controller::room(slot, Some(Place::Network(Reverb::CAVE)))` puts a place into one
   of two slots. Each has early reflections and a tail of sixteen delays with a decay
   time for low, middle and high tones. `sized` and `lasting` fit one of the eight
@@ -47,10 +46,12 @@ listener transforms. The simulation has no audio dependency.
   sets gain and cutoff together. `Air.from` replaces a spatial player's position.
   `Air.pitch` multiplies its pitch by 0.5 to 2 and glides over 1024 frames.
 - `Player.at` begins a play at a `Moment`, when another player reaches a point in
-  its source. `stop_at` ends several there, to the sample. `Player.after` adds up
-  to ten seconds after the moment. Pause freezes that delay. The countdown for
+  its source. The clock stays on that play even if the ID is reused. `stop_at` ends several there.
+  `Player.after` adds up to ten seconds. Pause freezes that delay. The countdown for
   `stop_after(id, delay, fade)` continues during pause. `stop(id)` cancels the wait.
   `Player.glide` sets the duration of a volume change.
+  `replace_together` publishes both groups at once. For a timed switch both must fit in 256 voices
+  and the polyphony of shared IDs. On `Ok(None)` retry the same group and moment next picture.
 - `live(rate, seconds)` returns a mono input and a source. Gaps fade over 5 ms.
   `push` returns the accepted prefix and `waiting` counts queued samples. For
   speech, if the ring fills, call `clear()` and retry the newest packet. Also
