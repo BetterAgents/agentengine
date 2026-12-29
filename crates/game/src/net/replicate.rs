@@ -315,7 +315,9 @@ impl Projection {
             let common = kinds(names.keys().map(|&e| (objects.kind(e).unwrap_or_default(), 1)));
             let order = crowd::order(objects, game, plan, peer, &names, |id| self.sent.contains_key(&id));
             names = order.into_iter().take(ROOTS).collect();
-            self.crowd = Some(Crowd { names: names.clone(), until: self.turn + CHOICE, all, common });
+            // Guests who have joined together choose in different ticks.
+            let until = self.turn + CHOICE - (self.turn + u64::from(peer)) % CHOICE;
+            self.crowd = Some(Crowd { names: names.clone(), until, all, common });
         }
         names
     }
