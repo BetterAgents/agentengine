@@ -100,15 +100,24 @@ fn reordering_aliases_over_a_stock_field_changes_the_result_and_hash() {
 
 #[test]
 fn aliases_inside_a_shared_table_follow_the_writers_of_its_fields() {
+    for key in ["look", "parts", "entities"] {
+        check_shared_aliases(key);
+    }
+}
+
+fn check_shared_aliases(key: &str) {
     let base = Scenes::from_texts([
-        ("values.toml", "look = { far = 1, wide = 2 }"),
-        ("scenes/level.toml", "entities.a.sees = '$look'"),
+        ("values.toml", format!("{key} = {{ far = 1, wide = 2 }}")),
+        ("scenes/level.toml", format!("entities.a.sees = '${key}'")),
+        ("scenes/row/0_0.toml", String::new()),
+        ("maps/field.toml", "cell = 100\nnear = 1\nahead = 1\nalways = ['level']\ncells = 'row/*'".into()),
     ]);
-    let layer = |name: &str, text: &str| (name.to_owned(), "values.add.toml".to_owned(), text.to_owned());
-    let far = layer("near", "look.far = 3");
-    let feet = layer("high", "look.feet = 20");
+    let layer = |name: &str, text: &str| (name.to_owned(), "values.add.toml".to_owned(), format!("{key}.{text}"));
+    let far = layer("near", "far = 3");
+    let feet = layer("high", "feet = 20");
     let mut hot = base.clone();
     let mut live = load(&hot);
+    let mut map = hot.map(&types(), "field").unwrap();
     for (layers, expected, winner) in [([far.clone(), feet.clone()], 5., "high"), ([feet, far], 3., "near")] {
         let cold = base.layered(layers).unwrap();
         let faults = cold.check(&types());
@@ -116,13 +125,65 @@ fn aliases_inside_a_shared_table_follow_the_writers_of_its_fields() {
             faults.iter().any(|f| is_warning(f) && f.cause.contains("near") && f.cause.contains("high")),
             "{faults:?}"
         );
+        assert_eq!(get::<Sees>(&load(&cold), "a").far, expected);
+        assert_ne!(hot.hash(), cold.hash(), "{key}");
         let (mut next, edits) = hot.towards(&cold);
+        assert!(!edits.is_empty(), "{key}");
+        let fresh = cold.map(&types(), "field").unwrap();
+        assert_ne!(map.files_hash(), fresh.files_hash(), "{key}");
+        next.clone().reload_map(&mut map, &edits).unwrap();
+        assert_eq!(map.files_hash(), fresh.files_hash());
+        assert_eq!(get::<Sees>(&map.world, "a").far, expected);
         next.reload(&mut live, &edits).unwrap();
         hot = next;
         assert_eq!(get::<Sees>(&live, "a"), Sees { far: expected, wide: 2. });
         assert_eq!(get::<Sees>(&live, "a"), get::<Sees>(&load(&cold), "a"));
         let found = hot.where_from(&live, "a/sees/far").unwrap();
         assert_eq!(found.lines[0].0, format!("mods/{winner}/values.add.toml"));
+    }
+}
+
+#[test]
+fn aliases_inside_local_values_and_component_fields_follow_their_writers() {
+    #[derive(Clone, Reflect, Component)]
+    struct View {
+        parts: Sees,
+        entities: Sees,
+    }
+    let mut types = types();
+    types.add::<View>();
+    for (path, key, level) in [
+        ("scenes/level", "values", "entities.a.view.parts = '$parts'\nentities.a.view.entities = '$entities'"),
+        ("scenes/level", "entities.a.view", ""),
+        ("prefabs/owl", "parts.tip.view", "entities.a.prefab = 'owl'"),
+    ] {
+        let fields = |field: &str| format!("{key}.parts.{field}\n{key}.entities.{field}");
+        let patch = |name: &str, field| (name.to_owned(), format!("{path}.add.toml"), fields(field));
+        let base = if path == "scenes/level" {
+            scenes(&format!("{}\n{level}", fields("far = 1")))
+        } else {
+            Scenes::from_texts([("prefabs/owl.toml", fields("far = 1")), ("scenes/level.toml", level.into())])
+        };
+        let far = patch("near", "far = 3");
+        let feet = patch("high", "feet = 20");
+        let before = base.layered([far.clone(), feet.clone()]).unwrap();
+        let after = base.layered([feet, far]).unwrap();
+        let load = |scenes: &Scenes| {
+            let mut world = World::with_types(types.clone());
+            scenes.load(&mut world, "level").unwrap();
+            world
+        };
+        let read = |world: &World| {
+            let view = get::<View>(world, if path == "scenes/level" { "a" } else { "a.tip" });
+            (view.parts.far, view.entities.far)
+        };
+        let mut live = load(&before);
+        assert_eq!(read(&live), (5., 5.));
+        assert_eq!(read(&load(&after)), (3., 3.));
+        assert_ne!(before.hash(), after.hash(), "{key}");
+        let (mut next, edits) = before.towards(&after);
+        next.reload(&mut live, &edits).unwrap();
+        assert_eq!(read(&live), (3., 3.), "{key}");
     }
 }
 

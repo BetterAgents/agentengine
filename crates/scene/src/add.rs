@@ -354,6 +354,14 @@ fn remove_local(
     Ok(gone)
 }
 
+/// A scene starts with entities, a prefab with parts. Below either,
+/// each step into another collection goes through a name and then `parts`.
+fn declarations(kind: Kind, keys: &[String]) -> bool {
+    let Some((first, rest)) = keys.split_first() else { return false };
+    matches!((kind, first.as_str()), (Kind::Scene, "entities") | (Kind::Prefab, "parts"))
+        && rest.chunks(2).all(|pair| matches!(pair, [_, parts] if parts == "parts"))
+}
+
 fn merge(
     to: &mut Value,
     patch: &Value,
@@ -450,8 +458,8 @@ fn merge(
     // types are known, preserve their last-write order in the text and hash.
     // Never reorder entity or part declarations, including table constants.
     let number = |value: &Value| value.is_number() || value.as_str().is_some_and(|s| s.starts_with('$'));
-    if matches!(Kind::of(file), Some(Kind::Scene | Kind::Prefab | Kind::Values))
-        && !keys.last().is_some_and(|key| matches!(key.as_str(), "entities" | "parts"))
+    if let Some(kind @ (Kind::Scene | Kind::Prefab | Kind::Values)) = Kind::of(file)
+        && !declarations(kind, keys)
         && let Some(current) = to.as_object_mut()
         // When expanding a constant, replay the local fields in the order
         // already established by their writers, even over existing keys.
@@ -569,12 +577,6 @@ impl Introductions {
     fn added(&self, origin: &crate::Origin) -> bool {
         self.files.get(&origin.file).is_some_and(|file| file.names.contains(&origin.name))
     }
-
-    pub(crate) fn replaced(&self, world: &World, entity: Entity) -> bool {
-        world
-            .get::<crate::Origin>(entity)
-            .is_some_and(|origin| self.added(origin) && world.source_stamp(entity) != Some(stamp(entity, origin)))
-    }
 }
 
 struct Introduced {
@@ -591,6 +593,45 @@ fn stamp(entity: Entity, origin: &crate::Origin) -> u64 {
     hash.bytes(origin.file.as_bytes());
     hash.bytes(origin.name.as_bytes());
     hash.finish()
+}
+
+/// An unstamped instance of a layer declaration may be a replacement or an old save.
+/// Once that declaration leaves the layer, its name alone would look like ordinary
+/// stock on the next reload. Remember the exception on the instance across saves.
+pub(crate) fn protected(
+    world: &mut World,
+    old: Option<&Introductions>,
+    new: Option<&Introductions>,
+    changes: &mut Vec<crate::Change>,
+) -> BTreeSet<Entity> {
+    let mut protected: BTreeSet<_> = world.protected_sources().collect();
+    let Some(old) = old else { return protected };
+    let mut remember = Vec::new();
+    for (entity, origin) in world.all::<crate::Origin>() {
+        if !old.added(origin) || world.source_stamp(entity) == Some(stamp(entity, origin)) {
+            continue;
+        }
+        if protected.insert(entity) && !new.is_some_and(|next| next.added(origin)) {
+            remember.push(entity);
+        }
+    }
+    for entity in remember {
+        let name = world.label(entity);
+        if let Some(stale) = world.source_stamp(entity) {
+            changes.push(crate::Change {
+                path: format!("{name}/source_stamp"),
+                before: stale.into(),
+                after: Value::Null,
+            });
+        }
+        world.protect_source(entity);
+        changes.push(crate::Change {
+            path: format!("{name}/source_protected"),
+            before: Value::Null,
+            after: true.into(),
+        });
+    }
+    protected
 }
 
 /// A surviving definition can move between stock and a layer without
@@ -1118,6 +1159,31 @@ mod tests {
     }
 
     #[test]
+    fn rewriting_constant_references_keeps_entity_and_part_declaration_order() -> Result<()> {
+        let base = Scenes::from_texts([
+            (VALUES, "first.ink.amount = 1\nsecond.ink.amount = 2"),
+            ("prefabs/tip.toml", "parts.a = '$first'\nparts.b = '$second'"),
+            (
+                "scenes/main.toml",
+                "entities.a = '$first'\nentities.b = '$second'\nentities.pen.prefab = 'tip'\n\
+                 entities.pen.parts.a.parts.x = '$first'\nentities.pen.parts.a.parts.y = '$second'",
+            ),
+        ]);
+        let edited = base.layered([
+            layer("one", "scenes/main.add.toml", "entities.b = '$second'\nentities.pen.parts.a.parts.y = '$second'"),
+            layer("one", "prefabs/tip.add.toml", "parts.b = '$second'"),
+            layer("two", "scenes/main.add.toml", "entities.a = '$first'\nentities.pen.parts.a.parts.x = '$first'"),
+            layer("two", "prefabs/tip.add.toml", "parts.a = '$first'"),
+        ])?;
+        let (mut before, mut after) = (world(), world());
+        base.load(&mut before, "main")?;
+        edited.load(&mut after, "main")?;
+        assert_eq!(agentengine_reflect::save(&before), agentengine_reflect::save(&after));
+        assert_eq!(base.hash(), edited.hash());
+        Ok(())
+    }
+
+    #[test]
     fn a_whole_table_constant_tracks_the_writer_of_each_entity() -> Result<()> {
         let stock = Scenes::from_texts([
             ("values.toml", "crew.a.ink.amount = 1\ncrew.b.ink.amount = 2\ncrew.b.parts.cap.ink.amount = 3"),
@@ -1406,16 +1472,17 @@ mod tests {
         Ok(())
     }
 
+    fn revision(stock: bool, amount: u32) -> Result<Scenes> {
+        let text = if stock { "entities.pen.ink.amount = 1" } else { "" };
+        Scenes::from_texts([("scenes/main.toml", text)]).layered([layer(
+            "draw",
+            "scenes/main.add.toml",
+            &format!("entities.pen.ink.amount = {amount}"),
+        )])
+    }
+
     #[test]
     fn a_surviving_entity_follows_ownership_changes_on_each_reload() -> Result<()> {
-        let revision = |stock: bool, amount: u32| {
-            let text = if stock { "entities.pen.ink.amount = 1" } else { "" };
-            Scenes::from_texts([("scenes/main.toml", text)]).layered([layer(
-                "draw",
-                "scenes/main.add.toml",
-                &format!("entities.pen.ink.amount = {amount}"),
-            )])
-        };
         for first in [3, 2] {
             let mut hot = revision(true, 2)?;
             let mut live = world();
@@ -1436,35 +1503,103 @@ mod tests {
         Ok(())
     }
 
+    fn unowned_pen(adopted: bool) -> Result<(Scenes, World, Entity)> {
+        let hot = revision(false, 2)?;
+        let mut live = world();
+        hot.load(&mut live, "main")?;
+        let mut pen = live.find("pen").unwrap();
+        if adopted {
+            assert!(live.despawn(pen));
+            pen = live.spawn("pen");
+            crate::adopt(&mut live, pen, "main")?;
+        } else {
+            // The old save format carried no proof of ownership.
+            live.set_source_stamp(pen, None);
+        }
+        live.with(pen, Ink { amount: 37, strength: 3 });
+        Ok((hot, live, pen))
+    }
+
     #[test]
     fn repeated_layer_edits_keep_unstamped_and_replaced_instances() -> Result<()> {
-        let base = Scenes::from_texts([("scenes/main.toml", "")]);
-        let revision = |amount| {
-            base.layered([layer("draw", "scenes/main.add.toml", &format!("entities.pen.ink.amount = {amount}"))])
-        };
         for adopted in [false, true] {
-            let mut hot = revision(2)?;
-            let mut live = world();
-            hot.load(&mut live, "main")?;
-            let mut pen = live.find("pen").unwrap();
-            if adopted {
-                assert!(live.despawn(pen));
-                pen = live.spawn("pen");
-                crate::adopt(&mut live, pen, "main")?;
-            } else {
-                // The old save format carried no proof of ownership.
-                live.set_source_stamp(pen, None);
-            }
-            live.with(pen, Ink { amount: 37, strength: 3 });
-            for cold in [revision(3)?, revision(4)?, base.clone()] {
+            let (mut hot, mut live, pen) = unowned_pen(adopted)?;
+            let empty = Scenes::from_texts([("scenes/main.toml", "")]);
+            let stock = Scenes::from_texts([("scenes/main.toml", "entities.pen.ink.amount = 5")]);
+            for cold in [revision(false, 3)?, revision(false, 4)?, empty.clone(), stock, empty] {
                 let (mut next, edits) = hot.towards(&cold);
-                next.reload(&mut live, &edits).unwrap();
+                let changes = next.reload(&mut live, &edits).unwrap();
+                if cold.sources.is_some() {
+                    assert!(changes.is_empty() && live.protected_sources().next().is_none());
+                }
                 hot = next;
                 assert_eq!(live.find("pen"), Some(pen));
                 assert_eq!(live.get::<Ink>(pen).unwrap().amount, 37);
                 assert_eq!(live.source_stamp(pen), None);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_changes_cannot_claim_a_replacement_or_an_unstamped_save() -> Result<()> {
+        let stock = |text| Scenes::from_texts([("scenes/main.toml", text)]);
+        for adopted in [true, false] {
+            let (mut hot, mut live, pen) = unowned_pen(adopted)?;
+            for cold in [
+                revision(true, 2)?,
+                revision(false, 2)?,
+                stock(""),
+                stock("entities.pen.ink.amount = 4"),
+                stock("entities.pen.ink.amount = 5"),
+                revision(false, 6)?,
+                revision(true, 7)?,
+                stock(""),
+            ] {
+                let (mut next, edits) = hot.towards(&cold);
+                let before = agentengine_reflect::save(&live);
+                let changes = next.reload(&mut live, &edits).unwrap();
+                let saved = agentengine_reflect::save(&live);
+                assert_eq!(changes.is_empty(), before == saved, "{changes:?}");
+                assert_eq!(live.find("pen"), Some(pen));
+                assert_eq!(live.get::<Ink>(pen).unwrap().amount, 37);
+                assert_eq!(live.source_stamp(pen), None);
+                assert!(live.protected_sources().eq([pen]));
+                // Even a fresh receiver of the saved world must know whose pen this is.
+                let reader = agentengine_reflect::Reader::strict().give(Arc::new(world().types().clone()));
+                (live, _) = agentengine_reflect::load_with(&saved, reader)?;
+                hot = cold;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adopting_a_prefab_ends_the_protection_of_its_old_parts() -> Result<()> {
+        let base = |tip| Scenes::from_texts([("scenes/main.toml", ""), ("prefabs/tip.toml", tip)]);
+        let layered = base("").layered([layer("draw", "prefabs/tip.add.toml", "parts.cap.ink.amount = 1")])?;
+        let mut live = world();
+        layered.load(&mut live, "main")?;
+        let pen = layered.spawn(&mut live, "tip", "pen", ())?;
+        let cap = live.find("pen.cap").unwrap();
+        let stale = !live.source_stamp(cap).unwrap();
+        live.set_source_stamp(cap, Some(stale));
+        let (mut next, edits) = layered.towards(&base("parts.cap.ink.amount = 2"));
+        let changes = next.reload(&mut live, &edits).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].path, "pen.cap/source_stamp");
+        assert_eq!(changes[0].before, stale);
+        assert_eq!(changes[1].path, "pen.cap/source_protected");
+        assert_eq!(changes[1].after, true);
+        assert_eq!(live.get::<Ink>(cap).unwrap().amount, 1);
+        assert!(live.protected_sources().eq([cap]));
+        crate::adopt(&mut live, pen, "main")?;
+        assert!(live.protected_sources().next().is_none());
+        assert_eq!(live.source_stamp(cap), None);
+        let scene = |n| Edits::new().write("scenes/main.toml", format!("entities.pen.parts.cap.ink.amount = {n}"));
+        next.reload(&mut live, &scene(3)).unwrap();
+        next.reload(&mut live, &scene(4)).unwrap();
+        assert_eq!(live.get::<Ink>(cap).unwrap().amount, 4);
         Ok(())
     }
 

@@ -84,9 +84,9 @@ that it is written), `to_prefab`, `diff`, `extends`, `needs` and `remove`.
 - A component can bring parts, see `Maker` in [`agentengine-world`](../world): a plan of rooms brings its walls. They are
   parts like those in the file. So a file can change one, `parts.door-1.light = {}`, or remove it, `remove = ["parts.door-1"]`,
   and a mistake in them is told at the field, or at the letter of a text, that asked for it.
-- `reload` applies what differs between the old and the new **file**. What the game has changed since stays, and what it
-  has removed stays away. It is no command of the simulation, so a recording that runs is only true up to it, unless the
-  list of changes is empty. Keep `scenes.hash()` with a recording: it is the same as long as the files mean the same.
+- `reload` applies only **file** changes. Other game changes stay, and removed entities stay gone. Replacements
+  for layer entities stay protected across saves even if the base file takes over their names. A recording is valid
+  up to the first reload with changes. Keep `scenes.hash()` with it. The hash stays the same while the files mean the same.
 - `to_text` gives the same state again, bit for bit. What a file cannot say is in its `notes`.
 
 ## Speed

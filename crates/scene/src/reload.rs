@@ -101,12 +101,9 @@ impl Scenes {
         let mut changes = Vec::new();
         // A child can have been attached to a parent from a different load.
         // Determine ownership across all groups before removing the first one.
-        let mut protected = BTreeSet::new();
         let before = self.introduced(world.types());
         let after = new.introduced(world.types());
-        if let Some(added) = &before {
-            protected.extend(world.all::<Origin>().filter_map(|(id, _)| added.replaced(world, id).then_some(id)));
-        }
+        let protected = crate::add::protected(world, before.as_deref(), after.as_deref(), &mut changes);
         for group in groups(world) {
             let scenes = &new;
             let templates =
