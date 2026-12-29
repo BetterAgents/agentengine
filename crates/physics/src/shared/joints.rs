@@ -40,6 +40,14 @@ fn same_place(a: &Joint, b: &Joint) -> bool {
         && axis(&a.kind) == axis(&b.kind)
 }
 
+impl Joint {
+    /// The same request, including a copy of an invalid number. A refused
+    /// joint may contain a NaN, which compares unequal even to itself.
+    pub fn same_request(&self, other: &Self) -> bool {
+        self == other || crate::codec::encode(self) == crate::codec::encode(other)
+    }
+}
+
 impl Physics {
     /// Make, change and remove joints until they are like the components.
     pub(super) fn fasten(&mut self, world: &mut World) -> bool {
@@ -289,7 +297,9 @@ impl Physics {
     /// Whether the solver tried this exact joint and could not fasten it.
     /// An unknown entity or a changed request gives no evidence of refusal.
     pub fn joint_refused(&self, entity: Entity, wanted: &Joint) -> bool {
-        self.link(entity).is_some_and(|link| link.fastened.is_none() && link.joint.as_deref() == Some(wanted))
+        self.link(entity).is_some_and(|link| {
+            link.fastened.is_none() && link.joint.as_deref().is_some_and(|held| held.same_request(wanted))
+        })
     }
 
     /// How hard the joint of an entity was pulled in the last step, in newtons.

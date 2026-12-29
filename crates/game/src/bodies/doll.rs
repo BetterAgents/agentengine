@@ -379,8 +379,10 @@ fn turn_clear(world: &World, physics: &Physics, limb: Entity, place: &mut Transf
         let reach = reach(a).max(reach(b));
         steps = ((from.angle_to(to) * reach / (0.75 * f64::from(radius))).ceil() as u32).max(1);
     }
-    // Bound work on very long, narrow shapes. Finish the turn on later ticks.
-    for i in 1..=steps.min(64) {
+    // Fitted limbs have a radius of at least a hundredth of the figure's
+    // height. Allow even a half turn at full reach (419 steps) in the final
+    // solve before sleep. Bound the work for arbitrary replacement shapes.
+    for i in 1..=steps.min(512) {
         place.rotation = if i == steps { to } else { from.slerp(to, f64::from(i) / f64::from(steps)).normalized() };
         let mut offset = Vec3::ZERO;
         physics.penetrations(limb, Some(place), &Filter::all().still(), |_, normal, depth| {
@@ -460,6 +462,22 @@ fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library,
                     let whole = clear(physics, doll.limbs[parent], &up, push);
                     if (push - whole).length_squared() < left {
                         shift = whole;
+                    }
+                }
+                // If a slope turns a sideways pull upwards, the child may
+                // be free to follow up the wall. Keep sliding until the parent
+                // has covered the blocked part of the pull. Only move the pair
+                // together if both sweeps fit, and avoid long detours.
+                let covered = shift.dot(rest);
+                let needed = rest.length_squared();
+                if !held[i] && covered > 0. && covered < needed - 1e-14 {
+                    let along = shift * (needed / covered);
+                    if along.length_squared() <= 4. * needed {
+                        let climb = clear(physics, doll.limbs[parent], &up, along);
+                        let follow = climb - push;
+                        if (follow - clear(physics, limb, &poses[i], follow)).length_squared() < 1e-12 {
+                            shift = climb;
+                        }
                     }
                 }
                 poses[parent].position += shift;

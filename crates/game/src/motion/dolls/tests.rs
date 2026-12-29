@@ -300,10 +300,15 @@ fn a_joint_refused_by_the_solver_is_broken_even_when_its_component_remains() {
     assert!(report.check().unwrap_err().cause.contains("tick 7"));
 }
 
-fn refused_before_freeze() -> (tempfile::TempDir, Play<DropTest>) {
+fn refused_before_freeze(axis: Vec3) -> (tempfile::TempDir, Play<DropTest>) {
     let (folder, mut play) = start();
     play.step(6);
-    reject_head(&mut play.game_mut().world);
+    let world = &mut play.game_mut().world;
+    let child = head(world);
+    let JointKind::Limb { axis: request, .. } = &mut world.get_mut::<Joint>(child).unwrap().kind else {
+        unreachable!()
+    };
+    *request = axis;
     play.step(1);
     let game = play.game_mut();
     assert!(game.physics.joint_force(head(&game.world)).is_none());
@@ -313,7 +318,16 @@ fn refused_before_freeze() -> (tempfile::TempDir, Play<DropTest>) {
 
 #[test]
 fn a_frozen_watch_reports_a_joint_refused_before_recording() {
-    let (_folder, mut play) = refused_before_freeze();
+    frozen_refusal(Vec3::ZERO);
+}
+
+#[test]
+fn a_frozen_watch_remembers_the_non_finite_axis_that_was_refused() {
+    frozen_refusal(Vec3::new(f32::NAN, 0., 0.));
+}
+
+fn frozen_refusal(axis: Vec3) {
+    let (_folder, mut play) = refused_before_freeze(axis);
     let age = play.game().world.first::<Doll>().unwrap().1.since;
     let report = play
         .motion(|p| {
@@ -333,7 +347,7 @@ fn a_frozen_watch_reports_a_joint_refused_before_recording() {
 #[test]
 fn a_frozen_watch_cannot_infer_refusal_from_missing_anchors() {
     for change in ["solver", "anchor", "axis", "limit"] {
-        let (_folder, mut play) = refused_before_freeze();
+        let (_folder, mut play) = refused_before_freeze(Vec3::ZERO);
         let game = play.game_mut();
         let child = head(&game.world);
         let joint = game.world.get_mut::<Joint>(child).unwrap();
@@ -361,7 +375,7 @@ fn a_frozen_watch_cannot_infer_refusal_from_missing_anchors() {
 
 #[test]
 fn a_joint_changed_after_the_frozen_call_does_not_keep_an_old_refusal() {
-    let (_folder, mut play) = refused_before_freeze();
+    let (_folder, mut play) = refused_before_freeze(Vec3::ZERO);
     let game = play.game_mut();
     let mut watch = DollObservation::default();
     watch.frozen(&game.world, &game.physics);

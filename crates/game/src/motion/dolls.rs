@@ -349,7 +349,7 @@ impl Falls {
                 let first = previous.is_none() && !lying && doll.since == 1 && solved.is_some();
                 let relative = up.rotation.inverse() * here.rotation;
                 let joint = world.get::<Joint>(entity).filter(|joint| joint.to == Some(parent));
-                if let Some(Joint { anchor, to_anchor, kind: JointKind::Limb { aim, axis, .. }, .. }) = joint {
+                if let Some(joint @ Joint { anchor, to_anchor, kind: JointKind::Limb { aim, axis, .. }, .. }) = joint {
                     // The solver bakes the scale at fastening and can choose the parent offset itself.
                     // A new solve supersedes the old frames even when it refused the joint.
                     watch.held = if let Some(solved) = solved {
@@ -377,7 +377,10 @@ impl Falls {
                         if lying {
                             peak(&mut fall.rest_gap, bone, tick, gap);
                         }
-                    } else if solved.is_some() || observation.is_some_and(|step| step.refused.get(&entity) == joint) {
+                    } else if solved.is_some()
+                        || observation
+                            .is_some_and(|step| step.refused.get(&entity).is_some_and(|old| old.same_request(joint)))
+                    {
                         own.broken.get_or_insert_with(|| broken(UNFASTENED, Some(part.angles(relative))));
                     }
                     // Waking resets the clock, but the motor still holds the original handover pose.

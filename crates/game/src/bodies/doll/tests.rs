@@ -507,20 +507,25 @@ fn a_pull_that_first_reaches_the_floor_at_the_grandchild_moves_the_hips() {
 
 #[test]
 fn a_foot_slides_on_the_floor_when_the_hips_meet_a_wall() {
-    slide_at_corner(false, false);
+    slide_at_corner(false, false, -0.55);
 }
 
 #[test]
 fn the_parent_can_slide_on_the_floor_when_the_child_meets_a_wall() {
-    slide_at_corner(true, false);
+    slide_at_corner(true, false, -0.55);
 }
 
 #[test]
 fn a_diagonal_pull_can_fit_where_a_slide_meets_a_slope() {
-    slide_at_corner(true, true);
+    slide_at_corner(true, true, -0.48);
 }
 
-fn slide_at_corner(parent_on_floor: bool, slope: bool) {
+#[test]
+fn both_ends_can_rise_to_close_a_sideways_gap_on_a_slope() {
+    slide_at_corner(true, true, -0.54);
+}
+
+fn slide_at_corner(parent_on_floor: bool, slope: bool, y: f32) {
     let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
     plan.limbs.truncate(2);
@@ -548,11 +553,11 @@ fn slide_at_corner(parent_on_floor: bool, slope: bool) {
         let floor = world.find("floor").unwrap();
         let normal = (Vec3::RIGHT + Vec3::UP).normalized();
         world.insert(floor, Transform::at(Vec3::new(-0.05, 0.04, 0.) - normal * 0.54).turned(Vec3::FORWARD, 45.));
-        Vec3::new(-0.10, -0.48, 0.)
+        Vec3::new(-0.10, y, 0.)
     } else {
         // Both diagonal pulls are blocked. The low end can still
         // slide 15 cm left and the high end 1 cm up.
-        Vec3::new(-0.20, -0.55, 0.)
+        Vec3::new(-0.20, y, 0.)
     };
     let joint = world.get_mut::<Joint>(child).unwrap();
     joint.anchor = Vec3::ZERO;
@@ -587,22 +592,31 @@ fn a_twist_about_the_long_axis_turns_the_whole_way() {
 
 #[test]
 fn a_turn_and_a_pull_leave_room_for_the_far_end_of_the_limb() {
-    turn_above_floor(1., 0.54, 0.20);
+    turn_above_floor(1., 0.54, 0.20, false);
 }
 
 #[test]
 fn a_clear_arm_stays_above_a_thin_floor_when_it_turns() {
-    turn_above_floor(0.02, 0.75, 0.042);
+    turn_above_floor(0.02, 0.75, 0.042, false);
 }
 
-fn turn_above_floor(height: f64, hips: f64, start: f64) {
+#[test]
+fn a_long_arm_finishes_its_swing_before_sleep() {
+    turn_above_floor(0.02, 0.75, 0.20, true);
+}
+
+fn turn_above_floor(height: f64, hips: f64, start: f64, long: bool) {
     let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
     plan.limbs.truncate(2);
     plan.apart = vec![(0, 1)];
     let child = &mut plan.limbs[1];
     child.axis = Vec3::RIGHT;
-    child.middle = Quat::from_axis_angle(Vec3::FORWARD, 44_f64.to_radians());
+    child.middle = if long {
+        Quat::from_axis_angle(Vec3::BACK, 170_f64.to_radians())
+    } else {
+        Quat::from_axis_angle(Vec3::FORWARD, 44_f64.to_radians())
+    };
     child.swing = 10.;
     child.twist = [-30., 30.];
     figures.add_doll_plan("mannequin", "move", plan);
@@ -616,18 +630,27 @@ fn turn_above_floor(height: f64, hips: f64, start: f64) {
         .with(floor, Transform::at(Vec3::DOWN * (height * 0.5)))
         .with(floor, Collider::cuboid(Vec3::new(20., height as f32, 20.)));
     let mut doll = world.get::<Doll>(figure).unwrap().clone();
-    doll.since = 60;
+    doll.since = if long { 359 } else { 60 };
     doll.quiet = 0;
     let (root, limb) = (doll.limbs[0], doll.limbs[1]);
     let anchor = Vec3::DOWN * 0.55;
     world.get_mut::<Joint>(limb).unwrap().to_anchor = Some(anchor);
     world.with(root, Collider::ball(0.05)).with(root, Transform::at(Vec3::UP * hips));
-    let mut arm = Collider::capsule(0.04, 0.4).at(Vec3::RIGHT * 0.16);
+    let mut arm = if long {
+        Collider::capsule(0.02, 0.54).at(Vec3::RIGHT * 0.25)
+    } else {
+        Collider::capsule(0.04, 0.4).at(Vec3::RIGHT * 0.16)
+    };
     arm.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
     world.with(limb, arm.clone()).with(limb, Transform::at(Vec3::UP * start));
     scene.solver.sync(world);
     assert!(constrain(world, &scene.solver, &figures, figure, &doll));
     let here = world.get::<Transform>(limb).unwrap();
+    if long {
+        let part = &figures.doll_plan("mannequin", "move").unwrap().limbs[1];
+        let (swing, _) = part.angles(here.rotation);
+        assert!(swing <= part.swing + 3.5, "swing {swing}");
+    }
     let (a, b, radius) = arm.capsule_at(here).unwrap();
     assert!((a.y - b.y).abs() > 0.10, "{a:?}, {b:?}");
     assert!(a.y.min(b.y) >= radius - 0.0001, "{a:?}, {b:?}");
