@@ -125,7 +125,7 @@ fn ten_wishes_are_met_and_the_feet_that_stand_stay() {
 
 #[test]
 fn a_wall_ends_the_walk_of_the_figure_too() {
-    for lead in ["game"] {
+    for lead in ["game", "clip"] {
         let (_folder, mut play) = street(lead);
         play.send(Vec3::FORWARD * 1.4).step(300);
         let (_, at, velocity) = hero(&play);
@@ -154,6 +154,19 @@ fn a_wall_ends_the_walk_of_the_figure_too() {
         }
         play.check().unwrap();
     }
+}
+
+#[test]
+fn the_character_goes_with_the_recording_that_leads() {
+    let (_folder, mut play) = street("clip");
+    // Far more than any recording can do.
+    play.send(Vec3::FORWARD * 9.).step(50);
+    let (hero, at, velocity) = hero(&play);
+    let library = play.host.session.state.base.library.clone();
+    let led = library.figures().led(&play.game().world, hero).unwrap();
+    assert!(at.z < -0.5 && (0.5..5.).contains(&velocity.length()), "{at:?} {velocity:?}");
+    assert!(velocity.distance_to(led) < 0.6, "{velocity:?} below {led:?}");
+    assert_eq!(play.game().world.get::<Character>(hero).unwrap().walk, Vec3::FORWARD * 9.);
 }
 
 #[test]

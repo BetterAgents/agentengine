@@ -120,7 +120,8 @@ fn walks(world: &World, entity: Entity) -> Option<&Character> {
 }
 
 /// Let one step pass. A figure in a state with `walk = 0` stands meanwhile, one that is down lies, and one that stands
-/// frozen after a hit goes on afterwards as if nothing had been, with the push of the blow.
+/// frozen after a hit goes on afterwards as if nothing had been, with the push of the blow. Below a figure that a
+/// recording leads, the character goes as fast as the last step of the recording and not as it is asked to.
 pub fn step(world: &mut World, physics: &mut Physics, figures: &agentengine_animation::Library) {
     step_with_suspended(world, physics, figures, &[]);
 }
@@ -132,21 +133,28 @@ pub(super) fn step_with_suspended(
     suspended: &[Entity],
 ) {
     let mut before = Vec::new();
+    let recorded = figures.motion_sets().next().is_some();
     for (entity, animator) in world.all::<Animator>() {
         if !suspended.is_empty() && suspended.binary_search(&entity).is_ok() {
             continue;
         }
         let part = figures.walk(animator);
-        if part >= 1. {
+        let led = if recorded { figures.led(world, entity) } else { None };
+        if part >= 1. && led.is_none() {
             continue;
         }
         let entity = if world.has::<Character>(entity) { Some(entity) } else { world.parent(entity) };
         if let Some((entity, character)) = entity.and_then(|entity| Some((entity, world.get::<Character>(entity)?))) {
-            before.push((entity, character.clone(), part, animator.paused > 0));
+            before.push((entity, character.clone(), part, led, animator.paused > 0));
         }
     }
-    for (entity, _, part, frozen) in &before {
+    for (entity, _, part, led, frozen) in &before {
         let Some(character) = world.get_mut::<Character>(*entity) else { continue };
+        if let Some(led) = led {
+            // It leans on the wall that stops it, or nobody would know of the wall any more.
+            let lean = character.wall.map(|wall| wall * character.walk.dot(wall).clamp(-0.1, 0.));
+            character.walk = *led + lean.unwrap_or_default();
+        }
         character.walk *= *part;
         if *part == 0. {
             character.jump = 0.;
@@ -156,7 +164,7 @@ pub(super) fn step_with_suspended(
         }
     }
     physics.step_with_suspended(world, suspended);
-    for (entity, character, _, frozen) in before {
+    for (entity, character, _, _, frozen) in before {
         match world.get_mut::<Character>(entity) {
             Some(now) if frozen => *now = character,
             Some(now) => now.walk = character.walk,
@@ -313,6 +321,8 @@ pub fn wishes(world: &World, figures: &agentengine_animation::Library) -> BTreeM
         let wall = character.wall.filter(|wall| asked.dot(*wall) < 0.);
         let goes = match wall {
             None => asked,
+            // Its body has the speed of the recording, which has to begin somewhere.
+            Some(wall) if figures.led(world, entity).is_some() => asked - wall * asked.dot(wall),
             Some(_) => flat(character.velocity),
         };
         let looks = world.global(entity).basis;
@@ -372,7 +382,13 @@ fn ahead(mut stops: impl Iterator<Item = Vec3>, from: Vec3, speed: f64) -> Optio
 
 pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
     let mut news = Vec::new();
+    let recorded = figures.motion_sets().next().is_some();
+    let led = |entity: Entity| recorded && figures.led(world, entity).is_some();
     for (entity, turns) in world.all::<Turns>() {
+        // The recording turns it too.
+        if led(entity) || world.children(entity).iter().any(|child| led(*child)) {
+            continue;
+        }
         if super::doll::controls(world, entity) {
             continue;
         }
