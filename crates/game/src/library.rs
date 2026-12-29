@@ -390,11 +390,17 @@ impl Library {
         self.figure_model(file).map_err(|fault| self.fault(fault)).ok().map(|(_, model)| model)
     }
     pub(crate) fn figure_model(&self, name: &str) -> ModelFile {
-        self.0.skin_models.borrow().get(name).cloned().unwrap_or_else(|| self.find(name))
+        let pinned = self.0.skin_models.borrow().get(name).cloned();
+        pinned.unwrap_or_else(|| self.find(name))
     }
     /// Freeze the joint layout until the library accepts a new version, even if the watcher runs meanwhile.
     pub(crate) fn pin_model(&self, name: &str) -> ModelFile {
-        self.0.skin_models.borrow_mut().entry(name.into()).or_insert_with(|| self.find(name)).clone()
+        if let Some(model) = self.0.skin_models.borrow().get(name) {
+            return model.clone();
+        }
+        let model = self.find(name);
+        self.0.skin_models.borrow_mut().insert(name.into(), model.clone());
+        model
     }
     pub fn sound(&self, file: &str) -> Result<Arc<Sound>> {
         self.0.stock.find::<Sound>(file).map(|(_, sound)| sound)
@@ -606,12 +612,11 @@ impl Library {
     }
 
     fn graphs(&self) -> Result<Rc<[TextFile]>> {
-        let mut files = self.0.graphs.borrow_mut();
-        if let Some(graphs) = files.as_ref() {
+        if let Some(graphs) = self.0.graphs.borrow().as_ref() {
             return Ok(graphs.clone());
         }
         let graphs: Rc<[TextFile]> = self.text_files(crate::figures::FOLDER, "toml")?.into();
-        *files = Some(graphs.clone());
+        *self.0.graphs.borrow_mut() = Some(graphs.clone());
         Ok(graphs)
     }
 
