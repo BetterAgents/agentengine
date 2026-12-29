@@ -502,17 +502,18 @@ impl<'a> Ground<'a> {
             let low = self.lowest(&theirs, &places);
             let high = |bone: usize| theirs[bone].origin.y - self.floor;
             let [hips, top] = [high(self.source) / self.tall[0], high(self.top) / self.tall[1]];
-            // The floor holds a body even where its skin sinks in. Only one whose bones are below comes out of the ground.
+            // The floor holds a body even where its skin sinks in. Only one with a bone deeper than its legs are long comes
+            // out of the ground.
             let pairs =
                 self.skin.iter().filter_map(|(bone, source, _)| Some([high((*source)?), places[*bone].origin.y]));
             let bones = pairs.fold([f32::INFINITY; 2], |low, bone| [low[0].min(bone[0]), low[1].min(bone[1])]);
             // A guess is not better than this, and it is worse to hover than to stand a little low.
             let gap = low[0] - self.rest[0] - 0.05 * self.tall[0];
-            let gap = if gap < 0.0 { (bones[0] + 0.5 * self.tall[0]).min(0.0) } else { gap };
+            let gap = if gap < 0.0 { (bones[0] + self.tall[0]).min(0.0) } else { gap };
             // Some skin lies far from its bones, such as a cloak or a pack. So the bones have to come down too.
             let most = self.rest[1] + 2.0 * bones[0].max(0.2 * self.tall[0]) / self.thick - bones[1];
-            // Low down with the head or with the hips.
-            let lies = 1.0 - smooth((top.min(hips) - 0.6) / 0.4);
+            // Low down with the head, or with the hips as far as nobody walks.
+            let lies = 1.0 - smooth((top.min(1.5 * hips) - 0.6) / 0.2);
             samples.push(Sample {
                 up: (self.rest[1] + self.size * gap - low[1]).min(most),
                 lies,
@@ -944,7 +945,7 @@ mod floor {
         let at = |frame: f32| frame / 30.0;
         // At once, as a way between them would need a third height.
         let mostly_thighs =
-            [thighs(0.0), thighs(at(6.0)), knees(at(7.0)), knees(at(13.0)), thighs(at(14.0)), thighs(2.0)];
+            [thighs(0.0), thighs(at(7.0)), knees(at(8.0)), knees(at(12.0)), thighs(at(13.0)), thighs(2.0)];
         let mostly_knees =
             [knees(0.0), knees(at(6.0)), straight(at(7.0)), straight(at(13.0)), knees(at(14.0)), knees(2.0)];
         let rigs = [mostly_thighs, mostly_knees].map(|keys| borrowed(&body(TALL, &[]), SHORT, "step", &keys));
