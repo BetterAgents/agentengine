@@ -115,6 +115,7 @@ struct Later {
     /// What questions have to see at its new place before the next step.
     bodies: Vec<RigidBodyHandle>,
     colliders: Vec<ColliderHandle>,
+    iterations_changed: bool,
 }
 
 impl Physics {
@@ -131,11 +132,26 @@ impl Physics {
     /// since [`prepare_colliders`](Self::prepare_colliders) or was left out is built here.
     /// Put the components and any models into place first. No work is kept for a later step.
     pub fn sync_prepared(&mut self, world: &mut World, prepared: &PreparedColliders) {
+        self.update(world, prepared);
+    }
+
+    /// True if the links already matched the world, including names and parents.
+    pub(super) fn update(&mut self, world: &mut World, prepared: &PreparedColliders) -> bool {
+        self.work.unchanged = None;
         let careful = self.colliders_seen != Some(world.version::<Collider>());
         let (todo, gone) = self.compare(world, careful);
+        let unchanged = todo.is_empty() && gone.is_empty();
+        let recount = (self.colliders_seen.is_none() && !self.state.links.is_empty())
+            || (self.most_extra != 0 && !gone.is_empty());
+        if !gone.is_empty() {
+            forget_pairs(&mut self.state.groups, world);
+        }
         gone.into_iter().for_each(|index| self.forget(index));
         let mut later = Later::default();
         todo.iter().for_each(|entity| self.adopt(world, *entity, &mut later));
+        if !FLAT && (recount || later.iterations_changed) {
+            self.most_extra = self.largest_extra();
+        }
         todo.iter().for_each(|entity| self.dress(world, *entity, careful, prepared, &mut later));
         for index in std::mem::take(&mut later.heavy) {
             self.weigh(index);
@@ -161,6 +177,7 @@ impl Physics {
             let bounds = solid.compute_broad_phase_aabb(&parameters, bodies);
             broad.set_aabb(&parameters, handle, bounds);
         }
+        unchanged
     }
 
     /// Remove what `sync` has left for the step.
@@ -168,7 +185,7 @@ impl Physics {
         let multibodies = &mut self.work.multibodies;
         let (state, soft) = (&mut *self.state, &mut self.work.soft);
         for joint in std::mem::take(&mut state.loose) {
-            state.joints.remove(joint, true);
+            remove_joint(&mut state.joints, joint);
         }
         for body in std::mem::take(&mut state.gone) {
             let (islands, colliders, joints) = (&mut state.islands, &mut state.colliders, &mut state.joints);
@@ -209,7 +226,7 @@ impl Physics {
             };
             let same = place == Some(&link.place)
                 && body == link.body.as_ref()
-                && joint == link.joint.as_ref()
+                && joint == link.joint.as_deref()
                 && character.is_some() == link.walks
                 && collider.map_or(link.collider.is_none(), suits)
                 // Those above it can have moved.
@@ -275,6 +292,9 @@ impl Physics {
         if let Some(handle) = link.rigid {
             state.remove_body(handle, soft);
         }
+        if link.fastened.is_some() {
+            self.forget_steps(link.entity);
+        }
     }
 
     /// The body of an entity and its place.
@@ -310,6 +330,8 @@ impl Physics {
 
         let walks = world.has::<Character>(entity);
         let body = world.get::<Body>(entity).cloned();
+        later.iterations_changed |=
+            body.as_ref().map_or(0, extra_iterations) != link.body.as_ref().map_or(0, extra_iterations);
         if walks && body.is_some() {
             let fix = "remove the body: a character moves by itself";
             link.problems.push(link.problem("it has a character and a body", fix));
@@ -335,6 +357,17 @@ impl Physics {
                 rigid.set_body_type(kind, true);
                 later.heavy.insert(index);
                 link.awake = true;
+            }
+            let group = body.as_ref().and_then(group_of);
+            if group != link.body.as_ref().and_then(group_of) {
+                rigid.user_data = u128::from(link.entity) | u128::from(group.map_or(0, Entity::to_bits)) << 64;
+                for &handle in rigid.colliders() {
+                    if let Some(solid) = state.colliders.get_mut(handle) {
+                        filter_pairs(solid, group.is_some());
+                        // Changing hooks alone does not invalidate an existing contact.
+                        solid.set_shape(solid.shared_shape().clone());
+                    }
+                }
             }
             if let Some(now) = &body
                 && link.body != body
@@ -364,6 +397,7 @@ impl Physics {
                 rigid.set_angular_damping(now.spin_damping.max(0.));
                 rigid.set_locked_axes(locked(now), true);
                 rigid.enable_ccd(now.continuous);
+                rigid.set_additional_solver_iterations(extra_iterations(now));
                 let rest = rigid.activation_mut();
                 let (slow, turning) = if now.can_sleep {
                     (
@@ -374,7 +408,9 @@ impl Physics {
                     (-1., -1.)
                 };
                 (rest.normalized_linear_threshold, rest.angular_threshold) = (slow, turning);
-                if was.is_none_or(|was| was.mass != now.mass || was.density != now.density) {
+                if was.is_none_or(|was| {
+                    was.mass != now.mass || was.density != now.density || inertia(was) != inertia(now)
+                }) {
                     later.heavy.insert(index);
                 }
                 link.awake = true;
@@ -533,6 +569,13 @@ impl Physics {
         let (on, hits) = (bits(&collider.layers), bits(&collider.hits));
         self.state.layers.used |= on;
 
+        let grouped = if carrier_bits == Some(link.entity) {
+            link.body.as_ref()
+        } else {
+            carrier.and_then(|owner| self.link(owner)?.body.as_ref())
+        }
+        .and_then(group_of)
+        .is_some();
         let state = &mut *self.state;
         let fresh = handle.is_none();
         let handle = handle.unwrap_or_else(|| {
@@ -557,6 +600,9 @@ impl Physics {
             let made = made.unwrap_or_else(|| solid.shared_shape().clone());
             solid.set_shape(made);
             dress_solid(solid, collider, link, (on, hits));
+            if grouped {
+                filter_pairs(solid, true);
+            }
         }
         if changed || moved {
             later.colliders.push(handle);
@@ -600,10 +646,23 @@ impl Physics {
             }
         }
         let radius = if radius > 0. { radius } else { unit / 2. };
-        let extra = if solid { MassProperties::default() } else { like_a_ball(given, radius) };
+        let mut extra = if solid { MassProperties::default() } else { like_a_ball(given, radius) };
+        let spin = inertia(body);
+        if !spin.is_finite() || spin < 0. {
+            link.problems
+                .push(link.problem(format!("its extra inertia is {spin}"), "use zero or a positive number in kg m²"));
+        } else if spin > 0. {
+            add_inertia(&mut extra, spin);
+        }
         rigid.set_additional_mass_properties(extra, true);
         rigid.recompute_mass_properties_from_colliders(&state.colliders);
     }
+}
+
+fn filter_pairs(solid: &mut Solid, grouped: bool) {
+    let mut hooks = solid.active_hooks();
+    hooks.set(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR, grouped);
+    solid.set_active_hooks(hooks);
 }
 
 /// `None` when it is not needed.

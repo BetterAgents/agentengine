@@ -38,6 +38,18 @@ pub struct Body {
     pub continuous: bool,
     /// Rest after half a second without motion, until something happens. It costs nothing then.
     pub can_sleep: bool,
+    /// Extra solver iterations for this body and those that touch or are joined to it.
+    #[reflect(added, max = 100)]
+    #[serde(default)]
+    pub iterations: u32,
+    /// Extra inertia about each axis in kg m². Slows rotation without changing the mass.
+    #[reflect(added, min = 0)]
+    #[serde(default)]
+    pub inertia: f32,
+    /// Pairs of bodies in the same group can pass through each other. See [`Physics::apart`](crate::Physics::apart).
+    #[reflect(added)]
+    #[serde(default, with = "entity")]
+    pub group: Option<Entity>,
 }
 
 impl Default for Body {
@@ -54,6 +66,9 @@ impl Default for Body {
             lock: BTreeSet::new(),
             continuous: false,
             can_sleep: true,
+            iterations: 0,
+            inertia: 0.,
+            group: None,
         }
     }
 }
@@ -331,6 +346,25 @@ pub enum JointKind {
         /// Without it: the distance at the start.
         #[reflect(default)]
         length: Option<f32>,
+    },
+    /// A ball joint with a cone for the swing and a separate limit on the twist.
+    Limb {
+        /// Rotation of this body relative to the other at the centre of the cone.
+        #[reflect(default)]
+        middle: Quat,
+        /// Direction along this limb in its own space.
+        axis: Vec3,
+        /// Half angle of the cone in degrees.
+        #[reflect(min = 0, max = 180)]
+        swing: f32,
+        /// Lowest and highest twist about the axis in degrees.
+        twist: [f32; 2],
+        /// Relative rotation to pull towards.
+        #[reflect(default)]
+        aim: Quat,
+        /// Stiffness and damping. With both zero the joint moves freely within the limits.
+        #[reflect(default)]
+        tone: [f32; 2],
     },
 }
 
