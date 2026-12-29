@@ -9,8 +9,8 @@ use std::fmt::Write;
 
 /// Extra lines for a single model. Ordinary project checks do not inspect every frame of every model.
 pub(crate) fn tell(model: &Model, rig: &Rig, graph: Option<&crate::Graph>) -> Vec<String> {
-    use crate::{doll, face, matching, twist};
-    let reports = [doll::tell, matching::tell, face::tell, twist::tell];
+    use crate::{doll, face, matching, retarget, twist};
+    let reports = [doll::tell, matching::tell, face::tell, twist::tell, retarget::tell];
     reports.into_iter().flat_map(|report| report(model, rig, graph)).collect()
 }
 
