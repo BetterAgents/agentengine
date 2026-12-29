@@ -189,8 +189,12 @@ fn fog_at(point: vec3f) -> vec4f {
     }
     if frame.sun_scatter > 0.001 {
         let view = normalize(point);
-        color += frame.fill_color * pow(max(dot(view, frame.fill), 0.0), 8.0) * frame.sun_scatter;
-        color += frame.sun_color * pow(max(dot(view, frame.sun), 0.0), 8.0) * frame.sun_scatter;
+        if COVER {
+            color += cloud_scatter(point, view);
+        } else {
+            color += frame.fill_color * pow(max(dot(view, frame.fill), 0.0), 8.0) * frame.sun_scatter;
+            color += frame.sun_color * pow(max(dot(view, frame.sun), 0.0), 8.0) * frame.sun_scatter;
+        }
     }
     let depth = smoothstep(frame.fog_begin, frame.fog_end, length(point));
     let fog = vec4f(color, pow(depth, frame.fog_curve) * frame.fog_density);

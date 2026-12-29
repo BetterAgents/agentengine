@@ -93,7 +93,7 @@ impl Lamp {
 }
 /// Occurrences in a cell need not be adjacent: the order of blended surfaces
 /// still comes from the scene. Their lists are spliced in that same order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Lists {
     cells: HashMap<crate::DrawCell, HashMap<NodeId, std::ops::Range<usize>>>,
     pub reused: HashMap<usize, usize>,
@@ -105,7 +105,7 @@ impl Lists {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
     pub blockers: Option<Arc<crate::Blockers>>,

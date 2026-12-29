@@ -25,6 +25,7 @@ pub(super) struct Resources {
     pub pages: super::world::Pages,
     pub programs: materials::Programs,
     pub textures: materials::Textures,
+    pub covers: super::cover::Tiles,
     pub copy: Arc<TextureBlitter>,
 }
 type Stamp = (u64, u64, u64);
@@ -188,6 +189,7 @@ impl Renderer {
             layouts: Layouts::new(&gpu.device),
             programs: Default::default(),
             textures: Default::default(),
+            covers: Default::default(),
             copy: Arc::new(gpu.blitter(OUTPUT)),
         };
         gpu.check()?;
@@ -480,6 +482,11 @@ impl Renderer {
         Ok(table.views[i].texture().clone())
     }
     fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
+        let i = self.prepare_scene(gpu, scene, view)?;
+        self.slots[i].pass.prepare_cover(gpu, &mut self.resources.covers, &view.environment)?;
+        Ok(i)
+    }
+    fn prepare_scene(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
         let mut quality = self.quality;
         if view.environment.mirror.is_some() {
@@ -522,6 +529,13 @@ impl Renderer {
                         .fix("Wait for an exact stream_cells request when opening a view"));
                 };
                 if self.slots[i].pass.batch.lists.as_ref().is_none_or(|lists| lists.replaces(&cells.frame)) {
+                    let slot = &mut self.slots[i];
+                    if slot.pass.batch.environment.has_cover() != view.environment.has_cover() {
+                        let pass = slot.pass.pending_cover(gpu, &mut self.resources, &view.environment)?;
+                        slot.material_revisions = pass.batch.materials.iter().map(|m| m.revision()).collect();
+                        slot.pass = pass;
+                        self.allocations += 1;
+                    }
                     return Ok(i);
                 }
             }

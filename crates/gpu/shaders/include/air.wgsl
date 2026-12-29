@@ -2,8 +2,9 @@
 //
 // `air.wgsl` has worked out both for a grid in front of the camera, from the eye up to each place. Every surface, the sky
 // and the particles look up their own place there, so nothing needs a second pass. The grid ends somewhere. From there on
-// a formula goes on without shadows, so what is far away and the sky behind it fade into the same color.
+// a formula goes on without local shadow maps, so what is far away and the sky behind it fade into the same color.
 #include "frame.wgsl"
+#include "cover.wgsl"
 
 // 1 in a picture with air. 2 is for something that only adds its light: the air before it is in the picture already.
 override AIR: u32 = 0u;
@@ -53,6 +54,25 @@ fn air_open(way: vec3f) -> vec3f {
     return frame.air.color * (frame.ambient + frame.air.sun * air_phase(dot(way, frame.air.sun_way)));
 }
 
+// Past the last slice there are no local shadow maps, but the clouds still reach the air.
+// Sample the middle of each half of the scattered light. In thick fog this puts both samples
+// close to the grid even when the far end is a kilometre away.
+fn air_cover(start: vec3f, way: vec3f, more: f32) -> f32 {
+    let a = air_height(start);
+    let b = air_height(start + way);
+    let thickness = frame.air.density * length(way) * air_between(a, b);
+    var t = vec2f(0.25, 0.75);
+    if thickness > 0.001 {
+        t = -log(vec2f(1.0) - t * (1.0 - more)) / thickness;
+    }
+    if abs(b - a) * frame.air.thinner >= 0.02 {
+        let column = mix(vec2f(air_column(a)), vec2f(air_column(b)), t);
+        let height = -log(max(vec2f(1e-7), vec2f(1.0) - column * frame.air.thinner)) / frame.air.thinner;
+        t = saturate((select(column, height, column > vec2f(0.0)) - vec2f(a)) / (b - a));
+    }
+    return 0.5 * (cover_through(start + way * t.x) + cover_through(start + way * t.y));
+}
+
 // The light of the air between the eye and a point in view space, and the part of the light behind that gets through.
 fn air_before(place: vec3f) -> vec4f {
     let c = frame.clip;
@@ -82,7 +102,13 @@ fn air_before(place: vec3f) -> vec4f {
         let way = point - start;
         let long = length(way);
         let more = exp(-frame.air.density * long * air_between(air_height(start), air_height(point)));
-        light += air_open(way / long) * (left * (1.0 - more));
+        if COVER {
+            let sun = frame.air.sun * air_phase(dot(way / long, frame.air.sun_way));
+            let open = frame.air.color * (frame.ambient + sun * air_cover(start, way, more));
+            light += open * (left * (1.0 - more));
+        } else {
+            light += air_open(way / long) * (left * (1.0 - more));
+        }
         left *= more;
     }
     if !SCENE_LIGHT {

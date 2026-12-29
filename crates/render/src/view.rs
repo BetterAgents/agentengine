@@ -437,7 +437,7 @@ impl Environment {
     /// The sky, or at least its background if there is air before it. What one can see through stays free of it.
     pub(crate) fn behind(&self) -> Option<&Material> {
         static EMPTY: LazyLock<Material> = LazyLock::new(|| Material::new(crate::library::EmptySky {}));
-        let full = self.air.is_some() && self.background.to_array()[3] >= 1.;
+        let full = (self.air.is_some() || self.has_cover()) && self.background.to_array()[3] >= 1.;
         self.sky.as_ref().or_else(|| full.then(|| &*EMPTY))
     }
     /// The lens, or in the range of the scene at least its curve.
@@ -585,6 +585,9 @@ impl View {
             && !(1..=10).contains(&tests)
         {
             return Err(Fault::new(format!("A soft sun shadow with {tests} samples")).fix("Give a count from 1 to 10"));
+        }
+        if let Some(cover) = self.environment.cover {
+            cover.check()?;
         }
         if !(0. ..=1.).contains(&self.environment.probe_sky) {
             return Err(Fault::new(format!("A probe_sky share of {}", self.environment.probe_sky))

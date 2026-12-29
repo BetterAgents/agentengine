@@ -276,7 +276,7 @@ fn sun_in(place: mat4x4f) -> f32 {
     sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy + far * vec2f(0.4, -0.9), at.z);
     return sum * 0.25;
 }
-fn sun_here() -> f32 {
+fn sun_here(local: f32) -> f32 {
     let depth = -VERTEX.z;
     if depth >= frame.shadow_split.y {
         return 1.0;
@@ -292,9 +292,7 @@ fn sun_here() -> f32 {
         }
     }
     if SMOKE {
-        seen *= sun_through(VERTEX);
-    } else if COVER {
-        seen *= sun_through(VERTEX);
+        seen *= local;
     }
     seen = mix(seen, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, seen, frame.shadow_opacity);
@@ -329,7 +327,13 @@ fn grass_surface(shine: f32) -> SurfaceLight {
         }
     }
     var sun: Lit;
-    let daylight = frame.fill_color * sun_here();
+    let through = surface_sun(VERTEX);
+    var daylight = frame.fill_color * sun_here(through.local);
+    if COVER {
+        if dot(frame.fill, frame.sun) >= 0.999 {
+            daylight *= through.overhead;
+        }
+    }
     add_light(&sun, s, frame.fill, daylight, 0.0);
     // The sky is above, and a little of it is mirrored by everything.
     let up = dot(NORMAL, frame.view[1].xyz);

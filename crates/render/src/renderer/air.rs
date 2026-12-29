@@ -35,7 +35,14 @@ pub struct Numbers {
 }
 impl Numbers {
     pub fn new(env: &Environment, view: &View, origin: V3) -> Self {
-        let Some(air) = &env.air else { return Self::default() };
+        let Some(air) = &env.air else {
+            let mut numbers = Self::default();
+            if env.has_cover() {
+                let [r, g, b, _] = env.background.to_array();
+                numbers.behind = [r, g, b];
+            }
+            return numbers;
+        };
         // Of two lights that shine the same way the soft shaders take the color of `fill` and the shadow of `sun`.
         let way = |l: &crate::Directional| normalize(l.pose.orthonormal().axes[2]);
         let lights = [env.sun.as_ref(), env.fill.as_ref()].map(|l| l.map(|l| (way(l), linear3(l.color, l.energy))));
@@ -115,6 +122,7 @@ impl Tools {
             buffer(0, BufferBindingType::Uniform),
             buffer(1, storage),
             entry(6, BindingType::Sampler(SamplerBindingType::Filtering)),
+            entry(11, BindingType::Sampler(SamplerBindingType::Filtering)),
             buffer(14, storage),
             buffer(15, storage),
         ]);
@@ -299,6 +307,7 @@ impl ScenePass {
             let frame = BufferBinding { buffer: &self.frames, offset: 0, size };
             entries.push(BindGroupEntry { binding: 0, resource: BindingResource::Buffer(frame) });
             entries.push(BindGroupEntry { binding: 6, resource: BindingResource::Sampler(&self.samplers[2]) });
+            entries.push(BindGroupEntry { binding: 11, resource: BindingResource::Sampler(&self.samplers[7]) });
             let compare = BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.compare) };
             let [sun_smoke, lamp_smoke] = self.smoke.or(&self.white);
             let shadows = [

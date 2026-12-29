@@ -86,7 +86,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         air: env.air.is_some(),
         smoke: env.smoke(),
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
-        cover: env.cover.is_some(),
+        cover: env.has_cover(),
         polish: false,
         invariant: env.temporal.is_some() || mirrors.is_some_and(|m| m.screen),
         probes,
@@ -1855,7 +1855,7 @@ impl Programs {
             }
         }
         if mirror {
-            let key = (1, OUTPUT, Extra { sides: extra.sides, ..Default::default() });
+            let key = (1, OUTPUT, Extra { sides: extra.sides, cover: extra.cover, ..Default::default() });
             self.ensure(gpu, shaders, layouts, key, &requested)?;
         }
         Ok(())

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Camera, Eye, Hidden, library::Library, places::Places, sky::Weather};
-use agentengine_core::Result;
+use agentengine_core::{Result, Tick};
 use agentengine_reflect::{json, parse};
 use agentengine_world::{Transform, Types, World};
 
@@ -48,7 +48,6 @@ material = { roughness = 0.12, polish = true }
     for (line, field) in [
         (2, "sky.air.shadows"),
         (2, "sky.air.sun"),
-        (3, "sky.cover"),
         (4, "sky.reflections"),
         (5, "sky.rays"),
         (6, "sky.upscale"),
@@ -63,7 +62,7 @@ material = { roughness = 0.12, polish = true }
             "{field}: {faults:?}"
         );
     }
-    assert_eq!(faults.len(), 10, "{faults:?}");
+    assert_eq!(faults.len(), 9, "{faults:?}");
     for name in ["auto", "fsr", "metalfx", "dlss"] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
@@ -90,13 +89,13 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     world.with(mist, Air { shadow: 0.5, ..Air::default() });
     let mut faults = Vec::new();
     check(&world, &sky, true, &mut faults);
-    assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
+    assert!(!faults.iter().any(|f| f.cause.contains("sky.cover")));
     assert!(faults.iter().any(|f| f.cause.contains("panel") && f.cause.contains("material.polish")));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
     let library = Library::from_origin(Default::default(), crate::library::Origin::Cooked(None));
     let eye = Eye::looking(Vec3::BACK, Vec3::ZERO, Camera::default());
-    let mut env = Weather::default().light(&sky, &eye, None, true, None, &library).environment;
+    let mut env = Weather::default().light(&sky, &eye, None, true, Tick(0), false, &library).environment;
     let places = Places::default();
     crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
     crate::sky::add_air(&mut env, &world, &places, 1., true);

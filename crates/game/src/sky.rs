@@ -570,15 +570,15 @@ impl Weather {
         }
     }
 
-    /// `bounds` are those of the scene. They say how far shadows have to reach. The grain is that of `tick`, and without
-    /// one there is none.
+    /// `bounds` say how far shadows have to reach. Clouds always follow the simulation tick, even without film grain.
     pub fn light(
         &mut self,
         sky: &Sky,
         eye: &Eye,
         bounds: Option<Aabb>,
         fine: bool,
-        tick: Option<Tick>,
+        tick: Tick,
+        grain: bool,
         library: &Library,
     ) -> Lit {
         let mut own = usual(sky);
@@ -598,7 +598,7 @@ impl Weather {
         own.light = sky.sun_color.unwrap_or(own.light);
         let horizon = sky.color.unwrap_or(own.horizon);
         // A number that a material can hold exactly.
-        let film = (library.version(), tick.filter(|_| sky.grain > 0.).map(|tick| tick.0 % 65_536));
+        let film = (library.version(), (grain && sky.grain > 0.).then_some(tick.0 % 65_536));
         // They guess what is bright from a finished picture, and the logarithm of light is none.
         let shines = sky.tone != Some(Tone::Log);
         let changed = self.known.as_ref() != Some(sky);
@@ -722,7 +722,7 @@ impl Weather {
                 occlusion,
                 air: sky.air.map(|air| around(air, fine)),
                 cloud_shadows: sky.air.is_some_and(|air| air.shadows),
-                cover: sky.cover.map(Into::into),
+                cover: sky.cover.map(|cover| cover.at_tick(tick)),
                 mirrors: sky.reflections.map(Into::into),
                 rays: sky.rays.map(Into::into),
                 range: match sky.tone {
@@ -929,7 +929,7 @@ mod tests {
         let library = Library::new(Default::default());
         let mut weather = Weather::default();
         for sky in [east.clone(), Sky::between(&east, &south, 0.7), Sky::time_lapse(&east, &south, 0.2), south] {
-            let lit = weather.light(&sky, &eye, None, true, Some(Tick(0)), &library);
+            let lit = weather.light(&sky, &eye, None, true, Tick(0), true, &library);
             assert_eq!(lit.environment.probe_suns, [towards([15., 90.]), towards([65., 180.])]);
         }
     }
@@ -942,7 +942,7 @@ mod tests {
         let library = Library::new(Default::default());
         let flags = [0., 0.49, 0.51, 1.].map(|by| {
             let chosen = Sky::between(&sky, &local, by);
-            Weather::default().light(&chosen, &eye, None, true, Some(Tick(0)), &library).environment.local_probes
+            Weather::default().light(&chosen, &eye, None, true, Tick(0), true, &library).environment.local_probes
         });
         assert_eq!(flags, [false, false, true, true]);
     }
@@ -1061,7 +1061,7 @@ mod tests {
         let exposures = |tone| {
             let sky = Sky { exposure: 1.5, tone, ..Sky::new(Mood::Day) };
             let environment = Weather::default()
-                .light(&sky, &eye, None, true, Some(Tick(0)), &Library::new(Default::default()))
+                .light(&sky, &eye, None, true, Tick(0), true, &Library::new(Default::default()))
                 .environment;
             let lens = environment.lens.as_ref().and_then(|lens| lens.fields().into_iter().find(|f| f.0 == "exposure"));
             (environment.range, format!("{:?}", lens.map(|field| field.1)))

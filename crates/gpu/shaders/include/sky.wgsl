@@ -32,6 +32,34 @@ fn cube_direction(at: vec2f, face: u32) -> vec3f {
     }
 }
 
+// The visible sky alone follows the eye and wind. A parallel projection has a different origin at
+// each pixel. Filter the tile by the footprint at the intersection, which grows towards the horizon.
+fn cloudy_sky(at: vec2f) -> vec3f {
+    let c = frame.clip;
+    var eye = frame.camera;
+    var way = EYEDIR;
+    let parallel = c[2].w == 0.0;
+    if parallel {
+        let start = (at - c[3].xy) / vec2f(c[0].x, c[1].y);
+        eye = (frame.inv_view * vec4f(start, 0.0, 1.0)).xyz;
+        way = -frame.inv_view[2].xyz;
+    }
+    let rise = frame.cover_height - eye.y;
+    if frame.cover.z <= 0.0 || way.y <= 0.0 || rise <= 0.0 {
+        return COLOR;
+    }
+    let up = max(way.y, 1e-5);
+    let distance = rise / up;
+    let footprint = 2.0 * frame.pixel.y * select(distance, 1.0, parallel) / (abs(c[1].y) * up);
+    let level = log2(max(1.0, footprint * frame.cover.x * 512.0));
+    let amount = cloud_amount(eye.xz + way.xz * distance, level);
+    let source = frame.sun_color + select(vec3f(0.0), frame.fill_color, dot(frame.fill, frame.sun) >= 0.999);
+    let toward = max(dot(way, mat3_from4(frame.inv_view) * frame.sun), 0.0);
+    let glow = 0.66 - 0.25 * amount + 0.55 * pow(toward, 12.0);
+    let cloud = linear_to_srgb(frame.ambient * 0.9 + source * (glow / PI));
+    return mix(COLOR, cloud, amount);
+}
+
 @fragment
 fn fs(in: SkyIn) -> @location(0) vec4f {
     if AT_CUBEMAP_PASS {
@@ -42,6 +70,11 @@ fn fs(in: SkyIn) -> @location(0) vec4f {
         EYEDIR = normalize(mat3_from4(frame.inv_view) * ray);
     }
     sky();
+    if COVER {
+        if !AT_CUBEMAP_PASS {
+            COLOR = cloudy_sky(in.at);
+        }
+    }
     let color = max(COLOR, vec3f(0.0));
     // What metal reflects is sRGB in both ranges.
     if AT_CUBEMAP_PASS {

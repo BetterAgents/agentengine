@@ -250,7 +250,7 @@ impl<'a> Visit<'a> {
             light: materials::holds_light(format),
             air: pass.batch.environment.air.is_some(),
             cloud_shadows: pass.batch.environment.cloud_shadows,
-            cover: pass.batch.environment.cover.is_some(),
+            cover: pass.batch.environment.has_cover(),
             rooms: pass.batch.environment.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
             samples: pass.quality.samples,
             near: view.near,

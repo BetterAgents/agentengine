@@ -184,12 +184,18 @@ fn water_focus(bed: vec3f, uv: vec2f, size: f32, trans: vec3f) -> f32 {
     let sides = cross(dy, dx);
     let normal = sides / max(length(sides), 1e-9);
     var strength = saturate(dot(normal, frame.fill)) * saturate(lit) * dot(trans, vec3f(0.3, 0.59, 0.11));
+    let through = surface_sun(bed);
     if frame.shadow_split.y > 0.0 {
         // The shadow belongs to the bed, not to the sheet above it.
         let surface = VERTEX;
         VERTEX = bed;
-        strength *= sun_shadow(normal);
+        strength *= sun_shadow(normal, through.local);
         VERTEX = surface;
+    }
+    if COVER {
+        if dot(frame.fill, frame.sun) >= 0.999 {
+            strength *= through.overhead;
+        }
     }
     if strength <= 0.0 {
         return 0.0;

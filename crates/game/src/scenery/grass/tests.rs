@@ -242,3 +242,35 @@ fn a_sparse_mask_keeps_its_last_partial_cell() {
     assert!(pyramid.any([0.8, 0.7], [1., 1.]));
     assert!(!pyramid.any([0., 0.], [0.3, 0.4]));
 }
+
+#[test]
+fn a_cloud_reaches_grass_beyond_the_last_shadow_map() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = patch(root.path());
+    let world = &mut host.session.state.game.world;
+    let patch = world.spawn("meadow");
+    let sky = world.find("sky").unwrap();
+    world.get_mut::<Sky>(sky).unwrap().shadows = false;
+    let grass = Grass {
+        blade: Some(Blade::default()),
+        height: 0.65,
+        width: 0.045,
+        density: 85.,
+        distance: 15.,
+        ..Grass::default()
+    };
+    let terrain = Terrain { kind: Landform::Flat, rough: 0., size: Vec2::splat(5.), ..Terrain::default() };
+    world.with(patch, Transform::default()).with(patch, terrain).with(patch, TerrainLook::default()).with(patch, grass);
+    let mut see = |name, cover| {
+        host.session.state.game.world.get_mut::<Sky>(sky).unwrap().cover = cover;
+        take(&mut host, name, Vec3::new(0., 0.35, 3.), Vec3::UP * 0.35)
+    };
+    let layer = crate::Cover { amount: 1., shade: 1., size: 64., height: 120., ..Default::default() };
+    let clear = see("grass-clear", None);
+    let dark = see("grass-shadow", Some(layer));
+    let back = see("grass-again", None);
+    assert!(clear == back);
+    // Above the horizon only blades and black sky are visible. A change of the soil cannot count here.
+    let green = |picture: &Photo| picture.rgba[..90 * 320 * 4].chunks_exact(4).map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(green(&clear) > green(&dark) + 1000, "{} vs {}", green(&clear), green(&dark));
+}

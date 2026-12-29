@@ -172,7 +172,7 @@ impl Particles {
             light: env.range != agentengine_render::Range::Display,
             air: env.air.is_some(),
             smoke: env.cloud_shadows,
-            cover: env.cover.is_some(),
+            cover: env.has_cover(),
             rooms: env.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
         };
         self.scenes(gpu, renderer, samples, holds)

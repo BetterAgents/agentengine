@@ -1,6 +1,6 @@
 //! Optional lighting and reconstruction settings. Absent settings leave the picture alone.
 use super::{Air, Material, Sky, SkyAir};
-use agentengine_core::{Color, Tick, Vec2, Vec3};
+use agentengine_core::{Color, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_render as render;
 
@@ -9,31 +9,25 @@ pub(crate) use pending::{check, read};
 
 /// A repeating layer of clouds overhead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
-#[reflect(default)]
+#[reflect(default, check = Self::read)]
 pub struct Cover {
-    /// Fraction of the sky covered by clouds.
+    /// Approximate fraction covered, from 0 for a clear sky to 1 for overcast.
     #[reflect(min = 0, max = 1)]
     pub amount: f32,
-    /// Width of the tile in metres.
+    /// Width of the repeating tile in metres. Give a positive size and height when amount is above zero.
     #[reflect(min = 0)]
     pub size: f32,
     /// Height in metres above the origin of the world.
     pub height: f32,
-    /// Speed along X and Z in metres per second.
+    /// Speed along X and Z in metres per second. The second layer moves at half speed.
     pub wind: Vec2,
-    /// How much of the sun the clouds hide.
+    /// How much sunlight a full cloud hides. The default of 0 leaves the sun alone.
     #[reflect(min = 0, max = 1)]
     pub shade: f32,
+    /// Changes the shapes without changing the wind or the amount.
     pub seed: u32,
-    /// Show the clouds in the sky too.
+    /// Show clouds in the sky. Leave off for shadows alone.
     pub draw: bool,
-}
-
-impl Sky {
-    /// Amount of cloud above this place. Until cloud cover is available the sky is clear everywhere.
-    pub fn cover_at(&self, _tick: Tick, _place: Vec3) -> f32 {
-        0.
-    }
 }
 
 impl From<Cover> for render::Cover {

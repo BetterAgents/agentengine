@@ -70,8 +70,19 @@ fn shadow_tap(at: vec3f) -> f32 {
     return sum * 0.2;
 }
 
+// Keep the overrides separate so that shader preparation removes each unused set of bindings.
+fn surface_sun(point: vec3f) -> SunFilters {
+    if SMOKE {
+        return sun_filters(point, 0.0);
+    }
+    if COVER {
+        return sun_filters(point, 0.0);
+    }
+    return SunFilters(1.0, 1.0);
+}
+
 // Two shadow maps: a sharp one near the camera that blends into a wide one.
-fn sun_shadow(normal: vec3f) -> f32 {
+fn sun_shadow(normal: vec3f, local: f32) -> f32 {
     let depth = -VERTEX.z;
     if depth >= frame.shadow_split.y {
         return 1.0;
@@ -84,9 +95,7 @@ fn sun_shadow(normal: vec3f) -> f32 {
         shadow = mix(shadow_tap(near), shadow, smoothstep(0.0, frame.shadow_split.x, depth));
     }
     if SMOKE {
-        shadow *= sun_through(VERTEX);
-    } else if COVER {
-        shadow *= sun_through(VERTEX);
+        shadow *= local;
     }
     shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, shadow, frame.shadow_opacity);
@@ -339,7 +348,11 @@ fn lit_surface() -> SurfaceLight {
     // Soft light uses a sun with zero energy to make the maps, then samples
     // those maps with its own filter. Skip this second lookup for a dark sun.
     if any(frame.sun_color != vec3f(0.0)) && (mode & 2u) == 0u {
-        let shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
+        let through = surface_sun(VERTEX);
+        var shadow = select(1.0, sun_shadow(front_normal, through.local), SHADOWS);
+        if COVER {
+            shadow *= through.overhead;
+        }
         add_light(&sun, s, frame.sun, frame.sun_color * shadow, frame.sun_specular);
     }
     // Without shadows the sun is light like any other.
