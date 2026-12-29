@@ -1195,6 +1195,11 @@ impl Painter {
         }
         if let Some(lit) = &mut picture.lit {
             lit.environment.temporal = request;
+            let env = &mut lit.environment;
+            if window && request.is_none() && self.upscaling.retired.is_some() {
+                // Nobody reads it any more, apart from the person who asked to see it.
+                env.vectors = env.vectors.take().filter(|v| v.overlay);
+            }
             // Also inside of it, where no particles are: otherwise its materials would be compiled once more in play.
             let casts = self.effects.shadows;
             let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([lit]);
@@ -1239,6 +1244,7 @@ impl Painter {
                     self.renderer = None;
                     self.map_shaders = None;
                 }
+                let one = self.quality(temporal::LATER, Some(Smoothing::None));
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
                     None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
@@ -1293,11 +1299,29 @@ impl Painter {
                                 renderer.load_cell_targets(&self.gpu, camera, mirrors)?;
                             }
                         }
+                        let later = if temporal { None } else { self.upscaling.later(&picture, window) };
+                        let mut kinds = vec![view.environment.clone()];
+                        if let Some(request) = later {
+                            let [width, height] = request.output;
+                            let mut small =
+                                View { target: Target::Texture(Texture::target(width, height)?), ..view.clone() };
+                            small.environment.temporal = Some(request);
+                            renderer.set_smoothing(one.samples, one.smoothing);
+                            renderer.resize(temporal::LATER[0], temporal::LATER[1]);
+                            renderer.load(&self.gpu, scene, &small)?;
+                            renderer.load_cell_targets(&self.gpu, &small, mirrors)?;
+                            renderer.set_smoothing(quality.samples, quality.smoothing);
+                            renderer.resize(scene_size[0], scene_size[1]);
+                            kinds.push(small.environment);
+                        }
+                        let (motion, temporal) = (motion || later.is_some(), temporal || later.is_some());
                         if temporal {
                             // Particle pipelines depend on sample count too. A later spatial capture
                             // must be able to use the original quality without a new compilation.
                             for samples in [1, Quality::sample_counts(&self.gpu)[2]] {
-                                self.effects.scene(&self.gpu, renderer, samples, &view.environment)?;
+                                for kind in &kinds {
+                                    self.effects.scene(&self.gpu, renderer, samples, kind)?;
+                                }
                             }
                         }
                         renderer.finish_loading();
@@ -1338,6 +1362,10 @@ impl Painter {
                         report = renderer.upscale();
                         if let Some(warning) = renderer.take_upscale_warning() {
                             self.upscaling.warning = Some(warning);
+                            // From the next picture on the window has its several samples back.
+                            if window {
+                                self.upscaling.retired = report.map(|r| r.requested);
+                            }
                         }
                     }
                     if picture.settled.is_some() {

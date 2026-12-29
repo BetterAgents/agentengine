@@ -25,6 +25,9 @@ impl Shot {
     }
 }
 
+/// Large enough for every step of a view that only loads its shaders.
+pub(super) const LATER: [u32; 2] = [64, 36];
+
 #[derive(Default)]
 pub(super) struct Upscaling {
     /// Set only after the preceding frame made it to the window.
@@ -32,6 +35,8 @@ pub(super) struct Upscaling {
     /// Independent of the window, page pictures and ordinary shots, even at the same size.
     target: Option<Texture>,
     pub(super) warning: Option<Fault>,
+    /// It could not run here. The window is enlarged from several samples until another is chosen.
+    pub(super) retired: Option<Method>,
     pub(super) cost: Option<(UpscaleReport, Duration)>,
 }
 
@@ -59,10 +64,20 @@ impl Upscaling {
             return Ok(None);
         }
         let Some(mut request) = picture.upscale.temporal(size) else { return Ok(None) };
+        if self.retired == Some(request.method) {
+            return Ok(None);
+        }
         request.seconds = previous.map_or(0., |at| at.elapsed().as_secs_f32());
         // A window left suspended for a long interval has no continuous exposure.
         request.cut = previous.is_none() || request.seconds > 0.25;
         Ok(Some(request))
+    }
+
+    /// The window has the full size now and can grow beyond the limit in play. A small view with
+    /// the same shaders is loaded for that, because later nothing compiles.
+    pub(super) fn later(&self, picture: &Composed, window: bool) -> Option<Temporal> {
+        let request = picture.upscale.temporal(LATER.map(|n| 2 * n))?;
+        (window && picture.render_height != 0 && self.retired != Some(request.method)).then_some(request)
     }
 
     pub(super) fn target(&mut self, [width, height]: [u32; 2]) -> Result<Target> {
@@ -74,7 +89,7 @@ impl Upscaling {
 
     pub(super) fn report(&self, report: UpscaleReport) -> Value {
         let mut value = json!({
-            "requested": name(report.requested), "used": name(report.used),
+            "requested": name(report.requested), "used": report.used.map_or("spatial", name),
             "render": report.render, "display": report.display,
             "samples": report.samples, "reset": report.samples == 1,
         });
@@ -122,10 +137,9 @@ pub(super) fn label(report: Option<UpscaleReport>) -> String {
     };
     let [w, h] = report.render;
     let [x, y] = report.display;
-    let method = if report.requested == report.used {
-        name(report.used).to_owned()
-    } else {
-        format!("{} ({} unavailable)", name(report.used), name(report.requested))
+    let method = match report.used {
+        Some(method) => name(method).to_owned(),
+        None => format!("enlarged ({} unavailable)", name(report.requested)),
     };
     format!("{method}  {w} x {h} to {x} x {y}  sample {}", report.samples)
 }
