@@ -3,5 +3,4 @@
 pub struct Rays {
     pub mirrors: bool,
     pub probes: bool,
-    pub sun: bool,
 }

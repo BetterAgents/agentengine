@@ -58,7 +58,8 @@ impl From<Reflections> for render::Mirrors {
     }
 }
 
-/// The scene for experimental ray queries. An empty table enables inspection alone.
+/// The scene for experimental ray queries. An empty table enables inspection alone. The sun keeps its shadow maps:
+/// rays were slower for them and left stairs and specks at the edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Rays {
@@ -68,13 +69,11 @@ pub struct Rays {
     /// Without ray queries the drawn bake and moving light blockers still work.
     /// Inspect the light with `shot --overlay probes` and the query count in `drawn` under `probe_stats.rays`.
     pub probes: bool,
-    /// Ray sun shadows are not built yet. Leave this off.
-    pub sun: bool,
 }
 
 impl From<Rays> for render::Rays {
     fn from(own: Rays) -> Self {
-        Self { mirrors: own.mirrors, probes: own.probes, sun: own.sun }
+        Self { mirrors: own.mirrors, probes: own.probes }
     }
 }
 
