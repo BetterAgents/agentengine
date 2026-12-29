@@ -1,5 +1,10 @@
 use super::*;
 use crate::alone::Stand;
+use crate::host::Host;
+use crate::picture::Shot;
+use crate::prelude::{Transform, Vec3, World};
+use crate::session::Session;
+use crate::{Game, Start, Step};
 use agentengine_scene::{Cell, Scenes};
 use std::sync::Arc;
 
@@ -122,5 +127,183 @@ fn an_incomplete_or_unrecognised_index_tells_which_map_to_export_again() -> Resu
     }
     std::fs::write(path, "{")?;
     check();
+    Ok(())
+}
+
+#[derive(Clone, Reflect)]
+struct Field {
+    map: Map,
+}
+impl Game for Field {
+    const NAME: &str = "field";
+    type Command = ();
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { map: start.map("field")? })
+    }
+    fn step(&mut self, _: &mut Step<()>) {}
+    fn map(&self) -> Option<&Map> {
+        Some(&self.map)
+    }
+    fn map_mut(&mut self) -> Option<&mut Map> {
+        Some(&mut self.map)
+    }
+}
+
+const PLAIN: &str = "[states.run]\nclip = 'run'";
+const MIXED: &str = "[states.run]\nclip = 'run'\n[figure]\nskin = 'mixed'\njoints = 8";
+const SHOT: [u32; 2] = [128, 96];
+
+/// One figure is there from the beginning. Another comes with the first cell and bends as `graph` says.
+fn field(root: &Path, graph: &str) -> Result<Host<Field>> {
+    for (name, text) in [
+        ("maps/field.toml", "cell = 100\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'row/*'"),
+        (
+            "scenes/base.toml",
+            "[entities.eye]\nat = [8, 1, 8]\ncamera = {}\nsky = {}\nanchor = {}\n\
+             [entities.first]\nat = [7, 0, 4]\nanimator = { model = 'mannequin', state = 'run' }",
+        ),
+        ("scenes/row/0_0.toml", "[entities.next]\nat = [9, 0, 4]\nanimator = { model = 'mannequin', graph = 'bend' }"),
+        ("animations/bend.toml", graph),
+    ] {
+        let file = root.join("assets").join(name);
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(file, text)?;
+    }
+    Ok(Host::new(Session::<Field>::new(1, None, root.into())?))
+}
+
+/// Load the map with the first cell still away, let it arrive, and count what was compiled before and after.
+fn arrive(host: &mut Host<Field>) -> Result<[usize; 2]> {
+    host.take(&Shot::new(SHOT))?;
+    assert!(host.session.world().unwrap().find("next").is_none());
+    let ready = host.painter()?.gpu.pipelines_made();
+    (0..3).for_each(|_| host.session.step());
+    assert!(host.session.broken.is_none(), "{:?}", host.session.broken);
+    host.take(&Shot::new(SHOT))?;
+    assert!(shows(host, "next"));
+    Ok([ready, host.painter()?.gpu.pipelines_made()])
+}
+
+fn shows(host: &Host<Field>, name: &str) -> bool {
+    let entity = host.session.world().unwrap().find(name).unwrap();
+    host.composer.stage.items.iter().any(|item| item.entity == entity)
+}
+
+#[test]
+fn every_graph_file_prepares_its_skin_and_a_broken_one_nothing() -> Result<()> {
+    use agentengine_render::skin::Blend::{Dual, Linear};
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("assets/animations");
+    std::fs::create_dir_all(&folder)?;
+    let skins = |files: &[(&str, &str)]| -> Result<Vec<_>> {
+        for (name, text) in files {
+            std::fs::write(folder.join(name), text)?;
+        }
+        Ok(crate::figures::skins(&crate::library::Library::new(root.path().into())).into_iter().collect())
+    };
+    assert_eq!(skins(&[])?, []);
+    assert_eq!(skins(&[("a.toml", PLAIN), ("b.toml", "[figure]\nskin = 'mixed'\n[states.")])?, []);
+    assert_eq!(skins(&[("b.toml", "[figure]\nskin = 'dual'\n[states.run]\nclip = 'run'")])?, [(Dual, false)]);
+    // A model may have only four joints for a vertex although its graph allows eight.
+    assert_eq!(skins(&[("b.toml", MIXED)])?, [(Dual, false), (Dual, true)]);
+    let wide = "[figure]\njoints = 8\n[states.run]\nclip = 'run'";
+    assert_eq!(skins(&[("a.toml", wide)])?, [(Linear, true), (Dual, false), (Dual, true)]);
+    Ok(())
+}
+
+#[test]
+fn a_figure_that_a_cell_brings_compiles_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let [ready, after] = arrive(&mut field(root.path(), MIXED)?)?;
+    assert_eq!(ready, after);
+    Ok(())
+}
+
+#[test]
+fn a_figure_without_a_graph_file_is_refused_until_somebody_writes_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), PLAIN)?;
+    let [ready, _] = arrive(&mut host)?;
+    let world = &mut host.session.state.game.map.world;
+    let next = world.find("next").unwrap();
+    world.get_mut::<Animator>(next).unwrap().graph = "late".into();
+    let file = root.path().join("assets/animations/late.toml");
+    // It is written meanwhile, but nobody has looked at the files again.
+    std::fs::write(&file, MIXED)?;
+    let faults = host.compose(&Shot::new(SHOT))?.faults;
+    let fault = faults.iter().find(|fault| fault.file.ends_with("animations/late.toml")).unwrap();
+    assert!(fault.fix.contains("write it"), "{fault}");
+    host.take(&Shot::new(SHOT))?;
+    assert!(!shows(&host, "next") && shows(&host, "first"));
+    assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+
+    host.session.base().library.refresh();
+    host.take(&Shot::new(SHOT))?;
+    assert!(shows(&host, "next"));
+    assert!(host.painter()?.gpu.pipelines_made() > ready);
+    Ok(())
+}
+
+#[test]
+fn an_edit_during_a_recording_does_not_change_the_skin_of_a_cell_to_come() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), PLAIN)?;
+    host.take(&Shot::new(SHOT))?;
+    host.session.record()?;
+    std::fs::write(root.path().join("assets/animations/bend.toml"), MIXED)?;
+    let [ready, after] = arrive(&mut host)?;
+    assert_eq!(ready, after);
+    host.session.finish()?;
+    host.session.base().library.refresh();
+    host.take(&Shot::new(SHOT))?;
+    assert!(host.painter()?.gpu.pipelines_made() > ready);
+    Ok(())
+}
+
+/// No map says here what will come.
+#[derive(Clone, Reflect)]
+struct Hall {
+    world: World,
+}
+impl Game for Hall {
+    const NAME: &str = "hall";
+    type Command = ();
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let [eye, first] = ["eye", "first"].map(|name| world.spawn(name));
+        world.with(eye, Camera::default()).with(eye, Transform::at(Vec3::new(0., 1., 4.)));
+        world.with(first, Animator::playing("mannequin", "run"));
+        Ok(Self { world })
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        let next = self.world.spawn("next");
+        self.world.with(next, Animator::with_graph("mannequin", "bend"));
+        step.animate(&mut self.world);
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+}
+
+#[test]
+fn a_figure_that_comes_later_without_a_map_compiles_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("assets/animations");
+    std::fs::create_dir_all(&folder)?;
+    let mut made = Vec::new();
+    for graph in [PLAIN, MIXED] {
+        std::fs::write(folder.join("bend.toml"), graph)?;
+        let mut host = Host::new(Session::<Hall>::new(1, None, root.path().into())?);
+        host.take(&Shot::new(SHOT))?;
+        let ready = host.painter()?.gpu.pipelines_made();
+        host.session.step();
+        host.take(&Shot::new(SHOT))?;
+        assert!(host.composer.stage.faults.is_empty(), "{:?}", host.composer.stage.faults);
+        assert_eq!(host.composer.stage.dressed().count(), 2);
+        assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+        made.push(ready);
+    }
+    // Four and eight joints with dual quaternions. A linear figure needs neither.
+    assert_eq!(made[1], made[0] + 2);
     Ok(())
 }

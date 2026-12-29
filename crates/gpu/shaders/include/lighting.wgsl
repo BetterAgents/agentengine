@@ -84,9 +84,7 @@ fn sun_shadow(normal: vec3f) -> f32 {
         shadow = mix(shadow_tap(near), shadow, smoothstep(0.0, frame.shadow_split.x, depth));
     }
     if SMOKE {
-        shadow *= sun_through(VERTEX);
-    } else if COVER {
-        shadow *= sun_through(VERTEX);
+        shadow *= smoke_through(VERTEX);
     }
     shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, shadow, frame.shadow_opacity);
@@ -348,6 +346,9 @@ fn lit_surface() -> SurfaceLight {
     // those maps with its own filter. Skip this second lookup for a dark sun.
     if any(frame.sun_color != vec3f(0.0)) && (mode & 2u) == 0u {
         var shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
+        if COVER {
+            shadow *= cover_through(VERTEX);
+        }
         if AIR != 0u {
             shadow *= mist_through(VERTEX);
         }
