@@ -82,7 +82,9 @@ impl Scenes {
         let layers = layers(self, &origin.file, &origin.name);
         let known = |layer: &Layer<'_>| layer.node.get(component).is_some();
         let other = world.component(entity, component).and_then(|item| otherwise(item, rest));
-        let decides = layers.iter().position(|layer| says_either(layer, component, rest, other.as_deref()).0.is_some());
+        let decides = layers.iter().position(|layer| {
+            says_either(self.sources.is_some(), layer, component, rest, other.as_deref()).0.is_some()
+        });
         let Some(from) = decides.or_else(|| layers.iter().rposition(known)) else {
             return Err(Fault::new(format!("no file gives `{name}` a `{component}`: the program has")));
         };
@@ -195,7 +197,7 @@ impl Scenes {
         if home.file != VALUES {
             return self.template(types, &home.file).map(drop);
         }
-        self.files.get(VALUES).and_then(|file| file.faults.first().cloned()).map_or(Ok(()), Err)
+        self.files.get(VALUES).and_then(|file| self.mistakes(file).into_iter().next()).map_or(Ok(()), Err)
     }
 
     fn put_component(
@@ -278,11 +280,11 @@ impl Scenes {
             Reach::One => {
                 let own = layers(self, &home.file, &home.entity);
                 let mut own = own.iter().filter(|layer| layer.file.path == home.file);
-                own.find_map(|layer| says_either(layer, component, rest, other).0)?
+                own.find_map(|layer| says_either(self.sources.is_some(), layer, component, rest, other).0)?.key
             }
             _ => {
                 let node = self.node_of(home)?;
-                says_either(&Layer { file, node, copy: None }, component, rest, other).0?
+                says_either(self.sources.is_some(), &Layer { file, node, copy: None }, component, rest, other).0?.key
             }
         };
         let (line, _) = file.place(at);

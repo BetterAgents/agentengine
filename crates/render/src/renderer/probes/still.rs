@@ -1,6 +1,6 @@
 //! What of a scene stands still, and a name for that which is the same in every run of a program.
-use super::{Probes, Result};
-use crate::{Content, Light, Material, Mesh, Node, NodeId, Pose, Scene, Texture, Uniform};
+use super::{Input, Probes, Result};
+use crate::{Content, Light, Material, Mesh, Node, NodeId, Pose, Texture, Uniform};
 use std::collections::HashMap;
 
 /// Anything in this code that changes the light for the same scene gets the next number. The shaders count by their text.
@@ -81,14 +81,22 @@ pub struct Still {
     /// Each with the way up to which nothing casts a shadow, see `LampShadow::near`.
     pub lamps: Vec<(Pose, Light, f64)>,
     pub nodes: usize,
+    /// Those of the nodes together, each one that a ray scene has to hold.
+    pub copies: usize,
 }
 impl Still {
-    pub fn new(scene: &Scene, wanted: &Probes) -> Self {
+    pub fn new<'a>(scene: impl Into<Input<'a>>, wanted: &Probes) -> Self {
+        Self::collect(scene.into(), wanted, false)
+    }
+    pub fn collect(scene: Input<'_>, wanted: &Probes, live: bool) -> Self {
         let mut stamp = boxes(wanted);
         // Another scene counts its edits from the start again.
-        stamp.add(scene.stamp().0);
-        let (mut lamps, mut nodes) = (Vec::new(), 0);
+        stamp.add(scene.identity());
+        let (mut lamps, mut nodes, mut copies) = (Vec::new(), 0, 0);
         scene.visit(wanted.layers, |id, node, pose| {
+            if !live && scene.probe_mover(id) {
+                return;
+            }
             if let Content::Light(light) = &node.content {
                 lamps.push((pose, *light, node.casts.map_or(0., |shadow| shadow.near)));
             }
@@ -96,6 +104,7 @@ impl Still {
                 return;
             }
             nodes += 1;
+            copies += if let Content::MultiMesh(all) = &node.content { all.active().len() } else { 1 };
             stamp.add(scene.revision(id).unwrap_or_default());
             pose.axes.as_flattened().iter().chain(&pose.origin).for_each(|v| stamp.add(v.to_bits()));
             for material in materials(node) {
@@ -103,10 +112,10 @@ impl Still {
                 stamp.add(material.revision());
             }
         });
-        Self { stamp, lamps, nodes }
+        Self { stamp, lamps, nodes, copies }
     }
 }
-fn materials(node: &Node) -> impl Iterator<Item = &Material> {
+pub(super) fn materials(node: &Node) -> impl Iterator<Item = &Material> {
     let mesh = match &node.content {
         Content::Mesh(mesh) => Some(mesh),
         Content::MultiMesh(all) => Some(&all.mesh),
@@ -125,19 +134,20 @@ pub fn boxes(wanted: &Probes) -> Name {
 impl Names {
     /// The name of all that stands still. It does not depend on the order of the nodes, nor on how copies are put
     /// together. `text` is that of the baker, and `shader` gives that of a surface.
-    pub fn of(
+    pub fn of<'a>(
         &mut self,
-        scene: &Scene,
+        scene: impl Into<Input<'a>>,
         wanted: &Probes,
         text: u64,
         mut shader: impl FnMut(&str) -> Result<u64>,
     ) -> Result<Name> {
+        let scene = scene.into();
         let old = std::mem::take(self);
         let mut sum = boxes(wanted);
         sum.add(text);
         let mut fault = None;
         scene.visit(wanted.layers, |id, node, pose| {
-            if !counts(node) || fault.is_some() {
+            if !counts(node) || scene.probe_mover(id) || fault.is_some() {
                 return;
             }
             let (mesh, copies) = match &node.content {
@@ -278,7 +288,7 @@ impl Names {
 #[test]
 fn a_wall_that_starts_casting_from_the_back_needs_another_bake() {
     use crate::Shadow;
-    let mut scene = Scene::new();
+    let mut scene = crate::Scene::new();
     let wall = scene.add(crate::library::cuboid(agentengine_core::Vec3::ONE).unwrap());
     let mut names = Names::default();
     let mut key = |shadow| {
@@ -296,7 +306,7 @@ fn a_wall_that_starts_casting_from_the_back_needs_another_bake() {
 fn changing_the_detail_of_a_wall_only_matters_if_it_has_another_level() {
     use agentengine_core::Vec3;
     let key = |mesh| {
-        let mut scene = Scene::new();
+        let mut scene = crate::Scene::new();
         let wall = scene.add(mesh);
         let mut names = Names::default();
         let mut with = |bias| {

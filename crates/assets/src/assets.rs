@@ -4,9 +4,9 @@ use crate::store::Store;
 use crate::watch::Change;
 use agentengine_core::{Fault, Result};
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
 /// A type that can be loaded from a cooked file.
 pub trait Asset: Sized + Send + Sync + 'static {
@@ -32,11 +32,59 @@ struct Shared {
     values: Mutex<HashMap<(String, TypeId), Weak<dyn Any + Send + Sync>>>,
 }
 
+// A cook in this process must leave a folder blob available to live
+// editions, including one a worker has not read yet. Register before
+// reading the manifest. No filesystem access under the registry lock.
+struct Folder {
+    path: PathBuf,
+    store: OnceLock<Weak<Store>>,
+}
+static FOLDERS: Mutex<Vec<Arc<Folder>>> = Mutex::new(Vec::new());
+
+fn live_folders() -> MutexGuard<'static, Vec<Arc<Folder>>> {
+    let mut folders = lock(&FOLDERS);
+    folders.retain(|entry| match entry.store.get() {
+        Some(store) => store.strong_count() > 0,
+        None => Arc::strong_count(entry) > 1,
+    });
+    folders
+}
+
+fn open_store(place: &Path) -> Result<Arc<Store>> {
+    if !place.is_dir() {
+        return Store::open(place).map(Arc::new);
+    }
+    let path = place.canonicalize().map_err(|error| {
+        Fault::from(error).at(place.display().to_string(), 0).fix("restore the cooked folder or cook the assets again")
+    })?;
+    let entry = Arc::new(Folder { path, store: OnceLock::new() });
+    live_folders().push(entry.clone());
+    // The live path can be redirected before a later load. Pin the same
+    // directory we registered, including for blobs first read by a snapshot.
+    let store = Arc::new(Store::open(&entry.path)?);
+    // Pruning must either see the opening reference or the published store.
+    // Never let it read an empty cell followed by a dropped reference.
+    let _guard = lock(&FOLDERS);
+    let _ = entry.store.set(Arc::downgrade(&store));
+    Ok(store)
+}
+
+/// The blobs that open editions of this process can still read. Defer
+/// reclamation to the next cook while this folder is being opened.
+pub(crate) fn retained(folder: &Path) -> Option<BTreeSet<String>> {
+    let path = folder.canonicalize().ok()?;
+    let mut stores = Vec::new();
+    for entry in live_folders().iter().filter(|entry| entry.path == path) {
+        stores.extend(entry.store.get()?.upgrade());
+    }
+    Some(stores.iter().flat_map(|store| store.manifest.assets.values().map(|entry| entry.blob.clone())).collect())
+}
+
 impl Assets {
     /// Open a cooked folder or a pack file. Everything read from it is compared
     /// with its hash.
     pub fn open(place: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::new(place.as_ref(), Store::open(place.as_ref())?))
+        Ok(Self::with_store(place.as_ref(), open_store(place.as_ref())?))
     }
 
     /// Open the pack of an installed game. The whole pack is checked the first
@@ -47,9 +95,27 @@ impl Assets {
         Ok(Self::new(pack.as_ref(), Store::open_known(pack.as_ref(), memory.as_ref())?))
     }
 
-    fn new(place: &Path, store: Store) -> Self {
-        let store = RwLock::new(Arc::new(store));
-        Self(Arc::new(Shared { place: place.to_owned(), store, slots: Mutex::default(), values: Mutex::default() }))
+    pub(crate) fn new(place: &Path, store: Store) -> Self {
+        Self::with_store(place, Arc::new(store))
+    }
+
+    fn with_store(place: &Path, store: Arc<Store>) -> Self {
+        Self(Arc::new(Shared {
+            place: place.to_owned(),
+            store: RwLock::new(store),
+            slots: Mutex::default(),
+            values: Mutex::default(),
+        }))
+    }
+
+    /// Pin the current manifest and backing store for a worker or a historical
+    /// copy. Both existing handles and later loads keep using this edition
+    /// when the live library refreshes. A snapshot itself cannot refresh.
+    pub fn snapshot(&self) -> Self {
+        if self.0.place.as_os_str().is_empty() {
+            return self.clone();
+        }
+        Self::with_store(Path::new(""), self.store())
     }
 
     /// Start loading in the background. Dropping the handle gives it up.
@@ -98,6 +164,18 @@ impl Assets {
     /// Content identity for derived resources that outlive the decoded asset.
     pub fn blob(&self, path: &str) -> Option<String> {
         self.store().manifest.assets.get(path).map(|entry| entry.blob.clone())
+    }
+
+    /// Compare the names and contents of the requested kinds, even when
+    /// the two manifests were opened independently or in a different order.
+    pub fn same_contents(&self, other: &Self, kinds: &[Kind]) -> bool {
+        let (a, b) = (self.store(), other.store());
+        Arc::ptr_eq(&a, &b)
+            || a.manifest.assets.iter().filter(|(_, entry)| kinds.contains(&entry.kind)).eq(b
+                .manifest
+                .assets
+                .iter()
+                .filter(|(_, entry)| kinds.contains(&entry.kind)))
     }
 
     /// Paths of all assets of a kind that start with `prefix`, sorted.
@@ -167,7 +245,11 @@ impl Assets {
     /// Read the manifest again and reload every asset in use that changed. A
     /// new version that cannot be loaded leaves the old one in place.
     pub fn refresh(&self) -> Result<Vec<Change>> {
-        let store = Arc::new(Store::open(&self.0.place)?);
+        if self.0.place.as_os_str().is_empty() {
+            return Err(Fault::new("this asset snapshot is immutable")
+                .fix("refresh the live assets or validate and mount a new pack"));
+        }
+        let store = open_store(&self.0.place)?;
         *self.0.store.write().unwrap_or_else(PoisonError::into_inner) = store.clone();
         let mut live: Vec<Arc<dyn Reload>> = lock(&self.0.slots).values().filter_map(Weak::upgrade).collect();
         live.sort_by(|a, b| a.path().cmp(b.path()));
@@ -373,6 +455,120 @@ mod tests {
                 use_it(&value);
             }
         }
+    }
+
+    #[test]
+    fn a_snapshot_pins_existing_and_later_loads_across_publications() -> Result<()> {
+        use crate::{Root, Text, cook_for_edit};
+        let root = tempfile::tempdir()?;
+        let inputs = root.path().join("inputs");
+        std::fs::create_dir_all(&inputs)?;
+        let out = root.path().join("out");
+        let publish = |value| -> Result<()> {
+            for path in ["now.toml", "later.toml"] {
+                std::fs::write(inputs.join(path), format!("n = {value}"))?;
+            }
+            let report = cook_for_edit(&[Root::new("", &inputs)], &out)?;
+            assert!(report.faults.is_empty());
+            Ok(())
+        };
+        publish(1)?;
+        let live = Assets::open(&out)?;
+        let current = live.load::<Text>("now.toml");
+        assert_eq!(current.wait()?.0, "n = 1");
+        let old = out.join("blobs").join(live.blob("later.toml").unwrap());
+        let age = || -> Result<()> {
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+            Ok(std::fs::File::options().write(true).open(&old)?.set_modified(time)?)
+        };
+        let saved = live.snapshot();
+        assert!(Arc::ptr_eq(&saved.store(), &live.store()));
+        let original = saved.slot::<Text>("now.toml").0;
+        assert_eq!(original.wait()?.0, "n = 1");
+        let copy = saved.snapshot();
+        assert!(saved.refresh().is_err() && copy.refresh().is_err());
+        let version = copy.edition();
+        assert!(copy.same_contents(&Assets::open(&out)?, &[Kind::Text]));
+        for n in [22, 333] {
+            publish(n)?;
+            live.refresh()?;
+            assert_ne!(live.edition(), version);
+            assert!(!copy.same_contents(&live, &[Kind::Text]));
+            assert!(copy.same_contents(&live, &[Kind::Model, Kind::Numbers]));
+            assert_eq!(current.wait()?.0, format!("n = {n}"));
+            assert_eq!(live.get::<Text>("later.toml")?.0, format!("n = {n}"));
+            assert_eq!(original.wait()?.0, "n = 1");
+            assert_eq!(copy.get::<Text>("later.toml")?.0, "n = 1");
+            assert_eq!(saved.edition(), version);
+            assert!(old.is_file());
+            age()?;
+        }
+        drop((original, saved, copy));
+        publish(4444)?;
+        assert!(!old.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_keeps_its_original_folder_when_the_live_link_moves() -> Result<()> {
+        use crate::{Root, Text, cook_for_edit};
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()?;
+        let current = root.path().join("current");
+        for name in ["first", "second"] {
+            let inputs = root.path().join(format!("source-{name}"));
+            std::fs::create_dir_all(&inputs)?;
+            std::fs::write(inputs.join("late.toml"), format!("value = '{name}'"))?;
+            let report = cook_for_edit(&[Root::new("", inputs)], &root.path().join(name))?;
+            assert!(report.faults.is_empty());
+        }
+        symlink("first", &current)?;
+        let live = Assets::open(&current)?;
+        let fixed = live.snapshot();
+        std::fs::remove_file(&current)?;
+        symlink("second", &current)?;
+        live.refresh()?;
+        assert_eq!(live.get::<Text>("late.toml")?.0, "value = 'second'");
+        assert_eq!(fixed.get::<Text>("late.toml")?.0, "value = 'first'");
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_remains_registered_across_concurrent_opens_and_pruning() -> Result<()> {
+        use crate::{Root, cook_for_edit};
+        let root = tempfile::tempdir()?;
+        let inputs = root.path().join("inputs");
+        std::fs::create_dir_all(&inputs)?;
+        std::fs::write(inputs.join("late.toml"), "n = 1")?;
+        let out = root.path().join("out");
+        assert!(cook_for_edit(&[Root::new("", inputs)], &out)?.faults.is_empty());
+        let ready = std::sync::Barrier::new(4);
+        let snapshots = std::thread::scope(|threads| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    threads.spawn(|| -> Result<_> {
+                        ready.wait();
+                        let mut snapshots = Vec::new();
+                        for _ in 0..16 {
+                            snapshots.push(Assets::open(&out)?.snapshot());
+                            let _ = retained(&out);
+                        }
+                        Ok(snapshots)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|job| job.join().unwrap()).collect::<Result<Vec<_>>>()
+        })?;
+        let count = || {
+            let path = out.canonicalize().unwrap();
+            live_folders().iter().filter(|entry| entry.path == path).count()
+        };
+        assert_eq!(count(), 64);
+        drop(snapshots);
+        assert_eq!(count(), 0);
+        Ok(())
     }
 
     #[test]

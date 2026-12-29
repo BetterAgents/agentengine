@@ -164,7 +164,7 @@ impl Slot {
         }
         if stream.cells.is_some() {
             self.pass.batch.cells.clone_from(&stream.cells);
-            self.pass.batch.update_panels(scene, &view.environment);
+            self.pass.batch.update_panels(scene, view);
         }
         true
     }
@@ -566,6 +566,9 @@ impl Renderer {
     }
     fn prepare_scene(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
+        if view.environment.rays.is_some_and(|r| r.probes) && view.environment.probes.is_some() {
+            self.baker.trace_programs(gpu, &self.resources);
+        }
         self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
         let quality = self.view_quality(view);
         let window = matches!(view.target, Target::Window);
@@ -728,6 +731,16 @@ impl Renderer {
         let r = &mut self.resources;
         r.programs.anticipate(gpu, &r.shaders, shader)
     }
+    #[cfg(test)]
+    pub(in crate::renderer) fn probe_words(&self) -> Option<(&wgpu::Texture, &wgpu::Texture)> {
+        self.baker.words()
+    }
+
+    #[cfg(test)]
+    pub(in crate::renderer) fn ray_meshes(&self) -> usize {
+        self.resources.rays.meshes()
+    }
+
     /// Include a skin layout used by a later scene. Mixed skins use the dual pipeline.
     /// Call before `finish_loading`, as for [`Self::anticipate`].
     pub fn anticipate_skin(&mut self, gpu: &Gpu, blend: crate::skin::Blend, eight: bool) -> Result<()> {
@@ -761,6 +774,7 @@ impl Renderer {
         if view.environment.rays.is_some() {
             r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
             self.slots[i].pass.load_rays(gpu, &mut r.rays, view)?;
+            self.baker.prepare_trace(gpu, r, scene, view, self.slots[i].pass.quality);
         }
         self.slots[i].pass.load_mirrors(gpu, scene, view, r)?;
         self.slots[i].loaded = true;
@@ -783,6 +797,11 @@ impl Renderer {
         self.baker.prepare_live(gpu, r, live)?;
         if sets.iter().any(|(_, set)| set.scenes.iter().any(|(_, view)| view.environment.rays.is_some())) {
             self.prepare_rays(gpu);
+            for (quality, set) in &sets {
+                for (scene, view) in &set.scenes {
+                    self.baker.prepare_trace(gpu, &mut self.resources, scene, view, *quality);
+                }
+            }
         }
         // Warm common compute pipelines even if the registry has no nodes yet.
         self.load(gpu, &Scene::new(), &View::default())
@@ -801,6 +820,7 @@ impl Renderer {
             + pages.skins.pipelines()
             + usize::from(pages.place_copies.is_some())
             + usize::from(self.ray_layout().is_some())
+            + self.baker.trace_pipelines()
     }
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;
@@ -923,7 +943,7 @@ impl Renderer {
             let pass = &self.slots[index].pass;
             self.baker.follow(gpu, scene, view, wanted, (pass, graph), &mut self.resources)?;
         } else if view.environment.mirror.is_none() {
-            self.baker.rest();
+            self.baker.rest(&mut self.resources);
         }
         self.slots[index].pass.surround(gpu, probes.map(|_| &self.baker));
         self.slots[index].pass.prepare_mirrors(
@@ -1010,7 +1030,8 @@ impl Renderer {
         self.baker.store = store;
     }
     /// Work the light of probes out in small steps, one for each picture. Until it is ready, pictures have the light of
-    /// before. Without this a picture waits for it, and so it is what follows from the scene alone.
+    /// before. Light of rays then keeps each ray that meets no change. Without this a picture waits for it and traces
+    /// every ray again, and so it is what follows from the scene alone.
     pub fn wait_for_probes(&mut self, waits: bool) {
         self.baker.is_patient = !waits;
     }

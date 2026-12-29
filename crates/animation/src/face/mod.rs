@@ -41,6 +41,7 @@ pub struct Face {
     pub look: Option<Vec3>,
     #[reflect(min = 0)]
     pub blinks: f32,
+    /// Each tick writes this from what `Step::say` has begun. Read it, and use `say` and `hush` to change it.
     pub says: Option<Saying>,
 }
 

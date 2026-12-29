@@ -64,7 +64,7 @@ enum State {
     Failed,
 }
 
-fn network(reverb: Reverb, level: f32) -> Place {
+pub(super) fn network(reverb: Reverb, level: f32) -> Place {
     Place::Network(Reverb { early: (reverb.early * level).min(4.), late: (reverb.late * level).min(4.), ..reverb })
 }
 
