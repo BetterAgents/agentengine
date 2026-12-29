@@ -231,6 +231,7 @@ dependencies = [
  "agentengine-voice",
  "agentengine-world",
  "blake3",
+ "getrandom 0.4.4",
  "png",
  "serde",
  "serde_json",

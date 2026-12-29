@@ -1,5 +1,5 @@
 //! The report for somebody who reads it, and for a program.
-use super::{About, Motion};
+use super::{About, Fall, JointAngle, LimbPeak, Motion};
 use crate::inspect::round;
 use agentengine_core::Tick;
 use agentengine_reflect::{Value, json};
@@ -134,6 +134,7 @@ impl Motion {
                 all.iter().take(3).map(line).collect()
             }
             About::Jump => Vec::new(),
+            About::Dolls => dolls(&self.dolls),
             About::Answer => {
                 let mut quick: Vec<(String, u64, String)> = Vec::new();
                 for answer in &self.answers {
@@ -260,12 +261,16 @@ impl Motion {
                 "consecutive_ms": measured,
             })
         });
-        json!({
+        let mut value = json!({
             "ticks": self.ticks, "size": self.size, "rates": [60, self.rate], "good": self.is_good(),
             "findings": findings.collect::<Vec<_>>(), "camera": camera, "figures": figures.collect::<Vec<_>>(),
             "feet": feet.collect::<Vec<_>>(), "jumps": jumps.collect::<Vec<_>>(),
             "answers": answers.collect::<Vec<_>>(), "pictures": late,
-        })
+        });
+        if !self.dolls.is_empty() {
+            value["dolls"] = Value::Array(self.dolls.iter().map(fall_value).collect());
+        }
+        value
     }
 }
 
@@ -280,6 +285,9 @@ impl Display for Motion {
         )?;
         let mut none = Vec::new();
         for about in About::ALL {
+            if about == About::Dolls && self.dolls.is_empty() {
+                continue;
+            }
             let name = about.name();
             let own: Vec<_> = self.findings.iter().filter(|one| one.about == about).collect();
             let mut lines = self.fine(about);
@@ -331,4 +339,84 @@ fn a_curve_in_letters() {
     let lines = plot(&[0., 0.75, 1., 0.75, 0.], "m");
     assert_eq!(lines.len(), ROWS + 1);
     assert_eq!((lines[0].as_str(), lines[5].as_str()), ("  1.00 m |  *", "  0.00 m |*   *"));
+}
+
+pub(super) fn fall_value(fall: &Fall) -> Value {
+    let peak = |p: &LimbPeak, unit: &str| json!({"bone": p.bone, "tick": p.tick, (unit): round(p.size, 3)});
+    let mm = |p: &LimbPeak| peak(p, "mm");
+    let angle = |a: &JointAngle| {
+        let n = |v: f32| round(f64::from(v), 3);
+        json!({"bone": a.bone, "tick": a.tick, "axis": a.axis, "degrees": n(a.degrees),
+            "limit_degrees": n(a.limit), "over_degrees": n(a.over),
+            "initial_degrees": a.initial.map(n), "added_degrees": n(a.added)})
+    };
+    json!({
+        "entity": fall.name, "ticks": fall.ticks, "steps": fall.steps,
+        "gap": fall.gap.as_ref().map(mm), "angle": fall.angle.as_ref().map(angle),
+        "initial": fall.initial.as_ref().map(angle),
+        "added": fall.added.as_ref().map(angle),
+        "rest_tick": fall.rest_tick, "rest_s": fall.rest_s.map(|s| round(s, 3)),
+        "rest_gap": fall.rest_gap.as_ref().map(mm), "rest_angle": fall.rest_angle.as_ref().map(angle),
+        "sank": fall.sank.as_ref().map(mm), "speed": fall.speed.as_ref().map(|p| peak(p, "m_s")),
+    })
+}
+
+/// In a crowd, keep the owner and the tick of each peak. All the individual falls are in the data.
+fn dolls(falls: &[Fall]) -> Vec<String> {
+    let Some(first) = falls.first() else { return Vec::new() };
+    let who = |fall: &Fall, bone: &str| {
+        if falls.len() == 1 { format!("`{bone}`") } else { format!("`{}/{}`", fall.name, bone) }
+    };
+    let peak = |get: fn(&Fall) -> Option<&LimbPeak>, unit: &str| {
+        let best = falls.iter().filter_map(|f| Some((f, get(f)?))).max_by(|a, b| a.1.size.total_cmp(&b.1.size));
+        best.map(|(f, p)| format!("{:.1} {unit} at {}, tick {}", p.size, who(f, &p.bone), p.tick))
+    };
+    let angle = |get: fn(&Fall) -> Option<&JointAngle>| {
+        falls.iter().filter_map(|f| Some((f, get(f)?))).max_by(|a, b| a.1.over.total_cmp(&b.1.over))
+    };
+    let measured = |found: Option<(&Fall, &JointAngle)>| {
+        found.map_or_else(
+            || "within range".into(),
+            |(f, a)| format!("{} {} {:.1}° ({:.1}° over), tick {}", who(f, &a.bone), a.axis, a.degrees, a.over, a.tick),
+        )
+    };
+    let count = falls.len();
+    let lying = falls.iter().filter(|f| f.rest_tick.is_some()).count();
+    let what = if count == 1 { format!("`{}`", first.name) } else { format!("{count} falls, {lying} at rest") };
+    let gap = peak(|f| f.gap.as_ref(), "mm").unwrap_or_else(|| "no joints".into());
+    let raw = angle(|f| f.angle.as_ref());
+    let mut worst = measured(raw);
+    if let Some((_, a)) = raw
+        && let Some(before) = a.initial
+        && before > 0.
+    {
+        worst += &format!(" ({before:.1}° already over, {:.1}° added here)", a.added);
+    }
+    let mut lines = vec![format!("{what}, worst gap {gap}, worst angle {worst}")];
+    if let Some(start) = angle(|f| f.initial.as_ref()) {
+        let added = falls.iter().filter_map(|f| Some((f, f.added.as_ref()?)));
+        let added = added.max_by(|a, b| a.1.added.total_cmp(&b.1.added)).map_or_else(
+            || "nothing".into(),
+            |(f, a)| format!("{:.1}° at {} {}, tick {}", a.added, who(f, &a.bone), a.axis, a.tick),
+        );
+        lines.push(format!("the pose at the start {}, the fall added {added}", measured(Some(start))));
+    }
+    let mut rest = match falls.iter().filter_map(|f| f.rest_s).reduce(f64::max) {
+        Some(s) if count == 1 => format!("at rest after {s:.2} s"),
+        Some(s) => format!("longest time to rest {s:.2} s"),
+        None if lying > 0 => "already lying when first seen".into(),
+        None => "still falling when last seen".into(),
+    };
+    if let Some(gap) = peak(|f| f.rest_gap.as_ref(), "mm") {
+        rest += &format!(", resting gap {gap}, {}", measured(angle(|f| f.rest_angle.as_ref())));
+    }
+    lines.push(rest);
+    if let Some(speed) = peak(|f| f.speed.as_ref(), "m/s") {
+        let mut line = format!("fastest limb {speed}");
+        if let Some(sank) = peak(|f| f.sank.as_ref(), "mm") {
+            line += &format!(", sank {sank}");
+        }
+        lines.push(line);
+    }
+    lines
 }

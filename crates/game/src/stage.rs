@@ -529,6 +529,7 @@ impl Stage {
         let flashes = world.first::<Flash>().is_some();
         let painted = world.first::<agentengine_land::Decal>().is_some();
         let probed = probes::enabled(world, sky);
+        let tracing = probed && sky.rays.is_some_and(|r| r.probes);
         let has_land = world.first::<TerrainLook>().is_some();
         let selective = world.first::<NoReflection>().is_some();
         let channels = world.first::<crate::LightChannels>().is_some();
@@ -653,15 +654,23 @@ impl Stage {
             let flash = if flashes { flash(world, entity) } else { None };
             // The mesh around a lamp stands for its light, which goes on and off.
             let stands = probed && !world.has::<Light>(entity) && !scenery::is_mover(world, entity);
+            // A marked wall already casts and reflects as a box. Its unmarked children do not.
+            let moving = tracing && !stands && !world.has::<Light>(entity) && !world.has::<crate::BlocksLight>(entity);
             for (nth, part) in seen.parts.iter().enumerate() {
                 let group = &mut self.groups[part.group];
                 let (color, custom) = flash.map_or((part.color, part.custom), |flash| lit(part, group.flash, flash));
                 if group.next.is_empty() {
                     group.first = (index, nth);
                 }
-                if stands && !group.glass {
+                if (stands || moving) && !group.glass {
                     let copy = Instance { transform: place * part.place, color: part.color, custom: part.custom };
-                    self.still.add(entity, (part.group, &group.mesh, &group.material, group.shadow), copy);
+                    self.still.add(
+                        entity,
+                        (part.group, &group.mesh, &group.material, group.shadow),
+                        copy,
+                        moving,
+                        tracing && map.is_some(),
+                    );
                 }
                 // A cutout's supporting card is not a solid wall. Use the real material
                 // of each part so a camera fade cannot remove a pier from the water.
@@ -688,7 +697,8 @@ impl Stage {
         self.scene.set_rooms(rooms);
         let mut changed = None;
         if probed {
-            changed = self.still.commit(&mut self.scene).or(self.still.moved(world, places, weight));
+            let meshes = self.still.commit(&mut self.scene, |i| self.groups[i].node);
+            changed = meshes.filter(|_| !tracing).or(self.still.moved(world, places, weight));
         } else {
             self.still.clear(&mut self.scene);
         }
@@ -708,8 +718,8 @@ impl Stage {
         };
         self.waters.sync(&now, &mut self.scene, &mut self.items);
         self.trails.sync(world, places, weight, self.unseen, &mut self.scene);
-        let lamp = self.shine(world, places, weight, hides, probed);
-        self.faults.extend(self.still.watch(world, changed.or(lamp)));
+        let lamp = self.shine(world, places, weight, hides, [probed, tracing]);
+        self.faults.extend(self.still.watch(world, changed.or(lamp.filter(|_| !tracing))));
         let others = if painted { self.movers() } else { Vec::new() };
         let ground = scenery::Now { water: water.map(|_| &self.waters), ..now };
         self.scenery.sync(&ground, &mut self.scene, &mut self.items, &mut self.faults, &others, exact);
@@ -1199,7 +1209,14 @@ impl Stage {
     }
 
     /// Gives back a lamp that has gone elsewhere and shines on the probes, although they take it for one that stands still.
-    fn shine(&mut self, world: &World, places: &Places, weight: f64, hides: bool, probed: bool) -> Option<Entity> {
+    fn shine(
+        &mut self,
+        world: &World,
+        places: &Places,
+        weight: f64,
+        hides: bool,
+        [probed, tracing]: [bool; 2],
+    ) -> Option<Entity> {
         let lamps: Vec<_> = world.all::<Light>().filter(|(entity, _)| !(hides && hidden(world, *entity))).collect();
         if !self.lights.iter().map(|(entity, ..)| *entity).eq(lamps.iter().map(|(entity, _)| *entity)) {
             for (_, node, _) in self.lights.drain(..) {
@@ -1220,10 +1237,12 @@ impl Stage {
             let left = self.over.iter().filter(|(whole, _)| whole.has_point(place.origin)).map(|(_, left)| *left);
             let light = Light { energy: light.energy * left.fold(1., f32::min), ..**light };
             let stands = probed && !scenery::is_mover(world, *entity);
+            let moving = tracing && !stands;
             let now = Some((light, stands));
-            if *known == now && self.scene[*node].transform == place {
+            if *known == now && self.scene[*node].transform == place && self.scene.probe_mover(*node) == moving {
                 continue;
             }
+            self.scene.set_probe_mover(*node, moving);
             let node = &mut self.scene[*node];
             if let Some((old, true)) = known
                 && stands
@@ -1234,7 +1253,7 @@ impl Stage {
             }
             *known = now;
             node.transform = place;
-            node.layers = if stands { 1 | probes::LAYER } else { 1 };
+            node.layers = if stands || moving { 1 | probes::LAYER } else { 1 };
             node.casts = light.shadow.then(LampShadow::default);
             node.content = Content::Light(render::Light {
                 color: light.color,

@@ -356,22 +356,30 @@ impl Motion {
             *cache = Some(pipelines);
         }
 
-        if local.is_empty() && resident.count == 0 {
+        let rows = resident.extent.unwrap_or(local.len());
+        if rows == 0 {
             return Ok(None);
         }
         let Pipeline::Compute(p) = cache.as_ref().expect("loaded").get("move_nodes")? else { unreachable!() };
         let source = resident.source(gpu, pipeline, local)?;
-        let entries = [&source, instances, table]
+        let mut entries = [&source, instances, table]
             .into_iter()
             .enumerate()
             .map(|(i, b)| BindGroupEntry { binding: 6 + i as u32, resource: b.as_entire_binding() })
             .collect::<Vec<_>>();
+        // Only the live prefix belongs to direct draws. Spare capacity must
+        // never write to the first row or to an assembly after it.
+        entries[0].resource = BindingResource::Buffer(BufferBinding {
+            buffer: &source,
+            offset: 0,
+            size: BufferSize::new(rows as u64 * size_of::<Instance>() as u64),
+        });
         let group = d.create_bind_group(&BindGroupDescriptor {
             label: Some("node motion"),
             layout: &layouts.compact[3],
             entries: &entries,
         });
-        Ok(Some(Self { source, pipeline: p.clone(), group, n: ((local.len() + resident.count) as u32).div_ceil(64) }))
+        Ok(Some(Self { source, pipeline: p.clone(), group, n: (rows as u32).div_ceil(64) }))
     }
     pub(super) fn record(&self, graph: &mut Graph) {
         // A graph can be abandoned before submission. Every recording must

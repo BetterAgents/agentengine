@@ -197,6 +197,10 @@ impl Map {
 }
 
 impl Reflect for Map {
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        self.world.visit_mut(visit);
+    }
+
     fn part_kind(&self) -> Kind {
         Kind::Object
     }

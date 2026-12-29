@@ -51,8 +51,88 @@ Keep the marker still and slide a solid panel across it. Physics measures the pa
 Without physics, set `open = false` in `opening` when the door shuts.
 
 In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
-listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
+listener, a single name for one opening, `"gap"` for an unmarked path around the nearest wall or `"mesh"`
+for a longer one, as below. `way` is the distance travelled,
 `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+
+A game with a `Navigation` needs no marks for its doorways. Where no gap is near, the sound takes the walking
+path from the ear, if the physics leaves it free at the height of a head. A way with more than eight turns counts
+as blocked: the sound comes dull through the wall, and `inspect` shows `muffled` instead of `via`. Mark a window or
+a hatch, as nobody walks through it. A closed door stops the sound even if the mesh leads through it.
+
+## Hear motion and distance
+
+Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Each works on its own.
+
+- With `doppler = 1` the note rises on approach and falls on departure. Turning the camera leaves it
+  alone. Through a door, the directions at the two ends of the path determine the shift. Set
+  `doppler = 0` on an individual `sound` to keep its original pitch. Music and sounds without a
+  position keep their pitch.
+- With `late = true`, sound travels at 343 metres a second, with a delay of at most ten seconds.
+  Thunder a kilometre away arrives about 2.92 seconds after the flash, if its `range` reaches that far,
+  as in the example below. The end of a loop travels too. Between 50 and 100 metres, a moving sound
+  begins to come from an earlier position, with up to three seconds of history.
+- Only a loop that begins while the game runs is late. One that already sounds is heard at once, for
+  example after a load or when the listener comes into range.
+- Up to 512 short sounds can be on their way. Of more, those that would arrive last are left out.
+  A short sound that begins while there is no camera is not heard later either.
+- The way takes real time, also while the game is held or in slow motion.
+- A line of `step.say` takes its way too, while the mouth moves at once. If it is hushed, what was said before still
+  arrives. One that has ended before its first word arrives is not heard.
+- A guest of a network game hears neither effect. Each sound there keeps its pitch and begins at once.
+
+```rust,no_run
+# use agentengine_game::prelude::*;
+# fn strike(step: &mut Step<()>, at: Vec3) {
+let thunder = step.sound("thunder.ogg", at);
+thunder.range = Some(3000.); // In metres. Without it nobody hears a sound from more than 40 metres.
+# }
+```
+
+With or without these effects, a loop that lost its voice to others returns when there is room. A sound that
+cannot be stopped because the mixer has too much to do is stopped with the next picture.
+
+Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
+speed of that one. A cut of the listener or its camera also ends the echo of what was heard before. A sound
+already on its way still arrives, also after a cut to another camera. Only `step.cut_all()`, a load or
+another world ends it. In a flat scene, give the
+physics a scale so the game knows how long a metre is. In `inspect`, `pitch` is the multiplier,
+`speed` is the closing speed in metres per second and `late` is the delay in seconds. Try the
+[passing car](recipes/passing-car.md) to compare the note on either side of the listener.
+
+## The echo of the scene itself
+
+Write `echo = "scene"`, and every place sounds as it is built. No room has to be marked.
+
+```toml
+[entities.sky]
+hearing = { echo = "scene" }
+```
+
+Rays go from the ear to the solid shapes of the physics and bounce. So a stone hall rings longer than a room with
+carpets, a wall far away answers late, and a door that opens to the hall is heard within half a second, also at 20
+pictures a second. The echo goes on while bodies move and the ear walks. What is smaller than a metre, characters,
+sensors and what the ear is in, such as its own car, do not count.
+
+`surface` says how much a wall swallows, on its entity or on one above it: `stone`, `metal`, `glass`, `wood`, `earth`,
+`carpet`, `cloth`, `grass`, `snow` and `water`. As one of these count `rock`, `concrete`, `brick`, `marble`, `tile`,
+`tiles` and `ice`, `steel` and `iron`, `sand` and `dirt`, `leaves` and `hay`. Any other is about plaster. For more, or
+for other numbers, write `assets/acoustics/absorption.toml` with the part that is swallowed at 125, 500, 2000 and
+8000 Hz:
+
+```toml
+curtain = [0.1, 0.5, 0.7, 0.7]
+```
+
+A `room` still counts: `level` makes its echo louder or quieter, and a `response` wins over the scene. `kind` and
+`decay` play only until the first rays are back, a few pictures after the start or a jump, and `underwater` muffles as
+ever. Rooms side by side share the one echo at the ear, so a tail goes on from one into the next. With `doors = true`
+and an `opening` the next room is heard through its door, from there. `measure` counts for nothing here.
+
+`inspect` tells under `echo` what is heard. `plays` is `"scene"`, `"fitted"` for a cheaper echo at the beginning or
+while the computer is too busy, `"measuring"`, or `"nothing"` where no shape is within 120 m. Under the open sky the
+ground still gives one reflection. `seconds` is the time in which it falls by 60 dB, `decay` the same in the four bands,
+`length` how long the filter is, and `open` how much of the surroundings is sky. The next room has its door in `via`.
 
 ## The echo of a real place
 
@@ -130,6 +210,10 @@ step.speech("greeting.ogg", at);   // Music with `duck` gives way.
 # }
 ```
 
+`step.speech` is a sound alone. `step.say(&mut self.world, who, "greeting")` also moves the mouth of the speaker with it,
+goes on in the middle of a word after a load, and ends with `step.hush` or the next line, see the recipe
+[speak](recipes/speak.md).
+
 A `music` in the scene wins over `step.music`. Players have a volume for music, sounds and speech, see
 [Player.md](Player.md).
 
@@ -141,7 +225,11 @@ begins on the bar, the largest step between two samples while something changes,
 memory. The tests of `agentengine-game` do the same with a level of real colliders.
 
 On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.6 ms.
-`hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one.
+`hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one. `echo = "scene"` costs
+up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With 288 rays
+it takes 0.04 ms in a room or a hall, 0.05 ms from inside a car and 0.07 ms among 2,000 large colliders. With 768 it
+takes 0.1, 0.14 and 0.17 ms. Up to four new filters a second for the ear and as many for the next room are made on
+another thread. Without it nothing of this runs.
 
 Many loud sounds at once do not crackle: what would be louder than a loudspeaker can be is turned down for a moment, all of
 it together. Whatever stays below that comes out as it is.
@@ -150,4 +238,6 @@ it together. Whatever stays below that comes out as it is.
 
 - Two rooms are heard at once, the one of the ear and one more. A third one fades in when one of them has faded out.
 - A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
-- No Doppler effect, and no filters of your own from a scene file.
+- `echo = "scene"` is the echo at the ear. A sound in another room brings the echo of that room only through a
+  marked door.
+- A scene file cannot supply a custom audio filter.

@@ -1,6 +1,6 @@
 //! What agents ask about scenes: what is in one, where a value comes from, and what differs.
 use crate::build::{Piece, Template, join_path, value_at};
-use crate::file::{File, Kind, Node, short};
+use crate::file::{Kind, Node, short};
 use crate::layers::{Layer, copy_number, layers};
 use crate::reload::{compare, describe, named};
 use crate::{Origin, Scenes};
@@ -70,7 +70,8 @@ pub struct Source {
 }
 
 impl Source {
-    fn add(&mut self, file: &File, at: u32) {
+    fn add(&mut self, scenes: &Scenes, layer: &Layer<'_>, node: &Node) {
+        let (file, at) = scenes.source(layer.file, node.key, Some(node));
         let (line, _) = file.place(at);
         if !self.lines.iter().any(|(known, number, _)| *known == file.path && *number == line) {
             self.lines.push((file.path.clone(), line, file.line(line).to_owned()));
@@ -199,7 +200,7 @@ impl Scenes {
         let mut source =
             Source { path: path.into(), value: Value::Null, living: None, lines: Vec::new(), note: String::new() };
         if inside.is_empty() {
-            layers.iter().for_each(|layer| source.add(layer.file, layer.node.key));
+            layers.iter().for_each(|layer| source.add(self, layer, layer.node));
             source.value = describe(piece);
             return Ok(source);
         }
@@ -209,8 +210,8 @@ impl Scenes {
             source.value = piece.parent.as_ref().map_or(Value::Null, |(name, _)| name.as_str().into());
             layers
                 .iter()
-                .filter_map(|layer| Some((layer.file, layer.node.get("parent")?)))
-                .for_each(|(file, node)| source.add(file, node.key));
+                .filter_map(|layer| Some((layer, layer.node.get("parent")?)))
+                .for_each(|(layer, node)| source.add(self, layer, node));
             return Ok(source);
         }
         let whole = piece.get(component).map(|_| named(&template, piece, component));
@@ -220,8 +221,8 @@ impl Scenes {
         source.value = found.cloned().or_else(|| part?.pop().map(|(_, value)| value)).unwrap_or_default();
         let other = piece.get(component).and_then(|component| otherwise(component.item(), rest));
         for layer in &layers {
-            let (at, last) = says_either(layer, component, rest, other.as_deref());
-            at.into_iter().for_each(|at| source.add(layer.file, at));
+            let (at, last) = says_either(self.sources.is_some(), layer, component, rest, other.as_deref());
+            at.into_iter().for_each(|at| source.add(self, layer, at));
             if last {
                 break;
             }
@@ -232,8 +233,8 @@ impl Scenes {
                 return Err(Fault::new(format!("`{name}` has no `{component}`")).fix(closest(component, known)));
             }
             source.note = format!("no file says it, so it is the default of `{component}`, which is given here:");
-            let at = layers.iter().filter_map(|layer| Some((layer.file, layer.node.get(component)?.key)));
-            at.for_each(|(file, at)| source.add(file, at));
+            let at = layers.iter().filter_map(|layer| Some((layer, layer.node.get(component)?)));
+            at.for_each(|(layer, at)| source.add(self, layer, at));
         }
         if let Some(entity) = living.filter(|_| piece.links.iter().all(|link| link.component != component)) {
             let at =
@@ -267,43 +268,51 @@ impl Scenes {
 }
 
 /// Where a layer decides a value, and whether nothing below it counts.
-pub(crate) fn says(layer: &Layer<'_>, component: &str, rest: &[&str]) -> (Option<u32>, bool) {
+fn says<'a>(layer: &Layer<'a>, component: &str, rest: &[&str], layered: bool) -> (Option<&'a Node>, bool) {
     let path = [&[component], rest].concat().join(".");
-    let removed =
+    let mut removed =
         layer.node.get("remove").into_iter().flat_map(|node| node.list().unwrap_or(std::slice::from_ref(node)));
-    let removed = removed.filter(|node| node.text().is_some_and(|text| text == component || text == path));
-    let removed = removed.map(|node| node.at).next();
+    let removed = removed.find(|node| node.text().is_some_and(|text| text == component || text == path));
     if let Some(at) =
         layer.node.get("at").filter(|_| PLACES.contains(&component) && rest.first().is_none_or(|p| *p == "position"))
     {
         // One of a list has a line of its own.
         let own = layer.copy.and_then(|index| at.list()?.get(index));
-        return (Some(own.unwrap_or(at).key), !rest.is_empty());
+        return (Some(own.unwrap_or(at)), !rest.is_empty());
     }
     let Some(mut node) = layer.node.get(component) else { return (removed, removed.is_some()) };
+    let mut item = None;
     for step in rest {
-        let next = match node.table() {
-            Some(table) => table.get(*step),
-            // The value is given in one piece, such as a position.
-            None => return (Some(list_item(node, step)), true),
-        };
-        match next {
-            Some(next) => node = next,
-            None => return (removed, removed.is_some()),
+        if let Some(table) = node.table() {
+            let Some(next) = table.get(*step) else { return (item.or(removed), item.is_some() || removed.is_some()) };
+            node = next;
+        } else {
+            // Lists replace the whole value, but an element of a table
+            // constant can still have a more precise line of its own.
+            let Some(next) = step.parse::<usize>().ok().and_then(|i| node.list()?.get(i)) else {
+                return (Some(node), true);
+            };
+            if !layered {
+                return (Some(next), true);
+            }
+            item = Some(next);
+            node = next;
         }
     }
-    (Some(node.key), node.table().is_none() || removed.is_some())
+    (Some(node), item.is_some() || node.table().is_none() || removed.is_some())
 }
 
 /// The same for a field that can be written in two ways. `other` is the path with its other name.
-pub(crate) fn says_either(
-    layer: &Layer<'_>,
+pub(crate) fn says_either<'a>(
+    layered: bool,
+    layer: &Layer<'a>,
     component: &str,
     rest: &[&str],
     other: Option<&[&str]>,
-) -> (Option<u32>, bool) {
-    match (says(layer, component, rest), other) {
-        ((None, false), Some(other)) => says(layer, component, other),
+) -> (Option<&'a Node>, bool) {
+    let find = |path: &[&str]| says(layer, component, path, layered);
+    match (find(rest), other) {
+        ((None, false), Some(other)) => find(other),
         (found, _) => found,
     }
 }
@@ -317,11 +326,6 @@ pub(crate) fn otherwise<'a>(item: &dyn Reflect, path: &[&'a str]) -> Option<Vec<
     let mut found = None;
     item.with_part(first, &mut |part| found = otherwise(part, rest));
     found.map(|rest| [&[*first], &rest[..]].concat())
-}
-
-fn list_item(node: &Node, step: &str) -> u32 {
-    let item = step.parse::<usize>().ok().and_then(|i| node.list()?.get(i));
-    item.map_or(node.key, |item| item.key)
 }
 
 fn tree(template: &Template, children: &[Vec<usize>], list: &[usize], depth: usize, out: &mut String) {

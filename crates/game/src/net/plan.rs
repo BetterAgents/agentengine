@@ -1,6 +1,7 @@
 //! Only the components and directions declared here can cross a connection.
 use super::messages::{Event, Request, Sender};
 use super::{Multiplayer, PeerId, Wire};
+use crate::speak::{SpokenLine, speaker};
 use agentengine_core::{Fault, Result, closest};
 use agentengine_net::stream::malformed;
 use agentengine_reflect::{Component, Reflect};
@@ -93,6 +94,20 @@ impl Prefab {
     /// Send the value, addition or removal reliably when its encoded bytes change.
     pub fn on_change<T: Component + Wire>(&mut self) -> &mut Self {
         self.fields.push(component::<T>(When::Change, false));
+        self
+    }
+    /// Send what the root says with [`Step::say`](crate::Step::say). A guest hears the voice and sees the mouth move, also
+    /// when it joins in the middle of a word. The root of a guest needs no figure for the voice.
+    pub fn speech(&mut self) -> &mut Self {
+        let own = component::<SpokenLine>(When::Change, false);
+        self.fields.push(Field {
+            encode: Box::new(move |world, root, names| {
+                // An animated child that is a root as well sends its own line.
+                let who = Some(speaker(world, root)).filter(|who| !names.contains_key(who));
+                (own.encode)(world, who.unwrap_or(root), names)
+            }),
+            ..own
+        });
         self
     }
     /// Only the owner receives this component. A change of owner clears the old owner's copy.

@@ -142,4 +142,4 @@ impl Asset for Echo {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

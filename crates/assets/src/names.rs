@@ -2,6 +2,16 @@
 use crate::manifest::{Kind, Manifest};
 use std::collections::HashMap;
 
+/// All names of an asset, first its whole path.
+pub fn names_of(path: &str) -> impl Iterator<Item = &str> {
+    let dot = path.rfind('.').filter(|dot| !path[*dot..].contains('/'));
+    let wholes = [Some(path), dot.map(|dot| &path[..dot])].into_iter().flatten();
+    wholes.flat_map(|whole| {
+        let starts = whole.match_indices('/').map(|(slash, _)| slash + 1);
+        [0].into_iter().chain(starts).map(|start| &whole[start..]).filter(|name| !name.is_empty())
+    })
+}
+
 /// The assets of one kind by every name that they have. `fox`, `fox.glb`, `animals/fox` and `animals/fox.glb` stand for
 /// `models/animals/fox.glb`.
 pub(crate) struct Names {
@@ -15,12 +25,8 @@ impl Names {
         let paths = manifest.assets.iter().filter(|(_, entry)| entry.kind == kind).map(|(path, _)| path.clone());
         let mut names = Self { paths: paths.collect(), known: HashMap::new() };
         for (at, path) in names.paths.iter().enumerate() {
-            let dot = path.rfind('.').filter(|dot| !path[*dot..].contains('/'));
-            for whole in [Some(&path[..]), dot.map(|dot| &path[..dot])].into_iter().flatten() {
-                let starts = whole.match_indices('/').map(|(slash, _)| slash + 1);
-                for name in [0].into_iter().chain(starts).map(|start| &whole[start..]).filter(|name| !name.is_empty()) {
-                    names.known.entry(name.to_owned()).or_default().push(at as u32);
-                }
+            for name in names_of(path) {
+                names.known.entry(name.to_owned()).or_default().push(at as u32);
             }
         }
         names

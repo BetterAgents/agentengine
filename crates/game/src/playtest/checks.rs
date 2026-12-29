@@ -4,6 +4,7 @@ use super::explore::{Explorer, Shared, name_of};
 use super::moves::Move;
 use super::policy::is_menu;
 use super::runner::{Moment, Runner};
+use super::sense::whole;
 use super::{HashMap, HashSet};
 use crate::blame;
 use crate::crash::guard;
@@ -569,7 +570,7 @@ fn parts(item: &dyn Reflect, path: &mut String, depth: usize, all: &mut BTreeMap
         }
         return;
     }
-    if depth > 6 || item.as_any().is_some() || item.part_kind() == Kind::Leaf {
+    if depth > 6 || whole(item).is_some() || item.part_kind() == Kind::Leaf {
         return;
     }
     let is_list = item.part_kind() == Kind::List;
@@ -753,7 +754,8 @@ fn matters<G: Game>(runner: &mut Runner<G>, from: &Moment<G>, base: &[G::Command
         let state = &mut runner.host.session.state;
         let done = guard(|| {
             state.step(Tick(from.tick() + 1), commands);
-            let told = !state.told.asks.is_empty() || state.told.sounds.len() + state.told.log.len() > 0;
+            let told = !state.told.asks.is_empty()
+                || state.told.sounds.len() + state.told.said.len() + state.told.log.len() > 0;
             let hash = state_hash(&state.game);
             for i in 2..10 {
                 state.step(Tick(from.tick() + i), base);
@@ -835,4 +837,11 @@ pub fn effects<G: Game>(explorer: &mut Explorer<G>, node: &Arc<Node<G>>, all: &m
             }
         }
     }
+}
+
+#[test]
+fn the_parts_of_a_walking_mesh_are_counted_although_one_can_ask_for_it() {
+    let mut all = BTreeMap::new();
+    parts(&agentengine_nav::NavMesh::default(), &mut "mesh".to_owned(), 0, &mut all);
+    assert!(all["mesh"] > 1, "{all:?}");
 }

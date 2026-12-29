@@ -1,7 +1,10 @@
 //! Snapshot of the visible resources and their slots for a draw list.
-use super::world::Stream;
+mod lists;
+use super::{probes::Input, world::Stream};
 use crate::{Content, Environment, Instance, LampShadow, Light, Material, Mesh, NodeId, Pose, Scene, Shadow, View};
+pub(super) use lists::{Lists, NEVER, Use};
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
@@ -91,17 +94,11 @@ impl Lamp {
         self.casts.or_else(|| self.light.spot.is_some_and(|s| s.shadow).then(LampShadow::default))
     }
 }
-/// Occurrences in a cell need not be adjacent: the order of blended surfaces
-/// still comes from the scene. Their lists are spliced in that same order.
-#[derive(Clone, Default)]
-pub(super) struct Lists {
-    cells: HashMap<crate::DrawCell, HashMap<NodeId, std::ops::Range<usize>>>,
-    pub reused: HashMap<usize, usize>,
-    pub changed: std::collections::HashSet<crate::DrawCell>,
-}
-impl Lists {
-    pub fn replaces(&self, next: &super::world::cells::Frame) -> bool {
-        self.cells.keys().any(|cell| next.waiting.contains(&cell.name))
+fn visit(input: Input<'_>, layers: u32, stream: &Stream, mut see: impl FnMut(NodeId, &crate::Node, Pose, usize)) {
+    if let Some(frame) = &stream.cells {
+        frame.visit(input.scene, layers, see);
+    } else {
+        input.visit(layers, |id, node, pose| see(id, node, pose, 0));
     }
 }
 
@@ -110,6 +107,7 @@ pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
     pub blockers: Option<Arc<crate::Blockers>>,
     pub panels: super::probes::Panels,
+    pub probe_input: Option<Arc<super::probes::Visible>>,
     pub lists: Option<Box<Lists>>,
     pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
@@ -130,9 +128,25 @@ impl Batch {
         assemblies: super::world::assembly::Assemblies,
         previous: Option<&Self>,
     ) -> Self {
+        Self::collect(Input::plain(scene), view, stream, assemblies, previous)
+    }
+
+    pub(super) fn collect(
+        input: Input<'_>,
+        view: &View,
+        stream: &Stream,
+        assemblies: super::world::assembly::Assemblies,
+        previous: Option<&Self>,
+    ) -> Self {
+        let scene = input.scene;
         // Copies are most of a list, and nearly all of them are the same as before.
         let mut known: HashMap<NodeId, &Object> = HashMap::new();
-        for o in previous.into_iter().flat_map(|b| &b.instances).filter(|o| o.multimesh.is_some() && o.pass == 0) {
+        for o in previous
+            .into_iter()
+            .filter(|_| stream.cells.is_none())
+            .flat_map(|b| &b.instances)
+            .filter(|o| o.multimesh.is_some() && o.pass == 0)
+        {
             known.insert(o.id, o);
         }
         let origin = view.origin();
@@ -147,9 +161,10 @@ impl Batch {
             instances,
             ..Self::default()
         };
-        if stream.cells.is_some() {
-            result.lists = Some(Box::default());
-        }
+        let mut lists = stream.cells.as_ref().map(|_| lists::Builder::new(previous));
+        let old = previous.filter(|_| lists.is_some());
+        let mut old_mesh = vec![usize::MAX; old.map_or(0, |b| b.meshes.len())];
+        let mut old_material = vec![usize::MAX; old.map_or(0, |b| b.materials.len())];
         let mut meshes = HashMap::new();
         let mut register = |mesh: &Mesh| {
             *meshes.entry(mesh.key()).or_insert_with(|| {
@@ -164,36 +179,43 @@ impl Batch {
                 result.materials.len() - 1
             })
         };
-        scene.visit(view.layers, |id, node, pose| {
+        visit(input, view.layers, stream, |id, node, pose, order| {
             if view.environment.mirror.is_some() && !scene.reflected(id) {
                 return;
             }
-            if stream.sealed && asleep(node) || stream.cells.as_ref().is_some_and(|f| f.waiting_for(scene, id)) {
+            if stream.sealed && asleep(node) {
                 return;
             }
             let pose = pose.relative(origin);
             let edited = scene.revision(id).unwrap_or_default();
-            let start = result.instances.len();
-            let cell = stream.cells.as_ref().and_then(|_| scene.cell(id));
-            if let (Some(owner), Some(lists)) = (cell, &mut result.lists)
-                && let Some(old) = previous
-                && let Some(segment) = old.lists.as_ref().and_then(|l| l.cells.get(owner)).and_then(|c| c.get(&id))
-                && !segment.is_empty()
-                && old.instances[segment.start].edited == edited
+            if let Content::Light(l) = &node.content {
+                if view.environment.mirror.is_none() {
+                    result.lamps.push(Lamp::new(scene, id, node, pose, l));
+                }
+                return;
+            }
+            if let Some(list) = &mut lists
+                && let Some(segment) = list.begin(scene.cell(id).map(|c| &c.name), id, edited)
+                && let Some(old) = old
             {
-                for at in segment.clone() {
-                    let mut link = old.instances[at].clone();
-                    link.mesh = register(&old.meshes[link.mesh]);
-                    for i in link.materials.iter_mut().flatten() {
-                        *i = material(&old.materials[*i]);
+                for o in &old.instances[segment.clone()] {
+                    let mut link = o.clone();
+                    let index = &mut old_mesh[o.mesh];
+                    if *index == usize::MAX {
+                        *index = register(&old.meshes[o.mesh]);
                     }
-                    if link.pose == pose {
-                        lists.reused.insert(result.instances.len(), at);
+                    link.mesh = *index;
+                    for i in link.materials.iter_mut().flatten() {
+                        let index = &mut old_material[*i];
+                        if *index == usize::MAX {
+                            *index = material(&old.materials[*i]);
+                        }
+                        *i = *index;
                     }
                     link.pose = pose;
                     result.instances.push(link);
                 }
-                lists.cells.entry(owner.clone()).or_default().insert(id, start..result.instances.len());
+                list.add(&result.instances, order, Some(segment));
                 return;
             }
             let known = known.get(&id).filter(|o| o.edited == edited);
@@ -222,12 +244,6 @@ impl Batch {
                     for g in assemblies.groups(id) {
                         groups.push((&g.mesh, None, Some(g)));
                     }
-                }
-                Content::Light(l) => {
-                    if view.environment.mirror.is_none() {
-                        result.lamps.push(Lamp::new(scene, id, node, pose, l));
-                    }
-                    return;
                 }
                 _ => return,
             };
@@ -295,24 +311,40 @@ impl Batch {
                     }
                 }
             }
-            if let (Some(cell), Some(lists)) = (cell, &mut result.lists) {
-                lists.cells.entry(cell.clone()).or_default().insert(id, start..result.instances.len());
-                lists.changed.insert(cell.clone());
+            if let Some(list) = &mut lists {
+                list.add(&result.instances, order, None);
             }
         });
+        result.lists = lists.map(|list| list.finish(&result.instances));
         result.assemblies = assemblies;
         result.sky = view.environment.behind().map(&mut material);
         result.post = view.environment.post().map(material);
-        result.update_panels(scene, &view.environment);
+        if stream.cells.is_some() {
+            result.probe_input = previous.and_then(|old| old.probe_input.clone());
+            result.update_panels(scene, view);
+        }
         result
     }
 
     /// Only when adopting a draw list, never while following a pending view.
-    pub fn update_panels(&mut self, scene: &Scene, env: &Environment) {
+    pub fn update_panels(&mut self, scene: &Scene, view: &View) {
+        let env = &view.environment;
         let Some(lists) = &self.lists else { return };
-        self.panels = super::probes::Panels::visible(env, |id| {
+        let old = self.probe_input.take();
+        let objects = &self.instances;
+        // Nothing waits outside cells.
+        let shown = |id, listed: &dyn Fn(std::ops::Range<usize>) -> bool| {
             let Some(cell) = scene.cell(id) else { return scene.get(id).is_some() };
-            lists.cells.get(cell).and_then(|nodes| nodes.get(&id)).is_some_and(|range| !range.is_empty())
+            lists.cell(Some(&cell.name)).is_some_and(|i| listed(lists.cells[i].nodes.clone()))
+        };
+        self.panels = super::probes::Panels::visible(env, |id| {
+            shown(id, &|nodes| objects[nodes].iter().any(|object| object.id == id))
+        });
+        // A picture has a few panels, but rays ask for each mesh.
+        let places: OnceCell<crate::NodeMap<usize>> = OnceCell::new();
+        self.probe_input = super::probes::Visible::adopt(scene, view, old, |id| {
+            let places = || places.get_or_init(|| objects.iter().enumerate().map(|(i, o)| (o.id, i)).collect());
+            shown(id, &|nodes| places().get(&id).is_some_and(|i| nodes.contains(i)))
         });
     }
 
@@ -364,11 +396,8 @@ impl Batch {
         let mut i = 0;
         let mut lamps = 0;
         let mut valid = true;
-        scene.visit(layers, |id, node, pose| {
+        visit(Input::plain(scene), layers, stream, |id, node, pose, _| {
             if !valid || self.environment.mirror.is_some() && !scene.reflected(id) {
-                return;
-            }
-            if stream.cells.as_ref().is_some_and(|f| f.waiting_for(scene, id)) {
                 return;
             }
             // One that was listed when it fell asleep stays until the next list.

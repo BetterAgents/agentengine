@@ -11,15 +11,9 @@ pub(crate) trait Pending {
 
 impl Pending for Sky {
     fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        if self.cover.is_some() {
-            tell("sky.cover");
-        }
         if let Some(rays) = self.rays {
             if rays.mirrors {
                 tell("sky.rays.mirrors");
-            }
-            if rays.probes {
-                tell("sky.rays.probes");
             }
             if rays.sun {
                 tell("sky.rays.sun");
@@ -49,6 +43,9 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
 
 /// `materials` are given when one of them may have changed.
 pub(crate) fn check(world: &World, sky: &Sky, materials: Option<&Library>, faults: &mut Vec<Fault>) {
+    if let Some(cover) = sky.cover {
+        faults.extend(cover.check().err());
+    }
     sky.pending(|field| faults.push(fault(field)));
     if !sky.air.is_some_and(|air| air.shadows) {
         for (entity, _) in world.all::<Air>().filter(|(_, air)| air.shadow > 0.) {
