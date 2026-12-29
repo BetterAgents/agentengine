@@ -8,12 +8,11 @@
 //! time to load everything. A folder is checked on every read, because tools and
 //! interrupted copies change it. A pack is checked as a whole when it is new.
 mod mods;
-pub use mods::{hidden, shown};
-pub(crate) mod readers;
 use crate::manifest::{Entry, Kind, Manifest};
 use crate::names::Names;
 use crate::sources::{self, hash};
 use agentengine_core::{Fault, Result, jobs};
+pub use mods::{hidden, shown};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -36,7 +35,7 @@ pub(crate) struct Store {
 }
 
 enum Place {
-    Folder(PathBuf, readers::Reader),
+    Folder(PathBuf),
     /// The file, its path, and where each blob starts in it.
     Pack(File, PathBuf, BTreeMap<String, u64>),
     // A mod keeps exactly the bytes that passed validation, even across edits to its original file.
@@ -60,12 +59,7 @@ impl Store {
 
     pub fn open(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            let reader = readers::Reader::open(path).map_err(|e| {
-                Fault::from(e)
-                    .at(path.display().to_string(), 0)
-                    .fix("check space and file locking in the cooked folder")
-            })?;
-            return Ok(Self::new(read_manifest(path)?, Place::Folder(path.to_owned(), reader)));
+            return Ok(Self::new(read_manifest(path)?, Place::Folder(path.to_owned())));
         }
         Ok(Self::open_pack(path)?.0)
     }
@@ -122,7 +116,7 @@ impl Store {
                 let data = ranges.get(&entry.blob).and_then(|range| bytes.get(range.clone()));
                 return data.map(<[u8]>::to_vec).ok_or_else(|| Fault::new("missing blob in a mod pack"));
             }
-            Place::Folder(folder, _) => {
+            Place::Folder(folder) => {
                 let path = folder.join("blobs").join(&entry.blob);
                 let named = |fault: Fault| fault.at(path.display().to_string(), 0).fix("cook the assets again");
                 (std::fs::read(&path).map_err(|e| named(e.into()))?, named(Fault::new("damaged cooked file")))
@@ -188,9 +182,6 @@ pub(crate) fn read_manifest(folder: &Path) -> Result<Manifest> {
 }
 
 pub(crate) fn write_manifest(folder: &Path, manifest: &Manifest) -> Result<()> {
-    readers::install(folder).map_err(|e| {
-        Fault::from(e).at(folder.display().to_string(), 0).fix("check space and file links in the cooked folder")
-    })?;
     replace(&folder.join("manifest.json"), &manifest_text(manifest)?)
 }
 

@@ -770,123 +770,26 @@ fn damaged_blobs_are_noticed_and_repaired() {
     assert_eq!(colour(&assets.get::<Texture>("hull.png").unwrap()), [200, 100, 50, 255]);
 }
 
-fn open_read_only(out: &Path) -> Assets {
-    let original = out.metadata().unwrap().permissions();
-    let mut read_only = original.clone();
-    read_only.set_readonly(true);
-    std::fs::set_permissions(out, read_only).unwrap();
-    let opened = Assets::open(out);
-    std::fs::set_permissions(out, original).unwrap();
-    opened.unwrap()
-}
-
-fn install_without_local_files(out: &Path) {
-    for name in ["lock", "state.json", ".asset-readers"] {
-        std::fs::remove_file(out.join(name)).unwrap();
-    }
-}
-
-const READER: &str = "ASSETS_TEST_READER";
-const READ_ONLY: &str = "ASSETS_TEST_READ_ONLY";
-
 #[test]
-fn another_cook_keeps_an_unread_blob_until_the_reader_exits() {
-    if let Some(folder) = std::env::var_os(READER) {
-        let folder = PathBuf::from(folder);
-        let out = folder.join("cooked");
-        let read_only = std::env::var_os(READ_ONLY).is_some();
-        let assets = if read_only { open_read_only(&out) } else { Assets::open(&out).unwrap() };
-        let saved = assets.snapshot();
-        drop(assets);
-        let sources = folder.join("sources");
-        for text in ["n = 22", "n = 333"] {
-            std::fs::write(sources.join("later.toml"), text).unwrap();
-            let cook = std::process::Command::new(env!("CARGO_BIN_EXE_cook"))
-                .arg("--out")
-                .arg(&out)
-                .arg(&sources)
-                .output()
-                .unwrap();
-            assert!(cook.status.success(), "{cook:?}");
-            assert_eq!(Assets::open(&out).unwrap().get::<Text>("later.toml").unwrap().0, text);
-        }
-        assert_eq!(saved.get::<Text>("later.toml").unwrap().0, "n = 1");
-        // Even if the reader exits without running destructors, the next cook can reclaim the blob.
-        std::mem::forget(saved);
-        return;
-    }
-
-    check_reader(false, false);
-    check_reader(true, false);
-    check_reader(true, true);
-}
-
-fn check_reader(read_only: bool, installed: bool) {
+fn another_process_can_read_a_blob_for_an_hour_after_it_left_the_manifest() {
     let studio = Studio::new();
     studio.write("later.toml", "n = 1");
     let old = studio.out().join("blobs").join(studio.assets().blob("later.toml").unwrap());
-    let files = || std::fs::read_dir(studio.out()).unwrap().count();
-    let before = files();
-    if installed {
-        install_without_local_files(&studio.out());
-    }
-    let time = SystemTime::now() - Duration::from_secs(7200);
-    File::options().write(true).open(&old).unwrap().set_modified(time).unwrap();
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    if read_only {
-        command.env(READ_ONLY, "1");
-    }
-    let reader = command
-        .args(["--exact", "another_cook_keeps_an_unread_blob_until_the_reader_exits"])
-        .env(READER, studio.folder.path())
-        .output()
-        .unwrap();
-    assert!(reader.status.success(), "{reader:?}");
-    assert!(old.is_file());
-    let live = Assets::open(studio.out()).unwrap();
-    assert!(studio.cook().cooked.is_empty());
-    assert!(!old.exists());
-    assert_eq!(live.get::<Text>("later.toml").unwrap().0, "n = 333");
-    drop(live);
-    assert_eq!(files(), before, "neither reader left a marker");
-}
-
-#[test]
-fn an_installed_folder_opens_read_only() {
-    let studio = Studio::new();
-    studio.write("later.toml", "n = 1");
-    assert!(studio.cook().faults.is_empty());
-    let out = studio.out();
-    install_without_local_files(&out);
-    let saved = open_read_only(&out).snapshot();
-    assert_eq!(saved.get::<Text>("later.toml").unwrap().0, "n = 1");
-    assert_eq!(std::fs::read_dir(out).unwrap().count(), 2, "only manifest and blobs");
-}
-
-#[test]
-fn an_unchanged_cook_reclaims_old_installed_blobs_after_readers_close() {
-    for reading in [false, true] {
-        let studio = Studio { folder: tempfile::tempdir().unwrap() };
-        let out = studio.out();
-        studio.write("later.toml", "n = 1");
-        let old = out.join("blobs").join(studio.assets().blob("later.toml").unwrap());
-        studio.write("later.toml", "n = 22");
-        assert_eq!(studio.cook().cooked, ["later.toml"]);
-        install_without_local_files(&out);
-        let time = SystemTime::now() - Duration::from_secs(7200);
+    let age = |seconds: u64| {
+        let time = SystemTime::now() - Duration::from_secs(seconds);
         File::options().write(true).open(&old).unwrap().set_modified(time).unwrap();
-
-        // With no local files, a read-only store locks the manifest itself.
-        let saved = reading.then(|| open_read_only(&out).snapshot());
-        assert!(studio.cook().faults.is_empty());
-        assert_eq!(old.exists(), reading);
-        if let Some(saved) = saved {
-            assert_eq!(saved.get::<Text>("later.toml").unwrap().0, "n = 22");
-            drop(saved);
-            assert_eq!(studio.cook().unchanged, 1);
-            assert!(!old.exists());
-        }
-    }
+    };
+    // It was made long before it left.
+    age(7200);
+    studio.write("later.toml", "n = 22");
+    studio.cook();
+    assert!(old.is_file());
+    age(3000);
+    studio.cook();
+    assert!(old.is_file(), "only the time at which it left counts");
+    age(3700);
+    studio.cook();
+    assert!(!old.exists());
 }
 
 #[test]
@@ -903,8 +806,7 @@ fn cleaning_up_touches_only_what_a_cook_made() {
     let blob = "0123456789abcdef0123456789abcdef";
     let ours = [format!("blobs/{blob}"), format!("blobs/{blob}.12-3.part"), "manifest.json.12-3.part".into()];
     let ours = ours.map(|name| put(&name));
-    let others =
-        ["blobs/notes.doc", "blobs/mine.part", "blobs/0123", "notes.12-3.part", ".asset-reader.12-3.part"].map(put);
+    let others = ["blobs/notes.doc", "blobs/mine.part", "blobs/0123", "notes.12-3.part"].map(put);
     let used: Vec<PathBuf> =
         std::fs::read_dir(studio.out().join("blobs")).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(used.len(), 3 + 2 + 3);

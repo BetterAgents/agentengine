@@ -20,9 +20,18 @@ const PARTS: usize = 8192;
 const SHOWN: usize = 65_536;
 /// What a game may keep for one of those.
 const SHOWN_BYTES: usize = 512;
+/// What a game keeps of a vertex for each node that shows it: 72 bytes for the shape and 48 for eight joints.
+const VERTEX: usize = 120;
+/// What it keeps of a vertex for each morph target, and the size of an empty list of them.
+const OFFSET: usize = 24;
 /// Of nodes in a model that moves, of animations and of meshes with morph targets. Fitting the clips of one figure to
 /// another compares all bones with each other, and what is above them.
 const RIG: usize = 1024;
+/// Seconds of all animations of one model. To fit them to another figure a game makes `RATE` keys for each second.
+const SECONDS: f64 = 1200.;
+const RATE: f64 = 30.;
+/// Steps for all those keys: one for each channel, and those from each node up to the top.
+const STEPS: f64 = 134_217_728.;
 /// Bytes in a name inside a model.
 const NAME: usize = 256;
 /// Objects in the description of one asset. The largest of them takes fewer bytes than `OBJECT`.
@@ -33,8 +42,15 @@ fn bad(why: impl Into<String>) -> Fault {
     Fault::new(why).fix("correct the source and pack the mod again")
 }
 
-fn too_large() -> Fault {
-    bad("the mod needs more than 512 MiB, packed or expanded")
+/// `files` has what each file takes. The largest are the ones to change.
+fn too_large(files: &BTreeMap<&str, usize>) -> Fault {
+    let mut largest: Vec<_> = files.iter().filter(|(_, size)| **size > 0).collect();
+    largest.sort_by_key(|(_, size)| std::cmp::Reverse(**size));
+    let names: Vec<_> =
+        largest.iter().take(3).map(|(name, size)| format!("`{name}` {:.1} MiB", **size as f64 / 1048576.)).collect();
+    let names = if names.is_empty() { String::new() } else { format!(". The largest are {}", names.join(", ")) };
+    Fault::new(format!("the mod needs more than 512 MiB, packed or expanded{names}"))
+        .fix("shorten sounds or lower their sample rate, make pictures smaller or compress them, and simplify models")
 }
 
 impl Assets {
@@ -46,6 +62,8 @@ impl Assets {
         let mut manifest = store.manifest.clone();
         let mut blobs = BTreeMap::new();
         let mut left = LIMIT;
+        let mut files: BTreeMap<&str, usize> =
+            store.manifest.assets.iter().map(|(path, entry)| (&**path, entry.bytes as usize)).collect();
         for (path, entry) in &mut manifest.assets {
             if !super::is_blob(&entry.blob) || entry.bytes > LIMIT as u64 {
                 return Err(bad("invalid cooked blob").at(path, 0));
@@ -74,13 +92,14 @@ impl Assets {
                 }
             }
             if !blobs.contains_key(&entry.blob) {
-                left = left.checked_sub(bytes.len()).ok_or_else(too_large)?;
+                files.insert(store.manifest.assets.get_key_value(path).map_or("", |(path, _)| path), bytes.len());
+                left = left.checked_sub(bytes.len()).ok_or_else(|| too_large(&files))?;
                 blobs.insert(entry.blob.clone(), bytes);
             }
         }
         let index = manifest_text(&manifest)?;
         if index.len() > INDEX || index.len() + 12 > left {
-            return Err(too_large());
+            return Err(too_large(&files));
         }
         let mut out = Vec::with_capacity(LIMIT - left + 12 + index.len());
         out.extend(MAGIC);
@@ -95,131 +114,27 @@ impl Assets {
     /// Validate all bytes of an installed mod and keep an immutable snapshot. No paths in
     /// the manifest are opened on disk. `allowance` is the remaining expanded byte budget.
     pub fn from_mod_pack(bytes: Vec<u8>, allowance: &mut usize) -> Result<Self> {
-        let mut left = (*allowance).min(LIMIT);
-        let mut debit = |n: usize| -> Result<()> {
-            left = left.checked_sub(n).ok_or_else(too_large)?;
-            Ok(())
-        };
-        if bytes.len() > LIMIT {
-            return Err(too_large());
-        }
-        let head = bytes.strip_prefix(MAGIC).and_then(|rest| rest.split_first_chunk::<8>());
-        let (len, rest) = head.ok_or_else(|| bad("missing ACP1 mod assets"))?;
-        let len = usize::try_from(u64::from_le_bytes(*len)).ok().filter(|&n| n <= INDEX);
-        let index = len.and_then(|n| rest.get(..n)).ok_or_else(|| bad("invalid length of the mod index"))?;
-        debit(index.len() + 12)?;
-        let manifest: Manifest = serde_json::from_slice(index).map_err(|e| bad(format!("invalid mod index: {e}")))?;
-        // Also rejects repeated JSON keys, ignored fields and alternate spellings of an entry.
-        if manifest.assets.len() > 32_768 || manifest_text(&manifest)? != index {
-            return Err(bad("expected one canonical mod index with at most 32768 entries"));
-        }
-        let mut names = BTreeSet::new();
-        let mut unique = BTreeMap::new();
-        for (path, entry) in &manifest.assets {
-            let named = |f: Fault| f.at(path, 0);
-            validate_path(path, entry.kind)?;
-            if !names.insert(path.to_lowercase()) {
-                return Err(named(bad("two assets have the same name ignoring case")));
+        // A fault can quote names of a stranger, and goes to a terminal or a page.
+        read_pack(bytes, allowance).map_err(|mut fault| {
+            for text in [&mut fault.file, &mut fault.cause, &mut fault.fix] {
+                *text = shown(text).replace('\n', " ");
             }
-            if !super::is_blob(&entry.blob) || entry.bytes == 0 || entry.bytes > LIMIT as u64 {
-                return Err(named(bad("invalid blob name or size")));
-            }
-            if !entry.shaders.is_empty() {
-                return Err(named(bad("mods cannot provide shaders")));
-            }
-            for image in &entry.uses {
-                if !manifest.assets.get(image).is_some_and(|e| e.kind == Kind::Texture) {
-                    return Err(named(bad(format!("missing image `{image}`"))));
-                }
-            }
-            let (first, name, count) = unique.entry(&entry.blob).or_insert((entry, path, 0usize));
-            if first.bytes != entry.bytes || first.kind != entry.kind {
-                return Err(named(bad("aliases disagree about the kind or size of a blob")));
-            }
-            // Decode once, under the stricter name if a table also serves as a height image.
-            if entry.kind == Kind::Numbers && path.ends_with(".png") {
-                *name = path;
-            }
-            *count += 1;
-        }
-        let mut start = 12 + index.len();
-        let mut ranges = BTreeMap::new();
-        let mut work = Vec::new();
-        for (key, (entry, path, count)) in unique {
-            let end = start.checked_add(entry.bytes as usize).ok_or_else(too_large)?;
-            let data = bytes.get(start..end).ok_or_else(|| bad("truncated mod asset").at(path, 0))?;
-            if hash(data) != *key {
-                return Err(bad("damaged mod asset").at(path, 0));
-            }
-            let frame = data.strip_prefix(b"ACB1").ok_or_else(|| bad("missing ACB1 header").at(path, 0))?;
-            let size = zstd::bulk::Decompressor::upper_bound(frame)
-                .filter(|&n| (4..=LIMIT).contains(&n) && (entry.kind != Kind::Text || n <= TEXT + 8))
-                .filter(|&n| entry.kind != Kind::Echo || n <= Echo::MAX_BYTES)
-                .filter(|_| zstd::zstd_safe::find_frame_compressed_size(frame) == Ok(frame.len()))
-                .ok_or_else(|| bad("invalid or oversized compressed asset").at(path, 0))?;
-            // An alias may be read as another scene or uploaded as another image.
-            debit(size.checked_mul(count).ok_or_else(too_large)?).map_err(|f| f.at(path, 0))?;
-            ranges.insert(key.clone(), start..end);
-            work.push((path, entry, data, size, count));
-            start = end;
-        }
-        if start != bytes.len() {
-            return Err(bad("extra bytes after the last mod asset"));
-        }
-        for (path, entry, data, size, count) in work {
-            let mut charge = |n: usize| debit(n.checked_mul(count).ok_or_else(too_large)?);
-            check_asset(path, entry, data, size, &mut charge).map_err(|mut f| {
-                if f.fix.is_empty() {
-                    f.fix = "correct the source and pack the mod again".into();
-                }
-                f.at(path, 0)
-            })?;
-        }
-        *allowance -= (*allowance).min(LIMIT) - left;
-        Ok(Self::new(Path::new(""), Store::new(manifest, Place::Mod(bytes, ranges))))
+            fault
+        })
     }
 
     /// Check an asset-relative name before staging authoring files or reading a packed index.
     pub fn check_mod_path(path: &str) -> Result<()> {
-        let wrong = |part: &str| {
-            part.is_empty()
-                || part.starts_with('.')
-                || part.ends_with([' ', '.'])
-                || part.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
-                || matches!(part.to_ascii_lowercase().as_str(), "src" | "target" | "build" | "keys" | "assets")
-                || matches!(
-                    part.split('.').next().unwrap_or("").to_ascii_lowercase().as_str(),
-                    "con"
-                        | "prn"
-                        | "aux"
-                        | "nul"
-                        | "com1"
-                        | "com2"
-                        | "com3"
-                        | "com4"
-                        | "com5"
-                        | "com6"
-                        | "com7"
-                        | "com8"
-                        | "com9"
-                        | "lpt1"
-                        | "lpt2"
-                        | "lpt3"
-                        | "lpt4"
-                        | "lpt5"
-                        | "lpt6"
-                        | "lpt7"
-                        | "lpt8"
-                        | "lpt9"
-                )
-        };
-        if let Some(c) = path.chars().find(|c| hidden(*c)) {
-            let seen: String = path.chars().filter(|c| !hidden(*c)).collect();
-            return Err(Fault::new(format!("the name `{seen}` has the hidden character U+{:04X}", c as u32))
-                .fix("give the file a name without it"));
+        visible(path)?;
+        if path.len() > 512 || path.split('/').count() > 16 {
+            return Err(bad("the path of an asset may have at most 512 bytes and 16 parts").at(path, 0));
         }
-        if path.len() > 512 || path.split('/').count() > 16 || path.split('/').any(wrong) {
-            return Err(bad("unsafe or ambiguous asset path").at(path, 0));
+        for (depth, part) in path.split('/').enumerate() {
+            if let Some(why) = wrong(part, depth == 0) {
+                return Err(Fault::new(format!("`{part}` in the path {why}"))
+                    .fix("rename this file or folder, and what refers to it")
+                    .at(path, 0));
+            }
         }
         let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
         if matches!(
@@ -233,6 +148,133 @@ impl Assets {
         }
         Ok(())
     }
+}
+
+/// What is wrong with a file or folder in the path of an asset, if anything.
+fn wrong(part: &str, top: bool) -> Option<&'static str> {
+    let lower = part.to_ascii_lowercase();
+    let device = lower.split('.').next().unwrap_or("");
+    let port = device.strip_prefix("com").or(device.strip_prefix("lpt"));
+    Some(match part {
+        "" => "is empty",
+        _ if part.starts_with('.') => "begins with a dot",
+        _ if part.ends_with([' ', '.']) => "ends with a space or a dot",
+        _ if part.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) => r#"has one of \ : * ? " < > |"#,
+        _ if top && matches!(&*lower, "src" | "target" | "build" | "keys" | "assets") => {
+            "is no folder for assets at the top of a mod"
+        }
+        _ if matches!(device, "con" | "prn" | "aux" | "nul")
+            || matches!(port.map(str::as_bytes), Some([b'1'..=b'9'])) =>
+        {
+            "is a name that Windows keeps for devices"
+        }
+        _ => return None,
+    })
+}
+
+fn visible(path: &str) -> Result<()> {
+    let Some(c) = path.chars().find(|c| hidden(*c)) else { return Ok(()) };
+    let seen: String = path.chars().filter(|c| !hidden(*c)).collect();
+    Err(Fault::new(format!("the name `{seen}` has the hidden character U+{:04X}", c as u32))
+        .fix("give the file a name without it"))
+}
+
+/// The path of a model and the name of a picture inside it. That is no file, so it can have any name.
+fn picture_inside(path: &str) -> Option<(&str, &str)> {
+    let mut parts = path.match_indices('#').map(|(at, _)| (&path[..at], &path[at + 1..]));
+    parts.find(|(model, _)| model.ends_with(".glb") || model.ends_with(".gltf"))
+}
+
+fn read_pack(bytes: Vec<u8>, allowance: &mut usize) -> Result<Assets> {
+    if bytes.len() > LIMIT {
+        return Err(too_large(&BTreeMap::new()));
+    }
+    let head = bytes.strip_prefix(MAGIC).and_then(|rest| rest.split_first_chunk::<8>());
+    let (len, rest) = head.ok_or_else(|| bad("missing ACP1 mod assets"))?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).ok().filter(|&n| n <= INDEX);
+    let index = len.and_then(|n| rest.get(..n)).ok_or_else(|| bad("invalid length of the mod index"))?;
+    let manifest: Manifest = serde_json::from_slice(index).map_err(|e| bad(format!("invalid mod index: {e}")))?;
+    // Also rejects repeated JSON keys, ignored fields and alternate spellings of an entry.
+    if manifest.assets.len() > 32_768 || manifest_text(&manifest)? != index {
+        return Err(bad("expected one canonical mod index with at most 32768 entries"));
+    }
+    let mut names = BTreeSet::new();
+    let mut unique = BTreeMap::new();
+    for (path, entry) in &manifest.assets {
+        let named = |f: Fault| f.at(path, 0);
+        validate_path(path, entry.kind)?;
+        if !names.insert(path.to_lowercase()) {
+            return Err(named(bad("two assets have the same name ignoring case")));
+        }
+        if !super::is_blob(&entry.blob) || entry.bytes == 0 || entry.bytes > LIMIT as u64 {
+            return Err(named(bad("invalid blob name or size")));
+        }
+        if !entry.shaders.is_empty() {
+            return Err(named(bad("mods cannot provide shaders")));
+        }
+        for image in &entry.uses {
+            if !manifest.assets.get(image).is_some_and(|e| e.kind == Kind::Texture) {
+                return Err(named(bad(format!("missing image `{image}`"))));
+            }
+        }
+        let (first, name, count) = unique.entry(&entry.blob).or_insert((entry, path, 0usize));
+        if first.bytes != entry.bytes || first.kind != entry.kind {
+            return Err(named(bad("aliases disagree about the kind or size of a blob")));
+        }
+        // Decode once, under the stricter name if a table also serves as a height image.
+        if entry.kind == Kind::Numbers && path.ends_with(".png") {
+            *name = path;
+        }
+        *count += 1;
+    }
+    let mut start = 12 + index.len();
+    let mut needed = start;
+    let mut files = BTreeMap::new();
+    let mut ranges = BTreeMap::new();
+    let mut work = Vec::new();
+    for (key, (entry, path, count)) in unique {
+        let end = start + entry.bytes as usize;
+        let data = bytes.get(start..end).ok_or_else(|| bad("truncated mod asset").at(path, 0))?;
+        if hash(data) != *key {
+            return Err(bad("damaged mod asset").at(path, 0));
+        }
+        let frame = data.strip_prefix(b"ACB1").ok_or_else(|| bad("missing ACB1 header").at(path, 0))?;
+        let size = zstd::bulk::Decompressor::upper_bound(frame)
+            .filter(|&n| (4..=LIMIT).contains(&n) && (entry.kind != Kind::Text || n <= TEXT + 8))
+            .filter(|&n| entry.kind != Kind::Echo || n <= Echo::MAX_BYTES)
+            .filter(|_| zstd::zstd_safe::find_frame_compressed_size(frame) == Ok(frame.len()))
+            .ok_or_else(|| bad("invalid or oversized compressed asset").at(path, 0))?;
+        // An alias may be read as another scene or uploaded as another image.
+        needed += size * count;
+        files.insert(&**path, size * count);
+        ranges.insert(key.clone(), start..end);
+        work.push((path, entry, data, size, count));
+        start = end;
+    }
+    if start != bytes.len() {
+        return Err(bad("extra bytes after the last mod asset"));
+    }
+    let budget = (*allowance).min(LIMIT);
+    let mut left = budget.checked_sub(needed).ok_or_else(|| too_large(&files))?;
+    // The largest first, so that a fault about the budget knows all that they take.
+    work.sort_by_key(|(.., size, count)| std::cmp::Reverse(size * count));
+    for (path, entry, data, size, count) in work {
+        let mut charge = |n: usize| {
+            let n = n.saturating_mul(count);
+            let own = files.entry(path).or_default();
+            *own = own.saturating_add(n);
+            left = left.checked_sub(n).ok_or_else(|| too_large(&files))?;
+            Ok(())
+        };
+        check_asset(path, entry, data, size, &mut charge).map_err(|mut f| {
+            if f.fix.is_empty() {
+                f.fix = "correct the source and pack the mod again".into();
+            }
+            f.at(path, 0)
+        })?;
+    }
+    *allowance -= budget - left;
+    Ok(Assets::new(Path::new(""), Store::new(manifest, Place::Mod(bytes, ranges))))
 }
 
 /// Whether a reader cannot see this character, or it changes how those around it are shown: control characters, marks
@@ -252,7 +294,12 @@ pub fn shown(text: &str) -> String {
 }
 
 fn validate_path(path: &str, kind: Kind) -> Result<()> {
-    Assets::check_mod_path(path)?;
+    let inside = picture_inside(path).filter(|_| kind == Kind::Texture);
+    visible(path)?;
+    Assets::check_mod_path(inside.map_or(path, |(model, _)| model))?;
+    if inside.is_some_and(|(_, image)| image.is_empty() || path.len() > 512) {
+        return Err(bad("a picture in a model needs a name, with the path of the model at most 512 bytes").at(path, 0));
+    }
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
     let allowed = match kind {
         Kind::Text => matches!(ext, "toml" | "json" | "tmj" | "tsj" | "csv" | "txt"),
@@ -260,12 +307,7 @@ fn validate_path(path: &str, kind: Kind) -> Result<()> {
         Kind::Numbers => matches!(ext, "npy" | "cube") || path.starts_with("heights/") && ext == "png",
         Kind::Echo => ext == "wav" && path.starts_with("echo/"),
         Kind::Sound => matches!(ext, "qoa" | "ogg") || ext == "wav" && !path.starts_with("echo/"),
-        Kind::Texture => {
-            matches!(ext, "png" | "jpeg" | "jpg" | "webp" | "dds" | "atlas" | "array")
-                || path.split_once('#').is_some_and(|(model, image)| {
-                    (model.ends_with(".glb") || model.ends_with(".gltf")) && !image.is_empty()
-                })
-        }
+        Kind::Texture => inside.is_some() || matches!(ext, "png" | "jpeg" | "jpg" | "webp" | "dds" | "atlas" | "array"),
         _ => false,
     };
     if allowed {
@@ -324,7 +366,7 @@ fn check_asset(
     let mut frame = zstd::stream::read::Decoder::with_buffer(&bytes[4..])?;
     frame.window_log_max(27)?;
     let mut raw = Vec::new();
-    raw.try_reserve_exact(size).map_err(|_| too_large())?;
+    raw.try_reserve_exact(size).map_err(|_| bad(format!("no memory for the {size} bytes of the asset")))?;
     frame.by_ref().take(size as u64).read_to_end(&mut raw)?;
     if raw.len() != size || frame.read(&mut [0])? != 0 {
         return Err(bad("compressed asset length does not match its header"));
@@ -347,9 +389,8 @@ fn check_asset(
             {
                 return Err(bad("expected a cooked PCM sound with matching samples and loop"));
             }
-            // Playback retains stereo f32 frames even for mono PCM. They
-            // coexist with the source samples while a clip is prepared.
-            charge((sound.frames as usize).checked_mul(size_of::<[f32; 2]>()).ok_or_else(too_large)?)?;
+            // A game keeps stereo f32 frames, even of a mono sound, and lets go of the samples once it has made them.
+            charge(sound.frames as usize * size_of::<[f32; 2]>() - data.len())?;
         }
         Kind::Texture => {
             let image: Texture = metadata(header, charge)?;
@@ -373,7 +414,7 @@ fn check_asset(
                 })
                 .sum();
             if rgba > LIMIT {
-                return Err(too_large());
+                return Err(bad("a mod picture may have at most 512 MiB of unpacked texels in all layers and levels"));
             }
             let size = (0..image.levels)
                 .map(|level| {
@@ -399,7 +440,10 @@ fn check_asset(
                     return Err(bad(format!("region `{name}` lies outside the picture")));
                 }
             }
-            charge(rgba.saturating_sub(data.len()))?;
+            // Desktop cards read BC blocks as they are. Most of them cannot read ASTC and get all texels.
+            if image.format.is_astc() {
+                charge(rgba.saturating_sub(data.len()))?;
+            }
         }
         Kind::Numbers => {
             let numbers: Numbers = metadata(header, charge)?;
@@ -467,18 +511,24 @@ fn check_model(model: &Model, charge: &mut dyn FnMut(usize) -> Result<()>) -> Re
             return Err(bad(format!("the nodes of a mod model may show at most {SHOWN} surfaces")));
         }
     }
-    charge(pairs * SHOWN_BYTES)?;
     if (!model.skins.is_empty() || !model.animations.is_empty()) && model.nodes.len() > RIG {
-        return Err(bad(format!("a mod model with a skin or an animation may have at most {RIG} nodes")));
+        return Err(Fault::new(format!(
+            "a mod model with a skin or an animation may have at most {RIG} nodes, not {}",
+            model.nodes.len()
+        ))
+        .fix("split it: export what moves as one model and the rest as others, or join parts that move together"));
     }
     let morphs: BTreeSet<u32> = model.morphs.iter().map(|morph| morph.mesh).collect();
     let targets = model.morphs.iter().map(|morph| morph.names.len()).sum::<usize>();
-    if morphs.len() != model.morphs.len() || targets > 4 * RIG || model.animations.len() > RIG {
+    if morphs.len() != model.morphs.len() || morphs.len() > RIG || targets > 4 * RIG || model.animations.len() > RIG {
         return Err(bad(format!(
-            "a mod model may have at most {RIG} animations and {} morph targets, in one list for each mesh",
+            "a mod model may have at most {RIG} animations, {RIG} meshes with morph targets and {} of those, \
+             in one list for each mesh",
             4 * RIG
         )));
     }
+    // Each of those surfaces has a list for each target of the model, even if it is empty.
+    charge(pairs * (SHOWN_BYTES + targets * OFFSET))?;
     let names = model.nodes.iter().map(|node| &node.name).chain(model.animations.iter().map(|a| &a.name));
     if names.chain(model.morphs.iter().flat_map(|morph| &morph.names)).any(|name| name.len() > NAME) {
         return Err(bad(format!("a name in a mod model may have at most {NAME} bytes")));
@@ -502,8 +552,12 @@ fn check_model(model: &Model, charge: &mut dyn FnMut(usize) -> Result<()>) -> Re
         sizes.push(size);
     }
     let mut shown = Geometry::default();
+    let targets = model.targets();
     for mesh in model.nodes.iter().filter(|node| node.visible).filter_map(|node| node.mesh) {
-        shown.add(sizes.get(mesh as usize).ok_or_else(|| bad("missing mesh for a visible node"))?)?;
+        let size = sizes.get(mesh as usize).ok_or_else(|| bad("missing mesh for a visible node"))?;
+        shown.add(size)?;
+        let own = targets.get(&mesh).map_or(0, |(_, count)| *count);
+        charge(size.vertices as usize * (VERTEX + own * OFFSET))?;
     }
     // The geometry checker visits the vertices once for each skinned node. Bound that work too.
     let mut visits = 0u64;
@@ -515,18 +569,49 @@ fn check_model(model: &Model, charge: &mut dyn FnMut(usize) -> Result<()>) -> Re
         }
     }
     model.check_geometry()?;
-    if model.key_data().as_chunks::<4>().0.iter().any(|v| !f32::from_le_bytes(*v).is_finite()) {
+    let keys = model.keys();
+    if !keys.iter().all(|key| key.is_finite()) {
         return Err(bad("non-finite animation key in a mod model"));
     }
-    // Channels can share their keys in the file, but not in a clip.
-    for channel in model.animations.iter().flat_map(|animation| &animation.channels) {
-        let width = match channel.path {
-            Property::Rotation => 4,
-            Property::Translation | Property::Scale => 3,
-            Property::Weights => model.targets_of(channel.node),
-        };
-        let parts = if channel.interpolation == Interpolation::Cubic { 3 } else { 1 };
-        charge((channel.count as usize).saturating_mul(4 * (1 + width * parts)))?;
+    // The steps from each node up to the top, with itself. A parent comes first.
+    let mut ways = Vec::<u32>::with_capacity(model.nodes.len());
+    for node in &model.nodes {
+        ways.push(1 + node.parent.map_or(0, |parent| ways[parent as usize]));
+    }
+    let ways: f64 = ways.into_iter().map(f64::from).sum();
+    let (mut seconds, mut steps) = (0., 0.);
+    for animation in &model.animations {
+        let (mut from, mut to) = (f64::INFINITY, f64::from(animation.length));
+        let mut moved = BTreeSet::new();
+        for channel in &animation.channels {
+            if !moved.insert((channel.node, channel.path)) {
+                return Err(bad(format!("animation {} moves the same part of a node twice", animation.name)));
+            }
+            let [first, last] = [0, channel.count - 1].map(|i| f64::from(keys[(channel.times + i) as usize]));
+            (from, to) = (from.min(first), to.max(last));
+            let width = match channel.path {
+                Property::Rotation => 4,
+                Property::Translation | Property::Scale => 3,
+                Property::Weights => {
+                    let mesh = model.nodes[channel.node as usize].mesh;
+                    mesh.and_then(|mesh| targets.get(&mesh)).map_or(0, |(_, count)| *count)
+                }
+            };
+            let parts = if channel.interpolation == Interpolation::Cubic { 3 } else { 1 };
+            // Channels can share their keys in the file, but not in a clip.
+            charge((channel.count as usize).saturating_mul(4 * (1 + width * parts)))?;
+        }
+        let length = if from < to { to - from } else { 0. };
+        seconds += length;
+        steps += (length * RATE + 2.) * (ways + animation.channels.len() as f64);
+    }
+    if seconds > SECONDS || steps > STEPS {
+        return Err(Fault::new(format!(
+            "the animations of a mod model may last {} minutes together, and less with hundreds of nodes in a chain. \
+             These last {seconds:.0} seconds",
+            SECONDS / 60.
+        ))
+        .fix("split the animations over several models, or shorten the chains of nodes"));
     }
     Ok(())
 }
@@ -780,8 +865,8 @@ mod tests {
     #[test]
     fn the_keys_of_each_channel_are_charged() -> Result<()> {
         let mut made = triangle()?;
-        made.keys = 40_000;
-        made.data.extend(vec![0; 4 * 40_000]);
+        made.keys = 50_000;
+        made.data.extend(vec![0; 4 * 50_000]);
         let channel = crate::Channel {
             node: 0,
             path: Property::Scale,
@@ -790,17 +875,122 @@ mod tests {
             times: 0,
             values: 10_000,
         };
-        let channels = vec![channel; 4000];
+        made.nodes = vec![made.nodes[0].clone(); RIG];
+        let each = |node| [Property::Translation, Property::Scale, Property::Rotation].map(|path| (node, path));
+        let channels = (0..RIG as u32).flat_map(each);
+        let channels = channels.map(|(node, path)| crate::Channel { node, path, ..channel }).collect();
         made.animations = vec![crate::Animation { name: "a".into(), length: 0., channels, events: vec![] }];
         assert!(problem(model(&made)?).cause.contains("512 MiB"));
         made.animations[0].channels.truncate(100);
         read(model(&made)?)?;
         made.nodes = vec![made.nodes[0].clone(); RIG + 1];
-        assert!(problem(model(&made)?).cause.contains("at most 1024 nodes"));
+        let fault = problem(model(&made)?);
+        assert!(fault.cause.contains("at most 1024 nodes, not 1025") && fault.fix.contains("split it"), "{fault}");
         made.nodes.truncate(RIG);
         read(model(&made)?)?;
         made.nodes[0].name = "n".repeat(NAME + 1);
         assert!(problem(model(&made)?).cause.contains("256 bytes"));
+        Ok(())
+    }
+
+    #[test]
+    fn animations_move_a_part_once_and_have_bounded_frames_together() -> Result<()> {
+        // Clips of a chain of nodes, each with one channel whose keys lie at 0 and at `end`.
+        let with = |nodes: u32, clips: usize, end: f32, twice: bool| {
+            let mut made = triangle()?;
+            made.nodes = vec![crate::Node { mesh: None, parent: None, ..made.nodes[0].clone() }; nodes as usize];
+            (1..nodes).for_each(|i| made.nodes[i as usize].parent = Some(i - 1));
+            made.keys = 8;
+            made.data.extend([0., end, 0., 0., 0., 0., 0., 0.].iter().flat_map(|key: &f32| key.to_le_bytes()));
+            let (path, interpolation) = (Property::Translation, Interpolation::Linear);
+            let channel = crate::Channel { node: 0, path, interpolation, count: 2, times: 0, values: 2 };
+            let channels = vec![channel; 1 + usize::from(twice)];
+            made.animations = vec![crate::Animation { name: "a".into(), length: 1., channels, events: vec![] }; clips];
+            model(&made)
+        };
+        read(with(100, 100, 7., false)?)?;
+        read(with(1024, 7, 1., false)?)?;
+        assert!(problem(with(1, 1, 1., true)?).cause.contains("moves the same part of a node twice"));
+        // Too long together, too many steps up a chain, and keys far beyond the length of the clip.
+        for pack in [with(1, 100, 13., false)?, with(1024, 9, 1., false)?, with(1, 1, 3e38, false)?] {
+            let fault = problem(pack);
+            assert!(fault.cause.contains("20 minutes together") && fault.fix.contains("split"), "{fault}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_visible_node_is_charged_for_its_vertices_and_their_morph_targets() -> Result<()> {
+        const TARGETS: usize = 1000;
+        let mut made = triangle()?;
+        let node = made.nodes.iter().find(|node| node.mesh.is_some()).unwrap().clone();
+        made.offsets = 3 * TARGETS as u32;
+        made.data.extend(vec![0; 3 * TARGETS * 24]);
+        let names = (0..TARGETS).map(|i| i.to_string()).collect();
+        made.morphs = vec![crate::Morph { mesh: 0, names, weights: vec![0.; TARGETS], first: vec![0] }];
+        let mut cost = |visible: bool| -> Result<usize> {
+            made.nodes = vec![crate::Node { visible, ..node.clone() }; 1000];
+            let mut left = LIMIT;
+            Assets::from_mod_pack(model(&made)?, &mut left)?;
+            Ok(LIMIT - left)
+        };
+        let (hidden, shown) = (cost(false)?, cost(true)?);
+        assert!(shown - hidden > 1000 * 3 * (VERTEX + 24 * TARGETS) - 10_000, "{hidden} {shown}");
+        assert!(hidden > 1000 * 24 * TARGETS, "a list for each target of each surface");
+        // Lists without a target cost nothing above, but all channels and nodes look for theirs.
+        made.morphs = vec![crate::Morph { mesh: 0, names: vec![], weights: vec![], first: vec![0] }; RIG + 1];
+        made.meshes = vec![made.meshes[0].clone(); RIG + 1];
+        (0..).zip(&mut made.morphs).for_each(|(mesh, morph)| morph.mesh = mesh);
+        assert!(problem(model(&made)?).cause.contains("1024 meshes with morph targets"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_album_and_large_pictures_in_blocks_fit_and_a_fault_names_the_largest_files() -> Result<()> {
+        let aliases = |name: &str, kind: Kind, count: usize, data: &[u8]| {
+            let assets = (0..count).map(|i| (format!("{i}{name}"), entry(kind, data))).collect();
+            Ok::<_, Fault>(pack(&manifest_text(&Manifest { assets })?, data))
+        };
+        // Four minutes in stereo.
+        let frames = 240 * 48_000;
+        let header = json!({"codec":"pcm16","rate":48000,"channels":2,"frames":frames});
+        let song = blob::pack(&header, vec![0; frames * 4])?;
+        read(aliases(".wav", Kind::Sound, 5, &song)?)?;
+        let fault = problem(aliases(".wav", Kind::Sound, 6, &song)?);
+        assert!(fault.cause.contains("The largest are `0.wav` 527.3 MiB"), "{fault}");
+        assert!(fault.fix.contains("shorten sounds"));
+        let mut image = Texture::new(1, 1, vec![0; 4])?;
+        (image.format, image.width, image.height, image.levels) = (Format::Bc7, 4096, 4096, 13);
+        let size = (0..13).map(|level| image.format.size(4096 >> level, 4096 >> level)).sum();
+        read(aliases(".png", Kind::Texture, 6, &blob::pack(&image, vec![0; size])?)?)?;
+
+        let text = |mib: usize| blob::pack(&(), vec![b'x'; mib << 20]);
+        let mut blobs: Vec<_> = (1..5).map(|mib| Ok((format!("{mib}.txt"), text(mib)?))).collect::<Result<_>>()?;
+        let assets = blobs.iter().map(|(name, data)| (name.clone(), entry(Kind::Text, data))).collect();
+        blobs.sort_by_key(|(_, data)| hash(data));
+        let data: Vec<u8> = blobs.into_iter().flat_map(|(_, data)| data).collect();
+        let mut left = 9 << 20;
+        let fault = Assets::from_mod_pack(pack(&manifest_text(&Manifest { assets })?, &data), &mut left).err().unwrap();
+        assert!(fault.cause.ends_with("`4.txt` 4.0 MiB, `3.txt` 3.0 MiB, `2.txt` 2.0 MiB"), "{fault}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_fault_quotes_a_name_without_what_steers_a_terminal() -> Result<()> {
+        let mut made = triangle()?;
+        let name = "wa\u{1b}[2Jlk\nok: all fine".into();
+        made.animations = vec![crate::Animation { name, length: 0., channels: vec![], events: vec![] }];
+        let channel = crate::Channel {
+            node: 0,
+            path: Property::Scale,
+            interpolation: Interpolation::Linear,
+            count: 9,
+            times: 0,
+            values: 0,
+        };
+        made.animations[0].channels = vec![channel];
+        let fault = problem(model(&made)?);
+        assert!(fault.cause.contains("wa[2Jlk ok: all fine is out of range"), "{fault}");
         Ok(())
     }
 
@@ -827,7 +1017,7 @@ mod tests {
         let mut asked = 0;
         let mut ask = |n: usize| {
             asked += n;
-            Err(too_large())
+            Err(bad("enough"))
         };
         assert!(metadata::<Model>(objects(OBJECTS).as_bytes(), &mut ask).is_err());
         assert!(asked > OBJECTS * OBJECT);
@@ -931,6 +1121,26 @@ mod tests {
         ] {
             assert!(read(one(path, Kind::Text, &text)).is_err(), "{path}");
         }
+        for path in ["models/keys/a.txt", "build.txt", "my/src/target/build/a.txt", "command/com10.txt"] {
+            read(one(path, Kind::Text, &text))?;
+        }
+        for (path, why) in [
+            ("build/wall.txt", "`build` in the path is no folder for assets at the top"),
+            ("walls/a: b.txt", "`a: b.txt` in the path has one of"),
+            ("walls/COM7.txt", "`COM7.txt` in the path is a name that Windows"),
+            ("walls//a.txt", "`` in the path is empty"),
+        ] {
+            let fault = problem(one(path, Kind::Text, &text));
+            assert!(fault.cause.starts_with(why) && fault.file == path, "{fault}");
+        }
+        // The name of a picture inside a model comes from its author's tool and is no file.
+        let image = Texture::new(1, 1, vec![0; 4])?.encode()?;
+        for path in ["trees#1/oak.glb#wood: base", "a.gltf#../leaf.svg", "a.glb#nul#2"] {
+            read(one(path, Kind::Texture, &image))?;
+        }
+        for path in ["build/a.glb#wood", "a.glb#", "a.png#wood", "a.glb#wo\u{1b}od"] {
+            problem(one(path, Kind::Texture, &image));
+        }
         for kind in [Kind::Font, Kind::Pieces, Kind::PiecePage] {
             problem(one("a.txt", kind, &text));
         }
@@ -938,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sound_allowance_includes_stereo_playback_even_for_mono() -> Result<()> {
+    fn a_sound_takes_what_its_stereo_playback_keeps_even_if_it_is_mono() -> Result<()> {
         for channels in [1, 2] {
             let header = json!({"codec":"pcm16","rate":48000,"channels":channels,"frames":1024});
             let data = blob::pack(&header, vec![0; 1024 * 2 * channels])?;
@@ -946,7 +1156,8 @@ mod tests {
             let mut left = LIMIT;
             Assets::from_mod_pack(bytes.clone(), &mut left)?;
             let required = LIMIT - left;
-            assert!(required >= 1024 * (2 * channels + size_of::<[f32; 2]>()));
+            // The samples of the file are gone when the frames are there.
+            assert!((8 * 1024..9 * 1024).contains(&required), "{required}");
             let mut short = required - 1;
             let fault = Assets::from_mod_pack(bytes.clone(), &mut short).err().unwrap();
             assert_eq!(fault.file, "beat.wav");
