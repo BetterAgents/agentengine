@@ -366,3 +366,24 @@ fn probes_see_a_lamp_unless_its_cell_waits_or_is_hidden() -> Result<()> {
     assert_eq!(probed(&p, &scene, &view), []);
     Ok(())
 }
+
+#[test]
+fn probes_leave_out_a_hidden_node_though_the_rest_of_its_cell_is_drawn() -> Result<()> {
+    let mut p = Pictures::new(1024)?;
+    let mut scene = Scene::new();
+    let view = with_probe_rays();
+    let mut add = || -> Result<_> {
+        let drawn = scene.add(triangle()?);
+        scene.set_cell(drawn, cell("hall"));
+        let copy = scene.add(Node { layers: 2, ..Node::from(triangle()?) });
+        scene.set_probe_owner(copy, Some(drawn));
+        Ok((drawn, copy))
+    };
+    let ((first, a), (_, b)) = (add()?, add()?);
+    p.draw(&scene, &[&view], true, &[])?;
+    assert_eq!(probed(&p, &scene, &view), [a, b]);
+    scene[first].visible = false;
+    p.draw(&scene, &[&view], true, &[])?;
+    assert_eq!(probed(&p, &scene, &view), [b]);
+    Ok(())
+}
