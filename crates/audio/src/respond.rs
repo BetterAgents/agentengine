@@ -5,7 +5,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver},
     },
 };
@@ -116,6 +116,9 @@ pub struct Response {
     pub(super) frames: usize,
     pub(super) early: Arc<[Bounce]>,
     pub(super) from: Vec3,
+    pub(super) level: f32,
+    /// Zero keeps the usual value comparison for unkeyed responses.
+    owner: u64,
     limited: bool,
 }
 
@@ -126,6 +129,7 @@ impl fmt::Debug for Response {
             .field("frames", &self.frames)
             .field("early", &self.early)
             .field("from", &self.from)
+            .field("level", &self.level)
             .field("limited", &self.limited)
             .finish_non_exhaustive()
     }
@@ -133,7 +137,14 @@ impl fmt::Debug for Response {
 
 impl PartialEq for Response {
     fn eq(&self, other: &Self) -> bool {
-        self.rate == other.rate
+        self.level == other.level && self.same_filters(other)
+    }
+}
+
+impl Response {
+    pub(crate) fn same_filters(&self, other: &Self) -> bool {
+        self.owner == other.owner
+            && self.rate == other.rate
             && self.frames == other.frames
             && self.limited == other.limited
             && self.from == other.from
@@ -197,6 +208,8 @@ impl Response {
             frames,
             early: Arc::from(early),
             from: if from.length() > 1. { from.normalized() } else { from },
+            level: 1.,
+            owner: 0,
             limited,
         }
     }
@@ -216,14 +229,29 @@ impl Response {
         if !load.is_finite() || load < 0. {
             return Err(Fault::new(format!("invalid mixer load {load}")).fix("pass Controller::load()"));
         }
+        Self::worker(move || Ok(Self::scene(&energy, &early, rate, seconds, load > 0.5)))
+    }
+
+    /// Prepare an already trimmed recording off the game and mixer threads. Accepts up to six
+    /// seconds, shares the two workers with [`Self::prepare`] and returns the result the same way.
+    pub fn prepare_samples(stereo: Arc<[Frame]>, rate: u32) -> Result<Receiver<Result<Self>>> {
+        checked_rate(rate)?;
+        if stereo.is_empty() || stereo.len() > SECONDS * rate as usize {
+            return Err(Fault::new(format!("{} response frames at {rate} Hz", stereo.len()))
+                .fix("supply a nonempty recording of up to six seconds after trimming"));
+        }
+        Self::worker(move || Self::from_samples(&stereo, rate))
+    }
+
+    fn worker(make: impl FnOnce() -> Result<Self> + Send + 'static) -> Result<Receiver<Result<Self>>> {
         let job = Job::take()?;
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("room response".into())
             .spawn(move || {
-                let response = Self::scene(&energy, &early, rate, seconds, load > 0.5);
+                let response = make();
                 drop(job);
-                let _ = tx.send(Ok(response));
+                let _ = tx.send(response);
             })
             .map_err(|error| Fault::new(format!("cannot start the echo worker: {error}")).fix("use Place::Network"))?;
         Ok(rx)
@@ -267,8 +295,28 @@ impl Response {
             rate: internal,
             early: Arc::default(),
             from: Vec3::ZERO,
+            level: 1.,
+            owner: 0,
             limited: false,
         })
+    }
+
+    /// Start a different room with the same prepared filters. The mixer
+    /// starts a new history and checks its load again, even at the same
+    /// level. A bake shortened during preparation still has that length.
+    /// Keep the result for that room and adjust it with [`Self::with_level`].
+    pub fn for_room(&self) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { owner: NEXT.fetch_add(1, Ordering::Relaxed), ..self.clone() }
+    }
+
+    /// The same response at a new wet level from 0 to 4. Shares all filters with the original.
+    /// A level change in a playing slot takes 512 frames and preserves echoes still on their way.
+    pub fn with_level(&self, level: f32) -> Result<Self> {
+        if !(0. ..=4.).contains(&level) {
+            return Err(Fault::new(format!("invalid response level {level}")).fix("use a level from 0 to 4"));
+        }
+        Ok(Self { level, ..self.clone() })
     }
 
     /// The duration in use, after trimming and applying any load limit.
@@ -688,6 +736,7 @@ mod tests {
         let a = Job::take().unwrap();
         let b = Job::take().unwrap();
         assert!(Response::prepare(table.clone(), vec![], RATE, 6., 0.).is_err());
+        assert!(Response::prepare_samples(Arc::from([[1.; 2]]), RATE).is_err());
         drop((a, b));
         let rx = Response::prepare(table.clone(), vec![TAP], RATE, 6., 0.51).unwrap();
         let other = Response::prepare(table.clone(), vec![], RATE, 2.3, 0.5).unwrap();
@@ -700,11 +749,132 @@ mod tests {
         let two = Response::from_energy(&table, &[TAP], RATE, 2.).unwrap();
         assert!(limited.parts == two.parts);
         assert_eq!(click(&limited, RATE, 98000, 19), click(&two, RATE, 98000, 512));
+        let bad = Response::prepare_samples(Arc::from([[f32::NAN; 2]]), RATE).unwrap();
+        assert!(!bad.recv().unwrap().unwrap_err().fix.is_empty());
+        let samples = Arc::from([[1., -0.5], [0.2, -0.2]]);
+        let prepared = Response::prepare_samples(samples, RATE).unwrap().recv().unwrap().unwrap();
+        assert_eq!(prepared, Response::from_samples(&[[1., -0.5], [0.2, -0.2]], RATE).unwrap());
+
+        // Downsampling must keep the first pulse's leading lobe as well as the delayed ear's.
+        let mut samples = vec![[0.; 2]; 482];
+        samples[..2].fill([1., 0.]);
+        samples[480..].fill([0., 1.]);
+        let prepared = Response::prepare_samples(samples.into(), 96000).unwrap().recv().unwrap().unwrap();
+        let out = click(&prepared, RATE, 1024, 73);
+        let peak = out.iter().enumerate().max_by(|a, b| a.1[0].total_cmp(&b.1[0])).unwrap().0;
+        assert!(peak > 512 && out[peak - 1][0] < -0.01, "{peak}");
+        for (a, b) in out.iter().zip(&out[240..]) {
+            assert!((a[0] - b[1]).abs() < 1e-6, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_level_changes_the_wet_signal_once_and_reuses_the_filters() {
+        let recorded = Response::from_samples(&[[1., -0.5]], RATE).unwrap();
+        let traced = Response::from_energy(&decay([1.; 4]), &[TAP], RATE, 0.3).unwrap();
+        for original in [recorded, traced] {
+            for rate in [RATE, 44100] {
+                let full = click(&original, rate, 18000, 217);
+                assert!(energy(&full) > 0.);
+                for level in [0., 0.5, 1., 4.] {
+                    let adjusted = original.with_level(level).unwrap();
+                    assert!(Arc::ptr_eq(&original.parts, &adjusted.parts));
+                    assert_eq!(adjusted.with_level(1.).unwrap(), original);
+                    let heard = click(&adjusted, rate, full.len(), 217);
+                    for (x, y) in heard.iter().flatten().zip(full.iter().flatten()) {
+                        assert_eq!(*x, y * level);
+                    }
+                }
+            }
+            for level in [-0.1, 4.01, f32::INFINITY, f32::NAN] {
+                assert!(!original.with_level(level).unwrap_err().fix.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_level_change_keeps_the_delayed_return() {
+        use crate::{Air, Clip, Mixer, Player};
+        let mut recording = vec![[0.; 2]; 24001];
+        recording[0] = [1.; 2];
+        recording[24000] = [1.; 2];
+        let response = Response::from_samples(&recording, RATE).unwrap();
+        let air = Air { rooms: [1., 0.], ..Default::default() };
+        for level in [0., 0.5, 1., 4.] {
+            let (mut c, mut mixer) = Mixer::new(RATE);
+            c.room(0, Some(Place::Response(response.clone()))).unwrap();
+            let mut input = vec![[0.; 2]; 2048];
+            input[1024] = [0.125; 2];
+            c.play(Player { air, ..Default::default() }, Clip::generated(RATE, input).unwrap()).unwrap();
+            let mut out = vec![[0.; 2]; 27000];
+            mixer.mix(&mut out[..4800]);
+            let adjusted = Some(Place::Response(response.with_level(level).unwrap()));
+            c.room(0, adjusted.clone()).unwrap();
+            c.room(0, adjusted).unwrap();
+            for frames in out[4800..].chunks_mut(121) {
+                mixer.mix(frames);
+            }
+            let dry = out.iter().position(|frame| frame[0] > 0.1).unwrap();
+            let first = out[dry + 512][0];
+            let last = out[dry + 512 + 24000][0];
+            assert!(first > 0.01 && (last - first * level).abs() < 1e-6, "{level}: {first} -> {last}");
+        }
+    }
+
+    #[test]
+    fn changing_the_level_targets_the_last_accepted_room_during_a_fade() {
+        use crate::{Air, Clip, Mixer, Player};
+        let (mut c, mut mixer) = Mixer::new(RATE);
+        let air = Air { rooms: [1., 0.], ..Default::default() };
+        let clip = Clip::generated(RATE, vec![[0.125; 2]; 32000]).unwrap();
+        c.play(Player { air, ..Default::default() }, clip).unwrap();
+        c.room(0, Some(Place::Network(Reverb::HALL))).unwrap();
+        mixer.mix(&mut [[0.; 2]; 2048]);
+        let first = Response::from_samples(&[[0., 1.]], RATE).unwrap();
+        c.room(0, Some(Place::Response(first))).unwrap();
+        mixer.mix(&mut [[0.; 2]; 256]);
+        let last = Response::from_samples(&[[1., 0.]], RATE).unwrap();
+        c.room(0, Some(Place::Response(last.clone()))).unwrap();
+        c.room(0, Some(Place::Response(last.with_level(0.5).unwrap()))).unwrap();
+        let mut out = vec![[0.; 2]; 24000];
+        mixer.mix(&mut out);
+        let [left, right] = out[23999];
+        assert!((left - 0.15625).abs() < 1e-6 && right == 0.125, "{left} {right}");
+    }
+
+    #[test]
+    fn a_level_update_retries_after_a_full_queue_and_ramps_over_one_block() {
+        use crate::{Air, Clip, Mixer, Player};
+        let (mut c, mut mixer) = Mixer::new(RATE);
+        let response = Response::from_samples(&[[1., 0.]], RATE).unwrap();
+        let room = |level| Some(Place::Response(response.with_level(level).unwrap()));
+        c.room(0, room(1.)).unwrap();
+        let clip = Clip::generated(RATE, vec![[0.125; 2]; 16000]).unwrap();
+        let air = Air { rooms: [1., 0.], ..Default::default() };
+        c.play(Player { air, ..Default::default() }, clip).unwrap();
+        mixer.mix(&mut [[0.; 2]; 2048]);
+        assert!((0..10000).any(|_| c.stop(100).is_err()));
+        assert!(c.room(0, room(0.)).is_err());
+        let mut out = [[0.; 2]; 1024];
+        mixer.mix(&mut out[..512]);
+        let full = out[511][0] - 0.125;
+        assert!(full > 0.05);
+        c.room(0, room(0.)).unwrap();
+        for frames in out.chunks_mut(73) {
+            mixer.mix(frames);
+        }
+        for (i, frame) in out.iter().enumerate() {
+            let wanted = 0.125 + full * (1. - (i.min(512) as f32 / 512.));
+            assert!((frame[0] - wanted).abs() < 1e-6 && frame[1] == 0.125, "{i}: {frame:?} {wanted}");
+        }
     }
 
     #[test]
     fn bad_recordings_tables_and_reflections_give_a_fix() {
+        assert!(Response::prepare_samples(Arc::from([]), RATE).is_err());
+        assert!(Response::prepare_samples(vec![[1.; 2]; 48001].into(), 8000).is_err());
         for rate in [0, 7999, 192001, u32::MAX] {
+            assert!(Response::prepare_samples(Arc::from([[1.; 2]]), rate).is_err());
             assert!(Response::from_samples(&[[1.; 2]], rate).is_err());
             assert!(Response::from_energy(&SILENT, &[], rate, 1.).is_err());
         }

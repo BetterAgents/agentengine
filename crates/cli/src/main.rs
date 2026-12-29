@@ -16,6 +16,7 @@ mod critic;
 mod digest;
 mod doctor;
 mod eager;
+mod echo;
 mod effect;
 mod engine;
 mod film;
@@ -295,6 +296,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             }
         }
         "cook" => cook::run(context, &mut args),
+        "echo" => echo::run(context, &mut args),
         "motions" | "mouths" => {
             let words: Vec<_> = args.left().into_iter().map(|word| word.text).collect();
             if command == "motions" { motions::run(context, &words) } else { mouths::run(context, &words) }
@@ -339,7 +341,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             compare::run(context, &a, &b, out.as_deref())
         }
         "net" => net::run(context, &mut args),
-        "echo" | "voice" | "mod" => Err(Problem::no(format!("`{command}` is not built yet"))
+        "voice" | "mod" => Err(Problem::no(format!("`{command}` is not built yet"))
             .fix("see `agentengine help` for the commands available in this build")),
         "describe" if describes_net => net::run(context, &mut Args::new("net", vec!["describe".into()])),
         "playtest" => playtest::run(context, &mut args),
@@ -545,7 +547,7 @@ fn help(context: &mut Context, name: &str) -> Result<()> {
 #[test]
 fn reserved_commands_explain_that_they_are_unavailable() {
     let mut context = Context::new(PathBuf::new(), None, out::PATIENCE);
-    for command in ["echo", "voice", "mod"] {
+    for command in ["voice", "mod"] {
         let problem = execute(&mut context, command, Vec::new()).unwrap_err();
         assert_eq!(problem.kind, Kind::No);
         assert!(problem.cause.contains(command) && problem.cause.contains("not built yet"));

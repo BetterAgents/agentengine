@@ -1,5 +1,5 @@
 //! What a game is told when it starts.
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::closest;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,10 @@ pub struct Args {
     pub cook_far: bool,
     /// Make the search table of one set of movements, or all sets for `*`.
     pub cook_motions: Option<String>,
+    /// Measure the scene at this world-space point after its first tick, without a device.
+    pub echo_at: Option<Vec3>,
+    /// With `echo_at`, also write a response under `assets/echo`.
+    pub bake: Option<String>,
     /// The folder with the files of the game, if the program knows a better one than that of its `Cargo.toml`.
     pub files: Option<PathBuf>,
     /// Let bots play, with these options as JSON, and print the result as one line of JSON. `agentengine playtest` asks
@@ -70,6 +74,8 @@ impl Default for Args {
             export: None,
             cook_far: false,
             cook_motions: None,
+            echo_at: None,
+            bake: None,
             files: None,
             playtest: None,
             proof: None,
@@ -78,7 +84,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 22] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -97,6 +103,8 @@ const NAMES: [&str; 20] = [
     "--export",
     "--cook-far",
     "--cook-motions",
+    "--echo-at",
+    "--bake",
     "--playtest",
     "--help",
 ];
@@ -126,6 +134,8 @@ pub const HELP: &str = "\
                   the easy way to it
 --cook-far        prepare distant scenery for every map, without a window
 --cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
+--echo-at X,Y,Z   report room size and echoes at a point. Use `agentengine echo --at X,Y,Z`
+--bake NAME       with --echo-at, trace 100 times the first rays and write assets/echo/NAME.echo
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
                   Cargo.toml becomes its icon";
 
@@ -134,6 +144,7 @@ impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut out = Self::default();
         let mut args = args.into_iter();
+        let mut other_mode = false;
         while let Some(arg) = args.next() {
             // `--seed=3` is the same as `--seed 3`.
             let (name, mut given) = match arg.split_once('=') {
@@ -148,6 +159,19 @@ impl Args {
             fn number<T: std::str::FromStr>(name: &str, text: String) -> Result<T> {
                 text.parse().map_err(|_| Fault::new(format!("`{name}` needs a number, not `{text}`")))
             }
+            other_mode |= !matches!(
+                name.as_str(),
+                "--echo-at"
+                    | "--bake"
+                    | "--headless"
+                    | "--no-gpu"
+                    | "--mute"
+                    | "--seed"
+                    | "--scene"
+                    | "--root"
+                    | "--help"
+                    | "-h"
+            );
             match name.as_str() {
                 "--headless" => out.headless = true,
                 "--no-gpu" => (out.headless, out.no_gpu) = (true, true),
@@ -184,6 +208,32 @@ impl Args {
                     }
                     out.cook_motions = Some(set);
                 }
+                "--echo-at" if !cfg!(feature = "packaged") => {
+                    let text = value("a point X,Y,Z")?;
+                    let bad = || {
+                        Fault::new(format!("expected one finite point for `--echo-at`, got `{text}`"))
+                            .fix("use `agentengine echo --at 0,1.5,3`")
+                    };
+                    let mut parts = text.split(',').map(|v| v.trim().parse::<f32>().ok());
+                    let mut number = || parts.next().flatten().ok_or_else(bad);
+                    let at = Vec3::new(number()?, number()?, number()?);
+                    if out.echo_at.is_some() || !at.is_finite() || parts.next().is_some() {
+                        return Err(bad());
+                    }
+                    out.echo_at = Some(at);
+                    out.headless = true;
+                    out.no_gpu = true;
+                    out.mute = true;
+                }
+                "--bake" if !cfg!(feature = "packaged") => {
+                    let name = value("a room response name")?;
+                    if out.bake.is_some() || name.is_empty() || name.starts_with('-') {
+                        return Err(
+                            Fault::new("expected one response name").fix("use `--bake hall` with `--echo-at X,Y,Z`")
+                        );
+                    }
+                    out.bake = Some(name);
+                }
                 "--playtest" => out.playtest = Some(value("its options, such as {}")?),
                 "--proof" => out.proof = Some(value("a folder")?.into()),
                 "--root" => out.root = Some(value("a folder")?.into()),
@@ -192,6 +242,13 @@ impl Args {
                         .fix(format!("{}\n{HELP}", closest(other, NAMES.into_iter()))));
                 }
             }
+        }
+        if out.bake.is_some() && out.echo_at.is_none() {
+            return Err(Fault::new("`--bake` needs a point to measure").fix("add `--echo-at X,Y,Z`"));
+        }
+        if out.echo_at.is_some() && other_mode {
+            return Err(Fault::new("measuring an echo runs on its own")
+                .fix("use `--echo-at X,Y,Z` with an optional --scene, --seed and --bake"));
         }
         if out.cook_far && (out.export.is_some() || out.playtest.is_some() || out.replay.is_some() || out.window) {
             return Err(Fault::new("cooking distant scenery runs on its own").fix("run the game with only --cook-far"));
@@ -312,4 +369,47 @@ fn arguments_are_read_and_mistakes_named() {
     let blind = parse("--no-gpu").unwrap();
     assert!(blind.no_gpu && blind.headless && parse("--no-gpu --window").unwrap_err().cause.contains("window"));
     assert!(parse("--ticks").is_err() && parse("--speed 0").is_err() && parse("--window --headless").is_err());
+}
+
+#[test]
+fn echo_measurements_run_without_devices_and_without_other_jobs() {
+    let parse = |args: &str| Args::parse(args.split_whitespace().map(str::to_owned));
+    if cfg!(feature = "packaged") {
+        for name in ["--echo-at=0,1,2", "--bake hall"] {
+            assert!(parse(name).is_err());
+        }
+        return;
+    }
+    let args = parse("--scene chamber --bake stone-room --echo-at=-2,1.5,3 --seed 9 --root .").unwrap();
+    assert_eq!(args.echo_at, Some(Vec3::new(-2., 1.5, 3.)));
+    assert!(args.headless && args.no_gpu && args.mute);
+    assert_eq!(args.scene.as_deref(), Some("chamber"));
+    assert_eq!(args.seed, 9);
+    assert_eq!(args.bake.as_deref(), Some("stone-room"));
+    for invalid in
+        ["--echo-at", "--echo-at=NaN,0,0", "--echo-at 1,2,inf", "--echo-at 1,2", "--echo-at 1,2,3,4", "--bake spare"]
+    {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    for extra in [
+        "--cook-motions walks",
+        "--cook-far",
+        "--export out",
+        "--playtest {}",
+        "--window",
+        "--hold",
+        "--speed 2",
+        "--proof out",
+        "--state x",
+        "--player y",
+        "--replay x",
+        "--again x",
+        "--ticks 1",
+        "--frame-log out.csv",
+        "--bake=",
+        "--echo-at=1,2,3",
+        "--bake a --bake b",
+    ] {
+        assert!(parse(&format!("--echo-at 1,2,3 {extra}")).is_err(), "{extra}");
+    }
 }

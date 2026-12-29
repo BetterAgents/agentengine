@@ -12,7 +12,7 @@ use crate::library::Library;
 use agentengine_core::{Fault, Tick, Vec2};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
-use std::cell::{Cell, Ref};
+use std::cell::{Cell, OnceCell, Ref};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 
@@ -99,6 +99,8 @@ pub struct Now {
     /// Graph validation and on-demand answers without a speaker. An inspector
     /// must never advance live probes or snap a voice to the end of its glide.
     preview: Shared,
+    /// Created only for rooms that need to distinguish two worlds with the same entity numbers.
+    room_world: OnceCell<Rc<()>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// The entities whose [`SoundSource`] plays, with its file.
@@ -117,6 +119,10 @@ pub struct Now {
 }
 
 impl Now {
+    pub(super) fn room_world(&self) -> Weak<()> {
+        Rc::downgrade(self.room_world.get_or_init(Rc::default))
+    }
+
     /// Edits can move entities even while the game is paused.
     pub fn refresh_followers(&self, world: Option<&World>) {
         for (entity, place) in &self.followers {
@@ -127,6 +133,7 @@ impl Now {
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
         self.followers.clear();
+        self.room_world = OnceCell::new();
         self.forget_paths();
     }
 

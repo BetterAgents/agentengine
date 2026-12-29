@@ -18,17 +18,26 @@ pub(crate) struct Source {
 impl Source {
     pub fn read(&self) -> Result<Vec<u8>> {
         let failed = |e: std::io::Error| Fault::from(e).at(self.path.display().to_string(), 0);
-        if !self.name.ends_with(".motion") {
+        let (limit, cause, fix) = if self.name.ends_with(".motion") {
+            (
+                zstd::compress_bound(crate::Motion::MAX_BYTES),
+                "motion source exceeds the size limit",
+                "split the clips into sets of at most 256 MiB before compression",
+            )
+        } else if self.name.starts_with("echo/") && self.name.ends_with(".wav") {
+            (
+                crate::echo::MAX_WAV,
+                "room recording exceeds 16 MiB",
+                "cut the recording to six seconds and remove unused metadata",
+            )
+        } else if self.name.starts_with("echo/") && self.name.ends_with(".echo") {
+            (crate::echo::Table::MAX_BYTES, "oversized baked response", "bake it again with agentengine echo")
+        } else {
             return std::fs::read(&self.path).map_err(failed);
-        }
+        };
         // Both stamping and cooking read the source. Catch a file that grows between the scan and either read.
         use std::io::Read;
-        let limit = zstd::compress_bound(crate::Motion::MAX_BYTES);
-        let large = || {
-            Fault::new("motion source exceeds the size limit")
-                .at(self.path.display().to_string(), 0)
-                .fix("split the clips into sets of at most 256 MiB before compression")
-        };
+        let large = || Fault::new(cause).at(self.path.display().to_string(), 0).fix(fix);
         if self.size > limit as u64 {
             return Err(large());
         }

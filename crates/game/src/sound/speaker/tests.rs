@@ -9,6 +9,8 @@ use agentengine_reflect::Reflect;
 use agentengine_world::{Transform, World};
 use std::path::Path;
 
+mod responses;
+
 const PICTURE: usize = RATE as usize / 60;
 
 struct Stage {

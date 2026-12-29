@@ -1,0 +1,6 @@
+include = ["chamber"]
+
+[entities.camera]
+hearing = { echo = "kinds", measure = false }
+# Set response_exact = false in the room to hear its fitted delay network.
+room = { response = "echo/stone-room.echo", level = 1 }
