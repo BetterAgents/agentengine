@@ -81,6 +81,23 @@ These are the medians of the parts for the pictures that rebuilt lists, in ms:
 
 On the plain, `stream` and `upload` each took more than twice as long as the lists themselves.
 
+## One list for each cell
+
+Since 29 December a change remakes the draw list of its own cell only. The two routes at 60 Hz once more, `a9f27a03`
+before and `f0787295` after, in one quiet turn for each route. Pictures with a changed list, median / p95 in ms:
+
+| Route | Changes | Before | After |
+| --- | ---: | ---: | ---: |
+| Plain | 10 | 6.518 / 9.712 | 4.949 / 7.438 |
+| Town | 14 | 2.654 / 4.791 | 2.558 / 3.868 |
+
+- On the plain the mean of `stream` fell from 1.88 to 1.00 ms, of `upload` from 2.13 to 1.29 and of `lists` from 0.75 to
+  0.35. `submit` takes 1.03 ms now. The p95 of all pictures stayed at 2.7 to 2.8 ms, and at 2.6 in town.
+- The same routes with the programs in the other order did not count: the processor ran at speeds that differed by more
+  than 15%.
+- At 60 Hz the solid pass of the card looked 13% slower in town after the change. At full speed, where the card keeps its
+  clock, six runs of each program took turns. The best time of each tick then differed by 0.1% in that pass.
+
 ## In a window
 
 The same revision and day, 1280 × 720 pixels at 60 Hz. Both routes ended in the states of the exact runs. The thread that draws had the interactive class of macOS

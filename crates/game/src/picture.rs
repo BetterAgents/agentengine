@@ -1806,7 +1806,8 @@ fn streamed(report: &agentengine_render::StreamReport) -> Value {
     };
     let mut value = json!({
         "total":bytes(&report.all), "cached":bytes(&report.cached), "pending":report.pending,
-        "lists":report.lists, "reused":report.reused, "cells": {}, "kinds": {},
+        "lists":report.lists, "list_total":report.list_total, "reused":report.reused,
+        "rows":report.rows, "list_ms":report.list_time.as_secs_f64() * 1000., "cells": {}, "kinds": {},
     });
     for (kind, count) in &report.by_kind {
         let name = match kind {

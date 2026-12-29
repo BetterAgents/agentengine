@@ -5,7 +5,7 @@ use timing::Phase;
 
 use super::world::{
     Part, Stream,
-    cells::{Cells, StreamBudget, StreamReport},
+    cells::{Cells, Frame as CellFrame, StreamBudget, StreamReport},
 };
 use super::{Batch, Gpu, Graph, Layouts, OUTPUT, Quality, ScenePass, Stats, Submitted, materials};
 use crate::{LampQuality, LampReport, Scene, Target, Texture, View};
@@ -32,6 +32,7 @@ pub(super) struct Resources {
 type Stamp = (u64, u64, u64);
 struct Slot {
     busy: Weak<()>,
+    reported: Weak<CellFrame>,
     /// Views that share buffers have the same number.
     family: u64,
     /// When it was drawn last, 0 for never.
@@ -51,6 +52,27 @@ struct Slot {
     pass: ScenePass,
 }
 impl Slot {
+    /// Loading a view and then recording it in the same picture prepares
+    /// the same lists twice. Count the view once and rows as they are sent.
+    fn report(&mut self, cells: Option<&mut Cells>, built: Option<std::time::Duration>) {
+        let (Some(cells), Some(lists)) = (cells, &self.pass.batch.lists) else { return };
+        let report = &mut cells.report;
+        report.rows += self.pass.world.take_written_rows();
+        let frame = Arc::downgrade(&cells.frame);
+        if !self.reported.ptr_eq(&frame) {
+            report.list_total += lists.cells.len();
+            if built.is_none() {
+                report.reused += lists.links.len();
+            }
+            self.reported = frame;
+        }
+        if let Some(elapsed) = built {
+            report.list_time += elapsed;
+            report.lists += lists.changed;
+            report.reused += lists.reused;
+        }
+    }
+
     /// Whether this is the same scene for the same target. The window has two of them: its live
     /// view, and the still picture behind a page.
     fn shows(&self, scene: &Scene, view: &View) -> bool {
@@ -575,7 +597,7 @@ impl Renderer {
         let slot = self.available(scene, view, quality.exact, None);
         let cells = self.cells.as_ref().filter(|c| c.frame.stamp.0 == scene.stamp().0);
         if let Some(cells) = cells {
-            if cells.frame.stamp != scene.stamp() {
+            if !cells.valid || cells.frame.stamp != scene.stamp() {
                 return Err(Fault::new("The scene changed after its uploads were selected")
                     .fix("Call stream_cells after preparing the scene and before recording its views"));
             }
@@ -593,6 +615,7 @@ impl Renderer {
                         self.allocations += 1;
                         self.resources.textures.collect();
                     }
+                    self.slots[i].report(self.cells.as_deref_mut(), None);
                     return Ok(i);
                 }
             }
@@ -636,12 +659,23 @@ impl Renderer {
             && self.slots[i].matches(gpu, scene, view, quality, &stream, &mut self.uploads)
         {
             (self.slots[i].pending, self.slots[i].kept) = (pending, kept);
+            self.slots[i].report(self.cells.as_deref_mut(), None);
             return Ok(i);
         }
         self.rebuilds += 1;
+        let replacing = slot.filter(|&i| {
+            !self.slots[i].reload
+                && self.slots[i].pass.quality == quality
+                && super::targets(&quality, &self.slots[i].pass.batch.environment)
+                    == super::targets(&quality, &view.environment)
+                && self.slots[i].pass.batch.sky.is_some() == view.environment.behind().is_some()
+        });
         let mut assemblies = slot
             .map(|i| {
                 let s = &mut self.slots[i];
+                // Assembly sync and replacement can fail midway through.
+                // Only successful preparation makes these bindings live.
+                s.reload = true;
                 s.pending = usize::MAX;
                 std::mem::take(&mut s.pass.batch.assemblies)
             })
@@ -655,31 +689,23 @@ impl Renderer {
             assemblies.sync(gpu, scene, view.layers, &mut self.uploads)?;
         }
         drop(upload);
-        let previous = slot.map(|i| &self.slots[i].pass.batch);
+        let previous = if stream.cells.is_some() { replacing } else { slot }.map(|i| &self.slots[i].pass.batch);
         let lists = Phase::Lists.start();
+        let started = stream.cells.as_ref().map(|_| std::time::Instant::now());
         let batch = Batch::new(scene, view, &stream, assemblies, previous);
+        let built = started.map(|start| start.elapsed());
         drop(lists);
-        if batch.lists.as_ref().is_none_or(|lists| !lists.changed.is_empty()) {
+        if batch.lists.as_ref().is_none_or(|lists| lists.changed != 0) {
             timing::changed();
         }
-        if let Some(lists) = &batch.lists
-            && let Some(cells) = &mut self.cells
-        {
-            cells.report.lists += lists.changed.len();
-            cells.report.reused += lists.reused.len();
-        }
         let material_revisions: Vec<_> = batch.materials.iter().map(|m| m.revision()).collect();
-        if let Some(i) = slot.filter(|&i| {
-            !self.slots[i].reload
-                && self.slots[i].pass.quality == quality
-                && super::targets(&quality, &self.slots[i].pass.batch.environment)
-                    == super::targets(&quality, &view.environment)
-                && self.slots[i].pass.batch.sky.is_some() == batch.sky.is_some()
-        }) {
+        if let Some(i) = replacing {
             let s = &mut self.slots[i];
             let same = s.material_revisions == material_revisions
                 && s.pass.batch.materials.iter().zip(&batch.materials).all(|(a, b)| a.same(b));
             s.pass.replace(gpu, batch, same, &s.material_revisions, &mut self.resources)?;
+            s.reload = false;
+            s.report(self.cells.as_deref_mut(), built);
             (s.pending, s.kept) = (pending, kept);
             s.material_revisions = material_revisions;
             s.stamp = scene.stamp();
@@ -698,7 +724,8 @@ impl Renderer {
             .map(|s| materials::Previous::Shared(&s.pass, &s.material_revisions));
         let pass = ScenePass::new(gpu, batch, &mut self.resources, quality, shared)?;
         self.allocations += 1;
-        let new_slot = Slot {
+        let mut new_slot = Slot {
+            reported: Weak::new(),
             family: slot.or(live).map_or(self.allocations, |i| self.slots[i].family),
             drawn: 0,
             target: view.target.clone(),
@@ -714,6 +741,7 @@ impl Renderer {
             material_revisions,
             pass,
         };
+        new_slot.report(self.cells.as_deref_mut(), built);
         let index = if let Some(i) = slot {
             self.slots[i] = new_slot;
             i
@@ -1355,3 +1383,6 @@ mod residency {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod walk;
