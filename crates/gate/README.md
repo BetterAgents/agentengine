@@ -35,7 +35,6 @@ turn --long -- target/debug/agentengine-gate --list
 ```
 
 - `-p PACKAGE` selects a package and may be repeated. The default is the whole workspace.
-- What follows `--` goes to each program, for example `-- --skip NAME`.
 - `--list` forwards `--list` as in `cargo test --workspace -- --list`. A custom harness that ignores that
   argument still runs. The list includes ignored tests and doc tests.
 - The times on stderr are in order of completion. The programs' full output follows in Cargo's order.

@@ -102,8 +102,6 @@ fn main() {{
     assert!(!root.path().join("target/gate-times.json").exists());
     let passed = success(run(&mut gate()));
     assert!(passed.contains("test cargo_environment ... ok"), "{passed}");
-    let skipped = success(run(gate().args(["--", "--skip", "cargo_environment"])));
-    assert!(!skipped.contains("test cargo_environment"), "{skipped}");
     let times = fs::read_to_string(root.path().join("target/gate-times.json")).unwrap();
     assert!(!times.contains("a value with spaces"));
     assert!(times.contains("one/example/tiny"), "{times}");

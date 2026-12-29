@@ -105,13 +105,11 @@ pub fn test(options: &Options, line: Option<&Line>, turn: Option<&Turn>) -> Resu
     // so tests that start another cargo inherit the original runner, including 'turn --tests'.
     let runner = serde_json::to_string(&(std::env::current_exe()?, "--record")).map_err(discovery)?;
     let config = format!("target.{}.runner={runner}", env!("GATE_TARGET"));
-    let mut args = vec![OsString::from("--")];
-    args.extend(options.list.then(|| "--list".into()));
-    args.extend(options.args.iter().cloned());
+    let args = if options.list { &["--", "--list"][..] } else { &[] };
     let recorded = options
         .test(turn)
         .args(["--tests", "--config", &config])
-        .args(&args)
+        .args(args)
         .env(RECORD, "1")
         .output()
         .map_err(launch)?;

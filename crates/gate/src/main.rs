@@ -15,17 +15,15 @@ const HELP: &str = "agentengine-gate check [--full]
 agentengine-gate jobs BEFORE [--main]
   For GitHub: what the files since the commit BEFORE reach, as the outputs of a step.
 
-agentengine-gate [--list] [-p PACKAGE]... [-- ARGUMENT...]
+agentengine-gate [--list] [-p PACKAGE]...
   From the workspace root, run the tests of the workspace or the named packages.
-  Cargo builds them first and runs the documentation tests last. Each program gets the arguments, such as --skip NAME.
+  Cargo builds them first and runs the documentation tests last.
   --list passes --list to the same programs, as in cargo test --workspace -- --list.";
 
 #[derive(Default)]
 struct Options {
     packages: Vec<String>,
     list: bool,
-    /// For each test program.
-    args: Vec<std::ffi::OsString>,
 }
 
 fn main() {
@@ -55,7 +53,6 @@ fn gate() -> Result<i32> {
                     .push(name.ok_or_else(|| Fault::new("missing package").fix("try -p agentengine-gate"))?);
             }
             Some("--list") => options.list = true,
-            Some("--") => options.args.extend(words.by_ref()),
             Some("jobs") => {
                 let before = words.next().and_then(|word| word.into_string().ok());
                 let before = before.ok_or_else(|| Fault::new("missing commit").fix("try `jobs HEAD^1`"))?;
