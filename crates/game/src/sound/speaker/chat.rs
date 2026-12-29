@@ -41,6 +41,8 @@ pub(super) struct Players {
     streams: [Option<Stream>; PLAYERS],
     volume: Option<f32>,
     music_db: f32,
+    /// The setting that has lowered the music last.
+    lowered_by: &'static str,
     turn: usize,
     paths: Option<Box<Paths>>,
     after_game: bool,
@@ -102,6 +104,7 @@ impl Speaker {
             streams: Default::default(),
             volume: None,
             music_db: 0.,
+            lowered_by: "",
             turn: 0,
             paths: None,
             after_game: false,
@@ -122,7 +125,7 @@ impl Speaker {
         self.ear = here.ear;
         let _ = self.controller.listener(self.ear.listener());
         let seconds = 1. / agentengine_core::Tick::RATE as f32;
-        self.volumes(wanted, seconds);
+        self.volumes(around.now, wanted, seconds);
         if let Some(chat) = &mut self.chat {
             let spent = Cell::new(0);
             chat.listen(&mut self.controller, &self.space, &here, &spent, self.buses[0].volume, seconds);
@@ -133,15 +136,26 @@ impl Speaker {
 
 impl Players {
     /// Independent of the two existing music sidechains for effects and
-    /// recorded dialogue. Only an audible decoder output can lower the music.
+    /// recorded dialogue. Only an audible decoder output and the own
+    /// microphone can lower the music, by the lower of both.
     pub(super) fn music(&mut self, seconds: f32) -> f32 {
-        let target = self.mix.duck_db * (self.mix.peak * 20.).clamp(0., 1.);
+        let others = self.mix.duck_db * (self.mix.peak * 20.).clamp(0., 1.);
+        let target = others.min(self.mix.talk_db);
+        if target < 0. {
+            let own = self.mix.talk_db <= others;
+            self.lowered_by = if own { "settings.voice.talk_duck_db" } else { "settings.voice.duck_db" };
+        }
         let time = if target < self.music_db { 0.08 } else { 0.7 };
         self.music_db += (target - self.music_db) * (1. - (-seconds / time).exp());
         if self.music_db.abs() < 0.001 {
             self.music_db = 0.;
         }
         db_to_linear(self.music_db)
+    }
+
+    pub(super) fn lowered(&self) -> Option<(f32, &'static str)> {
+        // Nobody hears less, and it would be told as 0.
+        (self.music_db < -0.05).then_some((self.music_db, self.lowered_by))
     }
 
     pub(super) fn ear(&self, camera: Ear) -> Ear {
@@ -364,6 +378,7 @@ fn one_ray_rotates_between_sparse_slots_and_a_reopened_voice_waits_for_its_turn(
             gain: 1.,
             duck_db: 0.,
             peak: 0.,
+            talk_db: 0.,
             hearing: Hearing { ear: Some(Place::At(Vec3::ZERO)), sources, metre: 1., range: 20., ..Default::default() },
         }));
         calls.set(0);
@@ -436,6 +451,7 @@ fn the_player_and_camera_are_on_opposite_sides_of_the_wall() {
         gain: 1.,
         duck_db: 0.,
         peak: 0.,
+        talk_db: 0.,
         hearing: Hearing { ear: Some(Place::At(x(ear))), sources, metre: 1., range: 20., ..Default::default() },
     };
     let (behind, clear) = (voices(-2.), voices(6.));

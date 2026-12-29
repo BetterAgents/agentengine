@@ -1,5 +1,8 @@
 //! Sun maps have their own pixel sizes. These fixtures use one directly
 //! visible triangle so the camera, either cascade and the spot cost are exact.
+#[path = "sun/ground.rs"]
+mod ground;
+
 use agentengine_core::{Basis, Color, Result, Vec3};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
@@ -84,10 +87,15 @@ fn as_simple_as_each_map_allows_but_never_finer_than_the_camera() -> Result<()> 
     Ok(())
 }
 
-/// One triangle many times over, so that a picture shows nothing of its detail but the counts do.
+/// One triangle and many without an area, so that a picture shows nothing of its detail but the counts do. A software
+/// card would need minutes to paint the same triangle again and again.
+fn repeated(times: usize) -> Vec<u32> {
+    [vec![0, 1, 2], vec![0; 3 * (times - 1)]].concat()
+}
+
 fn heavy(times: usize) -> Result<Mesh> {
     Mesh::single(Surface {
-        indices: [0, 1, 2].repeat(times),
+        indices: repeated(times),
         lods: vec![Lod { pixels: 10., indices: vec![0, 1, 2] }],
         ..surface()
     })
@@ -234,11 +242,11 @@ fn copies_that_arrive_later_get_their_own_detail() -> Result<()> {
 fn an_error_never_adds_triangles() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
-    let lod = |pixels: f32, times: usize| Lod { pixels, indices: [0, 1, 2].repeat(times) };
+    let lod = |pixels: f32, times: usize| Lod { pixels, indices: repeated(times) };
     let mut scene = Scene::new();
     // The third has more triangles than the one before it.
     let lods = vec![lod(100., 700), lod(30., 200), lod(15., 400), lod(4., 1)];
-    let mesh = Mesh::single(Surface { indices: [0, 1, 2].repeat(1500), lods, ..surface() })?;
+    let mesh = Mesh::single(Surface { indices: repeated(1500), lods, ..surface() })?;
     let copies = |z: f32| {
         let copy = |i: i32| {
             let mut copy = copy(0.4 * i as f32 - 1.2, [0.1, 1., 0.3, 5., 0.02, 2., 0.1][i as usize]);

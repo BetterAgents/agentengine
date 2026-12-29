@@ -527,3 +527,45 @@ fn the_host_withholds_missing_distant_and_forbidden_speech_even_if_the_guest_wan
     }
     Ok(())
 }
+
+#[test]
+fn a_simulated_player_lowers_its_own_music_while_it_talks() -> Result {
+    let mut room = NetPlay::<Meter>::with(5, 2, Network::default())?;
+    room.speak(2, wav(241.)?)?.step(12)?;
+    let lowered =
+        |room: &NetPlay<Meter>, peer| Ok::<_, agentengine_core::Fault>(room.peer(peer)?.host.session.now.lowered.get());
+    assert_eq!(lowered(&room, 2)?, None);
+    room.hold(2, "v")?.step(60)?;
+    let (db, by) = lowered(&room, 2)?.unwrap();
+    assert!((-12.1..-11.9).contains(&db), "{db}");
+    assert_eq!(by, "settings.voice.talk_duck_db");
+    // Hearing somebody else is `duck_db`, which is off.
+    assert!(room.hears(1, 2)?);
+    assert_eq!(lowered(&room, 1)?, None);
+    Ok(())
+}
+
+#[test]
+fn the_headset_of_a_simulated_player_can_change_while_it_talks() -> Result {
+    let mut room = NetPlay::<Meter>::with(5, 2, Network::default())?;
+    room.speak(2, wav(241.)?)?.hold(2, "v")?.step(60)?;
+    for headset in [true, false] {
+        room.player(2)?.host.session.settings.voice.headset = headset;
+        // The music takes 4 s to be back within 0.05 dB.
+        room.step(300)?;
+        assert_eq!(room.peer(2)?.host.session.now.lowered.get().is_none(), headset);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_open_microphone_leaves_the_music_of_a_simulated_player_alone() -> Result {
+    let mut room = NetPlay::<Automatic>::with(5, 2, Network::default())?;
+    room.speak(2, Box::new(super::trial::Babble::new(130.)))?.hold(2, "v")?;
+    for _ in 0..30 {
+        room.step(6)?;
+        assert_eq!(room.peer(2)?.host.session.now.lowered.get(), None);
+    }
+    assert!(room.hears(1, 2)?);
+    Ok(())
+}

@@ -59,7 +59,7 @@ impl Mic for Counting {
 fn counted(open: bool, sample: f32, fail: Option<usize>) -> (Talker, Arc<Mutex<Counts>>) {
     let counts = Arc::new(Mutex::new(Counts::default()));
     let mic = Counting { counts: counts.clone(), sample, fail };
-    (Talker::new(Box::new(mic), None, How { open }).unwrap(), counts)
+    (Talker::new(Box::new(mic), None, How { open, ..How::default() }).unwrap(), counts)
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn silence_never_transmits_and_the_meter_distinguishes_zeros_from_no_device() {
 fn the_held_key_can_send_a_signal_below_the_voice_detector_threshold() {
     for open in [false, true] {
         let mic = Tone::new(440., 0.0015).unwrap();
-        let mut talk = Talker::new(Box::new(mic), None, How { open }).unwrap();
+        let mut talk = Talker::new(Box::new(mic), None, How { open, ..How::default() }).unwrap();
         let wire = Wire::default();
         for _ in 0..10 {
             talk.step(true, &wire).unwrap();
@@ -221,7 +221,7 @@ fn open_microphone_hears_a_quiet_voice_after_arming_then_ends() {
     let samples =
         syllables(1).into_iter().map(|s| s * 0.06).chain(std::iter::repeat_n(0., RATE as usize)).collect::<Vec<_>>();
     let wire = Wire::default();
-    let mut talk = Talker::new(Box::new(file(&samples)), None, How { open: true }).unwrap();
+    let mut talk = Talker::new(Box::new(file(&samples)), None, How { open: true, ..How::default() }).unwrap();
     for _ in 0..120 {
         talk.step(false, &wire).unwrap();
     }
@@ -246,7 +246,7 @@ fn far_only_does_not_open_the_microphone() {
             *sample = render * gain;
         }
         let wire = Wire::default();
-        let mut talk = Talker::new(Box::new(file(&input)), None, How { open: true }).unwrap();
+        let mut talk = Talker::new(Box::new(file(&input)), None, How { open: true, ..How::default() }).unwrap();
         for (i, chunk) in far.chunks_exact(BLOCK).enumerate() {
             talk.advance(i == 0, &wire, Ok(Some(chunk.try_into().unwrap()))).unwrap();
         }
@@ -416,14 +416,14 @@ fn a_reference_error_also_closes_a_live_microphone() {
 fn a_silent_tap_keeps_the_microphone_separate() {
     let (mut control, _mixer) = agentengine_audio::Mixer::new(44100);
     let mic = Tone::new(500., 0.).unwrap();
-    let mut talk = Talker::new(Box::new(mic), Some(control.tap()), How { open: true }).unwrap();
+    let mut talk = Talker::new(Box::new(mic), Some(control.tap()), How { open: true, ..How::default() }).unwrap();
     let wire = Wire::default();
     for i in 0..125 {
         talk.step(i == 0, &wire).unwrap();
     }
     assert!(wire.packets.lock().unwrap().is_empty());
     assert!(talk.state().zeros);
-    assert_eq!(talk.state().duck_db, 0.);
+    assert!(!talk.state().talking);
 }
 
 #[test]
@@ -606,4 +606,109 @@ fn talk_first_press_has_current_render_after_three_seconds_of_idle_playback() {
     sender.step(&ports, 0);
     assert_eq!(counts.lock().unwrap().reads, 1);
     assert!(wire.packets.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_headset_keeps_every_word_over_loud_music() {
+    let voice: Vec<f32> = syllables(4).into_iter().map(|s| s * 0.5).collect();
+    // Low, loud and without pauses. Nothing of it reaches the microphone.
+    let (mut seed, mut low) = (5u32, 0.);
+    let music: Vec<f32> = (0..voice.len())
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            low += 0.08 * (4. * (seed as f32 / u32::MAX as f32 - 0.5) - low);
+            low
+        })
+        .collect();
+    let talk = |how: How, reference: bool, change: Option<usize>| {
+        let mut talk = Talker::new(Box::new(file(&voice)), None, how).unwrap();
+        let wire = Wire::default();
+        let mut frames = Vec::new();
+        for (i, chunk) in music.chunks_exact(BLOCK).enumerate() {
+            if change == Some(i) {
+                talk.headset(!how.headset);
+            }
+            talk.advance(true, &wire, Ok(reference.then(|| chunk.try_into().unwrap()))).unwrap();
+            if i % 2 == 1 {
+                frames.push(level(&talk.frame));
+            }
+        }
+        (frames, wire.packets.lock().unwrap().len())
+    };
+    let (own, all) = talk(How::default(), false, None);
+    let lost = |frames: &[f32], range: std::ops::Range<usize>| {
+        let spoken: Vec<_> = range.filter(|&i| own[i] > 0.0178).collect();
+        spoken.iter().filter(|&&i| frames[i] < 0.25 * own[i]).count() as f32 / spoken.len() as f32
+    };
+    let (speakers, _) = talk(How::default(), true, None);
+    let (headset, sent) = talk(How { headset: true, ..How::default() }, true, None);
+    let (changed, after) = talk(How::default(), true, Some(200));
+    assert!(lost(&speakers, 5..200) > 0.9);
+    assert_eq!((headset, sent), (own.clone(), all));
+    // It takes effect at once.
+    assert!(lost(&changed, 5..100) > 0.9);
+    assert_eq!(lost(&changed, 105..200), 0.);
+    assert!(after >= 95, "{after} packets");
+}
+
+#[test]
+fn it_talks_while_the_key_is_held_and_in_its_tail() {
+    let wire = Wire::default();
+    let (mut talk, _) = counted(false, 0.1, None);
+    let mut on = Vec::new();
+    for i in 0..60 {
+        talk.step((10..20).contains(&i), &wire).unwrap();
+        on.push(talk.state().talking);
+    }
+    // At once, and through the 200 ms after the release.
+    assert!(!on[9] && on[10..39].iter().all(|on| *on) && !on[41..].contains(&true), "{on:?}");
+}
+
+#[test]
+fn an_open_microphone_and_one_that_gives_only_zeros_never_ask_for_lower_music() {
+    let voice: Vec<f32> = syllables(2).into_iter().map(|s| s * 0.5).collect();
+    let wire = Wire::default();
+    let mut open = Talker::new(Box::new(file(&voice)), None, How { open: true, ..How::default() }).unwrap();
+    let mut spoken = 0;
+    for _ in 0..200 {
+        open.step(true, &wire).unwrap();
+        spoken += usize::from(open.state().speech);
+        assert!(!open.state().talking);
+    }
+    assert!(spoken > 100, "{spoken}");
+
+    let (mut mute, counts) = counted(false, 0., None);
+    for _ in 0..200 {
+        mute.step(true, &wire).unwrap();
+        assert!(!mute.state().talking);
+    }
+    assert_eq!(counts.lock().unwrap().reads, 200);
+
+    // One that has given sound may pause between words, and a new press begins anew.
+    let samples: Vec<f32> = [0.1; 10 * BLOCK].into_iter().chain([0.; 200 * BLOCK]).collect();
+    let mut talk = Talker::new(Box::new(file(&samples)), None, How::default()).unwrap();
+    let mut on = Vec::new();
+    for i in 0..150 {
+        talk.step(!(50..100).contains(&i), &wire).unwrap();
+        on.push(talk.state().talking);
+    }
+    assert!(on[..50].iter().all(|on| *on) && !on[75..].contains(&true), "{on:?}");
+}
+
+#[test]
+fn the_worker_learns_of_the_headset_without_a_new_press() {
+    let voice = crate::tests::manual(Box::new(Sink));
+    let counts = Arc::new(Mutex::new(Counts::default()));
+    voice.input(Some(Box::new(Counting { counts: counts.clone(), sample: 0.1, fail: None })), None, How::default());
+    let wire = Wire::default();
+    let ports = Ports { controls: &voice.controls, line: &wire };
+    let mut worker = crate::CaptureWorker::default();
+    voice.talk(true);
+    for on in [false, true, false] {
+        voice.headset(on);
+        worker.step(&ports, 0);
+        assert_eq!(worker.talker.as_ref().unwrap().headset, on);
+    }
+    let counts = counts.lock().unwrap();
+    assert_eq!((counts.reads, counts.closes), (3, 0));
 }
