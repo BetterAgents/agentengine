@@ -98,27 +98,38 @@ on either side of the listener.
 
 ## Why is it quiet, dull, late or missing?
 
-Ask `agentengine inspect`, which sends no more rays than the game does with `doors = true`, and changes nothing. It
-lists each sound under `sounds`, the loudest first:
+Ask `agentengine inspect`, which changes nothing. It lists each sound under `sounds`, the loudest first and those that
+nobody hears last. Of each kind it tells 40, and `more` says how many it leaves out:
 
 ```json
-{"sound": "rain", "loud": 0.226, "db": {"volume": 0, "distance": -7.1, "way": -5.8, "settings": 0},
+{"sound": "rain", "loud": 0.226, "db": {"distance": -7.1, "way": -5.8},
  "via": "door", "from": [0.03, 1.5, -2.91], "way": 6.23, "detour": 0.23, "open": 1, "loss": [5.85, 13.04],
  "by": "rain", "distance": 6.23, "side": "left", "range": 20, "goes_on": true}
 ```
 
 | Question | Look at |
 | --- | --- |
-| Is it quiet? | `loud` is 1 as it was recorded. The parts of `db` add up to it: its own `volume`, the `distance`, the `way` with all walls and doors on it, and the `settings` of the player |
+| Is it quiet? | `loud` is 1 as it was recorded. The parts of `db` add up to it: its own `volume`, the `distance`, the `way` with all walls and doors on it, and the `settings` for how loud all, sounds and speech are. A part that is missing is 0. Music has `layers`, and `lowered` while players talk, instead of `db` |
 | Is it dull? | `muffled` is the part of a wall that is between, from 0 to 1. On a way around it, `loss` has the dB at 500 Hz and at 4 kHz, and `open` how much of the narrowest door is clear |
-| Is it missing? | `silent` has the reason: out of `range`, `volume` 0, `on` false, turned off by the player, or 96 loops play already. Not in the list: a short sound after a second, and an entity that is gone. A tick begins 24 short sounds at most, and those beyond are listed as if they played. `pending` waits for a ray |
+| Is it missing? | `silent` has the reason: no such file, out of `range`, `volume` 0, `on` false, turned off in the settings, no layer of the music at this `heat`, or no voice is free. `pending` waits for a ray. Without a window it goes away after a step, when you ask again |
 | Is it late? | `late` is the delay in seconds. `pitch` is the multiplier of `doppler`, and `speed` how many metres a second it comes closer |
 | From where? | `from` is the place it seems to come from, `side` is `left`, `middle` or `right`, and `distance` is along the way. `way` is the length in metres, and `detour` how much longer than straight |
 | Through what? | `via` has the first four openings from the listener on, `"gap"` for a way around the nearest wall without a mark, or `"mesh"` for one along the walking mesh |
 
-`hearing` has the `rays` of the last picture, `of` how many it may send, and `echo_rays` those of `echo = "scene"`. If
-`rays` is always at its limit, answers come some pictures later: give `hearing.rays` more. `echo` has the rooms, as below.
-With `doors` off, `inspect` itself sends one ray more for each sound that can be heard.
+What the list does not tell:
+
+- That no voice is free is only known in a window with sound. Without one, more than 96 loops near the ear are the sign.
+- A short sound and a spoken line leave the list after a second, also while they go on. So does an entity that is gone.
+- A tick begins 24 short sounds at most, and those beyond are listed as if they played.
+- With `late = true`, a far loop that is switched off is `silent` at once, though it is heard for some seconds more.
+
+With `walls` and `doors` there is also `hearing`: the `rays` of the last picture, `of` how many it may send, and
+`echo_rays` those of `echo = "scene"`. If `rays` is always at its limit, answers come some pictures later: give
+`hearing.rays` more. `echo` has the rooms, as below.
+
+In a window `inspect` reads with `doors` what the game has found, and sends no rays for it. Without a window it sends
+those of one picture itself, and for `echo = "scene"` a whole pass at once, which `echo_rays` does not count. With
+`doors` off it sends one ray for each sound in the open, and up to 70 for one behind something.
 
 ## The echo of the scene itself
 

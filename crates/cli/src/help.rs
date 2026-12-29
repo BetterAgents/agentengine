@@ -292,8 +292,8 @@ inspect [--view NAME | --frame NAME ..] [--at X,Y]
   upper left corner, `share` the part of the picture that is this, `seen` the part of the thing that nothing
   covers (all of it if there is no number), and `distance` is from the camera. Then the texts, and the names of
   what is behind something or outside. --at tells only what is at this pixel, the nearest first.
-  Then `sounds`, the loudest first, also those that are not heard: `silent` says why. `db` is what the volume, the
-  distance, the way with its walls and the player's settings do to each, `via` the door it comes through, `muffled`
+  Then `sounds`, the loudest first and those that are not heard last: `silent` says why. `db` is what the volume, the
+  distance, the way with its walls and the settings do to each, `via` the door it comes through, `muffled`
   how much wall is between, `late` the seconds it takes. `echo` is what answers here. docs/Sound.md explains all."),
     ("replay", "\
 replay FILE

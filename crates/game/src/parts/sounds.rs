@@ -59,7 +59,7 @@ fn inspect_tells_why_a_sound_is_quiet_or_not_heard() {
         assert!((10f64.powf(sum / 20.) - loud).abs() < 0.03 * loud + 0.001, "{one}");
         assert!(one.get("silent").is_none() && one.get("rays").is_none(), "{one}");
     }
-    let db = |name: &str, part: &str| by(name)["db"][part].as_f64().unwrap();
+    let db = |name: &str, part: &str| by(name)["db"][part].as_f64().unwrap_or(0.);
     assert!(db("behind", "way") < -6. && db("near", "way") == 0., "{all:?}");
     assert!(db("behind", "distance") < db("near", "distance") - 1. && db("near", "volume") == -6., "{all:?}");
     assert_eq!((db("wind", "distance"), by("wind").get("range")), (0., None));
@@ -74,7 +74,59 @@ fn inspect_tells_why_a_sound_is_quiet_or_not_heard() {
         host.session.now.list(around, host.session.tick, &host.session.base().library, [1., 1., 0., 1.], 40)
     });
     let near = quiet.iter().find(|one| one["by"] == "near").unwrap();
-    assert!(near["silent"].as_str().unwrap().contains("volume of sounds to 0"), "{near}");
+    assert!(near["silent"].as_str().unwrap().contains("volume of sounds at 0"), "{near}");
+}
+
+#[test]
+fn many_loud_sounds_do_not_push_out_those_that_nobody_hears() {
+    let one = |name: &str, i: i32, volume: i32| {
+        format!("[entities.{name}-{i}]\nat = [0, 1, {i}]\nsound = {{ file = \"fire\", volume = {volume} }}\n")
+    };
+    let eye = "[entities.eye]\nat = [0, 1, 0]\ncamera = {}\n".to_owned();
+    let scene = (0..4).fold(eye, |all, i| all + &one("fire", i, 1) + &one("mute", i, 0));
+    let (_folder, mut host) = game(&scene);
+    step(&mut host, 1);
+    let seen = host.inspect(&Shot::new(SMALL), 3).unwrap();
+    let silent: Vec<_> = seen["sounds"].as_array().unwrap().iter().map(|one| one["silent"].is_string()).collect();
+    assert_eq!(silent, [false, false, false, true, true, true], "{seen}");
+    assert_eq!(seen["more"]["sounds"], 2);
+    assert!(host.inspect(&Shot::new(SMALL), 40).unwrap()["more"].get("sounds").is_none());
+}
+
+#[test]
+fn music_that_nobody_hears_says_why() {
+    let folder = tempfile::tempdir().unwrap();
+    write(folder.path(), "scenes/main.toml", "[entities.sky]\nmusic = { name = \"calm\", heat = 0 }");
+    files(folder.path(), &["music/drums.wav"]);
+    let piece = "tempo = 90\n[layers.drums]\nfile = \"drums.wav\"\nheat = [0.5, 1]\n";
+    write(folder.path(), "music/calm.toml", piece);
+    let mut host = host(folder.path());
+    step(&mut host, 1);
+    let mut why = |name: &str, heat: f32, volume: f32, loudness: [f32; 4]| {
+        let world = &mut host.session.state.game.world;
+        let sky = world.find("sky").unwrap();
+        *world.get_mut::<crate::Music>(sky).unwrap() =
+            crate::Music { name: name.into(), heat, volume, ..Default::default() };
+        step(&mut host, 1);
+        let session = &host.session;
+        let all = session.heard_from(Ear::Nowhere, |around| {
+            session.now.list(around, session.tick, &session.base().library, loudness, 40)
+        });
+        assert_eq!((all.len(), all[0]["loud"] == 0.), (1, all[0]["silent"].is_string()), "{all:?}");
+        all[0]["silent"].as_str().map(str::to_owned)
+    };
+    assert_eq!(why("calm", 1., 1., [1.; 4]), None);
+    assert_eq!(why("wind", 0., 1., [1.; 4]), None);
+    for (name, heat, volume, loudness, part) in [
+        ("calm", 0., 1., [1.; 4], "at this `heat`"),
+        ("calm", 1., 0., [1.; 4], "its `volume` is 0"),
+        ("calm", 1., 1., [1., 0., 1., 1.], "volume of music at 0"),
+        ("wind", 1., 1., [0., 1., 1., 1.], "volume of everything at 0"),
+        ("clam", 1., 1., [1.; 4], "no music `clam`, did you mean `calm`?"),
+    ] {
+        let told = why(name, heat, volume, loudness);
+        assert!(told.as_deref().is_some_and(|told| told.contains(part)), "{part}: {told:?}");
+    }
 }
 
 const PERSON: &str = r#"
@@ -206,6 +258,10 @@ fn sounds_that_go_on_are_told_with_their_place_and_loudness() {
     let loud = |one: &Value| one["loud"].as_f64().unwrap();
     assert!(loud(&fire) > 0.3 && loud(&fire) <= 0.8, "{fire}");
     assert_eq!((loud(&heard(&mut host, "engine")), loud(&heard(&mut host, "wind"))), (0., 0.3));
+    // What cannot be played is not heard.
+    let [typo, gone] = ["fier", "bark.ogg"].map(|name| heard(&mut host, name));
+    assert!(typo["loud"] == 0. && typo["silent"].as_str().unwrap().contains("did you mean `fire`?"), "{typo}");
+    assert!(gone["loud"] == 0. && gone["silent"] == "there is no such file", "{gone}");
     let bell = heard(&mut host, "coin");
     assert!(bell["ticks_ago"] == 0 && bell["side"] == "right" && bell["distance"] == 2., "{bell}");
 

@@ -174,8 +174,13 @@ impl Sounding {
         if let Some(silent) = &self.silent {
             entry["silent"] = silent.as_str().into();
         } else {
-            let [volume, distance, way, settings] = self.parts.map(|part| round(20. * part.log10(), 1) + 0.);
-            entry["db"] = json!({"volume": volume, "distance": distance, "way": way, "settings": settings});
+            // A part that is missing is 0. All four of them would be too wide for the table of `agentengine inspect`.
+            for (key, part) in ["volume", "distance", "way", "settings"].into_iter().zip(self.parts) {
+                let db = round(20. * part.log10(), 1);
+                if db != 0. {
+                    entry["db"][key] = json!(db);
+                }
+            }
         }
         let place = |at: Vec3| json!(at.to_array().map(|x| round(x.into(), 2)));
         if let Some(moving) = &self.moving {
@@ -224,6 +229,18 @@ impl Sounding {
         }
         entry
     }
+}
+
+/// Why nobody hears a file that cannot be played, in a line. The log has all of the advice.
+fn missing(fault: &Fault) -> String {
+    let near = fault.fix.split("; or ").next().filter(|near| near.starts_with("did you mean"));
+    near.map_or_else(|| fault.cause.clone(), |near| format!("{}, {near}", fault.cause))
+}
+
+/// Whether the volume of a kind of sounds is 0. The player sets it, or the game.
+fn turned_off(all_of_it: f64, own: f64, kind: &str) -> Option<String> {
+    let kind = if all_of_it <= 0. { "everything" } else { kind };
+    (all_of_it * own <= 0.).then(|| format!("the settings have the volume of {kind} at 0"))
 }
 
 /// Not a part of the state: it only looks at that.
@@ -323,6 +340,7 @@ impl Now {
         self.runs = false;
         self.scene = Rc::default();
         self.followers.clear();
+        self.unvoiced.get_mut().clear();
         self.room_world = OnceCell::new();
         *self.responses.get_mut() = None;
         *self.echoes.get_mut() = None;
@@ -653,6 +671,11 @@ impl Now {
             let lowered = self.lowered.get();
             let chat = lowered.map_or(1., |(db, _)| 10f64.powf(f64::from(db) / 20.));
             let whole = f64::from(VOLUME * tune.volume) * music * all_of_it * chat;
+            let mut silent = if tune.volume <= 0. {
+                Some("its `volume` is 0".into())
+            } else {
+                turned_off(all_of_it, music, "music")
+            };
             match Score::read(&tune.name, library) {
                 Ok(Score::Piece(piece)) => {
                     let layers: Vec<_> = piece.levels(tune.heat).map(|(name, own)| (name, f64::from(own))).collect();
@@ -660,12 +683,22 @@ impl Now {
                     let layers: serde_json::Map<String, Value> =
                         layers.into_iter().map(|(name, own)| (name.into(), round(own, 2).into())).collect();
                     let heat = round(tune.heat.into(), 2);
+                    if loud <= 0. {
+                        silent.get_or_insert_with(|| "none of its layers plays at this `heat`".into());
+                    }
                     all.push((
                         loud,
                         json!({"music": tune.name, "loud": round(loud, 2), "heat": heat, "layers": layers}),
                     ));
                 }
-                _ => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
+                Ok(Score::File(_)) => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
+                Err(faults) => {
+                    silent = faults.first().map(missing);
+                    all.push((0., json!({"music": tune.name, "loud": 0.})));
+                }
+            }
+            if let (Some(silent), Some((_, music))) = (silent, all.last_mut()) {
+                music["silent"] = silent.into();
             }
             if let (Some((db, by)), Some((_, music))) = (lowered, all.last_mut()) {
                 music["lowered"] = json!({"db": round(db.into(), 1), "by": by});
@@ -784,7 +817,9 @@ impl Now {
             };
             let way = track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain);
             let range = around.ear.range(sound);
-            let silent = if sound.volume <= 0. {
+            let silent = if let Err(fault) = find(&sound.name, library) {
+                Some(missing(&fault))
+            } else if sound.volume <= 0. {
                 Some("its `volume` is 0".into())
             } else if let (true, Some(range), Some(distance)) = (heard.loud <= 0., range, heard.distance) {
                 Some(format!(
@@ -792,15 +827,10 @@ impl Now {
                     round(distance, 1),
                     round(range.into(), 1)
                 ))
-            } else if settings <= 0. {
-                let what = if all_of_it <= 0. {
-                    "everything"
-                } else if sound.speech {
-                    "speech"
-                } else {
-                    "sounds"
-                };
-                Some(format!("the player has turned the volume of {what} to 0"))
+            } else if let Some(why) =
+                turned_off(all_of_it.into(), own.into(), if sound.speech { "speech" } else { "sounds" })
+            {
+                Some(why)
             } else if way <= 0. {
                 Some("nothing comes through the wall".into())
             } else if when.0 == "goes_on" && sound.by.is_some_and(|by| unvoiced.contains(&by)) {
@@ -1148,7 +1178,7 @@ fn inspect_tells_why_voice_chat_lowers_the_music() {
         now: None,
         usual: None,
     };
-    let now = Now { tune: Tune::of(&Music { name: "battle".into(), ..Music::default() }), ..Now::default() };
+    let now = Now { tune: Tune::of(&Music { name: "wind".into(), ..Music::default() }), ..Now::default() };
     let music = || now.list(&around, Tick(1), &library, [1.; 4], 1).remove(0);
     let before = music();
     assert!(before.get("lowered").is_none());
