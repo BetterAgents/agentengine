@@ -1864,6 +1864,131 @@ fn unrelated_text_keeps_the_stock_release_of_an_untimed_score() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn a_text_edit_cannot_skip_the_tune_waiting_for_its_bar() -> Result<()> {
+    let play = |edit: bool| -> Result<Vec<Frame>> {
+        let mut stage = Stage::new();
+        stage.file("assets.toml", "sound=[{files=['music/a.wav','music/b.wav','music/c.wav'],compress=false}]");
+        for (name, sample) in [("a", 0), ("b", 12000), ("c", -12000)] {
+            stage.file(&format!("music/{name}.wav"), wav(RATE, &vec![sample; RATE as usize * 2]));
+            let clock = if name == "a" { "tempo=120\nbeats=2\n" } else { "" };
+            stage.file(&format!("music/{name}.toml"), format!("{clock}fade=0.02\nlayers.main.file='{name}.wav'"));
+        }
+        mount_music(&stage, "before")?;
+        stage.arrive(&Tune::new("a".into()));
+        stage.listen(36);
+        stage.arrive(&Tune::new("b".into()));
+        let waiting = stage.speaker.band.playing.as_ref().unwrap().plays[0].clone();
+        stage.listen(6);
+        let c = Tune::new("c".into());
+        stage.arrive(&c);
+        stage.listen(3);
+        assert!(waiting.waiting());
+        if edit {
+            mount_music(&stage, "after")?;
+        }
+        stage.arrive(&c);
+        let heard = stage.listen(24);
+        let attack = heard.iter().position(|frame| frame[0].abs() > 0.05).unwrap();
+        assert!(attack.abs_diff(15 * PICTURE) <= 2, "{attack}");
+        assert!(heard[attack][0] > 0. && waiting.playing() && !waiting.waiting());
+        // The next ordinary request can now take over from the untimed B.
+        stage.arrive(&c);
+        assert!(stage.listen(5).last().unwrap()[0] < -0.05);
+        Ok(heard)
+    };
+    let before = play(false)?;
+    assert!(before == play(true)?);
+    Ok(())
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn a_stolen_stem_rejoins_the_playing_score_only_when_there_is_room() {
+    let play = |_edit: bool| {
+        let mut stage = Stage::new();
+        stage.file("assets.toml", "sound=[{files=['music/lead.wav','music/quiet.wav','pause.wav'],compress=false}]");
+        stage.file("music/lead.wav", wav(RATE, &[12000; 24000]));
+        stage.file("music/quiet.wav", wav(RATE, &[0; 24000]));
+        stage.file("pause.wav", wav(RATE, &[0; 16 * PICTURE]));
+        let mut piece = "fade=0.02\nlayers.a.file='lead.wav'\n".to_owned();
+        for i in 1..agentengine_audio::VOICES {
+            piece.push_str(&format!("layers.q{i}.file='quiet.wav'\n"));
+        }
+        stage.file("music/full.toml", piece);
+        let tune = Tune::new("full".into());
+        stage.arrive(&tune);
+        assert!(loud(&stage.listen(2)) > 0.05);
+        let old = stage.speaker.band.playing.as_ref().unwrap().plays.clone();
+        assert_eq!(old.len(), agentengine_audio::VOICES);
+        stage.tune(Some(&tune), &["pause.wav"]);
+        stage.listen(2);
+        assert!(!old[0].playing());
+        let next = stage.speaker.band.next;
+        #[cfg(feature = "mods")]
+        if _edit {
+            mount_music(&stage, "unrelated").unwrap();
+        }
+        // While the stinger holds the last slot, retrying must never
+        // replace another stem, even when the only audible one is gone.
+        for _ in 0..8 {
+            stage.arrive(&tune);
+            assert!(loud(&stage.listen(1)) < 0.001);
+            assert!(old[1..].iter().all(Playback::playing));
+            assert_eq!(stage.speaker.band.next, next);
+        }
+        stage.listen(8);
+        // The slot is free but the command ring can still reject a play.
+        assert!((0..4096).any(|_| stage.speaker.controller.pause(0, false).is_err()));
+        stage.arrive(&tune);
+        assert!(loud(&stage.listen(1)) < 0.001);
+        assert!(old[1..].iter().all(Playback::playing));
+        stage.arrive(&tune);
+        assert!(loud(&stage.listen(2)) > 0.05);
+        let playing = stage.speaker.band.playing.as_ref().unwrap();
+        assert_eq!(playing.plays.len(), old.len());
+        assert!(old[1..].iter().all(Playback::playing));
+        let phase = old[1].position().unwrap();
+        for stem in &playing.plays {
+            assert!((stem.position().unwrap() - phase).abs() <= 1. / f64::from(RATE));
+        }
+    };
+    play(false);
+    #[cfg(feature = "mods")]
+    play(true);
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn generated_loops_share_their_frames_across_repeated_text_edits() -> Result<()> {
+    let mut stage = Stage::new();
+    let add = |stage: &mut Stage| {
+        let entity = stage.at(1., 0., 0.);
+        stage.world.with(entity, SoundSource::new("hum"));
+        stage.listen(2);
+        stage.speaker.clips.names["hum"].as_ref().unwrap().short().unwrap()
+    };
+    let generated = add(&mut stage);
+    let first = stage.speaker.going[0].id;
+    for i in 1..=4 {
+        mount_music(&stage, &format!("note {i}"))?;
+        let clip = add(&mut stage);
+        assert_eq!(stage.speaker.going.len(), i + 1);
+        assert_eq!(stage.speaker.going[0].id, first);
+        assert!(std::ptr::eq(generated.frames(), clip.frames()));
+    }
+    // An actual recording of the same name must still replace the generator.
+    std::fs::write(stage.folder.path().join("mods/score/hum.wav"), wav(RATE, &[0; 4096]))?;
+    mount_music(&stage, "recording")?;
+    let file = add(&mut stage);
+    assert!(!std::ptr::eq(generated.frames(), file.frames()));
+    stage.listen(20);
+    assert!(stage.speaker.going.iter().all(|one| one.id != first));
+    assert!(loud(&stage.listen(2)) < 0.001);
+    Ok(())
+}
+
 #[test]
 fn all_stock_motors_share_one_wav_read_and_one_clip() {
     let mut stage = Stage::new();
