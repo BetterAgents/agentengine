@@ -131,8 +131,8 @@ fn an_incomplete_or_unrecognised_index_tells_which_map_to_export_again() -> Resu
 }
 
 #[derive(Clone, Reflect)]
-struct Field {
-    map: Map,
+pub(super) struct Field {
+    pub map: Map,
 }
 impl Game for Field {
     const NAME: &str = "field";
@@ -206,6 +206,9 @@ fn every_graph_file_prepares_its_skin_and_a_broken_one_nothing() -> Result<()> {
     assert_eq!(skins(&[("b.toml", "[figure]\nskin = 'dual'\n[states.run]\nclip = 'run'")])?, [(Dual, false)]);
     // A model may have only four joints for a vertex although its graph allows eight.
     assert_eq!(skins(&[("b.toml", MIXED)])?, [(Dual, false), (Dual, true)]);
+    let twists = "[figure]\ntwist = true\n[states.run]\nclip = 'run'";
+    assert_eq!(skins(&[("b.toml", twists)])?, [(Linear, true)]);
+    std::fs::write(folder.join("b.toml"), MIXED)?;
     let wide = "[figure]\njoints = 8\n[states.run]\nclip = 'run'";
     assert_eq!(skins(&[("a.toml", wide)])?, [(Linear, true), (Dual, false), (Dual, true)]);
     Ok(())

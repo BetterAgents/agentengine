@@ -60,6 +60,40 @@ fn the_files_of_a_mod_work_without_its_code() -> Result<()> {
     Ok(())
 }
 
+/// The warning for formats that nobody reads is about files of the game, and not about what the code is made of.
+#[test]
+fn a_mod_brings_code_and_a_font() -> Result<()> {
+    let root = tempdir()?;
+    let folder = with_code(root.path(), "");
+    write(&folder, "fonts/title.ttf", include_bytes!("../../../../canvas/fonts/space-grotesk.ttf"));
+    for source in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/notes.mp3", "target/release/lamps.wasm"] {
+        write(&folder, source, "no file of the game");
+    }
+    let both = Mods { code: true, ..allow() };
+    let resolve = |choice: Choice, permissions| {
+        Selection { active: vec![choice] }.resolve(root.path(), None, "sample", permissions)
+    };
+    let layers = resolve(Choice::with_code("lamps"), both)?;
+    assert!(layers.hints.is_empty(), "{:?}", layers.hints);
+    assert_eq!((layers.layers[0].assets.list(Kind::Font, "").len(), layers.with_code().count()), (1, 1));
+
+    write(&folder, "hum.mp3", "unread");
+    let layers = resolve(Choice::with_code("lamps"), both)?;
+    let [hint] = &layers.hints[..] else { panic!("{:?}", layers.hints) };
+    assert_eq!(hint.file, "hum.mp3");
+    let layers = resolve(Choice::with_code("lamps"), Mods { files: false, ..both })?;
+    assert!(layers.hints.is_empty() && layers.layers[0].assets.is_empty(), "{:?}", layers.hints);
+
+    let place = root.path().join("lamps.mod");
+    pack(&folder, &place)?;
+    for wanted in [true, false] {
+        let opened = package::from_bytes(fs::read(&place)?, wanted)?;
+        assert_eq!(opened.assets.list(Kind::Font, "").len(), usize::from(wanted));
+        assert_eq!(*opened.code.unwrap()?.0, *EMPTY);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_declaration_of_code_is_checked() {
     let long = format!("reads = ['{}']", "a".repeat(513));

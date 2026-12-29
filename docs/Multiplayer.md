@@ -374,7 +374,8 @@ After the relay restarts, the same room admits a guest without UDP while its fir
 
 Add `"voice"` and `"p2p"` to the features of `agentengine-game` for a live room.
 Voice is off by default. In the game's existing `Game::settings`, turn on push to talk.
-Here music drops by up to 6 dB while someone is audible.
+Here music drops by up to 6 dB while someone is audible. While this player holds the talk key it drops by 12 dB,
+which is on by default. See [loudspeakers and headsets](#loudspeakers-and-headsets).
 
 ```rust
 # use agentengine_game::prelude::*;
@@ -443,10 +444,12 @@ with a `PeerId`. A vacant voice slot can be given to somebody else.
 
 | Player action | Call on the connection |
 | --- | --- |
+| All of these but the headset, ready to use | `agentengine add system/voice` brings a sign over whoever speaks and a list with mute, volume and block. |
 | Show a speaking indicator | `room.speaking(peer)` measures audible speech from 0 to 1. |
 | Silence one player | `room.mute(peer, true)?` stops reception. Pass `false` to undo it. |
 | Set a slider | `room.volume(peer, gain)?` accepts 0 to 2. Zero closes reception. |
 | Stop both directions | `room.block(peer, true)?` also remembers the identity in the local profile. Guests rely on the host for other guests' identities. |
+| Tell of a headset | `room.headset(on)` removes no echo and leaves the music alone. Call it in every tick, [see below](#loudspeakers-and-headsets). |
 | Select a microphone | `room.microphone(Some(name))?` asks again on the next press. `None` selects the source in `settings.voice.from`, or the system default without one. |
 
 When `room.voice()` returns `Some(chat)`, use `chat.consent()` for the prompt state,
@@ -509,6 +512,61 @@ opens the downloaded game. The last one packs it again, with the answer, for the
 With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
 The game can include it in ordinary input, so other players and replays can see the
 level. The engine keeps speech samples out of game state, saves, recordings and film.
+
+### Loudspeakers and headsets
+
+Loudspeakers play the game into the microphone, and the engine removes that echo. A loud one costs words, so
+the music drops by 12 dB while the player holds the talk key. This is on by default with voice.
+`settings.voice.talk_duck_db` changes it and 0 turns it off. `duck_db` is for the voices of the others. If both apply,
+the lower one counts. Only the sound on this computer changes. While the music is low, `inspect` tells under it
+`lowered`, by how much and by which setting.
+
+A headset has no echo, but nothing here can tell, and then the canceller takes a part of the voice for one.
+**So offer the choice in your menu.** No echo is removed then and the music keeps its level. A room begins with
+`settings.voice.headset`, which is the value of the game and not of the player, and without what `step.keep` has kept.
+So the game keeps the choice outside of its state and tells it in every tick. Then it also counts after the next join,
+and it can change while the microphone is open:
+
+```rust
+# use agentengine_game::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Of this player on this computer, until the game ends.
+static HEADSET: AtomicBool = AtomicBool::new(false);
+
+// In the menu:
+fn headset(ui: &mut Ui) {
+    let mut on = HEADSET.load(Relaxed);
+    if ui.toggle("I wear a headset", &mut on).changed() {
+        HEADSET.store(on, Relaxed);
+    }
+}
+
+// In `Multiplayer::local`, which has the room:
+# #[cfg(all(feature = "p2p", feature = "voice"))]
+fn local<G: Multiplayer>(room: &mut net::Connection<G>) {
+    room.headset(HEADSET.load(Relaxed));
+}
+```
+
+To have it at the next start too, the game writes it into a file of its own.
+
+This much speech was lost in simulated rooms with 20 pieces of music:
+
+| | In the first 2 s | After that |
+| --- | --- | --- |
+| Loudspeakers, the echo twice as loud as the voice | 55 % | 33 % |
+| The same with music 12 dB lower | 14 % | 1 % |
+| Headset, `headset` false, music at full level | 61 % | 17 % |
+| The same with music 12 dB lower | 9 % | 2 % |
+| Headset, `headset` true, music at full level | 0 % | 0 % |
+
+**An open microphone does not lower the music.** Over loud loudspeakers it loses about a third of the words, so push to
+talk or the headset setting is better there. The music would have to fall when somebody speaks, but what is left of its
+echo can count as speech too: a melody without other instruments kept itself low for most of a minute with nobody speaking.
+Such a melody is hardly removed at all, so the others hear it from loudspeakers.
+
+All voices were made by the computer, and no real device or headset was measured.
 
 ## Design
 

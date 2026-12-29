@@ -243,9 +243,14 @@ impl Stock {
 
     /// An asset by its path below `assets`, by the name of its file, or by that without the ending.
     fn find<T: Asset>(&self, name: &str) -> Result<(String, Arc<T>)> {
-        let Found { assets, paths: alike, .. } = self.lookup(T::KIND, name, true).ok_or_else(|| self.missing(name))?;
+        self.find_from(name).map(|(path, asset, _)| (path, asset))
+    }
+    /// The same, and whether it is a file of the game and not of a mod.
+    fn find_from<T: Asset>(&self, name: &str) -> Result<(String, Arc<T>, bool)> {
+        let Found { assets, paths: alike, stock } =
+            self.lookup(T::KIND, name, true).ok_or_else(|| self.missing(name))?;
         match &alike[..] {
-            [path] => Ok((path.clone(), assets.get(path)?)),
+            [path] => Ok((path.clone(), assets.get(path)?, stock)),
             [] => {
                 let all = assets.list(T::KIND, "");
                 let advice = closest(name, all.iter().map(String::as_str));
@@ -911,8 +916,12 @@ impl Library {
         }
         for (_, text) in world.all::<Text2>().filter(|(_, text)| !text.font.is_empty()) {
             if self.0.fonts.borrow_mut().insert(text.font.clone()) {
-                let found = self.0.stock.find::<agentengine_assets::Font>(&text.font);
-                let added = found.and_then(|(_, font)| self.art().add_font(&text.font, font.data.clone()));
+                let found = self.0.stock.find_from::<agentengine_assets::Font>(&text.font);
+                let added = found.and_then(|(_, font, stock)| match stock {
+                    true => self.art().add_font(&text.font, font.data.clone()),
+                    // C code never reads a file of a stranger.
+                    false => self.art().add_untrusted_font(&text.font, &font.data),
+                });
                 added.unwrap_or_else(|fault| self.fault(fault));
             }
         }

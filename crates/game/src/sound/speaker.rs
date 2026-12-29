@@ -633,7 +633,7 @@ impl Speaker {
             self.ear = around.ear;
             let _ = self.controller.listener(self.ear.listener());
         }
-        self.volumes(wanted, seconds);
+        self.volumes(around.now, wanted, seconds);
         if !self.starting.is_empty() {
             let head = around.motion.and_then(|_| around.head());
             self.starting.retain_mut(|start| start.passes(around, head, seconds));
@@ -663,9 +663,9 @@ impl Speaker {
         }
     }
 
-    fn volumes(&mut self, wanted: &Preferences, seconds: f32) {
+    fn volumes(&mut self, now: Option<&super::Now>, wanted: &Preferences, seconds: f32) {
         #[cfg(not(feature = "voice"))]
-        let _ = seconds;
+        let _ = (now, seconds);
         let duck = self.band.duck(self.speaks || self.pending_lines.iter().any(Cue::current));
         for (bus, volume) in wanted.loudness().into_iter().enumerate() {
             #[cfg(feature = "voice")]
@@ -690,6 +690,10 @@ impl Speaker {
             if self.buses[bus] != level && self.controller.bus(bus, own).is_ok() {
                 self.buses[bus] = level;
             }
+        }
+        #[cfg(feature = "voice")]
+        if let Some(now) = now {
+            now.lowered.set(self.chat.as_ref().and_then(|chat| chat.lowered()));
         }
     }
 

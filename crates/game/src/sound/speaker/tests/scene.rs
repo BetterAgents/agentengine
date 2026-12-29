@@ -592,7 +592,7 @@ fn speech(ear: Vec3) -> crate::net::voice::Voices {
     let (mut peers, mut sources) = ([0; crate::net::PLAYERS], [None; crate::net::PLAYERS]);
     (peers[1], sources[1]) = (300, Some(Place::At(ear + Vec3::RIGHT)));
     let hearing = Hearing { ear: Some(Place::At(ear)), sources, metre: 1., range: 20., ..Hearing::default() };
-    Voices { peers, output: Output::new(480), active: 2, gain: 1., duck_db: 0., peak: 0., hearing }
+    Voices { peers, output: Output::new(480), active: 2, gain: 1., duck_db: 0., peak: 0., talk_db: 0., hearing }
 }
 
 #[test]

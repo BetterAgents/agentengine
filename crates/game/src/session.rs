@@ -1197,7 +1197,7 @@ impl Session<dyn AnyGame> {
             self.files.mods = self.files.retry.take();
             // Its rights and settings stand in the file that names it.
             self.files.code_changed = true;
-            for hint in &next.hints {
+            for hint in next.hints.iter().filter(|hint| !current.hints.contains(hint)) {
                 base.library.fault(hint.clone());
             }
             self.files.texts_changed = false;

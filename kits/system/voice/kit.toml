@@ -1,0 +1,51 @@
+about = "Who speaks in a room with voice chat: a sign over the head of the speaker, and a list with mute, volume and block for each of the others."
+tags = ["voice chat", "speaking indicator", "push to talk", "mute", "block", "volume", "multiplayer", "microphone", "party"]
+world = "any"
+features = ["p2p", "voice"]
+use = """
+// Voice is a part of the engine that is off: agentengine-game needs the features "p2p" and "voice" in Cargo.toml,
+// and `settings` needs this. See "Voice chat" in docs/Multiplayer.md of the engine for who hears whom.
+settings.voice.on = true;
+
+// In src/state.rs, at the top:
+use crate::kit::voice;
+// In `struct State`, and `voices: Default::default()` where it is made:
+#[reflect(skip)]
+pub voices: voice::Voices,
+// In `enum Command`. `step` does nothing with it:
+Voice(voice::Change),
+
+// In `impl Multiplayer for State`. Commands that `ui` sends arrive here in a live room:
+fn local(&self, _: &Controls, actions: &[Command], room: &mut net::Connection<Self>) -> Result {
+    for action in actions {
+        let Command::Voice(change) = action else { continue };
+        self.voices.done(match *change {
+            voice::Change::Mute(peer, on) => room.mute(peer, on),
+            voice::Change::Block(peer, on) => room.block(peer, on),
+            voice::Change::Volume(peer, gain) => room.volume(peer, gain),
+        });
+    }
+    let others = room.roster().into_iter().filter(|peer| *peer != room.local());
+    let heard = room.voice().map(|chat| others.map(|peer| voice::Speaker {
+        peer,
+        name: format!("P{peer}"),
+        level: room.speaking(peer),
+        volume: chat.volume(peer).unwrap_or(1.),
+        muted: chat.muted(peer),
+        blocked: chat.blocked(peer),
+    }));
+    self.voices.set(heard.into_iter().flatten());
+    Ok(())
+}
+
+// In `draw`, 2.2 over the place of each entity with a `net::Owner`:
+voice::draw(&self.world, frame, &self.voices, 2.2);
+// In `ui`, on a page or while a key is held. With `no_focus` the game keeps its keys and the pointer still works:
+ui.no_focus().anchor(Anchor::Right).id("voices").width(300).panel(|ui| {
+    ui.heading("Voices");
+    send.extend(voice::list(ui, &self.voices).map(Command::Voice));
+});
+"""
+
+[picture]
+script = "step 30"

@@ -168,7 +168,7 @@ fn source(refused: bool) -> (Box<dyn Mic>, Receiver<()>, Receiver<()>) {
 fn refused_input_does_not_stop_listening_and_replacement_needs_a_new_press() -> Result {
     let (wire, ticks, ear, samples) = devices();
     let (mic, read, gone) = source(true);
-    let open = How { open: true };
+    let open = How { open: true, ..How::default() };
     let voice = Voice::start(Some(mic), wire.clone(), ear, None, open)?;
     for _ in 0..3 {
         ticks.recv_timeout(TIMEOUT).unwrap();
@@ -198,7 +198,7 @@ fn refused_input_does_not_stop_listening_and_replacement_needs_a_new_press() -> 
 fn a_game_that_stands_still_closes_the_gate_after_a_second() {
     for open in [false, true] {
         let ear = Box::new(Output(mpsc::channel().0));
-        let mut gate = Controls::new(Input { mic: None, tap: None, how: How { open } }, ear);
+        let mut gate = Controls::new(Input { mic: None, tap: None, how: How { open, ..How::default() } }, ear);
         gate.input = None;
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -327,7 +327,7 @@ fn rapid_start_and_drop_joins_each_worker_without_arming_capture() -> Result {
     for _ in 0..20 {
         let (wire, _, ear, _) = devices();
         let (mic, read, gone) = source(false);
-        let voice = Voice::start(Some(mic), wire.clone(), ear, None, How { open: true })?;
+        let voice = Voice::start(Some(mic), wire.clone(), ear, None, How { open: true, ..How::default() })?;
         voice.reset(u8::MAX);
         voice.set(8, f32::NAN);
         drop(voice);

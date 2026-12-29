@@ -10,6 +10,7 @@ mod packaged {
 
     #[derive(Clone, Reflect)]
     struct Sample {
+        world: World,
         count: u32,
         greeting: String,
     }
@@ -22,7 +23,11 @@ mod packaged {
         }
         fn new(start: &mut Start) -> Result<Self> {
             let world = start.load("menu")?;
-            Ok(Self { count: u32::from(world.find("entry").is_some()), greeting: start.read("assets/sample.txt")? })
+            let count = u32::from(world.find("entry").is_some());
+            Ok(Self { world, count, greeting: start.read("assets/sample.txt")? })
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
         }
         fn step(&mut self, _: &mut Step<String>) {
             self.count += 1;
@@ -51,7 +56,10 @@ mod packaged {
         fs::create_dir(&input)?;
         fs::write(input.join("sample.txt"), "ready")?;
         fs::create_dir(input.join("scenes"))?;
-        fs::write(input.join("scenes/menu.toml"), "[entities.entry]")?;
+        let menu = "[entities.entry]\nat = [0, 0]\ntext2 = { text = 'MHM', size = 2, font = 'title.ttf' }\n\
+            [entities.eye]\nat = [0, 0]\ncamera2 = { height = 6 }";
+        fs::write(input.join("scenes/menu.toml"), menu)?;
+        fs::write(input.join("title.ttf"), include_bytes!("../../canvas/fonts/space-grotesk.ttf"))?;
         cook(&[Root::new("", &input)], &cooked)?;
         let assets = Assets::pack_mod(&cooked)?;
         let declaration = b"name='sample'\nversion='1.0.0'\ngame='test'";
@@ -65,6 +73,11 @@ mod packaged {
         let choice = Selection { active: vec![Choice::files("sample")] };
         let mut play = Play::<Sample>::with_mods(root.path(), 3, None, &choice)?;
         assert_eq!(play.game().greeting, "ready");
+        // The player sees the font of the mod, and not the one that is always there.
+        let shown = play.pixels()?;
+        let entry = play.game().world.find("entry").unwrap();
+        play.game_mut().world.get_mut::<Text2>(entry).unwrap().font.clear();
+        assert!(play.pixels()?.mismatches(&shown)? > 0);
         assert_eq!(play.step(3).game().count, 4);
         assert_eq!(play.file_mods()[0].name, "sample");
         let saved = play.save_bytes();

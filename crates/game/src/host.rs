@@ -17,6 +17,7 @@ use crate::tape::Tape;
 use crate::trace::Tracing;
 use crate::tune::{Panel, Tune};
 use crate::view::{Sight, moment, orbits};
+use agentengine_animation::Poses;
 use agentengine_core::sheet::Grid;
 use agentengine_core::{Fault, Result, Vec2};
 use agentengine_gpu::Gpu;
@@ -48,6 +49,8 @@ pub(crate) struct Host<G: ?Sized> {
     pub panel: Panel,
     /// The session is a copy that looks into the future, or for another reason nothing may come of a look.
     ahead: bool,
+    /// The files that the kept poses of the figures come from, see [`Library::version`](crate::library::Library::version).
+    posed: u32,
     /// What went wrong with files while a copy is measured. The game that comes back tells it, for nobody finds it twice.
     pub(crate) aside: Option<Vec<Fault>>,
     /// Looks at how everything moves, see [`step`](Self::step).
@@ -117,6 +120,7 @@ impl<G: Game> Host<G> {
             tune: Tune::default(),
             panel: Panel::default(),
             ahead: false,
+            posed: 0,
             aside: None,
             watch: Held::default(),
             film: Held::default(),
@@ -322,6 +326,11 @@ impl Host<dyn AnyGame> {
         }
         if !self.ahead {
             self.session.look_at_files();
+        }
+        let version = self.session.base().library.version();
+        if self.posed != version {
+            // Another model or graph can have other joints than the poses of the last ticks.
+            (self.posed, self.session.poses) = (version, Poses::new());
         }
         if shot.sight != Sight::Game || shot.bare {
             let picture = self.composer.compose_for(&self.session, shot, &[], window)?;

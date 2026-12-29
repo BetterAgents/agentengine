@@ -7,7 +7,7 @@ use super::{
     package::{self, CODE, LIMIT, MANIFEST, Wasm, plain, read_file},
 };
 use agentengine_assets::{Assets, Root};
-use agentengine_core::Result;
+use agentengine_core::{Fault, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,25 @@ use std::time::SystemTime;
 type Stamp = (Option<SystemTime>, u64);
 pub(super) type Stamps = Vec<(PathBuf, Stamp)>;
 type Sources = BTreeMap<String, (PathBuf, Stamp)>;
+
+/// What to use for a format that people try and the engine does not read.
+fn instead(ending: &str) -> Option<&'static [&'static str]> {
+    match ending {
+        "mp3" | "m4a" | "aac" | "flac" | "opus" | "wma" | "aif" | "aiff" => Some(&["ogg", "wav"]),
+        "fbx" | "obj" | "blend" | "dae" | "stl" => Some(&["glb", "gltf"]),
+        "gif" | "bmp" | "tga" | "tif" | "tiff" => Some(&["png", "webp"]),
+        _ => None,
+    }
+}
+
+/// A warning for a file that is left out, unless the one made from it is there too.
+pub(super) fn unread(folder: &Path, path: &Path) -> Option<Fault> {
+    let other = instead(&path.extension()?.to_str()?.to_ascii_lowercase())?;
+    let there = other.iter().any(|ending| path.with_extension(ending).exists());
+    let name = path.strip_prefix(folder).unwrap_or(path).display().to_string();
+    let fault = Fault::new("warning: the engine does not read this format, so the mod goes on without the file");
+    (!there).then(|| fault.at(name, 0).fix(format!("convert it to .{}", other.join(" or ."))))
+}
 
 fn scan(folder: &Path) -> Result<Sources> {
     fn visit(
@@ -82,8 +101,17 @@ fn scan(folder: &Path) -> Result<Sources> {
                         | "bin"
                         | "npy"
                         | "cube"
+                        | "ttf"
+                        | "otf"
                 ) {
+                    if instead(ending).is_some() {
+                        files.insert(relative, (path, (meta.modified().ok(), meta.len())));
+                    }
                     continue;
+                }
+                if !relative.ends_with(ending) {
+                    let fault = bad(format!("the ending of this file is not `.{ending}` in small letters"));
+                    return Err(fault.fix("write the ending in small letters").at(relative, 0));
                 }
                 if location.is_some_and(|old| old != inside) {
                     return Err(
@@ -249,6 +277,9 @@ pub(super) fn cook(folder: &Path, kept: Option<&Path>) -> Result<(Vec<u8>, Vec<u
     fs::create_dir(&input)?;
     let mut names = std::collections::BTreeSet::new();
     for (name, (file, _)) in &sources {
+        if instead(&name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()).is_some() {
+            continue;
+        }
         if !names.insert(name.to_lowercase()) {
             return Err(bad("two source names differ only in case").at(name, 0));
         }

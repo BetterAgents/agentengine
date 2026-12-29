@@ -2,7 +2,7 @@
 //! three lengths, with that of the Wasm and the Wasm itself in the middle.
 //! Discovery reads the declaration alone. Only selection opens the complete file layer.
 use super::{Code, Identity, Manifest, bad, manifest::check_name, named};
-use agentengine_assets::Assets;
+use agentengine_assets::{Assets, Font, Kind};
 use agentengine_core::{Fault, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -324,6 +324,10 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened>
         digest: hash.finalize().to_hex().to_string(),
     };
     let assets = Assets::from_mod_pack(bytes, &mut allowance)?;
+    for path in assets.list(Kind::Font, "") {
+        let font = assets.get::<Font>(&path)?;
+        agentengine_canvas::FontBook::default().add_untrusted(&font.data, 0).map_err(|fault| fault.at(&path, 0))?;
+    }
     Ok(Opened {
         #[cfg(not(feature = "packaged"))]
         stamps: None,

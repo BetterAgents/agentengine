@@ -368,7 +368,7 @@ fn fit(layers: &[Arc<Layer>]) -> Result<()> {
 /// `more/models/fox.glb` also hides `models/fox.glb`.
 fn overrides(layers: &[Arc<Layer>]) -> Vec<Fault> {
     let mut hints = Vec::new();
-    for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Echo, Kind::Texture] {
+    for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Echo, Kind::Texture, Kind::Font] {
         let files: Vec<_> =
             layers.iter().map(|layer| (&*layer.active.manifest.name, layer.assets.list(kind, ""))).collect();
         let mut owners = BTreeMap::<&str, (&str, &str)>::new();
@@ -432,7 +432,17 @@ impl Layers {
                 documents.entry(target(&path)).or_default().push((layer.active.manifest.name.clone(), path, text));
             }
         }
-        let hints = overrides(&layers);
+        #[cfg_attr(feature = "packaged", allow(unused_mut))]
+        let mut hints = overrides(&layers);
+        #[cfg(not(feature = "packaged"))]
+        for layer in &layers {
+            // Nobody misses a file of a mod that runs without its files.
+            let name = &layer.active.manifest.name;
+            if !permissions.files || !selection.active.iter().any(|choice| choice.files && choice.name == *name) {
+                continue;
+            }
+            hints.extend(layer.stamps.iter().flatten().filter_map(|(path, _)| author::unread(&layer.path, path)));
+        }
         Ok(Self {
             layers,
             remaining: package::LIMIT,

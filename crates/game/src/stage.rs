@@ -15,7 +15,7 @@ use crate::surface::{self, Left, Rich, Sway};
 use crate::trail::Trails;
 use crate::veil::{self, Fades, Line};
 use crate::water::{Water, Waters};
-use agentengine_animation::{Animator, Shown, twist};
+use agentengine_animation::{Animator, Rig, Shown, twist};
 use agentengine_core::{Aabb, Basis, Color, Fault, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_land::TerrainLook;
 use agentengine_particles::Emitter;
@@ -253,8 +253,9 @@ struct Seen {
     lamp_mask: Option<u32>,
 }
 
-/// Two graphs can bend the same model in different ways: how, and with how many joints for a vertex.
-type Bending = (models::Skinning, u8);
+/// Two graphs can bend the same model in different ways: how, with how many joints for a vertex, and with extra joints
+/// for a twist or not.
+type Bending = (models::Skinning, u8, bool);
 
 fn bending(animator: &Animator, library: &Library) -> Bending {
     let rules = library.figures().graph(&animator.graph).map(|graph| graph.figure).unwrap_or_default();
@@ -263,7 +264,7 @@ fn bending(animator: &Animator, library: &Library) -> Bending {
         twist::Skin::Dual => models::Skinning::Dual,
         twist::Skin::Mixed => models::Skinning::Mixed,
     };
-    (method, rules.joints)
+    (method, rules.joints, rules.twist)
 }
 
 /// An entity with bones.
@@ -939,7 +940,15 @@ impl Stage {
                 let mut materials = soft_parts(file, library)?;
                 // For what has none.
                 materials.push(render::Material::new(Soft { alone: true, ..Soft::default() }));
-                let suit = models::skin_with(file, &materials, bending.0, bending.1)?;
+                let (method, limit, twists) = bending;
+                // A model without arms and legs has none, and neither has its rig.
+                let more = if twists { twist::Palette::of(&Rig::of(file)) } else { None };
+                let suit = match more {
+                    Some(more) => models::skin_spread(file, &materials, more.joints(), &|at, ids, shares| {
+                        more.spread(at, ids, shares);
+                    })?,
+                    None => models::skin_with(file, &materials, method, limit)?,
+                };
                 Ok(Some((suit, materials)))
             });
             let made = made.and_then(|made: Result<_, Fault>| {
@@ -2564,5 +2573,19 @@ fn each_way_of_bending_a_model_has_a_skin_and_a_change_leaves_no_node() -> Resul
     assert_eq!(stage.suits.len(), 2);
     assert!(stage.scene.get(old).is_none());
     assert_ne!(stage.figures[&one].node, Some(old));
+
+    // A graph that twists has 24 joints more, three for each half of an arm and a leg. A wrong number is a fault.
+    std::fs::write(graphs.join("twist.toml"), "[figure]\ntwist = true\n[states.wave]\nclip = 'wave'")?;
+    let library = Library::new(root.path().into());
+    world.with(one, Animator::with_graph("mannequin", "twist"));
+    let mut stage = Stage::default();
+    let shown = Poses::current(&world, &library.figures_of(&world));
+    stage.sync((&world, &crate::Sky::default()), &Places::default(), 1., &shown, &library, false);
+    assert!(stage.faults.is_empty(), "{:?}", stage.faults);
+    let joints = |twists| {
+        let mut suits = stage.suits.iter().filter(|((_, bending), _)| bending.2 == twists);
+        suits.next().and_then(|(_, suit)| Some(suit.as_ref()?.0.joints())).unwrap()
+    };
+    assert_eq!(joints(true), joints(false) + 24);
     Ok(())
 }
