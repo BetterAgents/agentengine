@@ -196,7 +196,9 @@ without rays. A marked wall keeps its box, and should not be on these layers as 
 - **In a window**, that is after `renderer.wait_for_probes(false)`, it keeps what it can. Each direction is compared with
   the bounds of what changed, old and new, up to the depth it had, and only one that meets them is traced again. So a
   mesh behind a wall costs no rays, however it moves. Up to 8 boxes hold the changes, and more changes share them. The
-  light is then within 0.1% of that of a fresh start: where two surfaces lie in the same place, either may be hit.
+  light is then that of a fresh start to the bit, except for rays that end on an edge or where two surfaces lie in the
+  same place. There a card may take either, and which one can depend on what else is in the scene. In a small room that
+  moved the light by up to 0.2%, and by 1.6% with all such rays pushed to one side.
 - **The rest is done in full after each change**: the list of copies, the shadows of the lamps, and the light with its
   three bounces for all points, with the rays of the table above. A lamp that moves costs only its shadows and the light.
   So a small mesh far away that no probe sees costs nearly as much as a door: 2.3 ms on an M5 Pro and 1.6 ms on the

@@ -35,11 +35,15 @@ fn words(gpu: &Gpu, seen: &Texture) -> Result<Vec<[f32; 4]>> {
     Ok(bytemuck::pod_collect_to_vec(&bytes))
 }
 
-// A third reading independent of raster interpolation and of ray queries.
-// Each major component is exactly one in magnitude, so t is face depth.
-fn analytic(at: Vec3, x: usize, y: usize, card: bool) -> f64 {
+// Each major component is exactly one in magnitude, so a length along it is face depth.
+fn direction(x: usize, y: usize) -> [f64; 3] {
     let [u, v] = [x, y].map(|n| (n % 16) as f64 * (2. / 15.) - 1.);
-    let dir = [[1., -v, u], [-1., -v, -u], [u, 1., -v], [u, -1., v], [-u, -v, 1.], [u, -v, -1.]][x / 16 % 6];
+    [[1., -v, u], [-1., -v, -u], [u, 1., -v], [u, -1., v], [-u, -v, 1.], [u, -v, -1.]][x / 16 % 6]
+}
+
+// A third reading independent of raster interpolation and of ray queries.
+fn analytic(at: Vec3, x: usize, y: usize, card: bool) -> f64 {
+    let dir = direction(x, y);
     if card {
         return (3.6 - f64::from(at.z)) / dir[2];
     }
@@ -56,6 +60,24 @@ fn analytic(at: Vec3, x: usize, y: usize, card: bool) -> f64 {
         -far
     } else {
         near
+    }
+}
+
+/// The middle of the fold lies between two of the 4096 codes. Cards round a drawn normal to either of them.
+fn same_normal(a: f32, b: f32) -> bool {
+    let [a, b] = [a, b].map(|code| [code as u32 & 4095, code as u32 >> 12]);
+    a[0].abs_diff(b[0]) + a[1].abs_diff(b[1]) <= 1
+}
+
+#[test]
+fn a_normal_may_be_one_code_off_and_no_more() {
+    // Pairs that lavapipe has drawn and traced, on both axes.
+    for (a, b) in [(2048., 2047.), (8388608., 8384512.), (8392703., 8388607.), (16775168., 16775167.)] {
+        assert!(same_normal(a, b) && same_normal(b, a) && same_normal(a, a));
+    }
+    // Two codes, one on each axis, and the next number after a whole row.
+    for (a, b) in [(2048., 2046.), (4097., 0.), (4096., 4095.)] {
+        assert!(!same_normal(a, b), "{a} {b}");
     }
 }
 
@@ -135,7 +157,7 @@ fn compare(gpu: &Gpu, renderer: &Renderer, card: bool) -> Result<[usize; 3]> {
             (d == 0.) != (t == 0.),
             (d < 0.) != (t < 0.),
             drawn[0] != traced[0],
-            drawn[1] != traced[1],
+            !same_normal(drawn[1], traced[1]),
             drawn[2] != traced[2],
             error > 2e-5 * d.abs().max(1.),
         ];
@@ -318,5 +340,135 @@ fn the_meshes_of_the_probes_go_when_their_rays_do() -> Result<()> {
         draw(&none)?;
     }
     assert_eq!(draw(&none)?, 0);
+    Ok(())
+}
+
+/// The closed room of `tests/ray_probes.rs`, as boxes with a middle and half a size.
+type Block = [[f32; 3]; 2];
+
+fn put(scene: &mut Scene, [at, half]: Block, paint: &Material) -> Result<crate::NodeId> {
+    let place = Transform3D { origin: at.into(), ..Transform3D::IDENTITY };
+    let id = scene.add(Node::from(library::cuboid(Vec3::from(half) * 2.)?).at(place).material(paint.clone()));
+    scene[id].layers = 2;
+    Ok(id)
+}
+
+/// How many faces of the boxes go through this place.
+fn faces(blocks: &[Block], place: [f64; 3]) -> usize {
+    let near = |[at, half]: &Block| {
+        let out: [f64; 3] = std::array::from_fn(|i| (place[i] - f64::from(at[i])).abs() - f64::from(half[i]));
+        if out.iter().all(|d| *d < 2e-4) { out.iter().filter(|d| d.abs() < 2e-4).count() } else { 0 }
+    };
+    blocks.iter().map(near).sum()
+}
+
+/// A window keeps the rays that meet no change. They must see what a fresh start sees. A card may choose only where a
+/// ray ends on an edge, between two faces at the same distance, and it may choose otherwise with other copies around.
+#[test]
+fn a_kept_ray_differs_from_a_fresh_one_only_where_two_faces_meet() -> Result<()> {
+    let gpu = Gpu::with_rays()?;
+    if let Err(fault) = gpu.can_trace() {
+        eprintln!("Skipping the rays of a window. {fault}");
+        return Ok(());
+    }
+    let mut wrong = Vec::new();
+    // Points in the middle of their cells look straight at the edges of the room. Moved a little, no ray ends on one.
+    for (name, center) in [("even", Vec3::UP), ("odd", Vec3::new(0.0137, 1.0071, -0.0053))] {
+        let matte = |r, g, b| {
+            let albedo = Color::rgb(r, g, b);
+            Material::new(library::Standard { albedo, metallic_specular: 0., ..Default::default() })
+        };
+        let (white, paint) = (matte(0.86, 0.86, 0.86), matte(0.85, 0.35, 0.15));
+        let mut scene = Scene::new();
+        let mut blocks: Vec<Block> = vec![
+            [[0., -0.1, 0.], [2.2, 0.1, 1.2]],
+            [[0., 2.1, 0.], [2.2, 0.1, 1.2]],
+            [[0., 1., -1.1], [2.2, 1., 0.1]],
+            [[0., 1., 1.1], [2.2, 1., 0.1]],
+            [[-2.1, 1., 0.], [0.1, 1., 1.]],
+            [[2.1, 1., 0.], [0.1, 1., 1.]],
+        ];
+        for block in &blocks {
+            put(&mut scene, *block, &white)?;
+        }
+        let (door, mover) = (blocks.len(), blocks.len() + 1);
+        blocks.extend([[[0., 1., 0.], [0.06, 1.05, 1.05]], [[20., 1., 0.], [0.15; 3]]]);
+        let mut ids = Vec::new();
+        for block in &blocks[door..] {
+            ids.push(put(&mut scene, *block, &paint)?);
+            scene.set_probe_mover(ids[ids.len() - 1], true);
+        }
+        let grid = ProbeGrid { center, size: Vec3::new(4., 2., 2.), spacing: 1. };
+        let mut view = View { layers: 1, ..Default::default() };
+        view.environment.probes = Some(Arc::new(Probes { grids: vec![grid], layers: 2, ..Default::default() }));
+        view.environment.rays = Some(Rays { probes: true, ..Default::default() });
+        let start = |scene: &Scene| -> Result<Renderer> {
+            let quality = Quality { size: [96, 64], samples: 1, shadow_size: 32, ..Default::default() };
+            let mut renderer = Renderer::new(&gpu, "no folder", quality)?;
+            renderer.load(&gpu, scene, &view)?;
+            renderer.finish_loading();
+            renderer.draw(&gpu, &mut Graph::new(&gpu, 0)?, scene, &view)?.0.wait(&gpu)?;
+            Ok(renderer)
+        };
+        let mut window = start(&scene)?;
+        window.wait_for_probes(false);
+        let mut check = |scene: &Scene, blocks: &[Block], step: &str| -> Result<()> {
+            window.draw(&gpu, &mut Graph::new(&gpu, 0)?, scene, &view)?.0.wait(&gpu)?;
+            let fresh = start(scene)?;
+            let report = window.probes().unwrap();
+            assert!(report.ray_revision.is_some(), "{:?}", report.ray_fault);
+            let a = words(&gpu, window.probe_words().unwrap().1)?;
+            let b = words(&gpu, fresh.probe_words().unwrap().1)?;
+            let (mut count, mut bad, mut told) = (0, 0, String::new());
+            for (i, (kept, new)) in a.iter().zip(&b).enumerate().filter(|(_, (a, b))| a != b) {
+                let (x, y) = (i % 1536, i / 1536);
+                let point = report.probes[y / 16 * 16 + x / 96].at;
+                let far = f64::from(new[3].abs());
+                let way = direction(x, y);
+                let end = [point.x, point.y, point.z].map(f64::from);
+                let end = std::array::from_fn(|i| end[i] + way[i] * far);
+                let meet = faces(blocks, end);
+                let same = f64::from((kept[3].abs() - new[3].abs()).abs()) <= 1e-4 * far.max(1.);
+                count += 1;
+                if name == "odd" || !same || meet < 2 {
+                    bad += 1;
+                    if bad <= 4 {
+                        told += &format!(
+                            "\n  {point:?} along {way:.3?} kept {kept:?}, fresh {new:?}, {meet} faces at {end:.4?}"
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "{name}, {step}: {count} of {} rays differ, traced {:?}",
+                report.points * 1536,
+                report.ray_traced
+            );
+            if bad > 0 {
+                wrong.push(format!("{name}, {step}: {count} rays differ, {bad} without a reason{told}"));
+            }
+            Ok(())
+        };
+        for (x, z) in [(21., 0.), (900., 4.), (1.2, 0.2), (1.1, 0.2), (-1.1, 0.2), (-1.2, 0.1)] {
+            blocks[mover][0] = [x, 1., z];
+            scene[ids[1]].transform.origin = blocks[mover][0].into();
+            check(&scene, &blocks, &format!("at {x}, {z}"))?;
+        }
+        scene.remove(ids[1]);
+        blocks.truncate(mover);
+        check(&scene, &blocks, "gone")?;
+        for i in 0..30 {
+            blocks.push([[1.2, 0.3 + 0.05 * i as f32, 0.3], [0.025; 3]]);
+            let id = put(&mut scene, blocks[blocks.len() - 1], &paint)?;
+            scene.set_probe_mover(id, true);
+        }
+        check(&scene, &blocks, "thirty more")?;
+        paint.edit::<library::Standard>(|p| p.emission = Color::rgb(0.2, 0.4, 0.1))?;
+        check(&scene, &blocks, "another paint")?;
+        blocks[door][0][2] = 1.2;
+        scene[ids[0]].transform.origin.z = 1.2;
+        check(&scene, &blocks, "an open door")?;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }

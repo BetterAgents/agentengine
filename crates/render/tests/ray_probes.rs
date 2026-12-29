@@ -597,17 +597,14 @@ fn afresh(gpu: &Gpu, scene: &Scene, view: &View) -> Result<ProbeReport> {
 }
 
 /// The same light, but for the few rays that end where two surfaces meet.
-fn close(now: &ProbeReport, fresh: &ProbeReport) {
-    for (a, b) in values(now).iter().flatten().zip(values(fresh).iter().flatten()) {
-        assert!((a - b).abs() <= 0.001 * b, "{a} for {b}");
-    }
-}
-
 #[test]
 fn a_window_traces_only_what_can_see_a_moving_mesh_and_all_else_starts_afresh() -> Result<()> {
     let Some(gpu) = hardware()? else { return Ok(()) };
     for window in [false, true] {
-        let Room { mut scene, view, door, paint, .. } = room()?;
+        let Room { mut scene, mut view, door, paint, .. } = room()?;
+        // No ray ends on an edge of the room, where a card may take either face.
+        let grid = ProbeGrid { center: Vec3::new(0.0137, 1.0071, -0.0053), size: Vec3::new(4., 2., 2.), spacing: 1. };
+        view.environment.probes = Some(Arc::new(Probes { grids: vec![grid], layers: 3, ..Default::default() }));
         // The stored bake never needs them, so a window has nothing to wait for.
         let mover = scene.add(Node::from(cuboid(Vec3::splat(0.3))?).at(at(20., 1., 0.)).material(paint.clone()));
         scene[mover].layers = 2;
@@ -623,11 +620,10 @@ fn a_window_traces_only_what_can_see_a_moving_mesh_and_all_else_starts_afresh() 
             if window {
                 assert_eq!(now.ray_points, Some(points), "{what}");
                 assert!(now.ray_traced.unwrap() < 16 * 1536 / 2 || points == 16, "{:?}, {what}", now.ray_traced);
-                close(&now, &fresh);
             } else {
                 assert_eq!((now.ray_points, now.ray_traced), (Some(16), Some(16 * 1536)), "{what}");
-                assert_eq!(values(&now), values(&fresh), "{what}");
             }
+            assert_eq!(values(&now), values(&fresh), "{what}, window {window}");
             Ok(())
         };
         // Behind the walls of the closed room, then in either half of it. The door keeps the halves apart.
