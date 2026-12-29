@@ -2,9 +2,11 @@
 #![cfg(feature = "space")]
 mod common;
 use agentengine_core::Vec3;
-use agentengine_physics::{Body, Collider, Event, Joint, JointKind, Motor};
-use agentengine_world::{Entity, Transform};
+use agentengine_physics::{Body, Collider, Event, Joint, JointKind, Motor, Physics, types};
+use agentengine_reflect::{Reader, load_with, save};
+use agentengine_world::{Entity, Transform, Types, World};
 use common::{Scene, at, near};
+use std::sync::Arc;
 
 const Z: Vec3 = Vec3::new(0., 0., 1.);
 
@@ -203,5 +205,74 @@ fn joints_that_cannot_be() {
         scene.problem(text);
         scene.world.remove::<Joint>(entity);
         scene.run(1);
+    }
+}
+
+#[test]
+fn a_motor_without_a_number_does_not_end_the_game() {
+    let mut scene = Scene::with_floor();
+    let crates = [0., 1.05, 2.1].map(|x| scene.crate_at(x, 0.5, 0.));
+    scene.run(20);
+    let motor = Some(Motor::speed(f32::NAN));
+    scene.world.insert(crates[2], Joint::to_world(JointKind::Hinge { axis: Vec3::UP, limits: None, motor }));
+    (0..40).for_each(|_| scene.problem("the speed of its motor is NaN"));
+    for (crate_, x) in crates.into_iter().zip([0., 1.05, 2.1]) {
+        assert!(scene.place(crate_).distance_to(Vec3::new(x, 0.5, 0.)) < 0.02, "{:?}", scene.place(crate_));
+    }
+}
+
+#[test]
+fn each_number_of_a_motor_is_checked_at_the_start_and_while_it_holds() {
+    let (nan, endless) = (f32::NAN, f32::INFINITY);
+    let wrong = [
+        (Motor::speed(nan), "speed"),
+        (Motor::speed(endless), "speed"),
+        (Motor::speed(-endless), "speed"),
+        (Motor { speed: nan, ..Motor::to(1.) }, "speed"),
+        (Motor::to(nan), "target"),
+        (Motor::to(endless), "target"),
+        (Motor::to(-endless), "target"),
+        (Motor { strength: nan, ..Motor::to(1.) }, "strength"),
+    ];
+    let kinds: [fn(Motor) -> JointKind; 2] = [
+        |motor| hinge(None, Some(motor)),
+        |motor| JointKind::Slider { axis: Vec3::UP, limits: None, motor: Some(motor) },
+    ];
+    for ((motor, what), kind) in wrong.into_iter().flat_map(|wrong| kinds.map(|kind| (wrong, kind))) {
+        // The first step of the joint, and one in which it holds.
+        for before in [0, 10] {
+            let (mut scene, bar_) = bar(kind(Motor::to(1.)));
+            scene.run(before);
+            scene.world.get_mut::<Joint>(bar_).unwrap().kind = kind(motor);
+            (0..30).for_each(|_| scene.problem(&format!("the {what} of its motor is")));
+            let problems = scene.physics.problems();
+            assert!(problems.len() == 1 && problems[0].fix.contains(what), "{problems:?}");
+            assert_eq!(scene.physics.joint_position(bar_), None, "{motor:?}");
+            // It is well again when the number is.
+            scene.world.get_mut::<Joint>(bar_).unwrap().kind = kind(Motor::to(1.));
+            scene.run(120);
+            near(scene.physics.joint_position(bar_).unwrap(), 1., 0.1);
+        }
+    }
+    // The most that it may do can be without end.
+    for motor in [Motor { strength: endless, ..Motor::to(90.) }, Motor { speed: endless, ..Motor::to(90.) }] {
+        let (mut scene, bar_) = bar(hinge(None, Some(motor)));
+        scene.run(120);
+        near(scene.physics.joint_position(bar_).unwrap(), 90., 1.);
+    }
+}
+
+#[test]
+fn a_file_with_a_wrong_motor_is_told_of() {
+    let wrong = [("speed of its motor", Motor::speed(f32::NAN)), ("target of its motor", Motor::to(f32::NAN))];
+    for (text, motor) in wrong {
+        let (mut scene, _) = bar(hinge(None, Some(motor)));
+        let mut all = Types::new();
+        types(all.add::<Transform>());
+        let file = save(&scene.world);
+        let (world, notes) = load_with::<World>(&file, Reader::tolerant().give(Arc::new(all))).unwrap();
+        assert_eq!(notes, [""; 0]);
+        (scene.world, scene.physics) = (world, Physics::new());
+        (0..5).for_each(|_| scene.problem(text));
     }
 }

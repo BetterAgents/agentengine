@@ -337,6 +337,12 @@ fn wrong_numbers_are_told_of() {
     game.world.get_mut::<Transform2>(ball).unwrap().degrees = f32::NAN;
     check(&mut game, "not a number");
     game.world.get_mut::<Transform2>(ball).unwrap().degrees = 0.;
+    let wrong = [("speed of its motor", Motor::speed(f32::NAN)), ("target of its motor", Motor::to(f32::NAN))];
+    for (text, motor) in wrong {
+        game.world.insert(ball, Joint2::to_world(JointKind2::Hinge { limits: None, motor: Some(motor) }));
+        (0..5).for_each(|_| check(&mut game, text));
+    }
+    game.world.remove::<Joint2>(ball);
     game.run(60);
     near(game.place(ball).y, 0.5, 0.02);
 }

@@ -348,6 +348,20 @@ fn rule(joint: &Joint, length: f32) -> Result<GenericJoint, Refusal> {
         data.set_limits(axis, [inner(low), inner(high)]);
     }
     if let Some((axis, motor)) = motor(&joint.kind) {
+        // Rapier panics some steps after it gets a speed that is not a number. The most that a motor may do can be
+        // without end: its strength, and its speed on the way to a target.
+        let numbers = [
+            ("speed", motor.speed, motor.target.is_some()),
+            ("target", motor.target.unwrap_or(0.), false),
+            ("strength", motor.strength, true),
+        ];
+        let wrong = |(_, value, endless): &(&str, f32, bool)| value.is_nan() || value.is_infinite() && !endless;
+        if let Some((what, value, _)) = numbers.into_iter().find(wrong) {
+            return refuse(
+                format!("the {what} of its motor is {value}"),
+                format!("check how the {what} is calculated, and give it a finite number"),
+            );
+        }
         data.set_motor_velocity(axis, if motor.target.is_some() { 0. } else { inner(motor.speed) }, GRIP);
         data.set_motor_max_force(axis, motor.strength.max(0.));
     }
