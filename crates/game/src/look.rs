@@ -960,7 +960,7 @@ pub enum Detail {
 
 /// The air of a [`Sky`], which lamps and the sun make bright. In the shadow of something it stays dark.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
-#[reflect(default, check = lighting::read)]
+#[reflect(default)]
 pub struct SkyAir {
     /// How much light a metre takes away: after 1 / `density` metres a third is left. 0.005 is a hazy day in the open,
     /// 0.02 to 0.05 mist or a dusty room, and 0.2 thick fog. 0 leaves only the entities with [`Air`].
@@ -981,10 +981,11 @@ pub struct SkyAir {
     #[reflect(min = 0)]
     pub lamps: f32,
     pub quality: Detail,
-    /// Prepare shadows for entities with `air.shadow`.
+    /// Prepare the smoke maps for entities with `air.shadow`. Turn this on before the first one appears.
     #[reflect(added)]
     pub shadows: bool,
-    /// How much sunlight the mist takes away on the way to a surface.
+    /// How strongly the even mist weakens the sun. 1 uses the full column of mist above each point, 0 leaves the sun
+    /// alone. A lower sun shines through more mist. With a height of 0 the column has no end.
     #[reflect(added, min = 0)]
     pub sun: f32,
 }
@@ -1005,11 +1006,11 @@ impl Default for SkyAir {
 }
 
 /// More air in one place, for lamps and the sun to shine through: mist over a pond, dust in a beam, smoke, steam. It has
-/// soft edges, casts no shadow and stands still. It needs no `air` of the [`Sky`], which adds to it. A picture has the
+/// soft edges and stands still. With `shadow` it needs `sky.air.shadows = true`. A picture has the
 /// nearest 64, up to 160 metres from the eye. The first one makes pipelines, which can stop the game for a second or two.
 /// So if they only come in play, as smoke does, give the sky `air = { density = 0 }` from the start.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Component)]
-#[reflect(default, check = lighting::read)]
+#[reflect(default)]
 pub struct Air {
     /// In metres, around the place of the entity.
     pub size: Vec3,
@@ -1019,7 +1020,8 @@ pub struct Air {
     #[reflect(min = 0)]
     pub density: f32,
     pub color: Color,
-    /// How much of its shadow to cast when `sky.air.shadows` is on.
+    /// Share of the density that casts a shadow before the sun and lamps with shadows. 0 casts none. Use
+    /// `shot --overlay soft-shadows` to see its shape and strength.
     #[reflect(added, min = 0, max = 1)]
     pub shadow: f32,
 }

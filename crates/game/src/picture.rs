@@ -1550,6 +1550,12 @@ impl Painter {
                 if let Some(report) = renderer.streamed() {
                     value["stream"] = streamed(report);
                 }
+                if let Some(report) = renderer.cloud_shadows() {
+                    value["cloud_shadows"] = json!({
+                        "clouds": report.clouds, "sun": report.sun, "lamps": report.lamps, "draws": report.draws,
+                        "upload_bytes": report.uploaded, "shared_map_bytes": report.maps, "mist_sun": report.mist,
+                    });
+                }
             }
             value["draws"] = stats.draws.into();
             if let Some((reflected, size)) = &self.mirror {
