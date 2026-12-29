@@ -4,12 +4,12 @@ use super::events::{Event, Listener, Rules};
 use super::push::Push;
 use super::{Body, Character, Collider, Joint, ModelTable, PreparedColliders};
 use crate::common::{BodyKind, LayerTable, Layers, Model, Problem};
-use agentengine_core::Tick;
+use agentengine_core::{Tick, jobs::Team};
 use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, World};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[path = "unchanged.rs"]
 mod unchanged;
@@ -133,6 +133,29 @@ pub(super) struct Workspace {
     ccd: CCDSolver,
     pub multibodies: MultibodyJointSet,
     pub soft: SoftBodySet,
+    /// The threads that a test has chosen.
+    team: Option<Arc<Team>>,
+}
+
+/// Take a step of Rapier with as many threads as the moving bodies are worth. The state after it is the same with any
+/// number of threads.
+#[cfg(feature = "threads")]
+fn share(team: Option<Arc<Team>>, moving: usize, step: impl FnOnce() + Send) {
+    use agentengine_core::jobs;
+
+    match team {
+        Some(team) => team.together(step),
+        None if moving < MANY => jobs::alone(step),
+        None => jobs::together(step),
+    }
+}
+/// From so many on several threads take a step. With six of them boxes in a heap are done sooner from about 300 on.
+/// Limbs of figures are from 100 on, and balls that touch nothing are not even with 1,000, but lose only 0.03 ms or so.
+#[cfg(feature = "threads")]
+const MANY: usize = 250;
+#[cfg(not(feature = "threads"))]
+fn share(_: Option<Arc<Team>>, _: usize, step: impl FnOnce()) {
+    step();
 }
 
 impl Clone for Physics {
@@ -188,6 +211,13 @@ impl Physics {
         self.work = Workspace { shapes: self.work.shapes.take(), ..Workspace::default() };
         self.colliders_seen = None;
         self.most_extra = 0;
+    }
+
+    /// Only for tests: take every step with these threads, whatever moves. `None` chooses by itself again. It is no
+    /// part of the state: a save or a clone does not have it. Without the feature `threads` it changes nothing.
+    #[doc(hidden)]
+    pub fn step_with(&mut self, team: Option<&Arc<Team>>) {
+        self.work.team = team.cloned();
     }
 
     /// The step of the simulation: 1/60 of a second.
@@ -248,21 +278,27 @@ impl Physics {
                 }
             }
         }
-        self.work.pipeline.step(
-            inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO }),
-            &parameters,
-            &mut state.islands,
-            &mut state.broad,
-            &mut state.narrow,
-            &mut state.bodies,
-            &mut state.colliders,
-            &mut state.joints,
-            &mut self.work.multibodies,
-            &mut self.work.soft,
-            &mut self.work.ccd,
-            &Rules { step: parameters, groups: &state.groups, through: Mutex::default() },
-            &listener,
-        );
+        // Those that are new or that wake in this step count from the next one on.
+        let moving = state.islands.num_active_bodies();
+        let gravity = inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO });
+        let step = || {
+            self.work.pipeline.step(
+                gravity,
+                &parameters,
+                &mut state.islands,
+                &mut state.broad,
+                &mut state.narrow,
+                &mut state.bodies,
+                &mut state.colliders,
+                &mut state.joints,
+                &mut self.work.multibodies,
+                &mut self.work.soft,
+                &mut self.work.ccd,
+                &Rules { step: parameters, groups: &state.groups, through: Mutex::default() },
+                &listener,
+            );
+        };
+        share(self.work.team.clone(), moving, step);
         if !pending.is_empty() {
             // An island that has lost a contact or a joint is split before it can rest, which takes a step or two.
             // All of it wants to rest unless one is not ready, so ask again then. The others go on.
@@ -488,6 +524,18 @@ impl Link {
     pub fn problem(&self, cause: impl Into<String>, fix: impl Into<String>) -> Problem {
         Problem { entity: self.name.clone(), cause: cause.into(), fix: fix.into() }
     }
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn only_a_step_with_many_moving_bodies_is_shared_out() {
+    let threads = |moving| {
+        let mut threads = 0;
+        share(None, moving, || threads = rayon::current_num_threads());
+        threads
+    };
+    let all = agentengine_core::jobs::together(rayon::current_num_threads);
+    assert_eq!([0, MANY - 1, MANY, 10 * MANY].map(threads), [1, 1, all, all]);
 }
 
 #[test]

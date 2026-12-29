@@ -12,11 +12,11 @@ description = "Rigid bodies, colliders, characters and casts in space and in the
 workspace = true
 
 [features]
-default = ["space", "flat"]
+default = ["space", "flat", "threads"]
 # Each dimension is a library of its own. A flat game does not have to build the other.
 space = ["dep:rapier3d"]
 flat = ["dep:rapier2d"]
-# Several threads for thousands of moving bodies. The results stay the same.
+# Several threads for a step with hundreds of moving bodies. The results stay the same.
 threads = ["rapier2d?/parallel", "rapier3d?/parallel"]
 
 [dependencies]
