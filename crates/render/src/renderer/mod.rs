@@ -502,6 +502,7 @@ impl ScenePass {
         let updated = if same_materials {
             None
         } else {
+            let _materials = device::timing::Phase::Materials.start();
             Some(Materials::new(
                 gpu,
                 &batch,
@@ -517,7 +518,9 @@ impl ScenePass {
         let materials = updated.as_ref().unwrap_or(&self.materials);
         let polish = self.prepare_polish(gpu, cache, &batch, materials)?;
         let previous = Some(&self.world);
+        let upload = device::timing::Phase::Upload.start();
         let mut world = World::new(gpu, &batch, materials, &mut cache.pages, previous, &cache.layouts)?;
+        drop(upload);
         let groups = Self::groups(gpu, &cache.layouts.frame, &self.frames, &self.lamps, &self.samplers, &mut world);
         gpu.check()?;
         if batch.origin == self.batch.origin {
@@ -566,9 +569,13 @@ impl ScenePass {
             ));
         }
         let layouts = &cache.layouts;
+        let preparing = device::timing::Phase::Materials.start();
         let materials =
             Materials::new(gpu, &batch, shaders, layouts, &quality, &mut cache.programs, &mut cache.textures, shared)?;
+        drop(preparing);
+        let upload = device::timing::Phase::Upload.start();
         let mut world = World::new(gpu, &batch, &materials, &mut cache.pages, None, &cache.layouts)?;
+        drop(upload);
         let copy = cache.copy.clone();
         let levels = BLUR_LEVELS.min(width.max(height).ilog2() + 1);
         let make = |label, width, height, format, samples, mips, layers, usage| {
