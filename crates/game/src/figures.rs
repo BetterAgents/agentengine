@@ -71,7 +71,9 @@ impl Figures {
             match library.find::<Model>(model) {
                 Ok((path, file)) => {
                     self.library.add(model, &file);
-                    self.clips(model, &path, library);
+                    for fault in self.clips(model, &path, library) {
+                        library.fault(fault);
+                    }
                 }
                 Err(fault) => library.fault(fault),
             }
@@ -88,7 +90,9 @@ impl Figures {
                     if let Err(faults) = self.library.add_graph(graph, &path, &text) {
                         faults.into_iter().for_each(|fault| library.fault(fault));
                     }
-                    self.shared(graph, &path, &text, library);
+                    for fault in self.shared(graph, &path, &text, library) {
+                        library.fault(fault);
+                    }
                     self.told(graph, &path, &text, library);
                     if self.library.graph(graph).is_some() {
                         crate::matching::load(library, &mut self.library, graph);
@@ -114,7 +118,7 @@ impl Figures {
     }
 
     /// The files that a graph names in `clips_from`. Each is read once, whoever plays its clips.
-    fn shared(&mut self, graph: &str, path: &str, text: &str, library: &Library) {
+    pub(crate) fn shared(&mut self, graph: &str, path: &str, text: &str, library: &Library) -> Vec<Fault> {
         let files = self.library.graph(graph).map(|graph| graph.clips_from.0.clone()).unwrap_or_default();
         let mut problems = Problems::default();
         for file in files.iter().filter(|file| !self.library.has_clips(file)).collect::<BTreeSet<_>>() {
@@ -127,7 +131,7 @@ impl Figures {
                 Err(fault) => problems.at("clips_from", format!("`{file}`: {}", fault.cause), fault.fix),
             }
         }
-        problems.faults(path, text).into_iter().for_each(|fault| library.fault(fault));
+        problems.faults(path, text)
     }
 
     /// A name with `"told"` that nobody tells would stay 0 for ever.
@@ -145,15 +149,17 @@ impl Figures {
     }
 
     /// `hero@run.glb` beside `hero.glb` has nothing but a movement for it.
-    fn clips(&mut self, model: &str, path: &str, library: &Library) {
+    pub(crate) fn clips(&mut self, model: &str, path: &str, library: &Library) -> Vec<Fault> {
+        let mut faults = Vec::new();
         let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
         for file in library.list(Kind::Model, &format!("{stem}@")) {
             let name = file[stem.len() + 1..].to_owned();
             let added = library.find::<Model>(&file).and_then(|(_, from)| self.library.add_clips(model, &name, &from));
             if let Err(fault) = added {
-                library.fault(if fault.file.is_empty() { fault.at(format!("assets/{file}"), 0) } else { fault });
+                faults.push(if fault.file.is_empty() { fault.at(format!("assets/{file}"), 0) } else { fault });
             }
         }
+        faults
     }
 }
 

@@ -43,6 +43,9 @@ pub(crate) struct Order {
     /// Somebody wants to know what each system finds.
     #[cfg(not(feature = "packaged"))]
     pub sight: Option<crate::blame::Sight>,
+    /// Only a motion recording asks for what the solver saw before the end of a tick.
+    #[cfg(feature = "physics")]
+    pub dolls: Option<Box<crate::motion::DollObservation>>,
 }
 
 impl Order {

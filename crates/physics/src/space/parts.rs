@@ -157,6 +157,18 @@ impl Collider {
     pub fn capsule(radius: f32, height: f32) -> Self {
         Shape::Capsule { radius, height }.into()
     }
+
+    /// The cap centres and radius of this capsule in the world, with the same
+    /// offset, rotation and scale the solver uses. A short capsule becomes a ball.
+    pub fn capsule_at(&self, here: &super::Place) -> Option<(Vec3, Vec3, f32)> {
+        use super::dim::{Vector, across, inward, offset, outward, pose_of};
+        let Shape::Capsule { radius, height } = self.shape else { return None };
+        let (local, scale) = super::shape::scaled(inward(here.scale), &offset(self));
+        let pose = pose_of(here) * local;
+        let radius = radius * across(scale.abs());
+        let half = Vector::Y * (height * scale.y.abs() * 0.5 - radius).max(0.);
+        Some((outward(pose * -half), outward(pose * half), radius))
+    }
     /// The smallest convex shape around the points.
     pub fn hull(points: Vec<Vec3>) -> Self {
         Shape::Hull { points }.into()

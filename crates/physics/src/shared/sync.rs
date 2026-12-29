@@ -603,6 +603,9 @@ impl Physics {
             if grouped {
                 filter_pairs(solid, true);
             }
+            if rigid.is_some_and(|rigid| state.bodies[rigid].soft_ccd_prediction() > 0.) {
+                solid.set_active_hooks(solid.active_hooks() | ActiveHooks::MODIFY_SOLVER_CONTACTS);
+            }
         }
         if changed || moved {
             later.colliders.push(handle);
