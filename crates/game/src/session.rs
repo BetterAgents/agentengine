@@ -986,8 +986,8 @@ impl Session<dyn AnyGame> {
             true
         });
         // Whoever watches the tick finds the spoken lines among its sounds.
-        let said = told.said.len();
-        told.sounds.splice(0..0, std::mem::take(&mut told.said));
+        let (said, said_in): (Vec<_>, Vec<_>) = std::mem::take(&mut told.said).into_iter().unzip();
+        told.sounds.splice(0..0, said);
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
         let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
         let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late);
@@ -1009,7 +1009,7 @@ impl Session<dyn AnyGame> {
             }
             if moving {
                 let mut motion = self.now.motion.take().unwrap_or_default();
-                self.heard_from(ear, |around| motion.tick(around, &told));
+                self.heard_from(ear, |around| motion.tick(around, &told, self.tick));
                 self.now.motion = Some(motion);
             }
         }
@@ -1031,7 +1031,7 @@ impl Session<dyn AnyGame> {
         let mut sounds = std::mem::take(&mut told.sounds);
         // The state itself begins the voice of a line that it has.
         let others: Vec<_> =
-            sounds.drain(..said).filter_map(|sound| crate::speak::unseen(world, sound, self.tick)).collect();
+            sounds.drain(..said_in.len()).zip(said_in).filter_map(|said| crate::speak::unseen(world, said)).collect();
         sounds.splice(0..0, others);
         let (cues, heard) = self.now.hear(world, self.tick, sounds, asked, library);
         let missing = self.now.problems(world, &cues, &told.stingers, library);
@@ -1265,7 +1265,10 @@ impl Session<dyn AnyGame> {
 
     /// Let the voices follow the state where no step has asked for sounds.
     fn speak(&mut self) {
-        let cues = self.now.speak(self.state.game.world(), self.tick, &mut Vec::new());
+        let world = self.state.game.world();
+        let cues = self.now.speak(world, self.tick, &mut Vec::new());
+        let missing = self.now.problems(world, &cues, &[], &self.state.base.library);
+        missing.iter().for_each(|fault| self.once(fault));
         self.sounds.retain(Cue::current);
         self.sounds.extend(cues);
     }

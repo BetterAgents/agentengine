@@ -62,6 +62,17 @@ impl Stage {
     fn speak(&mut self, tick: u64) -> Vec<Cue> {
         self.now.speak(Some(&self.world), Tick(tick), &mut Vec::new())
     }
+    /// Ticks and pictures in step, from the tick of `self` on.
+    fn pass(&mut self, count: usize) -> Vec<Frame> {
+        let mut heard = Vec::new();
+        for _ in 0..count {
+            self.tick = self.tick.next();
+            let cues = self.speak(self.tick.0);
+            self.begin(cues);
+            heard.extend(self.listen(1));
+        }
+        heard
+    }
     fn wall(&mut self, place: [f32; 3], size: [f32; 3]) {
         let entity = self.at(place[0], place[1], place[2]);
         self.world.with(entity, Collider::cuboid(Vec3::new(size[0], size[1], size[2])));
@@ -1647,6 +1658,131 @@ fn a_line_resumed_in_a_word_is_not_silent_for_as_long_as_its_way() {
     assert_eq!(arrives(2., 0.), (Some(2.), 0.));
 }
 
+/// Somebody says a recording of a second and has said it for ten ticks.
+fn speaking() -> (Stage, Playback) {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(1., 480., 0.2)));
+    let who = stage.at(-4., 0., 0.);
+    stage.tell(who, "word.wav", 1);
+    assert!(loud(&stage.pass(10)) > 0.01);
+    let play = stage.speaker.short[0].play.clone();
+    (stage, play)
+}
+
+/// How many seconds the voice is ahead of the mouth.
+fn ahead(stage: &Stage, play: &Playback) -> f64 {
+    play.position().unwrap() - stage.tick.0 as f64 / 60.
+}
+
+#[test]
+fn a_held_game_holds_the_voices_of_lines_and_nothing_else() {
+    let (mut stage, play) = speaking();
+    stage.file("other.wav", wav(RATE, &tone(1., 480., 0.2)));
+    stage.play(Sound::new("other.wav", ()));
+    stage.listen(1);
+    let other = stage.speaker.short.len();
+    stage.speaker.pace(0.);
+    stage.listen(2);
+    let at = play.position().unwrap();
+    stage.listen(70);
+    assert_eq!(play.position(), Some(at));
+    assert_eq!((other, stage.speaker.short.len()), (1, 1), "the fixed sound has no place to follow");
+    // Two single ticks while it is held, and then on.
+    stage.pass(2);
+    assert_eq!(play.position(), Some(at));
+    stage.speaker.pace(1.);
+    let heard = stage.pass(4);
+    assert!(ahead(&stage, &play).abs() < 0.02, "{}", ahead(&stage, &play));
+    assert!(loud(&heard) > 0.01 && stage.speaker.short.len() == 1);
+}
+
+#[test]
+fn a_line_loaded_while_the_game_is_held_begins_with_the_ticks() {
+    let (mut stage, play) = speaking();
+    stage.speaker.pace(0.);
+    stage.listen(2);
+    stage.now.end_lines();
+    let cues = stage.speak(stage.tick.0);
+    stage.begin(cues);
+    assert!(loud(&stage.listen(30)[4 * PICTURE..]) == 0.);
+    assert!(!play.playing() && stage.speaker.short.is_empty());
+    stage.speaker.pace(1.);
+    assert!(loud(&stage.pass(4)) > 0.01);
+    let play = stage.speaker.short[0].play.clone();
+    assert!(ahead(&stage, &play).abs() < 0.02);
+}
+
+#[test]
+fn a_paused_voice_whose_line_ends_does_not_come_back() {
+    let (mut stage, play) = speaking();
+    stage.speaker.pace(0.);
+    stage.pass(60);
+    assert!(!play.playing() && stage.speaker.short.is_empty());
+    stage.speaker.pace(1.);
+    assert_eq!(loud(&stage.pass(4)), 0.);
+}
+
+#[test]
+fn a_long_picture_brings_the_voice_back_to_the_mouth_once() {
+    let (mut stage, play) = speaking();
+    // Below the limit nothing happens.
+    stage.room.advance(6 * PICTURE);
+    stage.pass(2);
+    assert!(ahead(&stage, &play) > 0.09);
+    stage.room.advance(12 * PICTURE);
+    stage.pass(2);
+    assert!(ahead(&stage, &play).abs() < 0.02, "{}", ahead(&stage, &play));
+}
+
+#[test]
+fn a_computer_that_is_always_too_slow_does_not_make_the_voice_stutter() {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(2., 480., 0.2)));
+    let who = stage.at(-4., 0., 0.);
+    let last = Spoken { line: "word.wav".into(), began: 1, until: 121 };
+    stage.world.insert(who, SpokenLine { last, before: None });
+    stage.pass(1);
+    let play = stage.speaker.short[0].play.clone();
+    let (mut back, mut before) = (0, 0.);
+    for _ in 0..50 {
+        stage.pass(1);
+        stage.listen(1);
+        let Some(now) = play.position() else { break };
+        back += usize::from(now < before);
+        before = now;
+    }
+    assert_eq!(back, 2, "after 0.15 and after another 0.3 seconds");
+}
+
+#[test]
+fn slow_motion_slows_the_voice_down_without_a_seek() {
+    let (mut stage, play) = speaking();
+    stage.speaker.pace(0.5);
+    let mut before = play.position().unwrap();
+    for _ in 0..40 {
+        stage.pass(1);
+        stage.listen(1);
+        let now = play.position().unwrap();
+        assert!((0. ..0.04).contains(&(now - before)), "{before} to {now}");
+        before = now;
+        assert!(ahead(&stage, &play).abs() < 0.03);
+    }
+}
+
+#[test]
+fn a_line_that_ends_by_itself_keeps_its_last_samples() {
+    let (mut stage, play) = speaking();
+    // The voice is three pictures behind, as with a way to the ear.
+    stage.tick = Tick(stage.tick.0 + 3);
+    stage.pass(48);
+    assert!(stage.speaker.short[0].line.as_ref().unwrap().line.ended());
+    assert!(play.playing());
+    let heard = stage.pass(2);
+    assert!(play.playing() && loud(&heard[PICTURE..]) > 0.01);
+    stage.pass(3);
+    assert!(!play.playing() && stage.speaker.short.is_empty());
+}
+
 #[test]
 fn a_said_line_stays_muted_across_updates_before_the_first_pull() {
     let hear = |master: bool, updates: usize| {
@@ -1707,7 +1843,7 @@ fn loading_a_said_line_twice_stops_only_the_replaced_voice_even_when_the_queue_f
     assert_eq!(cues.len(), 2);
     stage.listen(1);
     stage.begin(cues);
-    stage.listen(30);
+    stage.pass(30);
     let ordinary = stage.speaker.short.iter().find(|one| one.line.is_none()).unwrap().play.clone();
     let mut previous = stage.speaker.short.iter().find(|one| one.line.is_some()).unwrap().play.clone();
     assert!((previous.position().unwrap() - 0.5).abs() < 0.002);

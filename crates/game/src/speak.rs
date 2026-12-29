@@ -206,11 +206,15 @@ pub(crate) fn speakers(world: &World, tick: Tick) -> impl Iterator<Item = (Entit
     world.all::<SpokenLine>().filter_map(move |(who, own)| Some((who, own.at(tick)?)))
 }
 
-/// A line that `say` has begun in this tick, as a sound of its own if there is no record of it: the engine does not see
-/// the world of the speaker, or it is gone again. An entity of the world that it sees can have the same number.
-pub(crate) fn unseen(world: Option<&World>, sound: Sound, tick: Tick) -> Option<Sound> {
-    let own = world.zip(sound.by).and_then(|(world, who)| world.get::<SpokenLine>(who)?.at(tick));
-    if own.is_some_and(|line| line.began == tick.0 && line.line == sound.name) {
+/// Which world a line was said in, for the rest of the tick. A new level in its place has the same one.
+fn home(world: &World) -> usize {
+    std::ptr::from_ref(world).addr()
+}
+
+/// A line that `say` has begun in this tick, as a sound of its own if the engine does not see the world of the speaker.
+/// In the one that it sees the record begins the voice, or nothing does because the speaker is gone again.
+pub(crate) fn unseen(world: Option<&World>, (sound, said_in): (Sound, usize)) -> Option<Sound> {
+    if world.is_some_and(|world| home(world) == said_in && available::<SpokenLine>(world)) {
         return None;
     }
     Some(Sound { by: None, follows: false, ..sound })
@@ -311,12 +315,21 @@ impl<C> Step<'_, C> {
     /// `halt.mouth.toml`, which `agentengine mouths` makes. The log tells if the mouth stays still, and why. With several
     /// takes, give the name of the one to play.
     ///
+    /// The voice keeps time with the ticks: it waits while the game is held, and with [`Game::speed`](crate::Game::speed)
+    /// it is slower and deeper, or faster and higher. It stops when its speaker is despawned or the level changes.
+    ///
     /// The next line of the same figure takes the place of this one, and [`hush`](Self::hush) ends it. After a load or a
     /// rewind both voice and mouth go on in the middle of the word, and so they do for the guests
     /// of a root with `plan.prefab(..).speech()`. For that the game has to give its world through
     /// [`Game::world`](crate::Game::world) and `world_mut`. In any other world the voice plays once, does not go on after
     /// a load, and nothing can end it.
     pub fn say(&mut self, world: &mut World, who: Entity, line: &str) {
+        if !world.contains(who) {
+            return self.fault(
+                Fault::new(format!("nobody says `{line}`: the speaker is not in this world"))
+                    .fix("name an entity that is still there, and give the world that it is in"),
+            );
+        }
         let file = match recording(&self.base.library, line) {
             Ok(file) => file,
             Err(fault) => return self.fault(fault),
@@ -328,13 +341,14 @@ impl<C> Step<'_, C> {
             self.hush(world, one);
         }
         // The library has told what is wrong with the file.
-        let Some(length) = self.base.library.prepare_mouth(&file).filter(|_| world.contains(who)) else { return };
+        let Some(length) = self.base.library.prepare_mouth(&file) else { return };
         if let Some(why) = stays_still(world, &self.base.library, figure, &file) {
             let text = format!("{} speaks `{line}` without moving the mouth because {why}", world.label(who));
             self.log(json!({"level": "info", "text": text}));
         }
         let place = sound::place_of(world, who);
-        self.told.said.push(Sound { by: Some(who), speech: true, follows: true, ..Sound::new(&file, place) });
+        let sound = Sound { by: Some(who), speech: true, follows: true, ..Sound::new(&file, place) };
+        self.told.said.push((sound, home(world)));
         if available::<SpokenLine>(world) {
             let began = self.tick.0;
             let before = world.remove::<SpokenLine>(who);
@@ -346,7 +360,7 @@ impl<C> Step<'_, C> {
 
     /// End the line that this entity [says](Self::say), if there is one: the voice stops, and the mouth closes.
     pub fn hush(&mut self, world: &mut World, who: Entity) {
-        self.told.said.retain(|sound| sound.by != Some(who));
+        self.told.said.retain(|(sound, _)| sound.by != Some(who));
         if self.speaking(world, who)
             && let Some(own) = world.get_mut::<SpokenLine>(who)
         {
@@ -364,12 +378,13 @@ impl<C> Step<'_, C> {
     }
 }
 
-/// Whose line a guest gets for a root: that of its animated child, if this one has spoken for itself since.
+/// Whose line a guest gets for a root: its own or that of its animated child. Only one of them can still go on, and that
+/// one ends last. Of two that end together, the one that began first has something to be heard.
 #[cfg(feature = "multiplayer")]
 pub(crate) fn speaker(world: &World, root: Entity) -> Entity {
     let part = figure(world, root);
-    let began = |who| world.get::<SpokenLine>(who).map(|own| own.last.began);
-    if began(part) > began(root) { part } else { root }
+    let end = |who| world.get::<SpokenLine>(who).map(|own| (own.last.until, std::cmp::Reverse(own.last.began)));
+    if end(part) > end(root) { part } else { root }
 }
 
 #[cfg(feature = "multiplayer")]

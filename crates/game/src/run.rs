@@ -849,6 +849,8 @@ impl<G: Game> Screen<G> {
     fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
         let host = &mut self.host;
         let waits = host.session.settings.pauses && !host.session.controls.focused();
+        // What spoken lines keep time with.
+        let mut voices = 1.;
         if let Some(live) = &mut self.live {
             for _ in 0..self.clock.advance(elapsed).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
@@ -857,18 +859,21 @@ impl<G: Game> Screen<G> {
                 live(host)?;
             }
         } else if self.proof.is_some() {
+            voices = 0.;
             // The same picture all the time, whenever somebody looks.
             while self.end.is_some_and(|end| host.session.tick.0 < end) && host.session.broken.is_none() {
                 host.step();
             }
         } else if held || waits {
             // This time is not caught up, and the picture is the last tick and not one between two.
+            voices = 0.;
             self.clock = Clock::default();
             if std::mem::take(&mut self.once) {
                 host.step();
             }
         } else {
             let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session.state.game);
+            voices = speed as f32;
             for _ in 0..self.clock.advance(elapsed.mul_f64(speed)).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
@@ -881,6 +886,7 @@ impl<G: Game> Screen<G> {
         let (mut sounds, stingers) = (std::mem::take(&mut session.sounds), std::mem::take(&mut session.stingers));
         sounds.extend(self.host.menu.sounds.drain(..).map(|sound| Cue::plain(sound, library)));
         if let Some(speaker) = &mut self.speaker {
+            speaker.pace(if session.broken.is_some() { 0. } else { voices });
             session.heard_from(self.host.ear, |around| speaker.play(sounds, around, library));
             speaker.music(session.now.tune.as_ref(), stingers, library);
         }

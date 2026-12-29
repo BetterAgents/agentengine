@@ -3,7 +3,8 @@ use super::space::point;
 use super::ways::Route;
 use super::{Around, SoundSource, place_of};
 use crate::game::Told;
-use agentengine_core::Vec3;
+use crate::speak::speakers;
+use agentengine_core::{Tick, Vec3};
 use agentengine_world::Entity;
 use std::collections::BTreeMap;
 
@@ -19,13 +20,15 @@ pub struct Moving {
 }
 
 impl Motion {
-    pub fn tick(&mut self, around: &Around, told: &Told) {
+    pub fn tick(&mut self, around: &Around, told: &Told, tick: Tick) {
         if told.cut_all || around.world.is_none() {
             self.places.clear();
         }
         let Some(world) = around.world else { return };
         let sources = world.all::<SoundSource>().filter(|(_, source)| source.plays()).map(|(entity, _)| entity);
-        for entity in sources.chain(told.sounds.iter().filter_map(|sound| sound.by)) {
+        // After a load nobody has asked for the line that goes on.
+        let lines = speakers(world, tick).map(|(who, _)| who);
+        for entity in sources.chain(lines).chain(told.sounds.iter().filter_map(|sound| sound.by)) {
             self.places.entry(entity).or_default();
         }
         self.places.retain(|entity, place| {

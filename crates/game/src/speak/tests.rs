@@ -7,6 +7,10 @@ use std::fs;
 #[derive(Clone, Default, Reflect, Component)]
 struct Speaker;
 
+/// Somebody else who reads to the speaker.
+#[derive(Clone, Default, Reflect, Component)]
+struct Reader;
+
 /// A speaker that guests build without a prefab.
 #[cfg(feature = "multiplayer")]
 #[derive(Clone, Default, Reflect, Component)]
@@ -39,7 +43,7 @@ impl Game for Talk {
     const NAME: &str = "talk";
     type Command = String;
     fn types(types: &mut Types) {
-        types.add::<Speaker>();
+        types.add::<Speaker>().add::<Reader>();
         #[cfg(feature = "multiplayer")]
         types.add::<Target>().add::<Crier>();
     }
@@ -69,12 +73,31 @@ impl Game for Talk {
                 separate.by = Some(actor);
                 separate.follows = true;
                 step.say(&mut self.world, actor, "hurt");
-            } else if line == "child" {
-                let body = figure(&self.world, actor);
-                step.say(&mut self.world, body, "hurt");
             } else {
                 for line in line.split(" then ") {
                     match line {
+                        "child" => {
+                            let body = figure(&self.world, actor);
+                            step.say(&mut self.world, body, "hurt");
+                        }
+                        "shared" => {
+                            let reader = self.world.first::<Reader>().unwrap().0;
+                            step.say(&mut self.world, actor, "win");
+                            step.say(&mut self.world, reader, "hurt");
+                            self.world.attach(actor, Some(reader)).unwrap();
+                        }
+                        "body" => {
+                            let body = self.world.first::<Animator>().unwrap().0;
+                            self.world.attach(body, Some(actor)).unwrap();
+                        }
+                        "gone" => assert!(self.world.despawn(actor)),
+                        "level" => {
+                            // The new world gives the same number to somebody else.
+                            self.world = World::with_types(self.world.types().clone());
+                            let other = self.world.spawn("other");
+                            self.world.insert(other, Speaker);
+                            assert_eq!(other, actor);
+                        }
                         "hush" => step.hush(&mut self.world, actor),
                         line => step.say(&mut self.world, actor, line),
                     }
@@ -89,9 +112,20 @@ fn word(line: &str, began: u64) -> Spoken {
     Spoken { line: line.into(), began, until: began + 18 }
 }
 
-/// A record with nothing else in it, for a tick that may still come.
-fn put(play: &mut Play<Talk>, who: Entity, last: Spoken) {
-    play.game_mut().world.insert(who, SpokenLine { last, before: None });
+/// The record that a step of this tick leaves, without its sounds.
+fn told(play: &mut Play<Talk>, tick: u64, act: impl FnOnce(&mut Step<()>, &mut World)) {
+    let mut world = play.game().world.clone();
+    let (mut told, mut kept, mut order) = Default::default();
+    act(&mut Step::empty(Tick(tick), &[], &mut told, play.host.session.base(), &mut kept, &mut order), &mut world);
+    play.game_mut().world = world;
+}
+
+/// Somebody who has said nothing before begins a line, which may be in a tick that still comes.
+fn put(play: &mut Play<Talk>, who: Entity, line: &str, began: u64) {
+    told(play, began, |step, world| {
+        world.remove::<SpokenLine>(who);
+        step.say(world, who, line);
+    });
 }
 
 fn folder() -> Result<tempfile::TempDir> {
@@ -196,7 +230,7 @@ fn a_save_and_a_replay_before_the_first_word_wait_for_the_same_tick() -> Result 
     let mut play = start()?;
     play.step(3);
     let actor = play.game().actor();
-    put(&mut play, actor, word("hurt", 5));
+    put(&mut play, actor, "hurt", 5);
     let saved = play.save_bytes();
     play.load_bytes(&saved)?;
     play.host.session.record()?;
@@ -232,7 +266,7 @@ fn rewinding_a_copy_keeps_the_scheduled_word_and_resumes_a_live_word_once() -> R
     let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
     play.step(3);
     let actor = play.game().actor();
-    put(&mut play, actor, word("hurt", 5));
+    put(&mut play, actor, "hurt", 5);
     play.load_bytes(&play.save_bytes())?;
     let before = play.copy();
     for run in 0..3 {
@@ -622,7 +656,7 @@ fn two_speakers_that_come_to_share_a_figure_have_one_voice() -> Result {
     let root = play.game_mut().world.spawn("reader");
     play.send("win".into());
     play.host.step();
-    put(&mut play, root, word("hurt", 2));
+    put(&mut play, root, "hurt", 2);
     play.host.step();
     let cues = &play.host.session.sounds;
     assert_eq!(cues.iter().map(|cue| cue.sound.by).collect::<Vec<_>>(), [Some(body), Some(root)]);
@@ -641,6 +675,96 @@ fn two_speakers_that_come_to_share_a_figure_have_one_voice() -> Result {
         assert_eq!(speakers(&play.game().world, play.tick()).count(), 0);
     }
     assert_eq!(state_hash(loaded.game()), state_hash(play.game()));
+    Ok(())
+}
+
+#[test]
+fn two_that_come_to_share_a_figure_in_the_tick_of_their_lines_have_one_voice() -> Result {
+    let folder = folder()?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let body = play.game().actor();
+    let root = play.game_mut().world.spawn("reader");
+    play.game_mut().world.insert(root, Reader);
+    play.send("shared".into());
+    play.host.step();
+    assert_eq!(play.game().world.parent(body), Some(root));
+    let cues = &play.host.session.sounds;
+    assert_eq!(cues.len(), 1);
+    assert_eq!(speakers(&play.game().world, play.tick()).count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_speaker_that_is_gone_takes_its_voice_along_even_in_the_same_tick() -> Result {
+    let folder = folder()?;
+    for end in ["gone", "level"] {
+        // In the tick of the line.
+        let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        play.send(format!("hurt then {end}"));
+        play.host.step();
+        assert!(play.host.session.sounds.is_empty(), "{end}");
+        // In the middle of the word.
+        let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        play.host.step();
+        let voice = play.host.session.sounds[0].clone();
+        play.send(end.into());
+        play.host.step();
+        assert!(!voice.current(), "{end}");
+        assert!(play.host.session.sounds.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_speaker_that_does_not_exist_is_a_fault() -> Result {
+    let folder = folder()?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    // The step looks the speaker up before it says the last word.
+    play.send("gone then hurt".into());
+    play.host.step();
+    assert!(play.host.session.sounds.is_empty());
+    let log = format!("{:?}", play.host.session.log(Tick(0)));
+    assert!(log.contains("nobody says `hurt`") && log.contains("name an entity that is still there"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_line_whose_recording_is_gone_after_a_load_tells_so_once() -> Result {
+    let folder = folder()?;
+    let path = folder.path().join("assets/own.wav");
+    fs::write(&path, sound::wav(8000, &[0; 8000]))?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    play.send("own".into());
+    play.host.step();
+    let save = play.save_bytes();
+    fs::remove_file(path)?;
+    let mut loaded = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    for _ in 0..2 {
+        loaded.load_bytes(&save)?;
+        loaded.host.step();
+    }
+    let log = loaded.host.session.log(Tick(0));
+    let told = log.iter().filter(|(_, event)| event.to_string().contains("own.wav")).count();
+    assert_eq!(told, 1, "{log:?}");
+    Ok(())
+}
+
+#[test]
+fn a_resumed_line_is_heard_from_where_its_speaker_is() -> Result {
+    let folder = folder()?;
+    fs::write(
+        folder.path().join("assets/prefabs/speaker.toml"),
+        "transform = { position = [4,0,0] }\nanimator = { model = 'mannequin', graph = 'talk' }",
+    )?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    play.host.step();
+    let mut loaded = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    loaded.host.session.settings.hearing = Some(crate::Hearing { late: true, ..Default::default() });
+    loaded.load_bytes(&play.save_bytes())?;
+    loaded.host.step();
+    let who = loaded.game().actor();
+    let place = loaded.host.session.now.motion.as_ref().unwrap().heard(who, None).place;
+    assert_eq!(place, agentengine_core::Vec3::new(4., 0., 0.));
     Ok(())
 }
 
@@ -988,7 +1112,9 @@ mod guests {
             // In the failed-install test a field after speech deliberately drops its reference.
             plan.prefab::<Speaker>("speaker").speech().reference::<Target>(|target| target.0, |_| Target(None));
             plan.entity::<Crier>().speech();
-            plan.request::<u8>(|_, _, n| Ok(["hurt", "child", "hush"][usize::from(n)].into()));
+            plan.request::<u8>(
+                |_, _, n| Ok(["hurt", "child", "hush", "win then child", "body"][usize::from(n)].into()),
+            );
         }
         fn input(&self, _: PeerId, _: &Controls) {}
         fn command(_: PeerId, _: ()) -> String {
@@ -1150,6 +1276,97 @@ mod guests {
         Ok(())
     }
 
+    /// A root without a figure, and a body with one that nobody has attached yet.
+    fn apart(folder: &tempfile::TempDir) -> Result<(Play<Talk>, Entity, Entity)> {
+        fs::write(folder.path().join("assets/prefabs/speaker.toml"), "transform = {}")?;
+        let mut host = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        let root = host.game().actor();
+        let body = host.game_mut().world.spawn("body");
+        host.game_mut().world.insert(body, Animator::with_graph("mannequin", "talk"));
+        Ok((host, root, body))
+    }
+
+    #[test]
+    fn a_guest_hears_the_child_when_both_speak_in_one_tick() -> Result {
+        let folder = folder()?;
+        let (mut host, root, body) = apart(&folder)?;
+        host.game_mut().world.attach(body, Some(root))?;
+        let mut room = NetPlay::from_play(host, 2, Network::default())?;
+        room.step(30)?;
+        room.request(1, 3u8)?;
+        room.step(3)?;
+        let late = room.join(Network::default())?;
+        for id in [2, late] {
+            let cues = &room.peer(id)?.host.session.sounds;
+            assert_eq!(cues.iter().map(|cue| cue.file.as_str()).collect::<Vec<_>>(), ["hurt"], "player {id}");
+            assert_eq!(cues[0].sound.from, if id == late { 2. / 60. } else { 0. });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_guest_hears_a_body_that_joins_a_root_whose_later_line_is_over() -> Result {
+        let folder = folder()?;
+        let (mut host, root, body) = apart(&folder)?;
+        // The root says a short word in the first tick, after the body has begun a long one.
+        put(&mut host, body, "win", 0);
+        let mut room = NetPlay::from_play(host, 2, Network::default())?;
+        room.step(24)?;
+        assert!(room.peer(2)?.host.session.sounds.is_empty());
+        let host = room.peer(1)?;
+        let own = |who| host.game().world.get::<SpokenLine>(who).unwrap();
+        assert!(own(root).last.began > own(body).last.began);
+        assert!(own(root).at(host.tick()).is_none() && own(body).at(host.tick()).is_some());
+        room.request(1, 4u8)?;
+        room.step(1)?;
+        let guest = room.peer(2)?;
+        let cues = &guest.host.session.sounds;
+        assert_eq!(cues.iter().map(|cue| cue.file.as_str()).collect::<Vec<_>>(), ["win"]);
+        assert_eq!((cues[0].sound.by, cues[0].sound.from), (Some(guest.game().actor()), 25. / 60.));
+        Ok(())
+    }
+
+    #[test]
+    fn a_guest_far_away_says_at_each_tick_what_the_host_has_said() -> Result {
+        let folder = folder()?;
+        let host = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        let mut far = Network::rtt(120);
+        far.to_guest.jitter_ms = 25;
+        far.to_host.jitter_ms = 25;
+        let mut room = NetPlay::from_play(host, 2, far)?;
+        let (mut said, mut compared, mut exact) = (BTreeMap::new(), 0, 0);
+        let mut words = std::collections::BTreeSet::new();
+        for round in 0..90 {
+            // A new line takes the place of one that has gone on for 7 ticks, and a hush that of the third.
+            match round {
+                20 | 27 | 34 => drop(room.request(1, 0u8)?),
+                43 => drop(room.request(1, 2u8)?),
+                _ => {}
+            }
+            room.step(1)?;
+            let host = room.peer(1)?;
+            said.insert(host.tick(), host.game().saying().cloned());
+            let guest = room.peer(2)?;
+            if guest.game().world.first::<Speaker>().is_none() || guest.tick() < Tick(20) {
+                continue;
+            }
+            assert!(guest.tick() < room.tick(), "the guest shows an earlier tick");
+            // The record can come up to 3 ticks after the picture that needs it, but it never changes one before.
+            let saying = guest.game().saying().cloned();
+            let late = (0..=3).find(|&late| said.get(&Tick(guest.tick().0 - late)) == Some(&saying));
+            assert!(late.is_some(), "{:?}: {saying:?} and not {:?}", guest.tick(), said[&guest.tick()]);
+            exact += usize::from(late == Some(0));
+            // Nobody has listened, so the queue holds the one voice that goes on.
+            let voices = guest.host.session.sounds.iter().filter(|cue| cue.current()).count();
+            assert_eq!(voices, usize::from(saying.is_some()), "{:?}", guest.tick());
+            words.extend(saying.map(|saying| saying.began));
+            compared += 1;
+        }
+        assert!(exact > 40 && compared - exact <= 3 && words.len() == 3, "{exact} of {compared} ticks, {words:?}");
+        room.check()?;
+        Ok(())
+    }
+
     #[test]
     fn hush_reaches_a_guest_and_a_late_joiner() -> Result {
         let folder = folder()?;
@@ -1174,13 +1391,10 @@ mod guests {
     /// What a guest has installed after the host has said this.
     fn receive(play: &mut Play<Talk>, tick: u64, line: Option<&str>) {
         let root = play.game().actor();
-        let world = &mut play.game_mut().world;
-        let Some(line) = line else { return world.get_mut::<SpokenLine>(root).unwrap().end(Tick(tick)) };
-        let before = world.remove::<SpokenLine>(root).and_then(|mut own| {
-            own.end(Tick(tick));
-            if own.last.began < tick { Some(own.last) } else { own.before }
+        told(play, tick, |step, world| match line {
+            Some(line) => step.say(world, root, line),
+            None => step.hush(world, root),
         });
-        world.insert(root, SpokenLine { last: word(line, tick), before });
     }
 
     #[test]
@@ -1323,7 +1537,7 @@ mod guests {
         let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
         let root = play.game().actor();
         let installed = |play: &mut Play<Talk>, began| {
-            super::put(play, root, word("hurt", began));
+            super::put(play, root, "hurt", began);
         };
         installed(&mut play, 1);
         installed(&mut play, 4);

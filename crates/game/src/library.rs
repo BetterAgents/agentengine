@@ -546,7 +546,6 @@ impl Library {
 
     /// A recording and its keys share the visible edition of the models and graphs.
     pub(crate) fn prepare_mouth(&self, line: &str) -> Option<u64> {
-        self.version();
         let mut figures = self.0.figures.borrow_mut();
         crate::speak::load(self, figures.get_or_insert_with(Figures::default), line)
     }

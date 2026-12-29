@@ -63,21 +63,28 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
 /// Shared by inspection, queued sounds and the loudspeaker. The mixer only gets the value.
 pub(super) type Following = Rc<Cell<Place>>;
 
-/// The voice of a spoken line. It can wait several ticks for its first picture. After playback starts
-/// only its end matters, so following a moving speaker never seeks a running voice.
+/// The voice of a spoken line. It can wait several ticks for its first picture.
 #[derive(Debug)]
 pub(super) struct Line {
     file: String,
     began: u64,
+    /// The end of the recording, as long as nobody cuts it short.
+    until: u64,
     place: Following,
     /// In ticks. None once nobody says it any more.
     age: Cell<Option<u64>>,
+    /// It has ended before its time.
+    cut: Cell<bool>,
 }
 
 impl Line {
     /// Whether nobody says it any more: it is over, was hushed or replaced, or the state is another one.
     pub fn ended(&self) -> bool {
         self.age.get().is_none()
+    }
+    /// Whether the voice has to stop. One that has come to its end finishes the last samples by itself.
+    pub fn cut(&self) -> bool {
+        self.cut.get()
     }
     pub fn offset(&self) -> Option<f64> {
         self.age.get().map(|age| age as f64 / f64::from(Tick::RATE))
@@ -197,6 +204,7 @@ impl Now {
     pub(crate) fn end_lines(&mut self) {
         for line in std::mem::take(&mut self.lines).into_values() {
             line.age.set(None);
+            line.cut.set(true);
         }
     }
 
@@ -216,6 +224,8 @@ impl Now {
                 new.remove(who);
                 // A cut has forgotten who moves, but here the speaker is still the same.
                 self.followers.entry(*who).or_insert_with(|| Rc::downgrade(&line.place));
+            } else {
+                line.cut.set(tick.0 < line.until);
             }
             goes_on
         });
@@ -230,8 +240,14 @@ impl Now {
                 from: age as f64 / f64::from(Tick::RATE),
                 ..Sound::new(&now.line, Place::Everywhere)
             };
-            let (file, began, place) = (now.line.clone(), now.began, self.following(world, who));
-            let line = Rc::new(Line { file, began, place, age: Cell::new(Some(age)) });
+            let line = Rc::new(Line {
+                file: now.line.clone(),
+                began: now.began,
+                until: now.until,
+                place: self.following(world, who),
+                age: Cell::new(Some(age)),
+                cut: Cell::new(false),
+            });
             self.lines.insert(who, line.clone());
             cues.push(self.cue(Some(world), tick, (sound, now.line.clone()), Some(line), told));
         }

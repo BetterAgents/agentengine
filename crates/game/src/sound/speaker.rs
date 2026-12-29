@@ -87,6 +87,9 @@ pub struct Speaker {
     paths: Shared,
     /// Only the next listen knows this picture's listener and mute settings.
     pending_lines: Vec<Cue>,
+    /// How fast the ticks go by, and whether they stand still. Only spoken lines keep time with them.
+    pace: f32,
+    still: bool,
     space: Space,
     /// Last named response accepted by the mixer in each slot.
     pub(super) responses: [Option<(Whose, Model)>; ROOMS],
@@ -117,11 +120,33 @@ fn again(sound: Sound, following: Option<Following>, line: Option<Rc<Line>>) -> 
     line.map(|line| Cue { file: sound.name.clone(), sound, following, line: Some(line) })
 }
 
+/// So far a voice may be from the ticks, in seconds, before it is brought back to them.
+const SLACK: f64 = 0.15;
+
+/// The voice of a line and how it keeps time with the mouth, which the ticks move.
+struct Said {
+    line: Rc<Line>,
+    /// How long it is on its way to the ear.
+    late: f64,
+    /// Doubles each time, so that a computer that is always too slow does not make it stutter.
+    slack: f64,
+    /// Where it was at the last look. The mixer may not have moved it since.
+    seen: Option<f64>,
+    paused: bool,
+}
+
+impl Said {
+    fn new(line: Rc<Line>, late: f64) -> Self {
+        Self { line, late, slack: SLACK, seen: None, paused: false }
+    }
+}
+
 /// A line that began a while ago is on its way already. Only what is left of the way is silent.
-fn travel(own: &mut Player) {
+fn travel(own: &mut Player) -> f64 {
     let (from, late) = (own.start_seconds.unwrap_or(0.), f64::from(own.after));
     own.start_seconds = Some(from - late).filter(|from| *from > 0.);
     own.after = (late - from).max(0.) as f32;
+    late
 }
 
 struct Start {
@@ -141,15 +166,36 @@ struct Short {
     bus: usize,
     sound: Sound,
     following: Option<Following>,
-    line: Option<Rc<Line>>,
+    line: Option<Said>,
     way: Way,
 }
 
 impl Short {
     /// A full queue leaves the old voice here to be stopped again on the next picture.
     fn replaced(&self, controller: &mut Controller) -> bool {
-        self.line.as_ref().is_some_and(|line| line.ended())
+        self.line.as_ref().is_some_and(|said| said.line.cut() || said.paused && said.line.ended())
             && (!self.play.playing() || controller.stop(self.id).is_ok())
+    }
+
+    /// The ticks can stand still, and after a long picture some of them never come.
+    fn keep_time(&mut self, controller: &mut Controller, still: bool) {
+        let Some(said) = &mut self.line else { return };
+        let Some(offset) = said.line.offset() else { return };
+        if still {
+            said.paused = said.paused || controller.pause(self.id, true).is_ok();
+            return;
+        }
+        let (at, now) = ((offset - said.late).max(0.), self.play.position());
+        let moved = std::mem::replace(&mut said.seen, now) != now;
+        let away = moved && now.is_some_and(|now| (now - at).abs() > said.slack);
+        // What a full queue refuses comes with the next picture.
+        if (said.paused || away) && controller.seek(self.id, at).is_ok() {
+            if said.paused {
+                said.paused = controller.pause(self.id, false).is_err();
+            } else {
+                said.slack *= 2.;
+            }
+        }
     }
 }
 
@@ -260,6 +306,8 @@ impl Speaker {
             starting: Vec::new(),
             paths: Shared::default(),
             pending_lines: Vec::new(),
+            pace: 1.,
+            still: false,
             space: Space::default(),
             responses: [None; ROOMS],
             next: FIRST,
@@ -320,6 +368,7 @@ impl Speaker {
         // Include tagged speech in this picture's shared search, at the current offset.
         // If a full queue refused the new mute, wait with the line as well.
         if !self.pending_lines.is_empty()
+            && !self.still
             && self.buses[0].volume == loudness[0]
             && self.buses[SPEECH_BUS].volume == loudness[SPEECH_BUS]
         {
@@ -351,6 +400,14 @@ impl Speaker {
         let id = self.next;
         self.next = FIRST + (id + 1 - FIRST) % (FIRST_LAYER - FIRST);
         id
+    }
+
+    /// How fast the ticks go by from now on: 1 as usual, 0 while the game is held.
+    pub fn pace(&mut self, pace: f32) {
+        self.still = pace <= 0.;
+        if !self.still {
+            self.pace = pace.clamp(0.05, 16.);
+        }
     }
 
     pub fn play(&mut self, sounds: Vec<Cue>, around: &Around, library: &Library) {
@@ -415,6 +472,9 @@ impl Speaker {
             let bus = self.bus(&sound);
             let gain = line_gain(&self.buses, bus, line.is_some());
             let mut own = Player { polyphony: 8, bus, ..player(id, &sound, gain, &self.ear) };
+            if line.is_some() {
+                own.pitch = self.pace;
+            }
             if sound.from > 0. {
                 // The cursor rounds down. Recover a whole sample when dividing by the rate rounded it just below.
                 let rate = f64::from(clip.rate());
@@ -438,13 +498,12 @@ impl Speaker {
                 way = Way { wall: way.goal, asked: self.space.picture, ..way };
                 (own.air, own.after) = self.space.arrival(around, &rooms, &sound, way.wall, None);
             }
-            if line.is_some() {
-                travel(&mut own);
-            }
+            let late = if line.is_some() { travel(&mut own) } else { 0. };
             let Ok(play) = self.controller.play(own, clip) else {
                 self.pending_lines.extend(again(sound, following, line));
                 continue;
             };
+            let line = line.map(|line| Said::new(line, late));
             if following.is_some() || matters && self.short.len() < 128 {
                 self.short.push(Short { play, id, bus, sound, following, line, way });
             }
@@ -566,7 +625,7 @@ impl Speaker {
 
     /// Send some rays for the walls, and tell the mixer what the place does to each sound.
     fn walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32) {
-        // Following works also without hearing or rooms. Updates never seek or start the voice again.
+        // Following works also without hearing or rooms.
         self.short.retain_mut(|one| {
             if !one.play.playing() || one.replaced(&mut self.controller) {
                 return false;
@@ -574,9 +633,13 @@ impl Speaker {
             if let Some(place) = &one.following {
                 one.sound.place = place.get();
                 let gain = line_gain(&self.buses, one.bus, one.line.is_some());
-                let own = Player { bus: one.bus, ..player(one.id, &one.sound, gain, &self.ear) };
+                let mut own = Player { bus: one.bus, ..player(one.id, &one.sound, gain, &self.ear) };
+                if one.line.is_some() {
+                    own.pitch = self.pace;
+                }
                 let _ = self.controller.update(own);
             }
+            one.keep_time(&mut self.controller, self.still);
             true
         });
         if !self.space.used && self.starting.is_empty() {
@@ -694,13 +757,12 @@ impl Speaker {
                 }
                 (own.air, own.after) = self.space.arrival(around, rooms, &sound, way.wall, None);
             }
-            if line.is_some() {
-                travel(&mut own);
-            }
+            let late = if line.is_some() { travel(&mut own) } else { 0. };
             let Ok(play) = self.controller.play(own, source) else {
                 self.pending_lines.extend(again(sound, following, line));
                 continue;
             };
+            let line = line.map(|line| Said::new(line, late));
             if let Some(entity) = looping {
                 let name = sound.name.clone();
                 self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus });
