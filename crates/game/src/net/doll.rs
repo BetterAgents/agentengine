@@ -6,6 +6,7 @@
 //! until the figure has got up, because a guest advances no clips.
 use super::plan::{Local, NetId};
 use crate::library::Library;
+use agentengine_animation::doll::MAX_LIMBS;
 use agentengine_animation::{Animator, Doll, DollPhase};
 use agentengine_core::{Fault, Quat, Result, Tick, Vec3, closest};
 use agentengine_net::predict::INTERVAL;
@@ -18,7 +19,6 @@ use std::sync::Arc;
 
 /// Follows the registered fields in a sample. A root has fewer than 255 of them.
 pub(super) const FIELD: u8 = u8::MAX;
-const LIMBS: usize = 24;
 
 // What a reliable message says.
 const END: u8 = 0;
@@ -58,7 +58,7 @@ impl Pose {
         } else {
             doll.limbs.iter().map(|&limb| world.get::<Transform>(limb).copied()).collect::<Option<Vec<_>>>()?
         };
-        let hips = limbs.first().filter(|_| limbs.len() <= LIMBS)?.position;
+        let hips = limbs.first().filter(|_| limbs.len() <= MAX_LIMBS)?.position;
         let place = world.get::<Transform>(figure).filter(|_| figure != root).map(|t| t.position);
         let known = hips.is_finite() && place.is_none_or(Vec3::is_finite);
         let turns = limbs.iter().map(|t| t.rotation.to_array()).collect();
@@ -130,18 +130,12 @@ fn anchor(_: &World, _: Entity) -> Vec3 {
     Vec3::ZERO
 }
 
-/// Whether a figure of this root is down or getting up. Its player gives no input then that a guest could replay.
-pub(super) fn is_down(world: &World, root: Entity) -> bool {
-    world
-        .all::<Doll>()
-        .filter(|(_, doll)| doll.phase != DollPhase::Held || doll.start.is_some())
-        .any(|(figure, _)| std::iter::successors(Some(figure), |&e| world.parent(e)).any(|e| e == root))
-}
-
 impl Body {
     /// The reliable message that a guest needs after this tick, if any, and whether it begins a fall. `cut` for
     /// a root that is new to the guest, or that did not move to its place but was put there.
     pub fn reliable(&self, sent: Option<Sent>, cut: bool, cuts: &[Entity]) -> Result<Option<(Vec<u8>, Sent, bool)>> {
+        // A body that is still for a tick does not get in front of the others.
+        let turn = sent.map_or(Tick(0), |sent| sent.turn);
         let sent = sent.filter(|sent| !cut && sent.limbs == self.limbs && !cuts.contains(&self.limbs.0));
         if sent.is_some_and(|sent| !self.still || sent.safe == self.moves) {
             return Ok(None);
@@ -161,7 +155,7 @@ impl Body {
         for &turn in &self.pose.turns {
             pack(turn, RESTING).write(&mut out)?;
         }
-        let now = Sent { limbs: self.limbs, safe: self.moves, latest: self.moves, turn: Tick(0) };
+        let now = Sent { limbs: self.limbs, safe: self.moves, latest: self.moves, turn };
         Ok(Some((out, now, sent.is_none())))
     }
 
@@ -272,7 +266,7 @@ impl Track {
                 let part = String::from_utf8(get(bytes)?.to_vec()).map_err(|_| malformed())?;
                 let plan = u64::read(bytes)?;
                 let count = usize::from(u8::read(bytes)?);
-                if !(1..=LIMBS).contains(&count) || plan == 0 {
+                if !(1..=MAX_LIMBS).contains(&count) || plan == 0 {
                     return Err(malformed());
                 }
                 let anchors = (1..count).map(|_| Ok(unpack_anchor(u32::read(bytes)?))).collect::<Result<_>>()?;
@@ -347,6 +341,10 @@ impl Track {
             Some(last) if last.tick > frame.tick => return,
             Some(last) if last.tick == frame.tick => drop(self.frames.pop_back()),
             _ => {}
+        }
+        // As for places. A host that sends the future cannot fill the memory of a guest.
+        if self.frames.len() == 32 {
+            self.frames.pop_front();
         }
         self.frames.push_back(frame);
     }

@@ -214,8 +214,8 @@ net::message! { struct Used { times: u16 } }
   before it is encoded. `owner_only` sends a field only to that owner and clears it on transfer.
 - `on_spawn` initializes a field once per visible lifetime. `on_change` sends reliable changes, including
   removals. `sample` sends absolute values every third tick, within a budget of eight 1,000-byte packets per
-  guest, and fewer while the link still has earlier ones to send. The owner comes first, then roots waiting
-  longest. `step.cut(entity)` sends a discontinuity reliably.
+  guest, nine while a figure falls, and fewer while the link still has earlier ones to send. The owner comes
+  first, then roots waiting longest. `step.cut(entity)` sends a discontinuity reliably.
 - Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. Hidden targets
   become `None`. Cycles work because all visible roots are created before any references are resolved.
   Use `room.id(host_entity)` for the network number and `room.entity(peer, number)` for a local handle.
@@ -242,15 +242,20 @@ its prefab, one figure for each root.
   root while the body moves, then the last one reliably. For a figure of 24 limbs that adds less than 2 kB a second
   to what its root costs anyway. A body that sleeps adds nothing.
 - The poses of other players' figures share one packet a sample. When more than about ten move at once, each gets
-  its pose less often, and no root waits for them. On a thin link their poses and places become rarer in turn. The
-  own figure and its fall keep coming.
-- The fall is not predicted, not even for the player who owns the figure. Prediction pauses until the figure stands
-  again, and the player sees the fall as late as every other guest does.
-- Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to
-  what its own animator shows, within 0.15 seconds. The engine advances no clips on a guest.
+  its pose less often. On a thin link their poses and the places of other roots become rarer in turn. The own figure
+  and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
+- The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
+  does. Prediction stays paused until the game removes the `Doll` from the figure. Until then the body lies there.
+- After that a guest goes over to what its own animator shows, within 0.15 seconds. The engine advances no clips on
+  a guest.
 - Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
-- Without a character on the root, a part stands up where it fell. Somebody who joins after that sees it where the
-  prefab has it, because only the root has a place on the network.
+- Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
+  sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection
+  stalls through the whole fall.
+- Somebody who joins gets every lying body in the first frame of 64 KiB. About 200 of them with 24 limbs fill it, and
+  then nobody can join.
+- A root with more than 888 bytes of sampled fields has no room for a pose. Its figure goes from the start of the fall
+  to the pose at rest at once.
 
 ## Open a live room
 

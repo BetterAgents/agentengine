@@ -85,6 +85,12 @@ impl Objects {
         }
         Ok(changed)
     }
+    /// Whether a figure of this root is down. Its player gives no input then that a guest could replay.
+    /// What falls on another root that it carries belongs to that one. After a `limp` that follows the physics of
+    /// its tick this is false for one tick more, in which the host still moves the character as well.
+    pub fn is_down(&self, entity: Entity) -> bool {
+        self.down.contains_key(&entity)
+    }
     pub fn id(&self, entity: Entity) -> Option<NetId> {
         self.roots.get(&entity).map(|root| root.id)
     }
@@ -227,7 +233,7 @@ impl Projection {
         let mut result = Vec::new();
         let Some(world) = game.world() else { return Ok(result) };
         // Poses take turns. Those of the owner's figures go first. The others get less room on a link that is behind,
-        // but one of them always goes. A root with a pose goes before those that only have a place.
+        // but one of them always goes.
         let mut down: Vec<_> = self
             .names
             .iter()
@@ -241,10 +247,11 @@ impl Projection {
         for (other, _, id, body, sent) in down {
             let Some(pose) = body.sample(sent, tick)? else { continue };
             let room = if other { POSES * PACKETS.saturating_sub(behind) / PACKETS } else { POSES };
-            used += 3 + pose.0.len();
-            if used > room && (one || !other) {
-                break;
+            let size = 3 + pose.0.len();
+            if used + size > room && (one || !other) {
+                continue;
             }
+            used += size;
             one |= other;
             poses.insert(id, pose);
         }
@@ -253,14 +260,29 @@ impl Projection {
         let mut order: Vec<_> = self
             .names
             .iter()
+            .filter(|(e, id)| {
+                let kind = &plan.kinds[objects.roots[*e].kind as usize];
+                poses.contains_key(*id) || kind.fields.iter().any(|field| field.when == When::Sample)
+            })
             .map(|(&e, &id)| {
                 let sent = &self.sent[&id];
                 (sent.owner != peer, !poses.contains_key(&id), sent.sampled, id, e)
             })
             .collect();
         order.sort_unstable();
+        // Roots with a pose go before those that only have a place. But the first of them and the longest waiting of
+        // these take turns at the front, or large roots that fall would keep the others out for as long as they fall.
+        let falls = !poses.is_empty();
+        let own = order.partition_point(|&(other, ..)| !other);
+        let places = own + order[own..].partition_point(|&(_, place, ..)| !place);
+        if own < places && places < order.len() {
+            order[own + 1..=places].rotate_right(1);
+            if order[own + 1].2 < order[own].2 {
+                order.swap(own, own + 1);
+            }
+        }
         let mut packet = Vec::new();
-        for (other, _, _, id, entity) in order {
+        for (i, (other, _, _, id, entity)) in order.into_iter().enumerate() {
             let kind = &plan.kinds[objects.roots[&entity].kind as usize];
             let mut bytes = Vec::new();
             for (index, field) in kind.fields.iter().enumerate() {
@@ -281,9 +303,6 @@ impl Projection {
                 doll::FIELD.write(&mut bytes)?;
                 put(&mut bytes, pose)?;
             }
-            if bytes.is_empty() {
-                continue;
-            }
             let size = 10 + bytes.len();
             if size > BYTES {
                 return Err(Fault::new(format!("sample for root {} needs {size} bytes", kind.marker))
@@ -291,7 +310,9 @@ impl Projection {
             }
             if packet.len() + size > BYTES {
                 result.push(std::mem::take(&mut packet));
-                if result.len() >= packets || other && result.len() >= most {
+                // With a pose the first of the others may fit beside no own root. It can open one packet more.
+                let opens = falls && i == own;
+                if result.len() >= packets || other && !opens && result.len() >= most {
                     return Ok(result);
                 }
             }

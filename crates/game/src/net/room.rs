@@ -284,7 +284,7 @@ impl<G: Multiplayer> Authority<G> {
         let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
         if (sample_now || baseline || before != view.revision)
             && let Some(packet) =
-                self.plan.checkpoint(game, id, &view.names, session.tick, view.revision, peer.grant)?
+                self.plan.checkpoint(game, &self.objects, id, &view.names, session.tick, view.revision, peer.grant)?
         {
             out.datagrams.push(packet);
         }

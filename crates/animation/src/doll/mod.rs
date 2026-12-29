@@ -244,6 +244,7 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
     }
 }
 
+pub use plan::MAX_LIMBS;
 pub use tell::overlay_with;
 pub(crate) use tell::{overlay, tell};
 

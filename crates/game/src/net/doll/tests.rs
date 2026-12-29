@@ -1,16 +1,23 @@
 use super::*;
+use crate::net::plan::{Field, When};
 use crate::net::present::Presentation;
 use crate::net::replicate::{Objects, Projection, Replica};
-use crate::net::room::Authority;
+use crate::net::room::{Authority, Outgoing};
 use crate::net::{Conditions, Multiplayer, NetPlay, Network, Owner, PeerId, Plan, message};
 use crate::{Controls, Game, Play, Start, Step};
 use agentengine_animation::Limb;
-use agentengine_reflect::{Component, Reflect};
+use agentengine_reflect::{Component, Reflect, state_hash};
 use agentengine_world::{Random, Types};
 
 #[derive(Clone, Default, Reflect, Component)]
 struct Pawn;
 message! { #[derive(Clone,Reflect,Component)] struct Motor { x:i32 } }
+/// Bytes that a root adds to each sample.
+#[derive(Clone, Reflect, Component)]
+struct Load(u32);
+/// A root of which samples hold nothing.
+#[derive(Clone, Default, Reflect, Component)]
+struct Quiet;
 
 fn walk(motor: &mut Motor, input: &u8, _: Tick) {
     motor.x += i32::from(*input == WALK);
@@ -83,7 +90,7 @@ impl Game for Stage {
     const NAME: &str = "stage";
     type Command = (PeerId, u8);
     fn types(types: &mut Types) {
-        types.add::<Pawn>().add::<Owner>().add::<Motor>();
+        types.add::<Pawn>().add::<Owner>().add::<Motor>().add::<Load>().add::<Quiet>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
@@ -290,7 +297,7 @@ fn a_body_that_sleeps_costs_as_much_as_one_that_stands() -> Result {
 #[test]
 fn the_largest_figure_stays_below_two_kilobytes_in_every_second_of_a_fall() -> Result {
     let dir = folder(GRAPH)?;
-    for count in [18, LIMBS] {
+    for count in [18, MAX_LIMBS] {
         let mut bytes = Vec::new();
         for falls in [false, true] {
             let mut host = Play::<Stage>::in_folder(dir.path(), 7, None)?.still();
@@ -332,12 +339,134 @@ fn the_largest_figure_stays_below_two_kilobytes_in_every_second_of_a_fall() -> R
     Ok(())
 }
 
-/// Roots that nearly fill eight packets, and the falls of some, the first of them that of the guest. More falls than fit come later. On a link
-/// that is behind there is one packet a sample: the own root and its fall are always in it, and the others take turns.
+/// Many roots with a figure each. The first of them is that of the guest.
+struct Crowd {
+    _dir: tempfile::TempDir,
+    host: Play<Stage>,
+    room: Authority<Stage>,
+    ids: Vec<NetId>,
+    figures: Vec<Entity>,
+}
+
+/// The most ticks between two poses and between two places of each root, or nothing for what never came.
+struct Gaps {
+    poses: Vec<Option<u64>>,
+    places: Vec<Option<u64>>,
+    reliable: usize,
+    moving: usize,
+    /// Bytes of all samples and the most packets of one.
+    all: usize,
+    packets: usize,
+}
+
+impl Crowd {
+    /// `sizes` are the bytes that the place of each root takes in a packet, 54 or from 57.
+    fn new(sizes: &[u32]) -> Result<Self> {
+        let dir = folder(GRAPH)?;
+        let mut host = Play::<Stage>::in_folder(dir.path(), 7, None)?.still();
+        let mut room = Authority::new(&host.host.session)?;
+        // This one waits longest in every sample and must not take the turn of another.
+        room.plan.entity::<Quiet>();
+        if sizes.iter().any(|&size| size > 54) {
+            room.plan.kinds[0].fields.push(Field {
+                name: "load",
+                format: "load".into(),
+                when: When::Sample,
+                private: false,
+                encode: Box::new(|world, entity, _| Ok(vec![0; world.get::<Load>(entity).map_or(0, |l| l.0 as usize)])),
+                decode: Box::new(|_| Ok(Box::new(|_, _, _| Ok(())))),
+            });
+        }
+        let stage = host.game_mut();
+        let quiet = stage.world.spawn_unnamed();
+        stage.world.insert(quiet, Quiet);
+        let (mut roots, mut figures) = (vec![stage.root()], vec![stage.figure()]);
+        for _ in 1..sizes.len() {
+            let (root, figure) = (stage.world.spawn_unnamed(), stage.world.spawn_unnamed());
+            stage.world.with(root, Pawn).with(root, Transform::default()).with(figure, Transform::default());
+            stage.world.attach(figure, Some(root))?;
+            roots.push(root);
+            figures.push(figure);
+        }
+        for (&root, &size) in roots.iter().zip(sizes) {
+            stage.world.insert(root, Load(size.saturating_sub(57)));
+        }
+        room.admit(2, Tick(1))?;
+        room.objects.sync(host.game(), &room.plan, &host.host.session.base().library)?;
+        room.outgoing(&host.host.session, 2, true)?;
+        let ids = roots.iter().map(|&root| room.objects.id(root).unwrap()).collect();
+        Ok(Self { _dir: dir, host, room, ids, figures })
+    }
+
+    fn send(&mut self, tick: u64, waiting: usize) -> Result<Outgoing> {
+        let session = &mut self.host.host.session;
+        session.tick = Tick(tick);
+        self.room.objects.sync(&session.state.game, &self.room.plan, &session.state.base.library)?;
+        self.room.outgoing_behind(session, 2, false, waiting)
+    }
+
+    fn drop(&mut self, which: usize) {
+        self.host.game_mut().drop(self.figures[which], 9, MAX_LIMBS);
+    }
+
+    /// These fall for four seconds, and `moves` tells in which ticks.
+    fn gaps(
+        &mut self,
+        falls: std::ops::Range<usize>,
+        waiting: usize,
+        moves: impl Fn(usize, u64) -> bool,
+    ) -> Result<Gaps> {
+        let (mut reliable, mut moving, mut all, mut packets) = (0, 0, 0, 0);
+        let mut last = [BTreeMap::new(), BTreeMap::new()];
+        for tick in 1..=240 {
+            for which in falls.clone() {
+                if tick == 1 {
+                    self.drop(which);
+                } else if moves(which, tick) {
+                    self.host.game_mut().push(self.figures[which], tick as f32 * 0.02);
+                }
+            }
+            let out = self.send(tick, waiting)?;
+            reliable += out.reliable.iter().map(|frame| 4 + frame.len()).sum::<usize>();
+            let samples = || out.datagrams.iter().filter(|packet| packet[1] == crate::net::room::SAMPLE);
+            packets = packets.max(samples().count());
+            for packet in samples() {
+                assert!(packet.len() <= agentengine_net::DATAGRAM);
+                all += packet.len();
+                let mut bytes = &packet[18..];
+                while !bytes.is_empty() {
+                    let id = u64::read(&mut bytes)?;
+                    let mut fields = get(&mut bytes)?;
+                    let mut seen = vec![1];
+                    while !fields.is_empty() {
+                        let field = u8::read(&mut fields)?;
+                        let data = get(&mut fields)?;
+                        if field == FIELD {
+                            moving += 3 + data.len();
+                            seen.push(0);
+                        }
+                    }
+                    for what in seen {
+                        let (last, longest) = last[what].entry(id).or_insert((1, 0));
+                        (*longest, *last) = ((tick - *last).max(*longest), tick);
+                    }
+                }
+            }
+        }
+        let [poses, places] = last.map(|seen| {
+            let gap = |id: &NetId| seen.get(id).map(|&(last, longest): &(u64, u64)| longest.max(240 - last));
+            self.ids.iter().map(gap).collect()
+        });
+        Ok(Gaps { poses, places, reliable, moving, all, packets })
+    }
+}
+
+/// Roots that nearly fill eight packets, and the falls of some, the first of them that of the guest. More falls than
+/// fit come later. On a link that is behind there is one packet a sample: the own root and its fall are always in it,
+/// and the others take turns.
 #[test]
 fn many_falls_get_coarser_and_neither_a_root_nor_the_own_fall_waits_for_them() -> Result {
     const ROOTS: usize = 140;
-    let dir = folder(GRAPH)?;
     // Falls, bytes that wait, and the most ticks between two poses of another figure and between two places of a root.
     for (falls, waiting, coarse, late) in [
         (0, 0, 0, 3),
@@ -349,61 +478,143 @@ fn many_falls_get_coarser_and_neither_a_root_nor_the_own_fall_waits_for_them() -
         (10, 2000, 9, 6),
         (10, 4000, 27, 33),
     ] {
-        let mut host = Play::<Stage>::in_folder(dir.path(), 7, None)?.still();
-        let stage = host.game_mut();
-        let mut figures = vec![stage.figure()];
-        for _ in 1..ROOTS {
-            let (root, figure) = (stage.world.spawn_unnamed(), stage.world.spawn_unnamed());
-            stage.world.with(root, Pawn).with(root, Transform::default()).with(figure, Transform::default());
-            stage.world.attach(figure, Some(root))?;
-            figures.push(figure);
-        }
-        figures.truncate(falls);
-        let mut room = Authority::new(&host.host.session)?;
-        room.admit(2, Tick(1))?;
-        room.outgoing(&host.host.session, 2, true)?;
-        let own = room.objects.id(host.game().root()).unwrap();
-        let (mut reliable, mut moving) = (0, 0);
-        // The last tick and the longest gap, for the pose and the place of each root.
-        let mut gaps = [BTreeMap::new(), BTreeMap::new()];
-        for tick in 1..=240 {
-            for &figure in &figures {
-                match tick {
-                    1 => host.game_mut().drop(figure, 9, LIMBS),
-                    _ => host.game_mut().push(figure, tick as f32 * 0.02),
-                }
-            }
-            host.host.session.tick = Tick(tick);
-            room.objects.sync(host.game(), &room.plan, &host.host.session.base().library)?;
-            let out = room.outgoing_behind(&host.host.session, 2, false, waiting)?;
-            reliable += out.reliable.iter().map(|frame| 4 + frame.len()).sum::<usize>();
-            for packet in out.datagrams.iter().filter(|packet| packet[1] == crate::net::room::SAMPLE) {
-                let mut bytes = &packet[18..];
-                while !bytes.is_empty() {
-                    let id = u64::read(&mut bytes)?;
-                    // The place of a root needs 44 bytes.
-                    let pose = get(&mut bytes)?.len() - 44;
-                    moving += pose;
-                    for gaps in &mut gaps[usize::from(pose == 0)..] {
-                        let (last, longest) = gaps.entry(id).or_insert((1, 0));
-                        (*longest, *last) = (tick.max(*last + *longest) - *last, tick);
-                    }
-                }
-            }
-        }
-        let [mut poses, mut places] = gaps.map(|gaps| {
-            gaps.into_iter().map(|(id, (last, longest))| (id, longest.max(240 - last))).collect::<BTreeMap<_, u64>>()
-        });
-        assert_eq!((poses.len(), places.len()), (falls, ROOTS));
-        assert!(poses.remove(&own).is_none_or(|gap| gap == 3) && places.remove(&own) == Some(3));
-        let most = |gaps: BTreeMap<_, u64>| gaps.into_values().max().unwrap_or(0);
-        let (pose, place) = (most(poses), most(places));
+        let Gaps { poses, places, reliable, moving, .. } =
+            Crowd::new(&[54; ROOTS])?.gaps(0..falls, waiting, |_, _| true)?;
+        assert!(poses.iter().enumerate().all(|(i, gap)| gap.is_some() == (i < falls)), "{poses:?}");
+        assert!(places.iter().all(Option::is_some), "{places:?}");
+        assert!(poses[0].is_none_or(|gap| gap == 3) && places[0] == Some(3));
+        let most = |gaps: &[Option<u64>]| gaps[1..].iter().flatten().max().copied().unwrap_or(0);
+        let (pose, place) = (most(&poses), most(&places));
         eprintln!(
             "{falls} falls, {waiting} B wait: {reliable} B to begin, {} B/s, others: a pose every {pose} ticks, a place every {place}",
             moving / 4
         );
         assert!(moving / 4 <= 20 * agentengine_net::DATAGRAM && pose <= coarse && place <= late);
     }
+    Ok(())
+}
+
+/// A few large roots fill a packet, so those with a pose could take everything that the link has room for.
+#[test]
+fn large_roots_that_stand_take_turns_with_those_that_fall() -> Result {
+    // Bytes of each root, bytes that wait, falls of others, and the most packets and ticks between two poses and two
+    // places. Five more roots stand.
+    for (size, waiting, falls, packets, pose, place) in
+        [(54, 4000, 1, 1, 3, 3), (320, 4000, 1, 1, 18, 18), (460, 4000, 1, 2, 18, 18), (430, 0, 12, 9, 6, 18)]
+    {
+        let sizes = vec![size; 6 + falls];
+        let calm = Crowd::new(&sizes)?.gaps(0..0, waiting, |_, _| true)?;
+        let gaps = Crowd::new(&sizes)?.gaps(1..1 + falls, waiting, |_, _| true)?;
+        eprintln!(
+            "{size} B a root, {waiting} B wait, {falls} falls: poses {:?}, places {:?}, {} packets, {} B/s; without a fall places {:?}, {} packets, {} B/s",
+            gaps.poses,
+            gaps.places,
+            gaps.packets,
+            gaps.all / 4,
+            calm.places,
+            calm.packets,
+            calm.all / 4
+        );
+        assert_eq!(gaps.places[0], Some(3));
+        assert!(gaps.poses[1..=falls].iter().all(|gap| gap.is_some_and(|gap| gap <= pose)), "{size}: {:?}", gaps.poses);
+        assert!(gaps.places.iter().all(|gap| gap.is_some_and(|gap| gap <= place)), "{size}: {:?}", gaps.places);
+        assert!(gaps.packets <= packets, "{size}: {} packets", gaps.packets);
+    }
+    Ok(())
+}
+
+/// The own root, then those that have waited longest, in whole packets. A root of which samples hold nothing is among
+/// them and changes no byte.
+#[test]
+fn without_a_fall_samples_are_what_they_were_before_there_were_poses() -> Result {
+    const BYTES: usize = agentengine_net::DATAGRAM - 18;
+    for (own, waiting) in [(54, 0), (54, 2000), (54, 4000), (700, 0), (700, 2000), (700, 4000)] {
+        let sizes: Vec<_> = std::iter::once(own).chain((0..60).map(|i| [54, 320, 460, 130][i % 4])).collect();
+        let mut crowd = Crowd::new(&sizes)?;
+        let mut sampled = vec![0; sizes.len()];
+        for tick in (3..=90).step_by(3) {
+            let mut order: Vec<_> = (0..sizes.len()).collect();
+            order.sort_by_key(|&i| (i > 0, sampled[i], crowd.ids[i]));
+            let most = 8_usize.saturating_sub(2 * waiting / agentengine_net::DATAGRAM);
+            let (mut wanted, mut packet) = (Vec::new(), Vec::new());
+            let world = &crowd.host.game().world;
+            for i in order {
+                let root = world.parent(crowd.figures[i]).unwrap();
+                let mut fields = Vec::new();
+                for (index, field) in crowd.room.plan.kinds[0].fields.iter().enumerate() {
+                    (index as u8).write(&mut fields)?;
+                    put(&mut fields, &(field.encode)(world, root, &BTreeMap::new())?)?;
+                }
+                if packet.len() + 10 + fields.len() > BYTES {
+                    wanted.push(std::mem::take(&mut packet));
+                    if wanted.len() >= 8 || i > 0 && wanted.len() >= most {
+                        break;
+                    }
+                }
+                crowd.ids[i].write(&mut packet)?;
+                put(&mut packet, &fields)?;
+                sampled[i] = tick;
+            }
+            if !packet.is_empty() {
+                wanted.push(packet);
+            }
+            let sent = crowd.send(tick, waiting)?.datagrams;
+            let sent: Vec<_> = sent.iter().filter(|p| p[1] == crate::net::room::SAMPLE).map(|p| &p[18..]).collect();
+            assert!(sent == wanted, "own root of {own} B, {waiting} B wait, tick {tick}");
+        }
+    }
+    Ok(())
+}
+
+/// Such a body sends a pose reliably and has another one that is new in each sample.
+#[test]
+fn a_body_that_stops_for_a_tick_takes_no_turn_from_another() -> Result {
+    let gaps = Crowd::new(&[54; 3])?.gaps(1..3, 4000, |which, tick| which == 1 || tick % 3 != 2)?;
+    assert!(gaps.poses[1..].iter().all(|gap| gap.is_some_and(|gap| gap <= 6)), "{:?}", gaps.poses);
+    Ok(())
+}
+
+#[test]
+fn a_pose_without_room_beside_its_root_passes_the_turn_on() -> Result {
+    let gaps = Crowd::new(&[54, 900, 54])?.gaps(1..3, 4000, |_, _| true)?;
+    assert!(gaps.poses[1].is_none() && gaps.poses[2].is_some_and(|gap| gap <= 6), "{:?}", gaps.poses);
+    assert!(gaps.places.iter().all(|gap| gap.is_some_and(|gap| gap <= 6)), "{:?}", gaps.places);
+    Ok(())
+}
+
+#[test]
+fn more_own_falls_than_fit_leave_one_pose_for_another_player() -> Result {
+    let mut crowd = Crowd::new(&[54; 14])?;
+    // A player predicts one root only.
+    crowd.room.plan.rules.clear();
+    let world = &mut crowd.host.game_mut().world;
+    for &figure in &crowd.figures[..13] {
+        world.insert(world.parent(figure).unwrap(), Owner(2));
+    }
+    let Gaps { poses, .. } = crowd.gaps(0..14, 0, |_, _| true)?;
+    assert!(poses[13] == Some(3) && poses.iter().all(|gap| gap.is_some_and(|gap| gap <= 6)), "{poses:?}");
+    Ok(())
+}
+
+#[test]
+fn a_passenger_who_goes_limp_does_not_stop_the_driver() -> Result {
+    let mut crowd = Crowd::new(&[54; 2])?;
+    let world = &mut crowd.host.game_mut().world;
+    let [driver, passenger] = [0, 1].map(|i| world.parent(crowd.figures[i]).unwrap());
+    world.attach(passenger, Some(driver))?;
+    let mut motor = |tick| -> Result<_> {
+        let out = crowd.send(tick, 0)?;
+        let checkpoint = out.datagrams.iter().find(|packet| packet[1] == crate::net::motion::OWNER).unwrap().len();
+        match tick {
+            3 => crowd.drop(1),
+            6 => crowd.drop(0),
+            _ => {}
+        }
+        Ok(checkpoint)
+    };
+    let (stands, carries, falls) = (motor(3)?, motor(6)?, motor(9)?);
+    assert_eq!(carries, stands);
+    assert!(falls < stands);
     Ok(())
 }
 
@@ -720,18 +931,71 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
 }
 
 #[test]
+fn a_guest_keeps_no_more_of_a_fall_than_of_a_path() -> Result {
+    let mut pair = Pair::new()?;
+    for tick in 1..=300 {
+        pair.host.set(tick as f32);
+        pair.send(tick, &[])?;
+    }
+    assert!(pair.replica.down.values().all(|track| track.frames.len() <= 32));
+    pair.show(300);
+    assert_eq!(pair.hips(), Some(300.));
+    Ok(())
+}
+
+#[test]
 fn a_broken_packet_changes_nothing() -> Result {
     let mut pair = Pair::new()?;
     pair.send(1, &[])?;
+    let state = |pair: &Pair| {
+        let Replica { revision, last, down, cuts, .. } = &pair.replica;
+        let frames: Vec<_> = down.values().map(|track| track.frames.len()).collect();
+        (state_hash(&pair.guest.game().world), *revision, last.clone(), frames, cuts.clone())
+    };
+    let root = pair.host.root();
+    pair.host.world.insert(root, Transform::at(Vec3::UP));
     pair.host.set(2.);
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
     assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[])?.is_none());
     let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), 0)?.remove(0);
-    let world = &mut pair.guest.host.session.state.game.world;
+    let before = state(&pair);
+    let read = |pair: &mut Pair, bytes: &[u8]| {
+        pair.replica.sample(&mut pair.guest.host.session.state.game.world, &pair.plan, Tick(3), bytes)
+    };
     for at in 0..sample.len() {
-        assert!(pair.replica.sample(world, &pair.plan, Tick(3), &sample[..at]).is_err(), "{at}");
+        assert!(read(&mut pair, &sample[..at]).is_err() && state(&pair) == before, "{at}");
     }
-    assert!(pair.replica.sample(world, &pair.plan, Tick(3), &sample)?);
+    // The place is whole and only the pose is short.
+    let (place, pose) = sample[10..].split_at(44);
+    let mut fields = [place, &[FIELD][..]].concat();
+    put(&mut fields, &pose[3..pose.len() - 1])?;
+    let mut short = sample[..8].to_vec();
+    put(&mut short, &fields)?;
+    assert!(read(&mut pair, &short).is_err() && state(&pair) == before);
+    assert!(read(&mut pair, &sample)? && state(&pair) != before);
+
+    // The same for a reliable message that first puts the root somewhere and then begins a fall.
+    pair.host.world.insert(root, Transform::at(Vec3::BACK));
+    pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
+    let whole = pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[root])?.unwrap();
+    let before = state(&pair);
+    let read = |pair: &mut Pair, bytes: &[u8]| {
+        pair.replica.changes(&mut pair.guest.host.session, &pair.plan, 2, pair.view.revision, Tick(4), bytes)
+    };
+    // The operation, the root, its kind, its owner, the cut and the place come before the fall.
+    let begins = 1 + 8 + 1 + 4 + 1 + 2 + 44;
+    for at in (0..begins).chain(begins + 1..whole.len()) {
+        assert!(read(&mut pair, &whole[..at]).is_err() && state(&pair) == before, "{at}");
+    }
+    let what = begins + 1 + 8 + 2;
+    assert_eq!(whole[what], START);
+    for wrong in [END, REST, 9] {
+        let mut bad = whole.clone();
+        bad[what] = wrong;
+        assert!(read(&mut pair, &bad).is_err() && state(&pair) == before, "{wrong}");
+    }
+    read(&mut pair, &whole)?;
+    assert!(state(&pair) != before);
 
     let body = |pair: &Pair, sent| -> Result<_> {
         let library = &pair.guest.host.session.base().library;
@@ -752,6 +1016,66 @@ fn a_broken_packet_changes_nothing() -> Result {
     let mut track = Track::default();
     assert!(track.reliable(Tick(1), &start, false)?);
     assert!(track.reliable(Tick(4), &[END, 0], false)?);
+    Ok(())
+}
+
+/// A picture between two ticks blends the bones, the figure and its root by themselves on both computers.
+#[test]
+fn a_picture_between_two_ticks_shows_the_same_limbs_on_a_root_that_moves_turns_and_is_scaled() -> Result {
+    use crate::places::Places;
+    use agentengine_animation::Poses;
+    let mut pair = Pair::new()?;
+    let library = pair.guest.host.session.base().library.clone();
+    let plan = library.figures_of(&pair.host.world).doll_plan("mannequin", "move").unwrap().clone();
+    let limbs = |world: &World, places: &Places, poses: &Poses, figure, weight| -> Vec<(Vec3, Quat)> {
+        let whole = places.global(world, figure, weight);
+        let skeleton = library.figures_of(world).rig("mannequin").unwrap().skeleton.clone();
+        let bones = poses.pose(figure, weight).unwrap().places(&skeleton);
+        let place = |limb: &agentengine_animation::LimbPlan| whole * bones[limb.bone];
+        plan.limbs.iter().map(place).map(|t| (t.origin, t.basis.get_rotation_quaternion())).collect()
+    };
+    let (root, figure, copy) = (pair.host.root(), pair.host.figure(), pair.guest.game().figure());
+    let falling = pair.host.world.get::<Doll>(figure).unwrap().limbs.clone();
+    let (mut places, mut poses, mut there) = (Places::default(), Poses::new(), BTreeMap::new());
+    let mut worst = [(0.0_f64, 0.0_f64); 2];
+    for tick in 1..=30_u64 {
+        let world = &mut pair.host.world;
+        places.keep(Some(world));
+        let at = tick as f64;
+        let moved =
+            Transform::at(Vec3::BACK * (0.05 * at)).turned(Vec3::UP, (3. * at) as f32).scaled(Vec3::new(1., 1.2, 1.));
+        world.insert(root, moved);
+        let mut hung: Vec<Transform> = Vec::new();
+        for (i, (&limb, part)) in falling.iter().zip(&plan.limbs).enumerate() {
+            let turn = Quat::from_axis_angle(Vec3::BACK, 0.05 * at + 0.2 * i as f64);
+            let place = part.parent.map_or(Vec3::new((0.04 * at) as f32, 0.9, 0.), |up| {
+                let up = hung[usize::from(up)];
+                up.position + up.rotation * anchor(world, limb)
+            });
+            hung.push(Transform { rotation: turn, ..Transform::at(place) });
+            world.insert(limb, hung[i]);
+        }
+        let hips = hung[0].position;
+        let below = world.global(root).affine_inverse() * Vec3::new(hips.x, 0., hips.z);
+        world.insert(figure, Transform::at(below));
+        poses.update_at(world, &library.figures_of(world), tick);
+        there.insert(tick, [0.5, 1.].map(|weight| limbs(world, &places, &poses, figure, weight)));
+        pair.send(tick, &[])?;
+        let Some(shown) = tick.checked_sub(3).filter(|&shown| shown > 0) else { continue };
+        pair.show(shown);
+        // The first one has nothing before it.
+        for ((worst, weight), there) in worst.iter_mut().zip([0.5, 1.]).zip(&there[&shown]).filter(|_| shown > 1) {
+            let session = &pair.guest.host.session;
+            let here = limbs(&pair.guest.game().world, &session.places, &session.poses, copy, weight);
+            for (here, there) in here.iter().zip(there) {
+                worst.0 = worst.0.max(here.1.angle_to(there.1).to_degrees());
+                worst.1 = worst.1.max(here.0.distance_to(there.0));
+            }
+        }
+    }
+    eprintln!("between two ticks and at one: {worst:?} degrees and metres");
+    let [between, at] = worst;
+    assert!(at.0 < 1.6 && between.0 < at.0 + 0.2 && between.1 < at.1 + 0.005, "{worst:?}");
     Ok(())
 }
 
@@ -919,5 +1243,25 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
     let world = &room.peer(owner)?.game().world;
     assert!(world.first::<Doll>().is_none());
     assert!(world.first::<Character>().is_some_and(|(_, character)| character.walk.x > 0.));
-    room.check()
+    room.check()?;
+
+    // The solver keeps the body in motion until it lies, so the pose at rest is sent once.
+    let mut host = Play::<Fall>::in_folder(dir.path(), 5, None)?.still();
+    let mut room = Authority::new(&host.host.session)?;
+    room.admit(2, Tick(1))?;
+    room.outgoing(&host.host.session, 2, true)?;
+    let mut rests = Vec::new();
+    for tick in 1..=500 {
+        room.step(&mut host.host)?;
+        for frame in room.outgoing(&host.host.session, 2, false)?.reliable {
+            // After the kind, the tick and the revision comes the only operation, and after its root the message.
+            if frame[0] == crate::net::messages::CHANGES && frame.len() > 28 && frame[17] == 3 && frame[28] == REST {
+                rests.push(tick);
+            }
+        }
+    }
+    assert_eq!(host.game().world.first::<Doll>().unwrap().1.phase, DollPhase::Lying);
+    eprintln!("the pose at rest was sent in ticks {rests:?}");
+    assert_eq!(rests.len(), 1, "{rests:?}");
+    Ok(())
 }
