@@ -80,6 +80,41 @@ impl Motions {
     /// The best eligible row. With a current row, `feel` discounts its cost by up to one squared spread.
     /// Ties go to the lower row, including ties with the discounted cost.
     pub fn search(&self, query: &[i16; 32], current: Option<u32>) -> Option<u32> {
+        self.nearest(query, current, |_| true)
+    }
+
+    /// At a forced exit the last eligible row can otherwise win over and over, playing
+    /// just one recorded interval. Prefer enough room to reach the next regular search,
+    /// also when the closest two ends belong to different clips. Short sets still play.
+    pub(super) fn choose(&self, query: &[i16; 32], current: Option<u32>) -> Option<u32> {
+        let best = self.search(query, current)?;
+        if current.and_then(|i| self.frames.get(i as usize)).is_some_and(|f| f.last)
+            && !self.room(best as usize)
+            && !self.still(best as usize)
+        {
+            return self.nearest(query, None, |i| self.room(i)).or(Some(best));
+        }
+        Some(best)
+    }
+
+    /// A recorded stop can use the remainder of the clip. A turn in place or
+    /// a later change of support is not a stop, even when the next row is still.
+    pub(super) fn still(&self, i: usize) -> bool {
+        let Some((a, tail)) = self.frames.get(i..).and_then(|rows| rows.split_first()) else { return false };
+        !a.last
+            && tail.first().is_some_and(|next| next.clip == a.clip && next.last)
+            && tail
+                .iter()
+                .take_while(|b| b.clip == a.clip)
+                .all(|b| a.root == b.root && a.yaw == b.yaw && a.planted == b.planted)
+    }
+
+    pub(super) fn room(&self, i: usize) -> bool {
+        const ROWS: usize = (EVERY * 30).div_ceil(Tick::RATE as u64) as usize;
+        self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last)
+    }
+
+    fn nearest(&self, query: &[i16; 32], current: Option<u32>, allow: impl Fn(usize) -> bool) -> Option<u32> {
         let n = self.frames.len().min(self.features.len());
         let mut best = (i64::MAX, usize::MAX);
         if let Some(i) = current.map(|i| i as usize).filter(|&i| i < n && !self.frames[i].last) {
@@ -100,7 +135,7 @@ impl Motions {
                     continue;
                 }
                 for i in first..(first + SMALL).min(n) {
-                    if !self.frames[i].last {
+                    if !self.frames[i].last && allow(i) {
                         best = best.min((distance(query, &self.features[i]), i));
                     }
                 }

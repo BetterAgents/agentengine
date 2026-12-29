@@ -20,6 +20,7 @@ pub(super) struct Sequence {
     clip: Arc<Clip>,
     start: usize,
     count: usize,
+    rest: Option<usize>,
     stances: Vec<(f64, usize)>,
 }
 
@@ -54,7 +55,8 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
             let previous = stances[i - 1].1;
             stances[i].1 = previous + if previous % 2 == stances[i].1 { 2 } else { 1 };
         }
-        sequences.push(Sequence { clip, start, count, stances });
+        let rest = rows.iter().rposition(|f| !f.last).map(|i| start + i).filter(|&i| set.still(i));
+        sequences.push(Sequence { clip, start, count, rest, stances });
         start += count;
     }
     if start != set.frames.len() {
@@ -257,11 +259,20 @@ pub(crate) fn step(
     };
     let due = changed(playing, &wish) || tick % EVERY == time.entity.index() as u64 % EVERY;
     let once = playing.once || matched.once;
+    // The tail cannot win a search, but a stop already playing there can finish
+    // its gesture. Ask on schedule and on changed wishes, and cut at the real end.
+    let resting = playing.cuts.last().and_then(|cut| {
+        let sequence = &matched.clips[usize::from(cut.clip)];
+        sequence
+            .rest
+            .filter(|&at| current.is_some_and(|i| i >= at) && cut.time + cut.since < f64::from(sequence.clip.length))
+    });
     let mut switched = false;
-    if current.is_none_or(|i| !once && (due || set.frames[i].last)) {
+    if current.is_none_or(|i| !once && (due || (set.frames[i].last && resting.is_none()))) {
         let row = current.map(|i| i as u32);
         let query = set.query(row, &wish);
-        if let Some(next) = set.search(&query, row).filter(|&next| Some(next) != row) {
+        if let Some(next) = set.choose(&query, row).filter(|&next| Some(next) != row && Some(next as usize) != resting)
+        {
             push(&mut playing.cuts, &set.frames[next as usize], |cut| {
                 let mut pose = machine.rig.skeleton.rest.clone();
                 matched.clips[usize::from(cut.clip)].clip.sample(cut.time as f32, &mut pose);

@@ -82,15 +82,48 @@ fn walker(n: usize) -> Motions {
 fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
     for (rows, count) in [(173 * 9 + 77, 1_000), (54_000, 16)] {
         let mut set = walker(rows);
+        // Count forwards one row at a time in the full scan, independently of the box filter.
+        let mut eligible = set.clone();
+        for (j, frame) in eligible.frames.iter_mut().enumerate() {
+            frame.last |= (1..=3).any(|step| set.frames.get(j + step).is_none_or(|f| f.last || f.clip != frame.clip));
+        }
         for i in 0..count {
             let current = (i % 4 != 0).then_some(((i * 7919) % rows) as u32);
             set.feel = (i % 11) as f32 / 10.;
             let (s, c) = real::sincosf(i as f32 * 0.13);
             let wish = Wish { speed: Vec3::new(s, 0., -1.3 * c), heading: f64::from(s), path: None };
             let q = set.query(current, &wish);
-            assert_eq!(set.search(&q, current), plain(&set, &q, current), "query {i}, {rows} rows");
+            let raw = plain(&set, &q, current);
+            assert_eq!(set.search(&q, current), raw, "query {i}, {rows} rows");
+            if current.is_some_and(|n| set.frames[n as usize].last) {
+                assert_eq!(set.choose(&q, current), plain(&eligible, &q, None).or(raw));
+            }
         }
     }
+}
+
+#[test]
+fn a_forced_exit_breaks_ties_by_row_across_large_boxes() {
+    let mut set = walker(54_000);
+    let mut q = [0; 32];
+    q[..27].fill(i16::MAX);
+    for row in &mut set.features {
+        row[..27].fill(i16::MIN);
+    }
+    // Equal exact matches at two moving ends. Two more ties have exactly three rows left.
+    for clip in [100, 311] {
+        let first = clip * 173;
+        set.features[first + 140] = q;
+        set.features[first + 137] = q;
+        set.features[first + 137][0] -= 1;
+    }
+    index(&mut set);
+    let end = Some(141);
+    assert_eq!(set.search(&q, end), Some(100 * 173 + 140));
+    assert_eq!(set.choose(&q, end), Some(100 * 173 + 137));
+    assert_eq!(set.choose(&q, None), plain(&set, &q, None));
+    // A later seed cannot win a tie when the discount is zero.
+    assert_eq!(set.choose(&q, Some(311 * 173 + 140)), Some(100 * 173 + 140));
 }
 
 #[test]
@@ -501,8 +534,20 @@ fn restarting_the_only_eligible_row_still_lets_the_first_pose_fade() {
     Arc::make_mut(&mut short.clips[1]).length = 32. / 30.;
     short.frames.truncate(121 + 33);
     short.features.truncate(short.frames.len());
-    short.frames[122..].iter_mut().for_each(|frame| frame.last = true);
+    // Neither clip has room for a whole search interval. The only moving row must still play.
+    short.frames.drain(33..121);
+    short.features.drain(33..121);
+    Arc::make_mut(&mut short.clips[0]).length = 32. / 30.;
+    short.frames.iter_mut().for_each(|frame| frame.last = frame.index != 0);
     index(&mut short);
+    for end in [1, 34] {
+        for winner in [0, 33] {
+            let q = &short.features[winner];
+            let best = plain(&short, q, Some(end));
+            assert_eq!(best, Some(winner as u32));
+            assert_eq!(short.choose(q, Some(end)), best);
+        }
+    }
     lib.add_motions("walks", short);
     go(&mut world, &lib, who, 0, DT, 0.);
     for tick in 1..=30 {
@@ -649,4 +694,118 @@ fn cuts_fit_a_different_skeleton_once_when_the_graph_is_prepared() {
     assert!(pose.bones[1].position.x > 0.3);
     assert!((pose.bones[1].position.y - 1.5).abs() < 1e-5);
     assert_ne!(pose.bones[2].rotation, Quat::IDENTITY);
+}
+
+#[test]
+fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
+    let mut set = walks();
+    set.frames[89].yaw += 0.01;
+    // Each clip has 89 searchable rows. Both ends are exact matches, nearer than any longer run.
+    set.features.fill([0; 32]);
+    for row in &mut set.features {
+        row[0] = 20;
+    }
+    set.features[88][0] = 0;
+    set.features[121 + 88][0] = 0;
+    set.features[86][0] = 1;
+    set.features[85][0] = 2;
+    set.features[121 + 85][0] = 2;
+    index(&mut set);
+    let q = [0; 32];
+    for end in [89, 121 + 89] {
+        assert_eq!(set.search(&q, Some(end)), Some(88));
+        assert_eq!(set.choose(&q, Some(end)), Some(85));
+    }
+    // Now each terminal pose matches the last playable row of the other clip.
+    set.features[89][0] = 10;
+    set.features[121 + 88][0] = 10;
+    set.features[121 + 89][0] = 0;
+    index(&mut set);
+    for (end, best) in [(89, 121 + 88), (121 + 89, 88)] {
+        let pose = &set.features[end as usize];
+        assert_eq!(set.search(pose, Some(end)), Some(best));
+        assert_eq!(set.choose(pose, Some(end)), Some(85));
+    }
+    // The first choice and ordinary searches keep the exact optimum, even near the end.
+    assert_eq!(set.choose(&q, None), Some(88));
+    assert_eq!(set.choose(&q, Some(88)), Some(88));
+    set.features[0][0] = 0;
+    index(&mut set);
+    assert_eq!(set.choose(&q, Some(89)), Some(0));
+}
+
+#[test]
+fn the_first_forced_cut_leaves_a_search_interval_to_play() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = walks();
+    set.frames[89].root.x += 0.01;
+    // Row 88 just outranks 85, which can play back through 88 before entering the tail.
+    set.features[88] = set.features[121];
+    set.features[85] = set.features[88];
+    set.features[85][0] = 1;
+    set.features[121..].iter_mut().for_each(|r| r[0] = 20000);
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let first = 6 + who.index() as u64 % 6;
+    go(&mut world, &lib, who, first - 2, DT, 1.);
+    go(&mut world, &lib, who, first - 1, DT, 1.);
+    assert!((current(&world, who).time - 89. / 30.).abs() < 1e-9);
+    for tick in first..first + 6 {
+        go(&mut world, &lib, who, tick, DT, 1.);
+        let latest = current(&world, who).cuts.last().unwrap();
+        assert!((latest.time - 85. / 30.).abs() < 1e-9);
+        assert!((latest.since - (tick + 1 - first) as f64 * DT).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn a_stationary_tail_keeps_its_gesture_and_beats_and_can_leave_on_a_wish() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n"));
+    let mut set = walks();
+    let stance = set.frames[88].planted;
+    for frame in &mut set.frames[89..121] {
+        frame.planted = stance;
+    }
+    for row in &mut set.features[..88] {
+        row[15] = 10000;
+    }
+    let at = 88. / 30.;
+    Arc::make_mut(&mut set.clips[0]).events =
+        vec![Event { time: at, name: "footstep".into() }, Event { time: at + 0.25, name: "beat".into() }];
+    index(&mut set);
+    let q = set.features[88];
+    assert_eq!(set.choose(&q, Some(89)), Some(88));
+    set.frames[100].planted.swap(0, 1);
+    assert_ne!(set.choose(&q, Some(89)), Some(88));
+    set.frames[100].planted = stance;
+    set.frames[105].yaw += 0.01;
+    assert_ne!(set.choose(&q, Some(89)), Some(88));
+    set.frames[105].yaw = set.frames[88].yaw;
+    lib.add_motions("walks", set);
+    let place = world.global(who);
+    let chest = lib.rig("mannequin").unwrap().skeleton.find("chest").unwrap();
+    let mut beats = Vec::new();
+    let mut first = None;
+    for tick in 1..=600 {
+        go(&mut world, &lib, who, tick, DT, 0.);
+        let animator = world.get::<Animator>(who).unwrap();
+        assert_eq!(animator.has_fired("footstep"), tick == 1);
+        if animator.has_fired("beat") {
+            beats.push(tick);
+        }
+        assert_eq!(world.global(who), place);
+        assert_eq!(animator.moved, Vec3::ZERO);
+        if tick == 1 {
+            first = Some(lib.pose(&world, who).unwrap().bones[chest].rotation);
+        }
+        if tick == 24 {
+            assert_ne!(Some(lib.pose(&world, who).unwrap().bones[chest].rotation), first);
+            assert_eq!(beats.len(), 1);
+            assert!(current(&world, who).time > 3.3);
+        }
+    }
+    assert!(beats.len() >= 9 && beats.windows(2).all(|pair| pair[1] - pair[0] >= 60));
+    go(&mut world, &lib, who, 601, DT, 1.);
+    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+    assert!(world.global(who).origin.z < 0.);
 }
