@@ -6,7 +6,7 @@ use agentengine_net::stream::{FRAME, get};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Reflect, Component)]
-struct Walker;
+struct Stroller;
 #[derive(Clone, Default, Reflect, Component)]
 struct Parcel;
 /// Seen from everywhere.
@@ -46,7 +46,7 @@ enum Order {
 
 impl Yard {
     fn walker(&self, peer: PeerId) -> Option<Entity> {
-        self.world.all::<Walker>().map(|(e, _)| e).find(|&e| self.world.get::<Owner>(e) == Some(&Owner(peer)))
+        self.world.all::<Stroller>().map(|(e, _)| e).find(|&e| self.world.get::<Owner>(e) == Some(&Owner(peer)))
     }
     fn parcels(&self) -> Vec<Entity> {
         self.world.all::<Parcel>().map(|(e, _)| e).collect()
@@ -64,7 +64,7 @@ impl Game for Yard {
     const NAME: &str = "yard";
     type Command = Order;
     fn types(types: &mut Types) {
-        types.add::<Walker>().add::<Parcel>().add::<Label>().add::<Owner>();
+        types.add::<Stroller>().add::<Parcel>().add::<Label>().add::<Owner>();
         types.add::<Monument>().add::<Tucked>().add::<Inside>().add::<Huge>();
     }
     fn new(start: &mut Start) -> Result<Self> {
@@ -81,11 +81,11 @@ impl Game for Yard {
             match *command {
                 Order::Join(id) => {
                     let walker = self.world.spawn_unnamed();
-                    self.world.with(walker, Walker).with(walker, Owner(id)).with(walker, Transform::default());
+                    self.world.with(walker, Stroller).with(walker, Owner(id)).with(walker, Transform::default());
                 }
                 Order::Key(_, key @ (ONE | MANY)) => {
                     for _ in 0..if key == ONE { 1 } else { 50 } {
-                        let at = Vec3::BACK * self.parcels().len() as f32;
+                        let at = Vec3::BACK * self.parcels().len() as f64;
                         let parcel = self.world.spawn_unnamed();
                         self.world.with(parcel, Parcel).with(parcel, Transform::at(at));
                     }
@@ -111,7 +111,7 @@ impl Multiplayer for Yard {
     type Input = u8;
     type View = ();
     fn network(plan: &mut Plan<Self>) {
-        plan.entity::<Walker>().sample::<Transform>();
+        plan.entity::<Stroller>().sample::<Transform>();
         plan.entity::<Parcel>()
             .visible(|world, parcel, _| !world.has::<Tucked>(parcel))
             .on_change::<Label>()
@@ -299,7 +299,7 @@ impl Pair {
     fn new(parcels: usize) -> Result<Self> {
         let mut yard = Play::<Yard>::new(7)?.game().clone();
         let walker = yard.world.spawn_unnamed();
-        yard.world.with(walker, Walker).with(walker, Owner(2)).with(walker, Transform::default());
+        yard.world.with(walker, Stroller).with(walker, Owner(2)).with(walker, Transform::default());
         let mut pair = Self {
             yard,
             plan: Plan::of()?,
@@ -334,7 +334,7 @@ impl Pair {
     }
     fn parcel(&mut self, z: f32) -> Entity {
         let parcel = self.yard.world.spawn_unnamed();
-        self.yard.world.with(parcel, Parcel).with(parcel, Transform::at(Vec3::BACK * z));
+        self.yard.world.with(parcel, Parcel).with(parcel, Transform::at(Vec3::BACK * f64::from(z)));
         parcel
     }
     /// The reliable part of a tick. Returns its bytes.
@@ -617,7 +617,7 @@ fn the_nearest_come_in_and_the_far_ones_leave_when_the_guest_walks_on() -> Resul
     // At the edge nothing comes and goes with every step.
     let revision = pair.view.revision;
     for tick in 0..90 {
-        pair.put(pair.walker, Vec3::BACK * (tick % 10) as f32);
+        pair.put(pair.walker, Vec3::BACK * f64::from(tick % 10));
         assert_eq!(pair.step(WHOLE, PART, &[])?, 0);
     }
     assert_eq!(pair.view.revision, revision);
@@ -664,7 +664,7 @@ fn what_the_player_needs_comes_before_what_is_near() -> Result {
     world.attach(carried, Some(pair.walker))?;
     world.remove::<Transform>(nowhere);
     world.with(monument, Monument).with(monument, Transform::at(Vec3::BACK * 6000.));
-    world.with(other, Walker).with(other, Owner(3)).with(other, Transform::at(Vec3::BACK * 7000.));
+    world.with(other, Stroller).with(other, Owner(3)).with(other, Transform::at(Vec3::BACK * 7000.));
     // Its size counts only when there are more roots than one guest sees.
     world.with(wide, Transform::at(Vec3::BACK * 4000.));
     pair.step(WHOLE, PART, &[])?;
@@ -686,7 +686,7 @@ fn what_the_player_needs_comes_before_what_is_near() -> Result {
 fn behind_400_that_move_every_other_root_is_confirmed_within_two_seconds() -> Result {
     let mut pair = Pair::new(ROOTS - 2)?;
     let other = pair.yard.world.spawn_unnamed();
-    pair.yard.world.with(other, Walker).with(other, Owner(3)).with(other, Transform::default());
+    pair.yard.world.with(other, Stroller).with(other, Owner(3)).with(other, Transform::default());
     pair.settle()?;
     let (start, end) = (pair.tick, pair.tick + 360);
     let players = [pair.walker, other].map(|walker| pair.id(walker));
@@ -695,9 +695,9 @@ fn behind_400_that_move_every_other_root_is_confirmed_within_two_seconds() -> Re
     assert_eq!(last.len(), ROOTS);
     let mut longest = [0; 3];
     while pair.tick < end {
-        let x = Vec3::RIGHT * pair.tick as f32;
+        let x = Vec3::RIGHT * pair.tick as f64;
         for i in 0..400 {
-            pair.put(pair.parcels[i], x + Vec3::BACK * i as f32);
+            pair.put(pair.parcels[i], x + Vec3::BACK * i as f64);
         }
         pair.put(other, x);
         assert_eq!(pair.step(WHOLE, PART, &[])?, 0);
