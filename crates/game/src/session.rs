@@ -603,6 +603,8 @@ impl Session<dyn AnyGame> {
             walls: &walls,
             hits: &hits,
             motion: self.now.motion.as_deref(),
+            game: Some(game),
+            now: Some(&self.now),
             usual: self.settings.hearing,
         })
     }
@@ -977,7 +979,12 @@ impl Session<dyn AnyGame> {
         });
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
         let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
-        if hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late) {
+        let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late);
+        let routes = hearing.is_some_and(sound::Hearing::routes);
+        if !routes {
+            self.now.forget_paths();
+        }
+        if moving || routes {
             let ear = match (&self.controls.eye, &self.controls.flat) {
                 (Some(eye), _) => Ear::Space(eye.place),
                 (None, Some(flat)) => Ear::Flat {
@@ -986,10 +993,16 @@ impl Session<dyn AnyGame> {
                 },
                 _ => Ear::Nowhere,
             };
-            let mut motion = self.now.motion.take().unwrap_or_default();
-            self.heard_from(ear, |around| motion.tick(around, &told));
-            self.now.motion = Some(motion);
-        } else {
+            if routes {
+                told.faults.extend(self.heard_from(ear, |around| self.now.openings(around)));
+            }
+            if moving {
+                let mut motion = self.now.motion.take().unwrap_or_default();
+                self.heard_from(ear, |around| motion.tick(around, &told));
+                self.now.motion = Some(motion);
+            }
+        }
+        if !moving {
             self.now.motion = None;
         }
         #[cfg(feature = "multiplayer")]

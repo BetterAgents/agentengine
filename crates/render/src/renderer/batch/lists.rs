@@ -32,6 +32,10 @@ pub(in crate::renderer) struct Lists {
 }
 
 impl Lists {
+    pub(super) fn cell(&self, name: Option<&Arc<str>>) -> Option<usize> {
+        self.cells.binary_search_by(|c| c.name.as_ref().cmp(&name)).ok()
+    }
+
     pub fn replaces(&self, next: &super::super::world::cells::Frame) -> bool {
         self.cells.iter().filter_map(|c| c.name.as_ref()).any(|n| next.waiting.contains(n))
     }
@@ -58,8 +62,7 @@ impl<'a> Builder<'a> {
         let lists = &mut self.lists;
         let old = self.previous;
         if lists.cells.last().is_none_or(|c| c.name.as_ref() != name) {
-            let previous =
-                old.and_then(|b| b.lists.as_ref()?.cells.binary_search_by(|c| c.name.as_ref().cmp(&name)).ok());
+            let previous = old.and_then(|b| b.lists.as_ref()?.cell(name));
             let start = lists.links.len();
             lists.cells.push(CellDraws { name: name.cloned(), nodes: start..start, previous, ..Default::default() });
             self.index = None;

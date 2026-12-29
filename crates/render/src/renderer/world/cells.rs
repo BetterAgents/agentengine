@@ -388,8 +388,9 @@ impl Gather<'_> {
                     }
                 }
                 let bytes = a.slots().len() * (size_of::<super::Instance>() + 32);
+                let features = self.gpu.features;
                 self.add(Source::Assembly(a.identity.0, a.revision()), r::Kind::Assembly, bytes, |_| {
-                    Ok(Data::Assembly(Box::new(assembly::Upload::start(a))))
+                    Ok(Data::Assembly(Box::new(assembly::Upload::start(a, features))))
                 })?;
             }
             _ => (),

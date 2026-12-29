@@ -2,7 +2,7 @@
 //! occlusion, assembly and LOD selection. Mirrors need things behind the eye.
 use super::{Batch, Materials, RayReport, paint::Palette};
 use crate::{
-    Content, Instance, Pose, Scene, Shadow,
+    Instance, Pose, Shadow,
     pose::{Bounds, V3, cross, dot, length, sub},
 };
 
@@ -26,14 +26,7 @@ fn trim<K: Ord>(list: &mut Vec<Chosen>, limit: usize, order: impl Fn(&Chosen) ->
     }
 }
 
-pub(super) fn near(
-    scene: &Scene,
-    batch: &Batch,
-    materials: &Materials,
-    eye: V3,
-    limit: usize,
-    report: &mut RayReport,
-) -> Vec<Chosen> {
+pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, report: &mut RayReport) -> Vec<Chosen> {
     // Cell runs may visit nodes out of scene order. Recover the scene visit
     // and mesh group, then break ties by copy without sorting the whole batch.
     let grouped = batch.lists.as_ref().filter(|lists| !lists.links.is_sorted_by_key(|link| link.order));
@@ -89,12 +82,11 @@ pub(super) fn near(
             }
         };
         if let Some(slots) = &source.slots {
-            let Some(Content::Assembly(parts)) = scene.get(source.id).map(|n| &n.content) else { continue };
+            // The incoming scene may already have edited or removed this assembly.
+            let Some(copies) = batch.assemblies.ray_copies(source.id) else { continue };
             for &slot in slots.iter() {
-                if let Some(Some(part)) = parts.slots().get(slot as usize)
-                    && part.mesh.same(mesh)
-                {
-                    visit(part.instance, source.pose.mul(&part.instance.transform.into()));
+                if let Some(copy) = copies.get(slot as usize) {
+                    visit(copy, source.pose.mul(&copy.transform.into()));
                 }
             }
         } else if let Some(copies) = &source.multimesh {
@@ -137,17 +129,14 @@ fn nearest_survives_chunking_and_ties_keep_scene_order() {
 #[test]
 fn cells_keep_scene_order_for_tied_groups_and_copies() -> agentengine_core::Result<()> {
     use crate::{
-        Assembly, DrawCell, Material, Mesh, MultiMesh, Part, Quality, Renderer, StreamBudget, Surface, View,
+        Assembly, DrawCell, Material, Mesh, MultiMesh, Part, Quality, Renderer, Scene, StreamBudget, Surface, View,
         library::Unshaded,
     };
     use agentengine_core::Vec3;
     use agentengine_gpu::{Gpu, Graph, wgpu::Features};
 
-    let gpu = Gpu::headless()?;
-    if !gpu.features.contains(Features::INDIRECT_FIRST_INSTANCE) {
-        eprintln!("Skipping assembly selection without INDIRECT_FIRST_INSTANCE");
-        return Ok(());
-    }
+    let gpu = Gpu::with_rays()?;
+    let assembly = gpu.can_trace().is_ok() && gpu.features.contains(Features::INDIRECT_FIRST_INSTANCE);
     let mut graph = Graph::new(&gpu, 0)?;
     let mut scene = Scene::new();
     let view = View::default();
@@ -157,14 +146,18 @@ fn cells_keep_scene_order_for_tied_groups_and_copies() -> agentengine_core::Resu
         ..Default::default()
     };
     let a = Mesh::single(face.clone())?;
-    let b = Mesh::single(face)?;
     let copy = |tag| Instance { custom: [tag; 4], ..Default::default() };
-    // Every distance is equal. The two slots of mesh a belong to the first group.
-    let first = scene.add(Assembly::new(vec![
-        Part { mesh: a.clone(), instance: copy(1.) },
-        Part { mesh: b, instance: copy(3.) },
-        Part { mesh: a.clone(), instance: copy(2.) },
-    ])?);
+    // Only ray devices keep assembly copies. Test ties across cells on every device.
+    let first = if assembly {
+        // The two slots of mesh a belong to the first group.
+        scene.add(Assembly::new(vec![
+            Part { mesh: a.clone(), instance: copy(1.) },
+            Part { mesh: Mesh::single(face)?, instance: copy(3.) },
+            Part { mesh: a.clone(), instance: copy(2.) },
+        ])?)
+    } else {
+        scene.add(MultiMesh::new(a.clone(), vec![copy(1.), copy(2.), copy(3.)]))
+    };
     let second = scene.add(MultiMesh::new(a, vec![copy(4.), copy(5.)]));
     scene.set_cell(second, Some(DrawCell { name: "a".into(), door: false }));
     let expected = [(first, 1.), (first, 2.), (first, 3.), (second, 4.), (second, 5.)];
@@ -179,11 +172,11 @@ fn cells_keep_scene_order_for_tied_groups_and_copies() -> agentengine_core::Resu
         r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
         let pass = r.last()?;
         let batch = &pass.batch;
-        assert_eq!(batch.instances.len(), 3);
+        assert_eq!(batch.instances.len(), if assembly { 3 } else { 2 });
         assert_eq!(batch.instances[0].id, if cell == Some("z") { second } else { first });
         for limit in [1, 2, 4, 6] {
             let mut report = RayReport::default();
-            let chosen = near(&scene, batch, &pass.materials, [0.; 3], limit, &mut report);
+            let chosen = near(batch, &pass.materials, [0.; 3], limit, &mut report);
             let kept: Vec<_> = chosen.iter().map(|c| (batch.instances[c.object].id, c.copy.custom[0])).collect();
             assert_eq!(kept, expected[..limit.min(expected.len())]);
             assert_eq!(report.omitted, expected.len().saturating_sub(limit));
