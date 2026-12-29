@@ -296,7 +296,7 @@ fn talk_trial() {
         let reduction = level - db(&out[6 * SECOND..START]);
         let (first, converged) = convergence(&input, &out);
         println!("{ms} ms {ppm} ppm, first second reduction {first:.1} dB, last 200 ms {converged:.1} dB");
-        let mut talk = Talker::new(Box::new(file(&input)), None, How { open: true }).unwrap();
+        let mut talk = Talker::new(Box::new(file(&input)), None, How { open: true, ..How::default() }).unwrap();
         let wire = Wire { loss: 0.10, ..Wire::default() };
         for (i, reference) in far[..END].chunks_exact(BLOCK).enumerate() {
             talk.advance(i == 0, &wire, Ok(Some(reference.try_into().unwrap()))).unwrap();

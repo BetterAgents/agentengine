@@ -31,6 +31,7 @@ fn voices(output: &Output, anchor: Place, source: Place, range: f32) -> Voices {
         gain: 1.,
         duck_db: -12.,
         peak: 0.,
+        talk_db: 0.,
         hearing: Hearing { ear: Some(anchor), sources, metre: 1., range, ..Default::default() },
     }
 }
@@ -632,5 +633,59 @@ fn opposite_listeners_share_one_door_budget_without_publishing_a_conversation() 
         assert!((0..12).any(|_| picture(&world, &physics, limit) == (true, true)));
         world.despawn(shutter);
         physics.sync(&mut world);
+    }
+}
+
+#[test]
+fn the_own_microphone_and_the_others_lower_the_music_by_the_lower_of_both() {
+    use super::super::MUSIC_BUS;
+    use crate::sound::Now;
+    let output = Output::new(480);
+    let now = Now::default();
+    let around = Around { now: Some(&now), ..environment(None) };
+    let (mut speaker, mut mixer) = Speaker::offline();
+    let mut settled = |speaker: &mut Speaker, [duck_db, peak, talk_db]: [f32; 3]| {
+        for _ in 0..600 {
+            let mix = voices(&output, Place::At(Vec3::ZERO), Place::Everywhere, 20.);
+            speaker.voices(Some(Voices { duck_db, peak, talk_db, ..mix }));
+            speaker.hear_players(&around, &Default::default());
+            mixer.mix(&mut [[0.; 2]; 480]);
+        }
+        (linear_to_db(speaker.buses[MUSIC_BUS].volume).round(), now.lowered.get().map(|(db, by)| (db.round(), by)))
+    };
+    let (own, others) = ("settings.voice.talk_duck_db", "settings.voice.duck_db");
+    for (mix, db, by) in [
+        ([0., 1., 0.], 0., None),
+        ([0., 1., -12.], -12., Some(own)),
+        ([-6., 1., -12.], -12., Some(own)),
+        ([-20., 1., -12.], -20., Some(others)),
+        ([-20., 0., -12.], -12., Some(own)),
+        ([-20., 0., 0.], 0., None),
+    ] {
+        assert_eq!(settled(&mut speaker, mix), (db, by.map(|by| (db, by))), "{mix:?}");
+    }
+    settled(&mut speaker, [0., 0., -12.]);
+    // Out of the room the reason goes too.
+    speaker.voices(None);
+    speaker.volumes(Some(&now), &Default::default(), 0.02);
+    assert_eq!((speaker.buses[MUSIC_BUS].volume, now.lowered.get()), (1., None));
+}
+
+#[test]
+fn without_a_change_for_the_own_microphone_the_music_has_the_same_bits() {
+    let output = Output::new(480);
+    let (mut speaker, _mixer) = Speaker::offline();
+    let mut db = 0f32;
+    for i in 0..300 {
+        let peak = if i / 60 % 2 == 0 { 0.03 } else { 0. };
+        let mix = voices(&output, Place::At(Vec3::ZERO), Place::Everywhere, 20.);
+        speaker.voices(Some(Voices { duck_db: -9., peak, talk_db: 0., ..mix }));
+        let level = speaker.chat.as_mut().unwrap().music(0.016);
+        let target = -9. * (peak * 20f32).clamp(0., 1.);
+        db += (target - db) * (1. - (-0.016f32 / if target < db { 0.08 } else { 0.7 }).exp());
+        if db.abs() < 0.001 {
+            db = 0.;
+        }
+        assert_eq!(level.to_bits(), agentengine_audio::db_to_linear(db).to_bits(), "picture {i}");
     }
 }

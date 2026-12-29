@@ -42,6 +42,7 @@ pub(super) struct Capture {
     pub fault: Option<Fault>,
     key: Option<u32>,
     open: bool,
+    pub headset: bool,
     from: Option<fn() -> Result<Box<dyn Mic>>>,
     permission: Option<fn() -> Result<bool>>,
     notice: Option<fn(Consent) -> &'static str>,
@@ -82,6 +83,7 @@ impl Capture {
             fault,
             key,
             open: settings.open,
+            headset: settings.headset,
             from: settings.from,
             permission: settings.permission,
             notice: settings.notice,
@@ -317,7 +319,11 @@ impl Capture {
         let (failed, receiver) = sync_channel(1);
         self.installed = Some(receiver);
         self.consent = Consent::Allowed;
-        worker.input(Some(Box::new(SourceMic { input: mic, failed })), tap(), How { open: self.open });
+        worker.input(
+            Some(Box::new(SourceMic { input: mic, failed })),
+            tap(),
+            How { open: self.open, headset: self.headset },
+        );
         worker.talk(true);
     }
 }

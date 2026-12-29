@@ -40,8 +40,11 @@ pub struct Capture {
     /// The input supplied only digital zeros for at least one second.
     /// Check the mute switch, selected source and microphone permissions.
     pub zeros: bool,
-    /// Suggested change to loudspeaker gain in dB. Zero leaves it alone.
-    pub duck_db: f32,
+    /// The talk key is held, with its tail, and the input gives sound. Lower
+    /// the music now, as its echo costs words. Never with an open microphone:
+    /// what is left of the music's echo can count as speech there, and would
+    /// keep the music low with nobody speaking.
+    pub talking: bool,
 }
 
 /// Converts a microphone into 20 ms packets on the voice worker.
@@ -52,8 +55,11 @@ pub struct Talker {
     encoder: Option<OpusEncoder>,
     state: Capture,
     automatic: bool,
+    headset: bool,
     armed: bool,
     tail: u8,
+    // Since the press the input gave anything but zeros.
+    sounds: bool,
     retry: u8,
     zeros: usize,
     clock: PacketClock,
@@ -72,8 +78,10 @@ impl Talker {
             encoder: None,
             state,
             automatic: how.open,
+            headset: how.headset,
             armed: false,
             tail: 0,
+            sounds: false,
             retry: 0,
             zeros: 0,
             clock: PacketClock::default(),
@@ -88,6 +96,11 @@ impl Talker {
         // Keep the render tap current even when the microphone is off.
         let reference = self.render(false);
         self.advance(held, line, reference)
+    }
+
+    /// Change [`How::headset`] while the microphone stays as it is.
+    pub fn headset(&mut self, on: bool) {
+        self.headset = on;
     }
 
     /// Diagnostics for the most recent step, with no audio samples.
@@ -119,6 +132,7 @@ impl Talker {
         self.retry = self.retry.saturating_sub(missed.min(u8::MAX.into()) as u8);
         let reference = self.render(missed != 0);
         let controls = ports.controls.lock().unwrap();
+        self.headset = controls.headset;
         let now = Instant::now();
         if !controls.authorized(now) {
             drop(controls);
@@ -197,7 +211,11 @@ impl Talker {
                 self.tail = 0;
             }
         }
-        let clean = self.clean.get_or_insert_with(|| Clean::new(reference.is_some()));
+        let echo = reference.is_some() && !self.headset;
+        if self.clean.as_ref().is_some_and(|clean| clean.echo != echo) {
+            self.clean = None;
+        }
+        let clean = self.clean.get_or_insert_with(|| Clean::new(echo));
         if self.state.device != self.mic.device() {
             self.mic.device().clone_into(&mut self.state.device);
         }
@@ -211,7 +229,7 @@ impl Talker {
         } else {
             None
         };
-        let reference = recent.as_ref().or(reference);
+        let reference = recent.as_ref().or(reference).filter(|_| echo);
         if n > BLOCK || !raw[..n].iter().all(|s| s.is_finite()) {
             return Err(Fault::new(format!("invalid samples from {}", self.state.device))
                 .fix("supply up to 480 finite mono samples per read at 48000 Hz"));
@@ -228,6 +246,8 @@ impl Talker {
         self.state.speech = clean.process(raw, reference, &mut out)?;
 
         let trigger = if self.automatic { self.state.speech } else { held };
+        self.sounds |= raw.iter().any(|&s| s != 0.);
+        self.state.talking = !self.automatic && self.sounds && (held || self.tail > 0);
         if trigger && (n > 0 || self.tail > 0) {
             self.tail = TAIL;
         } else if self.tail > 0 {
@@ -290,6 +310,7 @@ impl Talker {
             self.frame.fill(0.);
             self.encoder = None;
             self.tail = 0;
+            self.sounds = false;
             self.zeros = 0;
             self.state = Capture { device: std::mem::take(&mut self.state.device), ..Capture::default() };
         }
