@@ -319,7 +319,10 @@ pub(crate) fn run(options: &str) -> Result<Value> {
     let (value, heard) = measure(&said, game.as_deref(), way)?;
     if let Some(out) = options["out"].as_str() {
         let pcm: Vec<i16> = heard.iter().map(|s| (s.clamp(-1., 1.) * 32767.) as i16).collect();
-        std::fs::write(out, crate::sound::wav(RATE, &pcm))
+        // A new file. The old one can have a second name, such as that of the speech.
+        let new = format!("{out}.new");
+        std::fs::write(&new, crate::sound::wav(RATE, &pcm))
+            .and_then(|()| std::fs::rename(&new, out).inspect_err(|_| drop(std::fs::remove_file(&new))))
             .map_err(|e| Fault::new(format!("cannot write {out}: {e}")).fix("name a file in a folder that exists"))?;
     }
     Ok(value)
@@ -393,6 +396,10 @@ pub(super) mod tests {
         let answer = run(&json!({"from": file("a.wav"), "out": file("b.wav"), "loss": 5}).to_string())?;
         assert!(answer["echo_db"].is_null() && answer["seconds"] == 1., "{answer}");
         assert!(wav(Path::new(&file("b.wav")))?.iter().any(|s| s.abs() > 0.05));
+        std::fs::hard_link(file("a.wav"), file("twin.wav"))?;
+        let said = std::fs::read(file("a.wav"))?;
+        run(&json!({"from": file("a.wav"), "out": file("twin.wav")}).to_string())?;
+        assert!(std::fs::read(file("a.wav"))? == said && std::fs::read(file("twin.wav"))? != said);
         for (wrong, part) in [
             (json!({"from": file("none.wav")}), "none.wav"),
             (json!({"from": file("still.wav")}), "louder than"),

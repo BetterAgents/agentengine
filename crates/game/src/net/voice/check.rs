@@ -68,16 +68,16 @@ fn check(
     };
     // First the microphone and then the tone, so that the first word is not lost while it opens.
     read(mic, false)?;
-    let mut mute = play(&signal()).err();
+    // Without a loudspeaker nobody would know when to speak.
+    play(&signal())?;
     let mut said = read(mic, true)?;
     while said.len() < 3 * SECOND {
         said.extend(read(mic, false)?);
     }
     let device = mic.device().to_owned();
     mic.close();
-    if mute.is_none() {
-        mute = play(&said).err();
-    }
+    // The device still has the last of it when the mixer has given everything.
+    let mute = play(&[&said[..], &[0.; SECOND / 5]].concat()).err();
 
     let mut levels: Vec<f32> = said.chunks_exact(BLOCK).map(db).collect();
     levels.sort_by(f32::total_cmp);
@@ -182,7 +182,9 @@ mod tests {
         assert!(answer["mute"].is_null(), "{answer}");
         // The tone with its silence, and then all that was said.
         let heard = &device.frames[signal().len()..];
-        assert!(heard.len() >= 3 * SECOND && heard.iter().filter(|s| s[0].abs() > 0.02).count() > SECOND / 4);
+        assert!(
+            heard.len() >= 3 * SECOND + SECOND / 5 && heard.iter().filter(|s| s[0].abs() > 0.02).count() > SECOND / 4
+        );
         Ok(())
     }
 
@@ -200,15 +202,20 @@ mod tests {
 
     #[test]
     fn silence_and_a_missing_loudspeaker_are_told_and_not_explained() -> Result {
-        let mut tries = 0;
-        let nobody = |_: &[f32]| {
-            tries += 1;
-            Err(Fault::new("there is no loudspeaker"))
+        // Without one it ends before it records.
+        let nobody = |_: &[f32]| Err(Fault::new("there is no loudspeaker"));
+        let (mut mic, _) = person(0, vec![0.5; SECOND]);
+        assert!(check(|| Ok(true), &mut mic, nobody, || {}).unwrap_err().cause.contains("no loudspeaker"));
+        assert_eq!(mic.said.len(), SECOND - BLOCK);
+        let mut plays = 0;
+        let once = |_: &[f32]| {
+            plays += 1;
+            if plays == 1 { Ok(()) } else { Err(Fault::new("the loudspeaker stopped")) }
         };
         let (mut mic, _) = person(0, vec![0.; SECOND]);
-        let answer = check(|| Ok(true), &mut mic, nobody, || {})?;
+        let answer = check(|| Ok(true), &mut mic, once, || {})?;
         assert!(answer["zeros"] == true && answer["level_db"].as_f64() < Some(-100.), "{answer}");
-        assert!(answer["mute"].as_str().is_some_and(|text| text.contains("no loudspeaker")) && tries == 1, "{answer}");
+        assert!(answer["mute"].as_str().is_some_and(|text| text.contains("stopped")), "{answer}");
         // One that has gone does not keep the caller.
         struct Gone;
         impl Output for Gone {

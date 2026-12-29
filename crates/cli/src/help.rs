@@ -205,6 +205,7 @@ voice --test
   A lost packet is repaired from the next one, or filled with what the decoder makes up, also after the last word.
   --test opens the microphone, and nothing else here does. After a tone it records three seconds, plays them and
   forgets them. It prints the device, level and noise. macOS asks first, in the name of the terminal it runs in.
+  It runs only while you wait for it, and ends with code 1 if it heard only zeros or could not play.
   The game needs the feature \"voice\" of agentengine-game: --features agentengine-game/voice builds it with it."),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]

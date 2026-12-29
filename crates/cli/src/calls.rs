@@ -14,7 +14,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -50,7 +50,7 @@ fn is_long(command: &str, words: &[Word]) -> bool {
 ///
 /// `call.json` says what to do, `out` and `errors` are what the work has printed, `state` is what it does now, and
 /// `end.json` how it ended. `front` is locked by who waits, `work` by who works, and `left` is there when the one who
-/// waited has gone without giving up.
+/// waited has gone without giving up. With `attended` the work ends then.
 struct Call {
     folder: PathBuf,
 }
@@ -281,6 +281,10 @@ impl Call {
     /// Say how far it is. That is no failure, and still another answer than `it is done`.
     fn goes_on(&self, context: &mut Context) -> Problem {
         let age = ago(self.age().as_secs());
+        if self.folder.join("attended").exists() {
+            return Problem::new(Kind::Late, format!("not done after {age}, and it ends when nobody waits for it"))
+                .fix("the game is built now: call the same again, or give it more time with `--timeout`");
+        }
         let first = self.first();
         let how = match &first {
             Some(build) => {
@@ -315,11 +319,15 @@ impl Call {
     }
 
     /// Notice when the one who waits is gone without a word.
-    fn watch(folder: PathBuf, cancelled: Arc<std::sync::atomic::AtomicBool>) {
+    fn watch(folder: PathBuf, cancelled: Arc<AtomicBool>) {
         loop {
             std::thread::sleep(Duration::from_millis(50));
             let alone = locked(&folder.join("front")).is_some();
             if folder.join("left").exists() {
+                // If this comes later, `attend` finds the other file.
+                if folder.join("attended").exists() {
+                    cancelled.store(true, Ordering::Release);
+                }
                 return;
             }
             if alone {
@@ -381,6 +389,18 @@ impl Tail {
 
 /// Where the work of this process says what it does.
 static STATE: OnceLock<(PathBuf, Mutex<Option<Instant>>)> = OnceLock::new();
+
+/// From here on the work ends as soon as nobody waits for it, such as with an open microphone. False if whoever
+/// called has gone already.
+pub fn attend() -> bool {
+    let marked = STATE.get().is_none_or(|(state, _)| fs::write(state.with_file_name("attended"), "").is_ok());
+    marked && !left()
+}
+/// Whether whoever called has gone, with or without a word.
+pub fn left() -> bool {
+    let folder = STATE.get().and_then(|(state, _)| state.parent());
+    folder.is_some_and(|folder| folder.join("left").exists() || locked(&folder.join("front")).is_some())
+}
 
 /// Say how far the work is. It costs nothing to call this often.
 pub fn tell(how: impl FnOnce() -> String) {

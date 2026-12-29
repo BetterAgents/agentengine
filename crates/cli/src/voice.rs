@@ -6,6 +6,7 @@ use crate::problem::{Kind, Problem, Result};
 use crate::{calls, compile, suite};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::process::ExitStatus;
 
 pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let target = compile::target(args)?;
@@ -42,7 +43,14 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     }
     let built = compile::build(context, &target)?;
     context.is_built();
+    let alone = || {
+        Problem::new(Kind::Late, "whoever called this has gone, so the microphone is closed")
+            .fix("the game is built now: call `agentengine voice --test` again")
+    };
     if test {
+        if !calls::attend() {
+            return Err(alone());
+        }
         // Somebody has to know it before it begins, so this is no part of the answer.
         eprintln!("Speak for three seconds after the tone. Then you hear yourself.");
         if cfg!(target_os = "macos") {
@@ -52,7 +60,8 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     } else {
         calls::tell(|| "the speech is on its way".into());
     }
-    let (status, out, errors) = suite::program(context, &built, &["--voice", &options.to_string()], "the voice trial")?;
+    let (status, out, errors) = suite::program(context, &built, &["--voice", &options.to_string()], "the voice trial")
+        .map_err(|problem| if test && calls::left() { alone() } else { problem })?;
     if !status.success() {
         let reason = if errors.trim().is_empty() { out.trim() } else { errors.trim() };
         if reason.contains("there is no argument `--voice`") {
@@ -61,7 +70,7 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
         }
         return Err(match status.code() {
             Some(1 | 2) if !reason.is_empty() => Problem::no(reason),
-            None if test && cfg!(target_os = "macos") => suite::ended(status, reason).fix(
+            _ if test && gives_no_reason(status) => suite::ended(status, reason).fix(
                 "macOS ends a program that asks for the microphone if the app it runs in gives no reason for that. \
                  Call this in Terminal",
             ),
@@ -76,7 +85,21 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let mut text = if test { devices(&answer) } else { lines(&answer) };
     text.extend(options["out"].as_str().map(|file| format!("{file} is what the listener hears")));
     context.answer(text, &answer, "");
+    if test && (answer["zeros"] == true || !answer["mute"].is_null()) {
+        return Err(Problem::told(Kind::No));
+    }
     Ok(())
+}
+
+/// Whether macOS has ended a program because the app it runs in does not say what it needs the microphone for.
+#[cfg(target_os = "macos")]
+fn gives_no_reason(status: ExitStatus) -> bool {
+    const SIGABRT: i32 = 6;
+    std::os::unix::process::ExitStatusExt::signal(&status) == Some(SIGABRT)
+}
+#[cfg(not(target_os = "macos"))]
+fn gives_no_reason(_: ExitStatus) -> bool {
+    false
 }
 
 /// Before a build and a trial that would be for nothing, or that would write over the speech itself.

@@ -440,7 +440,8 @@ It prints the delay from mouth to ear, what became of the packets and how far th
 original, beside the same line without faults. `agentengine help voice` has the options.
 
 To check your own devices, `agentengine voice --test` records three seconds after a tone, plays them and prints the
-device, the level and the noise. It is the only command that opens a microphone, and it keeps nothing. macOS asks
+device, the level and the noise. It is the only command that opens a microphone, and it keeps nothing. It ends when
+nobody waits for it any more, and with code 1 if it heard only zeros or could not play. macOS asks
 first whether it may, in the name of the terminal or editor in which the command runs.
 
 The identity and the blocked players are in the saves folder. During development two copies
