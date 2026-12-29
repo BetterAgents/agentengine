@@ -70,7 +70,8 @@ material = { roughness = 0.12, polish = true }
     let pending = [
         (3, "sky.cover"),
         (4, "sky.reflections"),
-        (5, "sky.rays"),
+        (5, "sky.rays.mirrors"),
+        (5, "sky.rays.probes"),
         (6, "sky.upscale"),
         (13, "blocks_light"),
         (15, "material.polish"),
@@ -114,6 +115,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mut faults = Vec::new();
     check(&world, &sky, true, &mut faults);
     assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
+    assert!(faults.iter().any(|f| f.cause.contains("sky.rays.probes")));
     assert!(faults.iter().any(|f| f.cause.contains("panel") && f.cause.contains("material.polish")));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
@@ -154,6 +156,25 @@ fn the_new_overlays_leave_a_picture_alone() {
         crate::overlays::draw(name, &world, &places, 1., &stage, &mut marks);
     }
     assert_eq!(marks, crate::Marks::default());
+}
+
+#[test]
+fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Result<()> {
+    let mut world = World::new();
+    let id = world.spawn("outside");
+    world.with(id, Sky::default());
+    assert!(!crate::overlays::rays::requested(Some(&world)));
+    let sky = parse::<Sky>(&json!({"rays":{}}))?;
+    assert_eq!(sky.rays, Some(Rays::default()));
+    assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false,"sun":false}}))?);
+    world.with(id, sky);
+    assert!(crate::overlays::rays::requested(Some(&world)));
+    for key in ["mirrors", "probes", "sun"] {
+        let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
+        assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
+        assert!(!fault.fix.is_empty());
+    }
+    Ok(())
 }
 
 #[test]

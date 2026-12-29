@@ -23,6 +23,7 @@ pub(super) struct Resources {
     pub samples: [u32; 4],
     pub layouts: Layouts,
     pub pages: super::world::Pages,
+    pub rays: super::rays::Cache,
     pub programs: materials::Programs,
     pub temporal: super::temporal::Pool,
     pub textures: materials::Textures,
@@ -215,6 +216,7 @@ impl Renderer {
             shaders: shaders.as_ref().into(),
             samples,
             pages: Default::default(),
+            rays: Default::default(),
             layouts: Layouts::new(&gpu.device),
             programs: Default::default(),
             temporal: Default::default(),
@@ -491,6 +493,7 @@ impl Renderer {
         self.slots.retain(|s| s.busy() || s.owner.strong_count() != 0);
         self.last = None;
         self.resources.pages.forget();
+        self.resources.rays.collect();
         self.resources.textures.collect();
     }
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -718,6 +721,21 @@ impl Renderer {
         let r = &mut self.resources;
         r.programs.anticipate(gpu, &r.shaders, shader)
     }
+    /// Prepare ray queries explicitly when no scene is available to load yet.
+    /// A device without rays keeps drawing. See [`Self::ray_report`] after recording.
+    pub fn prepare_rays(&mut self, gpu: &Gpu) {
+        let r = &mut self.resources;
+        r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
+    }
+    /// Group zero for a compute pipeline including `include/trace_scene.wgsl`.
+    /// Returns None if ray queries were not prepared or are unavailable.
+    pub fn ray_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+        self.resources.rays.layout()
+    }
+    /// Inspect the scene seen by ray queries, in place of the final picture.
+    pub fn set_ray_overlay(&mut self, show: bool) {
+        self.resources.rays.show = show;
+    }
     /// Warm each scene at load, then seal the pipeline list before play.
     pub fn load(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<()> {
         let i = self.prepare(gpu, scene, view).map_err(|e| gpu.failure(e))?;
@@ -729,6 +747,10 @@ impl Renderer {
         }
         if view.environment.temporal.is_some() && view.environment.spread().is_some() {
             r.programs.bloom(gpu, &r.shaders, &r.layouts.blur)?;
+        }
+        if view.environment.rays.is_some() {
+            r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
+            self.slots[i].pass.load_rays(gpu, &mut r.rays, scene, view)?;
         }
         self.slots[i].pass.load_mirrors(gpu, scene, view, r)?;
         self.slots[i].loaded = true;
@@ -754,6 +776,9 @@ impl Renderer {
         }
         let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &sets)?;
         self.first = (sets.len() > 1).then_some(first);
+        if sets.iter().any(|(_, set)| set.scenes.iter().any(|(_, view)| view.environment.rays.is_some())) {
+            self.prepare_rays(gpu);
+        }
         // Warm common compute pipelines even if the registry has no nodes yet.
         self.load(gpu, &Scene::new(), &View::default())
     }
@@ -771,6 +796,7 @@ impl Renderer {
             + 5 * usize::from(pages.compute.is_some())
             + pages.skins.pipelines()
             + usize::from(pages.place_copies.is_some())
+            + usize::from(self.ray_layout().is_some())
     }
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;
@@ -862,6 +888,7 @@ impl Renderer {
             s.age <= 60
         });
         if before != self.slots.len() {
+            self.resources.rays.collect();
             self.resources.textures.collect();
         }
         self.last = None;
@@ -885,6 +912,7 @@ impl Renderer {
         } else {
             None
         };
+        self.slots[index].pass.step_rays(gpu, graph, &mut self.resources.rays, scene, view, self.skip.as_deref())?;
         let probes = view.environment.probes.as_ref();
         if let Some(wanted) = probes {
             let pass = &self.slots[index].pass;
