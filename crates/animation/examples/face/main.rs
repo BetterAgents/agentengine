@@ -5,6 +5,7 @@
 mod cards;
 mod cut;
 mod file;
+mod glb;
 mod head;
 mod mouth;
 mod output;

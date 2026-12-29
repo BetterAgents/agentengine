@@ -306,7 +306,9 @@ impl Graph {
             problems.at(
                 "figure.twist",
                 format!("`twist = true` does not go together with `{skin}`"),
-                format!("remove `{skin}`, for an arm or a leg that gets thin, or remove `twist`, for a neck or a spine"),
+                format!(
+                    "remove `{skin}`, for an arm or a leg that gets thin, or remove `twist`, for a neck or a spine"
+                ),
             );
         }
         if figure.twist && figure.joints == 8 {

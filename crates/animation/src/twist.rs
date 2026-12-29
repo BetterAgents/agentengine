@@ -141,7 +141,10 @@ pub(crate) fn check(figure: &Figure, rig: &Rig) -> Vec<Fault> {
         return Vec::new();
     }
     let fault = Fault::new("the model has no skinned arm or leg that could twist");
-    vec![fault.fix("name its bones upper_arm, forearm, hand, thigh, shin and foot, with `.l` or `.r`, or remove `twist`")]
+    vec![
+        fault
+            .fix("name its bones upper_arm, forearm, hand, thigh, shin and foot, with `.l` or `.r`, or remove `twist`"),
+    ]
 }
 
 /// Moments of all clips, 15 for each second.

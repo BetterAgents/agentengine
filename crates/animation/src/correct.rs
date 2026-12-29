@@ -45,7 +45,8 @@ impl Bend {
         let way = |child: usize| space::times(own.scale, rest[child].position);
         // An arm ends at its hand, however long the thing is that hangs on it.
         let next = twist::limbs(skeleton).into_iter().find(|(limb, _)| *limb == bone).map(|(_, next)| way(next));
-        let longest = || skeleton.children(bone).map(way).max_by(|a, b| space::length(*a).total_cmp(&space::length(*b)));
+        let longest =
+            || skeleton.children(bone).map(way).max_by(|a, b| space::length(*a).total_cmp(&space::length(*b)));
         // The last bone of a chain goes on in the direction of the one before.
         let before = space::turn(space::conjugate(own.rotation), own.position);
         let along = space::direction(next.or_else(longest).unwrap_or_default(), space::direction(before, Vec3::ZERO));
