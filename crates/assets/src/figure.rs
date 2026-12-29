@@ -292,9 +292,8 @@ impl Model {
                 }
             }
         }
-        let mut targets = HashMap::new();
+        let targets = self.targets();
         for morph in &self.morphs {
-            targets.entry(morph.mesh).or_insert(morph.names.len());
             let Some(mesh) = self.meshes.get(morph.mesh as usize) else {
                 return bad("a morph target of a mesh that is not there".into());
             };
@@ -316,7 +315,7 @@ impl Model {
                     Path::Translation | Path::Scale => 3,
                     Path::Weights => {
                         let mesh = self.nodes.get(channel.node as usize).and_then(|node| node.mesh);
-                        mesh.and_then(|mesh| targets.get(&mesh)).copied().unwrap_or(0)
+                        mesh.and_then(|mesh| targets.get(&mesh)).map_or(0, |(_, count)| *count)
                     }
                 };
                 if width == 0 {
@@ -343,10 +342,15 @@ impl Model {
         Ok(())
     }
 
-    /// How many morph targets the mesh at a node has.
-    pub fn targets_of(&self, node: u32) -> usize {
-        let mesh = self.nodes.get(node as usize).and_then(|node| node.mesh);
-        mesh.and_then(|mesh| self.morph(mesh)).map_or(0, |morph| morph.names.len())
+    /// For each mesh with morph targets the first of them, counted over all of [`Self::morphs`], and how many it has.
+    pub fn targets(&self) -> HashMap<u32, (usize, usize)> {
+        let mut all = 0;
+        let mut targets = HashMap::new();
+        for morph in &self.morphs {
+            targets.entry(morph.mesh).or_insert((all, morph.names.len()));
+            all += morph.names.len();
+        }
+        targets
     }
 }
 

@@ -1058,7 +1058,7 @@ impl Speaker {
                 return false;
             }
             let cancelled = one.way.flight.as_ref().is_some_and(Flight::cancelled);
-            // Another recording begins below, and this one ends as if its entity were gone.
+            // Another recording is heard at once below, so this one fades without the way to the ear.
             let replaced = std::mem::take(&mut one.check) && !one.ends && {
                 let file = lasting(&one.name, Some(one.entity), library);
                 self.clips.content(&file, library).as_ref() != Some(&one.content)
@@ -1088,7 +1088,7 @@ impl Speaker {
             if let Some(flight) = &mut one.way.flight {
                 // The source can move and stop on the very same tick. A
                 // removed entity leaves the last known position behind.
-                if !one.ends && !cancelled {
+                if !one.ends && !cancelled && !replaced {
                     if let Some(world) = around.world.filter(|w| w.contains(one.entity)) {
                         let at = super::place_of(world, one.entity);
                         if at != Place::Everywhere {
@@ -1108,6 +1108,7 @@ impl Speaker {
                 one.ends = true;
                 // The end of a loop is on its way as long as its last sample.
                 let after = one.way.departure.as_ref().map_or(one.way.after, |end| end.remaining());
+                let after = if replaced { 0. } else { after };
                 return !flight.stop(&mut self.controller, one.id, after, FADE);
             }
             one.ends = true;
@@ -1342,7 +1343,7 @@ impl Space {
 struct Band {
     playing: Option<Playing>,
     /// Its files are being opened.
-    coming: Option<Coming>,
+    coming: Option<Opening>,
     /// What cannot be played, so that nobody tries again before a file changes.
     failed: Option<String>,
     /// Files have changed, and what plays has not been compared with them.
@@ -1350,7 +1351,7 @@ struct Band {
     next: u32,
 }
 
-struct Coming {
+struct Opening {
     tune: Tune,
     piece: Piece,
     contents: Vec<String>,
@@ -1508,7 +1509,7 @@ impl Band {
             Source::ogg_group(streams, true, 0.)
         };
         match streams {
-            Ok(streams) => self.coming = Some(Coming { tune, piece, contents, streams, samples }),
+            Ok(streams) => self.coming = Some(Opening { tune, piece, contents, streams, samples }),
             Err(_) => self.failed = Some(tune.name),
         }
         self.arrive(controller);
@@ -1519,7 +1520,7 @@ impl Band {
         let Some(coming) = self.coming.take() else { return };
         match coming.streams.try_recv() {
             Ok(Ok(mut sources)) if sources.len() + coming.samples.len() == coming.piece.layers.len() => {
-                let Coming { tune, piece, contents, samples, .. } = coming;
+                let Opening { tune, piece, contents, samples, .. } = coming;
                 samples.into_iter().for_each(|(place, source)| sources.insert(place, source));
                 let at = self.playing.as_ref().and_then(|own| own.moment(tune.change));
                 if let Some(old) = self.playing.take() {

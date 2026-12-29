@@ -1,6 +1,7 @@
 //! Recorded movements.
 use crate::skeleton::{Pose, Skeleton};
 use crate::space::{By, between, mix, unit};
+use crate::steps::step;
 use agentengine_assets::{Interpolation, Model, Path};
 use agentengine_core::{Quat, Vec3, math::real};
 use std::collections::HashMap;
@@ -98,6 +99,7 @@ impl Clip {
                 .collect(),
             ..Self::empty(&animation.name, 0.0)
         };
+        let targets = model.targets();
         // By their bits, because comparing each track with all before it is square. Adding zero turns -0 into 0.
         let mut known = HashMap::<Vec<u32>, usize>::new();
         for channel in &animation.channels {
@@ -106,8 +108,7 @@ impl Clip {
                 Path::Translation | Path::Scale => (channel.node as usize, 3),
                 Path::Weights => {
                     let mesh = model.nodes[channel.node as usize].mesh;
-                    let before = model.morphs.iter().take_while(|morph| Some(morph.mesh) != mesh);
-                    (before.map(|morph| morph.names.len()).sum(), model.targets_of(channel.node))
+                    mesh.and_then(|mesh| targets.get(&mesh)).copied().unwrap_or_default()
                 }
             };
             let parts = if channel.interpolation == Interpolation::Cubic { 3 } else { 1 };
@@ -136,7 +137,12 @@ impl Clip {
         width: usize,
     ) {
         let track = Track { times: 0, target, path, interpolation, first: 0, width };
-        self.add(times, track, values, |all, times| all.iter().position(|known| known == times));
+        self.add(times, track, values, |all, times| {
+            all.iter().position(|known| {
+                step();
+                known == times
+            })
+        });
     }
 
     /// `find` gives the place of times that are already there.
@@ -329,12 +335,22 @@ impl Clip {
         self.keys.tracks.iter().any(|track| self.bone(track) == Some(bone))
     }
 
+    /// The same for all bones of the skeleton that plays it.
+    pub(crate) fn moved(&self, bones: usize) -> Vec<bool> {
+        let mut moved = vec![false; bones];
+        for bone in self.keys.tracks.iter().filter_map(|track| self.bone(track)) {
+            step();
+            moved.get_mut(bone).into_iter().for_each(|moved| *moved = true);
+        }
+        moved
+    }
+
     /// The bone that carries the figure: of those whose position changes the one with the most below it.
     pub(crate) fn carrier(&self, skeleton: &Skeleton) -> Option<usize> {
         let moving = self.keys.tracks.iter().filter(|track| track.path == Path::Translation);
         let moving = moving.filter(|track| self.keys.times[track.times].len() > 1).filter_map(|track| self.bone(track));
-        let size = |bone: usize| (bone..skeleton.len()).filter(|other| skeleton.is_below(*other, bone)).count();
-        moving.max_by_key(|bone| (size(*bone), std::cmp::Reverse(*bone)))
+        let sizes = skeleton.sums(vec![1; skeleton.len()]);
+        moving.max_by_key(|bone| (sizes.get(*bone), std::cmp::Reverse(*bone)))
     }
 
     /// How far the clip carries its figure along the ground.
@@ -386,4 +402,41 @@ impl Clip {
         let numbers = values.capacity() + times.iter().map(Vec::capacity).sum::<usize>();
         (Arc::as_ptr(&self.keys) as usize, 4 * numbers + tracks.capacity() * size_of::<Track>())
     }
+}
+
+#[test]
+fn channels_with_times_of_their_own_are_compared_with_none_before() {
+    use serde_json::json;
+    // Channel K begins at K and has weights for the second of three meshes with one, two and three targets.
+    let count = 400;
+    let data: Vec<u8> = (0..=count).flat_map(|k| (k as f32).to_le_bytes()).collect();
+    let mesh = |targets: usize| {
+        let targets = vec![json!({"POSITION": 0}); targets];
+        json!({"primitives": [{"attributes": {"POSITION": 0}, "targets": targets}]})
+    };
+    let mut accessors = vec![json!({"componentType": 5126, "type": "VEC3", "count": 3})];
+    for k in 0..count {
+        accessors
+            .push(json!({"bufferView": 0, "byteOffset": 4 * k, "componentType": 5126, "type": "SCALAR", "count": 2}));
+    }
+    accessors.push(json!({"componentType": 5126, "type": "SCALAR", "count": 4}));
+    let channel = |k: usize| json!({"sampler": k, "target": {"node": 1, "path": "weights"}});
+    let sampler = |k: usize| json!({"input": k + 1, "output": count + 1});
+    let file = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1, 2]}],
+        "nodes": [{"mesh": 0}, {"mesh": 1}, {"mesh": 2}], "meshes": [mesh(1), mesh(2), mesh(3)],
+        "animations": [{
+            "channels": (0..count).map(channel).collect::<Vec<_>>(),
+            "samplers": (0..count).map(sampler).collect::<Vec<_>>(),
+        }],
+        "accessors": accessors, "bufferViews": [{"buffer": 0, "byteLength": data.len()}],
+        "buffers": [{"uri": "a.bin", "byteLength": data.len()}],
+    });
+    let model =
+        agentengine_assets::read_gltf("a.gltf", file.to_string().as_bytes(), |_| Some(data.clone())).unwrap().model;
+    let mut clips = Vec::new();
+    let steps = crate::steps::of(|| clips = Clip::of(&model));
+    assert_eq!((clips[0].keys.times.len(), clips[0].keys.tracks.len()), (count, count));
+    assert_eq!(clips[0].moving_morphs().take(2).collect::<Vec<_>>(), [1, 2]);
+    assert!(steps < 2 * count, "{steps}");
 }

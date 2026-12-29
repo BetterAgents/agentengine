@@ -247,6 +247,26 @@ fn a_loop_stops_by_the_distance_at_its_last_tick() {
 }
 
 #[test]
+fn an_edited_loop_far_away_fades_at_once_for_the_new_one() {
+    let (mut stage, mut play) = pass(true, 343.);
+    for _ in 0..90 {
+        picture(&mut stage, &mut play);
+    }
+    let first = stage.speaker.going[0].play.clone();
+    stage.file("note.wav", wav(RATE, &tone(1., 500., 0.25)));
+    stage.library.cook_now();
+    stage.library.refresh();
+    for _ in 0..20 {
+        picture(&mut stage, &mut play);
+    }
+    assert!(!first.playing());
+    assert_eq!(stage.speaker.going.len(), 1);
+    let heard: Vec<_> = (0..10).flat_map(|_| picture(&mut stage, &mut play)).collect();
+    assert!(loud(&heard) > 0.001);
+    assert!((hertz(&heard) - 500.).abs() < 10., "{}", hertz(&heard));
+}
+
+#[test]
 fn a_stop_between_pictures_keeps_the_motion_at_the_last_emission() {
     stopped_pass(false);
     stopped_pass(true);

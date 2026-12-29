@@ -109,7 +109,7 @@ pub(crate) fn mod_size(
         }
     }
     let (mut corners, mut vertices) = (0usize, 0usize);
-    let (mut tangents, mut uv2, mut bends) = (false, false, false);
+    let (mut tangents, mut uv2, mut bends, mut eight) = (false, false, false, false);
     for mesh in &source.meshes {
         let targets = mesh.primitives.iter().map(|p| p.targets.len()).max().unwrap_or(0);
         for part in &mesh.primitives {
@@ -129,6 +129,7 @@ pub(crate) fn mod_size(
             tangents |= normals && has("TANGENT");
             uv2 |= has("TEXCOORD_1");
             bends |= has("JOINTS_0") && has("WEIGHTS_0");
+            eight |= part.attributes.keys().any(|name| name.starts_with("JOINTS_") && name != "JOINTS_0");
             charge(rows, targets.checked_mul(24).ok_or_else(large)?)?;
             charge(indices, 4)?;
             for lod in &part.extras.lods {
@@ -137,7 +138,8 @@ pub(crate) fn mod_size(
         }
     }
     // Optional streams span the whole model, even surfaces without the attribute.
-    let stride = 28 + 4 * usize::from(tangents) + 8 * usize::from(uv2) + 16 * usize::from(bends);
+    let stride =
+        28 + 4 * usize::from(tangents) + 8 * usize::from(uv2) + 16 * usize::from(bends) + 32 * usize::from(eight);
     charge(vertices, stride)?;
     // The reader makes a finish for every material before checking whether all are plain.
     charge(source.materials.len(), size_of::<crate::Material>() + size_of::<crate::Finish>())?;

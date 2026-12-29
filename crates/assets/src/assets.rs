@@ -69,15 +69,14 @@ fn open_store(place: &Path) -> Result<Arc<Store>> {
     Ok(store)
 }
 
-/// Defer reclamation to the next cook while this folder is being opened,
-/// or if another process may still be reading an older edition.
+/// The blobs that open editions of this process can still read. Defer
+/// reclamation to the next cook while this folder is being opened.
 pub(crate) fn retained(folder: &Path) -> Option<BTreeSet<String>> {
     let path = folder.canonicalize().ok()?;
     let mut stores = Vec::new();
     for entry in live_folders().iter().filter(|entry| entry.path == path) {
         stores.extend(entry.store.get()?.upgrade());
     }
-    crate::store::readers::check(&path, &stores).ok()?;
     Some(stores.iter().flat_map(|store| store.manifest.assets.values().map(|entry| entry.blob.clone())).collect())
 }
 
@@ -478,8 +477,10 @@ mod tests {
         let current = live.load::<Text>("now.toml");
         assert_eq!(current.wait()?.0, "n = 1");
         let old = out.join("blobs").join(live.blob("later.toml").unwrap());
-        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        std::fs::File::options().write(true).open(&old)?.set_modified(time)?;
+        let age = || -> Result<()> {
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+            Ok(std::fs::File::options().write(true).open(&old)?.set_modified(time)?)
+        };
         let saved = live.snapshot();
         assert!(Arc::ptr_eq(&saved.store(), &live.store()));
         let original = saved.slot::<Text>("now.toml").0;
@@ -500,6 +501,7 @@ mod tests {
             assert_eq!(copy.get::<Text>("later.toml")?.0, "n = 1");
             assert_eq!(saved.edition(), version);
             assert!(old.is_file());
+            age()?;
         }
         drop((original, saved, copy));
         publish(4444)?;

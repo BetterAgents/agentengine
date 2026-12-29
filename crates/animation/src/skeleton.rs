@@ -1,6 +1,7 @@
 //! The bones of a model and the poses they can take.
 use crate::space::By;
 use crate::space::{self, between, join, mix, times, turn};
+use crate::steps::step;
 use agentengine_assets::Model;
 use agentengine_core::{Basis, Quat, Transform3D, Vec3};
 use agentengine_reflect::closest;
@@ -138,6 +139,7 @@ impl Pose {
         let mut turned = Quat::IDENTITY;
         let mut at = bone;
         while let Some(bone) = at {
+            step();
             turned = self.bones[bone].rotation * turned;
             at = skeleton.bones[bone].parent;
         }
@@ -182,6 +184,7 @@ impl Skeleton {
             if names.contains_key(&name) {
                 let again = numbers.entry(plain.clone()).or_insert(2);
                 while names.contains_key(&name) {
+                    step();
                     name = format!("{plain}-{again}");
                     *again += 1;
                 }
@@ -206,10 +209,15 @@ impl Skeleton {
 
     /// The bone with this name. Prefixes such as `mixamorig:`, and capitals, `_`, `.` or spaces, may differ.
     pub fn find(&self, name: &str) -> Option<usize> {
-        self.names.get(name).copied().or_else(|| {
+        self.exact(name).or_else(|| {
             let plain = plain(name);
             self.bones.iter().position(|bone| crate::skeleton::plain(&bone.name) == plain)
         })
+    }
+
+    /// The bone with just this name.
+    pub(crate) fn exact(&self, name: &str) -> Option<usize> {
+        self.names.get(name).copied()
     }
 
     /// What to say about a name that is not a bone.
@@ -220,12 +228,24 @@ impl Skeleton {
     pub fn is_below(&self, bone: usize, above: usize) -> bool {
         let mut at = Some(bone);
         while let Some(own) = at {
+            step();
             if own == above {
                 return true;
             }
             at = self.bones[own].parent;
         }
         false
+    }
+
+    /// For each bone its own number and those of all bones below it, added up.
+    pub(crate) fn sums(&self, mut numbers: Vec<usize>) -> Vec<usize> {
+        for (bone, own) in self.bones.iter().enumerate().rev() {
+            step();
+            if let Some(parent) = own.parent {
+                numbers[parent] += numbers[bone];
+            }
+        }
+        numbers
     }
 
     /// The bones with these names and everything below them. A name with `!` in front takes a part out
@@ -284,4 +304,7 @@ fn bones_with_the_same_name_are_numbered_past_the_names_that_are_taken() {
     let names: Vec<&str> = skeleton.bones.iter().map(|bone| &*bone.name).collect();
     assert_eq!(names, ["a", "a-3", "a-2", "a-4", "a-3-2", "node5", "a-5", "node7"]);
     assert_eq!(skeleton.find("a-5"), Some(6));
+    // Each of many equal names goes on from the number of the last one.
+    model.nodes = vec![node("a"); 1000];
+    assert!(crate::steps::of(|| assert_eq!(Skeleton::of(&model).len(), 1000)) < 2000);
 }

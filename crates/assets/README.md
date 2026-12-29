@@ -36,7 +36,7 @@ BC7 has eight modes. `cook_for_edit` and `Watcher` use `Fast`. Run `cook` before
 at `Default` effort, as export does. In an existing game, copy `[profile.dev.package.pnblock]` from the
 [template](../cli/templates/common/Cargo.toml.template) for faster edits.
 
-`out` holds `manifest.json`, `blobs/<hash>` and local `state.json`, `lock`, `.asset-readers` and `.asset-reader.*.part` files.
+`out` holds `manifest.json`, `blobs/<hash>`, and for this computer `state.json` and `lock`.
 `write_pack(out, file)` joins the manifest and blobs into one file for players.
 
 ## Models
@@ -90,7 +90,7 @@ over if nothing is wrong with it. A problem is reported once, and its end too.
 - One cook at a time writes to a folder, the others wait. Do not call `cook` from a job.
 - `state.json` counts only for blobs that the manifest has too, so a cook that was interrupted is finished by the next.
   Damaged blobs are made again.
-- A cook removes unused blobs after an hour. Readers in other processes and read-only snapshots defer cleanup.
+- A cook removes a blob an hour after it left the manifest, but none that a snapshot in the same process has open.
 - A cooked file is checked when it is read. A damaged one is a `Fault`, never a panic.
 - Changing code that makes a blob recooks all assets. Add new files with that code to `COOKER` in `cook.rs`.
 

@@ -2136,6 +2136,8 @@ fn a_folder_and_its_pack_are_the_same_layer() -> Result<()> {
     write(&mod_dir, "words.txt", "layer");
     write(&mod_dir, "scenes/main.add.toml", "entities.pen.ink.amount = 81");
     write(&mod_dir, "sounds/note.wav", crate::sound::wav(8000, &[0; 64]));
+    // Such a name only means work at the top.
+    write(&mod_dir, "sounds/keys/c4.wav", crate::sound::wav(8000, &[0; 32]));
     for path in [
         "src/data.toml",
         "target/out.txt",
@@ -2162,6 +2164,7 @@ fn a_folder_and_its_pack_are_the_same_layer() -> Result<()> {
     let assets = installed.assets().next().unwrap();
     assert_eq!(assets.list(Kind::Text, ""), ["scenes/main.add.toml", "words.txt"]);
     assert_eq!(assets.get::<agentengine_assets::Sound>("sounds/note.wav")?.frames, 64);
+    assert_eq!(assets.get::<agentengine_assets::Sound>("sounds/keys/c4.wav")?.frames, 32);
     let found = discover(root.path(), Some(player.path()));
     assert_eq!(found[0].as_ref().unwrap().manifest.name, "mixed");
     let [Err(twice)] = &discover(source.path(), Some(player.path()))[..] else { panic!("expected one fault") };
@@ -2239,7 +2242,7 @@ fn open_bytes(bytes: Vec<u8>) -> Result<()> {
     for path in layer.assets.list(Kind::Model, "") {
         let model = layer.assets.get::<Model>(&path)?;
         for surface in model.meshes.iter().flat_map(|mesh| &mesh.surfaces) {
-            let _ = (model.tangents_of(surface), model.influences(surface));
+            let _ = (model.tangents_of(surface), model.influences(surface), model.influences8(surface));
         }
         for morph in &model.morphs {
             let surfaces = 0..model.meshes[morph.mesh as usize].surfaces.len();
@@ -2404,7 +2407,10 @@ fn singles() -> Result<Vec<Single>> {
         Single::new("echo/hall.wav", crate::sound::wav(48_000, &[0, 16384, -8192, 4096]))?,
         Single::new("curve.npy", npy(&[2, 3], &[1., 2., 3., 4., 5., 6.]))?,
         Single::new("doll.glb", agentengine_animation::MANNEQUIN)?,
+        Single::new("bent.glb", bent())?,
     ];
+    let bent = &all.last().unwrap().header;
+    assert_eq!(serde_json::from_slice::<Value>(bent).unwrap()["eight_joints"], true);
     for (format, side) in [("bc3", 4), ("bc5", 4), ("bc7", 4), ("astc4", 4), ("astc6", 6)] {
         let mut made = picture.clone();
         let mut header: Value = serde_json::from_slice(&made.header).unwrap();
@@ -2417,6 +2423,32 @@ fn singles() -> Result<Vec<Single>> {
     }
     all.push(picture);
     Ok(all)
+}
+
+/// A triangle that hangs on eight joints.
+fn bent() -> Vec<u8> {
+    let corners = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.];
+    let mut data: Vec<u8> = corners.iter().flat_map(|number| number.to_le_bytes()).collect();
+    for row in [[0, 1, 2, 3], [4, 5, 6, 7], [40, 35, 30, 30], [30, 30, 30, 30]] {
+        data.extend(row.repeat(3));
+    }
+    let view = |start: usize, length: usize| json!({"buffer": 0, "byteOffset": start, "byteLength": length});
+    let bytes = |view: usize| json!({"bufferView": view, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": view > 2});
+    let model = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": (0..9).collect::<Vec<_>>()}],
+        "nodes": (0..9).map(|at| if at == 8 { json!({"mesh": 0, "skin": 0}) } else { json!({}) }).collect::<Vec<_>>(),
+        "skins": [{"joints": (0..8).collect::<Vec<_>>()}],
+        "meshes": [{"primitives": [{"attributes": {
+            "POSITION": 0, "JOINTS_0": 1, "JOINTS_1": 2, "WEIGHTS_0": 3, "WEIGHTS_1": 4
+        }}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            bytes(1), bytes(2), bytes(3), bytes(4)
+        ],
+        "bufferViews": [view(0, 36), view(36, 12), view(48, 12), view(60, 12), view(72, 12)],
+        "buffers": [{"byteLength": data.len()}]
+    });
+    crate::parts::container(&model, &data)
 }
 
 fn npy(shape: &[usize], values: &[f32]) -> Vec<u8> {
@@ -2442,7 +2474,7 @@ fn change_packs(mut goes_on: impl FnMut(u64) -> bool) -> Result<(u64, BTreeMap<S
         single.change(&mut draw);
         let format = serde_json::from_slice(&single.header).ok();
         let format = format.and_then(|header: Value| Some(format!(" {}", header.get("format")?.as_str()?)));
-        let reached = decoders.entry(format!("{:?}{}", single.entry.kind, format.unwrap_or_default())).or_default();
+        let reached = decoders.entry(format!("{}{}", single.path, format.unwrap_or_default())).or_default();
         match open_bytes(single.pack()) {
             Ok(()) => reached[0] += 1,
             Err(fault) if fault.file.contains(&single.path) && fault.cause != "damaged mod asset" => reached[1] += 1,

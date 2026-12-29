@@ -204,6 +204,7 @@ fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) 
 
     // Even a game drawn entirely in code needs a readable manifest for export and admission.
     if publish || manifest != old {
+        retire(&blobs, &old, &manifest);
         store::write_manifest(out, &manifest)?;
     }
     let text = serde_json::to_vec(&state).map_err(|e| Fault::new(e.to_string()))?;
@@ -686,17 +687,27 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     hash(code.concat().as_bytes())
 });
 
+/// A blob that leaves the manifest gets the time of now. The hour before it is removed begins then, so a game in
+/// another process can still read what it has open.
+fn retire(blobs: &Path, old: &Manifest, new: &Manifest) {
+    let used: BTreeSet<&str> = new.assets.values().map(|e| e.blob.as_str()).collect();
+    for entry in old.assets.values().filter(|e| store::is_blob(&e.blob) && !used.contains(&*e.blob)) {
+        let file = std::fs::File::options().write(true).open(blobs.join(&entry.blob));
+        let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
+    }
+}
+
 /// Remove blobs that nothing refers to, and what an interrupted cook left. A
 /// running game may still read the ones of the last hour. Files with other names
 /// are not ours. Failing to clean up is no reason to fail.
 fn sweep(out: &Path, blobs: &Path, manifest: &Manifest) {
     let used: BTreeSet<&str> = manifest.assets.values().map(|e| e.blob.as_str()).collect();
-    // Only an old, otherwise unused blob needs the local readers' manifests.
-    let readers = std::cell::OnceCell::new();
+    // Only an old, otherwise unused blob needs the manifests that this process has open.
+    let open = std::cell::OnceCell::new();
     let spare = |name: &str| {
         store::is_blob(name)
             && !used.contains(name)
-            && readers.get_or_init(|| crate::assets::retained(out)).as_ref().is_some_and(|live| !live.contains(name))
+            && open.get_or_init(|| crate::assets::retained(out)).as_ref().is_some_and(|live| !live.contains(name))
     };
     remove_old(blobs, |name| spare(name) || store::left_over(name).is_some_and(store::is_blob));
     remove_old(out, |name| store::left_over(name).is_some_and(|name| ["manifest.json", "state.json"].contains(&name)));

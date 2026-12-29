@@ -171,9 +171,10 @@ fn an_edit_reads_only_the_mod_that_was_edited() -> Result<()> {
     Ok(())
 }
 
-/// One large picture under so many names that it takes more than half of what a mod may have.
+/// One large picture in blocks, under so many names that it takes more than half of what a mod may have. Its texels alone
+/// would be too many.
 #[test]
-fn each_mod_has_the_whole_limit() -> Result<()> {
+fn each_mod_has_the_whole_limit_and_a_picture_counts_as_it_is_cooked() -> Result<()> {
     use crate::picture::Pixels;
     const SIDE: u32 = 4096;
     let root = tempdir()?;
@@ -183,7 +184,8 @@ fn each_mod_has_the_whole_limit() -> Result<()> {
     for name in ["one", "two"] {
         let folder = install(root.path(), name, "");
         write(&folder, "words.txt", name);
-        for i in 0..5 {
+        write(&folder, "assets.toml", "texture = [{ files = ['wall*.png'], compress = 'color' }]");
+        for i in 0..13 {
             fs::copy(&picture, folder.join(format!("wall{i}.png")))?;
         }
     }
