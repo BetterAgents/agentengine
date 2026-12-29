@@ -363,6 +363,8 @@ pub(crate) mod moving {
             if self.world.find("empty").is_some() {
                 self.world = World::new();
                 step.cut_all();
+            } else if self.world.find("cut_eye").is_some() {
+                step.cut(self.world.find("eye").unwrap());
             } else if step.tick.0 == 3 {
                 let body = self.world.find("body").unwrap();
                 step.cut(self.world.parent(body).unwrap_or(body));
@@ -597,8 +599,12 @@ fn cut_all_forgets_presented_skin_even_with_an_empty_world() -> agentengine_core
     assert!(host.session.state.game.world.find("body").is_none());
     // The camera and figure can reuse their numbers before the next picture.
     host.session.state.game.world = saved;
+    host.session.state.game.world.with(body, Animator::playing("mannequin", "idle"));
     host.session.step();
     assert!(host.session.places.player_sample(eye).is_none());
+    let poses = &host.session.poses;
+    assert!(poses.figure(body, 0.).is_some());
+    assert!(poses.figure(body, 0.) == poses.figure(body, 1.), "pose from the old level");
     Ok(())
 }
 
@@ -658,5 +664,36 @@ fn skin_motion_uses_the_last_presented_fraction_only_for_the_player() -> agenten
     host.session.back_to(&moment);
     assert!(host.session.places.player_sample(eye).is_none());
     assert!(host.session.places.previous_pose(body).is_some());
+    Ok(())
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn a_cut_starts_motion_again_on_the_next_presented_picture_in_the_same_tick() -> agentengine_core::Result<()> {
+    use crate::host::Host;
+    use crate::picture::Shot;
+    use crate::session::Session;
+    use moving::Moving;
+
+    for camera in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut host = Host::new(Session::<Moving>::new(1, None, root.path().into())?);
+        host.session.smooth = true;
+        host.session.step();
+        host.session.step();
+        let body = host.session.state.game.world.find("body").unwrap();
+        if camera {
+            host.session.state.game.world.spawn("cut_eye");
+        }
+        host.session.step();
+        let shot = |weight| Shot { weight, exact: false, ..Shot::new([96, 64]) };
+        let first = host.composer.compose_for(&host.session, &shot(0.25), &[], true)?;
+        host.session.places.displayed = first.displayed;
+        // Break that sample to see which view consumes it. A shot still respects the tick's cut.
+        let sample = &mut host.session.places.displayed.as_mut().unwrap().figures;
+        Arc::make_mut(sample).poses.get_mut(&body).unwrap().2.matrices.clear();
+        assert!(host.prepare(&shot(0.75)).is_ok());
+        assert!(host.composer.compose_for(&host.session, &shot(0.75), &[], true).is_err(), "camera cut {camera}");
+    }
     Ok(())
 }

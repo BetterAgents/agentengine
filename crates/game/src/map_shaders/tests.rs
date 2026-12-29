@@ -466,6 +466,15 @@ fn a_bad_graph_edit_leaves_the_map_running_until_its_repair_but_stops_export() -
 
 #[test]
 fn a_broken_remote_graph_does_not_hide_a_new_layout_nearby() -> Result<()> {
+    edit_nearby(false)
+}
+
+#[test]
+fn a_missing_runtime_prefab_does_not_hide_a_new_layout_nearby() -> Result<()> {
+    edit_nearby(true)
+}
+
+fn edit_nearby(missing: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let linear = "[states.run]\nclip = 'run'";
     let mut host = field(root.path(), false, linear)?;
@@ -479,19 +488,31 @@ fn a_broken_remote_graph_does_not_hide_a_new_layout_nearby() -> Result<()> {
     host.take(&shot)?;
     let ready = host.painter()?.gpu.pipelines_made();
     let library = host.session.base().library.clone();
-    library.draft("animations/bend.toml", Some("[states.".into()));
+    let late = folder.join("prefabs/late.toml");
+    if missing {
+        std::fs::remove_file(&late)?;
+        host.session.reload_scenes().unwrap();
+    } else {
+        library.draft("animations/bend.toml", Some("[states.".into()));
+    }
     library.draft("animations/turn.toml", Some(MIXED.into()));
     library.refresh();
     let picture = host.compose(&shot)?;
-    assert!(picture.faults.iter().any(|fault| fault.file.contains("bend.toml")));
+    let source = if missing { "late" } else { "bend.toml" };
+    assert!(picture.faults.iter().any(|fault| fault.to_string().contains(source)), "{:?}", picture.faults);
     assert!(write(host.session.base(), root.path()).is_err());
     host.take(&shot)?;
     let updated = host.painter()?.gpu.pipelines_made();
     assert!(updated > ready);
     let first = host.session.world().unwrap().find("first").unwrap();
     assert!(host.composer.stage.items.iter().any(|item| item.entity == first));
-    library.draft("animations/bend.toml", Some(linear.into()));
-    library.refresh();
+    if missing {
+        std::fs::write(late, "extends = 'walker'")?;
+        host.session.reload_scenes().unwrap();
+    } else {
+        library.draft("animations/bend.toml", Some(linear.into()));
+        library.refresh();
+    }
     for _ in 0..3 {
         host.session.step();
     }
