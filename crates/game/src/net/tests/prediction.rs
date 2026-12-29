@@ -164,7 +164,9 @@ fn over_a_link(rate: usize, tells: bool) -> Result<(Vec<Vec<u8>>, Heard)> {
     for now in 1..=300 {
         authority.step(&mut host.host)?;
         let waiting: usize = if tells { queue.iter().map(Vec::len).sum() } else { 0 };
-        for packet in authority.outgoing_behind(&host.host.session, 2, false, waiting)?.datagrams {
+        for packet in
+            authority.outgoing_on(&host.host.session, 2, false, crate::net::room::Line::new(waiting, 0))?.datagrams
+        {
             sent.push(packet.clone());
             while queue.iter().map(|p| p.len() + 32).sum::<usize>() + packet.len() > 16_000 {
                 queue.pop_front();

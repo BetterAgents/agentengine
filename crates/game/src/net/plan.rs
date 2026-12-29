@@ -29,6 +29,7 @@ pub(super) enum When {
 
 type Encode = Box<dyn Fn(&World, Entity, &Names) -> Result<Vec<u8>>>;
 type Decode = Box<dyn Fn(&[u8]) -> Result<Change>>;
+type Target = Box<dyn Fn(&World, Entity) -> Option<Entity>>;
 
 pub(super) struct Field {
     pub name: &'static str,
@@ -37,6 +38,8 @@ pub(super) struct Field {
     pub private: bool,
     pub encode: Encode,
     pub decode: Decode,
+    /// The root that a reference names.
+    pub target: Option<Target>,
 }
 
 fn component<T: Component + Wire>(when: When, private: bool) -> Field {
@@ -68,6 +71,7 @@ fn component<T: Component + Wire>(when: When, private: bool) -> Field {
                 Ok(())
             }))
         }),
+        target: None,
     }
 }
 
@@ -78,12 +82,19 @@ pub struct Prefab {
     pub(super) collect: fn(&World) -> Vec<Entity>,
     pub(super) mark: fn(&mut World, Entity),
     pub(super) visible: fn(&World, Entity, PeerId) -> bool,
+    pub(super) always: bool,
     pub(super) fields: Vec<Field>,
 }
 impl Prefab {
     /// Filter before sending any part of the root, including its identifier in a reference.
     pub fn visible(&mut self, test: fn(&World, Entity, PeerId) -> bool) -> &mut Self {
         self.visible = test;
+        self
+    }
+    /// Show it at any distance. A guest sees at most 1,024 roots, and of the others the farthest are left out. A root that
+    /// a player owns, holds with a joint or a reference, or stands on needs no mark.
+    pub fn always(&mut self) -> &mut Self {
+        self.always = true;
         self
     }
     /// Set once for each visible lifetime, including late join and re-entry.
@@ -120,8 +131,12 @@ impl Prefab {
         self.fields.push(component::<T>(When::Sample, false));
         self
     }
-    /// A component that contains a single local handle. Hidden targets become None. The receiver
-    /// resolves the id only after all roots exist, including cycles.
+    /// A component that contains a single local handle. The receiver resolves the id only after all roots exist,
+    /// including cycles.
+    ///
+    /// On a guest the handle can be `None` although the host has a target, so never `unwrap` it there. The target can be
+    /// hidden or left out. Or so much has changed in one tick that the target comes some ticks later, and the reference
+    /// with it. For as long the handle can also name a root that has just gone, which the world no longer contains.
     pub fn reference<T: Component>(
         &mut self,
         get: fn(&T) -> Option<Entity>,
@@ -129,7 +144,7 @@ impl Prefab {
     ) -> &mut Self {
         self.fields.push(Field {
             name: T::NAME,
-            format: "reference".into(),
+            format: "reference, None on a guest that does not have the target or not yet".into(),
             when: When::Change,
             private: false,
             encode: Box::new(move |world, entity, names| {
@@ -153,6 +168,7 @@ impl Prefab {
                     Ok(())
                 }))
             }),
+            target: Some(Box::new(move |world, entity| world.get::<T>(entity).and_then(get))),
         });
         self
     }
@@ -253,6 +269,7 @@ impl<G: Multiplayer> Plan<G> {
                 }
             },
             visible: |_, _, _| true,
+            always: false,
             fields: Vec::new(),
         });
         self.kinds.last_mut().expect("just added")
@@ -282,9 +299,15 @@ impl<G: Multiplayer> Plan<G> {
                 agentengine_net::DATAGRAM,
                 agentengine_net::stream::FRAME
             ),
+            "beyond the visible roots the farthest are left out, and beyond a frame the farthest changes come later".into(),
         ];
         for kind in &self.kinds {
-            lines.push(format!("root {} from {}", kind.marker, kind.prefab.as_deref().unwrap_or("code")));
+            lines.push(format!(
+                "root {} from {}{}",
+                kind.marker,
+                kind.prefab.as_deref().unwrap_or("code"),
+                if kind.always { " always" } else { "" }
+            ));
             for field in &kind.fields {
                 lines.push(format!(
                     "  {:?} {} {}{}",

@@ -1,5 +1,6 @@
+use super::crowd::{Load, Watch};
 use super::messages::{self, Emitted, Inbox, Requests};
-use super::replicate::{Objects, Projection, Replica};
+use super::replicate::{HEAD, Objects, PART, Projection, Replica, Space};
 use super::{HOST, Multiplayer, PLAYERS, PeerId, Plan, Wire};
 use super::{
     motion::{self, OwnerMotion},
@@ -9,7 +10,8 @@ use crate::any::Commands;
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
-use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode, stream::malformed};
+use agentengine_net::stream::{BACKLOG, FRAME, malformed};
+use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode};
 use std::collections::BTreeMap;
 
 pub(super) const SAMPLE: u8 = 3;
@@ -37,6 +39,30 @@ pub(super) struct Player<G: Multiplayer> {
     changed: bool,
     pub active: bool,
 }
+impl<G: Multiplayer> Player<G> {
+    /// How many roots wait to change or to appear, and how many are left out.
+    pub fn missing(&self) -> (usize, usize) {
+        (self.projection.load.late, self.projection.load.out)
+    }
+}
+
+/// So often, in ticks, what has waited gets its part of a link that always has datagrams to send.
+const SHARE: u64 = 60;
+
+/// What the link to one guest can take in this tick, in bytes.
+#[derive(Clone, Copy)]
+pub(super) struct Line {
+    /// Datagrams that it has yet to send. They decide how many roots are sampled.
+    pub waiting: usize,
+    /// Space for reliable changes.
+    pub free: usize,
+}
+impl Line {
+    /// Half of the queue stays for events, answers and the roster.
+    pub fn new(waiting: usize, queued: usize) -> Self {
+        Self { waiting, free: (BACKLOG / 2).saturating_sub(queued) }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Outgoing {
@@ -57,6 +83,7 @@ pub(super) struct Authority<G: Multiplayer> {
     events: Vec<Emitted>,
     next: PeerId,
     pub tick: Tick,
+    watch: Watch,
 }
 
 impl<G: Multiplayer> Authority<G> {
@@ -76,6 +103,7 @@ impl<G: Multiplayer> Authority<G> {
             events: Vec::new(),
             next: HOST,
             tick: session.tick,
+            watch: Watch::default(),
         };
         room.admit(HOST, session.tick.next())?;
         Ok(room)
@@ -224,22 +252,25 @@ impl<G: Multiplayer> Authority<G> {
                 }
             }
         }
+        // What the guests got after the last tick.
+        let load = |(&peer, player): (&PeerId, &Player<G>)| {
+            let load = player.projection.load;
+            // Whoever still loads has to wait, and that is no fault.
+            (peer, if player.active { load } else { Load { since: 0, ..load } })
+        };
+        let loads: Vec<_> = self.players.iter().map(load).collect();
+        for fault in self.watch.look(&self.plan, &loads) {
+            host.session.fault(&fault);
+        }
         Ok(())
     }
 
     /// Reliable changes and independent absolute samples for just one admitted peer.
     pub fn outgoing(&mut self, session: &Session<G>, id: PeerId, baseline: bool) -> Result<Outgoing> {
-        self.outgoing_behind(session, id, baseline, 0)
+        self.outgoing_on(session, id, baseline, Line::new(0, 0))
     }
-    /// The same behind `waiting` bytes of datagrams that the link has yet to send. They only decide
-    /// how many roots are sampled.
-    pub fn outgoing_behind(
-        &mut self,
-        session: &Session<G>,
-        id: PeerId,
-        baseline: bool,
-        waiting: usize,
-    ) -> Result<Outgoing> {
+    /// The same for a link that has other things to send as well.
+    pub fn outgoing_on(&mut self, session: &Session<G>, id: PeerId, baseline: bool, line: Line) -> Result<Outgoing> {
         let peer = self.players.get_mut(&id).ok_or_else(|| absent(id))?;
         let view = &mut peer.projection;
         let game = &session.state.game;
@@ -254,14 +285,16 @@ impl<G: Multiplayer> Authority<G> {
             peer.changed = false;
         }
         let before = view.revision;
-        if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts)? {
+        // Roots that have waited give way to speech and movement, but not for ever. Who has yet to join has no use for
+        // them, and its space is for what changes until then.
+        let turn = line.waiting == 0 || (session.tick.0 + u64::from(id)).is_multiple_of(SHARE);
+        let late = if peer.active && turn { PART } else { 0 };
+        let space = Space { all: line.free.min(FRAME).saturating_sub(HEAD), late };
+        if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts, space)? {
             let mut packet = vec![messages::CHANGES];
             session.tick.0.write(&mut packet)?;
             view.revision.write(&mut packet)?;
             packet.extend(ops);
-            if packet.len() > agentengine_net::stream::FRAME {
-                return Err(agentengine_net::stream::full());
-            }
             out.reliable.push(packet);
         }
         if !baseline && peer.active {
@@ -282,14 +315,18 @@ impl<G: Multiplayer> Authority<G> {
         }
         out.datagrams.push(snapshot(session, id, view.revision, peer.inputs.stats().arrival)?);
         let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
+        // A guest that still knows another owner or another place for its root has no use for the motor.
+        let mut owned = self.objects.owned(id).iter().filter_map(|&e| self.objects.id(e));
+        let known = !owned.any(|root| view.is_behind_a_cut(root));
         if (sample_now || baseline || before != view.revision)
+            && known
             && let Some(packet) =
                 self.plan.checkpoint(game, &self.objects, id, &view.names, session.tick, view.revision, peer.grant)?
         {
             out.datagrams.push(packet);
         }
         if !baseline && sample_now {
-            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick, waiting)? {
+            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick, line.waiting)? {
                 out.datagrams.push(encode(SAMPLE, session.tick, &Sample { revision: view.revision, bytes })?);
             }
         }
@@ -434,7 +471,7 @@ impl<G: Multiplayer> Client<G> {
         Ok(packet)
     }
     pub fn control(&mut self, session: &mut Session<G>, plan: &Plan<G>, mut bytes: &[u8]) -> Result {
-        if bytes.len() > agentengine_net::stream::FRAME {
+        if bytes.len() > FRAME {
             return Err(malformed());
         }
         match u8::read(&mut bytes)? {

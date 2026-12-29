@@ -1,22 +1,34 @@
 //! Project one host world into the roots visible to one guest. All references are local to a projection.
+use super::crowd::{self, Load};
 use super::doll::{self, Body, Track};
 use super::plan::{Change, Local, Names, NetId, Owner, Plan, When};
-use super::{Multiplayer, PeerId, Wire};
+use super::{Multiplayer, PLAYERS, PeerId, Wire};
 use crate::library::Library;
 use crate::session::Session;
-use agentengine_core::{Fault, Result, Tick};
+use agentengine_core::{Aabb, Fault, Result, Tick};
 use agentengine_net::stream::{FRAME, get, malformed, put};
 use agentengine_world::{Entity, World};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-pub(super) const ROOTS: usize = 256;
+/// What one guest sees at most. The nearest come in, see [`crowd::order`].
+pub(super) const ROOTS: usize = 1024;
+/// Before the operations of a frame: its kind, the tick and the revision.
+pub(super) const HEAD: usize = 1 + 8 + 8;
+/// What has waited gets this much of a tick, so that it does not hold up speech and movement.
+pub(super) const PART: usize = 8 * 1024;
+/// So often, in ticks, a crowded guest gets another choice of roots.
+const CHOICE: u64 = 15;
+/// Samples until each root had its turn, no matter how many of them move. That is 1.8 seconds.
+const TURNS: usize = 36;
 const REMOVE: u8 = 0;
 const CREATE: u8 = 1;
 const UPDATE: u8 = 2;
 const DOLL: u8 = 3;
 
-fn limit() -> Fault {
-    Fault::new("the replicated view is too large").fix("reduce the number of visible roots or the fields sent per root")
+fn exhausted() -> Fault {
+    Fault::new("the room has used up its network numbers").fix("open a new room")
 }
 
 #[derive(Clone, Copy)]
@@ -24,6 +36,8 @@ struct Root {
     id: NetId,
     kind: u8,
     owner: PeerId,
+    /// Known once there are more roots than one guest sees.
+    size: Option<Aabb>,
 }
 
 /// Entity includes the generation. A marker change also ends a lifetime.
@@ -31,12 +45,17 @@ struct Root {
 pub(super) struct Objects {
     next: NetId,
     roots: BTreeMap<Entity, Root>,
+    owned: BTreeMap<PeerId, Vec<Entity>>,
     down: BTreeMap<Entity, Body>,
+    /// The sampled fields of this tick, encoded once for all guests.
+    samples: RefCell<BTreeMap<NetId, Arc<[u8]>>>,
 }
 impl Objects {
     pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>, library: &Library) -> Result<BTreeSet<PeerId>> {
         let mut changed = BTreeSet::new();
         let mut now = BTreeMap::new();
+        self.samples.get_mut().clear();
+        self.owned.clear();
         if let Some(world) = game.world() {
             for (index, kind) in plan.kinds.iter().enumerate() {
                 for entity in (kind.collect)(world) {
@@ -48,18 +67,21 @@ impl Objects {
                         ))
                         .fix("keep file scenery local and spawn a separate dynamic root on the host"));
                     }
-                    let previous = self.roots.get(&entity);
+                    let previous = self.roots.get(&entity).filter(|old| old.kind as usize == index);
                     let owner = world.get::<Owner>(entity).map_or(0, |o| o.0);
-                    let id = if let Some(old) = previous.filter(|old| old.kind as usize == index) {
+                    let id = if let Some(old) = previous {
                         if owner != old.owner {
                             changed.extend([old.owner, owner]);
                         }
                         old.id
                     } else {
-                        self.next = self.next.checked_add(1).ok_or_else(limit)?;
+                        self.next = self.next.checked_add(1).ok_or_else(exhausted)?;
                         self.next
                     };
-                    let root = Root { id, kind: index as u8, owner };
+                    if owner != 0 {
+                        self.owned.entry(owner).or_default().push(entity);
+                    }
+                    let root = Root { id, kind: index as u8, owner, size: previous.and_then(|old| old.size) };
                     if let Some(other) = now.insert(entity, root) {
                         return Err(Fault::new(format!(
                             "{} has both network markers `{}` and `{}`",
@@ -69,6 +91,13 @@ impl Objects {
                         ))
                         .fix("mark a network root with one prefab type"));
                     }
+                }
+            }
+            if now.len() > ROOTS {
+                let fresh: Vec<_> = now.iter().filter(|(_, root)| root.size.is_none()).map(|(&e, _)| e).collect();
+                for entity in fresh {
+                    let size = crowd::size(world, library, entity, |e| now.contains_key(&e));
+                    now.get_mut(&entity).expect("collected").size = Some(size);
                 }
             }
         }
@@ -97,13 +126,52 @@ impl Objects {
     pub fn entity(&self, id: NetId) -> Option<Entity> {
         self.roots.iter().find_map(|(e, r)| (r.id == id).then_some(*e))
     }
+    /// The player who owns this root, 0 for nobody. Nothing if it is no root.
+    pub fn owner(&self, entity: Entity) -> Option<PeerId> {
+        self.roots.get(&entity).map(|root| root.owner)
+    }
+    pub fn owned(&self, peer: PeerId) -> &[Entity] {
+        self.owned.get(&peer).map_or(&[], Vec::as_slice)
+    }
+    pub fn kind(&self, entity: Entity) -> Option<usize> {
+        self.roots.get(&entity).map(|root| usize::from(root.kind))
+    }
+    pub fn kinds(&self) -> impl Iterator<Item = (Entity, usize)> + '_ {
+        self.roots.iter().map(|(&entity, root)| (entity, usize::from(root.kind)))
+    }
+    pub fn size(&self, entity: Entity) -> Aabb {
+        self.roots.get(&entity).and_then(|root| root.size).unwrap_or_default()
+    }
+    fn is_visible<G: Multiplayer>(&self, world: &World, plan: &Plan<G>, peer: PeerId, entity: Entity) -> bool {
+        self.kind(entity).is_some_and(|kind| (plan.kinds[kind].visible)(world, entity, peer))
+    }
     pub fn visible<G: Multiplayer>(&self, game: &G, plan: &Plan<G>, peer: PeerId) -> Names {
         let Some(world) = game.world() else { return Names::new() };
-        self.roots
-            .iter()
-            .filter(|(entity, root)| (plan.kinds[root.kind as usize].visible)(world, **entity, peer))
-            .map(|(e, r)| (*e, r.id))
-            .collect()
+        let seen = self.roots.iter().filter(|(entity, _)| self.is_visible(world, plan, peer, **entity));
+        seen.map(|(e, r)| (*e, r.id)).collect()
+    }
+    /// These fields hold no references, so they are the same for all guests.
+    fn sample<G: Multiplayer>(
+        &self,
+        world: &World,
+        plan: &Plan<G>,
+        entity: Entity,
+        names: &Names,
+    ) -> Result<Arc<[u8]>> {
+        let root = self.roots[&entity];
+        if let Some(known) = self.samples.borrow().get(&root.id) {
+            return Ok(known.clone());
+        }
+        let mut bytes = Vec::new();
+        for (index, field) in plan.kinds[usize::from(root.kind)].fields.iter().enumerate() {
+            if field.when == When::Sample {
+                (index as u8).write(&mut bytes)?;
+                put(&mut bytes, &(field.encode)(world, entity, names)?)?;
+            }
+        }
+        let bytes: Arc<[u8]> = bytes.into();
+        self.samples.borrow_mut().insert(root.id, bytes.clone());
+        Ok(bytes)
     }
 }
 
@@ -111,6 +179,87 @@ struct Sent {
     owner: PeerId,
     values: BTreeMap<u8, Vec<u8>>,
     sampled: Tick,
+    /// The sampled fields that this guest got last. When they differ, the root has moved for this guest.
+    last: Arc<[u8]>,
+    /// How often the last place still goes again soon, because a packet can be lost.
+    again: u8,
+    /// The guest may not see it any more, but does not know that yet. It comes back only as a new one.
+    leaves: bool,
+}
+
+/// A change that did not fit. The fields are not kept, because later ones replace them, but a cut is.
+struct Late {
+    since: u64,
+    cut: bool,
+}
+
+/// The nearest of too many roots.
+struct Crowd {
+    names: Names,
+    until: u64,
+    all: usize,
+    common: usize,
+}
+
+/// What a guest can take of reliable operations in this tick, in bytes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Space {
+    pub all: usize,
+    /// At most this much of it is for what has waited.
+    pub late: usize,
+}
+#[cfg(test)]
+impl Space {
+    pub const WHOLE: Self = Self { all: FRAME - HEAD, late: PART };
+}
+
+/// The reliable operations for one root. Nothing of the projection changes before it goes.
+struct Op {
+    entity: Entity,
+    id: NetId,
+    owner: PeerId,
+    kind: u8,
+    new: bool,
+    cut: bool,
+    /// The fall of its figure begins or ends.
+    turns: bool,
+    /// Another body falls than the one that the guest knows.
+    replaces: bool,
+    /// It needs more than a whole frame, so it never goes.
+    large: bool,
+    bytes: Vec<u8>,
+    values: Vec<(u8, Vec<u8>)>,
+    sample: Option<Vec<u8>>,
+    down: Option<Option<doll::Sent>>,
+}
+
+/// What all roots have in common while one guest gets its operations.
+struct Scope<'a, G: Multiplayer> {
+    objects: &'a Objects,
+    world: &'a World,
+    plan: &'a Plan<G>,
+    peer: PeerId,
+    cuts: &'a [Entity],
+}
+
+/// One root in a sample.
+struct Place {
+    id: NetId,
+    other: bool,
+    posed: bool,
+    /// Whether another player owns it.
+    player: bool,
+    sampled: Tick,
+    moved: bool,
+    again: bool,
+    fields: Arc<[u8]>,
+    /// Missing in spite of `posed` if it does not fit beside the fields.
+    pose: Option<(Vec<u8>, doll::Sent)>,
+}
+impl Place {
+    fn size(&self) -> usize {
+        10 + self.fields.len() + self.pose.as_ref().map_or(0, |(pose, _)| 3 + pose.len())
+    }
 }
 
 /// What one connection has already been sent. Sampled fields never depend on an older sample.
@@ -119,10 +268,186 @@ pub(super) struct Projection {
     pub revision: u64,
     sent: BTreeMap<NetId, Sent>,
     down: BTreeMap<NetId, doll::Sent>,
+    /// What the guest knows after this tick.
     pub names: Names,
+    late: BTreeMap<NetId, Late>,
+    crowd: Option<Crowd>,
+    /// Calls of `changes`, one a tick.
+    turn: u64,
+    pub load: Load,
+}
+
+fn kinds(counts: impl Iterator<Item = (usize, usize)>) -> usize {
+    let mut sum = BTreeMap::new();
+    counts.for_each(|(kind, count)| *sum.entry(kind).or_insert(0) += count);
+    sum.into_iter().max_by_key(|&(_, count)| count).map_or(0, |(kind, _)| kind)
 }
 
 impl Projection {
+    /// Whether the guest still sees this root where it was before a cut, or with another owner.
+    pub fn is_behind_a_cut(&self, id: NetId) -> bool {
+        self.late.get(&id).is_some_and(|late| late.cut)
+    }
+
+    /// The roots that this guest should know, at most [`ROOTS`]. With more of them it keeps the nearest for a while.
+    fn choose<G: Multiplayer>(
+        &mut self,
+        objects: &Objects,
+        game: &G,
+        plan: &Plan<G>,
+        peer: PeerId,
+        cuts: &[Entity],
+    ) -> Names {
+        if let Some((crowd, world)) = self.crowd.as_ref().zip(game.world())
+            && self.turn < crowd.until
+            && objects.owned(peer).iter().all(|e| {
+                !cuts.contains(e) && (crowd.names.contains_key(e) || !objects.is_visible(world, plan, peer, *e))
+            })
+        {
+            let still =
+                |entity: Entity, id| objects.id(entity) == Some(id) && objects.is_visible(world, plan, peer, entity);
+            return crowd.names.iter().filter(|(e, id)| still(**e, **id)).map(|(&e, &id)| (e, id)).collect();
+        }
+        let mut names = objects.visible(game, plan, peer);
+        let all = names.len();
+        self.crowd = None;
+        if all > ROOTS {
+            let common = kinds(names.keys().map(|&e| (objects.kind(e).unwrap_or_default(), 1)));
+            let order = crowd::order(objects, game, plan, peer, &names, |id| self.sent.contains_key(&id));
+            names = order.into_iter().take(ROOTS).collect();
+            self.crowd = Some(Crowd { names: names.clone(), until: self.turn + CHOICE, all, common });
+        }
+        names
+    }
+
+    /// What this root needs now, compared to what the guest knows.
+    fn operation<G: Multiplayer>(&self, scope: &Scope<'_, G>, names: &Names, entity: Entity) -> Result<Option<Op>> {
+        let &Scope { objects, world, plan, peer, cuts } = scope;
+        let root = objects.roots[&entity];
+        let (id, owner) = (root.id, root.owner);
+        let sent = self.sent.get(&id);
+        let new = sent.is_none();
+        let cut = cuts.contains(&entity) || sent.map_or(0, |sent| sent.owner) != owner || self.is_behind_a_cut(id);
+        let (mut fields, mut values, mut sample) = (Vec::new(), Vec::new(), Vec::new());
+        let mut large = false;
+        for (i, field) in plan.kinds[root.kind as usize].fields.iter().enumerate() {
+            let i = i as u8;
+            if !new && (field.when == When::Spawn || (field.when == When::Sample && !cut)) {
+                continue;
+            }
+            let value = if field.private && owner != peer { vec![0] } else { (field.encode)(world, entity, names)? };
+            if field.when == When::Change && sent.is_some_and(|sent| sent.values.get(&i) == Some(&value)) {
+                continue;
+            }
+            // Behind the fields is the length of the operation and before them who it is for.
+            if fields.len() + value.len() + 64 > FRAME - HEAD {
+                large = true;
+            } else {
+                i.write(&mut fields)?;
+                put(&mut fields, &value)?;
+            }
+            match field.when {
+                When::Change => values.push((i, value)),
+                When::Sample if !large => {
+                    i.write(&mut sample)?;
+                    put(&mut sample, &value)?;
+                }
+                _ => {}
+            }
+        }
+        let mut bytes = Vec::new();
+        if new || cut || !fields.is_empty() {
+            (if new { CREATE } else { UPDATE }).write(&mut bytes)?;
+            id.write(&mut bytes)?;
+            root.kind.write(&mut bytes)?;
+            owner.write(&mut bytes)?;
+            cut.write(&mut bytes)?;
+            put(&mut bytes, &fields)?;
+        }
+        let mut replaces = false;
+        let (fall, down) = match (objects.down.get(&entity), self.down.get(&id).copied()) {
+            (Some(body), known) => match body.reliable(known, new || cut, cuts)? {
+                Some((bytes, now, begins)) => {
+                    replaces = begins && known.is_some();
+                    (Some((bytes, begins)), Some(Some(now)))
+                }
+                None => (None, None),
+            },
+            (None, Some(known)) => (Some((doll::end(world, entity, known)?, true)), Some(None)),
+            (None, None) => (None, None),
+        };
+        let mut turns = false;
+        if let Some((fall, turned)) = fall {
+            turns = turned;
+            DOLL.write(&mut bytes)?;
+            id.write(&mut bytes)?;
+            u16::try_from(fall.len()).map_err(|_| malformed())?.write(&mut bytes)?;
+            bytes.extend(fall);
+        }
+        large |= bytes.len() > FRAME - HEAD;
+        let sample = (new || cut).then_some(sample);
+        let kind = root.kind;
+        Ok((large || !bytes.is_empty()).then_some(Op {
+            entity,
+            id,
+            owner,
+            kind,
+            new,
+            cut,
+            turns,
+            replaces,
+            large,
+            bytes,
+            values,
+            sample,
+            down,
+        }))
+    }
+
+    fn all_fit(&self, ops: &[Op], space: Space) -> bool {
+        ops.iter().map(|op| op.bytes.len()).sum::<usize>() <= space.all
+            && self.sent.len() + ops.iter().filter(|op| op.new).count() <= ROOTS
+            && !ops.iter().any(|op| op.large || self.late.contains_key(&op.id))
+    }
+
+    /// Which of these go in this tick when not all fit. The own roots are first, then a part of what has waited, the
+    /// longest first, and then the rest in the order of [`crowd::order`].
+    fn pick(&self, ops: &[Op], peer: PeerId, space: Space, order: &BTreeMap<NetId, usize>) -> BTreeSet<NetId> {
+        let mut free = ROOTS.saturating_sub(self.sent.len());
+        let since = |op: &Op| self.late.get(&op.id).filter(|_| op.owner != peer).map(|late| late.since);
+        let mut ops: Vec<_> = ops.iter().filter(|op| !op.large).collect();
+        ops.sort_by_key(|op| (op.owner != peer, since(op).unwrap_or(u64::MAX), order.get(&op.id).copied()));
+        let (mut go, mut used, mut late) = (BTreeSet::new(), 0, 0);
+        for op in ops {
+            let size = op.bytes.len();
+            let waits = since(op).is_some();
+            if op.new && free == 0 {
+                continue;
+            }
+            if used + size > space.all {
+                // Nothing smaller may fill the space for which the first one waits.
+                if op.owner == peer || waits && late == 0 {
+                    break;
+                }
+                continue;
+            }
+            if waits {
+                // One of them goes in any case, or a large one would wait for ever.
+                if space.late == 0 || late > 0 && late + size > space.late {
+                    continue;
+                }
+                late += size;
+            }
+            used += size;
+            free -= usize::from(op.new);
+            go.insert(op.id);
+        }
+        go
+    }
+
+    /// The reliable operations of this tick, never more than there is space for. What does not fit waits, and a tick
+    /// that comes later sends the state of then. So a root is always whole, but two that change together can reach the
+    /// guest in different ticks.
     pub fn changes<G: Multiplayer>(
         &mut self,
         objects: &Objects,
@@ -130,82 +455,124 @@ impl Projection {
         plan: &Plan<G>,
         peer: PeerId,
         cuts: &[Entity],
+        space: Space,
     ) -> Result<Option<Vec<u8>>> {
-        let names = objects.visible(game, plan, peer);
-        if names.len() > ROOTS {
-            return Err(limit());
-        }
+        self.turn += 1;
+        let mut names = self.choose(objects, game, plan, peer, cuts);
+        self.load = match &self.crowd {
+            Some(crowd) => {
+                Load { roots: crowd.all, out: crowd.all - crowd.names.len(), common: crowd.common, ..Load::default() }
+            }
+            None if crowd::is_close(names.len(), ROOTS) => {
+                let common = kinds(names.keys().map(|&e| (objects.kind(e).unwrap_or_default(), 1)));
+                Load { roots: names.len(), common, ..Load::default() }
+            }
+            None => Load { roots: names.len(), ..Load::default() },
+        };
         let live: BTreeSet<_> = names.values().copied().collect();
+        for (id, sent) in &mut self.sent {
+            sent.leaves |= !live.contains(id);
+        }
+        let stays = |id: &NetId| live.contains(id) && self.sent.get(id).is_none_or(|sent| !sent.leaves);
+        self.down.retain(|id, _| stays(id));
+        self.late.retain(|id, _| stays(id));
+        // One that is visible again before the guest has heard that it left comes back as a new one, a tick later.
+        names.retain(|_, id| self.sent.get(id).is_none_or(|sent| !sent.leaves));
         let mut ops = Vec::new();
-        for id in self.sent.keys().filter(|id| !live.contains(id)) {
+        let gone: Vec<_> = self.sent.iter().filter(|(_, sent)| sent.leaves).map(|(&id, _)| id).collect();
+        for id in gone.into_iter().take(space.all / 9) {
             REMOVE.write(&mut ops)?;
             id.write(&mut ops)?;
+            self.sent.remove(&id);
         }
         let mut structural = !ops.is_empty();
-        self.sent.retain(|id, _| live.contains(id));
-        self.down.retain(|id, _| live.contains(id));
-        let world = game.world();
-        for (&entity, &id) in &names {
-            let world = world.ok_or_else(malformed)?;
-            let root = objects.roots[&entity];
-            let kind = &plan.kinds[root.kind as usize];
-            let new = !self.sent.contains_key(&id);
-            let sent =
-                self.sent.entry(id).or_insert_with(|| Sent { owner: 0, values: BTreeMap::new(), sampled: Tick(0) });
-            let cut = cuts.contains(&entity) || sent.owner != root.owner;
-            let mut fields = Vec::new();
-            for (i, field) in kind.fields.iter().enumerate() {
-                if !new && (field.when == When::Spawn || (field.when == When::Sample && !cut)) {
-                    continue;
+        let scope = game.world().map(|world| Scope { objects, world, plan, peer, cuts });
+        let stage = |view: &Self, entities: Vec<Entity>, names: &Names| -> Result<Vec<Op>> {
+            let Some(scope) = &scope else { return Ok(Vec::new()) };
+            entities.into_iter().filter_map(|e| view.operation(scope, names, e).transpose()).collect()
+        };
+        let mut staged = stage(self, names.keys().copied().collect(), &names)?;
+        // Whatever needs nothing now does not wait any more, for example a figure that has moved on.
+        if !self.late.is_empty() {
+            let needed: BTreeSet<_> = staged.iter().map(|op| op.id).collect();
+            self.late.retain(|id, _| needed.contains(id));
+        }
+        self.load.bytes = ops.len() + staged.iter().map(|op| op.bytes.len()).sum::<usize>();
+        if crowd::is_close(self.load.bytes, FRAME) {
+            self.load.heavy = kinds(staged.iter().map(|op| (usize::from(op.kind), op.bytes.len())));
+        }
+        let space = Space { all: space.all - ops.len(), ..space };
+        let mut later = Vec::new();
+        let mut order = None;
+        while !self.all_fit(&staged, space) {
+            let order = order.get_or_insert_with(|| {
+                let order = crowd::order(objects, game, plan, peer, &names, |id| self.sent.contains_key(&id));
+                order.into_iter().enumerate().map(|(i, (_, id))| (id, i)).collect()
+            });
+            let go = self.pick(&staged, peer, space, order);
+            if go.len() == staged.len() {
+                break;
+            }
+            let (now, wait): (Vec<_>, Vec<_>) = staged.into_iter().partition(|op| go.contains(&op.id));
+            let shown = names.len();
+            for op in &wait {
+                if op.new {
+                    names.remove(&op.entity);
                 }
-                let value =
-                    if field.private && root.owner != peer { vec![0] } else { (field.encode)(world, entity, &names)? };
-                if field.when == When::Change {
-                    if !new && sent.values.get(&(i as u8)) == Some(&value) {
-                        continue;
-                    }
-                    sent.values.insert(i as u8, value.clone());
+            }
+            // A reference to a root that comes later is None until then.
+            staged =
+                if names.len() < shown { stage(self, now.iter().map(|op| op.entity).collect(), &names)? } else { now };
+            later.extend(wait);
+        }
+        for op in staged {
+            structural |= op.new || op.cut || op.turns;
+            ops.extend(op.bytes);
+            let sent = self.sent.entry(op.id).or_insert_with(|| Sent {
+                owner: 0,
+                values: BTreeMap::new(),
+                sampled: Tick(0),
+                last: Arc::default(),
+                again: 0,
+                leaves: false,
+            });
+            sent.owner = op.owner;
+            sent.values.extend(op.values);
+            if let Some(sample) = op.sample {
+                sent.last = sample.into();
+                sent.again = 0;
+            }
+            if let Some(down) = op.down {
+                self.down.remove(&op.id);
+                self.down.extend(down.map(|now| (op.id, now)));
+            }
+            self.late.remove(&op.id);
+        }
+        for op in &later {
+            if let Some(sent) = self.sent.get_mut(&op.id) {
+                // Until it goes, the value can return to what the guest got last, or name a root that has left the guest
+                // and come back. So it goes in any case.
+                for (i, _) in &op.values {
+                    sent.values.remove(i);
                 }
-                (i as u8).write(&mut fields)?;
-                put(&mut fields, &value)?;
             }
-            structural |= new || cut;
-            if new || cut || !fields.is_empty() {
-                (if new { CREATE } else { UPDATE }).write(&mut ops)?;
-                id.write(&mut ops)?;
-                root.kind.write(&mut ops)?;
-                root.owner.write(&mut ops)?;
-                cut.write(&mut ops)?;
-                put(&mut ops, &fields)?;
-                sent.owner = root.owner;
-            }
-            let fall = match (objects.down.get(&entity), self.down.get(&id).copied()) {
-                (Some(body), known) => body.reliable(known, new || cut, cuts)?.map(|(bytes, now, begins)| {
-                    self.down.insert(id, now);
-                    (bytes, begins)
-                }),
-                (None, Some(known)) => {
-                    self.down.remove(&id);
-                    Some((doll::end(world, entity, known)?, true))
-                }
-                (None, None) => None,
-            };
-            if let Some((bytes, turned)) = fall {
-                structural |= turned;
-                DOLL.write(&mut ops)?;
-                id.write(&mut ops)?;
-                put(&mut ops, &bytes)?;
-            }
-            if ops.len() > FRAME {
-                return Err(limit());
-            }
+            let late = self.late.entry(op.id).or_insert(Late { since: self.turn, cut: false });
+            late.cut |= !op.new && (op.cut || op.replaces);
+        }
+        if !later.is_empty() {
+            self.load.heavy = kinds(later.iter().map(|op| (usize::from(op.kind), op.bytes.len())));
+            self.load.large = later.iter().find(|op| op.large).map(|op| usize::from(op.kind));
+            self.load.late = later.len();
+            let first =
+                later.iter().filter(|op| !op.large).filter_map(|op| self.late.get(&op.id)).map(|late| late.since);
+            self.load.since = first.min().map_or(0, |first| self.turn - first + 1);
         }
         self.names = names;
         if ops.is_empty() {
             return Ok(None);
         }
         if structural {
-            self.revision = self.revision.checked_add(1).ok_or_else(limit)?;
+            self.revision = self.revision.checked_add(1).ok_or_else(exhausted)?;
         }
         Ok(Some(ops))
     }
@@ -225,18 +592,17 @@ impl Projection {
         tick: Tick,
         waiting: usize,
     ) -> Result<Vec<Vec<u8>>> {
-        const BYTES: usize = agentengine_net::DATAGRAM - 18; // version, kind, tick, revision
         const PACKETS: usize = 8;
         // What the poses of figures that are down can take of one sample, for which there is a packet more.
         const POSES: usize = BYTES;
         let behind = 2 * waiting / agentengine_net::DATAGRAM;
-        let mut result = Vec::new();
-        let Some(world) = game.world() else { return Ok(result) };
+        let Some(world) = game.world() else { return Ok(Vec::new()) };
         // Poses take turns. Those of the owner's figures go first. The others get less room on a link that is behind,
         // but one of them always goes.
         let mut down: Vec<_> = self
             .names
             .iter()
+            .filter(|(_, id)| !self.is_behind_a_cut(**id))
             .filter_map(|(entity, &id)| {
                 let (body, sent) = (objects.down.get(entity)?, *self.down.get(&id)?);
                 Some((self.sent[&id].owner != peer, sent.turn, id, body, sent))
@@ -257,77 +623,125 @@ impl Projection {
         }
         let packets = PACKETS + usize::from(!poses.is_empty());
         let most = packets.saturating_sub(behind);
-        let mut order: Vec<_> = self
-            .names
-            .iter()
-            .filter(|(e, id)| {
-                let kind = &plan.kinds[objects.roots[*e].kind as usize];
-                poses.contains_key(*id) || kind.fields.iter().any(|field| field.when == When::Sample)
-            })
-            .map(|(&e, &id)| {
-                let sent = &self.sent[&id];
-                (sent.owner != peer, !poses.contains_key(&id), sent.sampled, id, e)
-            })
-            .collect();
-        order.sort_unstable();
-        // Roots with a pose go before those that only have a place. But the first of them and the longest waiting of
-        // these take turns at the front, or large roots that fall would keep the others out for as long as they fall.
-        let falls = !poses.is_empty();
-        let own = order.partition_point(|&(other, ..)| !other);
-        let places = own + order[own..].partition_point(|&(_, place, ..)| !place);
-        if own < places && places < order.len() {
-            order[own + 1..=places].rotate_right(1);
-            if order[own + 1].2 < order[own].2 {
-                order.swap(own, own + 1);
+        let mut places = Vec::new();
+        for (&entity, &id) in &self.names {
+            let root = &objects.roots[&entity];
+            let kind = &plan.kinds[root.kind as usize];
+            let posed = poses.contains_key(&id);
+            // A place would show the guest how the root slides to where it was put.
+            if self.is_behind_a_cut(id) || !posed && !kind.fields.iter().any(|field| field.when == When::Sample) {
+                continue;
             }
-        }
-        let mut packet = Vec::new();
-        for (i, (other, _, _, id, entity)) in order.into_iter().enumerate() {
-            let kind = &plan.kinds[objects.roots[&entity].kind as usize];
-            let mut bytes = Vec::new();
-            for (index, field) in kind.fields.iter().enumerate() {
-                if field.when != When::Sample {
-                    continue;
-                }
-                (index as u8).write(&mut bytes)?;
-                put(&mut bytes, &(field.encode)(world, entity, &self.names)?)?;
-            }
-            let mut pose = poses.remove(&id);
+            let fields = objects.sample(world, plan, entity, &self.names)?;
             // A root whose fields fill a packet has to wait for the pose in which its figure comes to rest. That pose
             // is not sent, but it has had its turn, or it would stand in the way of all others.
-            if pose.as_ref().is_some_and(|(pose, _)| 13 + bytes.len() + pose.len() > BYTES) {
-                pose = None;
-                self.down.get_mut(&id).expect("chosen").turn = tick;
-            }
-            if let Some((pose, _)) = &pose {
-                doll::FIELD.write(&mut bytes)?;
-                put(&mut bytes, pose)?;
-            }
-            let size = 10 + bytes.len();
-            if size > BYTES {
-                return Err(Fault::new(format!("sample for root {} needs {size} bytes", kind.marker))
+            let pose = poses.remove(&id).filter(|(pose, _)| 13 + fields.len() + pose.len() <= BYTES);
+            let sent = &self.sent[&id];
+            let place = Place {
+                id,
+                other: sent.owner != peer,
+                posed,
+                player: sent.owner != 0,
+                sampled: sent.sampled,
+                moved: *fields != *sent.last,
+                again: sent.again > 0,
+                fields,
+                pose,
+            };
+            if place.size() > BYTES {
+                return Err(Fault::new(format!("sample for root {} needs {} bytes", kind.marker, place.size()))
                     .fix(format!("keep the entire sample below {BYTES} bytes")));
             }
-            if packet.len() + size > BYTES {
-                result.push(std::mem::take(&mut packet));
-                // With a pose the first of the others may fit beside no own root. It can open one packet more.
-                let opens = falls && i == own;
-                if result.len() >= packets || other && !opens && result.len() >= most {
-                    return Ok(result);
-                }
-            }
-            id.write(&mut packet)?;
-            put(&mut packet, &bytes)?;
-            self.sent.get_mut(&id).expect("visible").sampled = tick;
-            if let Some((_, now)) = pose {
-                self.down.insert(id, now);
-            }
+            places.push(place);
         }
-        if !packet.is_empty() {
-            result.push(packet);
+        places.sort_by_key(|place| (place.other, !place.posed, place.sampled, place.id));
+        let own = places.partition_point(|place| !place.other);
+        let falls = places[own..].partition_point(|place| place.posed);
+        take_turns(&mut places[own..], falls);
+        // With a pose the first of the others may fit beside no own root. It can open one packet more.
+        let opens = (packets > PACKETS).then_some(own);
+        let (mut result, mut count) = pack(&places, packets, most, opens)?;
+        if count < places.len() {
+            let others = places.split_off(own);
+            places.extend(crowded(others, falls > 0, most * BYTES / 2));
+            (result, count) = pack(&places, packets, most, opens)?;
+        }
+        for place in places.into_iter().take(count) {
+            let sent = self.sent.get_mut(&place.id).expect("visible");
+            sent.sampled = tick;
+            sent.again = if place.moved { 2 } else { sent.again.saturating_sub(1) };
+            sent.last = place.fields;
+            if let Some((_, now)) = place.pose {
+                self.down.insert(place.id, now);
+            } else if place.posed {
+                self.down.get_mut(&place.id).expect("chosen").turn = tick;
+            }
         }
         Ok(result)
     }
+}
+
+const BYTES: usize = agentengine_net::DATAGRAM - 18; // version, kind, tick, revision
+
+/// Roots with a pose go before those that only have a place. But the first of them and the longest waiting of
+/// these take turns at the front, or large roots that fall would keep the others out for as long as they fall.
+fn take_turns(others: &mut [Place], falls: usize) {
+    if 0 < falls && falls < others.len() {
+        others[1..=falls].rotate_right(1);
+        if others[1].sampled < others[0].sampled {
+            others.swap(0, 1);
+        }
+    }
+}
+
+/// The order when not all of these fit into one sample. The first two stay while something `falls`. The roots of other
+/// players that have moved for this guest go next, then the poses, and then all others that have moved. The last place
+/// of what has stopped goes twice more. A part of the space, but at most `reserve` bytes, stays for those that have
+/// waited longest, moved or not. So a guest that has lost a packet is right again soon.
+fn crowded(mut first: Vec<Place>, falls: bool, reserve: usize) -> Vec<Place> {
+    let others = first.split_off(if falls { first.len().min(2) } else { 0 });
+    let moves = |place: &Place| place.moved || place.again;
+    let mut left = PLAYERS;
+    let (players, others): (Vec<_>, Vec<_>) = others.into_iter().partition(|place| {
+        let ahead = place.player && !place.posed && moves(place) && left > 0;
+        left -= usize::from(ahead);
+        ahead
+    });
+    let (posed, mut places): (Vec<_>, Vec<_>) = others.into_iter().partition(|place| place.posed);
+    let (turns, mut bytes) = (places.len().div_ceil(TURNS), 0);
+    let kept = places.iter().take(turns).take_while(|place| {
+        bytes += place.size();
+        bytes <= reserve
+    });
+    let kept = kept.count().max(1).min(places.len());
+    places[kept..].sort_by_key(|place| !moves(place));
+    first.extend(players.into_iter().chain(posed).chain(places));
+    first
+}
+
+/// As many as fit, and how many these are.
+fn pack(places: &[Place], packets: usize, most: usize, opens: Option<usize>) -> Result<(Vec<Vec<u8>>, usize)> {
+    let mut result = Vec::new();
+    let mut packet = Vec::new();
+    for (i, place) in places.iter().enumerate() {
+        if packet.len() + place.size() > BYTES {
+            result.push(std::mem::take(&mut packet));
+            if result.len() >= packets || place.other && opens != Some(i) && result.len() >= most {
+                return Ok((result, i));
+            }
+        }
+        place.id.write(&mut packet)?;
+        ((place.size() - 10) as u16).write(&mut packet)?;
+        packet.extend_from_slice(&place.fields);
+        if let Some((pose, _)) = &place.pose {
+            doll::FIELD.write(&mut packet)?;
+            put(&mut packet, pose)?;
+        }
+    }
+    if !packet.is_empty() {
+        result.push(packet);
+    }
+    Ok((result, places.len()))
 }
 
 #[derive(Clone, Default)]

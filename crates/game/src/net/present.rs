@@ -9,7 +9,7 @@ use agentengine_reflect::Component;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::{BTreeMap, VecDeque};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Pose {
     Space(Transform),
     Flat(Transform2),
@@ -45,6 +45,9 @@ impl Pose {
     }
 }
 
+/// With a longer gap than this between two places something stood still or waited for its turn.
+const REPEATED: u64 = 5 * INTERVAL;
+
 #[derive(Default)]
 struct Track {
     history: VecDeque<(Tick, Pose)>,
@@ -66,11 +69,17 @@ impl Track {
             return (pose, false);
         }
         let index = self.history.partition_point(|(t, _)| t.0 < tick).min(self.history.len() - 1);
-        let (a, from) = self.history[index - 1];
+        let (mut a, from) = self.history[index - 1];
         let (b, to) = self.history[index];
+        // The host seldom repeats where something stands when there is much to send. It has moved just before this one.
+        let stood = index > 1 && self.history[index - 2].1 == from;
+        if stood && b.0 - a.0 > REPEATED {
+            a = Tick(b.0 - INTERVAL);
+        }
         let bound = b.0.saturating_add(INTERVAL);
-        let weight = (tick.min(bound) - a.0) as f64 / (b.0 - a.0) as f64;
-        (from.between(to, weight), tick > bound)
+        let weight = tick.min(bound).saturating_sub(a.0) as f64 / (b.0 - a.0) as f64;
+        // What stands still is where it should be, however old its place is.
+        (from.between(to, weight), tick > bound && from != to)
     }
 }
 
@@ -267,5 +276,31 @@ impl Presentation {
                 self.stable = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(places: &[(u64, f32)]) -> Track {
+        let mut track = Track::default();
+        for &(tick, x) in places {
+            track.add(Tick(tick), Pose::Space(Transform::at(Vec3::new(x, 0., 0.))));
+        }
+        track
+    }
+
+    /// With much to send the host seldom repeats the place of what stands. That is no sign of a bad link.
+    #[test]
+    fn what_stands_is_not_late_and_starts_without_a_jump() {
+        let x = |track: &Track, tick| (track.at(tick).0.position().x, track.at(tick).1);
+        let still = path(&[(3, 1.), (39, 1.)]);
+        assert_eq!(x(&still, 80), (1., false));
+        let begins = path(&[(3, 1.), (39, 1.), (75, 4.)]);
+        assert_eq!([60, 72, 73, 75].map(|tick| x(&begins, tick)), [1., 1., 2., 4.].map(|x| (x, false)));
+        // What moves all the time and waits for its turn goes evenly, and is late when nothing comes.
+        let moves = path(&[(3, 0.), (33, 30.), (63, 60.)]);
+        assert_eq!([48, 66, 67].map(|tick| x(&moves, tick)), [(45., false), (63., false), (63., true)]);
     }
 }

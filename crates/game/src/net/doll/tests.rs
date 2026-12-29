@@ -1,8 +1,8 @@
 use super::*;
 use crate::net::plan::{Field, When};
 use crate::net::present::Presentation;
-use crate::net::replicate::{Objects, Projection, Replica};
-use crate::net::room::{Authority, Client, Outgoing};
+use crate::net::replicate::{Objects, Projection, Replica, Space};
+use crate::net::room::{Authority, Client, Line, Outgoing};
 use crate::net::{Conditions, Multiplayer, NetPlay, Network, Owner, PeerId, Plan, message};
 use crate::{Controls, Game, Play, Start, Step};
 use agentengine_animation::Limb;
@@ -375,6 +375,7 @@ impl Crowd {
                 private: false,
                 encode: Box::new(|world, entity, _| Ok(vec![0; world.get::<Load>(entity).map_or(0, |l| l.0 as usize)])),
                 decode: Box::new(|_| Ok(Box::new(|_, _, _| Ok(())))),
+                target: None,
             });
         }
         let stage = host.game_mut();
@@ -402,7 +403,7 @@ impl Crowd {
         let session = &mut self.host.host.session;
         session.tick = Tick(tick);
         self.room.objects.sync(&session.state.game, &self.room.plan, &session.state.base.library)?;
-        self.room.outgoing_behind(session, 2, false, waiting)
+        self.room.outgoing_on(session, 2, false, Line::new(waiting, 0))
     }
 
     fn drop(&mut self, which: usize) {
@@ -717,7 +718,7 @@ impl Pair {
         self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
         self.guest.host.session.places.keep(Some(&self.guest.host.session.state.game.world));
         self.replica.cuts.clear();
-        if let Some(bytes) = self.view.changes(&self.objects, &self.host, &self.plan, 2, cuts)? {
+        if let Some(bytes) = self.view.changes(&self.objects, &self.host, &self.plan, 2, cuts, Space::WHOLE)? {
             let session = &mut self.guest.host.session;
             self.replica.changes(session, &self.plan, 2, self.view.revision, Tick(tick), &bytes)?;
             for &e in &self.replica.cuts {
@@ -1023,7 +1024,7 @@ fn a_broken_packet_changes_nothing() -> Result {
     pair.host.world.insert(root, Transform::at(Vec3::UP));
     pair.host.set(2.);
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
-    assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[])?.is_none());
+    assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[], Space::WHOLE)?.is_none());
     let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), 0)?.remove(0);
     let before = state(&pair);
     let read = |pair: &mut Pair, bytes: &[u8]| {
@@ -1044,7 +1045,7 @@ fn a_broken_packet_changes_nothing() -> Result {
     // The same for a reliable message that first puts the root somewhere and then begins a fall.
     pair.host.world.insert(root, Transform::at(Vec3::BACK));
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
-    let whole = pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[root])?.unwrap();
+    let whole = pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[root], Space::WHOLE)?.unwrap();
     let before = state(&pair);
     let read = |pair: &mut Pair, bytes: &[u8]| {
         pair.replica.changes(&mut pair.guest.host.session, &pair.plan, 2, pair.view.revision, Tick(4), bytes)
