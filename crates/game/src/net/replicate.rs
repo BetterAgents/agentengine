@@ -440,7 +440,8 @@ impl Projection {
     ///
     /// Something that needs more than its part goes when there is still space for it. If the own root takes that space,
     /// it goes before the own root, in one of [`CHOICE`] ticks at most. And if the link has no space for it at all,
-    /// nothing new goes until it has, or small ones would fill the queue again and again.
+    /// nothing new goes until it has, or small ones would fill the queue again and again. For an own root without
+    /// space nothing goes.
     fn pick(&mut self, ops: &[Op], peer: PeerId, space: Space, order: &BTreeMap<NetId, usize>) -> BTreeSet<NetId> {
         let since = |op: &Op| self.late.get(&op.id).map(|late| late.since);
         let place = |op: &Op| order.get(&op.id).copied();
@@ -459,9 +460,10 @@ impl Projection {
             }
             fits
         };
-        let first = waits.first().map(|op| op.bytes.len()).filter(|&size| space.late > 0 && size <= space.alone);
-        let ahead = self.turn >= self.ahead + CHOICE
-            && own.first().zip(first).is_some_and(|(own, first)| own.bytes.len() + first > space.all);
+        let first = |ops: &[&Op]| ops.first().map(|op| op.bytes.len()).filter(|&size| size <= space.alone);
+        let ahead = space.late > 0
+            && self.turn >= self.ahead + CHOICE
+            && first(&own).zip(first(&waits)).is_some_and(|(own, other)| own + other > space.all);
         if !ahead && own.first().is_some_and(|op| !put(&mut go, &mut used, op)) {
             return go;
         }
@@ -1126,5 +1128,8 @@ mod tests {
         assert_eq!(all.len(), 1040);
         // With less space three of them, and one by age.
         assert_eq!(order(1600)[..5], [1020, 1021, 1022, 0, 1000]);
+        // Eight at most, however small they are, and one at least, however large.
+        assert_eq!(order(8000)[..9], [1020, 1021, 1022, 1023, 1024, 1025, 1026, 1027, 0]);
+        assert_eq!(order(100)[..3], [1020, 0, 1000]);
     }
 }

@@ -301,7 +301,7 @@ fn a_large_world_at_rest_is_loaded_once_however_slow_the_guest_is() -> Result {
         host.step()?;
     }
     let sent = host.connection.stats(2)?.route.sent;
-    assert!(sent < 3 * FRAME as u64 / 2, "it was sent {sent} bytes");
+    assert!(sent < FRAME as u64 + 2000, "it was sent {sent} bytes");
     let mut guest = super::live::wait(|| {
         host.step()?;
         join.poll()
@@ -331,19 +331,20 @@ fn the_first_changes_after_loading_count_what_has_yet_to_go() -> Result {
         host.step()?;
     }
     let mut guest = None;
-    let before = super::live::wait(|| {
+    let (before, queued) = super::live::wait(|| {
         // The count is that of the start of the step.
         host.step()?;
         if guest.is_none() {
             guest = join.poll()?;
         }
         let joined = host.connection.roster().contains(&2);
-        Ok(joined.then_some(host.connection.stats(2)?.route.sent))
+        Ok(joined.then_some((host.connection.stats(2)?.route.sent, host.connection.queued(2))))
     })?;
     host.step()?;
     let sent = host.connection.stats(2)?.route.sent - before;
-    // And at most eight samples and a view.
-    assert!(sent > FRAME as u64 && sent < (BACKLOG / 2 + 10_000) as u64, "{sent} bytes in one tick");
+    assert!(sent > FRAME as u64, "{sent} bytes in one tick");
+    // Beside the changes are only the start and the roster. What QUIC has taken by now made space for more.
+    assert!(queued < BACKLOG / 2 + 1000, "{queued} bytes in the queue");
     Ok(())
 }
 
@@ -747,16 +748,21 @@ fn a_root_larger_than_a_frame_stays_away_and_keeps_nobody_waiting() -> Result {
     let monument = pair.yard.world.spawn_unnamed();
     pair.yard.world.with(monument, Monument).with(monument, Transform::default());
     pair.yard.world.insert(monument, Huge { words: [1; 20000] });
+    let holder = pair.parcels[1];
+    pair.yard.world.insert(holder, Inside(Some(monument)));
     for tick in 0..10 {
         pair.write(pair.parcels[0], tick);
         pair.step(WHOLE, PART, &[])?;
         assert_eq!((pair.seen().len(), pair.word(pair.parcels[0])), (20, Some(tick)));
         assert_eq!((pair.view.load.large, pair.view.load.since), (Some(2), 0));
+        assert_eq!(pair.inside(holder), None);
     }
     assert!(pair.local(monument).is_none());
     pair.yard.world.remove::<Huge>(monument);
-    pair.settle()?;
+    pair.step(WHOLE, PART, &[])?;
     assert!(pair.local(monument).is_some());
+    pair.settle()?;
+    assert_eq!(pair.inside(holder), pair.local(monument));
     assert_eq!(pair.view.load.large, None);
     Ok(())
 }
@@ -1043,11 +1049,27 @@ fn the_host_hears_once_what_its_guests_miss_until_the_room_has_been_calm() -> Re
 
 /// What a tick may hold and the header are one frame, and half of the queue is for everything else.
 #[test]
-fn the_space_of_a_tick_leaves_the_header_its_place() {
+fn the_space_of_a_tick_leaves_the_header_its_place() -> Result {
     assert_eq!(WHOLE + HEAD, FRAME);
     assert_eq!(Line::new(0, (BACKLOG / 2 - 7, 0)).free, 7);
     assert_eq!(Line::new(0, (BACKLOG, 0)).free, 0);
     assert_eq!(Line::new(0, (0, MESSAGES / 2)).free, 0);
+    #[cfg(feature = "p2p")]
+    assert!(Line::loading((0, 0)).waiting >= agentengine_net::DATAGRAM, "who loads gets small frames");
+    let mut room = NetPlay::<Yard>::new(7, 2)?;
+    room.step(1)?;
+    fill(&mut room, 12)?;
+    room.hold(HOST, "w")?;
+    let mut most = 0;
+    for free in (300..900).step_by(8) {
+        let before = room.stats(2)?.reliable_to_guest;
+        room.narrow(2, Some((0, free)))?.step(1)?;
+        let bytes = (room.stats(2)?.reliable_to_guest - before) as usize;
+        assert!(bytes <= free, "{bytes} bytes where {free} are free");
+        most = most.max(bytes);
+    }
+    assert!(most > 800, "{most}");
+    Ok(())
 }
 
 #[test]
@@ -1085,16 +1107,36 @@ fn in_a_small_space_the_own_come_first_then_what_waits_and_then_the_nearest() ->
 /// Small ones could fill the queue again and again, and a large one would never find its space.
 #[test]
 fn nothing_small_takes_the_space_for_which_a_large_one_waits() -> Result {
-    let mut pair = Pair::settled(1)?;
-    let large = pair.parcels[0];
-    pair.write(large, 1);
-    assert_eq!(pair.step(300, 300, &[])?, 0);
-    for _ in 0..5 {
-        pair.parcel(1.);
+    for owner in [0, 2] {
+        let mut pair = Pair::new(1)?;
+        let large = pair.parcels[0];
+        pair.yard.world.insert(large, Owner(owner));
+        pair.settle()?;
+        pair.write(large, 1);
         assert_eq!(pair.step(300, 300, &[])?, 0);
+        for _ in 0..5 {
+            pair.parcel(1.);
+            assert_eq!(pair.step(300, 300, &[])?, 0);
+        }
+        pair.step(ONE_LABEL, ONE_LABEL, &[])?;
+        assert_eq!(pair.word(large), Some(1));
     }
-    pair.step(ONE_LABEL, ONE_LABEL, &[])?;
-    assert_eq!(pair.word(large), Some(1));
+    Ok(())
+}
+
+/// On a busy link only one tick in fifteen has a part for what waits.
+#[test]
+fn a_tick_without_a_part_does_not_use_up_the_turn_of_what_waits() -> Result {
+    let mut pair = Pair::settled(1)?;
+    let (own, other) = (pair.parcel(1.), pair.parcels[0]);
+    pair.yard.world.insert(own, Owner(2));
+    pair.settle()?;
+    pair.write(other, 1);
+    for (word, late) in [(1, 0), (2, 0), (3, ONE_LABEL)] {
+        pair.write(own, word);
+        pair.step(ONE_LABEL, late, &[])?;
+    }
+    assert_eq!((pair.word(own), pair.word(other)), (Some(2), Some(1)));
     Ok(())
 }
 
@@ -1189,6 +1231,10 @@ fn what_has_waited_takes_only_its_part_of_a_tick() -> Result {
     }
     assert!(pair.step(ONE_LABEL, 0, &[])? > 0);
     assert_eq!(pair.step(WHOLE, 0, &[])?, 0);
+    // There is space for all that waits, so it does not hold up what is new.
+    let new = pair.parcel(1.);
+    pair.step(WHOLE, 0, &[])?;
+    assert!(pair.local(new).is_some());
     let bytes = pair.step(WHOLE, PART, &[])?;
     assert!(PART / 2 < bytes && bytes <= PART, "{bytes}");
     // The space is for removals as well.

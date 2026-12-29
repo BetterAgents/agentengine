@@ -154,8 +154,10 @@ impl Member {
         }
         // The last baseline stays, however long the guest loads. What finds no space beside it comes when it has joined.
         let line = match &self.waiting {
-            Some(wait) if wait.serial < agentengine_net::peer::BASELINES => Line::loading((0, 0)),
-            Some(wait) => Line::loading((wait.bytes, wait.catch_up.len())),
+            Some(wait) => {
+                let last = wait.serial == agentengine_net::peer::BASELINES;
+                Line::loading(if last { (wait.bytes, wait.catch_up.len()) } else { (0, 0) })
+            }
             None => Line::new(self.pipe.waiting(), self.pipe.queue()),
         };
         let view = room.outgoing_on(session, id, false, line)?;
@@ -213,6 +215,10 @@ impl<G: Multiplayer> Server<G> {
     }
     pub fn route(&self, id: PeerId) -> Option<RouteStats> {
         Some(self.members.get(&id)?.stats)
+    }
+    #[cfg(test)]
+    pub fn queued(&self, id: PeerId) -> usize {
+        self.members.get(&id).map_or(0, |member| member.pipe.queue().0)
     }
     pub fn disconnect(&mut self, id: PeerId, log: &mut Events, reason: Option<Fault>) -> Result {
         let active = self.room.players.get(&id).is_some_and(|player| player.active);
