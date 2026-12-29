@@ -24,6 +24,15 @@ in the world and `way` an impulse in newton seconds. 40 to 130 at the chest knoc
 fires `limp` when the limbs take over and `lies` when they rest. `doll/phase` of the figure is `falling` and then
 `lying`. A save in the middle of a fall goes on in the same way.
 
+## Getting up again
+
+`step.rise(&mut self.world, figure)` once is enough, also while the figure still falls. It needs a clip whose name
+begins with `rise`. Give it two, such as `rise` from the front and `rise_back` from the back: the engine takes the one
+for the side it lies on, and `agentengine check` names the side that is missing. The figure turns to where its limbs
+are, comes to the first pose of the clip and then plays it. The animator fires `rose` once when the clip has the whole
+figure again, and never if it dies on the way, in a state named `die` or one with `stays = true`. If it has to stay
+down, `doll/problem` says why. Without room or ground it tries again every half second.
+
 ## How to check a fall without looking
 
 `agentengine check --model hero.glb --graph fighter` lists the limbs before anything falls: bone, parent, length, mass
