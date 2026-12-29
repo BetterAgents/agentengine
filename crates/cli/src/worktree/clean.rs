@@ -1,5 +1,6 @@
 //! A cleanup suggestion and the explicit command have the same requirements. Never infer a
 //! finished build from a name, a missing branch, or the timestamp of the top directory alone.
+mod guard;
 mod inventory;
 
 use super::{Worktree, all, common, git, git_bytes, kept, last, meant, real, resolve, top};
@@ -13,6 +14,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 const DAY: Duration = Duration::from_hours(24);
+const LOCKS: [&str; 2] = [".cargo-build-lock", ".cargo-lock"];
 
 /// Keep Cargo out of the profiles we inspected until the whole build is gone.
 struct Build {
@@ -266,7 +268,7 @@ impl Build {
 }
 
 fn cargo_lock(path: &Path) -> bool {
-    path.ends_with(".cargo-lock") || path.ends_with(".cargo-build-lock")
+    LOCKS.iter().any(|name| path.ends_with(name))
 }
 
 fn old_build(target: &Path, mut inventory: Option<&mut Inventory>) -> Result<Build> {
@@ -290,6 +292,10 @@ fn old_build(target: &Path, mut inventory: Option<&mut Inventory>) -> Result<Bui
             return Err(Problem::no(format!("{} belongs to a repository", path.display())).fix("choose another build"));
         }
         if data.is_dir() {
+            if cargo_lock(&path) {
+                return Err(Problem::no(format!("{} is a folder instead of a Cargo lock", path.display()))
+                    .fix("check this build before cleaning it"));
+            }
             if !same_disk(target, &path) {
                 return Err(Problem::no(format!("{} is on another disk", path.display())).fix("choose another build"));
             }
@@ -378,7 +384,7 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<()
     Ok(())
 }
 
-/// Explicitly remove the build alone. Hold all existing Cargo locks through the removal.
+/// Only explicit cleanup may reserve the index and missing profile locks.
 pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     if std::env::args_os().any(|arg| arg.to_str().is_none()) {
         return Err(Problem::usage("cleanup needs an unambiguous UTF-8 path").fix("check the worktree name"));
@@ -423,21 +429,32 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         unchanged()?;
         entries.verify(&build)?;
         unchanged()?;
-        // Git ignores build output. Check the entire deletion list after Git
-        // returns, then delete only those names, with both sets of locks held.
+        // Git ignores build output. Keep Git from staging it or switching
+        // branches during the last walk and until the last unlink.
+        let index = guard::Index::reserve(&here, &one.place)?;
         entries.verify(&build)?;
+        let reserved = entries.reserve_profiles(&build)?;
+        // A checkout lock or a plain edit need not write the index. Check
+        // Git again here, without another full walk between Git and removal.
+        finished(&here, main, one, &line(&context.folder)?)?;
+        index.verify()?;
+        if !same_entry(&original, &checked(&marker)?) || !same_entry(&before, &checked(&target)?) {
+            return Err(Problem::no("the worktree or build changed during the check").fix("try again when it is idle"));
+        }
+        entries.verify_locks(&reserved)?;
         idle(&one.place, &line(&context.folder)?)?;
         no_mounts(&target)?;
-        Ok((build, entries))
+        Ok((build, entries, reserved, index))
     };
-    let (build, entries) = inspect().map_err(|mut problem: Problem| {
+    let (build, entries, reserved, index) = inspect().map_err(|mut problem: Problem| {
         problem.cause = format!("kept {}: {}", target.display(), problem.cause);
         if problem.fix.is_empty() {
             problem.fix = "check the worktree, its files and its branch before trying again".into();
         }
         problem
     })?;
-    entries.remove(&build)?;
+    entries.remove(&build, reserved)?;
+    index.release()?;
     let text = format!("removed {}. The worktree and branch stay", target.display());
     context.answer(vec![text], &json!({"cleaned":target, "bytes":build.bytes}), "");
     Ok(())
@@ -465,6 +482,7 @@ pub fn room(folder: &Path) -> String {
                 continue;
             }
             if finished(&here, &trees[0].place, one, &jobs).is_ok()
+                && guard::available(&here, &one.place)
                 && exclusive(&one.place).is_ok()
                 && let Ok(build) = old_build(&one.place.join("target"), None)
             {

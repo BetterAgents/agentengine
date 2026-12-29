@@ -53,8 +53,8 @@ Other optional verbs include `ui`, `act`, `scenes`, `scene`, `reload_scenes`, `i
 - `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` leave it alone.
   They use `.x/aside`. On macOS, `.x/bin` keeps the newest three builds and those in use for faster launches.
 - `restart` compares the last 5 s. `--effect` waits longer, `--no-effect` skips it. Only `record --again` accepts changes.
-- Nothing is written outside of `.x`, the build folder and files that somebody names, except what cargo and calls
-  say, in the folder for temporary files, the line of `turns` and the kept builds below. Git ignores `.x`.
+- Writes stay in `.x` (ignored by Git), the build, named files, temporary files, the line of `turns` and the caches
+  below, apart from what Cargo and calls write. `worktree --clean` briefly holds the linked worktree's `index.lock`.
 - `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs,
   `try`, `restart` and `call effect` ask for `record stop` first to keep the recording intact.
 - `mcp` writes nothing but messages to stdout, and refuses an argument that a tool does not know. The protocol, with

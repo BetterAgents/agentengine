@@ -22,6 +22,7 @@ fn command(folder: &Path, program: &str, words: &[&str]) -> Command {
         "RUSTC_WRAPPER",
         "RUSTFLAGS",
         "GIT_DIR",
+        "GIT_INDEX_FILE",
     ] {
         command.env_remove(name);
     }
@@ -427,6 +428,7 @@ fn clean_rechecks_the_checkout_after_inspecting_the_build() {
     let debug = two.join("target/debug");
     let deps = debug.join("deps");
     let artifact = deps.join("code.o");
+    let admin = PathBuf::from(good(&two, "git", &["rev-parse", "--absolute-git-dir"]));
     fs::write(deps.join("sibling.o"), "keep").unwrap();
     age(&deps);
     let tools = root.with_file_name("tools");
@@ -439,7 +441,7 @@ fn clean_rechecks_the_checkout_after_inspecting_the_build() {
 set -e
 PATH="$REAL_PATH"
 git "$@"
-if [ "$CHANGE" = output ]; then
+if [ "$CHANGE" = output ] || [ "$CHANGE" = guard ]; then
     [ "$4" = ls-files ] || exit 0
 else
     [ "$3 $4" = "worktree list" ] || exit 0
@@ -457,6 +459,11 @@ else
         branch) git -C "$TREE" switch -qc other ;;
         lock) git -C "$TREE" worktree lock . ;;
         dirty) echo changed > "$TREE/note.txt" ;;
+        track) git -C "$TREE" add -f target/debug/deps/code.o ;;
+        guard)
+            test -f "$ADMIN/index.lock"
+            if git -C "$TREE" add -f target/debug/deps/code.o 2>"$POINT.failed"; then exit 42; fi
+            echo changed > "$TREE/note.txt" ;;
         marker) cp "$TREE/.git" "$TREE/copy" && mv "$TREE/copy" "$TREE/.git" ;;
         output|rewrite) printf redo > "$TREE/target/debug/deps/code.o" ;;
         add|replace)
@@ -499,7 +506,11 @@ fi
         ("output", 2),
         ("output", 3),
         ("lock", 3),
+        ("lock", 4),
         ("dirty", 3),
+        ("dirty", 4),
+        ("track", 4),
+        ("guard", 4),
         ("link", 3),
         ("link", 4),
         ("rewrite", 3),
@@ -521,6 +532,7 @@ fi
             .env("PATH", &with_tools)
             .env("REAL_PATH", &path)
             .env("TREE", &two)
+            .env("ADMIN", &admin)
             .env("CHANGE", change)
             .env("WHEN", when.to_string())
             .env("RECORD", &record)
@@ -531,6 +543,7 @@ fi
         assert_eq!(out.status.code(), Some(1), "{change} at {when}: {out:?}");
         let error = String::from_utf8(out.stderr).unwrap();
         says(&error, &["kept"]);
+        assert!(!admin.join("index.lock").exists(), "{change} at {when}");
         assert!(debug.join(".cargo-build-lock").is_file() && debug.join(".cargo-lock").is_file());
         if change == "link" {
             says(&error, &["deps is a link or special file"]);
@@ -551,7 +564,16 @@ fi
                 says(&error, &["worktree or build changed"]);
                 good(&two, "git", &["worktree", "unlock", "."])
             }
-            "dirty" => {
+            "track" => {
+                says(&error, &["git tracks files in target"]);
+                assert_eq!(good(&two, "git", &["ls-files", "target"]), "target/debug/deps/code.o");
+                good(&two, "git", &["restore", "--staged", "target"])
+            }
+            "dirty" | "guard" => {
+                if change == "guard" {
+                    says(&fs::read_to_string(point.with_extension("failed")).unwrap(), &["index.lock"]);
+                    assert!(good(&two, "git", &["ls-files", "target"]).is_empty());
+                }
                 says(&error, &["not committed"]);
                 assert_eq!(fs::read_to_string(two.join("note.txt")).unwrap(), "changed\n");
                 good(&two, "git", &["restore", "note.txt"])
@@ -579,6 +601,42 @@ fi
     }
     drop(held);
     says(&tool(root, CLEAN), &["removed", "target"]);
+    assert!(!admin.join("index.lock").exists());
+}
+
+#[test]
+fn clean_never_adopts_an_existing_lock_or_a_custom_or_linked_index() {
+    use std::os::unix::fs::symlink;
+    let one = Repository::new();
+    let root = &one.root;
+    let two = finished(root, "two");
+    let admin = PathBuf::from(good(&two, "git", &["rev-parse", "--absolute-git-dir"]));
+    let lock = admin.join("index.lock");
+    let index = admin.join("index");
+    let saved = admin.join("saved");
+    let original = fs::read(&index).unwrap();
+    let artifact = two.join("target/debug/deps/code.o");
+    for bytes in ["", "another writer"] {
+        fs::write(&lock, bytes).unwrap();
+        says(&refused(root, CLEAN), &["kept", "index.lock"]);
+        assert_eq!(fs::read_to_string(&lock).unwrap(), bytes);
+        assert!(artifact.is_file());
+        fs::remove_file(&lock).unwrap();
+    }
+    let out = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN).env("GIT_INDEX_FILE", &saved).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    says(&String::from_utf8(out.stderr).unwrap(), &["kept", "Git index"]);
+    assert!(artifact.is_file() && !saved.exists() && !lock.exists());
+    fs::rename(&index, &saved).unwrap();
+    symlink(&saved, &index).unwrap();
+    says(&refused(root, CLEAN), &["kept"]);
+    assert!(index.is_symlink() && artifact.is_file() && !lock.exists());
+    assert_eq!(fs::read(&saved).unwrap(), original);
+    fs::remove_file(&index).unwrap();
+    fs::rename(&saved, &index).unwrap();
+    says(&tool(root, CLEAN), &["removed", "target"]);
+    assert!(!lock.exists() && !artifact.exists());
+    assert_eq!(fs::read(&index).unwrap(), original);
 }
 
 #[test]
@@ -855,7 +913,7 @@ fn clean_never_follows_a_link_or_deletes_a_tracked_or_unidentified_target() {
 fn a_low_disk_only_suggests_eligible_builds_largest_first() {
     let one = Repository::new();
     let root = &one.root;
-    for (name, size) in [("small", 10), ("large", 30), ("dirty", 40), ("newer", 50)] {
+    for (name, size) in [("small", 10), ("large", 30), ("dirty", 40), ("newer", 50), ("busy", 60)] {
         let two = finished(root, name);
         let file = two.join("target/debug/deps/code.o");
         fs::File::create(&file).unwrap().set_len(size * 1_073_742).unwrap();
@@ -866,6 +924,15 @@ fn a_low_disk_only_suggests_eligible_builds_largest_first() {
             write(&two, "work", "work");
         }
     }
+    let busy = root.join(".git/worktrees/busy/index.lock");
+    fs::write(&busy, "held").unwrap();
+    let admin = root.join(".git/worktrees/small");
+    let profile = root.with_file_name("small").join("target/debug");
+    let missing = profile.join(".cargo-build-lock");
+    fs::remove_file(&missing).unwrap();
+    age(&profile);
+    let modified = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+    let before = [modified(&admin), modified(&profile)];
     let out = command(root, env!("CARGO_BIN_EXE_agentengine"), &["turn", "--long", "--", "sh", "-c", "echo started"])
         .env("AGENTENGINE_FREE_GB", "10000000")
         .output()
@@ -874,8 +941,11 @@ fn a_low_disk_only_suggests_eligible_builds_largest_first() {
     assert!(out.stdout.is_empty());
     let said = String::from_utf8(out.stderr).unwrap();
     says(&said, &["large 0.03 GB, small 0.01 GB", "agentengine worktree --clean large"]);
-    assert!(!said.contains("dirty") && !said.contains("newer"), "{said}");
-    for name in ["small", "large", "dirty", "newer"] {
+    assert!(!said.contains("dirty") && !said.contains("newer") && !said.contains("busy 0."), "{said}");
+    assert_eq!(before, [modified(&admin), modified(&profile)]);
+    assert!(!missing.exists() && !admin.join("index.lock").exists());
+    assert_eq!(fs::read_to_string(busy).unwrap(), "held");
+    for name in ["small", "large", "dirty", "newer", "busy"] {
         assert!(root.with_file_name(name).join("target/debug/deps/code.o").is_file());
     }
 }

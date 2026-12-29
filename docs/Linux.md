@@ -71,6 +71,12 @@ skips the copy and says why. You can still build in the new worktree when there 
    runs out or it uses another line. Cleanup refuses links and mount points, including bind mounts.
    A squash counts when the whole change matches a commit on `main`. The tool checks local history
    and leaves the build alone if it cannot establish the merge.
+   Only `--clean` reserves the linked worktree's Git index and missing Cargo profile locks.
+   An existing `index.lock` or a custom `GIT_INDEX_FILE` stops cleanup. Suggestions take neither reservation.
+   Leave the checkout idle until cleanup finishes. The tool checks Git again after inspecting the build
+   and checks each recorded file's identity, size and timestamps before removing it. Concurrent edits can
+   fall between checks or within the file system's clock resolution. If removal stops, earlier files can
+   already be gone.
 4. If cleanup was refused, choose another finished build. Check `df` again before retrying the job.
 
 Keep individual object files with their build for backtraces. `--remove` deletes the whole worktree,
