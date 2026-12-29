@@ -219,8 +219,9 @@ memory. The tests of `agentengine-game` do the same with a level of real collide
 
 On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.6 ms.
 `hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one. `echo = "scene"` costs
-up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With about 260
-rays, the mean at 60 a second, it takes 0.04 ms a picture in a room or a hall, and 0.06 ms among 2,000 large colliders.
+up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With 288
+rays it takes 0.04 ms in a room or a hall, 0.05 ms from inside a car and 0.07 ms among 2,000 large colliders. With 768
+it takes 0.1, 0.14 and 0.17 ms.
 Up to four new filters a second for the ear and as many for the next room are made on another thread. Without it nothing
 of this runs.
 
