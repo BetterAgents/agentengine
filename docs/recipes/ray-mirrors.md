@@ -3,9 +3,9 @@
 <!-- world: space -->
 <!-- words: ray tracing, ray query, hardware reflections, off screen, mirror, polished metal, SSR -->
 
-Ask for ray queries on the sky before opening the game. Mark only the surfaces that need them.
-Here the camera looks down. The red lamp is above and behind it. On a card with ray queries the
-floor shows the lamp even though it never enters the picture directly.
+Add `rays = { mirrors = true }` to the sky, beside the search of the screen. It counts from the first picture on. Here
+the camera looks down, and the red lamp is above and behind it. On a card with ray queries the plate shows the lamp all
+the same.
 
 ```toml
 # In place of the old one:
@@ -27,10 +27,11 @@ material = { color = "#d22604", emission = "#ff2404", energy = 3 }
 agentengine run "step 2; expect world/plate/material/polish == true; shot --eye -20,3,0.8 --target -20,0,0"
 ```
 
-A reliable screen hit uses no ray. Remove `reflections` to use rays alone. Remove `rays` to see
-what a card without ray queries draws. Both use the same roughness after wetting and fade out
-from 0.25 to 0.4. The room and sky remain wherever neither supplies a reflection.
+The rays only fill what the screen leaves open, so `reflections = { screen = true }` has to stay. Take `rays` out to see
+what a card without ray queries draws. Both kinds of reflection fade between a roughness of 0.25 and 0.4, after wetting.
 
-Try `shot --overlay ray-mirrors --eye -20,3,0.8 --target -20,0,0`. Red shows hits, blue shows misses
-and green is added where a screen hit needed help. If the picture stays unchanged, check `drawn`
-for the reason under `rays`.
+A ray sees solid meshes with their holes, the sun with its shadow, and the eight lamps nearest to the eye. It does not
+see figures with bones, glass, water or particles, and each material has one mean color there instead of its image. So a
+character shows in the floor as far as the camera sees it, and ends there. For the walls of a room use `mirror_room` too.
+
+If nothing changes, read `rays` in `drawn`: it has a `fault` with a fix, and under `mirrors` the draws and their cost.

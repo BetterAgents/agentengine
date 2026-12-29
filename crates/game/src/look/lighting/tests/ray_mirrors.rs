@@ -1,4 +1,5 @@
 //! The game requests the device before opening the first picture. Wetting happens in the material.
+use super::check;
 use crate::{
     Game, Material, Mesh, Mood, Rays, Reflections, Sight, Sky, Start, Step, host::Host, picture::Shot, session::Session,
 };
@@ -7,15 +8,21 @@ use agentengine_reflect::{Reflect, json, parse};
 use agentengine_world::{Transform, World};
 
 #[test]
-fn a_sky_can_request_mirrors_with_or_without_the_screen() -> Result<()> {
-    let sky = parse::<Sky>(&json!({"rays": {"mirrors": true}}))?;
-    assert!(sky.reflections.is_none());
-    assert!(sky.rays.unwrap().mirrors);
-    assert_eq!(sky, parse::<Sky>(&sky.to_save())?);
+fn mirror_rays_need_the_search_of_the_screen() -> Result<()> {
     let both = parse::<Sky>(&json!({"rays": {"mirrors": true}, "reflections": {"screen": true}}))?;
     assert!(both.reflections.unwrap().screen && both.rays.unwrap().mirrors);
-    let error = parse::<Sky>(&json!({"rays": {"mirrors": true, "sun": true}})).unwrap_err();
-    assert!(error.cause.contains("sky.rays.sun") && !error.cause.contains("mirrors"), "{error}");
+    assert_eq!(both, parse::<Sky>(&both.to_save())?);
+    for sky in
+        [json!({"rays": {"mirrors": true}}), json!({"rays": {"mirrors": true}, "reflections": {"screen": false}})]
+    {
+        let fault = parse::<Sky>(&sky).unwrap_err();
+        assert!(fault.cause.contains("sky.rays.mirrors") && fault.fix.contains("screen = true"), "{fault}");
+    }
+    // The same when a game sets it.
+    let sky = Sky { rays: Some(Rays { mirrors: true, ..Default::default() }), ..Default::default() };
+    let mut faults = Vec::new();
+    check(&World::new(), &sky, None, &mut faults);
+    assert!(faults.len() == 1 && faults[0].fix.contains("screen = true"), "{faults:?}");
     Ok(())
 }
 
@@ -74,39 +81,37 @@ fn wet_pixels_can_ask_for_a_ray_and_a_missing_device_keeps_the_picture() -> Resu
         grain: false,
         ..Shot::new([240, 160])
     };
-    let inspect = Shot { overlays: vec!["ray-mirrors".into()], ..shot.clone() };
-    let dry = host.take(&inspect)?;
-    let before = host.painter()?.drawn();
-    let world = &mut host.session.state.game.world;
-    let plate = world.find("plate").unwrap();
-    world.get_mut::<Material>(plate).unwrap().wet = 0.94;
-    let wet = host.take(&inspect)?;
-    let report = host.painter()?.drawn();
-    assert_eq!(before["pipelines"], report["pipelines"]);
+    let mut draw = |wet| -> Result<_> {
+        let world = &mut host.session.state.game.world;
+        let plate = world.find("plate").unwrap();
+        world.get_mut::<Material>(plate).unwrap().wet = wet;
+        Ok((host.take(&shot)?, host.painter()?.drawn()))
+    };
+    let (dry, _) = draw(0.)?;
+    let (wet, report) = draw(0.94)?;
+    // Now both are known. Going back and forth makes nothing new.
+    assert_eq!(dry.mismatches(&draw(0.)?.0)?, 0);
+    let (again, later) = draw(0.94)?;
+    assert_eq!(wet.mismatches(&again)?, 0);
+    assert_eq!(report["pipelines"], later["pipelines"]);
     assert_eq!(report["polish"]["draws"], 1);
-    assert_eq!(report["rays"]["queries"], 0);
-    let ordinary = host.take(&shot)?;
+    // Stone reflects only a little from above, so compare with the same floor without rays.
+    let world = &mut host.session.state.game.world;
+    let sky = world.find("sky").unwrap();
+    world.get_mut::<Sky>(sky).unwrap().rays = None;
+    let plain = host.take(&shot)?;
+    let pairs = wet.rgba.chunks_exact(4).zip(plain.rgba.chunks_exact(4));
+    let red = pairs.filter(|(a, b)| a[0] > b[0].saturating_add(10) && a[2] <= b[2]).count();
     if host.painter()?.gpu.can_trace().is_ok() {
-        let mirror = &report["rays"]["mirrors"];
-        assert_eq!(mirror["ready"], true, "{report}");
-        assert_eq!(mirror["inspection"], true);
-        assert_eq!(mirror["screen"], true);
-        assert_eq!(mirror["draws"], 1);
-        assert!(mirror["texture_bytes"].as_u64().unwrap() > 0);
-        let hits = dry
-            .rgba
-            .chunks_exact(4)
-            .zip(wet.rgba.chunks_exact(4))
-            .filter(|(old, new)| old[0] < 20 && new[0] > 150 && new[2] < 20)
-            .count();
-        assert!(hits > 40, "{hits} newly wet pixels hit the red lamp");
-        assert_eq!(host.painter()?.drawn()["rays"]["mirrors"]["inspection"], false);
-        assert!(wet != ordinary);
+        let mirrors = &report["rays"]["mirrors"];
+        assert_eq!((&mirrors["ready"], &mirrors["draws"]), (&json!(true), &json!(1)), "{report}");
+        assert!(mirrors["texture_bytes"].as_u64().unwrap() > 0);
+        assert!(red > 100, "{red} wet pixels show the red lamp");
     } else {
         assert_eq!(report["rays"]["ready"], false, "{report}");
         assert!(!report["rays"]["fault"]["fix"].as_str().unwrap().is_empty());
         assert!(report["rays"].get("mirrors").is_none());
-        assert_eq!(wet.mismatches(&ordinary)?, 0);
+        assert_eq!(wet.mismatches(&plain)?, 0);
     }
     Ok(())
 }

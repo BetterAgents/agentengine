@@ -6,18 +6,16 @@ use agentengine_reflect::{Reader, Value};
 use agentengine_world::World;
 
 pub(crate) trait Pending {
-    fn pending(&self, tell: impl FnMut(&'static str));
+    fn pending(&self, tell: impl FnMut(&'static str, Fault));
 }
 
 impl Pending for Sky {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
+    fn pending(&self, mut problem: impl FnMut(&'static str, Fault)) {
+        let mut tell = |field| problem(field, fault(field));
         if self.cover.is_some() {
             tell("sky.cover");
         }
         if let Some(rays) = self.rays {
-            if rays.mirrors {
-                tell("sky.rays.mirrors");
-            }
             if rays.probes {
                 tell("sky.rays.probes");
             }
@@ -28,6 +26,11 @@ impl Pending for Sky {
         if self.upscale != Upscale::Off {
             tell("sky.upscale");
         }
+        if self.rays.is_some_and(|r| r.mirrors) && !self.reflections.is_some_and(|r| r.screen) {
+            let own = Fault::new("`sky.rays.mirrors` only fills what the search of the screen leaves open")
+                .fix("add `reflections = { screen = true }` to the sky, or leave out `mirrors`");
+            problem("sky.rays.mirrors", own);
+        }
     }
 }
 
@@ -36,8 +39,7 @@ fn fault(field: &str) -> Fault {
 }
 
 pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
-    own.pending(|field| {
-        let problem = fault(field);
+    own.pending(|field, problem| {
         let tell = |reader: &mut Reader| reader.problem(problem.cause, problem.fix);
         match field.rsplit_once('.') {
             Some(("sky.rays", key)) => reader.within("rays", |r| r.within(key, tell)),
@@ -49,7 +51,7 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
 
 /// `materials` are given when one of them may have changed.
 pub(crate) fn check(world: &World, sky: &Sky, materials: Option<&Library>, faults: &mut Vec<Fault>) {
-    sky.pending(|field| faults.push(fault(field)));
+    sky.pending(|_, fault| faults.push(fault));
     if !sky.air.is_some_and(|air| air.shadows) {
         for (entity, _) in world.all::<Air>().filter(|(_, air)| air.shadow > 0.) {
             faults.push(

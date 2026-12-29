@@ -64,7 +64,8 @@ impl From<Reflections> for render::Mirrors {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Rays {
-    /// Ray reflections are not built yet. Leave this off.
+    /// Show in polished surfaces what the screen cannot, such as things behind the camera. Needs
+    /// `reflections = { screen = true }` and a card with ray queries. Choose it before a map is loaded.
     pub mirrors: bool,
     /// Ray probes are not built yet. Leave this off.
     pub probes: bool,

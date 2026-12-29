@@ -1622,6 +1622,9 @@ impl Painter {
                 }
                 if let Some(report) = renderer.ray_report() {
                     value["rays"] = crate::overlays::rays::report(report);
+                    if let Some(mirrors) = renderer.ray_mirror_report() {
+                        value["rays"]["mirrors"] = crate::overlays::rays::mirrors(&mirrors, self.latest());
+                    }
                 }
                 if let Some(report) = renderer.mirrors() {
                     value["mirrors"] = json!({

@@ -67,7 +67,7 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    let pending = [(3, "sky.cover"), (5, "sky.rays.mirrors"), (5, "sky.rays.probes"), (6, "sky.upscale")];
+    let pending = [(3, "sky.cover"), (5, "sky.rays.probes"), (6, "sky.upscale")];
     for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -167,6 +167,7 @@ fn screen_reflections_and_polish_can_be_set_independently() -> Result<()> {
 }
 
 mod polish;
+mod ray_mirrors;
 
 #[test]
 fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Result<()> {
@@ -179,7 +180,7 @@ fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Resul
     assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false,"sun":false}}))?);
     world.with(id, sky);
     assert!(crate::overlays::rays::requested(Some(&world)));
-    for key in ["mirrors", "probes", "sun"] {
+    for key in ["probes", "sun"] {
         let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
         assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
         assert!(!fault.fix.is_empty());

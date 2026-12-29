@@ -2,8 +2,9 @@
 use agentengine_core::Result;
 use agentengine_gpu::Gpu;
 use agentengine_reflect::{Value, json};
-use agentengine_render::RayReport;
+use agentengine_render::{RayMirrorReport, RayReport};
 use agentengine_world::World;
+use std::time::Duration;
 
 /// Match the first sky used to compose the picture. An ordinary game never
 /// requests experimental features, even on a device offering them.
@@ -30,6 +31,19 @@ pub(crate) fn report(r: &RayReport) -> Value {
         "table_bytes": r.bytes,
         "queries": r.queries,
     });
+    if let Some(fault) = &r.fault {
+        value["fault"] = json!({"cause":fault.cause, "fix":fault.fix});
+    }
+    value
+}
+
+/// The rays from polished surfaces, and what the card spent on them in the last picture that it has measured.
+pub(crate) fn mirrors(r: &RayMirrorReport, latest: &[(String, Duration)]) -> Value {
+    let mut value = json!({"ready": r.fault.is_none(), "draws": r.draws, "texture_bytes": r.bytes});
+    let spent = latest.iter().filter(|(name, _)| name.starts_with("ray mirror"));
+    if let Some(time) = spent.map(|(_, time)| *time).reduce(|a, b| a + b) {
+        value["last_gpu_ms"] = (time.as_secs_f64() * 1000.).into();
+    }
     if let Some(fault) = &r.fault {
         value["fault"] = json!({"cause":fault.cause, "fix":fault.fix});
     }
