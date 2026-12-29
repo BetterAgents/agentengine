@@ -18,3 +18,12 @@ fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
 fn fs_single(@builtin(position) at: vec4f) -> @location(0) vec4f {
     return vec4f(textureLoad(single, vec2i(at.xy), 0), 0.0, 0.0, 1.0);
 }
+
+@group(0) @binding(2) var larger: texture_2d<f32>;
+
+// One pixel of four in each direction, for what looks around far away and shall find it close together in memory.
+@fragment
+fn fs_sparse(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let last = vec2i(textureDimensions(larger)) - 1;
+    return vec4f(textureLoad(larger, min(vec2i(at.xy) * 4 + 2, last), 0).r, 0.0, 0.0, 1.0);
+}
