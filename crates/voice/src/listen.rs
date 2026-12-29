@@ -198,7 +198,8 @@ impl Listener {
     fn mute(&mut self, speaker: u8) {
         let index = usize::from(speaker);
         let slot = &self.slots[index];
-        let wait = slot.wait.muted(slot.played);
+        // What was concealed for a packet that may still come has been heard, too.
+        let wait = slot.wait.muted(slot.played.map(|played| played + i64::from(slot.held)));
         self.slots[index] = Slot { wait, ..Slot::default() };
         self.volume[index] = 0.;
         self.flush(speaker);

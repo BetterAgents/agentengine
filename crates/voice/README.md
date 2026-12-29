@@ -63,9 +63,9 @@ and decodes at most one per slot per step. The target is the 97th percentile
 of transit above the fastest arrival in ten seconds plus one packet for repair,
 bounded to 20–200 ms. Delay excludes network travel on the fastest path.
 
-In the first second the jitter is unknown. The listener then waits up to 100 ms for a
-late packet instead of skipping it. If it is lost, what was concealed counts for it, so
-a steady line gains no delay. A silence of over five seconds keeps the last target.
+In the first second the jitter is unknown. The listener then waits up to 100 ms for a late
+packet, or to the target once later ones are there. If it is lost, what was concealed counts
+for it. After five seconds of silence the last target stays, and each steady word lowers it.
 
 During speech the listener matches overlapping waves 5–15 ms apart to change
 duration by up to 15% without shifting pitch. This limit covers the whole

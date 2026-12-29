@@ -32,6 +32,8 @@ pub(super) struct Wait {
     bins: BTreeMap<i64, usize>,
     /// The target before a long silence, until the line has shown its jitter again.
     known: i64,
+    /// The line has shown its jitter since the last long silence.
+    learned: bool,
 }
 
 impl Wait {
@@ -73,7 +75,8 @@ impl Wait {
                 // Numbers advance through silence. If they agree with our clock it is the same line.
                 let passed = ((now - at) / FRAME as i64) as u16;
                 let same = number.wrapping_sub(head as u16).wrapping_sub(passed) as i16;
-                self.known = if same.unsigned_abs() < LEARNED as u16 { self.target() } else { 0 };
+                self.known = if same.unsigned_abs() < LEARNED as u16 { self.remembered() } else { 0 };
+                self.learned = false;
                 self.arrivals.clear();
                 self.bins.clear();
                 self.seen = 0;
@@ -110,6 +113,10 @@ impl Wait {
         let transit = now - seq * FRAME as i64;
         self.arrivals.push_back((now, transit));
         *self.bins.entry(transit).or_default() += 1;
+        if self.arrivals.len() >= LEARNED {
+            self.learned = true;
+            self.known = 0;
+        }
         if restart { Arrival::Restart(seq) } else { Arrival::New(seq) }
     }
 
@@ -123,17 +130,32 @@ impl Wait {
     }
 
     /// Whether a packet missing at its deadline may still come. Once later
-    /// packets arrive as steadily as the first, it is lost and not late.
+    /// packets are there it is lost, unless the line has shown jitter and it
+    /// can still be no later than those before.
     pub fn may_come(&self, seq: i64, now: i64) -> bool {
-        self.arrivals.len() < LEARNED
-            && now + FRAME as i64 <= self.earliest(seq) + PATIENCE
-            && (self.spread() >= FRAME as i64 || self.newest.is_none_or(|(head, _)| head < seq))
+        let overtaken = self.newest.is_some_and(|(head, _)| head > seq);
+        let patience = match self.spread() {
+            _ if !overtaken => PATIENCE,
+            steady if steady < FRAME as i64 => return false,
+            spread => PATIENCE.min(spread + FRAME as i64),
+        };
+        !self.learned && now + FRAME as i64 <= self.earliest(seq) + patience
     }
 
     /// How long after its earliest arrival a packet plays, up to 200 ms.
     pub fn target(&self) -> i64 {
-        let target = (self.spread() + FRAME as i64).min(SECOND / 5);
-        if self.arrivals.len() < LEARNED { target.max(self.known) } else { target }
+        self.measured().max(self.known)
+    }
+
+    fn measured(&self) -> i64 {
+        (self.spread() + FRAME as i64).min(SECOND / 5)
+    }
+
+    /// The target for after a silence. A steady word lowers it by as much of a
+    /// second as it has lasted, so that one late packet does not stay forever.
+    fn remembered(&self) -> i64 {
+        let (new, count) = (self.measured(), self.arrivals.len().min(LEARNED) as i64);
+        new + (self.known - new).max(0) * (LEARNED as i64 - count) / LEARNED as i64
     }
 
     /// Nearest-rank 97th percentile. The target adds a whole packet for in-band repair.

@@ -424,8 +424,8 @@ forwarding and clear queued packets on revocation, replacement or departure.
 
 Speech takes 40 ms on top of the network, plus a waiting buffer that follows the jitter and
 the buffer of the device. In simulated rooms with 80 ms of delay and 80 ms of jitter for each
-leg, a word usually starts after 200 ms between host and guest, and after 270 ms between two
-guests. There, with 5 % loss, up to 4 of 40 words took longer than 310 ms, at most 360 ms.
+leg, a word usually starts after 200 ms between host and guest, and after 270 to 280 ms between
+two guests. There, with 5 % loss, 20 of 240 words took longer than 310 ms, at most 380 ms.
 
 To hear what a line makes of speech, send a WAV over a simulated one. It needs no device
 and no second player, and goes the way of a live room from the cleaning to the mixer:

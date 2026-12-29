@@ -1018,8 +1018,97 @@ fn the_first_word_after_joining_and_after_a_silence_is_whole() {
             assert!(most(&runs, 0) < 150 && most(&runs, 1) < 150, "{report}");
         }
         if loss == 0 {
-            // Only a packet that the next one has overtaken before the start can be missing.
-            assert!(heard[0] >= 980 && heard[1] == 1000 && least >= 18, "{report}");
+            // Only packets that a later one has overtaken can be missing.
+            assert!(heard[0] >= 970 && heard[1] == 1000 && least >= 18, "{report}");
         }
+    }
+}
+
+/// Each packet arrives at its tick, and the ear reads `block` samples whenever
+/// so many are due. The last report, its longest delay and the target of each tick.
+fn drive(mut arrivals: Vec<(usize, Packet)>, ticks: usize, block: usize) -> (Speaker, u32, Vec<u32>) {
+    arrivals.sort_by_key(|(at, _)| *at);
+    let mut arrivals = arrivals.into_iter().peekable();
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock { bound: Some(block + STEP as usize), ..Clock::default() };
+    let (mut due, mut most, mut targets) = (0, 0, Vec::new());
+    for tick in 0..ticks {
+        while let Some((_, packet)) = arrivals.next_if(|(at, _)| *at == tick) {
+            wire.offer(packet);
+        }
+        listener.step(&wire, &mut ear);
+        most = most.max(listener.state()[0].delay_ms);
+        targets.push(listener.state()[0].target_ms);
+        due += STEP as usize;
+        while due >= block {
+            due -= block;
+            ear.queued = ear.queued.saturating_sub(block);
+        }
+    }
+    (listener.state()[0], most, targets)
+}
+
+/// `count` packets from number `start`, each later by so many ticks.
+fn word(start: usize, count: usize, late: impl Fn(usize) -> usize) -> impl Iterator<Item = (usize, Packet)> {
+    let numbered = move |(i, p)| ((start + i) * 2 + late(i), Packet { number: (start + i) as u16, ..p });
+    packets(count, true).into_iter().enumerate().map(numbered)
+}
+
+#[test]
+fn one_late_packet_does_not_keep_the_target_up_while_only_short_words_are_said() {
+    // Words of 0.6 s every 7 s. Only the first one meets a bad line.
+    let mut all: Vec<_> = word(0, 30, |i| if i == 10 { 18 } else { 0 }).collect();
+    all.extend((1..9).flat_map(|n| word(n * 350, 30, |_| 0)));
+    let (_, _, targets) = drive(all, 9 * 700, 480);
+    let each: Vec<u32> = (0..9).map(|n| targets[n * 700 + 40]).collect();
+    assert!(each[8] <= 40 && each[1] >= 100, "{each:?}");
+}
+
+#[test]
+fn a_target_from_before_a_silence_never_returns_once_the_line_is_learned() {
+    // After the silence come two steady seconds, then 0.2 s every 4 s.
+    let mut all: Vec<_> = word(0, 100, |i| if i % 4 == 1 { 14 } else { 0 }).collect();
+    all.extend(word(400, 100, |_| 0));
+    all.extend((0..6).flat_map(|n| word(700 + n * 200, 10, |_| 0)));
+    let (_, _, targets) = drive(all, 2 * 1950, 480);
+    let learned = targets[2 * 498];
+    let later: Vec<u32> = (0..6).map(|n| targets[2 * (700 + n * 200) + 16]).collect();
+    assert!(later.iter().all(|&target| target <= learned), "{learned}, {later:?}");
+}
+
+#[test]
+fn a_mute_while_waiting_also_discards_what_was_concealed() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock { bound: Some(960), ..Clock::default() };
+    let input = packets(20, true);
+    for tick in 0..14 {
+        if tick % 2 == 0 && tick < 8 {
+            wire.offer(input[tick / 2].clone());
+        }
+        listener.step(&wire, &mut ear);
+        ear.queued = ear.queued.saturating_sub(480);
+    }
+    assert!(listener.state()[0].filled > 0);
+    listener.set(0, 0.);
+    listener.set(0, 1.);
+    listener.step(&wire, &mut ear);
+    wire.offer(input[4].clone());
+    steps(&mut listener, &wire, &mut ear, 10);
+    assert_eq!(listener.state()[0].decoded, 0);
+}
+
+#[test]
+fn a_lost_packet_on_a_line_with_a_little_jitter_leaves_one_gap_and_no_delay() {
+    // One packet came 20 ms late. Another without repair is lost, and the next ones are there.
+    for block in [480, 1024] {
+        let run = |lose: Option<usize>| {
+            let all = packets(40, false).into_iter().enumerate().filter(|(i, _)| Some(*i) != lose);
+            drive(all.map(|(i, p)| (i * 2 + if i == 3 { 2 } else { 0 }, p)).collect(), 160, block)
+        };
+        let ((whole, before, _), (report, after, _)) = (run(None), run(Some(12)));
+        let told = format!("block {block}: {before} to {after} ms, filled {} to {}", whole.filled, report.filled);
+        assert!(report.filled <= whole.filled + 1 && after <= before + 20, "{told}");
     }
 }
