@@ -5,6 +5,57 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Only the single-command --clean process listens, just before taking
+/// index.lock. The handlers store a number. All I/O stays on the main thread.
+#[derive(Default)]
+pub(super) struct Interrupt {
+    #[cfg(unix)]
+    signal: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(unix)]
+    actions: Vec<signal_hook::SigId>,
+}
+
+impl Interrupt {
+    pub(super) fn listen(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            let id = signal_hook::flag::register_usize(signal, self.signal.clone(), signal as usize).map_err(|e| {
+                Problem::no(format!("cannot listen for interruptions: {e}"))
+                    .fix("leave the build in place and try again later")
+            })?;
+            self.actions.push(id);
+        }
+        self.check()
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use signal_hook::consts::{SIGINT, SIGTERM};
+            let name = match self.signal.load(std::sync::atomic::Ordering::Acquire) as i32 {
+                SIGINT => "SIGINT",
+                SIGTERM => "SIGTERM",
+                _ => return Ok(()),
+            };
+            Err(Problem::no(format!("cleanup interrupted by {name}"))
+                .fix("check the remaining build files before trying again"))
+        }
+        #[cfg(windows)]
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        // signal-hook chains prior handlers. Unregister removes our actions
+        // without restoring default dispositions, so only do this at shutdown.
+        for id in self.actions.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
 pub(super) struct Guard {
     path: PathBuf,
     file: Option<File>,
@@ -33,13 +84,15 @@ impl Guard {
         let new = {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::*;
-            // Do not share delete access. Release through this same handle.
+            // Windows closes this handle even on abrupt termination. Only
+            // index.lock is ours unconditionally, once create_new succeeds.
+            let index = path.ends_with("index.lock");
             File::options()
                 .write(true)
                 .create_new(true)
                 .access_mode(FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA | DELETE)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(if index { FILE_SHARE_READ } else { FILE_SHARE_READ | FILE_SHARE_WRITE })
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if index { FILE_FLAG_DELETE_ON_CLOSE } else { 0 })
                 .open(&path)
         };
         let file = new.map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { busy(&path) } else { fail(e) })?;
@@ -67,7 +120,16 @@ impl Guard {
     pub(super) fn verify(&self) -> Result<()> {
         let file = self.file.as_ref().ok_or_else(|| busy(&self.path))?;
         let held = file.metadata().map_err(|e| Problem::file(&self.path, &e))?;
-        if held.len() != 0 || !same_entry(&held, &checked(&self.path)?) {
+        if held.len() != 0 {
+            return Err(busy(&self.path));
+        }
+        #[cfg(windows)]
+        if self.path.ends_with("index.lock") {
+            // This handle denies both replacement and writes. Windows may
+            // deny a second open by name while deletion is pending.
+            return Ok(());
+        }
+        if !same_entry(&held, &checked(&self.path)?) {
             return Err(busy(&self.path));
         }
         Ok(())
@@ -84,7 +146,7 @@ impl Guard {
         #[cfg(unix)]
         let result = inventory::release(&self.parent, &self.path, &file);
         #[cfg(windows)]
-        let result = inventory::release(&file);
+        let result = if self.path.ends_with("index.lock") { Ok(()) } else { inventory::release(&file) };
         result.map_err(fail)
     }
 
@@ -214,5 +276,25 @@ mod tests {
         assert!(guard.verify().is_err());
         assert!(guard.release().is_err());
         assert!(path.is_file() && root.path().join("moved").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_windows_handle_alone_releases_only_our_index_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = inventory::directory(root.path()).unwrap();
+        let path = root.path().join("index.lock");
+        let mut guard = Guard::create(&parent, path.clone()).unwrap();
+        guard.verify().unwrap();
+        let handle = guard.file.take().unwrap();
+        drop(guard);
+        assert!(Guard::create(&parent, path.clone()).is_err());
+        assert!(fs::rename(&path, root.path().join("moved")).is_err());
+        // Model process termination, which closes handles without running Drop.
+        drop(handle);
+        assert!(!path.exists());
+        fs::write(&path, "held").unwrap();
+        assert!(Guard::create(&parent, path.clone()).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "held");
     }
 }

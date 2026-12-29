@@ -605,6 +605,63 @@ fi
 }
 
 #[test]
+fn clean_releases_the_index_and_profile_guards_on_interrupt_and_termination() {
+    use std::os::unix::fs::PermissionsExt;
+    let one = Repository::new();
+    let root = &one.root;
+    let two = finished(root, "two");
+    let admin = PathBuf::from(good(&two, "git", &["rev-parse", "--absolute-git-dir"]));
+    let profile = two.join("target/debug");
+    let missing = profile.join(".cargo-build-lock");
+    fs::remove_file(&missing).unwrap();
+    let tools = root.with_file_name("tools");
+    // The wrapper is a child of this disposable --clean process. Signal
+    // that process alone, once it owns both transient names. Also simulate
+    // a foreground Git command that was itself stopped by Ctrl-C.
+    write(
+        &tools,
+        "git",
+        r#"#!/bin/sh
+set -e
+PATH="$REAL_PATH"
+git "$@"
+[ "$4" = ls-files ] && [ -f "$ADMIN/index.lock" ] || exit 0
+test -f "$MISSING"
+echo "$SIGNAL" > "$POINT"
+kill -"$SIGNAL" "$PPID"
+if [ "$SIGNAL" = INT ]; then exit 130; fi
+"#,
+    );
+    fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let with_tools = std::env::join_paths([tools.clone()].into_iter().chain(std::env::split_paths(&path))).unwrap();
+    for signal in ["TERM", "INT"] {
+        age(&profile);
+        let point = tools.join(signal);
+        let out = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN)
+            .env("PATH", &with_tools)
+            .env("REAL_PATH", &path)
+            .env("ADMIN", &admin)
+            .env("MISSING", &missing)
+            .env("SIGNAL", signal)
+            .env("POINT", &point)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_to_string(point).unwrap().trim(), signal);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        says(&String::from_utf8(out.stderr).unwrap(), &["kept", &format!("cleanup interrupted by SIG{signal}")]);
+        assert!(!admin.join("index.lock").exists() && !missing.exists());
+        assert!(profile.join(".cargo-lock").is_file());
+        assert_eq!(fs::read_to_string(profile.join("deps/code.o")).unwrap(), "code");
+        good(&two, "git", &["add", "-f", "target/debug/deps/code.o"]);
+        good(&two, "git", &["restore", "--staged", "target"]);
+    }
+    age(&profile);
+    says(&tool(root, CLEAN), &["removed", "target"]);
+    assert!(!admin.join("index.lock").exists());
+}
+
+#[test]
 fn clean_never_adopts_an_existing_lock_or_a_custom_or_linked_index() {
     use std::os::unix::fs::symlink;
     let one = Repository::new();

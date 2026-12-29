@@ -431,12 +431,19 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         unchanged()?;
         // Git ignores build output. Keep Git from staging it or switching
         // branches during the last walk and until the last unlink.
-        let index = guard::Index::reserve(&here, &one.place)?;
+        entries.interrupt.listen()?;
+        let index = guard::Index::reserve(&here, &one.place);
+        entries.interrupt.check()?;
+        let index = index?;
         entries.verify(&build)?;
         let reserved = entries.reserve_profiles(&build)?;
         // A checkout lock or a plain edit need not write the index. Check
         // Git again here, without another full walk between Git and removal.
-        finished(&here, main, one, &line(&context.folder)?)?;
+        let status = finished(&here, main, one, &line(&context.folder)?);
+        // Ctrl-C can also have stopped the Git subprocess. Report the
+        // interruption even if it left us with an unsuccessful Git status.
+        entries.interrupt.check()?;
+        status?;
         index.verify()?;
         if !same_entry(&original, &checked(&marker)?) || !same_entry(&before, &checked(&target)?) {
             return Err(Problem::no("the worktree or build changed during the check").fix("try again when it is idle"));
@@ -453,8 +460,10 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         }
         problem
     })?;
-    entries.remove(&build, reserved)?;
+    let removed = entries.remove(&build, reserved);
     index.release()?;
+    entries.interrupt.check()?;
+    removed?;
     let text = format!("removed {}. The worktree and branch stay", target.display());
     context.answer(vec![text], &json!({"cleaned":target, "bytes":build.bytes}), "");
     Ok(())

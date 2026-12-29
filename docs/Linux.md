@@ -77,6 +77,9 @@ skips the copy and says why. You can still build in the new worktree when there 
    and checks each recorded file's identity, size and timestamps before removing it. Concurrent edits can
    fall between checks or within the file system's clock resolution. If removal stops, earlier files can
    already be gone.
+   Ctrl-C and SIGTERM let cleanup release its locks. After a crash, power loss or SIGKILL, use
+   `git rev-parse --git-path index.lock` in the affected worktree. Before removing any stale lock,
+   verify that neither Git nor cleanup is running there and that the lock belongs to the interrupted operation.
 4. If cleanup was refused, choose another finished build. Check `df` again before retrying the job.
 
 Keep individual object files with their build for backtraces. `--remove` deletes the whole worktree,

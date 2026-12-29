@@ -1,6 +1,7 @@
 //! The first walk decides the complete set of names we may remove. Later
 //! reads can only veto a deletion. In particular, never remove a tree recursively.
-use super::{Build, LOCKS, Problem, Result, cargo_lock, guard::Guard, linked, same_entry};
+use super::guard::{Guard, Interrupt};
+use super::{Build, LOCKS, Problem, Result, cargo_lock, linked, same_entry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub(super) struct Inventory {
+    pub(super) interrupt: Interrupt,
     checkout: File,
     target: PathBuf,
     entries: BTreeMap<PathBuf, Entry>,
@@ -123,6 +125,7 @@ impl Entry {
 impl Inventory {
     pub(super) fn new(checkout: &Path) -> Result<Self> {
         Ok(Self {
+            interrupt: Interrupt::default(),
             checkout: directory(checkout)?,
             target: checkout.join("target"),
             entries: BTreeMap::new(),
@@ -162,6 +165,7 @@ impl Inventory {
     pub(super) fn reserve_profiles(&mut self, build: &Build) -> Result<Reservations> {
         let mut reserved = Reservations::new();
         for profile in &self.profiles {
+            self.interrupt.check()?;
             let missing = LOCKS.map(|name| profile.join(name));
             let mut missing = missing.into_iter().filter(|path| !self.entries.contains_key(path)).peekable();
             if missing.peek().is_none() {
@@ -187,9 +191,11 @@ impl Inventory {
 
     pub(super) fn verify_locks(&self, reserved: &Reservations) -> Result<()> {
         for guard in reserved.values().flatten() {
+            self.interrupt.check()?;
             guard.verify()?;
         }
         for profile in &self.profiles {
+            self.interrupt.check()?;
             for path in LOCKS.map(|name| profile.join(name)) {
                 if let Some(entry) = self.entries.get(&path) {
                     entry.verify(&path, &super::checked(&path)?)?;
@@ -204,11 +210,13 @@ impl Inventory {
     pub(super) fn verify(&self, build: &Build) -> Result<()> {
         let now = SystemTime::now();
         for (path, before) in &self.entries {
+            self.interrupt.check()?;
             let data = build.entry(path, now)?;
             before.verify(path, &data)?;
             if data.is_dir() {
                 let fail = |e| Problem::file(path, &e);
                 for item in fs::read_dir(path).map_err(fail)? {
+                    self.interrupt.check()?;
                     let child = item.map_err(fail)?.path();
                     if !self.entries.contains_key(&child) {
                         return Err(changed(&child));
@@ -228,6 +236,7 @@ impl Inventory {
             while parents.last().is_some_and(|dir| Some(dir.path) != path.parent()) {
                 self.finish_directory(&mut parents, build, &mut unlinked, &mut reserved)?;
             }
+            self.interrupt.check()?;
             if parents.is_empty() && *path != self.target {
                 return Err(changed(path));
             }
@@ -260,6 +269,7 @@ impl Inventory {
         unlinked: &mut Unlinked,
         reserved: &mut Reservations,
     ) -> Result<()> {
+        self.interrupt.check()?;
         let Some(dir) = parents.pop() else { return Ok(()) };
         for (path, lock) in dir.locks {
             lock.remove_file(&dir.open, path, build, unlinked)?;
