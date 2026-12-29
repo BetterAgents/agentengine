@@ -348,7 +348,7 @@ fn a_fourth_cut_carries_the_interrupted_pose_even_when_two_shares_tie() {
 
 #[test]
 fn returning_to_an_earlier_pose_retains_both_axes_of_an_interrupted_fade() {
-    let (mut world, mut lib, who) = stage(GRAPH);
+    let (world, mut lib, who) = stage(GRAPH);
     let mut set = walks();
     let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
     let targets = [Vec3::new(0.2, 1., 0.), Vec3::new(0., 1., 0.2), Vec3::UP];
@@ -358,25 +358,28 @@ fn returning_to_an_earlier_pose_retains_both_axes_of_an_interrupted_fade() {
         *clip = Arc::new(pose);
     }
     lib.add_motions("walks", set);
-    let mut expected = targets[0];
-    let weight = real::exp(-std::f64::consts::LN_2 * DT / 0.1);
-    let lead_in = [0, 1, 1, 1, 1, 1, 1, 2, 0];
-    let mut restored: Option<World> = None;
-    for (tick, index) in lead_in.into_iter().chain([1, 2, 0].into_iter().cycle().take(90)).enumerate() {
-        go(&mut world, &lib, who, tick as u64, DT, index as f32);
-        expected = targets[index] + (expected - targets[index]) * weight;
-        let actual = lib.pose(&world, who).unwrap().bones[hips].position;
-        assert!((actual - expected).length() < 0.001, "{tick}: {actual:?} vs {expected:?}");
-        if tick >= lead_in.len() - 1 {
-            assert!((current(&world, who).time - DT).abs() < 1e-9);
-        }
-        assert!(current(&world, who).cuts.len() <= 3);
-        if let Some(other) = &mut restored {
-            go(other, &lib, who, tick as u64, DT, index as f32);
-            assert_eq!(lib.pose(other, who), lib.pose(&world, who));
-            assert_eq!(current(other, who), current(&world, who));
-        } else if tick == lead_in.len() - 1 {
-            restored = Some(load_with(&save(&world), Reader::tolerant().give(Arc::new(types()))).unwrap().0);
+    for back in [0, 1] {
+        let mut world = world.clone();
+        let mut expected = targets[0];
+        let weight = real::exp(-std::f64::consts::LN_2 * DT / 0.1);
+        let lead_in = [0, 1, 1, 1, 1, 1, 1, 2, back];
+        let mut restored: Option<World> = None;
+        for (tick, index) in lead_in.into_iter().chain([1 - back, 2, back].into_iter().cycle().take(90)).enumerate() {
+            go(&mut world, &lib, who, tick as u64, DT, index as f32);
+            expected = targets[index] + (expected - targets[index]) * weight;
+            let actual = lib.pose(&world, who).unwrap().bones[hips].position;
+            assert!((actual - expected).length() < 0.001, "{tick}: {actual:?} vs {expected:?}");
+            if tick >= lead_in.len() - 1 {
+                assert!((current(&world, who).time - DT).abs() < 1e-9);
+            }
+            assert!(current(&world, who).cuts.len() <= 3);
+            if let Some(other) = &mut restored {
+                go(other, &lib, who, tick as u64, DT, index as f32);
+                assert_eq!(lib.pose(other, who), lib.pose(&world, who));
+                assert_eq!(current(other, who), current(&world, who));
+            } else if tick == lead_in.len() - 1 {
+                restored = Some(load_with(&save(&world), Reader::tolerant().give(Arc::new(types()))).unwrap().0);
+            }
         }
     }
 }

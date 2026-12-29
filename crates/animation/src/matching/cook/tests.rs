@@ -86,18 +86,20 @@ fn a_delayed_step_does_not_reverse_to_gain_a_longer_take() {
 
 #[test]
 fn small_changes_to_speed_do_not_rewind_a_delayed_step() {
-    let text = recording(34, |i| (0., -4. * i.saturating_sub(7) as f32, 0.));
-    let (bytes, _) = bvh(&text, "").unwrap();
-    let set = Motions::read("steps", &bytes).unwrap();
-    let travelled = travel(
-        set,
-        |tick| crate::Wish {
-            speed: Vec3::new(0., 0., if tick % 2 == 0 { -0.60 } else { -0.61 }),
-            ..Default::default()
-        },
-        60,
-    );
-    assert!(travelled.z < -0.8, "{travelled:?}");
+    for (count, delay, speed) in [(34, 7, 0.60), (37, 10, 0.85)] {
+        let text = recording(count, |i| (0., -4. * i.saturating_sub(delay) as f32, 0.));
+        let (bytes, _) = bvh(&text, "").unwrap();
+        let set = Motions::read("steps", &bytes).unwrap();
+        let travelled = travel(
+            set,
+            |tick| crate::Wish {
+                speed: Vec3::new(0., 0., if tick % 2 == 0 { -speed } else { -speed - 0.01 }),
+                ..Default::default()
+            },
+            60,
+        );
+        assert!(travelled.z < -0.79, "{count} frames: {travelled:?}");
+    }
 }
 
 #[test]

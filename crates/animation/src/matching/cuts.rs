@@ -245,25 +245,34 @@ fn push(cuts: &mut Vec<Cut>, end: f64, next: &Frame, sample: impl Fn(&Cut) -> Po
             let recent = fit(&base, &wanted, &b, 0.);
             let mut keep =
                 if old.0 < recent.0 { Cut { since: old.1, ..*first } } else { Cut { since: recent.1, ..previous } };
-            // On a return to A, the incoming clip can carry its own remaining share.
-            // For static poses A, B, C the mix is p A + (q - p) B + (1 - q) C.
-            // It is also A + (1 - p)(C - A) + (q - p)(B - C). Check the residual
-            // before doing this for poses that turn or move during the blend.
+            // The incoming clip can carry its own remaining share on a return to A or B.
+            // For static poses A, B, C the interrupted mix is p A + (q - p) B + (1 - q) C.
+            // For example, on a return to B use B + (1 - q + p)(C - B) + p(A - C).
+            // Compare the actual residual too, since a moving clip can have quite a different pose.
             let (p, q) = (decay(first.since), decay(last.since));
-            if first.clip == next.clip && p > 0. && p < q {
+            if (first.clip == next.clip || middle.clip == next.clip) && p > 0. && p < q {
                 let incoming = sample(&next);
                 let outgoing = sample(&Cut { time: end, ..*last });
                 let mut target = outgoing.clone();
                 target.add(&base, &b, q, None);
                 target.add(&sample(middle), &a, p, None);
-                let mut returned = incoming.clone();
-                returned.add(&incoming, &outgoing, 1. - p, None);
-                returned.add(&base, &b, q - p, None);
-                let (error, _) = fit(&returned, &target, &returned, 0.);
-                if error < old.0.min(recent.0) {
-                    let age = |weight: f32| -real::log(f64::from(weight)) * HALF_LIFE / LN_2;
-                    next.since = age(1. - p);
-                    keep = Cut { since: age(q - p), ..previous };
+                let mut best = old.0.min(recent.0);
+                for (clip, share, other, pose, weight) in
+                    [(first.clip, p, previous, &b, q - p), (middle.clip, q - p, *first, &a, p)]
+                {
+                    if clip != next.clip {
+                        continue;
+                    }
+                    let mut returned = incoming.clone();
+                    returned.add(&incoming, &outgoing, 1. - share, None);
+                    returned.add(&base, pose, weight, None);
+                    let (error, _) = fit(&returned, &target, &returned, 0.);
+                    if error < best {
+                        let age = |weight: f32| -real::log(f64::from(weight)) * HALF_LIFE / LN_2;
+                        next.since = age(1. - share);
+                        keep = Cut { since: age(weight), ..other };
+                        best = error;
+                    }
                 }
             }
             last.since = (end - last.time).max(0.) + next.since;
@@ -345,15 +354,15 @@ pub(crate) fn step(
         let next = set.choose(&query, seed, wish.stops());
         // The predicted step can begin in the tail, even on a long take.
         // Let it play for its one second without rewinding the same clip.
-        // A changed wish can select a new row immediately. When it selects the
-        // very same prediction, restarting it would freeze a delayed step.
+        // A changed wish may select a different take or jump ahead. Do not rewind into
+        // an overlapping prediction. Even adjacent starting rows can alternate forever
+        // with small changes of speed, before the recorded foot has begun to move.
         let replay = |next: u32| {
             prediction.is_some_and(|cut| {
-                let sequence = &matched.clips[usize::from(cut.clip)];
-                next as usize == sequence.row(cut.time)
-                    || !new_wish
-                        && set.frames[next as usize].clip == cut.clip
-                        && current.is_some_and(|i| next as usize <= i)
+                let row = &set.frames[next as usize];
+                row.clip == cut.clip
+                    && current.is_some_and(|i| next as usize <= i)
+                    && (!new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
             })
         };
         if let Some(next) = next.filter(|&next| Some(next) != seed && !replay(next)) {
