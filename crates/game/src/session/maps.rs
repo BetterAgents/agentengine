@@ -326,7 +326,7 @@ mod raw {
         assert_eq!(camera(&host.session), [1., 2.]);
         host.step();
         assert_eq!(host.session.hash(), hash);
-        host.session.back_to(&moment);
+        host.session.back_to(&moment)?;
         assert_eq!(camera(&host.session), [1., 2.]);
         assert_eq!(host.session.hash(), middle);
         host.session.play(replay)?;
@@ -432,7 +432,7 @@ mod raw {
         assert_eq!(session.hash(), new);
         advance(&mut session, 1);
         assert_eq!(count(&session, "bin"), 15);
-        session.back_to(&moment);
+        session.back_to(&moment)?;
         assert_eq!(session.saved()?.save(), before);
         assert_eq!(State::<Walk>::restore(7, &session.state.save())?.state_hash(), old.hash());
         session.reload_scenes().unwrap();
@@ -478,7 +478,7 @@ mod raw {
         let out = root.path().join("again");
         let fault = crate::recording::play::<Walk>(&replay).0.err().unwrap();
         assert!(fault.cause.contains("skip cell work"), "{fault}");
-        let again = crate::recording::again::<Walk>(&replay, root.path(), &out).unwrap_err();
+        let again = crate::recording::again::<Walk>(&replay, Base::open::<Walk>(root.path())?, &out).unwrap_err();
         assert_eq!(again, fault);
         assert!(!out.exists());
         let twice = crate::blame::twice::<Walk>(&replay, replay.until).err().unwrap();

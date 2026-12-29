@@ -67,6 +67,12 @@ pub enum Diffuse {
     Wrap,
 }
 impl ShaderState {
+    /// Whether it colors what is in the picture already, wherever that is, and is no surface of its own: over the whole
+    /// picture, or on what lies in a box, as `decal.wgsl` does.
+    pub(crate) fn paints(&self) -> bool {
+        self.depth == Depth::None
+            || self.reads_scene && self.blend != Blend::None && self.cull == Cull::Front && self.depth == Depth::Read
+    }
     pub fn parse(source: &str) -> Result<Self> {
         let err = |word: &str| {
             Fault::new(format!("Invalid shader directive {word}"))

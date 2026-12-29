@@ -1,6 +1,6 @@
 //! Only a movement function is replayed. A guest never steps the game to correct its position.
 use super::plan::{Names, When};
-use super::replicate::Replica;
+use super::replicate::{Objects, Replica};
 use super::{Multiplayer, NetId, Owner, PeerId, Plan, Wire};
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
@@ -130,6 +130,7 @@ impl<G: Multiplayer> Plan<G> {
     pub(super) fn checkpoint(
         &self,
         game: &G,
+        objects: &Objects,
         peer: PeerId,
         names: &Names,
         tick: Tick,
@@ -152,7 +153,8 @@ impl<G: Multiplayer> Plan<G> {
                     return Err(Fault::new(format!("player {peer} has two predicted roots"))
                         .fix("give a player one motor and interpolate their other roots"));
                 }
-                let bytes = (rule.capture)(game, entity)?.unwrap_or_default();
+                let down = objects.is_down(entity);
+                let bytes = if down { None } else { (rule.capture)(game, entity)? }.unwrap_or_default();
                 packet = Some(encode(OWNER, tick, &Checkpoint { revision, grant, id, bytes })?);
             }
         }

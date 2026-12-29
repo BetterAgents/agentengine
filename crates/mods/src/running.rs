@@ -363,7 +363,8 @@ fn pair(value: Value) -> Result<[Value; 2]> {
     Err(protocol("expected a result and a saved value"))
 }
 
-fn action(value: Value) -> Result<Act> {
+/// Read an action as it crosses ABI 1, from a reply or from a recording.
+pub fn action(value: Value) -> Result<Act> {
     let Value::Array(args) = value else { return Err(protocol("expected an action array")) };
     let mut args = args.into_iter();
     let mut next = || args.next().ok_or_else(|| protocol("missing action argument"));

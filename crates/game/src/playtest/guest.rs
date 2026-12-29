@@ -325,6 +325,8 @@ impl Mind {
     fn think<G: Game>(self, rounds: &Receiver<Round<G>>) {
         let Ok(mut now) = rounds.recv() else { return };
         let shared = Shared::<G>::new(self.common, Vec::new(), self.rules, self.paths, 1, self.pulses.len());
+        #[cfg(feature = "mods")]
+        let _tables = shared.base().tables();
         if let Ok(mut keys) = shared.keys.lock() {
             keys.timeless = true;
         }
@@ -342,6 +344,8 @@ impl Mind {
                 let (tables, heads, start, sit) = (crate::tuning::apart(), heads.clone(), now.start.clone(), &sit);
                 let help = move || {
                     crate::tuning::go_on_with(tables);
+                    #[cfg(feature = "mods")]
+                    let _tables = shared.base().tables();
                     guard(|| sit(me, &start).map(|mut bot| heads.help(&mut bot)))
                 };
                 // Without its helpers the bot does the same, and needs longer.
@@ -388,6 +392,8 @@ fn round<'a, G: Game>(
 impl<G: Game> Host<G> {
     /// `bot`: with `ticks` it begins, and without them it goes on. After `ms` it says how far it is. `stop` lets go.
     pub(crate) fn bot_verb(&mut self, args: &Value) -> Result<Value> {
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         known(args, "bot", &["ticks", "ms", "skill", "seed", "stop"])?;
         let mut guest = self.guest.take::<Guest<G>>();
         let begins = !args["ticks"].is_null();

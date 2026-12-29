@@ -516,6 +516,8 @@ mod tests {
             ("how do I make a game like zelda", "seen-from-above"),
             ("explosive barrel", "explosive-barrel"),
             ("a barrel that explodes when I shoot it", "explosive-barrel"),
+            ("twist wrist", "thin-wrist"),
+            ("candy wrapper", "thin-wrist"),
         ] {
             let found = first(&book, question);
             if found != name {

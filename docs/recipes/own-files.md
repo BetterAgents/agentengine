@@ -20,7 +20,7 @@ assets/fonts/title.ttf        text2 = { text = "Hello", font = "fonts/title.ttf"
 - **Models**: glb and gltf, a unit is a metre, up is Y, and whoever walks looks to -Z. From an fbx or a blend make a glb
   with Blender: `blender hero.blend -b --python-expr "import bpy; bpy.ops.export_scene.gltf(filepath='hero.glb')"`.
 - **Sounds**: ogg and wav. An mp3 becomes an ogg with `ffmpeg -i bark.mp3 bark.ogg`.
-- **Fonts**: ttf and otf, for a `text2` in the world. The interface has its own two.
+- **Fonts**: ttf and otf, for a `text2` in the world, and a mod can replace them. The interface has its own two.
 - Whoever has made a file says what others may do with it. Write that down in `CREDITS.md` beside `Cargo.toml`.
 
 ```sh

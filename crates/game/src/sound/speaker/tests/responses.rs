@@ -1,8 +1,8 @@
 use super::*;
 use agentengine_assets::echo::{Reflection, Table};
 
-// Leave the second preparation worker free for the bake tests running at the same time.
-static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// The process has two workers. Whoever counts on one of them holds this.
+pub(super) static WORKERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn response(stage: &Stage) -> Model {
     stage.speaker.responses[0].unwrap().1
@@ -21,7 +21,7 @@ fn click(stage: &mut Stage) -> Vec<Frame> {
     std::mem::take(&mut stage.room.frames)
 }
 
-fn files(stage: &mut Stage) {
+pub(super) fn files(stage: &mut Stage) {
     stage.file("assets.toml", r#"sound = [{ files = ["click.wav"], compress = false }]"#);
     let mut click = [0; 240];
     click[10] = 1800;
@@ -43,7 +43,7 @@ fn files(stage: &mut Stage) {
 
 #[test]
 fn a_room_plays_its_recording_or_bake_and_only_the_fitted_network_under_load() {
-    let _worker = RECORDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _worker = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut stage = Stage::new();
     files(&mut stage);
     let room = stage.at(0., 0., 0.);
@@ -129,7 +129,7 @@ fn inspect_tells_which_response_plays_and_not_the_kind_of_the_room() {
         });
         stage.room.advance(PICTURE);
     }
-    let _worker = RECORDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _worker = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut stage = Stage::new();
     files(&mut stage);
     let room = stage.at(0., 0., 0.);
@@ -230,6 +230,7 @@ fn shortened() -> (Stage, Entity) {
 
 #[test]
 fn a_late_only_bake_recovers_its_full_tail_after_leaving_the_fitted_network() {
+    let _worker = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut stage, room) = shortened();
     let short = Model::Exact { source: "baked", seconds: 2., limited: true };
     assert_eq!(response(&stage), short);
@@ -366,7 +367,7 @@ fn walking_away_before_the_first_admission_cancels_a_response() {
 
 #[test]
 fn equal_recordings_still_need_admission_when_the_room_changes() {
-    let _worker = RECORDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _worker = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut stage = Stage::new();
     files(&mut stage);
     let mut samples = vec![0; 144000];
@@ -408,7 +409,7 @@ fn equal_recordings_still_need_admission_when_the_room_changes() {
 
 #[test]
 fn a_cut_or_another_host_can_reuse_the_entity_without_inheriting_its_returns() {
-    let _worker = RECORDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _worker = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut stage = Stage::new();
     files(&mut stage);
     let mut samples = vec![0; 24001];
@@ -454,7 +455,7 @@ fn a_cut_or_another_host_can_reuse_the_entity_without_inheriting_its_returns() {
 
 #[test]
 fn rejected_swaps_keep_the_recordings_pending_return() {
-    let _worker = RECORDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _worker = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut stage = Stage::new();
     files(&mut stage);
     let mut recording = vec![0; 24001];

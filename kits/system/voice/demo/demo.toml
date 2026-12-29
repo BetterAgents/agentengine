@@ -1,0 +1,25 @@
+# Three who talk by turns, seen by the fourth.
+[entities.sky]
+prefab = "light-golden"
+sky.sun = [30, 208]
+[entities.ground]
+at = [9, -0.5, -20]
+mesh.box.size = [80, 1, 60]
+material = { color = "#7d8a5c", roughness = 0.9 }
+collider.shape.box.size = [80, 1, 60]
+[entities.camera]
+camera.fov = 30
+at = [10, 2.5, 1.4]
+transform.rotation = [-7, 0, 0]
+[entities.two]
+prefab = "barbarian"
+at = [7.1, 0, -7.4]
+transform.rotation = [0, 160, 0]
+[entities.three]
+prefab = "mage"
+at = [9, 0, -7.9]
+transform.rotation = [0, 180, 0]
+[entities.four]
+prefab = "ranger-hunter"
+at = [10.9, 0, -7.4]
+transform.rotation = [0, 200, 0]

@@ -22,6 +22,9 @@ pub const TOLD: [&str; 8] = ["speed", "grounded", "ahead", "side", "turning", "r
 
 pub struct Figures {
     pub library: animation::Library,
+    /// The first silent tick after each recording, also for a speaker without keys. Cleared on edits.
+    pub(crate) ends: BTreeMap<String, Option<u64>>,
+    faces: u64,
     models: BTreeSet<String>,
     graphs: BTreeSet<String>,
     pairs: BTreeSet<(String, String)>,
@@ -33,11 +36,34 @@ impl Default for Figures {
     fn default() -> Self {
         Self {
             library: animation::Library::with_mannequin(),
+            ends: BTreeMap::new(),
+            faces: 0,
             models: BTreeSet::from(["mannequin".into()]),
             graphs: BTreeSet::new(),
             pairs: BTreeSet::new(),
             heads: RefCell::default(),
         }
+    }
+}
+
+/// The host and a guest without physics must map rotations to the same
+/// bones. Build their common plan after loading the model and shared clips.
+#[cfg(any(feature = "physics", feature = "multiplayer"))]
+pub(crate) fn load_doll(library: &Library, figures: &mut animation::Library, model: &str, graph: &str) {
+    let Some(asked) = figures.graph(graph) else {
+        return;
+    };
+    if asked.doll.is_none() && !asked.states.values().any(|state| state.limp.is_some()) {
+        return;
+    }
+    let Some(mesh) = library.model(model) else {
+        return;
+    };
+    match figures.make_doll_plan(model, graph, &mesh) {
+        Ok(plan) => {
+            figures.add_doll_plan(model, graph, plan);
+        }
+        Err(fault) => library.fault(fault),
     }
 }
 
@@ -52,6 +78,16 @@ impl Figures {
             last = Some(pair);
             self.load(&animator.model, &animator.graph, library);
             self.pairs.insert((animator.model.clone(), animator.graph.clone()));
+        }
+        // A saved line can outlive the graph that started it.
+        let version = world.version::<animation::Face>();
+        if self.faces != version {
+            self.faces = version;
+            for (_, face) in world.all::<animation::Face>() {
+                if let Some(saying) = &face.says {
+                    crate::speak::load(library, self, &saying.line);
+                }
+            }
         }
     }
 
@@ -87,19 +123,7 @@ impl Figures {
                 Err(fault) => return library.fault(fault),
             };
             match found {
-                Some((path, text)) => {
-                    if let Err(faults) = self.library.add_graph(graph, &path, &text) {
-                        faults.into_iter().for_each(|fault| library.fault(fault));
-                    }
-                    for fault in self.shared(graph, &path, &text, library) {
-                        library.fault(fault);
-                    }
-                    self.told(graph, &path, &text, library);
-                    if self.library.graph(graph).is_some() {
-                        crate::matching::load(library, &mut self.library, graph);
-                        crate::speak::load(library, &mut self.library, graph);
-                    }
-                }
+                Some((path, text)) => self.read_graph(graph, &path, &text, library),
                 None => library.fault(
                     Fault::new("there is no such graph")
                         .at(format!("assets/{FOLDER}/{graph}.toml"), 0)
@@ -108,13 +132,55 @@ impl Figures {
             }
         }
         if self.library.rig(model).is_some() && (graph.is_empty() || self.library.graph(graph).is_some()) {
-            #[cfg(feature = "physics")]
-            crate::bodies::doll::load(library, &mut self.library, model, graph);
+            #[cfg(any(feature = "physics", feature = "multiplayer"))]
+            load_doll(library, &mut self.library, model, graph);
             if !graph.is_empty()
                 && let Err(faults) = self.library.check(model, graph)
             {
                 faults.into_iter().for_each(|fault| library.fault(fault));
             }
+        }
+    }
+
+    fn read_graph(&mut self, graph: &str, path: &str, text: &str, library: &Library) {
+        if let Err(faults) = self.library.add_graph(graph, path, text) {
+            faults.into_iter().for_each(|fault| library.fault(fault));
+        }
+        for fault in self.shared(graph, path, text, library) {
+            library.fault(fault);
+        }
+        self.told(graph, path, text, library);
+        if self.library.graph(graph).is_some() {
+            crate::matching::load(library, &mut self.library, graph);
+        }
+    }
+
+    /// Validate even graphs first requested by code, then check the model pairs in the candidate scenes.
+    #[cfg(feature = "mods")]
+    pub(crate) fn check_layers(base: &crate::base::Base) {
+        let library = &base.library;
+        let mut figures = Self::default();
+        match library.texts(FOLDER) {
+            Ok(graphs) => {
+                for (name, path, text) in graphs {
+                    figures.graphs.insert(name.clone());
+                    figures.read_graph(&name, &format!("assets/{path}"), &text, library);
+                }
+            }
+            Err(fault) => return library.fault(fault),
+        }
+        let scenes = base.scenes.scenes().map(|name| format!("scenes/{name}.toml"));
+        let prefabs = base.scenes.prefabs().map(|name| format!("prefabs/{name}.toml"));
+        for path in scenes.chain(prefabs) {
+            // Base::check already reports malformed templates.
+            let _ = base.scenes.visit_components(&base.types, &path, |component| {
+                if let Some(a) = component.get::<Animator>()
+                    && !a.graph.is_empty()
+                    && figures.pairs.insert((a.model.clone(), a.graph.clone()))
+                {
+                    figures.load(&a.model, &a.graph, library);
+                }
+            });
         }
     }
 
@@ -197,16 +263,16 @@ pub fn source(name: &str) -> Option<&'static str> {
     (name == "person").then_some(PERSON)
 }
 
-/// The ways of bending that the graphs of the game ask for, and whether for eight joints. Every figure that comes in
-/// play has one of these graphs, whoever brings it. Linear with four joints is always ready. A graph with a mistake
-/// shows no figure, and a model can have fewer joints than its graph allows.
+/// The ways of bending that the graphs of the game ask for, and whether for eight joints, as the extra ones for a twist
+/// need. Every figure that comes in play has one of these graphs, whoever brings it. Linear with four joints is always
+/// ready. A graph with a mistake shows no figure, and a model can have fewer joints than its graph allows.
 pub fn skins(library: &Library) -> BTreeSet<(Blend, bool)> {
     let graphs = library.graphs().unwrap_or_default();
     let mut found = BTreeSet::new();
     for (_, path, text) in &*graphs {
         let Ok(graph) = animation::Graph::parse(path, text) else { continue };
         let blend = if graph.figure.skin == animation::twist::Skin::Linear { Blend::Linear } else { Blend::Dual };
-        found.extend([(blend, false), (blend, graph.figure.joints == 8)]);
+        found.extend([(blend, false), (blend, graph.figure.joints == 8 || graph.figure.twist)]);
     }
     found.remove(&(Blend::Linear, false));
     found

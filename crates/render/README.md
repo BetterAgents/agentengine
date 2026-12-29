@@ -48,11 +48,11 @@ Replace an image with a new texture to change its pixels. This costs a full uplo
 `Assembly` holds up to 200,000 parts. `set(i, Some(part))?` replaces or
 appends at len, `set(i, None)?` leaves a vacant slot. Reuse vacant slots.
 
-`View` uses vertical FOV in degrees or orthographic height in metres, a
-world-space camera Pose and an Environment with sky, fog, ambient, sun,
-optional shadows, fill and lens. +Z points to the sun. Use Light nodes for omni
-and spot lights, and `Node::casts` for their shadows. [Lamps](Lamps.md) says how
-many a picture can have. The default target is the window. [Pixel motion](Motion.md) follows each view.
+`View` uses vertical FOV in degrees or orthographic height in metres, a world-space camera Pose and an Environment
+with sky, fog, ambient, sun, optional shadows, fill and lens. +Z points to the sun. `Shadows::error` allows simpler
+meshes in the sun's maps, and never finer ones than the camera's. Use Light nodes for omni and spot lights, and
+`Node::casts` for their shadows. [Lamps](Lamps.md) says how many a picture can have. The default target is the window.
+[Pixel motion](Motion.md) follows each view.
 
 ## Places
 
@@ -95,5 +95,5 @@ Pass position, normal, UV and a flat part id between shader stages. Read everyth
 fragment shader. Measure again after adding interpolated values. See [assembly passes](Instances.md).
 Run `cargo test -p agentengine-render` or just `cargo test -p agentengine-render --test scene` without a graphics card.
 
-See [Drawing](Drawing.md) for Renderer, targets, views, reflections and readback, [Models and figures](Figures.md), [Edges](Edges.md),
-[Tone](Tone.md) for light above white, [Bloom](Bloom.md), [Focus](Focus.md), [Air](Air.md), [Clouds](Cover.md), [Probes](Probes.md).
+See [Drawing](Drawing.md) for Renderer, targets, views, reflections and readback, [Models and figures](Figures.md), [Edges](Edges.md) and enlargement,
+[Tone](Tone.md) for light above white, [Bloom](Bloom.md), [Focus](Focus.md) and motion blur, [Air](Air.md), [Clouds](Cover.md), [Probes](Probes.md) and their rays.

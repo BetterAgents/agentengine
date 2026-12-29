@@ -6,29 +6,11 @@ use crate::animation::{
     self, Animator, Blow, Doll, DollPhase, DollPlan, Limb, LimbPlan,
     doll::{DollStart, Rules},
 };
-use crate::library::Library;
 use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics};
+#[cfg(test)]
+use crate::{figures::load_doll as load, library::Library};
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use agentengine_world::{Entity, Transform, World};
-
-/// Once per model and graph, after its own and shared clips are known.
-pub(crate) fn load(library: &Library, figures: &mut animation::Library, model: &str, graph: &str) {
-    let Some(asked) = figures.graph(graph) else {
-        return;
-    };
-    if asked.doll.is_none() && !asked.states.values().any(|state| state.limp.is_some()) {
-        return;
-    }
-    let Some(mesh) = library.model(model) else {
-        return;
-    };
-    match figures.make_doll_plan(model, graph, &mesh) {
-        Ok(plan) => {
-            figures.add_doll_plan(model, graph, plan);
-        }
-        Err(fault) => library.fault(fault),
-    }
-}
 
 fn rules<'a>(figures: &'a animation::Library, animator: &Animator) -> Option<&'a Rules> {
     figures.graph(&animator.graph)?.doll.as_ref()

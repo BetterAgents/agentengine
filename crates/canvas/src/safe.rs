@@ -306,10 +306,13 @@ impl Face {
             full: false,
         }
     }
-    /// Forget what was drawn, because its pages are gone.
+    /// Its pages are gone.
+    pub fn empty(&mut self) {
+        self.full = false;
+    }
+    /// It may draw as much as at the start.
     pub fn refill(&mut self) {
         self.ink = INK;
-        self.full = false;
     }
     /// Refill a little for one more picture.
     pub fn next_picture(&mut self) {
@@ -319,7 +322,11 @@ impl Face {
     pub fn can_draw(&self) -> bool {
         !self.full && self.ink >= 0
     }
-    /// Draw no new glyphs until the next [`refill`](Self::refill).
+    /// Whether later pictures can have what this one cannot.
+    pub fn is_late(&self) -> bool {
+        !self.full && self.ink < 0
+    }
+    /// Draw no new glyphs until its pages are [`empty`](Self::empty).
     pub fn stop(&mut self) {
         self.full = true;
     }

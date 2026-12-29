@@ -19,6 +19,7 @@ Open two copies with `cargo run`. On **This computer**, choose **Host a room** i
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
+A room has the plain game for everybody: [file mods](Mods.md) stay outside, and a player who has any on is told so.
 
 For LAN play each player chooses their private interface. Cycling from **This computer** checks the
 current interfaces, so you can connect to a LAN with the menu already open. For internet play set
@@ -122,6 +123,8 @@ stands still until `step` or `until`. Use `--json` for structured output.
 | `peer 2 until x/1 >= 10 --max 120`, `peer 1 expect x/1 == 10` | Wait for a condition, or check it immediately. Use paths from your own game. |
 | `peer 2 predict off`, `peer 2 predict on` | Compare the same controller with and without local prediction. |
 | `peer 2 link --up-ms 30 --down-ms 70 --loss 0.01` | Replace conditions on this link. Unspecified values return to zero and queued packets keep their times. |
+| `peer 2 speak`, `peer 2 speak off` | Hold the talk key of the game, with a generated voice as the microphone, or take both away. Needs the feature `voice` and `settings.voice.on`. |
+| `peer 1 hears 2 --max 30`, `peer 3 hears 2 --not` | Whether speech of player 2 was audible here in the last 200 ms, how loud, and how many packets the host sent on. `--not` wants 200 ms in which the host had the speech and would send none of it here, or nothing on its way after `speak off`. Four louder speakers are no reason for it. `--max` waits for either so many ticks. |
 | `peer 2 leave`, `join`, `join --rtt-ms 50` | Remove a peer or add one with a fresh id. A plain join takes the initial settings. |
 | `net stats`, `peer 2 stats` | Read the configured delay and jitter, traffic in both directions, queue sizes, substitutions, prediction, corrections and presentation. |
 | `net check`, `record .x/host.replay` | Verify the host against every recorded hash, or save the recording for `agentengine replay`. |
@@ -214,8 +217,10 @@ net::message! { struct Used { times: u16 } }
   before it is encoded. `owner_only` sends a field only to that owner and clears it on transfer.
 - `on_spawn` initializes a field once per visible lifetime. `on_change` sends reliable changes, including
   removals. `sample` sends absolute values every third tick, within a budget of eight 1,000-byte packets per
-  guest, and fewer while the link still has earlier ones to send. The owner comes first, then roots waiting
-  longest. `step.cut(entity)` sends a discontinuity reliably.
+  guest, nine while a figure falls, and fewer while the link still has earlier ones to send. The owner comes
+  first, then roots waiting longest. `step.cut(entity)` sends a discontinuity reliably.
+- `speech()` sends what the root says with `step.say`. Its guests hear the voice and see the mouth move, also when they
+  join in the middle of a word. The root of a guest needs no figure for the voice.
 - Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. Hidden targets
   become `None`. Cycles work because all visible roots are created before any references are resolved.
   Use `room.id(host_entity)` for the network number and `room.entity(peer, number)` for a local handle.
@@ -229,6 +234,33 @@ net::message! { struct Used { times: u16 } }
 - `room.join(net::Network::default())?` returns a fresh player number and applies a baseline immediately.
   The host steps the join next. `room.leave(peer)?` clears that connection. A leave before the first step
   produces no membership commands. Run `room.check()?` after exercising either case.
+
+### Figures that go limp
+
+Call `step.limp(...)` on the host and do nothing else. Every guest sees the same body fall, and somebody who
+joins later sees it lie in the same place. This works for the animator on a replicated root and on any part of
+its prefab, one figure for each root.
+
+- Give the guest the same prefab, with the same model, clips and `[doll]` graph. Without them it logs what is
+  missing, shows no fall and stays in the room.
+- A guest creates no limbs and needs no physics for this. The host sends 20 poses a second with the samples of the
+  root while the body moves, then the last one reliably. For a figure of 24 limbs that adds less than 2 kB a second
+  to what its root costs anyway. A body that sleeps adds nothing.
+- The poses of other players' figures share one packet a sample. When more than about ten move at once, each gets
+  its pose less often. On a thin link their poses and the places of other roots become rarer in turn. The own figure
+  and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
+- The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
+  does. Prediction stays paused until the game removes the `Doll` from the figure. Until then the body lies there.
+- After that a guest goes over to what its own animator shows, within 0.15 seconds. The engine advances no clips on
+  a guest.
+- Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
+- Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
+  sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection
+  stalls through the whole fall.
+- Somebody who joins gets every lying body in the first frame of 64 KiB. About 200 of them with 24 limbs fill it, and
+  then nobody can join.
+- A root with more than 888 bytes of sampled fields has no room for a pose. Its figure goes from the start of the fall
+  to the pose at rest at once.
 
 ## Open a live room
 
@@ -393,10 +425,14 @@ privacy, since a sound behind a wall can still be heard.
 
 Joining a room opens no microphone. Press **V** to request it. After the notice
 appears, **Enter** or **Y** allows capture, **Esc** or **N** keeps the player listening
-only. Hold the talk key through the notice, or press it again after accepting. The system
-can ask as well, when the microphone opens for the first time. A game that asks the system
-itself does so in `settings.voice.permission`, and a release cancels the request while that
-returns `false`. Speech can continue for 200 ms after a talk release. If the game stands
+only. Hold the talk key through the notice, or press it again after accepting. Then macOS asks
+as well, once, before the microphone opens. If the key is up by the time of a yes, a notice says that the
+next press talks. After a refusal nothing opens, and the fault says where to
+change it. Windows and Linux ask nothing: there the microphone gives an error, or only silence. After a
+second of silence a notice says so, once for each time the microphone was switched on, and what to check,
+as the reason cannot be known.
+A game that asks the system itself does so in `settings.voice.permission`, and a release cancels the
+request while that returns `false`. Speech can continue for 200 ms after a talk release. If the game stands
 still for 1 s, the microphone closes, and push to talk needs a fresh press. With `settings.voice.open = true`, the same deliberate start
 enables automatic speech detection until the player leaves or switches windows.
 Localize the notice with `settings.voice.notice`. Keep the host warning, the mode
@@ -407,6 +443,7 @@ with a `PeerId`. A vacant voice slot can be given to somebody else.
 
 | Player action | Call on the connection |
 | --- | --- |
+| All of these, ready to use | `agentengine add system/voice` brings a sign over whoever speaks and a list with mute, volume and block. |
 | Show a speaking indicator | `room.speaking(peer)` measures audible speech from 0 to 1. |
 | Silence one player | `room.mute(peer, true)?` stops reception. Pass `false` to undo it. |
 | Set a slider | `room.volume(peer, gain)?` accepts 0 to 2. Zero closes reception. |
@@ -424,8 +461,32 @@ forwarding and clear queued packets on revocation, replacement or departure.
 
 Speech takes 40 ms on top of the network, plus a waiting buffer that follows the jitter and
 the buffer of the device. In simulated rooms with 80 ms of delay and 80 ms of jitter for each
-leg, a word usually starts after 210 ms between host and guest, and after 270 ms between two
-guests. There, with 5 % loss, up to 9 of 40 words took longer than 310 ms, at most 360 ms.
+leg, a word usually starts after 200 ms between host and guest, and after 270 to 280 ms between
+two guests. There, with 5 % loss, 20 of 240 words took longer than 310 ms, at most 380 ms. The first word on such
+a line is nearly whole: 94 to 97 % of it is heard.
+
+To hear what a line makes of speech, send a WAV over a simulated one. It needs no device
+and no second player, and goes the way of a live room from the cleaning to the mixer:
+
+```sh
+agentengine voice --from a.wav --loss 10 --jitter 40 --out heard.wav
+agentengine voice --from a.wav --game b.wav    # b.wav plays in the room of the speaker: how much echo is left while nobody speaks?
+```
+
+It prints the delay from mouth to ear, what became of the packets and how far the sound is from the
+original, beside the same line without faults. `agentengine help voice` has the options.
+
+To test who hears whom in your game, let its players speak in a simulated room. Here player 3 walks away first:
+
+```sh
+agentengine net test --players 3 --rtt-ms 100 --jitter-ms 15 --loss 0.05 \
+  "peer 3 hold right; step 240; peer 2 speak; peer 1 hears 2 --max 60; step 30; peer 3 hears 2 --not"
+```
+
+To check your own devices, `agentengine voice --test` records three seconds after a tone, plays them and prints the
+device, the level and the noise. It is the only command that opens a microphone, and it keeps nothing. It ends when
+nobody waits for it any more, and with code 1 if it heard only zeros or could not play. macOS asks
+first whether it may, in the name of the terminal or editor in which the command runs.
 
 The identity and the blocked players are in the saves folder. During development two copies
 of a game that run from one folder can meet: the second one says so and gets a new identity
@@ -433,8 +494,18 @@ until it ends, so nobody can block it for longer. If the file is damaged, only t
 player is off, and `chat.state().fault` says how to repair it.
 
 An exported Mac app with `voice` and `p2p` tells the system why it asks for the microphone.
-If you sign it with the hardened runtime, add the entitlement
-`com.apple.security.device.audio-input`.
+Its signature has the entitlement `com.apple.security.device.audio-input`, which the hardened runtime
+needs. If you sign it with your own identity, keep that:
+
+```sh
+codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$IDENTITY" Game.app
+ditto -c -k --keepParent Game.app Game.zip
+xcrun notarytool submit Game.zip --keychain-profile "$PROFILE" --wait && xcrun stapler staple Game.app
+ditto -c -k --keepParent Game.app Game.zip
+```
+
+The third line lets Apple check the game and fastens the answer to it. Without it macOS stops a player who
+opens the downloaded game. The last one packs it again, with the answer, for the players.
 
 With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
 The game can include it in ordinary input, so other players and replays can see the
