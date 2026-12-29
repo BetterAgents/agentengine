@@ -1001,7 +1001,7 @@ fn words(seed: u32, jitter: u32, loss: u32, starts: &[u16]) -> Vec<[usize; 3]> {
 /// Before the line is known a late packet is waited for, and after a silence
 /// its jitter is still known. A steady line pays nothing for either.
 #[test]
-fn the_first_word_after_joining_and_after_a_silence_is_whole() {
+fn the_first_word_after_joining_is_nearly_whole_and_the_one_after_a_silence_is_whole() {
     let sum = |runs: &[Vec<[usize; 3]>], word: usize, i: usize| runs.iter().map(|run| run[word][i]).sum::<usize>();
     let most = |runs: &[Vec<[usize; 3]>], word: usize| runs.iter().map(|run| run[word][2]).max().unwrap();
     for (jitter, loss) in [(0, 0), (0, 12), (80, 0), (80, 12)] {
@@ -1057,12 +1057,16 @@ fn word(start: usize, count: usize, late: impl Fn(usize) -> usize) -> impl Itera
 
 #[test]
 fn one_late_packet_does_not_keep_the_target_up_while_only_short_words_are_said() {
-    // Words of 0.6 s every 7 s. Only the first one meets a bad line.
-    let mut all: Vec<_> = word(0, 30, |i| if i == 10 { 18 } else { 0 }).collect();
-    all.extend((1..9).flat_map(|n| word(n * 350, 30, |_| 0)));
-    let (_, _, targets) = drive(all, 9 * 700, 480);
-    let each: Vec<u32> = (0..9).map(|n| targets[n * 700 + 40]).collect();
-    assert!(each[8] <= 40 && each[1] >= 100, "{each:?}");
+    // One packet comes 180 ms late. After seven seconds of silence follow steady words of so many packets, one
+    // every `turn`. Only a pause of more than five seconds makes the listener begin anew.
+    for (size, turn) in [(30, 350), (15, 200), (15, 240), (10, 150), (10, 200), (10, 240)] {
+        let mut all: Vec<_> = word(0, 30, |i| if i == 10 { 18 } else { 0 }).collect();
+        all.extend((0..8).flat_map(|n| word(350 + n * turn, size, |_| 0)));
+        let (_, _, targets) = drive(all, 2 * (350 + 8 * turn), 480);
+        let each: Vec<u32> = (0..8).map(|n| targets[2 * (350 + n * turn) + 16]).collect();
+        assert!(each[0] >= 100 && each[7] <= 40, "{size} packets every {turn}: {each:?}");
+        assert!(each.is_sorted_by(|a, b| a >= b), "{size} packets every {turn}: {each:?}");
+    }
 }
 
 #[test]

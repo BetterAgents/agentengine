@@ -30,10 +30,10 @@ pub(super) struct Wait {
     seen: u64,
     arrivals: VecDeque<(i64, i64)>,
     bins: BTreeMap<i64, usize>,
-    /// The target before a long silence, until the line has shown its jitter again.
+    /// The target before the last long silence.
     known: i64,
-    /// The line has shown its jitter since the last long silence.
-    learned: bool,
+    /// Packets since then. They can be older than the window.
+    since: usize,
 }
 
 impl Wait {
@@ -75,8 +75,8 @@ impl Wait {
                 // Numbers advance through silence. If they agree with our clock it is the same line.
                 let passed = ((now - at) / FRAME as i64) as u16;
                 let same = number.wrapping_sub(head as u16).wrapping_sub(passed) as i16;
-                self.known = if same.unsigned_abs() < LEARNED as u16 { self.remembered() } else { 0 };
-                self.learned = false;
+                self.known = if same.unsigned_abs() < LEARNED as u16 { self.target() } else { 0 };
+                self.since = 0;
                 self.arrivals.clear();
                 self.bins.clear();
                 self.seen = 0;
@@ -113,10 +113,7 @@ impl Wait {
         let transit = now - seq * FRAME as i64;
         self.arrivals.push_back((now, transit));
         *self.bins.entry(transit).or_default() += 1;
-        if self.arrivals.len() >= LEARNED {
-            self.learned = true;
-            self.known = 0;
-        }
+        self.since = LEARNED.min(self.since + 1);
         if restart { Arrival::Restart(seq) } else { Arrival::New(seq) }
     }
 
@@ -139,23 +136,14 @@ impl Wait {
             steady if steady < FRAME as i64 => return false,
             spread => PATIENCE.min(spread + FRAME as i64),
         };
-        !self.learned && now + FRAME as i64 <= self.earliest(seq) + patience
+        self.since < LEARNED && now + FRAME as i64 <= self.earliest(seq) + patience
     }
 
-    /// How long after its earliest arrival a packet plays, up to 200 ms.
+    /// How long after its earliest arrival a packet plays, up to 200 ms. What was known before a long silence
+    /// counts less with each packet, so that one late packet does not stay forever.
     pub fn target(&self) -> i64 {
-        self.measured().max(self.known)
-    }
-
-    fn measured(&self) -> i64 {
-        (self.spread() + FRAME as i64).min(SECOND / 5)
-    }
-
-    /// The target for after a silence. A steady word lowers it by as much of a
-    /// second as it has lasted, so that one late packet does not stay forever.
-    fn remembered(&self) -> i64 {
-        let (new, count) = (self.measured(), self.arrivals.len().min(LEARNED) as i64);
-        new + (self.known - new).max(0) * (LEARNED as i64 - count) / LEARNED as i64
+        let new = (self.spread() + FRAME as i64).min(SECOND / 5);
+        new + (self.known - new).max(0) * (LEARNED - self.since) as i64 / LEARNED as i64
     }
 
     /// Nearest-rank 97th percentile. The target adds a whole packet for in-band repair.
