@@ -602,6 +602,75 @@ fn room_waits_for_the_image_shared_with_an_incoming_cell() -> Result<()> {
 }
 
 #[test]
+fn a_pending_wall_never_shows_another_rooms_cube() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut hall = Hall::new()?;
+    hall.view.layers = 2;
+    hall.scene[hall.lamp].layers = 2;
+    // This cell and the mark behind the camera have different meshes and materials.
+    let paint = Material::new(Standard::default());
+    let live = hall.scene.add(block([50., 0., 0.], [1.; 3], &paint)?);
+    hall.scene[live].layers = 2;
+    hall.scene.set_cell(live, Some(DrawCell { name: "outside".into(), door: false }));
+    let mut plain = hall.view.clone();
+    plain.environment.mirrors = None;
+    let mut r = renderer(&gpu, 4)?;
+    r.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+    assert!(r.stream_cells(&gpu, &hall.scene, &[&hall.view], true)?);
+    r.load(&gpu, &hall.scene, &plain)?;
+    r.load(&gpu, &hall.scene, &hall.view)?;
+    r.finish_loading();
+    let made = gpu.pipelines_made();
+    let before = hall.draw(&gpu, &mut graph, &mut r)?;
+    marked(&before);
+
+    // Only the new image is shared. The current draw still uses the old surface rows.
+    let green = Texture::rgba8(16, 16, [0, 255, 0, 255].repeat(256))?;
+    paint.edit(|m: &mut Standard| m.albedo_texture = green.clone())?;
+    hall.mark.edit(|m: &mut Standard| {
+        m.albedo = Color::WHITE;
+        m.albedo_texture = green;
+    })?;
+    assert!(!r.stream_cells(&gpu, &hall.scene, &[&hall.view], false)?);
+    assert!(before == hall.draw(&gpu, &mut graph, &mut r)?);
+    assert_eq!(r.mirrors().unwrap().lit, 0);
+    hall.view.environment.background_energy = 0.;
+    assert!(dark(&hall.draw(&gpu, &mut graph, &mut r)?));
+    hall.view.environment.background_energy = 1.;
+    hall.room().eye[0] = -0.2;
+    assert!(dark(&hall.draw(&gpu, &mut graph, &mut r)?));
+    assert_eq!(r.mirrors().unwrap().rooms, 0);
+    std::mem::swap(&mut hall.view, &mut plain);
+    assert!(dark(&hall.draw(&gpu, &mut graph, &mut r)?));
+    assert!(r.mirrors().is_none());
+    std::mem::swap(&mut hall.view, &mut plain);
+    assert!(dark(&hall.draw(&gpu, &mut graph, &mut r)?));
+    assert_eq!(r.mirrors().unwrap().rooms, 0);
+    assert!(r.stream_cells(&gpu, &hall.scene, &[&hall.view], true)?);
+    let changed = hall.draw(&gpu, &mut graph, &mut r)?;
+    assert!(changed.chunks_exact(4).any(|p| p[1] > 100 && p[0] < 20));
+    assert_eq!(r.mirrors().unwrap().captured, 1);
+
+    // A shared mesh alone can also be in flight. Changing just the capture
+    // layers must remove the old reflection even when all the eyes match.
+    let mesh = cuboid(Vec3::new(8., 6., 0.21))?;
+    hall.scene[live].content = Content::Mesh(mesh.clone());
+    hall.scene[hall.rear].content = Content::Mesh(mesh);
+    assert!(!r.stream_cells(&gpu, &hall.scene, &[&hall.view], false)?);
+    assert!(changed == hall.draw(&gpu, &mut graph, &mut r)?);
+    assert_eq!(r.mirrors().unwrap().captured, 0);
+    hall.view.environment.mirror_layers = Some(1 | 4);
+    assert!(dark(&hall.draw(&gpu, &mut graph, &mut r)?));
+    assert_eq!(r.mirrors().unwrap().rooms, 0);
+    assert!(r.stream_cells(&gpu, &hall.scene, &[&hall.view], true)?);
+    assert!(!dark(&hall.draw(&gpu, &mut graph, &mut r)?));
+    assert_eq!(r.mirrors().unwrap().captured, 1);
+    assert_eq!(gpu.pipelines_made(), made);
+    Ok(())
+}
+
+#[test]
 fn the_last_bit_of_the_mask_reaches_the_mark() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
