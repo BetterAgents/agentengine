@@ -1,4 +1,5 @@
 //! The pipelines that draw particles, inside a scene and in a flat game.
+mod motion;
 use crate::meshes::Corner;
 use crate::simulate::{compile, module, read};
 use crate::stage::Shape;
@@ -27,6 +28,8 @@ pub(crate) struct Holds {
     pub cover: bool,
     /// Room mirrors change the layout of the light group.
     pub rooms: bool,
+    /// Redraw solids at equal depth to report particle motion.
+    pub motion: bool,
 }
 impl Holds {
     fn constants(self) -> Vec<(&'static str, f64)> {
@@ -42,7 +45,8 @@ impl Holds {
     }
     /// The name of a target of this format.
     pub fn name(self, format: TextureFormat) -> String {
-        format!("{format:?}{}{}", self.more(), self.clouds())
+        let pair = if self.motion { " with motion" } else { "" };
+        format!("{format:?}{}{}{pair}", self.more(), self.clouds())
     }
     /// The name of the target of [`Pipelines::for_half`].
     pub fn half_name(self) -> String {
@@ -133,7 +137,11 @@ impl Pipelines {
         let module = |i: usize| {
             let (label, files) = SHADERS[i];
             let whole = shaders[i].get_or_init(|| read(label, files)).as_ref().map_err(Clone::clone)?;
-            compile(gpu, label, holds.only(whole))
+            let mut settled = holds.only(whole);
+            if holds.motion {
+                Renderer::invariant_positions(&mut settled)?;
+            }
+            compile(gpu, label, settled)
         };
         let made = jobs::map(&wanted, |((look, _, samples), format)| {
             let light = layouts.light_for(holds.rooms, holds.cover);
@@ -147,6 +155,9 @@ impl Pipelines {
         });
         for ((key, _), pipeline) in wanted.into_iter().zip(made) {
             self.made.insert(key, pipeline?);
+        }
+        if holds.motion {
+            self.for_motion(gpu, holds, samples)?;
         }
         Ok(())
     }

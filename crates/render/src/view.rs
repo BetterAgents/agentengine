@@ -16,6 +16,8 @@ mod rays;
 pub use rays::Rays;
 mod shutter;
 pub use shutter::{Motion, Mover};
+mod vectors;
+pub use vectors::{MotionSample, MotionVectors};
 mod temporal;
 pub use temporal::{Method, Temporal};
 
@@ -354,6 +356,8 @@ pub struct Environment {
     pub rays: Option<Rays>,
     /// Reconstruction from successive pictures, only in the player's window.
     pub temporal: Option<Temporal>,
+    /// Keep per-pixel motion even without temporal reconstruction.
+    pub vectors: Option<Arc<MotionVectors>>,
     /// `None` costs nothing.
     pub occlusion: Option<Occlusion>,
     /// `None` costs nothing.
@@ -413,6 +417,7 @@ impl Default for Environment {
             blockers: None,
             rays: None,
             temporal: None,
+            vectors: None,
             occlusion: None,
             air: None,
             probes: None,
@@ -593,6 +598,7 @@ impl View {
         if let Some(cover) = self.environment.cover {
             cover.check()?;
         }
+        self.environment.check_blockers()?;
         if !(0. ..=1.).contains(&self.environment.probe_sky) {
             return Err(Fault::new(format!("A probe_sky share of {}", self.environment.probe_sky))
                 .fix("Give the share of sky light from 0 to 1"));

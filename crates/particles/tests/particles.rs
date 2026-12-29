@@ -874,3 +874,43 @@ fn a_lens_is_sharp_at_particles() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn motion_of_a_spark_includes_camera_motion_and_uses_its_opacity() -> Result<()> {
+    for (samples, blend, opacity, expected) in [(1, "Alpha", 0.4, 0.4), (4, "Solid", 1., 0.)] {
+        let text = format!(
+            "[emitters.spark]\nburst = 1\nspeed = 0\nvelocity = [6, 0, 0]\nlifetime = 2\nsize = 2\n\
+             texture = \"square\"\nsoft = 0\nalpha = {opacity}\nblend = \"{blend}\""
+        );
+        let mut stage = Stage::new(SMALL, samples)?;
+        stage.graph = Graph::new(&stage.gpu, 0)?;
+        stage.view.projection = agentengine_render::Projection::Orthographic { height: 6. };
+        stage.view.environment.vectors = Some(Default::default());
+        let mut world = World::new();
+        let entity = world.spawn("spark");
+        world.insert(entity, Transform::at(Vec3::new(0., 0., -3.)));
+        world.insert(entity, Emitter::new("spark", 0));
+        let mut particles = Particles::new(&stage.gpu, 60)?;
+        particles.add("spark", effect(&text));
+        particles.for_environment(&stage.gpu, &stage.renderer, samples, &stage.view.environment)?;
+        stage.renderer.load(&stage.gpu, &stage.scene, &stage.view)?;
+        particles.finish_loading();
+        stage.renderer.finish_loading();
+        let made = stage.gpu.pipelines_made();
+        for tick in [2, 3] {
+            particles.follow(&world, tick);
+            stage.view.time = tick as f32 / 60.;
+            if tick == 3 {
+                stage.view.camera.origin = [-0.025, 0.05, 0.];
+            }
+            stage.draw(&mut particles)?;
+            stage.renderer.recorded_motion().unwrap().presented();
+        }
+        assert_eq!(stage.gpu.pipelines_made(), made);
+        let pixel = stage.renderer.motion_pixel(&stage.gpu, [84, 60])?;
+        // 20 pixels/metre. The spark went 6/60 metres right while the eye went left and up.
+        assert!((pixel.pixels[0] - 2.5).abs() < 0.1 && (pixel.pixels[1] - 1.).abs() < 0.1, "{blend}: {pixel:?}");
+        assert!((pixel.reactive - expected).abs() < 0.01, "{blend}: {pixel:?}");
+    }
+    Ok(())
+}
