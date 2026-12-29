@@ -136,8 +136,9 @@ mod tests {
     fn rig() -> Rig {
         let source = br#"{"asset":{"version":"2.0"},"nodes":[
             {"name":"LeftLowerArm","children":[1,2]},
-            {"name":"LeftHand","translation":[1,0,0]},
-            {"name":"shield","translation":[0,3,0]}]}"#;
+            {"name":"LeftHand","translation":[1,0,0],"children":[3]},
+            {"name":"shield","translation":[0,3,0]},
+            {"name":"LeftPalm","translation":[0,2,0]}]}"#;
         let mut rig = Rig::of(&read_gltf("arm.gltf", source, |_| None).unwrap().model);
         rig.morphs = ["elbow".into(), "sleeve".into(), "elbow".into()].into();
         Arc::make_mut(&mut rig.skeleton).rest.morphs = vec![0.2, 0.3, 0.0];

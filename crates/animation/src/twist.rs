@@ -260,6 +260,8 @@ mod tests {
             let palette = rig.twist.as_ref().unwrap();
             assert_eq!(palette.joints(), 3 + 3 + 1);
             let axis = |bone: usize| rig.skeleton.rest.places(&rig.skeleton)[bone].basis.inverse() * Vec3::RIGHT;
+            let still = rig.show(&rig.skeleton.rest).matrices;
+            assert!(still.iter().all(|matrix| (*matrix * Vec3::ONE - Vec3::ONE).length() < 1e-5), "{still:?}");
             // Each alone, then both the same way and against each other.
             for (first, second) in [(0f64, 150.0), (150.0, 0.0), (75.0, 75.0), (120.0, -120.0)] {
                 let mut pose = rig.skeleton.rest.clone();
@@ -278,7 +280,10 @@ mod tests {
                     least[0] = least[0].min(bent(own, point, &shown).cross(Vec3::RIGHT).length() / 0.1);
                     palette.spread(point, &mut own.0, &mut own.1);
                     assert!((own.1.iter().sum::<f32>() - 1.0).abs() < 1e-6);
-                    least[1] = least[1].min(bent(own, point, &shown).cross(Vec3::RIGHT).length() / 0.1);
+                    let width = bent(own, point, &shown).cross(Vec3::RIGHT).length() / 0.1;
+                    // The bone between turns with the hand.
+                    assert!(a < 1.0 || width > 0.999, "{width} at {point:?}");
+                    least[1] = least[1].min(width);
                 }
                 println!("{name} {middle} {hand}, {first} and {second} degrees: {least:.3?}");
                 assert!(least[1] > 0.9 && least[1] > least[0], "{least:?}");

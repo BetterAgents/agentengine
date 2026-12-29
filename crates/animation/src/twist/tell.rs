@@ -153,7 +153,7 @@ fn widths(model: &Model, rig: &Rig) -> Vec<String> {
             ));
         }
         let near = most.twists.first().filter(|(angle, _)| *angle > 170.0).and_then(|(_, moment)| *moment);
-        if let Some((clip, time)) = most.jump.or(near).filter(|_| !own.is_empty()) {
+        if let Some((clip, time)) = most.jump.or(near) {
             let how = if most.jump.is_some() { "past" } else { "almost to" };
             lines.push(format!(
                 "  {} twists {how} 180° in `{}` at {time:.2} s. Past it the extra joints of `twist = true` jump to the other side",
@@ -232,6 +232,7 @@ mod tests {
     use super::*;
     use crate::mannequin;
     use agentengine_assets::{Interpolation, Path, read_gltf};
+    use agentengine_core::Basis;
 
     /// A clip of a second in which bones turn evenly from their rest.
     fn wring(rig: &mut Rig, turns: &[(usize, Quat)]) {
@@ -256,14 +257,15 @@ mod tests {
         let along = space::direction(rig.skeleton.rest.bones[hand].position, Vec3::ZERO);
         let knee = rig.skeleton.find("shin.r").unwrap();
         let thigh = space::direction(rig.skeleton.rest.bones[knee].position, Vec3::ZERO);
-        // The knee turns around the thigh as well, and that is told on a line of its own.
+        // The knee turns around the thigh as well, and that is told on a line of its own. The shin is not quite straight
+        // at rest, so this takes 3 degrees from the bend.
         let turn = |axis, degrees: f64| Quat::from_axis_angle(axis, degrees.to_radians());
         wring(&mut rig, &[(hand, turn(along, 175.0)), (knee, turn(Vec3::RIGHT, -130.0) * turn(thigh, 60.0))]);
         let text = tell(mannequin(), &rig, None).join("\n");
-        let line = |start: &str| text.lines().find(|line| line.trim_start().starts_with(start)).unwrap_or(&text);
+        let line = |start: &str| text.lines().find(|line| line.trim_start().starts_with(start)).unwrap_or_default();
         assert!(line("forearm.l twists by 175° in `wring` at 1.00 s").contains(" % with `twist = true`"), "{text}");
         assert!(line("forearm.l twists almost to 180° in `wring` at 1.00 s").contains("jump"), "{text}");
-        assert!(line("shin.r bends by 130° in `wring`").contains(" 42 % of the width"), "{text}");
+        assert!(line("shin.r bends by 127° in `wring`").contains(" 42 % of the width"), "{text}");
     }
 
     #[test]
@@ -281,12 +283,17 @@ mod tests {
         let floats = |list: &[f32]| list.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
         let row = |x, y, joints: [u8; 4]| [floats(&[x, y, 0.0]), joints.into(), floats(&[0.5, 0.5, 0.0, 0.0])].concat();
         let bytes = [row(1.0, 0.1, [0, 1, 0, 0]), row(1.2, 0.1, [1, 2, 0, 0]), row(1.2, -0.1, [1, 2, 0, 0])].concat();
-        let model = read_gltf("wrist.gltf", text, |_| Some(bytes.clone())).unwrap().model;
-        let turn = |degrees: f64| Quat::from_axis_angle(Vec3::RIGHT, degrees.to_radians());
+        let mut model = read_gltf("wrist.gltf", text, |_| Some(bytes.clone())).unwrap().model;
+        // At rest the wrist is bent to the side, so the hand twists around its own Y.
+        let bent = Basis::from_axis_angle(Vec3::BACK, std::f64::consts::FRAC_PI_2);
+        model.nodes[1].transform.basis = bent;
+        model.nodes[2].transform.origin = Vec3::new(0.0, -0.2, 0.0);
+        model.skins[0].inverse_binds[1..].iter_mut().for_each(|bind| bind.basis = bent.inverse());
+        let turn = |axis, degrees: f64| Quat::from_axis_angle(axis, degrees.to_radians());
         // Turned against each other they do not twist together, but the wrist is thin on both sides.
         for (wrist, hand, angle, left) in [(0.0, 150.0, 150, 26), (120.0, -120.0, 120, 50)] {
             let mut rig = Rig::of(&model);
-            wring(&mut rig, &[(1, turn(wrist)), (2, turn(hand))]);
+            wring(&mut rig, &[(1, turn(Vec3::RIGHT, wrist)), (2, turn(Vec3::DOWN, hand))]);
             let text = tell(&model, &rig, None).join("\n");
             let told = format!("forearm.l twists by {angle}° in `wring` at 1.00 s: {left} % of the width is left");
             assert!(text.contains(&told) && !text.contains("jump"), "{text}");
