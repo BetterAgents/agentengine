@@ -230,6 +230,24 @@ fn a_mistake_leaves_the_world_as_it_was() {
 }
 
 #[test]
+fn a_component_that_was_half_written_comes_back() {
+    let mut world = sample();
+    let before = state_hash(&world);
+    for (path, value) in [
+        (["ship", "transform"], json!({"position": [7, 8, 9], "size": 2})),
+        (["ship", "target"], json!({"who": "gun", "whom": 1})),
+        (["ship", "parent"], json!("gun")),
+        (["ship", "id"], json!(7)),
+        (["rock", "health"], json!(1)),
+    ] {
+        let mut reader = Reader::strict();
+        world.set_at(&path, &value, &mut reader);
+        assert!(!reader.problems().is_empty(), "{path:?}");
+        assert_eq!(state_hash(&world), before, "{path:?}");
+    }
+}
+
+#[test]
 fn a_child_moves_with_its_parent() {
     let mut world = sample();
     let (ship, gun) = (world.find("ship").unwrap(), world.find("gun").unwrap());
