@@ -12,7 +12,8 @@ target/debug/agentengine-gate jobs HEAD^1    # what GitHub has to run for the la
 - **What a file reaches** is in [plan.rs](src/plan.rs). A changed crate brings the tests of all that use it. What
   reaches `game` runs one fixed set, so cargo does not build the libraries again for each other set of features.
   `cli`, `kits` and the recipes only run when they are changed. A document runs the examples of the crates that include
-  it. Clippy compiles the whole workspace whenever code changes.
+  it. Clippy compiles the whole workspace whenever code changes. For GitHub, `jobs` names only the crates that a file
+  really reaches, because nothing there stays built. Those that use `game` are a job of their own.
 - **The commit, not the folder, is checked.** It lies in a worktree beside the main one, `NAME-check` or `NAME-full`, which
   the program makes and keeps. One check at a time uses it. What it has built stays warm for the next one.
 - **A small check takes a short turn** and begins at once. A full one takes a long turn.
