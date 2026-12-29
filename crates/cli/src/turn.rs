@@ -5,8 +5,10 @@ use crate::caller;
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use crate::words::Word;
-use agentengine_turns::{Job, Kind, Line, Load, MAX_QUIET, Places, State, Turn, inside, outside};
-use std::path::Path;
+use agentengine_turns::{Job, Kind, Line, Load, MAX_QUIET, Places, State, Turn, free, inside, outside, snapshot};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
@@ -15,11 +17,8 @@ use std::time::{Duration, Instant};
 /// Cargo starts each program with tests through this one, which gives it as many threads as there is room for now.
 const TESTS: &str = "--tests";
 
-/// How long to measure when `--for` is absent.
-const USUAL: Duration = Duration::from_secs(180);
-
 /// Read only our leading options. After the program name, even `--strict` belongs to the command.
-fn options(words: &mut Vec<Word>) -> Result<(Kind, Duration, bool)> {
+fn options(words: &mut Vec<Word>) -> Result<(Kind, Option<Duration>, bool)> {
     let (mut kind, mut most, mut strict) = (Kind::Short, None, false);
     let mut at = 0;
     while let Some(word) = words.get(at) {
@@ -59,13 +58,14 @@ fn options(words: &mut Vec<Word>) -> Result<(Kind, Duration, bool)> {
             .fix("try `agentengine turn --quiet --strict -- COMMAND`"));
     }
     words.drain(..at);
-    Ok((kind, most.unwrap_or(USUAL), strict))
+    Ok((kind, most, strict))
 }
 
 /// `turn [--long | --spare | --quiet] -- COMMAND ..`. Returns its exit code.
 pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     let first = |words: &[Word]| words.first().map(|word| word.text.clone()).unwrap_or_default();
     if first(&words) == TESTS {
+        let _active = active(&context.folder)?;
         let program = words.split_off(1);
         return tests(&program);
     }
@@ -76,7 +76,12 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
         if kind == Kind::Quiet {
             return Err(Problem::usage("a quiet turn needs a command").fix("try `agentengine turn --quiet -- COMMAND`"));
         }
-        jobs().iter().for_each(|line| println!("{line}"));
+        let (rows, value) = listing(&context.folder)?;
+        if context.json {
+            println!("{value}");
+        } else {
+            rows.iter().for_each(|line| println!("{line}"));
+        }
         return Ok(0);
     };
     if program.text.starts_with('-') {
@@ -89,6 +94,7 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     }
     // Others are told where it works.
     std::env::set_current_dir(&context.folder).map_err(|e| Problem::file(&context.folder, &e))?;
+    let _active = active(&context.folder)?;
     let mut command = command(&words);
     if Path::new(&program.text).file_stem().is_some_and(|name| name == "cargo") {
         caller::forget(&mut command);
@@ -97,7 +103,7 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     if kind == Kind::Quiet {
         return quiet(&line, most, strict, &mut command, &program.text);
     }
-    let turn = take(&line, kind)?;
+    let turn = take(&line, kind, &context.folder)?;
     let front = (kind != Kind::Spare).then(|| ahead::end(&context.folder)).flatten();
     if let Some(front) = &front {
         front.cancel();
@@ -110,40 +116,47 @@ pub fn run(context: &Context, mut words: Vec<Word>) -> Result<i32> {
     code
 }
 
-fn quiet(what: &str, most: Duration, strict: bool, command: &mut Command, name: &str) -> Result<i32> {
+fn quiet(what: &str, most: Option<Duration>, strict: bool, command: &mut Command, name: &str) -> Result<i32> {
     let line = Line::here().ok_or_else(|| {
         Problem::no("there is no line for a quiet turn")
             .fix("unset AGENTENGINE_TURNS or choose a folder that can be locked")
     })?;
-    let turn = line
-        .quiet(what, most, waiting())
-        .map_err(|error| {
-            let fix = if error.kind() == std::io::ErrorKind::TimedOut {
-                "let these jobs finish before asking for quiet again"
-            } else {
-                "run outside other turns and check that the line folder is writable"
-            };
-            Problem::no(format!("cannot take a quiet turn: {error}")).fix(fix)
-        })?
-        .expect("the callback always waits");
+    let turn = match most {
+        Some(most) => line.quiet(what, most, waiting()),
+        None => line.quiet_default(what, waiting()),
+    }
+    .map_err(|error| {
+        let fix = if error.kind() == std::io::ErrorKind::TimedOut {
+            "let these jobs finish before asking for quiet again"
+        } else {
+            "run outside other turns and check that the line folder is writable"
+        };
+        Problem::no(format!("cannot take a quiet turn: {error}")).fix(fix)
+    })?
+    .expect("the callback always waits");
     let Some(deadline) = turn.deadline() else {
         // The outer measurement already has all places, a clock, and a report.
         return ended(started(command, name)?, name);
     };
     equip(&turn, command);
-    let before = clock();
+    let before = clock(deadline);
     let ((code, start, end), load) = outside(deadline, || {
         let start = Instant::now();
         let code = started(command, name).and_then(|child| ended(child, name));
         (code, start, Instant::now())
     });
-    let after = clock();
-    drop(turn);
+    let after = clock(deadline);
+    let waited = turn.finish();
+    eprintln!("other jobs waited {:.3} s in total for this measurement", waited.as_secs_f64());
     let code = code?;
     let held = end.min(deadline).saturating_duration_since(start);
     let late = end.saturating_duration_since(deadline);
     eprintln!("{}", report(held, late, load.as_ref()));
-    eprintln!("clock: {before:.3} ms before, {after:.3} ms after");
+    if let (Some(before), Some(after)) = (before, after) {
+        eprintln!("clock: {before:.3} ms before, {after:.3} ms after");
+    } else {
+        eprintln!("clock: too little quiet left for both samples");
+    }
     Ok(answer(code, strict, load.as_ref()))
 }
 
@@ -174,17 +187,20 @@ fn report(held: Duration, late: Duration, load: Option<&Load>) -> String {
 }
 
 /// Milliseconds for one fixed amount of work, repeated for about 50 ms to average out short interruptions.
-fn clock() -> f64 {
+fn clock(deadline: Instant) -> Option<f64> {
     let start = Instant::now();
+    if deadline.saturating_duration_since(start) < Duration::from_millis(50) {
+        return None;
+    }
     let (mut value, mut rounds) = (std::hint::black_box(1_u64), 0);
-    while rounds == 0 || start.elapsed() < Duration::from_millis(50) {
+    while start.elapsed() < Duration::from_millis(50) && Instant::now() < deadline {
         for _ in 0..100_000 {
             value = value.wrapping_mul(6364136223846793005).rotate_left(7);
         }
         std::hint::black_box(value);
         rounds += 1;
     }
-    start.elapsed().as_secs_f64() * 1000. / f64::from(rounds)
+    (rounds > 0 && Instant::now() <= deadline).then(|| start.elapsed().as_secs_f64() * 1000. / f64::from(rounds))
 }
 
 fn on_path(name: &str) -> bool {
@@ -222,20 +238,74 @@ fn signal(_: ExitStatus) -> i32 {
     0
 }
 
+/// Keep this even when the job runs without a ticket, or goes on after quiet.
+pub fn active(folder: &Path) -> Result<Vec<std::fs::File>> {
+    agentengine_turns::using(folder).map_err(|e| {
+        Problem::no(format!("cannot keep the worktree build in use: {e}"))
+            .fix("wait for cleanup to finish and check that the worktree can be locked")
+    })
+}
+
 /// A turn in the line, or `None` when there is no line, or this process runs in a turn already.
-pub fn take(what: &str, kind: Kind) -> Result<Option<Turn>> {
+pub fn take(what: &str, kind: Kind, folder: &Path) -> Result<Option<Turn>> {
+    // Refuse a long job before it queues. For a short job the warning
+    // belongs at the start of the command, after any wait for quiet.
+    if kind == Kind::Long {
+        space(kind, folder)?;
+    }
     // One that nobody waits for lives longer than the turn in which it was started.
-    let Some(line) = Line::here().filter(|_| kind == Kind::Spare || !inside()) else { return Ok(None) };
-    match kind {
+    let Some(line) = Line::here().filter(|_| kind == Kind::Spare || !inside()) else {
+        if kind == Kind::Short {
+            space(kind, folder)?;
+        }
+        return Ok(None);
+    };
+    let mut waited = false;
+    let turn = match kind {
         Kind::Short => line.short(what).map(Some),
         Kind::Spare => line.spare(what).map(Some),
-        Kind::Long => line.long(what, waiting()),
+        Kind::Long => {
+            let mut notice = waiting();
+            line.long(what, |before| {
+                waited = true;
+                notice(before)
+            })
+        }
         Kind::Quiet => return Err(Problem::usage("a quiet turn needs a time limit")),
     }
     .map_err(|error| {
         Problem::no(format!("cannot join the line of builds: {error}"))
             .fix("check the line folder and try again when it can be locked")
+    })?;
+    // An earlier build can have filled the disk since this job joined the line.
+    if waited || kind == Kind::Short {
+        space(kind, folder)?;
+    }
+    Ok(turn)
+}
+
+fn threshold(value: Option<&str>) -> Result<f64> {
+    let Some(value) = value else { return Ok(15.) };
+    value.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.).ok_or_else(|| {
+        Problem::usage(format!("AGENTENGINE_FREE_GB={value} is no disk limit"))
+            .fix("give a nonnegative number of GB, or unset AGENTENGINE_FREE_GB for 15")
     })
+}
+
+fn space(kind: Kind, folder: &Path) -> Result<()> {
+    let needed = threshold(std::env::var("AGENTENGINE_FREE_GB").ok().as_deref())?;
+    if needed == 0. {
+        return Ok(());
+    }
+    let Some(left) = free(folder).filter(|left| *left < needed) else { return Ok(()) };
+    let message = format!("{left:.2} GB are free on the disk of {}. A long job needs {needed} GB", folder.display());
+    let fix = crate::worktree::room(folder);
+    if kind == Kind::Long {
+        Err(Problem::no(message).fix(fix))
+    } else {
+        eprintln!("warning: {message}\n  {fix}");
+        Ok(())
+    }
 }
 
 fn waiting() -> impl FnMut(&[Job]) -> bool {
@@ -309,25 +379,102 @@ fn tests(words: &[Word]) -> Result<i32> {
     code
 }
 
-/// Who works and who waits, one line for each.
+/// Who works and who waits, for the doctor's text report.
 pub fn jobs() -> Vec<String> {
-    let Some(line) = Line::here() else { return vec!["builds and tests of this computer take no turns".into()] };
-    let jobs = line.jobs();
-    let row = |job: &Job| {
+    listing(Path::new(".")).map_or_else(|problem| vec![problem.to_string()], |(rows, _)| rows)
+}
+
+fn listing(folder: &Path) -> Result<(Vec<String>, Value)> {
+    let line = snapshot(folder).map_err(|e| {
+        Problem::no(format!("cannot read the line of builds: {e}")).fix("check the folder in AGENTENGINE_TURNS")
+    })?;
+    let processors = std::thread::available_parallelism().map_or(4, usize::from);
+    let jobs = line.as_deref().unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut values = Vec::new();
+    let mut gates = BTreeSet::<PathBuf>::new();
+    for job in jobs {
+        let before = job.waits_for(jobs);
+        let state = match job.state {
+            State::Waits => "waiting",
+            State::Runs => "running",
+            State::Rests => "resting",
+        };
         let kind = match job.kind {
             Kind::Long => "long, ",
             Kind::Quiet => "quiet, ",
             _ => "",
         };
-        let state = match job.state {
+        let mut label = match job.state {
+            State::Waits if job.gate_wait => "waits for gate lock".into(),
             State::Waits => "waits".into(),
             State::Runs if job.kind == Kind::Spare => "only what others leave".into(),
-            State::Runs => format!("{} of {} processors", job.places, line.len()),
+            State::Runs => format!("{} of {processors} processors", job.places),
             State::Rests => "does nothing any more, and nobody waits for it".into(),
         };
-        format!("{job}: {kind}{state}")
-    };
-    if jobs.is_empty() { vec!["nobody builds or tests in turns".into()] } else { jobs.iter().map(row).collect() }
+        if job.gate_wait
+            && let Some(path) = &job.gate
+        {
+            label.push_str(&format!(" {}", path.display()));
+        }
+        if !before.is_empty() {
+            let who = before.iter().map(|j| j.process.to_string()).collect::<Vec<_>>().join(", ");
+            let relation = if job.gate_wait { ", held by" } else { " for" };
+            let noun = if before.len() == 1 { "process" } else { "processes" };
+            label.push_str(&format!("{relation} {noun} {who}"));
+        }
+        if let Some(path) = &job.gate {
+            gates.insert(path.clone());
+            if !job.gate_wait {
+                label.push_str(&format!(", holds gate lock {}", path.display()));
+            }
+        }
+        let left = job.until.map(|end| end.duration_since(std::time::SystemTime::now()).unwrap_or_default());
+        if let Some(left) = left {
+            label.push_str(&format!(", at most {} s left", left.as_secs_f64().ceil()));
+        }
+        rows.push(format!("{job}: {kind}{label}"));
+        values.push(json!({
+            "process":job.process, "who":job.who, "what":job.what, "folder":job.folder,
+            "kind":job.kind.name(), "state":state, "places":job.places,
+            "seconds":job.since.elapsed().unwrap_or_default().as_secs(), "seconds_left":left.map(|d| d.as_secs_f64()),
+            "gate":job.gate, "gate_wait":job.gate_wait,
+            "waits_for":before.iter().map(|j| j.process).collect::<Vec<_>>(),
+        }));
+    }
+    // A check from an older program or another line may hold this repository's lock.
+    if let Some(common) = crate::worktree::common(folder) {
+        for name in ["agentengine-check.lock", "agentengine-full.lock"] {
+            let path = common.join(name);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                && std::fs::File::open(&path)
+                    .is_ok_and(|file| matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+            {
+                gates.insert(path);
+            }
+        }
+    }
+    let mut locks = Vec::new();
+    for path in gates {
+        let at = |job: &&Job| job.gate.as_ref() == Some(&path);
+        let holder = jobs.iter().filter(at).find(|job| !job.gate_wait).map(|job| job.process);
+        let waiters: Vec<_> = jobs.iter().filter(at).filter(|job| job.gate_wait).map(|job| job.process).collect();
+        if holder.is_none() {
+            rows.push(format!("gate lock {} held outside this line", path.display()));
+        }
+        locks.push(json!({"path":path,"holder":holder,"waiters":waiters}));
+    }
+    if rows.is_empty() {
+        rows.push(
+            if line.is_some() {
+                "nobody builds or tests in turns"
+            } else {
+                "builds and tests of this computer take no turns"
+            }
+            .into(),
+        );
+    }
+    Ok((rows, json!({"enabled":line.is_some(),"processors":processors,"jobs":values,"gates":locks})))
 }
 
 #[cfg(test)]
@@ -341,11 +488,14 @@ mod tests {
             let options = options(&mut words)?;
             Ok::<_, Problem>((options, words))
         };
-        assert_eq!(parse("--quiet").unwrap().0, (Kind::Quiet, Duration::from_secs(180), false));
-        assert_eq!(parse("--quiet --for 5m --strict -- sh").unwrap().0, (Kind::Quiet, Duration::from_secs(300), true));
-        assert_eq!(parse("--strict --quiet --for=10m").unwrap().0, (Kind::Quiet, MAX_QUIET, true));
+        assert_eq!(parse("--quiet").unwrap().0, (Kind::Quiet, None, false));
+        assert_eq!(
+            parse("--quiet --for 5m --strict -- sh").unwrap().0,
+            (Kind::Quiet, Some(Duration::from_secs(300)), true)
+        );
+        assert_eq!(parse("--strict --quiet --for=10m").unwrap().0, (Kind::Quiet, Some(MAX_QUIET), true));
         let (options, command) = parse("--quiet echo --for 12m --strict").unwrap();
-        assert_eq!(options, (Kind::Quiet, USUAL, false));
+        assert_eq!(options, (Kind::Quiet, None, false));
         assert_eq!(command, ["echo", "--for", "12m", "--strict"].map(Word::from));
         for wrong in [
             "--strict",
@@ -369,7 +519,7 @@ mod tests {
             text,
             "quiet for 62 s. Outside of it others used 0.3 processors on average, at most 9.8: rustc, 11 s\nthe quiet ended 40 s before the end"
         );
-        assert!(report(USUAL, Duration::ZERO, None).ends_with("nobody can tell what others did"));
+        assert!(report(Duration::from_secs(180), Duration::ZERO, None).ends_with("nobody can tell what others did"));
         assert_eq!(answer(7, true, None), 7);
         load.average = 0.5;
         assert_eq!(answer(7, true, Some(&load)), 7);

@@ -72,6 +72,7 @@ impl Drop for Loan {
 impl Loan {
     fn write<T: SizedSample + FromSample<f32>>(&mut self, samples: &mut [T], channels: usize) {
         let Some(mixer) = &mut self.mixer else { return };
+        let start = Instant::now();
         let mut scratch = [[0.; 2]; 512];
         for block in samples.chunks_mut(channels * 512) {
             let n = block.len() / channels;
@@ -86,14 +87,17 @@ impl Loan {
                 }
             }
         }
+        mixer.measured(samples.len() / channels, start.elapsed().as_secs_f32());
     }
 }
 
 /// The sound device of the computer. Tests of a game should use [`Silent`] or [`Offline`] instead.
 pub struct Cpal {
     local: Option<Mixer>,
-    receiver: Option<Consumer<Mixer>>,
+    // Drop the stream (and its loan) while the receiving end is still
+    // alive, so destruction of the transport stays with presentation.
     stream: Option<Stream>,
+    receiver: Option<Consumer<Mixer>>,
     signature: Option<(DeviceId, SupportedStreamConfig)>,
     rate: u32,
     failed: Arc<AtomicBool>,
@@ -214,10 +218,11 @@ fn callback_returns_transport() {
     let handle =
         control.play(Default::default(), crate::Clip::generated(48000, vec![[0.5; 2]; 4096]).unwrap()).unwrap();
     let mut out = [0i16; 4096];
-    loan.write(&mut out, 4);
+    crate::allocation::no_heap(|| loan.write(&mut out, 4));
+    assert!(control.load().is_finite() && control.load() > 0.);
     assert!(out[4092] > 16000);
     assert_eq!(out[4095], 0);
-    drop(loan);
+    crate::allocation::no_heap(|| drop(loan));
     let mut fallback = Cpal::new(rx.pop().unwrap());
     assert!(!fallback.connected());
     fallback.advance(512);

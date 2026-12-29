@@ -10,7 +10,7 @@ mod focus;
 mod guest;
 mod halves;
 pub use guest::{Area, Guest, GuestLayouts, Offer, Offers, Sight};
-pub use smoke::LightView;
+pub use smoke::{CloudReport, LightView};
 pub use world::Warmup;
 pub use world::cells::{StreamBudget, StreamReport};
 pub use world::residency::{Bytes as StreamBytes, Kind as StreamKind};
@@ -18,6 +18,7 @@ mod halo;
 mod lamps;
 mod materials;
 mod mirrors;
+pub use mirrors::MirrorReport;
 mod motion;
 mod occlusion;
 mod packing;
@@ -28,6 +29,7 @@ pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
 mod range;
 mod rays;
+pub use rays::RayReport;
 mod rows;
 mod skin;
 mod smoke;
@@ -291,6 +293,7 @@ fn samples_require_both_color_resolves_and_depth() {
 }
 
 struct ScenePass {
+    ray: Option<Box<rays::State>>,
     materials: Materials,
     world: World,
     pub width: u32,
@@ -355,6 +358,7 @@ struct ScenePass {
     /// For `Room::seen` without a room.
     no_air: TextureView,
     probes: Option<probes::Shown>,
+    mirrors: Option<Box<mirrors::Picture>>,
     /// In place of them.
     nothing: probes::Shown,
     smooth: Option<smooth::Smooth>,
@@ -507,7 +511,7 @@ impl ScenePass {
                 &self.quality,
                 &mut cache.programs,
                 &mut cache.textures,
-                Some((self, revisions)),
+                Some(materials::Previous::Shared(self, revisions)),
             )?;
         }
         let previous = Some(&self.world);
@@ -537,7 +541,7 @@ impl ScenePass {
         batch: Batch,
         cache: &mut device::Resources,
         quality: Quality,
-        shared: Option<(&Self, &[u64])>,
+        shared: Option<materials::Previous<'_>>,
     ) -> Result<Self> {
         let shaders = cache.shaders.as_path();
         gpu.poll()?;
@@ -744,6 +748,7 @@ impl ScenePass {
             .transpose()?;
         gpu.check()?;
         Ok(Self {
+            ray: None,
             materials,
             world,
             width,
@@ -797,6 +802,7 @@ impl ScenePass {
             air: None,
             no_air,
             probes: None,
+            mirrors: None,
             nothing,
             smooth,
             output,
@@ -815,7 +821,7 @@ impl ScenePass {
         let center = frustum.center();
         // Move in steps of whole texels so that shadow edges do not crawl. Two of them, because with two maps they are
         // twice as high as wide, and those of smoke are larger.
-        let guests = self.batch.environment.smoke();
+        let guests = self.coarse_shadows();
         let step = if guests { f64::from(2 * smoke::COARSE).min(0.5 * size) } else { 2.0 };
         let radius = frustum.corners.iter().map(|c| length(sub(*c, center))).fold(0.0, f64::max) * size / (size - step);
         let unit = radius * (2.0 * step) / size;
@@ -925,6 +931,7 @@ impl ScenePass {
             fill: [0.0, 1.0, 0.0],
             origin: v3(scene.origin),
             air: air::Numbers::new(env, view, scene.origin),
+            mist_sun: air::sun(env),
             fast_cutouts: u32::from(env.fast_cutouts),
             ..Default::default()
         };
@@ -1021,6 +1028,7 @@ impl ScenePass {
             None => self.world.choose(gpu, view),
         }
         self.world.range(view.pose.origin);
+        let mut boxes = self.cloud_casters(view);
         let ([mut main, near, far], [a, b]) = self.uniforms(view, camera.time);
         if let Some(MirrorPass::Lit { source, to_source }) = &reflection {
             main.borrow_sun(source, to_source);
@@ -1057,8 +1065,7 @@ impl ScenePass {
             };
             casters[2] = Frustum::new(&pose, half, half, [0.; 2], near, far, false).planes.to_vec();
         }
-        // What a guest hides of the light.
-        let mut boxes = vec![];
+        // What a guest hides of the light, in the same maps as the clouds.
         if let Some(guest) = guest.as_deref_mut().filter(|_| camera.environment.guest_shadows) {
             let near = |p: V3| sub(p, self.batch.origin);
             boxes.extend(guest.casters(gpu)?.into_iter().map(|(min, max)| Bounds { min: near(min), max: near(max) }));
@@ -1066,7 +1073,7 @@ impl ScenePass {
         let mut lights = self.smoke_views(&frames, &casters, range, &boxes);
         let mut lamps = self.light(gpu, view, &mut frames[0], &boxes)?;
         lights.append(&mut lamps.smoke);
-        self.smoke_maps(gpu, &lights, &mut frames[0]);
+        self.smoke_maps(gpu, &mut lights, &boxes, &mut frames[0]);
         {
             let pixel = frames[0].pixel.map(|p| p * 2.0);
             let half = Frame { pixel, shown: focus::SHOWN, ..frames[0] };
@@ -1300,7 +1307,6 @@ impl ScenePass {
         visit: &guest::Visit,
         merge: Option<&halves::Merge>,
     ) {
-        self.step_rays(graph);
         if let Some(map) = &self.spot {
             let mut pass = graph.render("suit lamp", &[], Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)));
             pass.set_bind_group(0, &self.frame_groups[3], &[]);
@@ -1422,6 +1428,7 @@ impl ScenePass {
         if let Some(smooth) = self.smooth.as_ref().filter(|_| !self.skips("smoothing")) {
             smooth.draw(graph, &finished);
         }
+        self.show_rays(graph);
     }
 
     /// The last step of the picture itself.
@@ -1527,6 +1534,7 @@ impl ScenePass {
             ("occlusion", self.shade.is_some()),
             ("air", self.air.is_some()),
             ("smoothing", self.smooth.is_some()),
+            ("rays", self.rays().is_some()),
             ("halo", self.halo.is_some()),
             ("bloom", self.bloom.is_some()),
             ("smoke", self.smoke.sun.is_some() || self.smoke.lamps.is_some()),

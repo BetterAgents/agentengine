@@ -157,8 +157,9 @@ impl Host<dyn AnyGame> {
         let (fine, quick) = (self.session.settings.fine, self.session.settings.quick_effects);
         let world = self.session.state.game.world();
         let flat = world.is_none_or(crate::plane::has_plane);
+        let rays = crate::overlays::rays::requested(world);
         let open = move || {
-            let mut painter = Painter::new(Arc::new(Gpu::headless()?), &folder, fine)?;
+            let mut painter = Painter::new(Arc::new(crate::overlays::rays::headless(rays)?), &folder, fine)?;
             painter.effects.quick = quick;
             painter.warm(flat)?;
             Ok(painter)
@@ -210,7 +211,10 @@ impl Host<dyn AnyGame> {
                     let failed = |_| Err(Fault::new("the graphics card could not be opened"));
                     self.graphics = Graphics::Open(Box::new(thread.join().unwrap_or_else(failed)?));
                 }
-                _ => self.open(Gpu::headless()?)?,
+                _ => {
+                    let rays = crate::overlays::rays::requested(self.session.state.game.world());
+                    self.open(crate::overlays::rays::headless(rays)?)?;
+                }
             }
         }
         match &mut self.graphics {

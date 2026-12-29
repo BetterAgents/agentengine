@@ -451,6 +451,11 @@ impl<'de> de::Deserializer<'de> for &mut Input<'de> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Broken> {
+        // Optional extensions live at the very end of a solver save, also after
+        // the prepared-model prefix. Older saves end just before these structs.
+        if matches!(name, "PhysicsGroups" | "PhysicsJointSteps") && self.0.is_empty() {
+            return self.deserialize_tuple(0, visitor);
+        }
         if name == "Collider"
             && let Some(shapes) = &mut self.1
             && let Some(bytes) = shapes.split_off_first().ok_or_else(|| Broken("extra collider".into()))?

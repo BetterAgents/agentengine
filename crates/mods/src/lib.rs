@@ -1,11 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+mod module;
+mod running;
+mod runtime;
+
 use agentengine_core::{Fault, Result};
-pub use agentengine_mod::{ABI, Call, Value};
-// Keep both runtime builds checked while the adapters are being written.
-use wasmi as _;
-#[cfg(feature = "mods-fast")]
-use wasmtime as _;
+pub use agentengine_mod::{ABI, Act, Call, Map, Value, pack};
+pub use running::Running;
 
 /// A runtime that opens a guest module with explicit limits.
 pub trait Sandbox {
@@ -13,18 +14,40 @@ pub trait Sandbox {
     fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>>;
 }
 
-/// One running mod. The game keeps only its returned values across a save.
-pub trait Instance {
-    /// Pass a packed value to the guest and collect its answer.
+/// Raw ABI 1 calls. Use [`Running`] for checked requests, saves and recovery.
+pub trait Instance: Send {
+    /// A tick starts a new budget. Its answers share all remaining fuel and log space.
     fn call(&mut self, what: Call, bytes: &[u8]) -> Result<Vec<u8>, Trap>;
-    /// Work charged for the most recent call.
+    /// Work since startup or the last tick, including any questions.
     fn spent(&self) -> Spent;
+    /// The current tick's diagnostics, if any.
+    fn log(&self) -> &str {
+        ""
+    }
+    /// Start accounting before the host checks a scheduled tick's inputs.
+    /// The subsequent [`Call::Tick`] uses this same budget.
+    fn prepare_tick(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Start an answer-only tick when a mod's tick interval skips this one.
+    fn skip_tick(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Discard the store and rerun startup from the same compiled module.
+    /// The next begin and tick share this new budget.
+    fn restart(&mut self) -> Result<()> {
+        Err(Fault::new("this sandbox cannot restart a mod").fix("open a new instance"))
+    }
+    /// Function names supplied by the module for diagnostics.
+    fn functions(&self) -> &str {
+        "mod_abi, mod_space, mod_call"
+    }
 }
 
 /// A failed guest call. Discard any actions from that call.
 pub type Trap = Fault;
 
-/// Cost of a guest call.
+/// Cost of startup or of the current tick, including all its answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spent {
     /// Bytes of guest memory.
@@ -46,25 +69,8 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { memory: 16 * 1024 * 1024, fuel: 2_000_000, answer: 256 * 1024 }
+        Self { memory: 16 * 1024 * 1024, fuel: 2_000_000, answer: pack::DEFAULT_REPLY }
     }
-}
-
-/// A request that the game checks against the mod's permissions.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Act {
-    /// Send a command to the game.
-    Send(Value),
-    /// Change a reflected value.
-    Write { path: String, value: Value },
-    /// Add an instance of a prefab.
-    Spawn { prefab: String, name: String, at: Value },
-    /// Remove a named entity.
-    Remove { entity: String },
-    /// Play a sound at a point or everywhere.
-    Play { sound: String, at: Option<Value> },
-    /// Tell the game a message.
-    Tell(String),
 }
 
 /// An answer recorded in the order in which the game asked.
@@ -90,35 +96,6 @@ pub struct Did {
 /// Interpreter for guest modules.
 pub struct Wasmi;
 
-impl Sandbox for Wasmi {
-    fn open(&self, _wasm: &[u8], _limits: Limits) -> Result<Box<dyn Instance>> {
-        Err(Fault::new("the mod sandbox is not built yet").fix("leave mod code off in this build"))
-    }
-}
-
 /// Compiling runtime for guest modules.
 #[cfg(feature = "mods-fast")]
 pub struct Wasmtime;
-
-#[cfg(feature = "mods-fast")]
-impl Sandbox for Wasmtime {
-    fn open(&self, _wasm: &[u8], _limits: Limits) -> Result<Box<dyn Instance>> {
-        Err(Fault::new("the mod sandbox is not built yet").fix("leave mod code off in this build"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unavailable_runtime_refuses_modules() {
-        fn check(sandbox: &dyn Sandbox) {
-            let result = sandbox.open(&[], Limits::default());
-            assert!(result.is_err_and(|fault| fault.cause.contains("not built yet") && !fault.fix.is_empty()));
-        }
-        check(&Wasmi);
-        #[cfg(feature = "mods-fast")]
-        check(&Wasmtime);
-    }
-}

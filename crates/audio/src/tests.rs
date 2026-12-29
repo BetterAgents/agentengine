@@ -1,6 +1,9 @@
 use super::*;
 use agentengine_core::Vec3;
 
+mod live;
+mod transport;
+
 /// 192 seconds of slowly swelling chords at 24 kHz, made for these tests.
 const STEMS: [&str; 4] = ["low", "high", "low", "high"];
 
@@ -206,6 +209,21 @@ fn stall(score: Vec<Music>) {
     reference.advance(4800);
     // The first eight output frames still interpolate pre-recovery history.
     assert_eq!(&recovered.frames[8..], &reference.frames[8..]);
+}
+
+#[test]
+fn a_filter_flushes_only_subnormal_samples() {
+    use crate::dsp::{Coeff, Filter};
+    let mut filter = Filter::default();
+    filter.configure(Coeff::SAME, 0);
+    filter.reset_history([-0.; 2]);
+    let normal = f32::MIN_POSITIVE;
+    let tiny = f32::from_bits(1);
+    let last = f32::from_bits(normal.to_bits() - 1);
+    let mut frames = [[-0., 0.], [tiny, -tiny], [-last, last], [normal, -normal]];
+    filter.apply(&mut frames);
+    let expected = [[-0., 0.], [0.; 2], [0.; 2], [normal, -normal]];
+    assert_eq!(frames.map(|f| f.map(f32::to_bits)), expected.map(|f| f.map(f32::to_bits)));
 }
 
 #[test]

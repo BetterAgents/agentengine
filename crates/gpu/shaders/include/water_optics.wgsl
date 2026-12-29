@@ -141,7 +141,7 @@ fn water_environment(ray: vec3f) -> vec3f {
     }
     if ROOMS {
         let a = arrive_room(VERTEX, ray, ROUGHNESS);
-        light = mix(light, a.light, a.sure);
+        return mix(light * frame.reflection, a.light * rooms.strength, a.sure);
     }
     return light * frame.reflection;
 }
@@ -190,6 +190,9 @@ fn water_focus(bed: vec3f, uv: vec2f, size: f32, trans: vec3f) -> f32 {
         VERTEX = bed;
         strength *= sun_shadow(normal);
         VERTEX = surface;
+    }
+    if AIR != 0u {
+        strength *= mist_through(bed);
     }
     if strength <= 0.0 {
         return 0.0;

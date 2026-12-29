@@ -1,5 +1,8 @@
 //! What differs between space and the plane. `flat/dim.rs` has the same names.
+pub(super) use super::groups::{Groups, forget_pairs, passes};
+pub(super) use super::limb::{configure_limb, remove_joint, steer_limb};
 use super::parts::{Axis, Body, Character, Collider, JointKind, Shape};
+pub(super) use super::saved::stored_body;
 use crate::common::{Refusal, positive, refuse};
 use agentengine_core::{Quat, Transform3D, Vec3};
 pub use agentengine_world::Transform as Place;
@@ -70,7 +73,7 @@ pub fn spin_is_finite(spin: Spin) -> bool {
     spin.is_finite()
 }
 
-fn turn_inward(q: Quat) -> Rotation {
+pub(super) fn turn_inward(q: Quat) -> Rotation {
     let q = Rotation::from_xyzw(q.x, q.y, q.z, q.w);
     // What comes back from the physics has to stay the same to the last digit.
     match q.length_squared() {
@@ -183,7 +186,7 @@ pub fn angle(turn: Rotation) -> f32 {
 /// The axis that a joint has.
 pub fn axis_of(kind: &JointKind) -> Option<Point> {
     match kind {
-        JointKind::Hinge { axis, .. } | JointKind::Slider { axis, .. } => Some(*axis),
+        JointKind::Hinge { axis, .. } | JointKind::Slider { axis, .. } | JointKind::Limb { axis, .. } => Some(*axis),
         _ => None,
     }
 }
@@ -192,9 +195,21 @@ pub fn held_axes(kind: &JointKind) -> JointAxesMask {
     match kind {
         JointKind::Hinge { .. } => JointAxesMask::LOCKED_REVOLUTE_AXES,
         JointKind::Slider { .. } => JointAxesMask::LOCKED_PRISMATIC_AXES,
-        JointKind::Ball => JointAxesMask::LOCKED_SPHERICAL_AXES,
+        JointKind::Ball | JointKind::Limb { .. } => JointAxesMask::LOCKED_SPHERICAL_AXES,
         _ => JointAxesMask::LOCKED_FIXED_AXES,
     }
+}
+pub fn group_of(body: &Body) -> Option<agentengine_world::Entity> {
+    body.group
+}
+pub fn extra_iterations(body: &Body) -> usize {
+    body.iterations.min(100) as usize
+}
+pub fn inertia(body: &Body) -> f32 {
+    body.inertia
+}
+pub fn add_inertia(extra: &mut MassProperties, value: f32) {
+    *extra += MassProperties::new(Vector::ZERO, 0., Vector::splat(value));
 }
 /// The mass of a ball that behaves like something with this radius.
 pub fn like_a_ball(mass: f32, radius: f32) -> MassProperties {

@@ -114,21 +114,11 @@ pub fn shaders(shaders: &mut Shaders, folder: impl AsRef<Path>) -> Result<()> {
 
 /// A cooked image. Meshes that share it should share this texture, so keep it.
 pub fn texture(image: &agentengine_assets::Texture) -> Result<Texture> {
-    use agentengine_assets::Format as Stored;
-    let format = match image.format {
-        Stored::Rgba8 => crate::Format::Rgba8,
-        Stored::Bc3 => crate::Format::Bc3,
-        Stored::Bc5 => crate::Format::Bc5,
-        Stored::Bc7 => crate::Format::Bc7,
-    };
+    let format = image.format.into();
     let size = [image.width, image.height, image.layers];
     let kind = if image.layers > 1 { crate::TextureKind::Array } else { crate::TextureKind::D2 };
-    // Large levels of all layers come first here, and all levels of the first layer there.
-    let levels = (0..image.levels).flat_map(|level| (0..image.layers).map(move |layer| (layer, level)));
-    let bytes = match format {
-        crate::Format::Rgba8 => levels.flat_map(|(layer, level)| image.rgba(layer, level)).collect(),
-        _ => levels.flat_map(|(layer, level)| image.level(layer, level)).copied().collect(),
-    };
+    // The cooker and the card both take all levels of one layer before the next layer.
+    let bytes = image.data().to_vec();
     Texture::mipmapped(Pixels { size, kind, format, bytes }, image.levels)
 }
 
