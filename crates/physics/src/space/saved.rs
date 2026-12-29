@@ -5,9 +5,9 @@ use super::look::{Packed, damaged};
 use super::physics::State;
 use super::prepared::Key;
 use super::shape::same_model;
-use super::{Physics, PreparedColliders};
+use super::{Body, Physics, PreparedColliders};
 use crate::codec;
-use crate::common::{Model, Models};
+use crate::common::{BodyKind, Model, Models};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Reader, StateHash, closest};
 use agentengine_world::Entity;
@@ -16,6 +16,98 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+// The first word of a body in the packed solver used to be BodyKind. Keep those
+// three tags, and with them the exact bytes and hashes of ordinary bodies. Only
+// the fourth tag carries the new settings. The world saves Body through Reflect.
+#[derive(Serialize, Deserialize)]
+enum BodyTag {
+    Dynamic,
+    Kinematic,
+    Fixed,
+    Tuned { kind: BodyKind, iterations: u32, inertia: f32, group: Option<u64> },
+}
+
+pub(super) mod stored_body {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(body: &Option<Body>, to: S) -> std::result::Result<S::Ok, S::Error> {
+        body.as_ref()
+            .map(|body| {
+                let tag = if body.iterations == 0 && body.inertia.to_bits() == 0 && body.group.is_none() {
+                    match body.kind {
+                        BodyKind::Dynamic => BodyTag::Dynamic,
+                        BodyKind::Kinematic => BodyTag::Kinematic,
+                        BodyKind::Fixed => BodyTag::Fixed,
+                    }
+                } else {
+                    BodyTag::Tuned {
+                        kind: body.kind,
+                        iterations: body.iterations,
+                        inertia: body.inertia,
+                        group: body.group.map(Entity::to_bits),
+                    }
+                };
+                (
+                    tag,
+                    body.velocity,
+                    body.spin,
+                    body.mass,
+                    body.density,
+                    body.gravity_scale,
+                    body.damping,
+                    body.spin_damping,
+                    &body.lock,
+                    body.continuous,
+                    body.can_sleep,
+                )
+            })
+            .serialize(to)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<Body>, D::Error> {
+        let Some((
+            tag,
+            velocity,
+            spin,
+            mass,
+            density,
+            gravity_scale,
+            damping,
+            spin_damping,
+            lock,
+            continuous,
+            can_sleep,
+        )) = Option::deserialize(from)?
+        else {
+            return Ok(None);
+        };
+        let (kind, iterations, inertia, group) = match tag {
+            BodyTag::Dynamic => (BodyKind::Dynamic, 0, 0., None),
+            BodyTag::Kinematic => (BodyKind::Kinematic, 0, 0., None),
+            BodyTag::Fixed => (BodyKind::Fixed, 0, 0., None),
+            BodyTag::Tuned { kind, iterations, inertia, group } => {
+                (kind, iterations, inertia, group.map(Entity::from_bits))
+            }
+        };
+        Ok(Some(Body {
+            kind,
+            velocity,
+            spin,
+            mass,
+            density,
+            gravity_scale,
+            damping,
+            spin_damping,
+            lock,
+            continuous,
+            can_sleep,
+            iterations,
+            inertia,
+            group,
+        }))
+    }
+}
 
 /// Rebuilds the batch identified by the key of [`PreparedColliders::install_models_from`].
 /// Give the save reader an `Arc<ColliderResolver>` with [`Reader::give`].
@@ -161,6 +253,7 @@ impl Physics {
                     table.owners.remove(&name);
                     table.all.remove(&name);
                     self.colliders_seen = None;
+                    self.work.unchanged = None;
                 }
             }
         }
@@ -176,7 +269,12 @@ impl Physics {
         let table = &mut self.state.models;
         let before = table.all.len();
         table.all.retain(|name, _| keep(name));
-        if before == table.all.len() || table.sources.is_empty() {
+        if before == table.all.len() {
+            return;
+        }
+        self.colliders_seen = None;
+        self.work.unchanged = None;
+        if table.sources.is_empty() {
             return;
         }
         table.sources.retain(|_, batch| {
@@ -185,7 +283,6 @@ impl Physics {
         });
         table.owners.retain(|name, _| table.all.contains_key(name));
         table.shapes.retain(|_, shape| shape.names.iter().all(|name| table.owners.contains_key(name)));
-        self.colliders_seen = None;
     }
 }
 
@@ -358,6 +455,25 @@ mod tests {
         assert!(model.upgrade().is_none());
         other.sync(&mut world);
         assert!(shape.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_prepared_save_uses_both_the_sources_and_the_pairs() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let floor = world.spawn("floor");
+        let ball = world.spawn("ball");
+        let group = Some(floor);
+        world.with(floor, Body { group, ..Body::fixed() }).with(floor, Collider::model("ground"));
+        world.with(ball, Body { iterations: 4, group, ..Body::dynamic() }).with(ball, Collider::ball(0.3));
+        physics.apart(floor, &[(ball, floor)]);
+        let ready = batch();
+        ready.install_models_from(&mut physics, "source");
+        physics.sync_prepared(&mut world, &ready);
+        let reader = Reader::tolerant().give(Arc::new(ColliderResolver::new(|_| Ok(batch()))));
+        let (count, bytes) = physics.state.prepared().unwrap();
+        let state = State::resolve(count, &bytes, &reader).unwrap();
+        assert!(!codec::encode(&state.groups).is_empty());
+        assert_eq!(codec::encode(&state), codec::encode(&*physics.state));
     }
 
     #[test]

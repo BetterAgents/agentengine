@@ -6,6 +6,7 @@ Bank: level damp shore center size vertex_paint
 Blade: through root_shade shine stiffness
 Blend: rest speed past all through
 BlocksLight: size color
+Blow: way at
 Body2: kind velocity spin mass density gravity_scale damping spin_damping lock continuous can_sleep
 Body: kind velocity spin mass density gravity_scale damping spin_damping lock continuous can_sleep
 Build: height width head arms legs
@@ -21,6 +22,7 @@ Cover: amount size height wind shade seed draw
 Cut: clip time since
 Decal: shape picture normal color size depth soft roughness glow angle life fade priority on since
 Doll: phase since quiet grips kept hips clip problem
+DollStart: before blow
 Edge: at from to strength
 Emitter: effect on seed speed scale tint since until floor layer bursts remove_at
 Extra: tick count before
