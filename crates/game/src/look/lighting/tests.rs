@@ -2,7 +2,7 @@ use super::super::SkyAir;
 use super::*;
 use crate::{Camera, Eye, Hidden, Material, library::Library, places::Places, sky::Weather};
 use agentengine_core::{Result, Tick};
-use agentengine_reflect::{json, parse};
+use agentengine_reflect::{Reflect, Shapes, json, parse};
 use agentengine_world::{Transform, Types, World};
 
 #[test]
@@ -80,6 +80,14 @@ material = { roughness = 0.12, polish = true }
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
     }
+}
+
+#[test]
+fn the_description_of_the_sky_says_what_is_not_built_yet() {
+    let mut shapes = Shapes::default();
+    Sky::describe(&mut shapes);
+    let text = shapes.text();
+    assert!(text.contains("`sky.upscale` is not built yet"), "{text}");
 }
 
 #[test]

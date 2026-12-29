@@ -931,6 +931,7 @@ pub struct Sky {
     #[reflect(added)]
     pub rays: Option<Rays>,
     /// Reconstruct the player's picture at display size with `render_height`.
+    /// `sky.upscale` is not built yet: leave it out.
     #[reflect(added)]
     pub upscale: Upscale,
 }
