@@ -162,12 +162,91 @@ fn calls_count_as_often_as_they_are_made() -> Result<()> {
     let of = |with: &str| read(&body(with)).map(|f| f.operations());
     let one = of("look.color *= hills3(at.place, 64);")?;
     assert_eq!(of("look.color *= hills3(at.place, 64) * hills3(at.own, 64);")? - one, one - of("")?);
+    // The numbers in the recipe. The other one is the `*=`.
+    assert_eq!(one - of("")?, 191 + 1);
+    assert_eq!(of("look.color *= hills2(at.uv, 64);")? - of("")?, 102 + 1);
     // A large value in memory is work too, and both sides of a branch count.
     assert!(of("var many: array<f32, 4096>; look.color *= many[i32(at.time)];").is_err());
     assert!(
         of("if at.time > 1.0 { look.color *= 2.0; } else { look.color *= 3.0; }")? >= of("look.color *= 2.0;")? + 2
     );
     Ok(())
+}
+
+#[test]
+fn a_dear_step_counts_as_often_as_it_costs() -> Result<()> {
+    let of = |with: &str| read(&body(with)).map(|f| f.operations());
+    let ground = "let n = at.uv.x; let v = at.place; let i = vec3i(at.place); var many = array<f32, 16>();";
+    let without = of(ground)?;
+    for (step, cost) in [
+        ("max(v, at.eye)", 1),
+        ("floor(v)", 1),
+        ("v / at.eye", 1),
+        ("mix(v, at.eye, n)", 3),
+        ("vec3f(exp(n))", 1),
+        ("exp(v)", 3),
+        ("v % at.eye", 6),
+        ("vec3f(pow(n, 2.5))", 2),
+        ("pow(v, at.eye)", 6),
+        ("vec3f(sin(n))", 8),
+        ("sin(v)", 24),
+        ("atan2(v, at.eye)", 24),
+        ("acos(v)", 48),
+        ("vec3f(bitcast<f32>(i.x / 7))", 1 + 16),
+        ("bitcast<vec3f>(i % vec3i(7))", 1 + 48),
+        ("vec3f(modf(n).fract)", 8),
+        ("vec3f(f32(unpack4xU8(bitcast<u32>(n)).x))", 1 + 2 + 1),
+        // From the array, and the choice of the place.
+        ("vec3f(many[u32(i.x) & 15u])", 1 + 1 + 1 + 1),
+        ("vec3f(many[3])", 1),
+    ] {
+        assert_eq!(of(&format!("{ground} look.color = {step};"))? - without, cost, "{step}");
+    }
+    Ok(())
+}
+
+/// Else a function without a single operation could move arrays for as long as it likes.
+#[test]
+fn an_array_in_memory_is_work() -> Result<()> {
+    let of = |with: &str| read(&body(with)).map(|f| f.operations());
+    let two = |n: u32| format!("var a = array<f32, {n}>(); var b = a;");
+    // Up to 16 numbers it needs no memory.
+    assert_eq!(of(&format!("{} a = b;", two(16)))?, of(&two(16))?);
+    assert_eq!(of(&format!("{} a = b;", two(20)))? - of(&two(20))?, 40);
+    assert_eq!(of(&format!("{} a[3] = b[4];", two(20)))? - of(&two(20))?, 2);
+    assert_eq!(of(&format!("{} a[i32(at.time)] = 1.0;", two(20)))? - of(&two(20))?, 1 + 1 + 4);
+    // Only the first small one would find room, so each has to count.
+    assert_eq!(of("var a: array<f32, 16>; a[i32(at.time)] = 1.0;")? - of("")?, 64 + 3);
+    // A matrix goes there too, but only for a changing index.
+    let turned = "let m = mat3x3f(at.eye, at.own, at.place); look.color = m";
+    assert_eq!(of(&format!("{turned}[1];"))?, of("")?);
+    assert_eq!(of(&format!("{turned}[i32(at.time)];"))? - of("")?, 1 + 9 * 4);
+    assert_eq!(of("look.color *= at.place[i32(at.time)];")? - of("")?, 3);
+    refused(&body(&two(65)), 4, "a surface function has at most 512", "`array<f32, 65>()`");
+    // A table that never changes stays outside.
+    let table = |n: u32| format!("const TABLE = array<f32, {n}>({}1.0);\n", "2.0, ".repeat(n as usize - 1));
+    let look = body("look.color *= TABLE[i32(at.time) & 255];");
+    assert_eq!(
+        read(&format!("{}{look}", table(256)))?.operations(),
+        read(&format!("{}{look}", table(8)))?.operations()
+    );
+    let copied = body("var own = TABLE; own[i32(at.time) & 255] = 2.0; look.color *= own[1];");
+    assert!(read(&format!("{}{copied}", table(256))).is_err());
+    Ok(())
+}
+
+#[test]
+fn too_many_dear_steps_are_told_with_the_dearest() {
+    let many = |step: &str, times: usize| format!("look.color += {step};\n").repeat(times);
+    let text =
+        body(&format!("\n{}look.color += acos(at.eye);\n{}", many("sin(at.place)", 12), many("sin(at.own)", 12)));
+    let line = 1 + text.lines().position(|line| line.contains("acos")).unwrap() as u32;
+    refused(&text, line, "a surface function has at most 512", "`acos`, which counts 48");
+    // Also in a helper of the author, but a noise of the engine is one step.
+    let helper = "fn bent(x: vec3f) -> vec3f { return tan(x); }\n";
+    refused(&format!("{helper}{}", body(&many("bent(at.place)", 30))), 1, "at most 512", "`tan`, which counts 24");
+    let noises = body(&format!("\n{}", many("hills3(at.place, 64)", 3)));
+    refused(&noises, 5, "at most 512", "`hills3(at.place, 64)`, which counts 191");
 }
 
 #[test]

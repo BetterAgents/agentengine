@@ -2,26 +2,69 @@
 use super::{OPERATIONS, Read};
 use agentengine_core::Result;
 use wgpu::naga::{
-    self, AddressSpace, ArraySize, Block, Expression as E, Function, Handle, Module, Span, Statement as S, Type,
-    TypeInner as Ty,
+    self, AddressSpace, ArraySize, BinaryOperator as Op, Block, Expression as E, Function, Handle, MathFunction as M,
+    Module, ScalarKind, Span, Statement as S, Type, TypeInner as Ty, valid::FunctionInfo,
 };
 
 const ONLY: &str = "use only what is in Point";
 
-/// Numbers in a value of this type.
-fn numbers(module: &Module, ty: Handle<Type>) -> u32 {
-    match &module.types[ty].inner {
-        Ty::Vector { size, .. } => *size as u32,
-        Ty::Matrix { columns, rows, .. } => *columns as u32 * *rows as u32,
-        Ty::Array { base, size: ArraySize::Constant(n), .. } => numbers(module, *base).saturating_mul(n.get()),
-        Ty::Struct { members, .. } => members.iter().fold(0, |sum, m| sum.saturating_add(numbers(module, m.ty))),
-        _ => 1,
+/// Numbers in a value of this type, and whether there is an array in it.
+fn numbers(module: &Module, ty: &Ty) -> (u32, bool) {
+    let inner = |ty: Handle<Type>| numbers(module, &module.types[ty].inner);
+    match ty {
+        Ty::Vector { size, .. } => (*size as u32, false),
+        Ty::Matrix { columns, rows, .. } => (*columns as u32 * *rows as u32, false),
+        Ty::Array { base, size: ArraySize::Constant(n), .. } => (inner(*base).0.saturating_mul(n.get()), true),
+        Ty::Struct { members, .. } => members.iter().fold((0, false), |(sum, array), member| {
+            let (more, has_array) = inner(member.ty);
+            (sum.saturating_add(more), array || has_array)
+        }),
+        _ => (1, false),
     }
 }
-/// To move a value costs nothing, until it is so large that it lies in memory.
-fn moved(module: &Module, ty: Handle<Type>) -> u32 {
-    let numbers = numbers(module, ty);
-    if numbers <= 64 { 0 } else { numbers / 4 }
+/// An array of more numbers lies in memory, and each look into it is dear.
+const HELD: u32 = 16;
+
+/// To move a value costs nothing, until it lies in memory.
+fn moved(module: &Module, ty: &Ty) -> u32 {
+    match numbers(module, ty) {
+        (many, _) if many > 64 => many.saturating_mul(8),
+        (many, true) if many > HELD => many * 2,
+        _ => 0,
+    }
+}
+
+/// To make a value, or a variable. One small array finds room without memory, but not the ones after it.
+fn made(module: &Module, ty: &Ty) -> u32 {
+    match numbers(module, ty) {
+        (many, true) if many <= 64 => many * 4,
+        _ => moved(module, ty),
+    }
+}
+
+/// What a step with `n` numbers costs. One is an ordinary step on a `vec4f`, such as `+` or `max`: 1 microsecond for a
+/// whole picture of 1920x1080 on an Apple M5 Pro. There each kind was measured alone, on one number and on vectors, in
+/// a chain where each step needs the one before. The classes are 1 for all numbers together, and 1/2, 1, 2, 8 or 16 for
+/// each number. 512 of them stay near one millisecond.
+fn math(fun: M, n: u32) -> u32 {
+    use M::*;
+    match fun {
+        Abs | Min | Max | Saturate | Radians | Degrees | QuantizeToF16 | CountOneBits | ReverseBits => 1,
+        Ceil | Floor | Round | Trunc | Step | Fma | Dot | FaceForward | Exp2 | Log2 | InverseSqrt | Transpose
+        | Determinant | Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float | Pack4xI8
+        | Pack4xU8 | Pack4xI8Clamp | Pack4xU8Clamp | Unpack4x8snorm | Unpack4x8unorm | Unpack2x16snorm
+        | Unpack2x16unorm | Unpack2x16float | Unpack4xI8 | Unpack4xU8 => half(n),
+        Clamp | Mix | Fract | Sign | Exp | Log | Sqrt | Length | Distance | Normalize | Reflect | Cross
+        | ExtractBits | InsertBits => n,
+        Pow | SmoothStep | Sinh | Cosh | Tanh | Asinh | Acosh | Atanh | Refract | CountLeadingZeros
+        | CountTrailingZeros | FirstLeadingBit => 2 * n,
+        Sin | Cos | Tan | Atan | Atan2 | Modf | Frexp | Ldexp | FirstTrailingBit => 8 * n,
+        // `acos` and `asin`.
+        _ => 16 * n,
+    }
+}
+fn half(n: u32) -> u32 {
+    (n / 2).max(1)
 }
 
 fn types(read: &Read) -> Result<()> {
@@ -71,6 +114,10 @@ fn expressions(read: &Read, function: &Function) -> Result<()> {
             E::Literal(_) | E::Constant(_) | E::ZeroValue(_) | E::Compose { .. } | E::Access { .. } => continue,
             E::AccessIndex { .. } | E::Splat { .. } | E::Swizzle { .. } | E::FunctionArgument(_) => continue,
             E::LocalVariable(_) | E::Load { .. } | E::Unary { .. } | E::Binary { .. } | E::Select { .. } => continue,
+            // On Metal two with the same number do not compile.
+            E::Math { fun: M::Dot4I8Packed | M::Dot4U8Packed, .. } => {
+                ("a dot product of packed numbers", "unpack them first: `dot(unpack4xU8(a), unpack4xU8(b))`")
+            }
             E::Relational { .. } | E::Math { .. } | E::As { .. } | E::Bitcast { .. } | E::CallResult(_) => continue,
             E::Derivative { .. } => ("a derivative", "use at.pixel, the metres that a pixel covers"),
             _ => ("a surface function only calculates", ONLY),
@@ -80,49 +127,176 @@ fn expressions(read: &Read, function: &Function) -> Result<()> {
     Ok(())
 }
 
-/// Every step of a function without those that it calls. Both sides of an `if` count.
-fn own(module: &Module, info: &naga::valid::FunctionInfo, function: &Function) -> u32 {
-    let columns = |handle: Handle<E>| match info[handle].ty.inner_with(&module.types) {
-        Ty::Matrix { columns, .. } => *columns as u32,
-        _ => 1,
-    };
-    let size = |handle: Handle<E>| info[handle].ty.handle().map_or(0, |ty| moved(module, ty));
-    let mut sum = 0u32;
-    for (handle, expression) in function.expressions.iter() {
-        sum = sum.saturating_add(match expression {
-            E::Binary { left, right, .. } => columns(*left).max(columns(*right)),
-            E::Math { arg, .. } => columns(*arg),
-            E::Unary { .. } | E::Select { .. } | E::Relational { .. } | E::As { .. } | E::Bitcast { .. } => 1,
-            E::Access { .. } => 1 + size(handle),
-            _ => size(handle),
-        });
+/// One function on its way through the count.
+struct Steps<'a> {
+    module: &'a Module,
+    info: &'a FunctionInfo,
+    function: &'a Function,
+}
+impl Steps<'_> {
+    fn ty(&self, handle: Handle<E>) -> &Ty {
+        self.info[handle].ty.inner_with(&self.module.types)
     }
-    // Memory that starts as zero.
-    function.local_variables.iter().fold(sum, |sum, (_, local)| sum.saturating_add(moved(module, local.ty)))
-}
-
-fn called(block: &Block, whole: &[u32]) -> u32 {
-    let all =
-        |blocks: &mut dyn Iterator<Item = &Block>| blocks.fold(1u32, |sum, b| sum.saturating_add(called(b, whole)));
-    block.iter().fold(0, |sum, statement| {
-        sum.saturating_add(match statement {
-            S::Call { function, .. } => whole.get(function.index()).map_or(1, |own| own.saturating_add(1)),
-            S::Block(inner) => called(inner, whole),
-            S::If { accept, reject, .. } => all(&mut [accept, reject].into_iter()),
-            S::Switch { cases, .. } => all(&mut cases.iter().map(|case| &case.body)),
-            _ => 0,
+    fn numbers(&self, handle: Handle<E>) -> u32 {
+        numbers(self.module, self.ty(handle)).0
+    }
+    fn moved(&self, handle: Handle<E>) -> u32 {
+        moved(self.module, self.ty(handle))
+    }
+    /// To read or write this place, if it is in an array.
+    fn place(&self, pointer: Handle<E>) -> u32 {
+        let (mut at, mut is_chosen, mut cost) = (pointer, false, 0);
+        loop {
+            at = match self.function.expressions[at] {
+                E::Access { base, .. } => {
+                    is_chosen = true;
+                    base
+                }
+                E::AccessIndex { base, .. } => base,
+                _ => return cost,
+            };
+            if let Ty::Pointer { base, .. } = self.ty(at)
+                && let whole @ Ty::Array { .. } = &self.module.types[*base].inner
+            {
+                cost = cost.max(if is_chosen && numbers(self.module, whole).0 > HELD { 4 } else { 1 });
+            }
+        }
+    }
+    /// To choose a part by a changing index. A matrix goes into memory for that, with all that it is a part of.
+    fn chosen(&self, base: Handle<E>) -> u32 {
+        let whole = |at| match self.ty(at) {
+            Ty::Pointer { base, .. } => &self.module.types[*base].inner,
+            ty => ty,
+        };
+        let is_far = matches!(self.ty(base), Ty::Array { .. }) && self.numbers(base) > HELD;
+        let (mut at, mut has_matrix) = (base, false);
+        loop {
+            has_matrix |= matches!(whole(at), Ty::Matrix { .. });
+            at = match self.function.expressions[at] {
+                E::Access { base, .. } | E::AccessIndex { base, .. } => base,
+                E::Constant(_) => return 1,
+                _ if has_matrix => return numbers(self.module, whole(at)).0.saturating_mul(4),
+                _ => return if is_far { 4 } else { 1 },
+            };
+        }
+    }
+    fn binary(&self, op: Op, left: Handle<E>, right: Handle<E>) -> u32 {
+        let n = self.numbers(left).max(self.numbers(right));
+        let is_whole = matches!(self.ty(left).scalar_kind(), Some(ScalarKind::Sint | ScalarKind::Uint));
+        match (op, self.ty(left), self.ty(right)) {
+            (Op::Divide | Op::Modulo, ..) if is_whole => 16 * n,
+            (Op::Divide, ..) => half(n),
+            (Op::Modulo, ..) => 2 * n,
+            (Op::Multiply, Ty::Matrix { .. }, Ty::Matrix { columns, .. }) => half(self.numbers(left)) * *columns as u32,
+            (Op::Multiply, Ty::Matrix { .. }, Ty::Vector { .. })
+            | (Op::Multiply, Ty::Vector { .. }, Ty::Matrix { .. }) => half(n),
+            (_, Ty::Matrix { columns, .. }, _) | (_, _, Ty::Matrix { columns, .. }) => *columns as u32,
+            _ => 1,
+        }
+    }
+    fn step(&self, handle: Handle<E>) -> u32 {
+        match self.function.expressions[handle] {
+            E::Binary { op, left, right } => self.binary(op, left, right),
+            E::Math { fun, arg, .. } => {
+                // One packed number becomes a vector.
+                let made = if matches!(self.ty(handle), Ty::Vector { .. }) { self.numbers(handle) } else { 1 };
+                math(fun, self.numbers(arg).max(made))
+            }
+            // A number with a fraction is held between the ends of the whole ones.
+            E::As { expr, target }
+                if matches!(target.kind, ScalarKind::Sint | ScalarKind::Uint)
+                    && self.ty(expr).scalar_kind() == Some(ScalarKind::Float) =>
+            {
+                self.numbers(expr)
+            }
+            E::As { expr, .. } => half(self.numbers(expr)),
+            E::Unary { .. } | E::Select { .. } | E::Relational { .. } | E::Bitcast { .. } => 1,
+            E::Access { base, .. } => self.chosen(base).saturating_add(self.moved(handle)),
+            E::Load { pointer } => self.place(pointer).saturating_add(self.moved(handle)),
+            // A table that is only looked into stays where it is.
+            E::Constant(_) => 0,
+            E::Compose { .. } | E::ZeroValue(_) => made(self.module, self.ty(handle)),
+            _ => self.moved(handle),
+        }
+    }
+    fn store(&self, pointer: Handle<E>, value: Handle<E>) -> u32 {
+        let is_table = matches!(self.function.expressions[value], E::Constant(_));
+        self.place(pointer).saturating_add(if is_table { self.moved(value) } else { 0 })
+    }
+    /// All of it without the functions that it calls. Both sides of an `if` count.
+    fn own(&self) -> u32 {
+        let sum = self.function.expressions.iter().fold(0u32, |sum, (at, _)| sum.saturating_add(self.step(at)));
+        // Memory that starts as zero.
+        let locals = self.function.local_variables.iter();
+        locals.fold(sum, |sum, (_, own)| sum.saturating_add(made(self.module, &self.module.types[own.ty].inner)))
+    }
+    fn called(&self, block: &Block, whole: &[u32]) -> u32 {
+        let all = |blocks: &mut dyn Iterator<Item = &Block>| {
+            blocks.fold(1u32, |sum, b| sum.saturating_add(self.called(b, whole)))
+        };
+        block.iter().fold(0, |sum, statement| {
+            sum.saturating_add(match statement {
+                S::Call { function, .. } => call(*function, whole),
+                S::Store { pointer, value } => self.store(*pointer, *value),
+                S::Block(inner) => self.called(inner, whole),
+                S::If { accept, reject, .. } => all(&mut [accept, reject].into_iter()),
+                S::Switch { cases, .. } => all(&mut cases.iter().map(|case| &case.body)),
+                _ => 0,
+            })
         })
-    })
+    }
+}
+fn call(function: Handle<Function>, whole: &[u32]) -> u32 {
+    whole.get(function.index()).map_or(1, |own| own.saturating_add(1))
 }
 
-/// The steps of a function with all that it calls, as often as it calls it. The compiler puts a function behind those
+/// The steps of each function with all that it calls, as often as it calls it. The compiler puts a function behind those
 /// that it calls, so each one is looked at once, however deep they are.
-pub(super) fn operations(module: &Module, info: &naga::valid::ModuleInfo, surface: Handle<Function>) -> u32 {
+pub(super) fn operations(module: &Module, info: &naga::valid::ModuleInfo) -> Vec<u32> {
     let mut whole: Vec<u32> = Vec::with_capacity(module.functions.len());
     for (handle, function) in module.functions.iter() {
-        whole.push(own(module, &info[handle], function).saturating_add(called(&function.body, &whole)));
+        let steps = Steps { module, info: &info[handle], function };
+        whole.push(steps.own().saturating_add(steps.called(&function.body, &whole)));
     }
-    whole.get(surface.index()).copied().unwrap_or(u32::MAX)
+    whole
+}
+
+/// The dearest step that the author has written, and what it costs. A noise of the engine is one step.
+fn dearest(read: &Read) -> Option<(u32, Span)> {
+    let is_own = |span: &Span| span.to_range().is_some_and(|r| r.end <= read.text.len());
+    fn calls(block: &Block, visit: &mut dyn FnMut(Handle<Function>, Span)) {
+        for (statement, &span) in block.span_iter() {
+            match statement {
+                S::Call { function, .. } => visit(*function, span),
+                S::Block(inner) => calls(inner, visit),
+                S::If { accept, reject, .. } => [accept, reject].into_iter().for_each(|b| calls(b, visit)),
+                S::Switch { cases, .. } => cases.iter().for_each(|case| calls(&case.body, visit)),
+                _ => {}
+            }
+        }
+    }
+    let functions = &read.module.functions;
+    let mut best: Option<(u32, Span)> = None;
+    let mut found = |cost: u32, span: Span| {
+        if best.is_none_or(|(most, _)| cost > most) {
+            best = Some((cost, span));
+        }
+    };
+    let (mut open, mut seen) = (vec![read.surface], vec![false; functions.len()]);
+    while let Some(handle) = open.pop() {
+        if std::mem::replace(&mut seen[handle.index()], true) {
+            continue;
+        }
+        let function = &functions[handle];
+        let steps = Steps { module: read.module, info: &read.info[handle], function };
+        for (at, _) in function.expressions.iter() {
+            found(steps.step(at), function.expressions.get_span(at));
+        }
+        calls(&function.body, &mut |to, span| {
+            if is_own(&functions.get_span(to)) { open.push(to) } else { found(call(to, read.each), span) }
+        });
+    }
+    best.filter(|(_, span)| is_own(span))
 }
 
 pub(super) fn limits(read: &Read) -> Result<()> {
@@ -141,8 +315,17 @@ pub(super) fn limits(read: &Read) -> Result<()> {
     if read.operations > OPERATIONS {
         let many = if read.operations == u32::MAX { "far too many".into() } else { read.operations.to_string() };
         let cause = format!("{many} operations with all calls counted, a surface function has at most {OPERATIONS}");
-        let span = read.module.functions.get_span(read.surface);
-        return Err(read.fault(span, cause, "use fewer noises: `hills3` is the most expensive"));
+        let there = |span: &Span| read.text.get(span.to_range()?)?.lines().next();
+        return Err(match dearest(read).filter(|(cost, _)| *cost > 1) {
+            Some((cost, span)) => {
+                let step: String = there(&span).unwrap_or_default().chars().take(40).collect();
+                read.fault(span, cause, format!("use fewer such as `{step}`, which counts {cost} and is the dearest"))
+            }
+            None => {
+                let span = read.module.functions.get_span(read.surface);
+                read.fault(span, cause, "use fewer noises: `hills3` is the most expensive")
+            }
+        });
     }
     Ok(())
 }

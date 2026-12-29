@@ -12,7 +12,7 @@ use std::{
 };
 use wgpu::naga::{self, Handle, Span};
 
-/// What a function may calculate for a pixel, with all calls counted. Loops there are none.
+/// What a function may calculate for a pixel, with all calls counted and dear steps more than once. Loops there are none.
 pub const OPERATIONS: u32 = 512;
 /// In a game with all its mods. Each one is compiled for every way that a picture is drawn.
 pub const FUNCTIONS: usize = 16;
@@ -43,8 +43,10 @@ pub struct Read<'a> {
     pub module: &'a naga::Module,
     pub info: &'a naga::valid::ModuleInfo,
     pub surface: Handle<naga::Function>,
-    /// With all calls counted.
+    /// With all calls counted. A step that is dear for the card counts more than once.
     pub operations: u32,
+    /// The same for each function of the module.
+    each: &'a [u32],
     pub numbers: &'a [(String, f32)],
 }
 impl Read<'_> {
@@ -96,8 +98,10 @@ impl Function {
             let there = there.map(|there| format!(", at `{there}`")).unwrap_or_default();
             Fault::new(format!("{inner}{there}")).at(file, line(text, at)).fix("correct the WGSL there")
         })?;
-        let operations = count::operations(&module, &info, surface);
-        let read = Read { file, text, module: &module, info: &info, surface, operations, numbers: &numbers };
+        let each = count::operations(&module, &info);
+        let operations = each.get(surface.index()).copied().unwrap_or(u32::MAX);
+        let read =
+            Read { file, text, module: &module, info: &info, surface, operations, each: &each, numbers: &numbers };
         count::limits(&read)?;
         check(&read)?;
         let function = Self { name: name.into(), file: file.into(), text: text.into(), numbers, operations };

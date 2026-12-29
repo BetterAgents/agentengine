@@ -50,9 +50,11 @@ first line names up to four numbers with their usual values. Change one in play 
 
 - `agentengine check` tells every mistake with its line. After an edit `reload` shows it, and a mistake keeps the
   last good picture.
-- Loops, bindings and derivatives are not there. A function may take 512 operations: `hills3` is 190 of them, `hills2`
-  100. So many cost little, but `sin`, `exp`, `pow`, `tan` and `atan2` cost some thirty times as much as the others.
-  Hundreds of them on a large thing are felt.
+- Loops, bindings and derivatives are not there. A function may take 512 operations, about a millisecond on a whole
+  picture. `hills3` takes 191 and `hills2` 102. `+` or `max` counts 1, also for a `vec3f`. For one number `exp` counts
+  1, `pow` 2, `sin` 8, `acos` and a `/` or `%` of whole numbers 16, and for a `vec3f` three times that.
+- Read a table that never changes from a `const` outside of the function. An array in a variable counts at least four
+  times its length.
 - A game has room for 16 functions with its mods. Each one is compiled while the game loads, so use numbers instead of a
   second file.
 - It is for solid things. Glass, `cut`, `wet`, `weather`, `sway` and the like beside `shader` are a mistake.
