@@ -169,8 +169,8 @@ What stands still throws light and stops it: meshes, terrain, lamps, the sun and
 - The mesh of an entity with a `light` of its own is left out. Its lamp stands for it.
 
 For live light from moving meshes and lamps, set `sky.rays = { probes = true }` before opening the game.
-Each change of geometry traces 1536 directions per point. With up to 1000 points all three bounces use every
-direction. Above that they use 384. A door with `blocks_light` keeps its box. The stored bake stays unchanged
+After a change each of the 1536 directions per point that can meet it is traced again. With up to 1000 points all three
+bounces use every direction. Above that they use 384. The probes see up to 20,000 copies, moving or not. A door with `blocks_light` keeps its box. The stored bake stays unchanged
 and supplies the light on cards without ray queries. See `recipes ray-probes`, `shot --overlay probes` and
 `call drawn` under `probe_stats.rays` for the query count and the latest GPU passes, excluding scene builds.
 

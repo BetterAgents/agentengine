@@ -2,8 +2,11 @@
 use super::super::{Baker, Name, Still, still};
 use super::*;
 use crate::renderer::{
-    Quality,
-    rays::probes::{Atlas, Programs},
+    Quality, materials,
+    rays::{
+        self,
+        probes::{Atlas, Programs},
+    },
 };
 use agentengine_core::Fault;
 
@@ -17,6 +20,8 @@ pub(super) struct Capture<'a> {
     pub graph: &'a mut Graph,
     pub programs: &'a Programs,
     pub previous: Option<Atlas>,
+    /// Trace only the rays that can meet a change.
+    pub keep: bool,
     pub places: &'a [u32],
 }
 
@@ -47,8 +52,10 @@ struct Current {
 
 // A failed construction can be expensive. Retry after an edit or an
 // abandoned recording, never for the next unchanged submitted picture.
+// The shaders depend on the target, so a view with another one can succeed.
 struct Failure {
     key: Key,
+    target: materials::TargetKey,
     fault: Fault,
     written: std::sync::Weak<()>,
     receipt: agentengine_gpu::Submission,
@@ -87,9 +94,12 @@ impl Tracer {
         self.current.as_ref()?.set.atlas.as_deref()
     }
 
-    pub(super) fn matches(&self, key: Key, graph: &Graph, inspect: bool) -> bool {
+    /// A picture that waits for its light must not depend on the ones before it.
+    pub(super) fn matches(&self, key: Key, graph: &Graph, (inspect, waits): (bool, bool)) -> bool {
         self.current.as_ref().is_some_and(|state| state.key == key)
-            && self.atlas().is_some_and(|a| if inspect { a.revision().is_some() } else { a.available(graph) })
+            && self.atlas().is_some_and(|a| {
+                (a.whole || !waits) && if inspect { a.revision().is_some() } else { a.available(graph) }
+            })
     }
 
     pub(super) fn set(&self) -> Option<&Set> {
@@ -102,7 +112,7 @@ impl Tracer {
         &mut self,
         gpu: &Gpu,
         graph: &mut Graph,
-        (key, bake): (Key, &Bake),
+        (key, bake, keep): (Key, &Bake, bool),
         (from, names): (&From, &Names),
         cache: &mut Resources,
     ) -> Result<()> {
@@ -116,7 +126,7 @@ impl Tracer {
             .as_ref()
             .map_err(Clone::clone)?;
         let previous = self.current.take().and_then(|mut old| old.set.atlas.take()).map(|a| *a);
-        let capture = Capture { graph, programs, previous, places: &bake.places };
+        let capture = Capture { graph, programs, previous, keep, places: &bake.places };
         let mut plan = bake.plan.clone();
         plan.layers = from.wanted.layers;
         let set = Set::build(gpu, from, names, plan, cache, Some(capture))?;
@@ -186,12 +196,15 @@ impl Baker {
         2 * usize::from(matches!(&self.tracer.programs, Some(Ok(_))))
     }
 
-    pub(in crate::renderer::probes) fn stop_trace(&mut self) {
-        if self.tracer.current.take().is_some() {
+    /// Whether there was light of rays. Then its meshes wait for `Cache::collect`.
+    pub(in crate::renderer::probes) fn stop_trace(&mut self) -> bool {
+        self.tracer.queried = false;
+        let stops = self.tracer.current.take().is_some();
+        if stops {
             self.live = None;
             self.colors.clear();
         }
-        self.tracer.queried = false;
+        stops
     }
 
     pub(in crate::renderer::probes) fn trace(
@@ -218,8 +231,18 @@ impl Baker {
         grid.add(u64::from(from.wanted.layers));
         let now = Still::collect(from.scene, from.wanted, true);
         let key = Key { grid, surfaces: now.stamp };
+        let most = rays::most_copies(gpu);
+        if now.copies > most {
+            // Nothing is built for this, so it costs no more than the drawn bake.
+            let cause = format!("The probes see {} copies, and a ray scene holds {most}", now.copies);
+            let fix = "Leave some copies off Probes::layers or disable rays.probes. The drawn bake lights this view";
+            self.tracer.fault = Some(Fault::new(cause).fix(fix));
+            return Ok(false);
+        }
+        let target = materials::target(&from.pass.quality, from.env);
         if let Some(failed) = &self.tracer.failed
             && failed.key == key
+            && failed.target == target
             && (failed.receipt.submitted() || failed.written.ptr_eq(&graph.recording()))
         {
             self.tracer.fault = Some(failed.fault.clone());
@@ -258,6 +281,7 @@ impl Baker {
                 if self.tracer.current.is_none() {
                     self.tracer.failed = Some(Box::new(Failure {
                         key,
+                        target,
                         fault: fault.clone(),
                         written: graph.recording(),
                         receipt: graph.submission(),

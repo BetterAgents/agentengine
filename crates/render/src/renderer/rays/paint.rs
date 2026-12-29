@@ -31,6 +31,13 @@ const BOTH_SIDES: u32 = 1 << 31;
 const FRONT_ONLY: u32 = 1 << 31;
 
 impl Row {
+    /// The same for the same look, wherever the faces of its mesh are in the table. `masks` counts the
+    /// tables of cutouts, because a row only tells where its image begins.
+    pub fn look(mut self, masks: u64) -> [u64; 2] {
+        self.image[3] &= !(FACE_LIMIT as u32 - 1);
+        let masks = if self.image[0] == 0 { 0 } else { masks };
+        [crate::renderer::probes::hash(bytemuck::bytes_of(&self)), masks]
+    }
     pub fn solid(&self) -> bool {
         self.uv_x[3] == 0. && self.image[3] & (SHADOW_ONLY | NO_SHADOW) == 0 && self.image[1] & FRONT_ONLY == 0
     }

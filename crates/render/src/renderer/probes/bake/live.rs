@@ -275,6 +275,9 @@ fn masks(plan: &Plan, jobs: &mut Vec<Job>) -> (Vec<Mask>, usize) {
     (masks, 2 * first as usize)
 }
 
+/// What an inspection reads back: the light, the homes and how many rays each point traced last.
+type Inspected = (Vec<Light>, Vec<u32>, Vec<u32>);
+
 /// Resources of a live run. The last light texture belongs to the picture as well.
 pub struct State {
     pub homes: Buffer,
@@ -300,7 +303,7 @@ pub struct State {
     device: Device,
     queue: Queue,
     visibility: Option<Visibility>,
-    report: OnceLock<(Vec<Light>, Vec<u32>)>,
+    report: OnceLock<Inspected>,
 }
 
 impl State {
@@ -554,7 +557,7 @@ impl State {
     }
 
     pub fn known_places(&self) -> &[u32] {
-        self.report.get().map_or(self.places.as_slice(), |(_, places)| places.as_slice())
+        self.report.get().map_or(self.places.as_slice(), |(_, places, _)| places.as_slice())
     }
 
     fn copy_light(&self, encoder: &mut CommandEncoder) -> Buffer {
@@ -572,16 +575,18 @@ impl State {
         buffer
     }
 
-    fn unpack(&self, bytes: &[u8]) -> (Vec<Light>, Vec<u32>) {
+    fn unpack(&self, bytes: &[u8]) -> Inspected {
         let (light, origins) = bytes.split_at(self.places.len() * size_of::<Light>());
         let mut places = self.places.clone();
+        let mut traced = Vec::new();
         for (place, origin) in places.iter_mut().zip(origins.chunks_exact(16)) {
             let [_, _, _, inside]: [u32; 4] = bytemuck::pod_read_unaligned(origin);
-            if inside != 0 {
+            if inside & 0x80 != 0 {
                 *place = NOWHERE;
             }
+            traced.push(inside >> 8);
         }
-        (bytemuck::pod_collect_to_vec(light), places)
+        (bytemuck::pod_collect_to_vec(light), places, traced)
     }
 
     /// The overlay needs the numbers before its view. Copy them in the same submission as the lighting.
@@ -594,12 +599,12 @@ impl State {
     }
 
     /// A request after an ordinary view copies the values just once. A frame report only uses the counts.
-    pub fn values(&self) -> Option<(&[Light], &[u32])> {
+    pub fn values(&self) -> Option<(&[Light], &[u32], &[u32])> {
         if !self.receipt.submitted() {
             return None;
         }
-        if let Some((light, places)) = self.report.get() {
-            return Some((light, places));
+        if let Some((light, places, traced)) = self.report.get() {
+            return Some((light, places, traced));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let buffer = self.copy_light(&mut encoder);
@@ -611,8 +616,8 @@ impl State {
         self.device.poll(PollType::Wait { submission_index: Some(index), timeout: None }).ok()?;
         rx.recv_timeout(std::time::Duration::from_secs(5)).ok()?.ok()?;
         let bytes = buffer.get_mapped_range(..).ok()?;
-        let (light, places) = self.report.get_or_init(|| self.unpack(&bytes));
-        Some((light, places))
+        let (light, places, traced) = self.report.get_or_init(|| self.unpack(&bytes));
+        Some((light, places, traced))
     }
 }
 
@@ -669,7 +674,7 @@ impl Baker {
         };
         let colors = sources(from.env, lamps, &bake.plan, from.wanted);
         let shade = Shade::of(from.env, from.wanted, &colors);
-        let fresh = trace.filter(|&key| !self.tracer.matches(key, graph, self.inspect));
+        let fresh = trace.filter(|&key| !self.tracer.matches(key, graph, (self.inspect, !self.is_patient)));
         if fresh.is_none()
             && let Some(live) = self.live.as_mut()
             && live.boxes == boxes
@@ -701,7 +706,7 @@ impl Baker {
         if let Some(key) = fresh {
             // A diagnostic owns its build as well as its lighting. Never query
             // an acceleration structure recorded only in the pending view.
-            self.tracer.record(gpu, draw, (key, bake), (from, &self.names), cache)?;
+            self.tracer.record(gpu, draw, (key, bake, self.is_patient), (from, &self.names), cache)?;
             self.live = None;
         }
         let set = self.tracer.set().or(bake.set.as_ref()).expect("drawn or traced above");

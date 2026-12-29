@@ -586,3 +586,164 @@ fn an_unmarked_copy_and_its_lamp_wait_for_their_owners_even_on_a_new_grid() -> R
     }
     Ok(())
 }
+
+/// What the probes see and the light they give, for a second opinion from a renderer that has just begun.
+fn afresh(gpu: &Gpu, scene: &Scene, view: &View) -> Result<ProbeReport> {
+    let mut r = loaded(gpu, scene, view, 1)?;
+    draw(&mut r, gpu, scene, view)?;
+    let report = traced(&r);
+    assert_eq!((report.ray_points, report.ray_traced), (Some(16), Some(16 * 1536)));
+    Ok(report)
+}
+
+/// The same light, but for the few rays that end where two surfaces meet.
+fn close(now: &ProbeReport, fresh: &ProbeReport) {
+    for (a, b) in values(now).iter().flatten().zip(values(fresh).iter().flatten()) {
+        assert!((a - b).abs() <= 0.001 * b, "{a} for {b}");
+    }
+}
+
+#[test]
+fn a_window_traces_only_what_can_see_a_moving_mesh_and_all_else_starts_afresh() -> Result<()> {
+    let Some(gpu) = hardware()? else { return Ok(()) };
+    for window in [false, true] {
+        let Room { mut scene, view, door, paint, .. } = room()?;
+        // The stored bake never needs them, so a window has nothing to wait for.
+        let mover = scene.add(Node::from(cuboid(Vec3::splat(0.3))?).at(at(20., 1., 0.)).material(paint.clone()));
+        scene[mover].layers = 2;
+        scene.set_probe_mover(mover, true);
+        scene.set_probe_mover(door, true);
+        let mut r = loaded(&gpu, &scene, &view, 1)?;
+        draw(&mut r, &gpu, &scene, &view)?;
+        assert_eq!(traced(&r).ray_points, Some(16));
+        r.wait_for_probes(!window);
+        let mut check = |scene: &Scene, points: usize, what: &str| -> Result<()> {
+            draw(&mut r, &gpu, scene, &view)?;
+            let (now, fresh) = (traced(&r), afresh(&gpu, scene, &view)?);
+            if window {
+                assert_eq!(now.ray_points, Some(points), "{what}");
+                assert!(now.ray_traced.unwrap() < 16 * 1536 / 2 || points == 16, "{:?}, {what}", now.ray_traced);
+                close(&now, &fresh);
+            } else {
+                assert_eq!((now.ray_points, now.ray_traced), (Some(16), Some(16 * 1536)), "{what}");
+                assert_eq!(values(&now), values(&fresh), "{what}");
+            }
+            Ok(())
+        };
+        // Behind the walls of the closed room, then in either half of it. The door keeps the halves apart.
+        for (x, z, points) in
+            [(21., 0., 0), (900., 4., 0), (1.2, 0.2, 8), (1.1, 0.2, 8), (-1.1, 0.2, 16), (-1.2, 0.1, 8)]
+        {
+            scene[mover].transform = at(x, 1., z);
+            check(&scene, points, &format!("at {x}, {z}"))?;
+        }
+        // One that goes, those that come and what shines in its place are changes as well, and only there.
+        scene.remove(mover);
+        check(&scene, 8, "gone")?;
+        for i in 0..30 {
+            let node = Node::from(cuboid(Vec3::splat(0.05))?).at(at(1.2, 0.3 + 0.05 * i as f32, 0.3));
+            let id = scene.add(node.material(paint.clone()));
+            scene[id].layers = 2;
+            scene.set_probe_mover(id, true);
+        }
+        check(&scene, 8, "thirty more")?;
+        // The door has the same paint, and every point sees it.
+        paint.edit::<Standard>(|p| p.emission = Color::rgb(0.2, 0.4, 0.1))?;
+        check(&scene, 16, "another paint")?;
+        scene[door].transform.origin.z = 1.2;
+        check(&scene, 16, "an open door")?;
+        draw(&mut r, &gpu, &scene, &view)?;
+        let still = r.probes().unwrap();
+        assert_eq!((still.ray_queries, still.ray_points, still.ray_traced), (0, Some(0), Some(0)));
+        // A picture that waits takes nothing over from a window.
+        r.wait_for_probes(true);
+        draw(&mut r, &gpu, &scene, &view)?;
+        let shot = r.probes().unwrap();
+        assert_eq!(shot.ray_points, Some(if window { 16 } else { 0 }));
+        assert_eq!(values(&shot), values(&afresh(&gpu, &scene, &view)?));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_view_that_cannot_build_the_probe_scene_leaves_the_next_one_its_rays() -> Result<()> {
+    let Some(gpu) = hardware()? else { return Ok(()) };
+    let Room { mut scene, view, door, .. } = room()?;
+    // Only the probes see this shader, so only a view that asks for their rays loads it.
+    // The stored bake must not need it either, or the fallback could not draw.
+    scene.set_probe_mover(door, true);
+    scene[door].material_override = Some(Material::new(library::Unshaded { albedo: Color::rgb(0.2, 0.6, 0.3) }));
+    let mut other = view.clone();
+    other.environment.ambient_along = [Vec3::splat(0.01); 3];
+    let mut plain = other.clone();
+    plain.environment.rays = Some(Rays::default());
+    let quality = Quality { size: [128, 96], samples: 1, shadow_size: 64, ..Default::default() };
+    let mut r = Renderer::new(&gpu, "no folder", quality)?;
+    r.load(&gpu, &scene, &plain)?;
+    r.load(&gpu, &scene, &view)?;
+    r.finish_loading();
+    draw(&mut r, &gpu, &scene, &other)?;
+    let fault = r.probe_stats().unwrap().ray_fault.expect("the shader is missing for this target");
+    assert!(!fault.fix.is_empty(), "{fault}");
+    draw(&mut r, &gpu, &scene, &view)?;
+    assert_eq!(values(&traced(&r)), values(&afresh(&gpu, &scene, &view)?));
+    Ok(())
+}
+
+#[test]
+fn too_many_copies_name_the_limit_and_keep_the_drawn_light() -> Result<()> {
+    let Some(gpu) = hardware()? else { return Ok(()) };
+    let Room { mut scene, view, door, paint, .. } = room()?;
+    let mut off = view.clone();
+    off.environment.rays = None;
+    // Six walls, the door and these are one more than the limit.
+    let dust = (0..19_994).map(|i| Instance { transform: at(50. + i as f32, 0., 0.), ..Default::default() }).collect();
+    let dust = scene.add(Node::from(MultiMesh::new(cuboid(Vec3::splat(0.1))?, dust)).material(paint));
+    scene[dust].layers = 2;
+    let mut r = loaded(&gpu, &scene, &view, 1)?;
+    let expected = draw(&mut r, &gpu, &scene, &off)?;
+    assert_eq!(draw(&mut r, &gpu, &scene, &view)?, expected);
+    let report = r.probe_stats().unwrap();
+    assert_eq!((report.ray_revision, report.ray_queries), (None, 0));
+    let fault = report.ray_fault.unwrap();
+    assert!(fault.cause.contains("20001") && fault.cause.contains("20000"), "{fault}");
+    assert!(fault.fix.contains("Probes::layers"), "{fault}");
+    scene.remove(door);
+    draw(&mut r, &gpu, &scene, &view)?;
+    assert!(r.probe_stats().unwrap().ray_revision.is_some());
+    Ok(())
+}
+
+#[test]
+fn one_light_serves_every_view_until_the_map_or_the_setting_changes() -> Result<()> {
+    let Some(gpu) = hardware()? else { return Ok(()) };
+    let Room { scene, view, .. } = room()?;
+    let mut off = view.clone();
+    off.environment.rays = None;
+    let mut second = view.clone();
+    second.target = Target::Texture(Texture::target(64, 64)?);
+    let mut r = loaded(&gpu, &scene, &view, 1)?;
+    r.load(&gpu, &scene, &second)?;
+    draw(&mut r, &gpu, &scene, &view)?;
+    let first = traced(&r);
+    for (size, view) in [([128, 96], &second), ([200, 120], &view), ([200, 120], &second), ([128, 96], &view)] {
+        r.resize(size[0], size[1]);
+        draw(&mut r, &gpu, &scene, view)?;
+        let now = r.probes().unwrap();
+        assert_eq!((now.ray_revision, now.ray_queries), (first.ray_revision, 0));
+        assert_eq!(values(&now), values(&first));
+    }
+    draw(&mut r, &gpu, &scene, &off)?;
+    assert_eq!(r.probe_stats().unwrap().ray_revision, None);
+    draw(&mut r, &gpu, &scene, &view)?;
+    let again = traced(&r);
+    assert_eq!((again.ray_points, values(&again)), (Some(16), values(&first)));
+    // Another map with the same grid keeps nothing of the last one.
+    let Room { scene: mut next, view, door, .. } = room()?;
+    next.remove(door);
+    draw(&mut r, &gpu, &next, &view)?;
+    let other = traced(&r);
+    assert_ne!(values(&other), values(&first));
+    assert_eq!(values(&other), values(&afresh(&gpu, &next, &view)?));
+    Ok(())
+}

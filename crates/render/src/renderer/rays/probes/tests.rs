@@ -286,3 +286,37 @@ fn cutout_coverage_follows_winding_two_sided_materials_and_mirrored_copies() -> 
     }
     Ok(())
 }
+
+#[test]
+fn the_meshes_of_the_probes_go_when_their_rays_do() -> Result<()> {
+    let gpu = Gpu::with_rays()?;
+    if let Err(fault) = gpu.can_trace() {
+        eprintln!("Skipping the end of the ray meshes. {fault}");
+        return Ok(());
+    }
+    let mut scene = Scene::new();
+    scene.add(Node { layers: 2, ..Node::from(library::cuboid(Vec3::ONE)?) });
+    let on = view();
+    let mut off = on.clone();
+    off.environment.rays = None;
+    let mut none = off.clone();
+    none.environment.probes = None;
+    let quality = Quality { size: [96, 64], samples: 1, shadow_size: 32, ..Default::default() };
+    let mut renderer = Renderer::new(&gpu, "no folder", quality)?;
+    for view in [&on, &off, &none] {
+        renderer.load(&gpu, &scene, view)?;
+    }
+    renderer.finish_loading();
+    let mut draw = |view: &View| -> Result<usize> {
+        renderer.draw(&gpu, &mut Graph::new(&gpu, 0)?, &scene, view)?.0.wait(&gpu)?;
+        Ok(renderer.ray_meshes())
+    };
+    assert_eq!(draw(&on)?, 1);
+    assert_eq!(draw(&off)?, 0);
+    assert_eq!(draw(&on)?, 1);
+    for _ in 0..60 {
+        draw(&none)?;
+    }
+    assert_eq!(draw(&none)?, 0);
+    Ok(())
+}

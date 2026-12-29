@@ -595,8 +595,12 @@ pub struct ProbeReport {
     pub rays: u32,
     /// The last submitted ray scene used by this light, if any.
     pub ray_revision: Option<u64>,
-    /// Primary queries made for this picture. Zero on reuse and fallback.
+    /// The most primary queries that this picture could need. Zero on reuse and fallback.
     pub ray_queries: u64,
+    /// The queries that it made, for the rays that could meet a change, and the points with such a ray.
+    /// The card counts them, so only an inspection knows.
+    pub ray_traced: Option<u64>,
+    pub ray_points: Option<usize>,
     /// Why this picture used the drawn bake despite having a ray scene.
     pub ray_fault: Option<Fault>,
     /// Rays per point on each of the three later bounces.
@@ -713,7 +717,9 @@ impl Baker {
         if self.trace(gpu, graph, from, cache)? {
             return Ok(());
         }
-        self.stop_trace();
+        if self.stop_trace() {
+            cache.rays.collect();
+        }
         let still = self.authored(gpu, from, cache)?;
         if moving {
             self.moving(gpu, graph, from, &still.lamps, cache, None)
@@ -862,10 +868,12 @@ impl Baker {
         self.change(None);
     }
     /// This picture has no probes.
-    pub fn rest(&mut self) {
+    pub fn rest(&mut self, cache: &mut Resources) {
         self.unused = self.unused.saturating_add(1);
         if self.unused == UNUSED {
-            self.stop_trace();
+            if self.stop_trace() {
+                cache.rays.collect();
+            }
             (self.names, self.stamp, self.going) = (Names::default(), None, None);
             if let Some(bake) = &mut self.bake {
                 bake.set = None;
@@ -887,11 +895,13 @@ impl Baker {
         let live = self.live.as_deref();
         let mut places = live.map_or(bake.places.as_slice(), live::State::known_places);
         let atlas = self.tracer.atlas().filter(|_| live.is_some_and(live::State::submitted));
+        let mut traced = None;
         let probes = if individual {
             let light = match live {
                 Some(live) => {
-                    let (light, found) = live.values()?;
+                    let (light, found, rays) = live.values()?;
                     places = found;
+                    traced = atlas.map(|_| if self.tracer.queried { rays } else { &[] });
                     light
                 }
                 None => &self.light,
@@ -913,6 +923,8 @@ impl Baker {
             bounce_rays: live.map_or(0, |live| live.bounce_rays),
             ray_revision: atlas.and_then(|a| a.revision()),
             ray_queries: if self.tracer.queried { atlas.map_or(0, |a| a.queries()) } else { 0 },
+            ray_traced: traced.map(|rays| rays.iter().map(|&n| u64::from(n)).sum()),
+            ray_points: traced.map(|rays| rays.iter().filter(|&&n| n != 0).count()),
             ray_fault: self.tracer.fault.clone(),
             updates: self.live_updates + self.tracer.completed(),
             changed: self.live_changed && (self.tracer.atlas().is_none() || atlas.is_some()),

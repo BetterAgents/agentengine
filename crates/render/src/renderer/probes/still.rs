@@ -81,6 +81,8 @@ pub struct Still {
     /// Each with the way up to which nothing casts a shadow, see `LampShadow::near`.
     pub lamps: Vec<(Pose, Light, f64)>,
     pub nodes: usize,
+    /// Those of the nodes together, each one that a ray scene has to hold.
+    pub copies: usize,
 }
 impl Still {
     pub fn new<'a>(scene: impl Into<Input<'a>>, wanted: &Probes) -> Self {
@@ -90,7 +92,7 @@ impl Still {
         let mut stamp = boxes(wanted);
         // Another scene counts its edits from the start again.
         stamp.add(scene.identity());
-        let (mut lamps, mut nodes) = (Vec::new(), 0);
+        let (mut lamps, mut nodes, mut copies) = (Vec::new(), 0, 0);
         scene.visit(wanted.layers, |id, node, pose| {
             if !live && scene.probe_mover(id) {
                 return;
@@ -102,6 +104,7 @@ impl Still {
                 return;
             }
             nodes += 1;
+            copies += if let Content::MultiMesh(all) = &node.content { all.active().len() } else { 1 };
             stamp.add(scene.revision(id).unwrap_or_default());
             pose.axes.as_flattened().iter().chain(&pose.origin).for_each(|v| stamp.add(v.to_bits()));
             for material in materials(node) {
@@ -109,7 +112,7 @@ impl Still {
                 stamp.add(material.revision());
             }
         });
-        Self { stamp, lamps, nodes }
+        Self { stamp, lamps, nodes, copies }
     }
 }
 pub(super) fn materials(node: &Node) -> impl Iterator<Item = &Material> {

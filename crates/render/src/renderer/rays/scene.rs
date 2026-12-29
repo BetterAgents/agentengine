@@ -55,7 +55,7 @@ impl Cache {
             .clone()?;
         let Source { batch, materials, eye, probes, overlay } = source;
         let limits = gpu.device.limits();
-        let limit = select::MAX.min(limits.max_tlas_instance_count as usize);
+        let limit = most_copies(gpu);
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
         let chosen = select::near(batch, materials, eye, limit, report);
         let count = chosen.len();
@@ -108,7 +108,7 @@ impl Cache {
                 AccelerationStructureInstanceFlags::empty()
             };
             instances.push(TlasInstance::new(&geometry.blas, entry.transform, base as u32, entry.mask, 0, flags));
-            placements.push(Placement { mesh: id, transform: entry.transform, mask: entry.mask });
+            placements.push(Placement { mesh: id, row: base as u32, transform: entry.transform, mask: entry.mask });
         }
         report.meshes = shapes.len();
         let origin = batch.origin;

@@ -105,14 +105,26 @@ impl Cache {
         result
     }
 
+    #[cfg(test)]
+    pub fn meshes(&self) -> usize {
+        self.meshes.len()
+    }
+
     pub fn collect(&mut self) {
         self.meshes.retain(|_, geometry| Arc::strong_count(&geometry.shape) > 1);
     }
 }
 
+/// The most copies that one ray scene holds on this device.
+pub(super) fn most_copies(gpu: &Gpu) -> usize {
+    select::MAX.min(gpu.device.limits().max_tlas_instance_count as usize)
+}
+
 #[derive(PartialEq)]
 struct Placement {
     mesh: usize,
+    // Its first material row.
+    row: u32,
     transform: [f32; 12],
     mask: u8,
 }

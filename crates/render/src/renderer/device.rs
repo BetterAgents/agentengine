@@ -729,6 +729,11 @@ impl Renderer {
         self.baker.words()
     }
 
+    #[cfg(test)]
+    pub(in crate::renderer) fn ray_meshes(&self) -> usize {
+        self.resources.rays.meshes()
+    }
+
     /// Prepare ray queries explicitly when no scene is available to load yet.
     /// A device without rays keeps drawing. See [`Self::ray_report`] after recording.
     pub fn prepare_rays(&mut self, gpu: &Gpu) {
@@ -925,7 +930,7 @@ impl Renderer {
             let pass = &self.slots[index].pass;
             self.baker.follow(gpu, scene, view, wanted, (pass, graph), &mut self.resources)?;
         } else if view.environment.mirror.is_none() {
-            self.baker.rest();
+            self.baker.rest(&mut self.resources);
         }
         self.slots[index].pass.surround(gpu, probes.map(|_| &self.baker));
         self.slots[index].pass.prepare_mirrors(
@@ -1012,7 +1017,8 @@ impl Renderer {
         self.baker.store = store;
     }
     /// Work the light of probes out in small steps, one for each picture. Until it is ready, pictures have the light of
-    /// before. Without this a picture waits for it, and so it is what follows from the scene alone.
+    /// before. Light of rays then keeps each ray that meets no change. Without this a picture waits for it and traces
+    /// every ray again, and so it is what follows from the scene alone.
     pub fn wait_for_probes(&mut self, waits: bool) {
         self.baker.is_patient = !waits;
     }

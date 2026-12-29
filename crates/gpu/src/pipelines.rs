@@ -88,6 +88,7 @@ library![
     "include/model_surface.wgsl",
     "include/noise.wgsl",
     "include/polish.wgsl",
+    "include/probe_box.wgsl",
     "include/probe_ray.wgsl",
     "include/probe_word.wgsl",
     "include/probes.wgsl",

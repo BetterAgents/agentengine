@@ -376,7 +376,7 @@ impl Set {
             Materials::new(gpu, &batch, &cache.shaders, &cache.layouts, &quality, programs, textures, None)?;
         let mut world = World::new(gpu, &batch, &materials, &mut cache.pages, None, &cache.layouts)?;
         world.upload(gpu);
-        let (homes, atlas) = if let Some(current::Capture { graph, programs, previous, places }) = capture {
+        let (homes, atlas) = if let Some(current::Capture { graph, programs, previous, keep, places }) = capture {
             world.motion(graph);
             let homes = plan.homes(places);
             let source = rays::Source {
@@ -386,7 +386,8 @@ impl Set {
                 probes: true,
                 overlay: None,
             };
-            let atlas = Atlas::record(gpu, graph, &mut cache.rays, programs, source, previous, (&homes, plan.size()))?;
+            let atlas =
+                Atlas::record(gpu, graph, &mut cache.rays, programs, source, (previous, keep), (&homes, plan.size()))?;
             (homes, Some(Box::new(atlas)))
         } else {
             let mut graph = Graph::new(gpu, 0)?;

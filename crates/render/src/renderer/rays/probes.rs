@@ -1,9 +1,12 @@
 //! Current geometry for probes. A picture keeps the drawn bake and its file
 //! intact. Only the input to the live light calculation comes from here.
+mod changes;
+
 use super::{Cache, Gpu, Graph, RayReport, Source, Traced};
 use crate::{pose::V3, renderer::at};
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::{Pipeline, Pipelines, Submission, initialized, texture, wgpu::*};
+use changes::Thing;
 use std::{path::Path, sync::Weak};
 
 const FORMAT: TextureFormat = TextureFormat::Rgba32Float;
@@ -25,6 +28,8 @@ pub(in crate::renderer) struct Programs {
     reject: BindGroupLayout,
     trace: ComputePipeline,
     exclude: ComputePipeline,
+    /// Stands in for the last atlas where there is none.
+    empty: TextureView,
 }
 
 impl Programs {
@@ -49,7 +54,26 @@ impl Programs {
         };
         let capture = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("what the probes see"),
-            entries: &[buffer(0), entry(1, image)],
+            entries: &[
+                buffer(0),
+                entry(1, image),
+                entry(
+                    4,
+                    BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: false },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(
+                    5,
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+            ],
         });
         let reject = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("probes in solids"),
@@ -84,7 +108,10 @@ impl Programs {
                 Pipeline::Render(_) => unreachable!(),
             }
         };
-        Ok(Self { capture, reject, trace: pipeline("trace_probes")?, exclude: pipeline("exclude_probes")? })
+        let size = Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+        let empty = texture(device, "no earlier probes", size, FORMAT, 1, TextureUsages::TEXTURE_BINDING);
+        let empty = empty.create_view(&Default::default());
+        Ok(Self { capture, reject, trace: pipeline("trace_probes")?, exclude: pipeline("exclude_probes")?, empty })
     }
 }
 
@@ -111,6 +138,14 @@ pub(in crate::renderer) struct Atlas {
     written: Weak<()>,
     receipt: Submission,
     count: u32,
+    /// Every ray is of this one scene. Where two surfaces lie in the same place, which of them a ray
+    /// meets depends on all the copies, so one that was kept can tell of the other.
+    pub whole: bool,
+    /// What the rays could meet, and from where. The next atlas keeps the rays that meet no change.
+    things: Vec<Thing>,
+    masks: u64,
+    origin: V3,
+    positions: Vec<[f32; 4]>,
 }
 
 impl Atlas {
@@ -122,11 +157,19 @@ impl Atlas {
         cache: &mut Cache,
         programs: &Programs,
         source: Source<'_>,
-        previous: Option<Self>,
+        (previous, keep): (Option<Self>, bool),
         (homes, [width, height]): (&[V3], [u32; 2]),
     ) -> Result<Self> {
         let origin = source.batch.origin;
-        let previous = previous.filter(|old| old.receipt.submitted()).map(|old| old.scene);
+        let positions = relative(homes, origin);
+        let same = |old: &Self| keep && old.available(graph) && old.origin == origin && old.positions == positions;
+        let mut before = None;
+        let previous = previous.and_then(|old| {
+            if same(&old) {
+                before = Some((old.seen, old.things, old.masks, old.scene.palette.masks.clone()));
+            }
+            old.receipt.submitted().then_some(old.scene)
+        });
         let mut report = RayReport::default();
         let scene = cache.trace(gpu, graph, source, previous, &mut report)?;
         if report.omitted != 0 || report.reduced != 0 {
@@ -136,7 +179,6 @@ impl Atlas {
             ))
             .fix("Use fewer copies or smaller cutout images in the probe layers, or disable rays.probes"));
         }
-        let positions = relative(homes, origin);
         let origins = initialized(
             gpu,
             "positions of ray probes",
@@ -148,10 +190,21 @@ impl Atlas {
         let usage = if cfg!(test) { usage | TextureUsages::COPY_SRC } else { usage };
         let seen = texture(&gpu.device, "surfaces seen by ray probes", size, FORMAT, 1, usage);
         let view = seen.create_view(&Default::default());
+        let masks = before.as_ref().map_or(0, |(.., count, old)| count + u64::from(*old != scene.palette.masks));
+        let things = Thing::all(&scene, masks);
+        let whole = before.is_none();
+        let boxes = changes::words(before.as_ref().map(|(_, old, ..)| old.as_slice()), &things);
+        let boxes = initialized(gpu, "changes for ray probes", bytemuck::cast_slice(&boxes), BufferUsages::STORAGE)?;
+        let old = before.map_or_else(|| programs.empty.clone(), |(seen, ..)| seen.create_view(&Default::default()));
         let group = gpu.device.create_bind_group(&BindGroupDescriptor {
             label: Some("what the probes see"),
             layout: &programs.capture,
-            entries: &[BindGroupEntry { binding: 0, resource: origins.as_entire_binding() }, at(1, &view)],
+            entries: &[
+                BindGroupEntry { binding: 0, resource: origins.as_entire_binding() },
+                at(1, &view),
+                at(4, &old),
+                BindGroupEntry { binding: 5, resource: boxes.as_entire_binding() },
+            ],
         });
         gpu.check()?;
         let count = homes.len() as u32;
@@ -167,10 +220,15 @@ impl Atlas {
             scene,
             origins,
             count,
+            whole,
             reject: programs.reject.clone(),
             exclude: programs.exclude.clone(),
             written: graph.recording(),
             receipt: graph.submission(),
+            things,
+            masks,
+            origin,
+            positions,
         })
     }
 
