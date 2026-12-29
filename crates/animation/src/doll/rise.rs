@@ -148,12 +148,20 @@ fn heading(target: &[Transform3D], actual: &[Transform]) -> Option<Quat> {
 }
 
 impl Fallen {
-    // Moving the wearer only affects the roots of the local pose.
-    fn in_frame(mut self, skeleton: &Skeleton, frame: Transform3D) -> Pose {
+    /// The same picture seen from the new place of the wearer. What is above the hips shows no part of the body, so it
+    /// goes there at once. If it kept a difference too, it would turn one way and the hips under it another, and the
+    /// body would swing through the air between two poses that are close together.
+    fn in_frame(mut self, skeleton: &Skeleton, frame: Transform3D, clip: &Pose, hips: usize) -> Pose {
         let into = frame.affine_inverse() * self.frame;
-        for (bone, local) in skeleton.bones.iter().zip(&mut self.pose.bones) {
-            if bone.parent.is_none() {
-                let here = into * local.matrix();
+        let (last, next) = (self.pose.places(skeleton), clip.places(skeleton));
+        let above: Vec<_> = std::iter::successors(skeleton.bones[hips].parent, |&i| skeleton.bones[i].parent).collect();
+        for (i, bone) in skeleton.bones.iter().enumerate() {
+            let local = &mut self.pose.bones[i];
+            if above.contains(&i) {
+                *local = clip.bones[i];
+            } else if bone.parent.is_none_or(|up| above.contains(&up)) {
+                let parent = bone.parent.map_or(Transform3D::IDENTITY, |up| next[up].affine_inverse());
+                let here = parent * into * last[i];
                 local.position = here.origin;
                 local.rotation = unit(here.basis.get_rotation_quaternion());
                 local.scale = here.basis.get_scale();
@@ -180,8 +188,9 @@ impl RiseFrame {
         let m = library.machine(&self.player.model, &self.player.graph).ok()?;
         let skeleton = &m.rig.skeleton;
         let own = Own { feet: None, ..Own::of(world, figure, library, self.tick) };
-        let last = last.in_frame(skeleton, own.place);
         let clip = m.body_pose(&self.player, &own);
+        let hips = library.doll_plan(&self.player.model, &self.player.graph)?.limbs.first()?.bone;
+        let last = last.in_frame(skeleton, own.place, &clip, hips);
         let kept = differences(&last, &clip)?;
         let playing = self.player.playing.first_mut()?;
         let waits = playing.once;
@@ -481,6 +490,42 @@ mod tests {
         actual[1].position += Vec3::UP * 0.3;
         let got = heading(&target, &actual).unwrap();
         assert!((got * Vec3::FORWARD).distance_to(turn * Vec3::FORWARD) < 1e-5);
+    }
+
+    #[test]
+    fn the_body_only_rolls_over_wherever_the_wearer_looked() {
+        let lib = Library::with_mannequin();
+        let plan = lib.make_doll_plan("mannequin", "", crate::mannequin()).unwrap();
+        let (skeleton, hips) = (&lib.rig("mannequin").unwrap().skeleton, plan.limbs[0].bone);
+        let turned = |pose: &Pose| pose.places(skeleton)[hips].basis.get_rotation_quaternion();
+        assert!(skeleton.bones[hips].parent.is_some(), "a bone above the hips has to be there");
+        // Lying on the back, and the same rolled a quarter about the line from the head to the feet.
+        let mut clip = skeleton.rest.clone();
+        clip.bones[0].rotation = Quat::from_axis_angle(Vec3::RIGHT, std::f64::consts::FRAC_PI_2);
+        let roll = Quat::from_axis_angle(Vec3::FORWARD, std::f64::consts::FRAC_PI_2);
+        for yaw in [0., 1.5, 3., -2.5] {
+            // The wearer looked elsewhere during the fall, so its root was turned against the body.
+            let frame = Transform { rotation: Quat::from_axis_angle(Vec3::UP, yaw), ..Transform::at(Vec3::RIGHT) };
+            let place = Transform::at(Vec3::FORWARD).matrix();
+            let mut pose = skeleton.rest.clone();
+            let wanted =
+                place * Transform { rotation: roll, ..Transform::default() }.matrix() * clip.places(skeleton)[hips];
+            let root = pose.places(skeleton)[skeleton.bones[hips].parent.unwrap()];
+            let local = (frame.matrix() * root).affine_inverse() * wanted;
+            pose.bones[hips].position = local.origin;
+            pose.bones[hips].rotation = unit(local.basis.get_rotation_quaternion());
+            let shown = frame.matrix() * pose.places(skeleton)[hips];
+            let last = Fallen { frame: frame.matrix(), pose }.in_frame(skeleton, place, &clip, hips);
+            assert!((place * last.places(skeleton)[hips]).origin.distance_to(shown.origin) < 1e-5);
+            assert!(turned(&last).angle_to(shown.basis.get_rotation_quaternion()) < 0.002);
+            let kept = differences(&last, &clip).unwrap();
+            for share in [0.2, 0.5, 0.8] {
+                let mut pose = clip.clone();
+                add(&kept, share, &mut pose);
+                let angle = turned(&pose).angle_to(turned(&clip));
+                assert!((angle - share * std::f64::consts::FRAC_PI_2).abs() < 0.01, "{yaw} {share}: {angle}");
+            }
+        }
     }
 
     #[test]

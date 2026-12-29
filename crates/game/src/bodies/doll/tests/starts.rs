@@ -107,8 +107,16 @@ fn fallen(figures: &animation::Library, clip: &str, start: usize) -> (Scene, Ent
     (scene, figure)
 }
 
+/// Where the bones are. The ones above the hips show nothing and stand for the hips.
 fn points(figures: &animation::Library, world: &World, figure: Entity) -> Vec<Vec3> {
-    let places = figures.pose(world, figure).unwrap().places(&figures.rig("mannequin").unwrap().skeleton);
+    let bones = &figures.rig("mannequin").unwrap().skeleton.bones;
+    let mut places = figures.pose(world, figure).unwrap().places(&figures.rig("mannequin").unwrap().skeleton);
+    let hips = figures.doll_plan("mannequin", "move").unwrap().limbs[0].bone;
+    let mut above = bones[hips].parent;
+    while let Some(bone) = above {
+        places[bone] = places[hips];
+        above = bones[bone].parent;
+    }
     places.into_iter().map(|place| (world.global(figure) * place).origin).collect()
 }
 
