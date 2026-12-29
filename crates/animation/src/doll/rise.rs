@@ -32,9 +32,9 @@ pub struct RiseFrame {
     pub hip: Vec3,
     /// How high the hips stand.
     pub height: f64,
-    /// How well the side it lies on agrees, from -1 to 1.
-    /// How far the limbs are from the first pose of the clip, and 1 on the side of the hips or -1 on the other.
+    /// How far the limbs are from the first pose of the clip, in square metres.
     far: f64,
+    /// How well the side on which the hips lie agrees, from -1 to 1.
     side: f64,
     player: Animator,
     fade: f64,
