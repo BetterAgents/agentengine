@@ -163,13 +163,6 @@ impl Library {
                 problems.at("clips_from", format!("there are no clips of a file `{file}`"), fix);
                 continue;
             };
-            let fitted = match shared.fit(rig) {
-                Ok(fitted) => fitted,
-                Err(fault) => {
-                    problems.at("clips_from", format!("`{file}` does not fit `{model}`: {}", fault.cause), fault.fix);
-                    continue;
-                }
-            };
             let lost = retarget::missing(&shared.rig, &rig.skeleton);
             if let Some(first) = lost.first() {
                 let bones = lost.iter().take(6).map(|bone| format!("`{bone}`")).collect::<Vec<_>>().join(", ");
@@ -183,6 +176,14 @@ impl Library {
                     if advice.is_empty() { fix.into() } else { format!("{advice} {fix}") },
                 );
             }
+            let fitted = match shared.fit(rig) {
+                Ok(fitted) => fitted,
+                Err(_) if !lost.is_empty() => continue,
+                Err(fault) => {
+                    problems.at("clips_from", format!("`{file}` does not fit `{model}`: {}", fault.cause), fault.fix);
+                    continue;
+                }
+            };
             for (clip, facts) in fitted.clips.iter().zip(&fitted.facts) {
                 if whole.find_clip(&clip.name).is_none() {
                     whole.put(clip.clone(), *facts);
@@ -367,20 +368,29 @@ impl Shared {
     /// The clips for the skeleton of a model. Models with the same bones get the same keys.
     fn fit(&self, to: &Rig) -> Result<Arc<Rig>> {
         let mut fitted = self.fitted.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = fitted.iter().find(|f| Arc::ptr_eq(&f.skeleton, &to.skeleton) || f.skeleton == to.skeleton)
+        // The same skeleton can wear meshes whose morph targets come in a different order.
+        let fits = |f: &Fitted| self.rig.morphs.is_empty() || f.rig.morphs == to.morphs;
+        if let Some(known) =
+            fitted.iter().find(|f| fits(f) && (Arc::ptr_eq(&f.skeleton, &to.skeleton) || f.skeleton == to.skeleton))
         {
             return Ok(known.rig.clone());
         }
-        let sources = std::iter::once(&self.rig).chain(fitted.iter().filter(|f| f.remade).map(|f| &*f.rig));
-        let seated = sources.into_iter().find_map(|source| Some((source, retarget::seat(source, &to.skeleton)?)));
+        // A rebake contains only the bones of the model that asked for it. A
+        // different set of bones must start from the original, even if a facial
+        // track alone would suffice to make the intermediate rig fit.
+        let remade =
+            fitted.iter().filter(|f| f.remade && fits(f) && f.skeleton.bones == to.skeleton.bones).map(|f| &*f.rig);
+        let mut sources = std::iter::once(&self.rig).chain(remade);
+        let seated = sources.find_map(|source| Some((source, retarget::seat(source, to)?)));
         let mut rig = Rig { clips: Vec::new(), facts: Vec::new(), ..to.clone() };
-        let remade = seated.is_none();
+        let mut remade = false;
         if let Some((source, seat)) = seated {
+            let same = seat.rests.is_empty() && seat.bones.iter().all(Option::is_some);
             let seat = Arc::new(seat);
             for (clip, facts) in source.clips.iter().zip(&source.facts) {
-                let clip = clip.seated(&seat);
-                // Where nothing is longer or shorter, everything known about the clip holds here too.
-                let facts = if seat.rests.is_empty() {
+                let clip = retarget::seated(clip, &seat, source, to);
+                // A discarded track may have carried the entire figure along the ground.
+                let facts = if same {
                     Facts { carrier: facts.carrier.and_then(|bone| seat.bones[bone]), ..*facts }
                 } else {
                     rig.learn(&clip)
@@ -388,7 +398,11 @@ impl Shared {
                 rig.put(Arc::new(clip), facts);
             }
         } else {
-            retarget::clips(&self.rig, to)?.into_iter().for_each(|clip| rig.add_clip(clip));
+            let clips = retarget::clips(&self.rig, to)?;
+            // A child can point another way even when every moving bone fits.
+            // In that case the keys still use the original bone and morph order.
+            remade = clips.iter().all(|clip| !clip.is_seated());
+            clips.into_iter().for_each(|clip| rig.add_clip(clip));
         }
         let rig = Arc::new(rig);
         fitted.push(Fitted { skeleton: to.skeleton.clone(), rig: rig.clone(), remade });
@@ -511,4 +525,111 @@ fn a_set_is_shared_until_replaced_and_a_plan_belongs_to_its_graph() {
     library.add_graph("person", "person.toml", "[states.move]\nclip = 'walk'").unwrap();
     assert!(library.doll_plan("mannequin", "person").is_none());
     assert_eq!(library.mouth("hello").unwrap().keys, [(0., 0, 1.)]);
+}
+
+#[cfg(test)]
+mod fitted_faces {
+    use super::*;
+    use crate::{Clip, Poses};
+    use agentengine_assets::{Interpolation, Morph, Node, Path};
+
+    fn head(jaw: Vec3, names: [&str; 2]) -> Model {
+        let mut model = Model::default();
+        for (name, parent, origin) in [("head", None, Vec3::ZERO), ("jaw", Some(0), jaw)] {
+            model.nodes.push(Node {
+                name: name.into(),
+                parent,
+                visible: true,
+                id: None,
+                mesh: None,
+                transform: Transform3D { origin, ..Transform3D::IDENTITY },
+            });
+        }
+        model.morphs.push(Morph {
+            mesh: 0,
+            names: names.map(String::from).to_vec(),
+            weights: vec![0., 0.],
+            first: vec![],
+        });
+        model
+    }
+
+    #[test]
+    fn a_second_fit_never_replaces_the_first_clips_mapping() {
+        let mut rig = Rig::of(&head(Vec3::UP, ["blink", "smile"]));
+        let mut talk = Clip::empty("talk", 1.);
+        talk.push(vec![0.], 0, Path::Rotation, Interpolation::Step, &[0., 0., 0., 1.], 4);
+        talk.push(vec![0.], 0, Path::Weights, Interpolation::Step, &[0.2, 0.7], 2);
+        rig.add_clip(talk);
+        let source = Shared { rig, fitted: Mutex::default() };
+        for length in [1., 2., 1.] {
+            let target = Rig::of(&head(Vec3::new(length, 0., 0.), ["smile", "blink"]));
+            let made = source.fit(&target).unwrap();
+            assert_eq!(made.sample(&made.clips[0], 0.).morphs, [0.7, 0.2]);
+        }
+    }
+
+    #[test]
+    fn earlier_faces_cannot_discard_a_bone_of_the_next_one() {
+        let mut face = head(Vec3::UP, ["blink", "smile"]);
+        face.nodes.push(Node { name: "brow".into(), ..face.nodes[1].clone() });
+        let mut rig = Rig::of(&face);
+        let mut talk = Clip::empty("talk", 1.);
+        for bone in [1, 2] {
+            talk.push(vec![0.], bone, Path::Rotation, Interpolation::Step, &[0., 0., 1., 0.], 4);
+        }
+        talk.push(vec![0.], 0, Path::Weights, Interpolation::Step, &[0.2, 0.7], 2);
+        rig.add_clip(talk);
+        let source = Shared { rig, fitted: Mutex::default() };
+        for bone in ["jaw", "brow"] {
+            let mut model = head(Vec3::UP, ["blink", "smile"]);
+            model.nodes[1].name = bone.into();
+            model.nodes[1].transform.basis = Quat::from_axis_angle(Vec3::UP, 0.7).into();
+            let target = Rig::of(&model);
+            let fitted = source.fit(&target).unwrap();
+            let direct = retarget::clips(&source.rig, &target).unwrap();
+            assert!(fitted.clips[0].moves(1));
+            assert_eq!(target.sample(&fitted.clips[0], 0.), target.sample(&direct[0], 0.));
+        }
+    }
+
+    #[test]
+    fn sharing_only_the_mouth_leaves_the_figure_in_place() {
+        let mut model = head(Vec3::UP, ["blink", "smile"]);
+        model.nodes[0].name = "helper".into();
+        model.nodes.truncate(1);
+        let mut rig = Rig::of(&model);
+        let mut talk = Clip::empty("talk", 1.);
+        talk.push(vec![0., 1.], 0, Path::Translation, Interpolation::Linear, &[0., 0., 0., 1., 0., 0.], 3);
+        talk.push(vec![0.], 0, Path::Weights, Interpolation::Step, &[0.2, 0.7], 2);
+        rig.add_clip(talk);
+        assert_eq!(rig.facts[0].travel.distance.x, 1.);
+        let source = Shared { rig, fitted: Mutex::default() };
+        let target = Rig::of(&head(Vec3::UP, ["smile", "blink"]));
+        let fitted = source.fit(&target).unwrap();
+        assert_eq!(fitted.facts[0].carrier, None);
+        assert_eq!(fitted.facts[0].travel.distance, Vec3::ZERO);
+        assert_eq!(fitted.sample(&fitted.clips[0], 0.5).morphs, [0.7, 0.2]);
+    }
+
+    #[test]
+    fn changing_meshes_drops_an_incompatible_previous_face() {
+        let mut library = Library::new();
+        for (name, shapes) in [("one", ["smile", "blink"]), ("two", ["blink", "smile"])] {
+            library.add(name, &head(Vec3::UP, shapes));
+        }
+        let graph = "[face.shapes]\nmouthSmileLeft = 'smile'\n[face.moods]\nglad = { mouthSmileLeft = 1 }";
+        library.add_graph("happy", "happy.toml", graph).unwrap();
+        let mut world = World::new();
+        let entity = world.spawn_unnamed();
+        world
+            .with(entity, Animator::with_graph("one", "happy"))
+            .with(entity, crate::Face { mood: "glad".into(), blinks: 0., ..crate::Face::default() });
+        let mut poses = Poses::new();
+        poses.update(&world, &library);
+        assert_eq!(poses.pose(entity, 1.).unwrap().morphs, [1., 0.]);
+        world.get_mut::<Animator>(entity).unwrap().model = "two".into();
+        poses.update(&world, &library);
+        assert_eq!(poses.pose(entity, 0.5).unwrap().morphs, [0., 1.]);
+    }
 }
