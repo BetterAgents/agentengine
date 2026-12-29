@@ -526,6 +526,38 @@ fn a_missing_state_during_a_fade_does_not_hide_a_replaced_match() {
 }
 
 #[test]
+fn a_matching_state_hands_over_at_the_same_time_as_the_recorded_beat() {
+    let (mut world, lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
+    let handovers = lib.animate_collect(&mut world, 0.1, 1);
+    assert!(world.get::<Animator>(who).unwrap().has_fired("beat"));
+    assert_eq!(handovers, [who]);
+    assert!(lib.animate_collect(&mut world, 0.1, 2).is_empty());
+}
+
+#[test]
+fn jumping_past_a_handover_keeps_the_figure_on_its_feet() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
+    let mut set = walks();
+    for row in &mut set.features[..5] {
+        row[0] = 20000;
+    }
+    index(&mut set);
+    lib.add_motions("walks", set);
+    assert!(lib.animate_collect(&mut world, 0.1, 1).is_empty());
+    assert!(current(&world, who).cuts[0].time > 0.05);
+    assert!(!world.get::<Animator>(who).unwrap().has_fired("beat"));
+}
+
+#[test]
+fn a_handover_after_the_last_recorded_frame_names_the_clip() {
+    let (_, mut lib, _) = stage(GRAPH);
+    lib.add_graph("person", "person.toml", &format!("{GRAPH}limp = 4.5")).unwrap();
+    let faults = lib.check("mannequin", "person").unwrap_err();
+    assert_eq!(faults[0].line, 6);
+    assert!(faults[0].cause.contains("stand") && faults[0].fix.contains("4 seconds"));
+}
+
+#[test]
 fn only_a_new_contact_sounds_on_a_cut_and_only_the_recorded_delta_moves_the_figure() {
     let (mut world, lib, who) = stage(&format!("{GRAPH}lead = 'clip'"));
     let fired = |world: &World| world.get::<Animator>(who).unwrap().fired.clone();

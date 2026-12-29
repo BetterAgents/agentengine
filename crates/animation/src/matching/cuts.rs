@@ -454,19 +454,21 @@ pub(crate) fn step(
             if turn.is_some_and(|ahead| across(ahead, matched.clips[usize::from(row.clip)].directions(set, next))) {
                 return false;
             }
+            let Some(cut) = prediction else { return false };
+            let start = matched.clips[usize::from(cut.clip)].row(cut.time);
+            // The requested acceleration can be earlier in this very recording.
+            if new_wish && !stop && set.closer_pace(start, next, &wish) {
+                return false;
+            }
             if row.clip != set.frames[i].clip {
                 // Mirrored starts can win on alternating searches. Finish
                 // the chosen step before trading it for another lead-in.
-                return !stop
-                    && prediction.is_some_and(|cut| {
-                        let start = matched.clips[usize::from(cut.clip)].row(cut.time);
-                        set.repeats_start(start, next, new_wish) && set.excursion(i) > SWAY_SQUARED
-                    });
+                return !stop && set.lead_in(start) && set.lead_in(next) && set.excursion(i) > SWAY_SQUARED;
             }
             if next > i {
                 return false;
             }
-            prediction.is_some_and(|cut| !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
+            !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9
         };
         // The anchor only discounts the search. Repeating it can still rewind
         // the playhead, including when it is the only searchable row.
@@ -502,6 +504,12 @@ pub(crate) fn step(
     playing.phase = strides.rem_euclid(1.);
     if let Some(told) = told {
         told.phase = Some([sequence.strides(from), strides]);
+        // A handover follows the same interval as a recorded event. Do
+        // not cross a marker by skipping to a later row on a cut.
+        if let Some(at) = matched.limp {
+            let at = at as f32;
+            told.limp = ((from as f32) < at || switched && from as f32 == at) && at <= to as f32;
+        }
         let before = current.map(|i| set.frames[i].planted);
         let after = set.frames[sequence.row(from)].planted;
         if switched && before.is_some_and(|was| (0..2).any(|foot| !was[foot] && after[foot])) {

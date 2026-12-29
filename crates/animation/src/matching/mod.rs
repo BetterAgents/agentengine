@@ -96,12 +96,22 @@ pub(crate) struct Matched {
     problem: String,
     speed: f64,
     once: bool,
+    limp: Option<f64>,
     pace: Vec<String>,
 }
 
 pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, problems: &mut Problems) -> Matched {
     let set = &state.r#match;
     let motions = library.motions.get(set).cloned();
+    if let (Some(data), Some(at)) = (&motions, state.limp)
+        && let Some(clip) = data.clips.iter().find(|clip| !(0. ..=clip.length).contains(&(at as f32)))
+    {
+        problems.at(
+            format!("states.{name}.limp"),
+            format!("the handover at {at} s is outside `{}` in `{set}`", clip.name),
+            format!("give a time from 0 to {} seconds", clip.length),
+        );
+    }
     let prepare = || -> Result<Vec<cuts::Sequence>> {
         let Some(data) = &motions else {
             let advice = closest(set, library.motions.keys().map(String::as_str));
@@ -135,6 +145,7 @@ pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, p
         problem,
         speed: state.speed,
         once: state.once,
+        limp: state.limp.filter(|_| state.layer.is_empty()),
         pace: state.pace.0.clone(),
     }
 }

@@ -91,6 +91,47 @@ fn a_delayed_step_does_not_reverse_to_gain_a_longer_take() {
 }
 
 #[test]
+fn a_small_change_in_speed_cannot_keep_trading_two_delayed_starts() {
+    let (bytes, _) = make("motions/steps.toml", "from = ['walk.bvh', 'run.bvh']", |file| {
+        let (side, pace) = if file.ends_with("run.bvh") { (-1., 6.) } else { (1., 4.) };
+        let text = recording(33, |i| {
+            let x = match i {
+                1 => side,
+                4 => -side,
+                _ => 0.,
+            };
+            (x, -pace * i.saturating_sub(8) as f32, 0.)
+        });
+        Ok(vec![Input::Bvh { name: file.into(), text }])
+    })
+    .unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let travelled = travel(
+        set,
+        |tick| crate::Wish {
+            speed: Vec3::new(0., 0., if tick % 2 == 0 { -1.20 } else { -1.21 }),
+            ..Default::default()
+        },
+        60,
+    );
+    assert!(travelled.z < -0.75, "{travelled:?}");
+}
+
+#[test]
+fn an_acceleration_can_overlap_the_previous_step_in_the_same_recording() {
+    let text = recording(61, |i| (0., -2. * i as f32 - 6. * i.saturating_sub(11).min(12) as f32, 0.));
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let wishes = [28, 5].map(|start| {
+        let path = [10, 20, 30].map(|i| (set.frames[start + i].root - set.frames[start].root, 0.));
+        crate::Wish { path: Some(path), ..Default::default() }
+    });
+    let expected = set.frames[31].root - set.frames[28].root + (set.frames[32].root - set.frames[5].root);
+    let travelled = travel(set, |tick| wishes[usize::from(tick >= 6)], 60);
+    assert!(travelled.distance_to(expected) < 0.001, "{travelled:?} vs {expected:?}");
+}
+
+#[test]
 fn a_shared_opening_can_accelerate_from_a_walk_to_a_run() {
     let (bytes, _) = make("motions/steps.toml", "from = ['walk.bvh', 'run.bvh']", |file| {
         let gain = if file.ends_with("run.bvh") { 6. } else { 2. };
