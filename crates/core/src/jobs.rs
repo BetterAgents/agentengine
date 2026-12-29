@@ -12,7 +12,9 @@ use std::{
 
 mod cores;
 mod team;
-pub use team::{Team, alone, together};
+mod watch;
+pub use team::{Team, alone, by_one, each_of_team, together};
+pub use watch::{tell, watched, watching};
 
 /// Run `work` for each item on the pool. Results come back in item order.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {

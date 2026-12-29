@@ -9,33 +9,76 @@
 //! this, and none is left to do what they wait for: the program hangs for good. With one step at a time only one
 //! thread waits. In a pool with one thread Rapier does that work in place and never waits.
 //! So whoever finds the team taken does not queue, but works [`alone`].
-use super::{ATTEMPTS, STACK, attempting, cores};
+use super::{
+    ATTEMPTS, STACK, attempting, cores,
+    watch::{Slot, clear, slot as slot_here, watch_for},
+};
 use rayon::{ThreadPool, ThreadPoolBuilder, current_thread_index};
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
-        Arc, Mutex, OnceLock, TryLockError,
+        Arc, Mutex, OnceLock, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
 };
 
+/// What the threads of a team know about the one they work for.
+#[derive(Default)]
+struct Caller {
+    /// Whether a panic ends in an [`attempt`](super::attempt).
+    caught: AtomicBool,
+    /// Where a panic is told.
+    slot: Mutex<Option<Slot>>,
+}
+
 thread_local! {
-    /// On a thread of a team: whether a panic of the present work ends in an [`attempt`](super::attempt).
-    static CAUGHT: OnceCell<Arc<AtomicBool>> = const { OnceCell::new() };
+    /// On a thread of a team.
+    static CALLER: OnceCell<Arc<Caller>> = const { OnceCell::new() };
+    static BY_ONE: Cell<bool> = const { Cell::new(false) };
 }
 /// See [`attempting`].
 pub(super) fn caught() -> bool {
-    CAUGHT.with(|caught| caught.get().is_some_and(|caught| caught.load(Relaxed)))
+    CALLER.with(|caller| caller.get().is_some_and(|caller| caller.caught.load(Relaxed)))
+}
+/// See [`tell`](super::tell).
+pub(super) fn slot() -> Option<Slot> {
+    CALLER.with(|caller| caller.get()?.slot.lock().unwrap_or_else(PoisonError::into_inner).clone())
+}
+
+static TEAM: OnceLock<Team> = OnceLock::new();
+fn team() -> &'static Team {
+    TEAM.get_or_init(|| Team::new(cores::team()))
 }
 
 /// Run `work` on the threads of the program for large steps, or [`alone`] when somebody else has them. Whatever it
 /// does with Rayon is shared out between them. They start with the first call: as many as there are fast cores, at
 /// most 8 and at most `RAYON_NUM_THREADS`. A panic comes back to the caller, and the next call gets the threads again.
 pub fn together<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    static TEAM: OnceLock<Team> = OnceLock::new();
-    TEAM.get_or_init(|| Team::new(cores::team())).together(work)
+    if BY_ONE.get() { alone(work) } else { team().together(work) }
+}
+
+/// Until `work` ends, what this thread gives to [`together`] is done [`alone`]. Then all of it can be counted on this
+/// thread. How often the threads of a team look for work or wait for each other is different each time.
+pub fn by_one<R>(work: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            BY_ONE.set(self.0);
+        }
+    }
+    let _before = Before(BY_ONE.replace(true));
+    work()
+}
+
+/// Let each thread behind [`together`] say something, for example who it is. They start if they have not yet. These
+/// threads never end. Empty if there are none, or if this is a worker of Rayon itself.
+pub fn each_of_team<R: Send>(say: impl Fn() -> R + Sync) -> Vec<R> {
+    let team = team();
+    let Some(pool) = team.pool.as_ref().filter(|_| current_thread_index().is_none()) else { return Vec::new() };
+    let _only = team.taken.lock().unwrap_or_else(PoisonError::into_inner);
+    pool.broadcast(|_| say())
 }
 
 /// The threads behind [`together`]. A program needs no other team. A test makes some to compare sizes.
@@ -43,25 +86,25 @@ pub struct Team {
     /// `None` works alone: it was asked for one thread, or the threads could not start.
     pool: Option<ThreadPool>,
     taken: Mutex<()>,
-    caught: Arc<AtomicBool>,
+    caller: Arc<Caller>,
 }
 
 impl Team {
     pub fn new(threads: usize) -> Self {
-        let caught = Arc::<AtomicBool>::default();
-        let mark = caught.clone();
+        let caller = Arc::<Caller>::default();
+        let mark = caller.clone();
         let pool = (threads > 1).then(|| {
             ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .stack_size(STACK)
                 .thread_name(|index| format!("team {index}"))
-                .start_handler(move |_| CAUGHT.with(|caught| drop(caught.set(mark.clone()))))
+                .start_handler(move |_| CALLER.with(|caller| drop(caller.set(mark.clone()))))
                 // Otherwise a panic in what the work has spawned ends the program. The work itself misses the result
                 // then and panics on the caller.
                 .panic_handler(|_| {})
                 .build()
         });
-        Self { pool: pool.and_then(Result::ok), taken: Mutex::new(()), caught }
+        Self { pool: pool.and_then(Result::ok), taken: Mutex::new(()), caller }
     }
 
     pub fn threads(&self) -> usize {
@@ -79,7 +122,10 @@ impl Team {
             Err(TryLockError::Poisoned(only)) => only.into_inner(),
             Err(TryLockError::WouldBlock) => return alone(work),
         };
-        self.caught.store(attempting(), Relaxed);
+        self.caller.caught.store(attempting(), Relaxed);
+        let slot = slot_here();
+        slot.as_ref().inspect(|slot| clear(slot));
+        *self.caller.slot.lock().unwrap_or_else(PoisonError::into_inner) = slot;
         pool.install(work)
     }
 }
@@ -127,10 +173,11 @@ fn here<R: Send>(work: impl FnOnce() -> R + Send) -> R {
 /// The same for a worker of Rayon. It cannot join a second pool, so another thread does the work. Meanwhile the worker
 /// takes up nothing else, because that could be a step that waits for this one.
 fn apart<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    let (mut work, caught) = (Some(with_tables(work)), attempting());
+    let (mut work, caught, slot) = (Some(with_tables(work)), attempting(), slot_here());
     let result = thread::scope(|scope| {
         let helper = thread::Builder::new().name("alone".into()).stack_size(STACK).spawn_scoped(scope, || {
             ATTEMPTS.set(caught.into());
+            watch_for(slot);
             here(work.take().expect("it runs once"))
         });
         helper.ok().map(thread::ScopedJoinHandle::join)
@@ -144,8 +191,9 @@ fn apart<R: Send>(work: impl FnOnce() -> R + Send) -> R {
 
 #[cfg(test)]
 mod tests {
-    use super::super::attempt;
+    use super::super::{attempt, tell, watched, watching};
     use super::*;
+    use crate::Fault;
     use rayon::prelude::*;
     use std::sync::mpsc::channel;
 
@@ -233,9 +281,47 @@ mod tests {
     }
 
     #[test]
-    fn the_team_of_the_program_starts_once_and_works_again_and_again() {
+    fn a_panic_on_another_thread_is_told_to_who_watches() {
+        let team = Team::new(3);
+        let fail = |words: &str| {
+            assert!(watching());
+            tell(Fault::new(words.to_owned()));
+            panic!("in the test 6")
+        };
+        // The first one is the cause, whoever comes back with a panic.
+        let both = || {
+            rayon::join(|| (0..100).into_par_iter().for_each(|n| assert!(n != 70 || fail("one"))), || ());
+        };
+        let told = |work: &(dyn Fn() + Sync)| watched(work).unwrap_err().map(|fault| fault.cause);
+        for _ in 0..3 {
+            assert_eq!(told(&|| team.together(both)).as_deref(), Some("one"));
+            assert_eq!(told(&|| alone(both)).as_deref(), Some("one"));
+            // Here a worker of Rayon watches, and a thread of its own works for it.
+            let there = rayon::scope(|_| watched(|| alone(both)).unwrap_err());
+            assert_eq!(there.map(|fault| fault.cause).as_deref(), Some("one"));
+        }
+        // What was caught on the way is forgotten.
+        let caught = || {
+            assert!(catch_unwind(|| fail("caught")).is_err());
+            team.together(|| assert!(catch_unwind(|| rayon::join(|| fail("one"), || ())).is_err()));
+            team.together(|| fail("two"));
+        };
+        assert_eq!(told(&caught).as_deref(), Some("two"));
+        assert_eq!(told(&|| panic!("in the test 7")), None);
+        assert!(!watching() && team.together(|| rayon::broadcast(|_| !watching())) == [true; 3]);
+    }
+
+    #[test]
+    fn the_team_of_the_program_starts_once_and_can_be_left_out() {
         for _ in 0..100 {
             assert_eq!(together(busy).1, SUM);
         }
+        let here = thread::current().id();
+        assert_eq!(by_one(|| (by_one(|| together(busy)).0, together(busy).0)), (vec![here], vec![here]));
+        assert!(catch_unwind(|| by_one(|| panic!("in the test 8"))).is_err() && !BY_ONE.get());
+        let all = each_of_team(|| thread::current().id());
+        assert!(all.len() == team().threads() || all.is_empty() && team().threads() == 1);
+        assert!(!all.contains(&here));
+        assert_eq!(rayon::scope(|_| each_of_team(|| ())), []);
     }
 }
