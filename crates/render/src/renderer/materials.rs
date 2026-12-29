@@ -100,6 +100,36 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
     (quality.samples, screen(env), extra)
 }
 
+/// What a picture of a map needs beside its materials, whatever the smoothing is.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Needs {
+    key: TargetKey,
+    polish: Option<bool>,
+    /// The parts that come on top: focus, autofocus, exposure, motion, bloom, shadows of mist, blockers and rays.
+    more: [bool; 8],
+}
+impl Needs {
+    pub fn of(env: &crate::Environment) -> Self {
+        let quality = super::Quality { samples: 1, smoothing: super::Smoothing::Samples, ..Default::default() };
+        let more = [
+            env.focus.is_some(),
+            env.focus.is_some() && env.autofocus,
+            env.auto_exposure,
+            env.motion.as_ref().is_some_and(|m| m.fraction > 0.),
+            env.spread().is_some(),
+            env.cloud_shadows,
+            env.probes.is_some() && env.blockers.is_some(),
+            env.probes.is_some() && env.rays.is_some_and(|rays| rays.probes),
+        ];
+        Self { key: target(&quality, env), polish: super::polish::quality(env), more }
+    }
+    pub fn covers(&self, other: &Self) -> bool {
+        self.key == other.key
+            && (other.polish.is_none() || self.polish == other.polish)
+            && self.more.iter().zip(other.more).all(|(has, wants)| *has || !wants)
+    }
+}
+
 /// What the pipelines of two pictures do not have in common.
 fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static str> {
     [
@@ -1979,16 +2009,18 @@ impl Programs {
     }
     /// The player can change smoothing and a cell may be the first source of a
     /// reflection. Prepare those targets from the current view's complete registry
-    /// without allocating a second set of view textures or model buffers.
+    /// without allocating a second set of view textures or model buffers. The light
+    /// can be another one than that of the view.
     pub(super) fn cell_targets(
         &mut self,
         gpu: &Gpu,
         shaders: &Path,
         layouts: &Layouts,
-        (main, env): (TargetKey, &crate::Environment),
+        (quality, seen, env): (&super::Quality, &crate::Environment, &crate::Environment),
         multisample: u32,
         mirror: bool,
     ) -> Result<()> {
+        let main = target(quality, seen);
         let loaded = self.loaded.get(&main).ok_or_else(|| {
             Fault::new("The map has no loaded view").fix("Load the view before declaring its other targets")
         })?;
@@ -1996,17 +2028,18 @@ impl Programs {
             loaded.kinds.iter().filter(|k| k.base && k.constants.is_empty()).map(|k| k.name.clone()).collect();
         let requested = names.iter().map(|n| (n.as_str(), vec![])).collect::<Vec<_>>();
         self.smoothing(gpu, shaders)?;
+        self.prepare_clouds(gpu, shaders, env.cloud_shadows)?;
         if env.spread().is_some() {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
-        let (_, format, extra) = main;
+        let (_, format, extra) = target(quality, env);
         let polished = super::polish::quality(env).and_then(|fine| {
             let second = super::polish::extra(extra, fine);
             // Another cell can be the first one with a polished material. As for ordinary
             // solids, the index names shader families before their parameters are known.
-            let marked = self
-                .loaded
-                .get(&(main.0, format, second))
+            let drawn = super::polish::quality(seen).map(|fine| (main.0, main.1, super::polish::extra(main.2, fine)));
+            let marked = drawn
+                .and_then(|key| self.loaded.get(&key))
                 .into_iter()
                 .flat_map(|m| &*m.kinds)
                 .filter(|k| k.base)
