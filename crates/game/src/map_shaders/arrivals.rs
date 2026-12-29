@@ -7,6 +7,8 @@ use crate::view::Sight;
 use crate::{Hidden, Smoothing};
 use agentengine_core::{Result, Vec3};
 use agentengine_scene::Cell;
+use agentengine_testkit::software_world;
+use std::io::Write;
 use std::path::Path;
 
 const GRID: Cell = Cell::Grid(0, 0);
@@ -112,49 +114,73 @@ fn made(host: &mut Host<Field>) -> Result<usize> {
     Ok(host.painter()?.gpu.pipelines_made())
 }
 
-/// The game with one and four samples.
-fn game(host: &mut Host<Field>) -> Result<Vec<Pixels>> {
+/// The game with four samples, or if `all` is wanted with one and with four.
+fn game(host: &mut Host<Field>, all: bool) -> Result<Vec<Pixels>> {
     let mut see = |mode| {
         host.session.player.profile.preferences.smoothing = Some(mode);
         host.take(&shot())
     };
-    Ok(vec![see(Smoothing::None)?, see(Smoothing::Best)?])
+    let modes = if all { &[Smoothing::None, Smoothing::Best][..] } else { &[Smoothing::Best] };
+    modes.iter().map(|&mode| see(mode)).collect()
 }
 
-/// The same, and the whole map from above.
-fn look(host: &mut Host<Field>) -> Result<Vec<Pixels>> {
-    let mut seen = game(host)?;
-    seen.push(host.take(&far())?);
+/// The same, and for `all` the whole map from above.
+fn look(host: &mut Host<Field>, all: bool) -> Result<Vec<Pixels>> {
+    let mut seen = game(host, all)?;
+    if all {
+        seen.push(host.take(&far())?);
+    }
     Ok(seen)
 }
 
-/// Let the cell come and go, and see the same as somebody who loads the map at that moment, with nothing compiled.
+/// Without a card the processor compiles and draws everything, and each world with its pipelines lies in its memory. So
+/// one test at a time has a world there, and does less. The log says what, also if the test passes.
+fn left_out(what: &str) {
+    let test = std::thread::current().name().unwrap_or_default().to_owned();
+    let _ = writeln!(std::io::stderr(), "NOT TESTED on a software card: {test}: {what}");
+}
+
+/// Let the cell come and go with nothing compiled. On a software card `a_room_with_air` alone does all of [`compare`].
 fn travel(name: &str, root: &Path) -> Result<()> {
+    let software = software_world();
+    if software.is_some() {
+        left_out("one sample, the far view, and the same picture as a map loaded with the cell");
+    }
+    compare(name, root, software.is_none())
+}
+
+/// Let the cell come and go with nothing compiled. If `all` is wanted, also with one sample and from far away, and see
+/// the same as somebody who loads the map at that moment.
+fn compare(name: &str, root: &Path, all: bool) -> Result<()> {
     let mut host = open(root)?;
     host.take(&shot())?;
     let ready = made(&mut host)?;
-    game(&mut host)?;
+    game(&mut host, all)?;
     assert_eq!(made(&mut host)?, ready, "{name} away");
     // A tool that looks from far away loads its own share, once.
-    let away = look(&mut host)?;
-    eprintln!("{name}: {ready} pipelines, {} with a far view", made(&mut host)?);
+    let away = look(&mut host, all)?;
+    eprintln!("{name}: {ready} pipelines, {} with all views", made(&mut host)?);
     let ready = made(&mut host)?;
     arrive(&mut host)?;
-    let there = look(&mut host)?;
+    let there = look(&mut host, all)?;
     assert_eq!(made(&mut host)?, ready, "{name} arrived");
     leave(&mut host)?;
-    let gone = look(&mut host)?;
+    let gone = look(&mut host, all)?;
     assert_eq!(made(&mut host)?, ready, "{name} left");
     // The caption of the far view tells the tick.
-    assert!(away[..2] == gone[..2], "{name} left something behind");
+    assert!(away.iter().take(2).eq(gone.iter().take(2)), "{name} left something behind");
     assert!(away != there, "{name} is not seen");
+    if !all {
+        return Ok(());
+    }
+    drop(host);
     let mut cold = open(root)?;
     arrive(&mut cold)?;
-    look(&mut cold)?;
+    look(&mut cold, true)?;
     let ready = made(&mut cold)?;
-    assert!(there == look(&mut cold)?, "{name} differs from a map loaded with it");
+    assert!(there == look(&mut cold, true)?, "{name} differs from a map loaded with it");
     leave(&mut cold)?;
-    assert!(gone == look(&mut cold)?, "{name} differs from a map loaded with it, after it left");
+    assert!(gone == look(&mut cold, true)?, "{name} differs from a map loaded with it, after it left");
     assert_eq!(made(&mut cold)?, ready, "{name} left first");
     Ok(())
 }
@@ -178,7 +204,8 @@ fn local_air() -> Result<()> {
 fn a_room_with_air() -> Result<()> {
     let root = files("", "");
     write(root.path(), "scenes/grid/0_0.toml", HALL);
-    travel("room-air", root.path())
+    let _alone = software_world();
+    compare("room-air", root.path(), true)
 }
 
 #[test]
@@ -238,43 +265,54 @@ fn clouds_in_water() -> Result<()> {
 
 #[test]
 fn a_prefab_of_the_program() -> Result<()> {
+    let software = software_world();
+    let all = software.is_none();
+    if !all {
+        left_out("one sample and the far view");
+    }
     let root = files("", "");
     write(root.path(), "prefabs/late.toml", &format!("spawned = true\n{ROOM}{MIST}"));
     let mut host = open(root.path())?;
-    let before = look(&mut host)?.remove(0);
+    let before = look(&mut host, all)?.remove(0);
     let ready = made(&mut host)?;
     let scenes = host.session.base().scenes.clone();
     scenes.spawn(&mut host.session.state.game.map.world, "late", "guest", Vec3::new(8., 1.3, 6.))?;
     host.session.edited();
-    assert!(look(&mut host)?[0] != before);
+    assert!(look(&mut host, all)?[0] != before);
     assert_eq!(made(&mut host)?, ready);
     Ok(())
 }
 
 #[test]
 fn a_far_view_first() -> Result<()> {
+    let _alone = software_world();
     let root = files(DAY, "air = { size = [5, 3, 4], density = 0.4, shadow = 1 }\nemitter.effect = 'puff'");
     write(root.path(), "effects/puff.toml", PUFF);
     let mut host = open(root.path())?;
     host.take(&far())?;
-    look(&mut host)?;
+    look(&mut host, true)?;
     let ready = made(&mut host)?;
     arrive(&mut host)?;
-    look(&mut host)?;
+    look(&mut host, true)?;
     assert_eq!(made(&mut host)?, ready);
     Ok(())
 }
 
 #[test]
 fn a_hidden_room() -> Result<()> {
+    let software = software_world();
+    let all = software.is_none();
+    if !all {
+        left_out("one sample and the far view");
+    }
     let root = files("", ROOM);
     let mut host = open(root.path())?;
     arrive(&mut host)?;
-    look(&mut host)?;
+    look(&mut host, all)?;
     let ready = made(&mut host)?;
     let remote = host.session.world().unwrap().find("remote").unwrap();
     host.session.state.game.map.world.with(remote, Hidden);
-    look(&mut host)?;
+    look(&mut host, all)?;
     assert_eq!(made(&mut host)?, ready);
     Ok(())
 }
@@ -341,9 +379,15 @@ fn coming(host: &Host<Field>, sky: &str) -> Result<[bool; 2]> {
 }
 
 /// One set of pipelines for a scene with and without rooms, and for one and for several grids, draws the same as those
-/// that know what is there.
+/// that know what is there. A software card draws what is away below one sky. How a compiler rounds is a matter of real
+/// cards, and they do all of it.
 #[test]
 fn what_may_come_changes_no_picture() -> Result<()> {
+    let software = software_world();
+    let all = software.is_none();
+    if !all {
+        left_out("one sample, the second sky, and the pictures with a second grid or a room that came");
+    }
     let still = format!("[entities.still]\nat = [80, 2, 80]\n{PROBES}");
     let den = "[entities.den]\nat = [8, 2, 6]\nmirror_room = { size = [10, 4, 10] }\n";
     for sky in SKIES {
@@ -354,11 +398,14 @@ fn what_may_come_changes_no_picture() -> Result<()> {
             if is_there {
                 arrive(&mut host)?;
             }
-            game(&mut host)
+            game(&mut host, all)
         };
         let one = see("", "", [false; 2], false)?;
         assert!(one == see("", PROBES, [false, true], false)?, "one grid, {sky}");
         assert!(one == see("", ROOM, [true, false], false)?, "no room, {sky}");
+        if !all {
+            break;
+        }
         let two = see(&still, "", [false; 2], true)?;
         assert!(two == see("", PROBES, [false, true], true)?, "two grids, {sky}");
         let one = see(den, "", [false; 2], true)?;
@@ -372,6 +419,11 @@ fn what_may_come_changes_no_picture() -> Result<()> {
 
 /// Ordinary maps for comparison, and one with all of it.
 fn load(name: &str, base: &str, cell: &str) -> Result<()> {
+    let software = software_world();
+    let all = software.is_none();
+    if !all {
+        left_out("one sample");
+    }
     let root = files(base, cell);
     let mut host = open(root.path())?;
     let began = std::time::Instant::now();
@@ -379,9 +431,9 @@ fn load(name: &str, base: &str, cell: &str) -> Result<()> {
     let ready = made(&mut host)?;
     eprintln!("{name}: {ready} pipelines, first picture after {:?}", began.elapsed());
     arrive(&mut host)?;
-    game(&mut host)?;
+    game(&mut host, all)?;
     leave(&mut host)?;
-    game(&mut host)?;
+    game(&mut host, all)?;
     assert_eq!(made(&mut host)?, ready, "{name}");
     Ok(())
 }
@@ -417,6 +469,11 @@ fn a_map_with_everything() -> Result<()> {
 /// An edit loads what is new at once, and not when its cell comes. Nothing else does.
 #[test]
 fn an_edit_of_what_is_still_away() -> Result<()> {
+    let software = software_world();
+    let all = software.is_none();
+    if !all {
+        left_out("one sample");
+    }
     let root = files("", "mesh.ball.radius = 0.4");
     let late = |text: &str| write(root.path(), "prefabs/late.toml", &format!("spawned = true\n{text}"));
     let cell = |text: &str| write(root.path(), "scenes/grid/0_0.toml", &format!("{REMOTE}{text}"));
@@ -429,7 +486,7 @@ fn an_edit_of_what_is_still_away() -> Result<()> {
         host.take(&shot())?;
         assert_eq!(made(&mut host)? > ready, is_new);
         ready = made(&mut host)?;
-        game(&mut host)?;
+        game(&mut host, all)?;
         assert_eq!(made(&mut host)?, ready);
         Ok(())
     };
@@ -446,13 +503,14 @@ fn an_edit_of_what_is_still_away() -> Result<()> {
     assert!(host.session.reload_scenes().is_err());
     assert!(host.take(&shot())? == last);
     arrive(&mut host)?;
-    game(&mut host)?;
+    game(&mut host, all)?;
     assert_eq!(made(&mut host)?, ready);
     Ok(())
 }
 
 #[test]
 fn what_no_file_tells_says_where_to_write_it() -> Result<()> {
+    let _alone = software_world();
     let root = files("", "");
     let mut host = open(root.path())?;
     host.take(&shot())?;
