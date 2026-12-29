@@ -552,7 +552,7 @@ impl Host<dyn AnyGame> {
             let loudness = session.preferences().loudness();
             let library = &self.composer.library;
             let (heard, echo) = session.heard_from(picture.ear(), |around| {
-                (session.now.list(around, session.tick, library, loudness, most), Now::echo(around))
+                (session.now.list(around, session.tick, library, loudness, most), Now::echo(around, library))
             });
             for (key, list) in [("sounds", heard), ("echo", echo)] {
                 if !list.is_empty() {

@@ -156,14 +156,25 @@ pub struct Room {
     /// How many metres, or units of a flat world, it takes to come in.
     #[reflect(min = 0)]
     pub edge: f32,
-    /// Name of a recorded or baked response in `echo`.
+    /// The recording of a place whose echo this room has, such as `stairs` for `assets/echo/stairs.wav`.
     #[reflect(added)]
     pub response: Option<String>,
+    /// Play the full response when the mixer has room for it. False always uses its fitted delay network.
+    #[reflect(added)]
+    pub response_exact: bool,
 }
 
 impl Default for Room {
     fn default() -> Self {
-        Self { size: None, kind: Echo::SmallRoom, level: 1., decay: None, edge: 2., response: None }
+        Self {
+            size: None,
+            kind: Echo::SmallRoom,
+            level: 1.,
+            decay: None,
+            edge: 2.,
+            response: None,
+            response_exact: true,
+        }
     }
 }
 
