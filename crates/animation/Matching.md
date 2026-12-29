@@ -33,8 +33,10 @@ for other states. `pace` can name other parameters: `["side", "ahead"]`, or one 
 - A step plays for at least a second. Before that only a frame replaces it that ends its second closer to the wish: by
   more than a tenth of the longer of the two steps, and by at least 1 cm. A radian of turning counts as a metre. So a
   hand that trembles on the stick cannot restart a step again and again.
-- A new wish need not wait while the figure stands, and a wish to stop may end any step at once. A stop takes a recorded
-  pause or a step that slows down. If the set has neither, it takes what goes on least.
+- A new wish need not wait while the figure stands. If the best frame would leave it standing, it takes the nearest one
+  that misses the wished second by less than half.
+- Below 0.05 m/s and 0.1 rad a wish is a stop. So **a standing figure leaves up to 6 degrees unturned**. A stop may end
+  any step at once. It takes a recorded pause or a step that slows down, or else what goes on least.
 - The old pose fades out with a half-life of 0.1 s. `feel` is how much better another frame must be than going on with
   the present one: 0 answers soonest, 1 changes least. It does not change the rule of the second.
 
@@ -44,10 +46,10 @@ for other states. `pace` can name other parameters: `["side", "ahead"]`, or one 
   `--` marks what is missing. A wish for 3 m/s with recordings up to 1.6 m/s gives 1.6 m/s at most.
 - **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. If a figure must
   follow a line exactly, use `lead = "game"`: then the game moves the entity and the recording only the bones.
-- **Slow wishes can leave a figure standing for seconds**, mostly backwards below 0.7 m/s: to the search, standing is
-  then closer than the slowest recorded step. Record or make slower steps, or do not ask for less than the report shows.
-- Record at least one walk straight ahead, one stop and some seconds of standing. Clips need more than 32 frames at 30
-  Hz, and the last 32 are never chosen. More than two seconds a clip is better.
-- With clips of hardly more than 32 frames, a wish that jumps from side to side by more than 0.1 m/s every few ticks
-  can still hold a turn back. Longer clips do not have this.
+- **A wish much slower than every recording leaves a figure standing.** The report says from which speed one that stands
+  sets off in each direction, and `--` where it never does. Record slower steps, or ask for no less than that.
+- Record at least one walk straight ahead, one stop and some seconds of standing. **With no pause and no step that slows
+  down a figure walks on after a stop.** Clips need more than 32 frames at 30 Hz, and the last 32 are never chosen.
+- If the best clips point more than 45 degrees to either side of the wish and have hardly more than 32 frames, a wish
+  that jumps from side to side by 0.1 m/s every few ticks can hold a turn back. Record one that goes the asked way.
 - At most 60 minutes a set. A missing set stops no figure: `player/animator/problem` says what is wrong.
