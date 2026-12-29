@@ -5,7 +5,7 @@ use crate::look::{Mapping, Material, Vary, Weathering};
 use agentengine_core::{Color, Fault, Vec2, Vec4};
 use agentengine_reflect::closest;
 use agentengine_render::{self as render, Function, Texture, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Beside `assets`.
@@ -60,6 +60,13 @@ impl Called {
     }
 }
 
+/// Whether a file of the folder is meant as a function. The others are whole shaders, or what those include.
+fn looks_like_one(text: &str) -> bool {
+    let is_whole = text.lines().any(|line| line.trim_start().starts_with("//! pass="));
+    let longer = |rest: &str| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    !is_whole && text.split("fn surface").skip(1).any(|rest| !longer(rest))
+}
+
 /// All that are in the folder.
 #[derive(Default)]
 pub(crate) struct Functions {
@@ -76,15 +83,18 @@ impl Functions {
         let files = files.flatten().map(|entry| entry.path());
         let mut files: Vec<_> = files.filter(|f| f.is_file() && f.extension().is_some_and(|e| e == "wgsl")).collect();
         files.sort();
+        let files: Vec<_> = files.into_iter().map(|path| (std::fs::read_to_string(&path), path)).collect();
+        let lines = files.iter().filter_map(|(text, _)| text.as_ref().ok()).flat_map(|text| text.lines());
+        let included: BTreeSet<_> =
+            lines.filter_map(|line| Path::new(agentengine_gpu::included_shader(line)?).file_name()).collect();
         // Those of mods come behind these, in the order of the mods.
-        for path in files {
+        for (text, path) in &files {
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let file = format!("{FOLDER}/{name}.wgsl");
-            let text = std::fs::read_to_string(&path).map_err(|e| Fault::from(e).at(&file, 0));
-            let is_function = text.as_ref().map_or(true, |text| {
-                text.contains("fn surface") && !text.lines().any(|line| line.trim_start().starts_with("//! pass="))
-            });
-            let read = text.and_then(|text| Function::read(&name, &file, &text, &|_| Ok(())));
+            let text = text.as_ref().map_err(|e| Fault::new(e.to_string()).at(&file, 0));
+            let is_included = path.file_name().is_some_and(|name| included.contains(name));
+            let is_function = text.as_ref().map_or(true, |text| !is_included && looks_like_one(text));
+            let read = text.and_then(|text| Function::read(&name, &file, text, &|_| Ok(())));
             let read = read.or_else(|fault| {
                 found.faults.insert(name.clone(), (fault, is_function));
                 before.and_then(|before| before.get(&name)).cloned().ok_or(())
