@@ -188,6 +188,53 @@ pub fn held_axes(kind: &JointKind2) -> JointAxesMask {
         _ => JointAxesMask::LOCKED_FIXED_AXES,
     }
 }
+// Groups, extra inertia and the cone joint are for space.
+pub(super) mod stored_body {
+    use super::Body2;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(body: &Option<Body2>, to: S) -> Result<S::Ok, S::Error> {
+        body.serialize(to)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Body2>, D::Error> {
+        Option::deserialize(from)
+    }
+}
+pub type Groups = ();
+impl super::Physics {
+    pub(super) fn solved_steps(&self, _: u64, base: usize) -> usize {
+        base
+    }
+    pub(super) fn remember_steps(&mut self, _: usize) {}
+    pub(super) fn forget_steps(&mut self, _: u64) {}
+}
+pub fn passes(_: &Groups, _: &rapier::pipeline::PairFilterContext) -> bool {
+    false
+}
+pub fn forget_pairs(_: &mut Groups, _: &agentengine_world::World) {}
+pub fn group_of(_: &Body2) -> Option<agentengine_world::Entity> {
+    None
+}
+pub fn extra_iterations(_: &Body2) -> usize {
+    0
+}
+pub fn inertia(_: &Body2) -> f32 {
+    0.
+}
+pub fn add_inertia(_: &mut MassProperties, _: f32) {}
+pub fn configure_limb(
+    _: &JointKind2,
+    _: &mut GenericJoint,
+    _: &mut ImpulseJointSet,
+    _: RigidBodyHandle,
+    _: RigidBodyHandle,
+) -> Result<(), Refusal> {
+    Ok(())
+}
+pub fn remove_joint(joints: &mut ImpulseJointSet, handle: ImpulseJointHandle) {
+    joints.remove(handle, true);
+}
+pub fn steer_limb(_: &JointKind2, _: ImpulseJointHandle, _: &RigidBodySet, _: &mut ImpulseJointSet) {}
 /// The mass of a disc that behaves like something with this radius.
 pub fn like_a_ball(mass: f32, radius: f32) -> MassProperties {
     MassProperties::new(Vector::ZERO, mass, 0.5 * mass * radius * radius)

@@ -93,7 +93,7 @@ impl Lamp {
 }
 /// Occurrences in a cell need not be adjacent: the order of blended surfaces
 /// still comes from the scene. Their lists are spliced in that same order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Lists {
     cells: HashMap<crate::DrawCell, HashMap<NodeId, std::ops::Range<usize>>>,
     pub reused: HashMap<usize, usize>,
@@ -105,7 +105,7 @@ impl Lists {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
     pub blockers: Option<Arc<crate::Blockers>>,
@@ -303,6 +303,27 @@ impl Batch {
         result.sky = view.environment.behind().map(&mut material);
         result.post = view.environment.post().map(material);
         result
+    }
+
+    /// A visible cell still needs its old mesh and rows while the replacement
+    /// uploads. Only the sky and the lens at the end of the list belong to the view.
+    pub fn with_environment(&self, env: &Environment) -> (Self, usize) {
+        let mut batch = self.clone();
+        batch.environment.clone_from(env);
+        let used = self.instances.iter().flat_map(|o| o.materials.iter().flatten()).max().map_or(0, |&i| i + 1);
+        batch.materials.truncate(used);
+        let mut material = |m: &Material| {
+            if let Some(index) =
+                batch.materials.iter().position(|v| v.same(m) && v.priority == m.priority && v.polish == m.polish)
+            {
+                return index;
+            }
+            batch.materials.push(m.clone());
+            batch.materials.len() - 1
+        };
+        batch.sky = env.behind().map(&mut material);
+        batch.post = env.post().map(material);
+        (batch, used)
     }
 }
 

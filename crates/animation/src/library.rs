@@ -6,7 +6,7 @@ use crate::graph::Graph;
 use crate::machine::Machine;
 use crate::pose_order::Above;
 use crate::rig::{Facts, Rig, Shown};
-use crate::skeleton::{Pose, Skeleton, plain};
+use crate::skeleton::{Pose, plain};
 use crate::space;
 use crate::space::By;
 use crate::{DollPlan, Motions, Mouth, Wish, retarget};
@@ -30,6 +30,8 @@ pub struct Library {
     pub(crate) motions: BTreeMap<String, Arc<Motions>>,
     /// One plan per model and graph, one mouth per recording.
     pub(crate) dolls: BTreeMap<String, BTreeMap<String, DollPlan>>,
+    /// Versions of the last complete set of limb components.
+    pub(crate) limbs_checked: Mutex<Option<crate::doll::LimbVersions>>,
     pub(crate) mouths: BTreeMap<String, Mouth>,
     /// Graphs that are ready for a model.
     machines: Mutex<BTreeMap<(String, String), Arc<Machine>>>,
@@ -63,13 +65,11 @@ struct Shared {
     fitted: Mutex<Vec<Fitted>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Fitted {
-    skeleton: Arc<Skeleton>,
-    /// Has the clips and what is known about them for this skeleton.
     rig: Arc<Rig>,
-    /// They have keys of their own, since the bones of the file rest in other directions.
     remade: bool,
+    physical: bool,
 }
 
 #[derive(Debug)]
@@ -155,6 +155,20 @@ impl Library {
         if graph.clips_from.0.is_empty() {
             return Ok(rig.clone());
         }
+        let physical = graph.doll.is_some() || graph.states.values().any(|s| s.limp.is_some());
+        if physical {
+            // Each file is fitted in full, even when the model later shadows a clip by name.
+            // Repeated references to the same file reuse its fitted keys.
+            let mut seen = std::collections::BTreeSet::new();
+            let shared = graph
+                .clips_from
+                .0
+                .iter()
+                .filter(|file| seen.insert(*file))
+                .filter_map(|file| self.shared.get(file))
+                .flat_map(|source| &source.rig.clips);
+            DollPlan::frame_count(rig, rig.clips.iter().chain(shared).map(AsRef::as_ref))?;
+        }
         let mut whole = Rig::clone(rig);
         for file in &graph.clips_from.0 {
             let Some(shared) = self.shared.get(file) else {
@@ -176,7 +190,7 @@ impl Library {
                     if advice.is_empty() { fix.into() } else { format!("{advice} {fix}") },
                 );
             }
-            let fitted = match shared.fit(rig) {
+            let fitted = match shared.fit(rig, physical) {
                 Ok(fitted) => fitted,
                 Err(_) if !lost.is_empty() => continue,
                 Err(fault) => {
@@ -366,20 +380,25 @@ impl Library {
 
 impl Shared {
     /// The clips for the skeleton of a model. Models with the same bones get the same keys.
-    fn fit(&self, to: &Rig) -> Result<Arc<Rig>> {
+    fn fit(&self, to: &Rig, physical: bool) -> Result<Arc<Rig>> {
         let mut fitted = self.fitted.lock().unwrap_or_else(PoisonError::into_inner);
         // The same skeleton can wear meshes whose morph targets come in a different order.
-        let fits = |f: &Fitted| self.rig.morphs.is_empty() || f.rig.morphs == to.morphs;
-        if let Some(known) =
-            fitted.iter().find(|f| fits(f) && (Arc::ptr_eq(&f.skeleton, &to.skeleton) || f.skeleton == to.skeleton))
+        let fits = |f: &Fitted| f.physical == physical && (self.rig.morphs.is_empty() || f.rig.morphs == to.morphs);
+        if let Some(known) = fitted
+            .iter()
+            .find(|f| fits(f) && (Arc::ptr_eq(&f.rig.skeleton, &to.skeleton) || f.rig.skeleton == to.skeleton))
         {
             return Ok(known.rig.clone());
         }
         // A rebake contains only the bones of the model that asked for it. A
         // different set of bones must start from the original, even if a facial
         // track alone would suffice to make the intermediate rig fit.
-        let remade =
-            fitted.iter().filter(|f| f.remade && fits(f) && f.skeleton.bones == to.skeleton.bones).map(|f| &*f.rig);
+        // A physical handover must also reconstruct precisely the same pose
+        // after loading the models in a different order.
+        let remade = fitted
+            .iter()
+            .filter(|f| !physical && f.remade && fits(f) && f.rig.skeleton.bones == to.skeleton.bones)
+            .map(|f| &*f.rig);
         let mut sources = std::iter::once(&self.rig).chain(remade);
         let seated = sources.find_map(|source| Some((source, retarget::seat(source, to)?)));
         let mut rig = Rig { clips: Vec::new(), facts: Vec::new(), ..to.clone() };
@@ -405,7 +424,7 @@ impl Shared {
             clips.into_iter().for_each(|clip| rig.add_clip(clip));
         }
         let rig = Arc::new(rig);
-        fitted.push(Fitted { skeleton: to.skeleton.clone(), rig: rig.clone(), remade });
+        fitted.push(Fitted { rig: rig.clone(), remade, physical });
         Ok(rig)
     }
 }
@@ -438,10 +457,21 @@ pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64)
 
 /// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
 pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
+    advance(world, library, seconds, tick, wishes);
+}
+
+pub(crate) fn advance(
+    world: &mut World,
+    library: &Library,
+    seconds: f64,
+    tick: u64,
+    wishes: &BTreeMap<Entity, Wish>,
+) -> Vec<Entity> {
+    let mut ready = Vec::new();
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
     let mut last: Option<(String, String, Arc<Machine>)> = None;
-    world.each::<(&mut Animator, Option<&mut Transform>, Option<&Build>)>(|entity, (animator, transform, build)| {
+    let mut advance = |entity, animator: &mut Animator, build: Option<&Build>| {
         let known = last.as_ref().filter(|(model, graph, _)| *model == animator.model && *graph == animator.graph);
         let machine = match known {
             Some((.., machine)) => machine.clone(),
@@ -454,21 +484,54 @@ pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u6
                     animator.fired.clear();
                     animator.moved = Vec3::ZERO;
                     animator.problem = fault.to_string();
-                    return;
+                    return None;
                 }
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let mut travel = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity));
-        travel.distance = if size == 1.0 { travel.distance } else { travel.distance.by(size as f32) };
-        if let Some(transform) = transform.filter(|_| travel.distance != Vec3::ZERO || travel.turn != 0.0) {
-            transform.position += space::turn(transform.rotation, space::times(travel.distance, transform.scale));
-            let turn = Quat::from_axis_angle(Vec3::UP, travel.turn.into());
-            transform.rotation = space::unit(transform.rotation * turn);
+        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity));
+        if limp {
+            ready.push(entity);
         }
-    });
+        Some((travel, size))
+    };
+    if library.dolls.is_empty() || world.first::<crate::Doll>().is_none() {
+        world.each::<(&mut Animator, Option<&mut Transform>, Option<&Build>)>(
+            |entity, (animator, transform, build)| {
+                if let Some((travel, size)) = advance(entity, animator, build) {
+                    travel.apply(transform, size);
+                }
+            },
+        );
+    } else {
+        // Requesting a mutable transform marks the column changed even for
+        // a paused clip. Write only the figures with actual root motion.
+        let mut moving = Vec::new();
+        world.each::<(&mut Animator, Option<&Build>)>(|entity, (animator, build)| {
+            if let Some((travel, size)) = advance(entity, animator, build)
+                && (travel.distance != Vec3::ZERO || travel.turn != 0.0)
+            {
+                moving.push((entity, travel, size));
+            }
+        });
+        for (entity, travel, size) in moving {
+            travel.apply(world.get_mut::<Transform>(entity), size);
+        }
+    }
     crate::attach::follow(world, library);
     crate::attach::span(world, library);
+    ready
+}
+
+impl crate::clip::Travel {
+    pub(crate) fn apply(self, transform: Option<&mut Transform>, size: f64) {
+        if let Some(transform) = transform.filter(|_| self.distance != Vec3::ZERO || self.turn != 0.0) {
+            let distance = if size == 1.0 { self.distance } else { self.distance.by(size as f32) };
+            transform.position += space::turn(transform.rotation, space::times(distance, transform.scale));
+            let turn = Quat::from_axis_angle(Vec3::UP, self.turn.into());
+            transform.rotation = space::unit(transform.rotation * turn);
+        }
+    }
 }
 
 /// Change the clip or state of an entity within `fade` seconds: `play(&mut world, player, "run", 0.2)?`.
@@ -505,6 +568,25 @@ impl<'a> Own<'a> {
             build: world.get(entity),
             place: world.global(entity),
         }
+    }
+}
+
+#[test]
+fn shared_clips_are_counted_together_before_the_first_fit() {
+    let mut lib = Library::with_mannequin();
+    for name in ["one", "two"] {
+        let mut rig = Rig::of(crate::mannequin());
+        rig.clips.clear();
+        rig.facts.clear();
+        rig.add_clip(crate::Clip::empty(name, 1900.));
+        lib.shared.insert(name.into(), Shared { rig, fitted: Mutex::default() });
+    }
+    for trigger in ["[doll]", "[states.fall]\nclip = 'idle'\nlimp = 0.1"] {
+        let graph = format!("clips_from = ['one', 'two']\n{trigger}");
+        lib.add_graph("fall", "fall.toml", &graph).unwrap();
+        let error = lib.check("mannequin", "fall").unwrap_err();
+        assert!(error.iter().any(|fault| fault.cause.contains("two") && fault.fix.contains("split")), "{error:?}");
+        assert!(lib.shared.values().all(|s| s.fitted.lock().unwrap().is_empty()));
     }
 }
 
@@ -569,8 +651,10 @@ mod fitted_faces {
         let source = Shared { rig, fitted: Mutex::default() };
         for length in [1., 2., 1.] {
             let target = Rig::of(&head(Vec3::new(length, 0., 0.), ["smile", "blink"]));
-            let made = source.fit(&target).unwrap();
-            assert_eq!(made.sample(&made.clips[0], 0.).morphs, [0.7, 0.2]);
+            for physical in [false, true] {
+                let made = source.fit(&target, physical).unwrap();
+                assert_eq!(made.sample(&made.clips[0], 0.).morphs, [0.7, 0.2]);
+            }
         }
     }
 
@@ -591,10 +675,12 @@ mod fitted_faces {
             model.nodes[1].name = bone.into();
             model.nodes[1].transform.basis = Quat::from_axis_angle(Vec3::UP, 0.7).into();
             let target = Rig::of(&model);
-            let fitted = source.fit(&target).unwrap();
-            let direct = retarget::clips(&source.rig, &target).unwrap();
-            assert!(fitted.clips[0].moves(1));
-            assert_eq!(target.sample(&fitted.clips[0], 0.), target.sample(&direct[0], 0.));
+            for physical in [false, true] {
+                let fitted = source.fit(&target, physical).unwrap();
+                let direct = retarget::clips(&source.rig, &target).unwrap();
+                assert!(fitted.clips[0].moves(1));
+                assert_eq!(target.sample(&fitted.clips[0], 0.), target.sample(&direct[0], 0.));
+            }
         }
     }
 
@@ -611,10 +697,12 @@ mod fitted_faces {
         assert_eq!(rig.facts[0].travel.distance.x, 1.);
         let source = Shared { rig, fitted: Mutex::default() };
         let target = Rig::of(&head(Vec3::UP, ["smile", "blink"]));
-        let fitted = source.fit(&target).unwrap();
-        assert_eq!(fitted.facts[0].carrier, None);
-        assert_eq!(fitted.facts[0].travel.distance, Vec3::ZERO);
-        assert_eq!(fitted.sample(&fitted.clips[0], 0.5).morphs, [0.7, 0.2]);
+        for physical in [false, true] {
+            let fitted = source.fit(&target, physical).unwrap();
+            assert_eq!(fitted.facts[0].carrier, None);
+            assert_eq!(fitted.facts[0].travel.distance, Vec3::ZERO);
+            assert_eq!(fitted.sample(&fitted.clips[0], 0.5).morphs, [0.7, 0.2]);
+        }
     }
 
     #[test]

@@ -3,31 +3,49 @@
 //! All of it is asked anew for a moment and changes nothing. The loudspeaker makes the way from one moment to the next
 //! smooth, and `inspect` tells the moment itself.
 use super::ear::Ear;
+use super::motion::Motion;
 use super::parts::{Echo, Hearing, Room, Surface};
+use super::rays::Rays;
 use crate::game::Place;
 use agentengine_audio::Reverb;
 use agentengine_core::{Transform3D, Vec3};
-use agentengine_reflect::{Reflect, Wall};
+use agentengine_reflect::{Hit, Reflect, Wall};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cell::Cell;
 
 /// What stands between two places, from whatever physics the game has.
 pub type Walls<'a> = &'a dyn Fn(Vec3, Vec3, bool) -> Option<Wall>;
+pub type Hits<'a> = &'a dyn Fn(Vec3, Vec3, f32, bool) -> Option<Hit>;
 
 /// The physics can be any part of the state, or a part of one.
+fn each(game: &dyn Reflect, mut ask: impl FnMut(&dyn Reflect)) {
+    game.each_part(&mut |part| {
+        ask(part.item);
+        part.item.each_part(&mut |part| ask(part.item));
+    });
+}
+
+pub fn hit_in(game: &dyn Reflect, from: Vec3, way: Vec3, most: f32, flat: bool) -> Option<Hit> {
+    let mut found: Option<Hit> = None;
+    each(game, |item| {
+        if let Some(hit) = item.first_hit(from, way, most, flat)
+            && found.is_none_or(|old| hit.distance < old.distance)
+        {
+            found = Some(hit);
+        }
+    });
+    found
+}
+
 pub fn wall_in(game: &dyn Reflect, from: Vec3, to: Vec3, flat: bool) -> Option<Wall> {
     let mut found: Option<Wall> = None;
-    let mut ask = |item: &dyn Reflect| {
+    each(game, |item| {
         let wall = item.wall_between(from, to, flat);
         found = match (found, wall) {
             (Some(a), Some(b)) if a.parts() != b.parts() => Some(if a.parts() { a } else { b }),
             (Some(a), Some(b)) => Some(Wall { far: a.far.min(b.far), ..if a.near <= b.near { a } else { b } }),
             (a, b) => a.or(b),
         };
-    };
-    game.each_part(&mut |part| {
-        ask(part.item);
-        part.item.each_part(&mut |part| ask(part.item));
     });
     found
 }
@@ -57,6 +75,8 @@ pub struct Around<'a> {
     pub world: Option<&'a World>,
     pub ear: Ear,
     pub walls: Walls<'a>,
+    pub hits: Hits<'a>,
+    pub motion: Option<&'a Motion>,
     /// Of the game, for scenes that say nothing.
     pub usual: Option<Hearing>,
 }
@@ -102,7 +122,7 @@ pub struct Box3 {
 }
 
 /// A place that a sound has, as a point of space.
-fn point(place: Place) -> Option<(Vec3, bool)> {
+pub(super) fn point(place: Place) -> Option<(Vec3, bool)> {
     match place {
         Place::Everywhere => None,
         Place::At(at) => Some((at, false)),
@@ -118,14 +138,19 @@ fn metre(ear: &Ear) -> f32 {
     }
 }
 
+impl Hearing {
+    pub(crate) fn of(world: Option<&World>, usual: Option<Self>) -> Option<Self> {
+        world.and_then(|world| world.first::<Self>()).map(|(_, hearing)| *hearing).or(usual)
+    }
+}
+
 impl<'a> Around<'a> {
     pub fn metre(&self) -> f32 {
         metre(&self.ear)
     }
     /// What the scene says about hearing, or the game. `None` for one where nobody has asked for it.
     pub fn hearing(&self) -> Option<Hearing> {
-        let own = self.world.and_then(|world| world.first::<Hearing>()).map(|(_, hearing)| *hearing);
-        own.or(self.usual)
+        Hearing::of(self.world, self.usual)
     }
     /// Whether the place matters at all.
     pub fn matters(&self) -> bool {
@@ -218,21 +243,15 @@ impl<'a> Around<'a> {
         if flat != is_flat {
             return 0.;
         }
-        let ask = |from: Vec3, to: Vec3| {
-            spent.set(spent.get() + 1);
-            (self.walls)(from, to, flat)
-        };
-        between(&ask, head, at, flat)
+        let rays = Rays::new(self, spent);
+        between(&|from, to| rays.wall_between(from, to), head, at, flat)
     }
 
     /// The size of the place from the distances to its walls. `None` outside.
     pub fn measure(&self, spent: &Cell<u32>) -> Option<Measured> {
         let (head, flat) = self.head()?;
-        let unit = metre(&self.ear);
-        let ask = |way: Vec3, reach: f32| {
-            spent.set(spent.get() + 1);
-            (self.walls)(head, head + way * f64::from(reach * unit), flat)
-        };
+        let rays = Rays::new(self, spent);
+        let ask = |way: Vec3, reach: f32| rays.wall_between(head, head + way * f64::from(reach * rays.metre));
         // Across, around and up. In a flat world around is up and down too.
         let around = |i: usize| {
             let turn = i as f32 * std::f32::consts::FRAC_PI_4;
@@ -462,7 +481,14 @@ mod tests {
         };
         let ear = Ear::Space(Transform3D { origin: Vec3::new(1., 0.2, -2.), ..Transform3D::IDENTITY });
         let spent = Cell::new(0);
-        let around = Around { world: None, ear, walls: &room, usual: Some(Hearing::default()) };
+        let around = Around {
+            world: None,
+            ear,
+            walls: &room,
+            hits: &|_, _, _, _| None,
+            motion: None,
+            usual: Some(Hearing::default()),
+        };
         let found = around.measure(&spent).unwrap();
         assert!(spent.get() < 16 && found.open == 0.);
         for (side, wanted) in found.size.iter().zip([8., 3., 12.]) {

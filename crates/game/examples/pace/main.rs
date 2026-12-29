@@ -33,6 +33,9 @@ use std::time::{Duration, Instant};
 
 mod count;
 mod crowd;
+#[path = "../common/processor.rs"]
+mod processor;
+use processor::Rate;
 
 /// What can be added to the camp. It is off without `--with NAME`. One line each.
 const WITH: &[(&str, fn(&mut World))] = &[
@@ -245,6 +248,7 @@ struct Counts {
     /// Of the first state.
     hash: String,
     card: String,
+    rates: Vec<Rate>,
 }
 
 /// A program, what is added to its camp, and which `variant!` it takes.
@@ -357,6 +361,7 @@ impl Running {
         }
         let all = self.ask("pace", json!({"count": 15, "size": [1920, 1080]}))?;
         for one in all.as_array().into_iter().flatten() {
+            counts.rates.push(Rate::read(one)?);
             add_time(times, TICK, one["tick"].as_f64().unwrap_or_default());
             let mut sums: Times = Vec::new();
             let mut names = Vec::new();
@@ -411,6 +416,10 @@ fn measure(programs: &[Program]) -> Result<Vec<(Vec<Times>, Counts)>> {
             }
         }
         times.into_iter().zip(&mut all).for_each(|(times, (rounds, _))| rounds.push(times));
+    }
+    let rates = all.iter().map(|(_, counts)| Rate::median(&counts.rates)).collect::<Result<Vec<_>>>()?;
+    if let [before, now] = rates[..] {
+        now.check(before)?;
     }
     Ok(all)
 }
@@ -537,6 +546,16 @@ fn table(rows: &[Row], old: Option<&Counts>, new: &Counts) -> String {
     if let Some(old) = old.filter(|old| counts(old) != counts(new)) {
         out += &format!("\nbefore: {}", counts(old));
     }
+    for (name, counts) in old.map(|old| ("before", old)).into_iter().chain([("now", new)]) {
+        if let Ok(rate) = Rate::median(&counts.rates) {
+            out += &format!(
+                "\nprocessor {name}: {:.1}% of full speed ({} ns, full {} ns)",
+                rate.percent(),
+                rate.fixed_ns,
+                rate.full_ns
+            );
+        }
+    }
     out
 }
 
@@ -550,9 +569,12 @@ fn against(file: &Path, me: &Path) -> Result<bool> {
             all.iter_mut().zip(measure(&[Program::new(&program, None), Program::new(me, None)])?)
         {
             rounds.extend(new);
+            let mut last = last;
+            last.rates.append(&mut counts.rates);
             *counts = last;
         }
         let [(old, before), (new, now)] = &all[..] else { return Err(Fault::new("two programs were asked")) };
+        Rate::median(&now.rates)?.check(Rate::median(&before.rates)?)?;
         let mut rows = rows(old, new);
         let slower = rows.iter().filter(|row| row.is_slower).map(|row| row.name.clone());
         let left: Vec<String> = slower.filter(|name| suspects.as_ref().is_none_or(|all| all.contains(name))).collect();

@@ -46,7 +46,7 @@ env:
 jobs:
   # The gate knows which tests a file reaches, and every other job follows what it says. The queue has tested the commit
   # that comes to `main`, which only runs what takes too long for the queue, or everything to save new caches. The first
-  # parent of what GitHub checks out is the commit before it.
+  # parent of what GitHub checks out is the commit before it, but the queue can bring several commits to `main` at once.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -65,7 +65,16 @@ jobs:
           cache-on-failure: true
       - run: cargo build -p agentengine-gate
       - id: jobs
-        run: target/debug/agentengine-gate jobs HEAD^1 ${{ github.event_name == 'push' && '--main' || '' }} | tee -a "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git fetch -q --depth=1 origin "$BEFORE"
+            set -- "$BEFORE" --main
+          else
+            set -- HEAD^1
+          fi
+          target/debug/agentengine-gate jobs "$@" | tee -a "$GITHUB_OUTPUT"
 
   format:
     runs-on: ubuntu-24.04
@@ -128,8 +137,6 @@ jobs:
     timeout-minutes: 120
     env:
       AGENTENGINE_GPU: software
-      # Mesa compiles each shader for the processor. Kept with the crates, that takes a sixth from the tests.
-      MESA_SHADER_CACHE_DIR: /home/runner/mesa
       PACKAGES: ${{ matrix.packages }}
       ONLY: ${{ matrix.only }}
     steps:
@@ -142,8 +149,8 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Not the shaders of Mesa: they are code for one processor, and the next runner can have an older one.
           key: ${{ matrix.part == 'docs' && 'game' || matrix.part }}
-          cache-directories: /home/runner/mesa
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       # The tests build new games without the network.
