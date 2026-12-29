@@ -39,8 +39,9 @@ pub fn works() {
     WORK.fetch_add(1, Ordering::Relaxed);
 }
 
-/// How long `alive` watches whether the simulation gets on.
-const GLANCE: Duration = Duration::from_millis(150);
+/// How long `alive` watches whether the simulation gets on. It answers at the first sign, so only one that is stuck
+/// takes so long. On a Mac a healthy one was once in a while still for more than 150 ms.
+const GLANCE: Duration = Duration::from_millis(500);
 
 pub struct Options {
     /// The worktree. The file with the port and the token goes to its `.x/run`.

@@ -286,6 +286,10 @@ impl Assemblies {
         self.banks.insert(id, Source::Streamed(bank.clone()));
         Ok(())
     }
+    // Stable across edits to a slot, different when the assembly itself is replaced.
+    pub(in crate::renderer) fn identity(&self, id: NodeId) -> Option<u64> {
+        self.banks.get(&id).map(|source| source.bank().identity)
+    }
     pub fn groups(&self, id: NodeId) -> impl Iterator<Item = &Group> {
         self.banks[&id].bank().groups.iter().filter(|g| !g.slots.is_empty())
     }

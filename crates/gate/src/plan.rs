@@ -177,6 +177,8 @@ impl Plan {
         }
         let tests = || self.tests.iter().map(String::as_str).filter(|_| again);
         let light = |above| tests().filter(move |n| !HEAVY.contains(n) && self.above.contains(*n) == above);
+        // The tests of `cli` read the sources of the engine, so any code can break them, and they take 3 minutes.
+        let cli = if self.code && again { "-p agentengine-cli" } else { "" };
         let heavy = |name: &&str| main && self.code || self.tests.contains(*name);
         let mut jobs = vec![
             ("game", packages(light(true)), String::new()),
@@ -190,7 +192,7 @@ impl Plan {
                 },
                 String::new(),
             ),
-            ("cli", packages(HEAVY[..1].iter().copied().filter(heavy)), String::new()),
+            ("cli", cli.to_owned(), String::new()),
             ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
         ];
         if jobs[4].1.is_empty() && !self.pieces.is_empty() {
@@ -335,12 +337,12 @@ mod tests {
         };
         for (file, branch, main) in [
             ("docs/Interface.md", "docs", ""),
-            ("crates/cli/src/main.rs", "cli", "cli kits"),
-            ("kits/move/car/src/car.rs", "kits", "cli kits"),
-            ("crates/physics/src/lib.rs", "game crates", "cli kits"),
-            ("crates/game/src/lib.rs", "game", "cli kits"),
-            ("crates/video/Cargo.toml", "game crates", "game crates cli kits"),
-            ("Cargo.lock", "game crates", "game crates cli kits"),
+            ("crates/cli/src/main.rs", "cli", "kits"),
+            ("kits/move/car/src/car.rs", "cli kits", "kits"),
+            ("crates/physics/src/lib.rs", "game crates cli", "kits"),
+            ("crates/game/src/lib.rs", "game cli", "kits"),
+            ("crates/video/Cargo.toml", "game crates cli", "game crates cli kits"),
+            ("Cargo.lock", "game crates cli", "game crates cli kits"),
             (CHECKS, "game crates cli kits", "game crates cli kits"),
         ] {
             assert_eq!((&*parts(&jobs(file, false)), &*parts(&jobs(file, true))), (branch, main), "{file}");
