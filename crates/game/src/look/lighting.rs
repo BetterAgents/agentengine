@@ -11,17 +11,21 @@ pub(crate) use pending::{check, read};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
 #[reflect(default, check = Self::read)]
 pub struct Cover {
-    /// Approximate fraction covered, from 0 for a clear sky to 1 for overcast.
+    /// Share of the sky covered, from 0 for a clear one to 1 for overcast. Every seed covers it to within 0.05 on average
+    /// while the clouds move, and to within about 0.1 at any moment.
     #[reflect(min = 0, max = 1)]
     pub amount: f32,
-    /// Width of the repeating tile in metres. Give a positive size and height when amount is above zero.
+    /// Width of the repeating tile in metres. Give a positive size and height when amount is above zero. With `draw`,
+    /// take at least twice the height, or the eye sees the same clouds side by side.
     #[reflect(min = 0)]
     pub size: f32,
     /// Height in metres above the origin of the world.
     pub height: f32,
-    /// Speed along X and Z in metres per second. The second layer moves at half speed.
+    /// Speed along X and Z in metres per second. The second layer moves at half speed. Keep it the same for a whole game.
+    /// It counts from the first tick, so another wind makes the clouds jump. For other weather change `amount` and `shade`.
     pub wind: Vec2,
-    /// How much sunlight a full cloud hides. The default of 0 leaves the sun alone.
+    /// How much sunlight a full cloud hides. The default of 0 leaves the sun alone. Below two degrees above the horizon
+    /// the shadows fade.
     #[reflect(min = 0, max = 1)]
     pub shade: f32,
     /// Changes the shapes without changing the wind or the amount.

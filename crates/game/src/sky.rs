@@ -245,7 +245,8 @@ impl Sky {
     /// the mood `night` and thus a moon, the first goes out, and then the other comes up. What only one of them says, such
     /// as `sun`, counts all the time, so say it in both. That goes for the `tone` too: another one comes half way, with a
     /// step in the picture, and its first picture takes long. If only one has `bloom` or `halation`, for which `glow` and
-    /// `halo` rest, those of the other go out first, and then it comes up.
+    /// `halo` rest, those of the other go out first, and then it comes up. Clouds in `cover` change their `amount` and
+    /// `shade` all the time if the rest of them is the same in both, and else half way.
     ///
     /// A `turn` is the same for both pictures. If the two differ, everything around turns on the way.
     #[must_use]
@@ -398,7 +399,7 @@ impl Sky {
             motion_blur: near.motion_blur,
             render_height: near.render_height,
             lamps: near.lamps,
-            cover: near.cover,
+            cover: crate::Cover::between(from.cover, to.cover, by),
             reflections: near.reflections,
             rays: near.rays,
             upscale: near.upscale,

@@ -70,15 +70,64 @@ fn overhead_is_independent_of_the_picture_and_of_the_height_of_the_observer() {
         for tick in [Tick(0), Tick(1), Tick(2_160_001), Tick(0)] {
             let at = sky.cover_at(tick, p);
             assert_eq!(at, other.cover_at(tick, p + Vec3::UP * 2000.));
-            let far = p + Vec3::new(-100_000., 0., 100_000.);
-            assert_eq!(at, sky.cover_at(tick, far));
-            assert_eq!(at, sky.cover_at(Tick(tick.0 + 2_160_000), far));
         }
         let step = sky.cover_at(Tick(1), p) - sky.cover_at(Tick(0), p);
         assert!(step.abs() < 0.12, "a jump of {step} in a tenth of a metre at {p:?}");
         changes += usize::from(step != 0.);
     }
     assert!(changes > 10);
+}
+
+#[test]
+fn a_hundred_kilometres_out_and_after_ten_hours_the_same_clouds_are_overhead() {
+    let sky = Sky { cover: Some(cloud()), ..Default::default() };
+    // Whole 60ths of a metre cannot round. A tile has 30 000 of them, and neither the place nor the time is a
+    // whole number of tiles.
+    let part = |n: i64| n.rem_euclid(30_000) as f64 / 60.;
+    let mut kinds = [0; 3];
+    for i in 0..400 {
+        let (x, z, tick) = (37 * i - 400_549, 400_879 - 18 * i, 2_163_457 + 11 * i);
+        let offset = [[part(6 * tick), part(-2 * tick)], [part(3 * tick), part(-tick)]];
+        let expected = render::Cover { offset, ..cloud().into() }.at([part(15 * x), part(15 * z)]);
+        let place = Vec3::new(x as f32 / 4., 12., z as f32 / 4.);
+        let at = sky.cover_at(Tick(tick as u64), place);
+        assert!((at - expected).abs() < 1e-4, "{at} and not {expected} at {place:?} on tick {tick}");
+        kinds[usize::from(at > 0.) + usize::from(at == 1.)] += 1;
+    }
+    assert!(kinds.iter().all(|n| *n > 20), "{kinds:?}");
+}
+
+#[test]
+fn clouds_grow_on_the_way_to_another_sky() {
+    let few = Cover { amount: 0.2, shade: 0.4, ..cloud() };
+    let many = Cover { amount: 0.8, shade: 0.8, ..cloud() };
+    let sky = |cover: Option<Cover>| Sky { cover, ..Default::default() };
+    let way = |a: Option<Cover>, b: Option<Cover>| {
+        [0., 0.25, 0.49, 0.51, 1.].map(|by| Sky::between(&sky(a), &sky(b), by).cover)
+    };
+    let close = |cover: Option<Cover>, amount: f32, shade: f32| {
+        let cover = cover.unwrap();
+        assert!((cover.amount - amount).abs() < 1e-6 && (cover.shade - shade).abs() < 1e-6, "{cover:?}");
+        assert_eq!(Cover { amount: 0.8, shade: 0.8, ..cover }, many);
+    };
+    let [start, quarter, before, after, end] = way(Some(few), Some(many));
+    assert_eq!((start, end), (Some(few), Some(many)));
+    close(quarter, 0.35, 0.5);
+    close(before, 0.494, 0.596);
+    close(after, 0.506, 0.604);
+    // A clear sky is no other weather, whether it says nothing, only a zero, or a zero and all the rest.
+    for clear in [None, Some(Cover::default()), Some(Cover { amount: 0., ..few }), Some(Cover { amount: 0., ..many })] {
+        let [_, quarter, before, after, _] = way(clear, Some(many));
+        close(quarter, 0.2, 0.8);
+        close(before, 0.392, 0.8);
+        close(after, 0.408, 0.8);
+        close(way(Some(many), clear)[1], 0.6, 0.8);
+    }
+    assert_eq!(way(None, None), [None; 5]);
+    // Other shapes cannot be mixed.
+    for other in [Cover { seed: 4, ..few }, Cover { size: 700., ..few }, Cover { wind: Vec2::ZERO, ..few }] {
+        assert_eq!(way(Some(other), Some(many)), [other, other, other, many, many].map(Some));
+    }
 }
 
 #[test]
@@ -91,7 +140,7 @@ fn a_thousand_places_agree_in_two_processes() {
             use std::fmt::Write;
             let x = (i.wrapping_mul(2_654_435_761) % 4000) as f32 / 8. - 250.;
             let z = (i.wrapping_mul(1_597_334_677).rotate_left(11) % 4000) as f32 / 8. - 250.;
-            let tick = Tick(if i % 2 == 0 { 2_160_000 } else { 0 } + u64::from(i));
+            let tick = Tick(if i % 2 == 0 { 2_163_457 } else { 0 } + u64::from(i));
             let amount = sky.cover_at(tick, Vec3::new(x, 0., z));
             assert!((0. ..=1.).contains(&amount));
             write!(bits, "{:08x}", amount.to_bits()).unwrap();

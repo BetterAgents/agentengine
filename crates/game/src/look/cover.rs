@@ -28,6 +28,25 @@ impl Cover {
         }
     }
 
+    /// On the way from one sky to another. The clouds grow and shrink as long as they stay the same clouds: a clear
+    /// sky has no shape of its own, but another seed, size, height or wind comes half way.
+    pub(crate) fn between(from: Option<Self>, to: Option<Self>, by: f32) -> Option<Self> {
+        let clear = |of: Self| Self { amount: 0., ..of };
+        let (a, b) = (from.or(to.map(clear))?, to.or(from.map(clear))?);
+        let a = if a.amount > 0. { a } else { clear(b) };
+        let b = if b.amount > 0. { b } else { clear(a) };
+        let mix = |a: f32, b: f32| a + (b - a) * by;
+        let mixed = Self { amount: mix(a.amount, b.amount), shade: mix(a.shade, b.shade), ..a };
+        let same = Self { amount: b.amount, shade: b.shade, ..a } == b;
+        Some(if same {
+            mixed
+        } else if by < 0.5 {
+            a
+        } else {
+            b
+        })
+    }
+
     pub(crate) fn at_tick(self, tick: Tick) -> render::Cover {
         let mut layer = render::Cover::from(self);
         if self.amount <= 0. || self.size <= 0. || !self.size.is_finite() {
