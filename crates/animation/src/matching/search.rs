@@ -130,6 +130,20 @@ impl Motions {
         self.pauses(i) || displacement(&steps[20], &steps[30]) < 0.25 * displacement(&steps[0], &steps[10])
     }
 
+    // A step can begin with a sideways sway. Project its first frame onto
+    // the predicted second, including turns at a metre's reach. Less than
+    // half the mean pace counts as a lead-in.
+    pub(super) fn waits(&self, i: usize) -> bool {
+        let Some(rows) = self.frames.get(i..=i + 30) else { return false };
+        let start = &rows[0];
+        let delta = |ahead: usize| {
+            let end = &rows[ahead];
+            Vec3::new(end.root.x - start.root.x, end.yaw - start.yaw, end.root.z - start.root.z)
+        };
+        let step = delta(30);
+        delta(1).dot(step) * 60. < step.dot(step)
+    }
+
     pub(super) fn pauses(&self, i: usize) -> bool {
         self.quiet(i, i, ROWS)
     }

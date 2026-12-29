@@ -91,6 +91,24 @@ fn a_delayed_step_does_not_reverse_to_gain_a_longer_take() {
 }
 
 #[test]
+fn a_mirrored_lead_in_only_plays_once_before_the_step() {
+    let source = recording(33, |i| {
+        let x = match i {
+            1 => 1.,
+            4 => -1.,
+            _ => 0.,
+        };
+        (x, -4. * i.saturating_sub(8) as f32, 0.)
+    });
+    let (bytes, _) = bvh(&source, "mirror = true").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let path = [10, 20, 30].map(|i| (set.frames[i].root - set.frames[0].root, 0.));
+    let wish = crate::Wish { path: Some(path), ..Default::default() };
+    let travelled = travel(set, |_| wish, 60);
+    assert!((travelled.z - path[2].0.z).abs() < 0.001, "{travelled:?} vs {:?}", path[2].0);
+}
+
+#[test]
 fn small_changes_to_speed_do_not_rewind_a_delayed_step() {
     for heading in [0., 0.6] {
         for (count, delay, speed) in [(34, 7, 0.60), (37, 10, 0.85), (121, 68, 0.84), (181, 68, 0.84)] {

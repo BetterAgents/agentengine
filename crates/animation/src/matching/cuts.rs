@@ -449,12 +449,17 @@ pub(crate) fn step(
                     });
             }
             let row = &set.frames[next];
-            if next > i || row.clip != set.frames[i].clip {
-                return false;
-            }
             // An imperfect recording can miss the desired heading on every tick.
             // Rewind for a turn only if the replacement actually turns as well.
             if turn.is_some_and(|ahead| across(ahead, matched.clips[usize::from(row.clip)].directions(set, next))) {
+                return false;
+            }
+            if row.clip != set.frames[i].clip {
+                // Mirrored starts can win on alternating searches. Finish
+                // the chosen step before trading it for another lead-in.
+                return !stop && prediction.is_some() && set.waits(next) && set.excursion(i) > SWAY_SQUARED;
+            }
+            if next > i {
                 return false;
             }
             prediction.is_some_and(|cut| !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
