@@ -108,17 +108,63 @@ fn remedies<'a>(world: &'a World, entity: Entity, graphs: &BTreeMap<String, f64>
 }
 
 /// All about one model: the name of one in the game, or any file.
-pub fn one(base: &Base, name: &str) -> Result<String> {
+pub fn one(base: &Base, name: &str, graph: Option<&str>) -> Result<String> {
+    if name == "mannequin" {
+        let model = agentengine_animation::mannequin();
+        let review = report(base, name, model, &BTreeMap::new(), graph, false)?;
+        return Ok(format!("mannequin\n{review}"));
+    }
     let folder = base.folder.join("assets");
     let inside = below(Path::new(name), &folder).unwrap_or_else(|| name.into());
     if inside.is_absolute() {
-        return outside(&inside, &base.folder);
+        return outside(&inside, base, graph);
     }
     let inside = inside.to_string_lossy().replace('\\', "/");
     let inside = inside.trim_start_matches("./").trim_start_matches("assets/");
     let (path, model) = base.library.find::<Model>(inside)?;
     let assets = base.library.assets().ok_or_else(|| Fault::new("the game has no assets"))?;
-    Ok(format!("assets/{path}\n{}", look(&assets, &rules(&folder), &path, &model)))
+    let images = pictures(&assets, &rules(&folder), &path, &model);
+    let review = report(base, &path, &model, &images, graph, true)?;
+    Ok(format!("assets/{path}\n{review}"))
+}
+
+/// Use a private fit, so inspecting a different graph does not change the running figures.
+fn report(
+    base: &Base,
+    file: &str,
+    model: &Model,
+    images: &BTreeMap<String, Picture>,
+    graph: Option<&str>,
+    siblings: bool,
+) -> Result<String> {
+    use crate::figures::{FOLDER, Figures, source};
+    let Some(name) = graph else { return Ok(review_text(file, model, images, None)) };
+    let graphs = base.library.texts(FOLDER)?;
+    let (path, text) = if let Some((_, path, text)) = graphs.iter().find(|(key, ..)| key == name) {
+        (format!("assets/{path}"), text.as_str())
+    } else if let Some(text) = source(name) {
+        (format!("{name}.toml"), text)
+    } else {
+        let names = graphs.iter().map(|(key, ..)| key.as_str()).chain(["person"]);
+        return Err(Fault::new(format!("there is no graph `{name}`"))
+            .at(format!("assets/{FOLDER}/{name}.toml"), 0)
+            .fix(agentengine_reflect::closest(name, names)));
+    };
+    let mut figures = Figures::default();
+    figures.library.add(file, model);
+    figures.library.add_graph(name, &path, text).map_err(|problems| {
+        problems
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Fault::new("this is not a graph").at(&path, 0).fix("give the graph a state"))
+    })?;
+    if siblings && let Some(fault) = figures.clips(file, file, &base.library).into_iter().next() {
+        return Err(fault);
+    }
+    if let Some(fault) = figures.shared(name, &path, text, &base.library).into_iter().next() {
+        return Err(fault);
+    }
+    figures.library.review_model(file, name, model, images)
 }
 
 /// The path of a file below a folder, also when one of them is written with `..` or leads through a link.
@@ -136,10 +182,6 @@ fn rules(sources: &Path) -> Rules {
     Rules::read(sources).unwrap_or_default()
 }
 
-fn look(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> String {
-    review_text(path, model, &pictures(assets, rules, path, model), None)
-}
-
 fn pictures(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> BTreeMap<String, Picture> {
     let asked = rules.compresses(path);
     let picture = |image: &&str| {
@@ -150,7 +192,8 @@ fn pictures(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> BTreeM
 }
 
 /// A file that is not in the game yet, cooked as if it was.
-fn outside(file: &Path, game: &Path) -> Result<String> {
+fn outside(file: &Path, base: &Base, graph: Option<&str>) -> Result<String> {
+    let game = &base.folder;
     let shown = file.display().to_string();
     let bytes = std::fs::read(file).map_err(|e| Fault::from(e).at(&shown, 0))?;
     let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -185,10 +228,10 @@ fn outside(file: &Path, game: &Path) -> Result<String> {
     }
     let (assets, rules) = (Assets::open(&out)?, rules(&sources));
     // Without its pictures it is not cooked, and there is still something to say.
-    let review = match assets.get::<Model>(&name) {
-        Ok(model) => look(&assets, &rules, &name, &model),
-        Err(_) => look(&assets, &rules, &name, &gltf.model),
-    };
+    let cooked = assets.get::<Model>(&name).ok();
+    let model = cooked.as_deref().unwrap_or(&gltf.model);
+    let images = pictures(&assets, &rules, &name, model);
+    let review = report(base, &name, model, &images, graph, false)?;
     Ok(format!("{shown}, not in the game yet\n{review}"))
 }
 

@@ -90,6 +90,10 @@ test = true
 name = "echo"
 required-features = ["physics"]
 
+[[example]]
+name = "dolls"
+required-features = ["physics"]
+
 # How fast the engine is.
 [[example]]
 name = "pace"

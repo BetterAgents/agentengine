@@ -76,16 +76,25 @@ pub fn review(file: &str, model: &Model, pictures: &BTreeMap<String, Picture>) -
     review_rig(file, model, pictures, &Rig::of(model))
 }
 
-/// The report for one requested model. Extra tables follow the findings so none of them take their place.
+/// The report for one file, using its embedded clips. For the complete set see [`crate::Library::review_model`].
 pub fn review_text(
     file: &str,
     model: &Model,
     pictures: &BTreeMap<String, Picture>,
     graph: Option<&crate::Graph>,
 ) -> String {
-    let rig = Rig::of(model);
-    let mut text = review_rig(file, model, pictures, &rig).text();
-    for line in crate::describe::tell(model, &rig, graph) {
+    fitted_text(file, model, pictures, &Rig::of(model), graph)
+}
+
+pub(crate) fn fitted_text(
+    file: &str,
+    model: &Model,
+    pictures: &BTreeMap<String, Picture>,
+    rig: &Rig,
+    graph: Option<&crate::Graph>,
+) -> String {
+    let mut text = review_rig(file, model, pictures, rig).text();
+    for line in crate::describe::tell(model, rig, graph) {
         text.push('\n');
         text.push_str(&line);
     }

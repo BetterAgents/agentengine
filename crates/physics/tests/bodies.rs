@@ -2,7 +2,7 @@
 #![cfg(feature = "space")]
 mod common;
 use agentengine_core::{Quat, Vec3};
-use agentengine_physics::{Axis, Body, BodyKind, Collider, Event, Filter, Piece, Shape};
+use agentengine_physics::{Axis, Body, BodyKind, Collider, Event, Filter, Joint, JointKind, Piece, Shape};
 use agentengine_world::{Entity, Transform, World};
 use common::{Scene, at, near};
 
@@ -630,4 +630,35 @@ fn a_floor_of_many_parts_is_touched_like_one_of_a_box() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_sleeping_limb_and_its_collider_stay_together_beside_an_active_one() {
+    let mut scene = Scene::new();
+    let resting = scene.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    let other = scene.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    let kind = JointKind::Limb {
+        middle: Quat::IDENTITY,
+        axis: Vec3::UP,
+        swing: 75.,
+        twist: [-10., 10.],
+        aim: Quat::IDENTITY,
+        tone: [0., 0.],
+    };
+    let upper = scene.add("upper", at(0., 2.2, 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    scene.world.insert(resting, Joint::new(kind, upper).at(Vec3::UP * 0.6));
+    scene.body(other).can_sleep = false;
+    scene.run(1);
+    scene.physics.sleep(&mut scene.world, resting);
+    scene.physics.sleep(&mut scene.world, upper);
+    for _ in 0..8 {
+        scene.run(1);
+        let centre = scene.place(resting);
+        let hit = scene.physics.ray(centre + Vec3::UP, Vec3::DOWN, 2., &Filter::all().without(upper)).unwrap();
+        assert_eq!(hit.entity, resting);
+        near(hit.distance, 0.5, 1e-6);
+        if scene.physics.is_asleep(resting) {
+            assert_eq!(scene.body(resting).velocity, Vec3::ZERO);
+        }
+    }
 }
