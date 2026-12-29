@@ -411,11 +411,23 @@ fn apply_palette(
     let mut edits = Vec::new();
     for (s, (surface, own)) in surfaces.iter().zip(bends.iter_mut()).enumerate() {
         for (i, &point) in surface.positions.iter().enumerate() {
-            let before = own.row(i);
+            let mut before = own.row(i);
             let mut edited = before;
             edited.edit(|j, w| spread(point, j, w));
             if edited != before {
-                edits.push(((s, i), before));
+                // Both blends normalize later. Put their source rows on the
+                // same scale so only relative edits can move a residual or pivot.
+                let weights = edited.slots().1;
+                if rescaled(&before.slots().1, &weights) {
+                    let scale = |_: &mut [u16], w: &mut [f32]| w.copy_from_slice(&weights[..w.len()]);
+                    before.edit(scale);
+                    if let Some(ordered) = alternate.get_mut(&(s, i)) {
+                        ordered.edit(scale);
+                    }
+                }
+                if edited != before {
+                    edits.push(((s, i), before));
+                }
                 edited.swap(own, i);
             }
         }
@@ -680,6 +692,18 @@ impl Choices {
         }
         dual
     }
+}
+
+fn rescaled(old: &[f32; 8], new: &[f32; 8]) -> bool {
+    if new[0] == old[0] || new[0] <= 0. || old[0] <= 0. {
+        return false;
+    }
+    // Dividing two rounded values can miss the original multiplier by
+    // one float. Require it to reproduce every weight exactly.
+    let scale = new[0] / old[0];
+    [scale, scale.next_down(), scale.next_up()]
+        .into_iter()
+        .any(|s| s > 0. && s.is_finite() && old.iter().zip(new).all(|(&a, &b)| a * s == b))
 }
 
 // Keep the winner chosen before rounding if an edit cannot overtake it.
@@ -1931,6 +1955,60 @@ fn skin_groups_a_common_output_can_copy_a_cooked_residual() -> Result<()> {
     eprintln!("same cooked residual {weights:?}, pivots {pivots:?}, 1 mm edge now {edge} m");
     assert_eq!(pivots, [0, 0]);
     assert!((edge - 0.001).abs() < 1e-7);
+    Ok(())
+}
+
+#[test]
+fn skin_guard_proportional_weights_keep_the_cooked_winner() -> Result<()> {
+    let model = pivot_model(false)?;
+    for limit in [4, 8] {
+        for scale in [0.5, 2., 0.3] {
+            let suit = ordered_palette(&model, limit, &|_, _, w| {
+                for weight in w {
+                    *weight *= scale;
+                }
+            })?;
+            let (ends, edge) = turned_edge(&model, &suit)?;
+            let pivots = ends.map(|i| suit.0.pivot(0, i));
+            eprintln!("{limit} influences scaled by {scale}, pivots {pivots:?}, 1 mm edge now {edge} m");
+            assert_eq!(pivots, [0, 0]);
+            assert!((edge - 0.001).abs() < 1e-7);
+        }
+        // A new binding survives a common scale. Raising just the second
+        // weight by one float on one endpoint is a real redistribution.
+        let extra = model.joints().len() as u16;
+        let suit = ordered_palette(&model, limit, &|p, j, w| {
+            j[0] = extra;
+            w.iter_mut().for_each(|weight| *weight *= 0.5);
+            if p == Vec3::UP {
+                w[1] = f32::from_bits(w[1].to_bits() + 1);
+            }
+        })?;
+        let (ends, _) = turned_edge(&model, &suit)?;
+        assert_eq!(ends.map(|i| suit.surfaces()[0].joints[i][0]), [extra; 2]);
+        assert_eq!(ends.map(|i| suit.0.pivot(0, i)), [1, extra]);
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_guard_scaling_preserves_the_residual_slot_on_reordered_ties() -> Result<()> {
+    for model in [pivot_model(true)?, short_edge_with_third([0, 1, 2, 3])?] {
+        for limit in [4, 8] {
+            let suit = ordered_palette(&model, limit, &|_, _, w| {
+                // On the three-way tie the first ratio rounds one float away.
+                for weight in w {
+                    *weight *= 15. / 70000.;
+                }
+            })?;
+            let (ends, edge) = turned_edge(&model, &suit)?;
+            let rows = ends.map(|i| suit.surfaces()[0].weights[i]);
+            eprintln!("scaled exact tie, rows {rows:?}, 1 mm edge now {edge} m");
+            assert_eq!(rows[0], rows[1]);
+            assert_eq!(ends.map(|i| suit.0.pivot(0, i)), [0, 0]);
+            assert!((edge - 0.001).abs() < 1e-7);
+        }
+    }
     Ok(())
 }
 
