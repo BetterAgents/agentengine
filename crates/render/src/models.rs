@@ -250,8 +250,9 @@ pub struct Palette<'a> {
     pub joints: usize,
     /// Called once per vertex while loading, in the source order of the chosen
     /// four or eight influences, for every blend. Linear uses the edited rows.
-    /// Dual and mixed reconcile compatible ties after the edit. Changing the
-    /// blend later never calls the callback again.
+    /// Dual and mixed carry binding edits through exact source ties. When
+    /// different orders produce the same weighted first quartet, its written
+    /// order wins. Changing the blend later never calls the callback again.
     pub spread: &'a Spread<'a>,
 }
 
@@ -391,45 +392,58 @@ fn apply_palette(
     bindings: &[u16],
     spread: &Spread<'_>,
 ) -> Vec<Vec<bool>> {
-    let has_cutoff =
-        alternate.iter().any(|(&(s, i), ordered)| bends[s].joints[i].iter().any(|id| !ordered.joints.contains(id)));
-    let mut redistributed = Vec::with_capacity(surfaces.len());
-    let mut copies = HashMap::new();
-    let mut selections = HashMap::new();
-    for (s, (surface, own)) in surfaces.iter().zip(bends.iter_mut()).enumerate() {
-        let mut changed = Vec::with_capacity(surface.positions.len());
+    // Call exactly once, on the source order. Keep only the changed rows.
+    let mut edits = Vec::new();
+    for (s, (surface, own)) in surfaces.iter().zip(bends.iter()).enumerate() {
         for (i, &point) in surface.positions.iter().enumerate() {
             let before = own.row(i);
             let mut edited = before;
             edited.edit(|j, w| spread(point, j, w));
-            let mut dual = edited;
-            if let Some(other) = alternate.get_mut(&(s, i)) {
-                dual = ordered_edit(before, edited, other.joints);
-                *other = dual;
+            if edited != before {
+                edits.push(((s, i), edited));
             }
-            // Record an explicit choice of bindings by the callback.
-            // A cutoff that changed the set cannot be its representative.
-            if before.slots().0 != edited.slots().0 {
-                let key = binding_weights(edited, bindings);
-                if dual == edited || binding_weights(dual, bindings) == key {
-                    copies.entry((point_key(point), key)).or_insert((s, i));
-                    if has_cutoff && before.joints != edited.joints {
-                        let old = binding_weights(before, bindings);
-                        for (id, weight) in key {
-                            if weight != 0
-                                && usize::from(id) < bindings.len()
-                                && !old.iter().any(|&(j, w)| j == id && w != 0)
-                            {
-                                selections.entry((key, id)).or_insert((s, i));
-                            }
+        }
+    }
+    if edits.is_empty() {
+        return Vec::new();
+    }
+    let has_cutoff =
+        alternate.iter().any(|(&(s, i), ordered)| bends[s].joints[i].iter().any(|id| !ordered.joints.contains(id)));
+    // Leave the linear result in place and the source rows in vertex order.
+    for ((s, i), row) in &mut edits {
+        row.swap(&mut bends[*s], *i);
+    }
+    keep_written_orders(bends, alternate, bindings, &edits);
+    let mut redistributed: Vec<_> = bends.iter().map(|own| vec![false; own.joints.len()]).collect();
+    let mut copies = HashMap::new();
+    let mut selections = HashMap::new();
+    for ((s, i), before) in edits {
+        let edited = bends[s].row(i);
+        let mut dual = edited;
+        if let Some(other) = alternate.get_mut(&(s, i)) {
+            dual = ordered_edit(before, edited, other.joints);
+            *other = dual;
+        }
+        redistributed[s][i] = changed_winner(before, dual);
+        // Record an explicit choice of bindings by the callback.
+        // A cutoff that changed the set cannot be its representative.
+        if before.slots().0 != edited.slots().0 {
+            let key = binding_weights(edited, bindings);
+            if dual == edited || binding_weights(dual, bindings) == key {
+                copies.entry((point_key(surfaces[s].positions[i]), key)).or_insert((s, i));
+                if has_cutoff && before.joints != edited.joints {
+                    let old = binding_weights(before, bindings);
+                    for (id, weight) in key {
+                        if weight != 0
+                            && usize::from(id) < bindings.len()
+                            && !old.iter().any(|&(j, w)| j == id && w != 0)
+                        {
+                            selections.entry((key, id)).or_insert((s, i));
                         }
                     }
                 }
             }
-            changed.push(changed_winner(before, dual));
-            edited.swap(own, i);
         }
-        redistributed.push(changed);
     }
     // Share the complete result before sums in different slot orders
     // can round differently. The linear rows remain exactly as edited.
@@ -467,6 +481,51 @@ fn apply_palette(
     redistributed
 }
 
+// If different source orders produce the same ordered bindings and amounts,
+// the callback specified the order. Keep it even on distinct points and on
+// rows that already had that order. Replacements by identity stay distinct.
+fn keep_written_orders(
+    bends: &[Bends],
+    alternate: &mut Alternates,
+    bindings: &[u16],
+    originals: &[((usize, usize), Influences)],
+) {
+    if alternate.is_empty() {
+        return;
+    }
+    let order = |parts: [(u16, u32); 4]| parts.map(|(id, w)| (w != 0).then_some(id));
+    let mut sources = HashMap::new();
+    for &((s, i), before) in originals {
+        let after = bends[s].row(i);
+        if before.joints == after.joints {
+            continue;
+        }
+        let source = order(binding_parts(before, bindings));
+        let written = binding_parts(after, bindings);
+        if source != order(written) {
+            sources.insert(written, Some(source));
+        }
+    }
+    if sources.is_empty() {
+        return;
+    }
+    // A second source order rules out a binding-relative replacement.
+    // Include unchanged vertices, which may already have the written row.
+    let mut originals = originals.iter().peekable();
+    for (s, own) in bends.iter().enumerate() {
+        for i in 0..own.joints.len() {
+            let row = own.row(i);
+            let before = originals.next_if(|(at, _)| *at == (s, i)).map_or(row, |(_, old)| *old);
+            if let Some(source) = sources.get_mut(&binding_parts::<4>(row, bindings))
+                && *source != Some(order(binding_parts(before, bindings)))
+            {
+                *source = None;
+            }
+        }
+    }
+    alternate.retain(|&(s, i), _| !matches!(sources.get(&binding_parts::<4>(bends[s].row(i), bindings)), Some(None)));
+}
+
 // Keep the winner chosen before rounding if an edit cannot overtake it.
 fn changed_winner(before: Influences, after: Influences) -> bool {
     let (_, old) = before.slots();
@@ -480,11 +539,15 @@ fn point_key(point: Vec3) -> [u32; 3] {
 
 // Compare the callback's finished contributions before normalization. Two
 // palettes can use different numbers and slots for exactly the same binding.
-fn binding_weights(row: Influences, bindings: &[u16]) -> [(u16, u32); 8] {
+fn binding_parts<const N: usize>(row: Influences, bindings: &[u16]) -> [(u16, u32); N] {
     let (j, w) = row.slots();
-    let mut parts = std::array::from_fn(|i| {
+    std::array::from_fn(|i| {
         if w[i] > 0. { (bindings.get(usize::from(j[i])).copied().unwrap_or(j[i]), w[i].to_bits()) } else { (0, 0) }
-    });
+    })
+}
+
+fn binding_weights(row: Influences, bindings: &[u16]) -> [(u16, u32); 8] {
+    let mut parts = binding_parts(row, bindings);
     parts.sort_unstable();
     parts
 }
@@ -494,28 +557,23 @@ fn binding_weights(row: Influences, bindings: &[u16]) -> [(u16, u32); 8] {
 fn ordered_edit(before: Influences, edited: Influences, ordered: [u16; 4]) -> Influences {
     let (_, weights) = before.slots();
     let (_, values) = edited.slots();
-    let align = |ids: [u16; 4], from: &mut [usize; 4]| {
-        for i in 0..4 {
-            let open = |k: usize| weights[k] > 0. && before.joints[k] != ordered[k] && ids[from[k]] != ordered[k];
-            if open(i)
-                && let Some(k) = (0..4).find(|&k| open(k) && ids[from[k]] == ordered[i])
-            {
-                from.swap(i, k);
-            }
-        }
-    };
+    // Only the source records which slots tied. An edited ID can belong
+    // to a completely different weight group, so never match on it.
     let mut from = [0, 1, 2, 3];
-    align(before.joints, &mut from);
-    let cutoff = [0, 1, 2, 3].map(|i| before.joints[from[i]] != ordered[i]);
-    // A callback may itself have reordered the tied joints. Keep each
-    // surviving identity in its chosen slot before assigning replacements.
-    align(edited.joints, &mut from);
+    for i in 0..4 {
+        let open = |k: usize| weights[k] > 0. && before.joints[from[k]] != ordered[k];
+        if open(i)
+            && let Some(k) = (0..4).find(|&k| open(k) && before.joints[from[k]] == ordered[i])
+        {
+            from.swap(i, k);
+        }
+    }
     let mut row = edited;
     row.edit(|j, w| {
         for (i, k) in from.into_iter().enumerate() {
             let old = before.joints[k];
             // An unchanged fourth-place tie can introduce a joint outside this quartet.
-            j[i] = if cutoff[i] && old == edited.joints[k] && values[k] == weights[k] {
+            j[i] = if old != ordered[i] && old == edited.joints[k] && values[k] == weights[k] {
                 ordered[i]
             } else {
                 edited.joints[k]
@@ -992,6 +1050,11 @@ fn skin_keeps_a_stronger_fourth_joint_even_one_unit_above_the_fifth() -> Result<
 
 #[cfg(test)]
 fn cutoff_triangles(reverse: bool) -> Result<Model> {
+    weighted_cutoff(reverse, [0, 1, 2], [110, 80, 45, 10])
+}
+
+#[cfg(test)]
+fn weighted_cutoff(reverse: bool, ids: [u8; 3], weights: [u8; 4]) -> Result<Model> {
     let text = br#"{
         "asset":{"version":"2.0"},
         "nodes":[{"mesh":0,"skin":0},{},{},{},{},{}],
@@ -1015,7 +1078,10 @@ fn cutoff_triangles(reverse: bool) -> Result<Model> {
     for (a, b, side) in copies {
         for p in [Vec3::UP, Vec3::ZERO, side] {
             bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
-            bytes.extend([0, 1, 2, a, 110, 80, 45, 10, b, 0, 0, 0, 10, 0, 0, 0]);
+            bytes.extend(ids);
+            bytes.push(a);
+            bytes.extend(weights);
+            bytes.extend([b, 0, 0, 0, weights[3], 0, 0, 0]);
         }
     }
     Ok(agentengine_assets::read_gltf("cutoff.gltf", text, |_| Some(bytes.clone()))?.model)
@@ -1429,16 +1495,13 @@ fn opposed_turns(model: &Model) -> Vec<Transform3D> {
     pose
 }
 
-#[test]
-fn skin_order_every_four_way_tie_carries_edits_by_identity() {
-    let ordered = [0, 1, 2, 3];
-    let weights = [16383., 16384., 16384., 16384.].map(|w| w / 65535.);
-    let row = Bends { joints: vec![ordered], weights: vec![weights], ..Default::default() }.row(0);
+#[cfg(test)]
+fn joint_orders() -> Vec<[u16; 4]> {
     let mut orders = Vec::new();
     for a in 0..4 {
         for b in 1..4 {
             for c in 2..4 {
-                let mut ids = ordered;
+                let mut ids = [0, 1, 2, 3];
                 ids.swap(0, a);
                 ids.swap(1, b);
                 ids.swap(2, c);
@@ -1446,6 +1509,15 @@ fn skin_order_every_four_way_tie_carries_edits_by_identity() {
             }
         }
     }
+    orders
+}
+
+#[test]
+fn skin_order_every_four_way_tie_carries_edits_by_identity() {
+    let ordered = [0, 1, 2, 3];
+    let weights = [16383., 16384., 16384., 16384.].map(|w| w / 65535.);
+    let row = Bends { joints: vec![ordered], weights: vec![weights], ..Default::default() }.row(0);
+    let orders = joint_orders();
     for &source in &orders {
         let mut before = row;
         before.joints = source;
@@ -1462,13 +1534,12 @@ fn skin_order_every_four_way_tie_carries_edits_by_identity() {
             });
             assert_eq!(ordered_edit(before, edit, ordered), expected);
         }
-        // No permutation of existing bindings can introduce another joint.
+        // A binding-relative edit uses the source permutation exactly once.
         for &output in &orders {
             let mut edited = before;
             edited.joints = output;
-            let mut ids = ordered_edit(before, edited, ordered).joints;
-            ids.sort_unstable();
-            assert_eq!(ids, ordered);
+            let ids = ordered_edit(before, edited, ordered).joints;
+            assert_eq!(source.map(|id| ids[usize::from(id)]), output);
         }
     }
 }
@@ -1501,6 +1572,167 @@ fn skin_order_weight_edit_preserves_the_residual_on_permuted_ties() -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
+fn turned_edge(model: &Model, suit: &Skin) -> Result<([usize; 2], f64)> {
+    let rest = &suit.mesh().surfaces()[0].positions;
+    let a = rest.iter().position(|&p| p == Vec3::UP).unwrap();
+    let b = rest.iter().position(|p| p.x > 0.).unwrap();
+    assert!(((rest[a] - rest[b]).length() - 0.001).abs() < 1e-7);
+    let figure = suit.figure();
+    figure.pose(&opposed_turns(model), &[])?;
+    let mesh = figure.mesh();
+    let points = mesh.points(0);
+    Ok(([a, b], (points[a] - points[b]).length()))
+}
+
+#[test]
+fn skin_bindings_a_finished_permutation_keeps_a_short_edge() -> Result<()> {
+    let model = pivot_model(true)?;
+    // Both ends change, then only one or the other needs changing.
+    for output in [[1, 0, 2, 3], [0, 3, 1, 2], [1, 3, 0, 2]] {
+        let replace = |_: Vec3, j: &mut [u16], _: &mut [f32]| j[..4].copy_from_slice(&output);
+        for limit in [4, 8] {
+            let dual = ordered_palette(&model, limit, &replace)?;
+            let (ends, edge) = turned_edge(&model, &dual)?;
+            let rows = ends.map(|i| dual.surfaces()[0].joints[i]);
+            let pivots = ends.map(|i| dual.0.pivot(0, i));
+            eprintln!("{limit} influences, identical edit, rows {rows:?}, pivots {pivots:?}, 1 mm edge now {edge} m");
+            assert_eq!(rows, [output; 2]);
+            assert_eq!(pivots, [output[0]; 2]);
+            assert!((edge - 0.001).abs() < 1e-7);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_bindings_finished_orders_agree_on_distinct_points_in_either_mesh_order() -> Result<()> {
+    // Each triangle starts in a different permutation of one exact tie.
+    let orders = joint_orders();
+    let mut bytes = Vec::new();
+    for (i, ids) in orders.iter().chain(&orders).enumerate() {
+        for p in [Vec3::UP, Vec3::ZERO, Vec3::RIGHT] {
+            let point = p + Vec3::RIGHT * (i * 2) as f64;
+            bytes.extend(point.to_array().into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend(ids.map(|j| j as u8));
+            bytes.extend([0.25; 4].into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend([4, 0, 0, 0]);
+            let fifth = if p == Vec3::ZERO { 0.01 } else { 0. };
+            bytes.extend([fifth, 0., 0., 0.].into_iter().flat_map(f32::to_le_bytes));
+        }
+    }
+    let mut model = pivot_triangles(bytes)?;
+    let other = model.nodes.len() as u32;
+    // Two disjoint vertex ranges share the same triangle indices. Each
+    // written order occurs once per mesh, with different physical inputs.
+    let first = &mut model.meshes[0].surfaces[0];
+    first.vertices /= 2;
+    first.indices /= 2;
+    first.lods.clear();
+    model.meshes.push(model.meshes[0].clone());
+    let second = &mut model.meshes[1].surfaces[0];
+    second.first_vertex += second.vertices;
+    model.nodes.push(model.nodes[0].clone());
+    let mut skin = model.skins[0].clone();
+    skin.joints.swap(0, 1);
+    skin.inverse_binds.swap(0, 1);
+    model.skins.push(skin);
+    let bindings = binding_slots(&model.joints());
+    for [a, b] in [[0, other], [other, 0]] {
+        model.nodes[a as usize].mesh = Some(0);
+        model.nodes[b as usize].mesh = Some(1);
+        model.skins[0].nodes = vec![a];
+        model.skins[1].nodes = vec![b];
+        for limit in [4, 8] {
+            for offset in 0..orders.len() {
+                let output = |p: Vec3| orders[(p.x as usize / 2 + offset) % orders.len()];
+                let write = |p: Vec3, j: &mut [u16], _: &mut [f32]| {
+                    let start = if j[0] < 5 { 0 } else { 5 };
+                    for (slot, id) in j.iter_mut().zip(output(p)) {
+                        *slot = (start..start + 5).find(|&k| bindings[k] == id).unwrap() as u16;
+                    }
+                };
+                let palette = Palette { joints: bindings.len(), spread: &write };
+                let dual = skin_with(&model, &[], Skinning::Dual, limit, Some(palette))?;
+                let own = &dual.surfaces()[0];
+                assert_eq!(own.joints.len(), 2 * 3 * orders.len());
+                for (i, row) in own.joints.iter().enumerate() {
+                    let expected = output(dual.mesh().surfaces()[0].positions[i]);
+                    assert_eq!(row.map(|id| bindings[usize::from(id)]), expected);
+                    assert_eq!(bindings[usize::from(dual.0.pivot(0, i))], expected[0]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_bindings_strongest_and_cutoff_ties_keep_their_own_weights() -> Result<()> {
+    let mut intact = true;
+    for reverse in [false, true] {
+        let model = weighted_cutoff(reverse, [1, 0, 2], [105, 105, 25, 10])?;
+        let replace = |_: Vec3, j: &mut [u16], _: &mut [f32]| j.copy_from_slice(&[3, 0, 2, 1]);
+        let dual = ordered_palette(&model, 4, &replace)?;
+        let mut pose = vec![Transform3D::IDENTITY; dual.joints()];
+        pose[3].origin = Vec3::RIGHT;
+        let gap = seam_gap(&dual, &pose)?;
+        let rows = [0, 3].map(|i| dual.surfaces()[0].joints[i]);
+        let own = &dual.surfaces()[0];
+        let moved = [0, 3].map(|i| own.parts(i).find(|&(id, _)| id == 3).map_or(0., |(_, w)| w));
+        eprintln!("both ties reversed={reverse}, rows {rows:?}, joint 3 weights {moved:?}, gap {gap} m");
+        intact &= gap == 0.
+            && own.joints.iter().all(|&ids| ids == [3, 0, 2, 1])
+            && moved.iter().all(|&w| (w - 105. / 245.).abs() < 2. / 65535.);
+    }
+    assert!(intact);
+    Ok(())
+}
+
+#[test]
+fn skin_bindings_a_single_edit_cannot_link_independent_ties() {
+    let before = Bends {
+        joints: vec![[1, 0, 2, 4]],
+        weights: vec![[105., 105., 25., 10.].map(|w| w / 245.)],
+        ..Default::default()
+    }
+    .row(0);
+    let ordered = [0, 1, 2, 3];
+    for output in joint_orders() {
+        let mut edited = before;
+        edited.joints = output;
+        let actual = ordered_edit(before, edited, ordered);
+        // Only slots zero and one can exchange their existing bindings.
+        edited.joints.swap(0, 1);
+        assert_eq!(actual, edited);
+    }
+}
+
+#[test]
+fn skin_bindings_an_identity_palette_keeps_exact_and_near_ties_unchanged() -> Result<()> {
+    for model in [pivot_model(true)?, pivot_model(false)?, weighted_cutoff(true, [1, 0, 2], [105, 105, 25, 10])?] {
+        for limit in [4, 8] {
+            for method in [Skinning::Linear, Skinning::Dual, Skinning::Mixed] {
+                let stock = skin_with(&model, &[], method, limit, None)?;
+                let palette = Palette { joints: stock.joints(), spread: &|_, _, _| {} };
+                let edited = skin_with(&model, &[], method, limit, Some(palette))?;
+                for blend in [Blend::Linear, Blend::Dual] {
+                    let a = stock.clone().blend(blend);
+                    let b = edited.clone().blend(blend);
+                    let (left, right) = (&a.surfaces()[0], &b.surfaces()[0]);
+                    assert_eq!(left.dual, right.dual);
+                    for i in 0..left.joints.len() {
+                        assert_eq!(left.row(i), right.row(i));
+                        assert_eq!(left.packed(i), right.packed(i));
+                        assert_eq!(a.0.pivot(0, i), b.0.pivot(0, i));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn skin_order_replacing_the_winner_preserves_a_short_edge() -> Result<()> {
     let model = pivot_model(true)?;
@@ -1515,16 +1747,8 @@ fn skin_order_replacing_the_winner_preserves_a_short_edge() -> Result<()> {
     let mut intact = true;
     for limit in [4, 8] {
         let dual = ordered_palette(&model, limit, &replace)?;
-        let figure = dual.figure();
-        figure.pose(&opposed_turns(&model), &[])?;
-        let mesh = figure.mesh();
-        let points = mesh.points(0);
-        let rest = &dual.mesh().surfaces()[0].positions;
-        let a = rest.iter().position(|&p| p == Vec3::UP).unwrap();
-        let b = rest.iter().position(|p| p.x > 0.).unwrap();
-        assert!(((rest[a] - rest[b]).length() - 0.001).abs() < 1e-7);
-        let edge = (points[a] - points[b]).length();
-        let pivots = [a, b].map(|i| dual.0.pivot(0, i));
+        let (ends, edge) = turned_edge(&model, &dual)?;
+        let pivots = ends.map(|i| dual.0.pivot(0, i));
         eprintln!("{limit} influences, joint 0 replaced, pivots {pivots:?}, 1 mm edge now {edge} m");
         intact &= (edge - 0.001).abs() < 1e-7 && pivots == [extra; 2];
     }
