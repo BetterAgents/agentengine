@@ -288,8 +288,8 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 - The host sends the rest reliably and only when it changes: `grounded` and `crouched` if the graph has them, the state
   and the layers. Standing and walking at any speed cost nothing. The changes count and wait like those of the
   registered fields.
-- A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as on
-  stairs, costs nothing.
+- A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
+  after a bump, costs nothing.
 - The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
   Which foot is in front can differ.
 - The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and

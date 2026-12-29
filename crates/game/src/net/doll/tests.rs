@@ -270,6 +270,50 @@ fn guests_see_the_fall_and_its_last_pose_through_an_outage_and_the_owner_walks_a
     room.check()
 }
 
+/// The walk goes on below the fall, and shows as soon as the body is up.
+#[test]
+fn a_fall_goes_over_into_the_walk() -> Result {
+    let dir = folder(
+        "start = 'ground'\n[doll]\n[parameters]\nspeed = 0.0\n[states.ground]\nblend = 'speed'\n\
+        clips = { idle = 0, walk = 1.4 }\npace = 'speed'",
+    )?;
+    let mut room = NetPlay::from_play(Play::<Stage>::in_folder(dir.path(), 7, None)?, 3, Network::default())?;
+    room.step(30)?.press(1, "f")?.step(30)?.press(1, "s")?.step(30)?.hold(2, "right")?.step(5)?;
+    // Where the head is in the figure of another player.
+    let head = |room: &NetPlay<Stage>| -> Result<_> {
+        let guest = room.peer(3)?;
+        let (world, figure) = (&guest.game().world, guest.game().figure());
+        let figures = guest.host.session.base().library.figures_of(world);
+        let skeleton = &figures.rig("mannequin").unwrap().skeleton;
+        Ok(figures.pose(world, figure).unwrap().place(skeleton, skeleton.find("head").unwrap()).origin)
+    };
+    let mut path = vec![head(&room)?];
+    assert_eq!(room.peer(3)?.game().world.first::<Doll>().unwrap().1.phase, DollPhase::Lying);
+    room.press(1, "r")?;
+    let mut up = None;
+    let mut phases = Vec::new();
+    for tick in 0..60 {
+        room.step(1)?;
+        path.push(head(&room)?);
+        let game = room.peer(3)?.game();
+        if game.world.first::<Doll>().is_none() {
+            up = up.or(Some(tick));
+            phases.push(game.world.get::<Animator>(game.figure()).unwrap().current().unwrap().phase);
+        }
+    }
+    let way = path[0].distance_to(path[60]);
+    let steps: Vec<_> = path.windows(2).map(|pair| pair[0].distance_to(pair[1])).collect();
+    let largest = steps.iter().copied().fold(0., f64::max);
+    eprintln!("up after {up:?} ticks, the head goes {way:.2} m, at most {largest:.2} m in a tick");
+    assert!(way > 0.3 && largest < 0.35 * way, "{steps:?}");
+    // From the first tick on it walks, as fast as its place goes.
+    assert!(phases.len() > 40 && phases[20..].windows(2).all(|pair| pair[0] != pair[1]), "{phases:?}");
+    let game = room.peer(3)?.game();
+    let speed = game.world.get::<Animator>(game.figure()).unwrap().parameters["speed"].number();
+    assert!((speed - 0.6).abs() < 0.03, "{speed}");
+    room.check()
+}
+
 #[test]
 fn a_body_that_sleeps_costs_as_much_as_one_that_stands() -> Result {
     let dir = folder(GRAPH)?;

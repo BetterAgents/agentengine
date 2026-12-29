@@ -17,6 +17,8 @@ fn stride(legs: &mut Legs, keys: &Keys, _: Tick) {
     legs.yaw += f32::from(keys.turn) * 0.03;
     legs.rise = match keys {
         Keys { jump: true, .. } if legs.ground => 4.9,
+        Keys { act: BUMP, .. } if legs.ground => 0.5,
+        Keys { act: HOP, .. } if legs.ground => 1.,
         _ => legs.rise - 9.8 / 60.,
     };
     let way = Quat::from_axis_angle(Vec3::UP, legs.yaw.into()) * Vec3::FORWARD;
@@ -33,6 +35,9 @@ fn place(legs: &Legs) -> Transform {
 const WAVE: u8 = 1;
 const STUMBLE: u8 = 2;
 const BLOCK: u8 = 3;
+/// Off the ground for 7 ticks and for 13.
+const BUMP: u8 = 4;
+const HOP: u8 = 5;
 const BUSY: u8 = 10;
 
 /// A graph that asks for everything: what the engine tells, and `block`, which only the host knows.
@@ -163,8 +168,8 @@ impl Multiplayer for Party {
     }
     fn input(&self, _: PeerId, c: &Controls) -> Keys {
         let on = |key| i8::from(c.held(key));
-        let act = [(c.pressed("e"), WAVE), (c.pressed("h"), STUMBLE), (c.held("g"), BLOCK)];
-        let act = act.iter().find(|(on, _)| *on).map_or(0, |(_, act)| *act);
+        let act = [("e", WAVE), ("h", STUMBLE), ("b", BUMP), ("n", HOP)].map(|(key, act)| (c.pressed(key), act));
+        let act = [(c.held("g"), BLOCK)].iter().chain(&act).find(|(on, _)| *on).map_or(0, |(_, act)| *act);
         Keys { speed: on("w") + 2 * on("shift"), turn: on("a") - on("d"), jump: c.pressed("space"), act }
     }
     fn command(peer: PeerId, keys: Keys) -> Self::Command {
@@ -289,6 +294,39 @@ fn a_guest_sees_another_player_stand_walk_jump_and_wave() -> Result {
     assert!(worst < 0.05, "{worst}");
     assert!(late.iter().all(|&late| late <= 6), "{late:?}");
     room.net.check()
+}
+
+/// Who is back within 8 ticks has not left the ground for others. Who stays away longer left it when they did.
+#[test]
+fn a_bump_costs_nothing_and_a_hop_comes_with_the_tick_in_which_it_began() -> Result {
+    for (key, ticks, told) in [("b", 7, false), ("n", 13, true)] {
+        let mut room = Room::new(PERSON, 3, Conditions::default())?;
+        room.net.hold(2, "w")?.step(60)?;
+        let before = room.net.stats(3)?.reliable_to_guest;
+        let time = |room: &Room, peer| -> Result<_> {
+            let animator = room.animator(peer, 2)?;
+            Ok(animator.current().filter(|_| animator.state == "jump").map(|now| now.time))
+        };
+        let (mut off, mut host, mut guest) = (0, BTreeMap::new(), Vec::new());
+        for tick in 0..90 {
+            if tick % 30 == 0 {
+                room.net.press(2, key)?;
+            }
+            room.net.step(1)?;
+            let game = room.net.peer(1)?.game();
+            off += i32::from(!game.world.get::<Legs>(game.of(2)).unwrap().ground);
+            host.insert(room.net.tick().0, time(&room, 1)?);
+            guest.extend(time(&room, 3)?.map(|time| (room.shown(3).unwrap(), time)));
+        }
+        let bytes = room.net.stats(3)?.reliable_to_guest - before;
+        eprintln!("off the ground for {ticks} ticks, three times: {bytes} bytes, {} ticks shown", guest.len());
+        assert_eq!(off, 3 * ticks);
+        assert_eq!((bytes > 0, !guest.is_empty()), (told, told));
+        for (tick, time) in guest {
+            assert!((host[&tick].expect("the host was on the ground") - time).abs() < 0.001, "{time} at {tick}");
+        }
+    }
+    Ok(())
 }
 
 /// Metres that a foot slides over the ground each time it stands there.
@@ -462,9 +500,17 @@ fn what_a_figure_does_waits_for_space_like_every_other_change() -> Result {
     let [host, guest] = [time(1), time(3)];
     // As far as on the host at the tick that the guest shows, not from the start.
     assert!(host.0 == "jump" && guest.0 == "jump" && (0.05..0.15).contains(&(host.1 - guest.1)), "{host:?} {guest:?}");
-    // One that lands in the meantime has nothing to tell.
+    // Who has landed in the meantime sends that in one message, and nothing of the jump.
     room.net.step(60)?.narrow(3, Some((0, 10)))?.press(2, "space")?.step(90)?;
-    assert_eq!(room.net.stats(3)?.waiting_roots, 0);
+    let before = room.net.stats(3)?;
+    room.net.narrow(3, None)?.step(1)?;
+    let after = room.net.stats(3)?;
+    let bytes = after.reliable_to_guest - before.reliable_to_guest;
+    assert_eq!((before.waiting_roots, after.waiting_roots), (1, 0));
+    assert!((1..60).contains(&bytes), "{bytes}");
+    for _ in 0..30 {
+        assert_eq!(room.net.step(1)?.peer(3)?.game().animator(2).state, "ground");
+    }
     room.net.check()
 }
 
@@ -482,6 +528,10 @@ mod hill {
         world: World,
         physics: Physics,
     }
+
+    /// They walk through each other. Who can be pushed by another is not predicted.
+    const BODY: &str = "collider = { shape.capsule = { radius = 0.3, height = 1.8 }, offset = [0, 0.9, 0], \
+        layers = 'member', hits = '!member' }";
 
     /// Steps of 18 centimetres up to a height of 3.6 metres, and down again.
     fn stairs(world: &mut World) {
@@ -519,9 +569,6 @@ mod hill {
                 let place = if number == 0 { Vec3::LEFT * 5. } else { Vec3::RIGHT * (2. * number as f64) };
                 let who = start.spawn(&mut world, "walker", "", place + Vec3::UP * 0.02)?;
                 world.with(who, Member).with(who, Character::default());
-                // They walk through each other. Who can be pushed by another is not predicted.
-                let body = Collider { offset: Vec3::UP * 0.9, layers: "member".into(), ..Collider::capsule(0.3, 1.8) };
-                world.with(who, body.hitting("!member"));
                 if number == 0 {
                     world.insert(who, Owner(2));
                 }
@@ -588,7 +635,7 @@ mod hill {
     }
 
     fn room(animator: &str, players: usize, link: Conditions) -> Result<(tempfile::TempDir, NetPlay<Hill>)> {
-        let dir = folder(animator)?;
+        let dir = folder(&format!("{animator}\n{BODY}"))?;
         let network = Network { to_host: link, to_guest: link, lead: None };
         let room = NetPlay::from_play(Play::<Hill>::in_folder(dir.path(), 7, None)?, players, network)?;
         Ok((dir, room))
@@ -642,7 +689,7 @@ mod hill {
         Ok(())
     }
 
-    /// On stairs a character can lose the ground for a moment. Its guests hear nothing of it.
+    /// A character keeps the ground on stairs, or gets it back before its guests hear of it.
     #[test]
     fn figures_that_run_up_and_down_the_stairs_cost_nothing_more() -> Result {
         let reliable = |animator: &str| -> Result<_> {

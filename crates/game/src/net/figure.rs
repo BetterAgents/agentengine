@@ -14,8 +14,8 @@ use agentengine_world::{Entity, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-/// So many ticks a figure has to be off the ground before its guests hear of it. On stairs it comes back before that,
-/// and so does a graph that jumps for a tenth of a second at least. Guests see it some ticks later anyway.
+/// So many ticks a figure has to be off the ground before its guests hear of it. After a bump it is back before that,
+/// and so is a graph that jumps for a tenth of a second at least. Guests see it some ticks later anyway.
 const HOLD: u64 = 8;
 /// So long, in ticks, a guest remembers which states the figure of its own player has reached without the host.
 const OWN: u64 = 60;
