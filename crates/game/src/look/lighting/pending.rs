@@ -13,7 +13,7 @@ impl Pending for Sky {
         if self.cover.is_some() {
             tell("sky.cover");
         }
-        if self.reflections.is_some() {
+        if self.reflections.is_some_and(|r| r.screen || r.fine) {
             tell("sky.reflections");
         }
         if self.rays.is_some() {
@@ -30,12 +30,6 @@ impl Pending for Material {
         if self.polish {
             tell("material.polish");
         }
-    }
-}
-
-impl Pending for MirrorRoom {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        tell("mirror_room");
     }
 }
 
@@ -69,12 +63,35 @@ pub(crate) fn check(world: &World, sky: &Sky, materials_changed: bool, faults: &
         problem.cause = format!("`{}` has a setting that cannot be used. {}", world.label(entity), problem.cause);
         faults.push(problem);
     };
-    for (entity, room) in world.all::<MirrorRoom>() {
-        room.pending(|field| at(entity, field));
-    }
     if materials_changed {
         for (entity, material) in world.all::<Material>() {
             material.pending(|field| at(entity, field));
         }
+    }
+    let mut count = 0;
+    let mut smallest = None;
+    for (entity, room) in world.all::<MirrorRoom>() {
+        if crate::stage::hidden(world, entity) {
+            continue;
+        }
+        if let Some(mut fault) = room.problem() {
+            fault.cause = format!("{} has an {}", world.label(entity), fault.cause);
+            faults.push(fault);
+            continue;
+        }
+        count += 1;
+        let volume = room.size.to_array().map(f64::from).into_iter().product::<f64>();
+        if smallest.is_none_or(|(size, _)| volume < size) {
+            smallest = Some((volume, entity));
+        }
+    }
+    let limit = agentengine_render::Mirrors::MAX_ROOMS;
+    if count > limit
+        && let Some((_, entity)) = smallest
+    {
+        faults.push(
+            Fault::new(format!("{count} mirror rooms in the scene, at most {limit} fit"))
+                .fix(format!("Combine adjacent boxes or remove the smallest room, `{}`", world.label(entity))),
+        );
     }
 }

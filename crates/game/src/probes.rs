@@ -26,7 +26,7 @@ pub(crate) use outdoors::outdoors;
 
 /// Whether to keep a second, still set of meshes for the baker.
 pub(crate) fn enabled(world: &World, sky: &crate::Sky) -> bool {
-    world.first::<Probes>().is_some() || sky.bounce == Some(true)
+    world.first::<Probes>().is_some() || sky.bounce == Some(true) || world.first::<crate::MirrorRoom>().is_some()
 }
 
 #[cfg(test)]

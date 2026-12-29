@@ -11,11 +11,12 @@ pub(crate) fn boxes(env: &mut Environment, world: &World, places: &Places, weigh
         }
         let place = places.global(world, entity, weight);
         let bounds = around(place, Aabb::new(room.size * -0.5, room.size));
+        env.mirror_layers = Some(crate::probes::LAYER);
         env.mirrors.get_or_insert_with(Default::default).rooms.push(RoomMirror {
             key: entity.to_bits(),
             bounds: [bounds.position, bounds.end()].map(|point| point.to_array().map(f64::from)),
             eye: place.origin.to_array().map(f64::from),
-            soft: 0.,
+            soft: (bounds.size.x.min(bounds.size.y).min(bounds.size.z) * 0.2).min(0.4),
         });
     }
 }

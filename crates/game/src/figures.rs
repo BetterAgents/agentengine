@@ -203,15 +203,15 @@ impl<C> crate::Step<'_, C> {
         crate::bodies::tell(world, &self.base.library.figures());
         self.match_motions(world);
         self.animate_speech(world);
-        animate(world, &self.base.library, self.tick);
+        let _ready = animate(world, &self.base.library, self.tick);
         #[cfg(feature = "physics")]
-        self.animate_dolls(world);
+        self.animate_dolls(world, _ready);
     }
 }
 
-/// Let one tick pass for all figures.
-pub fn animate(world: &mut World, library: &Library, tick: Tick) {
-    animation::animate_at(world, &library.figures(), Tick::DT, tick.0);
+/// Let one tick pass and return the figures that crossed a handover time.
+pub fn animate(world: &mut World, library: &Library, tick: Tick) -> Vec<Entity> {
+    let ready = library.figures().animate_collect(world, Tick::DT, tick.0);
     // An arrow is only there while the hand holds it.
     for thing in world.having::<&Spans>() {
         let Some(own) = world.get::<Spans>(thing).filter(|own| own.rest.is_none()) else { continue };
@@ -221,6 +221,7 @@ pub fn animate(world: &mut World, library: &Library, tick: Tick) {
             _ => {}
         }
     }
+    ready
 }
 
 /// What to draw: between the last two ticks, or exactly the last one.
