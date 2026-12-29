@@ -1,6 +1,6 @@
 //! What a save says of its mods. A missing one is a fault until the player chooses to go on without it. Anything else that
 //! has changed since is only told, like a changed scene file of the game.
-use super::{Identity, Layers, manifest::MAX_MODS};
+use super::{Identity, Layers, code::Memory, manifest::MAX_MODS};
 use crate::any::AnyGame;
 use crate::base::Base;
 use agentengine_assets::Kind;
@@ -74,6 +74,7 @@ pub(crate) struct Recovery {
     pub omissions: Vec<String>,
     /// How the mods of now differ from those of the save, apart from the missing ones.
     pub changed: Option<Fault>,
+    missing: BTreeSet<String>,
     absent: BTreeMap<String, Vec<String>>,
     /// The model files of all mods at the time of the save.
     models: Vec<String>,
@@ -161,7 +162,21 @@ pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing
         }
         supplied = models;
     }
-    Ok(Recovery { omissions: omitted, changed, absent, models: supplied })
+    Ok(Recovery { omissions: omitted, changed, missing: missing_names, absent, models: supplied })
+}
+
+impl Recovery {
+    /// What the mods had kept, without that of a missing one.
+    pub(crate) fn keeps(&mut self, saved: &Value) -> Result<Option<Memory>> {
+        let Some(keeps) = saved.get("mod_keeps") else { return Ok(None) };
+        let mut memory = Memory::saved(keeps)?;
+        for name in &self.missing {
+            if memory.keeps.remove(name).is_some() {
+                self.omissions.push(format!("omitted what mod `{name}` had kept"));
+            }
+        }
+        Ok(Some(memory))
+    }
 }
 
 /// Only prune scene and prefab entities whose definition really is absent. Runtime-spawned

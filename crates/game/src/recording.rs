@@ -6,7 +6,7 @@ use crate::brief;
 use crate::crash::{UNFINISHED, guard};
 use crate::game::Game;
 use crate::player::Kept;
-use crate::session::{EVERY, State, first, reader};
+use crate::session::{EVERY, State, first, opened, reader};
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_reflect::serde_json::from_slice;
 use agentengine_reflect::{Value, json};
@@ -25,6 +25,9 @@ const AFTER: &str = "},\"state\":";
 /// a large state to find it.
 const MORE: &str = ",\"more\":";
 const BYTES: &str = ",\"bytes\":\"";
+/// Before that stands what mods did, with its own number of bytes.
+const MODS: &str = ",\"mods\":";
+const MODS_BYTES: &str = ",\"mods_bytes\":\"";
 
 pub(crate) struct Opened<'a> {
     /// The hash of the scene files.
@@ -32,6 +35,15 @@ pub(crate) struct Opened<'a> {
     pub kept: Kept,
     pub state: &'a [u8],
     more: &'a [u8],
+    /// Empty if there were none.
+    pub mods: &'a [u8],
+}
+
+#[cfg(feature = "mods")]
+impl Opened<'_> {
+    pub fn mods(&self) -> Result<Option<crate::mods::code::Memory>> {
+        (!self.mods.is_empty()).then(|| crate::mods::record::read(self.mods)).transpose()
+    }
 }
 
 pub(crate) fn wrap(scenes: u64, kept: &Kept, state: &[u8]) -> Vec<u8> {
@@ -44,10 +56,28 @@ pub(crate) fn wrap(scenes: u64, kept: &Kept, state: &[u8]) -> Vec<u8> {
     [head.as_bytes(), state, b"}"].concat()
 }
 
+fn number(digits: &[u8]) -> Option<u64> {
+    u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
+/// What comes before the last entry of an object that has lost its brace, and its value. `None` if it has another name.
+fn last<'a>(text: &'a [u8], name: &str, bytes: &str) -> Option<(&'a [u8], &'a [u8])> {
+    let (rest, count) = text.strip_suffix(b"\"")?.split_last_chunk::<16>()?;
+    let rest = rest.strip_suffix(bytes.as_bytes())?;
+    let (before, value) = rest.split_at_checked(rest.len().checked_sub(usize::try_from(number(count)?).ok()?)?)?;
+    Some((before.strip_suffix(name.as_bytes())?, value))
+}
+
+/// Change what mods did in the start of a recording that has no end yet. `change` gets what stands there, or nothing.
+#[cfg(feature = "mods")]
+pub(crate) fn set_mods(start: &[u8], change: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let text = start.strip_suffix(b"}").unwrap_or(start);
+    let (text, before) = last(text, MODS, MODS_BYTES).unwrap_or((text, b""));
+    let mods = change(before);
+    [text, MODS.as_bytes(), &mods, format!("{MODS_BYTES}{:016x}\"}}", mods.len()).as_bytes()].concat()
+}
+
 pub(crate) fn unwrap(bytes: &[u8]) -> Option<Opened<'_>> {
-    fn number(digits: &[u8]) -> Option<u64> {
-        u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
-    }
     let (scenes, rest) = bytes.strip_prefix(HEAD.as_bytes())?.split_at_checked(16)?;
     let (kept, rest) = match rest.strip_prefix(KEPT.as_bytes()) {
         None => (Kept::default(), rest.strip_prefix(STATE.as_bytes())?),
@@ -59,14 +89,9 @@ pub(crate) fn unwrap(bytes: &[u8]) -> Option<Opened<'_>> {
         }
     };
     let state = rest.strip_suffix(b"}")?;
-    let split = || {
-        let (rest, count) = state.strip_suffix(b"\"")?.split_last_chunk::<16>()?;
-        let rest = rest.strip_suffix(BYTES.as_bytes())?;
-        let (state, more) = rest.split_at_checked(rest.len().checked_sub(usize::try_from(number(count)?).ok()?)?)?;
-        Some((state.strip_suffix(MORE.as_bytes())?, more))
-    };
-    let (state, more) = split().unwrap_or((state, b""));
-    Some(Opened { scenes: number(scenes)?, kept, state, more })
+    let (state, more) = last(state, MORE, BYTES).unwrap_or((state, b""));
+    let (state, mods) = last(state, MODS, MODS_BYTES).unwrap_or((state, b""));
+    Some(Opened { scenes: number(scenes)?, kept, state, more, mods })
 }
 
 /// Where a recording has begun.
@@ -222,6 +247,8 @@ pub(crate) fn play<G: Game>(replay: &Replay) -> (Result<Option<Difference>>, Cou
     let (mut difference, mut agreed, mut course) = (None, None, Course::default());
     let played = guard(|| -> Result<()> {
         let mut player = Player::<State<G>>::new(replay)?;
+        #[cfg(feature = "mods")]
+        player.sim().mods_check_end(replay.until)?;
         let mut hashes = replay.hashes.iter().peekable();
         loop {
             if let Some(fault) = player.sim().map_fault() {
@@ -256,22 +283,31 @@ pub(crate) fn play<G: Game>(replay: &Replay) -> (Result<Option<Difference>>, Cou
 /// what is different. Nothing is written when nothing is, or when the game breaks.
 pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Value> {
     old.verify()?;
-    let opened = unwrap(&old.start).ok_or_else(|| Fault::new("the recording is of another version of the engine"))?;
+    let opened = opened(&old.start)?;
+    #[cfg(feature = "mods")]
+    let mods = opened.mods()?;
     let more: Value = from_slice(opened.more).unwrap_or_default();
     let begun = more.get("scene").map_or(Begun::Later, |scene| Begun::Anew(scene.as_str().map(str::to_owned)));
     let scenes_changed = !same_scenes(old, &base);
     let types = base.types.clone();
     let scenes = base.scenes.clone();
-    let (new, game, course, base) = guard(|| -> Result<(Replay, G, Course, Base)> {
+    let (new, game, course, base, unanswered) = guard(|| -> Result<(Replay, G, Course, Base, u64)> {
         let mut state = match &begun {
             // From the files, because they are a part of what is accepted.
             Begun::Anew(scene) => {
                 let (game, _) =
                     first(old.seed, scene.as_deref(), &base, &opened.kept, |start| Ok(Box::new(G::new(start)?)))?;
-                State::new(one_game(game), base, opened.kept)
+                let state = State::new(one_game(game), base, opened.kept);
+                #[cfg(feature = "mods")]
+                let mut state = state;
+                #[cfg(feature = "mods")]
+                state.mods_go_on(mods);
+                state
             }
             Begun::Later => State::<G>::restore_replay(old.seed, &old.start)?,
         };
+        #[cfg(feature = "mods")]
+        state.mods_check_end(old.until)?;
         let mut recorder = Recorder::new(old.seed, old.from, &state, EVERY);
         let (mut rest, mut tick) = (&old.commands[..], old.from);
         let mut course = Course::default();
@@ -288,9 +324,18 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
                 return Err(fault.clone());
             }
             recorder.record(tick, &commands, &state);
+            #[cfg(feature = "mods")]
+            state.mods_note(tick, true);
             course.look(tick, &state.game);
         }
-        Ok((recorder.finish(&state), state.game, course, state.base))
+        let new = recorder.finish(&state);
+        #[cfg(feature = "mods")]
+        let new = state.mods_finish(new);
+        #[cfg(feature = "mods")]
+        let unanswered = state.mods_unanswered();
+        #[cfg(not(feature = "mods"))]
+        let unanswered = 0;
+        Ok((new, state.game, course, state.base, unanswered))
     })??;
     if more["won"] == true && !course.is_won() {
         return Err(Fault::new(format!("this was a game that is won, and now {}", course.text(old.until)))
@@ -310,6 +355,10 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
         "scenes_changed": scenes_changed,
     });
     course.tell(&mut answer);
+    if unanswered > 0 {
+        // Questions to mods that nobody had asked when this was recorded.
+        answer["unanswered"] = unanswered.into();
+    }
     let known = more.get("end").is_some();
     if differs.is_some() || mended {
         // Both take the same way, so that only what the game of now knows is compared.
@@ -356,6 +405,15 @@ mod tests {
         // A game that keeps nothing has the recordings that it always had.
         assert_eq!(wrap(7, &Kept::default(), b"{}"), b"{\"scenes\":\"0000000000000007\",\"state\":{}}");
         assert!(unwrap(b"{\"scenes\":\"").is_none() && unwrap(b"").is_none());
+    }
+
+    #[cfg(not(feature = "mods"))]
+    #[test]
+    fn a_build_without_mods_refuses_what_they_took_part_in() {
+        let start = br#"{"scenes":"0000000000000007","state":{},"mods":{"keeps":{}},"mods_bytes":"000000000000000c"}"#;
+        assert_eq!(unwrap(start).unwrap().mods, b"{\"keeps\":{}}");
+        let fault = opened(start).err().unwrap();
+        assert!(fault.cause.contains("mods took part") && fault.fix.contains("`mods`"), "{fault}");
     }
 
     /// Three steps to the right win. Whoever takes one to the left has lost.

@@ -513,3 +513,45 @@ fn a_place_in_a_wall_or_under_ground_is_buried_in_the_plane_too() {
         assert_eq!(game.physics.buried(Vec2::new(x, y)), found, "{x} {y}");
     }
 }
+
+#[test]
+fn a_body_put_to_sleep_beside_an_awake_one_does_not_sink() {
+    let half = |x| Piece2 { shape: Shape2::Box { size: Vec2::new(9., 1.) }, offset: Vec2::new(x, 0.), degrees: 0. };
+    // Their top is at 0, as their middle is half a metre lower.
+    let corners = [(-9., -0.5), (9., -0.5), (9., 0.5), (-9., 0.5)].map(|(x, y)| Vec2::new(x, y));
+    let floors: [(&str, Collider2); 5] = [
+        ("rect", Collider2::rect(Vec2::new(18., 1.))),
+        ("line", Shape2::Line { points: corners[2..].to_vec() }.into()),
+        ("mesh", Shape2::Mesh { points: corners.to_vec(), triangles: vec![[0, 1, 2], [0, 2, 3]] }.into()),
+        ("heights", Shape2::Heights { width: 18., heights: vec![0.5; 3] }.into()),
+        ("compound", Shape2::Compound { parts: vec![half(-4.5), half(4.5)] }.into()),
+    ];
+    let hinge = JointKind2::Hinge { limits: None, motor: None };
+    let mut wrong = Vec::new();
+    for (floor, ground) in floors {
+        for way in [None, Some(JointKind2::Fixed), Some(hinge.clone())] {
+            let mut game = Game { world: World::new(), physics: Physics2::new(), tick: 0 };
+            game.add("floor", at(0., -0.5), None, ground.clone());
+            let body = game.add("sleeper", at(0., 0.5), Some(Body2::dynamic()), Collider2::rect(Vec2::ONE));
+            let awake = Body2 { can_sleep: false, ..Body2::dynamic() };
+            let awake = game.add("awake", at(1., 0.5), Some(awake), Collider2::rect(Vec2::ONE));
+            if let Some(kind) = &way {
+                game.world.insert(body, Joint2::new(kind.clone(), awake).at(Vec2::new(0.5, 0.)));
+            }
+            game.run(30);
+            game.physics.sleep(&mut game.world, body);
+            let mut sunk = 0f32;
+            for _ in 0..60 {
+                game.run(1);
+                // The transform of a sleeper stays, so ask where its collider is.
+                let hits = game.physics.ray_all(Vec2::new(0., 9.), Vec2::new(0., -1.), 30., &Filter2::all());
+                let top = hits.iter().find(|hit| hit.entity == body).map_or(-9., |hit| hit.point.y);
+                sunk = sunk.max(1. - top).max((0.5 - game.place(body).y).abs());
+            }
+            if sunk > 0.001 {
+                wrong.push(format!("{way:?} on {floor}: {:.1} mm", sunk * 1000.));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "sunk:\n{}", wrong.join("\n"));
+}

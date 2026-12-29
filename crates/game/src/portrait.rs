@@ -36,6 +36,11 @@ pub fn is_alive(image: &str) -> bool {
     ["face:", "figure:", "camera:"].iter().any(|kind| image.starts_with(kind))
 }
 
+/// Whether it shows somebody alone, in a light of its own, where no cell comes.
+pub(crate) fn is_figure(image: &str) -> bool {
+    is_alive(image) && !image.starts_with("camera:")
+}
+
 /// Whoever stands alone in a picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Alone<'a> {

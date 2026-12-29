@@ -69,6 +69,8 @@ pub struct State<G: ?Sized> {
     heeds: bool,
     /// A simulation step has no return value. A failed batch must stop every later step too.
     map_fault: Option<Box<Fault>>,
+    #[cfg(feature = "mods")]
+    pub(crate) mods: Option<Box<crate::mods::code::Code>>,
     /// The last field, so that a state can be seen without its type.
     pub game: G,
 }
@@ -89,6 +91,8 @@ impl<G: Game> State<G> {
             order: Order::default(),
             heeds: false,
             map_fault,
+            #[cfg(feature = "mods")]
+            mods: None,
         }
     }
 
@@ -97,7 +101,14 @@ impl<G: Game> State<G> {
         let _tables = base.tables();
         let opened = opened(state)?;
         let (game, _) = agentengine_reflect::load_with(opened.state, base.reader())?;
-        Ok(Self::new(game, base, opened.kept))
+        #[cfg(feature = "mods")]
+        let mods = opened.mods()?;
+        let state = Self::new(game, base, opened.kept);
+        #[cfg(feature = "mods")]
+        let mut state = state;
+        #[cfg(feature = "mods")]
+        state.mods_go_on(mods);
+        Ok(state)
     }
 
     pub(crate) fn command(bytes: &[u8], mut reader: Reader) -> Result<G::Command> {
@@ -117,6 +128,8 @@ impl<G: Game> State<G> {
         state.base.connect_files(&mut state.game);
         state.ran = self.ran;
         state.map_fault = self.map_fault.clone();
+        #[cfg(feature = "mods")]
+        state.mods_go_on(self.mods_memory());
         state
     }
 }
@@ -158,6 +171,8 @@ impl State<dyn AnyGame> {
                 crate::ground::settle(&mut map.world, &self.base);
             }
         }
+        #[cfg(feature = "mods")]
+        self.mods_begin(tick);
         let library = &self.base.library;
         Some(match self.game.world_mut() {
             Some(world) if world.first::<SpriteAnimation>().is_some() && freeze::left(world) == 0 => {
@@ -174,11 +189,19 @@ impl State<dyn AnyGame> {
             sight.begin(tick, commands.to_values());
         }
         let Self { game, told, base, kept, order, .. } = self;
-        game.step(commands, Step::empty(tick, &sprite_events, told, base, kept, order));
+        #[cfg_attr(not(feature = "mods"), expect(unused_mut))]
+        let mut step = Step::empty(tick, &sprite_events, told, base, kept, order);
+        #[cfg(feature = "mods")]
+        {
+            step.mods = self.mods.as_deref_mut();
+        }
+        game.step(commands, step);
         self.after_step(tick, &sprite_events);
     }
     /// What the engine does after the game: figures, cameras, sounds.
     fn after_step(&mut self, tick: Tick, sprite_events: &[AnimationEvent]) {
+        #[cfg(feature = "mods")]
+        self.mods_end(tick, true);
         #[cfg(not(feature = "packaged"))]
         if let Some(sight) = &mut self.order.sight {
             sight.end(&self.game);
@@ -217,7 +240,10 @@ impl State<dyn AnyGame> {
         state_hash(&self.game)
     }
     fn save(&self) -> Vec<u8> {
-        wrap(self.base.scenes.hash(), &self.kept, &agentengine_reflect::save(&self.game))
+        let start = wrap(self.base.scenes.hash(), &self.kept, &agentengine_reflect::save(&self.game));
+        #[cfg(feature = "mods")]
+        let start = self.mods_start(start);
+        start
     }
     fn recorder(&self, seed: u64, tick: Tick, every: u32) -> Recorder {
         Recorder::begin(seed, tick, self.save(), self.hash(), every)
@@ -229,6 +255,8 @@ impl State<dyn AnyGame> {
         (self.base, self.kept) = (base, kept);
         #[cfg(all(feature = "mods", feature = "physics"))]
         self.forget_models();
+        #[cfg(feature = "mods")]
+        self.mods_go_on(None);
         self.attach();
     }
     fn attach(&mut self) {
@@ -257,7 +285,13 @@ impl<G: Game> Simulation for State<G> {
             sight.begin(tick, commands.iter().map(Reflect::to_value).collect());
         }
         let Self { game, told, base, kept, order, .. } = self;
-        game.step(&mut Step::empty(tick, &sprite_events, told, base, kept, order).with(commands));
+        #[cfg_attr(not(feature = "mods"), expect(unused_mut))]
+        let mut step = Step::empty(tick, &sprite_events, told, base, kept, order);
+        #[cfg(feature = "mods")]
+        {
+            step.mods = self.mods.as_deref_mut();
+        }
+        step.run(game, commands);
         let any: &mut State<dyn AnyGame> = self;
         any.after_step(tick, &sprite_events);
     }
@@ -298,6 +332,8 @@ pub struct Moment<G: Game> {
     pub(crate) game: G,
     kept: Kept,
     ran: Ran,
+    #[cfg(feature = "mods")]
+    mods: Option<crate::mods::code::Memory>,
     pub(crate) tick: Tick,
     pub(crate) seed: u64,
     /// In a lock, because what the game asks of them is written down in a cell.
@@ -415,6 +451,9 @@ pub(crate) struct Session<G: ?Sized> {
     black_box: Option<Recorder>,
     pub keeps: bool,
     recording: Option<(Recorder, Begun, Course)>,
+    /// Why there is no such recording any more.
+    #[cfg(feature = "mods")]
+    refused: Option<Fault>,
     /// How the present state has begun, while nobody has changed it.
     begun: Begun,
     /// The scene that was asked for last, and what was loaded then.
@@ -678,6 +717,8 @@ impl<G: Game> Session<G> {
             black_box: None,
             keeps: cfg!(not(feature = "packaged")),
             recording: None,
+            #[cfg(feature = "mods")]
+            refused: None,
             begun: Begun::Later,
             asked: (None, Vec::new()),
             script: None,
@@ -843,7 +884,16 @@ impl Session<dyn AnyGame> {
 impl Session<dyn AnyGame> {
     #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
     pub(crate) fn record_each_tick(&mut self) {
-        self.black_box = Some(self.state.recorder(self.seed, self.tick, 1));
+        self.record_always(1);
+    }
+
+    /// Begin the recording that runs all the time, with a hash after so many ticks.
+    fn record_always(&mut self, every: u32) {
+        self.black_box = Some(self.state.recorder(self.seed, self.tick, every));
+        #[cfg(feature = "mods")]
+        if let Some(log) = self.state.mods_log() {
+            log.begin(self.tick);
+        }
     }
 
     /// Compute one tick, if the game can go on.
@@ -898,7 +948,7 @@ impl Session<dyn AnyGame> {
             return;
         }
         if self.keeps && self.black_box.is_none() {
-            self.black_box = Some(self.state.recorder(self.seed, self.tick, EVERY));
+            self.record_always(EVERY);
         }
         if !prepared {
             self.look_at_files();
@@ -962,6 +1012,8 @@ impl Session<dyn AnyGame> {
         if let Some(recorder) = &mut self.black_box {
             recorder.record_bytes(tick, commands.to_bytes().into_iter(), || self.state.hash());
         }
+        #[cfg(feature = "mods")]
+        self.note_mods(tick);
         self.controls.end_tick();
         self.listen(sample);
         self.aim();
@@ -1476,6 +1528,12 @@ impl Session<dyn AnyGame> {
     /// not lead to it.
     pub fn tuned(&mut self) {
         self.black_box = None;
+        #[cfg(feature = "mods")]
+        if self.recording.is_none()
+            && let Some(log) = self.state.mods_log()
+        {
+            log.clear();
+        }
         self.edits += 1;
         self.edited_at = Some(self.tick);
         self.begun = Begun::Later;
@@ -1537,6 +1595,10 @@ impl Session<dyn AnyGame> {
         match saved {
             Some(saved) => text.push_str(&saves::head(&saved.about, saved.when)),
             None => text.push_str(&format!(",\"kept\":{}", self.state.kept.to_json())),
+        }
+        #[cfg(feature = "mods")]
+        if let Some(keeps) = self.state.mods_keeps() {
+            text.push_str(&format!(",\"mod_keeps\":{keeps}"));
         }
         text
     }
@@ -1602,6 +1664,8 @@ impl<G: Game> Session<G> {
             self.restore_map_files(files);
         }
         self.state.ran = copy.state.ran;
+        #[cfg(feature = "mods")]
+        self.state.mods_go_on(copy.state.mods_memory());
         self.script = copy.script;
         self.jump(Box::new(copy.state.game), Some(copy.state.kept), copy.tick, copy.seed);
         // A rewind comes with both samples of this tick. An ordinary load has only one.
@@ -1717,8 +1781,9 @@ impl Session<dyn AnyGame> {
         reader.finish()?;
         let state = state.ok_or_else(|| Fault::new("the saved state does not fit this game"))?;
         #[cfg(feature = "mods")]
-        let (state, mut omissions, changed) = {
+        let (state, mut omissions, changed, memory) = {
             let mut state = state;
+            let memory = recovery.keeps(&saved)?;
             if !recovery.omissions.is_empty() {
                 crate::mods::omit_unknown(self.base(), &mut *state, &mut recovery)?;
                 crate::mods::omit_models(self.base(), &mut *state, &mut recovery)?;
@@ -1727,8 +1792,10 @@ impl Session<dyn AnyGame> {
                 #[cfg(feature = "physics")]
                 self.base().library.forget_models();
             }
-            (state, recovery.omissions, recovery.changed)
+            (state, recovery.omissions, recovery.changed, memory)
         };
+        #[cfg(feature = "mods")]
+        self.state.mods_go_on(memory);
         // The commands of a recording belong to its own state.
         self.script = None;
         self.jump(state, kept, Tick(tick), seed);
@@ -1759,6 +1826,8 @@ impl<G: Game> Session<G> {
             game: self.state.game.clone(),
             kept: self.state.kept.clone(),
             ran: self.state.ran,
+            #[cfg(feature = "mods")]
+            mods: self.state.mods_memory(),
             tick: self.tick,
             seed: self.seed,
             controls: std::sync::Mutex::new(self.controls.clone()),
@@ -1805,6 +1874,8 @@ impl<G: Game> Session<G> {
         self.state.kept.clone_from(&moment.kept);
         self.state.told = Told::default();
         self.state.ran = moment.ran;
+        #[cfg(feature = "mods")]
+        self.state.mods_go_on(moment.mods.clone());
         (self.tick, self.seed) = (moment.tick, moment.seed);
         if let Ok(controls) = moment.controls.lock() {
             self.controls.clone_from(&controls);
@@ -1905,13 +1976,27 @@ impl Session<dyn AnyGame> {
         let mut course = Course::default();
         course.look(self.tick, &self.state.game);
         self.recording = Some((self.state.recorder(self.seed, self.tick, EVERY), begun, course));
+        #[cfg(feature = "mods")]
+        {
+            self.refused = None;
+            if let Some(log) = self.state.mods_log() {
+                log.start(self.tick);
+            }
+        }
         Ok(())
     }
     pub fn finish(&mut self) -> Result<Replay> {
         #[cfg(feature = "mods")]
         let _tables = self.base().tables();
+        #[cfg(feature = "mods")]
+        if let Some(fault) = self.refused.take() {
+            return Err(fault);
+        }
         let (recorder, begun, _) = self.recording.take().ok_or_else(|| Fault::new("no recording is running"))?;
-        Ok(recording::complete(recorder.end(|| self.state.hash()), &begun, &self.state.game, self.base()))
+        let replay = recorder.end(|| self.state.hash());
+        #[cfg(feature = "mods")]
+        let replay = self.state.mods_finish(replay);
+        Ok(recording::complete(replay, &begun, &self.state.game, self.base()))
     }
 }
 
@@ -1928,8 +2013,31 @@ impl Session<dyn AnyGame> {
         #[cfg(feature = "mods")]
         let _tables = self.base().tables();
         let replay = self.black_box.clone()?.end(|| self.state.hash());
+        #[cfg(feature = "mods")]
+        let replay = self.state.mods_finish(replay);
         let begun = if replay.from == Tick(0) { self.begun.clone() } else { Begun::Later };
         Some(recording::complete(replay, &begun, &self.state.game, self.base()))
+    }
+
+    /// Add what mods did to what is recorded. If that gets too much, the recording that always runs begins anew here, so
+    /// that a crash still leaves one.
+    #[cfg(feature = "mods")]
+    fn note_mods(&mut self, tick: Tick) {
+        if self.state.mods.is_none() {
+            return;
+        }
+        let (always, runs) = (self.black_box.is_some(), self.recording.is_some());
+        self.state.mods_note(tick, always || runs);
+        let Some(log) = self.state.mods_log().filter(|log| log.is_full()) else { return };
+        let [anew, ended] = log.make_room(tick, always, runs);
+        if anew.is_some() {
+            self.record_always(EVERY);
+        }
+        if ended.is_some() {
+            self.recording = None;
+            self.refused.clone_from(&ended);
+        }
+        anew.iter().chain(&ended).for_each(|fault| self.fault(fault));
     }
 
     /// Play the commands of a recording instead of listening to the keys.
@@ -1950,7 +2058,13 @@ impl Session<dyn AnyGame> {
         let opened = opened(&replay.start)?;
         let base = self.base().clone();
         let game = self.state.game.load_with(opened.state, base.reader())?;
+        #[cfg(feature = "mods")]
+        let mods = opened.mods()?;
+        #[cfg(feature = "mods")]
+        mods.as_ref().map_or(Ok(()), |mods| mods.check_end(replay.until))?;
         self.state.begin(game, base, opened.kept);
+        #[cfg(feature = "mods")]
+        self.state.mods_play(mods, replay.until);
         self.borrowed = true;
         (self.seed, self.tick) = (replay.seed, replay.from);
         self.edited();
@@ -1962,6 +2076,11 @@ impl Session<dyn AnyGame> {
     }
     /// The step of `tick` did not come back. Leave everything that helps to find out why.
     fn stop(&mut self, fault: Fault, tick: Tick, commands: &Commands) {
+        #[cfg(feature = "mods")]
+        {
+            self.state.mods_end(tick, false);
+            self.state.mods_note(tick, true);
+        }
         let recording = self.recording.take().map(|(recorder, ..)| recorder);
         let replay = self.black_box.take().or(recording).map(|recorder| {
             let mut replay = recorder.end(|| self.state.hash());
@@ -1971,6 +2090,8 @@ impl Session<dyn AnyGame> {
             replay.until = tick;
             replay.hashes.push((tick, UNFINISHED));
             replay.commands.extend(commands.to_bytes().into_iter().map(|bytes| (tick, bytes)));
+            #[cfg(feature = "mods")]
+            let replay = self.state.mods_finish(replay);
             replay
         });
         let files = replay.map(|replay| self.leave(&replay, tick, &fault));
@@ -2082,6 +2203,13 @@ impl Session<dyn AnyGame> {
             Some(header)
         });
         let state = before.ok().flatten().and_then(|state| {
+            // They keep only what whole ticks have left.
+            #[cfg(feature = "mods")]
+            let mut state = state;
+            #[cfg(feature = "mods")]
+            if let Some(keeps) = self.state.mods_keeps() {
+                state["mod_keeps"] = keeps;
+            }
             let file = folder.join(format!("{name}.state.json"));
             std::fs::write(&file, state.to_string()).ok()?;
             Some(file.display().to_string())
@@ -2268,7 +2396,10 @@ impl<G: Game> Session<G> {
         let (game, _) = make(&self.state.game, base.reader())?;
         let mut state = Self::from_state(State::new(game, base, self.state.kept.clone()), self);
         #[cfg(feature = "mods")]
-        state.state.base.connect_files(&mut state.state.game);
+        {
+            state.state.base.connect_files(&mut state.state.game);
+            state.state.mods_go_on(self.state.mods_memory());
+        }
         state.places = self.places.for_copy();
         if state.places.shutter.is_some() {
             state.cuts.clone_from(&self.cuts);
@@ -2358,6 +2489,8 @@ impl<G: Game> Session<G> {
             black_box: None,
             keeps: false,
             recording: None,
+            #[cfg(feature = "mods")]
+            refused: None,
             begun: Begun::Later,
             asked: (None, Vec::new()),
             script: other.script.as_ref().map(|s| Script { replay: s.replay.clone(), next: s.next, differs: true }),
@@ -2379,8 +2512,14 @@ fn event_of(fault: &Fault) -> Value {
     json!({"level": level, "text": fault.to_string()})
 }
 
-fn opened(start: &[u8]) -> Result<recording::Opened<'_>> {
-    unwrap(start).ok_or_else(|| Fault::new("the recording is of another version of the engine"))
+pub(crate) fn opened(start: &[u8]) -> Result<recording::Opened<'_>> {
+    let opened = unwrap(start).ok_or_else(|| Fault::new("the recording is of another version of the engine"))?;
+    #[cfg(not(feature = "mods"))]
+    if !opened.mods.is_empty() {
+        return Err(Fault::new("mods took part in this recording")
+            .fix("play it in a build of the game with the feature `mods` of agentengine-game"));
+    }
+    Ok(opened)
 }
 
 /// The first state of a game that `make` makes, and what else was wrong.

@@ -23,7 +23,8 @@ pub use voice::HeardVoice;
 pub struct Network {
     pub to_host: Conditions,
     pub to_guest: Conditions,
-    /// Ticks ahead to send inputs. The default gives a delayed link two extra ticks for redundant copies.
+    /// Ticks ahead to send inputs. The default is 0 on a perfect link. Any other counts as at least one tick of delay, as
+    /// in a live room, and gets two extra ticks for redundant copies.
     pub lead: Option<u8>,
 }
 
@@ -38,8 +39,10 @@ impl Network {
     fn lead(self) -> Result<u64> {
         self.to_host.validate()?;
         self.to_guest.validate()?;
-        let delay = self.to_host.ticks();
-        let lead = self.lead.map(u64::from).unwrap_or_else(|| if delay == 0 { 0 } else { (delay + 2).min(12) });
+        let Conditions { delay_ms, jitter_ms, loss, .. } = self.to_host;
+        let perfect = delay_ms == 0 && jitter_ms == 0 && loss == 0.;
+        let delay = self.to_host.ticks().max(1);
+        let lead = self.lead.map(u64::from).unwrap_or_else(|| if perfect { 0 } else { (delay + 2).min(12) });
         if lead >= WINDOW {
             return Err(Fault::new(format!("an input lead of {lead} ticks is too large"))
                 .fix(format!("use 0 through {} ticks", WINDOW - 1)));
@@ -180,7 +183,7 @@ impl<G: Multiplayer> NetPlay<G> {
             client: Client::new(id),
             lead,
             delay: network.to_guest.ticks(),
-            adjust: network.lead.is_none() && !self.authority.plan.rules.is_empty(),
+            adjust: network.lead.is_none(),
             up: Link::new(stream, network.to_host)?,
             down: Link::new(stream ^ 1, network.to_guest)?,
             requests: Stream::new(!stream, network.to_host)?,
@@ -213,6 +216,8 @@ impl<G: Multiplayer> NetPlay<G> {
     pub fn join(&mut self, network: Network) -> Result<PeerId> {
         let id = self.authority.next();
         self.connect(id, network)?;
+        #[cfg(feature = "voice")]
+        self.meet()?;
         Ok(id)
     }
     /// Discard this connection and all its pending messages. Rejoining gives a new identity.
@@ -382,7 +387,7 @@ impl<G: Multiplayer> NetPlay<G> {
         let now = self.tick().next();
         #[cfg(feature = "voice")]
         if let Some(mut voice) = self.voice.take() {
-            let result = voice.tick(self, now);
+            let result = voice.tick(self);
             self.voice = Some(voice);
             result?;
         }

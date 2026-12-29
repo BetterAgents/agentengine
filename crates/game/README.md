@@ -67,7 +67,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 - Files are `assets/{scenes,prefabs,effects,decals,animations}/*.toml`, `assets/values.toml`, art below `assets`,
   `input.toml` for keys, and those of `Tuning` values. The running game takes a change of any of them over.
 - With the `mods` feature, set `settings.mods.files = true` and `settings.mods.version = env!("CARGO_PKG_VERSION")`.
-  [File mods](../../docs/Mods.md) explains the player's choices, additions, load order and saves.
+  [File mods](../../docs/Mods.md) explains them. What their code did is `mods` in a recording, `mod_keeps` in a save.
 
 ## What agents ask
 
@@ -80,7 +80,7 @@ All verbs of `agentengine-remote`, `ui` and `act`, `inspect` (what is seen and h
 `cells collision`. In a window F3 shows them, F8 is slow, F9 stands still, F10 is a tick, F11 full size, F12 a picture.
 
 ## Invariants
-
+- You changed how maps load? GitHub tests it in part. With a card: `cargo test -p agentengine-game --lib map_shaders::`
 - `impl<G: Game>` is compiled again for each game. What can do without `G` takes a [`dyn AnyGame`](src/any.rs).
 - The state changes only in `step`, by commands. `controls`, `ui` and `draw` borrow it, so a recording holds all. A
   `press` of an agent goes the way of a key. A panic leaves a recording and the state before it in `.x/crash`.

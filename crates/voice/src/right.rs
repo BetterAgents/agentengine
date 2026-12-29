@@ -20,6 +20,11 @@ impl Right {
         system::now()
     }
 
+    /// Whether capture may begin, or a fault with the place to change a refusal. False is an open question.
+    pub fn check(self) -> Result<bool> {
+        self.allows(|| ())
+    }
+
     fn allows(self, ask: impl FnOnce()) -> Result<bool> {
         match self {
             Self::Allowed | Self::Untold => Ok(true),
@@ -27,15 +32,24 @@ impl Right {
                 ask();
                 Ok(false)
             }
-            Self::Denied => Err(Fault::new("the system does not let this program use the microphone").fix(
-                "allow it in System Settings > Privacy & Security > Microphone. A program that was started from a \
-                 terminal or an editor has the right of that one",
-            )),
+            Self::Denied => Err(Fault::new("the system does not let this program use the microphone").fix(CHANGE)),
             Self::Restricted => Err(Fault::new("a rule of this computer forbids the microphone")
                 .fix("ask who manages this computer, or look at the limits of Screen Time")),
         }
     }
 }
+
+/// Where a player changes a refusal.
+pub(crate) const CHANGE: &str = if cfg!(target_os = "macos") {
+    "allow it in the privacy settings (System Settings > Privacy & Security > Microphone) and turn voice on again. A \
+     program that was started from a terminal or an editor has the right of that one"
+} else if cfg!(windows) {
+    "it is probably the privacy settings: allow it there (Settings > Privacy & security > Microphone), also for \
+     desktop apps, and turn voice on again"
+} else {
+    "let this user read the devices in /dev/snd, mostly by the group `audio` and a new login, and turn voice on again. \
+     In a sandbox such as Flatpak the game needs access to sound"
+};
 
 /// Whether capture may begin. If nobody has been asked, the system asks the player now, and this gives false until
 /// there is an answer. It never waits. Call it only after the player wanted to talk.
@@ -92,7 +106,7 @@ fn only_an_open_question_is_asked_and_a_refusal_says_where_to_change_it() {
     let never = || panic!("asked without need");
     assert_eq!(Right::Allowed.allows(never), Ok(true));
     assert_eq!(Right::Untold.allows(never), Ok(true));
-    assert!(Right::Denied.allows(never).unwrap_err().fix.contains("Microphone"));
+    assert_eq!(Right::Denied.allows(never).unwrap_err().fix, CHANGE);
     assert!(Right::Restricted.allows(never).unwrap_err().fix.contains("manages"));
     let mut asked = 0;
     assert_eq!(Right::Unknown.allows(|| asked += 1), Ok(false));
