@@ -1062,7 +1062,11 @@ impl<'a> Builder<'a> {
         let later = &self.scenes.later;
         let asked = later.count();
         let value = node.value();
-        let mut reader = Reader::strict().give(later.clone());
+        let room = match self.is_limited {
+            true => self.scenes.copies_left(&self.out.file).saturating_add(self.own).saturating_sub(self.out.copied),
+            false => usize::MAX,
+        };
+        let mut reader = Reader::strict().give(later.clone()).room(room);
         let piece = &mut self.out.pieces[at];
         if piece.broken.iter().any(|broken| broken == key) {
             return;
@@ -1079,6 +1083,7 @@ impl<'a> Builder<'a> {
                 None => piece.broken.push(key.to_owned()),
             },
         }
+        let made = reader.made();
         let problems = reader.take_problems();
         if problems.is_empty() && (had_links || later.count() != asked) {
             let links = piece.get(key).map(|component| find_links(component, later)).unwrap_or_default();
@@ -1086,6 +1091,10 @@ impl<'a> Builder<'a> {
             piece.links.extend(links);
         }
         let name = join_path(&[&piece.name, key]);
+        if made > 0 && !self.reserve_copies(file, node.key, || made) {
+            return;
+        }
+        let piece = &self.out.pieces[at];
         let after = before.is_some().then(|| piece.get(key).map(|c| c.item().to_save())).flatten();
         for problem in problems {
             // It has the name of a value that does not exist, which is told already.

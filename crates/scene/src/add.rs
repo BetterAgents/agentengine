@@ -90,6 +90,14 @@ impl Scenes {
         })
     }
 
+    /// How much `copies_fit` still allows in all for this template.
+    pub(crate) fn copies_left(&self, path: &str) -> usize {
+        let sources = self.sources.as_ref().filter(|sources| sources.original.is_some());
+        sources.map_or(usize::MAX, |sources| {
+            self.cache().copies.get_or_insert_with(|| Box::new(Copies::new(sources.remaining))).room(path)
+        })
+    }
+
     /// A native removal is satisfied if a layer has already removed the local definition.
     pub(crate) fn cleared(&self, file: &File, at: u32) -> bool {
         self.sources
