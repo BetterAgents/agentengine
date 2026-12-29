@@ -168,46 +168,71 @@ pub(crate) fn hold(world: &mut World, library: &Library) {
     let mut wanted: BTreeMap<Entity, Vec<(String, Grip)>> = BTreeMap::new();
     for (thing, attached) in world.all::<Attached>().filter(|(_, attached)| !attached.second.is_empty()) {
         let Some(figure) = world.parent(thing) else { continue };
-        let size = world.get::<Transform>(thing).map_or(Vec3::ONE, |place| place.scale);
-        let at = attached.position + space::turn(attached.rotation, times(attached.second_at, size));
-        // A hand without a slot stands for it.
-        let rig = world.get::<Animator>(figure).and_then(|animator| library.rig(&animator.model));
-        let stands = |name: &str| {
-            let skeleton = &rig.as_ref()?.skeleton;
-            if skeleton.find(name).is_some() {
-                return None;
-            }
-            seat(skeleton, name, 0.).map(|seat| (skeleton.bones[seat.bone].name.clone(), seat))
-        };
-        let (on, at) = match stands(&attached.bone) {
-            Some((name, seat)) => (name, seat.at + space::turn(seat.turn, at)),
-            None => (attached.bone.clone(), at),
-        };
-        let second = stands(&attached.second).map_or_else(|| attached.second.clone(), |(name, _)| name);
-        wanted.entry(figure).or_default().push((second, Grip { on, at, weight: 1.0, ..Grip::default() }));
+        wanted.entry(figure).or_default().push(grip(world, library, thing, attached, figure));
     }
     let holding = world.all::<Animator>().filter(|(_, animator)| !animator.grips.is_empty()).map(|(figure, _)| figure);
     let figures: std::collections::BTreeSet<Entity> = holding.chain(wanted.keys().copied()).collect();
     for figure in figures {
         let own = wanted.remove(&figure).unwrap_or_default();
-        let Some(animator) = world.get_mut::<Animator>(figure) else { continue };
-        for (bone, grip) in animator.grips.iter_mut() {
-            if !own.iter().any(|(second, _)| second == bone) {
-                grip.weight = 0.0;
-            }
+        if let Some(animator) = world.get_mut::<Animator>(figure) {
+            update_grips(animator, own);
         }
-        for (second, grip) in own {
-            let now = animator.grips.get(&second).map_or(0.0, |known| known.now);
-            animator.grips.insert(second, Grip { now, ..grip });
+    }
+}
+
+/// The same preparation when predicting one figure in a private sample.
+/// Visit in entity order, as in the whole-world pass.
+pub(crate) fn hold_for(world: &World, library: &Library, figure: Entity, animator: &mut Animator) {
+    let own = world
+        .all::<Attached>()
+        .filter(|(thing, attached)| !attached.second.is_empty() && world.parent(*thing) == Some(figure))
+        .map(|(thing, attached)| grip(world, library, thing, attached, figure))
+        .collect();
+    update_grips(animator, own);
+}
+
+fn grip(world: &World, library: &Library, thing: Entity, attached: &Attached, figure: Entity) -> (String, Grip) {
+    let size = world.get::<Transform>(thing).map_or(Vec3::ONE, |place| place.scale);
+    let at = attached.position + space::turn(attached.rotation, times(attached.second_at, size));
+    // A hand without a slot stands for it.
+    let rig = world.get::<Animator>(figure).and_then(|animator| library.rig(&animator.model));
+    let stands = |name: &str| {
+        let skeleton = &rig.as_ref()?.skeleton;
+        if skeleton.find(name).is_some() {
+            return None;
         }
+        seat(skeleton, name, 0.).map(|seat| (skeleton.bones[seat.bone].name.clone(), seat))
+    };
+    let (on, at) = match stands(&attached.bone) {
+        Some((name, seat)) => (name, seat.at + space::turn(seat.turn, at)),
+        None => (attached.bone.clone(), at),
+    };
+    let second = stands(&attached.second).map_or_else(|| attached.second.clone(), |(name, _)| name);
+    (second, Grip { on, at, weight: 1.0, ..Grip::default() })
+}
+
+fn update_grips(animator: &mut Animator, own: Vec<(String, Grip)>) {
+    for (bone, grip) in animator.grips.iter_mut() {
+        if !own.iter().any(|(second, _)| second == bone) {
+            grip.weight = 0.0;
+        }
+    }
+    for (second, grip) in own {
+        let now = animator.grips.get(&second).map_or(0.0, |known| known.now);
+        animator.grips.insert(second, Grip { now, ..grip });
     }
 }
 
 /// Move everything that is attached to where its bone is now.
 pub(crate) fn follow(world: &mut World, library: &Library) {
+    follow_for(world, library, |_, _| true);
+}
+
+pub(crate) fn follow_for(world: &mut World, library: &Library, wanted: impl Fn(&World, Entity) -> bool) -> bool {
+    let mut moved = false;
     let mut poses = BTreeMap::new();
     for thing in world.having::<&Attached>() {
-        let Some(figure) = world.parent(thing) else { continue };
+        let Some(figure) = world.parent(thing).filter(|&figure| wanted(world, figure)) else { continue };
         let Some(skeleton) = world.get::<Animator>(figure).and_then(|a| library.rig(&a.model)) else { continue };
         let skeleton = &skeleton.skeleton;
         let Some(attached) = world.get::<Attached>(thing) else { continue };
@@ -231,22 +256,38 @@ pub(crate) fn follow(world: &mut World, library: &Library) {
         // One from a scene file does not say a place, since the bone gives it.
         let mut place = world.get::<Transform>(thing).copied().unwrap_or_default();
         (place.position, place.rotation, place.scale) = (position, rotation, scale.unwrap_or(place.scale));
-        match world.get_mut::<Transform>(thing) {
-            Some(known) => *known = place,
-            None => drop(world.insert(thing, place)),
-        }
+        moved |= put(world, thing, place);
     }
+    moved
+}
+
+// Only a change of place can require another sync of a carried collider.
+fn put(world: &mut World, thing: Entity, place: Transform) -> bool {
+    if let Some(known) = world.get_mut::<Transform>(thing) {
+        return std::mem::replace(known, place) != place;
+    }
+    world.insert(thing, place);
+    true
 }
 
 /// Lay everything that [`Spans`] between its two ends, after what it is a part of has its place.
 pub(crate) fn span(world: &mut World, library: &Library) {
+    span_for(world, library, |_, _| true);
+}
+
+pub(crate) fn span_for(world: &mut World, library: &Library, wanted: impl Fn(&World, Option<Entity>) -> bool) -> bool {
     if world.first::<Spans>().is_none() {
-        return;
+        return false;
     }
+    let mut moved = false;
     let mut poses = BTreeMap::new();
     for thing in world.having::<&Spans>() {
+        let figure = Spans::figure(world, thing);
+        if !wanted(world, figure) {
+            continue;
+        }
         let Some(own) = world.get::<Spans>(thing).cloned() else { continue };
-        let hand = Spans::figure(world, thing).filter(|_| own.is_on(world, thing)).and_then(|figure| {
+        let hand = figure.filter(|_| own.is_on(world, thing)).and_then(|figure| {
             let rig = library.rig(&world.get::<Animator>(figure)?.model)?;
             let pose = poses.entry(figure).or_insert_with(|| library.physical_pose(world, figure)).as_ref()?;
             let bone = rig.skeleton.find(&own.bone)?;
@@ -270,9 +311,7 @@ pub(crate) fn span(world: &mut World, library: &Library) {
         if own.stretches {
             place.scale.z = space::length(way).max(1e-3);
         }
-        match world.get_mut::<Transform>(thing) {
-            Some(known) => *known = place,
-            None => drop(world.insert(thing, place)),
-        }
+        moved |= put(world, thing, place);
     }
+    moved
 }
