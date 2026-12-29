@@ -168,7 +168,7 @@ impl<'a> Writer<'a> {
 
     fn template(&self) -> Result<std::sync::Arc<Template>> {
         self.scenes.template_in(self.world.types(), &self.path, &[]).ok_or_else(|| {
-            let faults = self.scenes.files.get(&self.path).map(|file| file.faults.clone()).unwrap_or_default();
+            let faults = self.scenes.files.get(&self.path).map(|file| self.scenes.mistakes(file)).unwrap_or_default();
             crate::one(faults)
         })
     }

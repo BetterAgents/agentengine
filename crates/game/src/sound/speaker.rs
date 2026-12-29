@@ -782,7 +782,6 @@ impl Speaker {
         if let Some(hearing) = hearing.filter(|h| h.routes()) {
             self.through(around, rooms, seconds, hearing, &budget);
         } else {
-            self.space.rays = 0;
             *self.paths.get_mut() = None;
             if !self.starting.is_empty() {
                 // The first walls of new sounds are only counted next to a voice.
@@ -813,10 +812,8 @@ impl Speaker {
                         self.space.measure(&rays, seconds);
                     }
                 }
-                if chat.positioned() {
-                    self.space.rays = budget.spent.get();
-                }
             }
+            self.space.rays = budget.spent.get();
             if !self.space.used {
                 return;
             }

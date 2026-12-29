@@ -249,6 +249,11 @@ impl Shape {
         quote!(let strict = false; #whole #(#parts)*)
     }
 
+    fn visit_mut(&self, root: &TokenStream) -> TokenStream {
+        let held = self.seen().map(|field| &field.held);
+        quote!(#(#root::Reflect::visit_mut(#held, visit);)*)
+    }
+
     fn group(&self, root: &TokenStream) -> TokenStream {
         let list = self.list;
         let parts = self.seen().map(|f| {
@@ -531,7 +536,9 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         quote!(Self::from_value(&#root::Value::Null, &mut #root::Reader::quiet(strict)))
     };
     let copy = shape.copy(root, &quote!(Self));
+    let visit = shape.visit_mut(root);
     let common = quote! {
+        fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn ::core::any::Any)) { #of_self #visit }
         #[allow(unused_variables)]
         fn set_at(&mut self, path: &[&str], value: &#root::Value, reader: &mut #root::Reader) { #set }
         fn from_value(value: &#root::Value, reader: &mut #root::Reader) -> Option<Self> { #read }
@@ -602,8 +609,8 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
 }
 
 fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, whole: bool) -> Result<TokenStream> {
-    let mut parts = [const { Vec::<TokenStream>::new() }; 8];
-    let [each, kinds, names, sets, reads, shapes, numbers, copies] = &mut parts;
+    let mut parts = [const { Vec::<TokenStream>::new() }; 9];
+    let [each, kinds, names, sets, reads, shapes, numbers, copies, visits] = &mut parts;
     let (mut keys, mut old_names) = (Vec::new(), Vec::new());
     // Variants share them: a field of the same name means the same.
     let mut roles = [Vec::new(), Vec::new()];
@@ -643,6 +650,8 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
                 return;
             }));
         }
+        let fields = shape.visit_mut(root);
+        visits.push(quote!(Self::#name #braces => { #fields },));
         let copy = shape.copy(root, &quote!(Self::#name));
         copies.push(quote!(Self::#name #braces => #copy,));
         let read = shape.read(root, &format!("{title}::{name}"), &quote!(Self::#name));
@@ -685,6 +694,9 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
         }
         fn each_part(&self, visit: &mut dyn FnMut(#root::Part<'_>)) {
             match self { #(#each)* #[allow(unreachable_patterns)] _ => {} }
+        }
+        fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn ::core::any::Any)) {
+            match self { #(#visits)* #[allow(unreachable_patterns)] _ => {} }
         }
         fn set_at(&mut self, path: &[&str], value: &#root::Value, reader: &mut #root::Reader) {
             let named = path.is_empty() && value.is_string();

@@ -84,6 +84,11 @@ pub trait Reflect: Send + Sync {
     /// Visit every part, always in the same order.
     fn each_part(&self, _visit: &mut dyn FnMut(Part<'_>)) {}
 
+    /// Visit what shows itself as a whole, such as the worlds of a game, to connect them to other files.
+    /// Derives and containers go through their fields in order, also the transient ones. An implementation
+    /// by hand visits itself or its parts.
+    fn visit_mut(&mut self, _visit: &mut dyn FnMut(&mut dyn std::any::Any)) {}
+
     /// The names of all variants if this is an enum, also when it is an `Option` without one. Otherwise nothing.
     fn variants(&self) -> &'static [&'static str] {
         &[]
@@ -306,4 +311,79 @@ pub fn parse<T: Reflect>(value: &Value) -> Result<T> {
     let state = T::from_value(value, &mut reader);
     reader.finish()?;
     state.ok_or_else(|| Fault::new("the value does not fit"))
+}
+
+#[cfg(test)]
+mod visits {
+    use super::*;
+    use std::collections::{BTreeMap, VecDeque};
+
+    #[derive(Default)]
+    struct Leaf(u32);
+
+    impl Reflect for Leaf {
+        fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+            visit(self);
+        }
+        fn to_save(&self) -> Value {
+            self.0.into()
+        }
+        fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
+            u32::from_value(value, reader).map(Self)
+        }
+        fn set_at(&mut self, path: &[&str], value: &Value, reader: &mut Reader) {
+            self.0.set_at(path, value, reader);
+        }
+        fn hash_state(&self, hash: &mut StateHash) {
+            self.0.hash_state(hash);
+        }
+        fn describe(shapes: &mut Shapes) -> Shape {
+            u32::describe(shapes)
+        }
+    }
+
+    #[derive(Reflect)]
+    struct Wrapper<T>(T);
+
+    #[derive(Reflect)]
+    enum Branch {
+        Empty,
+        Single(Leaf),
+        Pair { first: Leaf, second: Option<Box<Leaf>> },
+    }
+
+    #[test]
+    fn every_leaf_that_is_not_skipped_is_visited_in_order() {
+        #[derive(Reflect)]
+        struct Tree {
+            branches: Wrapper<Vec<Branch>>,
+            rows: BTreeMap<String, [Leaf; 1]>,
+            tail: (Leaf, VecDeque<Leaf>),
+            #[reflect(transient, default)]
+            spare: Leaf,
+            #[reflect(skip)]
+            hidden: Leaf,
+        }
+        let mut tree = Tree {
+            branches: Wrapper(vec![
+                Branch::Empty,
+                Branch::Single(Leaf(1)),
+                Branch::Pair { first: Leaf(2), second: Some(Box::new(Leaf(3))) },
+            ]),
+            rows: BTreeMap::from([("row".to_owned(), [Leaf(4)])]),
+            tail: (Leaf(5), VecDeque::from([Leaf(6)])),
+            spare: Leaf(7),
+            hidden: Leaf(8),
+        };
+        let mut order = Vec::new();
+        let object: &mut dyn Reflect = &mut tree;
+        object.visit_mut(&mut |item| {
+            let leaf = item.downcast_mut::<Leaf>().unwrap();
+            order.push(leaf.0);
+            leaf.0 += 10;
+        });
+        assert_eq!(order, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(tree.to_save()["branches"][2]["pair"]["second"], 13);
+        assert_eq!((tree.spare.0, tree.hidden.0), (17, 8));
+    }
 }

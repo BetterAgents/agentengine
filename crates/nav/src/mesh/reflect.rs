@@ -115,6 +115,9 @@ impl NavMesh {
 }
 
 impl Reflect for NavMesh {
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        visit(self);
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
