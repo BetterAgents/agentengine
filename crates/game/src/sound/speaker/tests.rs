@@ -1113,14 +1113,14 @@ fn time_house() {
         );
     }
     let mut stage = house();
-    let clip = load("house.wav", &stage.library, true).unwrap();
+    let clip = Arc::new(load("house.wav", &stage.library).unwrap());
     let mut cold = Vec::new();
     for _ in 0..40 {
         let (controller, mixer) = Mixer::new(RATE);
         stage.room = Offline::new(mixer);
         stage.speaker = Speaker::with(controller, Device::Opening(None));
         stage.speaker.refresh(&stage.library);
-        stage.speaker.clips.insert("house.wav goes on".into(), Some(clip.clone()));
+        stage.speaker.clips.names.insert("house.wav".into(), Some(clip.clone()));
         cold.push(sample(&mut stage));
         assert_eq!(stage.speaker.going.len(), 64);
     }
