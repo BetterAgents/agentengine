@@ -150,7 +150,8 @@ assert!(play.ui()?.contains("toggle \"lamps\" = true"));
 ```
 
 A run without a window, a test and a playtest have no player, so they start without mods and forget such a choice at the
-end. A run says so if mods are installed. Give it the choices of a player with `--player .x/saves/player.profile.json`.
+end. A run says so if mods are installed. Name them with `--with-mods A,B`, or give it the choices of a player with
+`--player .x/saves/player.profile.json`.
 
 If a mod that is switched on cannot be used at the start, the game starts without mods, shows the fault for ten seconds
 and keeps it in the log. The choices stay as they are. It does the same once if the last start with mods did not last a
@@ -197,7 +198,7 @@ impl Game for House {
         settings.mods.reads = &["world/**", "life"];
         settings.mods.sends = &["Hit"];
         settings.mods.does = &["write:world/*/lamp/**", "spawn:*", "remove:*", "play", "tell"];
-        settings.mods.answers = &["damage"];
+        settings.mods.answers = &[("damage", f32::describe)];
     }
     fn types(types: &mut Types) {
         types.add::<Lamp>();
@@ -233,8 +234,28 @@ assert_eq!(play.game().life, 98.);
 # }
 ```
 
-Write the mod as a Rust library with `crate-type = ["cdylib"]`. [agentengine-mod](../crates/mod-guest) is all that it
-needs, and `Try` tests it without the game.
+Each question stands there with the type of its value. If `ask` gets another one, the log says so while you develop.
+
+A mod is a Rust library in its folder. For `mods/dim/Cargo.toml`, take the engine from the line of `agentengine-game` in
+the Cargo.toml of the game: the same `git` and `rev`, or the same `path` with `mod-guest` in place of `game`, and with
+`../../` in front if it does not begin with `/`. `[workspace]` keeps it apart from the game.
+
+```toml
+[package]
+name = "dim"
+version = "1.0.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+agentengine-mod = { path = "../../../engine/crates/mod-guest" }
+
+[workspace]
+```
+
+This is `mods/dim/src/lib.rs`, without the last two lines. They belong into a test: `Try` runs the mod without the game.
 
 ```rust
 use agentengine_mod::*;
@@ -252,7 +273,7 @@ impl Mod for Dim {
         }
     }
     fn answer(&mut self, game: &Game, _question: &str, asked: Value) -> Value {
-        json!(asked.as_f64().unwrap_or(0.) / f64::from(game.setting("strength")))
+        json!(asked.as_f64().unwrap_or(0.) / game.setting::<f64>("strength"))
     }
 }
 
@@ -262,8 +283,7 @@ let mut test = Try::new(Dim::default()).setting("strength", 2);
 assert_eq!(test.answer("damage", json!(3.0)), json!(1.5));
 ```
 
-`cargo build --release --target wasm32-unknown-unknown` makes the `.wasm` file. Put it beside `mod.toml`, and say there
-what it wants.
+`mods/dim/mod.toml` says what it wants.
 
 ```toml
 name = "dim"
@@ -281,6 +301,20 @@ answers = ["damage"]
 every = 1
 ```
 
+Then build it, put the module beside `mod.toml`, and run the game with it, here for ten seconds without a window:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cd mods/dim
+cargo build --release --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/dim.wasm .
+cd ../..
+cargo run -- --with-mods dim --headless --ticks 600
+```
+
+`--with-mods A,B` switches on these mods with their code for one run, also with `--window` or `--replay`. Nobody is asked,
+nothing is kept, and a program for players refuses it. In a test `Choice::with_code("dim")` does the same.
+
 | In `[code]` | What it asks for |
 | --- | --- |
 | `reads` | Paths of the state, as `Play::get` has them |
@@ -293,7 +327,11 @@ every = 1
 that names something unknown or something that the game does not allow does not run, and the message says what is meant.
 A right has only letters, digits and `-_.*#:/`, so write `old*lamp` for `old lamp`. `*` leaves out `parent` in what a mod
 may write: name it in `world/*/parent` if a mod may hang one thing on another, or move it with what it hangs on.
-Its files work all the same. In a test, `Choice::with_code("dim")` switches on both.
+Its files work all the same. If the world is not there at the start, the paths into it are checked when it first is.
+
+A mod sees nothing that a save leaves out: a `transient` field is no right, and a whole value comes without it. `get` goes
+down into a value, so `world/*/lamp` is enough for `world/hall/lamp/power`. It gives `None` for what is not there. If no
+right stands for the path, the log says so once. `log(..)` writes there too, for whoever develops the mod.
 
 All mods see the state as it was before the tick. Then their requests happen, one mod after the other in the order of the
 player, and then the step of the game with the commands of the player before those of the mods. An answer goes from mod to
@@ -357,12 +395,20 @@ switching a mod off or taking a yes back.
   four times as much. None adds more to a world of 100,000 entities. Name what you read: `world/*/*` looks at everything.
 - After 8 requests in a tick that cannot be done the rest is left out, and the tick counts as failed.
 - One mod has 16 MB of memory, reads at most 10,000 values or 1 MB in a tick, asks for at most 256 things, keeps at most
-  64 KiB and has at most 1 MB of requests in 64 ticks. Read what the game has counted already, and write only what has
-  changed.
+  64 KiB. Read what the game has counted already.
+- One mod answers at most 1,024 questions in a tick, or fewer if its fuel ends before. Then the value of the game stands
+  until the next tick, and the log says so once. What it keeps counts once in a tick, however many it answers.
+- What it does and answers takes at most 2 MB in a recording for 64 ticks. After that it rests until the next 64. Write
+  only what has changed.
+- With the feature `mods-fast` the fuel ends at another place. Whoever compares two runs that both run mods needs the same
+  build for both. A recording is the same everywhere.
+- A load forgets the memory of a mod but for what it keeps, how many of its ticks have failed, and how much it has written
+  into the recording. So a mod that was off begins anew.
 - A tick that fails counts for nothing, and the next one begins with what was kept before. After 60 failed ticks among
   the last 120 the code is off until a load or a new start. The page has the reason in `fault`.
-- A recording holds what mods did and not their code, so everybody can play it, without the mods and without a yes. So can
-  a rewind and a crash report. A copy of the game that looks ahead gets its own values as answers.
+- A recording holds what mods did and not their code, so nobody needs the code or a yes to play it. A mod with files is
+  still needed for them: name it with `--with-mods`, or the player who has it with `--player FILE`. The same is true of a
+  rewind and a crash report. A copy of the game that looks ahead gets its own values as answers.
 - A save has what each mod has kept. Without the mod, the save asks as it does for files.
 - In a room of a multiplayer game no code of a mod runs.
 
