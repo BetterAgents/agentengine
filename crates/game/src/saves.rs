@@ -39,6 +39,9 @@ pub struct Saved {
     pub picture: String,
     /// Why it cannot be loaded. Empty if nothing is known to be wrong.
     pub fault: String,
+    /// What was left out when it was loaded without its missing mods, for the player to read. See
+    /// `Step::load_without_missing_mods`.
+    pub omitted: Vec<String>,
 }
 
 /// As exactly as a file has it.
@@ -65,8 +68,15 @@ type Stamp = (Option<SystemTime>, u64);
 /// What became of a file that a pen has written.
 struct Done {
     name: String,
+    stamp: Result<Written>,
+}
+
+#[derive(Default)]
+struct Written {
     /// That of the saved game. A picture has none.
-    stamp: Result<Option<Stamp>>,
+    stamp: Option<Stamp>,
+    /// Where the one before it has gone, if that was needed.
+    kept: Option<Fault>,
 }
 
 /// Writes one file after the other on a thread beside the game. Whoever drops it waits for that, so a game that ends has
@@ -84,7 +94,7 @@ impl Pen {
         &mut self,
         name: String,
         beside: bool,
-        write: impl FnOnce() -> Result<Option<Stamp>> + Send + 'static,
+        write: impl FnOnce() -> Result<Written> + Send + 'static,
     ) -> Result<()> {
         let before = self.last.take();
         let work = move || {
@@ -120,18 +130,55 @@ impl Clone for Pen {
     }
 }
 
-/// Write the file of a saved game, whose picture is then that of the game before it.
-fn put(file: &Path, bytes: &[u8]) -> Result<Stamp> {
+/// Write the file of a saved game, whose picture is then that of the game before it. That one goes to the file in `old`
+/// first, if there is one, and its fault tells it.
+fn put(file: &Path, bytes: &[u8], old: Option<(PathBuf, Fault)>) -> Result<Written> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    // A crash while writing leaves the old one.
+    // A crash or a full disk while writing leaves the old one.
     let new = file.with_extension("tmp");
-    std::fs::write(&new, bytes)
-        .and_then(|()| std::fs::rename(&new, file))
-        .map_err(|e| Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions"))?;
-    drop(std::fs::remove_file(file.with_extension("png")));
-    Ok(stamp_of(file))
+    let place = || {
+        std::fs::write(&new, bytes)?;
+        let Some((other, _)) = &old else { return std::fs::rename(&new, file) };
+        std::fs::rename(file, other)?;
+        std::fs::rename(&new, file).inspect_err(|_| drop(std::fs::rename(other, file)))
+    };
+    place().map_err(|e| Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions"))?;
+    // The old one may have none.
+    let picture = file.with_extension("png");
+    drop(match &old {
+        Some((other, _)) => std::fs::rename(picture, other.with_extension("png")),
+        None => std::fs::remove_file(picture),
+    });
+    Ok(Written { stamp: Some(stamp_of(file)), kept: old.map(|(_, fault)| fault) })
+}
+
+/// Where a saved game stays that needs a mod which is not `on`, and what to say about it. Whoever has started without a
+/// broken mod would lose it otherwise.
+#[cfg(feature = "mods")]
+fn modded(file: &Path, name: &str, on: &[String]) -> Option<(PathBuf, Fault)> {
+    #[derive(serde::Deserialize, Default)]
+    struct Head {
+        #[serde(default)]
+        file_mods: Vec<Mod>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Mod {
+        name: String,
+    }
+    let bytes = std::fs::read(file).ok()?;
+    let head: Head = serde_json::from_slice(&bytes).unwrap_or_default();
+    let missing = head.file_mods.into_iter().find(|one| !on.contains(&one.name))?;
+    // The name of a file has at most 255 bytes.
+    let short = &name[..name.floor_char_boundary(230)];
+    let names = std::iter::once(format!("{short} with mods")).chain((2..).map(|n| format!("{short} with mods {n}")));
+    let mut free = names.map(|name| (file.with_file_name(format!("{name}.json")), name));
+    let (new, other) = free.find(|(file, _)| !file.exists())?;
+    let missing = agentengine_assets::shown(&missing.name);
+    let cause =
+        format!("warning: the saved game `{name}` needs the mod `{missing}`, which is not on: it is now `{other}`");
+    Some((new, Fault::new(cause).fix("switch the mod on again to go on with it")))
 }
 
 #[derive(Clone)]
@@ -214,15 +261,24 @@ impl Saves {
         folder.join(format!("{}.json", plain(name)))
     }
 
-    /// It is in the list at once, and in its file soon after. See [`take_faults`](Self::take_faults).
-    pub fn write(&mut self, saved: Saved, make: Make) {
+    /// It is in the list at once, and in its file soon after. See [`take_faults`](Self::take_faults). `mods` are those that
+    /// are on in a game that accepts mods.
+    pub fn write(&mut self, saved: Saved, make: Make, mods: Option<Vec<String>>) {
         let name = plain(&saved.name);
         self.pictures.remove(&name);
         match &mut self.place {
             Place::Memory(all) => drop(all.insert(name.clone(), Arc::new(LazyLock::new(make)))),
             Place::Folder(folder) => {
                 let file = Self::file(folder, &name);
-                self.send(name.clone(), false, move || put(&file, &make()).map(Some));
+                let own = name.clone();
+                self.send(name.clone(), false, move || {
+                    let bytes = make();
+                    #[cfg(feature = "mods")]
+                    let old = mods.and_then(|on| modded(&file, &own, &on));
+                    #[cfg(not(feature = "mods"))]
+                    let (old, _) = (None, (mods, own));
+                    put(&file, &bytes, old)
+                });
             }
         }
         self.known.insert(name.clone(), Known { stamp: (None, 0), saved: Saved { name, ..saved } });
@@ -237,11 +293,12 @@ impl Saves {
         if let (Place::Folder(folder), Some(picture)) = (&self.place, picture) {
             let file = Self::file(folder, &name).with_extension("png");
             let picture = picture.clone();
-            let write = move || (**picture).as_ref().map_err(Fault::clone)?.write_png(&file).map(|()| None);
+            let write =
+                move || (**picture).as_ref().map_err(Fault::clone)?.write_png(&file).map(|()| Written::default());
             self.send(name, true, write);
         }
     }
-    fn send(&mut self, name: String, beside: bool, write: impl FnOnce() -> Result<Option<Stamp>> + Send + 'static) {
+    fn send(&mut self, name: String, beside: bool, write: impl FnOnce() -> Result<Written> + Send + 'static) {
         self.settle(self.pen.waiting >= MOST);
         if let Err(fault) = self.pen.write(name, beside, write) {
             self.faults.push(fault);
@@ -251,8 +308,12 @@ impl Saves {
     fn settle(&mut self, wait: bool) {
         for Done { name, stamp } in self.pen.take(wait) {
             match (stamp, self.known.get_mut(&name)) {
-                (Ok(Some(stamp)), Some(known)) => known.stamp = stamp,
-                (Ok(_), _) => {}
+                (Ok(Written { stamp, kept }), known) => {
+                    if let (Some(stamp), Some(known)) = (stamp, known) {
+                        known.stamp = stamp;
+                    }
+                    self.faults.extend(kept);
+                }
                 (Err(fault), _) => {
                     self.faults.push(fault);
                     // The next look finds the one that was there before.
@@ -262,7 +323,7 @@ impl Saves {
             }
         }
     }
-    /// What could not be written, each once. With `wait` also what is still being written.
+    /// What could not be written or has another name now, each once. With `wait` also what is still being written.
     pub fn take_faults(&mut self, wait: bool) -> Vec<Fault> {
         self.settle(wait);
         std::mem::take(&mut self.faults)
@@ -295,10 +356,28 @@ impl Saves {
         }
         Ok(())
     }
+    /// What is known about one of them. Nobody may have asked for the list yet.
+    fn about(&mut self, name: &str) -> Option<&mut Known> {
+        let name = plain(name);
+        if !self.known.contains_key(&name) {
+            self.settle(true);
+            self.look();
+        }
+        self.known.get_mut(&name)
+    }
+
     /// It could not be loaded. A page tells it from now on, until the file is another one.
     pub fn fail(&mut self, name: &str, cause: &str) {
-        if let Some(known) = self.known.get_mut(&plain(name)) {
+        if let Some(known) = self.about(name) {
             known.saved.fault = cause.into();
+        }
+    }
+
+    /// It was loaded without some of its mods, and this is what it has lost.
+    pub fn loaded_without(&mut self, name: &str, omitted: &[String]) {
+        if let Some(known) = self.about(name) {
+            known.saved.fault.clear();
+            known.saved.omitted = omitted.to_vec();
         }
     }
 
@@ -400,7 +479,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
             format!("{{\"game\":\"a\"{head},\"state\":{{\"x\":1}}}}").into_bytes()
         };
-        saves.write(saved, Box::new(make));
+        saves.write(saved, Box::new(make), None);
     }
 
     /// A small picture of one color.
@@ -470,7 +549,7 @@ mod tests {
         assert_eq!((&old.about["level"], old.picture.is_empty()), (&json!((2 * MOST).to_string()), false));
         assert_eq!(std::fs::read(folder.path().join("auto.png")).unwrap(), before);
         // A game that cannot say what it is does not take the program with it.
-        saves.write(Saved { name: "b".into(), ..Saved::default() }, Box::new(|| panic!("no words")));
+        saves.write(Saved { name: "b".into(), ..Saved::default() }, Box::new(|| panic!("no words")), None);
         assert!(saves.take_faults(true)[0].cause.contains("no words"));
     }
 

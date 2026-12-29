@@ -84,7 +84,7 @@ impl Inputs {
     pub(super) fn tile(&self, request: &Request) -> Result<(Cached, Vec<u8>)> {
         match self.load(request) {
             Ok(item) => return Ok(item),
-            Err(fault) if self.packed => {
+            Err(fault) if self.packed && !self.layered => {
                 return Err(fault
                     .at(format!("far/{}/{}", self.files.name(), request.tile.name()), 0)
                     .fix("export the game again and keep the far folder beside the matching assets.pack"));
@@ -96,7 +96,11 @@ impl Inputs {
             ..fault
         })?;
         let bytes = picture.encode(request.key)?;
-        write(&self.root, request.tile, &bytes)?;
+        // A player can use a read-only installation. Keep a replacement tile in
+        // this session, leaving the exported stock copy available to other sessions.
+        if !self.packed {
+            write(&self.root, request.tile, &bytes)?;
+        }
         Ok((Cached { key: request.key, picture }, bytes))
     }
 }

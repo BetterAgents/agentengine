@@ -10,6 +10,11 @@ use std::fmt::Write;
 pub const SHAPES: [&str; 15] =
     ["sil", "PP", "FF", "TH", "DD", "kk", "CH", "SS", "nn", "RR", "aa", "E", "ih", "oh", "ou"];
 
+/// Bytes in a mouth file. It can come from somebody whom nobody knows.
+const LONGEST: usize = 1 << 20;
+/// Keys in it. A voice needs about ten in a second, so that is more than an hour.
+const MOST: usize = 65_536;
+
 /// The movements of the mouth, in time order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mouth {
@@ -52,6 +57,9 @@ impl Mouth {
             fault.file = name.into();
             fault
         };
+        if text.len() > LONGEST {
+            return Err(Fault::new("a mouth file has at most 1 MiB").at(name, 0).fix("split the recording"));
+        }
         let value: Value = table::parse("mouth.toml", text).map_err(first)?;
         let mut problems = Problems::default();
         // TOML has no null. A present null here came from a non-finite number, not an omitted header.
@@ -117,6 +125,9 @@ fn read_keys(text: &str) -> Result<Vec<(f32, u8, f32)>> {
     let mut last = 0.;
     for (i, key) in text.split(',').enumerate() {
         let wrong = |why: &str| Fault::new(format!("mouth key {} {why}", i + 1));
+        if i == MOST {
+            return Err(wrong(&format!("is one too many, a mouth has at most {MOST}")).fix("split the recording"));
+        }
         let mut words = key.split_whitespace();
         let (Some(second), Some(name), strength, None) = (words.next(), words.next(), words.next(), words.next())
         else {
@@ -181,6 +192,11 @@ mod tests {
                 assert!(fault.fix.contains("PP"), "{fault}");
             }
         }
+        let keys = |count: usize| format!("keys = '{}'", vec!["0 aa"; count].join(","));
+        assert_eq!(Mouth::read("line", &keys(MOST)).unwrap().keys.len(), MOST);
+        assert!(Mouth::read("line", &keys(MOST + 1)).unwrap_err().cause.contains("65537"));
+        let long = format!("# {}\nkeys = '0 aa'", "x".repeat(LONGEST));
+        assert!(Mouth::read("line", &long).unwrap_err().cause.contains("1 MiB"));
         for text in ["", "keys = [0]", "keys = '", "key = '0 PP'", "score = 2\nkeys = '0 PP'"] {
             assert!(Mouth::read("line", text).is_err(), "{text}");
         }

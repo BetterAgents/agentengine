@@ -66,6 +66,8 @@ impl Menu {
         still: bool,
         live: bool,
     ) -> Result<Vec<Value>> {
+        #[cfg(feature = "mods")]
+        let _tables = session.base().tables();
         let ui = self.ui.get_or_insert_with(|| Ui::new(Faces { body: fonts::TEXT, heading: fonts::TITLE }));
         if let Some(theme) = session.settings.theme {
             let theme = theme.get();

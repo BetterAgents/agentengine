@@ -225,7 +225,7 @@ fn a_failed_edit_goes_on_the_same_after_every_way_back() -> Result {
     let mut others = vec![first.copy()?, first.saved()?, first.copy()?];
     others[2].send(240);
     others[2].step();
-    others[2].back_to(&moment);
+    others[2].back_to(&moment)?;
     first.record()?;
     for session in others.iter_mut().chain([&mut first]) {
         session.send(-2);

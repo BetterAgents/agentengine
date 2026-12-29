@@ -4,7 +4,7 @@
 //! that has not changed keeps its filter, and nobody has to find out what has moved.
 use super::field::steady;
 use super::{FIRST, Materials, PARTS, Rays, Round, Survey};
-use crate::library::Library;
+use crate::library::{Library, SeenFiles};
 use crate::sound::Now;
 use crate::sound::response::network;
 use crate::sound::space::{Answer, Whose};
@@ -61,8 +61,9 @@ pub(in crate::sound) struct Scene {
     world: Weak<()>,
     flat: bool,
     ear: Vec3,
-    /// The table of the surfaces, and the edition of the library that it was read from.
-    materials: Option<(u32, Materials)>,
+    /// The table of the surfaces, and the files that it was read from.
+    materials: Option<Materials>,
+    files: SeenFiles,
     lanes: Vec<Lane>,
     count: u64,
     busy: bool,
@@ -107,15 +108,14 @@ impl Scene {
             self.lanes.clear();
         }
         (self.world, self.flat, self.ear) = (world, ask.flat, ear);
-        let edition = library.version();
-        if self.materials.as_ref().is_none_or(|(version, _)| *version != edition) {
+        if library.changed_since(&mut self.files) || self.materials.is_none() {
             let rows = Materials::read(library).unwrap_or_else(|fault| {
                 library.fault(fault);
-                self.materials.take().map(|(_, rows)| rows).unwrap_or_default()
+                self.materials.take().unwrap_or_default()
             });
-            self.materials = Some((edition, rows));
+            self.materials = Some(rows);
         }
-        let Some((_, materials)) = &self.materials else { return };
+        let Some(materials) = &self.materials else { return };
         // As for a response that a room names: half load is where a new one can have its full length again.
         self.busy = load > 0.75 || self.busy && load > 0.5;
         self.lanes.retain_mut(|lane| {

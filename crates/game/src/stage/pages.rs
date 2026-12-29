@@ -26,10 +26,12 @@ impl Stage {
     }
 
     fn read_pages(&mut self, file: &str, part: &str, library: &Library) -> Result<Option<Parts>> {
-        let Some(path) = library.path(Kind::Model, file) else { return Ok(None) };
+        let Some((assets, path)) = library.asset_path(Kind::Model, file) else { return Ok(None) };
         let index = Pieces::path(&path);
-        let Some(assets) = library.assets().filter(|a| a.contains(&index)) else { return Ok(None) };
-        let (_, directory) = library.find::<Pieces>(&index)?;
+        if !assets.contains(&index) {
+            return Ok(None);
+        }
+        let directory = assets.get::<Pieces>(&index)?;
         let model = &directory.model;
         let mut parts = Vec::new();
         for (node, (mesh, place)) in shown_nodes(model, part).into_iter().enumerate() {

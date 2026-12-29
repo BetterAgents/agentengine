@@ -75,13 +75,15 @@ pub fn give_models(
             continue;
         }
         if (physics.has_model(name) && library.gave(name)) || !done.insert(name) {
+            #[cfg(feature = "mods")]
+            library.notice_own(name, physics);
             continue;
         }
         // A missing file is told by the library, and the physics tells whose collider it was.
         if let Some((points, triangles)) = triangles(name, library) {
             physics.add_model(name, points, triangles);
         }
-        library.give(name);
+        library.hand(name, physics.model_hash(name));
     }
 }
 
