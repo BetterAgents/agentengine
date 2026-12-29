@@ -515,6 +515,7 @@ mod tests {
                 let mut next = 0i32;
                 let mut calls = 0;
                 let mut heard = 0;
+                let mut mixed = Vec::new();
                 for tick in 0..2 * COUNT + 32 {
                     if tick < 2 * COUNT && tick.is_multiple_of(2) {
                         packet.number = tick / 2;
@@ -538,6 +539,16 @@ mod tests {
                         let size = blocks[calls % blocks.len()];
                         let mut frames = vec![[0.; 2]; size];
                         mixer.mix(&mut frames);
+                        if rate == 16_000 && calls == 2 {
+                            for (i, part) in frames[810..].chunks(64).enumerate() {
+                                assert!(
+                                    part.iter().any(|s| s[0].abs() > 1e-4),
+                                    "silent suffix of the third callback at frame {}",
+                                    810 + i * 64
+                                );
+                            }
+                        }
+                        mixed.extend(frames.iter().map(|frame| frame[0]));
                         heard += frames.iter().filter(|frame| frame[0].abs() > 1e-4).count();
                         next += size as i32;
                         calls += 1;
@@ -546,6 +557,14 @@ mod tests {
                 }
                 assert_eq!(listener.state()[1].decoded, u64::from(COUNT));
                 assert!(heard > (rate / 2) as usize, "{rate}: {heard}");
+                let first = mixed.iter().position(|x| x.abs() > 1e-4).unwrap();
+                let last = mixed.iter().rposition(|x| x.abs() > 1e-4).unwrap();
+                let gap = rate as usize / 200;
+                let mut silent = 0;
+                for (i, sample) in mixed[first..=last].iter().enumerate() {
+                    silent = if sample.abs() > 1e-4 { 0 } else { silent + 1 };
+                    assert!(silent < gap, "{rate} Hz, 5 ms gap ending at frame {}", first + i);
+                }
                 assert_eq!(ear.queued(1), 0);
             }
             Ok(())

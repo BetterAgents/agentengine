@@ -266,6 +266,56 @@ fn a_live_start_spans_callback_chunks_without_allocating_or_carrying_over_a_clea
 }
 
 #[test]
+fn a_wider_live_read_keeps_irregular_sound_continuous_only_until_its_deadline() {
+    let (mut control, mut mixer) = Mixer::new(48_000);
+    let (mut input, source) = crate::live_room(48_000, 0.2);
+    control.play(Default::default(), source).unwrap();
+    // An aperiodic rising noise floor makes a repeated constant or a
+    // fade to zero visible even if the rest of the callback is loud.
+    let mut seed = 601u32;
+    let noise: [f32; 960] = std::array::from_fn(|i| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32 / i32::MAX as f32) * (0.2 + i as f32 * 0.0003)
+    });
+    let mut frames = [[0.; 2]; 1024];
+    for action in 0..4 {
+        input.clear();
+        input.reserve(480);
+        assert_eq!(input.push(&noise), noise.len());
+        crate::allocation::no_heap(|| mixer.mix(&mut frames[..480]));
+        assert_eq!(input.waiting(), 480);
+        if action == 0 {
+            input.reserve(0);
+        }
+        crate::allocation::no_heap(|| mixer.mix(&mut frames));
+        assert_eq!(input.waiting(), 0);
+        if action == 0 {
+            assert!(frames[750..].iter().all(|s| *s == [0.; 2]));
+            continue;
+        }
+        for window in frames[750..].chunks(96) {
+            assert!(window.windows(2).any(|s| (s[0][0] - s[1][0]).abs() > 0.01));
+        }
+        match action {
+            1 => input.clear(),
+            2 => control.pause(0, true).unwrap(),
+            _ => {}
+        }
+        crate::allocation::no_heap(|| mixer.mix(&mut frames));
+        if action == 1 {
+            assert!(frames.iter().all(|s| *s == [0.; 2]));
+        } else {
+            assert!(frames[512..].iter().all(|s| *s == [0.; 2]));
+        }
+        if action == 2 {
+            control.pause(0, false).unwrap();
+            crate::allocation::no_heap(|| mixer.mix(&mut frames));
+            assert!(frames.iter().all(|s| *s == [0.; 2]));
+        }
+    }
+}
+
+#[test]
 fn a_same_rate_fallback_clears_live_audio_before_its_first_read() {
     let (mut controller, mut mixer) = Mixer::new(48_000);
     let (mut input, source) = crate::live_room(48_000, 0.1);

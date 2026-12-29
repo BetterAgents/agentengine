@@ -84,6 +84,93 @@ fn a_silent_peer_shares_a_single_ray_with_an_audible_loop() {
     assert_eq!(out.waiting(1), 0);
 }
 
+fn crowd(out: &Output, x: f32) -> Voices {
+    let head = Vec3::new(x, 0., 0.);
+    let source = Place::At(head + Vec3::RIGHT);
+    let mut mix = voices(out, Place::At(head), source, 20.);
+    mix.peers = [1, 2, 3, 4, 5, 6, 7, 8];
+    mix.active = 0xfe;
+    mix.hearing.sources[1..].fill(Some(source));
+    mix
+}
+
+#[test]
+fn a_single_ray_keeps_moving_guests_steady_at_twenty_pictures_per_second() {
+    use agentengine_reflect::Wall;
+    let folder = tempfile::tempdir().unwrap();
+    let assets = folder.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("loop.wav"), crate::sound::wav(48_000, &[3200; 1440])).unwrap();
+    let library = Library::new(folder.path().to_owned());
+    let mut world = World::new();
+    // Several loops keep the ordinary scene asking for its alternating ray.
+    for i in 1..=3 {
+        let source = world.spawn("loop");
+        world.with(source, Transform::at(-Vec3::RIGHT * f64::from(i)));
+        world.with(source, SoundSource::new("loop.wav"));
+    }
+    for (scene, rotation) in [(None, 7), (Some(&world), 14)] {
+        for step in [0.055, 0.002] {
+            let (mut speaker, mut mixer) = Speaker::offline();
+            let out = Output::new(480);
+            let calls = Cell::new(0);
+            let solid = Cell::new(false);
+            let walls = |_: Vec3, to: Vec3, _: bool| {
+                calls.set(calls.get() + 1);
+                (to.x > 0. && solid.get()).then_some(Wall { near: 0.1, far: 0.1, unit: 1., entity: 0 })
+            };
+            let around = Around {
+                walls: &walls,
+                usual: Some(crate::Hearing { rays: 1, measure: false, ..Default::default() }),
+                ..environment(scene)
+            };
+            let mut previous = [None; PLAYERS];
+            let mut turns = [0; PLAYERS];
+            for picture in 0..140 {
+                solid.set((50..90).contains(&picture));
+                speaker.voices(Some(crowd(&out, picture as f32 * step)));
+                speaker.listen(&around, &Default::default(), &library, 0.05);
+                mixer.mix(&mut [[0.; 2]; 480]);
+                assert_eq!(calls.replace(0), 1);
+                let mut direct = 0;
+                for slot in 1..PLAYERS {
+                    if out.route(slot).0 {
+                        assert!(!solid.get());
+                        direct += 1;
+                        if (7..50).contains(&picture)
+                            && let Some(last) = previous[slot].replace(picture)
+                        {
+                            assert_eq!(picture - last, rotation);
+                            turns[slot] += 1;
+                        }
+                    }
+                    let db = linear_to_db(out.gain(slot));
+                    if (28..50).contains(&picture) || picture >= 118 {
+                        assert!(db > -1., "rotation {rotation}, step {step}, picture {picture}, slot {slot}: {db} dB");
+                    } else if (78..90).contains(&picture) {
+                        assert!(db < -13., "closed wall at picture {picture}, slot {slot}: {db} dB");
+                    }
+                }
+                assert!(direct <= 1);
+            }
+            assert!(turns[1..].iter().all(|&n| n >= 2));
+            // Even with a nonzero budget, neither a teleport nor a long
+            // stall can keep a clear answer for an unchecked speaker.
+            for (jump, elapsed) in [(0., 1.), (5., 0.05)] {
+                for i in 140..170 {
+                    speaker.voices(Some(crowd(&out, i as f32 * step)));
+                    speaker.listen(&around, &Default::default(), &library, 0.05);
+                    mixer.mix(&mut [[0.; 2]; 480]);
+                }
+                speaker.voices(Some(crowd(&out, 170. * step + jump)));
+                speaker.listen(&around, &Default::default(), &library, elapsed);
+                let quiet = (1..PLAYERS).filter(|&i| linear_to_db(out.gain(i)) < -3.).count();
+                assert!(quiet >= PLAYERS - 2, "jump {jump}, elapsed {elapsed}: {quiet}");
+            }
+        }
+    }
+}
+
 #[test]
 fn seven_moving_guests_share_one_ray_without_pulsing_or_guessing_a_direct_path() {
     use agentengine_reflect::Wall;
@@ -100,15 +187,7 @@ fn seven_moving_guests_share_one_ray_without_pulsing_or_guessing_a_direct_path()
         usual: Some(crate::Hearing { rays: 1, measure: false, ..Default::default() }),
         ..environment(None)
     };
-    let crowd = |x| {
-        let head = Vec3::new(x, 0., 0.);
-        let source = Place::At(head + Vec3::RIGHT);
-        let mut mix = voices(&out, Place::At(head), source, 20.);
-        mix.peers = [1, 2, 3, 4, 5, 6, 7, 8];
-        mix.active = 0xfe;
-        mix.hearing.sources[1..].fill(Some(source));
-        mix
-    };
+    let crowd = |x| crowd(&out, x);
     let mut last = [0f32; PLAYERS];
     for picture in 0..160 {
         solid.set((60..110).contains(&picture));
@@ -534,7 +613,7 @@ fn opposite_listeners_share_one_door_budget_without_publishing_a_conversation() 
                 usual: Some(crate::Hearing { rays, ..scene }),
                 ..environment(Some(world))
             };
-            speaker.listen(&here, &Default::default(), &library, 1. / 60.);
+            speaker.listen(&here, &Default::default(), &library, 0.05);
             mixer.mix(&mut [[0.; 2]; 480]);
             let public = now.list(&here, Tick(100), &library, [1.; 4], 10);
             assert_eq!(calls.get(), speaker.space.rays);
