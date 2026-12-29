@@ -2,6 +2,7 @@
 pub mod cook;
 mod cuts;
 mod search;
+mod speeds;
 mod why;
 
 #[cfg(test)]
@@ -85,6 +86,8 @@ impl Library {
 pub(crate) struct Matched {
     pub lead: Lead,
     pub motions: Option<Arc<Motions>>,
+    /// Only where the game leads.
+    speeds: Option<speeds::Speeds>,
     clips: Vec<cuts::Sequence>,
     problem: String,
     speed: f64,
@@ -131,8 +134,10 @@ pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, p
             (Vec::new(), fault.to_string())
         }
     };
+    let playable = motions.as_deref().filter(|_| problem.is_empty());
     Matched {
         lead: state.lead,
+        speeds: playable.filter(|_| state.lead == Lead::Game).map(speeds::Speeds::of),
         motions,
         clips,
         problem,

@@ -1,5 +1,6 @@
 //! A cut starts at a frame of a clip. Its predecessor tells where the bones were at that instant.
-use super::search::{Aim, EVERY, HZ, ROWS, SWAY_SQUARED};
+use super::search::{EVERY, HZ, ROWS, SWAY_SQUARED};
+use super::speeds::Aim;
 use super::{Cut, Frame, Lead, Matched, Motions, Wish};
 use crate::animator::{Passed, Told};
 use crate::clip::Travel;
@@ -348,15 +349,16 @@ pub(crate) fn step(
     let due = new_wish || turn;
     let once = playing.once || matched.once;
     // Where the game moves the figure its steps are played quicker or slower, as those of a gait are.
-    let aim = Aim { wish: &wish, lead: matched.lead };
-    let haste =
-        |cut: &Cut, second: f64| set.haste(matched.clips[usize::from(cut.clip)].pace(set, cut.time, second), aim);
+    let aim = Aim { wish: &wish, speeds: matched.speeds.as_ref() };
+    let haste = |cut: &Cut, second: f64| aim.haste(matched.clips[usize::from(cut.clip)].pace(set, cut.time, second));
     let running = playing.cuts.last().map_or(1., |cut| haste(cut, playing.time));
     // Never select a tail row. While its anchor is still playing, use the
     // actual pose for the query and discount the anchor for continuity.
+    // A step in a hurry has shown its second sooner. What the recording does after
+    // that second nobody asked for, and it can be a stop.
     let prediction = playing.cuts.last().filter(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
-        playing.time - cut.time + 1e-9 < running && playing.time < f64::from(sequence.clip.length)
+        playing.time - cut.time + 1e-9 < running.min(1.) && playing.time < f64::from(sequence.clip.length)
     });
     let anchor = playing.cuts.last().and_then(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];

@@ -1,5 +1,6 @@
 //! The feet and hips are taken as they are. The path and heading are those the figure wants.
-use super::{Frame, Lead, Motions, Wish};
+use super::speeds::{Aim, Span, Speeds};
+use super::{Frame, Motions, Wish};
 use crate::space::{self, By};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Vec3};
@@ -11,50 +12,10 @@ pub(super) const SWAY_SQUARED: f32 = 0.001 * 0.001;
 /// Rows a second.
 pub(super) const HZ: f64 = 30.;
 const UNIT: f32 = 4096.0;
-const SMALL: usize = 16;
-const LARGE: usize = 64;
+pub(super) const SMALL: usize = 16;
+pub(super) const LARGE: usize = 64;
 pub(super) const EVERY: u64 = 6;
 pub(super) const ROWS: usize = (EVERY * 30).div_ceil(Tick::RATE as u64) as usize;
-
-/// Beyond these limits a figure looks asleep or hasty, and a longer or shorter stride is the lesser evil.
-const HASTE: [f64; 2] = [0.5, 2.];
-/// Who goes less than so many metres in a second stands or only turns, and has no speed to compare.
-const STANDS: f64 = 0.2;
-/// In metres per second. Few recordings walk slower, so a slower wish has to slow one down.
-const WALK: f64 = 1.2;
-
-/// What a step is for: the wish, and who moves the figure there.
-#[derive(Clone, Copy)]
-pub(super) struct Aim<'a> {
-    pub wish: &'a Wish,
-    pub lead: Lead,
-}
-
-impl Aim<'_> {
-    /// The speed that steps are made to have by playing them quicker or slower. `None` where they play as recorded.
-    fn speed(&self) -> Option<f64> {
-        let wanted = self.wish.path.map_or(self.wish.speed, |path| path[2].0);
-        let speed = real::hypot(wanted.x(), wanted.z());
-        (self.lead == Lead::Game && !self.wish.stops() && !speed.is_nan()).then_some(speed)
-    }
-}
-
-/// How much quicker a step that goes `own` metres in a second is played.
-fn haste(speed: Option<f64>, own: f64) -> f64 {
-    speed.filter(|_| own >= STANDS).map_or(1., |speed| (speed / own).clamp(HASTE[0], HASTE[1]))
-}
-
-/// What it costs to play a step that goes `own` metres in a second quicker or slower: two spreads at twice or half its
-/// speed. Without it a walk in a hurry is as good as a run, and a run in slow motion as good as a walk. A walk for a
-/// slower wish costs nothing, or going and stopping in turns would be cheaper.
-fn price(speed: Option<f64>, own: f64) -> i64 {
-    off(haste(speed.map(|speed| speed.max(own.min(WALK))), own))
-}
-
-fn off(haste: f64) -> i64 {
-    let spreads = 2. * (haste - 1. / haste) / 1.5;
-    (spreads * spreads * f64::from(UNIT * UNIT)).round() as i64
-}
 
 // Squared displacement, including the turn at a metre's reach.
 fn displacement(a: &Frame, b: &Frame) -> f32 {
@@ -163,13 +124,13 @@ impl Motions {
 
     /// A search row in the units of this set. Without a current frame, start from the mean pose at rest.
     pub fn query(&self, current: Option<u32>, wish: &Wish) -> [i16; 32] {
-        self.query_at(current, Aim { wish, lead: Lead::Clip }, 1.)
+        self.query_at(current, Aim { wish, speeds: None }, 1.)
     }
 
     /// The speed over the ground with which the path of the wish begins. Where the game moves the figure it goes as
     /// the wish says already, however fast its legs are at the moment.
     pub(super) fn start(&self, row: u32, aim: Aim<'_>, haste: f64) -> Vec3 {
-        if aim.speed().is_some() { aim.wish.speed } else { self.velocity(row).by(haste as f32) }
+        if aim.speeds.is_some() && !aim.wish.stops() { aim.wish.speed } else { self.velocity(row).by(haste as f32) }
     }
 
     /// As [`Self::query`], for a figure that plays the current frame so much quicker.
@@ -191,7 +152,7 @@ impl Motions {
         row
     }
 
-    fn lane(&self, lane: usize, x: f32) -> i16 {
+    pub(super) fn lane(&self, lane: usize, x: f32) -> i16 {
         let [mean, scale] = self.scale[lane];
         (UNIT * (x - mean) / scale).round() as i16
     }
@@ -221,10 +182,16 @@ impl Motions {
         }
         let start = &self.frames[i];
         let (root, yaw) = self.later(i, 10. * (third + 1) as f64 * haste);
-        let (offset, (sin, cos)) = (root - start.root, real::sincosf(-start.yaw));
+        let [x, z] = self.offset(i, root, real::sincosf(-start.yaw));
         let (s, c) = real::sincosf(yaw - start.yaw);
-        let place = [cos * offset.x + sin * offset.z, cos * offset.z - sin * offset.x, -s, -c];
+        let place = [x, z, -s, -c];
         std::array::from_fn(|k| self.lane(lanes[k], place[k]).into())
+    }
+
+    /// How far a place is to the side and back from that of a row, with the sine and cosine of its yaw turned back.
+    pub(super) fn offset(&self, i: usize, place: Vec3, (sin, cos): (f32, f32)) -> [f32; 2] {
+        let offset = place - self.frames[i].root;
+        [cos * offset.x + sin * offset.z, cos * offset.z - sin * offset.x]
     }
 
     /// A row as it looks when it is played so much quicker.
@@ -236,17 +203,6 @@ impl Motions {
             15..21 => way[(k - 15) / 2][(k - 15) % 2],
             _ => way[(k - 21) / 2][2 + (k - 21) % 2],
         })
-    }
-
-    /// How many metres a row goes over the ground in the second after it, as recorded.
-    fn own(&self, i: usize) -> f64 {
-        let [x, z] = [19, 20].map(|lane| self.metres(lane, self.features[i][lane]));
-        real::hypot(x, z)
-    }
-
-    fn metres(&self, lane: usize, x: i16) -> f64 {
-        let [mean, scale] = self.scale[lane].map(f64::from);
-        mean + f64::from(x) * scale / f64::from(UNIT)
     }
 
     /// The best eligible row. With a current row, `feel` discounts its cost by up to one squared spread.
@@ -293,16 +249,16 @@ impl Motions {
     pub(super) fn answer(&self, query: &[i16; 32], current: Option<u32>, aim: Aim<'_>, insist: bool) -> Option<u32> {
         #[cfg(test)]
         SEARCHES.set(SEARCHES.get() + 1);
-        let (wish, speed) = (aim.wish, aim.speed());
+        let wish = aim.wish;
         let best = self.best(query, current, aim)?;
         let (wanted, path) = (wish.second(), wish.path.is_some());
-        let second = |i: usize| self.second(i, haste(speed, self.own(i)));
+        let second = |i: usize| self.second(i, aim.haste(i));
         let (asked, end) = (wanted.length(), second(best as usize));
         if insist && !wish.stops() && end.length() < 0.25 * asked && miss(end, wanted, path) > 0.75 * asked {
             #[cfg(test)]
             INSISTS.set(INSISTS.get() + 1);
             let near = |i: usize| miss(second(i), wanted, path) < 0.5 * asked;
-            return self.nearest(query, current, speed, near).or(Some(best));
+            return self.nearest(query, current, aim.speed(), near).or(Some(best));
         }
         Some(best)
     }
@@ -331,7 +287,7 @@ impl Motions {
     }
 
     /// The place and the heading so many rows after this one. A recording ends with its clip.
-    fn later(&self, i: usize, rows: f64) -> (Vec3, f32) {
+    pub(super) fn later(&self, i: usize, rows: f64) -> (Vec3, f32) {
         let start = &self.frames[i];
         let (whole, part) = (rows as usize, rows.fract() as f32);
         // The clips lie one after the other, so only near the end of one the rows have to be counted.
@@ -346,12 +302,12 @@ impl Motions {
     }
 
     /// The slowest wish in m/s that [`Self::answer`] has a row for, forward, back, left and right.
-    pub(super) fn slowest(&self, lead: Lead) -> [Option<f32>; 4] {
+    pub(super) fn slowest(&self, speeds: Option<&Speeds>) -> [Option<f32>; 4] {
         [Vec3::FORWARD, Vec3::BACK, Vec3::LEFT, Vec3::RIGHT].map(|way| {
             (1..100).map(|tenths| tenths as f32 / 10.).find(|&speed| {
                 let wish = Wish { speed: way.by(speed), ..Wish::default() };
-                let (wanted, speed) = (wish.second(), Aim { wish: &wish, lead }.speed());
-                let ends = |i: usize| self.second(i, haste(speed, self.own(i)));
+                let (wanted, aim) = (wish.second(), Aim { wish: &wish, speeds });
+                let ends = |i: usize| self.second(i, aim.haste(i));
                 let mut rows = (0..self.frames.len()).filter(|&i| !self.frames[i].last);
                 rows.any(|i| miss(ends(i), wanted, false) < 0.5 * wanted.length())
             })
@@ -367,15 +323,6 @@ impl Motions {
         let (wanted, path) = (wish.second(), wish.path.is_some());
         let margin = 0.1 * old.length().max(new.length());
         miss(old, wanted, path) - miss(new, wanted, path) > margin.max(0.01)
-    }
-
-    /// How much quicker the step from this row is played to go as fast as the wish. The search compares it so too.
-    pub(super) fn haste(&self, i: usize, aim: Aim<'_>) -> f64 {
-        haste(aim.speed(), self.own(i))
-    }
-
-    pub(super) fn price(&self, i: usize, aim: Aim<'_>) -> i64 {
-        price(aim.speed(), self.own(i))
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
@@ -437,60 +384,55 @@ impl Motions {
     }
 
     // What a row costs as fast as it would be played, or anything above `limit` if that is more.
-    fn cost(&self, query: &[i16; 32], i: usize, speed: f64, limit: i64) -> i64 {
+    fn cost(&self, query: &[i16; 32], i: usize, (speed, speeds): (f64, &Speeds), limit: i64) -> i64 {
         let miss = |k: usize, x: i64| (i64::from(query[k]) - x).pow(2);
         let row = &self.features[i];
-        // Where the feet are is the same at any speed, and tells most rows apart.
-        let mut sum: i64 = (0..6).map(|k| miss(k, row[k].into())).sum();
+        // Where the feet are is the same at any speed. With the price of the speed it tells most rows apart.
+        let mut sum = (0..6).map(|k| miss(k, row[k].into())).sum::<i64>() + speeds.price(i, speed);
         if sum > limit {
             return sum;
         }
-        let own = self.own(i);
-        let haste = haste(Some(speed), own);
-        sum += price(Some(speed), own);
+        let haste = speeds.haste(i, speed);
         sum += (6..15).map(|k| miss(k, self.quicker(k, row[k], haste))).sum::<i64>();
-        if sum > limit {
-            return sum;
-        }
         // The end of the second tells the most.
         for third in [2, 1, 0] {
-            let [x, z, sin, cos] = self.way(i, third, haste);
-            let lane = 2 * third;
-            sum += miss(15 + lane, x) + miss(16 + lane, z) + miss(21 + lane, sin) + miss(22 + lane, cos);
             if sum > limit {
                 break;
             }
+            let [x, z, sin, cos] = self.way(i, third, haste);
+            let lane = 2 * third;
+            sum += miss(15 + lane, x) + miss(16 + lane, z) + miss(21 + lane, sin) + miss(22 + lane, cos);
         }
         sum
     }
 
-    // No row of a box costs less, as fast as it would be played. The path is left out: it depends on the haste of each.
-    fn least(&self, query: &[i16; 32], [low, high]: &[[i16; 32]; 2], speed: f64) -> i64 {
-        // The shortest and the longest way that a row of this box can go in a second.
-        let ways = [19, 20].map(|lane| [low, high].map(|row| self.metres(lane, row[lane])));
-        let near = ways.map(|[a, b]| a.max(-b).max(0.));
-        let far = ways.map(|[a, b]| b.max(-a));
-        let [near, far] = [near, far].map(|[x, z]| real::hypot(x, z));
-        // One that stands plays as recorded. A little more on both sides makes up for rounding.
-        let between = |speed: f64| {
-            let [slow, quick] = [far, near.max(STANDS)].map(|own| haste(Some(speed), own));
-            let still = if near < STANDS { 1. } else { quick };
-            (0.999 * slow.min(still), 1.001 * quick.max(still))
-        };
-        let (slow, quick) = between(speed);
-        // The price falls to nothing where the haste is 1, and a walk that is slowed down has none.
-        let (low_price, high_price) = (between(speed.max(far.min(WALK))).0, between(speed.max(near.min(WALK))).1);
-        let mut sum = off(1f64.clamp(low_price, high_price));
-        for k in 0..15 {
-            let (mut a, mut b) = (i64::from(low[k]), i64::from(high[k]));
-            if k >= 6 {
-                let zero = self.zero(k);
-                let [from, to] = [low[k], high[k]].map(|x| f64::from(x) + zero);
-                a = (from * if from < 0. { quick } else { slow } - zero).floor() as i64 - 1;
-                b = (to * if to > 0. { quick } else { slow } - zero).ceil() as i64 + 1;
-            }
+    // No row of a box costs less, as fast as it would be played, or else the box costs more than `limit`.
+    fn least(&self, query: &[i16; 32], lanes: &[[i16; 32]; 2], span: &Span, speed: f64, limit: i64) -> i64 {
+        let [low, high] = lanes;
+        let miss = |k: usize, from: i64, to: i64| {
             let x = i64::from(query[k]);
-            sum += (x - x.max(a).min(b)).pow(2);
+            (x - x.max(from).min(to)).pow(2)
+        };
+        let feet: i64 = (0..6).map(|k| miss(k, low[k].into(), high[k].into())).sum();
+        let mut sum = feet + span.price(speed);
+        if sum > limit {
+            return sum;
+        }
+        let haste = span.haste(speed);
+        for (k, [from, to]) in [19, 20].into_iter().zip(span.ends(haste)) {
+            sum += miss(k, from, to);
+        }
+        if sum > limit {
+            return sum;
+        }
+        let [slow, quick] = haste;
+        for k in 6..15 {
+            let zero = self.zero(k);
+            let [from, to] = [low[k], high[k]].map(|x| f64::from(x) + zero);
+            let from = from * if from < 0. { quick } else { slow } - zero;
+            let to = to * if to > 0. { quick } else { slow } - zero;
+            // A little more on both sides makes up for rounding.
+            sum += miss(k, from.floor() as i64 - 1, to.ceil() as i64 + 1);
         }
         sum
     }
@@ -499,16 +441,26 @@ impl Motions {
         &self,
         query: &[i16; 32],
         current: Option<u32>,
-        speed: Option<f64>,
+        speed: Option<(f64, &Speeds)>,
         allow: impl Fn(usize) -> bool,
     ) -> Option<u32> {
         let cost = |i: usize, limit: i64| match speed {
             None => distance(query, &self.features[i]),
             Some(speed) => self.cost(query, i, speed, limit),
         };
-        let bound = |lanes: &[[i16; 32]; 2]| match speed {
-            None => bound(query, lanes),
-            Some(speed) => self.least(query, lanes, speed),
+        // A box that is not there can hold the best row.
+        let bound = |lanes: Option<&[[i16; 32]; 2]>, span: Option<&Span>, limit: i64| match (lanes, speed, span) {
+            (Some(lanes), None, _) => bound(query, lanes),
+            (Some(lanes), Some((speed, _)), Some(span)) => self.least(query, lanes, span, speed, limit),
+            _ => 0,
+        };
+        let large = |start: usize, limit: i64| {
+            let n = start / LARGE;
+            bound(self.large.get(n), speed.and_then(|(_, speeds)| speeds.large.get(n)), limit)
+        };
+        let small = |first: usize, limit: i64| {
+            let n = first / SMALL;
+            bound(self.small.get(n), speed.and_then(|(_, speeds)| speeds.small.get(n)), limit)
         };
         let n = self.frames.len().min(self.features.len());
         let mut best = (i64::MAX, usize::MAX);
@@ -518,15 +470,12 @@ impl Motions {
         }
         // Every row in a box is at least as far as its nearest point. Include the first index in the
         // comparison: the current frame can be later than a tying row in a box we have yet to visit.
-        for start in (0..n).step_by(LARGE) {
-            if (0, start) >= best {
-                break;
-            }
-            if self.large.get(start / LARGE).is_some_and(|b| (bound(b), start) >= best) {
-                continue;
+        let look = |start: usize, mut best: (i64, usize)| {
+            if (large(start, best.0), start) >= best {
+                return best;
             }
             for first in (start..(start + LARGE).min(n)).step_by(SMALL) {
-                if self.small.get(first / SMALL).is_some_and(|b| (bound(b), first) >= best) {
+                if (small(first, best.0), first) >= best {
                     continue;
                 }
                 for i in first..(first + SMALL).min(n) {
@@ -537,6 +486,23 @@ impl Motions {
                     }
                 }
             }
+            best
+        };
+        // Look first where the best row can be nearest. Then most other boxes cannot hold a better one, and few rows
+        // have to be worked out at their speed.
+        if speed.is_some() {
+            let nearest = (0..n)
+                .step_by(LARGE)
+                .fold((best.0, usize::MAX), |least, start| least.min((large(start, least.0), start)));
+            if nearest.1 != usize::MAX {
+                best = look(nearest.1, best);
+            }
+        }
+        for start in (0..n).step_by(LARGE) {
+            if (0, start) >= best {
+                break;
+            }
+            best = look(start, best);
         }
         (best.1 != usize::MAX).then_some(best.1 as u32)
     }

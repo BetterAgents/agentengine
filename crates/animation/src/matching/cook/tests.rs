@@ -452,11 +452,12 @@ fn a_slow_wish_slows_a_walk_down_instead_of_stopping_and_starting_in_turns() {
 
 #[test]
 fn a_recording_that_goes_as_fast_as_the_wish_comes_before_one_that_is_hurried_or_slowed() {
-    use crate::matching::{Lead, search::Aim};
+    use crate::matching::speeds::{Aim, Speeds};
     let set = straight(&[(90, &|_| 1.), (90, &|_| 2.)]);
+    let speeds = Speeds::of(&set);
     for (speed, clip) in [(1., 0), (1.2, 0), (1.6, 1), (2., 1)] {
         let wish = crate::Wish { speed: Vec3::new(0., 0., -speed), ..Default::default() };
-        let best = set.best(&set.query(None, &wish), None, Aim { wish: &wish, lead: Lead::Game }).unwrap();
+        let best = set.best(&set.query(None, &wish), None, Aim { wish: &wish, speeds: Some(&speeds) }).unwrap();
         assert_eq!(set.frames[best as usize].clip, clip, "{speed} m/s");
     }
 }

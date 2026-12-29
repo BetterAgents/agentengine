@@ -1,5 +1,6 @@
 //! What a figure wants, what it plays, and why. Nothing here changes the figure.
-use super::search::{Aim, HZ};
+use super::search::HZ;
+use super::speeds::Aim;
 use super::{Lead, Matched, Motions, Wish};
 use crate::library::Library;
 use crate::machine::Machine;
@@ -100,7 +101,7 @@ impl Motions {
     // Each frame costs what it does as fast as it would be played.
     fn choice(&self, query: &[i16; 32], row: usize, aim: Aim<'_>) -> Choice {
         let frame = &self.frames[row];
-        let (seen, price) = (self.seen(row, self.haste(row, aim)), self.price(row, aim) as f64);
+        let (seen, price) = (self.seen(row, aim.haste(row)), aim.price(row) as f64);
         let part = |lanes: std::ops::Range<usize>| {
             let squares = lanes.map(|k| (f64::from(query[k]) - seen[k] as f64).powi(2));
             squares.sum::<f64>() / (4096. * 4096.)
@@ -134,7 +135,7 @@ impl Motions {
         let mut rows: Vec<_> = (0..self.frames.len()).filter(|&i| !self.frames[i].last).collect();
         let cost = |i: &usize| {
             let miss = |(x, &wanted): (i64, &i16)| (i64::from(wanted) - x).pow(2);
-            self.price(*i, aim) + self.seen(*i, self.haste(*i, aim)).into_iter().zip(query).map(miss).sum::<i64>()
+            aim.price(*i) + self.seen(*i, aim.haste(*i)).into_iter().zip(query).map(miss).sum::<i64>()
         };
         rows.sort_by_cached_key(cost);
         let mut shown: Vec<_> = current.into_iter().chain([best]).collect();
@@ -206,8 +207,8 @@ pub(crate) fn overlay(world: &World, library: &Library, wishes: &BTreeMap<Entity
         let wish = wishes.get(&entity).copied().unwrap_or_else(|| matched.wish(&machine, &animator.parameters));
         let mut from = at(Vec3::ZERO);
         let recorded = wish.of_size(size.into());
-        let aim = Aim { wish: &recorded, lead: matched.lead };
-        let haste = set.haste(played, aim);
+        let aim = Aim { wish: &recorded, speeds: matched.speeds.as_ref() };
+        let haste = aim.haste(played);
         for (offset, _) in wish.trajectory(set.start(row as u32, aim, haste).by(size)) {
             let to = at(offset);
             out.lines.push((from, to, GOAL));

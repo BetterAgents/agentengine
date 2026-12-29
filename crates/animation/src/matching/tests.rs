@@ -1,4 +1,4 @@
-use super::search::Aim;
+use super::speeds::{Aim, Speeds};
 use super::*;
 use crate::{Animator, Event, Feet, Playing, animate_at, animate_with, feet::Sole, plant_feet};
 use agentengine_assets::{Interpolation, Path};
@@ -121,7 +121,7 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
 #[test]
 fn boxes_agree_with_plain_search_where_steps_play_as_fast_as_the_wish() {
     let mut set = walker(173 * 23 + 77);
-    let rows = set.frames.len();
+    let (rows, speeds) = (set.frames.len(), Speeds::of(&set));
     for i in 0..120 {
         let current = (i % 4 != 0).then_some((i * 7919) % rows);
         set.feel = (i % 11) as f32 / 10.;
@@ -129,13 +129,13 @@ fn boxes_agree_with_plain_search_where_steps_play_as_fast_as_the_wish() {
         // From hardly a step to more than twice as fast as any recording.
         let pace = 0.06 + 0.043 * i as f32;
         let wish = Wish { speed: Vec3::new(0.3 * pace * s, 0., -pace), heading: f64::from(c), path: None };
-        let aim = Aim { wish: &wish, lead: Lead::Game };
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
         let query = set.query_at(current.map(|i| i as u32), aim, 1.);
         let cost = |i: usize| {
-            let seen = set.seen(i, set.haste(i, aim));
+            let seen = set.seen(i, aim.haste(i));
             let miss: i64 = (0..27).map(|k| (seen[k] - i64::from(query[k])).pow(2)).sum();
             let discount = if current == Some(i) { (set.feel * 16_777_216.).round() as i64 } else { 0 };
-            miss + set.price(i, aim) - discount
+            miss + aim.price(i) - discount
         };
         let expected = (0..rows).filter(|&i| !set.frames[i].last).min_by_key(|&i| (cost(i), i));
         assert_eq!(set.best(&query, current.map(|i| i as u32), aim), expected.map(|i| i as u32), "query {i}");
@@ -1246,6 +1246,53 @@ fn the_game_can_go_quicker_or_slower_than_the_recording() {
     }
 }
 
+/// The step comes to a stop after a second and a half. The other one goes on just as fast.
+fn stopping() -> Motions {
+    let mut set = walks();
+    set.feel = 0.;
+    for i in 0..121 {
+        let gone = |row: usize| row.min(45) as f32 / 30.;
+        set.frames[121 + i].root = Vec3::new(10. - gone(i), 0., 3.);
+        set.frames[242 + i].root = Vec3::new(20. - i as f32 / 30., 0., 6.);
+        set.features[242 + i] = set.features[121 + i];
+        for k in 0..3 {
+            let ahead = gone(i + 10 * (k + 1)) - gone(i);
+            set.features[121 + i][16 + 2 * k] = (-ahead * 4096.).round() as i16;
+        }
+    }
+    index(&mut set);
+    set
+}
+
+#[test]
+fn a_step_that_comes_to_a_stop_is_as_quick_as_before_it() {
+    let set = stopping();
+    let speeds = Speeds::of(&set);
+    let haste = |row: usize, speed: f32| {
+        let wish = Wish { speed: Vec3::new(0., 0., -speed), ..Wish::default() };
+        Aim { wish: &wish, speeds: Some(&speeds) }.haste(121 + row)
+    };
+    for row in [0, 20, 35] {
+        assert!((haste(row, 1.) - 1.).abs() < 1e-3 && (haste(row, 1.5) - 1.5).abs() < 1e-3, "{row}");
+    }
+    // Half of this third stands. After the stop there is nothing to hurry, and a turn on the spot is not slowed down.
+    assert!((haste(40, 1.) - 2.).abs() < 1e-3);
+    assert_eq!((haste(60, 1.), haste(0, 0.)), (1., 1.));
+}
+
+#[test]
+fn a_step_in_a_hurry_is_left_before_the_recording_stops() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    lib.add_motions("walks", stopping());
+    for tick in 0..90 {
+        go(&mut world, &lib, who, tick, DT, if tick < 2 { 1. } else { 2. });
+        let playing = current(&world, who);
+        let clip = playing.cuts.last().unwrap().clip;
+        assert!(if tick < 3 { clip == 1 } else { clip != 1 || playing.time < 1.5 }, "{tick}: {clip} {}", playing.time);
+    }
+    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 2);
+}
+
 #[test]
 fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn() {
     let (mut world, mut lib, who) = stage(GRAPH);
@@ -1369,7 +1416,9 @@ fn why_tells_what_the_next_tick_does_and_which_group_decides() {
         let why = lib.why(&world, who, Some(&ahead(1.)), 1).unwrap();
         assert_eq!((why.best.clip.as_str(), why.best.second, why.verdict), ("step", 0., Verdict::Taken));
         assert_eq!((why.playing.as_ref().unwrap().clip.as_str(), why.decided()), ("stand", Some("path")));
-        assert!((why.playing.as_ref().unwrap().cost() - 14. / 9.).abs() < 1e-3, "{why}");
+        // It misses the path, and to play a stand as fast as a walk costs even more.
+        let stand = 14. / 9. + 0.5 * ((5. - 0.2) / 1.5_f64).powi(4);
+        assert!((why.playing.as_ref().unwrap().cost() - stand).abs() < 1e-3, "{why}");
         assert_eq!(world.get::<Animator>(who).unwrap(), &before);
         go(&mut world, &lib, who, 1, DT, 1.);
         assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);

@@ -44,12 +44,14 @@ second. The parameters then do not count.
 
 - Every six ticks, at another tick for each figure, and at once when the wish changes. It compares where the feet are,
   how feet and hips move, and where the path leads in a second. It is exact: the same choice on every computer.
-- With `lead = "game"` it compares each frame as fast as it would be played, with the path that it then takes. Twice
-  or half its speed costs as much as one feature that is two spreads away, and `--why` counts that for the path. To slow
-  down a walk of up to 1.2 m/s costs nothing.
-- A step plays for at least a second. Before that only a frame replaces it that ends its second closer to the wish: by
-  more than a tenth of the longer of the two steps, and by at least 1 cm, both as recorded. A radian of turning counts
-  as a metre. So a hand that trembles on the stick cannot restart a step again and again.
+- With `lead = "game"` it compares each frame as fast as it would be played, with the path that it then takes. A
+  tenth quicker or slower is almost free, twice or half its speed costs half a squared spread, and four times or a
+  quarter 20. It is the same at every speed, and `--why` counts it for the path. A step is as fast as the quickest
+  third of its second, so a run that comes to a stop is still a run.
+- A step plays for a second of its recording, or half of that if it is slowed down so much. Before that only a frame
+  replaces it that ends its second closer to the wish: by more than a tenth of the longer of the two steps, and by at
+  least 1 cm, both as recorded. A radian of turning counts as a metre. So a hand that trembles on the stick cannot
+  restart a step again and again.
 - A new wish need not wait while the figure stands. If the best frame would leave it standing, it takes the nearest one
   that misses the wished second by less than half. Where there is none it looks again every six ticks.
 - Below 0.05 m/s and 0.1 rad a wish is a stop. So **a standing figure leaves up to 6 degrees unturned**. A stop may end
