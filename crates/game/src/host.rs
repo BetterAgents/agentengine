@@ -628,8 +628,8 @@ impl<G: Game> Host<G> {
             #[cfg(not(feature = "packaged"))]
             "variants" => known(args, verb, &[]).and_then(|()| crate::versions::told()),
             "map" => self.map_verb(args),
-            "drawn" => known(args, verb, &[]).and_then(|()| match &self.graphics {
-                Graphics::Open(painter) => painter.counted(),
+            "drawn" => known(args, verb, &["at"]).and_then(|()| match &self.graphics {
+                Graphics::Open(painter) => painter.counted_at(args.get("at")),
                 _ => self.can_draw().and(Err(Fault::new("no picture was taken yet").fix("ask for `shot` first"))),
             }),
             "ui" => self.tree(args),

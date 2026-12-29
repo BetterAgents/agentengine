@@ -68,6 +68,7 @@ pub struct Extra {
     pub polish: bool,
     /// Both drawings need to agree on depth when motion or reflections redraw a surface.
     pub invariant: bool,
+    pub motion: bool,
     /// `PROBES` in `include/around.wgsl`.
     pub probes: u8,
 }
@@ -79,6 +80,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
     let occlusion = env.occlusion.is_some_and(|o| o.is_on());
     let probes = env.probes.as_ref().map_or(0, |probes| if probes.grids.len() == 1 { 1 } else { 2 });
     let mirrors = env.mirrors.as_ref();
+    let motion = env.temporal.is_some() || env.vectors.is_some();
     let extra = Extra {
         occlusion,
         holes,
@@ -88,7 +90,8 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
         cover: env.cover.is_some(),
         polish: false,
-        invariant: env.temporal.is_some() || mirrors.is_some_and(|m| m.screen),
+        motion,
+        invariant: motion || mirrors.is_some_and(|m| m.screen),
         probes,
     };
     (quality.samples, screen(env), extra)
@@ -107,6 +110,7 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.rooms != other.2.rooms, "room mirrors"),
         (extra.cover != other.2.cover, "cloud cover"),
         (extra.polish != other.2.polish, "polish"),
+        (extra.motion != other.2.motion, "pixel motion"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
         (extra.probes != other.2.probes, "count of probe grids (none, one or several)"),
@@ -465,6 +469,8 @@ pub struct Materials {
     pub bound: Vec<Option<Bound>>,
     pub groups: Vec<BindGroup>,
     pub color: Vec<Option<RenderPipeline>>,
+    pub motion: Vec<Option<RenderPipeline>>,
+    pub motion_tools: Option<Arc<super::motion::Tools>>,
     /// For objects that only the sun and the fill light reach.
     pub plain: Vec<Option<RenderPipeline>>,
     pub shadow: Vec<Option<RenderPipeline>>,
@@ -1060,6 +1066,14 @@ impl Materials {
             }),
             groups: groups.iter().map(|g| g.map(entries).unwrap_or_default()).collect(),
         };
+        let motion_tools = if extra.motion && !extra.polish {
+            match shared.and_then(|s| s.motion_tools.clone()) {
+                Some(known) => Some(known),
+                None => Some(Arc::new(super::motion::Tools::new(gpu, samples)?)),
+            }
+        } else {
+            None
+        };
         let mut recipes: Vec<(String, String, Recipe)> = vec![];
         let mut add = |name: String, file: &str, recipe: Recipe| -> Result<()> {
             recipes.push((format!("{prefix}{name}"), file.to_owned(), recipe));
@@ -1181,6 +1195,29 @@ impl Materials {
                     add(kind.label.clone(), name, Recipe { depth, cull: None, ..sky })?;
                 }
                 _ => {
+                    if let Some(tools) = &motion_tools {
+                        let mut groups = used[..3].to_vec();
+                        groups.push(Some(&tools.surface[usize::from(s.reads_scene)]));
+                        // These pairs always take the ordinary shader path, with no bundled stages.
+                        let raw = gpu.device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                            label: Some("motion"),
+                            bind_group_layouts: &groups,
+                            immediate_size: 0,
+                        });
+                        let mut depth = depth_state(DEPTH, false, s.depth != Depth::None);
+                        if s.depth == Depth::Write {
+                            depth.depth_compare = Some(CompareFunction::Equal);
+                        }
+                        let motion = Recipe {
+                            layout: Fixed { raw, groups: Arc::default() },
+                            pixel: "fs",
+                            fragment: &[HALF],
+                            blend: None,
+                            depth: Some(depth),
+                            ..color.clone()
+                        };
+                        add(format!("{} motion", kind.label), &format!("motion/{name}"), motion)?;
+                    }
                     if s.own_shadow {
                         let used = layout(&[Some(&layouts.frame), Some(&kind.layout)]);
                         // Half a thing has half a shadow.
@@ -1320,10 +1357,32 @@ impl Materials {
         let files: HashMap<_, _> = kinds.iter().map(|kind| (kind.name.as_str(), kind)).collect();
         let parts = jobs::map(&Vec::from_iter(files), |(file, kind)| {
             let own = recipes.iter().filter(|(_, of, _)| of == file).map(|(.., recipe)| recipe.constants.as_slice());
-            Part::new(gpu, shaders, kind, &Vec::from_iter(own))
+            let ordinary = Part::new(gpu, shaders, kind, &Vec::from_iter(own), extra.invariant)?;
+            let mut made = vec![ordinary];
+            if motion_tools.is_some() {
+                let name = format!("motion/{file}");
+                let own =
+                    recipes.iter().filter(|(_, of, _)| *of == name).map(|(.., recipe)| recipe.constants.as_slice());
+                let pipelines: Vec<_> = own.collect();
+                if !pipelines.is_empty() {
+                    let mut paired = (*kind).clone();
+                    paired.module = Arc::new(
+                        super::motion::shader::motion(
+                            &kind.text,
+                            kind.state.blend != Blend::None,
+                            kind.state.reads_scene,
+                        )
+                        .map_err(|error| error.at(*file, 0))?,
+                    );
+                    let mut part = Part::new(gpu, shaders, &paired, &pipelines, true)?;
+                    part.file = name;
+                    made.push(part);
+                }
+            }
+            Ok(made)
         });
-        let parts = parts.into_iter().collect::<Result<_>>()?;
-        Ok(Draft { prefix, kinds, parts, recipes })
+        let parts = parts.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        Ok(Draft { prefix, kinds, parts, recipes, motion_tools })
     }
 }
 /// A shader without what the pipelines of one target leave out.
@@ -1336,12 +1395,15 @@ struct Part {
     functions: Vec<String>,
 }
 impl Part {
-    fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]]) -> Result<Self> {
+    fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]], invariant: bool) -> Result<Self> {
         let path = || shaders.join(&kind.name).with_extension("wgsl").display().to_string();
-        let module = agentengine_gpu::settled(&kind.module, pipelines);
+        let mut module = agentengine_gpu::settled(&kind.module, pipelines);
+        if invariant {
+            super::motion::repeat::positions(&mut module)?;
+        }
         #[cfg(test)]
         let functions = module.functions.iter().filter_map(|(_, f)| f.name.clone()).collect();
-        let (shader, bundle) = if kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS) {
+        let (shader, bundle) = if !invariant && kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS) {
             let info = naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all())
                 .validate(&module)
                 .map_err(|e| Fault::new(e.emit_to_string("")).at(path(), 0))?;
@@ -1361,6 +1423,7 @@ impl Part {
 }
 /// The pipelines of one target before they are compiled.
 struct Draft {
+    motion_tools: Option<Arc<super::motion::Tools>>,
     prefix: String,
     kinds: Vec<Kind>,
     parts: Vec<Part>,
@@ -1413,6 +1476,12 @@ impl Draft {
             Err(e) => Err(e),
         };
         Ok(Materials {
+            motion: if self.motion_tools.is_some() {
+                kinds.iter().map(|k| render(&format!("{} motion", k.label)).ok()).collect()
+            } else {
+                vec![]
+            },
+            motion_tools: self.motion_tools,
             color: kinds.iter().map(|k| render(&k.label).ok()).collect(),
             plain: kinds.iter().map(|k| render(&format!("{} plain", k.label)).ok()).collect(),
             two_sided: kinds.iter().map(|k| render(&format!("{} two-sided", k.label)).ok()).collect(),
@@ -1724,6 +1793,8 @@ impl Programs {
                 + m.depth.iter().flatten().count()
                 + m.two_sided.iter().flatten().count()
                 + m.color.iter().flatten().count()
+                + m.motion.iter().flatten().count()
+                + super::motion::Tools::COUNT * one(m.motion_tools.is_some())
                 + m.plain.iter().flatten().count()
                 + m.shadow.iter().flatten().count()
                 + m.cube.iter().flatten().count()
@@ -1794,8 +1865,8 @@ impl Programs {
                 own.push((format, extra, recipes));
             }
             for (i, (format, extra, recipes)) in own.iter().enumerate() {
-                // The air alone can make a picture even without a material.
-                if recipes.is_empty() && (i == 0 || !set.scenes[i - 1].1.environment.cloud_shadows) {
+                // Both mist and a moving camera can need a pass even in an empty scene.
+                if recipes.is_empty() && !extra.motion && (i == 0 || !set.scenes[i - 1].1.environment.cloud_shadows) {
                     continue;
                 }
                 let key = (quality.samples, *format, *extra);
@@ -1890,12 +1961,21 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         let (_, format, extra) = main;
-        for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
-            let key = (samples, format, Extra { holes, ..extra });
-            self.ensure(gpu, shaders, layouts, key, &requested)?;
-            self.shutter(gpu, shaders, key, env)?;
-            if env.focus.is_some() {
-                self.focus(gpu, shaders, layouts, key, None)?;
+        // A motion diagnostic can be followed immediately by an ordinary
+        // picture of the same map. Prepare both keys before sealing it.
+        let ordinary = extra.motion.then(|| Extra {
+            motion: false,
+            invariant: env.mirrors.as_ref().is_some_and(|m| m.screen),
+            ..extra
+        });
+        for target in std::iter::once(extra).chain(ordinary) {
+            for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
+                let key = (samples, format, Extra { holes, ..target });
+                self.ensure(gpu, shaders, layouts, key, &requested)?;
+                self.shutter(gpu, shaders, key, env)?;
+                if env.focus.is_some() {
+                    self.focus(gpu, shaders, layouts, key, None)?;
+                }
             }
         }
         if mirror {
@@ -2016,6 +2096,7 @@ impl Programs {
         if let Some(old) = self.loaded.get_mut(&key) {
             old.kinds.extend(next.kinds);
             old.color.extend(next.color);
+            old.motion.extend(next.motion);
             old.plain.extend(next.plain);
             old.shadow.extend(next.shadow);
             old.depth.extend(next.depth);

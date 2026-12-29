@@ -300,6 +300,7 @@ pub(crate) struct Session<G: ?Sized> {
     pub files: Files,
     /// The transforms of the tick before, when somebody draws between two ticks.
     pub places: Places,
+    pub(crate) motion_history: crate::stage::lighting::vectors::History,
     /// The same for the drawing of sprites and of figures.
     pub past: Past,
     /// Where the camera was when no picture had shown it.
@@ -480,6 +481,7 @@ impl<G: Game> Session<G> {
             aimed: None,
             poses: Poses::new(),
             smooth: false,
+            motion_history: Default::default(),
             trail: Trail::default(),
             previous: None,
             view: None,
@@ -692,6 +694,7 @@ impl Session<dyn AnyGame> {
         }
         self.look_at_files();
         self.places.for_picture(self.state.game.world(), self.smooth, &self.state.base.library, self.tick);
+        self.motion_history.remember(self.state.game.world(), self.smooth || self.places.shutter.is_some());
         if self.smooth {
             if let Some(world) = self.state.game.world() {
                 self.past.remember(world);
@@ -730,6 +733,7 @@ impl Session<dyn AnyGame> {
         self.tick = tick;
         // The new level may have an emitter with exactly the same identity as the old one.
         if self.state.told.cut_all {
+            self.motion_history = Default::default();
             self.trail.begin(self.state.game.world(), tick);
         } else {
             self.trail.keep(self.state.game.world(), tick);
@@ -1034,6 +1038,7 @@ impl Session<dyn AnyGame> {
         self.write_player();
         self.marks = told.marks;
         self.places.cut(&told.cuts);
+        self.motion_history.cut(&told.cuts);
         told.cuts.iter().for_each(|entity| self.past.forget(*entity));
         self.cuts = told.cuts;
         let asks = std::mem::take(self.controls.asks.get_mut());
@@ -1164,6 +1169,7 @@ impl Session<dyn AnyGame> {
     pub fn edited(&mut self) {
         self.tuned();
         (self.previous, self.view) = (None, None);
+        self.motion_history = Default::default();
         self.places.forget();
         self.past = Past::default();
         self.poses = Poses::new();
@@ -1712,6 +1718,7 @@ impl<G: Game> Session<G> {
             aimed: None,
             poses: Poses::new(),
             smooth: false,
+            motion_history: Default::default(),
             trail: other.trail.branch(),
             previous: None,
             view: None,
