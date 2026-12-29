@@ -579,3 +579,23 @@ fn a_wall_is_what_takes_sound_and_nothing_else() {
     assert!(lamp.parts() && lamp.entity == other.to_bits());
     assert!(scene.physics.wall_between(left, right, true).is_none(), "this is no flat world");
 }
+
+#[test]
+fn a_sleeper_and_its_collider_stay_together_beside_an_active_body() {
+    let mut scene = Scene::new();
+    let resting = scene.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    let other = scene.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    scene.body(other).can_sleep = false;
+    scene.run(1);
+    scene.physics.sleep(&mut scene.world, resting);
+    for _ in 0..8 {
+        scene.run(1);
+        let centre = scene.place(resting);
+        let hit = scene.physics.ray(centre + Vec3::UP, Vec3::DOWN, 2., &Filter::all().without(other)).unwrap();
+        assert_eq!(hit.entity, resting);
+        near(hit.distance, 0.5, 1e-6);
+        if scene.physics.is_asleep(resting) {
+            assert_eq!(scene.body(resting).velocity, Vec3::ZERO);
+        }
+    }
+}
