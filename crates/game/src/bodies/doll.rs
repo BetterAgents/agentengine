@@ -41,6 +41,11 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
             .fix("give a point in the world and an impulse in newton seconds"));
     }
     if world.get::<Doll>(figure).is_some_and(|d| d.physical() || d.start.is_some()) {
+        // Who is hit again, or dies as it lies there, does not get up because of what was asked before.
+        if let Some(doll) = world.get_mut::<Doll>(figure).filter(|doll| !doll.clip.is_empty()) {
+            doll.clip.clear();
+            doll.problem.clear();
+        }
         return Ok(());
     }
     if let Some(body) = competing_body(world, figure) {
@@ -80,7 +85,8 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
 }
 
 impl<C> Step<'_, C> {
-    /// Let the limbs of a figure take over after a blow.
+    /// Let the limbs of a figure take over after a blow. Who lies already stays down, also if it was to
+    /// [`rise`](Self::rise) and has not begun to.
     pub fn limp(&mut self, world: &mut World, figure: Entity, blow: Blow) {
         let result = {
             let figures = self.base.library.figures_of(world);
@@ -614,6 +620,14 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         let carrier = root(world, entity);
         let Some(known) = world.get::<Doll>(entity) else { continue };
         let fresh = known.start.is_some();
+        if known.phase == DollPhase::Rising
+            && let Some(character) = world.get_mut::<Character>(carrier)
+        {
+            // It goes nowhere before it stands, whatever key is held.
+            character.walk = Vec3::ZERO;
+            character.jump = 0.;
+        }
+        let Some(known) = world.get::<Doll>(entity) else { continue };
         if !fresh && !known.physical() {
             if known.kept.is_empty() && matches!(known.phase, DollPhase::Falling | DollPhase::Lying) {
                 discard(world, physics, entity);

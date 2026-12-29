@@ -71,7 +71,10 @@ fn figures(name: &str, path: &str) -> animation::Library {
 
 /// In the middle of a clip, turned by `start` radians, pushed forward and to a side.
 fn fallen(figures: &animation::Library, clip: &str, start: usize) -> (Scene, Entity) {
-    let mut scene = Scene::new();
+    fallen_in(Scene::new(), 0., figures, clip, start)
+}
+/// The same so high above the ground of this scene.
+fn fallen_in(mut scene: Scene, above: f32, figures: &animation::Library, clip: &str, start: usize) -> (Scene, Entity) {
     let figure = scene.figure("move");
     let turn = Quat::from_axis_angle(Vec3::UP, start as f64);
     let world = &mut scene.world;
@@ -95,7 +98,7 @@ fn fallen(figures: &animation::Library, clip: &str, start: usize) -> (Scene, Ent
             low = low.min((at * end).y() - f64::from(limb.radius * size.x.max(size.y).max(size.z)));
         }
     }
-    world.get_mut::<Transform>(figure).unwrap().position.y -= low as f32;
+    world.get_mut::<Transform>(figure).unwrap().position.y += above - low as f32;
     let chest = &plan.limbs[1];
     let at = world.global(figure) * places[1].matrix() * ((chest.a + chest.b) * 0.5);
     let side = 40. - 10. * (start % 8) as f32;
@@ -347,6 +350,64 @@ fn the_clip_begins_along_the_limbs_that_lie_there() {
             across += a.z() * b.x() - a.x() * b.z();
         }
         assert!(along > 0. && (across / along).abs() < 0.02, "{start}: {along} {across}");
+    }
+}
+
+/// Ground on which a capsule has no room right over the hips of most who lie there.
+fn rough(place: &str) -> Scene {
+    let mut scene = Scene::new();
+    let world = &mut scene.world;
+    let mut put = |at: Vec3, turn: Quat, size: Vec3| {
+        let solid = world.spawn("solid");
+        world.with(solid, Transform { rotation: turn, ..Transform::at(at) }).with(solid, Collider::cuboid(size));
+    };
+    let ahead = |k: i32, way: f64| Vec3::BACK * (f64::from(k) * way);
+    match place {
+        "stairs" => (-20..=20).for_each(|k| {
+            put(ahead(k, 0.3) + Vec3::UP * (f64::from(k) * 0.17 - 1.), Quat::IDENTITY, Vec3::new(8., 2., 0.3));
+        }),
+        "kerbs" => (-8..=8).for_each(|k| put(ahead(k, 0.8), Quat::IDENTITY, Vec3::new(12., 0.12, 0.15))),
+        "tiles" => (0..289).for_each(|k| {
+            let (x, z) = (k % 17 - 8, k / 17 - 8);
+            let axis = if k % 2 == 0 { Vec3::RIGHT } else { Vec3::BACK };
+            let turn = Quat::from_axis_angle(axis, 6_f64.to_radians());
+            put(ahead(z, 0.6) + Vec3::RIGHT * (f64::from(x) * 0.6), turn, Vec3::new(0.6, 0.1, 0.6));
+        }),
+        _ => (0..4).for_each(|k| {
+            let turn = Quat::from_axis_angle(Vec3::UP, f64::from(k) * std::f64::consts::FRAC_PI_2);
+            put(turn * Vec3::new(0., 1.5, 1.05), turn, Vec3::new(2.2, 3., 0.1));
+        }),
+    }
+    if place == "stairs" {
+        world.despawn(world.find("floor").unwrap());
+    }
+    scene
+}
+
+/// Why some of the sixteen that fell there do not get up within ten seconds.
+fn risen(figures: &animation::Library, place: &str) -> Vec<String> {
+    let mut faults = Vec::new();
+    for start in 0..16 {
+        let above = if place == "walls" { 0. } else { 0.3 };
+        let (mut scene, figure) = fallen_in(rough(place), above, figures, MOVES[start], start);
+        request_rise(&mut scene.world, figures, figure).unwrap();
+        let rises = (0..600).any(|_| {
+            scene.tick(figures);
+            scene.world.get::<Doll>(figure).is_none_or(|doll| doll.phase == DollPhase::Rising)
+        });
+        if !rises {
+            faults.push(format!("{start}: {}", scene.world.get::<Doll>(figure).unwrap().problem));
+        }
+    }
+    faults
+}
+
+#[test]
+fn figures_get_up_on_stairs_between_kerbs_on_tiles_and_near_walls() {
+    let figures = figures(MODELS[0].0, MODELS[0].1);
+    for place in ["stairs", "kerbs", "tiles", "walls"] {
+        let faults = risen(&figures, place);
+        assert!(faults.len() <= 1, "{place}: {faults:?}");
     }
 }
 

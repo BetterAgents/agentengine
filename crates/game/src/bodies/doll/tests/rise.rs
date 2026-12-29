@@ -115,6 +115,17 @@ fn two_figures_need_room_for_both_standing_colliders() {
             break;
         }
     }
+    // Between these walls is room for one of them, wherever it stands.
+    let x = scene.world.global(first_hip).origin.x();
+    for (at, size) in [
+        (Vec3::new(x as f32 - 0.82, 1., 0.), Vec3::new(1., 2., 4.)),
+        (Vec3::new(x as f32 + 1.37, 1., 0.), Vec3::new(1., 2., 4.)),
+        (Vec3::new(x as f32, 1., -0.85), Vec3::new(4., 2., 1.)),
+        (Vec3::new(x as f32, 1., 0.85), Vec3::new(4., 2., 1.)),
+    ] {
+        let wall = scene.world.spawn("wall");
+        scene.world.with(wall, Transform::at(at)).with(wall, Collider::cuboid(size));
+    }
     for figure in [second, first] {
         assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Lying);
         request_rise(&mut scene.world, &figures, figure).unwrap();
@@ -200,6 +211,46 @@ fn a_sleeping_neighbour_falls_when_its_only_support_gets_up() {
     assert_eq!(scene.world.get::<Doll>(upper).unwrap().phase, DollPhase::Falling);
     assert!(scene.world.global(above[0]).origin.y < height - 0.08);
     assert!(save(&scene) == save(&cold));
+}
+
+#[test]
+fn who_is_hit_or_dies_while_it_lies_there_does_not_get_up_any_more() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    let (figure, hip) = sleeping(&mut scene, &figures);
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    for _ in 0..60 {
+        scene.tick(&figures);
+    }
+    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Lying);
+    assert!(scene.world.contains(hip));
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    scene.tick(&figures);
+    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+}
+
+#[test]
+fn a_held_key_moves_nobody_who_is_getting_up() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    let (figure, _) = sleeping(&mut scene, &figures);
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    scene.tick(&figures);
+    let place = scene.world.global(figure).origin;
+    let mut rising = 0;
+    while scene.world.has::<Doll>(figure) {
+        let character = scene.world.get_mut::<Character>(figure).unwrap();
+        (character.walk, character.jump) = (Vec3::RIGHT * 4., 5.);
+        scene.tick(&figures);
+        rising += 1;
+        assert!(scene.world.global(figure).origin.distance_to(place) < 0.02 && rising < 900);
+    }
+    scene.world.get_mut::<Character>(figure).unwrap().walk = Vec3::RIGHT * 4.;
+    for _ in 0..30 {
+        scene.tick(&figures);
+    }
+    assert!(scene.world.global(figure).origin.distance_to(place) > 0.5);
 }
 
 #[test]
@@ -572,6 +623,38 @@ fn an_end_of_a_tilted_and_scaled_capsule_touches_the_slope() {
 }
 
 #[test]
+fn who_has_no_room_stands_up_beside_it_but_never_behind_a_wall() {
+    let figures = stander();
+    for thin in [false, true] {
+        let mut scene = Scene::new();
+        let (figure, hip) = sleeping(&mut scene, &figures);
+        let at = scene.world.global(hip).origin;
+        let world = &mut scene.world;
+        // A shelf above it that ends 0.1 m past its hips, and there a wall as thin as a sheet.
+        let shelf = world.spawn("shelf");
+        let sheet = world.spawn("sheet");
+        world.with(shelf, Transform::at(at + Vec3::new(-4.9, 1., 0.)));
+        world.with(shelf, Collider::cuboid(Vec3::new(10., 0.1, 10.)));
+        if thin {
+            world.with(sheet, Transform::at(at + Vec3::new(0.12, 1., 0.)));
+            world.with(sheet, Collider::cuboid(Vec3::new(0.01, 4., 10.)));
+        }
+        request_rise(world, &figures, figure).unwrap();
+        for _ in 0..90 {
+            scene.tick(&figures);
+        }
+        let doll = scene.world.get::<Doll>(figure).unwrap();
+        if thin {
+            assert_eq!(doll.phase, DollPhase::Lying);
+            assert!(doll.problem.contains("no room"), "{}", doll.problem);
+        } else {
+            assert_eq!(doll.phase, DollPhase::Rising, "{}", doll.problem);
+            assert!((0.39..0.7).contains(&(scene.world.global(figure).origin.x() - at.x())));
+        }
+    }
+}
+
+#[test]
 fn nobody_stands_up_over_an_edge() {
     let figures = stander();
     let mut scene = Scene::new();
@@ -579,12 +662,12 @@ fn nobody_stands_up_over_an_edge() {
     let world = &mut scene.world;
     let deep = world.spawn("deep");
     world.with(deep, Transform::at(Vec3::DOWN * 8.)).with(deep, Collider::cuboid(Vec3::new(20., 1., 20.)));
-    // The hips lie on a ledge as wide as they are, and the capsule would stand half a metre beside it.
+    // The hips lie on a ledge as wide as they are, and the capsule would stand far beside it.
     let floor = world.find("floor").unwrap();
     world.get_mut::<Collider>(floor).unwrap().shape = Collider::cuboid(Vec3::new(0.5, 1., 0.5)).shape;
     let x = world.global(hip).origin.x;
     world.get_mut::<Transform>(floor).unwrap().position.x = x;
-    world.get_mut::<Collider>(figure).unwrap().offset.x = 0.5;
+    world.get_mut::<Collider>(figure).unwrap().offset.x = 1.5;
     request_rise(world, &figures, figure).unwrap();
     scene.solver.sync(&mut scene.world);
     let doll = scene.world.get::<Doll>(figure).unwrap();
