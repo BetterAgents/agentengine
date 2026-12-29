@@ -129,6 +129,11 @@ fn start<G: Game>(
         return Ok(true);
     }
     #[cfg(not(feature = "packaged"))]
+    if let Some(name) = &args.cook_motions {
+        println!("{}", crate::cook_motions(&args.folder(), name)?);
+        return Ok(true);
+    }
+    #[cfg(not(feature = "packaged"))]
     if let Some(out) = &args.export {
         println!("{}", crate::export::export::<G>(&args.folder(), &std::path::absolute(out)?)?);
         return Ok(true);
