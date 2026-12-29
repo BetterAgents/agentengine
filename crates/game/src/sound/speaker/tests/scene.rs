@@ -757,12 +757,13 @@ fn capture_scene() -> agentengine_core::Result<()> {
 #[cfg(not(feature = "packaged"))]
 #[test]
 fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
-    const TONES: [f32; 4] = [125., 500., 2000., 8000.];
+    // The echo is noise, so one short tone can be 18 % off. Those around the middle of a band together are not.
+    let tones = [125., 500., 2000., 8000.].map(|hertz: f32| [0.86, 0.93, 1., 1.07, 1.15].map(|m| (hertz * m).round()));
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let prepared = || {
         let (mut stage, _) = crowded(BOXES[1].1, 0);
         stage.file("assets.toml", r#"sound = [{ files = ["*.wav"], compress = false }]"#);
-        for hertz in TONES {
+        for hertz in tones.into_iter().flatten() {
             stage.file(&format!("tone{hertz}.wav"), wav(RATE, &tone(0.06, hertz, 0.9)));
         }
         stage
@@ -784,7 +785,7 @@ fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
     let mut stage = prepared();
     pictures(&mut stage, 60);
     assert_eq!(exact(&stage).len(), 1);
-    let scene = TONES.map(|hertz| falls(&mut stage, hertz));
+    let scene = tones.map(|band| band.map(|hertz| falls(&mut stage, hertz)).iter().sum::<f32>() / 5.);
 
     let mut stage = prepared();
     let at = stage.ear;
@@ -798,7 +799,7 @@ fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
     stage.speaker.space.responses.finish();
     pictures(&mut stage, 30);
     assert!(matches!(stage.speaker.responses[0], Some((_, Model::Exact { source: "baked", .. }))));
-    let baked = TONES.map(|hertz| falls(&mut stage, hertz));
+    let baked = tones.map(|band| band.map(|hertz| falls(&mut stage, hertz)).iter().sum::<f32>() / 5.);
     eprintln!("told {:.2?}, the file {file:.2?}, played {baked:.2?}, scene {scene:.2?}", told.decay);
     // A file has one time for the two bands in the middle.
     let [low, a, b, high] = told.decay;
@@ -806,7 +807,7 @@ fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
         assert!((file / told - 1.).abs() < 0.1, "{file} against {told}");
     }
     for band in 0..4 {
-        // The filters of the mixer overlap, so both fall slower in the high bands than the file alone.
-        assert!((baked[band] / scene[band] - 1.).abs() < 0.15, "{baked:?} against {scene:?}");
+        assert!((baked[band] / scene[band] - 1.).abs() < 0.1, "{baked:?} against {scene:?}");
+        assert!((baked[band] / told.decay[band] - 1.).abs() < 0.1, "{baked:?} against {:?}", told.decay);
     }
 }

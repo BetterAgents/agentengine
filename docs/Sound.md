@@ -181,9 +181,12 @@ room = { response = "stone-room" }
 ```
 
 Ask with `--scene listen` in that example, and `hears` says `baked`. The same scene gives the same bytes. Bake again
-after you have changed the place: that replaces the file, but never another echo of that name, such as `NAME.wav`. The
-bands of the mixer overlap, so high tones fall slower than `decay` says, in a hall at 8000 Hz about 1 instead of 0.8 s.
-The echo of the scene does the same.
+after you have changed the place: that replaces the file, but never another echo of that name, such as `NAME.wav`.
+
+The echo of a file and that of the scene fall as `decay` says around 125, 500, 2000 and 8000 Hz. Halfway between two of
+them both are heard, and the slower one lasts. So if 8000 Hz falls in 0.8 s and 2000 Hz in 1.9 s, all from about 4000 Hz
+up, taken together, takes a third longer than 0.8 s. Where low tones fall first, in 0.6 s beside 1 s at 500 Hz, they take
+up to a quarter longer.
 
 ## The echo of a real place
 
