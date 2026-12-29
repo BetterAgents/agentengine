@@ -127,7 +127,8 @@ With `--graph` it also looks at the clips of `clips_from`.
 `twist` puts three joints along each upper arm, forearm, thigh and shin when it draws. They take a quarter, half and
 three quarters of the twist of the next bone. At 170 degrees an arm whose hand is painted near the wrist keeps 93 % of
 its width, and 9 % without. If the weight of the hand fades along the whole forearm it is less: 78 % at 150 degrees, and
-26 % without. The bones need their usual names, such as `forearm.l` and `hand.l`. It has a price:
+26 % without. The forearms of the characters in `kits` keep 79 to 95 % at 150 degrees, and 26 to 46 % without. The bones
+need their usual names, such as `forearm.l` and `hand.l`. It has a price:
 
 - A pose does not say how often a hand went around. So past 180 degrees the extra joints jump to the other side in one
   picture. Keep a clip below 170 degrees, for which `check --model` has a warning.
