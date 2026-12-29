@@ -608,9 +608,17 @@ mod tests {
         Ok(())
     }
 
+    const NORMAL: Vec3 = Vec3::new(0.48, 0.6, 0.64);
+
     fn triangle(dual: bool, eight: bool) -> Result<Skin> {
+        triangle_at(dual, eight, Vec3::ZERO)
+    }
+
+    /// The same weights and joints, and each corner elsewhere.
+    fn triangle_at(dual: bool, eight: bool, by: Vec3) -> Result<Skin> {
         let mesh = Mesh::single(Surface {
-            positions: vec![Vec3::RIGHT, Vec3::UP, Vec3::BACK],
+            positions: [Vec3::RIGHT, Vec3::UP, Vec3::BACK].map(|p| p + by).to_vec(),
+            normals: vec![NORMAL; 3],
             // The upload puts the last corner first.
             indices: vec![1, 2, 0],
             ..Default::default()
@@ -648,12 +656,12 @@ mod tests {
             label: Some("read positions"),
             source: ShaderSource::Wgsl(
                 r#"
-                @group(0) @binding(0) var<storage, read> a: array<f32>;
-                @group(0) @binding(1) var<storage, read> b: array<f32>;
-                @group(0) @binding(2) var<storage, read_write> out: array<vec2f>;
+                @group(0) @binding(0) var<storage, read> a: array<u32>;
+                @group(0) @binding(1) var<storage, read> b: array<u32>;
+                @group(0) @binding(2) var<storage, read_write> out: array<vec2u>;
                 @compute @workgroup_size(1)
                 fn read_both(@builtin(global_invocation_id) id: vec3u) {
-                    out[id.x] = vec2f(a[id.x], b[id.x]);
+                    out[id.x] = vec2u(a[id.x], b[id.x]);
                 }
             "#
                 .into(),
@@ -669,9 +677,15 @@ mod tests {
         })
     }
 
-    fn read(gpu: &Gpu, graph: &mut Graph, pipeline: &ComputePipeline, place: &Place) -> Result<Vec<[Vec3; 2]>> {
-        let end = place.first_vertex() + place.vertex_count();
-        let size = u64::from(end) * 24;
+    /// The first words of the buffer with the figures, each with the one at the same place in the previous positions.
+    fn words(
+        gpu: &Gpu,
+        graph: &mut Graph,
+        pipeline: &ComputePipeline,
+        place: &Place,
+        count: u32,
+    ) -> Result<Vec<[u32; 2]>> {
+        let size = u64::from(count) * 8;
         let buffer =
             |usage| gpu.device.create_buffer(&BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
         let out = buffer(BufferUsages::STORAGE | BufferUsages::COPY_SRC);
@@ -691,15 +705,34 @@ mod tests {
             let mut pass = graph.compute("read positions");
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(end * 3, 1, 1);
+            pass.dispatch_workgroups(count, 1, 1);
         }
         graph.encoder.copy_buffer_to_buffer(&out, 0, &copy, 0, size);
         let bytes = gpu.map_read(&copy, graph.submit(gpu)?.index)?;
-        let points = bytemuck::cast_slice::<_, [[f32; 2]; 3]>(&bytes);
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+
+    fn read(gpu: &Gpu, graph: &mut Graph, pipeline: &ComputePipeline, place: &Place) -> Result<Vec<[Vec3; 2]>> {
+        let end = place.first_vertex() + place.vertex_count();
+        let words = words(gpu, graph, pipeline, place, end * 3)?;
+        let points = bytemuck::cast_slice::<_, [[f32; 2]; 3]>(&words);
         Ok(points[place.first_vertex() as usize..]
             .iter()
             .map(|p| std::array::from_fn(|i| Vec3::new(p[0][i], p[1][i], p[2][i])))
             .collect())
+    }
+
+    fn normals(gpu: &Gpu, graph: &mut Graph, pipeline: &ComputePipeline, place: &Place) -> Result<Vec<Vec3>> {
+        const EACH: u32 = (size_of::<Attributes>() / 4) as u32;
+        let first = place.vertex_count() * place.flock.room * 3 + place.first_vertex() * EACH;
+        let words = words(gpu, graph, pipeline, place, first + place.vertex_count() * EACH)?;
+        let open = |&[[packed, _], ..]: &[[u32; 2]; EACH as usize]| {
+            let [x, y] = [packed & 0xffff, packed >> 16].map(|v| v as f32 / 65535. * 2. - 1.);
+            let z = 1. - x.abs() - y.abs();
+            let fold = (-z).max(0.);
+            Vec3::new(x - fold.copysign(x), y - fold.copysign(y), z).normalized()
+        };
+        Ok(words[first as usize..].as_chunks().0.iter().map(open).collect())
     }
 
     #[cfg(feature = "models")]
@@ -867,8 +900,26 @@ mod tests {
         Ok(())
     }
 
+    /// What a normal becomes, from where the processor puts a corner and its three neighbours along the axes.
+    fn turned_normals((dual, eight): (bool, bool), pose: &[Transform3D], morphs: &[f32]) -> Result<[Vec3; 3]> {
+        let points = |by| {
+            let figure = triangle_at(dual, eight, by)?.figure();
+            figure.pose(pose, morphs)?;
+            Ok(figure.mesh().points(0).into_owned())
+        };
+        let still = points(Vec3::ZERO)?;
+        let moved = [Vec3::RIGHT, Vec3::UP, Vec3::BACK].map(points);
+        let [x, y, z] = moved.map(|all: Result<Vec<Vec3>>| all.unwrap());
+        Ok(std::array::from_fn(|i| {
+            let [x, y, z] = [x[i] - still[i], y[i] - still[i], z[i] - still[i]];
+            let normal =
+                y.cross(z) * f64::from(NORMAL.x) + z.cross(x) * f64::from(NORMAL.y) + x.cross(y) * f64::from(NORMAL.z);
+            (normal * x.dot(y.cross(z)).signum()).normalized()
+        }))
+    }
+
     #[test]
-    fn current_and_previous_positions_match_the_processor() -> Result<()> {
+    fn positions_and_normals_match_the_processor() -> Result<()> {
         let gpu = Gpu::headless()?;
         let mut graph = Graph::new(&gpu, 0)?;
         let pipeline = reader(&gpu);
@@ -876,7 +927,8 @@ mod tests {
         skins.prepare(&gpu, &[])?;
         assert_eq!(skins.pipelines(), 1);
         let mut sets = Vec::new();
-        for (i, (dual, eight)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+        let ways = [(false, false), (true, false), (false, true), (true, true)];
+        for (i, (dual, eight)) in ways.into_iter().enumerate() {
             let skin = triangle(dual, eight)?;
             let figures = std::array::from_fn::<_, 4, _>(|_| skin.figure());
             skins.prepare(&gpu, &[figures[0].mesh()])?;
@@ -904,7 +956,7 @@ mod tests {
         bend(&gpu, &mut graph, all())?;
         assert_eq!(skins.bytes() - bytes, 4 * 2 * 3 * 12);
         let mut worst = 0_f64;
-        for (skin, figures, mut parts) in sets {
+        for (way, (skin, figures, mut parts)) in ways.into_iter().zip(sets) {
             let place = parts[3].figure.as_ref().unwrap();
             let neighbour = parts[2].figure.as_ref().unwrap();
             bend(&gpu, &mut graph, vec![place])?;
@@ -920,6 +972,12 @@ mod tests {
                     assert!(distance < 0.0001, "vertex {i}, pose {j}: {distance} m, {both:?} vs {expected:?}");
                     worst = worst.max(distance);
                 }
+            }
+            // Reading ended the recording that bent it.
+            bend(&gpu, &mut graph, vec![place])?;
+            let got = normals(&gpu, &mut graph, &pipeline, place)?;
+            for (got, expected) in got.into_iter().zip(turned_normals(way, &now, &[0.75])?) {
+                assert!((got - expected).length() < 0.001, "{way:?}: {got:?} is not {expected:?}");
             }
             // A fresh pose turns motion off even when the flock has a previous buffer. A cut uses today twice.
             figures[3].pose(&before, &[0.1])?;
