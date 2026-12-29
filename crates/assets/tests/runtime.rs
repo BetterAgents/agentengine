@@ -433,10 +433,13 @@ fn small_images_follow_the_destination_and_only_recook_the_jobs_that_use_it() {
     paint("red.png", 12, 12, [255, 0, 0, 255]);
     paint("blue.png", 12, 12, [0, 0, 255, 255]);
     paint("odd.png", 13, 11, [1, 2, 3, 255]);
-    let material = r#""normalTexture": {"index": 1}, "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}"#;
+    // The material has no emissive factor, so the model no longer samples the third image.
+    let material = r#""normalTexture": {"index": 1}, "emissiveTexture": {"index": 2},
+"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}"#;
     let color = image::RgbaImage::from_pixel(516, 516, image::Rgba([50, 100, 150, 255]));
     let normal = image::RgbaImage::from_pixel(516, 516, image::Rgba([128, 128, 255, 255]));
-    studio.write("wall.glb", wearing(&[("paint", color), ("bumps", normal)], material));
+    let dark = image::RgbaImage::from_pixel(12, 12, image::Rgba([0, 0, 0, 255]));
+    studio.write("wall.glb", wearing(&[("paint", color), ("bumps", normal), ("dark", dark)], material));
     studio.write(
         "assets.toml",
         r#"
@@ -472,7 +475,7 @@ fn small_images_follow_the_destination_and_only_recook_the_jobs_that_use_it() {
     assert_eq!(affected, ["hull.png", "odd.png", "panels", "skies/sky.png", "wall.glb"]);
     let hashes = || {
         let assets = Assets::open(studio.out()).unwrap();
-        ["panels", "wall.glb#paint", "wall.glb#bumps"].map(|name| assets.blob(name).unwrap())
+        ["panels", "wall.glb#paint", "wall.glb#bumps", "wall.glb#dark"].map(|name| assets.blob(name).unwrap())
     };
     let first = hashes();
     assert_eq!(get("wall.glb#bumps").format, Format::Bc5);
@@ -485,7 +488,9 @@ fn small_images_follow_the_destination_and_only_recook_the_jobs_that_use_it() {
         assert!(recooked.is_empty());
     }
     assert_eq!(first[2], hashes()[2]);
+    let desktop = hashes();
     assert!(studio.cook().cooked.is_empty());
+    assert_eq!(hashes(), desktop);
     let pack = studio.folder.path().join("players.pack");
     write_pack(&studio.out(), &pack).unwrap();
     let players = Assets::open(&pack).unwrap();

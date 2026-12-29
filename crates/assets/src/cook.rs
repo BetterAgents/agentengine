@@ -575,13 +575,15 @@ impl Job<'_> {
                         .map_err(|fault| Fault { cause: format!("the image {path}: {}", fault.cause), ..fault })?;
                     Ok((path.clone(), Kind::Texture, image.encode()?))
                 });
+                // Even a texture that contributes no light can be loaded by its own name.
+                // Keep every published image when this model is reused on a later cook.
+                inside.extend(made.into_iter().collect::<Result<Vec<_>>>()?);
                 entry.uses = model.images().into_iter().map(str::to_owned).collect();
                 if !inside.is_empty() {
                     entry.uses.extend(inside.iter().map(|(path, _, _)| path.clone()));
                     entry.uses.sort();
                     entry.uses.dedup();
                 }
-                inside.extend(made.into_iter().collect::<Result<Vec<_>>>()?);
                 let shaders = model.materials.iter().filter_map(|m| m.shader.clone());
                 entry.shaders = shaders.collect::<BTreeSet<_>>().into_iter().collect();
                 model.encode()
