@@ -1,3 +1,5 @@
+mod rise;
+
 use super::*;
 use crate::animation::{Attached, Feet};
 use agentengine_core::Tick;
@@ -69,6 +71,12 @@ impl crate::Game for Scene {
             let blow = Blow { at: Vec3::UP, way: Vec3::LEFT * 12. };
             step.limp(&mut self.world, figure, blow);
             if step.commands.contains(&true) {
+                step.animate(&mut self.world);
+            }
+        } else if let Some(&early) = step.commands.first() {
+            let figure = self.world.first::<Animator>().unwrap().0;
+            step.rise(&mut self.world, figure);
+            if early {
                 step.animate(&mut self.world);
             }
         }

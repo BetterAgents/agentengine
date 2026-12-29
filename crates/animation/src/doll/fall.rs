@@ -28,7 +28,7 @@ impl Library {
                 let frame = world.global(figure);
                 // A game can animate after physics one tick and before it the
                 // next. The two samples must still be one interval apart.
-                let before = start.advanced.then(|| self.places_in(world, figure, frame).unwrap_or_default());
+                let before = start.advanced.then(|| self.places_in(world, figure, Some(frame)).unwrap_or_default());
                 pending.push((figure, frame.origin, before));
             }
         }
@@ -71,14 +71,20 @@ impl Library {
 
     /// The origins and rotations of the limbs in model space before physics.
     pub fn limb_places(&self, world: &World, figure: Entity) -> Option<Vec<Transform>> {
-        self.places_in(world, figure, Transform3D::IDENTITY)
+        self.places_in(world, figure, None)
     }
 
-    fn places_in(&self, world: &World, figure: Entity, frame: Transform3D) -> Option<Vec<Transform>> {
+    fn places_in(&self, world: &World, figure: Entity, frame: Option<Transform3D>) -> Option<Vec<Transform>> {
         let animator = world.get::<Animator>(figure)?;
         let plan = self.doll_plan(&animator.model, &animator.graph)?;
         let skeleton = &self.rig(&animator.model)?.skeleton;
-        plan.places(&self.body_pose(world, figure)?, skeleton, frame)
+        let mut pose = self.body_pose(world, figure)?;
+        // A new blow starts on the displayed pose. Motor targets still
+        // sample just the body in model space, before the doll stage.
+        if frame.is_some() {
+            super::rise::at_blow(world, figure, plan, animator, &mut pose);
+        }
+        plan.places(&pose, skeleton, frame.unwrap_or(Transform3D::IDENTITY))
     }
 }
 
@@ -86,7 +92,7 @@ impl DollStart {
     /// The world pose just before handing over.
     pub fn capture(library: &Library, world: &World, figure: Entity, blow: super::Blow) -> Option<Self> {
         let frame = world.global(figure);
-        let before = library.places_in(world, figure, frame)?;
+        let before = library.places_in(world, figure, Some(frame))?;
         (!before.is_empty()).then_some(Self { before, blow, advanced: false, origin: frame.origin })
     }
 
@@ -121,7 +127,7 @@ impl DollStart {
         inputs: impl FnOnce(&mut Animator),
     ) -> Option<(Vec<Transform>, Option<Animator>)> {
         if self.advanced {
-            return Some((library.places_in(world, figure, world.global(figure))?, None));
+            return Some((library.places_in(world, figure, Some(world.global(figure)))?, None));
         }
         let animator = world.get::<Animator>(figure)?;
         let machine = library.machine(&animator.model, &animator.graph).ok()?;
@@ -148,7 +154,9 @@ impl DollStart {
             }
         }
         let plan = library.doll_plan(&animator.model, &animator.graph)?;
-        let places = plan.places(&machine.body_pose(&next, &own), &machine.rig.skeleton, own.place)?;
+        let mut pose = machine.body_pose(&next, &own);
+        super::rise::at_blow(world, figure, plan, &next, &mut pose);
+        let places = plan.places(&pose, &machine.rig.skeleton, own.place)?;
         Some((places, Some(next)))
     }
 }

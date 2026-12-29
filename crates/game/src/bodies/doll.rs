@@ -1,4 +1,6 @@
 //! Where the physics of moving limbs meets the step of the game.
+mod rise;
+
 use crate::Step;
 use crate::animation::{
     self, Animator, Blow, Doll, DollPhase, DollPlan, Limb, LimbPlan,
@@ -84,7 +86,15 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
         return Err(Fault::new(format!("{} has no limbs for graph {}", animator.model, animator.graph))
             .fix("give the figure a graph with a [doll] table or a state with limp"));
     };
-    world.insert(figure, Doll { phase: DollPhase::Falling, start: Some(start), plan: plan.id, ..Doll::default() });
+    // A second fall takes its velocity from two consecutive pictures of
+    // the rise. Keep its offsets only until both samples have been taken.
+    let plan = plan.id;
+    let kept = world
+        .get_mut::<Doll>(figure)
+        .filter(|d| d.phase == DollPhase::Rising && d.plan == plan)
+        .map(|d| std::mem::take(&mut d.kept))
+        .unwrap_or_default();
+    world.insert(figure, Doll { phase: DollPhase::Falling, start: Some(start), plan, kept, ..Doll::default() });
     Ok(())
 }
 
@@ -105,9 +115,6 @@ impl<C> Step<'_, C> {
 
     /// Push a figure that can still keep its footing.
     pub fn shove(&mut self, _world: &mut World, _figure: Entity, _blow: Blow) {}
-
-    /// Let a fallen figure get up.
-    pub fn rise(&mut self, _world: &mut World, _figure: Entity) {}
 
     pub(crate) fn step_bodies(&mut self, world: &mut World, physics: &mut Physics) {
         // A save can resume here before animation has loaded a single graph.
@@ -130,7 +137,14 @@ impl<C> Step<'_, C> {
 
 fn after_animation(world: &mut World, figures: &animation::Library, ready: Vec<Entity>) {
     for figure in world.having::<(&Animator, &Doll)>() {
-        let Some(doll) = world.get::<Doll>(figure).filter(|d| d.physical()) else { continue };
+        let Some(doll) = world.get::<Doll>(figure) else { continue };
+        if doll.phase == DollPhase::Rising {
+            figures.finish_rise(world, figure);
+            continue;
+        }
+        if !doll.physical() {
+            continue;
+        }
         let event = if doll.notice.is_empty() {
             String::new()
         } else {
@@ -281,7 +295,9 @@ fn spawn(
     {
         physics.hit_at(limb, start.blow.way, start.blow.at);
     }
-    world.get_mut::<Doll>(figure)?.limbs = limbs;
+    let doll = world.get_mut::<Doll>(figure)?;
+    doll.limbs = limbs;
+    doll.kept = Vec::new();
     let animator = world.get_mut::<Animator>(figure)?;
     if let Some(mut next) = playback {
         // Freeze the whole sample. Only the live animation pass may consume a
@@ -610,6 +626,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
     for (entity, doll) in world.all::<Doll>() {
         if doll.phase != DollPhase::Lying
             || doll.resumed
+            || !doll.clip.is_empty()
             || doll.start.is_some()
             || doll.limbs.is_empty()
             || world.parent(entity).is_some()
@@ -625,7 +642,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
         }
         let animator = world.get::<Animator>(entity)?;
         let plan = figures.doll_plan(&animator.model, &animator.graph)?;
-        if plan.id != doll.plan || plan.limbs.len() != doll.limbs.len() {
+        if !animator.down || plan.id != doll.plan || plan.limbs.len() != doll.limbs.len() {
             return None;
         }
         count += doll.limbs.len();
@@ -680,6 +697,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         return super::step(world, physics, figures);
     }
     let mut moving = Vec::new();
+    let mut recovery = rise::Pass::default();
     let mut changed = Vec::new();
     let mut carries_collider = false;
     for entity in world.having::<&Doll>() {
@@ -687,6 +705,11 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         let Some(known) = world.get::<Doll>(entity) else { continue };
         let fresh = known.start.is_some();
         if !fresh && !known.physical() {
+            if known.phase == DollPhase::Rising {
+                let plan = known.plan;
+                rise::check(world, figures, entity, plan);
+                continue;
+            }
             if known.kept.is_empty()
                 && matches!(known.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering)
             {
@@ -717,6 +740,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
             let rules = world.get::<Animator>(entity).and_then(|a| rules(figures, a));
             fade(world, &doll, rules.map_or(20., |r| r.tone));
         }
+        recovery.prepare(world, figures, entity, &doll, tick);
         carries_collider |= sense(world, carrier, &mut changed);
         // A sensor does not stop a character from casting its shape and
         // pushing another body. Set its controller aside during the solver.
@@ -753,7 +777,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
                 drag(world, physics, doll);
             }
         }
-        if matches!(doll.phase, DollPhase::Falling | DollPhase::Lying) {
+        if matches!(doll.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering) {
             edited |= constrain(world, figures, *entity, doll);
             // Move the carrier while its colliders are still sensors and the
             // character is set aside, so the same sync catches both edits.
@@ -799,6 +823,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         }
         world.insert(entity, doll);
     }
+    recovery.finish(world, physics, figures, animated || carries_collider, animated, tick);
 }
 
 pub(super) fn controls(world: &World, entity: Entity) -> bool {

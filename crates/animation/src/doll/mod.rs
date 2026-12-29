@@ -1,6 +1,10 @@
 //! Limbs that follow a figure or take over from its clips.
 mod fall;
 mod plan;
+mod rise;
+
+#[doc(hidden)]
+pub use rise::{Fallen, RiseFrame};
 
 use crate::library::Own;
 use crate::machine::Machine;
@@ -223,16 +227,22 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
         return;
     }
     let (world, entity) = (own.above.world, own.above.entity);
-    let Some(doll) = world.get::<Doll>(entity).filter(|doll| doll.physical()) else {
+    let Some(doll) = world.get::<Doll>(entity) else { return };
+    let rising = doll.phase == DollPhase::Rising || (doll.start.is_some() && !doll.kept.is_empty());
+    if !doll.physical() && !rising {
         return;
-    };
+    }
     let Some(animator) = world.get::<crate::Animator>(entity) else {
         return;
     };
     if let Some(plan) = own.library.doll_plan(&animator.model, &animator.graph)
-        && doll.intact(world, entity, plan)
+        && plan.id == doll.plan
     {
-        fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
+        if rising {
+            rise::apply(doll, animator, pose);
+        } else if doll.intact(world, entity, plan) {
+            fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
+        }
     }
 }
 
