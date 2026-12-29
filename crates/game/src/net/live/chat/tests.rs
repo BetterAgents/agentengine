@@ -1,0 +1,452 @@
+//! Local authenticated endpoints with generated microphones only. The
+//! fixture's settings supply Tone, and no test enumerates or opens devices.
+use super::*;
+use crate::net::{
+    HOST, Room, Route,
+    tests::live::{pair, wait},
+    voice::tests::Meter,
+};
+use crate::voice::{Consent, Ear as _, RATE};
+use agentengine_audio::{Controller, Mixer, Player};
+use agentengine_platform::{KEY_V, KEY_Y};
+
+type Endpoint = Room<Meter>;
+
+fn granted<G: Multiplayer>(room: &Room<G>, peer: PeerId) -> bool {
+    room.connection
+        .voice()
+        .is_some_and(|chat| chat.slot(peer).is_some_and(|slot| chat.current.listen & (1 << slot) != 0))
+}
+
+fn connected(host: &mut Endpoint, guest: &mut Endpoint) -> Result {
+    wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((granted(host, guest.connection.local()) && granted(guest, HOST)).then_some(()))
+    })
+}
+
+fn start<G: Multiplayer>(room: &mut Room<G>) {
+    let chat = room.connection.chat().unwrap();
+    let key = |code| Input::Key { code, down: true, label: code, repeat: false };
+    chat.event(&key(KEY_V), false);
+    assert_eq!(chat.consent(), Consent::Asking);
+    assert!(chat.notice().is_some());
+    chat.presented();
+    assert!(chat.event(&key(KEY_Y), false));
+    chat.poll(|| None);
+    assert_eq!(chat.consent(), Consent::Allowed);
+}
+
+// Keep the real reader connected so the test observes the live FIFO, not
+// just the worker's packet counters. No audio leaves the offline mixer.
+fn hear<G: Multiplayer>(room: &Room<G>, peer: PeerId) -> Result<(Output, u8, Controller, Mixer)> {
+    let chat = room.connection.voice().unwrap();
+    let slot = chat.slot(peer).unwrap();
+    let (mut controller, mixer) = Mixer::new(RATE);
+    controller.play(Player::default(), chat.output.source(usize::from(slot)))?;
+    chat.output.level(usize::from(slot), 1.);
+    Ok((chat.output.clone(), slot, controller, mixer))
+}
+
+#[test]
+fn ordinary_admission_needs_no_voice_profile_connection_or_packets() -> Result {
+    use crate::net::tests::Line;
+    let folder = tempfile::tempdir()?;
+    // Both endpoints deliberately share a folder. No voice identity should
+    // be needed or generated for either side of the ordinary handshake.
+    let mut host = Room::<Line>::host_in(folder.path(), 7, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, folder.path())?;
+    assert_eq!(host.connection.roster(), [HOST, 2]);
+    for (room, other) in [(&mut host, 2), (&mut guest, HOST)] {
+        assert!(room.connection.voice().is_none());
+        assert_eq!(room.connection.speaking(other), 0.);
+        assert!(room.connection.mute(other, true).is_err());
+        assert!(room.connection.block(other, true).is_err());
+        assert!(room.connection.volume(other, 0.).is_err());
+        assert!(room.connection.microphone(None).is_err());
+        let stats = room.connection.stats(other)?.route;
+        assert_eq!((stats.voice_sent, stats.voice_received, stats.voice_filtered), (0, 0, 0));
+    }
+    assert!(!folder.path().join(".x/saves").join(crate::player::FILE).with_added_extension("voice").exists());
+    Ok(())
+}
+
+#[test]
+fn host_policy_changes_revoke_queued_speech_even_when_the_listener_still_requests_it() -> Result {
+    use crate::net::voice::tests::placement::Places;
+    let (home, a, b) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Room::<Places>::host_in(home.path(), 31, None, Route::local(), true)?;
+    let mut speaker = pair(&mut host, a.path())?;
+    let mut listener = pair(&mut host, b.path())?;
+    wait(|| {
+        speaker.step()?;
+        host.step()?;
+        listener.step()?;
+        Ok(granted(&listener, 2).then_some(()))
+    })?;
+    let (output, slot, _controller, mut mixer) = hear(&listener, 2)?;
+    start(&mut speaker);
+    // Only the host moves the source, removes it, or forbids listening.
+    // No guest preference transaction changes during these round trips.
+    for key in ["left", "right", "space"] {
+        wait(|| {
+            speaker.step()?;
+            host.step()?;
+            listener.step()?;
+            Ok((listener.connection.speaking(2) > 0. && output.waiting(slot) > 0).then_some(()))
+        })?;
+        host.key(key, true)?;
+        wait(|| {
+            speaker.step()?;
+            host.step()?;
+            listener.step()?;
+            Ok((!granted(&listener, 2)).then_some(()))
+        })?;
+        assert_ne!(listener.connection.voice().unwrap().listen() & (1 << slot), 0);
+        assert_eq!(listener.connection.speaking(2), 0.);
+        assert_eq!(output.waiting(slot), 0);
+        let mut frames = [[0.; 2]; 1024];
+        mixer.mix(&mut frames);
+        assert!(frames.iter().all(|frame| *frame == [0.; 2]));
+        let before = host.connection.stats(3)?.route;
+        wait(|| {
+            speaker.step()?;
+            host.step()?;
+            listener.step()?;
+            Ok((host.connection.stats(3)?.route.voice_filtered >= before.voice_filtered + 3).then_some(()))
+        })?;
+        assert_eq!(host.connection.stats(3)?.route.voice_sent, before.voice_sent);
+        assert_eq!(output.waiting(slot), 0);
+        host.key(key, false)?;
+    }
+    wait(|| {
+        speaker.step()?;
+        host.step()?;
+        listener.step()?;
+        Ok((listener.connection.speaking(2) > 0.).then_some(()))
+    })
+}
+
+#[test]
+fn a_guest_revokes_buffered_host_speech_and_the_host_stops_sending() -> Result {
+    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 19, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, away.path())?;
+    connected(&mut host, &mut guest)?;
+    host.key("v", true)?;
+    host.key("y", true)?;
+    host.step()?;
+    assert_eq!(host.connection.voice().unwrap().consent(), Consent::Idle);
+    assert_eq!(guest.connection.voice().unwrap().consent(), Consent::Idle);
+    guest.connection.chat().unwrap().duck_db = -12.;
+    let (output, slot, _controller, mut mixer) = hear(&guest, HOST)?;
+    output.level(usize::from(slot), 0.);
+    start(&mut host);
+    wait(|| {
+        host.step()?;
+        guest.step()?;
+        let report = guest.connection.voice().unwrap().state().speakers[usize::from(slot)];
+        Ok((report.decoded > 0 && output.waiting(slot) > 0).then_some(()))
+    })?;
+    // Decoder activity alone must neither light a badge nor duck music.
+    assert_eq!(guest.connection.speaking(HOST), 0.);
+    assert_eq!(guest.connection.voice().unwrap().voices().peak, 0.);
+    output.level(usize::from(slot), 1.);
+    wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((guest.connection.speaking(HOST) > 0. && guest.connection.voice().unwrap().voices().peak > 0.).then_some(()))
+    })?;
+    guest.connection.mute(HOST, true)?;
+    assert_eq!(output.waiting(slot), 0);
+    assert_eq!(guest.connection.speaking(HOST), 0.);
+    assert_eq!(guest.connection.voice().unwrap().voices().peak, 0.);
+    let mut frames = [[0.; 2]; 1024];
+    mixer.mix(&mut frames);
+    assert!(frames.iter().all(|&frame| frame == [0.; 2]));
+    let filtered = host.connection.stats(2)?.route.voice_filtered;
+    wait(|| {
+        guest.step()?;
+        host.step()?;
+        Ok((host.connection.stats(2)?.route.voice_filtered >= filtered + 3).then_some(()))
+    })?;
+    let sent = host.connection.stats(2)?.route.voice_sent;
+    let received = guest.connection.stats(HOST)?.route.voice_received;
+    wait(|| {
+        guest.step()?;
+        host.step()?;
+        Ok((host.connection.stats(2)?.route.voice_filtered >= filtered + 7).then_some(()))
+    })?;
+    assert_eq!(host.connection.stats(2)?.route.voice_sent, sent);
+    assert_eq!(guest.connection.stats(HOST)?.route.voice_received, received);
+    assert_eq!(output.waiting(slot), 0);
+    // The first response authorizes the same mask but answers an older
+    // transaction. It must not reopen the local receive gate.
+    guest.connection.mute(HOST, false)?;
+    guest.connection.mute(HOST, true)?;
+    guest.connection.mute(HOST, false)?;
+    assert!(!granted(&guest, HOST));
+    connected(&mut host, &mut guest)?;
+    wait(|| {
+        guest.step()?;
+        host.step()?;
+        Ok((guest.connection.speaking(HOST) > 0.).then_some(()))
+    })?;
+    guest.connection.volume(HOST, 0.)?;
+    assert_eq!(guest.connection.speaking(HOST), 0.);
+    assert_eq!(output.waiting(slot), 0);
+    assert!(guest.connection.volume(HOST, f32::NAN).is_err());
+    assert!(guest.connection.block(guest.connection.local(), true).is_err());
+    host.connection.leave();
+    assert_eq!(host.connection.voice().unwrap().state().level, 0.);
+    Ok(())
+}
+
+#[test]
+fn a_block_follows_a_rejoining_identity_but_not_the_next_occupant_of_its_slot() -> Result {
+    let (home, away, other) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 17, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, away.path())?;
+    connected(&mut host, &mut guest)?;
+    let (output, slot, _controller, _mixer) = hear(&guest, HOST)?;
+    start(&mut host);
+    wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((output.waiting(slot) > 0).then_some(()))
+    })?;
+    host.connection.block(2, true)?;
+    assert!(!granted(&host, 2));
+    wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((!granted(&guest, HOST)).then_some(()))
+    })?;
+    assert_eq!(output.waiting(slot), 0);
+    assert_eq!(guest.connection.speaking(HOST), 0.);
+    let seat = host.connection.voice().unwrap().slot(2).unwrap();
+    host.connection.remove(2)?;
+    guest.close();
+    let mut same = pair(&mut host, away.path())?;
+    wait(|| {
+        host.step()?;
+        same.step()?;
+        Ok(same.connection.voice().unwrap().current.local)
+    })?;
+    assert_eq!(same.connection.local(), 3);
+    assert!(host.connection.voice().unwrap().blocked(3));
+    assert!(!granted(&host, 3) && !granted(&same, HOST));
+    host.connection.remove(3)?;
+    same.close();
+    let mut next = pair(&mut host, other.path())?;
+    connected(&mut host, &mut next)?;
+    let listener = host.connection.voice().unwrap();
+    assert_eq!(listener.slot(4), Some(seat));
+    assert!(!listener.blocked(4));
+    assert_eq!(listener.slot(2), None);
+    assert!(!listener.muted(4));
+    assert_eq!(listener.volume(4), Some(1.));
+    Ok(())
+}
+
+#[test]
+fn a_dedicated_host_forwards_only_after_both_guests_confirm_the_current_roster() -> Result {
+    let (home, a, b, c) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 21, None, Route::local(), false)?;
+    assert!(host.connection.voice().is_none());
+    let mut first = pair(&mut host, a.path())?;
+    let mut second = pair(&mut host, b.path())?;
+    // The first guest did not advance through the other guest's handshake.
+    assert!(!granted(&first, 3) && !granted(&second, 2));
+    wait(|| {
+        first.step()?;
+        second.step()?;
+        host.step()?;
+        Ok((granted(&first, 3) && granted(&second, 2)).then_some(()))
+    })?;
+    let (output, slot, _controller, _mixer) = hear(&first, 3)?;
+    start(&mut second);
+    wait(|| {
+        first.step()?;
+        second.step()?;
+        host.step()?;
+        Ok((output.waiting(slot) > 0).then_some(()))
+    })?;
+    // Several roster changes can be waiting by the time a stalled guest
+    // starts stepping. The final occupant must start silent.
+    host.connection.remove(3)?;
+    second.close();
+    let mut replacement = pair(&mut host, c.path())?;
+    assert!(!granted(&replacement, 2));
+    wait(|| {
+        first.step()?;
+        replacement.step()?;
+        host.step()?;
+        Ok((granted(&first, 4) && granted(&replacement, 2)).then_some(()))
+    })?;
+    assert_eq!(first.connection.voice().unwrap().slot(4), Some(slot));
+    assert_eq!(output.waiting(slot), 0);
+    assert_eq!(first.connection.speaking(3), 0.);
+    assert_eq!(first.connection.speaking(4), 0.);
+    assert_eq!(first.connection.voice().unwrap().state().speakers[usize::from(slot)].received, 0);
+    Ok(())
+}
+
+#[test]
+fn losing_a_generated_microphone_leaves_incoming_speech_and_the_game_running() -> Result {
+    struct Removed;
+    impl crate::voice::Mic for Removed {
+        fn read(&mut self, _: &mut [f32]) -> Result<usize> {
+            Err(Fault::new("the selected input was removed").fix("choose another microphone"))
+        }
+    }
+    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 9, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, away.path())?;
+    connected(&mut host, &mut guest)?;
+    let (_output, _slot, _controller, _mixer) = hear(&guest, HOST)?;
+    guest.connection.chat().unwrap().capture =
+        Capture::new(&crate::Voice { on: true, from: Some(|| Ok(Box::new(Removed))), ..crate::Voice::off() });
+    start(&mut guest);
+    wait(|| {
+        let chat = guest.connection.chat().unwrap();
+        chat.poll(|| None);
+        Ok((chat.consent() == Consent::Denied).then_some(()))
+    })?;
+    assert!(guest.connection.voice().unwrap().state().fault.unwrap().cause.contains("removed"));
+    let tick = guest.tick();
+    start(&mut host);
+    wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((guest.connection.speaking(HOST) > 0. && guest.tick() > tick).then_some(()))
+    })?;
+    assert_eq!(guest.connection.voice().unwrap().state().level, 0.);
+    Ok(())
+}
+
+#[test]
+fn a_custom_line_has_no_media_before_the_grant_or_after_a_route_failure() -> Result {
+    use crate::voice::{Line, Packet, RoomLine};
+    use agentengine_net::peer::Switch;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    #[derive(Default)]
+    struct Transport {
+        routes: Mutex<Routes>,
+        sent: Mutex<Vec<(u8, u8)>>,
+        fail: AtomicBool,
+    }
+    impl RoomLine for Transport {
+        fn routes(&self, routes: Routes) -> Result {
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err(Fault::new("cannot change recipients").fix("reconnect the custom transport"));
+            }
+            *self.routes.lock().unwrap() = routes;
+            Ok(())
+        }
+    }
+    impl Line for Transport {
+        fn send(&self, packet: &Packet) -> bool {
+            let audience = self.routes.lock().unwrap().audience;
+            self.sent.lock().unwrap().push((packet.speaker, audience));
+            true
+        }
+        fn next(&self) -> Option<Packet> {
+            None
+        }
+        fn loss(&self) -> f32 {
+            0.
+        }
+    }
+    let line = Arc::new(Transport::default());
+    let settings = crate::Voice { on: true, ..crate::Voice::off() }.with_line(line.clone());
+    let folder = tempfile::tempdir()?;
+    let (profile, _) = Profile::open("test", folder.path(), None)?;
+    let mut chat = Chat::new(520, &settings, profile, Switch::default().voice());
+    let packet = Packet { speaker: 0, number: 1, level: 2, last: false, data: vec![3] };
+    chat.install(VoiceRoster { peers: [1, 0, 0, 0, 0, 0, 520, 300], revision: 14, ..Default::default() });
+    assert!(!chat.media.send(&packet));
+    chat.grant(0, 128);
+    wait(|| Ok(chat.media.send(&packet).then_some(())))?;
+    assert_eq!(*line.sent.lock().unwrap(), vec![(6, 128)]);
+    assert_eq!(line.routes.lock().unwrap().peers[7], 300);
+    chat.restrict(0, 0);
+    assert!(!chat.media.send(&packet));
+    line.fail.store(true, Ordering::SeqCst);
+    chat.grant(0, 1);
+    assert!(chat.state().fault.is_some());
+    assert_eq!(*line.routes.lock().unwrap(), Routes::default());
+    assert!(!chat.media.send(&packet));
+    Ok(())
+}
+
+/// Quiet-turn measurement. The reader below takes the place of the audio
+/// callback. Neither the host nor the guest advances a single game tick.
+#[test]
+#[ignore = "measure generated speech on an idle loopback connection"]
+fn two_live_workers_keep_speaking_through_a_300_ms_game_hitch() -> Result {
+    use crate::net::voice::tests::wav;
+    use crate::voice::Mic;
+    use std::{
+        sync::OnceLock,
+        time::{Duration, Instant},
+    };
+    struct Marked {
+        source: Box<dyn Mic>,
+        first: Arc<OnceLock<Instant>>,
+    }
+    impl Mic for Marked {
+        fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
+            self.first.get_or_init(Instant::now);
+            self.source.read(mono)
+        }
+    }
+    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 99, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, away.path())?;
+    connected(&mut host, &mut guest)?;
+    let (_local, _a, _first, mut ears_a) = hear(&host, 2)?;
+    let (_remote, _b, _second, mut ears_b) = hear(&guest, HOST)?;
+    let ticks = (host.tick(), guest.tick());
+    let rtt = host.connection.stats(2)?.route.rtt.as_secs_f64() * 1000.;
+    let speaking = |room: &Endpoint, source| {
+        let worker = room.connection.voice().unwrap().worker.as_ref().unwrap();
+        let first = Arc::new(OnceLock::new());
+        worker.input(Some(Box::new(Marked { source, first: first.clone() })), None, How::default());
+        worker.talk(true);
+        first
+    };
+    let (a, b) = (wav(266.)?, wav(397.)?);
+    let sent = [speaking(&guest, b), speaking(&host, a)];
+    let mut delay = [None; 2];
+    let mut tail = [0; 2];
+    let start = Instant::now();
+    for step in 0..30 {
+        let due = start + Duration::from_millis(step * 10);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        for (index, mixer) in [&mut ears_a, &mut ears_b].into_iter().enumerate() {
+            let mut frames = [[0.; 2]; 480];
+            let at = Instant::now();
+            mixer.mix(&mut frames);
+            if let Some(i) = frames.iter().position(|s| s[0].abs() > 0.0001) {
+                let elapsed = at.saturating_duration_since(*sent[index].get().unwrap());
+                delay[index].get_or_insert(elapsed.as_secs_f64() * 1000. + i as f64 / 48.);
+                tail[index] += usize::from(step >= 20);
+            }
+        }
+    }
+    std::thread::sleep((start + Duration::from_millis(300)).saturating_duration_since(Instant::now()));
+    assert_eq!(ticks, (host.tick(), guest.tick()));
+    println!(
+        "First generated sample to mixed output in ms {delay:?}, loopback RTT {rtt:.2} ms, final 10 blocks with sound {tail:?}"
+    );
+    for i in 0..2 {
+        assert!(delay[i].is_some_and(|ms| ms < 150. + rtt / 2.));
+        assert!(tail[i] >= 8);
+    }
+    Ok(())
+}

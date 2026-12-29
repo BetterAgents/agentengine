@@ -237,12 +237,32 @@ pub struct Voice {
     pub open: bool,
     /// Farthest distance in metres at which a placed voice is heard.
     pub range: f32,
+    /// Linear gain for incoming players, from 0 (listen to nobody) to 2.
+    pub gain: f32,
+    /// Reduce music while a player is audible. From -90 to 0 dB.
+    pub duck_db: f32,
+    /// Expose the quantized local microphone level as the axis `mic`.
+    /// The game can send it as ordinary input. No samples enter the recording.
+    pub mic_axis: bool,
+    /// Check platform permission after the player agrees. Return Ok(false)
+    /// while waiting, Ok(true) for permission and a Fault for a refusal.
+    /// Called only while the current physical talk press is still held.
+    #[cfg(feature = "voice")]
+    pub permission: Option<fn() -> Result<bool>>,
+    /// Localized chat notice. Explain that Y permits, N declines and the
+    /// host can hear speech, including when using automatic detection.
+    #[cfg(feature = "voice")]
+    pub notice: Option<fn(crate::voice::Consent) -> &'static str>,
     /// A source of the game's own, opened only when voice is requested.
     #[cfg(feature = "voice")]
     pub from: Option<fn() -> Result<Box<dyn agentengine_voice::Mic>>>,
-    /// A transport of the game's own.
+    /// A trusted transport of the game's own. Install it together with
+    /// `on_routes` using [Self::with_line].
     #[cfg(feature = "voice")]
     pub line: Option<std::sync::Arc<dyn agentengine_voice::Line>>,
+    /// Required with a custom line. Apply the host's decisions before delivery.
+    #[cfg(feature = "voice")]
+    pub on_routes: Option<std::sync::Arc<dyn Fn(crate::voice::Routes) -> Result + Send + Sync>>,
 }
 
 impl Voice {
@@ -253,11 +273,29 @@ impl Voice {
             talk: "v",
             open: false,
             range: 20.,
+            gain: 1.,
+            duck_db: 0.,
+            mic_axis: false,
+            #[cfg(feature = "voice")]
+            permission: None,
+            #[cfg(feature = "voice")]
+            notice: None,
             #[cfg(feature = "voice")]
             from: None,
             #[cfg(feature = "voice")]
             line: None,
+            #[cfg(feature = "voice")]
+            on_routes: None,
         }
+    }
+
+    /// Send and receive media through the game's authenticated transport.
+    /// The room still negotiates membership and permission on reliable control.
+    #[cfg(feature = "voice")]
+    pub fn with_line<L: crate::voice::RoomLine + 'static>(mut self, line: std::sync::Arc<L>) -> Self {
+        self.line = Some(line.clone());
+        self.on_routes = Some(std::sync::Arc::new(move |routes| line.routes(routes)));
+        self
     }
 }
 
@@ -350,6 +388,10 @@ impl Settings {
             tune_exported: false,
         };
         (kind.settings)(&mut settings);
+        #[cfg(feature = "voice")]
+        if settings.voice.on && settings.voice.mic_axis {
+            settings.bindings.microphone();
+        }
         settings.tables.extend(settings.theme.map(|theme| theme as &dyn Reload));
         settings.tables.extend(settings.cursors.map(|cursors| cursors as &dyn Reload));
         settings

@@ -10,6 +10,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+mod room;
+
 struct Shared {
     /// The first sample that may still be heard. Only the producer moves it.
     keep: AtomicU64,
@@ -23,19 +25,37 @@ pub struct LiveIn {
     shared: Arc<Shared>,
     written: u64,
     capacity: usize,
+    room: Option<room::Control>,
 }
 
 /// Make a mono sound at `rate` Hz with room for `seconds` of samples.
 /// Rates are clamped to 1..=768000 Hz and capacity to 1..=1048576 samples.
 /// The source stays alive through gaps, fading out and back in over 5 ms.
 pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
+    stream(rate, seconds, false)
+}
+
+/// Like [live], with private reflections that [LiveIn::clear] can silence
+/// independently of the other sounds in a room. Starts dry. Use [LiveIn::room]
+/// to change the sound of the space, leaving the shared room sends at zero.
+pub fn live_room(rate: u32, seconds: f32) -> (LiveIn, Source) {
+    stream(rate, seconds, true)
+}
+
+fn stream(rate: u32, seconds: f32, private: bool) -> (LiveIn, Source) {
     let rate = rate.clamp(1, 768_000);
     let capacity = ((seconds * rate as f32).round() as usize).clamp(1, 1 << 20);
     // Keep a second buffer's worth of space for a speaker change. The producer
     // can refill immediately, even before the callback has seen the clear.
     let (send, receive) = RingBuffer::new(2 * capacity);
     let shared = Arc::new(Shared { keep: AtomicU64::new(0), stopped: AtomicBool::new(false) });
-    let input = LiveIn { send, shared: shared.clone(), written: 0, capacity };
+    let (control, room) = if private {
+        let (control, room) = room::new(rate);
+        (Some(control), Some(room))
+    } else {
+        (None, None)
+    };
+    let input = LiveIn { send, shared: shared.clone(), written: 0, capacity, room: control };
     let reader = Reader {
         receive,
         shared,
@@ -45,11 +65,25 @@ pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
         fade: (rate as f32 * 0.005).round().max(1.) as u32,
         edge: Edge::default(),
         band: Band::default(),
+        room,
     };
     (input, Source::live(rate, reader))
 }
 
 impl LiveIn {
+    /// Select a private room and its send from 0 to 1. Reflections use
+    /// a short pair of damped delays at the source rate. Moving between
+    /// rooms crossfades their taps without delaying the original signal.
+    pub fn room(&mut self, room: Option<crate::Reverb>, send: f32) -> agentengine_core::Result {
+        self.room
+            .as_mut()
+            .ok_or_else(|| {
+                agentengine_core::Fault::new("the live input has no private room")
+                    .fix("make the input with live_room instead of live")
+            })?
+            .set(room, send)
+    }
+
     /// Offer mono PCM and return the prefix accepted. Retry the rest after
     /// the mixer consumes some, or [clear](Self::clear) to discard stale input.
     /// Values outside -1 to 1 are clipped. Non-finite samples become silence.
@@ -100,6 +134,7 @@ pub(crate) struct Reader {
     fade: u32,
     edge: Edge,
     band: Band,
+    room: Option<Box<room::Echo>>,
 }
 
 /// Limit live PCM to the output band before skipping any source samples.
@@ -172,6 +207,9 @@ impl Reader {
     pub fn begin(&mut self, paused: bool) -> bool {
         self.end = self.read + self.receive.slots() as u64;
         let keep = self.shared.keep.load(Ordering::Acquire);
+        if let Some(room) = &mut self.room {
+            room.begin(paused || self.cleared != keep);
+        }
         if self.cleared == keep && !paused {
             return false;
         }
@@ -218,6 +256,9 @@ impl Reader {
             edge.left -= 1;
             value + (edge.start - value) * (edge.left as f32 / self.fade as f32)
         };
-        Some([edge.last; 2])
+        Some(match &mut self.room {
+            Some(room) => room.sample(edge.last),
+            None => [edge.last; 2],
+        })
     }
 }

@@ -26,6 +26,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+#[cfg(feature = "voice")]
+mod chat;
+
 /// A file below `assets`, or a sound of the engine.
 fn load(name: &str, library: &Library, looping: bool) -> Result<Clip> {
     let own = if is_own(name, library) { make(name) } else { None };
@@ -90,6 +93,8 @@ pub struct Speaker {
     buses: [Level; 4],
     /// Whether anybody has said a word yet.
     speaks: bool,
+    #[cfg(feature = "voice")]
+    chat: Option<Box<chat::Players>>,
 }
 
 /// How loud a bus is, and how far it gives way to sounds and to speech, in decibels.
@@ -223,6 +228,8 @@ impl Speaker {
             last: Instant::now(),
             buses: [Level { volume: 1., under: [0.; 2] }; 4],
             speaks: false,
+            #[cfg(feature = "voice")]
+            chat: None,
         }
     }
 
@@ -236,6 +243,14 @@ impl Speaker {
         }
         let now = Instant::now();
         let seconds = now.duration_since(std::mem::replace(&mut self.last, now)).as_secs_f32();
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if self.chat.is_some() {
+            let rate = match &self.output {
+                Device::Open(device) if device.connected() => Some(device.rate()),
+                _ => None,
+            };
+            self.voice_device(rate);
+        }
         self.listen(around, wanted, library, seconds);
         if let Device::Open(device) = &mut self.output {
             device.advance(0);
@@ -249,8 +264,31 @@ impl Speaker {
             self.ear = around.ear;
             let _ = self.controller.listener(self.ear.listener());
         }
+        self.volumes(wanted, seconds);
+        // Several ticks can move a source between asking for a sound and its first picture.
+        for start in &mut self.starting {
+            if let Some(place) = &start.following {
+                start.sound.place = place.get();
+            }
+        }
+        let rooms = self.enter(around, seconds);
+        self.go_on(around, &rooms, library, seconds);
+        self.walls(around, &rooms, seconds);
+    }
+
+    fn volumes(&mut self, wanted: &Preferences, seconds: f32) {
+        #[cfg(not(feature = "voice"))]
+        let _ = seconds;
         let duck = self.band.duck(self.speaks);
         for (bus, volume) in wanted.loudness().into_iter().enumerate() {
+            #[cfg(feature = "voice")]
+            let volume = if bus == MUSIC_BUS
+                && let Some(chat) = &mut self.chat
+            {
+                volume * chat.music(seconds)
+            } else {
+                volume
+            };
             let level = Level { volume, under: if bus == MUSIC_BUS { duck } else { [0.; 2] } };
             let own = Bus {
                 volume_db: linear_to_db(volume),
@@ -266,15 +304,6 @@ impl Speaker {
                 self.buses[bus] = level;
             }
         }
-        // Several ticks can move a source between asking for a sound and its first picture.
-        for start in &mut self.starting {
-            if let Some(place) = &start.following {
-                start.sound.place = place.get();
-            }
-        }
-        let rooms = self.enter(around, seconds);
-        self.go_on(around, &rooms, library, seconds);
-        self.walls(around, &rooms, seconds);
     }
 
     /// Files that have changed are read again.
@@ -435,12 +464,18 @@ impl Speaker {
             }
             true
         });
+        let spent = Cell::new(0);
+        #[cfg(feature = "voice")]
+        if let Some(chat) = &mut self.chat {
+            let shared = !self.short.is_empty() || !self.going.is_empty() || !self.starting.is_empty();
+            chat.listen(&mut self.controller, &mut self.space, around, rooms, &spent, self.buses[0].volume, shared);
+        }
         if !self.space.used && self.starting.is_empty() {
             return;
         }
         let hearing = around.hearing();
         if let Some(hearing) = hearing.filter(|h| h.routes()) {
-            self.through(around, rooms, seconds, hearing);
+            self.through(around, rooms, seconds, hearing, &spent);
         } else {
             self.space.rays = 0;
             *self.paths.get_mut() = None;
@@ -450,7 +485,7 @@ impl Speaker {
             if !self.space.used {
                 return;
             }
-            self.old_walls(around, rooms, seconds, hearing);
+            self.old_walls(around, rooms, seconds, hearing, &spent);
         }
         if hearing.is_some_and(|hearing| hearing.echo == EchoMode::Scene)
             && let Some((ear, _)) = around.head()
@@ -465,7 +500,7 @@ impl Speaker {
         }
     }
 
-    fn old_walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Option<Hearing>) {
+    fn old_walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Option<Hearing>, spent: &Cell<u32>) {
         let walls = hearing.filter(|hearing| hearing.walls);
         let (picture, ear) = (self.space.picture, self.ear);
         let short = self.short.iter_mut().map(|one| (&one.play, &one.sound, &mut one.way, true));
@@ -475,7 +510,6 @@ impl Speaker {
         });
         let mut all: Vec<_> = short.chain(going).collect();
         let count = all.len();
-        let spent = Cell::new(0);
         let most = hearing.map_or(0, |hearing| hearing.rays);
         for step in 0..count {
             let index = (self.space.turn + step) % count;
@@ -488,7 +522,7 @@ impl Speaker {
                     break;
                 }
                 way.asked = picture;
-                way.goal = around.wall(sound.place, &spent);
+                way.goal = around.wall(sound.place, spent);
             }
         }
         let near = 1. - (-seconds / OPENS).exp();
@@ -502,9 +536,8 @@ impl Speaker {
         }
     }
 
-    fn through(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Hearing) {
-        let spent = Cell::new(0);
-        let rays = Rays::limited(around, &spent, hearing.rays);
+    fn through(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Hearing, spent: &Cell<u32>) {
+        let rays = Rays::limited(around, spent, hearing.rays);
         let cache = around.now.map_or(&self.paths, |now| &now.paths);
         let mut held = cache.borrow_mut();
         let paths = held.get_or_insert_with(Box::default);

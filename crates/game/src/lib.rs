@@ -132,6 +132,12 @@ pub use frame::{Flat, Frame, Marks, Painter2, fonts};
 pub use framing::{FrameSize, Framing, RigFrame, Thirds};
 pub use freeze::Freeze;
 pub use game::{Game, Mods, Mouse, Place, Settings, Sound, Spot, Start, Step, Voice};
+/// Microphone sources, worker and delivery interfaces for shared games.
+#[cfg(feature = "voice")]
+pub mod voice {
+    pub use crate::net::voice::{Consent, RoomLine, Routes};
+    pub use agentengine_voice::*;
+}
 pub use grip::{Gamepad, Grip};
 pub use look::{
     Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, LayerField, Light, LightChannels, Look, Mapping,

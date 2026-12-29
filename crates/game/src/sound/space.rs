@@ -277,6 +277,34 @@ impl<'a> Around<'a> {
         between(&|from, to| rays.wall_between(from, to), head, at, flat)
     }
 
+    /// Player speech follows the player's own anchor even when the camera
+    /// and the ear for ordinary sounds are elsewhere. An exhausted budget
+    /// cannot turn a wall into an opening.
+    #[cfg(feature = "voice")]
+    pub(super) fn voice_wall(&self, ear: Place, place: Place, spent: &Cell<u32>, limit: u32) -> f32 {
+        let (Some((head, flat)), Some((at, is_flat))) = (point(ear), point(place)) else { return 0. };
+        if flat != is_flat || spent.get() >= limit {
+            return 0.;
+        }
+        let rays = Rays::new(self, spent);
+        let first = Cell::new(None);
+        between(
+            &|from, to| {
+                if spent.get() >= limit {
+                    return first.get();
+                }
+                let wall = rays.wall_between(from, to);
+                if first.get().is_none() {
+                    first.set(wall);
+                }
+                wall
+            },
+            head,
+            at,
+            flat,
+        )
+    }
+
     /// The size of the place from the distances to its walls. `None` outside.
     pub fn measure(&self, spent: &Cell<u32>) -> Option<Measured> {
         self.measure_with(&Rays::new(self, spent))
