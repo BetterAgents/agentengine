@@ -439,7 +439,7 @@ fn zooming_a_flat_camera_changes_the_mixed_range_without_restarting_the_loop() {
     physics.sync(&mut stage.world);
     let walls = |a, b, flat| physics.wall_between(a, b, flat);
     let mut position = 0.;
-    for height in [12., 4., 12.] {
+    for (height, doors) in [(12., true), (4., true), (4., false), (12., false)] {
         let around = Around {
             world: Some(&stage.world),
             ear: Ear::Flat { center: Vec2::ZERO, height },
@@ -448,7 +448,7 @@ fn zooming_a_flat_camera_changes_the_mixed_range_without_restarting_the_loop() {
             motion: None,
             game: Some(&physics),
             now: Some(&stage.now),
-            usual: Some(Hearing { doors: true, measure: false, ..Hearing::default() }),
+            usual: Some(Hearing { doors, measure: false, ..Hearing::default() }),
         };
         stage.room.frames.clear();
         for _ in 0..24 {
@@ -459,7 +459,7 @@ fn zooming_a_flat_camera_changes_the_mixed_range_without_restarting_the_loop() {
         let heard = loud(&stage.room.frames[20 * PICTURE..]);
         assert_eq!(row["loud"].as_f64().unwrap() > 0., height == 12., "{row}");
         assert_eq!(row.get("muffled").is_some(), height == 12., "{row}");
-        assert_eq!(heard > 1e-5, height == 12., "height {height}, rms {heard}");
+        assert_eq!(heard > 1e-5, height == 12., "height {height}, doors {doors}, rms {heard}");
         assert_eq!(stage.speaker.going.len(), 1);
         let now = stage.speaker.going[0].play.position().unwrap();
         assert!(now > position + 0.35, "loop restarted or paused at {position} s");

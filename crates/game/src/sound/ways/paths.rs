@@ -5,7 +5,6 @@ use super::{Doors, Finder, Route};
 use crate::game::{Place, Sound};
 use crate::sound::far::Mesh;
 use crate::sound::gaps::Gaps;
-use crate::sound::now::place_of;
 use crate::sound::rays::Rays;
 use crate::sound::space::{ABOVE, ASIDE, Box3, Measured, solid};
 use crate::sound::{Around, Ear, EchoMode, Hearing, SoundSource};
@@ -29,6 +28,7 @@ pub struct Paths {
     next: usize,
     check: usize,
     gap: usize,
+    gap_turn: u8,
     pub(in crate::sound) head: Option<(Vec3, bool)>,
     pub(in crate::sound) ear: Ear,
     pub(in crate::sound) hearing: Option<Hearing>,
@@ -80,30 +80,21 @@ fn poses(around: &Around) -> u64 {
     })
 }
 
-fn loops(world: Option<&World>) -> impl Iterator<Item = (Entity, Place)> {
-    world.into_iter().flat_map(|world| {
-        world
-            .all::<SoundSource>()
-            .filter(|(_, sound)| sound.repeat && sound.plays())
-            .map(move |(entity, _)| (entity, place_of(world, entity)))
-    })
-}
-
 impl Paths {
     /// The answer for this source in the last picture, if it was in range.
     pub fn get(&self, sound: &Sound) -> Option<&Track> {
         self.tracks.iter().find(|track| track.matches(sound))
     }
 
-    /// Reparenting doesn't write a transform. Include even the loops that
+    /// Reparenting doesn't write a transform. Include even the sources that
     /// were out of range, since they have no track to compare against.
-    pub fn remember_loops(&mut self, world: Option<&World>) {
+    pub fn remember_places(&mut self, places: impl Iterator<Item = (Entity, Place)>) {
         self.preview.clear();
-        self.preview.extend(loops(world));
+        self.preview.extend(places);
     }
 
     /// Can inspection use the last picture's answers without another ray?
-    pub fn fresh(&self, around: &Around) -> bool {
+    pub fn fresh(&self, around: &Around, places: impl Iterator<Item = (Entity, Place)>) -> bool {
         let spent = std::cell::Cell::new(0);
         let ask = Rays::limited(around, &spent, 0);
         self.current
@@ -113,7 +104,7 @@ impl Paths {
             && self.head == around.head()
             && self.sources == around.world.map_or(0, World::version::<SoundSource>)
             && self.poses == poses(around)
-            && loops(around.world).eq(self.preview.iter().copied())
+            && places.eq(self.preview.iter().copied())
             && self.doors.matches(&ask, &around.rooms())
             && self.obstacles.matches(&ask)
     }
@@ -314,9 +305,20 @@ impl Paths {
         // Prove the approach to each door before spending anything on gaps.
         // A failed or deferred proof leaves the wall in place. Exact shared
         // legs stay available even when the allowance runs out.
-        let unmarked = self.tracks.iter().any(|track| !track.marked && track.wall > 0.);
+        let unmarked = self.tracks.iter().any(|track| !track.marked && track.direct.is_some() && track.wall > 0.);
         let left = ask.remaining();
-        let reserve = if unmarked && (left > 1 || self.picture.is_multiple_of(2)) { left.div_ceil(4) } else { 0 };
+        // With only two or three rays, a fraction of a turn can keep a
+        // changing approach from ever finishing. Share entire turns instead.
+        // Count contention, since straight lines and probes have their own
+        // refresh periods and can use all the rays on intervening pictures.
+        let reserve = if unmarked && (1..=3).contains(&left) && self.tracks.iter().any(|track| track.marked) {
+            self.gap_turn = (self.gap_turn + 1) % 4;
+            if self.gap_turn == 0 { left } else { 0 }
+        } else if unmarked {
+            left.div_ceil(4)
+        } else {
+            0
+        };
         let legs = ask.share(left - reserve);
         let mut check = self.check;
         for n in 0..count {
@@ -325,7 +327,13 @@ impl Paths {
             let before = legs.remaining();
             track.route = if track.marked { self.doors.routes(&legs, ear, track.at, track.reach) } else { None };
             if legs.remaining() < before {
-                check = index + 1;
+                // A voice that got only the tail of another's turn gets
+                // first use of the next one. Never hold a whole turn twice.
+                check = if before < left - reserve && legs.remaining() == 0 && track.route.is_none() {
+                    index
+                } else {
+                    index + 1
+                };
             }
         }
         self.check = check;

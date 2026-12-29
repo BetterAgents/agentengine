@@ -135,6 +135,20 @@ impl Now {
         *self.preview.get_mut() = None;
     }
 
+    /// The places used by the next inspection, including followers that
+    /// have moved while paused or kept the last place of a removed entity.
+    fn preview_places<'a>(&'a self, world: Option<&'a World>) -> impl Iterator<Item = (Entity, Place)> + 'a {
+        let loops = world.into_iter().flat_map(|world| {
+            world
+                .all::<SoundSource>()
+                .filter(|(_, sound)| sound.repeat && sound.plays())
+                .map(move |(entity, _)| (entity, place_of(world, entity)))
+        });
+        let following =
+            self.recent.iter().filter_map(|(_, _, cue)| Some((cue.sound.by?, cue.following.as_ref()?.get())));
+        loops.chain(following)
+    }
+
     /// The loudspeaker hears an interpolated camera. Keep that listener and
     /// its answers together, even when the inspector sees the exact tick.
     /// Only a headless preview is computed for the inspector's own camera.
@@ -147,7 +161,10 @@ impl Now {
             let ear = current.as_ref().map_or(around.ear, |paths| paths.ear);
             return (Around { ear, ..*around }, current);
         }
-        let preview = Ref::filter_map(self.preview.borrow(), |cache| cache.as_deref().filter(|p| p.fresh(around))).ok();
+        let preview = Ref::filter_map(self.preview.borrow(), |cache| {
+            cache.as_deref().filter(|p| p.fresh(around, self.preview_places(around.world)))
+        })
+        .ok();
         (*around, preview)
     }
 
@@ -393,11 +410,11 @@ impl Now {
             let spent = Cell::new(0);
             let ask = Rays::limited(around, &spent, hearing.rays);
             let rooms = around.rooms();
-            if !paths.fresh(around) {
+            if !paths.fresh(around, self.preview_places(world)) {
                 let mut batch = Vec::new();
                 visit(&mut |sound, _, _| batch.push(sound.clone()));
                 paths.work(&ask, &rooms, batch.iter(), 1.);
-                paths.remember_loops(world);
+                paths.remember_places(self.preview_places(world));
                 paths.measured = if hearing.measure && ask.remaining() >= if ask.flat { 8 } else { 13 } {
                     around.measure_with(&ask)
                 } else {

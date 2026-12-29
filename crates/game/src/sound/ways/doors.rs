@@ -25,11 +25,16 @@ pub struct Doors {
     flat: bool,
     physics: bool,
     next: usize,
+    probe_turn: bool,
     generation: u64,
     faults: Vec<Fault>,
     /// A part of a way can be shared by several voices and can take several
     /// pictures to finish. Only exact endpoints in unchanged geometry match.
     legs: Legs,
+    #[cfg(test)]
+    pub(super) attempts: usize,
+    #[cfg(test)]
+    pub(super) retries: usize,
 }
 
 struct Room {
@@ -46,6 +51,8 @@ struct Ways {
     /// The apertures for this destination, including deferred approaches.
     /// All voices in the room share the same list.
     probes: Vec<usize>,
+    /// Set after the shared probe pass, on the first request for this room.
+    measured: Option<bool>,
 }
 
 struct Mark {
@@ -213,7 +220,7 @@ impl Doors {
         let name = |entity| world.and_then(|world| world.name(entity)).unwrap_or("");
         // A moving mark changes the graph, but leaves all the other probe
         // sets (including unfinished ones) and the exact leg checks valid.
-        let next = self.doors.get(self.next).map(|door| door.entity);
+        let next = self.doors.get(self.next).map(|door| (door.entity, door.partial));
         let mut saved = if ask.physics && self.same_space(ask) {
             self.doors.drain(..).map(|door| (door.entity, door)).collect::<HashMap<_, _>>()
         } else {
@@ -252,8 +259,12 @@ impl Doors {
                     {
                         door = Door { rooms: door.rooms, wanted: false, ..old };
                     }
-                    if Some(door.entity) == next {
-                        self.next = self.doors.len();
+                    if let Some((entity, partial)) = next
+                        && entity == door.entity
+                    {
+                        // A lost partial set has already taken a turn. Do not
+                        // keep restarting it ahead of a stationary aperture.
+                        self.next = self.doors.len() + usize::from(partial > 0 && door.partial == 0);
                     }
                     for room in door.rooms {
                         self.edges[room].push(self.doors.len());
@@ -348,9 +359,15 @@ impl Doors {
     /// now, and resume the others if a complete way fails its checks.
     pub(super) fn start(&mut self, ear: Vec3, range: f32, echo: bool) {
         self.later.clear();
+        #[cfg(test)]
+        {
+            self.attempts = 0;
+            self.retries = 0;
+        }
         for ways in &mut self.ways {
             ways.chains.clear();
             ways.probes.clear();
+            ways.measured = None;
         }
         let origin = self.room(ear);
         for door in &mut self.doors {
@@ -393,9 +410,10 @@ impl Doors {
                     continue;
                 }
                 self.ways[next].chains.push(chain);
-                // A closed link still needs a turn at the probes, even in the
-                // middle of a longer way. Reach it after the open prefixes.
-                queue.push(Reverse((closed || door.open == Some(0.), length.to_bits(), next, chain)));
+                // Unknown and closed links still need their probes, but a
+                // moving mark must not displace a known open approach.
+                let waiting = closed || door.open.is_none_or(|open| open == 0.);
+                queue.push(Reverse((waiting, length.to_bits(), next, chain)));
             }
         }
     }
@@ -429,24 +447,41 @@ impl Doors {
     }
 
     pub(super) fn measured(&self, sound: Vec3) -> bool {
-        self.ways[self.room(sound)].probes.iter().all(|&i| self.doors[i].open.is_some())
+        self.ways[self.room(sound)].measured == Some(true)
     }
 
     /// Leave room for the legs leading to and from openings, and for unmarked
     /// gaps. Under a very small allowance finish a first set one ray at a time.
-    pub(super) fn allowance(&self, left: u32, picture: u64) -> u32 {
+    pub(super) fn allowance(&mut self, left: u32, picture: u64) -> u32 {
         let mut wanted = self.doors.iter().filter(|door| door.wanted);
         let need = wanted.clone().count() as u32 * 5;
-        // A moving shutter can invalidate a partial set on every picture.
-        // A measured point needs only its two approaches after the five probes.
-        if need + 2 <= left {
+        if need == 0 || left == 0 {
+            return 0;
+        }
+        // A fully open aperture can bend away from all five samples. Leave
+        // room to check the crossing as well as the two moving approaches.
+        let legs = if wanted.clone().any(|door| door.open == Some(1.)) { 3 } else { 2 };
+        if need + legs <= left {
             return need;
         }
-        if left <= 2 {
-            let first = wanted.any(|door| door.open.is_none());
-            return if first || picture.is_multiple_of(8) { left } else { 0 };
+        let probes = if left <= 2 { left } else { (left / 4).max(if left >= 7 { 5 } else { 1 }).min(need) };
+        if probes + legs <= left {
+            return probes;
         }
-        (left / 4).max(if left >= 7 { 5 } else { 1 }).min(need)
+        // A moving shutter may lose every partial set. When one complete
+        // measurement would displace a complete approach, take turns.
+        if wanted.clone().any(|door| door.open.is_none()) {
+            if !wanted.any(|door| door.open.is_some_and(|open| open > 0.)) {
+                return probes;
+            }
+            self.probe_turn = !self.probe_turn;
+            if self.probe_turn {
+                return probes;
+            }
+        } else if left <= legs && picture.is_multiple_of(8) {
+            return probes;
+        }
+        probes.min(left.saturating_sub(legs))
     }
 
     /// A moving shutter or a crate covering the mark takes precedence over
@@ -492,7 +527,9 @@ impl Doors {
             let [a, b] = [*a, *b].map(|p| Vec3::from(p.map(f32::from_bits)));
             !changes.iter().any(|bounds| bounds.intersects_segment(a, b).is_some())
         });
-        for door in &mut self.doors {
+        let current = self.next;
+        let count = self.doors.len();
+        for (i, door) in self.doors.iter_mut().enumerate() {
             let area = door.shape.bounds(self.metre);
             if let Some(ear) = door.audible
                 && changes.iter().any(|bounds| bounds.intersects(area.expand(ear)))
@@ -501,6 +538,9 @@ impl Doors {
             }
             if !changes.iter().any(|bounds| bounds.intersects(area)) {
                 continue;
+            }
+            if i == current && door.partial > 0 {
+                self.next = (i + 1) % count;
             }
             door.partial = 0;
             door.free = 0;
@@ -584,13 +624,20 @@ impl Doors {
     /// An aperture by itself proves nothing about the approach. A second
     /// partition can block the way even when every aperture probe was clear.
     /// On a partial opening, constrain the bend to an actual clear probe.
-    fn checked(doors: &[Door], legs: &mut Legs, chain: &Chain, ask: &Rays, ideal: Route) -> Option<Route> {
+    fn checked(
+        doors: &[Door],
+        legs: &mut Legs,
+        chain: &Chain,
+        ask: &Rays,
+        ideal: Route,
+    ) -> Result<Option<Route>, Exhausted> {
         let mut line = ideal.line;
         let mut tried = [0u8; BENDS];
         for (i, &index) in chain.steps().iter().enumerate() {
             let door = &doors[index];
             if door.clear != 0b11111 {
-                line[i + 1] = door.next_point(ideal.line[i + 1], &mut tried[i])?;
+                let Some(point) = door.next_point(ideal.line[i + 1], &mut tried[i]) else { return Ok(None) };
+                line[i + 1] = point;
             }
         }
         loop {
@@ -608,9 +655,9 @@ impl Doors {
                 let center = if sampled { point } else { point.lerp(shape.center, 0.001) };
                 let (into, out) = shape.faces(center, line[i], ask.metre);
                 let end = if i + 1 == chain.count { End::Source } else { End::Inside };
-                if !sampled && !legs.clear(ask, into, out, End::Inside).ok()?
-                    || !legs.clear(ask, out, next, end).ok()?
-                    || i == 0 && !legs.clear(ask, line[0], into, End::Ear).ok()?
+                if !sampled && !legs.clear(ask, into, out, End::Inside)?
+                    || !legs.clear(ask, out, next, end)?
+                    || i == 0 && !legs.clear(ask, line[0], into, End::Ear)?
                 {
                     blocked = Some(i);
                     break;
@@ -620,20 +667,20 @@ impl Doors {
             let Some(i) = blocked else { break };
             // Try other measured points before giving up on this chain.
             let door = &doors[chain.doors[i]];
-            line[i + 1] = door.next_point(ideal.line[i + 1], &mut tried[i])?;
+            let Some(point) = door.next_point(ideal.line[i + 1], &mut tried[i]) else { return Ok(None) };
+            line[i + 1] = point;
         }
         if line == ideal.line {
-            return Some(ideal);
+            return Ok(Some(ideal));
         }
-        let mut route = Route::through(line[0], &line[1..=chain.count], line[chain.count + 1], ask.metre, ideal.open)?;
-        route.via = ideal.via;
-        Some(route)
+        let route = Route::through(line[0], &line[1..=chain.count], line[chain.count + 1], ask.metre, ideal.open);
+        Ok(route.map(|route| Route { via: ideal.via, ..route }))
     }
 
     /// Try the deferred approaches with this continuation. Two ways may
     /// share several doors before they split, so compare the whole suffix.
     /// On a retry only the newly attached prefix needs expanding. This
-    /// visits each suffix of each original Dijkstra prefix at most once.
+    /// still includes the previous continuation in the key.
     fn resume(
         &self,
         mut room: usize,
@@ -644,18 +691,22 @@ impl Doors {
     ) {
         let mut suffix = Chain::default();
         for (pos, &index) in way.steps().iter().enumerate().rev() {
-            if pos < prefix {
-                suffix.doors[suffix.count] = index;
-                suffix.count += 1;
-                if suffix.count > 1
-                    && let Some(more) = self.later.get(&(index, room))
-                    && seen.insert(suffix)
-                {
-                    let rest = &way.steps()[pos + 1..];
-                    pending.extend(
-                        more.iter().filter_map(|other| Some((other.then(&self.doors, room, rest)?, other.count))),
-                    );
-                }
+            if self.doors[index].open == Some(0.) {
+                break; // No other approach can open a door in the shared suffix.
+            }
+            suffix.doors[suffix.count] = index;
+            suffix.count += 1;
+            if pos + 1 < prefix
+                && let Some(more) = self.later.get(&(index, room))
+                && seen.insert(suffix)
+            {
+                let rest = &way.steps()[pos + 1..];
+                pending.extend(more.iter().filter_map(|other| {
+                    if other.steps().iter().any(|&i| self.doors[i].open.is_none()) {
+                        return None;
+                    }
+                    Some((other.then(&self.doors, room, rest)?, other.count))
+                }));
             }
             room = self.doors[index].other(room);
         }
@@ -666,19 +717,50 @@ impl Finder for Doors {
     fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
         let mut best: [Option<Route>; 2] = [None, None];
         let room = self.room(sound);
-        let mut first = self.ways.get(room)?.chains.iter().map(|way| (*way, way.count));
+        // A missing measurement is not a rejected approach. Filter once
+        // per destination, not once per voice, after this picture's probes.
+        let ways = self.ways.get_mut(room)?;
+        if ways.measured.is_none() {
+            let known = |&i: &usize| self.doors[i].open.is_some();
+            let measured = ways.probes.iter().all(known);
+            if !measured {
+                ways.chains.retain(|chain| chain.steps().iter().all(known));
+            }
+            ways.measured = Some(measured);
+        }
+        let mut first = self.ways[room].chains.iter().map(|way| (*way, way.count));
         let mut pending = VecDeque::new();
         let mut seen = HashSet::new();
         while let Some((chain, prefix)) = first.next().or_else(|| pending.pop_front()) {
+            #[cfg(test)]
+            {
+                self.attempts += 1;
+            }
             let ideal = self.tighten(&chain, ear, sound).filter(|way| way.length <= range);
-            let checked = if self.physics {
-                ideal.and_then(|way| Self::checked(&self.doors, &mut self.legs, &chain, ask, way))
+            let checked = if self.physics
+                && let Some(way) = ideal
+            {
+                // A missing ray is not evidence against this approach.
+                // Keep the exact legs already checked for the next turn.
+                match Self::checked(&self.doors, &mut self.legs, &chain, ask, way) {
+                    Ok(route) => route,
+                    Err(Exhausted) => break,
+                }
             } else {
                 ideal
             };
             let Some(mut route) = checked.filter(|way| way.length <= range) else {
+                if self.physics && ask.remaining() == 0 {
+                    break;
+                }
                 if !self.later.is_empty() {
+                    #[cfg(test)]
+                    let before = pending.len();
                     self.resume(room, &chain, prefix, &mut seen, &mut pending);
+                    #[cfg(test)]
+                    {
+                        self.retries += pending.len() - before;
+                    }
                 }
                 continue;
             };
@@ -690,6 +772,9 @@ impl Finder for Doors {
                     let Some(old) = slot.replace(route) else { break };
                     route = old;
                 }
+            }
+            if self.physics && ask.remaining() == 0 {
+                break;
             }
         }
         let first = best[0]?;

@@ -140,6 +140,23 @@ struct Way {
     goal: f32,
     /// In which picture the rays were sent.
     asked: u64,
+    /// A flat play that has used door routing still needs the current
+    /// camera scale when the scene switches back to ordinary walls.
+    follows_zoom: bool,
+}
+
+impl Way {
+    fn publish(&self, play: &Playback, sound: &Sound, ear: Ear, air: Air) {
+        // Fixed cues sharing a file also share their player ID, but not
+        // their falloff. Send the camera scale with this individual play.
+        if self.follows_zoom
+            && let Some(spatial) = ear.spatial(sound)
+        {
+            play.set_air_with_falloff(air, spatial);
+        } else {
+            play.set_air(air);
+        }
+    }
 }
 
 /// The echo around the ear, and who has asked which rays.
@@ -474,7 +491,7 @@ impl Speaker {
                 way.wall = way.goal;
             }
             let (air, _) = self.space.arrival(around, rooms, sound, way.wall, None);
-            play.set_air(air);
+            way.publish(play, sound, ear, air);
         }
     }
 
@@ -496,19 +513,12 @@ impl Speaker {
         paths.measured = self.space.measured.map(|(_, measured)| measured);
         self.space.rays = spent.get();
         paths.rays = self.space.rays;
-        let short = self.short.iter().map(|one| (&one.play, &one.sound));
-        let going = self.going.iter().map(|one| (&one.play, &one.sound));
-        for (play, sound) in short.chain(going) {
+        let short = self.short.iter_mut().map(|one| (&one.play, &one.sound, &mut one.way));
+        let going = self.going.iter_mut().map(|one| (&one.play, &one.sound, &mut one.way));
+        for (play, sound, way) in short.chain(going) {
             let (air, _) = self.space.arrival(around, rooms, sound, 0., paths.get(sound));
-            // A zoom changes the falloff even for a stationary source. Fixed
-            // cues sharing a file also share their player ID, but not this play.
-            if matches!(around.ear, Ear::Flat { .. })
-                && let Some(spatial) = around.ear.spatial(sound)
-            {
-                play.set_air_with_falloff(air, spatial);
-            } else {
-                play.set_air(air);
-            }
+            way.follows_zoom = matches!(around.ear, Ear::Flat { .. });
+            way.publish(play, sound, around.ear, air);
         }
         for start in &mut self.starting {
             let track = paths.get(&start.sound);
@@ -523,11 +533,11 @@ impl Speaker {
             let (id, bus) = (own.id, own.bus);
             // The camera or the scene may have changed between the tick and the picture.
             own.spatial = around.ear.spatial(&sound);
-            let mut way = Way::default();
+            let mut way = Way { follows_zoom: routed && matches!(around.ear, Ear::Flat { .. }), ..Way::default() };
             if !routed {
                 if around.hearing().is_some_and(|hearing| hearing.walls) && self.ear.hears(&sound).loud > QUIET {
                     let wall = around.wall(sound.place, &Cell::new(0));
-                    way = Way { wall, goal: wall, asked: self.space.picture };
+                    way = Way { wall, goal: wall, asked: self.space.picture, ..way };
                 }
                 (own.air, own.after) = self.space.arrival(around, rooms, &sound, way.wall, None);
             }
