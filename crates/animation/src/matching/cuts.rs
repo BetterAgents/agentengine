@@ -353,12 +353,18 @@ pub(crate) fn step(
         let seed = anchor.or(current).map(|i| i as u32);
         let stop = wish.stops();
         let next = set.choose(&query, seed, stop);
+        // The last part of a recorded step can already be at rest even when none of
+        // its searchable rows are. Keep that pose until the wish changes or an idle wins.
+        let settled = stop && current.is_some_and(|i| set.frames[i].last && set.holds_ground(i));
         // The predicted step can begin in the tail, even on a long take.
         // Let it play for its one second without rewinding the same clip.
         // A stop can cancel a step before it begins. While moving, do not rewind into an
         // overlapping prediction of the same step. Even adjacent starting rows can alternate
         // forever with small changes of speed, before the recorded foot has begun to move.
         let replay = |next: u32| {
+            if settled && !set.holds_ground(next as usize) {
+                return true;
+            }
             prediction.is_some_and(|cut| {
                 let row = &set.frames[next as usize];
                 row.clip == cut.clip

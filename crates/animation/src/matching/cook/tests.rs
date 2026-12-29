@@ -119,6 +119,30 @@ fn stopping_before_a_delayed_step_cancels_it() {
 }
 
 #[test]
+fn a_stop_does_not_replay_a_step_that_has_already_finished() {
+    let text = recording(38, |i| (0., -4. * i.saturating_sub(10).min(7) as f32, 0.));
+    let (bytes, _) = bvh(&text, "").unwrap();
+    for explicit in [false, true] {
+        let set = Motions::read("steps", &bytes).unwrap();
+        let wish = |tick| {
+            let moving = tick < 34;
+            let offsets = if moving { [-0.18, -0.28, -0.28] } else { [0.; 3] };
+            crate::Wish {
+                speed: Vec3::new(0., 0., if moving { -1.2 } else { 0. }),
+                path: explicit.then(|| offsets.map(|z| (Vec3::new(0., 0., z), 0.))),
+                ..Default::default()
+            }
+        };
+        let stop = travel(set.clone(), wish, 34);
+        assert!((stop.z + 0.28).abs() < 0.001, "{stop:?}");
+        let held = travel(set.clone(), wish, 180);
+        assert!((held - stop).length() < 0.001, "{explicit}: {stop:?} to {held:?}");
+        let again = travel(set, |tick| wish(if tick < 180 { tick } else { tick - 180 }), 214);
+        assert!((again - stop * 2.).length() < 0.001, "{explicit}: {again:?}");
+    }
+}
+
+#[test]
 fn a_stop_keeps_a_sway_instead_of_a_long_backward_walk() {
     let (bytes, _) = make("motions/steps.toml", "from = ['sway.bvh', 'back.bvh']", |file| {
         let text = if file.ends_with("sway.bvh") {

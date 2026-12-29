@@ -125,6 +125,17 @@ impl Motions {
         self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last) || self.still(i)
     }
 
+    // Check between the three forecast samples too. A step can end where it began.
+    pub(super) fn holds_ground(&self, i: usize) -> bool {
+        let start = &self.frames[i];
+        self.frames[i + 1..]
+            .iter()
+            .take(32)
+            .take_while(|row| row.clip == start.clip)
+            // Averaging fewer identical samples at the end can change the last bit.
+            .all(|row| start.root.distance_to(row.root) < 1e-6 && (start.yaw - row.yaw).abs() < 1e-6)
+    }
+
     /// A recorded stop can use the remainder of the clip. A turn in place or
     /// a later change of support is not a stop, even when the next row is still.
     pub(super) fn still(&self, i: usize) -> bool {
