@@ -23,8 +23,31 @@ const ALL: Duration = Duration::from_millis(100);
 /// While somebody changes the game all the time, such as with a slider, one part in so many goes into copies.
 const SHARE: u32 = 20;
 
-/// What the hands did before a tick, and the commands that waited for it.
-pub type Hands<G> = (Controls, Vec<<G as Game>::Command>);
+/// Everything that was waiting for a tick. Without mods this still holds just controls and commands.
+#[derive(Clone)]
+pub struct Hands<G: Game> {
+    pub controls: Controls,
+    pub commands: Vec<G::Command>,
+    /// Actions and answers to use when playing this tick again.
+    #[cfg(feature = "mods")]
+    pub mods: agentengine_mods::Did,
+}
+
+impl<G: Game> Hands<G> {
+    pub fn before(session: &Session<G>) -> Self {
+        Self {
+            controls: session.controls.clone(),
+            commands: session.waiting().to_vec(),
+            #[cfg(feature = "mods")]
+            mods: agentengine_mods::Did::default(),
+        }
+    }
+
+    /// Supply the inputs again, including when a trace has left one of them out.
+    pub fn give(self, session: &mut Session<G>) {
+        session.take_over(self.controls, self.commands);
+    }
+}
 
 /// From a state on: what the hands did before each tick.
 struct Run<G: Game> {
@@ -145,7 +168,7 @@ impl<G: Game> Tape<G> {
             self.forget();
         }
         if let Some(run) = self.runs.back_mut() {
-            run.hands.push((session.controls.clone(), session.waiting().to_vec()));
+            run.hands.push(Hands::before(session));
         }
     }
     fn forget(&mut self) {
@@ -274,13 +297,13 @@ impl<G: Game> Tape<G> {
             copy.loud = true;
             let mut hashes = Vec::with_capacity(ticks + 1);
             for (hands, tick, end) in parts {
-                for (controls, commands) in hands {
+                for hand in hands {
                     go_on()?;
                     if left == ticks {
                         copy.record()?;
                         hashes.push((copy.tick, copy.hash()));
                     }
-                    copy.take_over(controls, commands);
+                    hand.give(&mut copy);
                     copy.step();
                     if left <= ticks {
                         hashes.push((copy.tick, copy.hash()));
@@ -342,7 +365,7 @@ impl<G: Game> Host<G> {
                 let mut session = run.start.copy()?;
                 std::mem::swap(&mut session, &mut host.session);
                 let mut played = Ok(true);
-                for (i, (controls, commands)) in run.hands.iter().enumerate() {
+                for (i, hand) in run.hands.iter().enumerate() {
                     if left == ticks {
                         played = begin(host).map(|()| true);
                         if played.is_err() {
@@ -350,7 +373,7 @@ impl<G: Game> Host<G> {
                         }
                     }
                     left -= 1;
-                    host.session.take_over(controls.clone(), commands.clone());
+                    hand.clone().give(&mut host.session);
                     host.session.step();
                     if host.session.broken.is_some() {
                         break;

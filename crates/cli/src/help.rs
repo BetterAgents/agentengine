@@ -22,13 +22,13 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   critic [SCRIPT | FILE]       before you call it finished: play it and tell what players would criticise, with
                                places and fixes. Then `motion` for what moves, playtest, and `tune` with a person
   net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
+  echo, voice, mod             not built yet
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
   list, log, quit [--all]      what runs here; what happened and was printed; end it
   turn [--long] -- COMMAND     share processors with other builds. Use --quiet for measurements
   worktree NAME, doctor, mcp, hook   reuse a build in git, check this computer, serve MCP, errors after an edit
-
 Steps, alone as commands or in a SCRIPT:
   step [N] [--watch PATH,..] [--every K] [--diff [PATH]]     let ticks pass (60 a second); table or changes
   until PATH [OP VALUE] [--unless ..] [--max N]     step until it is so. OP: == != < <= > >= in gone there
@@ -628,7 +628,7 @@ wait 0.5s                 as a step: lets real time pass, for a game that runs i
     ("turn", "\
 turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
 turn --quiet [--for 3m] [--strict] -- COMMAND ..    measure alone, then report other work and the clock
-turn                            who builds and tests now, and who waits
+turn [--json]                   who holds each gate lock, who runs and who waits for whom
   Many builds at once slow each other down. In a turn all of them together have as many jobs and test threads as
   there are processors, and what is short stays fast. All commands of this program do so by themselves. Use it for
   cargo typed by hand: `agentengine turn -- cargo test -p NAME`.
@@ -637,25 +637,31 @@ turn                            who builds and tests now, and who waits
   --spare   for what nobody waits for. It gets the processors that all others leave
   --quiet   takes a place in the long line. Once first it holds back new jobs, even short and spare ones, and
             gives running jobs two minutes to finish. If any still run it names them and gives up
-  --for     how long to keep quiet once alone, usually 3m, at most 10m. Then other jobs can start even if the
+  --for     how long to keep quiet once alone, at most 10m. Without this option the limit is 3m, or 1m once
+            other jobs have waited over 10m in total today (UTC). Then other jobs can start even if the
             command runs on. A turn inside a quiet turn shares it
-  --strict  exit with 75 if other programs use more than half a processor on average, where ps can tell
-  AGENTENGINE_TURNS=off ends all this for whoever sets it, AGENTENGINE_TURNS=FOLDER makes another line."),
+  --strict  exit with 75 if other programs use more than half a processor on average, where known
+  AGENTENGINE_WHO adds a label. AGENTENGINE_TURNS=off leaves the line, AGENTENGINE_TURNS=FOLDER makes another.
+  Below 15 GB free a short turn warns and --long refuses. AGENTENGINE_FREE_GB=5 changes the limit to 5 GB.
+  Set it to 0 to skip this check. The gate has its own limits."),
     ("worktree", "\
 worktree NAME [--branch B]      a git worktree in ../NAME, on the branch B or NAME. If there is none, also
                                 not at `origin`, it begins at the commit of here. A NAME with a / is a path
+worktree --clean NAME           remove only the target of a finished worktree. Give a path for an ambiguous name
 worktree --remove NAME          remove ../NAME, or else the only one that is called so. The branch stays
-  The new worktree begins with a copy of every `target`, so cargo compiles there only what is different. The copy
-  takes a few seconds, and no space until something changes. Each one has a build folder of its own, so none waits
-  for another. Submodules are filled from here, and files that cargo reads and git ignores come along: Cargo.lock,
+  The new worktree gets its own build folders. On APFS and Linux with reflinks, copies share space until they
+  change. On Linux without reflinks, a plain copy of at most 20 GB can start if it leaves at least 15 GiB free.
+  Submodules are filled from here, and files that cargo reads and git ignores come along: Cargo.lock,
   .cargo and rust-toolchain. Work that is not committed stays here.
   A file that says the same as here is as old as here, and all others are new. So what cargo would build again
   here, such as an edit that was taken back, it builds again there. What holds the path of this folder is left out
   and built again too: code that reads CARGO_MANIFEST_DIR, and build scripts that write a path. The answer names
   it.
   Before it makes anything it waits for a build that runs here. Until a program is built again there, the lines of
-  its backtrace come from the objects of this folder. On a disk whose copies share no space, such as NTFS, the
-  worktree is a plain one.
+  its backtrace come from the objects of this folder. Where copying is unavailable the new worktree starts empty
+  of builds.
+  --clean needs a merged branch, a clean worktree, no job there and no build activity for 24 hours. It checks
+  local git history, including whole changes that landed in a squash. It leaves sources, .x and the branch alone.
   --remove refuses while there is work that would be lost: files that are not committed, commits that are on no
   branch, and in submodules commits that are on no remote and in no other worktree. It says which. What git ignores
   goes with the folder."),

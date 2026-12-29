@@ -27,7 +27,9 @@ texture = [
 ]
 ```
 
-Blocks use a quarter of the memory and need sides divisible by 4. Cards without support get unpacked texels.
+BC blocks need sides divisible by 4 and take a quarter of the memory at full size. Cards without support get unpacked texels.
+For colors, [`"small"`](../../docs/recipes/small-images.md) can use 6 by 6 ASTC on Apple silicon. The editor
+enables `astc-encoder`. Without it the cooker chooses BC7 or original pixels. Players can always decode ASTC.
 Under `skies`, images at least 1024 texels wide and twice as wide as high use BC7 unless a rule says `"none"`.
 BC7 has eight modes. `cook_for_edit` and `Watcher` use `Fast`. Run `cook` before packing to replace those blocks
 at `Default` effort, as export does. In an existing game, copy `[profile.dev.package.pnblock]` from the

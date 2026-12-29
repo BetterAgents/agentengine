@@ -449,6 +449,15 @@ pub struct Bound {
     pub group: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Previous<'a> {
+    /// Share rows whose revisions are still current.
+    Shared(&'a super::ScenePass, &'a [u64]),
+    /// The front of the list is the last complete picture's surfaces.
+    /// Keep their bindings even when their replacements are being edited.
+    Visible(&'a Materials, usize),
+}
+
 #[derive(Clone)]
 pub struct Materials {
     pub kinds: Vec<Kind>,
@@ -865,7 +874,7 @@ impl Materials {
         quality: &super::Quality,
         cache: &mut Programs,
         textures: &mut Textures,
-        previous: Option<(&super::ScenePass, &[u64])>,
+        previous: Option<Previous<'_>>,
     ) -> Result<Self> {
         let device = &gpu.device;
         let mut names = Vec::new();
@@ -878,7 +887,12 @@ impl Materials {
         // part of a table in use, with its rows in a different order.
         let mut reuse = HashMap::new();
         let mut kept = vec![None; scene.materials.len()];
-        if let Some((pass, revisions)) = previous.filter(|_| cache.sealed) {
+        if let Some(Previous::Visible(old, surfaces)) = previous {
+            for (i, row) in kept[..surfaces].iter_mut().enumerate() {
+                let entry = old.bound[i].as_ref().expect("bound material");
+                *row = Some((entry, &old.groups[entry.group]));
+            }
+        } else if let Some(Previous::Shared(pass, revisions)) = previous.filter(|_| cache.sealed) {
             for &name in &names {
                 let mut old = pass.batch.materials.iter().enumerate().filter(|(_, m)| m.shader() == name);
                 let mut rows = Vec::new();
@@ -949,7 +963,15 @@ impl Materials {
             for (i, m) in scene.materials.iter().enumerate().filter(|(_, m)| m.shader() == kind.name) {
                 if let Some((entry, _)) = kept[i] {
                     partial = true;
-                    bound[i] = Some(entry.clone());
+                    let mut entry = entry.clone();
+                    if let Some(Previous::Visible(old, _)) = previous {
+                        // Each target has its own shader order. Keep the choice of
+                        // variant without reading the incoming material's fields.
+                        let base = template.base(name, &old.kinds[entry.base].constants)?;
+                        entry.kind = base + (entry.kind - entry.base);
+                        entry.base = base;
+                    }
+                    bound[i] = Some(entry);
                     continue;
                 }
                 if m.typed() {
@@ -1457,7 +1479,11 @@ mod uploads;
 pub(super) use uploads::Textures;
 
 fn needs_decode(gpu: &Gpu, format: Format) -> bool {
-    format.block() > 1 && !gpu.features.contains(Features::TEXTURE_COMPRESSION_BC)
+    match format {
+        Format::Astc4 | Format::Astc6 => !gpu.supports_astc(),
+        Format::Bc3 | Format::Bc5 | Format::Bc7 => !gpu.supports_bc(),
+        _ => false,
+    }
 }
 fn format_of(format: Format) -> TextureFormat {
     match format {
@@ -1472,31 +1498,19 @@ fn format_of(format: Format) -> TextureFormat {
         Format::Bc3 => TextureFormat::Bc3RgbaUnorm,
         Format::Bc5 => TextureFormat::Bc5RgUnorm,
         Format::Bc7 => TextureFormat::Bc7RgbaUnorm,
+        Format::Astc4 => TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
+        Format::Astc6 => TextureFormat::Astc { block: AstcBlock::B6x6, channel: AstcChannel::Unorm },
     }
 }
 /// The texels as RGBA8, for a graphics card that cannot read blocks.
 #[cfg(not(feature = "models"))]
-fn unblocked(_: &Pixels, _: u32) -> Result<Vec<u8>> {
-    Err(Fault::new("This graphics card cannot read textures in blocks").fix("Turn on the feature `models`"))
+fn unblocked(p: &Pixels, _: u32) -> Result<Vec<u8>> {
+    Err(Fault::new(format!("This graphics card cannot read {:?} blocks", p.format))
+        .fix("Export uncompressed pictures for this system or turn on the feature `models`"))
 }
 #[cfg(feature = "models")]
 fn unblocked(p: &Pixels, levels: u32) -> Result<Vec<u8>> {
-    let format = match p.format {
-        Format::Bc3 => agentengine_assets::Format::Bc3,
-        Format::Bc5 => agentengine_assets::Format::Bc5,
-        _ => agentengine_assets::Format::Bc7,
-    };
-    let (mut out, mut rest) = (Vec::new(), p.bytes.as_slice());
-    for _ in 0..p.size[2] {
-        for level in 0..levels {
-            let [w, h] = [p.size[0], p.size[1]].map(|side| (side >> level).max(1));
-            let bytes = (w.div_ceil(4) * h.div_ceil(4)) as usize * p.format.bytes();
-            let (one, next) = rest.split_at_checked(bytes).ok_or_else(|| Fault::new("Too few blocks"))?;
-            out.extend(agentengine_assets::decode(format, w, h, one));
-            rest = next;
-        }
-    }
-    Ok(out)
+    Ok(p.rgba8(levels)?.into_owned())
 }
 fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureView> {
     let layers = if matches!(view, TextureViewDimension::Cube | TextureViewDimension::CubeArray) { 6 } else { 1 };
@@ -1541,6 +1555,19 @@ fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureVie
             }
             if p.kind == TextureKind::D2 {
                 Textures::bytes(gpu, t)?;
+            } else {
+                p.check(levels)?;
+                let limits = gpu.device.limits();
+                let [w, h, d] = p.size;
+                let fits = if p.kind == TextureKind::D3 {
+                    w.max(h).max(d) <= limits.max_texture_dimension_3d
+                } else {
+                    w.max(h) <= limits.max_texture_dimension_2d && d <= limits.max_texture_array_layers
+                };
+                if !fits {
+                    return Err(Fault::new("Texture exceeds the graphics card limits")
+                        .fix("Use a smaller image or fewer layers"));
+                }
             }
             if needs_decode(gpu, p.format) {
                 plain = unblocked(p, levels)?;
@@ -1584,6 +1611,7 @@ pub(super) struct Programs {
     pub occlusion: Option<Arc<super::occlusion::Tools>>,
     /// See `air::variant`.
     pub air: [Option<Arc<super::air::Tools>>; 4],
+    pub cloud_shadow: Option<RenderPipeline>,
     pub smooth: Option<Arc<super::smooth::Tools>>,
     pub enlarge: Option<Arc<super::enlarge::Tools>>,
     pub bloom: Option<Arc<super::bloom::Tools>>,
@@ -1628,6 +1656,7 @@ impl Programs {
             cell_fade: self.cell_fade,
             occlusion: self.occlusion.clone(),
             air: self.air.clone(),
+            cloud_shadow: self.cloud_shadow.clone(),
             smooth: self.smooth.clone(),
             enlarge: self.enlarge.clone(),
             bloom: self.bloom.clone(),
@@ -1667,6 +1696,7 @@ impl Programs {
         for (own, new) in self.air.iter_mut().zip(compiled.air) {
             *own = own.take().or(new);
         }
+        self.cloud_shadow = self.cloud_shadow.take().or(compiled.cloud_shadow);
         self.smooth = self.smooth.take().or(compiled.smooth);
         self.enlarge = self.enlarge.take().or(compiled.enlarge);
         self.bloom = self.bloom.take().or(compiled.bloom);
@@ -1680,6 +1710,7 @@ impl Programs {
         let one = usize::from;
         let tools = 4 * one(self.occlusion.is_some())
             + 2 * self.air.iter().flatten().count()
+            + one(self.cloud_shadow.is_some())
             + 4 * one(self.smooth.is_some())
             + one(self.enlarge.is_some())
             + 3 * one(self.bloom.is_some())
@@ -1743,6 +1774,7 @@ impl Programs {
             let mut own: Vec<(TextureFormat, Extra, Vec<ShaderRecipe>)> =
                 vec![(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect())];
             for (scene, view) in &set.scenes {
+                self.prepare_clouds(gpu, shaders, view.environment.cloud_shadows)?;
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
                 let scene = Batch::new(scene, view, &Default::default(), assemblies, None);
@@ -1754,7 +1786,11 @@ impl Programs {
                 let (_, format, extra) = target(quality, &view.environment);
                 own.push((format, extra, recipes));
             }
-            for (format, extra, recipes) in own.iter().filter(|(.., recipes)| !recipes.is_empty()) {
+            for (i, (format, extra, recipes)) in own.iter().enumerate() {
+                // The air alone can make a picture even without a material.
+                if recipes.is_empty() && (i == 0 || !set.scenes[i - 1].1.environment.cloud_shadows) {
+                    continue;
+                }
                 let key = (quality.samples, *format, *extra);
                 match targets.iter_mut().find(|(k, _)| *k == key) {
                     Some((_, all)) => all.extend_from_slice(recipes),
@@ -1795,6 +1831,7 @@ impl Programs {
     }
     pub fn reload(&self, gpu: &Gpu, shaders: &Path, layouts: &Layouts) -> Result<Self> {
         let mut out = Self { cell_fade: self.cell_fade, ..Self::default() };
+        out.prepare_clouds(gpu, shaders, self.cloud_shadow.is_some())?;
         for name in &self.anticipated {
             out.anticipate(gpu, shaders, name)?;
         }

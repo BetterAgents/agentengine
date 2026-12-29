@@ -10,7 +10,7 @@ impl ScenePass {
         let center = frustum.center();
         // Move in steps of whole texels so that shadow edges do not crawl. Two of them, because with two maps they are
         // twice as high as wide, and those of smoke are larger.
-        let guests = self.batch.environment.smoke();
+        let guests = self.coarse_shadows();
         let step = if guests { f64::from(2 * smoke::COARSE).min(0.5 * size) } else { 2.0 };
         let radius = frustum.corners.iter().map(|c| length(sub(*c, center))).fold(0.0, f64::max) * size / (size - step);
         let unit = radius * (2.0 * step) / size;

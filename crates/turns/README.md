@@ -11,15 +11,24 @@ let turn = match kind {
     Kind::Short => line.short("cargo build")?,               // only waits for quiet
     Kind::Spare => line.spare("cargo build --all-targets")?, // what nobody else wants
     Kind::Long => line.long("cargo test --workspace", wait)?.unwrap(),
-    Kind::Quiet => line.quiet("measure", Duration::from_secs(180), wait)?.unwrap(),
+    Kind::Quiet => line.quiet_default("measure", wait)?.unwrap(),
 };
 turn.equip(&mut command);                                    // the environment that tells cargo its share
 command.status()?;                                           // keep the turn until this returns
 ```
 
-`agentengine turn [--long | --spare | --quiet] -- COMMAND` does this for any command, and `agentengine turn` alone shows who
-works and who waits. `Line::places` is for a program that does several things at once by itself: it takes a place for
-each. `free(folder)` tells how many GB are free on its disk, where `df` can tell.
+`agentengine turn [--long | --spare | --quiet] -- COMMAND` does this for any command. `Line::places` lets a
+program take one place for each task it runs at once. `agentengine turn` shows who works, who waits for
+whom and who holds the gate locks. `AGENTENGINE_WHO` adds a label. With `--json` each job in `jobs` has
+the process numbers it `waits_for`, and `gates` lists each lock with its holder and waiters. A check
+waiting for its lock takes no processors. Neither listing changes the line. See `snapshot(folder)`.
+
+The CLI and gate keep the files returned by `using(folder)` until the command finishes. These shared
+locks on linked worktrees keep `cleaning(folder)` out even on another line or after a quiet ticket expires.
+
+`free(folder)` reports available GiB when known. Below 15 GB the CLI warns for a short turn and refuses
+`--long`. `AGENTENGINE_FREE_GB=5` changes the limit to 5 GB. Zero disables this check. The gate keeps its
+own limits. A suggestion to [free space](../../docs/Linux.md#when-space-runs-low) deletes nothing.
 
 ## Quiet turns
 
@@ -28,9 +37,14 @@ new jobs and gives running ones two minutes to finish. It ignores those that res
 out it names the running jobs and gives up. A short file lock covers each decision to start or wait. Each job
 publishes updates by renaming a complete file, so a reader cannot miss a running job during its heartbeat.
 
-A quiet turn holds all places for three minutes by default, ten at most. Its timer releases the ticket and places
-even if the command continues. It uses no token pipe that the command could need later. A turn inside it shares
-the reservation. Start the outer quiet turn outside other turns. Older versions of the tool ignore quiet jobs.
+The usual limit is three minutes. Once other jobs have waited more than ten minutes in total that UTC day,
+it drops to one. `Line::quiet` and `--for` choose an explicit limit up to ten minutes. `Turn::finish` reports
+the combined wait during the drain and the quiet turn. The heartbeat and the final sample count each
+interval once. A waiter killed between samples can go unseen. Only the day and total stay in `quiet-time`.
+
+The timer releases the ticket and places even if the command continues. It uses no token pipe that the
+command could need later. A turn inside it shares the reservation. Start the outer quiet turn outside other
+turns. Older versions of the tool ignore quiet jobs.
 
 ## How it works
 
@@ -65,7 +79,8 @@ one keeps it locked. The system gives the locks of a process back when it ends, 
   goes on for minutes when all others are done. Windows has no `ps`, so there it keeps them until the end.
 - When only the owner of a turn is killed, its cargo goes on with the tokens that it has, and nobody counts them.
 - Windows has no such pipes. There a build keeps the places that were free when it began.
-- Whoever types plain `cargo` takes no part and is not seen.
+- Plain `cargo` runs outside the line. Quiet reports outside load where known. With `--strict`, more than
+  half a processor on average gives exit code 75.
 - Do not read all files in `jobs` with one command. Some are the pipes, and each byte read from one is a job less for
   that build. `agentengine turn` shows who is there.
 

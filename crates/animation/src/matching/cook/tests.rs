@@ -285,7 +285,7 @@ fn a_recording_which_comes_back_is_not_an_in_place_loop() {
     let text = recording(90, |i| (0., -(i.min(89 - i) as f32) * 3., 0.));
     let body = Body::new().unwrap();
     let rig = bvh::read(&text, body.rig.skeleton.rest.bones[body.hips].position.y).unwrap();
-    let rules = Loops { turns: vec![90.], speeds: vec![0.85] };
+    let rules = Loops { turns: vec![90.], speeds: vec![0.85], ..Loops::default() };
     let take = body.model(&rig, "recording", Some((&rules, &Model::default()))).unwrap();
     assert_eq!(take.variants.len(), 1);
     let samples = body.sample(&take, take.variants[0], LIMIT).unwrap();

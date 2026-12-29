@@ -1,5 +1,5 @@
 //! `assets.toml`: how the files of a source folder become assets.
-use crate::pattern;
+use crate::{TextureTarget, pattern};
 use agentengine_core::table::{self, Problems};
 use agentengine_core::{Fault, Result};
 use serde::{Deserialize, Serialize};
@@ -30,13 +30,15 @@ pub(crate) struct TextureRule {
     compress: Option<Compress>,
 }
 
-/// A quarter of the memory, for a small loss.
+/// Storage of a colour or normal map.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Compress {
     #[default]
     None,
     Color,
+    /// Try the smallest supported blocks that keep the picture and its cutouts.
+    Small,
     /// Bumps, of which only red and green are kept.
     Normal,
     /// Like `Color` if it is large and twice as wide as high, as the picture of a sky is.
@@ -61,7 +63,15 @@ pub(crate) struct ModelRule {
     halves: Option<bool>,
     pieces: Option<bool>,
     blockers: Option<bool>,
-    compress: Option<bool>,
+    compress: Option<ModelCompression>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ModelCompression {
+    Small,
+    #[serde(untagged)]
+    Enabled(bool),
 }
 
 /// Images of one size, uploaded as the layers of one texture.
@@ -89,6 +99,8 @@ pub(crate) struct TextureSettings {
     /// Size of a vector image relative to its own.
     pub scale: f32,
     pub compress: Compress,
+    #[serde(skip)]
+    pub target: TextureTarget,
     /// Part of the cook key only for pictures that can become BC7.
     #[serde(skip)]
     pub effort: pnblock::Effort,
@@ -101,6 +113,7 @@ impl Default for TextureSettings {
             alpha_border: true,
             scale: 1.0,
             compress: Compress::None,
+            target: TextureTarget::default(),
             effort: pnblock::Effort::Default,
         }
     }
@@ -130,7 +143,9 @@ pub(crate) struct ModelSettings {
     /// Find interior boxes in stationary, rigid, opaque models.
     pub blockers: bool,
     /// Keep the images inside it in blocks, if they are large and their sides allow it.
-    pub compress: bool,
+    pub compress: Compress,
+    #[serde(skip)]
+    pub target: TextureTarget,
     #[serde(skip)]
     pub effort: pnblock::Effort,
 }
@@ -180,7 +195,13 @@ impl RecipeFile {
             settings.halves = rule.halves.unwrap_or(settings.halves);
             settings.pieces = rule.pieces.unwrap_or(settings.pieces);
             settings.blockers = rule.blockers.unwrap_or(settings.blockers);
-            settings.compress = rule.compress.unwrap_or(settings.compress);
+            if let Some(compress) = rule.compress {
+                settings.compress = match compress {
+                    ModelCompression::Enabled(true) => Compress::Color,
+                    ModelCompression::Enabled(false) => Compress::None,
+                    ModelCompression::Small => Compress::Small,
+                };
+            }
         }
     }
 

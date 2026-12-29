@@ -97,7 +97,7 @@ pub struct Frame {
     pub cover_height: f32,
     pub time_before: f32,
     pub sharper: f32,
-    pub pad_end: f32,
+    pub mist_sun: f32,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable, Default)]

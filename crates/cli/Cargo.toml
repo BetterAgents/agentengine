@@ -32,8 +32,12 @@ toml = { version = "1", default-features = false, features = ["std", "parse", "s
 # The pictures of the kits.
 zune-jpeg = "0.5"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+signal-hook = { version = "0.3", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 agentengine-sim.workspace = true

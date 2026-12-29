@@ -2,9 +2,11 @@
 //!
 //! They are in maps of their own beside those of the solid things, which stay as they are. So a lamp that stands still
 //! keeps its shadows, however much smoke moves before it. The maps are drawn anew in every picture that has any.
+mod clouds;
 use super::{Frame, Gpu, Graph, ScenePass, V3, guest::Visit, lamps, materials::HALF, target};
 use crate::pose::*;
 use agentengine_gpu::wgpu::*;
+pub use clouds::CloudReport;
 
 /// A texel is as large as so many of the shadow map along each side. Smoke has no sharp edge.
 pub const COARSE: u32 = 2;
@@ -38,6 +40,8 @@ pub struct LightView {
     map: Map,
     /// Left, top, width and height in its map.
     place: [f32; 4],
+    /// Instances for this face in the view's cloud buffer.
+    clouds: std::ops::Range<u32>,
 }
 impl LightView {
     /// Whether something in this box can cast a shadow that the picture shows.
@@ -59,6 +63,7 @@ impl LightView {
             planes: Frustum::new(&camera, half, half, [0.; 2], shape.near, shape.far, false).planes.to_vec(),
             map: Map::Lamps,
             place: [x, y, wide, wide],
+            clouds: 0..0,
         }
     }
 }
@@ -68,6 +73,9 @@ impl LightView {
 pub struct Smoke {
     pub sun: Option<TextureView>,
     pub lamps: Option<TextureView>,
+    pub(super) pipeline: Option<RenderPipeline>,
+    pub(super) guest_views: usize,
+    clouds: clouds::Casters,
 }
 impl Smoke {
     /// Both maps, or this picture in the place of one that there is not.
@@ -117,12 +125,24 @@ impl ScenePass {
                 planes: planes.clone(),
                 map: if single { Map::Lamps } else { Map::Sun },
                 place: [0., if single { 0. } else { i as f32 * size[1] }, size[0], size[1]],
+                clouds: 0..0,
             });
         }
         views
     }
     /// Make room for these maps, and tell the shaders which there are.
-    pub(super) fn smoke_maps(&mut self, gpu: &Gpu, views: &[LightView], frame: &mut Frame) {
+    pub(super) fn smoke_maps(&mut self, gpu: &Gpu, views: &mut [LightView], boxes: &[Bounds], frame: &mut Frame) {
+        // Keep the guest's view numbers and offers independent of any extra faces the clouds need.
+        self.smoke.guest_views = views.len();
+        if !self.smoke.clouds.list.is_empty() {
+            let guest = &boxes[self.smoke.clouds.list.len()..];
+            let only_clouds = |view: &LightView| !guest.iter().any(|b| b.inside(&view.planes));
+            views.sort_by_key(only_clouds);
+            self.smoke.guest_views = views.partition_point(|v| !only_clouds(v));
+            if !self.skips("smoke") {
+                self.smoke.clouds.write(gpu, views);
+            }
+        }
         let has = |map| views.iter().any(|view| view.map == map);
         frame.smoke = u32::from(has(Map::Sun)) | u32::from(self.spot.is_some() && has(Map::Lamps)) << 1;
         let atlas = self.lamps.atlas.as_ref().map_or(0, |atlas| atlas.texture().width());
@@ -145,7 +165,9 @@ impl ScenePass {
         }
     }
     pub(super) fn draw_smoke(&self, graph: &mut Graph, visit: &Visit) {
-        let Some(guest) = visit.guest else { return };
+        if visit.lights.is_empty() {
+            return;
+        }
         for (map, name, held) in
             [(Map::Sun, "smoke before the sun", &self.smoke.sun), (Map::Lamps, "smoke before lamps", &self.smoke.lamps)]
         {
@@ -165,7 +187,12 @@ impl ScenePass {
                     ((x + width).ceil() - left) as u32,
                     ((y + height).ceil() - top) as u32,
                 );
-                guest.cast(&mut pass, i);
+                if let Some(pipeline) = &self.smoke.pipeline {
+                    self.smoke.clouds.draw(&mut pass, pipeline, light);
+                }
+                if let Some(guest) = visit.guest.filter(|_| i < self.smoke.guest_views) {
+                    guest.cast(&mut pass, i);
+                }
             }
         }
     }
