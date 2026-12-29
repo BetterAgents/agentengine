@@ -32,7 +32,9 @@ fn recording(library: &Library, name: &str) -> Result<String> {
         if !library.is_sound(name) {
             let files = library.list(Kind::Sound, "");
             let mut paths: Vec<_> = files.iter().flat_map(|file| [file.as_str(), stem(file)]).collect();
-            paths.extend(made());
+            for sound in made() {
+                paths.push(sound);
+            }
             let near = closest(name, paths.into_iter());
             if !near.is_empty() {
                 fault.fix = near;
