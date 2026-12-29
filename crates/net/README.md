@@ -55,9 +55,12 @@ Keep speech out of logs, state, recordings and reports.
 6. For a temporary mute or block, first call `end.set_muted(slot, peer, true)` with the current
    `PeerId`. This stops local reception and detaches the queue under one lock. In `Line::clear`,
    validate the returned packets and pass them to the discard callback to advance the playout
-   cutoff. Then update routing and send any control masks. On unmute call
-   `end.set_muted(slot, peer, false)` to reopen only local reception. Unrelated joins preserve
-   this mute. A replacement starts fresh and ignores commands for the previous occupant.
+   cutoff. Then update routing and send any control masks. While muted the transport keeps
+   only sequence and arrival information from valid packets for this occupant. It rejects
+   delayed copies after unmute, even if the listen mask changed during the mute.
+   Restore permissions and confirm the current roster before reopening local reception with
+   `end.set_muted(slot, peer, false)`. Unrelated joins preserve the mute and cutoff. A replacement
+   starts fresh and ignores commands for the previous occupant.
    `take_queued(slot)` drains without muting. `clear(slot)` discards without inspection.
 
 A frame has bytes `[1, 40, slot, level | last << 7, number_lo, number_hi]` followed by 1 to 250

@@ -140,14 +140,64 @@ fn valid(packet: &[u8], header: usize) -> bool {
     packet.len() > header && packet.len() <= header + 250 && packet.starts_with(&[1, VOICE]) && packet[3] & 0x70 == 0
 }
 
+fn number(packet: &[u8]) -> u16 {
+    u16::from_le_bytes([packet[4], packet[5]])
+}
+
+// Only sequence numbers and local arrival time survive a mute. The sender's
+// 16-bit counter advances every 20 ms, including silence.
+#[derive(Clone, Copy, Default)]
+struct Cutoff {
+    through: Option<(u16, Instant)>,
+    progress: u16,
+}
+impl Cutoff {
+    const HALF_TURN: Duration = Duration::from_millis(20 * (1 << 15));
+
+    fn admit(&mut self, number: u16, now: Instant, muted: bool) -> bool {
+        if let Some((through, at)) = self.through {
+            let distance = number.wrapping_sub(through);
+            if now.duration_since(at) >= Self::HALF_TURN {
+                // After a long silence, the old number is ambiguous.
+                self.through = None;
+            } else if (1..1 << 15).contains(&distance) {
+                self.progress = self.progress.max(distance);
+            } else if (1..=250).contains(&distance.wrapping_sub(self.progress)) {
+                // A faster sender can cross half a turn first. As in playout,
+                // require forward progress within the five-second jump limit.
+                self.through = None;
+            } else {
+                return false;
+            }
+        }
+        if muted {
+            self.through = Some((number, now));
+            self.progress = 0;
+        }
+        !muted
+    }
+}
+
 #[derive(Default)]
 struct Inbox {
     speakers: [VecDeque<Vec<u8>>; PLAYERS],
     cursor: usize,
     // Local playout is independent of the game's ceiling and the wire masks.
     muted: u8,
+    cutoffs: [Cutoff; PLAYERS],
 }
 impl Inbox {
+    // The caller has validated the wire header and authenticated the occupant.
+    // While muted, observe even packets in flight during a routing change.
+    fn admit(&mut self, slot: usize, packet: &[u8], now: Instant, allowed: bool) -> bool {
+        let muted = self.muted & (1 << slot) != 0;
+        (muted || allowed) && self.cutoffs[slot].admit(number(packet), now, muted)
+    }
+    fn forget(&mut self, slot: usize) {
+        self.muted &= !(1 << slot);
+        self.cutoffs[slot] = Cutoff::default();
+        self.speakers[slot].clear();
+    }
     fn push(&mut self, packet: Vec<u8>) -> bool {
         let queue = &mut self.speakers[usize::from(packet[2])];
         let full = queue.len() == QUEUE;
@@ -182,6 +232,10 @@ impl Inbox {
                 return VecDeque::new();
             }
             self.muted |= 1 << slot;
+            let now = Instant::now();
+            for packet in &self.speakers[slot] {
+                self.cutoffs[slot].admit(number(packet), now, true);
+            }
         }
         std::mem::take(&mut self.speakers[slot])
     }
@@ -332,7 +386,8 @@ impl Table {
         self.listen[0] = u8::MAX;
         self.block = [0; PLAYERS];
         self.levels.fill([None; 16]);
-        self.inbox = Inbox { muted: self.inbox.muted, ..Inbox::default() };
+        self.inbox.speakers = Default::default();
+        self.inbox.cursor = 0;
     }
 
     fn join(&mut self, id: PeerId, key: Key) -> Result<usize> {
@@ -348,7 +403,7 @@ impl Table {
 
     fn leave(&mut self, slot: usize) {
         self.ports[slot] = None;
-        self.inbox.muted &= !(1 << slot);
+        self.inbox.forget(slot);
         self.roster.peers[slot] = 0;
         self.roster.keys[slot] = [0; 32];
         self.roster.reused |= 1 << slot;
@@ -489,8 +544,9 @@ impl Switch {
         let louder = table.louder(speaker, packet[3] & 15, now);
         let policy = |i: usize| self.0.game[i].load(Ordering::Acquire);
         let mut sent = false;
+        let local_route = table.hears(0, policy(0), speaker, louder);
         if let Some(port) = source
-            && table.hears(0, policy(0), speaker, louder)
+            && table.inbox.admit(speaker, packet, now, local_route)
         {
             let mut local = packet.to_vec();
             local[2] = speaker as u8;
@@ -540,11 +596,9 @@ impl Listening {
             return Err(membership());
         }
         for i in 0..PLAYERS {
-            let changed = self.roster.peers[i] != next.peers[i];
-            if changed {
-                self.inbox.muted &= !(1 << i);
-            }
-            if changed || listen & (1 << i) == 0 {
+            if self.roster.peers[i] != next.peers[i] {
+                self.inbox.forget(i);
+            } else if listen & (1 << i) == 0 {
                 self.inbox.clear(i as u8);
             }
         }
@@ -560,15 +614,22 @@ impl Listening {
         (peer != 0 && speaker != self.local && allowed & (1 << speaker) != 0).then_some(peer)
     }
 
-    fn unpack(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+    fn unpack(&mut self, bytes: &[u8], now: Instant) -> Option<Vec<u8>> {
         let speaker = *bytes.get(2)? & !EXTENDED;
-        let peer = self.speaker(speaker)?;
+        let slot = usize::from(speaker);
+        let peer = *self.roster.peers.get(slot)?;
+        if peer == 0 || speaker == self.local {
+            return None;
+        }
         let extended = self.roster.reused & (1 << speaker) != 0;
         let header = HEADER + 4 * usize::from(extended);
         if !valid(bytes, header) || (bytes[2] & EXTENDED != 0) != extended {
             return None;
         }
         if extended && bytes[HEADER..header] != peer.to_le_bytes() {
+            return None;
+        }
+        if !self.inbox.admit(slot, bytes, now, self.listen & (1 << slot) != 0) {
             return None;
         }
         let mut packet = Vec::with_capacity(bytes.len() - header + HEADER);
@@ -651,7 +712,10 @@ impl Channel {
                 rate.admit(now) && valid(bytes, HEADER) && switch.forward(Some(&self.port), bytes, now).is_some()
             }
             Side::Guest(client) => client.state.try_lock().is_ok_and(|mut state| {
-                let Some(packet) = state.unpack(bytes) else { return false };
+                if client.port.conn.close_reason().is_some() {
+                    return false;
+                }
+                let Some(packet) = state.unpack(bytes, now) else { return false };
                 self.port.queue(&mut state.inbox, packet);
                 true
             }),
@@ -882,31 +946,62 @@ mod tests {
     }
 
     #[test]
+    fn a_mute_cutoff_expires_at_half_a_turn_or_proven_forward_progress() {
+        let now = Instant::now();
+        let mut cutoff = Cutoff::default();
+        assert!(!cutoff.admit(100, now, true));
+        // A silence long enough to restart playout still cannot admit a duplicate.
+        assert!(!cutoff.admit(100, now + 6 * SECOND, false));
+        assert!(cutoff.admit(600, now + 10 * SECOND, false));
+        assert!(cutoff.admit(599, now + 10 * SECOND, false));
+        assert!(!cutoff.admit(99, now + 10 * SECOND, false));
+        let mut fast = cutoff;
+        let half = now + Cutoff::HALF_TURN;
+        assert!(!cutoff.admit(100 + 32768, half - SECOND, false));
+        assert!(cutoff.admit(100 + 32768, half, false));
+        assert!(fast.admit(100 + 32767, half - SECOND, false));
+        assert!(fast.admit(100 + 32769, half - SECOND, false));
+        assert!(fast.admit(100 + 32770, half - SECOND, false));
+    }
+
+    #[test]
     fn local_mute_survives_an_unrelated_join_and_expires_with_the_occupant() -> Result {
         let mut host = room();
         host.join(2, [2; 32])?;
         host.join(3, [3; 32])?;
         let mut guest = Listening::default();
         guest.install(&host.roster, 3, [3; 32], [1; 32], 255)?;
+        let now = Instant::now();
+        let old = [1, VOICE, 1, 0, 200, 0, 42];
         for inbox in [&mut host.inbox, &mut guest.inbox] {
             assert!(inbox.detach(1, 2, Some((2, true))).is_empty());
+            assert!(!inbox.admit(1, &old, now, false));
         }
         host.join(4, [4; 32])?;
         host.confirm(1, host.roster.revision, 255, 0)?;
         guest.install(&host.roster, 3, [3; 32], [1; 32], 255)?;
         assert!(!host.hears(0, 255, 1, 0));
         assert_eq!(guest.speaker(1), None);
+        for inbox in [&mut host.inbox, &mut guest.inbox] {
+            assert!(inbox.detach(1, 2, Some((2, false))).is_empty());
+            assert!(!inbox.admit(1, &old, now, true));
+            assert!(inbox.detach(1, 2, Some((2, true))).is_empty());
+        }
         host.leave(1);
         assert_eq!(host.join(258, [2; 32])?, 1);
         host.confirm(1, host.roster.revision, 255, 0)?;
         guest.install(&host.roster, 3, [3; 32], [1; 32], 255)?;
         assert!(host.hears(0, 255, 1, 0));
         assert_eq!(guest.speaker(1), Some(258));
+        let first = [1, VOICE, 1, 0, 1, 0, 42];
+        assert!(host.inbox.admit(1, &first, now, true));
+        assert_eq!(guest.unpack(&host.roster.relay(1, &first), now).as_deref(), Some(first.as_slice()));
         Ok(())
     }
 
     #[test]
     fn old_datagrams_never_become_a_different_players_voice() -> Result {
+        let now = Instant::now();
         let mut host = room();
         let mut guest = Listening::default();
         let packet = [1, VOICE, 2, 0x8f, 255, 255, 42];
@@ -917,12 +1012,12 @@ mod tests {
             let next = host.roster;
             let fresh = next.relay(2, &packet);
             assert_eq!(fresh.len(), if id == 3 { 7 } else { 11 });
-            assert!(guest.unpack(&fresh).is_none());
+            assert!(guest.unpack(&fresh, now).is_none());
             assert_eq!(guest.install(&next, 2, [2; 32], [1; 32], 4)?, 1);
             assert!(guest.inbox.next().is_none());
-            assert_eq!(guest.unpack(&fresh).as_deref(), Some(packet.as_slice()));
+            assert_eq!(guest.unpack(&fresh, now).as_deref(), Some(packet.as_slice()));
             for old in delayed.iter().rev() {
-                assert!(guest.unpack(old).is_none());
+                assert!(guest.unpack(old, now).is_none());
             }
             guest.inbox.push(packet.to_vec());
             delayed.push(fresh);
@@ -931,7 +1026,7 @@ mod tests {
             // Some listeners see a leave separately, others see a replacement immediately.
             if id % 2 == 0 {
                 guest.install(&host.roster, 2, [2; 32], [1; 32], 4)?;
-                assert!(guest.unpack(delayed.last().unwrap()).is_none());
+                assert!(guest.unpack(delayed.last().unwrap(), now).is_none());
                 assert!(guest.inbox.next().is_none());
             }
             assert!(!host.confirm(1, next.revision, 255, 0)?);
@@ -942,6 +1037,7 @@ mod tests {
 
     #[test]
     fn both_header_forms_reject_short_oversize_and_invalid_packets() -> Result {
+        let now = Instant::now();
         let mut host = room();
         host.join(2, [2; 32])?;
         host.join(3, [3; 32])?;
@@ -955,25 +1051,25 @@ mod tests {
             }
             guest.install(&host.roster, 2, [2; 32], [1; 32], 4)?;
             let wire = host.roster.relay(2, &packet);
-            assert_eq!(guest.unpack(&wire), Some(packet.clone()));
+            assert_eq!(guest.unpack(&wire, now), Some(packet.clone()));
             for n in 0..=wire.len() - 250 {
-                assert!(guest.unpack(&wire[..n]).is_none());
+                assert!(guest.unpack(&wire[..n], now).is_none());
             }
             for (at, value) in [(0, 0), (1, 4), (2, 0), (2, 1), (2, 3), (2, 8), (2, 136), (3, 16), (3, 32), (3, 64)] {
                 let mut bad = wire.clone();
                 bad[at] = value;
-                assert!(guest.unpack(&bad).is_none());
+                assert!(guest.unpack(&bad, now).is_none());
             }
             let mut bad = wire.clone();
             bad[2] ^= EXTENDED;
-            assert!(guest.unpack(&bad).is_none());
+            assert!(guest.unpack(&bad, now).is_none());
             let mut bad = wire.clone();
             bad.push(1);
-            assert!(guest.unpack(&bad).is_none());
+            assert!(guest.unpack(&bad, now).is_none());
             if reused {
                 let mut bad = wire;
                 bad[7] = 0; // same low byte, different occupant
-                assert!(guest.unpack(&bad).is_none());
+                assert!(guest.unpack(&bad, now).is_none());
             }
         }
         Ok(())

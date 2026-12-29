@@ -281,8 +281,9 @@ mod chat {
     use crate::{HOST, History, PeerId, SNAPSHOT, VOICE, encode};
     use agentengine_core::Tick;
 
-    fn packet(slot: u8, number: u8) -> Vec<u8> {
-        vec![1, VOICE, slot, 0x89, number, 0, 1]
+    fn packet(slot: u8, number: u16) -> Vec<u8> {
+        let [lo, hi] = number.to_le_bytes();
+        vec![1, VOICE, slot, 0x89, lo, hi, 1]
     }
 
     struct Guest {
@@ -340,6 +341,13 @@ mod chat {
     async fn enqueued(pipe: &Pipe, total: u64) -> Result {
         let inbox = pipe.voice.as_ref().unwrap();
         until(|| Ok((inbox.enqueued() == total).then_some(()))).await
+    }
+
+    async fn delivered(pipe: &Pipe, total: u64, end: &VoiceEnd) -> Result<Vec<u8>> {
+        // Polling an empty inbox can take the very lock ingress needs. Wait for
+        // this one send to reach its queue, then let the worker release the lock.
+        enqueued(pipe, total).await?;
+        until(|| Ok(end.next())).await
     }
 
     #[tokio::test]
@@ -411,14 +419,14 @@ mod chat {
         switch.allow(2, 0b011);
         // No game poll drives this path. Both recipients get the authenticated slot.
         assert!(talk.send(&packet(2, 2)));
-        assert_eq!(until(|| Ok(listen.next())).await?, packet(1, 2));
-        assert_eq!(until(|| Ok(local.next())).await?, packet(1, 2));
+        assert_eq!(delivered(&b.client, 1, &listen).await?, packet(1, 2));
+        assert_eq!(delivered(&a.server, 1, &local).await?, packet(1, 2));
         assert!(local.send(&packet(7, 3)));
-        assert_eq!(until(|| Ok(talk.next())).await?, packet(0, 3));
-        assert_eq!(until(|| Ok(listen.next())).await?, packet(0, 3));
+        assert_eq!(delivered(&a.client, 1, &talk).await?, packet(0, 3));
+        assert_eq!(delivered(&b.client, 2, &listen).await?, packet(0, 3));
         assert!(listen.send(&packet(0, 4)));
-        assert_eq!(until(|| Ok(talk.next())).await?, packet(2, 4));
-        assert_eq!(until(|| Ok(local.next())).await?, packet(2, 4));
+        assert_eq!(delivered(&a.client, 2, &talk).await?, packet(2, 4));
+        assert_eq!(delivered(&b.server, 1, &local).await?, packet(2, 4));
         assert!(local.next().is_none() && talk.next().is_none() && listen.next().is_none());
         assert!((0.0..=1.0).contains(&local.loss()) && (0.0..=1.0).contains(&listen.loss()));
 
@@ -435,7 +443,7 @@ mod chat {
         assert_eq!(b.server.poll()?.voice_sent, 3);
         b.server.confirm_voice(roster.revision, 255, 0b010)?;
         assert!(listen.send(&packet(2, 7)));
-        assert_eq!(until(|| Ok(local.next())).await?, packet(2, 7));
+        assert_eq!(delivered(&b.server, 2, &local).await?, packet(2, 7));
         counts(&mut a.server, |s| s.voice_filtered == 1).await?;
         assert!(talk.next().is_none());
         assert!(listen.send(&packet(2, 8)));
@@ -465,13 +473,26 @@ mod chat {
         b.server.raw_datagram(packet(1, 11))?;
         counts(&mut b.client, |s| s.voice_dropped == 1).await?;
         assert!(listen.next().is_none());
+        switch.allow(0, 2);
         switch.allow(2, 2);
-        // The old network task wakes up after its slot and profile have been reused.
-        retired.receive(&packet(1, 11), &mut super::super::voice::Rate::default());
+        // Neither the retired pipe nor an old occupant's relay can advance
+        // the replacement's cutoff, even with a matching low byte and key.
+        for end in [&local, &listen] {
+            assert!(end.set_muted(1, 258, true).is_empty());
+        }
+        retired.receive(&packet(1, 99), &mut super::super::voice::Rate::default());
+        let mut old = packet(0x81, 99);
+        old.splice(6..6, 2_u32.to_le_bytes());
+        b.server.raw_datagram(old)?;
+        counts(&mut b.client, |s| s.voice_dropped == 2).await?;
+        for end in [&local, &listen] {
+            assert!(end.set_muted(1, 258, false).is_empty());
+        }
         assert_eq!(b.server.poll()?.voice_sent, 3);
         assert!(replacement.send(&packet(0, 12)));
-        assert_eq!(until(|| Ok(listen.next())).await?, packet(1, 12));
-        assert_eq!(b.client.poll()?.voice_received, 5);
+        assert_eq!(delivered(&c.server, 1, &local).await?, packet(1, 12));
+        assert_eq!(delivered(&b.client, 4, &listen).await?, packet(1, 12));
+        assert_eq!(b.client.poll()?.voice_received, 6);
         assert_eq!(b.server.poll()?.voice_sent, 4);
         b.leave();
         c.leave();
@@ -505,26 +526,29 @@ mod chat {
         }
         assert!(talk.send(&packet(1, 10)));
         enqueued(&b.client, 2).await?;
-        let cutoffs = [&local, &ear].map(|end| end.set_muted(1, 2, true));
-        for packets in &cutoffs {
-            assert_eq!(packets, &[packet(1, 10)]);
+        for end in [&local, &ear] {
+            assert_eq!(end.set_muted(1, 2, true), [packet(1, 10)]);
         }
-        // A round trip through remote block and permission changes leaves
-        // both local mutes in force, even when the host resumes forwarding.
-        a.server.confirm_voice(roster.revision, 255, 0b101)?;
+        // Packet 11 is already in flight while both local masks are closed.
+        // Only its sequence can survive. The guest's wire ack is still pending.
         switch.allow(0, 0);
         b.client.set_voice(&roster, 3, 0)?;
+        assert!(talk.send(&packet(1, 11)));
+        counts(&mut b.client, |s| s.voice_dropped == 1).await?;
+        assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
+        a.server.confirm_voice(roster.revision, 255, 0b101)?;
         a.server.confirm_voice(roster.revision, 255, 0)?;
         switch.allow(0, 2);
         b.client.set_voice(&roster, 3, 255)?;
+        // A reordered arrival cannot move the cutoff back.
         assert!(talk.send(&packet(1, 10)));
-        counts(&mut b.client, |s| s.voice_dropped == 1).await?;
+        counts(&mut b.client, |s| s.voice_dropped == 2).await?;
         assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
         // Local mutes only affect reception.
         assert!(local.send(&packet(0, 21)));
-        assert_eq!(until(|| Ok(talk.next())).await?, packet(0, 21));
+        assert_eq!(delivered(&a.client, 1, &talk).await?, packet(0, 21));
         assert!(ear.send(&packet(2, 22)));
-        assert_eq!(until(|| Ok(talk.next())).await?, packet(2, 22));
+        assert_eq!(delivered(&a.client, 2, &talk).await?, packet(2, 22));
 
         // Unmuting cannot override the speaker's block in either direction.
         a.server.confirm_voice(roster.revision, 255, 0b101)?;
@@ -537,7 +561,7 @@ mod chat {
         assert_eq!(local.queued(2), 0);
         assert_eq!((talk.queued(0), talk.queued(2)), (0, 0));
         let filtered = b.server.poll()?.voice_filtered;
-        assert!(talk.send(&packet(1, 11)));
+        assert!(talk.send(&packet(1, 13)));
         counts(&mut b.server, |s| s.voice_filtered == filtered + 1).await?;
         assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
 
@@ -549,16 +573,68 @@ mod chat {
             assert!(end.set_muted(1, 2, false).is_empty());
         }
         assert!(talk.send(&packet(1, 12)));
-        counts(&mut b.client, |s| s.voice_dropped == 2).await?;
+        counts(&mut b.client, |s| s.voice_dropped == 3).await?;
         assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
         switch.allow(0, 2);
         b.client.set_voice(&roster, 3, 255)?;
-        // A delayed duplicate now matches the cutoff supplied to playout.
-        assert!(talk.send(&packet(1, 10)));
-        enqueued(&b.client, 3).await?;
-        for (end, cutoff) in [&local, &ear].into_iter().zip(cutoffs) {
-            assert_eq!(end.take_queued(1), cutoff);
+        // Finish the listener flush, including a quick second mute/unmute.
+        for end in [&local, &ear] {
+            assert!(end.set_muted(1, 2, true).is_empty());
+            assert!(end.set_muted(1, 2, false).is_empty());
+            end.clear(1);
         }
+        assert!(talk.send(&packet(1, 11)));
+        counts(&mut b.client, |s| s.voice_dropped == 4).await?;
+        assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
+        assert!(talk.send(&packet(1, 12)));
+        assert_eq!(delivered(&a.server, 3, &local).await?, packet(1, 12));
+        assert_eq!(delivered(&b.client, 3, &ear).await?, packet(1, 12));
+        a.leave();
+        b.leave();
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn muted_ingress_wraps_and_ignores_invalid_headers_on_both_endpoints() -> Result {
+        let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
+        let switch = host.switch().unwrap();
+        let mut a = Guest::connect(&mut host, None).await?;
+        let mut b = Guest::connect(&mut host, None).await?;
+        a.ready(&switch, 2).await?;
+        b.ready(&switch, 3).await?;
+        let roster = switch.roster();
+        a.acknowledge(&roster, 2, 255, 0).await?;
+        b.acknowledge(&roster, 3, 255, 0).await?;
+        switch.allow(0, 2);
+        switch.allow(2, 2);
+        let local = switch.voice();
+        let ear = b.client.voice();
+        for end in [&local, &ear] {
+            assert!(end.set_muted(1, 2, true).is_empty());
+        }
+        for (n, dropped) in [(65535, 1), (0, 2), (65534, 3)] {
+            assert!(a.client.voice().send(&packet(1, n)));
+            counts(&mut b.client, |s| s.voice_dropped == dropped).await?;
+        }
+        let mut bad = packet(1, 99);
+        bad[3] |= 0x10;
+        a.client.raw_datagram(bad.clone())?;
+        counts(&mut a.server, |s| s.voice_dropped == 1).await?;
+        b.server.raw_datagram(bad)?;
+        counts(&mut b.client, |s| s.voice_dropped == 4).await?;
+        for end in [&local, &ear] {
+            assert_eq!(end.queued(1), 0);
+            assert!(end.set_muted(1, 2, false).is_empty());
+        }
+        for (n, dropped) in [(65535, 5), (0, 6)] {
+            assert!(a.client.voice().send(&packet(1, n)));
+            counts(&mut b.client, |s| s.voice_dropped == dropped).await?;
+            assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
+        }
+        assert!(a.client.voice().send(&packet(1, 1)));
+        assert_eq!(delivered(&a.server, 1, &local).await?, packet(1, 1));
+        assert_eq!(delivered(&b.client, 1, &ear).await?, packet(1, 1));
         a.leave();
         b.leave();
         host.shutdown();
@@ -870,7 +946,7 @@ mod chat {
         assert_eq!(b.server.poll()?.voice_sent, 48);
         assert!(ear.next().is_none());
         a.client.raw_datagram(packet(255, 88))?;
-        assert_eq!(until(|| Ok(ear.next())).await?, packet(1, 88));
+        assert_eq!(delivered(&b.client, 49, &ear).await?, packet(1, 88));
         a.leave();
         b.leave();
         host.shutdown();
