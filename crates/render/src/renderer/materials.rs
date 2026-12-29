@@ -1307,22 +1307,34 @@ impl Materials {
 /// A shader without what the pipelines of one target leave out.
 struct Part {
     file: String,
-    module: naga::Module,
     /// If it can be part of a bundle, see `Kind::declared`. Only a Mac makes those.
-    info: Option<ModuleInfo>,
+    bundle: Option<(naga::Module, ModuleInfo)>,
     shader: ShaderModule,
+    #[cfg(test)]
+    functions: Vec<String>,
 }
 impl Part {
     fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]]) -> Result<Self> {
         let path = || shaders.join(&kind.name).with_extension("wgsl").display().to_string();
         let module = agentengine_gpu::settled(&kind.module, pipelines);
-        let check =
-            || naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all()).validate(&module);
-        let bundled = kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS);
-        let info = bundled.then(check).transpose().map_err(|e| Fault::new(e.emit_to_string("")).at(path(), 0))?;
-        let shader = gpu.module(&kind.name, module.clone());
+        #[cfg(test)]
+        let functions = module.functions.iter().filter_map(|(_, f)| f.name.clone()).collect();
+        let (shader, bundle) = if kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS) {
+            let info = naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .map_err(|e| Fault::new(e.emit_to_string("")).at(path(), 0))?;
+            (gpu.module(&kind.name, module.clone()), Some((module, info)))
+        } else {
+            (gpu.module(&kind.name, module), None)
+        };
         gpu.check().map_err(|e| e.at(path(), 0))?;
-        Ok(Self { file: kind.name.clone(), module, info, shader })
+        Ok(Self {
+            file: kind.name.clone(),
+            bundle,
+            shader,
+            #[cfg(test)]
+            functions,
+        })
     }
 }
 /// The pipelines of one target before they are compiled.
@@ -1339,8 +1351,8 @@ impl Draft {
     /// Without those of shaders that must not be part of a bundle.
     fn stages(&self) -> impl Iterator<Item = Stage<'_>> {
         let stages = self.recipes.iter().filter_map(|(_, file, recipe)| {
-            let part = self.part(file)?;
-            Some(recipe.stages(&part.module, part.info.as_ref()?))
+            let (module, info) = self.part(file)?.bundle.as_ref()?;
+            Some(recipe.stages(module, info))
         });
         stages.flatten()
     }
@@ -1356,7 +1368,7 @@ impl Draft {
             let recipe = recipe.clone();
             if let Some(part) = self.part(file) {
                 let count = 1 + usize::from(recipe.pixels());
-                let ready = ready.as_mut().filter(|_| part.info.is_some()).map(|all| all.take(count).collect());
+                let ready = ready.as_mut().filter(|_| part.bundle.is_some()).map(|all| all.take(count).collect());
                 list.declare_bundled(name, path, &part.shader, ready, move |d, m, ready, c| {
                     recipe.build(d, m, ready, c)
                 })?;
@@ -2004,6 +2016,33 @@ mod tests {
         }
         Ok(())
     }
+    fn check_standard(programs: &Programs, made: &Draft) {
+        let whole = &programs.sources["standard"].module;
+        let left = &made.part("standard").expect("it draws with that").functions;
+        for off in ["air_and_fog", "scene_alpha", "sun_through"] {
+            assert!(whole.functions.iter().any(|(_, f)| f.name.as_deref() == Some(off)), "{off}");
+            assert!(left.iter().all(|name| name != off), "{off}");
+        }
+    }
+    #[test]
+    fn a_shader_from_a_file_needs_no_copy_for_a_bundle() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let folder = Path::new("");
+        let layouts = Layouts::new(&gpu.device);
+        let mut programs = Programs::default();
+        programs.sources(&gpu, folder, &["standard"], None)?;
+        let key = (1, SCREEN, Extra::default());
+        let kinds = programs.missing(key, &[("standard", vec![])]);
+        let mut list = Pipelines::default();
+        let made = Materials::draft(&gpu, folder, &layouts, key, kinds, None, &mut list)?;
+        check_standard(&programs, &made);
+        assert!(made.parts.iter().all(|part| part.bundle.is_none()));
+        let mut entries = std::iter::from_fn(|| panic!("a file shader must not take a bundle entry"));
+        made.declare(folder, &mut list, Some(&mut entries))?;
+        list.load(&gpu)?;
+        assert!(made.finish(&list, None)?.color[0].is_some());
+        Ok(())
+    }
     #[test]
     fn a_draft_with_a_broken_bundle_still_gives_its_pipelines() -> Result<()> {
         let mut gpu = Gpu::headless()?;
@@ -2019,14 +2058,7 @@ mod tests {
         };
         let mut list = Pipelines::default();
         let made = draft(&gpu, &programs, &mut list)?;
-        let functions = |module: &naga::Module| -> Vec<_> {
-            module.functions.iter().filter_map(|(_, function)| function.name.clone()).collect()
-        };
-        let whole = functions(&programs.sources["standard"].module);
-        let left = functions(&made.part("standard").expect("it draws with that").module);
-        for off in ["air_and_fog", "scene_alpha", "sun_through"] {
-            assert!(whole.iter().any(|name| name == off) && left.iter().all(|name| name != off), "{off}");
-        }
+        check_standard(&programs, &made);
         let stages: Vec<_> = made.stages().collect();
         // Windows has no bundles.
         // SAFETY: nothing draws with it.

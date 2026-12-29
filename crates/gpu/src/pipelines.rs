@@ -8,6 +8,8 @@ use std::{
 #[derive(Default)]
 struct Shader {
     seen: std::collections::BTreeSet<PathBuf>,
+    /// Paths as requested, only after all their includes have finished.
+    done: std::collections::HashSet<std::ffi::OsString>,
     text: String,
     files: Vec<PathBuf>,
     /// Where each line of the text comes from: the place in `files` and the number there.
@@ -18,8 +20,14 @@ impl Shader {
         let error = |cause: String| {
             Fault::new(cause).at(path.display().to_string(), 0).fix("Check the WGSL file and its includes")
         };
+        let too_deep = stack.len() >= 64;
+        // Skip the read for a repeated spelling. Resolve other spellings as before
+        // so two links to the same file still count as one and cycles still fail.
+        if !too_deep && self.done.contains(path.as_os_str()) {
+            return Ok(());
+        }
         let (name, source) = open(path).map_err(|e| error(e.to_string()))?;
-        if stack.contains(&name) || stack.len() >= 64 {
+        if stack.contains(&name) || too_deep {
             return Err(error("Cyclic or excessively deep include".into()));
         }
         if !self.seen.insert(name.clone()) {
@@ -41,6 +49,7 @@ impl Shader {
             }
         }
         stack.pop();
+        self.done.insert(path.as_os_str().to_owned());
         Ok(())
     }
 }
@@ -222,6 +231,33 @@ fn expand(path: &Path) -> Result<Shader> {
     let mut shader = Shader::default();
     shader.expand(path, &mut Vec::new())?;
     Ok(shader)
+}
+#[test]
+fn an_include_is_read_once_per_expansion() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("agentengine-includes-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let part = dir.join("part.wgsl");
+    fs::write(&part, "const VALUE = 1;")?;
+    let mut shader = expand(&part)?;
+    let deep = shader.expand(&part, &mut vec![dir.clone(); 64]).unwrap_err();
+    assert!(deep.cause.contains("deep include"));
+    #[cfg(unix)]
+    {
+        let alias = dir.join("alias.wgsl");
+        std::os::unix::fs::symlink(&part, &alias)?;
+        shader.expand(&alias, &mut vec![])?;
+        fs::write(&part, "#include \"alias.wgsl\"")?;
+        assert!(unchecked(&part).unwrap_err().cause.contains("Cyclic"));
+    }
+    // A second request for the same spelling needs no trip to disk.
+    fs::remove_file(&part)?;
+    shader.expand(&part, &mut vec![])?;
+    assert_eq!(shader.text, "const VALUE = 1;\n");
+    assert!(unchecked(&part).is_err());
+    fs::write(&part, "const VALUE = 2;")?;
+    assert_eq!(compose(&part)?, "const VALUE = 2;\n");
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 fn validate(shader: Shader, path: &Path) -> Result<Reflected> {
     let message = |location: Option<naga::SourceLocation>, cause: String| {
