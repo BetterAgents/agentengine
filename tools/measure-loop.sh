@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run from the checkout to measure. The first build and the wait for a turn are outside the times.
-#   sh tools/measure-loop.sh [seconds between edit and restart]   # also with AGENTENGINE_EAGER=off
+#   sh tools/measure-loop.sh [seconds between edit and restart]   # also with AGENTENGINE_EAGER=off, AGENTENGINE_SHARED=off
 #   sh tools/measure-loop.sh --tests [cargo test options]         # default: --workspace
 set -eu
 
@@ -28,7 +28,7 @@ if [ "$#" -gt 1 ] || ! printf '%s\n' "$delay" | grep -Eq '^[0-9]+([.][0-9]+)?$';
 	echo "usage: $0 [DELAY_SECONDS | --tests [cargo test options]]" >&2
 	exit 2
 fi
-echo "delay $delay s, AGENTENGINE_EAGER=${AGENTENGINE_EAGER-default}"
+echo "delay $delay s, AGENTENGINE_EAGER=${AGENTENGINE_EAGER-default}, AGENTENGINE_SHARED=${AGENTENGINE_SHARED-default}"
 tmp=$(mktemp -d)
 cleanup() {
 	if [ -d "$tmp/loopgame/.x/run" ]; then "$cli" -C "$tmp/loopgame" quit --all >/dev/null || :; fi
@@ -44,7 +44,7 @@ real_cargo=$(command -v cargo)
 export real_cargo
 cat > ../cargo <<'WRAPPER'
 #!/bin/sh
-[ "$1" = build ] || exec "$real_cargo" "$@"
+[ "$1" = build ] || [ "$1" = rustc ] || exec "$real_cargo" "$@"
 : > .x/building
 "$real_cargo" "$@" || exit $?
 : > .x/built
