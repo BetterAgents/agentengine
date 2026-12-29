@@ -216,6 +216,16 @@ impl Motions {
         miss(old, wanted, path) - miss(new, wanted, path) > margin.max(0.01)
     }
 
+    /// How much quicker the step from this row has to be played to go as fast as the wish.
+    /// Beyond these limits a figure looks hasty or asleep, and a longer or shorter stride is the lesser evil.
+    pub(super) fn haste(&self, i: usize, wish: &Wish) -> f64 {
+        let own = self.second(i);
+        let own = real::hypot(own.x(), own.z());
+        let wanted = wish.path.map_or(wish.speed, |path| path[2].0);
+        // Who stands or only turns has no speed to compare.
+        if wish.stops() || own < 0.2 { 1. } else { (real::hypot(wanted.x(), wanted.z()) / own).clamp(0.5, 2.) }
+    }
+
     pub(super) fn pauses(&self, i: usize) -> bool {
         self.quiet(i, i, ROWS)
     }

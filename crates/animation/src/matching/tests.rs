@@ -836,7 +836,7 @@ fn an_explicit_stop_does_not_repeat_a_short_step_forever() {
 
 #[test]
 fn playing_past_the_only_eligible_row_still_lets_the_first_pose_fade() {
-    let (mut world, mut lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'"));
     let mut short = short_step();
     // Neither clip has room for a whole search interval. The only moving row must still play.
     short.frames.drain(33..121);
@@ -1045,7 +1045,7 @@ fn a_stop_avoids_prolonging_motion_at_a_forced_exit() {
 
 #[test]
 fn each_forced_cut_plays_its_predicted_second() {
-    let (mut world, mut lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'"));
     let mut set = walks();
     for frame in &mut set.frames[..121] {
         frame.root.x += frame.index as f32 * 0.01;
@@ -1198,6 +1198,27 @@ fn a_stationary_tail_keeps_its_gesture_and_beats_and_can_leave_on_a_wish() {
     go(&mut world, &lib, who, 601, DT, 1.);
     assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
     assert!(world.global(who).origin.z < 0.);
+}
+
+#[test]
+fn the_game_can_go_quicker_or_slower_than_the_recording() {
+    // The recorded step goes 1 m/s. Too much haste looks silly, so the rest is left to the feet.
+    for (lead, speed, haste) in [("game", 1.4, 1.4), ("game", 0.8, 0.8), ("game", 9., 2.), ("clip", 1.4, 1.)] {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
+        let mut set = walks();
+        set.clips.truncate(2);
+        set.frames.truncate(242);
+        set.features.truncate(242);
+        index(&mut set);
+        lib.add_motions("walks", set);
+        for tick in 0..30 {
+            go(&mut world, &lib, who, tick, DT, speed);
+        }
+        let playing = current(&world, who);
+        let cut = playing.cuts.last().unwrap();
+        assert_eq!(cut.clip, 1);
+        assert!((playing.time - cut.time - 0.5 * haste).abs() < 1e-6, "{lead} {speed}: {}", playing.time - cut.time);
+    }
 }
 
 #[test]

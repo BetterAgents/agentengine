@@ -436,6 +436,9 @@ pub(crate) fn step(
     let Some(cut) = playing.cuts.last() else { return };
     let sequence = &matched.clips[usize::from(cut.clip)];
     let length = f64::from(sequence.clip.length);
+    // Where the game moves the figure its steps are played quicker or slower, as those of a gait are.
+    let haste = if matched.lead == Lead::Game { set.haste(sequence.row(cut.time), &wish) } else { 1. };
+    let elapsed = elapsed * haste;
     // The playhead is independent of how much of this pose was already visible.
     let from = if switched { cut.time } else { playing.time }.min(length);
     let mut to = (from + elapsed).min(length);
