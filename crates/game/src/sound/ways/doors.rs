@@ -290,7 +290,7 @@ impl Doors {
             let own = faults.iter().filter_map(|(mark, _)| Some((*mark, map.owner(*mark)?)));
             self.waits.extend(own.filter(|(_, cell)| away(cell)).map(|(mark, cell)| (mark, cell.clone())));
         }
-        let waits = |mark| map.is_some() && self.waits.contains_key(mark);
+        let waits = |mark: &Entity| map.is_some() && self.waits.contains_key(mark);
         let (later, now): (Vec<_>, _) = std::mem::take(&mut self.faults).into_iter().partition(|(mark, _)| waits(mark));
         self.faults = later;
         now.into_iter().map(|(_, fault)| fault).collect()
