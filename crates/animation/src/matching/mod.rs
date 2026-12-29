@@ -6,7 +6,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cuts::{base, first, left, step};
+pub(crate) use cuts::{base, first, left, planted, step};
 
 use crate::{Clip, Graph, Library, Overlay, Rig, State, mannequin, retarget};
 use agentengine_assets::Model;

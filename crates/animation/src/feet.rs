@@ -153,6 +153,7 @@ pub fn plant_feet_on(
         let own = Own { feet: None, ..Own::of(world, entity, library, 0) };
         let pose = machine.body_pose(animator, &own);
         let (place, legs) = (own.place, own.build.map_or(1.0, |build| build.legs));
+        let recorded = if feet.stay { crate::matching::planted(&machine, animator) } else { None };
         let away = feet.soles().map(|sole| Vec3::new(sole.away.x, 0.0, sole.away.z));
         let reach = feet.reach.max(0.0);
         let mut look = |at: Vec3| {
@@ -204,6 +205,7 @@ pub fn plant_feet_on(
             let way = feet.was.map_or(Vec3::ZERO, |was| place.origin - was - carried);
             Gait {
                 clip,
+                recorded: recorded.filter(|_| pair == 0),
                 leg,
                 stands,
                 speed: (way.x() * way.x() + way.z() * way.z()).sqrt() / seconds.max(1e-6),
@@ -217,17 +219,23 @@ pub fn plant_feet_on(
             found.iter().zip(&toes).map(|((height, ..), toe)| height - slope * ahead(*toe)).fold(0.0, f64::min);
 
         let Some(feet) = world.get_mut::<Feet>(entity) else { continue };
+        let (mut hips, mut rate) = (lowest, 10.0);
         if let Some(gaits) = gaits {
             let [a, b, c, d] = feet.soles_mut();
             gaits.iter().zip([[a, b], [c, d]]).for_each(|(gait, pair)| gait.settle(pair));
             feet.was = Some(place.origin);
+            if recorded.is_some() {
+                // Before a foot is so far away that it takes a step, a straight leg no longer reaches it.
+                hips = lowest.min(-stretch(&machine.rig, feet, &place, &pose)).max(lowest - 0.15 * gaits[0].leg);
+                rate = 20.0;
+            }
         }
         let near = |rate: f64| 1.0 - real::exp(-seconds * rate);
         for (sole, (height, normal, _)) in feet.soles_mut().into_iter().zip(found) {
             sole.lift += (height - sole.lift) * near(18.0);
             sole.normal = space::direction(sole.normal.lerp(normal, near(18.0)), Vec3::UP);
         }
-        feet.hips += (lowest - feet.hips) * near(10.0);
+        feet.hips += (hips - feet.hips) * near(rate);
         feet.pitch += (pitch - feet.pitch) * near(10.0);
     }
 }
@@ -273,6 +281,8 @@ struct Clipped {
 /// What decides whether a foot stays.
 struct Gait {
     clip: [Clipped; 2],
+    /// Which feet stand in the recording that is played, if it is one.
+    recorded: Option<[bool; 2]>,
     /// The length of a leg in metres. A child makes smaller steps.
     leg: f64,
     /// Whether the figure is on the ground at all.
@@ -293,6 +303,8 @@ fn wrapped(angle: f64) -> f64 {
 impl Gait {
     fn settle(&self, soles: [&mut Sole; 2]) {
         let walks = self.speed > 0.45 * self.leg;
+        // The next step of a gait catches up. A recording can hold a foot down for longer than the leg reaches.
+        let strides = walks && self.recorded.is_none();
         // A foot goes up before it goes on.
         let ease = |part: f64| {
             let part = ((part - 0.12) / 0.76).clamp(0.0, 1.0);
@@ -301,9 +313,10 @@ impl Gait {
         // How badly a foot stands, where 1 is as far as it may.
         let mut need = [0.0; 2];
         let mut soles = soles;
-        for ((sole, clip), need) in soles.iter_mut().zip(&self.clip).zip(&mut need) {
-            let low = self.stands && clip.height < self.leg * if sole.stands { 0.08 } else { 0.05 };
-            if sole.step > 0.0 && !walks && self.stands {
+        for (i, ((sole, clip), need)) in soles.iter_mut().zip(&self.clip).zip(&mut need).enumerate() {
+            let low = clip.height < self.leg * if sole.stands { 0.08 } else { 0.05 };
+            let low = self.stands && self.recorded.map_or(low, |down| down[i]);
+            if sole.step > 0.0 && !strides && self.stands {
                 let part = (sole.step + self.seconds / CATCH_UP).min(1.0);
                 let left = (1.0 - ease(part)) / (1.0 - ease(sole.step)).max(1e-9);
                 sole.away = Vec3::new(sole.away.x, 0.0, sole.away.z).by(left as f32);
@@ -319,7 +332,7 @@ impl Gait {
                 let gap = f64::from(space::length(sole.away)) / self.leg;
                 *need = (gap / if walks { 0.45 } else { 0.15 }).max(sole.turned.abs() / if walks { 1.0 } else { 0.5 });
                 // A body that is somewhere else at once did not walk there.
-                if walks && *need > 1.0 || gap > 1.2 {
+                if strides && *need > 1.0 || gap > 1.2 {
                     (sole.stands, *need) = (false, 0.0);
                 }
             } else {
@@ -336,7 +349,7 @@ impl Gait {
         let busy = soles.iter().any(|sole| sole.step > 0.0);
         let first = usize::from(need[1] > need[0]);
         for (i, sole) in soles.into_iter().enumerate() {
-            if !walks && need[i] > 1.0 && (need[i] > 2.4 || !busy && i == first) {
+            if !strides && need[i] > 1.0 && (need[i] > 2.4 || !busy && i == first) {
                 sole.step = 1e-3;
             }
         }
@@ -409,6 +422,19 @@ pub(crate) fn stand(rig: &Rig, feet: &Feet, legs: f64, place: &Transform3D, pose
         let now = pose.heading(skeleton, Some(ankle));
         pose.turn_bone(skeleton, ankle, heading * space::conjugate(now));
     }
+}
+
+/// How far the hips have to come down so that both legs reach the feet that stay, in metres.
+fn stretch(rig: &Rig, feet: &Feet, place: &Transform3D, pose: &Pose) -> f64 {
+    let size = space::length(place.basis.column(1)).max(1e-6);
+    let back = space::conjugate(space::unit(place.basis.get_rotation_quaternion()));
+    let held = rig.all_feet().zip(feet.soles()).filter(|(_, sole)| sole.stands);
+    let short = held.map(|(foot, sole)| {
+        let away = turn(back, sole.away + Vec3::new(0.0, sole.lift as f32, 0.0)).by(1.0 / size);
+        let target = pose.position(&rig.skeleton, foot.ankle) + away;
+        too_short(rig, &Planted { ankle: foot.ankle, target, heading: Quat::IDENTITY, down: 1.0 }, pose)
+    });
+    f64::from(short.fold(0.0, f32::max) * size)
 }
 
 /// Where a foot goes, in the space of the model.

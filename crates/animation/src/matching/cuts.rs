@@ -5,7 +5,7 @@ use crate::animator::{Passed, Told};
 use crate::clip::Travel;
 use crate::machine::Machine;
 use crate::space::{self, By};
-use crate::{Clip, Parameter, Playing, Pose};
+use crate::{Animator, Clip, Parameter, Playing, Pose};
 use agentengine_core::math::real;
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use std::collections::BTreeMap;
@@ -494,6 +494,14 @@ pub(crate) fn step(
     while playing.cuts.len() > 1 && playing.cuts[0].since >= 10. * HALF_LIFE {
         forget_first(&mut playing.cuts);
     }
+}
+
+/// Which feet stand at this moment of the recording, if a recording is played.
+pub(crate) fn planted(machine: &Machine, animator: &Animator) -> Option<[bool; 2]> {
+    let playing = animator.current()?;
+    let matched = machine.states[machine.find(&playing.state)?].matching.as_ref()?;
+    let sequence = matched.clips.get(usize::from(playing.cuts.last()?.clip))?;
+    Some(matched.motions.as_ref()?.frames[sequence.row(playing.time)].planted)
 }
 
 pub(crate) fn left(matched: &Matched, playing: &Playing) -> f64 {
