@@ -280,7 +280,7 @@ impl Herd {
         }
         let mut blend = Vec::new();
         if variant.dual {
-            blend.extend((0..count).map(|i| u32::from(own.share(i)) | (u32::from(rest.pivot(surface, i)) << 16)));
+            blend.extend((0..count).map(|i| u32::from(own.share(i)) | (u32::from(own.pivot(i)) << 16)));
             apart = weld::same(count, |i| (apart[i], blend[i]));
         }
         for target in own.morphs.iter().filter(|target| !target.is_empty()) {
@@ -627,7 +627,7 @@ mod tests {
         if dual {
             own.dual = vec![0, 117, 255];
         }
-        Ok(Skin::new(mesh, vec![own], 8)?.blend(if dual { Blend::Dual } else { Blend::Linear }))
+        Skin::blended(mesh, vec![own], 8, if dual { Blend::Dual } else { Blend::Linear })
     }
 
     fn turned(t: f64) -> [Transform3D; 8] {
@@ -702,60 +702,38 @@ mod tests {
 
     #[cfg(feature = "models")]
     #[test]
-    fn exact_and_near_ties_keep_the_source_hemisphere_on_the_processor_and_card() -> Result<()> {
-        use crate::models::{Skinning, pivot_model, skin_with};
+    fn exact_and_near_ties_turn_to_the_same_side_on_the_processor_and_card() -> Result<()> {
+        use crate::models::{Skinning, skin, skin_with, tests as made};
         let gpu = Gpu::headless()?;
         let mut graph = Graph::new(&gpu, 0)?;
         let pipeline = reader(&gpu);
         let mut skins = Skins::default();
         for exact in [false, true] {
-            let mut model = pivot_model(exact)?;
-            // The same mesh again with its first four bindings in reverse order.
-            // A different inverse bind keeps the seam pass from joining the two copies.
-            let mut other = model.skins[0].clone();
-            other.nodes = vec![model.nodes.len() as u32];
-            other.joints[..4].reverse();
-            other.inverse_binds[..4].reverse();
-            other.inverse_binds[0].origin.x = 0.25;
-            model.nodes.push(model.nodes[0].clone());
-            model.skins.push(other);
-            let pose: Vec<_> = model
-                .joints()
-                .iter()
-                .map(|joint| {
-                    let degrees: f64 = match joint.node {
-                        2 => 120.,
-                        3 => -120.,
-                        _ => 0.,
-                    };
-                    let basis = Quat::from_axis_angle(Vec3::RIGHT, degrees.to_radians()).into();
-                    Transform3D { basis, origin: Vec3::ZERO }
-                })
-                .collect();
+            // The other mesh has a skin that numbers the first four bones backwards.
+            let corners = made::pivot_corners(exact);
+            let model = made::model(5, &[(&[0, 1, 2, 3, 4], corners.clone()), (&[3, 2, 1, 0, 4], corners)])?;
+            let pose: Vec<_> = model.joints().iter().map(|joint| made::turned(joint.node)).collect();
+            // Reproduce both wrong decisions: the first slot of the file for an exact tie, and the largest
+            // rounded weight for a strongest joint that rounding hides.
+            let plain = skin(&model, &[])?;
+            let mut rows = plain.surfaces().to_vec();
+            for own in rows.iter_mut().filter(|_| !exact) {
+                for (joints, weights) in own.joints.iter_mut().zip(&mut own.weights) {
+                    let most = (0..4).fold(0, |a, b| if weights[b] > weights[a] { b } else { a });
+                    joints.swap(0, most);
+                    weights.swap(0, most);
+                }
+            }
+            let torn = Skin::blended(plain.mesh().clone(), rows, plain.joints(), Blend::Dual)?.figure();
+            torn.pose(&pose, &[])?;
             for limit in [4, 8] {
-                let suit = skin_with(&model, &[], Skinning::Dual, limit, None)?;
+                let suit = skin_with(&model, &[], Skinning::Dual, limit)?;
                 let shape = &suit.mesh().surfaces()[0];
                 let apart = weld::same(shape.positions.len(), |i| suit.surfaces()[0].joints[i]);
                 let kept = load_apart(shape, true, &apart)?.kept;
                 let a = shape.positions.iter().position(|&p| p == Vec3::UP).unwrap();
                 let b = shape.positions.iter().position(|p| p.x > 0.).unwrap();
-                // Reproduce both old decisions: the first file slot for an exact tie,
-                // and the largest rounded weight for a unique source winner.
-                let control = if exact {
-                    let plain = skin_with(&model, &[], Skinning::Linear, limit, None)?;
-                    assert_eq!(plain.surfaces()[0].joints[a], [0, 3, 1, 2]);
-                    assert_eq!(plain.surfaces()[0].joints[b], [1, 3, 0, 2]);
-                    assert_eq!(plain.surfaces()[0].weights, suit.surfaces()[0].weights);
-                    let switched = plain.clone().blend(Blend::Dual);
-                    assert_eq!(switched.surfaces()[0].joints, suit.surfaces()[0].joints);
-                    assert_eq!(switched.blend(Blend::Linear).surfaces()[0].joints, plain.surfaces()[0].joints);
-                    Skin::prepare(plain.mesh().clone(), plain.surfaces().to_vec(), plain.joints(), Some(Vec::new()))?
-                } else {
-                    Skin::new(suit.mesh().clone(), suit.surfaces().to_vec(), suit.joints())?
-                };
-                let old = control.blend(Blend::Dual).figure();
-                old.pose(&pose, &[])?;
-                let mesh = old.mesh();
+                let mesh = torn.mesh();
                 let points = mesh.points(0);
 
                 let figure = suit.figure();
@@ -777,15 +755,15 @@ mod tests {
                     assert!((now - cpu[i]).length() < 1e-5);
                     assert!((now - shape.positions[i]).length() < 1e-5);
                 }
-                for (base, pivot) in [(0, 0), (3, if exact { 8 } else { 5 })] {
+                for (base, pivot) in [(0, 0), (3, 8)] {
                     let (a, b) = (base + a, base + b);
-                    assert_eq!([suit.0.pivot(0, a), suit.0.pivot(0, b)], [pivot; 2]);
+                    assert_eq!([a, b].map(|i| suit.surfaces()[0].pivot(i)), [pivot; 2]);
                     let split = (points[a] - points[b]).length();
                     assert!(split > 1.3, "{split}");
                     let processor = (cpu[a] - cpu[b]).length();
                     let graphics = (card[a] - card[b]).length();
                     eprintln!(
-                        "{limit} joints, exact={exact}, pivot={pivot}, 1 mm at rest: old {split} m, CPU {processor} m, GPU {graphics} m"
+                        "{limit} joints, exact={exact}, pivot={pivot}, 1 mm at rest: wrong first joint {split} m, CPU {processor} m, GPU {graphics} m"
                     );
                     assert!((processor - 0.001).abs() < 1e-6 && (graphics - 0.001).abs() < 1e-6);
                 }
@@ -817,7 +795,7 @@ mod tests {
                 own.weights.fill([1., 0., 0., 0.]);
                 own.more = vec![([1, 0, 0, 0], [2., 0., 0., 0.]); 3];
             }
-            let figure = Skin::new(mesh.clone(), vec![own], 2)?.blend(Blend::Dual).figure();
+            let figure = Skin::blended(mesh.clone(), vec![own], 2, Blend::Dual)?.figure();
             figure.pose(&pose, &[])?;
             figure.previous_pose(None)?;
             let bent = figure.mesh();
@@ -855,7 +833,7 @@ mod tests {
             if angles.len() == 8 {
                 own.more = vec![([4, 5, 6, 7], [1.; 4]); 3];
             }
-            let figure = Skin::new(mesh.clone(), vec![own], angles.len())?.blend(Blend::Dual).figure();
+            let figure = Skin::blended(mesh.clone(), vec![own], angles.len(), Blend::Dual)?.figure();
             let pose: Vec<_> = angles
                 .iter()
                 .map(|&angle| Transform3D {

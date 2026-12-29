@@ -42,7 +42,8 @@ pub enum Blend {
 /// How the vertices of one surface move. All lists have one entry for each vertex, or none.
 #[derive(Clone, Debug, Default)]
 pub struct Bends {
-    /// Up to four joints that a vertex follows.
+    /// Up to four joints that a vertex follows. With [`Blend::Dual`] the rotations turn to the side of the first
+    /// one with weight, so put the strongest there, and the same one in every copy of a vertex.
     pub joints: Vec<[u16; 4]>,
     /// How much it follows each of them. They are scaled to add up to one. A vertex without weight, and a
     /// surface without joints, follows joint 0.
@@ -56,70 +57,23 @@ pub struct Bends {
     pub morphs: Vec<Vec<(Vec3, Vec3)>>,
 }
 
-/// A complete row that changes when choosing another blend. Seam reconciliation
-/// can replace the second quartet and the weights as well as the first four IDs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Influences {
-    pub joints: [u16; 4],
-    weights: [f32; 4],
-    more: Option<([u16; 4], [f32; 4])>,
-}
-
-pub(crate) type Alternates = BTreeMap<(usize, usize), Influences>;
-
-impl Influences {
-    #[cfg(feature = "models")]
-    pub(crate) fn slots(self) -> ([u16; 8], [f32; 8]) {
-        let (j, w) = self.more.unwrap_or_default();
-        (bytemuck::cast([self.joints, j]), bytemuck::cast([self.weights, w]))
-    }
-
-    #[cfg(feature = "models")]
-    pub(crate) fn edit(&mut self, apply: impl FnOnce(&mut [u16], &mut [f32])) {
-        if let Some((more, weights)) = &mut self.more {
-            let mut j: [u16; 8] = bytemuck::cast([self.joints, *more]);
-            let mut w: [f32; 8] = bytemuck::cast([self.weights, *weights]);
-            apply(&mut j, &mut w);
-            [self.joints, *more] = bytemuck::cast(j);
-            [self.weights, *weights] = bytemuck::cast(w);
-        } else {
-            apply(&mut self.joints, &mut self.weights);
-        }
-    }
-
-    pub(crate) fn swap(&mut self, own: &mut Bends, i: usize) {
-        std::mem::swap(&mut self.joints, &mut own.joints[i]);
-        std::mem::swap(&mut self.weights, &mut own.weights[i]);
-        if let Some(more) = &mut self.more {
-            std::mem::swap(more, &mut own.more[i]);
-        }
-    }
-
-    fn normalize(&mut self, surface: usize, vertex: usize, joints: usize) -> Result<()> {
-        let more = self.more.iter().flat_map(|(j, w)| j.iter().zip(w));
-        let mut parts = self.joints.iter().zip(&self.weights).chain(more);
-        let sum: f32 = parts.clone().map(|(_, w)| w).sum();
-        if !sum.is_finite() || parts.any(|(&j, &w)| w < 0. || (w > 0. && usize::from(j) >= joints)) {
-            return Err(Fault::new(format!(
-                "Surface {surface} of the skin has invalid joints or weights at vertex {vertex} for {joints} joints"
-            ))
-            .fix("Give one row per vertex, with finite non-negative weights on joints of this skin"));
+impl Bends {
+    /// Scale the weights of a vertex to one. Nothing if a weight is not usable or its joint is missing.
+    fn normalize(&mut self, i: usize, joints: usize) -> Option<()> {
+        let mut more = self.more.get_mut(i);
+        let rest = more.iter().flat_map(|(j, w)| j.iter().zip(w));
+        let mut all = self.joints[i].iter().zip(&self.weights[i]).chain(rest);
+        let sum: f32 = all.clone().map(|(_, w)| w).sum();
+        if !sum.is_finite() || all.any(|(&j, &w)| w < 0. || (w > 0. && usize::from(j) >= joints)) {
+            return None;
         }
         if sum > 0. {
-            self.weights = self.weights.map(|w| w / sum);
-            if let Some((_, weights)) = &mut self.more {
-                *weights = weights.map(|w| w / sum);
-            }
+            self.weights[i] = self.weights[i].map(|w| w / sum);
+            more.iter_mut().for_each(|(_, weights)| *weights = weights.map(|w| w / sum));
         } else {
-            (self.weights, self.joints) = ([1., 0., 0., 0.], [0; 4]);
+            (self.weights[i], self.joints[i]) = ([1., 0., 0., 0.], [0; 4]);
         }
-        Ok(())
-    }
-}
-
-impl Bends {
-    pub(crate) fn row(&self, i: usize) -> Influences {
-        Influences { joints: self.joints[i], weights: self.weights[i], more: self.more.get(i).copied() }
+        Some(())
     }
 
     pub(crate) fn parts(&self, i: usize) -> impl Clone + Iterator<Item = (u16, f32)> + '_ {
@@ -127,9 +81,9 @@ impl Bends {
         self.joints[i].iter().zip(&self.weights[i]).chain(more).filter_map(|(&j, &w)| (w > 0.).then_some((j, w)))
     }
 
-    /// Procedural or redistributed weights can be in any order. Keep the first of a tie.
-    fn strongest(&self, i: usize) -> u16 {
-        self.parts(i).fold((0, 0.), |a, b| if b.1 > a.1 { b } else { a }).0
+    /// The joint that decides the side of a dual blend. Rounded weights cannot say which one was the strongest.
+    pub(crate) fn pivot(&self, i: usize) -> u16 {
+        self.parts(i).next().unwrap_or_default().0
     }
 
     pub(crate) fn share(&self, i: usize) -> u8 {
@@ -190,34 +144,13 @@ pub(crate) struct Rest {
     pub joints: usize,
     pub targets: usize,
     pub blend: Blend,
-    /// Only palette edits that can change the source winner need another comparison.
-    /// No mask is needed without a palette. Procedural skins have no source order.
-    redistributed: Option<Vec<Vec<bool>>>,
-    alternate: Alternates,
-    /// Defer the seam pass until a linear skin first asks for dual blending.
-    #[cfg(feature = "models")]
-    pending: Option<Vec<u16>>,
     /// What each joint moves: the lowest and the highest corner before it is bent.
     boxes: Vec<Option<[Vec3; 2]>>,
-    /// The points bent by the same joints, with the strongest joint first. Only for dual blending.
-    shared: BTreeMap<Vec<u16>, [Vec3; 2]>,
+    /// Around the points bent by the same joints, and the least weight of the first of them, which decides the
+    /// side. Only for dual blending.
+    shared: BTreeMap<Vec<u16>, ([Vec3; 2], f32)>,
     /// The lowest and the highest offset of each target.
     reach: Vec<[Vec3; 2]>,
-}
-
-impl Rest {
-    pub(crate) fn pivot(&self, surface: usize, i: usize) -> u16 {
-        let own = &self.surfaces[surface];
-        if let Some(changed) = &self.redistributed
-            && changed.get(surface).is_none_or(|row| !row[i])
-            && own.weights[i][0] > 0.
-        {
-            // The cooker gives the rounding residual to the first joint. Comparing
-            // the rounded weights again can point the blend into another hemisphere.
-            return own.joints[i][0];
-        }
-        own.strongest(i)
-    }
 }
 
 /// More vertices than this in one surface need too many groups of a compute pass.
@@ -225,17 +158,13 @@ const MOST: usize = 64 * 65_535;
 
 impl Skin {
     /// `mesh` is the shape without a pose. There is one entry in `surfaces` for each of its surfaces, and
-    /// `joints` matrices will come with each pose.
+    /// `joints` matrices will come with each pose. The joints are blended linearly.
     pub fn new(mesh: Mesh, surfaces: Vec<Bends>, joints: usize) -> Result<Self> {
-        Self::prepare(mesh, surfaces, joints, None)
+        Self::blended(mesh, surfaces, joints, Blend::Linear)
     }
 
-    pub(crate) fn prepare(
-        mesh: Mesh,
-        mut surfaces: Vec<Bends>,
-        joints: usize,
-        redistributed: Option<Vec<Vec<bool>>>,
-    ) -> Result<Self> {
+    /// As [`Self::new`] with another blend.
+    pub fn blended(mesh: Mesh, mut surfaces: Vec<Bends>, joints: usize, blend: Blend) -> Result<Self> {
         if surfaces.len() != mesh.surfaces().len() || mesh.bent().is_some() {
             let cause = format!("{} surfaces of a mesh with {}", surfaces.len(), mesh.surfaces().len());
             return Err(Fault::new(cause).fix("Give one `Bends` for each surface of a mesh that is no figure"));
@@ -243,6 +172,7 @@ impl Skin {
         let joints = joints.max(1);
         let targets = surfaces.iter().map(|s| s.morphs.len()).max().unwrap_or(0);
         let mut boxes: Vec<Option<[Vec3; 2]>> = vec![None; joints];
+        let mut shared = BTreeMap::new();
         let mut reach = vec![[Vec3::ZERO; 2]; targets];
         for (i, (own, shape)) in surfaces.iter_mut().zip(mesh.surfaces()).enumerate() {
             let count = shape.positions.len();
@@ -252,7 +182,7 @@ impl Skin {
             };
             if own.joints.is_empty() && own.weights.is_empty() {
                 own.joints = vec![[0; 4]; count];
-                own.weights = vec![[0.; 4]; count];
+                own.weights = vec![[1., 0., 0., 0.]; count];
             }
             if own.joints.len() != count || own.weights.len() != count || count > MOST {
                 return wrong(&format!(
@@ -268,87 +198,29 @@ impl Skin {
                 return wrong("a second set of joints or blend shares with another number of vertices");
             }
             for (k, point) in shape.positions.iter().enumerate() {
-                let mut row = own.row(k);
-                row.normalize(i, k, joints)?;
-                row.swap(own, k);
-                include(&mut boxes, own, k, *point);
+                if own.normalize(k, joints).is_none() {
+                    return wrong(&format!("invalid joints or weights at vertex {k} for {joints} joints"));
+                }
+                for (joint, _) in own.parts(k) {
+                    let known = boxes[usize::from(joint)].get_or_insert([*point; 2]);
+                    *known = [known[0].min(*point), known[1].max(*point)];
+                }
+                if blend == Blend::Dual && own.share(k) != 0 {
+                    let (pivot, weight) = own.parts(k).next().unwrap_or_default();
+                    let mut together: Vec<_> = own.parts(k).map(|(j, _)| j).collect();
+                    together.sort_unstable_by_key(|&j| (j != pivot, j));
+                    if together.last().is_some_and(|&j| j != pivot) {
+                        let known = shared.entry(together).or_insert(([*point; 2], weight));
+                        *known = ([known.0[0].min(*point), known.0[1].max(*point)], known.1.min(weight));
+                    }
+                }
             }
             for (reach, offsets) in reach.iter_mut().zip(&own.morphs) {
                 *reach = offsets.iter().fold(*reach, |[low, high], (offset, _)| [low.min(*offset), high.max(*offset)]);
             }
             own.morphs.resize(targets, Vec::new());
         }
-        Ok(Self(Arc::new(Rest {
-            mesh,
-            surfaces,
-            joints,
-            targets,
-            blend: Blend::Linear,
-            redistributed,
-            alternate: Alternates::new(),
-            #[cfg(feature = "models")]
-            pending: None,
-            boxes,
-            shared: BTreeMap::new(),
-            reach,
-        })))
-    }
-
-    #[cfg(feature = "models")]
-    pub(crate) fn with_alternate(mut self, mut rows: Alternates, pending: Option<Vec<u16>>) -> Result<Self> {
-        let rest = Arc::make_mut(&mut self.0);
-        for (&(s, i), row) in &mut rows {
-            row.normalize(s, i, rest.joints)?;
-        }
-        rest.alternate = rows;
-        rest.pending = pending;
-        Ok(self)
-    }
-
-    /// Choose the blend when preparing the skin, before making its figures.
-    pub fn blend(mut self, blend: Blend) -> Self {
-        if self.0.blend != blend {
-            let rest = Arc::make_mut(&mut self.0);
-            rest.blend = blend;
-            rest.shared.clear();
-            let changed = !rest.alternate.is_empty();
-            for (&(s, i), row) in &mut rest.alternate {
-                row.swap(&mut rest.surfaces[s], i);
-            }
-            #[cfg(feature = "models")]
-            if let Some(bindings) = rest.pending.take() {
-                crate::models::reconcile(
-                    rest.mesh.surfaces(),
-                    &mut rest.surfaces,
-                    &bindings,
-                    &mut rest.alternate,
-                    crate::models::Seams::Prepared(rest.redistributed.as_deref_mut().filter(|m| !m.is_empty())),
-                );
-            }
-            if changed || !rest.alternate.is_empty() {
-                // A tie across fourth place can change the set of bones, too.
-                rest.boxes.fill(None);
-                for (own, shape) in rest.surfaces.iter().zip(rest.mesh.surfaces()) {
-                    for (i, &p) in shape.positions.iter().enumerate() {
-                        include(&mut rest.boxes, own, i, p);
-                    }
-                }
-            }
-            if blend == Blend::Dual {
-                for (s, (own, shape)) in rest.surfaces.iter().zip(rest.mesh.surfaces()).enumerate() {
-                    for (i, &p) in shape.positions.iter().enumerate().filter(|(i, _)| own.share(*i) != 0) {
-                        let pivot = rest.pivot(s, i);
-                        let mut together: Vec<_> = own.parts(i).map(|(j, _)| j).collect();
-                        together.sort_unstable_by_key(|&j| (j != pivot, j));
-                        if together.last().is_some_and(|&j| j != pivot) {
-                            let bounds = rest.shared.entry(together).or_insert([p; 2]);
-                            *bounds = [bounds[0].min(p), bounds[1].max(p)];
-                        }
-                    }
-                }
-            }
-        }
-        self
+        Ok(Self(Arc::new(Rest { mesh, surfaces, joints, targets, blend, boxes, shared, reach })))
     }
 
     /// One more figure. It stands as the mesh was made until it gets a pose.
@@ -379,13 +251,6 @@ impl Skin {
     /// How many weights of morph targets a pose can have.
     pub fn targets(&self) -> usize {
         self.0.targets
-    }
-}
-
-fn include(boxes: &mut [Option<[Vec3; 2]>], own: &Bends, i: usize, point: Vec3) {
-    for (joint, _) in own.parts(i) {
-        let known = boxes[usize::from(joint)].get_or_insert([point; 2]);
-        *known = [known[0].min(point), known[1].max(point)];
     }
 }
 
@@ -485,7 +350,7 @@ impl Pose {
         if self.turns.is_empty() || own.share(i) == 0 {
             return linear;
         }
-        let pivot = self.turns[usize::from(rest.pivot(surface, i))];
+        let pivot = self.turns[usize::from(own.pivot(i))];
         let mut turn = Quat::ZERO;
         let mut twice = turn;
         let mut scaled = Vec3::ZERO;
@@ -507,7 +372,7 @@ impl Pose {
 
     /// A dual blend can leave the linear hull. For two joints allow half their widest separation.
     /// Count the separation before turning too, since different scales can give the same final point.
-    fn allowance(&self, group: &[u16], [low, high]: [Vec3; 2]) -> f64 {
+    fn allowance(&self, group: &[u16], [low, high]: [Vec3; 2], weight: f32) -> f64 {
         let mut widest = 0_f64;
         for x in [low.x, high.x] {
             for y in [low.y, high.y] {
@@ -529,14 +394,14 @@ impl Pose {
             }
         }
         // Three or more rotations can nearly cancel. For the signed sum r of unit turns, the
-        // projection on the strongest turn bounds |r| below. By Cauchy-Schwarz the sum of
+        // projection on the first turn bounds |r| below. By Cauchy-Schwarz the sum of
         // w_i w_j |q_i - q_j| / |r| over pairs is at most sqrt((1 - 1/n) (1/|r|² - 1) / 2).
         let mut factor = 0.5_f64;
         if group.len() > 2 {
             let pivot = self.turns[usize::from(group[0])];
             let least = group[1..].iter().map(|&j| pivot.dot(self.turns[usize::from(j)]).abs()).fold(1., f64::min);
             let others = 1. - 1. / group.len() as f64;
-            let length = 1. - others * (1. - least);
+            let length = 1. - (1. - f64::from(weight)) * (1. - least);
             factor = factor.max((0.5 * others * (1. / (length * length) - 1.)).sqrt());
         }
         factor * widest
@@ -614,8 +479,9 @@ impl Now {
         let [low, high] = limits.unwrap_or_default();
         let mut bounds = Aabb::new(low, high - low);
         if !rest.shared.is_empty() {
-            let allowance =
-                rest.shared.iter().map(|(group, [lo, hi])| pose.allowance(group, [*lo + more[0], *hi + more[1]]));
+            let allowance = rest.shared.iter().map(|(group, ([low, high], weight))| {
+                pose.allowance(group, [*low + more[0], *high + more[1]], *weight)
+            });
             bounds = bounds.grow(allowance.fold(0., f64::max));
         }
         Self { pose, previous: None, bounds, revision: revision() }
@@ -679,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_weights_have_one_sum_and_one_strongest_joint() -> Result<()> {
+    fn all_eight_weights_have_one_sum_and_the_first_joint_decides_the_side() -> Result<()> {
         let mut own = Bends {
             joints: vec![[0, 1, 2, 3]; 3],
             weights: vec![[1.; 4]; 3],
@@ -687,7 +553,9 @@ mod tests {
             ..Default::default()
         };
         let skin = Skin::new(triangle()?, vec![own.clone()], 8)?;
-        assert_eq!(skin.surfaces()[0].strongest(0), 7);
+        assert_eq!(skin.surfaces()[0].pivot(0), 0);
+        let hole = Bends { weights: vec![[0., 0., 1., 1.]; 3], ..own.clone() };
+        assert_eq!(hole.pivot(0), 2);
         let figure = skin.figure();
         let mut pose = [Transform3D::IDENTITY; 8];
         pose[7].origin = Vec3::UP * 10.;
@@ -717,8 +585,8 @@ mod tests {
             dual: vec![0; 3],
             ..Default::default()
         };
-        let plain = Skin::new(triangle()?, vec![own], 4)?;
-        let dual = plain.clone().blend(Blend::Dual);
+        let plain = Skin::new(triangle()?, vec![own.clone()], 4)?;
+        let dual = Skin::blended(triangle()?, vec![own], 4, Blend::Dual)?;
         let mut pose = [Transform3D::IDENTITY; 4];
         pose[0].origin = Vec3::UP * 8.;
         let height = |skin: &Skin| -> Result<f32> {
@@ -728,7 +596,6 @@ mod tests {
         };
         assert_eq!(height(&plain)?, 2.);
         assert_eq!(height(&dual)?, 8. * 16386. / 65535.);
-        assert_eq!(height(&dual.blend(Blend::Linear))?, 2.);
         Ok(())
     }
 
@@ -740,7 +607,7 @@ mod tests {
             dual: vec![255, 0, 128],
             ..Default::default()
         };
-        let figure = Skin::new(triangle()?, vec![own], 2)?.blend(Blend::Dual).figure();
+        let figure = Skin::blended(triangle()?, vec![own], 2, Blend::Dual)?.figure();
         // Near opposite ends of the angle range the short way passes through half a turn.
         let turns = [-2.8, 2.8]
             .map(|angle| Transform3D { basis: Quat::from_axis_angle(Vec3::BACK, angle).into(), origin: Vec3::ZERO });
@@ -757,7 +624,7 @@ mod tests {
     fn scale_and_translation_can_cancel_at_both_ends_of_a_dual_blend() -> Result<()> {
         let mesh = Mesh::single(Surface { positions: vec![Vec3::RIGHT; 3], ..Surface::default() })?;
         let own = Bends { joints: vec![[0, 1, 0, 0]; 3], weights: vec![[1., 1., 0., 0.]; 3], ..Default::default() };
-        let figure = Skin::new(mesh, vec![own], 2)?.blend(Blend::Dual).figure();
+        let figure = Skin::blended(mesh, vec![own], 2, Blend::Dual)?.figure();
         let twice = Transform3D { basis: Basis::from_scale(Vec3::new(-2., -1., 1.)), origin: Vec3::RIGHT * 3. };
         figure.pose(&[Transform3D::IDENTITY, twice], &[])?;
         let p = figure.mesh().points(0)[0];
@@ -768,15 +635,19 @@ mod tests {
 
     #[test]
     fn three_turns_that_nearly_cancel_stay_inside_the_bounds() -> Result<()> {
-        let mesh = Mesh::single(Surface { positions: vec![Vec3::ZERO; 3], ..Surface::default() })?;
-        let own = Bends { joints: vec![[0, 1, 2, 0]; 3], weights: vec![[1., 1., 1., 0.]; 3], ..Default::default() };
-        let figure = Skin::new(mesh, vec![own], 3)?.blend(Blend::Dual).figure();
         let pose = [0., 1., -1.]
             .map(|s| Transform3D { basis: Quat::from_axis_angle(Vec3::RIGHT, s * 3.13).into(), origin: Vec3::UP * s });
-        figure.pose(&pose, &[])?;
-        let p = figure.mesh().points(0)[0];
-        assert!(p.z.abs() > 1.9, "{p:?}");
-        assert!(figure.bounds().has_point(p));
+        // The first joint need not be the strongest. The weaker it is, the further a point can go.
+        for (first, far) in [(1., 1.9), (0.05, 20.)] {
+            let mesh = Mesh::single(Surface { positions: vec![Vec3::ZERO; 3], ..Surface::default() })?;
+            let (joints, weights) = (vec![[0, 1, 2, 0]; 3], vec![[first, 1., 1., 0.]; 3]);
+            let own = Bends { joints, weights, ..Default::default() };
+            let figure = Skin::blended(mesh, vec![own], 3, Blend::Dual)?.figure();
+            figure.pose(&pose, &[])?;
+            let p = figure.mesh().points(0)[0];
+            assert!(p.z.abs() > far, "{p:?}");
+            assert!(figure.bounds().has_point(p));
+        }
         Ok(())
     }
 
@@ -789,7 +660,7 @@ mod tests {
             morphs: vec![vec![(Vec3::new(-0.1, 0.2, 0.1), Vec3::ZERO); 3]],
             ..Default::default()
         };
-        let figure = Skin::new(triangle()?, vec![own], 8)?.blend(Blend::Dual).figure();
+        let figure = Skin::blended(triangle()?, vec![own], 8, Blend::Dual)?.figure();
         let mut seed = 7_u32;
         let mut next = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

@@ -941,7 +941,7 @@ impl Stage {
                 let mut materials = soft_parts(file, library)?;
                 // For what has none.
                 materials.push(render::Material::new(Soft { alone: true, ..Soft::default() }));
-                let suit = models::skin_with(file, &materials, bending.method, bending.joints, None)?;
+                let suit = models::skin_with(file, &materials, bending.method, bending.joints)?;
                 Ok(Some((suit, materials)))
             });
             let made = made.and_then(|made: Result<_, Fault>| {
