@@ -1110,7 +1110,9 @@ fn own_roots_that_always_change_leave_a_tick_to_what_has_waited_long() -> Result
         pair.yard.world.insert(large, Owner(if own_is_large { 2 } else { 0 }));
         pair.settle()?;
         // One of them changes in every tick, the other once.
-        let bulk = |pair: &mut Pair, word| drop(pair.yard.world.insert(large, Bulk { words: [word; 16300] }));
+        let bulk = |pair: &mut Pair, word| {
+            pair.yard.world.insert(large, Bulk { words: [word; 16300] });
+        };
         let has = |pair: &Pair| Some(pair.guest.game().world.get::<Bulk>(pair.local(large)?)?.words[0]);
         let (mut late, mut last) = (0, 0);
         for tick in 1..=400 {
