@@ -1027,6 +1027,12 @@ fn a_stop_keeps_its_discount_while_finishing_the_gesture() {
 
 #[test]
 fn a_stationary_gesture_finishes_its_beats_without_a_stay_discount() {
+    for sway in [0., 0.0001] {
+        gesture_beats(sway);
+    }
+}
+
+fn gesture_beats(sway: f32) {
     let (mut world, mut lib, who) = stage(GRAPH);
     let mut set = walks();
     set.feel = 0.;
@@ -1043,6 +1049,9 @@ fn a_stationary_gesture_finishes_its_beats_without_a_stay_discount() {
     for row in &mut set.frames {
         row.last = row.index >= 4;
         row.planted = [true; 2];
+        if matches!(row.index, 1 | 4) {
+            row.root.x = sway;
+        }
     }
     index(&mut set);
     lib.add_motions("walks", set);

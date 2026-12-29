@@ -183,7 +183,20 @@ fn a_stop_lets_a_recorded_brake_reach_its_slow_part() {
 
 #[test]
 fn a_step_can_start_from_rest_in_the_middle_of_a_recording() {
-    let text = recording(121, |i| (0., -4. * i.saturating_sub(10).min(7) as f32, 0.));
+    for sway in [0., 0.1] {
+        step_from_rest(sway);
+    }
+}
+
+fn step_from_rest(sway: f32) {
+    let text = recording(121, |i| {
+        let x = match i {
+            40 => sway,
+            41 => -sway,
+            _ => 0.,
+        };
+        (x, -4. * i.saturating_sub(10).min(7) as f32, 0.)
+    });
     let (bytes, _) = bvh(&text, "").unwrap();
     let set = Motions::read("steps", &bytes).unwrap();
     let path = [10, 20, 30].map(|k| (set.frames[4 + k].root - set.frames[4].root, 0.));

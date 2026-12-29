@@ -1,5 +1,5 @@
 //! A cut starts at a frame of a clip. Its predecessor tells where the bones were at that instant.
-use super::search::EVERY;
+use super::search::{EVERY, SWAY_SQUARED};
 use super::{Cut, Frame, Lead, Matched, Motions, Wish};
 use crate::animator::{Passed, Told};
 use crate::clip::Travel;
@@ -104,6 +104,14 @@ impl Sequence {
     fn row(&self, second: f64) -> usize {
         // A sum of sixtieths can fall just short of an exact frame.
         self.start + (((second * HZ + 1e-9) as usize).min(self.count - 1))
+    }
+
+    // Include the far side of the last interpolation, even when only half
+    // of that row is played. The final sample stays put at the end of a clip.
+    fn quiet(&self, set: &Motions, from: f64, to: f64) -> bool {
+        let i = self.row(from);
+        let rows = (to * HZ - f64::from(set.frames[i].index) - 1e-9).ceil() as usize;
+        set.pauses_for(i, rows)
     }
 
     fn ground(&self, set: &Motions, second: f64) -> (Vec3, f32) {
@@ -361,7 +369,8 @@ pub(crate) fn step(
         // A new step can start anywhere, even halfway through a recording. A shorter
         // smoothing window over identical samples can also change the last bit.
         // A gentle first input can leave the idle playing, even before the tail.
-        let restart = !stop && new_wish && current.is_some() && (was_stopped || left.is_some_and(|d| d <= 1e-12));
+        let restart =
+            !stop && new_wish && current.is_some() && (was_stopped || left.is_some_and(|d| d <= SWAY_SQUARED));
         let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
@@ -369,11 +378,11 @@ pub(crate) fn step(
         let replay = |next: u32| {
             let Some(i) = current else { return false };
             let next = next as usize;
-            if stop && left.is_some_and(|d| set.excursion(next) > d.max(1e-12)) {
+            if stop && left.is_some_and(|d| set.excursion(next) > d.max(SWAY_SQUARED)) {
                 return true;
             }
             // A new stop can cancel a delayed step. A new step can leave a pause.
-            if stop && !was_stopped || restart && set.excursion(next) > 1e-12 {
+            if stop && !was_stopped || restart && set.excursion(next) > SWAY_SQUARED {
                 return false;
             }
             let row = &set.frames[next];
@@ -383,12 +392,9 @@ pub(crate) fn step(
             // A held stop can finish a quiet gesture, even past the predicted second.
             // Return to a pause if the recording would move before the next search.
             if stop && set.pauses(next) {
-                let clip = &matched.clips[usize::from(row.clip)].clip;
-                // A search can land halfway through a row. Include the far side
-                // of the last interpolation, even when only half of it is played.
-                let end = (playing.time + elapsed * EVERY as f64) * HZ;
-                let rows = (end - f64::from(set.frames[i].index) - 1e-9).ceil() as usize;
-                return playing.time < f64::from(clip.length) && set.pauses_for(i, rows);
+                let sequence = &matched.clips[usize::from(row.clip)];
+                return playing.time < f64::from(sequence.clip.length)
+                    && sequence.quiet(set, playing.time, playing.time + elapsed * EVERY as f64);
             }
             prediction.is_some_and(|cut| !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
         };
@@ -407,11 +413,7 @@ pub(crate) fn step(
     // The playhead is independent of how much of this pose was already visible.
     let from = if switched { cut.time } else { playing.time }.min(length);
     let to = (from + elapsed).min(length);
-    let paused = matched.lead == Lead::Clip
-        && wish.stops()
-        && !once
-        && to - cut.time <= super::search::ROWS as f64 / HZ + 1e-9
-        && set.pauses(sequence.row(cut.time));
+    let paused = matched.lead == Lead::Clip && wish.stops() && !once && sequence.quiet(set, from, to);
     for cut in &mut playing.cuts {
         cut.since += elapsed;
     }

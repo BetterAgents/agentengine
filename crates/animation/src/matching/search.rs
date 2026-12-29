@@ -5,6 +5,9 @@ use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Vec3};
 use std::f64::consts::{PI, TAU};
 
+// Treat the same millimetre of recorded sway as quiet on selection,
+// continuation and restart. Displacements include yaw at a metre's reach.
+pub(super) const SWAY_SQUARED: f32 = 0.001 * 0.001;
 const UNIT: f32 = 4096.0;
 const SMALL: usize = 16;
 const LARGE: usize = 64;
@@ -128,13 +131,7 @@ impl Motions {
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
-        // Allow up to a millimetre of sway in a recorded pause.
-        let start = &self.frames[i];
-        self.frames[i + 1..]
-            .iter()
-            .take(ROWS)
-            .take_while(|row| row.clip == start.clip)
-            .all(|row| displacement(start, row) <= 0.001 * 0.001)
+        self.pauses_for(i, ROWS)
     }
 
     pub(super) fn pauses_for(&self, i: usize, rows: usize) -> bool {
@@ -143,7 +140,7 @@ impl Motions {
             .iter()
             .take(rows)
             .take_while(|row| row.clip == start.clip)
-            .all(|row| displacement(start, row) <= 1e-12)
+            .all(|row| displacement(start, row) <= SWAY_SQUARED)
     }
 
     // The three predicted displacements and the turn at a metre's reach.
