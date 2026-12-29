@@ -42,8 +42,11 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 - [Multiplayer](docs/Multiplayer.md) across separate networks and operating systems. Verify real router changes,
   blocked UDP and relay outages. [Prediction](docs/Prediction.md) on moving supports needs support history.
 - Light from wall to wall in the air and on particles. They still take the light from everywhere.
-- Rays for mirrors and for the shadows of the sun. They serve [the probes](docs/recipes/ray-probes.md) and
-  [an overlay](docs/recipes/ray-scene.md) today, and do not see bent figures.
+- Rays for mirrors. They serve [the probes](docs/recipes/ray-probes.md) and [an overlay](docs/recipes/ray-scene.md)
+  today, and do not see bent figures. For the shadows of the sun they were tried and put aside. In scenes with 2,300
+  and 19,000 things a picture took 1.2 to 4.0 ms more on an Apple M5 Pro than with shadow maps, measured beside other
+  work. Contact with the ground was better, but edges had stairs, specks and grain. Reconsider when a card has the maps
+  as its largest cost.
 - Enlargement from several pictures. [Today's](crates/render/Edges.md#a-smaller-scene-on-a-large-display) reads one.
 - **Depth pyramid.** Reconsider only when hidden objects still cost more than 15% of GPU time.
   [On the town walk](docs/benchmarks/2026-12-28-map-visibility.md), room clipping and a small

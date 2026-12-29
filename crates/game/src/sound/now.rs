@@ -150,19 +150,23 @@ pub(crate) struct Sounding {
     pub by: String,
     /// Whether it goes on, or how long ago it began.
     when: Option<(&'static str, Value)>,
+    /// Where it is.
+    pub place: Place,
     /// From where it arrives, if that is somewhere else.
     from: Option<Vec3>,
-    heard: Heard,
+    pub heard: Heard,
     pub loud: f64,
     /// Why nobody hears it.
     pub silent: Option<String>,
+    /// It is silent because it is out of its range.
+    pub far: bool,
     /// What is left after its volume, the distance, the way with its walls, and what the player has set.
     parts: [f64; 4],
     /// How far it is heard, if not everywhere.
     range: Option<f32>,
     pub moving: Option<Moving>,
     /// No ray was left for it yet.
-    pending: bool,
+    pub pending: bool,
     pub wall: f32,
     pub route: Option<Route>,
     mesh: bool,
@@ -174,11 +178,12 @@ impl Sounding {
         if let Some(silent) = &self.silent {
             entry["silent"] = silent.as_str().into();
         } else {
-            // A part that is missing is 0. All four of them would be too wide for the table of `agentengine inspect`.
+            // Short, or the table of `agentengine inspect` falls apart. A part that is missing is 0.
             for (key, part) in ["volume", "distance", "way", "settings"].into_iter().zip(self.parts) {
-                let db = round(20. * part.log10(), 1);
+                let db = 20. * part.log10();
+                let db = if db > -9.95 { json!(round(db, 1)) } else { json!(db.round() as i64) };
                 if db != 0. {
-                    entry["db"][key] = json!(db);
+                    entry["db"][key] = db;
                 }
             }
         }
@@ -451,7 +456,7 @@ impl Now {
 
     /// Bad marks are reported through the same log as bad sound names, even
     /// when there is no device or the game is being tested without a window.
-    pub(crate) fn openings(&self, around: &Around) -> Vec<Fault> {
+    pub(crate) fn openings(&self, around: &Around, map: Option<&crate::Map>) -> Vec<Fault> {
         let ear = match around.ear {
             Ear::Nowhere
                 if around
@@ -467,7 +472,7 @@ impl Now {
         let mut cache = self.preview.borrow_mut();
         let paths = cache.get_or_insert_with(Box::default);
         paths.prepare(&Rays::limited(&around, &Cell::new(0), 0), &around.rooms());
-        paths.doors.take_faults()
+        paths.doors.take_faults(map)
     }
 
     /// After a jump to another moment: what plays there is not new.
@@ -704,7 +709,7 @@ impl Now {
                 music["lowered"] = json!({"db": round(db.into(), 1), "by": by});
             }
         }
-        all.extend(self.sounds(around, tick, library, loudness).iter().map(|one| (one.loud, one.told(world))));
+        all.extend(self.sounds(around, tick, library, loudness).1.iter().map(|one| (one.loud, one.told(world))));
         // Equal ones stay in their order.
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
@@ -721,14 +726,14 @@ impl Now {
         Some(cost)
     }
 
-    /// All sounds of the moment, also those that nobody hears, with the reason. In no order.
+    /// Where the ear is, and all sounds of the moment, also those that nobody hears, with the reason. In no order.
     pub(crate) fn sounds(
         &self,
         around: &Around,
         tick: Tick,
         library: &Library,
         [all_of_it, _, sounds, speech]: [f32; 4],
-    ) -> Vec<Sounding> {
+    ) -> (Option<Vec3>, Vec<Sounding>) {
         let world = around.world;
         let mut all = Vec::new();
         // Flow, width and terrain can move a landing or change its range
@@ -786,7 +791,8 @@ impl Now {
         }
         let (around, held) = if routed.is_some() { self.picture(around) } else { (*around, None) };
         let paths = held.as_deref();
-        let head = around.motion.and_then(|_| paths.and_then(|paths| paths.head).or_else(|| around.head()));
+        let ear = paths.and_then(|paths| paths.head).or_else(|| around.head());
+        let head = ear.filter(|_| around.motion.is_some());
         let unvoiced = self.unvoiced.borrow();
         let mut add = |sound: &Sound, by: &str, when: (&'static str, Value)| {
             let track = paths.and_then(|paths| paths.get(sound));
@@ -817,11 +823,13 @@ impl Now {
             };
             let way = track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain);
             let range = around.ear.range(sound);
+            let mut far = false;
             let silent = if let Err(fault) = find(&sound.name, library) {
                 Some(missing(&fault))
             } else if sound.volume <= 0. {
                 Some("its `volume` is 0".into())
             } else if let (true, Some(range), Some(distance)) = (heard.loud <= 0., range, heard.distance) {
+                far = true;
                 Some(format!(
                     "it is {} away and heard up to {}, its `range`",
                     round(distance, 1),
@@ -843,10 +851,12 @@ impl Now {
                 name: sound.name.clone(),
                 by: by.to_owned(),
                 when: Some(when),
+                place: sound.place,
                 from,
                 heard,
                 loud: if silent.is_some() { 0. } else { loud * f64::from(way) },
                 silent,
+                far,
                 parts: [volume, heard.loud / volume, way.into(), settings],
                 range,
                 moving,
@@ -866,9 +876,11 @@ impl Now {
                 name: sound.name,
                 by: world.label(entity),
                 when: None,
+                place: sound.place,
                 from: None,
                 loud: 0.,
                 silent: Some("its `on` is false".into()),
+                far: false,
                 parts: [0.; 4],
                 range: None,
                 moving: None,
@@ -878,7 +890,7 @@ impl Now {
                 mesh: false,
             });
         }
-        all
+        (ear.map(|(at, _)| at), all)
     }
 
     /// Without a speaker: go on as one does in so many pictures. The sounds, the doors and the room share the

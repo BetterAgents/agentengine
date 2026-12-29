@@ -394,7 +394,9 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   is a place to look from: `front`, `iso`, `top`, `all`, the name of an entity, `plan` for the rooms around the
   player from above without their ceilings (`plan:door` around another), or in a flat game a part of it,
   --view '{\"center\": [40, 8], \"height\": 20}', which shows a level well with `--size 1600x400`. An overlay
-  draws on top what is else invisible, such as `physics` or `names`.
+  draws on top what is else invisible, such as `physics` or `names`. `--view top --overlay sound` has the way of
+  each sound to the ear (`--view map` in a game with a map). In the player's own view only its labels help, because
+  each way ends in the eye.
   `--view map` shows the grid from above with anchors, doors and cell states. Use `--overlay cells3`
   for the same marks over another view. See `describe map`.
   A part of the picture is drawn anew as large as it is useful, or N times, and not blown up: `--around hero` is
