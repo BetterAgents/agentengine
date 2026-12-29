@@ -437,8 +437,8 @@ fn losing_the_figure_on_the_host_ends_the_fall_for_everybody() -> Result {
         assert!(pair.hips().is_none() && pair.replica.down.is_empty());
         // Somebody who joins then gets an ordinary baseline.
         (pair.view, pair.replica) = Default::default();
-        pair.send(3, &[])?;
-        pair.show(3);
+        pair.send(4, &[])?;
+        pair.show(4);
         assert_eq!(pair.replica.local.len(), 1);
         assert!(pair.hips().is_none());
     }
@@ -601,8 +601,8 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
     let last = limbs(pair.world(), copy);
     let whole = before.iter().zip(&last).map(|(a, b)| a.rotation.angle_to(b.rotation)).fold(0., f64::max);
     pair.show(33);
-    pair.send(34, &[])?;
     for tick in 34..=34 + FADE {
+        pair.send(tick, &[])?;
         pair.show(tick);
         let now = limbs(pair.world(), copy);
         let step = before.iter().zip(&now).map(|(a, b)| a.rotation.angle_to(b.rotation)).fold(0., f64::max);
@@ -801,6 +801,7 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
     room.leave(late)?;
     let back = room.join(link)?;
     same(&room, &[back])?;
+    room.step(20)?;
     // Its player leaves and returns as another one while the body lies there.
     room.leave(2)?;
     let owner = room.join(link)?;

@@ -3,7 +3,7 @@ use super::{Doll, DollPhase, DollPlan};
 use crate::library::Own;
 use crate::space::{join, unit};
 use crate::{Animator, Library, Pose, Skeleton};
-use agentengine_core::{Basis, Quat, Transform3D, Vec3};
+use agentengine_core::{Basis, Quat, Transform3D};
 use agentengine_world::{Entity, Transform, World};
 
 impl Library {
@@ -66,6 +66,7 @@ mod tests {
     use super::*;
     use crate::doll::DollStart;
     use crate::{Limb, mannequin};
+    use agentengine_core::Vec3;
     use agentengine_reflect::{Reflect, state_hash};
 
     #[test]
