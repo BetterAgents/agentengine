@@ -1,4 +1,6 @@
 //! The ordinary path always runs. Only the tests asking a real ray query need hardware.
+#[path = "rays/order.rs"]
+mod order;
 #[path = "rays/query.rs"]
 mod query;
 

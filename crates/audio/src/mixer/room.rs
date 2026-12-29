@@ -61,6 +61,14 @@ impl Default for Slot {
 }
 
 impl Slot {
+    /// Retarget the last accepted room, even while an older fade finishes.
+    pub(super) fn set_level(&mut self, level: f32) {
+        let newest = self.pending.as_mut().and_then(Option::as_deref_mut);
+        if let Some(Unit::Response(unit)) = newest.or(self.next.as_deref_mut()).or(self.unit.as_deref_mut()) {
+            unit.set_level(level);
+        }
+    }
+
     /// Return any displaced, unheard unit for destruction by the controller.
     pub fn enter(&mut self, unit: Option<Box<Unit>>) -> Option<Box<Unit>> {
         if self.unit.is_none() {
@@ -387,6 +395,40 @@ mod tests {
         m.mix(&mut [[0.; 2]; 7200]);
         c.collect();
         assert_eq!(c.outstanding, 0);
+    }
+
+    #[test]
+    fn another_room_reusing_the_recording_gets_its_own_load_limit() {
+        let (mut c, mut m) = Mixer::new(RATE);
+        let mut samples = vec![[0.; 2]; 144000];
+        samples[0] = [0.5; 2];
+        samples[134400] = [0.25; 2];
+        let full = Response::from_samples(&samples, RATE).unwrap();
+        let first = full.for_room();
+        assert_ne!(first, full);
+        assert_eq!(first.with_level(1.).unwrap(), first);
+        c.monitor.measure(48000, 0.75);
+        assert!((c.load() - 0.6).abs() < 1e-6);
+        c.room(0, Some(Place::Response(first.clone()))).unwrap();
+        m.mix(&mut vec![[0.; 2]; 72000]);
+        assert_eq!(c.response_stats(0), Some((2., true)));
+        c.monitor.measure(48000, 0.);
+        assert!(c.load() < 0.5);
+        c.room(0, Some(Place::Response(first.with_level(0.75).unwrap()))).unwrap();
+        assert_eq!(c.response_stats(0), Some((2., true)));
+        assert_eq!(c.responses, 1);
+
+        let next = full.for_room().with_level(0.5).unwrap();
+        c.room(0, Some(Place::Response(next))).unwrap();
+        assert_eq!(c.response_stats(0), Some((3., false)));
+        m.mix(&mut vec![[0.; 2]; 9600]);
+        let air = Air { rooms: [1., 0.], ..Default::default() };
+        let mut data = vec![[0.; 2]; 240];
+        data[10] = [0.25; 2];
+        c.play(Player { air, ..Default::default() }, Clip::generated(RATE, data).unwrap()).unwrap();
+        let mut out = vec![[0.; 2]; 144000];
+        m.mix(&mut out);
+        assert!(out[134400..136000].iter().flatten().any(|x| x.abs() > 1e-4));
     }
 
     #[test]

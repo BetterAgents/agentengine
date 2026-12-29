@@ -1,8 +1,9 @@
 //! What a name of a sound stands for: a sound of the engine, a file, or several files that take turns.
 use super::made::{LOOPS, SOUNDS};
-use super::parts::{Music, SoundSource, Sounds};
+use super::parts::{Music, Room, SoundSource, Sounds};
 use super::score::Score;
 use crate::library::Library;
+use agentengine_assets::Kind;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Random, World};
@@ -23,6 +24,14 @@ pub fn find(name: &str, library: &Library) -> Result<()> {
         return Ok(());
     }
     let found = library.sound(name).map(drop);
+    if found.is_err()
+        && let Some(path) = library.path(Kind::Echo, name)
+    {
+        let cause = format!("`{name}` is no sound: assets/{path} is the echo of a room, as every WAV in that folder");
+        return Err(Fault::new(cause).fix(format!(
+            "move the file out of assets/echo to play it, or write `room = {{ response = \"{name}\" }}` to be in that room"
+        )));
+    }
     if name.contains('.') {
         return found;
     }
@@ -52,6 +61,14 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
     }
     for (_, music) in world.all::<Music>().filter(|(_, music)| !music.name.is_empty()) {
         faults.extend(Score::read(&music.name, library).err().into_iter().flatten());
+    }
+    for (entity, room) in world.all::<Room>() {
+        if let Some(name) = &room.response
+            && let Err(fault) = library.echo(name)
+        {
+            let cause = format!("the response of `{}`: {}", world.label(entity), fault.cause);
+            faults.push(Fault { cause, ..fault });
+        }
     }
     faults
 }
