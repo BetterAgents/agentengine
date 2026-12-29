@@ -681,7 +681,7 @@ impl Session<dyn AnyGame> {
             self.black_box = Some(self.state.recorder(self.seed, self.tick, EVERY));
         }
         self.look_at_files();
-        self.places.for_picture(self.state.game.world(), self.smooth);
+        self.places.for_picture(self.state.game.world(), self.smooth, &self.state.base.library, self.tick);
         if self.smooth {
             if let Some(world) = self.state.game.world() {
                 self.past.remember(world);

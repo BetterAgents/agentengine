@@ -646,7 +646,7 @@ impl World {
         let mut parts: Vec<Option<Arc<Part>>> = jobs.iter().map(|(_, key, _)| resident(key)).collect();
         // Only new surfaces are worth the way to the workers and back.
         let fresh: Vec<_> = (0..jobs.len()).filter(|&i| parts[i].is_none()).collect();
-        pages.skins.prepare(gpu)?;
+        pages.skins.prepare(gpu, &scene.meshes)?;
         let made = jobs::map(&fresh, |&i| {
             let (surface, key, mesh) = &jobs[i];
             if mesh.bent().is_some() {

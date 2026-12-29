@@ -930,7 +930,9 @@ impl<G: Game> Screen<G> {
         if std::mem::take(&mut self.photo) {
             self.photograph(&shot);
         }
-        let (Some(output), Some(shown), Some(frame)) = (&mut self.surface, shown, next) else { return Ok(()) };
+        let (Some(output), Some((shown, displayed)), Some(frame)) = (&mut self.surface, shown, next) else {
+            return Ok(());
+        };
         let mut encoder = output.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         output.blitter.copy(&output.gpu.device, &mut encoder, &shown, &target);
@@ -938,6 +940,7 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
+        self.host.session.places.displayed = displayed;
         if let Some(log) = &mut self.frame_log {
             log.presented(
                 Instant::now(),

@@ -10,7 +10,7 @@ use agentengine_core::{Fault, Result};
 use agentengine_gpu::Coming;
 use agentengine_gpu::wgpu::{self, util::TextureBlitter};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, HashSet, btree_map::Entry},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, Weak},
 };
@@ -643,6 +643,11 @@ impl Renderer {
         let r = &mut self.resources;
         r.programs.anticipate(gpu, &r.shaders, shader)
     }
+    /// Include a skin layout used by a later scene. Mixed skins use the dual pipeline.
+    /// Call before `finish_loading`, as for [`Self::anticipate`].
+    pub fn anticipate_skin(&mut self, gpu: &Gpu, blend: crate::skin::Blend, eight: bool) -> Result<()> {
+        self.resources.pages.skins.anticipate(gpu, blend, eight)
+    }
     /// Warm each scene at load, then seal the pipeline list before play.
     pub fn load(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<()> {
         let i = self.prepare(gpu, scene, view).map_err(|e| gpu.failure(e))?;
@@ -666,7 +671,7 @@ impl Renderer {
         let quality = |own: Quality| Quality { samples: self.supported(own.samples), ..own };
         let sets: Vec<_> = sets.iter().map(|set| (quality(set.quality), set)).collect();
         let r = &mut self.resources;
-        let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &sets)?;
+        let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &mut r.pages.skins, &sets)?;
         self.first = (sets.len() > 1).then_some(first);
         // Warm common compute pipelines even if the registry has no nodes yet.
         self.load(gpu, &Scene::new(), &View::default())
@@ -687,6 +692,7 @@ impl Renderer {
     }
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;
+        self.resources.pages.skins.seal();
     }
     pub fn reload(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<()> {
         let r = &mut self.resources;
@@ -875,6 +881,22 @@ impl Renderer {
     /// The actual number of samples per pixel in the last recorded scene.
     pub fn recorded_samples(&self) -> Result<u32> {
         Ok(self.last()?.quality.samples)
+    }
+    /// Figure nodes selected for the last main view, once each even with several material
+    /// passes. A shadow alone or a substitute shown during an upload does not count.
+    pub fn recorded_figures(&self) -> Result<HashSet<crate::NodeId>> {
+        let batch = &self.last()?.batch;
+        Ok(batch
+            .instances
+            .iter()
+            .filter(|item| {
+                item.pass == 0
+                    && !item.waiting
+                    && item.cast_shadow != crate::Shadow::Only
+                    && batch.meshes[item.mesh].bent().is_some()
+            })
+            .map(|item| item.id)
+            .collect())
     }
     /// Keep the last complete world on screen during a landing, even when
     /// a page illustration was the last view recorded.

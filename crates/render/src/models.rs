@@ -22,7 +22,9 @@
 //! # Ok(())
 //! # }
 //! ```
-use crate::{Bends, Declaration, Light, Lod, Material, Mesh, Pixels, Shaders, Skin, Spot, Surface, Texture, params};
+use crate::{
+    Bends, Declaration, Light, Lod, Material, Mesh, Pixels, Shaders, Skin, Spot, Surface, Texture, params, skin::Blend,
+};
 use agentengine_assets::{Alpha, Finish, LightKind, Model};
 use agentengine_core::{Color, Fault, Result, Transform3D, Vec3, Vec4};
 use std::collections::HashMap;
@@ -205,11 +207,7 @@ pub fn mesh(model: &Model, materials: &[Material]) -> Result<Mesh> {
     let places = places(model);
     let joints = model.joints();
     let still: Vec<_> = joints.iter().map(|joint| places[joint.node as usize] * joint.inverse_bind).collect();
-    let weights: Vec<f32> = (0..model.nodes.len())
-        .filter_map(|node| model.nodes[node].mesh)
-        .filter_map(|mesh| Some(model.morph(mesh)?.weights.clone()))
-        .flatten()
-        .collect();
+    let weights: Vec<f32> = model.morphs.iter().flat_map(|m| m.weights.iter().copied()).collect();
     let skin = skin(model, materials)?;
     let figure = skin.figure();
     figure.pose(&still, &weights)?;
@@ -239,13 +237,60 @@ pub fn mesh(model: &Model, materials: &[Material]) -> Result<Mesh> {
 /// The model with its bones. A pose has the matrices and weights that `Rig::show` of `agentengine-animation`
 /// gives. Meshes that hang on a node without a skin move with that node. The materials are as for [`mesh`].
 pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
+    skin_with(model, materials, Skinning::Linear, 4, None)
+}
+
+/// How to combine the joints of the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Skinning {
+    #[default]
+    Linear,
+    Dual,
+    /// Use dual quaternions along a bone and between neighbours, linear blending where bones branch.
+    Mixed,
+}
+
+/// Redistribute a vertex's weights, given its position and the indices in [`Model::joints`].
+pub type Spread<'a> = dyn Fn(Vec3, &mut [u16], &mut [f32]) + 'a;
+
+/// Extra matrices at the end of the model's pose, for example to spread a twist along an arm.
+pub struct Palette<'a> {
+    /// Total number of matrices, including the model's own.
+    pub joints: usize,
+    /// Called once per vertex while loading, after choosing its blend.
+    pub spread: &'a Spread<'a>,
+}
+
+/// As [`skin`], choosing the blend and at most four or eight joints per vertex. A model that has only
+/// four keeps its smaller layout. A palette can redistribute weights without changing the model.
+pub fn skin_with(
+    model: &Model,
+    materials: &[Material],
+    method: Skinning,
+    limit: u8,
+    palette: Option<Palette<'_>>,
+) -> Result<Skin> {
+    if !matches!(limit, 4 | 8) {
+        return Err(Fault::new(format!("{limit} joints per vertex")).fix("Choose 4 or 8 joints"));
+    }
+    let eight = limit == 8 && model.eight_joints;
     let (places, joints) = (places(model), model.joints());
+    let count = palette.as_ref().map_or(joints.len(), |p| p.joints);
+    if !(joints.len()..=65536).contains(&count) {
+        return Err(Fault::new(format!("{count} matrices for a model with {} joints", joints.len()))
+            .fix("Include all model joints in the palette and use at most 65536 matrices"));
+    }
     let mut surfaces: Vec<Surface> = Vec::new();
     let mut bends: Vec<Bends> = Vec::new();
     // Small parts with one material become one surface.
     let mut open: HashMap<Option<u32>, usize> = HashMap::new();
-    let targets: usize = (0..model.nodes.len()).map(|node| model.targets_of(node as u32)).sum();
-    let mut first_target = 0;
+    // Rig and clip weights follow model.morphs, once per mesh even if several nodes show it.
+    let mut targets = 0;
+    let mut morphs = HashMap::new();
+    for morph in &model.morphs {
+        morphs.insert(morph.mesh, (targets, morph));
+        targets += morph.names.len();
+    }
     for (i, node) in model.nodes.iter().enumerate() {
         let Some(mesh) = node.mesh else { continue };
         let (skin, whole) = model.joints_of(i as u32);
@@ -254,10 +299,11 @@ pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
         let basis = (places[first.node as usize] * first.inverse_bind).basis;
         let mirrored = basis.determinant() < 0.;
         let scale = basis.get_scale().to_array().into_iter().fold(0., |a: f32, b| a.max(b.abs()));
-        let morph = model.morph(mesh);
+        let morph = morphs.get(&mesh).copied();
         if node.visible {
             for (k, source) in model.meshes[mesh as usize].surfaces.iter().enumerate() {
-                let (mut surface, mut own) = part(model, source, materials, (skin, whole, scale))?;
+                let (mut surface, mut own) =
+                    part(model, source, materials, (skin, whole, scale), eight, method != Skinning::Linear)?;
                 if mirrored {
                     mirror(&mut surface);
                 }
@@ -266,14 +312,16 @@ pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
                     join(&mut surfaces[*known], surface);
                     bends[*known].joints.extend(own.joints);
                     bends[*known].weights.extend(own.weights);
+                    bends[*known].more.extend(own.more);
                     continue;
                 }
                 if joined {
                     open.insert(source.material, surfaces.len());
                 }
-                if let Some(morph) = morph {
-                    own.morphs = vec![Vec::new(); targets];
-                    for target in 0..morph.names.len().max(morph.weights.len()) {
+                // Even an unreferenced or hidden mesh has weights in the model's pose.
+                own.morphs.resize_with(targets, Vec::new);
+                if let Some((first_target, morph)) = morph {
+                    for target in 0..morph.names.len() {
                         own.morphs[first_target + target] = model.morph_offsets(morph, k, target);
                     }
                 }
@@ -281,12 +329,137 @@ pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
                 bends.push(own);
             }
         }
-        first_target += model.targets_of(i as u32);
     }
     if surfaces.is_empty() {
         return Err(Fault::new("The model shows no mesh").fix("Export at least one visible mesh with it"));
     }
-    Skin::new(Mesh::new(surfaces)?, bends, joints.len())
+    let mesh = Mesh::new(surfaces)?;
+    if method != Skinning::Linear {
+        shares(model, &joints, mesh.surfaces(), &mut bends, method == Skinning::Mixed);
+    }
+    if let Some(palette) = &palette {
+        for (surface, own) in mesh.surfaces().iter().zip(&mut bends) {
+            for (i, &point) in surface.positions.iter().enumerate() {
+                if let Some((more, weights)) = own.more.get_mut(i) {
+                    let mut j: [u16; 8] = bytemuck::cast([own.joints[i], *more]);
+                    let mut w: [f32; 8] = bytemuck::cast([own.weights[i], *weights]);
+                    (palette.spread)(point, &mut j, &mut w);
+                    [own.joints[i], *more] = bytemuck::cast(j);
+                    [own.weights[i], *weights] = bytemuck::cast(w);
+                } else {
+                    (palette.spread)(point, &mut own.joints[i], &mut own.weights[i]);
+                }
+            }
+        }
+    }
+    let blend = if method == Skinning::Linear { Blend::Linear } else { Blend::Dual };
+    Ok(Skin::new(mesh, bends, count)?.blend(blend))
+}
+
+/// A cooked quartet gives its rounding error to the first joint. Equal weights can then
+/// differ by two units, or three after the second quartet has taken its share. Keep the
+/// exact set of weights but ignore the order of the joints within such a tie.
+fn seam_key(own: &Bends, i: usize) -> ([u32; 8], [u16; 8]) {
+    let mut parts = [(0, 0.); 8];
+    for (part, pair) in parts.iter_mut().zip(own.parts(i)) {
+        *part = pair;
+    }
+    parts.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let weights = parts.map(|(_, w)| w);
+    let mut joints = parts.map(|(j, _)| j);
+    let margin = if own.more.is_empty() { 2. } else { 3. } / 65535. + f32::EPSILON;
+    let mut start = 0;
+    while start < weights.len() && weights[start] > 0. {
+        let end = start + weights[start..].partition_point(|&w| w > 0. && weights[start] - w <= margin);
+        joints[start..end].sort_unstable();
+        start = end;
+    }
+    (weights.map(f32::to_bits), joints)
+}
+
+/// Copies at a normal, UV or material split need identical weights and the same hemisphere
+/// pivot, even with pure dual blending. Only a mixed skin needs the graph of neighbouring vertices.
+fn shares(model: &Model, joints: &[agentengine_assets::Joint], surfaces: &[Surface], bends: &mut [Bends], mixed: bool) {
+    let adjacent = |a: u32, b: u32| {
+        a == b || model.nodes[a as usize].parent == Some(b) || model.nodes[b as usize].parent == Some(a)
+    };
+    let mut known = HashMap::new();
+    let mut vertices = Vec::new();
+    let mut share: Vec<f32> = Vec::new();
+    let mut edges = Vec::new();
+    for (s, surface) in surfaces.iter().enumerate() {
+        let at = vertices.len();
+        for (i, p) in surface.positions.iter().enumerate() {
+            let own = &bends[s];
+            let point = p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
+            let next = known.len();
+            let (id, first, k) = *known.entry((point, seam_key(own, i))).or_insert((next, s, i));
+            if (first, k) != (s, i) {
+                // The same blend byte alone would still leave different weights or pivots.
+                bends[s].joints[i] = bends[first].joints[k];
+                bends[s].weights[i] = bends[first].weights[k];
+                if !bends[s].more.is_empty() {
+                    bends[s].more[i] = bends[first].more[k];
+                }
+            } else if mixed {
+                let bones = own.parts(i).map(|(joint, _)| joints[usize::from(joint)].node);
+                let together = bones.clone().all(|a| bones.clone().all(|b| adjacent(a, b)));
+                share.push(f32::from(together));
+            }
+            if mixed {
+                vertices.push(id);
+            }
+        }
+        if !mixed {
+            continue;
+        }
+        for face in surface.indices.as_chunks::<3>().0 {
+            let [a, b, c] = face.map(|v| vertices[at + v as usize]);
+            for (a, b) in [(a, b), (b, c), (c, a)] {
+                if a != b {
+                    edges.push((a.min(b), a.max(b)));
+                }
+            }
+        }
+    }
+    if !mixed {
+        return;
+    }
+    // A branch must stay linear. Feather its boundary outwards, counting each neighbour once.
+    edges.sort_unstable();
+    edges.dedup();
+    let mut count = vec![1_f32; share.len()];
+    for &(a, b) in &edges {
+        count[a] += 1.;
+        count[b] += 1.;
+    }
+    for _ in 0..3 {
+        let mut sum = share.clone();
+        for &(a, b) in &edges {
+            sum[a] += share[b];
+            sum[b] += share[a];
+        }
+        for ((s, total), n) in share.iter_mut().zip(sum).zip(&count) {
+            *s = s.min(total / n);
+        }
+    }
+    let mut bytes = vertices.into_iter().map(|id| (share[id] * 255.).round() as u8);
+    for own in bends {
+        own.dual = bytes.by_ref().take(own.joints.len()).collect();
+    }
+}
+
+/// Joint order in the file can change across a seam. Break a tie spanning the fourth
+/// and fifth joints before dropping the second quartet. Keep the first quartet's weights
+/// exactly as cooked, including the rounding error assigned to the first joint.
+fn four_joints((mut joints, weights): ([u16; 8], [f32; 8])) -> [u16; 4] {
+    let tied = |w: f32| w > 0. && (w - weights[3]).abs() <= 3. / 65535. + f32::EPSILON;
+    if weights[3] > 0. && tied(weights[4]) {
+        let start = weights[..3].iter().rposition(|&w| !tied(w)).map_or(0, |i| i + 1);
+        let end = 5 + weights[5..].partition_point(|&w| tied(w));
+        joints[start..end].sort_unstable();
+    }
+    [joints[0], joints[1], joints[2], joints[3]]
 }
 
 fn part(
@@ -294,14 +467,32 @@ fn part(
     source: &agentengine_assets::Surface,
     materials: &[Material],
     (skin, whole, scale): (Option<u32>, u32, f32),
+    eight: bool,
+    canonical: bool,
 ) -> Result<(Surface, Bends)> {
     let count = source.vertices as usize;
     let wide = |joint: u32| u16::try_from(joint).map_err(|_| Fault::new("A model can have at most 65536 joints"));
     let whole = ([wide(whole)?, 0, 0, 0], [1., 0., 0., 0.]);
     let mut bends = Bends { joints: vec![whole.0; count], weights: vec![whole.1; count], ..Bends::default() };
-    if let Some(skin) = skin {
+    if eight {
+        bends.more.resize(count, Default::default());
+        if let Some(skin) = skin {
+            for (i, (joints, weights)) in model.influences8(source).into_iter().enumerate() {
+                if weights.iter().any(|weight| *weight > 0.) {
+                    let mut global = [0; 8];
+                    for (own, joint) in global.iter_mut().zip(joints) {
+                        *own = wide(skin + u32::from(joint))?;
+                    }
+                    [bends.joints[i], bends.more[i].0] = bytemuck::cast(global);
+                    [bends.weights[i], bends.more[i].1] = bytemuck::cast(weights);
+                }
+            }
+        }
+    } else if let Some(skin) = skin {
+        let all = (canonical && model.eight_joints).then(|| model.influences8(source));
         for (i, (joints, weights)) in model.influences(source).into_iter().enumerate() {
             if weights.iter().any(|weight| *weight > 0.) {
+                let joints = all.as_ref().map_or(joints, |all| four_joints(all[i]));
                 for (own, joint) in bends.joints[i].iter_mut().zip(joints) {
                     *own = wide(skin + u32::from(joint))?;
                 }
@@ -444,3 +635,332 @@ pub fn lights(model: &Model) -> Vec<(usize, Transform3D, Light)> {
 #[cfg(doctest)]
 #[doc = include_str!("../Figures.md")]
 struct Figures;
+
+#[test]
+fn skin_morphs_follow_the_mesh_order_even_for_repeated_nodes() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":1},{"mesh":0},{"mesh":1}],
+        "meshes":[
+            {"weights":[0.25],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]},
+            {"weights":[0.5],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]}],
+        "buffers":[{"uri":"points.bin","byteLength":72}],
+        "bufferViews":[{"buffer":0,"byteLength":72}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5126,"type":"VEC3","byteOffset":36,"count":3}]
+    }"#;
+    let points = [Vec3::ZERO, Vec3::UP, Vec3::BACK, Vec3::RIGHT, Vec3::RIGHT, Vec3::RIGHT];
+    let bytes: Vec<_> = points.into_iter().flat_map(Vec3::to_array).flat_map(f32::to_le_bytes).collect();
+    let model = agentengine_assets::read_gltf("pair.gltf", text, |_| Some(bytes.clone()))?.model;
+    let suit = skin(&model, &[])?;
+    assert_eq!(suit.targets(), 2);
+    let figure = suit.figure();
+    figure.pose(&[Transform3D::IDENTITY; 3], &[1., 2.])?;
+    let rest = mesh(&model, &[])?;
+    for (i, x) in [2., 1., 2.].into_iter().enumerate() {
+        assert!(figure.mesh().points(i).iter().all(|p| p.x == x));
+        assert!(rest.points(i).iter().all(|p| p.x == x / 4.));
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_keeps_the_morph_slots_of_an_unreferenced_mesh() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0}],
+        "meshes":[
+            {"primitives":[{"attributes":{"POSITION":0}}]},
+            {"weights":[0.5],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":0}]}]}],
+        "buffers":[{"uri":"points.bin","byteLength":36}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}]
+    }"#;
+    let points = [Vec3::ZERO, Vec3::UP, Vec3::BACK];
+    let bytes: Vec<_> = points.into_iter().flat_map(Vec3::to_array).flat_map(f32::to_le_bytes).collect();
+    let mut model = agentengine_assets::read_gltf("pair.gltf", text, |_| Some(bytes.clone()))?.model;
+    for hidden in [false, true] {
+        if hidden {
+            model.nodes.push(agentengine_assets::Node { mesh: Some(1), visible: false, ..model.nodes[0].clone() });
+        }
+        let rest = mesh(&model, &[])?;
+        let suit = skin(&model, &[])?;
+        assert_eq!(suit.targets(), 1);
+        let figure = suit.figure();
+        figure.pose(&vec![Transform3D::IDENTITY; suit.joints()], &[1.])?;
+        assert_eq!(rest.points(0), suit.mesh().points(0));
+        assert_eq!(figure.mesh().points(0), rest.points(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_uses_eight_weights_and_redistributes_them_after_choosing_the_blend() -> Result<()> {
+    use std::cell::Cell;
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":1},{},{},{},{},{},{},{},{}],
+        "skins":[{"joints":[1]},{"joints":[1,2,3,4,5,6,7,8]}],
+        "meshes":[{"primitives":[
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}},
+            {"attributes":{"POSITION":0}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":84}],
+        "bufferViews":[{"buffer":0,"byteLength":84,"byteStride":28}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":3,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":24,"count":3,"normalized":true}]
+    }"#;
+    let mut bytes = Vec::new();
+    for p in [Vec3::ZERO, Vec3::UP, Vec3::BACK] {
+        bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+        bytes.extend([0, 1, 2, 3, 40, 40, 40, 40, 4, 5, 6, 7, 25, 25, 25, 20]);
+    }
+    let model = agentengine_assets::read_gltf("joints.gltf", text, |_| Some(bytes.clone()))?.model;
+    let four = skin(&model, &[])?;
+    assert!(four.surfaces()[0].more.is_empty());
+    assert!(skin_with(&model, &[], Skinning::Linear, 6, None).is_err());
+    let extra = four.joints();
+    let calls = Cell::new(0);
+    let spread = |_: Vec3, joints: &mut [u16], weights: &mut [f32]| {
+        assert_eq!((joints.len(), weights.len()), (8, 8));
+        if calls.get() < 3 {
+            assert_eq!(joints, &[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert!((weights[7] - 20. / 255.).abs() < 0.0001);
+        }
+        joints.fill(extra as u16);
+        calls.set(calls.get() + 1);
+    };
+    let palette = Palette { joints: extra + 1, spread: &spread };
+    let suit = skin_with(&model, &[], Skinning::Mixed, 8, Some(palette))?;
+    assert_eq!(calls.get(), 6);
+    assert_eq!(suit.surfaces()[0].dual, [0, 0, 0, 255, 255, 255]);
+    assert_eq!(suit.surfaces()[0].more.len(), 6);
+    let mut pose = vec![Transform3D::IDENTITY; extra + 1];
+    pose[extra].origin = Vec3::RIGHT;
+    let figure = suit.figure();
+    figure.pose(&pose, &[])?;
+    assert!(figure.mesh().points(0).iter().all(|p| (p.x - 1.).abs() < 1e-5));
+    Ok(())
+}
+
+#[test]
+fn skin_breaks_a_tie_at_the_fourth_joint_only_for_opted_in_blends() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{},{}],
+        "skins":[{"joints":[1,2,3,4,5]}],
+        "meshes":[{"primitives":[
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":168}],
+        "bufferViews":[{"buffer":0,"byteLength":168,"byteStride":28}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":6,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":24,"count":6,"normalized":true}]
+    }"#;
+    let mut bytes = Vec::new();
+    for (a, b, side) in [(3, 4, Vec3::RIGHT), (4, 3, Vec3::LEFT)] {
+        for p in [Vec3::UP, Vec3::ZERO, side] {
+            bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend([0, 1, 2, a, 110, 80, 45, 10, b, 0, 0, 0, 10, 0, 0, 0]);
+        }
+    }
+    let model = agentengine_assets::read_gltf("cutoff.gltf", text, |_| Some(bytes.clone()))?.model;
+    let plain = skin(&model, &[])?;
+    let mut pose = vec![Transform3D::IDENTITY; plain.joints()];
+    pose[3].origin = Vec3::RIGHT;
+    let split = |suit: &Skin| -> Result<[f32; 2]> {
+        let figure = suit.figure();
+        figure.pose(&pose, &[])?;
+        let mesh = figure.mesh();
+        let moved = mesh.points(0);
+        let mut copies = suit.mesh().surfaces()[0]
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| (p == Vec3::UP).then_some(moved[i].x));
+        Ok([(); 2].map(|_| copies.next().unwrap()))
+    };
+    let [a, b] = split(&plain)?;
+    assert!(((a - b).abs() - 10. / 245.).abs() < 1. / 65535.);
+    let original = &plain.surfaces()[0];
+    assert!(original.joints.contains(&[0, 1, 2, 3]) && original.joints.contains(&[0, 1, 2, 4]));
+    for method in [Skinning::Dual, Skinning::Mixed] {
+        let four = skin_with(&model, &[], method, 4, None)?;
+        let own = &four.surfaces()[0];
+        assert!(own.more.is_empty());
+        assert!(own.joints.iter().all(|&j| j == [0, 1, 2, 3]));
+        assert_eq!(own.weights, original.weights);
+        let [a, b] = split(&four)?;
+        assert_eq!(a, b);
+        let [a, b] = split(&skin_with(&model, &[], method, 8, None)?)?;
+        assert_eq!(a, b);
+        assert!((a - 10. / 255.).abs() < 2. / 65535.);
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_branches_stay_linear_and_their_neighbours_fade_over_three_rounds() {
+    let mut model = Model::default();
+    for parent in [None, Some(0), Some(0)] {
+        model.nodes.push(agentengine_assets::Node {
+            name: String::new(),
+            id: None,
+            parent,
+            transform: Transform3D::IDENTITY,
+            visible: true,
+            mesh: Some(0),
+        });
+    }
+    let surface = Surface {
+        positions: vec![Vec3::ZERO, Vec3::UP, Vec3::RIGHT],
+        indices: vec![0, 1, 2, 2, 1, 0],
+        ..Surface::default()
+    };
+    let own = Bends {
+        joints: vec![[0, 1, 0, 0], [1, 2, 0, 0], [2, 0, 0, 0]],
+        weights: vec![[32767. / 65535., 32768. / 65535., 0., 0.]; 3],
+        ..Bends::default()
+    };
+    // Each round leaves the middle at zero and multiplies both ends by 2/3.
+    let mut bends = [own.clone()];
+    shares(&model, &model.joints(), std::slice::from_ref(&surface), &mut bends, true);
+    assert_eq!(bends[0].dual, [76, 0, 76]);
+
+    // Another surface shares the first vertex, with its own normal and neighbours, and the
+    // joint order reversed. Its copy must describe exactly the same path.
+    let split = Surface {
+        positions: vec![Vec3::new(-0., 0., 0.), Vec3::DOWN, Vec3::LEFT],
+        normals: vec![Vec3::BACK; 3],
+        indices: vec![0, 1, 2],
+        ..Surface::default()
+    };
+    let mut other = own.clone();
+    other.joints = vec![[1, 0, 0, 0]; 3];
+    let mut bends = [own, other];
+    shares(&model, &model.joints(), &[surface, split], &mut bends, true);
+    let byte = bends[0].dual[0];
+    assert!(byte > 0 && byte < 255);
+    assert_eq!(byte, bends[1].dual[0]);
+    assert_eq!(bends[0].dual[1], 0);
+}
+
+#[test]
+fn skin_seams_recognize_a_tie_across_quartets_but_keep_distinct_weights_apart() {
+    // Eight equal weights as read back from two cooked quartets.
+    let extra = [8192. / 65535.; 4];
+    let first = [16383., 16384., 16384., 16384.].map(|w| w / 65535. * (1. - extra.iter().sum::<f32>()));
+    let mut own = Bends {
+        joints: vec![[0, 1, 2, 3], [7, 1, 2, 3]],
+        weights: vec![first; 2],
+        more: vec![([4, 5, 6, 7], extra), ([4, 5, 6, 0], extra)],
+        ..Default::default()
+    };
+    assert_eq!(seam_key(&own, 0), seam_key(&own, 1));
+    for row in &mut own.weights {
+        row[0] += 0.01;
+        row[1] -= 0.01;
+    }
+    assert_ne!(seam_key(&own, 0), seam_key(&own, 1));
+}
+
+#[test]
+fn pure_dual_skin_keeps_a_three_way_tie_closed_across_materials() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{}],
+        "skins":[{"joints":[1,2,3]}],
+        "materials":[{},{}],
+        "meshes":[{"primitives":[
+            {"material":0,"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":3}},
+            {"material":1,"attributes":{"POSITION":0,"JOINTS_0":2,"WEIGHTS_0":3}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":72}],
+        "bufferViews":[{"buffer":0,"byteLength":72,"byteStride":24}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":3,"normalized":true}]
+    }"#;
+    let mut bytes = Vec::new();
+    for p in [Vec3::UP, Vec3::RIGHT, Vec3::BACK] {
+        bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+        bytes.extend([0, 1, 2, 0, 1, 0, 2, 0, 85, 85, 85, 0]);
+    }
+    let model = agentengine_assets::read_gltf("split.gltf", text, |_| Some(bytes.clone()))?.model;
+    let finishes = materials(&model, |_| Ok(Texture::WHITE))?;
+    let plain = skin(&model, &finishes)?;
+    let pivots = |suit: &Skin| suit.surfaces().iter().map(|own| own.strongest(0)).collect::<Vec<_>>();
+    assert_eq!(pivots(&plain), [0, 1]);
+    let dual = skin_with(&model, &finishes, Skinning::Dual, 4, None)?;
+    assert_eq!(pivots(&dual), [0, 0]);
+    assert!(dual.surfaces().iter().all(|own| own.dual.is_empty()));
+    let mut pose = vec![Transform3D::IDENTITY; dual.joints()];
+    for (joint, angle) in [(1, 120_f64), (2, -120_f64)] {
+        pose[joint].basis = agentengine_core::Quat::from_axis_angle(Vec3::RIGHT, angle.to_radians()).into();
+    }
+    let figure = dual.figure();
+    figure.pose(&pose, &[])?;
+    let bent = figure.mesh();
+    let a = bent.points(0);
+    let b = bent.points(1);
+    assert_eq!(a, b);
+    assert!(a.iter().any(|p| (*p - Vec3::UP).length() < 1e-5));
+    Ok(())
+}
+
+#[test]
+fn skin_keeps_a_split_uv_closed_when_the_file_reverses_equal_joints() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{"children":[2,3]},{},{}],
+        "skins":[{"joints":[1,2,3]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"JOINTS_0":2,"WEIGHTS_0":3}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":240}],
+        "bufferViews":[{"buffer":0,"byteLength":240,"byteStride":40}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":6},
+            {"bufferView":0,"componentType":5126,"type":"VEC2","byteOffset":12,"count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":6},
+            {"bufferView":0,"componentType":5126,"type":"VEC4","byteOffset":24,"count":6}]
+    }"#;
+    let points = [Vec3::UP, Vec3::ZERO, Vec3::RIGHT, Vec3::UP, Vec3::LEFT, Vec3::BACK];
+    let joints = [[0, 1], [1, 2], [2, 0], [1, 0], [1, 0], [1, 0]];
+    let mut bytes = Vec::new();
+    for (i, (p, [a, b])) in points.into_iter().zip(joints).enumerate() {
+        bytes.extend(p.to_array().into_iter().chain([f32::from(i >= 3), 0.]).flat_map(f32::to_le_bytes));
+        bytes.extend([a, b, 0, 0]);
+        bytes.extend([0.5, 0.5, 0., 0.].into_iter().flat_map(f32::to_le_bytes));
+    }
+    let model = agentengine_assets::read_gltf("seam.gltf", text, |_| Some(bytes.clone()))?.model;
+    let plain = skin(&model, &[])?;
+    let surface = &plain.mesh().surfaces()[0];
+    let mut split = surface.positions.iter().enumerate().filter_map(|(i, &p)| (p == Vec3::UP).then_some(i));
+    let [a, b] = [(); 2].map(|_| split.next().unwrap());
+    assert_ne!(surface.uv[a], surface.uv[b]);
+    let own = &plain.surfaces()[0];
+    assert_eq!(own.joints[a][0], own.joints[b][1]);
+    assert_ne!(own.joints[a][0], own.joints[b][0]);
+    assert_eq!(own.weights[a], [32767. / 65535., 32768. / 65535., 0., 0.]);
+    assert_eq!(own.weights[a], own.weights[b]);
+
+    let mixed = skin_with(&model, &[], Skinning::Mixed, 4, None)?;
+    let own = &mixed.surfaces()[0];
+    assert_eq!(own.dual[a], own.dual[b]);
+    assert!((1..255).contains(&own.dual[a]));
+    let figure = mixed.figure();
+    let mut pose = vec![Transform3D::IDENTITY; mixed.joints()];
+    pose[1].basis = agentengine_core::Quat::from_axis_angle(Vec3::RIGHT, 2.7).into();
+    figure.pose(&pose, &[])?;
+    let mesh = figure.mesh();
+    let points = mesh.points(0);
+    assert_eq!(points[a], points[b]);
+    Ok(())
+}

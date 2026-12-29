@@ -1,5 +1,9 @@
 use super::*;
 use crate::alone::Stand;
+use crate::host::Host;
+use crate::picture::Shot;
+use crate::session::Session;
+use crate::{Game, Settings, Start, Step};
 use agentengine_scene::{Cell, Scenes};
 use std::sync::Arc;
 
@@ -46,7 +50,7 @@ fn all_cells_and_their_prefabs_are_known_before_the_first_arrival() -> Result<()
     let (base, map) = files(folder.path(), "mesh.model.file = 'unopened.glb'", "decal = {}")?;
     assert_eq!(map.live().cloned().collect::<Vec<_>>(), [Cell::Always("base".into())]);
     let found = names(&base, &map)?;
-    assert!(found.is_sorted_by(|a, b| a < b));
+    assert!(found.shaders.is_sorted_by(|a, b| a < b));
     for name in [
         "stars",
         "terrain",
@@ -68,10 +72,285 @@ fn all_cells_and_their_prefabs_are_known_before_the_first_arrival() -> Result<()
     write(&base, folder.path())?;
     assert_eq!(read(&base, &map)?, found);
     let other = base.scenes.map(&base.types, "other")?;
-    assert_eq!(read(&base, &other)?, ["contact", "grade", "grass", "studio"]);
+    assert_eq!(read(&base, &other)?.shaders, ["contact", "grade", "grass", "studio"]);
     let second = tempfile::tempdir()?;
     write(&base, second.path())?;
     assert_eq!(std::fs::read(folder.path().join(FILE))?, std::fs::read(second.path().join(FILE))?);
+    Ok(())
+}
+
+#[test]
+fn a_remote_mixed_figure_needs_a_new_layout_even_with_the_same_materials() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let root = folder.path();
+    let graphs = root.join("assets/animations");
+    std::fs::create_dir_all(&graphs)?;
+    std::fs::write(graphs.join("mixed.toml"), "[states.run]\nclip = 'run'\n[figure]\nskin = 'mixed'\njoints = 8")?;
+    let plain = "animator = { model = 'mannequin', state = 'run' }";
+    let mixed = "animator = { model = 'mannequin', graph = 'mixed' }";
+    let (base, map) = files(root, plain, plain)?;
+    let original = names(&base, &map)?;
+    assert_eq!(original.layouts().count(), 0);
+    for (far, planted) in [(mixed, plain), (plain, mixed)] {
+        let (base, map) = files(root, far, planted)?;
+        let next = names(&base, &map)?;
+        assert_eq!(original.shaders, next.shaders);
+        assert!(!original.covers(&next));
+        assert!(next.covers(&original));
+        // A four-joint model stays small even when the graph permits eight.
+        assert_eq!(next.layouts().collect::<Vec<_>>(), [(Blend::Dual, false)]);
+        assert!(map.pending().next().is_none());
+        write(&base, root)?;
+        assert_eq!(read(&base, &map)?, next);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_map_requests_eight_joints_only_for_a_model_and_graph_that_use_them() -> Result<()> {
+    use agentengine_core::Vec3;
+    use std::fs;
+
+    let folder = tempfile::tempdir()?;
+    let assets = folder.path().join("assets");
+    fs::create_dir_all(assets.join("animations"))?;
+    for (name, method) in [("wide", "linear"), ("turn", "dual")] {
+        let graph = format!("[states.run]\nclip = 'run'\n[figure]\nskin = '{method}'\njoints = 8");
+        fs::write(assets.join(format!("animations/{name}.toml")), graph)?;
+    }
+    let mut bytes = Vec::new();
+    for p in [Vec3::ZERO, Vec3::UP, Vec3::RIGHT] {
+        bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+        bytes.extend([0, 1, 2, 3, 40, 40, 40, 40, 4, 5, 6, 7, 25, 25, 25, 20]);
+    }
+    fs::write(assets.join("points.bin"), bytes)?;
+    fs::write(
+        assets.join("points.gltf"),
+        r#"{
+            "asset":{"version":"2.0"},
+            "nodes":[{"mesh":0,"skin":0},{},{},{},{},{},{},{},{}],
+            "skins":[{"joints":[1,2,3,4,5,6,7,8]}],
+            "meshes":[{"primitives":[
+                {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}}]}],
+            "buffers":[{"uri":"points.bin","byteLength":84}],
+            "bufferViews":[{"buffer":0,"byteLength":84,"byteStride":28}],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+                {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+                {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":3,"normalized":true},
+                {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":3},
+                {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":24,"count":3,"normalized":true}]
+        }"#,
+    )?;
+    let far = "animator = { model = 'points.gltf', graph = 'wide' }";
+    let planted = "animator = { model = 'points.gltf', graph = 'turn' }";
+    let (base, map) = files(folder.path(), far, planted)?;
+    let found = names(&base, &map)?;
+    assert_eq!(found.layouts().collect::<Vec<_>>(), [(Blend::Linear, true), (Blend::Dual, true)]);
+    write(&base, folder.path())?;
+    assert_eq!(read(&base, &map)?, found);
+    Ok(())
+}
+
+#[derive(Clone, Reflect)]
+struct Field {
+    map: Map,
+}
+impl Game for Field {
+    const NAME: &str = "field";
+    type Command = ();
+    fn settings(settings: &mut Settings) {
+        settings.map_prefabs = vec!["late".into(), "late".into()];
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { map: start.map("field")? })
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        if step.tick.0 == 1 {
+            step.spawn(&mut self.map.world, "late", "spawned", agentengine_core::Vec3::new(8., 0., 4.));
+        }
+    }
+    fn map(&self) -> Option<&Map> {
+        Some(&self.map)
+    }
+    fn map_mut(&mut self) -> Option<&mut Map> {
+        Some(&mut self.map)
+    }
+}
+
+const MIXED: &str = "[states.run]\nclip = 'run'\n[figure]\nskin = 'mixed'";
+fn field(root: &Path, spawned: bool, graph: &str) -> Result<Host<Field>> {
+    let plain = "animator = { model = 'mannequin', state = 'run' }";
+    let bend = "animator = { model = 'mannequin', graph = 'bend' }";
+    let (remote, late) = if spawned { (plain, bend) } else { (bend, plain) };
+    let row = format!("[entities.next]\nat = [9, 0, 4]\n{remote}\n[entities.box]\nat = [10, 0, 4]\nmesh = 'box'");
+    for (name, text) in [
+        ("maps/field.toml", "cell = 100\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'row/*'"),
+        (
+            "scenes/base.toml",
+            "[entities.eye]\nat = [8, 1, 8]\ncamera = {}\nsky = {}\nanchor = {}\n\
+             [entities.first]\nat = [7, 0, 4]\nanimator = { model = 'mannequin', state = 'run' }",
+        ),
+        ("scenes/row/0_0.toml", row.as_str()),
+        ("prefabs/late.toml", "extends = 'walker'"),
+        ("prefabs/walker.toml", late),
+        ("animations/bend.toml", graph),
+        ("animations/turn.toml", MIXED),
+    ] {
+        let file = root.join("assets").join(name);
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(file, text)?;
+    }
+    Ok(Host::new(Session::<Field>::new(1, None, root.into())?))
+}
+
+#[test]
+fn a_mixed_skin_arrives_after_the_map_renderer_has_been_sealed() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), false, MIXED)?;
+    let shot = Shot::new([128, 96]);
+    host.take(&shot)?;
+    assert!(host.session.world().unwrap().find("next").is_none());
+    let ready = host.painter()?.gpu.pipelines_made();
+    for _ in 0..3 {
+        host.session.step();
+        assert!(host.session.broken.is_none(), "{:?}", host.session.broken);
+    }
+    host.take(&shot)?;
+    let next = host.session.world().unwrap().find("next").unwrap();
+    assert!(host.composer.stage.items.iter().any(|item| item.entity == next));
+    assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+    Ok(())
+}
+
+#[test]
+fn skin_motion_skips_a_dressed_figure_until_its_cell_reaches_the_window() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), false, MIXED)?;
+    host.session.settings.streaming.per_picture = 16;
+    host.session.smooth = true;
+    let world = &mut host.session.state.game.map.world;
+    let eye = world.find("eye").unwrap();
+    let first = world.find("first").unwrap();
+    world.get_mut::<Sky>(eye).unwrap().motion_blur = Some(1.);
+    let shot = Shot::new([128, 96]);
+    let present = |host: &mut Host<Field>| -> Result<()> {
+        let (_, displayed) = host.show(&shot)?;
+        host.session.places.displayed = displayed;
+        Ok(())
+    };
+    present(&mut host)?;
+    for _ in 0..3 {
+        host.session.step();
+    }
+    let next = host.session.world().unwrap().find("next").unwrap();
+    present(&mut host)?;
+    assert!(host.composer.stage.items.iter().any(|item| item.entity == next));
+    assert!(host.painter()?.drawn()["stream"]["pending"].as_u64().unwrap() > 0);
+    let eye = host.session.controls.eye.unwrap().place;
+    let before = host.session.places.player_sample(eye).unwrap();
+    assert!(before.previous_pose(first).is_some());
+    assert!(before.previous_pose(next).is_none());
+    host.take(&shot)?; // A still drains the pending cell without advancing the window.
+    assert!(host.session.places.player_sample(eye).unwrap().previous_pose(next).is_none());
+    present(&mut host)?;
+    assert!(host.session.places.player_sample(eye).unwrap().previous_pose(next).is_some());
+    assert!(before.previous_pose(next).is_none());
+    Ok(())
+}
+
+#[test]
+fn a_declared_prefab_can_spawn_after_sealing_in_development_and_in_the_index() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), true, MIXED)?;
+    let base = host.session.base();
+    let map = &host.session.state.game.map;
+    let (found, prefabs) = collect(base, map)?;
+    assert_eq!(prefabs, ["late"]);
+    assert_eq!(found.layouts().collect::<Vec<_>>(), [(Blend::Dual, false)]);
+    write(base, root.path())?;
+    assert_eq!(read(base, map)?, found);
+    let mut changed = base.clone();
+    changed.kind.settings = |_| {};
+    assert_eq!(names(&changed, map)?.layouts().count(), 0);
+    assert!(read(&changed, map).is_err());
+    changed.kind.settings = |settings| settings.map_prefabs.push("absent".into());
+    assert!(names(&changed, map).unwrap_err().to_string().contains("absent"));
+    assert!(write(&changed, root.path()).is_err());
+
+    let shot = Shot::new([128, 96]);
+    host.take(&shot)?;
+    let ready = host.painter()?.gpu.pipelines_made();
+    assert!(host.session.world().unwrap().find("spawned").is_none());
+    host.session.step();
+    let spawned = host.session.world().unwrap().find("spawned").unwrap();
+    host.take(&shot)?;
+    assert!(host.composer.stage.items.iter().any(|item| item.entity == spawned));
+    assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+    Ok(())
+}
+
+#[test]
+fn editing_only_a_runtime_prefab_refreshes_its_layout_before_spawning() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), true, "[states.run]\nclip = 'run'")?;
+    let shot = Shot::new([128, 96]);
+    host.take(&shot)?;
+    let initial = host.painter()?.gpu.pipelines_made();
+    write(host.session.base(), root.path())?;
+    let before = host.session.state.game.map.files_hash();
+    let version = host.session.base().library.version();
+    std::fs::write(
+        root.path().join("assets/prefabs/walker.toml"),
+        "animator = { model = 'mannequin', graph = 'turn' }",
+    )?;
+    host.session.reload_scenes().unwrap();
+    let map = &host.session.state.game.map;
+    assert_eq!(before, map.files_hash());
+    assert!(read(host.session.base(), map).is_err());
+    host.look_only(|host| host.take(&shot))?;
+    assert_eq!(version, host.session.base().library.version());
+    let ready = host.painter()?.gpu.pipelines_made();
+    assert!(ready > initial);
+    host.session.step();
+    host.take(&shot)?;
+    assert!(host.session.world().unwrap().find("spawned").is_some());
+    assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+    Ok(())
+}
+
+#[test]
+fn a_bad_graph_edit_leaves_the_map_running_until_its_repair_but_stops_export() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), false, "[states.run]\nclip = 'run'")?;
+    let shot = Shot::new([128, 96]);
+    host.take(&shot)?;
+    let ready = host.painter()?.gpu.pipelines_made();
+    let library = host.session.base().library.clone();
+    library.draft("animations/bend.toml", Some("[states.".into()));
+    library.refresh();
+    let picture = host.compose(&shot)?;
+    assert!(picture.faults.iter().any(|fault| fault.file.contains("bend.toml")), "{:?}", picture.faults);
+    assert!(write(host.session.base(), root.path()).is_err());
+    let mut fresh = crate::picture::Composer::new(library.clone());
+    assert!(fresh.compose(&host.session, &shot, &[]).is_err());
+    host.take(&shot)?;
+    assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+    assert!(host.session.broken.is_none());
+    assert!(host.session.world().unwrap().find("next").is_none());
+
+    library.draft("animations/bend.toml", Some(MIXED.into()));
+    library.refresh();
+    host.take(&shot)?;
+    let repaired = host.painter()?.gpu.pipelines_made();
+    assert!(repaired > ready);
+    for _ in 0..3 {
+        host.session.step();
+    }
+    host.take(&shot)?;
+    assert!(host.session.world().unwrap().find("next").is_some());
+    assert!(host.session.broken.is_none());
+    assert_eq!(host.painter()?.gpu.pipelines_made(), repaired);
     Ok(())
 }
 
@@ -114,6 +393,7 @@ fn an_incomplete_or_unrecognised_index_tells_which_map_to_export_again() -> Resu
         ("/maps/main/shaders/0", Value::from("../other")),
         ("/maps/main/shaders", agentengine_reflect::json!(["soft"])),
         ("/maps/main/shaders", agentengine_reflect::json!(["soft", "soft"])),
+        ("/maps/main/skins/dual", Value::from(true)),
     ] {
         let mut changed = original.clone();
         *changed.pointer_mut(field).unwrap() = value;

@@ -117,6 +117,9 @@ pub struct Model {
     /// There is a stream of joints and weights.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bends: bool,
+    /// At least one vertex has more than four influences. Each vertex has a second quartet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eight_joints: bool,
     /// How many vertex offsets of morph targets there are.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offsets: u32,
@@ -163,7 +166,8 @@ impl Model {
         &self.data[self.ranges()[4].clone()]
     }
 
-    /// Four joints as `u16` and four weights as `unorm16` per vertex, or empty.
+    /// Four joints as `u16` and four weights as `unorm16` per vertex, or empty. With
+    /// [`Self::eight_joints`] each vertex has a second such row. See [`Self::influences8`].
     pub fn influence_data(&self) -> &[u8] {
         &self.data[self.ranges()[5].clone()]
     }
@@ -188,7 +192,7 @@ impl Model {
             tangent * vertices,
             self.attribute_stride() * vertices,
             index,
-            if self.bends { 16 * vertices } else { 0 },
+            if self.bends { (if self.eight_joints { 32 } else { 16 }) * vertices } else { 0 },
             24 * self.offsets as usize,
             4 * self.keys as usize,
         ];

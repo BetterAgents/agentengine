@@ -164,6 +164,11 @@ pub struct Joint {
     pub inverse_bind: Transform3D,
 }
 
+fn quartet(row: &[u8; 16]) -> ([u16; 4], [f32; 4]) {
+    let [a, b, c, d, w, x, y, z] = bytemuck::pod_read_unaligned::<[u16; 8]>(row).map(u16::from_le);
+    ([a, b, c, d], [w, x, y, z].map(|n| f32::from(n) / 65535.0))
+}
+
 impl Model {
     /// Everything that can move the vertices of this model, in the order of the matrices for drawing:
     /// the joints of each skin, then one entry for each node with a mesh, for meshes that move as a whole.
@@ -200,13 +205,30 @@ impl Model {
         if !self.bends {
             return Vec::new();
         }
+        let stride = if self.eight_joints { 2 } else { 1 };
+        let start = surface.first_vertex as usize * stride;
+        let rows = self.influence_data().as_chunks::<16>().0;
+        rows[start..start + surface.vertices as usize * stride].iter().step_by(stride).map(quartet).collect()
+    }
+
+    /// As [`Self::influences`], with up to eight joints. Empty for models without a second quartet.
+    pub fn influences8(&self, surface: &Surface) -> Vec<([u16; 8], [f32; 8])> {
+        if !self.eight_joints {
+            return Vec::new();
+        }
         let range = surface.first_vertex as usize..(surface.first_vertex + surface.vertices) as usize;
-        let rows = &self.influence_data().as_chunks::<16>().0[range];
-        let read = |row: &[u8; 16]| {
-            let [a, b, c, d, w, x, y, z]: [u16; 8] = bytemuck::pod_read_unaligned(row);
-            ([a, b, c, d], [w, x, y, z].map(|n| f32::from(n) / 65535.0))
-        };
-        rows.iter().map(read).collect()
+        let rows = self.influence_data().as_chunks::<16>().0.as_chunks::<2>().0;
+        rows[range]
+            .iter()
+            .map(|[first, second]| {
+                let (j, w) = quartet(first);
+                let (k, extra) = quartet(second);
+                // The first quartet stands on its own for the four-joint path. The second is
+                // stored as its share of the full eight. Give the first the rest.
+                let left = 1. - extra.iter().sum::<f32>();
+                (bytemuck::cast([j, k]), bytemuck::cast([w.map(|v| v * left), extra]))
+            })
+            .collect()
     }
 
     /// The asset paths of all images that its materials use, sorted, each once.
@@ -259,6 +281,9 @@ impl Model {
     pub(crate) fn check_figure(&self) -> Result<()> {
         let bad = |what: String| Err(Fault::new(what).fix("export the model again"));
         let nodes = self.nodes.len();
+        if self.eight_joints && !self.bends {
+            return bad("eight joints per vertex but no stream of joints".into());
+        }
         for skin in &self.skins {
             if skin.joints.len() != skin.inverse_binds.len()
                 || skin.joints.iter().chain(&skin.nodes).any(|node| *node as usize >= nodes)
@@ -269,11 +294,17 @@ impl Model {
             let meshes =
                 skin.nodes.iter().filter_map(|node| self.meshes.get(self.nodes[*node as usize].mesh? as usize));
             for surface in meshes.flat_map(|mesh: &Mesh| &mesh.surfaces) {
-                if self
-                    .influences(surface)
-                    .iter()
-                    .any(|(joints, _)| joints.iter().any(|j| *j as usize >= skin.joints.len()))
-                {
+                let missing = |j: &u16| *j as usize >= skin.joints.len();
+                let invalid = if self.eight_joints {
+                    let rows = self.influences8(surface);
+                    if rows.iter().any(|(_, w)| w.iter().any(|v| *v < 0.) || w[4..].iter().sum::<f32>() > 1.) {
+                        return bad(format!("the extra weights of skin {} add up to more than one", skin.name));
+                    }
+                    rows.iter().any(|(j, _)| j.iter().any(missing))
+                } else {
+                    self.influences(surface).iter().any(|(j, _)| j.iter().any(missing))
+                };
+                if invalid {
                     return bad(format!("a vertex names a joint that skin {} does not have", skin.name));
                 }
             }

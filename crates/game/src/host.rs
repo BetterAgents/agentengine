@@ -306,6 +306,10 @@ impl Host<dyn AnyGame> {
 
     /// Everything of a picture that needs no graphics card.
     pub fn compose(&mut self, shot: &Shot) -> Result<Composed> {
+        self.compose_for(shot, false)
+    }
+
+    fn compose_for(&mut self, shot: &Shot, window: bool) -> Result<Composed> {
         if let Sight::Alone(what) = &shot.sight {
             return Err(only_drawn(what));
         }
@@ -313,7 +317,7 @@ impl Host<dyn AnyGame> {
             self.session.look_at_files();
         }
         if shot.sight != Sight::Game || shot.bare {
-            let picture = self.composer.compose(&self.session, shot, &[])?;
+            let picture = self.composer.compose_for(&self.session, shot, &[], window)?;
             self.framed = picture.framed.as_ref().map(|framed| framed.told.clone());
             return Ok(picture);
         }
@@ -323,10 +327,10 @@ impl Host<dyn AnyGame> {
         let size = shot.size.map(|side| (f64::from(side) * more).round() as u32);
         self.describe_ui(size, shot.exact)?;
         if !self.panel.open || self.ahead {
-            return self.composer.compose(&self.session, shot, &[(&self.menu, size)]);
+            return self.composer.compose_for(&self.session, shot, &[(&self.menu, size)], window);
         }
         self.describe_panel(size, shot.exact)?;
-        self.composer.compose(&self.session, shot, &[(&self.menu, size), (&self.panel.menu, size)])
+        self.composer.compose_for(&self.session, shot, &[(&self.menu, size), (&self.panel.menu, size)], window)
     }
 
     /// Take a picture and bring it into main memory.
@@ -437,7 +441,11 @@ impl Host<dyn AnyGame> {
 
     /// What a window would show, without drawing it. From here the player also hears, and points into the scene.
     pub fn prepare(&mut self, shot: &Shot) -> Result<Composed> {
-        let mut picture = self.compose(shot)?;
+        self.prepare_for(shot, false)
+    }
+
+    fn prepare_for(&mut self, shot: &Shot, window: bool) -> Result<Composed> {
+        let mut picture = self.compose_for(shot, window)?;
         self.tell(std::mem::take(&mut picture.faults));
         (self.session.controls.eye, self.session.controls.flat) = (picture.eye, picture.flat);
         self.ear = picture.ear();
@@ -445,13 +453,13 @@ impl Host<dyn AnyGame> {
     }
 
     /// Draw for a window, whose size this is, and leave the picture on the graphics card.
-    pub fn show(&mut self, shot: &Shot) -> Result<wgpu::TextureView> {
-        let picture = self.prepare(shot)?;
+    pub fn show(&mut self, shot: &Shot) -> Result<(wgpu::TextureView, Option<crate::places::Displayed>)> {
+        let picture = self.prepare_for(shot, true)?;
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
-        let painted = painter.paint(picture, &mut self.composer, self.session.live(), true)?;
+        let (painted, displayed) = painter.paint_for(picture, &mut self.composer, self.session.live(), true)?;
         self.spent = painter.latest().to_vec();
-        painter.output(&painted)
+        Ok((painter.output(&painted)?, displayed))
     }
 }
 
