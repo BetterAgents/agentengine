@@ -882,7 +882,13 @@ impl Doors {
         if !self.physics {
             return;
         }
-        for &i in &self.edges[self.room(ear)] {
+        // The largest room first, because that is the one to be heard, and there may be rays for only one.
+        let from = self.room(ear);
+        let doors = self.edges[from].iter().copied();
+        let size = |i: usize| self.rooms.get(self.doors[i].other(from)).map_or(0., |room| room.volume);
+        let open = doors.clone().filter(|&i| self.doors[i].open.is_some_and(|open| open > 0.));
+        let largest = open.max_by(|&a, &b| size(a).total_cmp(&size(b)));
+        for i in largest.into_iter().chain(doors) {
             let door = &mut self.doors[i];
             if door.audible == Some(ear) {
                 continue;

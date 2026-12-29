@@ -1,6 +1,7 @@
 //! Limbs that follow a figure or take over from its clips.
 mod fall;
 mod plan;
+mod tell;
 
 use crate::library::Own;
 use crate::machine::Machine;
@@ -236,11 +237,8 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
     }
 }
 
-pub(crate) fn tell(_: &Model, _: &Rig, _: Option<&Graph>) -> Vec<String> {
-    Vec::new()
-}
-
-pub(crate) fn overlay(_: &World, _: &Library, _: &mut Overlay) {}
+pub use tell::overlay_with;
+pub(crate) use tell::{overlay, tell};
 
 pub(crate) fn check(rules: &Rules, rig: &Rig) -> Vec<Fault> {
     let mut faults = Vec::new();

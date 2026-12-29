@@ -5,15 +5,16 @@ use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::response::{self, Model};
 use super::score::{Score, Tune, VOLUME};
-use super::space::{Around, Whose};
+use super::space::{Answer, Around, Box3, Whose};
+use super::trace::{Info, Survey, Target, survey};
 use super::ways::{Paths, Shared};
-use super::{Ear, Hearing, Music, Room, SoundSource};
-use crate::game::{Place, Sound};
+use super::{Ear, EchoMode, Hearing, Music, Room, SoundSource};
+use crate::game::{Place, Sound, Told};
 use crate::inspect::round;
 use crate::library::Library;
 use crate::speak::speakers;
 use agentengine_audio::ROOMS;
-use agentengine_core::{Fault, Tick, Vec2};
+use agentengine_core::{Fault, Tick, Vec2, Vec3};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -150,10 +151,12 @@ pub struct Now {
     /// Graph validation and on-demand answers without a speaker. An inspector
     /// must never advance live probes or snap a voice to the end of its glide.
     preview: Shared,
-    /// Created only for rooms that need to distinguish two worlds with the same entity numbers.
+    /// Another one for each world and each cut of the ear. What the rooms have heard before it is gone.
     room_world: OnceCell<Rc<()>>,
     /// The rooms and names of the responses that the mixer has taken into its slots. `None` without a speaker.
     responses: RefCell<Option<[Option<Playing>; ROOMS]>>,
+    /// How much is heard of each slot that has the echo of the scene. `None` without a speaker.
+    pub(super) echoes: RefCell<Option<[Option<(f32, Info)>; ROOMS]>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// Every sound on its way holds this weakly. Another world drops it.
@@ -235,7 +238,15 @@ impl Now {
         self.followers.clear();
         self.room_world = OnceCell::new();
         *self.responses.get_mut() = None;
+        *self.echoes.get_mut() = None;
         self.forget_paths();
+    }
+
+    /// After a tick: a cut of the ear or its camera ends the echo, but no sound that is on its way.
+    pub(crate) fn follow_cuts(&mut self, world: &World, hearing: Option<Hearing>, told: &Told) {
+        if super::motion::cuts_ear(world, hearing.and_then(|hearing| hearing.ear), told) {
+            self.room_world = OnceCell::new();
+        }
     }
 
     /// After a jump to another moment the same line begins again at another place in its recording.
@@ -770,7 +781,13 @@ impl Now {
             None
         };
         let Some((ear, _)) = paths.and_then(|p| p.head).or_else(|| around.head()) else { return Vec::new() };
-        let answers = around.answers_at(ear, &around.rooms(), measured.map(|measured| (0, measured)));
+        let rooms = around.rooms();
+        let mut answers = around.answers_at(ear, &rooms, measured.map(|measured| (0, measured)));
+        let mut scene = Vec::new();
+        if around.hearing().is_some_and(|hearing| hearing.echo == EchoMode::Scene) {
+            scene = Self::scene(&around, library, ear, &rooms, &mut answers, paths);
+            answers.retain(|answer| around.names_response(answer.whose));
+        }
         let told = answers.into_iter().map(|answer| {
             let name = match answer.whose {
                 Whose::Room(entity) => around.world.map(|world| world.label(entity)).unwrap_or_default(),
@@ -790,6 +807,60 @@ impl Now {
                     "open": round(next.open.into(), 2), "at": next.center.to_array().map(|x| round(x.into(), 2))});
             }
             room
+        });
+        told.chain(scene).collect()
+    }
+
+    /// What is heard of the scene itself. Without a speaker, what one would play after a moment.
+    fn scene(
+        around: &Around,
+        library: &Library,
+        ear: Vec3,
+        rooms: &[Box3],
+        answers: &mut Vec<Answer>,
+        paths: Option<&Paths>,
+    ) -> Vec<Value> {
+        let held = around.now.and_then(|now| *now.echoes.borrow());
+        let slots: Vec<_> = if let Some(slots) = held {
+            slots.into_iter().flatten().collect()
+        } else {
+            let metre = around.unit().unwrap_or_else(|| around.metre());
+            let targets = around.scene_targets(rooms, answers, paths, ear, metre);
+            let heard = |target: &Target| {
+                let heard = survey(around, library, target.at, false).ok();
+                let mut info = Info::new(target, heard.as_ref());
+                if let Some(heard) = heard.filter(Survey::audible) {
+                    (info.plays, info.length) = ("scene", heard.seconds);
+                }
+                (target.answer.part, info)
+            };
+            targets.iter().map(heard).collect()
+        };
+        let label = |id| around.world.map(|world| world.label(id)).unwrap_or_default();
+        let near = |x: f32| round(x.into(), 2);
+        let told = slots.into_iter().map(|(part, info)| {
+            let mut told = json!({
+                "room": match info.whose {
+                    Whose::Room(id) => label(id),
+                    Whose::Measured(_) => "measured".into(),
+                },
+                "part": near(part),
+                "plays": info.plays,
+                "seconds": near(info.decay[1]),
+                "decay": info.decay.map(near),
+                "size": info.size.map(|side| round(side.into(), 1)),
+                "open": near(info.open),
+            });
+            if info.length > 0. {
+                told["length"] = json!(near(info.length));
+            }
+            if info.limited {
+                told["limited"] = true.into();
+            }
+            if let Some(door) = info.via {
+                told["via"] = label(door).into();
+            }
+            told
         });
         told.collect()
     }

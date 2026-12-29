@@ -286,11 +286,13 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         "check" => {
             let types_only = args.flag("--types");
             let model = args.text("--model")?;
+            let graph = args.text("--graph")?;
             let start = Start::read(&mut args)?;
             args.end()?;
             match model {
                 Some(_) if types_only => Err(Problem::usage("`--types` and `--model` do not go together")),
-                Some(name) => check::model(context, &start, &name),
+                Some(name) => check::model(context, &start, &name, graph.as_deref()),
+                None if graph.is_some() => Err(Problem::usage("give `--graph` with `--model`")),
                 None => check::run(context, &start, types_only),
             }
         }
@@ -540,6 +542,14 @@ fn help(context: &mut Context, name: &str) -> Result<()> {
     }
     context.say(&lines.join("\n"));
     Ok(())
+}
+
+#[test]
+fn a_graph_check_needs_the_model_it_will_fit() {
+    let mut context = Context::new(PathBuf::new(), None, out::PATIENCE);
+    let problem = execute(&mut context, "check", vec!["--graph".into(), "walk".into()]).unwrap_err();
+    assert_eq!(problem.kind, Kind::Usage);
+    assert!(problem.cause.contains("--graph") && problem.cause.contains("--model"));
 }
 
 #[test]

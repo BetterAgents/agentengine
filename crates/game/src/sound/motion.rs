@@ -167,6 +167,15 @@ fn cut(world: &World, mut who: Entity, told: &Told) -> bool {
     }
 }
 
+/// Whether the listener of the scene or its camera jumps.
+pub(super) fn cuts_ear(world: &World, ear: Option<Entity>, told: &Told) -> bool {
+    !told.cuts.is_empty()
+        && [false, true].into_iter().any(|flat| {
+            let Listener { camera, target, .. } = Listener::of(world, flat, ear);
+            [camera, target].into_iter().flatten().any(|who| cut(world, who, told))
+        })
+}
+
 /// The seconds that sound takes for so many metres.
 fn takes(metres: f32) -> f32 {
     (metres / SOUND_SPEED).min(10.)

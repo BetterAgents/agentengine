@@ -13,6 +13,7 @@ use agentengine_world::{Transform, World};
 use std::path::Path;
 
 mod responses;
+mod scene;
 
 const PICTURE: usize = RATE as usize / 60;
 
@@ -1127,7 +1128,8 @@ fn house() -> Stage {
 fn house_picture(stage: &mut Stage, cues: Vec<Cue>) -> (u32, u32) {
     let Stage { speaker, physics, world, ear, library, wanted, .. } = stage;
     let (count, straight) = (Cell::new(0), Cell::new(0));
-    let cold = speaker.going.is_empty();
+    // The first picture hears its sounds before it asks the doors.
+    let cold = speaker.going.is_empty() && world.all::<Hearing>().any(|(_, hearing)| hearing.doors);
     let walls = |from: Vec3, to: Vec3, flat| {
         count.set(count.get() + 1);
         if from == *ear && to.z == -4. {

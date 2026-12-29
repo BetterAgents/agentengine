@@ -135,7 +135,8 @@ pub trait Reflect: Send + Sync {
         None
     }
 
-    /// First surface that takes sound along a direction, up to `most` world units away.
+    /// First surface that takes sound along a direction, up to `most` world units away. What the ray begins in,
+    /// such as the body of a listener, does not count.
     /// The direction need not have unit length. In a flat world the ray is in the XY plane.
     fn first_hit(&self, _from: Vec3, _way: Vec3, _most: f32, _flat: bool) -> Option<Hit> {
         None
@@ -185,7 +186,7 @@ pub struct Hit {
     pub entity: u64,
     /// World units from the origin of the ray.
     pub distance: f32,
-    /// Outward normal, or zero if the ray begins inside.
+    /// Outward normal.
     pub normal: Vec3,
 }
 

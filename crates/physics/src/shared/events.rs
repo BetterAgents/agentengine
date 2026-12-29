@@ -1,11 +1,13 @@
 //! What touches what, and when it began.
 use super::dim::*;
-use super::physics::Physics;
+use super::physics::{Physics, State};
 use agentengine_reflect::Reflect;
 use agentengine_world::Entity;
-use rapier::geometry::{Collider as Solid, ContactPair};
-use rapier::pipeline::{ContactModificationContext, EventHandler, PairFilterContext, PhysicsHooks};
+use rapier::geometry::{Collider as Solid, ContactData, ContactPair, TrackedContact};
+use rapier::parry::query::{ShapeCastOptions, cast_shapes};
+use rapier::pipeline::{ContactModificationContext, EventHandler, ModifiableContacts, PairFilterContext, PhysicsHooks};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 /// Two colliders that touch. The entities are those with the colliders, which can be below the
@@ -82,6 +84,9 @@ fn number(handle: ColliderHandle) -> u64 {
     let (index, generation) = handle.into_raw_parts();
     u64::from(generation) << 32 | u64::from(index)
 }
+fn key(a: ColliderHandle, b: ColliderHandle) -> (u64, u64) {
+    (number(a).min(number(b)), number(a).max(number(b)))
+}
 fn owner(solid: &Solid) -> u64 {
     solid.user_data as u64
 }
@@ -105,8 +110,20 @@ impl EventHandler for Listener {
     fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
 }
 
-/// One-way platforms and pairs that pass through each other.
-pub(super) struct Rules<'a>(pub f32, pub &'a Groups);
+/// One-way platforms, limbs that look ahead, and pairs that pass through each other.
+pub(super) struct Rules<'a> {
+    pub step: IntegrationParameters,
+    pub groups: &'a Groups,
+    /// Limbs that go through a one-way platform in this step. Rapier's sweep for fast bodies comes last and knows
+    /// only the filter of pairs. It would hold such a limb back while its neighbours go on.
+    pub through: Mutex<BTreeSet<(u64, u64)>>,
+}
+
+impl Rules<'_> {
+    fn through(&self) -> std::sync::MutexGuard<'_, BTreeSet<(u64, u64)>> {
+        self.through.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// Whether a collider is a one-way platform, and where it is solid.
 pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
@@ -115,11 +132,13 @@ pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
 
 impl PhysicsHooks for Rules<'_> {
     fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
-        (!passes(self.1, context)).then(SolverFlags::default)
+        let goes_through = has_limb(context.bodies, [context.rigid_body1, context.rigid_body2])
+            && self.through().contains(&key(context.collider1, context.collider2));
+        (!passes(self.groups, context) && !goes_through).then(SolverFlags::default)
     }
 
     fn filter_intersection_pair(&self, context: &PairFilterContext) -> bool {
-        !passes(self.1, context)
+        !passes(self.groups, context)
     }
 
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
@@ -127,6 +146,13 @@ impl PhysicsHooks for Rules<'_> {
         const SOLID: u32 = 1;
         /// It came from somewhere else, and goes through until it is out again.
         const THROUGH: u32 = 2;
+        let limb = has_limb(context.bodies, [context.rigid_body1, context.rigid_body2]);
+        if limb
+            && passes_by(context, &self.step)
+            && let Some(contact) = context.rigid_mut()
+        {
+            contact.solver_contacts.clear();
+        }
         let up = |handle| context.colliders.get(handle).and_then(one_way);
         // The normal points from the first to the second.
         let up = match (up(context.collider1), up(context.collider2)) {
@@ -136,7 +162,7 @@ impl PhysicsHooks for Rules<'_> {
         };
         let Some(contact) = context.rigid_mut() else { return };
         let above = contact.normal.dot(up) > 0.7;
-        let out = contact.solver_contacts.iter().all(|contact| contact.dist > -0.01 * self.0);
+        let out = contact.solver_contacts.iter().all(|contact| contact.dist > -0.01 * self.step.length_unit);
         if contact.solver_contacts.is_empty() {
             *contact.user_data = 0;
         } else if *contact.user_data == SOLID || (above && (out || *contact.user_data == 0)) {
@@ -144,16 +170,51 @@ impl PhysicsHooks for Rules<'_> {
         } else {
             *contact.user_data = THROUGH;
             contact.solver_contacts.clear();
+            if limb {
+                self.through().insert(key(context.collider1, context.collider2));
+            }
         }
     }
 }
 
+/// Only limbs look ahead, see `configure_limb`.
+pub(super) fn is_limb(body: &RigidBody) -> bool {
+    body.soft_ccd_prediction() > 0.
+}
+
+fn has_limb(bodies: &RigidBodySet, pair: [Option<RigidBodyHandle>; 2]) -> bool {
+    pair.into_iter().flatten().filter_map(|handle| bodies.get(handle)).any(is_limb)
+}
+
+/// Whether contacts of a limb lie ahead of it, but not on its way. Rapier makes one with anything that the box
+/// around the limb sweeps over, which would stop it in the air as it passes an edge.
+/// Rapier has merged the contacts with the parts of one collider here. So a limb that passes one part and hits
+/// another in the same step keeps both, and can be turned a few centimetres aside in that step.
+fn passes_by(context: &ContactModificationContext, step: &IntegrationParameters) -> bool {
+    let body = |handle: Option<RigidBodyHandle>| handle.and_then(|handle| context.bodies.get(handle));
+    let (one, other) = (body(context.rigid_body1), body(context.rigid_body2));
+    let ModifiableContacts::Rigid(part) = &context.contacts else { return false };
+    let Some(next) = part.solver_contacts.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) else { return false };
+    if next.dist <= step.prediction_distance() {
+        return false;
+    }
+    let (Some(a), Some(b)) = (context.colliders.get(context.collider1), context.colliders.get(context.collider2))
+    else {
+        return false;
+    };
+    let speed = |body: Option<&RigidBody>, at| body.map_or(Vector::ZERO, |body| body.velocity_at_point(at));
+    let options = ShapeCastOptions { max_time_of_impact: step.dt, ..Default::default() };
+    let (v, w) = (speed(one, next.anchor1), speed(other, next.anchor2));
+    matches!(cast_shapes(a.position(), v, a.shape(), b.position(), w, b.shape(), options), Ok(None))
+}
+
 impl Physics {
     pub(super) fn take_events(&mut self, listener: Listener) {
+        let near = self.parameters().prediction_distance();
         let state = &mut *self.state;
         let mut events = std::mem::take(&mut state.upcoming);
         for (a, b, started) in listener.0.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            let key = (number(a).min(number(b)), number(a).max(number(b)));
+            let key = key(a, b);
             if !started {
                 let gone = state.touching.remove(&key);
                 events.extend(gone.map(|(a, b, sensor)| Event::Leave(Touch::of(a, b, sensor).sorted())));
@@ -161,10 +222,17 @@ impl Physics {
             }
             let (Some(one), Some(other)) = (state.colliders.get(a), state.colliders.get(b)) else { continue };
             let sensor = one.is_sensor() || other.is_sensor();
-            state.touching.insert(key, (owner(one), owner(other), sensor));
             let pair = state.narrow.contact_pair(a, b);
-            let touch = pair.and_then(|pair| contact(&state.colliders, pair));
+            if pair.is_some_and(|pair| state.looks_ahead(pair) && !state.meets(pair, near)) {
+                continue;
+            }
+            state.touching.insert(key, (owner(one), owner(other), sensor));
+            let touch = pair.and_then(|pair| state.contact(pair));
             events.push(Event::Enter(touch.unwrap_or_else(|| Touch::of(owner(one), owner(other), sensor)).sorted()));
+        }
+        let State { limbs, bodies, .. } = state;
+        if *limbs.get_or_insert_with(|| bodies.iter().any(|(_, body)| is_limb(body))) {
+            state.limb_events(near, &mut events);
         }
         events.sort_by_key(|event| match event {
             Event::Leave(touch) => (0, touch.a, touch.b),
@@ -200,7 +268,7 @@ impl Physics {
         let touch = |(key, (a, b, sensor)): (&(u64, u64), &(u64, u64, bool))| {
             let handle = |number: u64| ColliderHandle::from_raw_parts(number as u32, (number >> 32) as u32);
             let pair = state.narrow.contact_pair(handle(key.0), handle(key.1));
-            let touch = pair.and_then(|pair| contact(&state.colliders, pair));
+            let touch = pair.and_then(|pair| state.contact(pair));
             touch.unwrap_or_else(|| Touch::of(*a, *b, *sensor)).sorted()
         };
         let mut all: Vec<_> = state.touching.iter().map(touch).collect();
@@ -212,8 +280,8 @@ impl Physics {
         let state = &self.state;
         let handle = self.link(entity).and_then(|link| link.collider.as_ref()?.handle);
         let Some(handle) = handle else { return Vec::new() };
-        let pairs = state.narrow.contact_pairs_with(handle).filter(|pair| pair.has_any_active_contact());
-        let mut all: Vec<_> = pairs.filter_map(|pair| contact(&state.colliders, pair)?.from(entity)).collect();
+        let pairs = state.narrow.contact_pairs_with(handle).filter(|pair| state.touches(pair));
+        let mut all: Vec<_> = pairs.filter_map(|pair| state.contact(pair)?.from(entity)).collect();
         let sensors = state.narrow.intersection_pairs_with(handle).filter(|(.., touches)| *touches);
         all.extend(sensors.filter_map(|(a, b, _)| {
             Touch::of(owner(state.colliders.get(a)?), owner(state.colliders.get(b)?), true).from(entity)
@@ -221,26 +289,104 @@ impl Physics {
         all.sort_by_key(|touch| touch.b);
         all
     }
+
+    /// Each solid surface that an entity is in after the last step: whose it is, the way out and the depth.
+    /// Unlike [`touching`](Self::touching) this counts every part of a compound or a mesh, where the bodies are now.
+    pub fn depths(&self, entity: Entity) -> impl Iterator<Item = (Entity, Point, f32)> + '_ {
+        let handle = self.link(entity).and_then(|link| link.collider.as_ref()?.handle);
+        let pairs = handle.into_iter().flat_map(|handle| self.state.narrow.contact_pairs_with(handle));
+        pairs
+            .flat_map(move |pair| pair.solver_manifolds().iter().filter_map(move |part| self.depth(entity, pair, part)))
+    }
+
+    fn depth(&self, entity: Entity, pair: &ContactPair, part: &ContactManifold) -> Option<(Entity, Point, f32)> {
+        // Without contacts the solver lets the two pass through each other.
+        if part.data.solver_contacts.is_empty() {
+            return None;
+        }
+        let (one, other) = (self.state.colliders.get(pair.collider1)?, self.state.colliders.get(pair.collider2)?);
+        let normal = part.data.normal;
+        let depth = -part.points.iter().map(|at| gap_now(one, other, part, at)).min_by(f32::total_cmp)?;
+        let (surface, out) = if owner(one) == entity.to_bits() { (other, -normal) } else { (one, normal) };
+        (depth > 0.).then(|| (Entity::from_bits(owner(surface)), outward(out), depth))
+    }
 }
 
-/// The deepest place of a contact, and all of its impulse.
-fn contact(colliders: &ColliderSet, pair: &ContactPair) -> Option<Touch> {
-    let (one, other) = (colliders.get(pair.collider1)?, colliders.get(pair.collider2)?);
-    let mut touch = Touch::of(owner(one), owner(other), false);
-    let mut deepest = f32::INFINITY;
-    // Rapier merges the parts of a mesh, of heights or of a compound. Then only the merged ones have contacts.
-    for manifold in pair.solver_manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
-        for point in &manifold.points {
-            if point.dist < deepest {
-                deepest = point.dist;
-                touch.point = outward(place_of(one, manifold, point.local_p1));
-                touch.normal = outward(-manifold.data.normal);
+/// The solver has contacts of a limb up to a step before it arrives. They stop it together with its
+/// neighbours, but nothing touches yet.
+impl State {
+    fn looks_ahead(&self, pair: &ContactPair) -> bool {
+        let ahead = |handle| {
+            let body = self.colliders.get(handle).and_then(|solid| self.bodies.get(solid.parent()?));
+            body.is_some_and(is_limb)
+        };
+        ahead(pair.collider1) || ahead(pair.collider2)
+    }
+
+    pub(super) fn touches(&self, pair: &ContactPair) -> bool {
+        pair.has_any_active_contact()
+            && (!self.looks_ahead(pair) || self.touching.contains_key(&key(pair.collider1, pair.collider2)))
+    }
+
+    /// They were together before the step, or came together in it.
+    fn meets(&self, pair: &ContactPair, near: f32) -> bool {
+        let solid = pair.solver_manifolds().iter().filter(|part| !part.data.solver_contacts.is_empty());
+        solid.flat_map(|part| &part.points).any(|point| point.dist <= near || point.data.impulse > 0.)
+    }
+
+    fn limb_events(&mut self, near: f32, events: &mut Vec<Event>) {
+        let limbs = self.islands.active_bodies().filter_map(|handle| self.bodies.get(handle));
+        let limbs = limbs.filter(|body| is_limb(body)).flat_map(|body| body.colliders());
+        let mut changed = BTreeMap::new();
+        for pair in limbs.flat_map(|&solid| self.narrow.contact_pairs_with(solid)) {
+            let key = key(pair.collider1, pair.collider2);
+            let meets = pair.has_any_active_contact() && self.meets(pair, near);
+            if meets != self.touching.contains_key(&key)
+                && let Some(touch) = self.contact(pair)
+            {
+                changed.insert(key, (meets, touch));
+            }
+        }
+        for (key, (meets, touch)) in changed {
+            let (a, b) = (touch.a.to_bits(), touch.b.to_bits());
+            if meets {
+                self.touching.insert(key, (a, b, false));
+                events.push(Event::Enter(touch.sorted()));
+            } else {
+                self.touching.remove(&key);
+                events.push(Event::Leave(Touch::of(a, b, false).sorted()));
             }
         }
     }
-    touch.depth = -deepest;
-    touch.impulse = pair.total_impulse_magnitude();
-    deepest.is_finite().then_some(touch)
+
+    /// The deepest place of a contact, and all of its impulse.
+    fn contact(&self, pair: &ContactPair) -> Option<Touch> {
+        let (one, other) = (self.colliders.get(pair.collider1)?, self.colliders.get(pair.collider2)?);
+        let ahead = self.looks_ahead(pair);
+        let mut touch = Touch::of(owner(one), owner(other), false);
+        let mut deepest = f32::INFINITY;
+        // Rapier merges the parts of a mesh, of heights or of a compound. Then only the merged ones have contacts.
+        for manifold in pair.solver_manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
+            for point in &manifold.points {
+                // From before the step a limb can have come a long way.
+                let gap = if ahead { gap_now(one, other, manifold, point) } else { point.dist };
+                if gap < deepest {
+                    deepest = gap;
+                    touch.point = outward(place_of(one, manifold, point.local_p1));
+                    touch.normal = outward(-manifold.data.normal);
+                }
+            }
+        }
+        touch.depth = -deepest;
+        touch.impulse = pair.total_impulse_magnitude();
+        deepest.is_finite().then_some(touch)
+    }
+}
+
+/// How far the two points of a contact are apart where the bodies are now.
+fn gap_now(one: &Solid, other: &Solid, part: &ContactManifold, at: &TrackedContact<ContactData>) -> f32 {
+    let to = part.subshape_pos2().map_or(at.local_p2, |within| within * at.local_p2);
+    (*other.position() * to - place_of(one, part, at.local_p1)).dot(part.data.normal)
 }
 
 /// A place of a contact in the world, from one on the first collider.
