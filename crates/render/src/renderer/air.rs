@@ -76,6 +76,7 @@ impl Numbers {
         let [r, g, b, _] = env.background.to_array();
         // Up to the end of the fog, and further if that lets something through.
         let reach = env.fog.map_or(1e6, |fog| fog.end / fog.density.clamp(1e-3, 1.));
+        let eye = view.pose.origin[1] + origin[1];
         Self {
             depth: [(1. / EVEN) as f32, (1. / (1. + END / EVEN).log2()) as f32, END as f32, reach],
             sun: sun.map(|v| v * power),
@@ -85,23 +86,29 @@ impl Numbers {
             color: linear3(air.color, 1.),
             thinner: if air.height > 0. { 1. / air.height } else { 0. },
             behind: [r, g, b],
-            height: (view.pose.origin[1] + origin[1] - f64::from(air.floor)) as f32,
-            ambient: ambient(env),
+            height: (eye - f64::from(air.floor)) as f32,
+            ambient: ambient(env, eye),
             pad: 0.,
         }
     }
 }
-/// The light of the sky in the air. Drawn clouds hide the blue of the sky, so it takes the colour of their underside, as
-/// much as they cover. It stays as bright. The factors are those of `cloud_color` in `sky.wgsl` for a closed sky.
-fn ambient(env: &Environment) -> [f32; 3] {
+/// The light of the sky in the air. Clouds that are drawn above the eye hide the sky, as much as they cover. Then thick
+/// mist has to look like their haze at the horizon, so it takes their light and not that of the sky. The factors are those
+/// of `cloud_color` in `sky.wgsl` for a closed sky. The sun that still comes through them is in the air already: a
+/// quarter of it, as the mean over all directions of `air_phase`.
+fn ambient(env: &Environment, eye: f64) -> [f32; 3] {
     let clear = linear3(env.ambient, env.ambient_energy);
-    let Some(cover) = env.cover.filter(|c| c.draw && env.has_cover()) else { return clear };
+    let Some(cover) = env.cover.filter(|c| c.draw && env.has_cover() && eye < f64::from(c.height)) else {
+        return clear;
+    };
     let light = |l: &Option<crate::Directional>| l.as_ref().map_or([0.; 3], |l| linear3(l.color, l.energy));
     let (sun, fill) = (light(&env.sun), if env.fill_is_sun() { light(&env.fill) } else { [0.; 3] });
-    let cloud: [f32; 3] = std::array::from_fn(|i| clear[i] * 0.9 + (sun[i] + fill[i]) * 0.58);
-    let bright = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
-    let same = bright(clear) / bright(cloud).max(1e-6);
-    std::array::from_fn(|i| clear[i] + (cloud[i] * same - clear[i]) * cover.amount)
+    let shade = env.sun.as_ref().map_or(0., |sun| cover.shade_from(sun.pose.orthonormal().axes[2][1]));
+    let share = 0.58 - 0.25 * (1. - shade);
+    std::array::from_fn(|i| {
+        let cloud = clear[i] * 0.9 + (sun[i] + fill[i]) * share;
+        clear[i] + (cloud - clear[i]) * cover.amount
+    })
 }
 fn linear3(color: agentengine_core::Color, energy: f32) -> [f32; 3] {
     linear(color.to_array(), energy)
