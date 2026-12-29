@@ -1509,6 +1509,7 @@ impl Painter {
     }
 
     /// How the light of the probes was made, if the last scene has any.
+    #[cfg(test)]
     pub fn probes(&self) -> Option<agentengine_render::ProbeReport> {
         self.renderer.as_ref()?.probes()
     }
