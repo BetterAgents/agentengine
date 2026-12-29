@@ -77,9 +77,8 @@ impl Figures {
             }
         }
         if !graph.is_empty() && self.graphs.insert(graph.into()) {
-            let own = library.texts(FOLDER).map(|all| all.into_iter().find(|(name, ..)| name == graph));
-            let found = match own {
-                Ok(Some((_, path, text))) => Some((format!("assets/{path}"), text)),
+            let found = match library.graph_text(graph) {
+                Ok(Some((path, text))) => Some((format!("assets/{path}"), text)),
                 Ok(None) => source(graph).map(|text| (format!("{graph}.toml"), text.to_owned())),
                 Err(fault) => return library.fault(fault),
             };

@@ -230,6 +230,50 @@ fn a_mixed_skin_arrives_after_the_map_renderer_has_been_sealed() -> Result<()> {
 }
 
 #[test]
+fn a_recording_keeps_the_graph_that_was_seen_before_a_cell_arrived() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), false, "[states.run]\nclip = 'run'")?;
+    let shot = Shot::new([128, 96]);
+    host.take(&shot)?;
+    let ready = host.painter()?.gpu.pipelines_made();
+    assert!(host.session.world().unwrap().find("next").is_none());
+    host.session.record()?;
+    std::fs::write(root.path().join("assets/animations/bend.toml"), MIXED)?;
+    for _ in 0..3 {
+        host.session.step();
+    }
+    let next = host.session.world().unwrap().find("next").unwrap();
+    host.take(&shot)?;
+    assert!(host.composer.stage.items.iter().any(|item| item.entity == next));
+    assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+    let library = host.session.base().library.clone();
+    assert_eq!(library.figures().graph("bend").unwrap().figure.skin, Skin::Linear);
+    host.session.finish()?;
+    library.refresh();
+    host.take(&shot)?;
+    assert_eq!(library.figures().graph("bend").unwrap().figure.skin, Skin::Mixed);
+    assert!(host.painter()?.gpu.pipelines_made() > ready);
+    Ok(())
+}
+
+#[test]
+fn a_graph_with_unreadable_text_does_not_disable_other_figures() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), false, MIXED)?;
+    std::fs::write(root.path().join("assets/animations/bend.toml"), [0xff, 0xfe])?;
+    let shot = Shot::new([128, 96]);
+    let picture = host.compose(&shot)?;
+    assert!(picture.faults.iter().any(|fault| fault.file.contains("bend.toml")), "{:?}", picture.faults);
+    let library = &host.session.base().library;
+    let mut figures = crate::figures::Figures::default();
+    figures.load("mannequin", "turn", library);
+    assert_eq!(figures.library.graph("turn").unwrap().figure.skin, Skin::Mixed);
+    assert!(write(host.session.base(), root.path()).is_err());
+    assert!(library.texts(crate::figures::FOLDER).is_err());
+    Ok(())
+}
+
+#[test]
 fn skin_motion_skips_a_dressed_figure_until_its_cell_reaches_the_window() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut host = field(root.path(), false, MIXED)?;

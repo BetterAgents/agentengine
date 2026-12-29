@@ -92,11 +92,17 @@ fn skins(
     if graphs.is_empty() {
         return Ok(needed);
     }
-    let texts = base.library.texts(crate::figures::FOLDER)?;
     let mut widths = BTreeMap::new();
     for (name, models) in graphs {
         let path = format!("{}/{name}.toml", crate::figures::FOLDER);
-        let text = texts.iter().find(|(graph, ..)| graph == &name).map(|(_, _, text)| text.as_str());
+        let file = match base.library.graph_text(&name) {
+            Ok(file) => file,
+            Err(fault) => {
+                report(fault)?;
+                continue;
+            }
+        };
+        let text = file.as_ref().map(|(_, text)| text.as_str());
         let Some(text) = text.or_else(|| crate::figures::source(&name)) else {
             report(
                 Fault::new(format!("there is no graph `{name}`"))

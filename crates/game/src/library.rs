@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Library(Rc<Shelf>, #[cfg(feature = "physics")] Given);
 
+/// A read error belongs to one file. Its siblings can still supply a figure.
+type TextFile = (String, String, Result<String>);
+
 /// The models that the physics of a game has, and the version of the files at that time.
 #[cfg(feature = "physics")]
 type Given = Rc<RefCell<BTreeMap<String, u32>>>;
@@ -41,6 +44,8 @@ struct Shelf {
     /// What a name of a sound stands for, as long as no file changes.
     takes: RefCell<HashMap<String, Rc<[String]>>>,
     figures: RefCell<Option<Figures>>,
+    /// Shader discovery and a later arrival must see the same graph, even during a recording.
+    graphs: RefCell<Option<Rc<[TextFile]>>>,
     looked: Cell<Instant>,
     /// How many states were begun with it.
     began: Cell<u32>,
@@ -268,6 +273,7 @@ impl Library {
             saved: RefCell::default(),
             takes: RefCell::default(),
             figures: RefCell::default(),
+            graphs: RefCell::default(),
             looked: Cell::new(Instant::now()),
             began: Cell::new(0),
             land: RefCell::new(land),
@@ -317,10 +323,13 @@ impl Library {
     pub fn fault(&self, fault: Fault) {
         self.0.faults.borrow_mut().push(fault);
     }
+    /// Keep the initial cook's diagnostics on this shelf before workers borrow the stock.
+    pub(crate) fn collect_stock_faults(&self) {
+        self.0.faults.borrow_mut().append(&mut lock(&self.0.stock.faults));
+    }
     pub fn take_faults(&self) -> Vec<Fault> {
-        let mut faults = std::mem::take(&mut *self.0.faults.borrow_mut());
-        faults.append(&mut lock(&self.0.stock.faults));
-        faults
+        self.collect_stock_faults();
+        self.0.faults.take()
     }
 
     /// Take over changed files. Not while a recording runs: a clip can decide what comes next.
@@ -361,6 +370,7 @@ impl Library {
         self.0.fonts.borrow_mut().clear();
         self.0.takes.borrow_mut().clear();
         *self.0.figures.borrow_mut() = None;
+        self.0.graphs.take();
         self.0.heights.borrow_mut().clear();
         self.0.luts.borrow_mut().clear();
         self.0.version.set(self.version() + 1);
@@ -519,6 +529,10 @@ impl Library {
             return Vec::new();
         }
         let files = Self::with(self.common());
+        match self.graphs() {
+            Ok(graphs) => files.0.graphs.replace(Some(graphs)),
+            Err(fault) => return vec![fault],
+        };
         let mut figures = Figures::default();
         for (model, graph) in pairs {
             if model.trim().is_empty() || graph.trim().is_empty() {
@@ -572,12 +586,37 @@ impl Library {
     }
     /// The same for files with another ending.
     pub fn texts_with(&self, folder: &str, ending: &str) -> Result<Vec<(String, String, String)>> {
+        self.text_files(folder, ending)?.into_iter().map(|(name, path, text)| Ok((name, path, text?))).collect()
+    }
+
+    fn graphs(&self) -> Result<Rc<[TextFile]>> {
+        let mut files = self.0.graphs.borrow_mut();
+        if let Some(graphs) = files.as_ref() {
+            return Ok(graphs.clone());
+        }
+        let graphs: Rc<[TextFile]> = self.text_files(crate::figures::FOLDER, "toml")?.into();
+        *files = Some(graphs.clone());
+        Ok(graphs)
+    }
+
+    pub(crate) fn graph_text(&self, graph: &str) -> Result<Option<(String, String)>> {
+        let graphs = self.graphs()?;
+        let Some((_, path, text)) = graphs.iter().find(|(name, ..)| name == graph) else { return Ok(None) };
+        Ok(Some((path.clone(), text.clone()?)))
+    }
+
+    fn text_files(&self, folder: &str, ending: &str) -> Result<Vec<TextFile>> {
         let ending = format!(".{ending}");
         let name = |path: &str| path[folder.len() + 1..].trim_end_matches(&ending).to_owned();
         if let Origin::Cooked(assets) = self.origin()? {
             let Some(assets) = assets else { return Ok(Vec::new()) };
             let all = assets.list(Kind::Text, &format!("{folder}/")).into_iter().filter(|path| path.ends_with(&ending));
-            return all.map(|path| Ok((name(&path), path.clone(), assets.get::<Text>(&path)?.0.clone()))).collect();
+            return Ok(all
+                .map(|path| {
+                    let text = assets.get::<Text>(&path).map(|text| text.0.clone());
+                    (name(&path), path, text)
+                })
+                .collect());
         }
         let mut found = Vec::new();
         let assets = self.0.stock.root.join("assets");
@@ -590,12 +629,12 @@ impl Library {
         let drafts = lock(&self.0.stock.drafts);
         let read = |(path, file): (String, PathBuf)| {
             if let Some(draft) = drafts.get(&path) {
-                return Ok((name(&path), path, draft.clone()));
+                return (name(&path), path, Ok(draft.clone()));
             }
-            let text = std::fs::read_to_string(&file).map_err(|e| Fault::from(e).at(format!("assets/{path}"), 0))?;
-            Ok((name(&path), path, text))
+            let text = std::fs::read_to_string(&file).map_err(|e| Fault::from(e).at(format!("assets/{path}"), 0));
+            (name(&path), path, text)
         };
-        found.into_iter().map(read).collect()
+        Ok(found.into_iter().map(read).collect())
     }
 
     /// Use another text than the file has, until the file is written or `None` comes. [`refresh`](Self::refresh) shows it.
