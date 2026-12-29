@@ -456,6 +456,8 @@ impl ScenePass {
                 Drawn::Layer { offers, .. } => offers,
             };
             pass.set_bind_group(3, &self.behind_group, &[]);
+            // A guest draws its depth with the ordinary light layout, whatever the scene reflects.
+            pass.set_bind_group(2, &self.light_group, &[]);
             for offer in offers {
                 guest.draw_depth(pass, *offer);
             }

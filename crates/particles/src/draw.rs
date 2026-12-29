@@ -23,10 +23,14 @@ pub(crate) struct Holds {
     pub air: bool,
     /// Something in it has a shadow like smoke, see `include/smoke.wgsl` there.
     pub smoke: bool,
+    /// The clouds overhead shade the sun.
+    pub cover: bool,
+    /// Room mirrors change the layout of the light group.
+    pub rooms: bool,
 }
 impl Holds {
     fn constants(self) -> Vec<(&'static str, f64)> {
-        [(self.light, "SCENE_LIGHT"), (self.air, "AIR"), (self.smoke, "SMOKE")]
+        [(self.light, "SCENE_LIGHT"), (self.air, "AIR"), (self.smoke, "SMOKE"), (self.cover, "COVER")]
             .into_iter()
             .filter(|(is, _)| *is)
             .map(|(_, name)| (name, 1.))
@@ -38,11 +42,19 @@ impl Holds {
     }
     /// The name of a target of this format.
     pub fn name(self, format: TextureFormat) -> String {
-        format!("{format:?}{}", self.more())
+        format!("{format:?}{}{}", self.more(), self.clouds())
     }
     /// The name of the target of [`Pipelines::for_half`].
     pub fn half_name(self) -> String {
-        format!("{HALF}{}{}", if self.light { " of light" } else { "" }, self.more())
+        format!("{HALF}{}{}{}", if self.light { " of light" } else { "" }, self.more(), self.clouds())
+    }
+    fn clouds(self) -> &'static str {
+        match (self.rooms, self.cover) {
+            (false, false) => "",
+            (false, true) => " under clouds",
+            (true, false) => " with rooms",
+            (true, true) => " with rooms under clouds",
+        }
     }
     fn more(self) -> &'static str {
         match (self.air, self.smoke) {
@@ -124,7 +136,8 @@ impl Pipelines {
             compile(gpu, label, holds.only(whole))
         };
         let made = jobs::map(&wanted, |((look, _, samples), format)| {
-            let mut groups = vec![Some(&layouts.frame), Some(&self.layout), Some(&layouts.light)];
+            let light = layouts.light_for(holds.rooms, holds.cover);
+            let mut groups = vec![Some(&layouts.frame), Some(&self.layout), Some(light)];
             if look.soft {
                 groups.push(Some(&layouts.scene));
             }
@@ -143,7 +156,8 @@ impl Pipelines {
         let Some((layouts, ..)) = self.scene.as_ref().filter(|_| !self.has(&name, 1)) else { return Ok(()) };
         let label = "particles at half size";
         let module = compile(gpu, label, holds.only(&read(label, SMALL)?))?;
-        let groups = [&layouts.frame, &self.layout, &layouts.light, &layouts.scene].map(Some);
+        let light = layouts.light_for(holds.rooms, holds.cover);
+        let groups = [&layouts.frame, &self.layout, light, &layouts.scene].map(Some);
         let made = pipeline(gpu, &module, &groups, BIG, Renderer::GUEST_HALF, 1, None, holds)?;
         self.made.insert((BIG, name, 1), made);
         Ok(())
@@ -384,6 +398,9 @@ mod tests {
                 ("scene_alpha", Holds { light: true, ..none }),
                 ("air_and_fog", Holds { air: true, ..none }),
                 ("sun_through", Holds { smoke: true, ..none }),
+                ("smoke_through", Holds { smoke: true, ..none }),
+                ("sun_through", Holds { cover: true, ..none }),
+                ("cover_through", Holds { cover: true, ..none }),
             ] {
                 let has = |holds: Holds| {
                     holds.only(&whole).functions.iter().any(|(_, function)| function.name.as_deref() == Some(part))

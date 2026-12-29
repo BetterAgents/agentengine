@@ -132,9 +132,17 @@ impl Types {
         // Where an entity comes from is written by nobody.
         let owners = types.iter().filter(|(name, shape)| ![component, "origin"].contains(*name) && has(shape));
         let owners: Vec<&str> = owners.map(|(name, _)| *name).take(4).collect();
-        let Some(first) = owners.first().filter(|_| owners.len() < 4) else { return own };
-        let all = owners.join(" and ");
+        let Some(first) = owners.first() else { return own };
         let near = own.strip_prefix("did you mean `").and_then(|rest| rest.split('`').next());
+        if owners.len() == 4 {
+            // A common name is no reason to send someone to an arbitrary component.
+            return if near.is_some_and(|near| is_slip(field, near)) {
+                format!("{own} `{field}` belongs to several other components")
+            } else {
+                own
+            };
+        }
+        let all = owners.join(" and ");
         let write = format!("it is a field of {all}: write `{first} = {{ {field} = {value} }}`");
         match near {
             Some(near) if is_slip(field, near) => format!("{own} `{field}` is a field of {all}"),

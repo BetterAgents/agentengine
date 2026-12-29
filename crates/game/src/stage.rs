@@ -1,5 +1,6 @@
 //! Keeps the scene of the renderer like the world. Needs no graphics card.
 mod blockers;
+pub(crate) mod lighting;
 mod pages;
 mod rooms;
 use crate::dye;
@@ -112,6 +113,7 @@ struct Key {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Skin {
     finish: Finish,
+    polish: bool,
     texture: Option<String>,
     normal: Option<(String, u32)>,
     /// A material of a model, by its number, in place of all others.
@@ -130,6 +132,7 @@ impl Skin {
         let lit = look.finish == Finish::Lit && rich.is_none();
         Self {
             finish: look.finish,
+            polish: look.polish,
             texture: look.texture.clone().filter(|_| !look.finish.transparent() && rich.is_none()),
             normal: look.normal.clone().filter(|_| lit).map(|file| (file, 1f32.to_bits())),
             file: None,
@@ -153,10 +156,12 @@ impl Skin {
 /// The same opaque finish on an assembly of scattered models as on one mesh.
 pub(crate) fn coating(look: &Material, wind: Option<(&Sway, Vec4)>, library: &Library) -> render::Material {
     let skin = Skin::of(look, wind);
-    match &skin.rich {
+    let mut material = match &skin.rich {
         Some(rich) => rich.material(library),
         None => skin.plain(library),
-    }
+    };
+    material.polish = skin.polish;
+    material
 }
 
 /// The colour and numbers that the soft and rich shaders take from a copy.
@@ -449,6 +454,8 @@ pub fn has_scene(world: &World) -> bool {
         || world.first::<crate::Camera>().is_some()
         || world.first::<Light>().is_some()
         || world.first::<crate::Sky>().is_some()
+        || world.first::<crate::MirrorRoom>().is_some()
+        || world.first::<crate::BlocksLight>().is_some()
         || world.first::<Animator>().is_some()
         || world.first::<Water>().is_some()
         || scenery::has_scenery(world)
@@ -492,6 +499,7 @@ impl Stage {
         ];
         // The versions of another world could be the same.
         let compare = exact || self.versions != versions;
+        crate::look::lighting::check(world, sky, exact || versions[1] != self.versions[1], &mut self.faults);
         if map.is_some() && compare {
             self.departed(world);
         }
@@ -1446,6 +1454,7 @@ impl Stage {
         let bank = bank.filter(|_| material.is_none() && sway.is_none() && !self.is_fading).map(|look| {
             let skin = Skin {
                 finish: Finish::Lit,
+                polish: false,
                 texture: None,
                 normal: None,
                 file: None,
@@ -1508,6 +1517,7 @@ impl Stage {
                         };
                         let skin = Skin {
                             finish: Finish::Lit,
+                            polish: false,
                             texture: None,
                             normal: None,
                             file,
@@ -1687,7 +1697,8 @@ impl Stage {
         } else {
             mesh
         };
-        let material = self.skin(&key.skin, library);
+        let mut material = self.skin(&key.skin, library);
+        material.polish = key.skin.polish;
         let (owners, next) = (Vec::new(), Vec::new());
         let flash = match key.skin.finish {
             _ if key.skin.file.is_some() => Mix::Glow,
@@ -1842,6 +1853,7 @@ impl Key {
             _ => false,
         };
         rich && self.cell == other.cell
+            && self.skin.polish == other.skin.polish
             && self.lamp_mask == other.lamp_mask
             && (&self.form, self.shadow, self.alone, self.unseen, self.apart)
                 == (&other.form, other.shadow, other.alone, other.unseen, other.apart)
@@ -1958,6 +1970,12 @@ fn leaves(file: &agentengine_assets::Model, i: usize) -> Option<Material> {
 
 /// The material that somebody has given to a figure, for all of its parts.
 fn whole(own: &Material, library: &Library) -> render::Material {
+    let mut material = figure_material(own, library);
+    material.polish = own.polish;
+    material
+}
+
+fn figure_material(own: &Material, library: &Library) -> render::Material {
     if own.finish == Finish::Glass {
         return render::Material::new(SoftGlass { tint: own.color });
     }

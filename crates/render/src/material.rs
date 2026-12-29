@@ -90,6 +90,8 @@ pub struct Material {
     shader: Arc<str>,
     data: Arc<RwLock<Data>>,
     pub priority: i32,
+    /// Draw this solid surface again to reflect the picture. Per use, like priority.
+    pub polish: bool,
     pub next_pass: Option<Arc<Material>>,
 }
 impl std::fmt::Debug for Material {
@@ -108,6 +110,7 @@ impl Material {
                 revision: 0,
             })),
             priority: 0,
+            polish: false,
             next_pass: None,
         }
     }
@@ -130,6 +133,7 @@ impl Material {
                 revision: 0,
             })),
             priority: 0,
+            polish: false,
             next_pass: None,
         }
     }

@@ -14,6 +14,11 @@ const EVEN: f64 = 3.;
 /// `MOST_CLOUDS` in the shader.
 const CLOUDS: usize = 64;
 
+/// Shadows of smoke and of the clouds overhead are independent.
+pub(super) fn variant(smoke: bool, cover: bool) -> usize {
+    usize::from(smoke) + 2 * usize::from(cover)
+}
+
 /// `AirNumbers` in `include/frame.wgsl`.
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 #[repr(C)]
@@ -95,7 +100,7 @@ pub struct Tools {
 }
 
 impl Tools {
-    pub fn new(gpu: &Gpu, shaders: &Path, smoke: bool) -> Result<Self> {
+    pub fn new(gpu: &Gpu, shaders: &Path, smoke: bool, cover: bool) -> Result<Self> {
         let entry = |binding, ty| BindGroupLayoutEntry { binding, visibility: ShaderStages::COMPUTE, ty, count: None };
         let buffer =
             |binding, ty| BindGroupLayoutEntry { visibility: ShaderStages::COMPUTE, ..buffer_entry(binding, ty) };
@@ -116,8 +121,13 @@ impl Tools {
         let map = |binding| read(binding, TextureSampleType::Depth, TextureViewDimension::D2);
         let smooth = |binding| read(binding, TextureSampleType::Float { filterable: true }, TextureViewDimension::D2);
         let compare = entry(1, BindingType::Sampler(SamplerBindingType::Comparison));
-        let shadows = layout(&[map(0), compare, map(3), smooth(6), smooth(7)]);
-        let constants: &'static [_] = if smoke { &[("SMOKE", 1.)] } else { &[] };
+        let shadows = layout(&[map(0), compare, map(3), smooth(6), smooth(7), smooth(15)]);
+        let constants: &'static [_] = match (smoke, cover) {
+            (false, false) => &[],
+            (true, false) => &[("SMOKE", 1.)],
+            (false, true) => &[("COVER", 1.)],
+            (true, true) => &[("SMOKE", 1.), ("COVER", 1.)],
+        };
         let (access, view_dimension) = (StorageTextureAccess::WriteOnly, TextureViewDimension::D3);
         let made = [
             buffer(0, BufferBindingType::Uniform),
@@ -291,7 +301,14 @@ impl ScenePass {
             entries.push(BindGroupEntry { binding: 6, resource: BindingResource::Sampler(&self.samplers[2]) });
             let compare = BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.compare) };
             let [sun_smoke, lamp_smoke] = self.smoke.or(&self.white);
-            let shadows = [at(0, &self.shadow), compare, at(3, lamp), at(6, sun_smoke), at(7, lamp_smoke)];
+            let shadows = [
+                at(0, &self.shadow),
+                compare,
+                at(3, lamp),
+                at(6, sun_smoke),
+                at(7, lamp_smoke),
+                at(15, &self.light_maps.cover_tile),
+            ];
             [(&tools.frame, &entries[..]), (&tools.shadows, &shadows)].map(|(layout, entries)| {
                 gpu.device.create_bind_group(&BindGroupDescriptor { label: Some("air"), layout, entries })
             })

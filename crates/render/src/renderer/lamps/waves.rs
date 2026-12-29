@@ -4,13 +4,21 @@ use std::collections::HashSet;
 
 /// Whether an entry point for shadow maps reads `frame.time`, directly or in a function it calls.
 pub fn reads_time(module: &Module) -> bool {
+    uses_time(module, |e| matches!(e.name.as_str(), "vs_shadow" | "vs_cut" | "fs_cut"))
+}
+
+pub fn sways(module: &Module) -> bool {
+    uses_time(module, |e| e.name == "vs")
+}
+
+fn uses_time(module: &Module, entry: impl Fn(&naga::EntryPoint) -> bool) -> bool {
     let Some((frame, global)) = module.global_variables.iter().find(|(_, g)| g.name.as_deref() == Some("frame")) else {
         return false;
     };
     let TypeInner::Struct { members, .. } = &module.types[global.ty].inner else { return false };
     let Some(time) = members.iter().position(|m| m.name.as_deref() == Some("time")) else { return false };
     let mut known = HashSet::new();
-    let entries = module.entry_points.iter().filter(|e| matches!(e.name.as_str(), "vs_shadow" | "vs_cut" | "fs_cut"));
+    let entries = module.entry_points.iter().filter(|e| entry(e));
     entries.map(|e| &e.function).any(|f| reads(module, f, frame, time as u32, &mut known))
 }
 fn reads(
