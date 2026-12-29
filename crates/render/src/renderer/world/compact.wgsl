@@ -170,6 +170,8 @@ fn scatter(@builtin(workgroup_id) group:vec3u, @builtin(num_workgroups) grid:vec
                 let at=draws[cmd].start+mask.starts[i]+countOneBits(flags&(bit-1u));
                 var item=source[blocks[index].slots[lane]];
                 item.draw=mesh.draw;
+                // The camera can recover a copy after a change of visibility or LOD.
+                if group.y==0u { item.pad=vec2u(mesh.output+block.index*32u+lane+1u,block.slots[lane]+1u); }
                 visible[at]=place(item);
                 return;
             }

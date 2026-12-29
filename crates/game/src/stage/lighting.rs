@@ -1,4 +1,6 @@
 //! Translate the boxes of the world into the coordinates and colours of the renderer.
+pub(crate) mod vectors;
+
 use super::{Material, Places, World, around, hidden};
 use crate::{BlocksLight, MirrorRoom};
 use agentengine_core::{Aabb, Color};

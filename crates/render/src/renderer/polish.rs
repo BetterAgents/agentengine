@@ -34,7 +34,8 @@ pub(super) fn quality(env: &Environment) -> Option<bool> {
 }
 
 pub(super) fn extra(first: Extra, fine: bool) -> Extra {
-    Extra { polish: true, polish_fine: fine, ..first }
+    // Only the first drawing writes motion. The same reflection serves both views.
+    Extra { motion: false, polish: true, polish_fine: fine, ..first }
 }
 
 /// A preloaded scene can also contain walls visible only to a room. Only the camera needs a second draw.
