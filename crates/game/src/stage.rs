@@ -499,7 +499,8 @@ impl Stage {
         ];
         // The versions of another world could be the same.
         let compare = exact || self.versions != versions;
-        crate::look::lighting::check(world, sky, &mut self.faults);
+        let repainted = exact || versions[1] != self.versions[1];
+        crate::look::lighting::check(world, sky, repainted.then_some(library), &mut self.faults);
         if map.is_some() && compare {
             self.departed(world);
         }

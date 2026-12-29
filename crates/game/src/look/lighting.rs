@@ -49,7 +49,8 @@ impl From<Cover> for render::Cover {
 pub struct Reflections {
     /// Trace the solid picture on lit materials with `polish`. Roughness below 0.4 counts after wetting.
     pub screen: bool,
-    /// Search one pixel at a time near the surface instead of two. Helps with narrow objects.
+    /// Search one pixel at a time near the surface instead of two. Helps with narrow objects. Choose this and
+    /// `screen` before a map is loaded. Each choice has pipelines of its own, and a map in play makes none.
     pub fine: bool,
 }
 

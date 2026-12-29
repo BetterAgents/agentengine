@@ -34,9 +34,9 @@ fn a_cloud_that_casts_a_shadow_needs_the_maps_of_the_sky() -> Result<()> {
     let mist = world.spawn("mist");
     world.with(mist, cloud);
     let mut faults = vec![];
-    check(&world, &sky, &mut faults);
+    check(&world, &sky, None, &mut faults);
     assert!(faults.is_empty());
-    check(&world, &Sky::default(), &mut faults);
+    check(&world, &Sky::default(), None, &mut faults);
     assert_eq!(faults.len(), 1);
     assert!(faults[0].cause.contains("mist") && faults[0].cause.contains("air.shadow"));
     assert!(faults[0].fix.contains("shadows = true"));
@@ -101,7 +101,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mist = world.spawn("mist");
     world.with(mist, Air { shadow: 0.5, ..Air::default() });
     let mut faults = Vec::new();
-    check(&world, &sky, &mut faults);
+    check(&world, &sky, None, &mut faults);
     assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
     assert!(faults.iter().all(|f| !f.cause.contains("polish") && !f.cause.contains("reflections")));
     assert!(faults.iter().any(|f| f.cause.contains("sky.rays.probes")));
@@ -195,7 +195,7 @@ fn rooms_work_without_screen_tracing_and_mark_the_capture_eye() -> Result<()> {
     let eye = world.spawn("hall");
     world.with(eye, Transform::at(Vec3::UP)).with(eye, room);
     let mut faults = Vec::new();
-    check(&world, &sky, &mut faults);
+    check(&world, &sky, None, &mut faults);
     assert!(faults.is_empty(), "{faults:?}");
     assert!(crate::probes::enabled(&world, &sky));
     let draw = |world: &World| {
@@ -228,7 +228,7 @@ fn bad_mirror_rooms_name_the_size_and_the_smallest_box() {
         world.with(entity, MirrorRoom { size: Vec3::splat(10.) });
     }
     let mut faults = Vec::new();
-    check(&world, &Sky::default(), &mut faults);
+    check(&world, &Sky::default(), None, &mut faults);
     assert!(faults.iter().any(|f| f.cause.contains("bad") && f.cause.contains("size")));
     assert!(faults.iter().any(|f| f.cause.contains("32") && f.fix.contains("niche")));
 }

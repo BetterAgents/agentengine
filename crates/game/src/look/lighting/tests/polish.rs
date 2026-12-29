@@ -1,7 +1,9 @@
 //! The wet layer changes roughness in the shader. Both the mark and the view must opt in.
+use super::check;
 use crate::{
-    Game, Material, Mesh, Mood, Reflections, Sight, Sky, Start, Step,
+    Finish, Game, Material, Mesh, Mood, Reflections, Sight, Sky, Start, Step,
     host::Host,
+    library::Library,
     picture::{Pixels, Shot},
     session::Session,
 };
@@ -89,5 +91,41 @@ fn rain_makes_the_floor_smooth_enough_to_reflect_the_post() -> Result<()> {
     assert!(red > 100, "{red} extra red pixels below the post");
     assert_eq!(wet.mismatches(&draw(0.94, false)?)?, 0);
     assert_eq!(dry.mismatches(&draw(0., true)?)?, 0);
+    Ok(())
+}
+
+#[test]
+fn polish_on_what_is_not_lit_is_told_with_the_way_out() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("assets/materials");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(folder.join("marble.toml"), "roughness = 0.1\npolish = true\n")?;
+    let library = Library::new(root.path().into());
+    let mut world = World::new();
+    let marble = Material::like("marble");
+    for (name, look) in [
+        ("floor", marble.clone()),
+        ("pane", Material { finish: Finish::Glass, ..marble }),
+        ("sign", Material { polish: true, ..Material::unshaded(Color::WHITE) }),
+        ("ice", Material { polish: true, finish: Finish::Tinted, ..Material::default() }),
+        ("fall", Material { polish: true, finish: Finish::Film, ..Material::default() }),
+        ("window", Material { finish: Finish::Glass, ..Material::default() }),
+    ] {
+        let entity = world.spawn(name);
+        world.with(entity, look);
+    }
+    // Without `screen` as well. The floor waits for it in silence.
+    let mut faults = vec![];
+    check(&world, &Sky::default(), Some(&library), &mut faults);
+    let told = faults.iter().map(|f| f.cause.as_str()).collect::<Vec<_>>();
+    let expected = [("pane", "glass"), ("sign", "unshaded"), ("ice", "tinted"), ("fall", "film")];
+    assert_eq!(
+        told,
+        expected.map(|(name, finish)| format!("`{name}` has `material.polish` on `finish = \"{finish}\"`"))
+    );
+    assert!(faults.iter().all(|f| f.fix.contains("finish = \"lit\"") && f.fix.contains("leave out `polish`")));
+    faults.clear();
+    check(&world, &Sky::default(), None, &mut faults);
+    assert!(faults.is_empty());
     Ok(())
 }
