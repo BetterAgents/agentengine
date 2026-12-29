@@ -35,11 +35,11 @@ pub struct RayMirrorReport {
     pub fault: Option<Fault>,
 }
 
-// SURFACE_PASS in exit.wgsl and lighting.wgsl. The ordinary material and screen keys stay separate.
-pub(in crate::renderer) const REQUEST: u8 = 32;
-pub(in crate::renderer) const REQUEST_ONLY: u8 = 33;
-const RESOLVE: u8 = 34;
-const RESOLVE_ONLY: u8 = 35;
+// SURFACE_PASS below 64 is reserved for inspection, packed probes and packed room mirrors.
+pub(in crate::renderer) const REQUEST: u8 = 64;
+pub(in crate::renderer) const REQUEST_ONLY: u8 = 65;
+const RESOLVE: u8 = 66;
+const RESOLVE_ONLY: u8 = 67;
 
 fn requested(env: &Environment) -> bool {
     env.mirror.is_none() && env.rays.is_some_and(|r| r.mirrors)
@@ -57,8 +57,11 @@ pub(in crate::renderer) fn variants(first: Extra, screen: Option<bool>) -> [Extr
 
 /// Prepare the ordinary screen key independently, even if the ray variants fail.
 pub(in crate::renderer) fn redraws(gpu: &Gpu, env: &Environment, first: Extra) -> impl Iterator<Item = Extra> {
-    let screen = polish::quality(env);
-    let mirrors = enabled(gpu, env).then(|| variants(first, screen));
+    drawings(first, polish::quality(env), enabled(gpu, env))
+}
+
+fn drawings(first: Extra, screen: Option<bool>, trace: bool) -> impl Iterator<Item = Extra> {
+    let mirrors = trace.then(|| variants(first, screen));
     screen.into_iter().map(move |fine| polish::extra(first, fine)).chain(mirrors.into_iter().flatten())
 }
 
@@ -448,13 +451,18 @@ impl ScenePass {
         // A partial directional mask could let light through a missing wall. Retry on
         // the next picture, when the current selection may once again be complete.
         if let Some(state) = &self.ray
-            && state.report.missing_casters > 0
-            && self.batch.environment.sun.is_some()
+            && (state.report.missing_casters != 0 || state.report.reduced != 0)
+            && self.batch.environment.sun.is_some_and(|sun| sun.layers != 0)
         {
             if let Some(Ok(mirrors)) = self.polish.as_mut().and_then(|p| p.mirrors.as_mut()) {
                 mirrors.incomplete = Some(
-                    Fault::new(format!("Ray reflections are missing {} sun casters", state.report.missing_casters))
-                        .fix("Reduce the nearby casters or leave rays.mirrors off to use ordinary reflections"),
+                    Fault::new(format!(
+                        "Incomplete sunlight for ray reflections ({} missing casters, {} reduced cutouts)",
+                        state.report.missing_casters, state.report.reduced
+                    ))
+                    .fix(
+                        "Reduce nearby casters and cutout sizes or leave rays.mirrors off to use ordinary reflections",
+                    ),
                 );
             }
             return Ok(());
@@ -560,4 +568,88 @@ fn uniforms_match_the_mirror_shader() {
     assert_eq!(size_of::<Lamp>(), 64);
     assert_eq!(std::mem::offset_of!(Camera, lamps), 224);
     assert_eq!(size_of::<Camera>(), 224 + 8 * 64);
+}
+
+#[test]
+fn redraw_keys_keep_the_solid_and_screen_pipelines_distinct() {
+    use crate::{Mirrors, MotionVectors, Quality, Rays, RoomMirror};
+    use std::collections::{HashMap, HashSet};
+
+    let mut ordinary = HashSet::new();
+    let mut optional = HashMap::new();
+    for samples in [1, 4] {
+        let quality = Quality { samples, ..Default::default() };
+        for rooms in [false, true] {
+            for screen in [None, Some(false), Some(true)] {
+                for motion in [false, true] {
+                    let mut env = Environment {
+                        mirrors: Some(Mirrors {
+                            rooms: vec![RoomMirror::default(); usize::from(rooms)],
+                            screen: screen.is_some(),
+                            fine: screen == Some(true),
+                        }),
+                        vectors: motion.then(|| Arc::new(MotionVectors::default())),
+                        ..Default::default()
+                    };
+                    let old = materials::target(&quality, &env);
+                    ordinary.insert(old);
+                    env.rays = Some(Rays { mirrors: true, ..Default::default() });
+                    assert_eq!(materials::target(&quality, &env), old);
+                    assert_eq!(polish::quality(&env), screen);
+                    let (n, format, first) = old;
+                    assert_eq!((n, first.rooms, first.motion), (samples, rooms, motion));
+                    assert_eq!(first.invariant, motion || screen.is_some());
+                    let expected = screen.map(|fine| polish::extra(first, fine));
+                    assert!(drawings(first, screen, false).eq(expected));
+                    if let Some(extra) = expected {
+                        ordinary.insert((n, format, extra));
+                    }
+                    let invariant = Extra { invariant: true, ..first };
+                    let mut active = drawings(invariant, screen, true);
+                    if screen.is_some() {
+                        assert_eq!(active.next(), expected);
+                    }
+                    let modes = if screen.is_some() { [64, 66] } else { [65, 67] };
+                    for (step, mode) in modes.into_iter().enumerate() {
+                        let extra = active.next().unwrap();
+                        assert_eq!(extra.ray_mirror, mode);
+                        assert!(extra.polish && extra.invariant && !extra.motion);
+                        assert_eq!((extra.rooms, extra.polish_fine), (rooms, screen == Some(true)));
+                        // Only the first draw writes motion. Its two redraws must be reusable either way.
+                        let semantic = (n, rooms, screen, step);
+                        let previous = optional.insert((n, format, extra), semantic);
+                        assert_eq!(previous, motion.then_some(semantic));
+                    }
+                    assert_eq!(active.next(), None);
+                }
+            }
+        }
+    }
+    assert_eq!(optional.len(), 2 * 2 * 3 * 2);
+    assert!(optional.keys().all(|key| !ordinary.contains(key)));
+}
+
+#[test]
+fn room_and_probe_words_never_take_the_request_or_answer_path() -> Result<()> {
+    use agentengine_gpu::wgpu::naga::valid::{Capabilities, Validator};
+
+    let shader = agentengine_gpu::reflect("standard.wgsl")?.module;
+    for mode in [0, 1, 3, 5, 7, 13, 15, 16, 18, 32, 34, 64, 65, 66, 67] {
+        for polish in [false, true] {
+            if mode != 0 && polish != (mode >= 64) {
+                continue;
+            }
+            let values = [("SURFACE_PASS", f64::from(mode)), ("POLISH", f64::from(polish)), ("ROOMS", 1.)];
+            let left = agentengine_gpu::settled(&shader, &[&values]);
+            Validator::new(Default::default(), Capabilities::all()).validate(&left).unwrap();
+            let has = |name| left.functions.iter().any(|(_, f)| f.name.as_deref() == Some(name));
+            assert_eq!(has("surface_value"), (1..16).contains(&mode), "{mode}");
+            assert_eq!(has("surface_packed"), (16..64).contains(&mode), "{mode}");
+            assert_eq!(has("mirror_request"), matches!(mode, 64 | 65), "{mode}");
+            assert_eq!(has("arrive_mirror"), matches!(mode, 66 | 67), "{mode}");
+            let bound = left.global_variables.iter().any(|(_, v)| v.name.as_deref() == Some("ray_mirror"));
+            assert_eq!(bound, matches!(mode, 66 | 67), "{mode}");
+        }
+    }
+    Ok(())
 }
