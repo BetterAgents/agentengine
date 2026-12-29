@@ -3,14 +3,19 @@ use super::{AREA, Navigation, OFTEN, WalkArea, WalkLink, area_hash, connection, 
 use crate::physics::Physics;
 use agentengine_core::{Fault, Result};
 use agentengine_nav::{Link, NavMap, Piece, PreparedTiles};
+use agentengine_reflect::Reflect;
 use agentengine_world::{Entity, Transform, World};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Cell = [i32; 2];
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Reflect)]
+#[reflect(default)]
 pub(super) struct Arriving {
+    /// Supplied with the prefixes of each tick before it is read.
+    #[reflect(skip)]
     partial: BTreeSet<Cell>,
+    /// Look at all scenery, whatever the tick. A failed edit leaves it set, so the next tick tries again.
     changed: bool,
 }
 

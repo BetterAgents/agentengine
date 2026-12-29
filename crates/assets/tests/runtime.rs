@@ -771,6 +771,28 @@ fn damaged_blobs_are_noticed_and_repaired() {
 }
 
 #[test]
+fn another_process_can_read_a_blob_for_an_hour_after_it_left_the_manifest() {
+    let studio = Studio::new();
+    studio.write("later.toml", "n = 1");
+    let old = studio.out().join("blobs").join(studio.assets().blob("later.toml").unwrap());
+    let age = |seconds: u64| {
+        let time = SystemTime::now() - Duration::from_secs(seconds);
+        File::options().write(true).open(&old).unwrap().set_modified(time).unwrap();
+    };
+    // It was made long before it left.
+    age(7200);
+    studio.write("later.toml", "n = 22");
+    studio.cook();
+    assert!(old.is_file());
+    age(3000);
+    studio.cook();
+    assert!(old.is_file(), "only the time at which it left counts");
+    age(3700);
+    studio.cook();
+    assert!(!old.exists());
+}
+
+#[test]
 fn cleaning_up_touches_only_what_a_cook_made() {
     let studio = Studio::new();
     studio.assets();

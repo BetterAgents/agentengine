@@ -7,13 +7,15 @@ use crate::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 struct Shared {
     /// The first sample that may still be heard. Only the producer moves it.
     keep: AtomicU64,
     stopped: AtomicBool,
+    reserve: AtomicUsize,
+    inserted: AtomicUsize,
 }
 
 /// The writing end of a [`live`] sound. Dropping it lets the queued audio
@@ -25,6 +27,39 @@ pub struct LiveIn {
     capacity: usize,
 }
 
+/// A look at the present device callback, in frames.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Request {
+    /// The size of the whole callback.
+    pub size: usize,
+    /// What it still has to fill, with this block.
+    pub remaining: usize,
+    /// The largest callback of this stretch of time and of the one before.
+    widest: [usize; 2],
+    /// Frames since this stretch began.
+    age: usize,
+}
+
+/// Seconds of sound after which a wide read or a gap no longer delays a start.
+const MEMORY: usize = 5;
+
+impl Request {
+    /// The device asks for `frames` more.
+    pub fn begin(&mut self, frames: usize, rate: u32) {
+        self.age += frames;
+        if self.age > MEMORY * rate as usize {
+            self.widest = [0, self.widest[0]];
+            self.age = frames;
+        }
+        self.widest[0] = self.widest[0].max(frames);
+        (self.size, self.remaining) = (frames, frames);
+    }
+
+    fn widest(&self) -> usize {
+        self.widest[0].max(self.widest[1])
+    }
+}
+
 /// Make a mono sound at `rate` Hz with room for `seconds` of samples.
 /// Rates are clamped to 1..=768000 Hz and capacity to 1..=1048576 samples.
 /// The source stays alive through gaps, fading out and back in over 5 ms.
@@ -34,7 +69,12 @@ pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
     // Keep a second buffer's worth of space for a speaker change. The producer
     // can refill immediately, even before the callback has seen the clear.
     let (send, receive) = RingBuffer::new(2 * capacity);
-    let shared = Arc::new(Shared { keep: AtomicU64::new(0), stopped: AtomicBool::new(false) });
+    let shared = Arc::new(Shared {
+        keep: AtomicU64::new(0),
+        stopped: AtomicBool::new(false),
+        reserve: AtomicUsize::new(0),
+        inserted: AtomicUsize::new(0),
+    });
     let input = LiveIn { send, shared: shared.clone(), written: 0, capacity };
     let reader = Reader {
         receive,
@@ -42,6 +82,8 @@ pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
         read: 0,
         end: u64::MAX,
         cleared: 0,
+        silence: 0,
+        dry: 0,
         fade: (rate as f32 * 0.005).round().max(1.) as u32,
         edge: Edge::default(),
         band: Band::default(),
@@ -50,6 +92,26 @@ pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
 }
 
 impl LiveIn {
+    /// On a cold start at normal pitch, wait until this many source samples
+    /// would remain after the widest device read of the last seconds.
+    /// The silence before it takes no space here, and it never waits for more
+    /// than three quarters of the capacity. The first read that is
+    /// wider than all before can still leave one gap. A sound that has run
+    /// dry leaves twice as many samples for the next five seconds, since its
+    /// blocks and the reads of this device do not meet. Zero (the default) starts
+    /// immediately. Set zero before submitting the last block of a
+    /// finite stream.
+    pub fn reserve(&mut self, samples: usize) {
+        self.shared.reserve.store(samples.min(self.capacity), Ordering::Release);
+    }
+
+    /// Take the number of silent source samples prefixed to the read of the
+    /// last start. Read after observing a decrease in [Self::waiting] to
+    /// place meters on the same clock as the first real samples.
+    pub fn take_silence(&mut self) -> usize {
+        self.shared.inserted.swap(0, Ordering::AcqRel)
+    }
+
     /// Offer mono PCM and return the prefix accepted. Retry the rest after
     /// the mixer consumes some, or [clear](Self::clear) to discard stale input.
     /// Values outside -1 to 1 are clipped. Non-finite samples become silence.
@@ -86,6 +148,8 @@ impl LiveIn {
     /// There is space for one full refill before the next block. If several
     /// changes fill that reserve, retry the newest input after the mixer runs.
     pub fn clear(&mut self) {
+        self.shared.reserve.store(0, Ordering::Release);
+        self.shared.inserted.store(0, Ordering::Release);
         self.shared.keep.store(self.written, Ordering::Release);
     }
 }
@@ -97,6 +161,9 @@ pub(crate) struct Reader {
     /// Exclusive sample index captured when the mixer schedules this block.
     end: u64,
     cleared: u64,
+    silence: usize,
+    /// Samples until it is forgotten that this ran out while more were expected.
+    dry: usize,
     fade: u32,
     edge: Edge,
     band: Band,
@@ -176,6 +243,8 @@ impl Reader {
             return false;
         }
         self.cleared = keep;
+        self.silence = 0;
+        self.shared.inserted.store(0, Ordering::Release);
         // The live producer has its own clock. Samples made while a voice is
         // paused are already stale when it resumes.
         let skip_to = if paused { self.end.max(keep) } else { keep };
@@ -191,21 +260,59 @@ impl Reader {
         true
     }
 
+    pub fn prepare(&mut self, request: Request, rate: u32, device: u32) {
+        let source = |frames: usize| (frames * rate as usize).div_ceil(device as usize);
+        if request.remaining == request.size {
+            // Decide again with what has arrived since the last callback.
+            self.silence = 0;
+            self.dry = self.dry.saturating_sub(source(request.size));
+        }
+        if self.edge.sound || self.read >= self.end || self.silence != 0 || request.remaining == 0 {
+            return;
+        }
+        let reserve = self.shared.reserve.load(Ordering::Acquire) << u32::from(self.dry != 0);
+        if reserve != 0 {
+            // The FIFO snapshot already includes every block released
+            // while the device was busy with its previous callback. As much
+            // arrives until the next one as this one takes, whatever its size.
+            let widest = request.widest() - (request.size - request.remaining);
+            // The queue has twice its capacity. Never wait for more than three
+            // quarters of that, or one huge read would stop the sound for good.
+            let most = (self.receive.buffer().capacity() * 3 / 8).saturating_sub(reserve);
+            let queued = (self.end - self.read) as usize;
+            let short = source(widest).min(most).saturating_sub(queued.saturating_sub(reserve));
+            self.silence = short.min(source(request.remaining));
+            self.shared.inserted.store(self.silence, Ordering::Release);
+        }
+    }
+
     // Keep the live filter's registers and stack out of ordinary clip reads.
     #[inline(never)]
     pub fn next(&mut self, rate: u32, ratio: f32, step: u64) -> Option<Frame> {
         // A reference cursor can supply just a step. In the mixer use the
         // continuous ratio, even when the clock alternates adjacent steps.
         let ratio = if ratio == 0. { step as f32 / ONE as f32 } else { ratio };
-        let sample = if self.read < self.end { self.receive.pop().ok() } else { None };
-        self.read += u64::from(sample.is_some());
-        if sample.is_none() && !self.edge.sound && self.edge.left == 0 && self.drained() {
+        let waits = self.silence != 0;
+        let sample = if waits {
+            self.silence -= 1;
+            None
+        } else if self.read < self.end {
+            let sample = self.receive.pop().ok();
+            self.read += u64::from(sample.is_some());
+            sample
+        } else {
+            None
+        };
+        if sample.is_none() && !waits && !self.edge.sound && self.edge.left == 0 && self.drained() {
             return None;
         }
         let edge = &mut self.edge;
         if edge.sound != sample.is_some() {
             // Resume from the audible value even when a short gap interrupts a fade.
             edge.sound = sample.is_some();
+            if !edge.sound && self.shared.reserve.load(Ordering::Relaxed) != 0 {
+                self.dry = MEMORY * rate as usize;
+            }
             edge.left = self.fade;
             edge.start = edge.last;
             self.band.ratio = 0.;

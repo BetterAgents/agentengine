@@ -2,6 +2,7 @@
 use super::moves::Move;
 use super::policy::Keys;
 use super::runner::{Moment, Runner};
+use super::sense::whole;
 use crate::any::AnyGame;
 use crate::bot::position;
 use crate::controls::Heard;
@@ -121,7 +122,7 @@ fn weight(world: &World, entity: Entity) -> f64 {
 }
 
 fn numbers(item: &dyn Reflect, path: &mut String, depth: usize, all: &mut Vec<(Who, Vec3, f64)>) {
-    if depth > 4 || item.as_any().is_some() || all.len() > 200 {
+    if depth > 4 || whole(item).is_some() || all.len() > 200 {
         return;
     }
     if item.part_kind() == Kind::Leaf

@@ -135,7 +135,8 @@ impl Search {
 }
 
 impl NavMesh {
-    /// The shortest way. If there is none, or if it takes too much work, the other search has the last word.
+    /// The shortest way. If there is none, or if it takes too much work, the other search has the last word. It gives up
+    /// at a way that costs more than the first `limit`, and after so many steps as the second.
     pub(super) fn exact(
         &self,
         start: Place,
@@ -143,6 +144,7 @@ impl NavMesh {
         costs: &[f32],
         link_costs: &[f32],
         least: f64,
+        limit: (f64, u32),
         work: &mut u32,
     ) -> Option<Path> {
         let metre = costs[1..].iter().copied().find(|cost| cost.is_finite()).map_or(1., f64::from);
@@ -177,7 +179,12 @@ impl NavMesh {
                 search.push(from(start.at, first, 0., NONE, NONE), start.at.distance_to(goal.at) * least);
             }
             let most = 1000 + self.index.doors[self.tiles.len()] as usize * 64;
-            while let Some(Reverse((_, index))) = search.open.pop() {
+            let last = work.saturating_add(limit.1);
+            while let Some(Reverse((Total(total), index))) = search.open.pop() {
+                // The totals only grow, so no way that comes later is cheaper.
+                if total > limit.0 || *work >= last {
+                    return None;
+                }
                 let node = search.nodes[index as usize];
                 *work += 1;
                 if node.done {

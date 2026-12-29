@@ -1,15 +1,17 @@
 # Texture quality, enlargement and the cost of loading a scene
 
-We used one Mac with an Apple M5 Pro. The picture tests used Metal unless a table says
-otherwise. The Vulkan software tests used the CPU on the same computer. For the
-timings, the two builds or algorithms in each comparison shared a quiet turn. We rejected
-turns where other processes averaged more than half a processor. Shader compilation
-services and work on the desktop count towards this limit.
+28 and 29 December 2026 · Apple M5 Pro · macOS 27.2.1 · Metal unless a table says otherwise · Rust 1.100.1
 
-For a walk, see [Frame times in a walk](2026-12-28-walk-frame-times.md). It separates
-the time spent streaming a map, maintaining draw lists, preparing materials, uploading
-changes, recording commands and submitting the picture. It also compares fixed work
-on the same thread to catch changes in processor speed.
+- **BC7 with all its modes.** An export is 2.4 to 16 dB closer to the source than with one mode, and every clear or opaque
+  pixel stays exact. A cook for export takes 1.2 times as long.
+- **ASTC 6 × 6 on Apple silicon.** A color picture takes a ninth of the memory of its pixels at the largest level.
+- **Enlargement along edges.** 12.8% less error than the cubic filter on a slow pan, 7.5% in a lit room, and 0.28 ms
+  instead of 0.55 for 3840 × 2160.
+- **Settings for new light, all off.** Loading ten small scenes took 1.26% longer. Their pictures kept every byte.
+
+All of it comes from one Mac. Vulkan ran in software on the same computer. No other card and no physical x86 processor
+was measured. For timings, both sides shared one quiet turn, and we rejected turns in which other processes used more
+than half a processor on average. For pictures while a map loads see [the walk](2026-12-28-walk-frame-times.md).
 
 ## Repeat the checks
 
@@ -38,38 +40,23 @@ turn -- cargo run --release -p agentengine-render --example unchanged -- target/
 turn -- cargo run --release -p agentengine-render --example unchanged -- target/neutral neutral
 ```
 
-## New lighting inputs with the effects off
+## New light settings, all off
 
-The renderer now accepts room bounds, an eye for each room, moving boxes, mist opacity for
-shadows, cloud cover and requests for reflection and upscaling passes. The initial change
-prepares the bindings and order of the passes. Until a pass is present the game gives a fault
-for a setting that needs it.
+The renderer got the inputs for room mirrors, moving boxes, shadows of mist, clouds, screen reflections and motion
+before the passes that use them. What does a scene pay that uses none?
 
-We compared the [unchanged example](../../crates/render/examples/unchanged.rs) in three
-display ranges at one and four samples. All 180 PNGs matched byte for byte. The pipeline
-count for the ten loads was 234 for display colors and 258 each for AgX and neutral, before
-and after. A separate scene combined shaded and shiny solids, a moving wall, probes, air, sky,
-a directional light, three lamps, shadows and a lens. Its six PNGs also matched. The earlier
-build needed an explicit request for the skyless variant of a probe bake before sealing. The
-bake now keeps the loaded sky, so the extra request is unnecessary.
+We drew the [unchanged example](../../crates/render/examples/unchanged.rs) in three display ranges at one and four
+samples, before and after. All 180 PNGs were equal byte for byte. The ten loads made 234 pipelines for display colors and
+258 each for AgX and neutral, before and after. Another scene had shaded and shiny solids, a moving wall, probes, air,
+sky, sun, three lamps, shadows and a lens. Its six PNGs were equal too.
 
-We timed renderer and graph creation, loading and sealing for the yard, few, some, many and wreck
-scenes, each at one and four samples. Device opening, building the scenes, drawing and teardown
-were outside the timer. Both builds used the same development profile. Each process first
-warmed all ten loads. We alternated which executable ran first.
+The timer covered the renderer, the graph, loading and sealing for the scenes yard, few, some, many and wreck, each at one
+and four samples. It left out opening the device, building the scenes and drawing. Both builds used the same development
+profile. In each of 12 pairs of processes, both warmed all ten loads and then ran them 12 times. We alternated which
+one began.
 
-Two earlier comparisons suggested extra loading work. Both exceeded the outside load
-limit, so we set their times aside and looked for work to remove. The standard shader
-reached 26 files by 18 distinct paths. Remembering completed includes within one expansion
-saves eight reads and 51,914 source bytes. A new load still sees changes on disk. A
-material from a file also no longer needs a second copy of its shader module for a
-bundle it cannot use.
-
-In the final comparison, each of 12 pairs of processes ran 12 timed trials after warmup.
-The median for ten loads rose from 106.29 to 107.63 ms, or 1.26%, within the 2% limit.
-The median of the 12 paired ratios was 1.0115. Pipeline counts held at 234 in every
-timed trial. We checked all 180 pictures again after removing the repeated work.
-This comparison says nothing about a first launch with cold caches.
+The median for ten loads rose from 106.29 to 107.63 ms, or 1.26%. The limit was 2%. The median of the 12 paired ratios was
+1.0115. This says nothing about a first start with cold caches.
 
 ## Color textures
 
@@ -90,9 +77,8 @@ all of them exact. Each setting produced the same complete pack with one and fou
 The assets tests include small versions of the pictures, the earlier decoder for compatibility and
 2,048 test blocks covering all eight modes.
 
-An independent reviewer saw the source and two unnamed versions. In the cell pattern the
-export preserved the tips of chevrons and kept adjacent colors apart at the seams. The
-reviewer could not distinguish the two encoders on the gradient or cutout by eye.
+A reviewer who saw the source and two unnamed versions could tell the encoders apart only on the
+colored cells. There the export kept the tips of chevrons and the colors at the seams.
 
 To measure a complete cook, start with the three PNGs in a fresh source folder, enable
 `compress = "color"` and mipmaps for all three, and start with an empty output folder.
@@ -111,8 +97,7 @@ measure profile, the same inputs and the same worker pool. File sizes include th
 | Pack size | 1,105,181 B | 1,326,646 B | 1,339,098 B |
 
 A complete export cook took 1.20 times as long, below the limit of 1.30. Encoding on one
-thread took 2.71 times as long. Other work in the full cook and parallel encoding account
-for the difference. Both versions use the same GPU memory. The new blocks compress less
+thread took 2.71 times as long. Both versions use the same GPU memory. The new blocks compress less
 in the pack, so the three pictures took 21% more space on disk.
 
 ### Separating the color and normal maps
@@ -146,9 +131,8 @@ We also ran 36 generated pictures through the actual encoder on these four instr
 sets. Each set covered 211 levels and 38,343 blocks at each effort. The development
 profile and an optimized build each produced identical bytes across targets, even
 though editing and export differed at 18,479 blocks. A second decoder agreed on the
-result. One extra unoptimized run under emulation stopped inside the emulator. A second
-run of the same binary and a run in interpreter mode passed. We have no measurement on
-a physical x86 machine.
+result. One extra unoptimized run stopped inside the emulator. A second run of the same
+binary and one in interpreter mode passed.
 
 The [regression test](../../crates/assets/tests/runtime.rs) makes a smaller 40 × 40
 picture that exercises every BC7 mode at both settings. It checks the encoded bytes
@@ -169,8 +153,8 @@ The portable cook kept the original pixels because 750 is not divisible by four.
 
 The texture payload fell by 88.8% before pack compression. Decoding the image gave
 58.36 dB. The two 1280 × 720 Metal frames had an RGB peak signal-to-noise ratio
-of 65.78 dB, a maximum channel difference of 20 and identical alpha. In a blind
-comparison the fine gold marks and diagonal edges were equally clear.
+of 65.78 dB, a maximum channel difference of 20 and identical alpha. A reviewer who did not
+know which was which found the gold marks and diagonal edges equally clear.
 
 We asked for six by six blocks at medium effort on 18 generated pictures. Fifteen
 cleared 40 dB. RGB noise, RGBA noise and a pattern of edges near the alpha threshold
@@ -196,9 +180,7 @@ uses bytes because a color-only comparison can hide a change in coverage.
 We compared the production encoder across two instruction sets on one computer.
 Native AArch64 and emulated x86-64 with SSE2 produced the same 442,224 bytes
 for 96 inputs, including partial blocks and both footprints. The tests used
-Rust 1.100.1 and the baseline path in ktx-rs 4.4.4. We did not run a second
-physical processor. Retest after a compiler or encoder change. The packaged
-runtime keeps the decoder and leaves out the encoder.
+the baseline path in ktx-rs 4.4.4. Test again after a change of compiler or encoder.
 
 We also tested the fallback through a CPU Vulkan device on the same Mac.
 The readback kept both array layers, every mip level and the last partial
@@ -207,10 +189,8 @@ that an unfinished chain cannot be bound.
 
 ## Enlarging one picture
 
-Can a single spatial pass cut the color error by 10% and finish in 0.30 ms at 3840 by 2160?
-On one Apple M5 Pro using Metal, the new filter met both targets. It estimates coverage along each
-axis, using changes of direction in brightness to separate adjacent edges. It mixes the four nearest
-colors without sharpening or reading an earlier frame.
+Can one pass over one picture cut the color error by 10% and finish in 0.30 ms at 3840 by 2160? The
+filter did both. [Edges](../../crates/render/Edges.md#a-smaller-scene-on-a-large-display) tells how it works.
 
 The [pan board](../../crates/game/src/motion/pan.rs) moved a quarter pixel between each of nine views.
 We drew 128 by 64 and 170 by 85 with `Samples` and `Best`, then replayed the enlargement pass at
@@ -250,17 +230,12 @@ passes. Batched time is the span of the batch divided by 32.
 | 1440p | Edge-aware | 0.2815 | 0.2813 to 0.2817 | 0.2728 |
 
 The first attempt, a gradient-directed elliptical filter, raised mean error from 16.11 to 16.29.
-A fitted step with a uniform footprint gave 15.51. A triangular footprint did better. A separate
-thin-line correction lowered error to 13.88 but made distant cutouts less steady and ran over
-the budget in an early trial. We excluded those timings because the machine was busy.
-In a blind review of two camera paths, a reviewer preferred cubic for the
-stability of rails and slanted edges. A second reviewer compared the four finalists on 144
-frames in unlabeled groups. They preferred the new filter for its sharper checks and
-reflection detail. They also saw extra shimmer in thin lines. The sample count, scale
-and which pattern fills the screen all affect the choice.
+A fitted step with a uniform footprint gave 15.51 and one with a triangular footprint the 14.04 above.
+A correction for thin lines gave 13.88 but made distant cutouts less steady, so we left it out.
 
-The `renderer::enlarge` test above compares a slanted colored edge with its known
-area at every camera position.
+Two reviewers did not agree. Neither knew which filter was which. One saw two camera paths and preferred cubic for the
+steadiness of rails and slanted edges. The other compared four filters on 144 frames and preferred the new one for sharper
+checks and reflections, and saw more shimmer in thin lines. So look at a slow pan of your own scene.
 
 ### What changes in a lit room?
 
@@ -280,29 +255,24 @@ direct draw at that size with the same camera, lights, materials and sample coun
 
 The unit is one step of an eight-bit channel. The mean and root mean square errors fell in
 all six views, but individual pixels near edges can fare worse. In the third view at four
-samples, for example, the largest channel error rose from 135 to 156. The gain measured on
-the pan board does not predict a fixed improvement in an arbitrary scene.
+samples, for example, the largest channel error rose from 135 to 156. The gain depends on the scene.
 
 A reviewer saw the reference and both reconstructions with their order shuffled for each
 view. At four samples they chose the edge-aware filter in all three views, especially along
 roof beams, hanging cords and the outlines of spheres. At one sample they slightly preferred it
 twice and called the third a tie. Broken floor seams and faint moiré remained in both versions.
 
-## Checks before the next passes
+## Trials before the light passes
 
-- A second drawing of a sloped, tiled floor at equal depth missed 365,073 of 3,185,553 covered
-  pixel observations at one sample, and 530,065 of 3,193,879 at four. Marking both vertex
-  positions invariant and keeping both drawings on the same compiler path left zero misses.
-  Mixing an individually compiled shader with a bundled one still missed pixels. The test used
-  12 views at 983 × 557 and both perspective and orthographic projections on Metal.
-- In three rooms with a door open, half open and shut, testing the stored rays against the moving
-  box and refreshing visibility kept the largest mean linear RGB error to 1.54% with one shadow
-  sample and 0.088% with four matching samples. The reference baked the actual door mesh anew.
-  Updating only distances leaked light. Interpolating two complete bakes missed the middle pose
-  by 10.5% to 28.7% on the receiving floor.
-- The first cloud test varied density, shape and sun angle. None of the 21 cases had speckled
-  shadows. A second run produced identical bytes. The direct reference used 256 steps.
-- Two successive frames of a still two-color test with jitter at 128 × 128 to 192 × 192
-  gave identical RGB across four FSR 2 shader configurations. This checked the wiring,
-  including the four-storage-texture path. Real motion, arbitrary sizes and the cost of an
-  actual scene need their own tests.
+These numbers come from trials on Metal that were made before the passes. They are the reason for the way that was
+taken, and no measure of the passes that the engine has now.
+
+- **Drawing a floor twice at equal depth**, for screen reflections. On a sloped, tiled floor the second drawing missed
+  365,073 of 3,185,553 covered pixels at one sample, and 530,065 of 3,193,879 at four. With both vertex positions
+  invariant and both drawings compiled in the same way it missed none. The test had 12 views at 983 × 557, in
+  perspective and orthographic.
+- **A door in baked light.** In three rooms with the door open, half open and shut, the stored rays were tested against the
+  moving box. The largest mean linear RGB error was 1.54% with one shadow sample and 0.088% with four, against a bake
+  with the door in its place. A mix of two whole bakes missed the middle pose by 10.5% to 28.7% on the floor.
+- **Shadows of clouds.** In 21 cases of density, shape and sun angle none had speckles against a reference of 256 steps. A
+  second run gave the same bytes.

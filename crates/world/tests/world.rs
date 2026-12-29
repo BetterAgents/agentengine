@@ -467,3 +467,27 @@ fn a_partial_save_keeps_children_and_rejects_conflicting_slots() {
     assert!(World::restore_with(&save, &mut reader, &[(first, false), (third, true)]).is_none());
     assert!(reader.finish().is_err());
 }
+
+#[test]
+fn a_registration_changes_only_with_what_the_types_know() {
+    #[derive(Clone, Reflect, Component)]
+    struct Plan;
+    impl Maker for Plan {
+        fn make(&self, _: &mut Parts) {}
+    }
+    #[derive(Clone, Reflect, Component)]
+    struct Wall;
+    let mut types = Types::new();
+    types.add::<Plan>().offer::<Wall>();
+    let same = types.clone();
+    types.add::<Plan>().offer::<Wall>().add::<Wall>();
+    assert!(types.registration() == same.registration());
+    types.add_maker::<Plan>();
+    assert!(types.registration() != same.registration() && !types.same(&same));
+    let maker = types.registration().clone();
+    types.add_maker::<Plan>().add::<Plan>();
+    assert!(types.registration() == &maker);
+    let mut other = Types::new();
+    other.add_maker::<Plan>().add::<Wall>();
+    assert!(types.registration() != other.registration() && types.same(&other));
+}

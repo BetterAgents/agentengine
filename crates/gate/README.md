@@ -13,7 +13,8 @@ target/debug/agentengine-gate jobs HEAD^1    # what GitHub has to run for the la
   reaches `game` runs one fixed set, so cargo does not build the libraries again for each other set of features.
   `cli`, `kits` and the recipes only run when they are changed. A document runs the examples of the crates that include
   it. Clippy compiles the whole workspace whenever code changes. For GitHub, `jobs` names only the crates that a file
-  really reaches, because nothing there stays built. Those that use `game` are a job of their own.
+  really reaches, because nothing there stays built, and `cli` for any code, because its tests read the sources.
+  Those that use `game` are a job of their own.
 - **The commit, not the folder, is checked.** It lies in a worktree beside the main one, `NAME-check` or `NAME-full`, which
   the program makes and keeps. One check at a time uses it. What it has built stays warm for the next one.
 - **Run a check directly.** It remembers the requested commit and registers a [turn](../turns)

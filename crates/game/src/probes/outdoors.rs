@@ -39,7 +39,9 @@ fn stamp(scene: &Scene, woods: &[NodeId]) -> u64 {
     for &id in scene
         .roots()
         .iter()
-        .filter(|&&id| scene[id].layers == LAYER && !matches!(scene[id].content, Content::Light(_)))
+        .filter(|&&id| {
+            scene[id].layers == LAYER && !scene.probe_mover(id) && !matches!(scene[id].content, Content::Light(_))
+        })
         .chain(woods)
     {
         (id, scene.revision(id)).hash(&mut hash);

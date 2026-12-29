@@ -1,5 +1,6 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
-use super::{Air, BlocksLight, Material, MirrorRoom, Sky, Upscale};
+use super::{Air, MirrorRoom, Sky, Upscale};
+use crate::{Finish, Material, library::Library};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
 use agentengine_world::World;
@@ -10,18 +11,9 @@ pub(crate) trait Pending {
 
 impl Pending for Sky {
     fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        if self.cover.is_some() {
-            tell("sky.cover");
-        }
-        if self.reflections.is_some_and(|r| r.screen || r.fine) {
-            tell("sky.reflections");
-        }
         if let Some(rays) = self.rays {
             if rays.mirrors {
                 tell("sky.rays.mirrors");
-            }
-            if rays.probes {
-                tell("sky.rays.probes");
             }
             if rays.sun {
                 tell("sky.rays.sun");
@@ -30,20 +22,6 @@ impl Pending for Sky {
         if self.upscale != Upscale::Off {
             tell("sky.upscale");
         }
-    }
-}
-
-impl Pending for Material {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        if self.polish {
-            tell("material.polish");
-        }
-    }
-}
-
-impl Pending for BlocksLight {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        tell("blocks_light");
     }
 }
 
@@ -63,7 +41,11 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
     });
 }
 
-pub(crate) fn check(world: &World, sky: &Sky, materials_changed: bool, faults: &mut Vec<Fault>) {
+/// `materials` are given when one of them may have changed.
+pub(crate) fn check(world: &World, sky: &Sky, materials: Option<&Library>, faults: &mut Vec<Fault>) {
+    if let Some(cover) = sky.cover {
+        faults.extend(cover.check().err());
+    }
     sky.pending(|field| faults.push(fault(field)));
     if !sky.air.is_some_and(|air| air.shadows) {
         for (entity, _) in world.all::<Air>().filter(|(_, air)| air.shadow > 0.) {
@@ -73,17 +55,16 @@ pub(crate) fn check(world: &World, sky: &Sky, materials_changed: bool, faults: &
             );
         }
     }
-    let mut at = |entity, field| {
-        let mut problem = fault(field);
-        problem.cause = format!("`{}` has a setting that cannot be used. {}", world.label(entity), problem.cause);
-        faults.push(problem);
-    };
-    for (entity, item) in world.all::<BlocksLight>() {
-        item.pending(|field| at(entity, field));
-    }
-    if materials_changed {
-        for (entity, material) in world.all::<Material>() {
-            material.pending(|field| at(entity, field));
+    if let Some(known) = materials.map(Library::materials) {
+        for (entity, own) in world.all::<Material>().filter(|(_, own)| known.polishes(own)) {
+            let look = known.whole(own);
+            if look.polish && look.finish != Finish::Lit {
+                let finish = format!("{:?}", look.finish).to_lowercase();
+                faults.push(
+                    Fault::new(format!("`{}` has `material.polish` on `finish = \"{finish}\"`", world.label(entity)))
+                        .fix("Set `finish = \"lit\"` or leave out `polish`, which only solid, lit surfaces can have"),
+                );
+            }
         }
     }
     let mut count = 0;

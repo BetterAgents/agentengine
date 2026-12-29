@@ -109,6 +109,8 @@ impl Lists {
 pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
     pub blockers: Option<Arc<crate::Blockers>>,
+    pub panels: super::probes::Panels,
+    pub probe_input: Option<Arc<super::probes::Visible>>,
     pub lists: Option<Box<Lists>>,
     pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
@@ -129,6 +131,17 @@ impl Batch {
         assemblies: super::world::assembly::Assemblies,
         previous: Option<&Self>,
     ) -> Self {
+        Self::collect(super::probes::Input::plain(scene), view, stream, assemblies, previous)
+    }
+
+    pub(super) fn collect(
+        input: super::probes::Input<'_>,
+        view: &View,
+        stream: &Stream,
+        assemblies: super::world::assembly::Assemblies,
+        previous: Option<&Self>,
+    ) -> Self {
+        let scene = input.scene;
         // Copies are most of a list, and nearly all of them are the same as before.
         let mut known: HashMap<NodeId, &Object> = HashMap::new();
         for o in previous.into_iter().flat_map(|b| &b.instances).filter(|o| o.multimesh.is_some() && o.pass == 0) {
@@ -163,7 +176,7 @@ impl Batch {
                 result.materials.len() - 1
             })
         };
-        scene.visit(view.layers, |id, node, pose| {
+        input.visit(view.layers, |id, node, pose| {
             if view.environment.mirror.is_some() && !scene.reflected(id) {
                 return;
             }
@@ -302,7 +315,23 @@ impl Batch {
         result.assemblies = assemblies;
         result.sky = view.environment.behind().map(&mut material);
         result.post = view.environment.post().map(material);
+        if stream.cells.is_some() {
+            result.probe_input = previous.and_then(|old| old.probe_input.clone());
+            result.update_panels(scene, view);
+        }
         result
+    }
+
+    /// Only when adopting a draw list, never while following a pending view.
+    pub fn update_panels(&mut self, scene: &Scene, view: &View) {
+        let env = &view.environment;
+        let Some(lists) = &self.lists else { return };
+        let visible = |id| {
+            let Some(cell) = scene.cell(id) else { return scene.get(id).is_some() };
+            lists.cells.get(cell).and_then(|nodes| nodes.get(&id)).is_some_and(|range| !range.is_empty())
+        };
+        self.panels = super::probes::Panels::visible(env, visible);
+        self.probe_input = super::probes::Visible::adopt(scene, view, self.probe_input.take(), visible);
     }
 
     /// A visible cell still needs its old mesh and rows while the replacement

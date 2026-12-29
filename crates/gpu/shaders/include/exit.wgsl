@@ -25,6 +25,11 @@ struct SurfaceLight {
     emission: vec3f,
 }
 
+// Set in the second drawing of a polished solid, which only adds a reflection to the first one.
+override POLISH: bool = false;
+// It found none here. Go on to the end all the same: the neighbours of this pixel need its derivatives.
+var<private> KEEP_FIRST: bool = false;
+
 // Not 0 in the pipelines of `passes.rs`, which ask for what is known of a surface and not for its color. They add 2 for
 // one that is seen from both sides, 4 for one that lets something through, and 8 for one that only adds light. With 16
 // they are those of `probes.rs`, with 32 those of room mirrors.
@@ -58,16 +63,7 @@ fn surface_value(s: SurfaceLight) -> vec4f {
 // where it faces in the world, its own light, and how far away it is, below zero for the back of something solid.
 fn surface_packed(s: SurfaceLight) -> vec4f {
     let normal = mat3_from4(frame.inv_view) * normalize(s.normal);
-    let e = normal.xy / (abs(normal.x) + abs(normal.y) + abs(normal.z));
-    let folded = (1.0 - abs(e.yx)) * select(vec2f(-1.0), vec2f(1.0), e >= vec2f(0.0));
-    let facing = vec2u(saturate(select(folded, e, normal.z >= 0.0) * 0.5 + 0.5) * 4095.0 + 0.5);
-    // Whoever takes no light throws none back.
-    let takes_light = any(s.emission != s.albedo);
-    let color = vec3u(sqrt(saturate(select(vec3f(0.0), s.albedo, takes_light))) * 255.0 + 0.5);
-    let glow = max(s.emission, vec3f(0.0));
-    let most = max(max(glow.r, glow.g), max(glow.b, 1e-6));
-    let power = clamp(floor(log2(most)) + 27.0, 0.0, 62.0);
-    let light = vec3u(min(glow * exp2(32.0 - power), vec3f(63.0)));
+#include "probe_word.wgsl"
     let is_back = !FRONT_FACING && (SURFACE_PASS & 2u) == 0u;
     if (SURFACE_PASS & 32u) != 0u {
         // Each component is an integer that fits in a float. Keep two bytes of normal
@@ -96,6 +92,11 @@ fn surface_held(s: SurfaceLight) -> vec4f {
 }
 // The end of `fs`.
 fn surface_exit(s: SurfaceLight) -> vec4f {
+    if POLISH {
+        if KEEP_FIRST {
+            discard;
+        }
+    }
     if SURFACE_PASS >= 16u {
         return surface_packed(s);
     }

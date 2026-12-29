@@ -1,5 +1,5 @@
 use crate::music::{Bytes, Music};
-use crate::{Clip, Frame, LoopMode, live};
+use crate::{Clip, Frame, LoopMode, live, live::Request};
 use agentengine_core::{Fault, Result};
 use lewton::inside_ogg::OggStreamReader;
 use rtrb::{Consumer, RingBuffer};
@@ -115,9 +115,15 @@ impl Source {
         matches!(&self.data, Data::Live(reader) if reader.drained())
     }
 
-    pub(crate) fn begin_live(&mut self, paused: bool) -> bool {
+    pub(crate) fn begin_live(&mut self, paused: bool, request: Option<(Request, u32)>) -> bool {
         match &mut self.data {
-            Data::Live(reader) => reader.begin(paused),
+            Data::Live(reader) => {
+                let reset = reader.begin(paused);
+                if !paused && let Some((request, device)) = request {
+                    reader.prepare(request, self.rate, device);
+                }
+                reset
+            }
             _ => false,
         }
     }
@@ -513,6 +519,16 @@ impl Cursor {
         }
         let owed = if self.started { self.fraction } else { ONE };
         ((owed + (frames - 1) as u64 * fastest) / ONE) as usize
+    }
+
+    /// Source frames until the end, or none if it goes on until somebody stops it.
+    pub(crate) fn left(&self, source: &Source) -> Option<u64> {
+        let end = match &source.data {
+            Data::Samples(c) if c.mode == LoopMode::Disabled => c.frames.len() as i64,
+            Data::Vorbis(s) if !s.looping => i64::from(s.length),
+            _ => return None,
+        };
+        Some((end - self.index).max(0) as u64)
     }
 
     /// Distance in 16.16 source frames until the moment at `seconds` is read.

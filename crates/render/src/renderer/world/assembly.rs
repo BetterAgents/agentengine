@@ -34,11 +34,53 @@ struct Bank {
     generation: u64,
     buffers: Option<[Buffer; 2]>,
     capacity: usize,
+    ray_copies: Option<Arc<RayCopies>>,
 
     by_mesh: HashMap<usize, usize>,
     membership: Vec<Option<usize>>,
     groups: Vec<Group>,
 }
+// Retain the original transform, tint and custom values only on ray devices.
+// Sparse assemblies can have 200,000 slots. Share the pages between views
+// and copy only edited pages when an editable bank has been cloned.
+const PAGE: usize = 64;
+type Page = [Option<crate::Instance>];
+
+#[derive(Clone)]
+pub(in crate::renderer) struct RayCopies {
+    pages: Vec<Option<Arc<Page>>>,
+}
+
+impl RayCopies {
+    fn new(parts: &[Option<crate::Part>], capacity: usize) -> Self {
+        let mut pages = vec![None; capacity.div_ceil(PAGE)];
+        for (i, chunk) in parts.chunks(PAGE).enumerate() {
+            if chunk.iter().any(Option::is_some) {
+                let len = PAGE.min(capacity - i * PAGE);
+                pages[i] = Some((0..len).map(|j| chunk.get(j)?.as_ref().map(|p| p.instance)).collect());
+            }
+        }
+        Self { pages }
+    }
+
+    fn set(&mut self, slot: usize, part: Option<&crate::Part>) {
+        let page = &mut self.pages[slot / PAGE];
+        if let Some(part) = part {
+            let copies = page.get_or_insert_with(|| Arc::from([None; PAGE]));
+            Arc::make_mut(copies)[slot % PAGE] = Some(part.instance);
+        } else if let Some(copies) = page {
+            Arc::make_mut(copies)[slot % PAGE] = None;
+            if copies.iter().all(Option::is_none) {
+                *page = None;
+            }
+        }
+    }
+
+    pub fn get(&self, slot: usize) -> Option<crate::Instance> {
+        self.pages.get(slot / PAGE)?.as_ref()?.get(slot % PAGE).copied().flatten()
+    }
+}
+
 struct Packed {
     source: Vec<Instance>,
     bounds: Vec<[f32; 8]>,
@@ -85,7 +127,10 @@ impl Bank {
         }
         Ok(())
     }
-    fn fill(&mut self, parts: &[Option<crate::Part>]) -> Packed {
+    fn fill(&mut self, parts: &[Option<crate::Part>], features: Features) -> Packed {
+        if features.contains(Features::EXPERIMENTAL_RAY_QUERY) {
+            self.ray_copies = Some(Arc::new(RayCopies::new(parts, self.capacity)));
+        }
         self.membership = vec![None; self.capacity];
         let mut source = vec![Instance::default(); self.capacity];
         let mut bounds = vec![[0.; 8]; self.capacity];
@@ -99,7 +144,7 @@ impl Bank {
         let parts = a.slots();
         let mut bank = Self::new(a, parts.len().max(1).next_power_of_two().min(Assembly::MAX));
         bank.check(gpu)?;
-        let packed = bank.fill(parts);
+        let packed = bank.fill(parts, gpu.features);
         let [source, bounds] = packed.arrays();
         let init = |name, bytes| {
             agentengine_gpu::initialized(gpu, name, bytes, BufferUsages::STORAGE | BufferUsages::COPY_DST)
@@ -123,6 +168,12 @@ impl Bank {
         slots.extend(edits.iter().map(|&(_, slot)| slot));
         slots.sort_unstable();
         slots.dedup();
+        if let Some(copies) = &mut self.ray_copies {
+            let copies = Arc::make_mut(copies);
+            for &slot in &slots {
+                copies.set(slot, parts[slot].as_ref());
+            }
+        }
         let [source, bounds] = self.buffers.clone().expect("uploaded assembly");
         let mut items = Vec::new();
         let mut spheres = Vec::new();
@@ -285,6 +336,13 @@ impl Assemblies {
         })?;
         self.banks.insert(id, Source::Streamed(bank.clone()));
         Ok(())
+    }
+    pub(in crate::renderer) fn ray_copies(&self, id: NodeId) -> Option<&RayCopies> {
+        self.banks.get(&id)?.bank().ray_copies.as_deref()
+    }
+    // Stable across edits to a slot, different when the assembly itself is replaced.
+    pub(in crate::renderer) fn identity(&self, id: NodeId) -> Option<u64> {
+        self.banks.get(&id).map(|source| source.bank().identity)
     }
     pub fn groups(&self, id: NodeId) -> impl Iterator<Item = &Group> {
         self.banks[&id].bank().groups.iter().filter(|g| !g.slots.is_empty())

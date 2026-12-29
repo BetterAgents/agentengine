@@ -84,6 +84,7 @@ enum Recipe {
     Cube,
     Text,
     Motion,
+    Echo,
 }
 
 struct Job<'a> {
@@ -203,6 +204,7 @@ fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) 
 
     // Even a game drawn entirely in code needs a readable manifest for export and admission.
     if publish || manifest != old {
+        retire(&blobs, &old, &manifest);
         store::write_manifest(out, &manifest)?;
     }
     let text = serde_json::to_vec(&state).map_err(|e| Fault::new(e.to_string()))?;
@@ -399,6 +401,7 @@ fn plan<'a>(
             // Eight bits of a picture would be steps on a hill.
             "png" if file.name.starts_with("heights/") => Recipe::Heights,
             "png" | "webp" | "jpg" | "jpeg" | "svg" | "dds" => Recipe::Texture(texture_settings(&file.name)),
+            "wav" | "echo" if file.name.starts_with("echo/") => Recipe::Echo,
             "wav" | "ogg" | "qoa" => {
                 let mut settings = SoundSettings::default();
                 recipes.iter().for_each(|r| r.adjust_sound(&file.name, &mut settings));
@@ -425,7 +428,20 @@ fn plan<'a>(
                 continue;
             }
         };
-        jobs.push(Job { path: file.name.clone(), recipe, files: inputs, faults: Vec::new() });
+        let mut job = Job { path: file.name.clone(), recipe, files: inputs, faults: Vec::new() };
+        if matches!(job.recipe, Recipe::Echo)
+            && let Some((stem, extension)) = job.path.rsplit_once('.')
+        {
+            let other = if extension == "wav" { "echo" } else { "wav" };
+            if by_name.contains_key(format!("{stem}.{other}").as_str()) {
+                job.faults.push(
+                    Fault::new(format!("both {stem}.wav and {stem}.echo name the same room response"))
+                        .at(job.shown(), 0)
+                        .fix("rename one of the responses and use its new name in room.response"),
+                );
+            }
+        }
+        jobs.push(job);
     }
     jobs.sort_by(|a, b| a.path.cmp(&b.path));
     jobs.dedup_by(|again, first| {
@@ -460,6 +476,7 @@ impl Job<'_> {
             Recipe::Numbers | Recipe::Heights | Recipe::Cube => Kind::Numbers,
             Recipe::Text => Kind::Text,
             Recipe::Motion => Kind::Motion,
+            Recipe::Echo => Kind::Echo,
         }
     }
 
@@ -607,6 +624,7 @@ impl Job<'_> {
             Recipe::Cube => cube::cook(&first)?.encode(),
             Recipe::Text => text::cook(first),
             Recipe::Motion => crate::motion::cook(name, first),
+            Recipe::Echo => crate::echo::cook(name, &first),
             Recipe::Sheet { .. } => Err(Fault::new("a sheet is made from several images")),
         }
     }
@@ -637,6 +655,10 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("cook.rs"),
         include_str!("cube.rs"),
         include_str!("dds.rs"),
+        include_str!("echo.rs"),
+        include_str!("echo/fit.rs"),
+        include_str!("echo/table.rs"),
+        include_str!("echo/wav.rs"),
         include_str!("far.rs"),
         include_str!("figure.rs"),
         include_str!("font.rs"),
@@ -665,12 +687,28 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     hash(code.concat().as_bytes())
 });
 
+/// A blob that leaves the manifest gets the time of now. The hour before it is removed begins then, so a game in
+/// another process can still read what it has open.
+fn retire(blobs: &Path, old: &Manifest, new: &Manifest) {
+    let used: BTreeSet<&str> = new.assets.values().map(|e| e.blob.as_str()).collect();
+    for entry in old.assets.values().filter(|e| store::is_blob(&e.blob) && !used.contains(&*e.blob)) {
+        let file = std::fs::File::options().write(true).open(blobs.join(&entry.blob));
+        let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
+    }
+}
+
 /// Remove blobs that nothing refers to, and what an interrupted cook left. A
 /// running game may still read the ones of the last hour. Files with other names
 /// are not ours. Failing to clean up is no reason to fail.
 fn sweep(out: &Path, blobs: &Path, manifest: &Manifest) {
     let used: BTreeSet<&str> = manifest.assets.values().map(|e| e.blob.as_str()).collect();
-    let spare = |name: &str| store::is_blob(name) && !used.contains(name);
+    // Only an old, otherwise unused blob needs the manifests that this process has open.
+    let open = std::cell::OnceCell::new();
+    let spare = |name: &str| {
+        store::is_blob(name)
+            && !used.contains(name)
+            && open.get_or_init(|| crate::assets::retained(out)).as_ref().is_some_and(|live| !live.contains(name))
+    };
     remove_old(blobs, |name| spare(name) || store::left_over(name).is_some_and(store::is_blob));
     remove_old(out, |name| store::left_over(name).is_some_and(|name| ["manifest.json", "state.json"].contains(&name)));
 }
@@ -679,7 +717,7 @@ fn remove_old(folder: &Path, unwanted: impl Fn(&str) -> bool) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let modified = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
         let age = modified.and_then(|time| SystemTime::now().duration_since(time).ok());
-        if unwanted(&entry.file_name().to_string_lossy()) && age.is_some_and(|age| age > Duration::from_secs(3600)) {
+        if age.is_some_and(|age| age > Duration::from_secs(3600)) && unwanted(&entry.file_name().to_string_lossy()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }

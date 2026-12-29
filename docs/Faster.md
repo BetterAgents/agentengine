@@ -174,15 +174,13 @@ A logged replay leaves the system pointer free while the recording supplies the 
 - Times are in nanoseconds. `since_first_ns` starts at zero. Skip the first `gap_ns` when counting gaps
   between calls to present. Inspect the long ones by tick. `acquire_ns` times the last request for a drawable
   surface. It can include waiting for the screen. `refresh_ns` is the reported refresh period or zero if unknown.
-- `missed` estimates the number of refreshes skipped between submissions. It rounds each gap to
-  the nearest number of periods and subtracts one, down to zero. An empty field means the period was
-  unknown, changed, or had no preceding submission.
-- `fixed_ns` measures a fixed loop just before the picture. `full_ns` is its fast tenth on the warmed
-  drawing thread. Divide the latter by the former to see how close that thread ran to full speed.
-  The loop itself is outside `cpu_ns`.
+- `missed` estimates how many refreshes passed without a new picture. It rounds each gap to whole periods and
+  subtracts one. It is empty for the first picture and where the period is unknown or has changed.
+- `fixed_ns` is the time of a fixed loop just before the picture, and `full_ns` that of the same loop at full speed.
+  `full_ns / fixed_ns` tells how fast the thread ran. The loop is not in `cpu_ns`.
 - `cpu_ns` is the sum of `stream_ns`, `lists_ns`, `materials_ns`, `upload_ns`, `record_ns`,
-  `submit_ns` and `rest_ns`. Each span counts once, even when the work is nested. Filter on
-  `lists_changed = 1` to find pictures with rebuilt draw lists. A cell can arrive on an earlier tick.
+  `submit_ns` and `rest_ns`. `lists_changed` is 1 for a picture that rebuilt its draw lists. Its cell can have arrived
+  on an earlier tick.
 
 This measures when the application hands over a picture. The compositor, the GPU and the panel can keep
 working after that. The log has no measurement of when a pixel lights up. Writing one line per picture also
@@ -190,33 +188,28 @@ costs time. Use a local file, keep a run without logging for comparison and use 
 
 ## What takes time when a part of a map arrives?
 
-The simulation can install ground before the renderer has uploaded a mesh. Look at both the step
-with a change of cells and the picture with a change of lists. To see what happens between them,
-run the same commands through the display and through an exact capture.
+The step can install the ground of a cell some pictures before the renderer has its meshes. So look at two things: the
+steps in which cells changed, and the pictures that rebuilt their draw lists. The example `world_walk` makes a map of
+its own and reports both. Play the same commands as exact pictures and in a window:
 
 ```sh
 agentengine turn -- cargo build --release -p agentengine-game --example world_walk
 walk=target/release/examples/world_walk
 agentengine turn --quiet --strict --for 2m -- "$walk" plain --map --rooms --hz 60 --every 1 --ticks 2450 --write exact.json
-agentengine turn --quiet --strict --for 2m -- "$walk" plain --map --rooms --window --frame-log walk.csv --ticks 2450 --write live.json
+agentengine turn --quiet --for 2m -- "$walk" plain --map --rooms --window --frame-log walk.csv --ticks 2450 --write live.json
 ```
 
-Each example makes its own map. For the town use `town` in place of `plain` and add
-`--hall pieces --scan pieces`. Choose new file names for each run.
+For the town take `town` in place of `plain` and add `--hall pieces --scan pieces`. Each run needs new file names. On a
+Mac the window makes the compositor work, which `--strict` would count as work of others.
 
-- **Step times** in the exact walk include a row for arrivals and departures, `step_cells`.
-  To look for a hitch on the busiest lane, repeat without `--hz` or `--ticks` and with
-  `--every 60`. That drives the whole route as fast as it will go. It changes the processor
-  speed and how much time the disk workers get. Compare like with like.
-- **Picture work** is the larger of CPU and GPU times. The two can overlap. The exact walk
-  waits for the card on each picture so it can report them separately. The live walk counts
-  what went to the screen. It can draw the same tick twice or skip a tick, and a screen
-  may limit the window size.
-- **List changes** have their own row, `cpu_lists_changed`. When a change cuts their number,
-  compare the original ticks as well. An easier case may have left the group.
+- `step_cells` are the steps with a cell that arrived or left. For the slowest ones on the whole route leave out
+  `--hz` and `--ticks` and take `--every 60`. The walk then runs as fast as it can. The processor is faster and the
+  workers have less time, so do not compare it with a run at 60 Hz.
+- `cpu_lists_changed` are the pictures that rebuilt lists. If a change makes them fewer, compare the same ticks too: maybe
+  only the cheap ones are gone.
+- `work` is the longer of the processor and the card for each exact picture, because the two overlap. A window does not
+  wait for the card. It can draw a tick twice or leave one out.
 
-Use `--against exact.json` to compare two exact runs of the same route and settings. Compare
-window runs with the corresponding window file. Check that the final state agrees across both
-modes. The comparison refuses a change of display size or refresh rate, a change of route or
-final state, or a processor rate that differs by more than 15%. A large difference in work
-between two runs of the same program calls for a quieter measurement.
+`--against exact.json` compares a second run with the first. It refuses another route, final state, size of the window or
+refresh rate, and a processor whose speed differs by more than 15%. The `hash` of an exact run and one in a window is
+the same. [A report](benchmarks/2026-12-28-walk-frame-times.md) has the numbers of one Mac.

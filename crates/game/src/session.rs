@@ -300,6 +300,7 @@ pub(crate) struct Session<G: ?Sized> {
     pub files: Files,
     /// The transforms of the tick before, when somebody draws between two ticks.
     pub places: Places,
+    pub(crate) motion_history: crate::stage::lighting::vectors::History,
     /// The same for the drawing of sprites and of figures.
     pub past: Past,
     /// Where the camera was when no picture had shown it.
@@ -480,6 +481,7 @@ impl<G: Game> Session<G> {
             aimed: None,
             poses: Poses::new(),
             smooth: false,
+            motion_history: Default::default(),
             trail: Trail::default(),
             previous: None,
             view: None,
@@ -601,6 +603,8 @@ impl Session<dyn AnyGame> {
             walls: &walls,
             hits: &hits,
             motion: self.now.motion.as_deref(),
+            game: Some(game),
+            now: Some(&self.now),
             usual: self.settings.hearing,
         })
     }
@@ -692,6 +696,7 @@ impl Session<dyn AnyGame> {
         }
         self.look_at_files();
         self.places.for_picture(self.state.game.world(), self.smooth);
+        self.motion_history.remember(self.state.game.world(), self.smooth || self.places.shutter.is_some());
         if self.smooth {
             if let Some(world) = self.state.game.world() {
                 self.past.remember(world);
@@ -728,8 +733,10 @@ impl Session<dyn AnyGame> {
             return;
         }
         self.tick = tick;
-        // The new level may have an emitter with exactly the same identity as the old one.
+        // The new level may have an emitter or a figure with exactly the same identity as the old one.
         if self.state.told.cut_all {
+            self.motion_history = Default::default();
+            self.poses = Poses::new();
             self.trail.begin(self.state.game.world(), tick);
         } else {
             self.trail.keep(self.state.game.world(), tick);
@@ -973,7 +980,13 @@ impl Session<dyn AnyGame> {
         });
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
         let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
-        if hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late) {
+        let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late)
+            || self.now.source_motion(self.state.game.world());
+        let routes = hearing.is_some_and(sound::Hearing::routes);
+        if !routes {
+            self.now.forget_paths();
+        }
+        if moving || routes {
             let ear = match (&self.controls.eye, &self.controls.flat) {
                 (Some(eye), _) => Ear::Space(eye.place),
                 (None, Some(flat)) => Ear::Flat {
@@ -982,10 +995,17 @@ impl Session<dyn AnyGame> {
                 },
                 _ => Ear::Nowhere,
             };
-            let mut motion = self.now.motion.take().unwrap_or_default();
-            self.heard_from(ear, |around| motion.tick(around, &told));
-            self.now.motion = Some(motion);
-        } else {
+            if routes {
+                told.faults.extend(self.heard_from(ear, |around| self.now.openings(around)));
+            }
+            if moving {
+                let mut motion = self.now.motion.take().unwrap_or_default();
+                self.heard_from(ear, |around| motion.tick(around, &told));
+                told.faults.extend(motion.problem());
+                self.now.motion = Some(motion);
+            }
+        }
+        if !moving {
             self.now.motion = None;
         }
         #[cfg(feature = "multiplayer")]
@@ -1034,6 +1054,7 @@ impl Session<dyn AnyGame> {
         self.write_player();
         self.marks = told.marks;
         self.places.cut(&told.cuts);
+        self.motion_history.cut(&told.cuts);
         told.cuts.iter().for_each(|entity| self.past.forget(*entity));
         self.cuts = told.cuts;
         let asks = std::mem::take(self.controls.asks.get_mut());
@@ -1164,6 +1185,7 @@ impl Session<dyn AnyGame> {
     pub fn edited(&mut self) {
         self.tuned();
         (self.previous, self.view) = (None, None);
+        self.motion_history = Default::default();
         self.places.forget();
         self.past = Past::default();
         self.poses = Poses::new();
@@ -1712,6 +1734,7 @@ impl<G: Game> Session<G> {
             aimed: None,
             poses: Poses::new(),
             smooth: false,
+            motion_history: Default::default(),
             trail: other.trail.branch(),
             previous: None,
             view: None,
@@ -1815,4 +1838,52 @@ pub(crate) fn first(
         }
     }
     Ok((game, start.faults))
+}
+
+/// A door into another level, whose people get the numbers of those before.
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn nobody_moves_out_of_a_pose_from_the_level_before() -> Result {
+    #[derive(Clone, Reflect)]
+    struct Door {
+        world: World,
+    }
+    fn level(state: &str) -> World {
+        let mut world = World::new();
+        let guard = world.spawn("guard");
+        world.with(guard, Animator::playing("mannequin", state));
+        world
+    }
+    impl Game for Door {
+        const NAME: &str = "door";
+        type Command = bool;
+        fn new(_: &mut crate::Start) -> Result<Self> {
+            Ok(Self { world: level("run") })
+        }
+        fn step(&mut self, step: &mut crate::Step<bool>) {
+            step.animate(&mut self.world);
+            if let Some(&cut) = step.commands.first() {
+                self.world = level("idle");
+                if cut {
+                    step.cut_all();
+                }
+            }
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+    }
+    for cut in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut session = Session::<Door>::new(1, None, root.path().into())?;
+        session.smooth = true;
+        (0..9).for_each(|_| session.step());
+        let guard = session.state.game.world.find("guard").unwrap();
+        session.send(cut);
+        session.step();
+        assert_eq!(session.state.game.world.find("guard"), Some(guard));
+        let pose = |weight| session.poses.pose(guard, weight).unwrap();
+        assert_eq!(pose(0.) == pose(1.), cut);
+    }
+    Ok(())
 }

@@ -78,6 +78,74 @@ fn keep(image: &Pixels, name: &str) {
 }
 
 #[test]
+fn a_moving_box_keeps_one_bake_and_both_overlays_see_its_new_place() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let panel = entity(&host, "box");
+    let world = &mut host.session.state.game.world;
+    world.with(panel, crate::BlocksLight { size: Some(Vec3::splat(0.6)), color: Some(Color::rgb(0.9, 0.1, 0.1)) });
+    let first = take(&mut host);
+    keep(&first, "blocker-before");
+    let report = host.painter().unwrap().drawn();
+    assert_eq!(report["blockers"]["boxes"], 1);
+    assert_eq!(report["blockers"]["updates"], 1);
+    assert_eq!(report["blockers"]["rays_per_probe"], 1536);
+    assert_eq!(report["blockers"]["bounce_rays_per_probe"], 1536);
+    let mut shot = Shot::new([320, 180]);
+    shot.overlays.push("blockers".into());
+    let overlay = host.take(&shot).unwrap();
+    assert!(first.rgba != overlay.rgba);
+    keep(&overlay, "blockers");
+    assert_eq!(host.painter().unwrap().drawn()["blockers"]["rays"], 0);
+    host.session.state.game.world.with(panel, at(0.2, 0.3, -0.3));
+    shot.overlays = vec!["probes".into()];
+    let probes = host.take(&shot).unwrap();
+    keep(&probes, "moving-probes");
+    let after = take(&mut host);
+    keep(&after, "blocker-after");
+    assert!(after.rgba != probes.rgba && after.rgba != first.rgba);
+    let report = host.painter().unwrap().drawn();
+    assert_eq!(report["blockers"]["updates"], 2);
+    assert_eq!(report["blockers"]["changed"], false);
+    assert_eq!(bakes(&mut host), 1);
+    host.session.state.game.world.with(panel, crate::Hidden);
+    take(&mut host);
+    assert!(host.painter().unwrap().drawn()["blockers"].is_null());
+    assert_eq!(bakes(&mut host), 1);
+    host.session.state.game.world.remove::<crate::Hidden>(panel);
+    assert!(take(&mut host).rgba == after.rgba);
+    assert_eq!(bakes(&mut host), 1);
+}
+
+#[test]
+fn a_moving_parent_keeps_its_child_out_of_the_bake_in_both_cameras() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let child = entity(&host, "box");
+    let world = &mut host.session.state.game.world;
+    let panel = world.spawn("panel");
+    let start = at(-1., 0.6, 0.);
+    world.with(panel, start).with(panel, crate::BlocksLight { size: Some(Vec3::new(0.3, 1.2, 1.5)), color: None });
+    world.attach(child, Some(panel)).unwrap();
+    world.with(child, Transform::default()).with(child, Mesh::cuboid(0.3, 1.2, 1.5));
+    host.session.state.game.page = "camera:eye".into();
+    let mut light_at = |place, expected| {
+        host.session.state.game.world.with(panel, place);
+        take(&mut host);
+        let report = host.painter().unwrap().probes().unwrap();
+        assert_eq!((report.bakes, report.blockers, report.updates), (1, 1, expected));
+        report.probes.into_iter().map(|p| p.light).collect::<Vec<_>>()
+    };
+    let a = light_at(start, 1);
+    let end = at(0.4, 0.6, 0.2).turned(Vec3::UP, 45.);
+    let b = light_at(end, 2);
+    assert_ne!(a, b);
+    assert_eq!(light_at(end, 2), b);
+    assert_eq!(light_at(start, 3), a);
+    assert_eq!(current(root.path()).len(), 1);
+}
+
+#[test]
 fn a_suggested_grid_brings_the_color_of_a_red_wall_to_a_white_one() {
     let root = tempfile::tempdir().unwrap();
     let mut host = house(root.path());
@@ -892,4 +960,56 @@ fn a_walk_under_trees_keeps_the_bake_when_the_nearest_lamp_changes() {
     assert_eq!(stage.items[stage.scenery.terrain_items().next().unwrap()].entity, ground);
     let again = stage.still.field.as_ref().unwrap().plan.as_ref().unwrap().as_ref().unwrap();
     assert_eq!(again.grids, field.grids);
+}
+
+#[test]
+fn probe_ray_cost_counts_each_shared_pass_once() {
+    let pass = |name: &str, ms| (name.to_owned(), std::time::Duration::from_millis(ms));
+    let mut passes = vec![pass("whole", 30), pass("solid", 7)];
+    assert_eq!(ray_cost(&passes), None);
+    passes.extend([pass("trace probes", 3), pass("probe shadows", 2), pass("exclude probes", 1)]);
+    passes.extend([pass("measure blockers", 1), pass("light blockers", 2), pass("bounce blockers", 4)]);
+    assert_eq!(ray_cost(&passes), Some(13.));
+}
+
+#[test]
+fn probe_layers_split_mixed_meshes_and_keep_children_of_a_marked_wall() {
+    let mut world = World::new();
+    let [still, moving, wall, child, lamp, grid] =
+        ["still", "moving", "wall", "child", "lamp", "grid"].map(|name| world.spawn(name));
+    for (i, id) in [still, moving, wall, child].into_iter().enumerate() {
+        world.with(id, Mesh::cube(1.)).with(id, at(i as f32, 0., 0.));
+    }
+    world.with(moving, Movable).with(wall, crate::BlocksLight::default());
+    world.attach(child, Some(wall)).unwrap();
+    world.with(grid, Probes::default());
+    world.with(lamp, Movable).with(lamp, Light::lamp(Color::WHITE, 1., 4.));
+    let mut stage = crate::stage::Stage::default();
+    let library = crate::library::Library::new(Default::default());
+    for on in [false, true, false, true] {
+        let sky = Sky { rays: Some(crate::Rays { probes: on, ..Default::default() }), ..Default::default() };
+        stage.sync((&world, &sky), &Places::default(), 1., &[], &library, true);
+        let (mut baked, mut live, mut lights) = (Vec::new(), Vec::new(), 0);
+        stage.scene.visit(LAYER, |id, node, _| {
+            let mover = stage.scene.probe_mover(id);
+            if let Content::MultiMesh(copies) = &node.content {
+                for copy in &copies.instances {
+                    let x = copy.transform.origin.x as i32;
+                    if mover {
+                        live.push(x);
+                    } else {
+                        baked.push(x);
+                    }
+                }
+            } else if matches!(node.content, Content::Light(_)) {
+                assert!(mover);
+                lights += 1;
+            }
+        });
+        live.sort_unstable();
+        assert_eq!(baked, [0]);
+        // The wall is at 2. Its child is at 2 + 3.
+        assert_eq!(live, if on { vec![1, 5] } else { vec![] });
+        assert_eq!(lights, usize::from(on));
+    }
 }

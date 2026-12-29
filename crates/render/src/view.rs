@@ -16,6 +16,8 @@ mod rays;
 pub use rays::Rays;
 mod shutter;
 pub use shutter::{Motion, Mover};
+mod vectors;
+pub use vectors::{MotionSample, MotionVectors};
 mod temporal;
 pub use temporal::{Method, Temporal};
 
@@ -350,10 +352,15 @@ pub struct Environment {
     pub mirror_layers: Option<u32>,
     /// Moving boxes in the light of the probes. An empty list keeps their pipelines ready.
     pub blockers: Option<Arc<Vec<Blocker>>>,
+    /// Optional association from a light blocker's key to its visible panel. While a streamed
+    /// cell waits, these boxes follow the draw list. Unattached boxes always follow the view.
+    pub blocker_panels: Option<Arc<std::collections::HashMap<u64, crate::NodeId>>>,
     /// Uses of ray queries on devices that have them.
     pub rays: Option<Rays>,
     /// Reconstruction from successive pictures, only in the player's window.
     pub temporal: Option<Temporal>,
+    /// Keep per-pixel motion even without temporal reconstruction.
+    pub vectors: Option<Arc<MotionVectors>>,
     /// `None` costs nothing.
     pub occlusion: Option<Occlusion>,
     /// `None` costs nothing.
@@ -411,8 +418,10 @@ impl Default for Environment {
             mirrors: None,
             mirror_layers: None,
             blockers: None,
+            blocker_panels: None,
             rays: None,
             temporal: None,
+            vectors: None,
             occlusion: None,
             air: None,
             probes: None,
@@ -441,7 +450,7 @@ impl Environment {
     /// The sky, or at least its background if there is air before it. What one can see through stays free of it.
     pub(crate) fn behind(&self) -> Option<&Material> {
         static EMPTY: LazyLock<Material> = LazyLock::new(|| Material::new(crate::library::EmptySky {}));
-        let full = self.air.is_some() && self.background.to_array()[3] >= 1.;
+        let full = (self.air.is_some() || self.has_cover()) && self.background.to_array()[3] >= 1.;
         self.sky.as_ref().or_else(|| full.then(|| &*EMPTY))
     }
     /// The lens, or in the range of the scene at least its curve.
@@ -590,6 +599,10 @@ impl View {
         {
             return Err(Fault::new(format!("A soft sun shadow with {tests} samples")).fix("Give a count from 1 to 10"));
         }
+        if let Some(cover) = self.environment.cover {
+            cover.check()?;
+        }
+        self.environment.check_blockers()?;
         if !(0. ..=1.).contains(&self.environment.probe_sky) {
             return Err(Fault::new(format!("A probe_sky share of {}", self.environment.probe_sky))
                 .fix("Give the share of sky light from 0 to 1"));

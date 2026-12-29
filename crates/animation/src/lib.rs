@@ -22,6 +22,7 @@ mod review;
 mod rig;
 mod skeleton;
 mod space;
+mod steps;
 pub mod twist;
 mod value;
 
@@ -34,7 +35,7 @@ pub use doll::{Blow, Doll, DollPhase, DollPlan, Limb, LimbPlan};
 pub use face::{Face, Mouth, MouthHead, Saying};
 pub use feet::{Feet, Floor, Footing, Sole, footing, plant_feet, plant_feet_on};
 pub use graph::{ClipRules, FADE, Figure, Graph, Layer, Root, State, Transition};
-pub use library::{Library, Movement, animate, animate_at, events, play};
+pub use library::{Library, Movement, animate, animate_at, animate_with, events, play};
 pub use matching::{Cut, Frame, Lead, Motions, Why, Wish};
 pub use overlay::{OVERLAYS, Overlay, overlay, overlay_at, overlay_named};
 pub use poses::Poses;

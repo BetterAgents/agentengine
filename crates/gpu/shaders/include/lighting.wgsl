@@ -84,9 +84,7 @@ fn sun_shadow(normal: vec3f) -> f32 {
         shadow = mix(shadow_tap(near), shadow, smoothstep(0.0, frame.shadow_split.x, depth));
     }
     if SMOKE {
-        shadow *= sun_through(VERTEX);
-    } else if COVER {
-        shadow *= sun_through(VERTEX);
+        shadow *= smoke_through(VERTEX);
     }
     shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, shadow, frame.shadow_opacity);
@@ -271,12 +269,16 @@ fn lit_surface() -> SurfaceLight {
         base.specular = mix(base.specular, a.light * rooms.strength, a.sure);
         MIRROR_LEFT = 1.0 - a.sure;
     }
+    // What the screen shows in this mirror. Occlusion must not touch it, as the search already went past
+    // whatever stands in the way. Only the light that the search leaves to rooms and sky is still a guess.
+    var shown = vec3f(0.0);
     if POLISH {
-        let a = arrive_screen(VERTEX, reflect(-s.view, s.normal), s.roughness);
-        if a.sure <= 0.0 {
-            discard;
-        }
-        base.specular = mix(base.specular, a.light * frame.reflection, a.sure);
+        let eye = select(s.view, vec3f(0.0, 0.0, 1.0), frame.clip[2].w == 0.0);
+        let a = arrive_screen(VERTEX, reflect(-eye, s.normal), s.roughness);
+        KEEP_FIRST = a.sure <= 0.0;
+        // The solid picture already includes the strength of its lights, even without a sky.
+        base.specular *= 1.0 - a.sure;
+        shown = a.light * a.sure;
         MIRROR_LEFT *= 1.0 - a.sure;
     }
     ambient *= albedo;
@@ -285,11 +287,15 @@ fn lit_surface() -> SurfaceLight {
     let r = s.roughness * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
     let a004 = min(r.x * r.x, exp2(-9.28 * saturate(facing))) * r.x + r.y;
     let env = vec2f(-1.04, 1.04) * a004 + r.zw;
-    base.specular *= env.x * s.f0 + env.y * clamp(50.0 * s.f0.g, METALLIC, 1.0);
+    let sheen = env.x * s.f0 + env.y * clamp(50.0 * s.f0.g, METALLIC, 1.0);
+    base.specular *= sheen;
     if OCCLUDED != 0u {
         SEEN = ambient_seen();
         ambient *= thrown_back(SEEN, albedo);
         base.specular *= mirror_seen(SEEN, facing, s.roughness);
+    }
+    if POLISH {
+        base.specular += shown * sheen;
     }
     ENV_SPECULAR = base.specular;
 
@@ -340,6 +346,9 @@ fn lit_surface() -> SurfaceLight {
     // those maps with its own filter. Skip this second lookup for a dark sun.
     if any(frame.sun_color != vec3f(0.0)) && (mode & 2u) == 0u {
         var shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
+        if COVER {
+            shadow *= cover_through(VERTEX);
+        }
         if AIR != 0u {
             shadow *= mist_through(VERTEX);
         }

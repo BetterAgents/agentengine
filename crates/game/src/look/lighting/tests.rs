@@ -1,7 +1,7 @@
 use super::super::SkyAir;
 use super::*;
-use crate::{Camera, Eye, Hidden, library::Library, places::Places, sky::Weather};
-use agentengine_core::Result;
+use crate::{Camera, Eye, Hidden, Material, library::Library, places::Places, sky::Weather};
+use agentengine_core::{Result, Tick};
 use agentengine_reflect::{json, parse};
 use agentengine_world::{Transform, Types, World};
 
@@ -34,9 +34,9 @@ fn a_cloud_that_casts_a_shadow_needs_the_maps_of_the_sky() -> Result<()> {
     let mist = world.spawn("mist");
     world.with(mist, cloud);
     let mut faults = vec![];
-    check(&world, &sky, false, &mut faults);
+    check(&world, &sky, None, &mut faults);
     assert!(faults.is_empty());
-    check(&world, &Sky::default(), false, &mut faults);
+    check(&world, &Sky::default(), None, &mut faults);
     assert_eq!(faults.len(), 1);
     assert!(faults[0].cause.contains("mist") && faults[0].cause.contains("air.shadow"));
     assert!(faults[0].fix.contains("shadows = true"));
@@ -67,15 +67,7 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    let pending = [
-        (3, "sky.cover"),
-        (4, "sky.reflections"),
-        (5, "sky.rays.mirrors"),
-        (5, "sky.rays.probes"),
-        (6, "sky.upscale"),
-        (13, "blocks_light"),
-        (15, "material.polish"),
-    ];
+    let pending = [(5, "sky.rays.mirrors"), (6, "sky.upscale")];
     for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -109,17 +101,21 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mist = world.spawn("mist");
     world.with(mist, Air { shadow: 0.5, ..Air::default() });
     let mut faults = Vec::new();
-    check(&world, &sky, true, &mut faults);
-    assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
-    assert!(faults.iter().any(|f| f.cause.contains("sky.rays.probes")));
-    assert!(faults.iter().any(|f| f.cause.contains("panel") && f.cause.contains("material.polish")));
+    check(&world, &sky, None, &mut faults);
+    let built = ["sky.cover", "polish", "reflections", "sky.rays.probes"];
+    assert!(faults.iter().all(|f| built.iter().all(|name| !f.cause.contains(name))));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
     let library = Library::from_origin(Default::default(), crate::library::Origin::Cooked(None));
     let eye = Eye::looking(Vec3::BACK, Vec3::ZERO, Camera::default());
-    let mut env = Weather::default().light(&sky, &eye, None, true, None, &library).environment;
+    let mut env = Weather::default().light(&sky, &eye, None, true, Tick(0), false, &library).environment;
     let places = Places::default();
     crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
+    let grid = world.spawn("grid");
+    world.with(grid, crate::Probes::default());
+    env.probes = crate::probes::wanted(&world, &places, 1., &mut faults);
+    let stage = crate::stage::Stage::default();
+    crate::probes::blockers::add(&mut env, &world, &places, 1., &library, &stage, &mut faults);
     crate::sky::add_air(&mut env, &world, &places, 1., true);
     assert!(env.cloud_shadows);
     let air = env.air.as_ref().unwrap();
@@ -139,7 +135,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
 
     world.with(panel, Hidden);
     let mut empty = render::Environment::default();
-    crate::stage::lighting::boxes(&mut empty, &world, &places, 1.);
+    crate::probes::blockers::add(&mut empty, &world, &places, 1., &library, &stage, &mut faults);
     assert!(empty.blockers.unwrap().is_empty());
 }
 
@@ -155,6 +151,23 @@ fn the_new_overlays_leave_a_picture_alone() {
 }
 
 #[test]
+fn screen_reflections_and_polish_can_be_set_independently() -> Result<()> {
+    let sky: Sky = parse(&json!({"reflections": {"screen": true}}))?;
+    assert_eq!(sky.reflections, Some(Reflections { screen: true, fine: false }));
+    let sky: Sky = parse(&json!({"reflections": {"screen": true, "fine": true}}))?;
+    let look: Material = parse(&json!({"polish": true, "wet": 0.8}))?;
+    assert!(look.polish);
+    assert_eq!(look.wet, 0.8);
+    let mirrors = render::Mirrors::from(sky.reflections.unwrap());
+    assert!(mirrors.screen && mirrors.fine);
+    let fault = parse::<Sky>(&json!({"reflections": {"scren": true}})).unwrap_err();
+    assert!(fault.cause.contains("scren") && fault.fix.contains("screen"), "{fault}");
+    Ok(())
+}
+
+mod polish;
+
+#[test]
 fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Result<()> {
     let mut world = World::new();
     let id = world.spawn("outside");
@@ -165,7 +178,9 @@ fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Resul
     assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false,"sun":false}}))?);
     world.with(id, sky);
     assert!(crate::overlays::rays::requested(Some(&world)));
-    for key in ["mirrors", "probes", "sun"] {
+    let active = parse::<Sky>(&json!({"rays":{"probes":true}}))?;
+    assert_eq!(active.rays, Some(Rays { probes: true, ..Default::default() }));
+    for key in ["mirrors", "sun"] {
         let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
         assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
         assert!(!fault.fix.is_empty());
@@ -181,7 +196,7 @@ fn rooms_work_without_screen_tracing_and_mark_the_capture_eye() -> Result<()> {
     let eye = world.spawn("hall");
     world.with(eye, Transform::at(Vec3::UP)).with(eye, room);
     let mut faults = Vec::new();
-    check(&world, &sky, true, &mut faults);
+    check(&world, &sky, None, &mut faults);
     assert!(faults.is_empty(), "{faults:?}");
     assert!(crate::probes::enabled(&world, &sky));
     let draw = |world: &World| {
@@ -195,8 +210,8 @@ fn rooms_work_without_screen_tracing_and_mark_the_capture_eye() -> Result<()> {
     assert!(marks.lines.iter().any(|(from, _, _)| *from == Vec3::new(-4., -1., -3.)));
     world.with(eye, Hidden);
     assert_eq!(draw(&world), crate::Marks::default());
-    let pending = parse::<Sky>(&json!({"reflections":{"fine":true}})).unwrap_err();
-    assert!(pending.cause.contains("sky.reflections"));
+    let fine = parse::<Sky>(&json!({"reflections":{"screen":false,"fine":true}}))?;
+    assert!(fine.reflections.is_some_and(|r| !r.screen && r.fine));
     Ok(())
 }
 
@@ -214,7 +229,7 @@ fn bad_mirror_rooms_name_the_size_and_the_smallest_box() {
         world.with(entity, MirrorRoom { size: Vec3::splat(10.) });
     }
     let mut faults = Vec::new();
-    check(&world, &Sky::default(), true, &mut faults);
+    check(&world, &Sky::default(), None, &mut faults);
     assert!(faults.iter().any(|f| f.cause.contains("bad") && f.cause.contains("size")));
     assert!(faults.iter().any(|f| f.cause.contains("32") && f.fix.contains("niche")));
 }

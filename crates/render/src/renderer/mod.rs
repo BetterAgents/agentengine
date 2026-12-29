@@ -3,6 +3,8 @@
 mod air;
 mod batch;
 mod bloom;
+mod cover;
+pub use cover::CoverReport;
 mod device;
 pub use device::{Preload, Renderer};
 mod enlarge;
@@ -20,10 +22,12 @@ mod materials;
 mod mirrors;
 pub use mirrors::MirrorReport;
 mod motion;
+pub use motion::{MotionFrame, MotionPixel, MotionReport};
 mod occlusion;
 mod packing;
 mod passes;
 mod polish;
+pub use polish::PolishReport;
 mod probes;
 pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
@@ -120,8 +124,8 @@ fn reflection(env: &crate::Environment) -> (u32, u32) {
     (size, if size == REFLECTION { 4 } else { 6 })
 }
 /// What a frame has to share with its targets: another format or another cube needs new ones.
-fn targets(quality: &Quality, env: &crate::Environment) -> ((u32, TextureFormat, materials::Extra), u32) {
-    (materials::target(quality, env), reflection(env).0)
+fn targets(quality: &Quality, env: &crate::Environment) -> (materials::TargetKey, u32, Option<bool>) {
+    (materials::target(quality, env), reflection(env).0, polish::quality(env))
 }
 /// Three colors with a flag that says whether there is anything in them.
 fn along<const N: usize>(axes: [agentengine_core::Vec3; N]) -> [[f32; 4]; N] {
@@ -324,6 +328,7 @@ struct ScenePass {
     cube: TextureView,
     compare: Sampler,
     behind_group: BindGroup,
+    polish: Option<Box<polish::Picture>>,
     screen_group: BindGroup,
     shadow: TextureView,
     spot: Option<TextureView>,
@@ -348,6 +353,7 @@ struct ScenePass {
     bloom: Option<bloom::Levels>,
     focus: Option<focus::Blur>,
     shutter: Option<Box<focus::Shutter>>,
+    motion: Option<Box<motion::Motion>>,
     reflection: Option<Reflection>,
     occlusion: Option<Arc<occlusion::Tools>>,
     shade: Option<occlusion::Shade>,
@@ -501,9 +507,11 @@ impl ScenePass {
         revisions: &[u64],
         cache: &mut device::Resources,
     ) -> Result<()> {
-        if !same_materials {
+        let updated = if same_materials {
+            None
+        } else {
             let _materials = device::timing::Phase::Materials.start();
-            self.materials = Materials::new(
+            Some(Materials::new(
                 gpu,
                 &batch,
                 &cache.shaders,
@@ -512,11 +520,14 @@ impl ScenePass {
                 &mut cache.programs,
                 &mut cache.textures,
                 Some(materials::Previous::Shared(self, revisions)),
-            )?;
-        }
+            )?)
+        };
+        // A missing variant must leave the old draw list and its material rows together.
+        let materials = updated.as_ref().unwrap_or(&self.materials);
+        let polish = self.prepare_polish(gpu, cache, &batch, materials)?;
         let previous = Some(&self.world);
         let upload = device::timing::Phase::Upload.start();
-        let mut world = World::new(gpu, &batch, &self.materials, &mut cache.pages, previous, &cache.layouts)?;
+        let mut world = World::new(gpu, &batch, materials, &mut cache.pages, previous, &cache.layouts)?;
         drop(upload);
         let groups = Self::groups(gpu, &cache.layouts.frame, &self.frames, &self.lamps, &self.samplers, &mut world);
         gpu.check()?;
@@ -532,6 +543,10 @@ impl ScenePass {
         }
         self.frame_groups = groups;
         self.world = world;
+        if let Some(materials) = updated {
+            self.materials = materials;
+        }
+        self.polish = polish;
         self.batch = batch;
         Ok(())
     }
@@ -658,7 +673,7 @@ impl ScenePass {
         let white = cache.textures.views[white].clone();
         let spot = Self::lamp_map(device, batch.spot().is_some());
         let no_air = air::nothing(device);
-        let fog = air::variant(batch.environment.smoke(), batch.environment.cover.is_some());
+        let fog = air::variant(batch.environment.smoke(), batch.environment.has_cover());
         let air_tools = cache.programs.air[fog].clone();
         let lamp = spot.as_ref().unwrap_or(&shadow);
         let nothing = probes::Shown::new(gpu, None, &white);
@@ -747,7 +762,7 @@ impl ScenePass {
             })
             .transpose()?;
         gpu.check()?;
-        Ok(Self {
+        let mut pass = Self {
             ray: None,
             materials,
             world,
@@ -772,6 +787,7 @@ impl ScenePass {
             compare,
             cube: reflection_cube,
             behind_group,
+            polish: None,
             screen_group,
             shadow,
             spot,
@@ -795,6 +811,7 @@ impl ScenePass {
             bloom: None,
             focus: None,
             shutter: None,
+            motion: None,
             occlusion: cache.programs.occlusion.clone(),
             shade: None,
             white,
@@ -806,7 +823,9 @@ impl ScenePass {
             nothing,
             smooth,
             output,
-        })
+        };
+        pass.polish = pass.prepare_polish(gpu, cache, &pass.batch, &pass.materials)?;
+        Ok(pass)
     }
 
     pub fn output(&self) -> TextureView {
@@ -935,6 +954,7 @@ impl ScenePass {
             fast_cutouts: u32::from(env.fast_cutouts),
             ..Default::default()
         };
+        main.set_cover(env, scene.origin);
         if env.air.is_some() {
             // The surfaces look for both at once.
             main.fog = 1.;
@@ -1074,6 +1094,7 @@ impl ScenePass {
         let mut lamps = self.light(gpu, view, &mut frames[0], &boxes)?;
         lights.append(&mut lamps.smoke);
         self.smoke_maps(gpu, &mut lights, &boxes, &mut frames[0]);
+        self.prepare_motion(gpu, graph, view, &mut frames[0])?;
         {
             let pixel = frames[0].pixel.map(|p| p * 2.0);
             let half = Frame { pixel, shown: focus::SHOWN, ..frames[0] };
@@ -1181,6 +1202,7 @@ impl ScenePass {
                 }
             }
         }
+        self.select_polish(&plan);
         if let Some(sent) = lamps.sent.take() {
             graph.encoder.on_submitted_work_done(sent);
         }
@@ -1210,9 +1232,10 @@ impl ScenePass {
         self.world.finish_rows();
         let shadows = || plan.shadow.iter().chain(&lamps.calls);
         let sun_triangles = [0, 1].map(|i| triangles(&plan.shadow[i]));
+        let polish = self.polished().map(|p| p.report).unwrap_or_default();
         let stats = Stats {
-            draws: plan.opaque.len() + plan.transparent.len() + shadows().map(Vec::len).sum::<usize>(),
-            visible: triangles(&plan.opaque) + triangles(&plan.transparent),
+            draws: polish.draws + plan.opaque.len() + plan.transparent.len() + shadows().map(Vec::len).sum::<usize>(),
+            visible: polish.triangles + triangles(&plan.opaque) + triangles(&plan.transparent),
             shadow: sun_triangles.iter().sum::<u64>() + shadows().skip(2).map(|s| triangles(s)).sum::<u64>(),
             sun_draws: [0, 1].map(|i| plan.shadow[i].len()),
             sun_triangles,
@@ -1363,7 +1386,7 @@ impl ScenePass {
             let kind = self.materials.kinds.get(c.kind);
             kind.is_some_and(|k| k.state.reads_scene || k.state.half)
         }) || visit.apart()
-            || plan.opaque.iter().any(|call| call.polish);
+            || self.polished().is_some();
         {
             let env = &self.batch.environment;
             let mut background = env.background.to_array();
@@ -1373,8 +1396,15 @@ impl ScenePass {
             }
             let [r, g, b, a] = background.map(f64::from);
             let clear = Color { r, g, b, a };
-            let (resolved, store) =
-                if apart { (&self.behind, StoreOp::Store) } else { (&self.screen[0], StoreOp::Discard) };
+            // With multiple samples the originals stay in color. Resolve straight into the
+            // pyramid for the second draw, which then resolves into behind for transparency.
+            let (resolved, store) = if !apart {
+                (&self.screen[0], StoreOp::Discard)
+            } else if self.quality.samples > 1 && self.polished().is_some() {
+                (&self.screen[0], StoreOp::Store)
+            } else {
+                (&self.behind, StoreOp::Store)
+            };
             let attachment = if self.quality.samples == 1 {
                 target(resolved, LoadOp::Clear(clear))
             } else {
@@ -1384,7 +1414,7 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.lens_depth() { StoreOp::Store } else { store };
+            let kept = if self.lens_depth() || self.motion_active() { StoreOp::Store } else { store };
             let depth = depth(&self.depth, LoadOp::Clear(0.0), kept);
             let label = if env.mirror.is_some() { "mirror" } else { "solid" };
             let mut pass = graph.render(label, &[Some(attachment)], Some(depth));
@@ -1406,7 +1436,7 @@ impl ScenePass {
             self.lens(graph, &self.output());
             return;
         }
-        self.step_motion(graph);
+        self.step_motion(graph, plan, visit);
         self.step_temporal(graph);
         self.take_picture(graph);
         self.blur_by_distance(graph, plan, visit);
@@ -1428,6 +1458,7 @@ impl ScenePass {
         if let Some(smooth) = self.smooth.as_ref().filter(|_| !self.skips("smoothing")) {
             smooth.draw(graph, &finished);
         }
+        self.show_motion(graph, &finished);
         self.show_rays(graph);
     }
 
@@ -1474,7 +1505,7 @@ impl ScenePass {
             pass.set_bind_group(0, &self.depth_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.step_polish(graph);
+        self.step_polish(graph, plan);
         if let Some(call) = self.single_half(&plan.transparent)
             && let Some(pipeline) = &self.materials.half[call.kind]
         {
@@ -1505,7 +1536,7 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.lens_depth() { StoreOp::Store } else { StoreOp::Discard };
+            let kept = if self.lens_depth() || self.motion_active() { StoreOp::Store } else { StoreOp::Discard };
             let depth = depth(&self.depth, LoadOp::Load, kept);
             let mut pass = graph.render("transparent", &[Some(attachment)], Some(depth));
             self.shared(&mut pass);
@@ -1531,6 +1562,7 @@ impl ScenePass {
     pub fn costs(&self) -> Vec<String> {
         let passes = ["all", "second pass", "solid", "transparent", "shadow", "reflection", "blur"].map(str::to_owned);
         let own = [
+            ("polish", self.polish.is_some()),
             ("occlusion", self.shade.is_some()),
             ("air", self.air.is_some()),
             ("smoothing", self.smooth.is_some()),
@@ -1542,6 +1574,7 @@ impl ScenePass {
             ("auto exposure", self.batch.environment.auto_exposure),
             ("autofocus", self.batch.environment.autofocus && self.focus.is_some()),
             ("motion blur", self.blurs_motion()),
+            ("motion", self.materials.motion_tools.is_some()),
         ];
         let own = own.into_iter().filter(|(_, is_used)| *is_used).map(|(name, _)| name.to_owned());
         let kinds = self.materials.kinds.iter().map(|k| k.name.clone());
@@ -1555,6 +1588,11 @@ impl ScenePass {
         Some(self.materials.bound[material].as_ref()?.kind)
     }
     fn sky_pass(&self, pass: &mut RenderPass) {
+        // With only cloud shadows, the plain sky is prepared in case drawing is switched on later.
+        let env = &self.batch.environment;
+        if env.sky.is_none() && env.air.is_none() && env.cover.is_some_and(|c| !c.draw) {
+            return;
+        }
         if self.skips_material(self.batch.sky) {
             return;
         }

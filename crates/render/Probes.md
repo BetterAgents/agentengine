@@ -121,7 +121,103 @@ at zero, with white in the red channel of `orm`, then with any shadow painted in
 one at a time. A probe already knows about the walls. Screen and material occlusion both reduce ambient light,
 while dark vertex colors also reduce how much light the surface throws back. Keep the detail that each adds.
 
-## What is worked out, and when
+## A moving wall or door
+
+Leave the opening clear in the still mesh. In a game put `blocks_light = {}` on the panel and give it a box
+with `solid = {}` or a box collider. A compound collider can have up to eight box parts, each with its own
+offset and rotation. Or give the panel `blocks_light = { size = [0.2, 2, 1], color = "#bd4934" }`.
+These are whole lengths in local metres. The default color is that of the material. The entity and its
+children stay out of the still bake. See [Light through doors](../../docs/recipes/light-through-doors.md).
+
+In a renderer keep the moving meshes off `Probes::layers`. Give `view.environment.blockers` an `Arc<Vec<Blocker>>`
+inside `Some`. Each box has a stable key, a world pose with unit axes, half lengths in metres and linear color.
+Pass an empty list to `load` or `preload_with` if the first picture has the boxes hidden. This prepares the
+three compute pipelines. A view with no boxes uses the ordinary baked light.
+
+When a streamed cell waits for a replacement, the box stays with the panel that is still drawn. In a game
+the panel can sit on the marked entity or one of its children. In a renderer set `blocker_panels` to
+`Some(Arc::new(HashMap::from([(key, node)])))`, where `key` identifies the box and `node` draws the panel.
+A box without a panel moves at once. A change to a lamp lights the visible boxes in that same picture.
+
+Up to 64 boxes fit. Each must reach a grid. Each grid uses the 32 boxes nearest its center, measured to the
+closest point on the box, with ties broken by key. On a change of boxes, lamp, sky or color the card works
+out the light in that picture. A probe covered by a moving box takes no part until the box clears it.
+
+The total number of probes across all grids in this view sets the work per point. Even a distant grid
+can change the ray count of a small one. In a game, `Hidden` on a box or its parent stops that box from
+blocking light. A `Probes` component still defines a grid when hidden. Remove the component or its entity
+to take the grid out of the total. In a renderer, remove it from `Probes::grids`.
+
+| Points | Visibility and first light | Each of the three later bounces |
+| --- | --- | --- |
+| 1 to 256 | 1536 rays | 1536 rays |
+| 257 to 1000 | 1536 rays | 768 rays |
+| 1001 to 8192 | 384 rays | 384 rays |
+
+Each face starts with 16 by 16 directions. The 768-ray pattern takes a fixed checkerboard on every face.
+At 384 rays each axis uses positions 0, 2, 4, 6, 9, 11, 13 and 15. The other three depths in a square
+keep the still scene unless a nearer box shortens them. The pattern never changes with the camera or time.
+
+The still scene is drawn once, also when restoring the surfaces from a file. A nearer moving box replaces
+the hit on a ray, including its color, normal and distance. It emits no light. The box also stops light on
+the way to a lamp or the sun. Cells crossed by the box ask the neighbours using the new depths. At full
+resolution a part can use just one side of the cell when it supplies at least 95% of the visible weight.
+Cells the box left get their original masks back. The card adds all the sources in their current colors
+and throws that light three more times. The file keeps only the still scene.
+
+Use `shot --overlay blockers` to check the fit. `call drawn` gives the box count and number of updates.
+`rays_per_probe` counts the direct rays and `bounce_rays_per_probe` counts each later bounce.
+`rays` gives the total direct ray budget for this picture, zero when the light stayed the same.
+When the latest finished picture has timings for these passes, `blockers.latest_gpu_ms`
+adds up `measure blockers`, `sort blockers`, `light blockers` and `bounce blockers` across its views.
+`Renderer::probe_stats` gives the counts without waiting. `Renderer::probes` reads the individual live
+values after submission. Only an overlay that needs those values before submission should turn on
+`Renderer::inspect_probes`.
+
+## Rays for everything that moves
+
+A box fits a door. For any other shape, and for a hole in a wall that nobody marked, let the probes look with rays.
+
+```rust,ignore
+let gpu = Gpu::with_rays()?;                                   // an ordinary device never has them
+view.environment.rays = Some(Rays { probes: true, ..Default::default() });
+renderer.load(&gpu, &scene, &view)?;                           // before finish_loading
+```
+
+In a game that is `sky.rays = { probes = true }`, set before the game opens. Every mesh and lamp on `Probes::layers`
+then counts where it is now. `Scene::set_probe_mover` keeps one out of the stored bake, which stays the light of cards
+without rays. A marked wall keeps its box, and should not be on these layers as well.
+
+- **It needs** ray queries, see `Gpu::can_trace`. Without them, or after a fault, the drawn bake lights the same
+  picture and `ProbeReport::ray_fault` tells the cause and what to do.
+- **After a fault** the drawn bake stays until a mesh, a material or a place changes, even if the cause is gone before.
+- **An unchanged scene costs no rays.** After a change a picture traces all 1536 directions of each point again, and so
+  never depends on the ones before it.
+- **In a window**, that is after `renderer.wait_for_probes(false)`, it keeps what it can. Each direction is compared with
+  the bounds of what changed, old and new, up to the depth it had, and only one that meets them is traced again. So a
+  mesh behind a wall costs no rays, however it moves. Up to 8 boxes hold the changes, and more changes share them. The
+  light is then that of a fresh start to the bit, except for rays that end on an edge or where two surfaces lie in the
+  same place. There a card may take either, and which one can depend on what else is in the scene. In a small room that
+  moved the light by up to 0.2%, and by 1.6% with all such rays pushed to one side.
+- **The rest is done in full after each change**: the list of copies, the shadows of the lamps, and the light with its
+  three bounces for all points, with the rays of the table above. A lamp that moves costs only its shadows and the light.
+  So a small mesh far away that no probe sees costs nearly as much as a door: 2.3 ms on an M5 Pro and 1.6 ms on the
+  processor with 500 points and 8 lamps. Leave off these layers what moves all the time and need not count.
+- `Renderer::probe_stats` gives `ray_queries`, the most rays the picture could need. `Renderer::probes` reads back
+  how many it traced, `ray_traced`, and for how many points, `ray_points`.
+
+| Limit | What happens |
+| --- | --- |
+| 20,000 copies on `Probes::layers`, fewer if the card holds fewer | the drawn bake, with a fault that names both numbers |
+| Cutout images beyond the space for their masks | the drawn bake, with a fault |
+| A cutout that uses a render target | the drawn bake, with a fault |
+| Any other render target on a surface | counts as white |
+| Bent figures, glass, and versions of a mesh that begin further away | not seen, as in the drawn bake |
+
+One renderer has one light for all its views. Two views share it with the same grids, layers and `rays.probes`. If they
+differ, each switch between them works everything out again.
+
+## What is worked out without moving boxes
 
 1. **What each probe sees.** The solid scene is drawn from every probe into six pictures of 16 x 16: color, normal, own
    light and distance. That is done once, and again when something solid changes. *A bake.*

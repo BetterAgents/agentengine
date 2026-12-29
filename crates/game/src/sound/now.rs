@@ -1,16 +1,21 @@
 //! What can be heard at the moment, for the loudspeaker and for somebody who has none.
-use super::motion::Motion;
+use super::ear::is_everywhere;
+use super::motion::{Flight, Motion};
 use super::names::{Turns, find, is_own, lasting};
+use super::rays::Rays;
+use super::response::{self, Model};
 use super::score::{Score, Tune, VOLUME};
 use super::space::{Around, Whose};
-use super::{Music, SoundSource};
+use super::ways::{Paths, Shared};
+use super::{Ear, Hearing, Music, Room, SoundSource};
 use crate::game::{Place, Sound};
 use crate::inspect::round;
 use crate::library::Library;
+use agentengine_audio::ROOMS;
 use agentengine_core::{Fault, Tick, Vec2};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 
@@ -50,6 +55,7 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
         pitch: source.pitch,
         range: source.range,
         by: Some(entity),
+        follows: source.repeat,
         ..Sound::new(&source.file, place_of(world, entity))
     }
 }
@@ -71,12 +77,13 @@ pub struct Cue {
     /// Which of its files it is this time, or its name.
     pub file: String,
     pub(super) following: Option<Following>,
+    pub(super) flight: Option<Flight>,
 }
 impl Cue {
     /// One of the interface.
     pub fn plain(sound: Sound, library: &Library) -> Self {
         let file = lasting(&sound.name, None, library);
-        Self { sound, file, following: None }
+        Self { sound, file, following: None, flight: None }
     }
 }
 
@@ -88,13 +95,37 @@ pub struct Asked<'a> {
     pub stingers: &'a [String],
 }
 
+/// A named response in a slot of the mixer.
+struct Playing {
+    whose: Whose,
+    name: String,
+    model: Model,
+}
+
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
+    /// The speaker publishes its picture here. Inspect can only read it.
+    pub(super) paths: Shared,
+    /// Graph validation and on-demand answers without a speaker. An inspector
+    /// must never advance live probes or snap a voice to the end of its glide.
+    preview: Shared,
+    /// Created only for rooms that need to distinguish two worlds with the same entity numbers.
+    room_world: OnceCell<Rc<()>>,
+    /// The rooms and names of the responses that the mixer has taken into its slots. `None` without a speaker.
+    responses: RefCell<Option<[Option<Playing>; ROOMS]>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
+    /// Every sound on its way holds this weakly. Another world drops it.
+    scene: Rc<()>,
+    /// Whether any individual source asks for Doppler, by component version.
+    source_motion: (u64, bool),
     /// The entities whose [`SoundSource`] plays, with its file.
     playing: BTreeMap<Entity, String>,
+    /// Whose loop has begun since the last picture. Only that takes time to arrive.
+    pub(super) begun: RefCell<BTreeSet<Entity>>,
+    /// Whether a tick of this world was heard. What its first one finds has sounded before.
+    runs: bool,
     recent: VecDeque<(Tick, String, Cue)>,
     /// One place per moving entity, only while somebody can still hear it.
     followers: BTreeMap<Entity, Weak<Cell<Place>>>,
@@ -109,6 +140,43 @@ pub struct Now {
 }
 
 impl Now {
+    /// Only `cut_all`, a load or another world ends it early.
+    pub(super) fn flight(&self) -> Flight {
+        Flight::new(&self.scene)
+    }
+
+    pub(crate) fn source_motion(&mut self, world: Option<&World>) -> bool {
+        let Some(world) = world else { return false };
+        let version = world.version::<SoundSource>();
+        if self.source_motion.0 != version {
+            let active = world.all::<SoundSource>().any(|(_, own)| {
+                own.plays() && !is_everywhere(own.range) && own.doppler.is_some_and(|strength| strength > 0.)
+            });
+            self.source_motion = (version, active);
+        }
+        self.source_motion.1
+    }
+
+    /// A following sound can outlast both the tick which asked for it and
+    /// the short list in inspect. Its last listener owns the last reference.
+    pub(super) fn followed(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.followers.iter().filter_map(|(&who, place)| (place.strong_count() > 0).then_some(who))
+    }
+
+    pub(super) fn room_world(&self) -> Weak<()> {
+        Rc::downgrade(self.room_world.get_or_init(Rc::default))
+    }
+
+    /// The speaker tells what the mixer has accepted, and nothing that it has only asked for.
+    pub(super) fn accepted(&self, slot: usize, response: Option<(Whose, &str, Model)>) {
+        let mut slots = self.responses.borrow_mut();
+        let own = &mut slots.get_or_insert_default()[slot];
+        match (own, response) {
+            (Some(own), Some((whose, name, model))) if own.whose == whose && own.name == name => own.model = model,
+            (own, new) => *own = new.map(|(whose, name, model)| Playing { whose, name: name.to_owned(), model }),
+        }
+    }
+
     /// Edits can move entities even while the game is paused.
     pub fn refresh_followers(&self, world: Option<&World>) {
         for (entity, place) in &self.followers {
@@ -118,12 +186,77 @@ impl Now {
 
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
+        self.motion = None;
+        self.begun.get_mut().clear();
+        self.runs = false;
+        self.scene = Rc::default();
         self.followers.clear();
+        self.room_world = OnceCell::new();
+        *self.responses.get_mut() = None;
+        self.forget_paths();
+    }
+
+    pub(crate) fn forget_paths(&mut self) {
+        *self.paths.get_mut() = None;
+        *self.preview.get_mut() = None;
+    }
+
+    /// The places used by the next inspection, including followers that
+    /// have moved while paused or kept the last place of a removed entity.
+    fn preview_places<'a>(&'a self, world: Option<&'a World>) -> impl Iterator<Item = (Entity, Place)> + 'a {
+        let loops = world.into_iter().flat_map(|world| {
+            world
+                .all::<SoundSource>()
+                .filter(|(_, sound)| sound.repeat && sound.plays())
+                .map(move |(entity, _)| (entity, place_of(world, entity)))
+        });
+        let following =
+            self.recent.iter().filter_map(|(_, _, cue)| Some((cue.sound.by?, cue.following.as_ref()?.get())));
+        loops.chain(following)
+    }
+
+    /// The loudspeaker hears an interpolated camera. Keep that listener and
+    /// its answers together, even when the inspector sees the exact tick.
+    /// Only a headless preview is computed for the inspector's own camera.
+    fn picture<'a>(&self, around: &Around<'a>) -> (Around<'a>, Option<Ref<'_, Paths>>) {
+        let live = self.paths.borrow();
+        if live.is_some() {
+            let current =
+                Ref::filter_map(live, |cache| cache.as_deref().filter(|p| p.current && p.hearing == around.hearing()))
+                    .ok();
+            let ear = current.as_ref().map_or(around.ear, |paths| paths.ear);
+            return (Around { ear, ..*around }, current);
+        }
+        let preview = Ref::filter_map(self.preview.borrow(), |cache| {
+            cache.as_deref().filter(|p| p.fresh(around, self.preview_places(around.world)))
+        })
+        .ok();
+        (*around, preview)
+    }
+
+    /// Bad marks are reported through the same log as bad sound names, even
+    /// when there is no device or the game is being tested without a window.
+    pub(crate) fn openings(&self, around: &Around) -> Vec<Fault> {
+        let ear = match around.ear {
+            Ear::Nowhere
+                if around
+                    .world
+                    .is_some_and(|w| w.first::<Transform2>().is_some() && w.first::<Transform>().is_none()) =>
+            {
+                Ear::Flat { center: Vec2::ZERO, height: 12. }
+            }
+            Ear::Nowhere => Ear::Space(agentengine_core::Transform3D::IDENTITY),
+            ear => ear,
+        };
+        let around = Around { ear, ..*around };
+        let mut cache = self.preview.borrow_mut();
+        let paths = cache.get_or_insert_with(Box::default);
+        paths.prepare(&Rays::limited(&around, &Cell::new(0), 0), &around.rooms());
+        paths.doors.take_faults()
     }
 
     /// After a jump to another moment: what plays there is not new.
     pub fn jump(&mut self, world: Option<&World>) {
-        self.motion = None;
         self.recent.clear();
         self.leave_world();
         self.turns = Turns::default();
@@ -139,6 +272,9 @@ impl Now {
         asked: Asked,
         library: &Library,
     ) -> (Vec<Cue>, Vec<Value>) {
+        if let Some(paths) = self.preview.get_mut() {
+            paths.current = false;
+        }
         let mut told = Vec::new();
         if let Some(music) = asked.music {
             self.asked.clone_from(music);
@@ -165,6 +301,9 @@ impl Now {
                     let mut event = event(&sound, &world.label(*entity));
                     event["goes_on"] = true.into();
                     told.push(event);
+                    if self.runs && self.motion.is_some() {
+                        self.begun.get_mut().insert(*entity);
+                    }
                 } else {
                     debug_assert_eq!(sound.name, *file);
                     sounds.push(sound);
@@ -174,10 +313,20 @@ impl Now {
                 let name = if world.contains(*entity) { world.label(*entity) } else { "an entity that is gone".into() };
                 told.push(json!({"level": "debug", "sound": file, "by": name, "ends": true}));
             }
+            self.begun.get_mut().retain(|entity| now.contains_key(entity));
             self.playing = now;
         }
-        while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
-            self.recent.pop_front();
+        self.runs = true;
+        if let Some(motion) = self.motion.as_deref() {
+            // One that is late is still to come when its time in the list would be over.
+            self.recent.retain(|(at, _, cue)| {
+                let late = if cue.flight.is_some() { motion.ticks(cue.sound.place) } else { 0 };
+                at.0 + RECENT + late > tick.0
+            });
+        } else {
+            while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
+                self.recent.pop_front();
+            }
         }
         // Several ticks can pass before the next picture, and a voice can outlast `recent`.
         if !self.followers.is_empty() {
@@ -204,7 +353,8 @@ impl Now {
                 None
             };
             let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
-            let cue = Cue { file, sound, following };
+            let flight = self.motion.as_deref().filter(|m| m.delayed(&sound)).map(|_| self.flight());
+            let cue = Cue { file, sound, following, flight };
             let mut event = event(&cue.sound, &by);
             if cue.file != cue.sound.name {
                 event["file"] = cue.file.as_str().into();
@@ -309,14 +459,121 @@ impl Now {
                 _ => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
             }
         }
+        // Flow, width and terrain can move a landing or change its range
+        // without writing a transform or SoundSource. Use the same falls
+        // for the preview key, the search and the report.
+        let falls = world.map(|world| crate::water::Falls::default().sounds(world, library)).unwrap_or_default();
+        let landings = || falls.iter().map(|(entity, sound)| (*entity, sound.place, sound.range));
+        let visit = |add: &mut dyn FnMut(&Sound, &str, (&str, Value))| {
+            for (entity, own) in world.into_iter().flat_map(World::all::<SoundSource>) {
+                if let Some(world) = world.filter(|_| own.repeat && own.plays()) {
+                    add(&source(world, entity, own), &world.label(entity), ("goes_on", true.into()));
+                }
+            }
+            if let Some(world) = world {
+                for (entity, sound) in &falls {
+                    add(sound, &world.label(*entity), ("goes_on", true.into()));
+                }
+            }
+            for (at, by, cue) in &self.recent {
+                if cue.flight.as_ref().is_some_and(Flight::cancelled) {
+                    continue;
+                }
+                let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
+                if let Some(place) = &cue.following {
+                    add(&Sound { place: place.get(), ..cue.sound.clone() }, by, when);
+                } else {
+                    add(&cue.sound, by, when);
+                }
+            }
+        };
         let hearing = around.hearing().filter(|hearing| hearing.walls);
+        let routed = hearing.filter(|h| h.routes());
+        if let Some(hearing) = routed
+            && self.paths.borrow().is_none()
+        {
+            let mut held = self.preview.borrow_mut();
+            let paths = held.get_or_insert_with(Box::default);
+            let spent = Cell::new(0);
+            let ask = Rays::limited(around, &spent, hearing.rays);
+            let rooms = around.rooms();
+            if !paths.fresh(around, self.preview_places(world)) || !landings().eq(paths.landings.iter().copied()) {
+                let mut batch = Vec::new();
+                visit(&mut |sound, _, _| batch.push(sound.clone()));
+                paths.work(&ask, &rooms, batch.iter(), 1.);
+                paths.remember_places(self.preview_places(world));
+                paths.landings.clear();
+                paths.landings.extend(landings());
+                paths.measured = if hearing.measure && ask.remaining() >= if ask.flat { 8 } else { 13 } {
+                    around.measure_with(&ask)
+                } else {
+                    None
+                };
+                paths.rays = spent.get();
+            }
+        }
+        let (around, held) = if routed.is_some() { self.picture(around) } else { (*around, None) };
+        let paths = held.as_deref();
+        let head = around.motion.and_then(|_| paths.and_then(|paths| paths.head).or_else(|| around.head()));
         let mut add = |sound: &Sound, by: &str, when: (&str, Value)| {
-            let heard = around.ear.hears(sound);
+            let track = paths.and_then(|paths| paths.get(sound));
+            let route = track.and_then(|track| track.route.as_ref());
+            let moving = around.motion.and_then(|motion| motion.for_sound(sound, head, route, world));
+            let earlier = moving.as_ref().filter(|m| m.late > 0.).map(|m| m.place);
+            let from = track.and_then(|path| path.air.from).or(earlier);
+            let heard = if let Some(at) = from {
+                let place = match sound.place {
+                    Place::Flat(_) => Place::Flat(Vec2::new(at.x, at.y)),
+                    _ => Place::At(at),
+                };
+                around.ear.hears(&Sound { place, ..sound.clone() })
+            } else {
+                around.ear.hears(sound)
+            };
             let mut loud = heard.loud * all_of_it * f64::from(if sound.speech { speech } else { sounds });
-            let wall = if hearing.is_some() && loud > 0. { around.wall(sound.place, &Cell::new(0)) } else { 0. };
-            loud *= f64::from(agentengine_audio::db_to_linear(-14. * wall));
+            let pending = routed.is_some() && track.is_none() && heard.distance.is_some() && loud > 0.;
+            let wall = if pending {
+                1.
+            } else if routed.is_none() && hearing.is_some() && loud > 0. {
+                let place = earlier.map_or(sound.place, |at| super::motion::located(sound.place, at));
+                around.wall(place, &Cell::new(0))
+            } else {
+                track.map_or(0., |track| track.wall)
+            };
+            loud *=
+                f64::from(track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain));
             let mut entry = json!({"sound": sound.name, "loud": round(loud, 3)});
-            if wall > 0.02 {
+            if let Some(moving) = moving {
+                entry["pitch"] = json!(round(moving.pitch.into(), 3));
+                entry["speed"] = json!(round(moving.speed.into(), 2));
+                entry["late"] = json!(round(moving.late.into(), 3));
+                if let Some(at) = from {
+                    entry["from"] = json!(at.to_array().map(|x| round(x.into(), 2)));
+                }
+            }
+            if let Some(hearing) = routed {
+                entry["rays"] = json!(paths.map_or(0, |p| p.rays));
+                if pending {
+                    entry["pending"] = true.into();
+                }
+                if hearing.echo == super::EchoMode::Scene {
+                    entry["echo_rays"] = json!(paths.map_or(0, |p| p.echo_rays));
+                }
+            }
+            if let Some(route) = route {
+                let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
+                entry["via"] = match via.as_slice() {
+                    [] if track.is_some_and(|track| track.via_mesh) => "mesh".into(),
+                    [] => "gap".into(),
+                    [one] => one.as_str().into(),
+                    _ => json!(via),
+                };
+                entry["from"] = json!(route.from.to_array().map(|x| round(x.into(), 2)));
+                entry["way"] = json!(round(route.length.into(), 2));
+                entry["detour"] = json!(round(route.detour.into(), 2));
+                entry["open"] = json!(round(route.open.into(), 2));
+                entry["loss"] = json!(route.loss.map(|db| round(db.into(), 2)));
+            } else if wall > 0.02 {
                 entry["muffled"] = json!(round(wall.into(), 2));
             }
             if !by.is_empty() {
@@ -333,45 +590,90 @@ impl Now {
             entry[when.0] = when.1;
             all.push((loud, entry));
         };
-        for (entity, own) in world.into_iter().flat_map(World::all::<SoundSource>) {
-            if let Some(world) = world.filter(|_| own.repeat && own.plays()) {
-                add(&source(world, entity, own), &world.label(entity), ("goes_on", true.into()));
-            }
-        }
-        if let Some(world) = world {
-            for (entity, sound) in crate::water::Falls::default().sounds(world, library) {
-                add(&sound, &world.label(entity), ("goes_on", true.into()));
-            }
-        }
-        for (at, by, cue) in &self.recent {
-            let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
-            if let Some(place) = &cue.following {
-                add(&Sound { place: place.get(), ..cue.sound.clone() }, by, when);
-            } else {
-                add(&cue.sound, by, when);
-            }
-        }
+        visit(&mut add);
         // Equal ones stay in their order.
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
     }
 
+    /// Which response a room has, and what is heard of it. Without a speaker, what one would play.
+    fn response(around: &Around, whose: Whose, library: &Library, told: &mut Value) {
+        let Whose::Room(entity) = whose else { return };
+        let Some(room) = around.world.and_then(|world| world.get::<Room>(entity)) else { return };
+        let Some(name) = &room.response else { return };
+        told["response"] = name.as_str().into();
+        // The size and the time are those of the kind, which a response replaces.
+        for key in ["seconds", "size"] {
+            told.as_object_mut().map(|told| told.remove(key));
+        }
+        let file = library.echo(name);
+        if let Ok(file) = &file {
+            told["seconds"] = json!(round(file.fit.decay[1].into(), 2));
+        }
+        let slots = around.now.map(|now| now.responses.borrow());
+        let model = match slots.as_deref() {
+            Some(Some(slots)) => {
+                slots.iter().flatten().find(|own| own.whose == whose && own.name == *name).map(|own| own.model)
+            }
+            _ => Some(file.as_ref().map_or(Model::Missing, |file| response::wanted(file, room.response_exact))),
+        };
+        match model {
+            // The mixer still has what was there before.
+            None => told["pending"] = true.into(),
+            Some(Model::Missing) => {
+                told["plays"] = "nothing".into();
+                if let Err(fault) = file {
+                    told["problem"] = fault.to_string().into();
+                }
+            }
+            Some(Model::Fitted { reason, .. }) => {
+                told["plays"] = "fitted".into();
+                told["because"] = reason.into();
+            }
+            Some(Model::Exact { source, seconds, limited }) => {
+                told["plays"] = source.into();
+                told["length"] = json!(round(seconds.into(), 2));
+                if limited {
+                    told["limited"] = true.into();
+                }
+            }
+        }
+    }
+
     /// The rooms that the ear is in, the one that is heard most first.
-    pub fn echo(around: &Around) -> Vec<Value> {
+    pub fn echo(around: &Around, library: &Library) -> Vec<Value> {
         let measures = around.hearing().is_some_and(|hearing| hearing.measure);
-        let measured = if measures { around.measure(&Cell::new(0)) } else { None };
-        let answers = around.answers(&around.rooms(), measured.map(|measured| (0, measured)));
+        let routes = around.hearing().is_some_and(Hearing::routes);
+        let (around, held) = around.now.filter(|_| routes).map_or((*around, None), |now| now.picture(around));
+        let paths = held.as_deref();
+        let measured = if routes {
+            paths.and_then(|p| p.measured)
+        } else if measures {
+            around.measure(&Cell::new(0))
+        } else {
+            None
+        };
+        let Some((ear, _)) = paths.and_then(|p| p.head).or_else(|| around.head()) else { return Vec::new() };
+        let answers = around.answers_at(ear, &around.rooms(), measured.map(|measured| (0, measured)));
         let told = answers.into_iter().map(|answer| {
             let name = match answer.whose {
                 Whose::Room(entity) => around.world.map(|world| world.label(entity)).unwrap_or_default(),
                 Whose::Measured(_) => "measured".into(),
             };
-            json!({
+            let mut room = json!({
                 "room": name,
                 "part": round(answer.part.into(), 2),
                 "seconds": round(answer.reverb.decay[1].into(), 2),
                 "size": answer.reverb.size.map(|side| round(side.into(), 1)),
-            })
+            });
+            Self::response(&around, answer.whose, library, &mut room);
+            if let (Some(paths), Some(world)) = (paths, around.world)
+                && let Some(next) = paths.doors.neighbor(ear)
+            {
+                room["neighbor"] = json!({"room": world.label(next.room), "via": world.label(next.opening),
+                    "open": round(next.open.into(), 2), "at": next.center.to_array().map(|x| round(x.into(), 2))});
+            }
+            room
         });
         told.collect()
     }
@@ -427,6 +729,8 @@ fn inspect_follows_a_flat_parent_and_keeps_the_last_place() -> agentengine_core:
             walls: &|_, _, _| None,
             hits: &|_, _, _, _| None,
             motion: None,
+            game: None,
+            now: None,
             usual: None,
         };
         now.list(&around, Tick(tick), &library, [1.; 4], 1)

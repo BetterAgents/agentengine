@@ -142,6 +142,22 @@ both. The overviews of a scene have neither, so that one sees something. [Air](.
 The first picture with air makes its pipelines, which can stop a game for a second or two. Where smoke or mist only comes
 in play, give the sky `air = { density = 0 }` from the start. An entity in the scene with a density of 0 does the same.
 
+## Clouds overhead
+
+`sky.cover = { amount = 0.45, size = 3000, height = 1500, wind = [6, 2], shade = 0.7, seed = 3, draw = true }` moves clouds
+over the sky and their shadows over land, water and rooms. Without `draw` there are only the shadows. In a step,
+`sky.cover_at(step.tick, place)` tells how cloudy it is above a place. The recipe
+[cloud-shadows](../../docs/recipes/cloud-shadows.md) says what may change during a game, and [Clouds](../render/Cover.md)
+has the limits.
+
+## Light from wall to wall
+
+`probes = { size = [12.4, 3.4, 6.4], spacing = 1 }` takes the place of `sky.ambient` in a box around a house:
+[light in rooms](../../docs/recipes/light-in-rooms.md). A door with `blocks_light = {}` changes that light
+[as it opens](../../docs/recipes/light-through-doors.md). With `sky.rays = { probes = true }` before the game opens,
+[every mesh that moves](../../docs/recipes/ray-probes.md) does, on a card with ray queries.
+[Probes](../render/Probes.md) has the costs and limits.
+
 ## Materials
 
 ```toml
@@ -174,6 +190,21 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
   sunlight through from behind. Leave it at zero for a fence. `sky.smoothing = "best"` samples the holes four
   times on still and swaying leaves. Use solid leaves, clear gaps and mipmaps.
 - `finish = "tinted"` is colored glass with bumps that bends what is behind it: `color = "#46b8ff66"`, `bend = 0.6`.
+
+### Screen reflections
+
+Set `sky.reflections = { screen = true }` and give a lit, opaque material `polish = true`. A post on it can now
+touch its own reflection. Only solids visible in this picture can appear. At the edges, behind an obstruction or
+on a miss the first drawing remains, including any room reflection. Glass and water see the finished floor.
+
+A roughness of 0.12 gives a sharp reflection. At 0.25 it starts fading and at 0.4 it is gone. The material maps,
+layers and `wet` count first, so even rough stone can show a sharp reflection in a puddle. Add `fine = true` inside
+`reflections` for a finer search near thin objects. Both settings are off by default. Choose them before a map is
+loaded: each choice has pipelines of its own, and a map in play makes none. `polish` alone changes nothing, so a
+material can keep it for every scene. On glass, tinted, film or unshaded material it is a fault in the log.
+
+`shot --overlay polish` outlines marked surfaces. `drawn` reports the extra draws, direct triangles, blur levels
+and the latest measured GPU cost. The passes are `polish blur` and `polish`. See [wet floors](../../docs/recipes/wet-floor.md).
 
 ### Weathering a static mesh
 
