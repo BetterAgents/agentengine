@@ -30,15 +30,19 @@ impl Game for Street {
     }
 }
 
-const SCENE: &str = r#"
+const GROUND: &str = r#"
 [entities.ground]
 at = [0, -0.5, 0]
 mesh.box.size = [60, 1, 60]
 solid = {}
+"#;
+const WALL: &str = r#"
 [entities.wall]
 at = [0, 1, -4]
 mesh.box.size = [60, 2, 0.5]
 solid = {}
+"#;
+const HERO: &str = r#"
 [entities.hero]
 at = [0, 0, 0]
 character = {}
@@ -48,13 +52,17 @@ feet = { stay = true }
 "#;
 
 fn street(lead: &str) -> (tempfile::TempDir, Play<Street>) {
+    scene(lead, &[GROUND, WALL, HERO])
+}
+
+fn scene(lead: &str, parts: &[&str]) -> (tempfile::TempDir, Play<Street>) {
     let folder = tempfile::tempdir().unwrap();
     let write = |name: &str, text: &str| {
         let path = folder.path().join("assets").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
-    write("scenes/street.toml", SCENE);
+    write("scenes/street.toml", &parts.concat());
     write("animations/going.toml", &format!("[states.move]\nmatch = 'steps'\nlead = '{lead}'\n"));
     let table = "from = ['mannequin#idle', 'mannequin#walk', 'mannequin#run']\n[loops]\nturns = [-60, 60]\n";
     write("motions/steps.toml", table);
@@ -70,32 +78,42 @@ fn hero(play: &Play<Street>) -> (Entity, Vec3, Vec3) {
     (hero, world.global(hero).origin, world.get::<Character>(hero).unwrap().velocity)
 }
 
+/// The hero, or its child.
+fn figure(play: &Play<Street>) -> Entity {
+    play.game().world.first::<Feet>().unwrap().0
+}
+
 fn wish(play: &Play<Street>) -> Wish {
     let library = &play.host.session.state.base.library;
-    super::wishes(&play.game().world, &library.figures())[&hero(play).0]
+    super::wishes(&play.game().world, &library.figures())[&figure(play)]
 }
 
 /// The toes, and whether each foot stands and stays there.
 fn feet(play: &Play<Street>) -> [(Vec3, bool); 2] {
     let world = &play.game().world;
-    let hero = hero(play).0;
+    let figure = figure(play);
     let library = &play.host.session.state.base.library;
-    let toe = |name| library.figures().bone(world, hero, name).unwrap().origin;
-    let feet = world.get::<Feet>(hero).unwrap();
+    let toe = |name| library.figures().bone(world, figure, name).unwrap().origin;
+    let feet = world.get::<Feet>(figure).unwrap();
     [("toe.l", feet.left), ("toe.r", feet.right)].map(|(name, sole)| (toe(name), sole.stands && sole.step == 0.))
 }
 
 /// How far the feet that stay slide in so many ticks, and how far the body goes.
 fn slides(play: &mut Play<Street>, ticks: u64) -> (f64, f64) {
+    slides_on(play, ticks, Vec3::ZERO)
+}
+
+/// The same on ground that goes so far in each tick.
+fn slides_on(play: &mut Play<Street>, ticks: u64, moved: Vec3) -> (f64, f64) {
     let (mut slid, mut way) = (0., 0.);
     for _ in 0..ticks {
         let (before, from) = (feet(play), hero(play).1);
         play.step(1);
         let after = feet(play);
         for ((a, stood), (b, stands)) in before.into_iter().zip(after) {
-            slid += if stood && stands { level(a, b) } else { 0. };
+            slid += if stood && stands { level(a + moved, b) } else { 0. };
         }
-        way += level(from, hero(play).1);
+        way += level(from + moved, hero(play).1);
     }
     (slid, way)
 }
@@ -197,4 +215,114 @@ fn a_game_without_recordings_has_no_wishes() {
     let hero = world.spawn("hero");
     world.with(hero, Character::default()).with(hero, Animator::playing("mannequin", "walk"));
     assert!(super::wishes(&world, &library.figures_of(&world)).is_empty());
+}
+
+/// Walk up to the top for so many ticks and down again. `ground` is the height at a place on the way.
+fn climbs(play: &mut Play<Street>, ticks: usize, top: f64, ground: impl Fn(f64) -> f64) {
+    let rest = feet(play).map(|(toe, _)| toe.y());
+    let (mut slid, mut way, mut long) = (0., 0., 0);
+    for walk in [Vec3::FORWARD * 1.3, Vec3::BACK * 1.3] {
+        play.send(walk);
+        // How long each foot has stood, and the body has made no step.
+        let (mut stood, mut calm) = ([0; 2], 0);
+        for tick in 0..ticks {
+            let (before, from) = (feet(play), hero(play).1);
+            play.step(1);
+            let (after, to) = (feet(play), hero(play).1);
+            way += level(from, to);
+            calm = if (to.y() - from.y()).abs() < 0.01 { calm + 1 } else { 0 };
+            for (i, ((a, stays), (b, stands))) in before.into_iter().zip(after).enumerate() {
+                stood[i] = if stays && stands { stood[i] + 1 } else { 0 };
+                slid += if stays && stands { level(a, b) } else { 0. };
+                if stood[i].min(calm) < 12 {
+                    continue;
+                }
+                long += 1;
+                // At an edge it can be on either side.
+                let gaps = [-0.02, 0., 0.02].map(|near| (b.y() - ground(b.z() + near) - rest[i]).abs());
+                let gap = gaps.into_iter().fold(f64::INFINITY, f64::min);
+                assert!(gap < 0.03, "foot {i} is {gap} m off the ground at {b:?} in tick {tick} of {walk:?}");
+            }
+            let own = wish(play);
+            // The ground does not slow it down, so it goes on playing the same steps.
+            assert!(tick < 60 || (own.speed - Vec3::FORWARD * 1.3).length() < 0.05, "{own:?} at {to:?}");
+        }
+        let (_, at, _) = hero(play);
+        let wanted = if walk.z < 0. { top } else { 0. };
+        assert!((at.y() - wanted).abs() < 0.03, "{at:?} instead of {wanted} m high");
+    }
+    assert!(long > 100, "a foot stood long enough in {long} ticks only");
+    assert!(slid < 0.019 * way, "{slid} m of {way} m");
+    play.check().unwrap();
+}
+
+#[test]
+fn the_feet_that_stand_stay_on_a_slope() {
+    let ramp = r#"
+[entities.ramp]
+at = [0, 0.75, -4]
+mesh.wedge.size = [4, 1.5, 6]
+solid = {}
+[entities.top]
+at = [0, 0.75, -12]
+mesh.box.size = [4, 1.5, 10]
+solid = {}
+"#;
+    let (_folder, mut play) = scene("game", &[GROUND, ramp, HERO]);
+    climbs(&mut play, 420, 1.5, |z| (-0.25 * (z + 1.)).clamp(0., 1.5));
+}
+
+#[test]
+fn the_feet_that_stand_stay_on_stairs() {
+    let steps: Vec<_> =
+        (0..8).map(|i| format!("[0, {}, {}]", 0.075 + 0.15 * f64::from(i), -1.2 - 0.4 * f64::from(i))).collect();
+    let stairs = format!(
+        r#"
+[entities.stair]
+at = [{}]
+mesh.box.size = [4, 0.15, 0.4]
+solid = {{}}
+[entities.top]
+at = [0, 0.6, -9.2]
+mesh.box.size = [4, 1.2, 10]
+solid = {{}}
+"#,
+        steps.join(", ")
+    );
+    let (_folder, mut play) = scene("game", &[GROUND, &stairs, HERO]);
+    climbs(&mut play, 360, 1.2, |z| (0.15 * ((-1. - z) / 0.4).ceil()).clamp(0., 1.2));
+}
+
+#[test]
+fn a_lift_takes_the_feet_along() {
+    for side in [1_f64, -1.] {
+        let lift = format!(
+            r#"
+[entities.lift]
+at = [0, -0.5, 0]
+mesh.box.size = [60, 1, 60]
+solid = {{}}
+body = {{ kind = "kinematic", velocity = [{}, {}, 0] }}
+"#,
+            0.4 * side,
+            0.5 * side
+        );
+        let moved = Vec3::new(0.4, 0.5, 0.) * (side as f32 / 60.);
+        let (_folder, mut play) = scene("game", &[&lift, HERO]);
+        // Whoever only stands on it wants nothing and makes no steps.
+        play.step(30);
+        let (_, start, _) = hero(&play);
+        for _ in 0..120 {
+            assert!(feet(&play).iter().all(|(_, stays)| *stays) && wish(&play).speed.length() < 0.01);
+            let (slid, way) = slides_on(&mut play, 1, moved);
+            assert!(slid < 1e-3 && way < 1e-3, "{slid} m, and the body {way} m");
+        }
+        let (_, at, _) = hero(&play);
+        assert!((at.y() - start.y() - side).abs() < 0.02, "{start:?} {at:?}");
+        play.send(Vec3::FORWARD * 1.3);
+        let (slid, way) = slides_on(&mut play, 180, moved);
+        assert!(way > 3.5 && slid < 0.019 * way, "{slid} m of {way} m");
+        assert!((wish(&play).speed - Vec3::FORWARD * 1.3).length() < 0.05, "{:?}", wish(&play));
+        play.check().unwrap();
+    }
 }
