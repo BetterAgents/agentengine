@@ -866,6 +866,12 @@ impl Library {
         };
         self.0.functions.borrow_mut().get_or_insert_with(all).clone()
     }
+    /// A copy of the game draws with the programs that the renderer has already, whatever the files say by now.
+    #[cfg(feature = "mods")]
+    pub(crate) fn share_functions(&self, other: &Self) {
+        self.0.functions.borrow_mut().clone_from(&other.0.functions.borrow());
+        self.0.stock_functions.borrow_mut().clone_from(&other.0.stock_functions.borrow());
+    }
     pub(crate) fn stock_functions(&self) -> Arc<Functions> {
         let read = || Functions::read(&self.0.stock.root, None).into();
         self.0.stock_functions.borrow_mut().get_or_insert_with(read).clone()

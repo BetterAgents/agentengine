@@ -219,6 +219,20 @@ fn it_is_drawn_like_one_of_the_game_and_an_edit_shows_after_a_reload() -> Result
     Ok(())
 }
 
+#[test]
+fn a_copy_of_the_game_has_its_functions_whatever_the_files_say_by_now() -> Result<()> {
+    let root = game(&[("moss", PLAIN)])?;
+    write(&install(root.path(), "lamps", ""), "shaders/lava.wgsl", GREEN);
+    let play = open(root.path(), &["lamps"])?;
+    let known = functions(&play);
+    write(root.path(), "shaders/moss.wgsl", "fn surface(");
+    let copy = play.host.session.base().for_copy();
+    assert!(!copy.library.same_shelf(&play.host.composer.library));
+    assert!(std::sync::Arc::ptr_eq(&copy.library.functions(), &known));
+    assert!(copy.library.stock_functions().get("moss").is_some());
+    Ok(())
+}
+
 /// Words of a good text removed, doubled, swapped, copied, replaced and put into brackets.
 fn change(text: &str, draw: &mut Draw) -> String {
     const OTHER: [&str; 16] =
