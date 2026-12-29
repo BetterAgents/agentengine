@@ -1457,7 +1457,11 @@ mod uploads;
 pub(super) use uploads::Textures;
 
 fn needs_decode(gpu: &Gpu, format: Format) -> bool {
-    format.block() > 1 && !gpu.features.contains(Features::TEXTURE_COMPRESSION_BC)
+    match format {
+        Format::Astc4 | Format::Astc6 => !gpu.supports_astc(),
+        Format::Bc3 | Format::Bc5 | Format::Bc7 => !gpu.supports_bc(),
+        _ => false,
+    }
 }
 fn format_of(format: Format) -> TextureFormat {
     match format {
@@ -1472,31 +1476,19 @@ fn format_of(format: Format) -> TextureFormat {
         Format::Bc3 => TextureFormat::Bc3RgbaUnorm,
         Format::Bc5 => TextureFormat::Bc5RgUnorm,
         Format::Bc7 => TextureFormat::Bc7RgbaUnorm,
+        Format::Astc4 => TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
+        Format::Astc6 => TextureFormat::Astc { block: AstcBlock::B6x6, channel: AstcChannel::Unorm },
     }
 }
 /// The texels as RGBA8, for a graphics card that cannot read blocks.
 #[cfg(not(feature = "models"))]
-fn unblocked(_: &Pixels, _: u32) -> Result<Vec<u8>> {
-    Err(Fault::new("This graphics card cannot read textures in blocks").fix("Turn on the feature `models`"))
+fn unblocked(p: &Pixels, _: u32) -> Result<Vec<u8>> {
+    Err(Fault::new(format!("This graphics card cannot read {:?} blocks", p.format))
+        .fix("Export uncompressed pictures for this system or turn on the feature `models`"))
 }
 #[cfg(feature = "models")]
 fn unblocked(p: &Pixels, levels: u32) -> Result<Vec<u8>> {
-    let format = match p.format {
-        Format::Bc3 => agentengine_assets::Format::Bc3,
-        Format::Bc5 => agentengine_assets::Format::Bc5,
-        _ => agentengine_assets::Format::Bc7,
-    };
-    let (mut out, mut rest) = (Vec::new(), p.bytes.as_slice());
-    for _ in 0..p.size[2] {
-        for level in 0..levels {
-            let [w, h] = [p.size[0], p.size[1]].map(|side| (side >> level).max(1));
-            let bytes = (w.div_ceil(4) * h.div_ceil(4)) as usize * p.format.bytes();
-            let (one, next) = rest.split_at_checked(bytes).ok_or_else(|| Fault::new("Too few blocks"))?;
-            out.extend(agentengine_assets::decode(format, w, h, one));
-            rest = next;
-        }
-    }
-    Ok(out)
+    Ok(p.rgba8(levels)?.into_owned())
 }
 fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureView> {
     let layers = if matches!(view, TextureViewDimension::Cube | TextureViewDimension::CubeArray) { 6 } else { 1 };
@@ -1541,6 +1533,19 @@ fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureVie
             }
             if p.kind == TextureKind::D2 {
                 Textures::bytes(gpu, t)?;
+            } else {
+                p.check(levels)?;
+                let limits = gpu.device.limits();
+                let [w, h, d] = p.size;
+                let fits = if p.kind == TextureKind::D3 {
+                    w.max(h).max(d) <= limits.max_texture_dimension_3d
+                } else {
+                    w.max(h) <= limits.max_texture_dimension_2d && d <= limits.max_texture_array_layers
+                };
+                if !fits {
+                    return Err(Fault::new("Texture exceeds the graphics card limits")
+                        .fix("Use a smaller image or fewer layers"));
+                }
             }
             if needs_decode(gpu, p.format) {
                 plain = unblocked(p, levels)?;

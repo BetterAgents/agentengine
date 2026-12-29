@@ -14,8 +14,18 @@ const LIMIT: usize = 1 << 31;
 /// than 1%, level 3 takes half as long and costs 3%.
 const LEVEL: i32 = 5;
 
+/// Count the whole frame the reader will have to open, even for data that compresses well.
+fn check_size(data: usize, header: usize) -> Result<()> {
+    if data.saturating_add(header).saturating_add(4) > LIMIT {
+        return Err(Fault::new("the cooked asset would expand to more than 2 GiB")
+            .fix("reduce its size or split it into smaller assets, for example fewer layers per texture array"));
+    }
+    Ok(())
+}
+
 pub(crate) fn pack(header: &impl Serialize, mut data: Vec<u8>) -> Result<Vec<u8>> {
     let header = serde_json::to_vec(header).map_err(|e| Fault::new(e.to_string()))?;
+    check_size(data.len(), header.len())?;
     let length = (header.len() as u32).to_le_bytes();
     if data.capacity() - data.len() < header.len() + length.len() {
         data = [data.as_slice(), &header, &length].concat();
@@ -49,6 +59,15 @@ pub(crate) fn unpack_with_limit<H: DeserializeOwned>(bytes: &[u8], limit: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_size_limit_includes_the_header_and_its_length() {
+        assert!(check_size(LIMIT - 36, 32).is_ok());
+        assert!(check_size(LIMIT - 35, 32).is_err());
+        assert!(check_size(usize::MAX, 32).is_err());
+        // 4098 fits 6 by 6 blocks but not 4 by 4. The plain fallback would be too large.
+        assert!(check_size(32 * 4098 * 4098 * 4, 32).is_err());
+    }
 
     #[test]
     fn round_trip_and_damage() {
