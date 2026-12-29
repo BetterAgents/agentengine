@@ -112,9 +112,9 @@ other.play_once_on("arms", "block", 0.1); // A layer of the graph, or the name o
 twist = true                                  # Extra joints for arms and legs that twist.
 ```
 
-`agentengine check --model FILE` says what a model needs. It names the limbs that get thin in a clip of the file, how
-much of the width is left with and without `twist`, and how far a vertex moves because it keeps only four joints. Clips
-from another file it does not see.
+`agentengine check --model hero.glb --graph fighter` says what a model needs. It names the limbs that get thin in a clip,
+how much of the width is left with and without `twist`, and how far a vertex moves because it keeps only four joints.
+With `--graph` it also looks at the clips of `clips_from`.
 
 | In `[figure]` | Take it for |
 |---|---|

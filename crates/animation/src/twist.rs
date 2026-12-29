@@ -155,9 +155,9 @@ fn moments(rig: &Rig) -> impl Iterator<Item = (&Clip, f32)> {
     })
 }
 
-pub(crate) fn tell(model: &Model, rig: &Rig, _: Option<&Graph>) -> Vec<String> {
+pub(crate) fn tell(model: &Model, rig: &Rig, graph: Option<&Graph>) -> Vec<String> {
     let mut lines = widths(model, rig);
-    lines.extend(dropped(model, rig));
+    lines.extend(dropped(model, rig, graph.map_or(1.0, |graph| graph.figure.scale)));
     lines
 }
 
@@ -262,7 +262,7 @@ fn narrowest((joints, weights): &([u16; 8], [f32; 8]), across: [Vec3; 2], matric
 }
 
 /// How far a vertex with more than four joints moves because the others are left out.
-fn dropped(model: &Model, rig: &Rig) -> Option<String> {
+fn dropped(model: &Model, rig: &Rig, scale: f64) -> Option<String> {
     let mut rows = Vec::new();
     for (i, node) in model.nodes.iter().enumerate().filter(|(_, node)| node.visible) {
         let (Some(mesh), (Some(first), _)) = (node.mesh, model.joints_of(i as u32)) else { continue };
@@ -294,7 +294,7 @@ fn dropped(model: &Model, rig: &Rig) -> Option<String> {
     Some(format!(
         "joints: {} vertices have more than four. Without the others one is up to {:.1} mm off, in `{}` at {time:.2} s. `joints = 8` keeps them, but not together with `twist = true`",
         rows.len(),
-        1000.0 * far,
+        1000.0 * scale * f64::from(far),
         clip.name,
     ))
 }
@@ -467,5 +467,8 @@ mod tests {
         let lines = tell(&model, &Rig::of(&model), None);
         assert!(lines[0].contains("3 vertices") && lines[0].contains("100.0 mm off, in `lift` at 1.00 s"), "{lines:?}");
         assert!(lines[0].contains("not together with `twist = true`"));
+        // A graph says how large the model is in the game.
+        let graph = Graph::parse("small.toml", "[figure]\nscale = 0.01").unwrap();
+        assert!(tell(&model, &Rig::of(&model), Some(&graph))[0].contains(" 1.0 mm off"));
     }
 }
