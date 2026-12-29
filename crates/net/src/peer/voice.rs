@@ -188,9 +188,10 @@ fn newer(number: u16, than: u16) -> bool {
     (1..1 << 15).contains(&number.wrapping_sub(than))
 }
 
-// The only datagram reader on a pipe owns these windows. Register a validated
-// arrival before trying the routing or playout lock. Pressure may lose the frame
-// but cannot make a second copy new. A gap in the last 64 numbers can still fill.
+// Register each validated arrival before trying the routing or playout lock.
+// Pressure may lose the frame but cannot make a second copy new. A gap in the
+// last 64 numbers can still fill. Keep the deadline with the number so a grant
+// can retire earlier receipts without giving them another half turn.
 #[derive(Default)]
 struct Received {
     occupant: PeerId,
@@ -199,9 +200,9 @@ struct Received {
 }
 impl Received {
     fn fresh(&mut self, occupant: PeerId, number: u16, now: Instant) -> bool {
-        if let Some((last, at)) = self.latest
+        if let Some((last, end)) = self.latest
             && self.occupant == occupant
-            && now.duration_since(at) < Cutoff::HALF_TURN
+            && now < end
         {
             if !newer(number, last) {
                 let Some(bit) = 1_u64.checked_shl(u32::from(last.wrapping_sub(number))) else { return false };
@@ -215,8 +216,15 @@ impl Received {
             self.seen = 0;
         }
         self.seen |= 1;
-        self.latest = Some((number, now));
+        self.latest = Some((number, now + Cutoff::HALF_TURN));
         true
+    }
+
+    fn exclude(&mut self, n: u16, end: Instant) {
+        if self.latest.is_none_or(|last| Cutoff::advances(last, n, end)) {
+            self.latest = Some((n, end));
+            self.seen = u64::MAX;
+        }
     }
 }
 
@@ -241,13 +249,15 @@ impl Cutoff {
         self.include_until(n, at + Self::HALF_TURN);
     }
 
+    // A previous turn of the counter cannot supersede a new boundary. For
+    // the same number use the earlier deadline, even if a copy arrived late.
+    fn advances((last, time): (u16, Instant), n: u16, end: Instant) -> bool {
+        end.duration_since(time) >= Self::HALF_TURN
+            || (time.duration_since(end) < Self::HALF_TURN && (newer(n, last) || (n == last && end <= time)))
+    }
+
     fn include_until(&mut self, n: u16, end: Instant) {
-        // A local receipt predating a long mute must not supersede a fresh
-        // host cutoff simply because the 16-bit counter has turned.
-        let advances = |(last, time)| {
-            end.duration_since(time) >= Self::HALF_TURN
-                || (time.duration_since(end) < Self::HALF_TURN && newer(n, last))
-        };
+        let advances = |last| Self::advances(last, n, end);
         if self.through.is_none_or(advances) {
             self.through = Some((n, end));
         }
@@ -343,7 +353,7 @@ impl Inbox {
 // One rolling second per authenticated guest. Keep time injectable for burst and mute tests.
 #[derive(Default)]
 pub(super) struct Rate {
-    received: [Received; PLAYERS],
+    received: Received,
     sent: VecDeque<Instant>,
     excess: Option<(Instant, Instant)>,
     muted: Option<Instant>,
@@ -809,10 +819,9 @@ struct Client {
     key: Key,
     port: Arc<Port>,
     state: Mutex<Listening>,
-    // Publish only the generation required to validate a receipt without waiting
-    // for the game. Recheck the binding under the lock before accepting audio.
-    generations: [AtomicU32; PLAYERS],
-    receipts: [HighWater; PLAYERS],
+    // Only an occupant, a counter and its window share this lock with grants.
+    // Never hold it across a game lock, queue operation or packet copy.
+    receipts: [Mutex<Received>; PLAYERS],
 }
 
 // Zero denotes an ineligible slot. One denotes its first, unextended occupant.
@@ -907,6 +916,10 @@ impl Listening {
 }
 
 impl Client {
+    fn receipt(&self, slot: usize) -> MutexGuard<'_, Received> {
+        self.receipts[slot].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn refresh(&self, state: &mut Listening, before: u8) {
         let allowed = state.allowed();
         for slot in 0..PLAYERS {
@@ -915,21 +928,21 @@ impl Client {
                 state.inbox.clear(slot as u8);
                 state.inbox.cutoffs[slot].revoke();
             } else if allowed & !before & bit != 0
-                && let Some((n, at)) = self.receipts[slot].latest(state.generation(slot))
+                && let Some((n, end)) = self.receipt(slot).latest
             {
-                state.inbox.cutoffs[slot].include(n, at);
+                state.inbox.cutoffs[slot].include_until(n, end);
             }
         }
     }
 
-    fn receive(&self, bytes: &[u8], rate: &mut Rate, now: Instant) -> Option<()> {
+    fn receive(&self, bytes: &[u8], now: Instant) -> Option<()> {
         let (slot, generation) = relay_source(bytes)?;
-        if generation != self.generations[slot].load(Ordering::Acquire)
-            || !rate.received[slot].fresh(generation, number(bytes), now)
         {
-            return None;
+            let mut window = self.receipt(slot);
+            if generation != window.occupant || !window.fresh(generation, number(bytes), now) {
+                return None;
+            }
         }
-        self.receipts[slot].record(generation, number(bytes), now);
         let mut state = self.state.try_lock().ok()?;
         if self.port.conn.close_reason().is_some() {
             return None;
@@ -977,7 +990,6 @@ impl Channel {
                 key,
                 port: port.clone(),
                 state: Mutex::default(),
-                generations: Default::default(),
                 receipts: Default::default(),
             })),
         };
@@ -997,8 +1009,8 @@ impl Channel {
             Side::Guest(client) => {
                 let mut state = client.state.lock().unwrap_or_else(|e| e.into_inner());
                 *state = Listening::default();
-                for generation in &client.generations {
-                    generation.store(0, Ordering::Release);
+                for slot in 0..PLAYERS {
+                    *client.receipt(slot) = Received::default();
                 }
             }
         }
@@ -1038,14 +1050,14 @@ impl Channel {
                 // The speaker byte is untrusted. Only this pipe's live binding identifies the sender.
                 let allowed = rate.admit(now);
                 let member = self.port.member.load(Ordering::Acquire);
-                if member != 0 && valid(bytes, HEADER) && rate.received[0].fresh(member, number(bytes), now) {
+                if member != 0 && valid(bytes, HEADER) && rate.received.fresh(member, number(bytes), now) {
                     self.port.receipt.record(member, number(bytes), now);
                     allowed && switch.forward(Some(&self.port), bytes, now).is_some()
                 } else {
                     false
                 }
             }
-            Side::Guest(client) => client.receive(bytes, rate, now).is_some(),
+            Side::Guest(client) => client.receive(bytes, now).is_some(),
         };
         if !accepted {
             self.port.drop_one();
@@ -1071,8 +1083,12 @@ impl Pipe {
         let mut state = client.state.lock().map_err(|_| membership())?;
         let before = state.allowed();
         let local = state.install(roster, local, client.key, self.remote_key(), listen)?;
-        for (slot, generation) in client.generations.iter().enumerate() {
-            generation.store(state.generation(slot), Ordering::Release);
+        for slot in 0..PLAYERS {
+            let occupant = state.generation(slot);
+            let mut window = client.receipt(slot);
+            if window.occupant != occupant {
+                *window = Received { occupant, ..Received::default() };
+            }
         }
         client.refresh(&mut state, before);
         Ok(local)
@@ -1142,6 +1158,7 @@ impl Pipe {
         state.granted = Some(grant.allowed & state.listen);
         for (i, cutoff) in boundaries.into_iter().enumerate() {
             if let Some((n, end)) = cutoff {
+                client.receipt(i).exclude(n, end);
                 state.inbox.cutoffs[i].include_until(n, end);
                 state.inbox.speakers[i].retain(|packet| newer(number(packet), n));
             }
@@ -1411,6 +1428,18 @@ mod tests {
         let received = now + 5 * SECOND;
         let mut guest = Cutoff::default();
         let (number, end) = grant.boundary(1, received)?.unwrap();
+        for first in [None, Some(99), Some(100)] {
+            let mut window = Received { occupant: 2, ..Received::default() };
+            if let Some(early) = first {
+                assert!(window.fresh(2, early, received - SECOND));
+            }
+            window.exclude(number, end);
+            // Even a previously unseen relay just before expiry must not
+            // restart the duplicate window ahead of the playout cutoff.
+            assert!(!window.fresh(2, 99, received + 55 * SECOND));
+            assert!(!window.fresh(2, 100, received + 55 * SECOND));
+            assert!(window.fresh(2, 33_100, received + 60 * SECOND));
+        }
         guest.include_until(number, end);
         assert!(!guest.admit(100, received + 55 * SECOND, false));
         let mut last = VoiceGrant { allowed: 2, ..VoiceGrant::default() };
@@ -1419,6 +1448,19 @@ mod tests {
         assert!(host.admit(33_100, now + 660 * SECOND, false));
         assert!(guest.admit(33_100, received + 60 * SECOND, false));
         Ok(())
+    }
+
+    #[test]
+    fn a_late_grant_keeps_newer_receipts_and_their_gaps() {
+        let now = Instant::now();
+        let mut window = Received::default();
+        assert!(window.fresh(2, 0, now));
+        assert!(window.fresh(2, 2, now));
+        window.exclude(u16::MAX, now + SECOND);
+        assert!(window.fresh(2, 1, now + SECOND));
+        assert!(!window.fresh(2, 0, now + SECOND));
+        assert!(!window.fresh(2, 2, now + SECOND));
+        assert!(window.fresh(2, 3, now + SECOND));
     }
 
     #[test]
