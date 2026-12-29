@@ -1,11 +1,11 @@
-//! Exercise both budgets through the speaker and an actual offline mixer.
+//! The echo of the scene through the speaker, with real colliders and an offline mixer.
+use super::responses::WORKERS;
 use super::*;
-use crate::sound::trace::tests::{hall, report};
+use crate::sound::Surface;
+use crate::sound::trace::tests::{BOXES, enclosure, hall};
 use agentengine_core::Vec2;
 
-// Two workers are shared by the process, including concurrent library tests.
-static WORKERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// A dead booth beside a stone hall, and the panel in the door between them. Marked, both are rooms.
 fn chambers(marked: bool, echo: EchoMode) -> (Stage, Entity) {
     let mut stage = Stage::new();
     let (ear, panel) = hall(&mut stage.world);
@@ -17,15 +17,13 @@ fn chambers(marked: bool, echo: EchoMode) -> (Stage, Entity) {
             ("booth", Vec3::new(-2., 1.3, 2.5), Vec3::new(4., 2.6, 5.)),
             ("hall", Vec3::new(10., 4., 5.), Vec3::new(20., 8., 20.)),
         ] {
-            let room = stage.world.spawn(name);
-            stage
-                .world
-                .with(room, Transform::at(center))
-                .with(room, Room { size: Some(size), edge: 0., ..Room::default() });
+            let room = stage.at(center.x, center.y, center.z);
+            stage.world.with(room, Room { size: Some(size), edge: 0., ..Room::default() });
+            stage.world.rename(room, name);
         }
-        let entrance = stage.world.spawn("entrance");
-        stage.world.with(entrance, Transform::at(Vec3::new(0., 0., 2.6)).turned(Vec3::UP, 90.)).with(
-            entrance,
+        let door = stage.world.spawn("entrance");
+        stage.world.with(door, Transform::at(Vec3::new(0., 0., 2.6)).turned(Vec3::UP, 90.)).with(
+            door,
             crate::Opening { size: Vec2::new(1.2, 2.1), rooms: vec!["booth".into(), "hall".into()], open: true },
         );
     }
@@ -33,276 +31,395 @@ fn chambers(marked: bool, echo: EchoMode) -> (Stage, Entity) {
     (stage, panel)
 }
 
-fn move_panel(stage: &mut Stage, panel: Entity, open: bool) {
-    stage.world.get_mut::<Transform>(panel).unwrap().position.z = if open { 1.4 } else { 2.6 };
+fn slide(stage: &mut Stage, panel: Entity, z: f32) {
+    stage.world.get_mut::<Transform>(panel).unwrap().position.z = z;
     stage.physics.sync(&mut stage.world);
 }
 
-fn wait(stage: &mut Stage) {
+const OPEN: f32 = 1.4;
+const SHUT: f32 = 2.6;
+
+/// As a session does it, with what inspection sees.
+fn picture(stage: &mut Stage) -> Vec<Frame> {
+    stage.around(|speaker, around, wanted, library, now| {
+        speaker.listen(&Around { now: Some(now), ..*around }, wanted, library, 1. / 60.);
+    });
+    assert!(stage.speaker.space.traced <= RAYS);
     if let Some(scene) = &mut stage.speaker.space.scene {
         scene.wait_for_workers();
     }
+    stage.room.advance(PICTURE);
+    std::mem::take(&mut stage.room.frames)
 }
 
-fn picture(stage: &mut Stage) -> Vec<Frame> {
-    let frames = stage.listen(1);
-    assert!(stage.speaker.space.traced <= 600);
-    wait(stage);
-    frames
+fn pictures(stage: &mut Stage, count: usize) -> Vec<Frame> {
+    (0..count).flat_map(|_| picture(stage)).collect()
+}
+
+fn heard(stage: &Stage) -> Vec<Info> {
+    stage.speaker.space.slots.iter().flatten().filter_map(|slot| slot.scene).collect()
 }
 
 fn exact(stage: &Stage) -> Vec<Info> {
-    stage.speaker.space.slots.iter().flatten().filter_map(|s| s.scene).filter(|s| s.model == "scene").collect()
+    heard(stage).into_iter().filter(|info| info.plays == "scene").collect()
+}
+
+fn knock(stage: &mut Stage, at: Vec3) {
+    stage.file("assets.toml", r#"sound = [{ files = ["knock.wav"], compress = false }]"#);
+    let mut samples = vec![0; 960];
+    samples[100] = 28000;
+    stage.file("knock.wav", wav(RATE, &samples));
+    stage.play(Sound::new("knock.wav", at));
 }
 
 #[test]
-fn the_open_room_is_heard_within_thirty_pictures_and_removed_on_closing() {
+fn the_echo_is_there_while_bodies_the_ear_and_a_door_move() {
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (mut stage, panel) = chambers(true, EchoMode::Scene);
+    for what in ["character", "body", "ear", "door"] {
+        let (mut stage, panel) = chambers(false, EchoMode::Scene);
+        let figure = stage.at(-1., 1., 4.);
+        stage.world.with(figure, Collider::cuboid(Vec3::new(0.6, 1.8, 0.6)));
+        if what == "character" {
+            stage.world.with(figure, agentengine_physics::Character::default());
+        }
+        let (mut echoes, mut first) = (0, None);
+        for i in 0..600 {
+            let swing = (i as f32 / 40.).sin();
+            match what {
+                "ear" => stage.ear.x = -2. + 1.5 * swing,
+                "door" => slide(&mut stage, panel, 2. + 0.6 * swing),
+                _ => slide(&mut stage, figure, 3. + 1.5 * swing),
+            }
+            picture(&mut stage);
+            if !exact(&stage).is_empty() {
+                echoes += 1;
+                first = first.or(Some(i));
+            }
+        }
+        eprintln!("{what}: the echo of the scene in {echoes} of 600 pictures, first in {first:?}");
+        assert!(echoes >= 590, "{what}: {echoes}, first {first:?}");
+    }
+}
+
+#[test]
+fn small_steps_and_a_scene_at_rest_keep_the_filter() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, _) = chambers(false, EchoMode::Scene);
+    pictures(&mut stage, 30);
+    let plays = |stage: &Stage| stage.speaker.space.scene.as_ref().unwrap().choice(Whose::Measured(0)).unwrap().0;
+    let first = plays(&stage);
+    for i in 0..60 {
+        stage.ear.y = 1.6 + 0.3 * (i as f32 / 5.).sin();
+        picture(&mut stage);
+        assert!(plays(&stage) == first, "picture {i}");
+    }
+    stage.ear.z += 1.5;
+    pictures(&mut stage, 30);
+    assert!(plays(&stage) != first);
+}
+
+#[test]
+fn another_surface_is_heard_without_a_gap() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, _) = chambers(false, EchoMode::Scene);
+    pictures(&mut stage, 30);
+    let before = exact(&stage)[0].decay[1];
+    let walls: Vec<_> = stage.world.all::<Surface>().map(|(wall, _)| wall).collect();
+    for wall in walls {
+        stage.world.get_mut::<Surface>(wall).unwrap().0 = "stone".into();
+    }
     for _ in 0..30 {
         picture(&mut stage);
-    }
-    assert_eq!(exact(&stage).len(), 1);
-    let hall_id = stage.world.find("hall").unwrap();
-    for _ in 0..2 {
-        move_panel(&mut stage, panel, true);
-        for _ in 0..30 {
-            picture(&mut stage);
-        }
-        let rooms = exact(&stage);
-        let hall = rooms.iter().find(|r| r.whose == Whose::Room(hall_id)).unwrap();
-        assert_eq!(hall.via, stage.world.find("entrance"));
-        assert!(hall.turn.x > 0.8 && hall.turn.z > 0.);
-        assert!(hall.decay[1] > 2. && hall.seconds > 2.);
-        assert!(rooms.iter().any(|r| r.via.is_none() && r.decay[1] < 0.5));
-        move_panel(&mut stage, panel, false);
-        for _ in 0..30 {
-            picture(&mut stage);
-        }
         assert_eq!(exact(&stage).len(), 1);
-        assert!(exact(&stage)[0].via.is_none());
-        assert!(!stage.speaker.space.slots.iter().flatten().any(|s| s.answer.whose == Whose::Room(hall_id)));
+    }
+    assert!(exact(&stage)[0].decay[1] > 2. * before);
+}
+
+#[test]
+fn both_rooms_of_a_doorway_and_what_no_room_covers_are_measured() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, panel) = chambers(true, EchoMode::Scene);
+    slide(&mut stage, panel, OPEN);
+    let [booth, hall] = ["booth", "hall"].map(|name| stage.world.find(name).unwrap());
+    for room in [booth, hall] {
+        stage.world.get_mut::<Room>(room).unwrap().edge = 1.;
+    }
+    stage.ear = Vec3::new(-0.1, 1.6, 2.6);
+    pictures(&mut stage, 40);
+    let both = exact(&stage);
+    assert!(both.len() == 2 && both.iter().all(|info| info.via.is_none()), "{both:?}");
+    // At the edge of the only room the rest is the scene around it.
+    stage.world.despawn(hall);
+    pictures(&mut stage, 60);
+    let both: Vec<_> = exact(&stage).iter().map(|info| info.whose).collect();
+    assert!(both.contains(&Whose::Room(booth)) && both.contains(&Whose::Measured(0)), "{both:?}");
+}
+
+#[test]
+fn a_room_has_its_kind_until_it_is_measured_and_an_ear_in_a_wall_changes_nothing() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, _) = chambers(true, EchoMode::Scene);
+    let outside = stage.ear;
+    let pillar = stage.at(outside.x, outside.y, outside.z);
+    stage.world.with(pillar, Collider::cuboid(Vec3::splat(1.5)));
+    stage.physics.sync(&mut stage.world);
+    let kind = |stage: &Stage| {
+        let scene = stage.speaker.space.scene.as_ref().unwrap();
+        let (place, info) = scene.choice(Whose::Room(stage.world.find("booth").unwrap())).unwrap();
+        matches!(place, Some(agentengine_audio::Place::Network(_))) && info.plays == "measuring"
+    };
+    knock(&mut stage, outside);
+    let start = pictures(&mut stage, 20);
+    assert!(kind(&stage) && loud(&start[8 * PICTURE..]) > 1e-6);
+    stage.world.despawn(pillar);
+    stage.physics.sync(&mut stage.world);
+    pictures(&mut stage, 30);
+    let before = exact(&stage)[0];
+    let pillar = stage.at(outside.x, outside.y, outside.z);
+    stage.world.with(pillar, Collider::cuboid(Vec3::splat(1.5)));
+    stage.physics.sync(&mut stage.world);
+    // The pass that ran may still have seen the pillar from outside.
+    pictures(&mut stage, 60);
+    assert_eq!(exact(&stage)[0].lane, before.lane);
+}
+
+#[test]
+fn a_marked_hall_joins_within_half_a_second_and_leaves_with_the_door() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, panel) = chambers(true, EchoMode::Scene);
+    pictures(&mut stage, 30);
+    assert_eq!(exact(&stage).len(), 1);
+    let hall = stage.world.find("hall").unwrap();
+    for _ in 0..2 {
+        slide(&mut stage, panel, OPEN);
+        pictures(&mut stage, 30);
+        let rooms = exact(&stage);
+        let next = rooms.iter().find(|room| room.whose == Whose::Room(hall)).unwrap();
+        assert_eq!(next.via, stage.world.find("entrance"));
+        assert!(next.turn.x > 0.8 && next.turn.z > 0.);
+        assert!(next.decay[1] > 2. && next.length > 2., "{next:?}");
+        assert!(rooms.iter().any(|room| room.via.is_none() && room.decay[1] < 0.5));
+        slide(&mut stage, panel, SHUT);
+        pictures(&mut stage, 30);
+        assert_eq!(exact(&stage).len(), 1);
+        assert!(!stage.speaker.space.slots.iter().flatten().any(|slot| slot.answer.whose == Whose::Room(hall)));
     }
 }
 
 #[test]
-fn opening_the_panel_changes_the_mixed_tail_within_half_a_second() {
+fn an_opened_door_is_heard_within_half_a_second() {
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let knock = |open| {
-        let (mut stage, panel) = chambers(false, EchoMode::Scene);
-        stage.file("assets.toml", r#"sound = [{ files = ["probe.wav"], compress = false }]"#);
-        let mut samples = vec![0; 960];
-        samples[100] = 28000;
-        stage.file("probe.wav", wav(RATE, &samples));
-        for _ in 0..60 {
-            picture(&mut stage);
-        }
-        move_panel(&mut stage, panel, open);
-        let mut frames = Vec::new();
-        for i in 0..60 {
-            if i == 16 {
-                stage.play(Sound::new("probe.wav", Vec3::new(-2., 1.5, 2.)));
-            }
-            frames.extend(picture(&mut stage));
-        }
-        frames
-    };
-    let shut = knock(false);
-    let open = knock(true);
-    let within = 25 * PICTURE..30 * PICTURE;
-    let later = 40 * PICTURE..60 * PICTURE;
-    eprintln!(
-        "after opening, early tail {:.8} vs {:.8} shut, later {:.8} vs {:.8} shut",
-        loud(&open[within.clone()]),
-        loud(&shut[within.clone()]),
-        loud(&open[later.clone()]),
-        loud(&shut[later.clone()])
-    );
-    assert!(loud(&open[within.clone()]) > 1e-7);
-    assert_ne!(open[within.clone()], shut[within]);
-    assert!(loud(&open[later.clone()]) > 2. * loud(&shut[later]));
+    // The door opens in any of the pictures of a pass.
+    for wait in 60..64 {
+        let tail = |open| {
+            let (mut stage, panel) = chambers(false, EchoMode::Scene);
+            pictures(&mut stage, wait);
+            slide(&mut stage, panel, if open { OPEN } else { SHUT });
+            pictures(&mut stage, 24);
+            knock(&mut stage, Vec3::new(-2., 1.5, 2.));
+            pictures(&mut stage, 60)
+        };
+        let (shut, open) = (tail(false), tail(true));
+        let rms = |heard: &[Frame], from: usize, to: usize| loud(&heard[from * PICTURE..to * PICTURE]);
+        let [early, late] = [(6, 15), (24, 60)].map(|(a, b)| (rms(&open, a, b), rms(&shut, a, b)));
+        eprintln!(
+            "opened after {wait}: early RMS {:.2e} open, {:.2e} shut. Late {:.2e} open, {:.2e} shut",
+            early.0, early.1, late.0, late.1
+        );
+        assert!(early.0 > 2. * early.1 && late.0 > 1e-6 && late.0 > 10. * late.1);
+    }
 }
 
 #[test]
-fn scene_and_source_budgets_include_a_burst_of_starts_and_moving_ears() {
+fn a_tail_goes_on_when_the_scene_is_measured_again_but_not_after_a_cut() {
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for enabled in [false, true] {
+    let heard = |change: &str| {
+        let (mut stage, _) = chambers(false, EchoMode::Scene);
+        stage.ear = Vec3::new(10., 1.6, 5.);
+        pictures(&mut stage, 30);
+        let lane = exact(&stage)[0].lane;
+        knock(&mut stage, Vec3::new(9., 1.6, 5.));
+        pictures(&mut stage, 6);
+        match change {
+            "a walk" => stage.ear.x += 1.5,
+            // The same shapes, in a world that begins anew.
+            "a load" => stage.now.leave_world(),
+            // The same hall, far away from here.
+            _ => {
+                let all: Vec<_> = stage.world.all::<Collider>().map(|(wall, _)| wall).collect();
+                for wall in all {
+                    stage.world.get_mut::<Transform>(wall).unwrap().position.x += 1000.;
+                }
+                stage.physics.sync(&mut stage.world);
+                stage.ear.x += 1000.;
+            }
+        }
+        pictures(&mut stage, 24);
+        assert_eq!(exact(&stage)[0].lane == lane, change == "a walk", "{change}");
+        loud(&pictures(&mut stage, 12))
+    };
+    let walk = heard("a walk");
+    assert!(walk > 1e-5, "{walk}");
+    for change in ["a load", "a jump"] {
+        let rest = heard(change);
+        assert!(rest < walk * 1e-3, "{change}: {rest} against {walk}");
+    }
+}
+
+#[test]
+fn a_named_response_wins_and_inspection_tells_both() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, panel) = chambers(true, EchoMode::Scene);
+    slide(&mut stage, panel, OPEN);
+    let echo = |stage: &mut Stage| {
+        stage.around(|_, around, _, library, now| Now::echo(&Around { now: Some(now), ..*around }, library))
+    };
+    // Without a loudspeaker: what one would play.
+    let told = echo(&mut stage);
+    assert_eq!((told.len(), &told[0]["room"], &told[0]["plays"]), (1, &"booth".into(), &"scene".into()));
+    assert!(told[0]["seconds"].as_f64() > Some(0.05) && told[0]["length"].as_f64() > Some(0.), "{told:?}");
+    let booth = stage.world.find("booth").unwrap();
+    stage.world.get_mut::<Room>(booth).unwrap().response = Some("nothing-like-this".into());
+    pictures(&mut stage, 30);
+    let told = echo(&mut stage);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!((&told[0]["room"], &told[0]["plays"]), (&"booth".into(), &"nothing".into()));
+    assert_eq!((&told[1]["room"], &told[1]["plays"]), (&"hall".into(), &"scene".into()));
+    assert_eq!(told[1]["via"], "entrance");
+    assert!(told[1]["seconds"].as_f64() > Some(2.), "{told:?}");
+}
+
+#[test]
+fn the_echo_has_its_own_rays_and_costs_none_when_it_is_off() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for echo in [EchoMode::Kinds, EchoMode::Scene] {
         let mut stage = house();
-        let id = stage.world.find("courtyard").unwrap();
-        let hearing = stage.world.get_mut::<Hearing>(id).unwrap();
-        hearing.echo = if enabled { EchoMode::Scene } else { EchoMode::Kinds };
-        let mut total = 0;
+        let sky = stage.world.find("courtyard").unwrap();
+        stage.world.get_mut::<Hearing>(sky).unwrap().echo = echo;
         for frame in 0..48 {
-            stage.ear.x = (frame as f32 / 8.).floor() * 1.2;
+            stage.ear.x = (frame / 8) as f32 * 1.2;
             let cues = stage.tick(Vec::new());
             let (count, _) = house_picture(&mut stage, cues);
             let space = &stage.speaker.space;
             assert_eq!(stage.speaker.going.len(), 64);
             assert_eq!(count, space.rays + space.traced);
-            assert!(space.rays <= 160 && space.traced <= 600);
-            total += space.traced;
+            assert!(space.rays <= 160 && space.traced <= RAYS);
+            assert_eq!((space.traced > 0, space.scene.is_some()), (echo == EchoMode::Scene, echo == EchoMode::Scene));
             stage.room.advance(PICTURE);
             stage.room.frames.clear();
         }
-        assert_eq!(total > 0, enabled);
     }
 }
 
 #[test]
-fn a_walk_cancels_delivery_but_turning_in_place_reuses_the_world_directions() {
+fn a_full_queue_defers_the_echo_and_its_end() {
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut stage, _) = chambers(false, EchoMode::Scene);
-    let update = |stage: &mut Stage, yaw| {
-        stage.around(|speaker, around, wanted, library, now| {
-            let Ear::Space(place) = around.ear else { unreachable!() };
-            let ear = Ear::Space(place.rotated_local(Vec3::UP, yaw));
-            let around = Around { ear, now: Some(now), ..*around };
-            speaker.listen(&around, wanted, library, 1. / 60.);
-        });
-        assert!(stage.speaker.space.traced <= 600);
-        stage.room.advance(PICTURE);
-        stage.room.frames.clear();
-        wait(stage);
-    };
-    for _ in 0..8 {
-        update(&mut stage, 0.);
-    }
-    for frame in 0..20 {
-        stage.ear.x = if frame % 2 == 0 { -1.2 } else { -2.5 };
-        update(&mut stage, frame as f64);
-        assert!(exact(&stage).is_empty());
-    }
-    stage.ear.x = -1.2;
-    for frame in 0..120 {
-        update(&mut stage, frame as f64 * 0.7);
-    }
-    let first = exact(&stage)[0];
-    for frame in 0..15 {
-        update(&mut stage, frame as f64 * 0.4);
-        assert_eq!(stage.speaker.space.traced, 0);
-        assert_eq!(exact(&stage)[0].age, first.age + frame + 1);
-    }
-}
-
-#[test]
-fn inspection_reuses_the_live_slot_and_leaving_the_world_cancels_delivery() {
-    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (mut stage, _) = chambers(false, EchoMode::Scene);
-    let update = |stage: &mut Stage| {
-        let rooms = stage.around(|speaker, around, wanted, library, now| {
-            let count = Cell::new(0);
-            let hits = |a, b, c, d| {
-                count.set(count.get() + 1);
-                (around.hits)(a, b, c, d)
-            };
-            let around = Around { hits: &hits, now: Some(now), ..*around };
-            speaker.listen(&around, wanted, library, 1. / 60.);
-            let info = Now::echo(&around, library);
-            assert_eq!(info, Now::echo(&around, library));
-            assert_eq!(count.get(), speaker.space.traced);
-            assert_eq!(info[0]["rays"], count.get());
-            info
-        });
-        stage.room.advance(PICTURE);
-        wait(stage);
-        rooms
-    };
-    // Eight pictures are enough to submit the first job, but the receiver
-    // is deliberately left undrained until the new world has taken its place.
-    for _ in 0..8 {
-        update(&mut stage);
-    }
-    stage.now.leave_world();
-    stage.world = World::new();
-    let sky = stage.world.spawn("sky");
-    stage.world.with(sky, Hearing { echo: EchoMode::Scene, ..Hearing::default() });
-    stage.physics.sync(&mut stage.world);
-    for _ in 0..20 {
-        let info = update(&mut stage);
-        assert_eq!(info[0]["model"], "silent");
-        assert!(stage.speaker.controller.response_stats(0).is_none());
-    }
-    stage.world.get_mut::<Hearing>(sky).unwrap().echo = EchoMode::Kinds;
-    stage.listen(1);
-    assert!(stage.speaker.space.scene.is_none());
-    assert!(stage.speaker.space.slots.iter().all(Option::is_none));
-}
-
-#[test]
-#[ignore = "measure in a quiet turn"]
-fn time_scene() {
-    for moving in [false, true] {
-        let (mut stage, panel) = chambers(true, EchoMode::Scene);
-        move_panel(&mut stage, panel, true);
-        let mut samples = Vec::with_capacity(1200);
-        for i in 0..1320 {
-            if moving {
-                stage.ear.x = if i % 64 < 32 { -2.5 } else { -1.25 };
-                if i % 48 == 0 {
-                    move_panel(&mut stage, panel, i % 96 == 0);
-                }
-            }
-            let start = Instant::now();
-            stage.around(|speaker, around, wanted, library, now| {
-                let around = Around { now: Some(now), ..*around };
-                speaker.listen(&around, wanted, library, 1. / 60.);
-                speaker.controller.collect();
-            });
-            let ms = start.elapsed().as_secs_f64() * 1000.;
-            let rays = stage.speaker.space.traced;
-            assert!(rays <= 600);
-            if i >= 120 {
-                samples.push((ms, rays));
-            }
-            stage.room.advance(PICTURE);
-            stage.room.frames.clear();
-            wait(&mut stage);
-        }
-        report(if moving { "moving ear and door" } else { "steady" }, &mut samples);
-    }
-}
-
-#[test]
-fn a_filled_queue_defers_admission_and_removal_until_the_mixer_takes_them() {
-    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (mut stage, _) = chambers(false, EchoMode::Scene);
+    let fill = |stage: &mut Stage| assert!((0..10_000).any(|_| stage.speaker.controller.stop(999).is_err()));
     let listen = |stage: &mut Stage| {
         stage.around(|speaker, around, wanted, library, _| speaker.listen(around, wanted, library, 1. / 60.));
-        wait(stage);
-    };
-    let fill = |stage: &mut Stage| {
-        for _ in 0..2048 {
-            if stage.speaker.controller.turn_room(0, Vec3::ZERO).is_err() {
-                return;
-            }
-        }
-        panic!("room command queue did not fill");
+        stage.speaker.space.scene.iter_mut().for_each(|scene| scene.wait_for_workers());
     };
     fill(&mut stage);
-    for _ in 0..30 {
-        listen(&mut stage);
-    }
-    assert!(exact(&stage).is_empty());
+    (0..30).for_each(|_| listen(&mut stage));
     assert!(stage.speaker.controller.response_stats(0).is_none());
     stage.room.advance(PICTURE);
-    for _ in 0..30 {
-        picture(&mut stage);
-    }
-    assert_eq!(exact(&stage).len(), 1);
+    pictures(&mut stage, 30);
     let stats = stage.speaker.controller.response_stats(0);
-    assert!(stats.is_some());
+    assert!(stats.is_some() && exact(&stage).len() == 1);
     fill(&mut stage);
     let sky = stage.world.find("sky").unwrap();
     let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
-    hearing.echo = EchoMode::Kinds;
-    hearing.measure = false;
+    (hearing.echo, hearing.measure) = (EchoMode::Kinds, false);
     listen(&mut stage);
     assert_eq!(stage.speaker.controller.response_stats(0), stats);
-    assert_eq!(stage.speaker.space.slots[0].unwrap().part, 0.);
     stage.room.advance(PICTURE);
     listen(&mut stage);
     assert!(stage.speaker.controller.response_stats(0).is_none());
-    assert!(stage.speaker.space.slots[0].is_none());
+    assert!(stage.speaker.space.slots[0].is_none() && stage.speaker.space.scene.is_none());
+}
+
+/// A closed room, with a body that never rests and `many` more of a metre on its floor.
+fn crowded(size: [f32; 3], many: usize) -> (Stage, Entity) {
+    let mut stage = Stage::new();
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, Hearing { echo: EchoMode::Scene, ..Hearing::default() });
+    enclosure(&mut stage.world, Vec3::ZERO, size.into(), None, "plaster", 1.);
+    let row = (many as f32).sqrt().ceil() as usize;
+    for i in 0..many {
+        let [x, z] = [i % row, i / row].map(|n| (n as f32 + 0.5) / row as f32);
+        stage.wall([x * size[0], 0.5, z * size[2]], [1.; 3]);
+    }
+    let figure = stage.at(size[0] * 0.3, 1.5, size[2] * 0.7);
+    stage.world.with(figure, Collider::cuboid(Vec3::new(0.6, 1.8, 0.6)));
+    stage.ear = Vec3::new(size[0] * 0.6, 1.7, size[2] * 0.3);
+    stage.physics.sync(&mut stage.world);
+    (stage, figure)
+}
+
+#[test]
+fn two_thousand_colliders_leave_the_echo_and_the_allowance_as_they_are() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, figure) = crowded([100., 12., 100.], 2000);
+    for i in 0..30 {
+        slide(&mut stage, figure, 60. + i as f32 * 0.05);
+        picture(&mut stage);
+    }
+    assert_eq!(exact(&stage).len(), 1);
+}
+
+/// Time the whole of `listen` on the game thread, in release. The workers are not in it.
+#[test]
+#[ignore = "for a quiet turn"]
+fn time_scene() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let doors = || {
+        let (mut stage, panel) = chambers(true, EchoMode::Scene);
+        slide(&mut stage, panel, OPEN);
+        (stage, panel)
+    };
+    let cases: [(&str, &dyn Fn() -> (Stage, Entity)); 4] = [
+        ("a small room", &|| crowded(BOXES[0].1, 0)),
+        ("a hall", &|| crowded(BOXES[1].1, 0)),
+        ("2,000 large colliders", &|| crowded([100., 12., 100.], 2000)),
+        ("two marked rooms and a door", &doors),
+    ];
+    for (name, make) in cases {
+        for echo in [EchoMode::Kinds, EchoMode::Scene] {
+            let (mut stage, mover) = make();
+            let sky = stage.world.find("sky").unwrap();
+            let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+            // Without the old measurement, what is left is the price of asking for an echo at all.
+            (hearing.echo, hearing.measure) = (echo, false);
+            let (z, x) = (stage.world.get::<Transform>(mover).unwrap().position.z, stage.ear.x);
+            let mut samples = Vec::with_capacity(1200);
+            for i in 0..1320 {
+                let swing = (i as f32 / 20.).sin();
+                slide(&mut stage, mover, z + 0.3 * swing);
+                stage.ear.x = x + 0.9 * swing;
+                let start = Instant::now();
+                stage.around(|speaker, around, wanted, library, now| {
+                    speaker.listen(&Around { now: Some(now), ..*around }, wanted, library, 1. / 60.);
+                    speaker.controller.collect();
+                });
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                if i >= 120 {
+                    samples.push((ms, stage.speaker.space.traced));
+                }
+                stage.speaker.space.scene.iter_mut().for_each(|scene| scene.wait_for_workers());
+                stage.room.advance(PICTURE);
+                stage.room.frames.clear();
+            }
+            samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let count = samples.len();
+            let mean = samples.iter().map(|one| one.0).sum::<f64>() / count as f64;
+            let rays = samples.iter().map(|one| one.1).sum::<u32>() / count as u32;
+            let [half, p95, p99, most] = [50, 95, 99, 100].map(|p| samples[(count - 1) * p / 100].0);
+            println!(
+                "{name}, {echo:?}: mean {mean:.4} ms, p50 {half:.4}, p95 {p95:.4}, p99 {p99:.4}, max {most:.4}, {rays} rays"
+            );
+        }
+    }
 }
 
 #[test]
@@ -310,76 +427,24 @@ fn a_filled_queue_defers_admission_and_removal_until_the_mixer_takes_them() {
 fn capture_scene() -> agentengine_core::Result<()> {
     let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
         .ok_or_else(|| agentengine_core::Fault::new("no output directory").fix("set AGENTENGINE_SOUND_DIR"))?;
-    let path = Path::new(&path);
-    std::fs::create_dir_all(path)?;
+    std::fs::create_dir_all(&path)?;
     for (name, echo) in [("hall-old", EchoMode::Kinds), ("hall-scene", EchoMode::Scene)] {
         let (mut stage, panel) = chambers(false, echo);
-        // The same dry synthetic knocks at the same gain, first in the closed
-        // booth, then with its door open to the hall. No microphone or files.
+        // The same knocks, first in the closed booth, then with its door open to the hall.
         let mut frames = Vec::with_capacity(10 * RATE as usize);
         for i in 0..600 {
             if i == 180 {
-                move_panel(&mut stage, panel, true);
+                slide(&mut stage, panel, OPEN);
             }
             if [60, 144, 210, 300, 390].contains(&i) {
                 stage.play(Sound::new("hit", Vec3::new(-1.5, 1.4, 3.5)));
             }
             frames.extend(picture(&mut stage));
         }
-        assert_eq!(frames.len(), 10 * RATE as usize);
-        assert!(loud(&frames) > 0.001 && frames.iter().flatten().all(|x| x.is_finite()));
-        if echo == EchoMode::Scene {
-            assert!(exact(&stage).iter().any(|info| info.seconds > 1.));
-        }
-        let size = frames.len() as u32 * 4;
-        let mut bytes = b"RIFF".to_vec();
-        bytes.extend((36 + size).to_le_bytes());
-        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-        bytes.extend(RATE.to_le_bytes());
-        bytes.extend((RATE * 4).to_le_bytes());
-        bytes.extend(b"\x04\0\x10\0data");
-        bytes.extend(size.to_le_bytes());
-        for &x in frames.iter().flatten() {
-            bytes.extend(((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
-        }
-        std::fs::write(path.join(format!("{name}.wav")), bytes)?;
-        eprintln!("{name}, {} samples, RMS {:.5}, largest step {:.5}", frames.len(), loud(&frames), jump(&frames));
+        let samples: Vec<_> = frames.iter().map(|&[a, b]| (a + b) * 0.5).collect();
+        let samples: Vec<_> = samples.iter().map(|x| (x.clamp(-1., 1.) * 32767.).round() as i16).collect();
+        std::fs::write(Path::new(&path).join(format!("{name}.wav")), wav(RATE, &samples))?;
+        eprintln!("{name}: RMS {:.5}, largest step {:.5}", loud(&frames), jump(&frames));
     }
     Ok(())
-}
-
-/// Whoever walks past, the ear itself and a door that swings must not take the echo away.
-#[test]
-fn the_echo_is_there_while_bodies_move() {
-    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for what in ["nothing", "character", "body", "ear", "door"] {
-        let (mut stage, panel) = chambers(false, EchoMode::Scene);
-        let figure = stage.at(-1., 1., 4.);
-        stage.world.with(figure, Collider::cuboid(Vec3::new(0.6, 1.8, 0.6)));
-        if what == "character" {
-            stage.world.with(figure, agentengine_physics::Character::default());
-        }
-        let (mut heard, mut first) = (0, None);
-        for i in 0..600 {
-            let swing = f64::from((i as f32 / 60. * 1.5).sin());
-            match what {
-                "character" | "body" => {
-                    stage.world.get_mut::<Transform>(figure).unwrap().position.x = (-1.5 + swing) as f32;
-                }
-                "ear" => stage.ear = Vec3::new((-2. + 1.5 * swing) as f32, 1.6, 1.5),
-                "door" => stage.world.get_mut::<Transform>(panel).unwrap().position.z = (2.0 + 0.6 * swing) as f32,
-                _ => {}
-            }
-            stage.physics.sync(&mut stage.world);
-            picture(&mut stage);
-            if !exact(&stage).is_empty() {
-                heard += 1;
-                first = first.or(Some(i));
-            }
-        }
-        eprintln!(
-            "{what}: exact in {heard} of 600 pictures, first {first:?}, passes {}",
-            stage.speaker.space.scene.as_ref().unwrap().passes
-        );
-    }
 }

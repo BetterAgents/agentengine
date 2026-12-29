@@ -5,10 +5,8 @@ use agentengine_core::Transform3D;
 use agentengine_physics::{Collider, Physics};
 use agentengine_reflect::Reflect;
 use agentengine_world::{Entity, Transform, World};
-use std::cell::Cell;
-use std::time::Instant;
 
-const BOXES: [(&str, [f32; 3], f32); 3] =
+pub(in crate::sound) const BOXES: [(&str, [f32; 3], f32); 3] =
     [("bedroom", [4., 2.6, 5.], 0.25), ("hall", [18., 6., 26.], 0.12), ("tunnel", [3., 3., 60.], 0.07)];
 
 #[derive(Clone, Reflect)]
@@ -48,7 +46,7 @@ fn baking_in_an_initialized_session_leaves_the_game_alone() -> agentengine_core:
     let result = session.heard_from(Ear::Space(Transform3D::IDENTITY), |around| {
         survey(around, &session.base().library, Vec3::new(1.2, 1.6, 2.), true)
     })?;
-    assert_eq!(result.first_rays, FIRST * 100);
+    assert!(result.rays > FIRST * 1000);
     assert_eq!(result.early.len(), 6);
     assert!(result.decay.windows(2).all(|pair| pair[0] > pair[1]));
     assert_eq!(play.hash(), before);
@@ -61,7 +59,14 @@ fn wall(world: &mut World, center: Vec3, size: Vec3, surface: &str) -> Entity {
     id
 }
 
-fn enclosure(world: &mut World, lo: Vec3, hi: Vec3, omit: Option<usize>, surface: &str, unit: f32) {
+pub(in crate::sound) fn enclosure(
+    world: &mut World,
+    lo: Vec3,
+    hi: Vec3,
+    omit: Option<usize>,
+    surface: &str,
+    unit: f32,
+) {
     for face in 0..6 {
         if Some(face) == omit {
             continue;
@@ -98,77 +103,6 @@ impl Level {
             usual: None,
         })
     }
-}
-
-pub(in crate::sound) fn report(what: &str, samples: &mut [(f64, u32)]) {
-    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let count = samples.len();
-    let mean = samples.iter().map(|v| v.0).sum::<f64>() / count as f64;
-    let rays = samples.iter().map(|v| v.1).sum::<u32>() as f64 / count as f64;
-    let max = samples.iter().map(|v| v.1).max().unwrap();
-    let q = |p: usize| samples[(count - 1) * p / 100].0;
-    println!(
-        "{what}, {count} pictures, mean {mean:.4} ms, p50 {:.4}, p95 {:.4}, p99 {:.4}, max {:.4}, rays mean {rays:.1} max {max}",
-        q(50),
-        q(95),
-        q(99),
-        q(100)
-    );
-}
-
-/// A short release probe to size the per-picture allowance before measuring the whole speaker.
-#[test]
-#[ignore = "measure in a quiet turn"]
-fn physics_cost() {
-    for (name, size, _) in BOXES {
-        let (level, ear) = Level::closed(size, 1.);
-        probe(name, level, ear, None);
-    }
-    let mut level = Level { world: World::new(), physics: Physics::new() };
-    let (ear, panel) = pair(&mut level.world, Vec3::new(6., 3., 7.), -1.);
-    for x in [-3.4, 1.4, 4.8] {
-        for z in [0.7, 4.3] {
-            wall(&mut level.world, Vec3::new(x, 0.48, z), Vec3::new(0.9, 0.96, 0.8), "wood");
-        }
-    }
-    probe("furnished rooms, sliding door", level, ear, Some(panel));
-}
-
-fn probe(name: &str, mut level: Level, ear: Vec3, door: Option<Entity>) {
-    let mut samples = Vec::with_capacity(1000);
-    for picture in 0..1020 {
-        if let Some(door) = door {
-            let slide = (picture % 40 - 20_i32).abs() as f32 / 20.;
-            level.world.get_mut::<Transform>(door).unwrap().position.z = 1.4 + slide * 1.2;
-            level.physics.sync(&mut level.world);
-        }
-        level.at(ear, |around| {
-            let spent = Cell::new(0);
-            let start = Instant::now();
-            let ask = Rays::limited(around, &spent, 600);
-            let mut sum = 0.;
-            for i in 0..300 {
-                let y = (i as f32 + 0.5) / 150. - 1.;
-                let r = (1. - y * y).sqrt();
-                let (s, c) = agentengine_core::math::real::sincosf(2.3999631 * i as f32);
-                let way = Vec3::new(c * r, y, s * r);
-                let hit = ask.first_hit(ear, way, 120.).unwrap();
-                let at = ear + way * f64::from(hit.distance) + hit.normal * 0.002;
-                let back = ear - at;
-                let material = crate::sound::space::surface_of(&level.world, Entity::from_bits(hit.entity));
-                if ask.first_hit(at, back, back.length() as f32).is_none() {
-                    sum += hit.distance * material.unwrap().len() as f32;
-                }
-            }
-            std::hint::black_box(sum);
-            let ms = start.elapsed().as_secs_f64() * 1000.;
-            assert_eq!(spent.get(), 600);
-            if picture >= 20 {
-                samples.push((ms, spent.get()));
-            }
-        });
-    }
-    report(name, &mut samples);
 }
 
 fn library(absorption: &str) -> (tempfile::TempDir, crate::library::Library) {
@@ -211,7 +145,6 @@ fn real_bedroom_hall_and_tunnel_decay_in_all_four_bands() {
         let (level, ear) = Level::closed(size, 1.);
         level.at(ear, |around| {
             let result = survey(around, &library, ear, false).unwrap();
-            assert_eq!(result.first_rays, FIRST);
             assert_eq!(result.open, 0.);
             assert!(result.rays > FIRST * 2 && result.rays <= FIRST * walk::LEGS * 2 + TAPS as u32);
             for (actual, side) in result.size.into_iter().zip(size) {
@@ -239,30 +172,40 @@ fn real_bedroom_hall_and_tunnel_decay_in_all_four_bands() {
 }
 
 #[test]
-fn the_same_trace_can_stop_after_every_query() {
+fn a_pass_can_stop_after_every_ray_and_repeats_itself() {
+    let (_dir, library) = library("");
     let (level, ear) = Level::closed(BOXES[0].1, 1.);
     level.at(ear, |around| {
-        let count = Cell::new(0);
-        let hits = |from, way, most, flat| {
-            count.set(count.get() + 1);
-            (around.hits)(from, way, most, flat)
-        };
-        let around = Around { hits: &hits, ..*around };
-        let once = Tracer::default().measure(&Rays::limited(&around, &Cell::new(0), 2000), ear).unwrap();
-        assert_eq!(count.replace(0), once.rays);
-        let mut tracer = Tracer::default();
+        let once = survey(around, &library, ear, false).unwrap();
+        let surfaces = Materials::read(&library).unwrap();
+        let mut round = Round::new(ear, FIRST, true);
         for i in 1..=once.rays {
             let spent = Cell::new(0);
-            let ask = Rays::limited(&around, &spent, 1);
-            assert!(tracer.work(&ask, ear, 0).is_none());
-            let next = tracer.measure(&ask, ear);
-            assert_eq!((count.get(), spent.get(), ask.remaining()), (i, 1, 0));
-            if i == once.rays {
-                assert_eq!(next.as_ref(), Some(&once));
-            } else {
-                assert!(next.is_none());
-            }
+            assert_eq!(round.advance(&Rays::limited(around, &spent, 1), &surfaces), i == once.rays, "ray {i}");
+            assert_eq!(spent.get(), 1);
         }
+        assert_eq!(round.finish(), once);
+    });
+}
+
+#[test]
+fn the_next_room_gets_its_only_direction_from_the_door() {
+    let (_dir, library) = library("");
+    let mut level = Level { world: World::new(), physics: Physics::new() };
+    let (ear, panel) = hall(&mut level.world);
+    level.world.despawn(panel);
+    level.physics.sync(&mut level.world);
+    level.at(ear, |around| {
+        let mut pass = |directed| {
+            let mut round = Round::new(ear, FIRST, directed);
+            assert!(round.advance(&Rays::limited(around, &Cell::new(0), 2000), &Materials::read(&library).unwrap()));
+            round.finish()
+        };
+        let (own, next) = (pass(true), pass(false));
+        assert!(own.energy.from != [0; 3] && own.early.iter().all(|tap| tap.from.is_normalized()));
+        assert!(next.energy.from == [0; 3] && next.early.iter().all(|tap| tap.from == Vec3::ZERO));
+        assert!(next.energy.early.iter().flatten().all(|sides| *sides == [sides[0]; 4]));
+        assert_eq!((next.energy.late, next.decay), (own.energy.late, own.decay));
     });
 }
 
@@ -272,7 +215,7 @@ fn empty_sky_has_no_reflections_or_imaginary_tail() {
     let level = Level { world: World::new(), physics: Physics::new() };
     level.at(Vec3::ZERO, |around| {
         let result = survey(around, &library, Vec3::ZERO, false).unwrap();
-        assert_eq!((result.open, result.rays, result.first_rays), (1., FIRST, FIRST));
+        assert_eq!((result.open, result.rays), (1., FIRST));
         assert!(result.early.is_empty());
         assert_eq!(result.energy.early, [[[0; 4]; 20]; 4]);
         assert_eq!(result.energy.late, [[0; 92]; 4]);
@@ -311,7 +254,6 @@ fn explicit_point_and_physics_scale_apply_to_the_bake_too() {
     level.at(Vec3::splat(80.), |around| {
         let basic = survey(around, &library, ear, false).unwrap();
         let bake = survey(around, &library, ear, true).unwrap();
-        assert_eq!(bake.first_rays, basic.first_rays * 100);
         assert!(bake.rays > basic.rays * 95);
         assert_eq!(basic.early, bake.early);
         assert_eq!(bake.early.len(), 6);

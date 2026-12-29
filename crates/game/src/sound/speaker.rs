@@ -9,7 +9,7 @@ use super::rays::Rays;
 use super::response::{Model, Responses};
 use super::score::{Piece, Score, Tune, VOLUME};
 use super::space::{Answer, Around, Box3, Measured, Whose};
-use super::trace::{Info, Scene};
+use super::trace::{Info, RAYS, Scene};
 use super::ways::{Shared, Track};
 use crate::game::{Place, Sound};
 use crate::library::Library;
@@ -184,7 +184,9 @@ struct Space {
     /// Actual counts for the last picture. Scene echo has its own allowance.
     rays: u32,
     traced: u32,
+    /// Only while the scene itself is the echo.
     scene: Option<Box<Scene>>,
+    /// From where each slot of the mixer is heard.
     turned: [Vec3; ROOMS],
     responses: Responses,
 }
@@ -199,6 +201,7 @@ struct Slot {
     response: bool,
     /// The mixer has accepted this owner at least once.
     admitted: bool,
+    /// What the mixer has accepted, if that is the echo of the scene.
     scene: Option<Info>,
 }
 
@@ -390,26 +393,23 @@ impl Speaker {
         self.space.picture += 1;
         self.space.traced = 0;
         let hearing = around.hearing();
-        let was_scene = self.space.scene.is_some();
-        let scene_ear =
-            hearing.filter(|h| h.echo == EchoMode::Scene).and_then(|_| around.head()).filter(|(at, _)| at.is_finite());
-        if scene_ear.is_some() {
-            self.space.measured = None;
-            self.space.measured_at = None;
-        } else if !hearing.is_some_and(|h| h.routes() && h.measure) {
+        let scene = hearing.filter(|hearing| hearing.echo == EchoMode::Scene).and(around.head());
+        let scene = scene.map(|(ear, _)| ear).filter(|ear| ear.is_finite());
+        if scene.is_some() {
+            (self.space.measured, self.space.measured_at) = (None, None);
+        } else if !hearing.is_some_and(|hearing| hearing.routes() && hearing.measure) {
             self.space.measure(&Rays::new(around, &Cell::new(0)), seconds);
         }
         let rooms = around.rooms();
         let mut wanted = around.answers(&rooms, self.space.measured);
         wanted.truncate(ROOMS);
-        if let Some((ear, _)) = scene_ear {
+        if let Some(ear) = scene {
             let spent = Cell::new(0);
-            let rays = Rays::limited(around, &spent, 600);
-            let scene = self.space.scene.get_or_insert_with(Box::default);
-            let held = around.now.map_or(&self.paths, |now| &now.paths).borrow();
-            let paths = if hearing.is_some_and(Hearing::routes) { held.as_deref() } else { scene.doors(&rays, &rooms) };
-            let targets = around.scene_targets(&rooms, &mut wanted, paths, ear, rays.metre);
-            scene.work(&rays, ear, &targets, library, self.controller.rate(), self.controller.load(), seconds);
+            let rays = Rays::limited(around, &spent, RAYS);
+            let paths = around.now.map_or(&self.paths, |now| &now.paths).borrow();
+            let targets = around.scene_targets(&rooms, &mut wanted, paths.as_deref(), ear, rays.metre);
+            let scene = self.space.scene.get_or_insert_default();
+            scene.work(&rays, ear, &targets, library, self.controller.load(), seconds);
             self.space.traced = spent.get();
         } else {
             self.space.scene = None;
@@ -420,12 +420,9 @@ impl Speaker {
         }
         let slots = self.space.follow(&wanted, &rooms, seconds);
         self.install(around, library, self.controller.load(), slots);
-        if let Some(now) = around.now.filter(|_| was_scene || self.space.scene.is_some()) {
-            now.publish_echo(
-                self.space.scene.is_some(),
-                self.space.traced,
-                self.space.slots.map(|slot| slot.and_then(|s| s.scene.map(|info| (s.part, info)))),
-            );
+        if let Some(now) = around.now {
+            let heard = |slot: Option<Slot>| slot.and_then(|own| own.scene.map(|info| (own.part, info)));
+            *now.scene.borrow_mut() = self.space.scene.is_some().then(|| self.space.slots.map(heard));
         }
         rooms
     }
@@ -449,13 +446,16 @@ impl Speaker {
         for (slot, (mut place, model, keep)) in places.into_iter().enumerate() {
             // A response that the room names wins over the scene, and the scene over the network.
             let scene = answers[slot].filter(|_| model.is_none());
-            let scene = scene.and_then(|own| self.space.scene.as_ref()?.choice(slot, own.whose));
-            let info = scene.map(|choice| {
-                place = choice.place;
-                choice.info
-            });
+            let scene = scene.and_then(|own| self.space.scene.as_ref()?.choice(own.whose));
+            let mut info = None;
+            if let Some((own, heard)) = scene {
+                (place, info) = (own, Some(heard));
+            }
             // Another room does not answer to what this one has heard, so empty the slot first.
-            let another = self.space.responses.another(slot, keep.as_ref());
+            let exact = |info: Option<Info>| info.filter(|own| own.plays == "scene").map(|own| own.lane);
+            let before = self.space.slots[slot].and_then(|own| exact(own.scene));
+            let another = self.space.responses.another(slot, keep.as_ref())
+                || exact(info).is_some_and(|lane| before != Some(lane));
             let ready = !another || self.controller.room(slot, None).is_ok();
             if another && ready {
                 self.space.slots[slot] = None;
@@ -467,6 +467,9 @@ impl Speaker {
             }
             // The same again costs nothing, and a full queue takes it with the next picture.
             if ready && self.controller.room(slot, place).is_ok() {
+                if let (Some(info), Some((seconds, limited))) = (&mut info, self.controller.response_stats(slot)) {
+                    (info.length, info.limited) = (seconds, limited);
+                }
                 self.space.slots[slot] = proposed[slot].map(|next| Slot {
                     response: model.is_some() || info.is_some(),
                     admitted: true,
@@ -474,9 +477,6 @@ impl Speaker {
                     ..next
                 });
                 self.space.responses.accepted(slot, keep);
-                if let Some(scene) = &mut self.space.scene {
-                    scene.accepted(slot, info);
-                }
                 let turn = info.map_or(Vec3::ZERO, |info| info.turn);
                 if self.space.turned[slot] != turn && self.controller.turn_room(slot, turn).is_ok() {
                     self.space.turned[slot] = turn;
@@ -623,7 +623,7 @@ impl Speaker {
         paths.work(&rays, rooms, short.chain(going).chain(starting), 1. - (-seconds / OPENS).exp());
         // A room measurement asks eight rays in a flat world and thirteen in space.
         // Never start a partial measurement or let it displace a voice.
-        if hearing.echo != EchoMode::Scene && (!hearing.measure || rays.remaining() >= if rays.flat { 8 } else { 13 }) {
+        if self.space.scene.is_none() && (!hearing.measure || rays.remaining() >= if rays.flat { 8 } else { 13 }) {
             self.space.measure(&rays, seconds);
         }
         paths.measured = self.space.measured.map(|(_, measured)| measured);

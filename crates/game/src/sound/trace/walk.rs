@@ -1,8 +1,8 @@
 //! Sample the boundary first, then follow each path. This makes the distinction
 //! between this side of a wall and the space beyond a gap independent of ray order.
 use super::field::{Field, attenuate, encode};
-use super::{FAR, Materials, Rays, SPEED, Stats, TAPS};
-use agentengine_audio::{Bounce, Energy};
+use super::{FAR, Materials, Rays, SPEED, Survey, TAPS};
+use agentengine_audio::Bounce;
 use agentengine_core::{Vec3, math::real};
 use agentengine_reflect::Hit;
 
@@ -11,13 +11,16 @@ const OFFSET: f32 = 0.002;
 const AXES: [Vec3; 6] = [Vec3::RIGHT, Vec3::LEFT, Vec3::UP, Vec3::DOWN, Vec3::BACK, Vec3::FORWARD];
 
 pub(super) struct Round {
-    pub ear: Vec3,
-    pub rays: u32,
+    ear: Vec3,
+    /// Otherwise the echo has no direction. That of the next room comes from its door.
+    directed: bool,
+    rays: u32,
     count: u32,
     first: u32,
     landed: u32,
     spans: [f32; 6],
-    inside: bool,
+    /// The ear is in something solid, and has heard nothing of the place.
+    pub inside: bool,
     panels: Vec<Panel>,
     checked: usize,
     early: Vec<Bounce>,
@@ -46,9 +49,11 @@ struct Path {
 }
 
 impl Round {
-    pub fn new(ear: Vec3, count: u32, sequence: u32) -> Self {
+    /// The same directions each time, so an unchanged scene gives the very same answer.
+    pub fn new(ear: Vec3, count: u32, directed: bool) -> Self {
         Self {
             ear,
+            directed,
             rays: 0,
             count,
             first: 0,
@@ -61,7 +66,7 @@ impl Round {
             starts: Vec::with_capacity(count as usize),
             path: None,
             fields: Default::default(),
-            seed: 1729 + sequence % 4,
+            seed: 1729,
         }
     }
 
@@ -113,11 +118,20 @@ impl Round {
         let keep = surfaces.keep(ask.around.world, hit.entity);
         let gain = attenuate(keep, distance).map(|p| (0.75 * p).sqrt() * 0.5 / distance.max(0.5));
         if gain.iter().any(|&g| g > 0.) {
-            self.early.push(Bounce { delay: distance / SPEED, gain, from: panel.from });
+            let from = if self.directed { panel.from } else { Vec3::ZERO };
+            self.early.push(Bounce { delay: distance / SPEED, gain, from });
         }
     }
 
+    /// Spend what is left of the allowance. True at the end of the pass.
     pub fn advance(&mut self, ask: &Rays, surfaces: &Materials) -> bool {
+        let before = ask.spent.get();
+        let done = self.walk(ask, surfaces);
+        self.rays += ask.spent.get() - before;
+        done
+    }
+
+    fn walk(&mut self, ask: &Rays, surfaces: &Materials) -> bool {
         while self.first < self.count {
             if ask.remaining() == 0 {
                 return false;
@@ -198,7 +212,8 @@ impl Round {
                 let factor = scattering * cosine / (std::f32::consts::PI * distance.powi(2).max(0.25));
                 let total = path.length + distance;
                 let power = attenuate(path.power, total).map(|p| p * factor);
-                field.arrive(total / SPEED, power, if far { path.through } else { from });
+                let from = if far { path.through } else { from };
+                field.arrive(total / SPEED, power, if self.directed { from } else { Vec3::ZERO });
             }
             path.legs += 1;
             if path.legs < LEGS && path.power.iter().any(|p| *p > 1e-8 / self.count as f32) {
@@ -210,29 +225,18 @@ impl Round {
         }
     }
 
-    pub fn finish(
-        mut self,
-        stats: &mut Stats,
-        average: &mut Option<Box<[Field; 2]>>,
-        sequence: u32,
-    ) -> (Energy, Vec<Bounce>) {
+    pub fn finish(mut self) -> Survey {
         self.early.sort_by(|a, b| a.delay.total_cmp(&b.delay));
-        let size = std::array::from_fn(|i| self.spans[2 * i] + self.spans[2 * i + 1]);
-        let fields = average.get_or_insert_with(Box::default);
-        for (field, new) in fields.iter_mut().zip(self.fields) {
-            field.include(new, sequence + 1);
-        }
-        let (energy, decay, seconds) = encode(fields);
-        *stats = Stats {
-            size,
+        let (energy, decay, seconds) = encode(&self.fields);
+        Survey {
+            energy,
+            early: self.early,
+            size: std::array::from_fn(|i| self.spans[2 * i] + self.spans[2 * i + 1]),
             decay,
             open: 1. - self.landed as f32 / self.count as f32,
             rays: self.rays,
-            first_rays: self.first,
             seconds,
-            inside: self.inside,
-        };
-        (energy, self.early)
+        }
     }
 }
 

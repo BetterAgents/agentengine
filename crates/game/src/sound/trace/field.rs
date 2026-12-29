@@ -28,30 +28,6 @@ pub(super) struct Field {
 }
 
 impl Field {
-    pub fn include(&mut self, next: Self, n: u32) {
-        self.chords += next.chords;
-        self.length += next.length;
-        self.escaped += next.escaped;
-        self.direction += next.direction;
-        if let Some(time) = next.first {
-            self.first = Some(time.min(self.first.unwrap_or(time)));
-        }
-        let mean = |a: &mut f32, b| *a += (b - *a) / n as f32;
-        self.late.resize(self.late.len().max(next.late.len()), [0.; 4]);
-        for (k, bin) in self.late.iter_mut().enumerate() {
-            for (a, b) in bin.iter_mut().zip(next.late.get(k).copied().unwrap_or_default()) {
-                mean(a, b);
-            }
-        }
-        for i in 0..4 {
-            self.kept[i] += next.kept[i];
-            mean(&mut self.total[i], next.total[i]);
-            for (a, b) in self.early[i].iter_mut().flatten().zip(next.early[i].iter().flatten()) {
-                mean(a, *b);
-            }
-        }
-    }
-
     pub fn chord(&mut self, length: f32, keep: [f32; 4]) {
         self.chords += 1;
         self.length += length;

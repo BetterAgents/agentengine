@@ -422,10 +422,6 @@ impl Controller {
     pub fn tap(&mut self) -> Tap {
         self.monitor.tap()
     }
-    /// Current output rate in Hz, also when no tap is recording the mix.
-    pub fn rate(&self) -> u32 {
-        self.monitor.rate()
-    }
     /// Smoothed share of a device block spent mixing. Zero until a device
     /// callback runs. Silent and offline rendering never sample a clock.
     pub fn load(&self) -> f32 {

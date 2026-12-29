@@ -4,10 +4,10 @@ use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::response::{self, Model};
 use super::score::{Score, Tune, VOLUME};
-use super::space::{Around, Whose};
-use super::trace::Info;
+use super::space::{Answer, Around, Whose};
+use super::trace::{Info, Survey, Target, survey};
 use super::ways::{Paths, Shared};
-use super::{Ear, Hearing, Music, Room, SoundSource};
+use super::{Ear, EchoMode, Hearing, Music, Room, SoundSource};
 use crate::game::{Place, Sound};
 use crate::inspect::round;
 use crate::library::Library;
@@ -104,7 +104,6 @@ struct Playing {
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
-    echo_picture: RefCell<Option<Box<EchoPicture>>>,
     /// The speaker publishes its picture here. Inspect can only read it.
     pub(super) paths: Shared,
     /// Graph validation and on-demand answers without a speaker. An inspector
@@ -114,6 +113,8 @@ pub struct Now {
     room_world: OnceCell<Rc<()>>,
     /// The rooms and names of the responses that the mixer has taken into its slots. `None` without a speaker.
     responses: RefCell<Option<[Option<Playing>; ROOMS]>>,
+    /// How much is heard of each slot that has the echo of the scene. `None` without a speaker.
+    pub(super) scene: RefCell<Option<[Option<(f32, Info)>; ROOMS]>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// The entities whose [`SoundSource`] plays, with its file.
@@ -131,26 +132,9 @@ pub struct Now {
     library: u32,
 }
 
-type EchoSlots = [Option<(f32, Info)>; agentengine_audio::ROOMS];
-
-#[derive(Default)]
-struct EchoPicture {
-    rays: u32,
-    slots: EchoSlots,
-}
-
 impl Now {
     pub(super) fn room_world(&self) -> Weak<()> {
         Rc::downgrade(self.room_world.get_or_init(Rc::default))
-    }
-
-    pub(super) fn publish_echo(&self, enabled: bool, rays: u32, slots: EchoSlots) {
-        let mut held = self.echo_picture.borrow_mut();
-        if enabled {
-            **held.get_or_insert_with(Box::default) = EchoPicture { rays, slots };
-        } else {
-            *held = None;
-        }
     }
 
     /// The speaker tells what the mixer has accepted, and nothing that it has only asked for.
@@ -174,8 +158,8 @@ impl Now {
     pub fn leave_world(&mut self) {
         self.followers.clear();
         self.room_world = OnceCell::new();
-        *self.echo_picture.get_mut() = None;
         *self.responses.get_mut() = None;
+        *self.scene.get_mut() = None;
         self.forget_paths();
     }
 
@@ -454,11 +438,7 @@ impl Now {
                 }
             }
         };
-        let hearing = around.hearing();
-        let echo_rays = hearing
-            .filter(|h| h.echo == super::EchoMode::Scene)
-            .map(|_| self.echo_picture.borrow().as_ref().map_or(0, |p| p.rays));
-        let hearing = hearing.filter(|hearing| hearing.walls);
+        let hearing = around.hearing().filter(|hearing| hearing.walls);
         let routed = hearing.filter(|h| h.routes());
         if let Some(hearing) = routed
             && self.paths.borrow().is_none()
@@ -508,14 +488,14 @@ impl Now {
             loud *=
                 f64::from(track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain));
             let mut entry = json!({"sound": sound.name, "loud": round(loud, 3)});
-            if routed.is_some() {
+            if let Some(hearing) = routed {
                 entry["rays"] = json!(paths.map_or(0, |p| p.rays));
                 if pending {
                     entry["pending"] = true.into();
                 }
-            }
-            if let Some(rays) = echo_rays {
-                entry["echo_rays"] = json!(paths.map_or(rays, |p| p.echo_rays));
+                if hearing.echo == super::EchoMode::Scene {
+                    entry["echo_rays"] = json!(paths.map_or(0, |p| p.echo_rays));
+                }
             }
             if let Some(route) = track.and_then(|track| track.route.as_ref()) {
                 let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
@@ -598,32 +578,6 @@ impl Now {
 
     /// The rooms that the ear is in, the one that is heard most first.
     pub fn echo(around: &Around, library: &Library) -> Vec<Value> {
-        if around.hearing().is_some_and(|h| h.echo == super::EchoMode::Scene)
-            && let Some(now) = around.now
-            && let Some(picture) = now.echo_picture.borrow().as_deref()
-            && picture.slots.iter().any(Option::is_some)
-        {
-            let label = |id| around.world.map(|world| world.label(id)).unwrap_or_default();
-            return picture
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, entry)| {
-                    let (part, info) = (*entry)?;
-                    let room = match info.whose {
-                        Whose::Room(id) => label(id),
-                        Whose::Measured(_) => "measured".into(),
-                    };
-                    Some(json!({
-                        "room": room, "slot": slot, "part": round(part.into(), 2),
-                        "model": info.model, "seconds": info.seconds, "limited": info.limited,
-                        "size": info.size, "decay": info.decay, "open": info.open,
-                        "rays": picture.rays, "survey_rays": info.rays, "first_rays": info.first_rays,
-                        "age": info.age, "from": info.from.to_array(), "via": info.via.map(label),
-                    }))
-                })
-                .collect();
-        }
         let measures = around.hearing().is_some_and(|hearing| hearing.measure);
         let routes = around.hearing().is_some_and(Hearing::routes);
         let (around, held) = around.now.filter(|_| routes).map_or((*around, None), |now| now.picture(around));
@@ -636,7 +590,12 @@ impl Now {
             None
         };
         let Some((ear, _)) = paths.and_then(|p| p.head).or_else(|| around.head()) else { return Vec::new() };
-        let answers = around.answers_at(ear, &around.rooms(), measured.map(|measured| (0, measured)));
+        let mut answers = around.answers_at(ear, &around.rooms(), measured.map(|measured| (0, measured)));
+        let mut scene = Vec::new();
+        if around.hearing().is_some_and(|hearing| hearing.echo == EchoMode::Scene) {
+            scene = Self::scene(&around, library, ear, &mut answers);
+            answers.retain(|answer| around.names_response(answer.whose));
+        }
         let told = answers.into_iter().map(|answer| {
             let name = match answer.whose {
                 Whose::Room(entity) => around.world.map(|world| world.label(entity)).unwrap_or_default(),
@@ -656,6 +615,52 @@ impl Now {
                     "open": round(next.open.into(), 2), "at": next.center.to_array().map(|x| round(x.into(), 2))});
             }
             room
+        });
+        told.chain(scene).collect()
+    }
+
+    /// What is heard of the scene itself. Without a speaker, what one would play after a moment.
+    fn scene(around: &Around, library: &Library, ear: Vec3, answers: &mut Vec<Answer>) -> Vec<Value> {
+        let held = around.now.and_then(|now| *now.scene.borrow());
+        let slots: Vec<_> = if let Some(slots) = held {
+            slots.into_iter().flatten().collect()
+        } else {
+            let targets = around.scene_targets(&[], answers, None, ear, 1.);
+            let heard = |target: &Target| {
+                let heard = survey(around, library, target.at, false).ok();
+                let mut info = Info::new(target, heard.as_ref());
+                if let Some(heard) = heard.filter(Survey::audible) {
+                    (info.plays, info.length) = ("scene", heard.seconds);
+                }
+                (target.answer.part, info)
+            };
+            targets.iter().map(heard).collect()
+        };
+        let label = |id| around.world.map(|world| world.label(id)).unwrap_or_default();
+        let near = |x: f32| round(x.into(), 2);
+        let told = slots.into_iter().map(|(part, info)| {
+            let mut told = json!({
+                "room": match info.whose {
+                    Whose::Room(id) => label(id),
+                    Whose::Measured(_) => "measured".into(),
+                },
+                "part": near(part),
+                "plays": info.plays,
+                "seconds": near(info.decay[1]),
+                "decay": info.decay.map(near),
+                "size": info.size.map(|side| round(side.into(), 1)),
+                "open": near(info.open),
+            });
+            if info.length > 0. {
+                told["length"] = json!(near(info.length));
+            }
+            if info.limited {
+                told["limited"] = true.into();
+            }
+            if let Some(door) = info.via {
+                told["via"] = label(door).into();
+            }
+            told
         });
         told.collect()
     }

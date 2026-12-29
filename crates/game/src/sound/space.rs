@@ -9,7 +9,7 @@ use super::rays::Rays;
 use super::trace::Target;
 use super::ways::Paths;
 use crate::game::Place;
-use agentengine_audio::Reverb;
+use agentengine_audio::{ROOMS, Reverb};
 use agentengine_core::{Transform3D, Vec3};
 use agentengine_reflect::{Hit, Reflect, Wall};
 use agentengine_world::{Entity, Transform, Transform2, World};
@@ -257,9 +257,14 @@ impl<'a> Around<'a> {
         self.answers_at(head, rooms, measured)
     }
 
-    /// Use a marked room for ownership and level, and never override a named
-    /// response. The free slot can face the largest reachable room, even in
-    /// the absence of a source there. An unmarked scene needs no room entity.
+    /// Whether the echo of a room is a file that it names.
+    pub(super) fn names_response(&self, whose: Whose) -> bool {
+        let Whose::Room(id) = whose else { return false };
+        self.world.and_then(|world| world.get::<Room>(id)).is_some_and(|room| room.response.is_some())
+    }
+
+    /// Who wants the echo of the scene, and from where it is measured. What no room covers has one too. A free
+    /// slot is for the largest room behind an open door, also while nothing sounds there.
     pub(super) fn scene_targets(
         &self,
         rooms: &[Box3],
@@ -268,40 +273,33 @@ impl<'a> Around<'a> {
         ear: Vec3,
         metre: f32,
     ) -> Vec<Target> {
-        let named = |answer: Answer| {
-            let Whose::Room(id) = answer.whose else { return false };
-            self.world.and_then(|w| w.get::<Room>(id)).is_some_and(|r| r.response.is_some())
-        };
-        if wanted.is_empty() {
+        let left = 1. - wanted.iter().map(|answer| answer.part).sum::<f32>();
+        if left > 0.01 && wanted.len() < ROOMS {
             wanted.push(Answer {
                 whose: Whose::Measured(0),
-                part: 1.,
+                part: left,
                 reverb: Reverb::SMALL_ROOM,
                 level: 1.,
                 dull: 0.,
             });
         }
-        let mut targets = Vec::with_capacity(2);
-        let first = wanted[0];
-        if !named(first) {
-            targets.push(Target { answer: first, at: ear, via: None, turn: Vec3::ZERO });
-        }
-        if wanted.len() == 1
-            && let Some(paths) = paths.filter(|p| p.current)
+        let here = |answer: &Answer| Target { answer: *answer, at: ear, via: None, turn: Vec3::ZERO };
+        let mut targets: Vec<Target> = wanted.iter().map(here).collect();
+        if wanted.len() < ROOMS
+            && let Some(paths) = paths.filter(|paths| paths.current)
             && let Some((last, _)) = paths.head
             && last.distance_to(ear) < f64::from(metre)
             && let Some(next) = paths.doors.neighbor(last)
-            && first.whose != Whose::Room(next.room)
-            && let Some(room) = rooms.iter().find(|r| r.entity == next.room)
+            && let Some(room) = rooms.iter().find(|room| room.entity == next.room)
+            && wanted.iter().all(|answer| answer.whose != Whose::Room(next.room))
         {
             let distance = ear.distance_to(next.center) as f32 / metre;
             let answer = room.answer(0.25 * next.open.sqrt() / (1. + distance * 0.25));
+            let at = room.inverse.affine_inverse().origin;
             wanted.push(answer);
-            if !named(answer) {
-                let at = room.inverse.affine_inverse().origin;
-                targets.push(Target { answer, at, via: Some(next.opening), turn: ear.direction_to(next.center) });
-            }
+            targets.push(Target { answer, at, via: Some(next.opening), turn: ear.direction_to(next.center) });
         }
+        targets.retain(|target| !self.names_response(target.answer.whose));
         targets
     }
 
