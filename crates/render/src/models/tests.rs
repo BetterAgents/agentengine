@@ -305,3 +305,45 @@ fn skin_branches_stay_linear_and_their_neighbours_fade_over_three_rounds() -> Re
     assert_eq!(bends[0].dual[1], 0);
     Ok(())
 }
+
+#[test]
+fn skin_spread_moves_a_vertex_by_joints_that_the_model_does_not_have() -> Result<()> {
+    let row = [(1, 0.75), (0, 0.25)];
+    let mut model = model(2, &[(&[0, 1], split([&row; 2]))])?;
+    // The same mesh once more, stiff on a node of its own.
+    let node = agentengine_assets::Node { mesh: Some(0), ..model.nodes[0].clone() };
+    model.nodes.push(node);
+    let count = model.joints().len();
+    // Half of what the second bone holds goes to an extra joint at the top corner alone.
+    let spread = |at: Vec3, joints: &mut [u16; 8], weights: &mut [f32; 8]| {
+        assert_eq!((joints[..2].to_vec(), weights[4..].to_vec()), (vec![1, 0], vec![0.; 4]));
+        if at == Vec3::UP {
+            (joints[4], weights[4], weights[0]) = (count as u16, weights[0] / 2., weights[0] / 2.);
+        }
+    };
+    let suit = skin_spread(&model, &[], count + 1, &spread)?;
+    assert_eq!(suit.joints(), count + 1);
+    let figure = suit.figure();
+    let mut pose = vec![Transform3D::IDENTITY; count + 1];
+    pose[count].origin = Vec3::RIGHT * 8.;
+    figure.pose(&pose, &[])?;
+    let (still, mesh) = (skin(&model, &[])?, figure.mesh());
+    let far: Vec<f32> = still.mesh().points(0).iter().zip(mesh.points(0).iter()).map(|(a, b)| b.x - a.x).collect();
+    let tops = still.mesh().points(0).iter().map(|p| *p == Vec3::UP).collect::<Vec<_>>();
+    assert_eq!(tops.iter().filter(|top| **top).count(), 4);
+    for (i, (far, top)) in far.iter().zip(&tops).enumerate() {
+        // The stiff copy comes behind the six corners of the skinned one.
+        let want = if *top && i < 6 { 3. } else { 0. };
+        assert!((far - want).abs() < 1e-3, "{i}: {far} m");
+    }
+    // A joint past the end is a fault and no picture.
+    assert!(skin_spread(&model, &[], count, &spread).is_err());
+    // What nobody passes on is drawn as without the extra joints.
+    let same = skin_spread(&model, &[], count, &|_, _, _| {})?;
+    let turn: Vec<_> = model.joints().iter().map(|joint| turned(joint.node)).collect();
+    let [a, b] = [&still, &same].map(|suit| suit.figure());
+    a.pose(&turn, &[])?;
+    b.pose(&turn, &[])?;
+    assert_eq!(a.mesh().points(0), b.mesh().points(0));
+    Ok(())
+}

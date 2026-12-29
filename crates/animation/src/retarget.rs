@@ -218,7 +218,7 @@ fn pairs(from: &Skeleton, to: &Skeleton) -> Vec<Option<usize>> {
 }
 
 /// The part of a body that a bone is, and its side.
-fn role(name: &str) -> Option<(&'static str, Option<usize>)> {
+pub(crate) fn role(name: &str) -> Option<(&'static str, Option<usize>)> {
     let side = side(name);
     let mut name = plain(name);
     for word in ["left", "right"] {
@@ -396,6 +396,11 @@ pub(crate) fn part(skeleton: &Skeleton, wanted: &str, side: Option<usize>) -> Op
         // Nobody writes a side to the hips, but `Hip_R` is a leg.
         found.is_some_and(|(name, own)| name == wanted && own == side)
     })
+}
+
+/// The bone for the usual name of a part, such as `forearm.l`.
+pub(crate) fn named(skeleton: &Skeleton, name: &str) -> Option<usize> {
+    role(name).and_then(|(name, side)| part(skeleton, name, side))
 }
 
 /// The upper and the lower bone of the arm or the leg to which a bone belongs: a hand can have a wrist above it.

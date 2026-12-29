@@ -20,6 +20,10 @@ pub struct Rig {
     /// The other two of somebody who goes on four, such as `forefoot.l` and `forefoot.r` beside `foot.l` and `foot.r`.
     pub(crate) others: Option<[Foot; 2]>,
     pub(crate) joints: Arc<[Joint]>,
+    /// So many of them bend a skin. A stiff mesh hangs on each of the others.
+    pub(crate) skinned: usize,
+    /// More joints for the picture, if the graph asks for them.
+    pub(crate) twist: Option<Arc<crate::twist::Palette>>,
 }
 
 /// What the keys of a clip tell.
@@ -42,8 +46,8 @@ pub(crate) struct Foot {
     pub toe: usize,
 }
 
-/// What a renderer needs to draw a figure: a matrix for each of [`Model::joints`], and the weight of each
-/// morph target.
+/// What a renderer needs to draw a figure: a matrix for each of [`Model::joints`] and then of a
+/// [`crate::twist::Palette`], and the weight of each morph target.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
     pub matrices: Vec<Transform3D>,
@@ -60,6 +64,8 @@ impl Rig {
             feet: None,
             others: None,
             joints: model.joints().into(),
+            skinned: model.skins.iter().map(|skin| skin.joints.len()).sum(),
+            twist: None,
         };
         [rig.feet, rig.others] = feet(&rig.skeleton);
         Clip::of(model).into_iter().for_each(|clip| rig.add_clip(clip));
