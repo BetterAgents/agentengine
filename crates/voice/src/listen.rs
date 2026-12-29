@@ -141,6 +141,12 @@ impl Listener {
 
     pub(super) fn skip(&mut self, steps: i64) {
         self.now += steps * STEP;
+        if steps > 0 {
+            for slot in &mut self.slots {
+                // Two queue measurements no longer span one worker step.
+                slot.callback_lag = None;
+            }
+        }
     }
 
     /// Set volume from 0 to 2. Zero and non-finite values discard this speaker's
@@ -214,6 +220,8 @@ struct Slot {
     buffered: bool,
     // Expected queue depth after the previous step, before the next read.
     queued: usize,
+    // Samples already due but still waiting for a device callback.
+    callback_lag: Option<usize>,
 }
 
 impl Slot {
@@ -256,6 +264,27 @@ impl Slot {
         matches!(arrival, Arrival::Restart(_))
     }
 
+    // Exclude samples already due from the time left to wait for repair.
+    fn available(&mut self, queued: usize) -> usize {
+        let step = STEP as usize;
+        let consumed = self.queued.saturating_sub(queued);
+        self.queued = queued;
+        self.buffered |= queued != 0;
+
+        if self.stream.is_none() {
+            self.callback_lag = None;
+        } else if self.buffered && (self.callback_lag.is_some() || consumed.abs_diff(step) > 1) {
+            // A smooth clock can move by a sample. Once reads come in
+            // bursts, add one step and subtract the measured consumption.
+            // After any read, less than a step can remain due. Without a
+            // read, everything due must still fit inside one callback.
+            let limit = if consumed == 0 { CALLBACK } else { step } - 1;
+            let remaining = self.callback_lag.map_or(limit, |lag| (lag + step).saturating_sub(consumed));
+            self.callback_lag = Some(remaining.min(limit));
+        }
+        queued.saturating_sub(self.callback_lag.unwrap_or(0))
+    }
+
     fn play(&mut self, now: i64, speaker: u8, volume: f32, report: &mut Speaker, ear: &mut dyn Ear) -> Result {
         if self.stream.is_none() && now >= self.due {
             report.level = 0.;
@@ -271,33 +300,20 @@ impl Slot {
         report.target_ms = (target / MS) as u32;
         let earliest = self.wait.earliest(seq);
         let queued = ear.waiting(speaker);
-        let demand = if queued == self.queued { CALLBACK } else { STEP as usize };
-        self.queued = queued;
-        self.buffered |= queued != 0;
+        let available = self.available(queued);
         if queued >= RESERVE {
             return Ok(());
         }
         let at = now + queued as i64;
-        // Follow small device clock corrections directly. A jump forward
-        // by more than 1 ms can be a callback that hasn't drained yet.
-        // Count those samples once, bounding the estimate by one packet.
         let start = if self.stream.is_none() {
             (earliest + target).max(self.due).max(at)
         } else if !self.buffered {
             self.due.max(at)
-        } else if at > self.due + MS {
-            self.due.max(at - FRAME as i64).max(now)
         } else {
-            at
+            now + available as i64
         };
-        if start >= now + STEP && start > at {
-            return Ok(());
-        }
         let present = self.packets.front().is_some_and(|&(n, _)| n == seq);
-        // Give a late packet or its repair another step only if the queue
-        // can cover that step. After a step with no read, a whole callback
-        // can land at once. The sample deadline also covers mixed sizes.
-        if !present && queued >= demand && start >= now + STEP {
+        if start >= now + STEP && (start > at || !present) {
             return Ok(());
         }
         self.played = Some(seq);

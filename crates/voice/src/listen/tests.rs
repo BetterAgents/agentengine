@@ -490,63 +490,82 @@ fn a_smooth_device_leaves_one_last_step_for_repair() {
     assert_eq!(ear.queued, FRAME);
 }
 
+fn callbacks(blocks: &[usize], batches: Vec<Vec<Packet>>, warmup: i64) -> (Speaker, u32, usize) {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock::default();
+    let mut sizes = blocks.iter().copied().cycle();
+    let mut size = sizes.next().unwrap();
+    let mut callback = size;
+    let mut shortfall = 0;
+    let mut peak = 0;
+    for (tick, batch) in batches.into_iter().enumerate() {
+        // Consume whole callbacks at their exact cumulative sample times.
+        while callback <= tick * STEP as usize {
+            let slot = &listener.slots[0];
+            if slot.stream.is_some() {
+                shortfall += size.saturating_sub(ear.queued);
+                // A single packet cannot prime a larger callback on its own.
+                // Under jitter allow the window time to learn the line.
+                if slot.played.unwrap() >= warmup {
+                    assert!(ear.queued >= size, "sample {callback}, need {size}, have {}", ear.queued);
+                }
+            }
+            ear.queued = ear.queued.saturating_sub(size);
+            size = sizes.next().unwrap();
+            callback += size;
+        }
+        for packet in batch {
+            wire.offer(packet);
+        }
+        listener.step(&wire, &mut ear);
+        peak = peak.max(listener.state()[0].delay_ms);
+        assert!(ear.queued <= RESERVE + 2 * FRAME);
+    }
+    let report = listener.state()[0];
+    assert_eq!(report.dropped, 0);
+    assert_eq!(report.lost, report.repaired + report.filled);
+    (report, peak, shortfall)
+}
+
+#[test]
+fn loss_before_a_512_frame_read_or_a_change_in_callback_size_does_not_underrun() {
+    let input = packets(32, false);
+    for blocks in [&[512usize][..], &[512, 320, 960, 320, 960, 480], &[448, 384, 240, 480, 240, 896, 384]] {
+        let mut batches = arrivals(&input, false, 0, false);
+        // The 512-frame device needs the first 32 samples of the missing
+        // packet at sample 5632, before the next worker step at 5760.
+        batches[5 * 2].clear();
+        let (report, peak, shortfall) = callbacks(blocks, batches, 1);
+        assert_eq!(shortfall, 0, "{blocks:?}");
+        assert_eq!((report.lost, report.filled, report.target_ms), (1, 1, 20));
+        assert_eq!(report.decoded, input.len() as u64 - 1);
+        assert!(peak <= 40);
+    }
+}
+
 #[test]
 fn burst_callbacks_have_a_reserve_without_adding_a_packet_to_the_jitter_target() {
     let plain = packets(700, false);
     let repair = packets(700, true);
-    for blocks in [&[1024usize][..], &[256, 768, 1024, 512, 1024][..]] {
+    let mut rng = Random(43);
+    let varying = (0..1536).map(|_| 64 + rng.below(961) as usize).collect::<Vec<_>>();
+    for blocks in [&[512usize][..], &[1024], &[256, 768, 1024, 512, 1024], &varying] {
         for (jitter, loss, bursts) in
             [(false, 0, false), (true, 0, false), (false, 12, false), (true, 12, false), (true, 5, true)]
         {
             let input = if loss == 0 { &plain } else { &repair };
             let warmup = if jitter { 15 } else { 1 };
-            let wire = Wire::default();
-            let mut listener = Listener::new();
-            let mut ear = Clock::default();
-            let mut sizes = blocks.iter().copied().cycle();
-            let mut size = sizes.next().unwrap();
-            let mut callback = size;
-            let mut shortfall = 0;
-            let mut peak = 0;
-            for (tick, batch) in arrivals(input, jitter, loss, bursts).into_iter().enumerate() {
-                // Only consume whole callbacks, at their exact cumulative
-                // sample times. A 1024-frame callback spans 2 or 3 steps.
-                while callback <= tick * STEP as usize {
-                    let slot = &listener.slots[0];
-                    if slot.stream.is_some() {
-                        shortfall += size.saturating_sub(ear.queued);
-                        // The first packet cannot fill a larger callback by
-                        // itself. With jitter, allow the window to learn the line.
-                        if slot.played.unwrap() >= warmup {
-                            assert!(
-                                ear.queued >= size,
-                                "underrun at step {tick}, {blocks:?}, jitter {jitter}, loss {loss}"
-                            );
-                        }
-                    }
-                    ear.queued = ear.queued.saturating_sub(size);
-                    size = sizes.next().unwrap();
-                    callback += size;
-                }
-                for packet in batch {
-                    wire.offer(packet);
-                }
-                listener.step(&wire, &mut ear);
-                peak = peak.max(listener.state()[0].delay_ms);
-                assert!(ear.queued <= RESERVE + 2 * FRAME);
-            }
-            let report = listener.state()[0];
+            let (report, peak, shortfall) = callbacks(blocks, arrivals(input, jitter, loss, bursts), warmup);
             let variation = if jitter { 80 } else { 0 };
             assert_eq!(report.target_ms, variation + 20);
-            assert!(peak <= variation + 40, "{peak} ms with {blocks:?}, jitter {jitter}");
+            assert!(peak <= variation + 40, "{peak} ms with {} callback sizes, jitter {jitter}", blocks.len());
             assert!(shortfall * 100 < input.len() * FRAME, "{shortfall} missing samples");
-            assert_eq!(report.dropped, 0);
-            assert_eq!(report.lost, report.repaired + report.filled);
             if loss == 0 {
                 assert!(report.filled * 100 < input.len() as u64);
                 assert_eq!(report.decoded + report.late, input.len() as u64);
             } else {
-                assert!(report.repaired > 0 && report.filled > 0, "{report:?}");
+                assert!(report.repaired > 0 && report.filled > 0, "{report:?} jitter {jitter}");
             }
         }
     }
