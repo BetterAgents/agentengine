@@ -6,7 +6,7 @@ use crate::host::{Host, known, size, whole};
 use crate::menu::Menu;
 use crate::picture::{Shot, reference};
 use crate::session::Session;
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, jobs};
 use agentengine_platform::{all_instructions, allocations, instructions, processor_time};
 use agentengine_reflect::{Value, json};
 use agentengine_sim::StateHash;
@@ -161,7 +161,8 @@ impl Host<dyn AnyGame> {
 
 impl<G: Game> Host<G> {
     /// `{"ticks": 100, "pictures": 8, "again": 6, "size": [1920, 1080]}`: what one of each costs this thread, the hash of
-    /// the state after the ticks, and one of each picture.
+    /// the state after the ticks, and one of each picture. This thread does all of the physics alone meanwhile, or the
+    /// number would not be the same again.
     pub(crate) fn work_verb(&mut self, args: &Value) -> Result<Value> {
         known(args, "work", &["ticks", "pictures", "again", "size"])?;
         let count = |name: &str, usual: u64| whole(args, name, usual).map(|count| count.min(10_000));
@@ -170,7 +171,7 @@ impl<G: Game> Host<G> {
         if pictures > 0 {
             self.can_draw()?;
         }
-        self.as_played(|host, live| {
+        let count = |host: &mut Self, live: &Session<G>| {
             let (mut tick, mut picture) = (Least::default(), Least::default());
             let (mut hashes, mut card) = (Vec::new(), Vec::new());
             for _ in 0..again {
@@ -219,7 +220,8 @@ impl<G: Game> Host<G> {
                 told["pictures"] = host.hashes_of_pictures(live, pictures, size)?.into();
             }
             Ok(told)
-        })
+        };
+        jobs::by_one(|| self.as_played(count))
     }
     /// `{"pictures": 8, "size": [1920, 1080]}`: for each picture how long the graphics card took, as `ms` and as `times` the
     /// time of fixed work in the same moment, which does not change with the clock of the card.
