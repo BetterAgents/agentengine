@@ -75,7 +75,7 @@ scale = 0.01                                  # And `turn = 180`.
 - [People that share their clips, walk everywhere and fight](Moving.md): `clips_from` for one file of clips for all,
   `pace` with two names, `feet.stay`, windows in which a blow hits, pauses, death, aiming, both hands, `build`,
   `skin` and `joints` for arms that twist.
-- [tidy](Tidy.md) makes small files with few keys out of what artists and their tools leave.
+- [Walks from recordings](Matching.md): `match = "walks"` in a state. [tidy](Tidy.md) makes small files with few keys.
 - `library.add_clips("hero.glb", "run.glb", &model)?` takes clips for one model alone.
 - `describe(&model)` is a model in words, `review` what is wrong with it and a fix. `overlay` draws bones and names.
 - `mannequin()` is the figure of the engine: `idle`, `walk`, `run`, `jump`, `fall`, `wave`. Bones are `hips`,
