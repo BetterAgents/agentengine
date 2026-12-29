@@ -54,6 +54,14 @@ fn air_open(way: vec3f) -> vec3f {
     return frame.air.color * (frame.ambient + frame.air.sun * air_phase(dot(way, frame.air.sun_way)));
 }
 
+// In the air, two parallel lights share a direction. Keep an independent fill at full strength.
+fn covered_air_sun(through: f32) -> vec3f {
+    if !fill_is_sun() && dot(frame.sun, frame.fill) > 0.999 {
+        return max(vec3f(0.0), frame.air.sun - frame.sun_color * (1.0 - through));
+    }
+    return frame.air.sun * through;
+}
+
 // Past the last slice there are no local shadow maps, but the clouds still reach the air.
 // Sample the middle of each half of the scattered light. In thick fog this puts both samples
 // close to the grid even when the far end is a kilometre away.
@@ -103,8 +111,8 @@ fn air_before(place: vec3f) -> vec4f {
         let long = length(way);
         let more = exp(-frame.air.density * long * air_between(air_height(start), air_height(point)));
         if COVER {
-            let sun = frame.air.sun * air_phase(dot(way / long, frame.air.sun_way));
-            let open = frame.air.color * (frame.ambient + sun * air_cover(start, way, more));
+            let sun = covered_air_sun(air_cover(start, way, more));
+            let open = frame.air.color * (frame.ambient + sun * air_phase(dot(way / long, frame.air.sun_way)));
             light += open * (left * (1.0 - more));
         } else {
             light += air_open(way / long) * (left * (1.0 - more));

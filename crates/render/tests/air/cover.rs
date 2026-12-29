@@ -252,6 +252,17 @@ fn the_direct_beam_in_air_stays_in_shadow_beyond_the_grid() -> Result<()> {
         picture.environment.cover = Some(full);
         let dark = stage.draw(&scene, &picture)?;
         assert!(clear[2000] > 30 && dark[2000] < 3, "{depth}: {} {}", clear[2000], dark[2000]);
+        let sun = picture.environment.sun.unwrap();
+        picture.environment.sun = Some(Directional { energy: 0., ..sun });
+        picture.environment.fill = Some(Directional { layers: 0, ..sun });
+        let soft = stage.draw(&scene, &picture)?;
+        assert_eq!(soft[2000], dark[2000]);
+        // A separate fill can shine from exactly the same direction.
+        picture.environment.fill = Some(sun);
+        let separate = stage.draw(&scene, &picture)?;
+        assert_eq!(separate[2000], clear[2000]);
+        picture.environment.fill = None;
+        picture.environment.sun = Some(sun);
     }
     Ok(())
 }
@@ -316,18 +327,29 @@ fn a_pending_cell_keeps_its_old_floor_as_the_cloud_clears_and_returns() -> Resul
     assert!(stage.draw(&scene, &picture)? == shaded);
     let Content::MultiMesh(copies) = &mut scene[item].content else { unreachable!() };
     for copy in &mut copies.instances {
-        copy.transform.origin.x += 80.;
+        copy.transform.origin.x += 20.;
     }
     assert!(!stage.renderer.stream_cells(&stage.gpu, &scene, &[&picture], false)?);
-    for (cover, expected) in [(full, &shaded), (None, &clear), (full, &shaded)] {
+    let zero = Some(Cover { amount: 0., ..layer() });
+    for (cover, expected) in [(full, &shaded), (None, &clear), (full, &shaded), (zero, &clear), (full, &shaded)] {
         picture.environment.cover = cover;
         assert!(stage.draw(&scene, &picture)? == *expected);
-        assert_eq!(stage.renderer.cover().is_some(), cover.is_some());
+        assert_eq!(stage.renderer.cover().is_some(), picture.environment.has_cover());
         let report = stage.renderer.streamed().unwrap();
         assert_eq!((report.pending, report.lists), (1, 0));
     }
     assert!(stage.renderer.stream_cells(&stage.gpu, &scene, &[&picture], true)?);
-    assert!(stage.draw(&scene, &picture)? != shaded);
+    let moved = stage.draw(&scene, &picture)?;
+    let row = 32 * 64;
+    let (left, right) = (row + 22, row + 58);
+    let sky = shaded[right];
+    assert_eq!(moved[left], sky);
+    assert!(moved[right].abs_diff(sky) > 30);
+    picture.environment.cover = None;
+    let bright = stage.draw(&scene, &picture)?;
+    assert_eq!(bright[left], sky);
+    assert!(bright[right] > moved[right] + 20);
+    assert_eq!(stage.renderer.streamed().unwrap().pending, 0);
     assert_eq!(stage.gpu.pipelines_made(), made);
     Ok(())
 }

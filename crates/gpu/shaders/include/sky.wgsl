@@ -51,11 +51,14 @@ fn cloudy_sky(at: vec2f) -> vec3f {
     let up = max(way.y, 1e-5);
     let distance = rise / up;
     let footprint = 2.0 * frame.pixel.y * select(distance, 1.0, parallel) / (abs(c[1].y) * up);
-    let level = log2(max(1.0, footprint * frame.cover.x * 512.0));
-    let amount = cloud_amount(eye.xz + way.xz * distance, level);
-    let source = frame.sun_color + select(vec3f(0.0), frame.fill_color, dot(frame.fill, frame.sun) >= 0.999);
+    let level = log2(max(1.0, footprint * abs(frame.cover.x) * 512.0));
+    let noise = cloud_noise(eye.xz + way.xz * distance, level);
+    let amount = cloud_amount(noise);
+    let source = frame.sun_color + select(vec3f(0.0), frame.fill_color, fill_is_sun());
     let toward = max(dot(way, mat3_from4(frame.inv_view) * frame.sun), 0.0);
-    let glow = 0.66 - 0.25 * amount + 0.55 * pow(toward, 12.0);
+    // The underside still varies in thickness even where the whole sky is covered.
+    let thick = smoothstep(0.36, 0.75, noise);
+    let glow = 0.85 - 0.12 * amount - 0.52 * thick + 0.55 * pow(toward, 12.0);
     let cloud = linear_to_srgb(frame.ambient * 0.9 + source * (glow / PI));
     return mix(COLOR, cloud, amount);
 }

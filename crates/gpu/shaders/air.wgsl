@@ -185,7 +185,12 @@ fn light(
         }
         var light = frame.ambient;
         if has_sun {
-            light += sunny * sun_reaches(point);
+            if COVER {
+                let sun = covered_air_sun(cover_through(point));
+                light += sun * air_phase(dot(way, frame.air.sun_way)) * sun_reaches(point);
+            } else {
+                light += sunny * sun_reaches(point);
+            }
         }
         if lit {
             light += lamps_in_air(point, way, size.y, lamps) * (room.lamp_strength * f32(TAPS / LAMP_TAPS));

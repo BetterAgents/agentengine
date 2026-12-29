@@ -1,6 +1,6 @@
 //! The shadows of particles before the sun and before lamps.
 mod common;
-use agentengine_core::{Basis, Result, Transform3D, Vec3};
+use agentengine_core::{Basis, Color, Result, Transform3D, Vec3};
 use agentengine_particles::*;
 use agentengine_render::{
     Air, Cloud, Directional, LampQuality, LampShadow, Light, Node, NodeId, Projection, Range, Shadows, Spot, Tone,
@@ -336,6 +336,7 @@ fn overhead_clouds_filter_sun_and_aligned_fill_without_smoke_or_maps() -> Result
     let other = Transform3D::IDENTITY.looking_at(Vec3::new(0.5, -1., -0.6), Vec3::UP);
     let fill = Directional { layers: 0, ..sun };
     let apart = Directional { pose: other.into(), ..fill };
+    let blue = Directional { color: Color::rgb(0.5, 0.75, 1.), ..fill };
     let layer = Cover { amount: 1., shade: 1., size: 500., height: 80., ..Default::default() };
     let (mut particles, _) = smoke(&stage, &format!("{BALL}lit = true"), [0.; 3])?;
     for cover in [None, Some(layer)] {
@@ -346,9 +347,14 @@ fn overhead_clouds_filter_sun_and_aligned_fill_without_smoke_or_maps() -> Result
     particles.finish_loading();
     stage.renderer.finish_loading();
     let made = stage.gpu.pipelines_made();
-    for (energy, second, dims) in
-        [(1., None, true), (0., Some(fill), true), (1., Some(fill), true), (0., Some(apart), false)]
-    {
+    for (energy, second, dims) in [
+        (1., None, true),
+        (0., Some(fill), true),
+        (1., Some(fill), true),
+        (0., Some(apart), false),
+        (0., Some(blue), false),
+        (0., Some(Directional { layers: 1, ..fill }), false),
+    ] {
         stage.view.environment.sun = Some(Directional { energy, ..sun });
         stage.view.environment.fill = second;
         let mut take = |cover| {

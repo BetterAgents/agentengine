@@ -136,7 +136,8 @@ impl Frame {
         self.cover_height = (f64::from(cover.height) - y) as f32;
         let shade = if env.sun.is_some() { cover.shade } else { 0. };
         let edge = if cover.draw { Cover::SOFT } else { -Cover::SOFT };
-        self.cover = [1. / cover.size, cover.threshold(), edge, shade];
+        let frequency = if env.fill_is_sun() { -1. } else { 1. } / cover.size;
+        self.cover = [frequency, cover.threshold(), edge, shade];
     }
 }
 

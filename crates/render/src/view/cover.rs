@@ -131,6 +131,15 @@ impl Environment {
         self.cover.is_some_and(|c| c.amount > 0. && (c.shade > 0. || c.draw))
     }
 
+    /// The soft shaders use the sun's maps with a matching fill for the light itself.
+    pub(crate) fn fill_is_sun(&self) -> bool {
+        let (Some(sun), Some(fill)) = (self.sun, self.fill) else { return false };
+        sun.energy == 0.
+            && fill.layers == 0
+            && fill.color == sun.color
+            && crate::pose::dot(sun.pose.orthonormal().axes[2], fill.pose.orthonormal().axes[2]) >= 0.999
+    }
+
     pub(crate) fn sun_for_grid(&self, grid: &ProbeGrid) -> f32 {
         self.sun_for_box(grid.center.to_array().map(f64::from), grid.size.to_array().map(f64::from))
     }

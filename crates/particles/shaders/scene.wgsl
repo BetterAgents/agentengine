@@ -108,16 +108,12 @@ fn sun_way() -> vec3f {
 // the same way.
 fn fill_through(point: vec3f, radius: f32) -> f32 {
     let depth = -point.z;
-    if dot(frame.fill, frame.sun) < 0.999 {
+    if depth >= frame.shadow_split.y || dot(frame.fill, frame.sun) < 0.999 {
         return 1.0;
     }
-    let through = sun_filters(point, radius);
-    if depth >= frame.shadow_split.y {
-        return through.overhead;
-    }
-    var light = through.local;
+    var light = smoke_through(point + frame.sun * radius);
     light = mix(light, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
-    return mix(1.0, light, frame.shadow_opacity) * through.overhead;
+    return mix(1.0, light, frame.shadow_opacity);
 }
 fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32, hard: bool, radius: f32) -> vec3f {
     let albedo = srgb_to_linear(max(color, vec3f(0.0)));
@@ -127,8 +123,11 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
     var fill = max((dot(normal, frame.fill) + wrap) / (1.0 + wrap), 0.0);
     if SMOKE {
         fill *= fill_through(point, radius);
-    } else if COVER {
-        fill *= fill_through(point, radius);
+    }
+    if COVER {
+        if fill_is_sun() {
+            fill *= cover_through(point);
+        }
     }
     let thin = select(exp(-1.1 * inside), 1.0, hard);
     let lamps = glow + lamps_here(point, select(vec3f(0.0), normal, kind.draw == DRAW_MESH), radius);
@@ -137,7 +136,7 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
     // In a soft scene the sun has no light of its own, so there is nothing to look up.
     if COVER {
         if any(frame.sun_color > vec3f(0.0)) {
-            reach = sun_reaches_ball(point, radius);
+            reach = sun_reaches_ball(point, radius) * cover_through(point);
         }
     } else if !SMOKE || any(frame.sun_color > vec3f(0.0)) {
         reach = sun_reaches_ball(point, radius);

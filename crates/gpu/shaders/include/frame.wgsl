@@ -93,7 +93,7 @@ struct Frame {
     before_clip: mat4x4f,
     // Offset of both layers in tiles at the floating origin.
     cover_offset: vec4f,
-    // Tiles per metre, noise threshold, edge width (positive to draw), shade.
+    // Tiles per metre (negative for a soft sun), noise threshold, edge width (positive to draw), shade.
     cover: vec4f,
     cover_height: f32,
     time_before: f32,

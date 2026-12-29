@@ -1,4 +1,4 @@
-// How much of a light reaches a point in the air, where nothing has a hard edge: one look into the map is enough.
+// How much light gets past the local shadow maps to a point in the air, where nothing has a hard edge: one look into the map is enough.
 #include "frame.wgsl"
 #include "smoke.wgsl"
 
@@ -35,15 +35,9 @@ fn lamp_reaches_ball(index: u32, point: vec3f, radius: f32) -> f32 {
     return mix(1.0, lit, map.opacity);
 }
 fn sun_reaches_ball(point: vec3f, radius: f32) -> f32 {
-    var through = SunFilters(1.0, 1.0);
-    if SMOKE {
-        through = sun_filters(point, radius);
-    } else if COVER {
-        through = sun_filters(point, radius);
-    }
     let depth = -point.z;
     if depth >= frame.shadow_split.y {
-        return through.overhead;
+        return 1.0;
     }
     let near = depth < frame.shadow_split.x;
     let far_place = (frame.shadow_far * vec4f(point, 1.0)).xyz;
@@ -51,8 +45,8 @@ fn sun_reaches_ball(point: vec3f, radius: f32) -> f32 {
     let place = select(far_place, near_place, near);
     var lit = textureSampleCompareLevel(shadow_atlas, shadow_compare, place.xy, place.z);
     if SMOKE {
-        lit *= through.local;
+        lit *= smoke_through(point + frame.sun * radius);
     }
     lit = mix(lit, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
-    return mix(1.0, lit, frame.shadow_opacity) * through.overhead;
+    return mix(1.0, lit, frame.shadow_opacity);
 }

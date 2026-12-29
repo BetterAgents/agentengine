@@ -96,7 +96,7 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f) -> f32 {
     return light;
 }
 
-fn soft_shadow(normal: vec3f, local: f32) -> f32 {
+fn soft_shadow(normal: vec3f) -> f32 {
     // Keep one exit here too. Even pixels outside the shadow maps take part in quad_mean.
     let depth = -VERTEX.z;
     let skip = depth >= frame.shadow_split.y || dot(normal, frame.fill) <= 0.0;
@@ -113,7 +113,7 @@ fn soft_shadow(normal: vec3f, local: f32) -> f32 {
             shadow = mix(near, shadow, smoothstep(frame.shadow_split.x * 0.8, frame.shadow_split.x, depth));
         }
         if SMOKE {
-            shadow *= local;
+            shadow *= smoke_through(VERTEX);
         }
         shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
         shadow = mix(1.0, shadow, frame.shadow_opacity);
@@ -210,11 +210,10 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
     // unless the sky keeps the original four-lane mean.
     let receiver = dot(front, frame.fill) > 0.0 || -VERTEX.z >= frame.shadow_split.y;
     let facing = select(0.0, 1.0, frame.shadow_tests == 0u || receiver);
-    let through = surface_sun(VERTEX);
-    var shadow = quad_mean(soft_shadow(front, through.local) * facing) / max(0.25, quad_mean(facing));
+    var shadow = quad_mean(soft_shadow(front) * facing) / max(0.25, quad_mean(facing));
     if COVER {
-        if dot(frame.fill, frame.sun) >= 0.999 {
-            shadow *= through.overhead;
+        if fill_is_sun() {
+            shadow *= cover_through(VERTEX);
         }
     }
     if dot(front, frame.fill) > -0.05 {
