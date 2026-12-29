@@ -38,6 +38,11 @@ impl FileModels {
     const TEXT: usize = 4 << 20;
     const NAME: usize = 4096;
 
+    pub(crate) fn supplied(&self, name: &str) -> bool {
+        self.names.binary_search_by(|known| known.as_str().cmp(name)).is_ok()
+            || self.pending.binary_search_by(|known| known.as_str().cmp(name)).is_ok()
+    }
+
     fn accepts(names: &[String], name: &str, left: &mut usize) -> bool {
         if names.len() >= Self::COUNT
             || name.is_empty()
@@ -351,12 +356,7 @@ pub(crate) fn omit_models(
         }
         _ => None, // The older format did not identify individual files.
     };
-    let supplied = |name: &str| {
-        records.is_some_and(|list| {
-            list.names.binary_search_by(|known| known.as_str().cmp(name)).is_ok()
-                || list.pending.binary_search_by(|known| known.as_str().cmp(name)).is_ok()
-        })
-    };
+    let supplied = |name: &str| records.is_some_and(|list| list.supplied(name));
     let mut seen = BTreeMap::new();
     let mut missing = |name: &str| {
         *seen.entry(name.to_owned()).or_insert_with(|| {

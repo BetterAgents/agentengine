@@ -313,6 +313,24 @@ pub struct Moment<G: Game> {
     profile: Profile,
 }
 
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+impl<G: Game> Moment<G> {
+    fn supplied_model(&self, _name: &str, file: &str) -> bool {
+        if let Some(layers) = &self.layers {
+            let stock = layers.geometry.get().and_then(|geometry| geometry.stock.as_ref());
+            return layers
+                .assets()
+                .chain(stock)
+                .any(|assets| !assets.named(agentengine_assets::Kind::Model, file).is_empty());
+        }
+        #[cfg(feature = "physics")]
+        if let Some(models) = &self.models {
+            return models.supplied(_name);
+        }
+        false
+    }
+}
+
 /// What the graphics card needs beside a composed picture.
 #[derive(Clone, Copy)]
 pub(crate) struct Live<'a> {
@@ -1498,8 +1516,11 @@ impl<G: Game> Session<G> {
         #[cfg(feature = "mods")]
         let mixed = self.mixed_files(copy.base().layers.as_deref());
         #[cfg(feature = "mods")]
-        if mixed {
-            self.base().rebind(&mut copy.state.game, &copy.state.base.scenes)?;
+        if mixed || self.edited_room(files.as_ref(), &copy.state.base.scenes) {
+            let donor = &copy.state.base;
+            self.base().rebind(&mut copy.state.game, &donor.scenes, &|_, file| {
+                donor.library.path(agentengine_assets::Kind::Model, file).is_some()
+            })?;
         }
         if let Some(files) = &files {
             self.restore_map_files(files);
@@ -1535,6 +1556,13 @@ impl Session<dyn AnyGame> {
             (None, None) => false,
             _ => true,
         }
+    }
+
+    #[cfg(feature = "mods")]
+    fn edited_room(&self, files: Option<&MapFiles>, donor: &Arc<agentengine_scene::Scenes>) -> bool {
+        // Maps carry their own worker and files. Rooms resume against
+        // the receiving session's accepted scenes, even after stock edits.
+        files.is_none() && self.base().layers.is_some() && !Arc::ptr_eq(&self.base().scenes, donor)
     }
 
     fn restore_map_files(&mut self, files: &MapFiles) {
@@ -1689,9 +1717,11 @@ impl<G: Game> Session<G> {
         #[cfg(feature = "mods")]
         let mixed = self.mixed_files(moment.layers.as_deref());
         #[cfg(feature = "mods")]
-        if mixed {
+        if mixed || self.edited_room(moment.map_files.as_ref(), &moment.scenes) {
             let mut game = moment.game.clone();
-            if let Err(fault) = self.base().rebind(&mut game, &moment.scenes) {
+            if let Err(fault) =
+                self.base().rebind(&mut game, &moment.scenes, &|name, file| moment.supplied_model(name, file))
+            {
                 self.fault(&fault);
                 return;
             }
