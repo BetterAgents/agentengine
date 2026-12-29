@@ -103,6 +103,15 @@ pub struct Bytes {
     pub uploaded: u64,
 }
 
+impl Bytes {
+    fn add(&mut self, more: Self) {
+        self.resident += more.resident;
+        self.staging += more.staging;
+        self.queued = self.queued.saturating_add(more.queued);
+        self.uploaded = self.uploaded.saturating_add(more.uploaded);
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
     pub all: Bytes,
@@ -114,14 +123,9 @@ pub struct Totals {
 
 impl Totals {
     fn add(&mut self, item: &Item, bytes: Bytes) {
-        let kind = self.by_kind.entry(item.job.key.kind).or_default();
-        let cell = self.by_cell.entry(item.owners.keys().next().copied()).or_default();
-        for sum in [&mut self.all, kind, cell] {
-            sum.resident += bytes.resident;
-            sum.staging += bytes.staging;
-            sum.queued = sum.queued.saturating_add(bytes.queued);
-            sum.uploaded = sum.uploaded.saturating_add(bytes.uploaded);
-        }
+        self.all.add(bytes);
+        self.by_kind.entry(item.job.key.kind).or_default().add(bytes);
+        self.by_cell.entry(item.owner()).or_default().add(bytes);
     }
 }
 
@@ -139,6 +143,13 @@ struct Item {
     last: u64,
     // For each cell, the picture and the best priority among its cameras.
     owners: BTreeMap<u64, (u64, (bool, u64))>,
+}
+
+impl Item {
+    /// The lowest cell pays for what is shared.
+    fn owner(&self) -> Option<u64> {
+        self.owners.keys().next().copied()
+    }
 }
 
 pub struct Queue {
@@ -424,6 +435,8 @@ impl Queue {
 
     pub fn totals(&self) -> Totals {
         let mut totals = self.copied.clone();
+        // Sort them once instead of looking up the cell of each.
+        let mut cells = Vec::with_capacity(self.items.len());
         for item in self.items.values() {
             let mut bytes = Bytes::default();
             match item.state {
@@ -436,7 +449,14 @@ impl Queue {
                     }
                 }
             }
-            totals.add(item, bytes);
+            totals.all.add(bytes);
+            totals.by_kind.entry(item.job.key.kind).or_default().add(bytes);
+            cells.push((item.owner(), bytes));
+        }
+        cells.sort_unstable_by_key(|(cell, _)| *cell);
+        for same in cells.chunk_by(|a, b| a.0 == b.0) {
+            let sum = totals.by_cell.entry(same[0].0).or_default();
+            same.iter().for_each(|&(_, bytes)| sum.add(bytes));
         }
         totals
     }

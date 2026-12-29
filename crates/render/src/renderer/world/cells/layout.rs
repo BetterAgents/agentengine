@@ -56,10 +56,23 @@ impl Layout {
         }
         let mut groups = Groups::default();
         // Avoid looking up a string in the ordered table for every patch of ground.
-        let mut cells: HashMap<&Arc<str>, Vec<usize>> = HashMap::new();
+        let mut known: HashMap<&Arc<str>, usize> = HashMap::new();
+        let mut cells: Vec<(Arc<str>, Vec<usize>)> = Vec::new();
+        // Most follow another one of their cell.
+        let mut last: Option<(&Arc<str>, usize)> = None;
         for (i, member) in members.iter().enumerate() {
             if let Some(cell) = scene.cell(member.id) {
-                cells.entry(&cell.name).or_default().push(i);
+                let at = last.filter(|(name, _)| Arc::ptr_eq(name, &cell.name)).map_or_else(
+                    || {
+                        *known.entry(&cell.name).or_insert_with(|| {
+                            cells.push((cell.name.clone(), Vec::new()));
+                            cells.len() - 1
+                        })
+                    },
+                    |(_, at)| at,
+                );
+                cells[at].1.push(i);
+                last = Some((&cell.name, at));
             } else {
                 groups.outside.push(i);
             }
@@ -67,7 +80,7 @@ impl Layout {
                 groups.lamps.push(i);
             }
         }
-        groups.cells = cells.into_iter().map(|(name, group)| (name.clone(), group)).collect();
+        groups.cells = cells.into_iter().collect();
         (Self { members, groups: Arc::new(groups) }, false)
     }
 

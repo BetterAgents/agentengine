@@ -469,7 +469,8 @@ pub(super) enum Previous<'a> {
 
 #[derive(Clone)]
 pub struct Materials {
-    pub kinds: Vec<Kind>,
+    /// Every list has the same ones, and they are large.
+    pub kinds: Arc<Vec<Kind>>,
     /// Per material of the dump.
     pub bound: Vec<Option<Bound>>,
     pub groups: Vec<BindGroup>,
@@ -1555,7 +1556,7 @@ impl Draft {
                 Some(s) => s.soften.clone(),
                 None => compute("reflection blur")?,
             },
-            kinds,
+            kinds: Arc::new(kinds),
             bound: vec![],
             groups: vec![],
         })
@@ -2007,7 +2008,7 @@ impl Programs {
                 .loaded
                 .get(&(main.0, format, second))
                 .into_iter()
-                .flat_map(|m| &m.kinds)
+                .flat_map(|m| &*m.kinds)
                 .filter(|k| k.base)
                 .map(|k| (k.name.clone(), k.constants.clone()));
             let later = self
@@ -2155,7 +2156,7 @@ impl Programs {
     }
     fn add(&mut self, key: TargetKey, next: Materials) {
         if let Some(old) = self.loaded.get_mut(&key) {
-            old.kinds.extend(next.kinds);
+            Arc::make_mut(&mut old.kinds).extend(next.kinds.iter().cloned());
             old.color.extend(next.color);
             old.motion.extend(next.motion);
             old.plain.extend(next.plain);

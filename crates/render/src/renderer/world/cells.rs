@@ -8,7 +8,7 @@ mod tests;
 
 use super::super::{Batch, materials::Textures};
 use super::{Pages, assembly, residency as r};
-use crate::{Content, DrawCell, Material, Mesh, Node, NodeId, Pose, Scene, Texture, Uniform, View};
+use crate::{Content, DrawCell, Material, Mesh, Node, NodeId, NodeMap, NodeSet, Pose, Scene, Texture, Uniform, View};
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::{Gpu, wgpu::Buffer};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -69,7 +69,7 @@ pub(in crate::renderer) struct Group {
 pub(in crate::renderer) struct Frame {
     layout: Arc<layout::Layout>,
     assemblies: Arc<Vec<(NodeId, r::Key)>>,
-    pub rows: Arc<HashMap<NodeId, (Arc<Vec<crate::Instance>>, Arc<Group>)>>,
+    pub rows: Arc<NodeMap<(Arc<Vec<crate::Instance>>, Arc<Group>)>>,
     pub keys: Arc<Vec<r::Key>>,
     pub pending: usize,
     /// No view can bind a prefix of a cell. Other cells can still finish in order
@@ -80,7 +80,7 @@ pub(in crate::renderer) struct Frame {
     /// A dissolving wall has holes, even when only one pixel in sixteen is missing.
     pub fading: HashSet<Arc<str>>,
     /// Only nodes in the overlap have a dither mask.
-    pub coverage: HashMap<NodeId, u16>,
+    pub coverage: NodeMap<u16>,
     pub layers: u32,
     pub stamp: (u64, u64, u64),
 }
@@ -227,7 +227,7 @@ impl Table {
 pub(in crate::renderer) struct Cells {
     queue: r::Queue,
     table: Table,
-    nodes: HashMap<NodeId, NodeData>,
+    nodes: NodeMap<NodeData>,
     names: BTreeMap<Arc<str>, u64>,
     next: u64,
     /// After a failure, even the last published scene must renew all claims.
@@ -424,7 +424,7 @@ impl Cells {
             limits,
             queue: r::Queue::new(limits.resident, limits.margin),
             table: Table::default(),
-            nodes: HashMap::new(),
+            nodes: NodeMap::default(),
             names: BTreeMap::new(),
             next: 0,
             valid: false,
@@ -652,7 +652,7 @@ impl Cells {
         // Cell names give the draw order, but the queue breaks priority
         // ties by first request in the scene, across all cameras.
         renew.sort_unstable();
-        let mut seen = HashSet::with_capacity(renew.len());
+        let mut seen = NodeSet::default();
         for &i in &renew {
             let member = &frame.layout.members[i];
             let id = member.id;
@@ -660,9 +660,20 @@ impl Cells {
             let owner = scene.cell(id).expect("member of a draw cell");
             self.request(gpu, textures, scene, views, owner, (id, &scene[id], member.pose))?;
         }
-        self.nodes.retain(|id, node| keep.contains(&node.cell) || seen.contains(id));
+        // Every owner has a name until here. Only a few of them change, so look for those.
+        let mut changed: Vec<_> = self.names.values().copied().filter(|cell| !keep.contains(cell)).collect();
+        changed.sort_unstable();
+        let kept = |cell: u64| changed.binary_search(&cell).is_err();
+        let mut gone = Vec::new();
+        self.nodes.retain(|id, node| {
+            let stays = kept(node.cell) || seen.contains(id);
+            if !stays {
+                gone.push(*id);
+            }
+            stays
+        });
         self.names.retain(|name, _| frame.layout.groups.cells.contains_key(name));
-        for job in self.queue.retire_except(|cell| keep.contains(&cell)) {
+        for job in self.queue.retire_except(kept) {
             self.table.release(job.key, textures);
         }
         self.collect(gpu, textures, exact)?;
@@ -691,16 +702,15 @@ impl Cells {
             frame.waiting.extend(self.names.iter().filter(|&(_, id)| pending.contains(id)).map(|(n, _)| n.clone()));
         }
         frame.keys = Arc::new(self.queue.claimed().collect());
-        let mut rows = HashMap::with_capacity(self.frame.rows.len());
+        // After a failure no cell is kept, and nobody knows whose rows are left.
+        let mut rows = if keep.is_empty() { NodeMap::default() } else { (*self.frame.rows).clone() };
+        for id in gone.iter().chain(&seen) {
+            rows.remove(id);
+        }
+        debug_assert!(rows.keys().all(|id| self.nodes.get(id).is_some_and(|node| keep.contains(&node.cell))));
         let mut assemblies = Vec::new();
-        for (&id, node) in &self.nodes {
-            if keep.contains(&node.cell) {
-                if let Some(entry) = self.frame.rows.get(&id) {
-                    rows.insert(id, entry.clone());
-                }
-                continue;
-            }
-            for &key in &node.keys {
+        for &id in &seen {
+            for &key in &self.nodes[&id].keys {
                 if key.kind == r::Kind::Assembly {
                     assemblies.push((id, key));
                 } else if key.kind == r::Kind::MultiMesh
@@ -727,11 +737,8 @@ impl Cells {
         let totals = self.queue.totals();
         let mut report = StreamReport { all: totals.all, by_kind: totals.by_kind, pending, ..StreamReport::default() };
         report.cached = totals.by_cell.get(&None).copied().unwrap_or_default();
-        for (name, &cell) in &self.names {
-            if let Some(bytes) = totals.by_cell.get(&Some(cell)) {
-                report.by_cell.insert(name.clone(), *bytes);
-            }
-        }
+        let bytes = |(name, &cell): (&Arc<str>, _)| Some((name.clone(), *totals.by_cell.get(&Some(cell))?));
+        report.by_cell = self.names.iter().filter_map(bytes).collect();
         report
     }
 

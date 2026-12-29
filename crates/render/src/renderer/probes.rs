@@ -667,7 +667,7 @@ impl Baker {
     /// Make all pipelines that views with probes can need, for the materials that are loaded for such views.
     pub fn load(&mut self, gpu: &Gpu, cache: &Resources) -> Result<()> {
         let with_probes = cache.programs.loaded.iter().filter(|((.., extra), _)| extra.probes != 0);
-        let mut kinds = with_probes.flat_map(|(_, materials)| &materials.kinds).peekable();
+        let mut kinds = with_probes.flat_map(|(_, materials)| &*materials.kinds).peekable();
         if kinds.peek().is_none() {
             return Ok(());
         }

@@ -821,13 +821,13 @@ impl World {
         let calls = scene.instances.iter().map(|source| source.materials.len()).sum();
         let mut nodes = Vec::with_capacity(scene.instances.len());
         let mut items = Vec::with_capacity(calls);
-        let visible: std::collections::HashSet<_> = previous
+        let visible: crate::NodeSet = previous
             .into_iter()
             .flat_map(|w| &w.nodes)
             .filter(|n| n.in_range && n.margins != [0.; 2])
             .map(|n| n.id)
             .collect();
-        let moving: std::collections::HashSet<_> =
+        let moving: crate::NodeSet =
             previous.into_iter().flat_map(|w| &w.nodes).filter(|n| n.copies && n.moved).map(|n| n.id).collect();
         let mut depth = compact::Depth::default();
         let mut builders: Vec<(crate::NodeId, compact::Builder)> = vec![];
