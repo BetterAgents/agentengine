@@ -170,6 +170,27 @@ fn the_character_goes_with_the_recording_that_leads() {
 }
 
 #[test]
+fn motion_tells_why_a_figure_plays_what_it_plays() {
+    let (_folder, mut play) = street("game");
+    let ask = |path: &str| json!({"start": true, "why": path, "at": 40});
+    let before = play.hash();
+    let fault = play.host.motion_verb(&ask("ground")).unwrap_err();
+    assert!(fault.fix.contains("hero"), "{fault}");
+    assert!(play.host.motion_verb(&json!({"start": true, "why": "hero", "at": 3})).is_err());
+    play.host.motion_verb(&ask("hero")).unwrap();
+    assert_eq!(play.hash(), before);
+    play.send(Vec3::BACK * 1.4).step(60);
+    let told = play.host.motion_verb(&json!({})).unwrap();
+    assert!((31..=40).contains(&told["tick"].as_u64().unwrap()), "{told}");
+    assert!(["feet", "hips", "path", "heading"].contains(&told["decided"].as_str().unwrap()), "{told}");
+    assert!(told["text"].as_str().unwrap().contains("wants"), "{told}");
+    // Asking has changed nothing.
+    let (_folder, mut other) = street("game");
+    other.send(Vec3::BACK * 1.4).step(60);
+    assert_eq!(play.hash(), other.hash());
+}
+
+#[test]
 fn a_game_without_recordings_has_no_wishes() {
     let library = crate::library::Library::new(Path::new("no such folder").into());
     let mut world = World::new();

@@ -43,6 +43,8 @@ pub(crate) struct Order {
     /// Somebody wants to know what each system finds.
     #[cfg(not(feature = "packaged"))]
     pub sight: Option<crate::blame::Sight>,
+    /// Somebody wants to know why a figure plays what it plays.
+    pub why: Option<Box<crate::motion::Asked>>,
 }
 
 impl Order {

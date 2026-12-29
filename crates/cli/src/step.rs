@@ -180,6 +180,8 @@ pub enum Action {
         every_frame: bool,
         /// Fail when something is bad.
         check: bool,
+        /// Only tell why this figure plays the frame of a recording that it plays, up to a tick.
+        why: Option<(String, Option<u64>)>,
     },
     /// Tell what came of each input of these steps, or of what has happened already.
     Trace {
@@ -426,12 +428,23 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
             let (plot, rate) = (optional_path(args, "--plot")?, args.number("--rate")?);
             let check = args.flag("--check");
             let every_frame = args.flag("--every-frame");
+            let (why, at) = (args.text("--why")?, args.number("--at")?);
+            if why.is_none() && at.is_some() {
+                return Err(args
+                    .wrong("`--at` needs a figure".into())
+                    .fix("such as `motion --why player --at 90 { step 120 }`"));
+            }
+            if why.is_some() && (plot.is_some() || rate.is_some() || check || every_frame) {
+                let cause = "`--why` tells of one choice and measures nothing".into();
+                return Err(args.wrong(cause).fix("leave out all options but `--at`"));
+            }
+            let why = why.map(|name| (name, at));
             // As a command of its own it has a script in quotes.
             let text = joined(args)?.ok_or_else(|| {
                 args.wrong("`motion` needs steps to play".into()).fix("such as `motion { hold right; step 60 }`")
             })?;
             let steps = block_of(args, inside(&text.text).unwrap_or(&text.text), line)?;
-            Action::Motion { steps, plot, rate, check, every_frame }
+            Action::Motion { steps, plot, rate, check, every_frame, why }
         }
         "trace" => {
             let past = crate::wish::past(args)?;
@@ -1079,7 +1092,9 @@ mod tests {
     #[test]
     fn a_motion_has_steps_in_it() {
         let read = |text: &str| match one(text) {
-            Ok(Action::Motion { steps, plot, rate, check, every_frame: false }) => (steps.len(), plot, rate, check),
+            Ok(Action::Motion { steps, plot, rate, check, every_frame: false, why: None }) => {
+                (steps.len(), plot, rate, check)
+            }
             other => panic!("{other:?}"),
         };
         assert_eq!(read("motion { hold right; step 60 }"), (2, None, None, false));
@@ -1089,6 +1104,12 @@ mod tests {
         ));
         assert_eq!(read("motion --plot a.png --rate 120 { step }"), (1, Some("a.png".into()), Some(120), false));
         assert_eq!(read("motion { press jump; step 9 } --check --plot"), (2, Some(String::new()), None, true));
+        for (text, tick) in [("motion --why hero { step }", None), ("motion --why hero --at 90 { step }", Some(90))] {
+            let Ok(Action::Motion { why: Some(why), .. }) = one(text) else { panic!("{text}") };
+            assert_eq!(why, ("hero".to_owned(), tick));
+        }
+        assert!(one("motion --at 90 { step }").unwrap_err().fix.contains("--why"));
+        assert!(one("motion --why hero --check { step }").is_err());
         // As a command of its own.
         let words = vec!["--plot".into(), "hold right; step 60".into()];
         let steps = |action| if let Ok(Action::Motion { steps, .. }) = action { steps.len() } else { 0 };

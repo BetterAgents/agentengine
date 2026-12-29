@@ -65,7 +65,12 @@ pub(crate) fn wishes(world: &World, figures: &animation::Library) -> BTreeMap<En
 impl<C> Step<'_, C> {
     /// The wishes for this tick, after the characters have moved and turned.
     pub(crate) fn match_motions(&mut self, world: &World) -> BTreeMap<Entity, animation::Wish> {
-        wishes(world, &self.base.library.figures())
+        let figures = self.base.library.figures();
+        let wishes = wishes(world, &figures);
+        if let Some(asked) = &mut self.order.why {
+            asked.look(world, &figures, &wishes, self.tick.0);
+        }
+        wishes
     }
 }
 

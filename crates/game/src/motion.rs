@@ -16,6 +16,7 @@ pub(crate) mod record;
 #[cfg(test)]
 mod tests;
 mod text;
+mod why;
 
 use crate::any::AnyGame;
 use crate::game::Game;
@@ -27,6 +28,7 @@ use record::{Id, Log};
 
 pub use answer::Answer;
 pub(crate) use record::Watch;
+pub(crate) use why::Asked;
 
 /// What to look at.
 #[derive(Clone, Copy, Debug)]
@@ -263,10 +265,14 @@ impl Motion {
 }
 
 impl<G: Game> Host<G> {
-    /// `motion`: begin to watch, or end that and tell.
+    /// `motion`: begin to watch, or end that and tell. With `why` it watches what one figure chooses.
     pub(crate) fn motion_verb(&mut self, args: &Value) -> Result<Value> {
-        known(args, "motion", &["start", "stop", "rate", "plot", "every_frame"])?;
+        known(args, "motion", &["start", "stop", "rate", "plot", "every_frame", "why", "at"])?;
         if args["start"] == true {
+            if let Some(name) = args["why"].as_str() {
+                self.ask_why(name, args["at"].as_u64())?;
+                return Ok(json!({"watching": true}));
+            }
             let rate = args["rate"].as_u64().unwrap_or(144);
             if !(61..=1000).contains(&rate) {
                 return Err(Fault::new(format!("a screen with {rate} pictures a second is not what is meant"))
@@ -280,11 +286,15 @@ impl<G: Game> Host<G> {
             return Ok(json!({"watching": true}));
         }
         if args["stop"] == true {
+            self.session.state.order.why = None;
             // Its script has failed, and nobody wants to know.
             if let Some(watch) = self.watch.take::<Watch<G>>() {
                 let _ = watch.end(self);
             }
             return Ok(json!({"watching": false}));
+        }
+        if let Some(asked) = self.session.state.order.why.take() {
+            return asked.answer();
         }
         let motion = self.watched()?;
         if let Some(file) = args["plot"].as_str() {

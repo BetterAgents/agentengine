@@ -210,7 +210,10 @@ impl State<dyn AnyGame> {
     }
     /// Begin with another state of the same game.
     fn begin(&mut self, game: Box<dyn AnyGame>, base: Base, kept: Kept) {
+        let asked = self.order.why.take();
         (self.told, self.ran, self.order, self.heeds) = (Told::default(), Ran::default(), Order::default(), false);
+        // Who asked about a figure still wants to know it.
+        self.order.why = asked;
         self.game.put(game);
         (self.base, self.kept) = (base, kept);
         self.attach();
