@@ -1,6 +1,7 @@
 //! What a page shows of the installed mods, what the player chooses there, and whether the game lives with it.
 use super::{Choice, Code, Consent, Manifest, Selection, bad, package, rights};
 use crate::Mods;
+use crate::game::Ask;
 use agentengine_core::{Fault, Result, Tick};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -187,6 +188,16 @@ impl Choosing {
         self.keep(Selection { active })
     }
 
+    /// Whether this only switches mods off or takes a yes back.
+    pub fn is_less(&mut self, ask: &Ask) -> bool {
+        self.load();
+        match ask {
+            Ask::Mods(names) => names.iter().all(|name| self.choice.active.iter().any(|choice| choice.name == *name)),
+            Ask::ModCode { digest, .. } => digest.is_empty(),
+            _ => false,
+        }
+    }
+
     /// Let this code of a mod run from the next start on, or no code of it if `digest` is empty.
     pub fn allow_code(&mut self, name: &str, digest: &str) -> Result<()> {
         if !self.permissions.code {
@@ -234,6 +245,9 @@ impl Choosing {
     }
 }
 
+/// So many names of each kind are shown, so that nothing pushes the others out of sight.
+const SHOWN: usize = 8;
+
 /// What the code of a mod can do, for whoever has to decide about it. `before` is what they have allowed already.
 fn wants(code: &Code, before: Option<&Code>) -> Vec<String> {
     let mut all = vec!["It cannot reach your files, the network or other programs.".to_owned()];
@@ -244,11 +258,17 @@ fn wants(code: &Code, before: Option<&Code>) -> Vec<String> {
         if now.is_empty() {
             return;
         }
-        let one = |name: &&str| {
-            let is_new = then.as_ref().is_some_and(|then| !then.contains(name));
-            format!("`{}`{}", agentengine_assets::shown(name), if is_new { " (new)" } else { "" })
-        };
-        all.push(format!("{words} {}.", now.iter().map(one).collect::<Vec<_>>().join(", ")));
+        let is_new = |name: &&str| then.as_ref().is_some_and(|then| !then.contains(name));
+        let one = |name: &&str| format!("`{name}`{}", if is_new(name) { " (new)" } else { "" });
+        // What is new comes first, so that it is among those that are shown.
+        let (new, old): (Vec<_>, Vec<_>) = now.iter().partition(|name| is_new(name));
+        let mut shown: Vec<_> = new.iter().chain(&old).take(SHOWN).map(one).collect();
+        if now.len() > SHOWN {
+            let new = new.len().saturating_sub(SHOWN);
+            let new = if new > 0 { format!(", {new} of them new") } else { String::new() };
+            shown.push(format!("and {} more{new}", now.len() - SHOWN));
+        }
+        all.push(format!("{words} {}.", shown.join(", ")));
     };
     fn list(all: &[String]) -> Vec<&str> {
         all.iter().map(String::as_str).collect()
@@ -256,12 +276,13 @@ fn wants(code: &Code, before: Option<&Code>) -> Vec<String> {
     fn does<'a>(code: &'a Code, verb: &str) -> Vec<&'a str> {
         code.does.iter().filter_map(|right| right.strip_prefix(verb)).collect()
     }
-    say("It reads", list(&code.reads), before.map(|code| list(&code.reads)));
+    // What does the most comes first.
+    say("It gives the commands", list(&code.sends), before.map(|code| list(&code.sends)));
     say("It changes", does(code, "write:"), before.map(|code| does(code, "write:")));
     say("It adds", does(code, "spawn:"), before.map(|code| does(code, "spawn:")));
     say("It removes", does(code, "remove:"), before.map(|code| does(code, "remove:")));
-    say("It gives the commands", list(&code.sends), before.map(|code| list(&code.sends)));
     say("It decides about", list(&code.answers), before.map(|code| list(&code.answers)));
+    say("It reads", list(&code.reads), before.map(|code| list(&code.reads)));
     for (word, text) in [("play", "It plays sounds"), ("tell", "It writes into the log")] {
         let has = |code: &Code| code.does.iter().any(|right| right == word);
         if has(code) {

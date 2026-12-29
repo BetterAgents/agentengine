@@ -1426,6 +1426,16 @@ impl Session<dyn AnyGame> {
                 // A recording chooses nothing for whoever looks at it.
                 #[cfg(feature = "mods")]
                 Ask::Mods(_) | Ask::ModCode { .. } if self.script.is_some() || self.played => Ok(()),
+                // It could be the mod that says yes. Whoever only takes something away needs no yes.
+                #[cfg(feature = "mods")]
+                ask @ (Ask::Mods(_) | Ask::ModCode { .. })
+                    if self.state.mods_sent() && !self.mods.borrow_mut().is_less(&ask) =>
+                {
+                    Err(Fault::new(
+                        "a mod has sent a command in this tick, so this may not be the choice of the player",
+                    )
+                    .fix("choose once more, and let no mod send a command that leads to this"))
+                }
                 #[cfg(feature = "mods")]
                 Ask::Mods(names) => self.mods.borrow_mut().choose(&names),
                 #[cfg(feature = "mods")]

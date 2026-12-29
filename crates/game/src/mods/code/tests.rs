@@ -844,9 +844,9 @@ struct Pair {
 impl Live for Pair {
     fn tick(&mut self, tick: Tick, _: &dyn AnyGame) -> Vec<(u8, Act)> {
         let write = |value: f64| Act::Write { path: "value".into(), value: json!(value) };
-        let mut acts = vec![(0, lamp("one")), (0, lamp("two")), (1, remove("one"))];
+        let mut acts = vec![(0, lamp("one")), (0, lamp("two")), (1, remove("a:one"))];
         if tick.0.is_multiple_of(3) {
-            acts.extend([(0, write(1.)), (1, write(3.)), (1, remove("two"))]);
+            acts.extend([(0, write(1.)), (1, write(3.)), (1, remove("a:two"))]);
         }
         acts.extend(self.sends.iter().map(|command| (1, Act::Send(command.clone()))));
         acts
@@ -877,7 +877,7 @@ fn the_order_of_acts_answers_and_commands_is_recorded() {
     };
     // (0 * 0.5 + 2) * 0.5 + 3, and then the command of the mod.
     assert_eq!(two(&mut session), 8.);
-    assert!(session.state.game.world.find("one").is_none());
+    assert!(session.state.game.world.find("a:one").is_none());
     // (8 * 0.5 + 4) * 0.5 + 5, twice. Then the second mod writes 3 over the 1 of the first.
     assert_eq!((two(&mut session), two(&mut session)), (18., 21.5));
     let mut hashes = Vec::new();
@@ -930,7 +930,7 @@ fn acts_change_the_world_in_their_order() {
     let acts = vec![
         (0, lamp("one")),
         (0, lamp("two")),
-        (1, remove("one")),
+        (1, remove("a:one")),
         (1, remove("doro")),
         (1, Act::Play { sound: "hit".into(), at: Some(json!([1, 0, 0])) }),
         (0, Act::Tell("it is dark".into())),
@@ -940,8 +940,8 @@ fn acts_change_the_world_in_their_order() {
     session.state.mods_give(Some(Slot(Arc::new(OnceLock::from(Arc::new(done))))));
     session.step();
     let world = &session.state.game.world;
-    assert!(world.find("one").is_none() && world.find("door").is_some());
-    let place = world.get::<Transform>(world.find("two").unwrap()).unwrap();
+    assert!(world.find("a:one").is_none() && world.find("door").is_some());
+    let place = world.get::<Transform>(world.find("a:two").unwrap()).unwrap();
     assert_eq!(place.position, Vec3::new(1., 2., 3.));
     assert_eq!(session.sounds.len(), 1);
     let told: String = session.log(Tick(0)).iter().map(|(_, event)| event.to_string()).collect();

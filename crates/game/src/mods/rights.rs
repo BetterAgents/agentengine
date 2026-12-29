@@ -69,7 +69,8 @@ impl Rights {
         }
         for right in &rights.does {
             let known = look.act(right);
-            let right = known.and_then(|()| allow("do", right, allowed.does.iter().copied()));
+            let named = allowed.does.iter().copied().filter(|own| names_parent(own, right, world.as_deref()));
+            let right = known.and_then(|()| allow("do", right, named));
             faults.extend(right.err().map(|fault| about("does", fault)));
         }
         for name in &rights.answers {
@@ -110,7 +111,8 @@ impl Rights {
                 );
             }
             let own = self.does.iter().filter_map(|right| right.strip_prefix(verb)?.strip_prefix(':'));
-            if own.clone().any(|own| holds(own, name)) {
+            let fits = |own: &str| holds(own, name) && (verb != "write" || names_parent(own, name, world));
+            if own.clone().any(fits) {
                 return Ok(());
             }
             let fault = Fault::new(format!("it may not {verb} `{name}`"));
@@ -145,7 +147,13 @@ impl Rights {
             }
             Act::Spawn { prefab, .. } => one("spawn", prefab),
             Act::Remove { entity } => one("remove", entity),
-            Act::Play { .. } => word("play", "play sounds"),
+            Act::Play { sound, .. } => {
+                if sound.len() > LONGEST || sound.contains(agentengine_assets::hidden) {
+                    let fault = Fault::new(format!("the name of a sound has at most {LONGEST} visible bytes"));
+                    return Err(fault.fix("use the name of its file"));
+                }
+                word("play", "play sounds")
+            }
             Act::Tell(_) => word("tell", "write into the log"),
         }
     }
@@ -231,6 +239,14 @@ fn is_part(path: &str, world: Option<&[String]>) -> Result<()> {
     }
     let fix = format!("name a component, such as `{}/*/NAME`", world.join("/"));
     Err(Fault::new(format!("`{path}` is no part of an entity")).fix(fix))
+}
+
+/// `*` does not stand for `parent` in what a mod may write. Whoever hangs one entity on another can remove both.
+fn names_parent(right: &str, path: &str, world: Option<&[String]>) -> bool {
+    let Some(world) = world else { return true };
+    let part = |text: &str| text.split('/').nth(world.len() + 1).map(str::to_owned);
+    let is_parent = |text: &str| part(text).as_deref() == Some("parent");
+    !is_parent(path) || is_parent(right)
 }
 
 /// The keys to the world of a game, also if the game does not say that it has one.

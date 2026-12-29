@@ -73,6 +73,13 @@ struct Shelf {
     own_models: RefCell<BTreeSet<String>>,
 }
 
+/// The number of a file that is one of several for the same sound.
+fn take(name: &str, path: &str) -> Option<u32> {
+    let (own, number) = path.rsplit_once('.')?.0.rsplit_once('-')?;
+    let fits = own.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
+    number.parse().ok().filter(|_| fits)
+}
+
 /// A table of colors and how many it has along a side. Nothing after a fault.
 pub type Lut = Option<(Texture, f32)>;
 
@@ -721,6 +728,23 @@ impl Library {
     pub fn is_sound(&self, name: &str) -> bool {
         self.0.stock.lookup(Kind::Sound, name, true).is_some_and(|found| !found.paths.is_empty())
     }
+    /// Whether somebody can play this, for a name that a mod has made up. Only one that is known is remembered.
+    #[cfg(feature = "mods")]
+    pub(crate) fn plays(&self, name: &str) -> bool {
+        if self.0.takes.borrow().get(name).is_some_and(|takes| !takes.is_empty()) {
+            return true;
+        }
+        let made = crate::sound::SOUNDS.iter().chain(&crate::sound::LOOPS).any(|(own, _)| *own == name);
+        let known = made || self.0.stock.lookup(Kind::Sound, name, false).is_some_and(|found| !found.paths.is_empty());
+        if known || name.is_empty() || name.contains('.') {
+            return known;
+        }
+        let has_takes = |assets: &Assets| assets.list(Kind::Sound, "").iter().any(|path| take(name, path).is_some());
+        let layers = self.mods();
+        let known = layers.iter().flat_map(|layers| layers.assets()).any(has_takes)
+            || self.0.stock.assets().is_some_and(|assets| has_takes(&assets));
+        known && !self.takes(name).is_empty()
+    }
     /// The files `hit-1.ogg`, `hit-2.ogg` and so on for `hit`, by their numbers. A folder in the name has to fit.
     pub fn takes(&self, name: &str) -> Rc<[String]> {
         self.sync_layers();
@@ -729,15 +753,9 @@ impl Library {
         }
         let mut found = Vec::new();
         if !name.is_empty() && !name.contains('.') {
-            let number = |path: &str| {
-                let (stem, _) = path.rsplit_once('.')?;
-                let (own, number) = stem.rsplit_once('-')?;
-                let fits = own.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
-                number.parse::<u32>().ok().filter(|_| fits)
-            };
             let variants = |assets: &Assets| {
                 let all = assets.list(Kind::Sound, "").into_iter();
-                let mut list: Vec<_> = all.filter_map(|path| Some((number(&path)?, path))).collect();
+                let mut list: Vec<_> = all.filter_map(|path| Some((take(name, &path)?, path))).collect();
                 list.sort();
                 list
             };

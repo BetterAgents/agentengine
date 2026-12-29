@@ -213,3 +213,77 @@ fn a_mod_can_remove_what_it_may_name_and_the_game_goes_on() {
     assert!(play.game().world.is_empty(), "{}", told(&play));
     play.check().unwrap();
 }
+
+#[test]
+fn a_text_for_an_endless_number_is_none() {
+    let wants = "sends = ['Hit']\nanswers = ['damage']\ndoes = ['write:world/*/fog/**']";
+    for text in ["nan", "inf", "-inf"] {
+        let acts = json!([
+            ["write", "world/hall/fog", {"depth": 1}],
+            ["write", "world/hall/fog/depth", text],
+            ["write", "world/gate/fog", {"depth": text}],
+            ["send", {"hit": text}],
+        ]);
+        let (_root, mut play) = with(wants, &fixed(acts, json!(text)));
+        play.send(Command::Hit(2.)).step(1);
+        assert_eq!(play.game().life, 998., "{text}: {}", told(&play));
+        assert_eq!(play.get("world/hall/fog/depth").unwrap(), 1., "{text}");
+        assert!(play.get("world/gate/fog").is_err(), "{text}");
+        assert_eq!(told(&play).matches("expected a number").count(), 4, "{}", told(&play));
+        play.check().unwrap();
+    }
+    // The game itself can write down any number.
+    let mut play = with(wants, &fixed(json!([]), json!(1))).1;
+    play.set("world/hall/fog", json!({"depth": "inf"})).unwrap();
+    assert_eq!(play.get("world/hall/fog/depth").unwrap(), f64::INFINITY);
+}
+
+#[test]
+fn only_a_sound_that_is_there_is_played() {
+    let root = folder();
+    fs::create_dir_all(root.path().join("assets/sounds")).unwrap();
+    for file in ["pop.wav", "tap-1.wav", "tap-2.wav"] {
+        fs::write(root.path().join("assets/sounds").join(file), crate::sound::wav(8000, &[1; 64])).unwrap();
+    }
+    let play_it = |name: &str| json!(["play", name, null]);
+    let long = "x".repeat(600);
+    let acts =
+        Value::Array(["pop", "tap", "click", "sounds/pop.wav", "gone", "\u{1b}[2J", &long].map(play_it).to_vec());
+    install(root.path(), "lamps", WANTS, &fixed(acts, json!(1)));
+    let mut play = play(&root, &["lamps"]);
+    play.step(1);
+    let heard: Vec<String> = play.host.session.sounds.iter().map(|cue| cue.sound.name.clone()).collect();
+    assert_eq!(heard, ["pop", "tap", "click", "sounds/pop.wav"]);
+    let log = told(&play);
+    assert!(log.contains("there is no sound `gone`"), "{log}");
+    assert_eq!(log.matches("the name of a sound has at most 512 visible bytes").count(), 1, "{log}");
+}
+
+#[test]
+fn what_a_mod_adds_never_has_a_name_of_the_game() {
+    let long = "é".repeat(100);
+    let acts = json!([
+        ["spawn", "firefly", "hall", [0, 0, 0]],
+        ["spawn", "firefly", "\u{1b}[2J\u{202e}key", [0, 0, 0]],
+        ["spawn", "firefly", long, [0, 0, 0]],
+        ["remove", "lamps:hall"],
+        ["spawn", "firefly", "", [0, 0, 0]],
+    ]);
+    let (_root, mut play) = with("does = ['spawn:*', 'remove:lamps:*']", &fixed(acts, json!(1)));
+    play.step(1);
+    let world = &play.game().world;
+    let names: Vec<String> = world.entities().map(|one| world.label(one)).collect();
+    assert_eq!(names, ["hall", "gate", "#2", "lamps:[2Jkey", &format!("lamps:{}", "é".repeat(32))]);
+    assert!(play.log().is_empty(), "{}", told(&play));
+    play.check().unwrap();
+}
+
+#[test]
+fn a_mod_hangs_nothing_on_another_thing_without_that_right() {
+    let write = json!([["write", "world/hall/parent", "gate"]]);
+    let of = |world: &World| world.parent(world.find("hall").unwrap());
+    // The game allows only what it names itself.
+    let (_root, mut play) = with("does = ['write:world/*/parent']", &fixed(write, json!(1)));
+    play.step(1);
+    assert!(of(&play.game().world).is_none() && told(&play).contains("lets no mod do"), "{}", told(&play));
+}

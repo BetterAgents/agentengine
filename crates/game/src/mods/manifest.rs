@@ -209,8 +209,18 @@ impl Code {
         }
         for list in [&self.reads, &self.sends, &self.does, &self.answers] {
             let mut known = BTreeSet::new();
-            let wrong =
-                |right: &String| right.is_empty() || right.len() > 512 || right.contains(agentengine_assets::hidden);
+            // The player reads them in a question. So they are no sentences and look like nothing else.
+            let fits = |c: char| c.is_ascii_alphanumeric() || "-_.*#:/".contains(c);
+            if let Some(right) =
+                list.iter().find(|right| !right.contains(agentengine_assets::hidden) && !right.chars().all(fits))
+            {
+                let short = &right[..right.floor_char_boundary(64)];
+                return Err(Fault::new(format!(
+                    "`{short}` in `[code]` has other characters than letters, digits and `-_.*#:/`"
+                ))
+                .fix("write `*` for each part of a name with others, such as `old*lamp` for `old lamp`"));
+            }
+            let wrong = |right: &String| right.is_empty() || right.len() > 512 || !right.chars().all(fits);
             if list.len() > 256 || list.iter().any(|right| wrong(right) || !known.insert(right)) {
                 return Err(bad("a list in `[code]` has at most 256 different texts of 1 to 512 visible bytes"));
             }

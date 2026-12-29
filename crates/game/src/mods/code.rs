@@ -36,6 +36,8 @@ pub(super) const PARTS: usize = 1 << 15;
 const MOVED: usize = 512;
 /// After so many requests that cannot be done the others of this tick are left out.
 pub(super) const REFUSED: usize = 8;
+/// So many bytes at most of the name that a mod gives to what it adds.
+const NAME: usize = 64;
 /// In a larger world nobody looks for the entity that was meant.
 const SEARCHED: usize = 10_000;
 /// So many bytes of what a mod says are shown at once.
@@ -169,6 +171,8 @@ pub(crate) struct Code {
     /// How many questions of the recording that is played had no answer.
     unanswered: u64,
     heard: Heard,
+    /// A mod has sent a command in the last tick.
+    sent: bool,
 }
 
 /// The faults of each mod that were told in the last ticks.
@@ -249,6 +253,7 @@ impl Code {
         // Hands from a tick that nobody has computed have nothing in their slot.
         let recorded = given.and_then(|slot| slot.0.get().cloned());
         let recorded = recorded.or_else(|| table.as_ref()?.ticks.get(&tick.0).cloned());
+        self.sent = false;
         let mut work = Work { tick: tick.0, slot: self.slot.clone(), played, ..Work::default() };
         let mut acts = Vec::new();
         if let Some(done) = recorded {
@@ -297,7 +302,7 @@ impl Code {
                 work.done.did.acts.push((who, act.clone()));
                 match act {
                     Act::Tell(text) => self.heard.say(tick.0, name, &text, told),
-                    act => apply(act, game, base, told, &mut work.sent)?,
+                    act => apply(act, name, game, base, told, &mut work.sent)?,
                 }
                 Ok(())
             });
@@ -440,6 +445,10 @@ impl Spent {
                 }
                 self.moves(count)
             }
+            Act::Play { sound, .. } if !base.library.plays(sound) => {
+                Err(Fault::new(format!("there is no sound `{sound}`"))
+                    .fix("name a file with a sound, or put one there"))
+            }
             Act::Play { .. } | Act::Tell(_) => Ok(()),
         }
     }
@@ -512,13 +521,28 @@ fn read<T: Reflect>(value: &Value, base: &Base) -> Result<T> {
     read.ok_or_else(|| Fault::new(format!("{value} does not fit here")))
 }
 
-fn apply(act: Act, game: &mut dyn AnyGame, base: &Base, told: &mut Told, sent: &mut Vec<Value>) -> Result<()> {
+/// What a mod adds is called after it, so it never takes a name that the game has or looks for.
+fn own_name(who: &str, name: &str) -> String {
+    let seen: String = name.chars().filter(|c| !agentengine_assets::hidden(*c)).collect();
+    let short = &seen[..seen.floor_char_boundary(NAME)];
+    if short.is_empty() { String::new() } else { format!("{who}:{short}") }
+}
+
+/// `who` is the name of the mod.
+fn apply(
+    act: Act,
+    who: &str,
+    game: &mut dyn AnyGame,
+    base: &Base,
+    told: &mut Told,
+    sent: &mut Vec<Value>,
+) -> Result<()> {
     match act {
         Act::Send(command) => sent.push(command),
         Act::Write { path, value } => write_with(game, &path, &value, reader(base))?,
         Act::Spawn { prefab, name, at } => {
             let world = world(game)?;
-            let at: Vec3 = read(&at, base)?;
+            let (at, name): (Vec3, _) = (read(&at, base)?, own_name(who, &name));
             if base.scenes.is_flat(world.types(), &prefab).unwrap_or_else(|| is_flat(world)) {
                 base.scenes.spawn(world, &prefab, &name, Vec2::new(at.x, at.y))?;
             } else {
@@ -569,6 +593,7 @@ pub(crate) fn with_sent<G: Game>(
     if sent.is_empty() {
         return None;
     }
+    code.sent = true;
     let mut all = commands.to_vec();
     for value in sent {
         match State::<G>::command(value.to_string().as_bytes(), base.reader().finite()) {
@@ -661,6 +686,10 @@ impl<G: ?Sized> State<G> {
     /// See [`Live::broken`].
     pub(crate) fn mods_broken(&self) -> Option<&BTreeMap<String, String>> {
         self.mods.as_ref()?.live.as_ref()?.1.broken()
+    }
+    /// Whether a command of a mod was in the last tick. Then nobody knows who has asked for something.
+    pub(crate) fn mods_sent(&self) -> bool {
+        self.mods.as_ref().is_some_and(|code| code.sent)
     }
     pub(crate) fn mods_unanswered(&self) -> u64 {
         self.mods.as_ref().map_or(0, |code| code.unanswered)

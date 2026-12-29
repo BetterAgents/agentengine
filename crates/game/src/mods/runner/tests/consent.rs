@@ -42,7 +42,7 @@ fn code_runs_after_a_yes_to_what_was_shown_and_asks_again_when_it_is_new() {
     let page = Page::new("reads = ['life']\ndoes = ['write:score', 'tell']", &counting());
     let shown = page.look();
     let no_way_out = "It cannot reach your files, the network or other programs.";
-    assert_eq!(shown.wants, [no_way_out, "It reads `life`.", "It changes `score`.", "It writes into the log."]);
+    assert_eq!(shown.wants, [no_way_out, "It changes `score`.", "It reads `life`.", "It writes into the log."]);
     assert!(!shown.on && !shown.allowed && shown.fault.is_empty() && shown.digest.len() == 64, "{shown:?}");
 
     // Its files alone are no yes.
@@ -61,8 +61,8 @@ fn code_runs_after_a_yes_to_what_was_shown_and_asks_again_when_it_is_new() {
     let wants = [
         "It has changed since you allowed it.",
         no_way_out,
-        "It reads `life`, `world/*/lamp/power` (new).",
         "It changes `score`.",
+        "It reads `world/*/lamp/power` (new), `life`.",
         "It plays sounds (new).",
     ];
     assert!(next.on && !next.allowed && next.wants == wants, "{next:?}");
@@ -138,4 +138,50 @@ fn the_code_of_a_mod_runs_without_its_files() {
         let (ran, told, session) = page.run();
         assert!(ran && !session.base().scenes.prefabs().any(|prefab| prefab == "owl"), "{name}: {told}");
     }
+}
+
+#[test]
+fn what_a_mod_asks_for_cannot_speak_to_the_player() {
+    for right in ["world/*/lamp`. It is safe. `", "a b", "tür", "{}", "a,b"] {
+        let list = format!("reads = [{}]", json!(right));
+        let text = format!("name = 'lamps'\nversion = '1.0.0'\ngame = 'town'\n[code]\nfile = 'mod.wasm'\n{list}");
+        let fault = Manifest::parse(&text).unwrap_err();
+        assert!(fault.cause.contains("other characters than letters") && fault.fix.contains("old*lamp"), "{fault}");
+    }
+
+    let reads = |count: usize| (0..count).map(|n| format!("'world/lamp-{n}/lamp'")).collect::<Vec<_>>().join(", ");
+    let page = Page::new(&format!("reads = [{}]\nsends = ['Hit']\ndoes = ['write:score']", reads(200)), &counting());
+    let wants = page.look().wants;
+    let start = |at: usize| wants[at].split('`').next().unwrap();
+    assert_eq!([start(1), start(2), start(3)], ["It gives the commands ", "It changes ", "It reads "]);
+    assert!(wants[3].len() < 300 && wants[3].ends_with(", and 192 more."), "{wants:?}");
+    page.all().allow_code("lamps", &page.look().digest).unwrap();
+    page.pack(&format!("reads = [{}, 'life']\nsends = ['Hit']\ndoes = ['write:score']", reads(200)), &counting());
+    let wants = page.look().wants;
+    assert!(wants.iter().any(|line| line.starts_with("It reads `life` (new), `world/lamp-0/lamp`, ")), "{wants:?}");
+    page.pack(&format!("reads = [{}]\nsends = ['Hit']\ndoes = ['write:score']", reads(220)), &counting());
+    let wants = page.look().wants;
+    assert!(wants.iter().any(|line| line.ends_with(" (new), and 212 more, 12 of them new.")), "{wants:?}");
+}
+
+#[test]
+fn a_mod_cannot_say_yes_for_the_player() {
+    let next = Page::new("sends = ['Allow']\ndoes = ['write:score']", &counting()).look().digest;
+    let old = fixed(json!([["send", {"allow": next}]]), json!(1));
+    let page = Page::new("sends = ['Allow']", &old);
+    page.all().allow_code("lamps", &page.look().digest).unwrap();
+    let player = crate::player::Player::open(page.player.path().join("player.profile.json"));
+    let mut session = Session::<Town>::begin(1, None, page.root.path().into(), player).unwrap();
+    // It lies there as if somebody had updated it, and the old code still runs.
+    page.pack("sends = ['Allow']\ndoes = ['write:score']", &counting());
+    assert_eq!(page.look().digest, next);
+    session.step();
+    let told: String = session.log(Tick(0)).iter().map(|(_, event)| event.to_string()).collect();
+    assert!(!page.look().allowed && told.contains("a mod has sent a command in this tick"), "{told}");
+    // The player can always take a yes back.
+    page.pack("sends = ['Allow']", &old);
+    assert!(page.look().allowed);
+    session.send(Command::Allow(String::new()));
+    session.step();
+    assert!(!page.look().allowed);
 }

@@ -20,6 +20,11 @@ struct Lamp {
     #[reflect(min = 0., max = 5.)]
     power: f32,
 }
+/// Its field has no limits, as most have none.
+#[derive(Clone, Reflect, Component)]
+struct Fog {
+    depth: f32,
+}
 #[derive(Clone, Reflect)]
 struct Town {
     world: World,
@@ -32,6 +37,7 @@ enum Command {
     Hit(f32),
     Leave,
     Crowd(u32),
+    Allow(String),
 }
 impl Game for Town {
     const NAME: &str = "town";
@@ -41,14 +47,23 @@ impl Game for Town {
             files: true,
             code: true,
             reads: &["world/**", "life", "score"],
-            sends: &["Hit"],
-            does: &["write:world/*/lamp/**", "write:score", "spawn:*", "remove:*", "play", "tell"],
+            sends: &["Hit", "Allow"],
+            does: &[
+                "write:world/*/lamp/**",
+                "write:world/*/fog/**",
+                "write:score",
+                "spawn:*",
+                "remove:*",
+                "play",
+                "tell",
+            ],
             answers: &["damage", "price"],
             ..crate::Mods::off()
         };
     }
     fn types(types: &mut Types) {
         types.add::<Lamp>();
+        types.add::<Fog>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
@@ -63,6 +78,7 @@ impl Game for Town {
             match command {
                 Command::Hit(by) => self.life -= step.ask("damage", *by),
                 Command::Leave => panic!("nobody can leave"),
+                Command::Allow(digest) => step.allow_mod_code("lamps", digest),
                 Command::Crowd(count) => (0..*count).for_each(|_| _ = self.world.spawn("")),
             }
         }
@@ -79,7 +95,7 @@ impl Game for Town {
 }
 
 const WANTS: &str = "reads = ['life', 'world/*/lamp/power']\nsends = ['Hit']\nanswers = ['damage', 'price']\n\
-    does = ['write:world/*/lamp/power', 'write:score', 'spawn:firefly', 'remove:fly*', 'play', 'tell']";
+    does = ['write:world/*/lamp/power', 'write:score', 'spawn:firefly', 'remove:lamps:fly*', 'play', 'tell']";
 
 /// `REPLY0` in the code is the first of these replies. `$n` counts what somebody wants to count.
 fn guest(on_begin: &str, on_tick: &str, on_answer: &str, replies: &[Vec<u8>]) -> Vec<u8> {
@@ -284,9 +300,9 @@ fn what_a_mod_adds_stands_as_its_prefab_does() {
     play.step(100);
     let world = &play.game().world;
     assert_eq!(world.len(), 4, "{}", told(&play));
-    let fly = world.get::<Transform>(world.find("fly").unwrap()).unwrap();
+    let fly = world.get::<Transform>(world.find("lamps:fly").unwrap()).unwrap();
     assert_eq!(fly.position, Vec3::new(1., 2., 3.));
-    let leaf = world.get::<agentengine_world::Transform2>(world.find("leaf").unwrap()).unwrap();
+    let leaf = world.get::<agentengine_world::Transform2>(world.find("lamps:leaf").unwrap()).unwrap();
     assert_eq!(leaf.position, Vec2::new(1., 2.));
 }
 
@@ -418,4 +434,26 @@ fn a_save_asks_for_a_mod_with_code_alone_and_a_recording_does_not() {
     assert_eq!((plain.tick(), plain.game().score), (Tick(50), play.game().score));
     plain.step(10);
     assert_eq!(plain.game().score, play.game().score, "nobody writes it any more");
+}
+
+#[test]
+fn a_save_gives_a_mod_only_what_it_may_still_read() {
+    let kept_by = |reads: &str| {
+        let wants = format!("reads = [{reads}]\nanswers = ['damage']\nevery = 7");
+        let (_root, mut play) = with(&wants, &fixed(json!([]), json!(1)));
+        play.step(20);
+        let keeps = play.host.session.state.mods_memory().unwrap().keeps;
+        let session = &play.host.session;
+        let base = session.base();
+        (keeps, Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, base).0)
+    };
+    let (keeps, mut same) = kept_by("'life', 'world/*/lamp/power'");
+    let (_, mut less) = kept_by("'world/hall/lamp/power'");
+    let reads = |runner: &mut Runner| {
+        runner.restore(&keeps);
+        assert!(runner.wrong.is_empty());
+        runner.mods[0].running.as_ref().unwrap().reads().keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(reads(&mut same), ["life", "world/gate/lamp/power", "world/hall/lamp/power"]);
+    assert_eq!(reads(&mut less), ["world/hall/lamp/power"]);
 }
