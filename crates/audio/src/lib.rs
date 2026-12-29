@@ -13,7 +13,7 @@ pub type Frame = [f32; 2];
 mod music;
 pub use music::Music;
 mod live;
-pub use live::{LiveIn, live, live_room};
+pub use live::{LiveIn, live};
 mod source;
 pub use source::Source;
 mod tap;

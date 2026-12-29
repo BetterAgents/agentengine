@@ -325,10 +325,6 @@ impl<'a> Around<'a> {
 
     pub(super) fn measure_with(&self, rays: &Rays) -> Option<Measured> {
         let (head, flat) = self.head()?;
-        self.measure_at(rays, head, flat)
-    }
-
-    pub(super) fn measure_at(&self, rays: &Rays, head: Vec3, flat: bool) -> Option<Measured> {
         let ask = |way: Vec3, reach: f32| rays.wall_between(head, head + way * f64::from(reach * rays.metre));
         // Across, around and up. In a flat world around is up and down too.
         let around = |i: usize| {

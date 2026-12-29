@@ -510,8 +510,7 @@ impl Speaker {
             #[cfg(feature = "voice")]
             if let Some(chat) = &mut self.chat {
                 let spent = Cell::new(0);
-                chat.listen(&mut self.controller, around, &spent, self.buses[0].volume, seconds);
-                chat.measure(around, &spent, seconds);
+                chat.listen(&mut self.controller, &self.space, around, &spent, self.buses[0].volume, seconds);
             }
             return;
         }
@@ -523,7 +522,7 @@ impl Speaker {
             let after_game = shared && self.chat.as_mut().is_some_and(|chat| chat.alternate());
             let budget = Budget { shared, after_game, ..Default::default() };
             if !after_game && let Some(chat) = &mut self.chat {
-                chat.listen(&mut self.controller, around, &budget.spent, self.buses[0].volume, seconds);
+                chat.listen(&mut self.controller, &self.space, around, &budget.spent, self.buses[0].volume, seconds);
             }
             budget
         };
@@ -543,7 +542,14 @@ impl Speaker {
             #[cfg(feature = "voice")]
             if let Some(chat) = &mut self.chat {
                 if budget.after_game {
-                    chat.listen(&mut self.controller, around, &budget.spent, self.buses[0].volume, seconds);
+                    chat.listen(
+                        &mut self.controller,
+                        &self.space,
+                        around,
+                        &budget.spent,
+                        self.buses[0].volume,
+                        seconds,
+                    );
                 }
                 if chat.positioned()
                     && self.space.used
@@ -554,7 +560,6 @@ impl Speaker {
                         self.space.measure(&rays, seconds);
                     }
                 }
-                chat.measure(around, &budget.spent, seconds);
                 if chat.positioned() {
                     self.space.rays = budget.spent.get();
                 }
@@ -629,7 +634,7 @@ impl Speaker {
             if budget.after_game
                 && let Some(chat) = &mut self.chat
             {
-                chat.listen(&mut self.controller, around, spent, self.buses[0].volume, seconds);
+                chat.listen(&mut self.controller, &self.space, around, spent, self.buses[0].volume, seconds);
             }
         } else {
             paths.work(&rays, rooms, sounds, glide);
@@ -640,10 +645,6 @@ impl Speaker {
         // Never start a partial measurement or let it displace a voice.
         if !hearing.measure || rays.remaining() >= if rays.flat { 8 } else { 13 } {
             self.space.measure(&rays, seconds);
-        }
-        #[cfg(feature = "voice")]
-        if let Some(chat) = &mut self.chat {
-            chat.measure(around, spent, seconds);
         }
         paths.measured = self.space.measured.map(|(_, measured)| measured);
         self.space.rays = spent.get();
@@ -866,6 +867,13 @@ impl Space {
         if place == Place::Everywhere {
             return Air::default();
         }
+        let (rooms, dull) = self.sends(around, rooms, place);
+        let wall = 1. - (1. - wall) * (1. - dull);
+        Air { rooms, ..Air::behind(wall) }
+    }
+
+    /// How much of it each of the two rooms gets, and how dull they make it.
+    fn sends(&self, around: &Around, rooms: &[Box3], place: Place) -> ([f32; ROOMS], f32) {
         let mut sends = [0.; ROOMS];
         for (index, part) in around.room_parts(rooms, at(place)) {
             let whose = Whose::Room(rooms[index].entity);
@@ -883,8 +891,7 @@ impl Space {
             *send = slot.part.max(inside * 0.7).clamp(0., 1.);
             dull = dull.max(slot.answer.dull * slot.part.max(inside));
         }
-        let wall = 1. - (1. - wall) * (1. - dull);
-        Air { rooms: sends, ..Air::behind(wall) }
+        (sends, dull)
     }
 }
 

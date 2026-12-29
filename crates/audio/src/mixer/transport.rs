@@ -1,5 +1,5 @@
 //! Arrival times belong to the output clock. Pitch advances the source clock.
-use super::{Cursor, Moment, Voice};
+use super::{Cursor, Moment, Request, Voice};
 
 /// Remaining time in seconds. Round to device frames before subtracting a block,
 /// so arriving on a sample stays exact even through a change of device.
@@ -70,7 +70,7 @@ impl Pitch {
 
 impl Voice {
     /// Read once, before scheduling anything that depends on this block's pitch.
-    pub(super) fn listen(&mut self, remaining: usize, rate: u32) {
+    pub(super) fn listen(&mut self, request: Request, rate: u32) {
         if let Some((air, falloff)) = self.handle.air.changed(&mut self.version) {
             self.air = air;
             self.falloff = falloff;
@@ -80,10 +80,10 @@ impl Voice {
                 self.pitch.to(air.pitch);
             }
         }
-        self.begin_live(self.paused && self.gain.left == 0, Some((remaining, rate)));
+        self.begin_live(self.paused && self.gain.left == 0, Some((request, rate)));
     }
 
-    pub(super) fn begin_live(&mut self, paused: bool, request: Option<(usize, u32)>) {
+    pub(super) fn begin_live(&mut self, paused: bool, request: Option<(Request, u32)>) {
         if self.source.begin_live(paused, request) {
             self.cursor.clear_history();
             self.shelf.reset_history([0.; 2]);
@@ -216,7 +216,7 @@ mod tests {
             assert!(block[511][0] > 0.);
             assert_eq!(input.waiting(), remaining);
 
-            mixer.schedule(block.len(), block.len());
+            mixer.schedule(block.len(), Default::default());
             input.clear();
             assert_eq!(input.push(&[0.; 512]), 512);
             mixer.render(&mut block);

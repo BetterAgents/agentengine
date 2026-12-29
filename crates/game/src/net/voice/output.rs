@@ -1,7 +1,7 @@
 //! Only the game thread and the voice worker share the writing ends. The
 //! audio callback sees only the lock-free reading end of each live stream.
 use super::PLAYERS;
-use agentengine_audio::{LiveIn, Reverb, Source, live_room};
+use agentengine_audio::{LiveIn, Source, live};
 use agentengine_voice::{Ear, FRAME, RATE};
 use std::collections::VecDeque;
 use std::sync::{
@@ -146,7 +146,7 @@ impl Output {
 
     pub fn source(&self, slot: usize) -> Source {
         let seconds = if self.bound.load(Ordering::Relaxed) == STEP { 0.1 } else { 0.2 };
-        let (input, source) = live_room(RATE, seconds);
+        let (input, source) = live(RATE, seconds);
         self.remove(slot);
         self.channels.lock().unwrap()[slot] = Some(Channel {
             input,
@@ -191,15 +191,6 @@ impl Output {
     pub fn level(&self, slot: usize, gain: f32) {
         if let Some(channel) = &mut self.channels.lock().unwrap()[slot] {
             channel.gain = gain;
-        }
-    }
-
-    pub fn room(&self, slot: usize, room: Option<Reverb>, send: f32) {
-        if let Some(channel) = &mut self.channels.lock().unwrap()[slot]
-            && channel.input.room(room, send).is_err()
-        {
-            // An unusable room must not leave a previous room active.
-            let _ = channel.input.room(None, 0.);
         }
     }
 
@@ -499,12 +490,20 @@ mod tests {
         }
 
         #[test]
-        fn an_immediate_large_read_cannot_conceal_a_future_on_time_packet() -> agentengine_core::Result {
-            const COUNT: u16 = 40;
+        fn only_the_first_wider_read_may_leave_a_gap_in_continuous_speech() -> agentengine_core::Result {
+            const COUNT: u16 = 60;
             let mut packet = generated()?;
-            for (rate, blocks) in
-                [(8000, &[1024usize][..]), (16_000, &[160, 80, 1024, 128]), (48_000, &[480, 1024, 64, 160])]
-            {
+            let mut wrong = Vec::new();
+            for (rate, blocks, allowed) in [
+                (8000, &[1024usize][..], 0),
+                (16_000, &[160, 80, 1024, 128], 1),
+                (48_000, &[480, 1024, 64, 160], 1),
+                (44_100, &[512], 0),
+                (48_000, &[512], 0),
+                (48_000, &[1024], 0),
+                (48_000, &[2048], 0),
+                (48_000, &[4096], 0),
+            ] {
                 let (mut controller, mut mixer) = Mixer::new(rate);
                 let mut ear = Output::device();
                 ear.rate(rate);
@@ -512,11 +511,21 @@ mod tests {
                 ear.level(1, 1.);
                 let wire = Queue::default();
                 let mut listener = Listener::new();
-                let mut next = 0i32;
+                // Both clocks in device frames. The first read lands a
+                // moment after the first block, the others by their sizes.
+                let mut read = None;
                 let mut calls = 0;
-                let mut heard = 0;
                 let mut mixed = Vec::new();
                 for tick in 0..2 * COUNT + 32 {
+                    let now = u32::from(tick) * rate / 100;
+                    while let Some(at) = read.filter(|at| *at < now) {
+                        let size = blocks[calls % blocks.len()];
+                        let mut frames = vec![[0.; 2]; size];
+                        mixer.mix(&mut frames);
+                        mixed.extend(frames.iter().map(|frame| frame[0]));
+                        read = Some(at + size as u32);
+                        calls += 1;
+                    }
                     if tick < 2 * COUNT && tick.is_multiple_of(2) {
                         packet.number = tick / 2;
                         packet.last = packet.number + 1 == COUNT;
@@ -529,44 +538,80 @@ mod tests {
                         (0, 0, 0, 0),
                         "{rate} {tick} {state:?}"
                     );
-                    if state.decoded == 0 {
-                        continue;
+                    if state.decoded != 0 {
+                        read.get_or_insert(now);
                     }
-                    // The very first read lands immediately after decode.
-                    // Later deadlines advance in hardware frames, including
-                    // the fractional worker step left over from the last one.
-                    while next <= 0 {
-                        let size = blocks[calls % blocks.len()];
-                        let mut frames = vec![[0.; 2]; size];
-                        mixer.mix(&mut frames);
-                        if rate == 16_000 && calls == 2 {
-                            for (i, part) in frames[810..].chunks(64).enumerate() {
-                                assert!(
-                                    part.iter().any(|s| s[0].abs() > 1e-4),
-                                    "silent suffix of the third callback at frame {}",
-                                    810 + i * 64
-                                );
-                            }
-                        }
-                        mixed.extend(frames.iter().map(|frame| frame[0]));
-                        heard += frames.iter().filter(|frame| frame[0].abs() > 1e-4).count();
-                        next += size as i32;
-                        calls += 1;
-                    }
-                    next -= (rate / 100) as i32;
                 }
                 assert_eq!(listener.state()[1].decoded, u64::from(COUNT));
-                assert!(heard > (rate / 2) as usize, "{rate}: {heard}");
-                let first = mixed.iter().position(|x| x.abs() > 1e-4).unwrap();
-                let last = mixed.iter().rposition(|x| x.abs() > 1e-4).unwrap();
-                let gap = rate as usize / 200;
+                assert_eq!((ear.queued(1), ear.reading(1).1), (0, false));
+                let sound = |s: &f32| s.abs() > 1e-4;
+                let first = mixed.iter().position(sound).unwrap();
+                let last = mixed.iter().rposition(sound).unwrap();
+                // The tone itself crosses zero, but not for half a millisecond.
+                let mut gaps = 0;
                 let mut silent = 0;
-                for (i, sample) in mixed[first..=last].iter().enumerate() {
-                    silent = if sample.abs() > 1e-4 { 0 } else { silent + 1 };
-                    assert!(silent < gap, "{rate} Hz, 5 ms gap ending at frame {}", first + i);
+                for sample in &mixed[first..=last] {
+                    silent = if sound(sample) { 0 } else { silent + 1 };
+                    gaps += usize::from(silent == rate as usize / 2000);
                 }
-                assert_eq!(ear.queued(1), 0);
+                // All that arrived in time was played, whatever the gap.
+                let played = mixed.iter().filter(|s| sound(s)).count();
+                let due = usize::from(COUNT) * rate as usize / 50;
+                if gaps > allowed || played < due * 97 / 100 {
+                    wrong.push(format!("{rate} Hz, {blocks:?}: {gaps} gaps, {played} of {due}"));
+                }
             }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            Ok(())
+        }
+
+        #[test]
+        fn steady_reads_run_dry_at_most_once_whatever_their_size_and_phase() -> agentengine_core::Result {
+            let mut wrong = Vec::new();
+            for (rate, size) in [
+                (8000, 1024),
+                (16_000, 256),
+                (44_100, 441),
+                (44_100, 512),
+                (48_000, 128),
+                (48_000, 480),
+                (48_000, 512),
+                (48_000, 1024),
+                (48_000, 2048),
+                (48_000, 4096),
+            ] {
+                let step = rate / 100;
+                for phase in [1, step / 2, step - 1, step + 1, 2 * step - 1] {
+                    let (mut controller, mut mixer) = Mixer::new(rate);
+                    let mut ear = Output::device();
+                    ear.rate(rate);
+                    let _playing = controller.play(Player::default(), ear.source(1))?;
+                    let mut frames = vec![[0.; 2]; size as usize];
+                    let mut mixed = Vec::new();
+                    let mut read = phase;
+                    // Three seconds, so that the two clocks drift through each other.
+                    for tick in 0..300 {
+                        while read < tick * step {
+                            mixer.mix(&mut frames);
+                            mixed.extend(frames.iter().map(|s| s[0]));
+                            read += size;
+                        }
+                        ear.advance();
+                        if tick % 2 == 0 {
+                            ear.push(1, &[0.5; FRAME]);
+                        }
+                    }
+                    let full = |s: &f32| *s > 0.499;
+                    let first = mixed.iter().position(full).unwrap();
+                    let gaps = mixed[first..].windows(2).filter(|s| full(&s[0]) && !full(&s[1])).count();
+                    // A read as long as a step always finds the next block.
+                    let allowed = usize::from(size != step);
+                    if gaps > allowed || ear.reading(1).1 {
+                        wrong.push(format!("{rate} Hz, {size} frames, phase {phase}: {gaps} gaps"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
             Ok(())
         }
 

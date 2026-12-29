@@ -1,5 +1,5 @@
 use crate::music::{Bytes, Music};
-use crate::{Clip, Frame, LoopMode, live};
+use crate::{Clip, Frame, LoopMode, live, live::Request};
 use agentengine_core::{Fault, Result};
 use lewton::inside_ogg::OggStreamReader;
 use rtrb::{Consumer, RingBuffer};
@@ -115,12 +115,12 @@ impl Source {
         matches!(&self.data, Data::Live(reader) if reader.drained())
     }
 
-    pub(crate) fn begin_live(&mut self, paused: bool, request: Option<(usize, u32)>) -> bool {
+    pub(crate) fn begin_live(&mut self, paused: bool, request: Option<(Request, u32)>) -> bool {
         match &mut self.data {
             Data::Live(reader) => {
                 let reset = reader.begin(paused);
-                if !paused && let Some((remaining, device)) = request {
-                    reader.prepare(remaining, self.rate, device);
+                if !paused && let Some((request, device)) = request {
+                    reader.prepare(request, self.rate, device);
                 }
                 reset
             }

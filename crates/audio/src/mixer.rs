@@ -3,6 +3,7 @@ use crate::{
     air::{Falloff, Shared},
     db_to_linear,
     dsp::{Coeff, Filter},
+    live::Request,
     respond::Unit,
     source::{Cursor, OFFLINE_BLOCK},
     tap::Monitor,
@@ -822,6 +823,7 @@ pub struct Mixer {
     rooms: Box<[Slot; ROOMS]>,
     /// What the whole is turned down by, as long as it is louder than a loudspeaker can be.
     held: f32,
+    request: Request,
 }
 /// Seconds in which most of that comes back.
 const RECOVERS: f32 = 0.2;
@@ -852,6 +854,7 @@ impl Mixer {
                 buses: (0..BUSES).map(|_| Channel::default()).collect(),
                 rooms: Box::default(),
                 held: 1.,
+                request: Request::default(),
             },
         )
     }
@@ -959,6 +962,7 @@ impl Mixer {
             return;
         }
         self.monitor.set_rate(self.rate);
+        self.request = Request::default();
         for voice in self.voices.iter_mut().filter(|v| v.arrival_fade) {
             for ramp in [&mut voice.gain, &mut voice.sent] {
                 if ramp.left != 0 {
@@ -972,7 +976,7 @@ impl Mixer {
         self.sync_rate();
         // 128 frames at the highest supported ratio fit the decode ring.
         for block in output.chunks_mut(OFFLINE_BLOCK) {
-            self.schedule(block.len(), 0);
+            self.schedule(block.len(), Request::default());
             for voice in &mut self.voices {
                 voice.prefetch(block.len(), self.rate);
             }
@@ -989,12 +993,16 @@ impl Mixer {
     /// A device callback may be split into several scratch buffers. A
     /// paced live input needs the remaining device request, including the
     /// other buffers, even though scheduling still uses one block at a time.
-    pub(crate) fn mix_part(&mut self, output: &mut [Frame], mut remaining: usize) {
+    pub(crate) fn mix_part(&mut self, output: &mut [Frame], remaining: usize) {
         self.sync_rate();
+        if self.request.remaining != remaining {
+            let widest = self.request.widest.max(remaining);
+            self.request = Request { size: remaining, remaining, widest };
+        }
         for block in output.chunks_mut(BLOCK) {
-            self.schedule(block.len(), remaining);
+            self.schedule(block.len(), self.request);
             self.render(block);
-            remaining -= block.len();
+            self.request.remaining -= block.len();
         }
     }
 
@@ -1003,10 +1011,10 @@ impl Mixer {
     }
 
     /// Capture one pitch per voice before either prefetch or moment prediction.
-    fn schedule(&mut self, n: usize, remaining: usize) {
+    fn schedule(&mut self, n: usize, request: Request) {
         self.commands();
         for voice in &mut self.voices {
-            voice.listen(remaining, self.rate);
+            voice.listen(request, self.rate);
         }
         for index in 0..self.voices.len() {
             let voice = &self.voices[index];

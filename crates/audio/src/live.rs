@@ -10,8 +10,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-mod room;
-
 struct Shared {
     /// The first sample that may still be heard. Only the producer moves it.
     keep: AtomicU64,
@@ -27,24 +25,23 @@ pub struct LiveIn {
     shared: Arc<Shared>,
     written: u64,
     capacity: usize,
-    room: Option<room::Control>,
+}
+
+/// A look at the present device callback, in frames.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Request {
+    /// The size of the whole callback.
+    pub size: usize,
+    /// What it still has to fill, with this block.
+    pub remaining: usize,
+    /// The largest callback since the rate changed.
+    pub widest: usize,
 }
 
 /// Make a mono sound at `rate` Hz with room for `seconds` of samples.
 /// Rates are clamped to 1..=768000 Hz and capacity to 1..=1048576 samples.
 /// The source stays alive through gaps, fading out and back in over 5 ms.
 pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
-    stream(rate, seconds, false)
-}
-
-/// Like [live], with private reflections that [LiveIn::clear] can silence
-/// independently of the other sounds in a room. Starts dry. Use [LiveIn::room]
-/// to change the sound of the space, leaving the shared room sends at zero.
-pub fn live_room(rate: u32, seconds: f32) -> (LiveIn, Source) {
-    stream(rate, seconds, true)
-}
-
-fn stream(rate: u32, seconds: f32, private: bool) -> (LiveIn, Source) {
     let rate = rate.clamp(1, 768_000);
     let capacity = ((seconds * rate as f32).round() as usize).clamp(1, 1 << 20);
     // Keep a second buffer's worth of space for a speaker change. The producer
@@ -56,13 +53,7 @@ fn stream(rate: u32, seconds: f32, private: bool) -> (LiveIn, Source) {
         reserve: AtomicUsize::new(0),
         inserted: AtomicUsize::new(0),
     });
-    let (control, room) = if private {
-        let (control, room) = room::new(rate);
-        (Some(control), Some(room))
-    } else {
-        (None, None)
-    };
-    let input = LiveIn { send, shared: shared.clone(), written: 0, capacity, room: control };
+    let input = LiveIn { send, shared: shared.clone(), written: 0, capacity };
     let reader = Reader {
         receive,
         shared,
@@ -70,42 +61,33 @@ fn stream(rate: u32, seconds: f32, private: bool) -> (LiveIn, Source) {
         end: u64::MAX,
         cleared: 0,
         silence: 0,
+        dry: false,
         fade: (rate as f32 * 0.005).round().max(1.) as u32,
         edge: Edge::default(),
         band: Band::default(),
-        room,
     };
     (input, Source::live(rate, reader))
 }
 
 impl LiveIn {
-    /// On a cold start at normal pitch, leave this many source samples
-    /// for the next device read. The mixer prefixes only the shortfall
-    /// in the current callback, up to 1,024 device frames. This costs
-    /// no FIFO space. Zero (the default) starts immediately. Set zero
-    /// before submitting the last block of a finite stream.
+    /// On a cold start at normal pitch, wait until this many source samples
+    /// would remain after the widest device read since its rate changed.
+    /// The silence before it takes no space here, and it never waits for more
+    /// than three quarters of the capacity. The first read that is
+    /// wider than all before can still leave one gap. A sound that has run
+    /// dry leaves twice as many samples from then on, since its blocks and
+    /// the reads of this device do not meet. Zero (the default) starts
+    /// immediately. Set zero before submitting the last block of a
+    /// finite stream.
     pub fn reserve(&mut self, samples: usize) {
         self.shared.reserve.store(samples.min(self.capacity), Ordering::Release);
     }
 
-    /// Take the number of silent source samples prefixed at the last
-    /// start. Read after observing a decrease in [Self::waiting] to
+    /// Take the number of silent source samples prefixed to the read of the
+    /// last start. Read after observing a decrease in [Self::waiting] to
     /// place meters on the same clock as the first real samples.
     pub fn take_silence(&mut self) -> usize {
         self.shared.inserted.swap(0, Ordering::AcqRel)
-    }
-
-    /// Select a private room and its send from 0 to 1. Reflections use
-    /// a short pair of damped delays at the source rate. Moving between
-    /// rooms crossfades their taps without delaying the original signal.
-    pub fn room(&mut self, room: Option<crate::Reverb>, send: f32) -> agentengine_core::Result {
-        self.room
-            .as_mut()
-            .ok_or_else(|| {
-                agentengine_core::Fault::new("the live input has no private room")
-                    .fix("make the input with live_room instead of live")
-            })?
-            .set(room, send)
     }
 
     /// Offer mono PCM and return the prefix accepted. Retry the rest after
@@ -158,10 +140,11 @@ pub(crate) struct Reader {
     end: u64,
     cleared: u64,
     silence: usize,
+    /// Ran out of samples once while more were expected.
+    dry: bool,
     fade: u32,
     edge: Edge,
     band: Band,
-    room: Option<Box<room::Echo>>,
 }
 
 /// Limit live PCM to the output band before skipping any source samples.
@@ -234,9 +217,6 @@ impl Reader {
     pub fn begin(&mut self, paused: bool) -> bool {
         self.end = self.read + self.receive.slots() as u64;
         let keep = self.shared.keep.load(Ordering::Acquire);
-        if let Some(room) = &mut self.room {
-            room.begin(paused || self.cleared != keep);
-        }
         if self.cleared == keep && !paused {
             return false;
         }
@@ -258,17 +238,27 @@ impl Reader {
         true
     }
 
-    pub fn prepare(&mut self, remaining: usize, rate: u32, device: u32) {
-        if self.edge.sound || self.read >= self.end || self.silence != 0 || remaining == 0 {
+    pub fn prepare(&mut self, request: Request, rate: u32, device: u32) {
+        if request.remaining == request.size {
+            // Decide again with what has arrived since the last callback.
+            self.silence = 0;
+        }
+        if self.edge.sound || self.read >= self.end || self.silence != 0 || request.remaining == 0 {
             return;
         }
-        let reserve = self.shared.reserve.load(Ordering::Acquire);
+        let reserve = self.shared.reserve.load(Ordering::Acquire) << u32::from(self.dry);
         if reserve != 0 {
             // The FIFO snapshot already includes every block released
-            // while the device was busy with its previous callback.
-            let request = (remaining.min(1024) * rate as usize).div_ceil(device as usize);
+            // while the device was busy with its previous callback. As much
+            // arrives until the next one as this one takes, whatever its size.
+            let source = |frames: usize| (frames * rate as usize).div_ceil(device as usize);
+            let widest = request.widest - (request.size - request.remaining);
+            // The queue has twice its capacity. Never wait for more than three
+            // quarters of that, or one huge read would stop the sound for good.
+            let most = (self.receive.buffer().capacity() * 3 / 8).saturating_sub(reserve);
             let queued = (self.end - self.read) as usize;
-            self.silence = request.saturating_sub(queued.saturating_sub(reserve));
+            let short = source(widest).min(most).saturating_sub(queued.saturating_sub(reserve));
+            self.silence = short.min(source(request.remaining));
             self.shared.inserted.store(self.silence, Ordering::Release);
         }
     }
@@ -279,9 +269,10 @@ impl Reader {
         // A reference cursor can supply just a step. In the mixer use the
         // continuous ratio, even when the clock alternates adjacent steps.
         let ratio = if ratio == 0. { step as f32 / ONE as f32 } else { ratio };
-        let sample = if self.silence != 0 {
+        let waits = self.silence != 0;
+        let sample = if waits {
             self.silence -= 1;
-            Some(0.)
+            None
         } else if self.read < self.end {
             let sample = self.receive.pop().ok();
             self.read += u64::from(sample.is_some());
@@ -289,13 +280,14 @@ impl Reader {
         } else {
             None
         };
-        if sample.is_none() && !self.edge.sound && self.edge.left == 0 && self.drained() {
+        if sample.is_none() && !waits && !self.edge.sound && self.edge.left == 0 && self.drained() {
             return None;
         }
         let edge = &mut self.edge;
         if edge.sound != sample.is_some() {
             // Resume from the audible value even when a short gap interrupts a fade.
             edge.sound = sample.is_some();
+            self.dry |= !edge.sound && self.shared.reserve.load(Ordering::Relaxed) != 0;
             edge.left = self.fade;
             edge.start = edge.last;
             self.band.ratio = 0.;
@@ -308,9 +300,6 @@ impl Reader {
             edge.left -= 1;
             value + (edge.start - value) * (edge.left as f32 / self.fade as f32)
         };
-        Some(match &mut self.room {
-            Some(room) => room.sample(edge.last),
-            None => [edge.last; 2],
-        })
+        Some([edge.last; 2])
     }
 }

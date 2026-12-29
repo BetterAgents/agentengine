@@ -235,7 +235,7 @@ fn a_live_start_spans_callback_chunks_without_allocating_or_carrying_over_a_clea
     let (mut control, mixer) = Mixer::new(8_000);
     let (back, _rx) = RingBuffer::new(1);
     let mut loan = Loan { mixer: Some(mixer), back };
-    let (mut input, source) = crate::live_room(48_000, 0.2);
+    let (mut input, source) = crate::live(48_000, 0.2);
     control.play(Default::default(), source).unwrap();
     input.reserve(480);
     assert_eq!(input.push(&[0.5; 960]), 960);
@@ -266,50 +266,57 @@ fn a_live_start_spans_callback_chunks_without_allocating_or_carrying_over_a_clea
 }
 
 #[test]
-fn a_wider_live_read_keeps_irregular_sound_continuous_only_until_its_deadline() {
-    let (mut control, mut mixer) = Mixer::new(48_000);
-    let (mut input, source) = crate::live_room(48_000, 0.2);
-    control.play(Default::default(), source).unwrap();
-    // An aperiodic rising noise floor makes a repeated constant or a
-    // fade to zero visible even if the rest of the callback is loud.
-    let mut seed = 601u32;
-    let noise: [f32; 960] = std::array::from_fn(|i| {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        (seed as i32 as f32 / i32::MAX as f32) * (0.2 + i as f32 * 0.0003)
-    });
-    let mut frames = [[0.; 2]; 1024];
-    for action in 0..4 {
-        input.clear();
-        input.reserve(480);
-        assert_eq!(input.push(&noise), noise.len());
-        crate::allocation::no_heap(|| mixer.mix(&mut frames[..480]));
-        assert_eq!(input.waiting(), 480);
-        if action == 0 {
-            input.reserve(0);
-        }
-        crate::allocation::no_heap(|| mixer.mix(&mut frames));
-        assert_eq!(input.waiting(), 0);
-        if action == 0 {
-            assert!(frames[750..].iter().all(|s| *s == [0.; 2]));
-            continue;
-        }
-        for window in frames[750..].chunks(96) {
-            assert!(window.windows(2).any(|s| (s[0][0] - s[1][0]).abs() > 0.01));
-        }
-        match action {
-            1 => input.clear(),
-            2 => control.pause(0, true).unwrap(),
-            _ => {}
-        }
-        crate::allocation::no_heap(|| mixer.mix(&mut frames));
-        if action == 1 {
-            assert!(frames.iter().all(|s| *s == [0.; 2]));
-        } else {
-            assert!(frames[512..].iter().all(|s| *s == [0.; 2]));
-        }
-        if action == 2 {
-            control.pause(0, false).unwrap();
-            crate::allocation::no_heap(|| mixer.mix(&mut frames));
+fn a_wider_live_read_leaves_one_gap_and_then_every_size_is_covered() {
+    // The first ten reads have one size, then all sizes repeat. The last
+    // cases are wider than most devices, with the same size each time.
+    for (rate, sizes, gaps) in [
+        (48_000, &[480, 1024, 64, 160][..], 1),
+        (16_000, &[160, 80, 1024, 128], 1),
+        (48_000, &[480, 3000, 64], 1),
+        (8_000, &[1024], 0),
+        (48_000, &[4096], 0),
+    ] {
+        let (mut control, mut mixer) = Mixer::new(rate);
+        let (mut input, source) = crate::live(48_000, 0.2);
+        control.play(Default::default(), source).unwrap();
+        for turn in 0..3 {
+            let mut written = 0u32;
+            let mut mixed = Vec::new();
+            let mut clock = 0;
+            for call in 0..60 {
+                let call = if turn == 0 && call < 10 { 0 } else { call };
+                let mut frames = vec![[0.; 2]; sizes[call % sizes.len()]];
+                // The device asks again after the time that it was given. All
+                // that is due by then has arrived in blocks of 10 ms.
+                while written * rate <= clock * 100 {
+                    input.reserve(480);
+                    assert_eq!(input.push(&[0.5; 480]), 480, "{rate} Hz, {sizes:?}, turn {turn}, call {call}");
+                    written += 1;
+                }
+                crate::allocation::no_heap(|| mixer.mix(&mut frames));
+                clock += frames.len() as u32;
+                mixed.extend(frames.iter().map(|s| s[0]));
+            }
+            let first = mixed.iter().position(|s| *s > 0.4).unwrap();
+            let count = mixed[first..].windows(2).filter(|s| s[0] > 0.4 && s[1] <= 0.4).count();
+            assert_eq!(count, if turn == 0 { gaps } else { 0 }, "{rate} Hz, {sizes:?}, turn {turn}");
+            // Nothing that arrived in time was skipped.
+            let played = written as usize * 480 - input.waiting();
+            let heard = mixed.iter().filter(|s| **s > 0.).count() * 48_000 / rate as usize;
+            assert!(heard.abs_diff(played) < 1000, "{rate} Hz, {sizes:?}, turn {turn}: {heard} of {played}");
+            // Neither a clear nor a pause may play old samples.
+            if turn == 1 {
+                control.pause(0, true).unwrap();
+                // One read that is wider than the queue, too.
+                mixer.mix(&mut [[0.; 2]; 4096]);
+                let mut frames = [[0.; 2]; 64];
+                mixer.mix(&mut frames);
+                assert!(frames.iter().all(|s| *s == [0.; 2]));
+                control.pause(0, false).unwrap();
+            }
+            input.clear();
+            let mut frames = [[0.; 2]; 64];
+            mixer.mix(&mut frames);
             assert!(frames.iter().all(|s| *s == [0.; 2]));
         }
     }
@@ -318,8 +325,7 @@ fn a_wider_live_read_keeps_irregular_sound_continuous_only_until_its_deadline() 
 #[test]
 fn a_same_rate_fallback_clears_live_audio_before_its_first_read() {
     let (mut controller, mut mixer) = Mixer::new(48_000);
-    let (mut input, source) = crate::live_room(48_000, 0.1);
-    input.room(Some(crate::Reverb::HALL), 1.).unwrap();
+    let (mut input, source) = crate::live(48_000, 0.1);
     let _playing = controller.play(Default::default(), source).unwrap();
     input.push(&[0.5; 2400]);
     mixer.mix(&mut [[0.; 2]; 960]);
