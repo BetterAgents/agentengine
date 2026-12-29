@@ -1,6 +1,7 @@
 //! Meshes belong to the device. The instance list, material rows and cutouts
 //! belong to the view, just like the rest of a picture waiting for submission.
 mod mesh;
+pub(super) mod mirrors;
 mod paint;
 mod scene;
 mod select;
@@ -54,6 +55,7 @@ pub(super) struct Cache {
     meshes: HashMap<usize, Geometry>,
     revision: u64,
     pub show: bool,
+    pub mirrors: Option<Result<Arc<mirrors::Tools>>>,
 }
 
 /// Instance and material indices always come from one batch. A probe bake

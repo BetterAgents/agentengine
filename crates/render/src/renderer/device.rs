@@ -769,7 +769,11 @@ impl Renderer {
         self.first = (sets.len() > 1).then_some(first);
         let live = sets.iter().flat_map(|(_, set)| &set.scenes).any(|(_, v)| v.environment.blockers.is_some());
         self.baker.prepare_live(gpu, r, live)?;
-        if sets.iter().any(|(_, set)| set.scenes.iter().any(|(_, view)| view.environment.rays.is_some())) {
+        let views = || sets.iter().flat_map(|(_, set)| &set.scenes).map(|(_, view)| &view.environment);
+        if views().any(super::rays::mirrors::wanted) {
+            r.rays.prepare_mirrors(gpu, &r.shaders, r.programs.sealed);
+        }
+        if views().any(|env| env.rays.is_some()) {
             self.prepare_rays(gpu);
         }
         // Warm common compute pipelines even if the registry has no nodes yet.
@@ -789,6 +793,7 @@ impl Renderer {
             + pages.skins.pipelines()
             + usize::from(pages.place_copies.is_some())
             + usize::from(self.ray_layout().is_some())
+            + self.resources.rays.mirrors.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |tools| tools.count())
     }
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;

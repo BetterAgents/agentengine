@@ -1,9 +1,10 @@
+// What a polished surface reflects where the screen cannot tell: one ray for each pixel that asked, and one more to the
+// sun from what it hits. `with_ray` in `ray_polish.wgsl` mixes the answer in.
 #include "include/trace_scene.wgsl"
 #include "include/std.wgsl"
 #include "include/probes.wgsl"
 
-// All points and directions after leaving the mirror are in scene axes. Add the
-// floating origin only for the probe grids, which use absolute world positions.
+// As `Light` in `frame.wgsl`, but in scene axes.
 struct MirrorLamp {
     position: vec3f,
     inv_radius: f32,
@@ -13,12 +14,15 @@ struct MirrorLamp {
     specular: f32,
     cone: f32,
     cone_attenuation: f32,
-    pad: vec2f,
+    casts_shadow: f32,
+    layers: u32,
 }
 
+// From the `Frame` of this view, with both suns turned into scene axes.
 struct MirrorView {
     inv_view: mat4x4f,
     clip: mat4x4f,
+    ambient_along: mat3x4f,
     origin: vec3f,
     far: f32,
     ambient: vec3f,
@@ -26,11 +30,15 @@ struct MirrorView {
     sun: vec3f,
     sun_specular: f32,
     sun_color: vec3f,
-    pad: f32,
+    fog_density: f32,
     fill: vec3f,
     fill_specular: f32,
     fill_color: vec3f,
-    inspect: u32,
+    fog_begin: f32,
+    fog_color: vec3f,
+    fog_end: f32,
+    fog_curve: f32,
+    reflection: f32,
     lamps: array<MirrorLamp, 8>,
 }
 
@@ -40,145 +48,160 @@ struct MirrorView {
 @group(1) @binding(3) var request_samples: texture_multisampled_2d<f32>;
 @group(2) @binding(0) var nearest_clamp: sampler;
 @group(2) @binding(1) var linear_clamp: sampler;
+@group(2) @binding(2) var linear_mipmap_clamp: sampler;
+@group(2) @binding(3) var radiance: texture_cube<f32>;
 
-// As in add_light, with Lambert diffuse and a finite highlight even at zero roughness.
-fn direct(hit: RayHit, eye: vec3f, to: vec3f, strength: f32) -> vec3f {
-    let n = hit.normal;
-    let light = saturate(dot(n, to));
+// As `add_light` with Lambert diffuse, and with an end to the brightest highlight.
+fn direct(hit: RayHit, eye: vec3f, to: vec3f, specular: f32) -> vec3f {
+    let light = saturate(dot(hit.normal, to));
     if light <= 0.0 {
         return vec3f(0.0);
     }
     let h = normalize(eye + to);
-    let half_cos = saturate(dot(n, h));
+    let half_cos = saturate(dot(hit.normal, h));
     let alpha = max(0.0036, hit.roughness * hit.roughness);
     let a = half_cos * alpha;
     let k = alpha / (1.0 - half_cos * half_cos + a * a);
-    let visible = max(1e-4, dot(n, eye));
-    let hidden = 0.5 / mix(2.0 * light * visible, light + visible, alpha);
+    let facing = max(1e-4, dot(hit.normal, eye));
+    let hidden = 0.5 / mix(2.0 * light * facing, light + facing, alpha);
     let f0 = mix(vec3f(0.04), hit.color, hit.metallic);
-    let edge = 1.0 - saturate(dot(to, h));
-    let fresnel = mix(f0, vec3f(1.0), edge * edge * edge * edge * edge);
-    let shine = min(vec3f(16.0), fresnel * (light * strength * hidden * k * k));
-    return hit.color * ((1.0 - hit.metallic) * light) + shine;
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(to, h)), 5.0);
+    return (hit.color * ((1.0 - hit.metallic) * light) + min(vec3f(16.0), fresnel * (light * specular * hidden * k * k))) / PI;
 }
 
-fn incident(hit: RayHit, point: vec3f, eye: vec3f) -> vec3f {
-    // The scene encodes an unlit material by putting its colour in both fields.
+// The light from `point`, which a ray along `-eye` has found.
+fn seen_at(point: vec3f, eye: vec3f, hit: RayHit) -> vec3f {
+    // A material without light has its color in both.
     if all(hit.color == hit.glow) {
         return hit.glow;
     }
     let normal = hit.normal;
+    // In soft light the fill is the sun, see `soft.wgsl`.
+    let soft = all(camera.sun_color == vec3f(0.0));
     var around = camera.ambient;
-    var mirrored = around;
+    if soft {
+        around = max(around + (camera.ambient_along * normal).rgb, vec3f(0.0)) * (0.72 + 0.28 * normal.y);
+    }
+    // The sky, as in `lit_surface`.
+    var mirrored = vec3f(0.0);
+    if camera.reflection > 0.0 {
+        let to = mix(reflect(-eye, normal), normal, hit.roughness * hit.roughness);
+        let horizon = min(1.0 + dot(to, normal), 1.0);
+        let level = min(sqrt(hit.roughness) * 5.0, f32(textureNumLevels(radiance) - 1u));
+        let sky = srgb_to_linear(textureSampleLevel(radiance, linear_mipmap_clamp, to, level).rgb);
+        let open = min(dot(around, vec3f(0.3, 0.59, 0.11)) * 8.0, 1.0);
+        mirrored = sky * (horizon * horizon * camera.reflection * max(min((1.0 - hit.roughness) * open * 10.0, 1.0), open));
+    }
     if probes.grids != 0u {
         let place = point + camera.origin + normal * PROBE_LIFT + eye * PROBE_PULL;
         let light = probe_light(place, normal, reflect(-eye, normal), probes.grids == 1u);
-        let weight = select(1.0, light.sure, probes.local_only != 0u);
-        around = mix(around, light.around * light.around, weight);
-        mirrored = mix(mirrored, light.mirrored * light.mirrored, weight);
+        let sure = select(1.0, light.sure, probes.local_only != 0u);
+        around = mix(around, light.around * light.around, sure);
+        mirrored = mix(mirrored, light.mirrored * light.mirrored * camera.reflection, sure);
     }
-    var result = hit.glow + hit.color * mix(around, mirrored, hit.metallic);
-    if any(camera.sun_color > vec3f(0.0)) && dot(camera.sun, normal) > 0.0 {
-        // One visibility ray. Its mask includes shadow-only casters and tests cutouts.
-        let offset = max(0.0005, max(max(abs(point.x), abs(point.y)), abs(point.z)) * 0.0000005);
-        if !blocked_sun(point + normal * offset, camera.sun, camera.far) {
-            result += direct(hit, eye, camera.sun, camera.sun_specular) * camera.sun_color;
+    // How much of its surroundings it reflects, again as in `lit_surface`.
+    let r = hit.roughness * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * saturate(dot(normal, eye)))) * r.x + r.y;
+    let sheen = mix(vec3f(0.04), hit.color, hit.metallic) * (1.04 * -a004 + r.z) + 1.04 * a004 + r.w;
+    var sum = hit.glow + hit.color * around * (1.0 - hit.metallic) + mirrored * sheen;
+    let sun = select(camera.sun, camera.fill, soft);
+    let sun_color = select(camera.sun_color, camera.fill_color, soft);
+    if any(sun_color > vec3f(0.0)) && dot(sun, normal) > 0.0 {
+        let lift = max(0.0005, max(max(abs(point.x), abs(point.y)), abs(point.z)) * 5e-7);
+        if !blocked(point + normal * lift, sun, camera.far) {
+            sum += direct(hit, eye, sun, select(camera.sun_specular, camera.fill_specular, soft)) * sun_color;
         }
     }
-    if any(camera.fill_color > vec3f(0.0)) {
-        result += direct(hit, eye, camera.fill, camera.fill_specular) * camera.fill_color;
+    if !soft {
+        sum += direct(hit, eye, camera.fill, camera.fill_specular) * camera.fill_color;
     }
     for (var i = 0u; i < camera.lamp_count; i++) {
         let lamp = camera.lamps[i];
-        let delta = lamp.position - point;
-        let d2 = dot(delta, delta);
-        let distance2 = d2 * lamp.inv_radius * lamp.inv_radius;
-        if distance2 >= 1.0 || d2 <= 1e-8 { continue; }
-        let to = delta * inverseSqrt(d2);
-        let fade = 1.0 - distance2 * distance2;
-        var strength = fade * fade * pow(d2, -0.5 * lamp.attenuation);
+        let ray = lamp.position - point;
+        let distance = max(length(ray), 0.0001);
+        var near = distance * lamp.inv_radius;
+        near *= near;
+        near = max(1.0 - near * near, 0.0);
+        var strength = near * near * pow(distance, -lamp.attenuation);
+        let to = ray / distance;
         if lamp.cone > -1.5 {
-            let cosine = dot(-to, lamp.direction);
-            if cosine <= lamp.cone { continue; }
-            let rim = max(0.0001, (1.0 - cosine) / (1.0 - lamp.cone));
+            let inside = max(dot(-to, lamp.direction), lamp.cone);
+            let rim = max(0.0001, (1.0 - inside) / (1.0 - lamp.cone));
             strength *= 1.0 - pow(rim, lamp.cone_attenuation);
         }
-        result += direct(hit, eye, to, lamp.specular) * lamp.color * strength;
+        if strength > 0.0 {
+            sum += direct(hit, eye, to, lamp.specular) * lamp.color * strength;
+        }
     }
-    return clamp(result, vec3f(0.0), vec3f(8192.0));
+    return sum;
 }
 
-fn request_depth(request: vec4f) -> f32 {
-    return abs(request.z) + request.w;
+// The camera looks through the back of a surface with one side, so a ray that has hit one goes on behind it. This is no
+// loop around `trace`: on an Apple card what left such a loop was sometimes wrong for a group of pixels.
+fn past(at: vec3f, way: vec3f, hit: RayHit) -> RayHit {
+    if !hit.back {
+        return hit;
+    }
+    let start = hit.far + max(0.0005, hit.far * 1e-6);
+    var next = trace(at + way * start, way, camera.far - start);
+    next.far += start;
+    return next;
 }
 
-fn reflected(pixel: vec2u, size: vec2u, request: vec4f, covered: f32) -> vec4f {
-    // Reject empty pixels before reconstructing a point or asking the ray scene.
-    if request.z == 0.0 { return vec4f(0.0); }
-    let depth = request_depth(request);
-    if !(depth > 0.0 && depth <= camera.far * 1.00001) { return vec4f(0.0); }
+fn reflected(pixel: vec2u, size: vec2u, request: vec4f) -> vec4f {
+    let depth = request.z + request.w;
+    if depth <= 0.0 {
+        return vec4f(0.0);
+    }
     let z = 1.0 - abs(request.x) - abs(request.y);
     let t = max(-z, 0.0);
     let n = normalize(vec3f(request.xy - select(vec2f(-t), vec2f(t), request.xy >= vec2f(0.0)), z));
     let c = camera.clip;
     let w = c[3].w - c[2].w * depth;
     let xy = (vec2f(pixel) + 0.5) / vec2f(size) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
-    let flat = (xy * w + c[2].xy * depth - c[3].xy) / vec2f(c[0].x, c[1].y);
-    let view = vec3f(flat, -depth);
-    let toward = select(-normalize(view), vec3f(0.0, 0.0, 1.0), c[2].w == 0.0);
-    let way = normalize(mat3_from4(camera.inv_view) * reflect(-toward, n));
-    // Clear the depth rounding error towards the eye before lifting along the surface normal.
-    let pull = 0.000002 * depth / max(toward.z, 0.001);
-    let p = (camera.inv_view * vec4f(view + pull * toward, 1.0)).xyz;
-    let lift = max(0.00035, max(max(abs(p.x), abs(p.y)), abs(p.z)) * 0.0000005);
-    let at = p + mat3_from4(camera.inv_view) * n * lift;
-    let hit = trace(at, way, camera.far);
-    let found = hit.far < camera.far && !hit.back;
-    if camera.inspect != 0u {
-        // Only pixels that actually called trace have colour. Green marks a
-        // partial screen crossing. Blue records a miss, including a back face.
-        return vec4f(vec3f(f32(found), f32(request.z < 0.0), f32(!found)) * covered, 1.0);
+    let view = vec3f((xy * w + c[2].xy * depth - c[3].xy) / vec2f(c[0].x, c[1].y), -depth);
+    let eye = select(-normalize(view), vec3f(0.0, 0.0, 1.0), c[2].w == 0.0);
+    let to_scene = mat3_from4(camera.inv_view);
+    let way = normalize(to_scene * reflect(-eye, n));
+    // Start before the surface by what the depth can be wrong, towards the eye and along the normal.
+    let p = (camera.inv_view * vec4f(view + eye * (0.000002 * depth / max(eye.z, 0.001)), 1.0)).xyz;
+    let at = p + to_scene * n * max(0.00035, max(max(abs(p.x), abs(p.y)), abs(p.z)) * 5e-7);
+    let hit = past(at, way, past(at, way, past(at, way, trace(at, way, camera.far))));
+    if hit.back || hit.far >= camera.far {
+        return vec4f(0.0);
     }
-    if !found { return vec4f(0.0); }
-    return vec4f(incident(hit, at + hit.far * way, -way), 1.0);
+    var light = seen_at(at + way * hit.far, -way, hit);
+    // From the mirror to there. The surface adds the fog from the eye to the mirror itself.
+    if camera.fog_density > 0.0 {
+        let fog = pow(smoothstep(camera.fog_begin, camera.fog_end, hit.far), camera.fog_curve) * camera.fog_density;
+        light = mix(light, camera.fog_color, fog);
+    }
+    return vec4f(clamp(light, vec3f(0.0), vec3f(8192.0)), 1.0);
 }
 
 @compute @workgroup_size(8, 8)
 fn ray_mirror(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(answer);
     if any(id.xy >= size) { return; }
-    // Every invocation, including a miss or a masked pixel, replaces the old answer.
-    textureStore(answer, id.xy, reflected(id.xy, size, textureLoad(requests, id.xy, 0), 1.0));
+    // Also where nothing asks, as the texture still has the picture before.
+    textureStore(answer, id.xy, reflected(id.xy, size, textureLoad(requests, id.xy, 0)));
 }
 
-// A conventional resolve can put the source halfway between two unrelated surfaces.
-// Empty samples and fully satisfied screen hits do not vote. Trace once if all the
-// remaining samples describe the same surface. Otherwise keep their ordinary light.
-fn from_samples(pixel: vec2u, size: vec2u) -> vec4f {
-    let count = textureNumSamples(request_samples);
-    var covered = 0u;
-    var first: vec4f;
-    for (var i = 0u; i < count; i++) {
-        let sample = textureLoad(request_samples, pixel, i);
-        if sample.z == 0.0 { continue; }
-        if covered == 0u {
-            first = sample;
-        } else {
-            let depth = request_depth(first);
-            if any(abs(first.xy - sample.xy) > vec2f(0.002)) ||
-               abs(depth - request_depth(sample)) > max(0.0001, 0.00001 * depth) {
-                return vec4f(0.0);
-            }
-            if sample.z < 0.0 { first.z = -abs(first.z); }
-        }
-        covered++;
-    }
-    return reflected(pixel, size, first, f32(covered) / f32(count));
-}
-
+// One ray for all samples of a pixel. Where two mirrors meet that differ, none of them gets the picture of the other.
 @compute @workgroup_size(8, 8)
 fn ray_mirror_samples(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(answer);
     if any(id.xy >= size) { return; }
-    textureStore(answer, id.xy, from_samples(id.xy, size));
+    var first: vec4f;
+    for (var i = 0u; i < textureNumSamples(request_samples); i++) {
+        let next = textureLoad(request_samples, id.xy, i);
+        if next.z <= 0.0 { continue; }
+        if first.z <= 0.0 {
+            first = next;
+        } else if any(abs(first.xy - next.xy) > vec2f(0.05)) || abs(first.z - next.z) > 0.05 * first.z {
+            first = vec4f(0.0);
+            break;
+        }
+    }
+    textureStore(answer, id.xy, reflected(id.xy, size, first));
 }

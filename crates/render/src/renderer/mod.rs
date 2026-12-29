@@ -31,7 +31,7 @@ pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
 mod range;
 mod rays;
-pub use rays::RayReport;
+pub use rays::{RayReport, mirrors::RayMirrorReport};
 mod rows;
 mod skin;
 mod smoke;
@@ -122,8 +122,8 @@ fn reflection(env: &crate::Environment) -> (u32, u32) {
     (size, if size == REFLECTION { 4 } else { 6 })
 }
 /// What a frame has to share with its targets: another format or another cube needs new ones.
-fn targets(quality: &Quality, env: &crate::Environment) -> (materials::TargetKey, u32, Option<bool>) {
-    (materials::target(quality, env), reflection(env).0, polish::quality(env))
+fn targets(quality: &Quality, env: &crate::Environment) -> (materials::TargetKey, u32, Option<bool>, bool) {
+    (materials::target(quality, env), reflection(env).0, polish::quality(env), rays::mirrors::wanted(env))
 }
 /// Three colors with a flag that says whether there is anything in them.
 fn along<const N: usize>(axes: [agentengine_core::Vec3; N]) -> [[f32; 4]; N] {
@@ -1200,6 +1200,7 @@ impl ScenePass {
             }
         }
         self.select_polish(&plan);
+        self.select_ray_mirrors(gpu, view, &frames[0]);
         if let Some(sent) = lamps.sent.take() {
             graph.encoder.on_submitted_work_done(sent);
         }
@@ -1564,6 +1565,7 @@ impl ScenePass {
             ("air", self.air.is_some()),
             ("smoothing", self.smooth.is_some()),
             ("rays", self.rays().is_some()),
+            ("ray mirror", self.polish.as_ref().is_some_and(|p| matches!(p.mirrors, Some(Ok(_))))),
             ("halo", self.halo.is_some()),
             ("bloom", self.bloom.is_some()),
             ("smoke", self.smoke.sun.is_some() || self.smoke.lamps.is_some()),

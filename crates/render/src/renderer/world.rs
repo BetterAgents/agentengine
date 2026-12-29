@@ -560,6 +560,12 @@ fn lamp(&super::batch::Lamp { pose, layers: mask, light: l, .. }: &super::batch:
     }
 }
 
+/// The same in scene axes, for rays.
+pub(super) fn lamp_at(source: &super::batch::Lamp) -> Light {
+    let Lamp { pose, data, .. } = lamp(source);
+    Light { position: pose.origin.map(|v| v as f32), direction: pose.axes[2].map(|v| -v as f32), ..data }
+}
+
 impl Loaded {
     /// Keep the index ranges identical for a mapped buffer and a sequence of smaller copies.
     fn ranges(&mut self) -> (Triangles, Vec<Lod>, Vec<u32>) {

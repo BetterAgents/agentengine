@@ -13,7 +13,7 @@ use wgpu::naga::{
 /// not if all pipelines agree by chance: a graphics compiler can round the last bit of a color in another way as soon as
 /// code goes that never ran. So the text of a shader must not depend on what else is loaded, and what surfaces had before
 /// these parts stays as it was.
-const PARTS: [&str; 8] = ["AIR", "COVER", "POLISH", "PROBES", "ROOMS", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
+const PARTS: [&str; 9] = ["AIR", "COVER", "POLISH", "PROBES", "RAYS", "ROOMS", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
 
 struct Known<'a> {
     overrides: HashMap<Handle<Override>, f64>,
@@ -270,6 +270,7 @@ mod tests {
             ("COVER", "cover"),
             ("ROOMS", "rooms"),
             ("POLISH", "polish"),
+            ("RAYS", "ray_polish"),
         ];
         // `air.wgsl` is what makes the air.
         for (shader, _) in LIBRARY.iter().filter(|(name, _)| !name.contains('/') && *name != "air.wgsl") {

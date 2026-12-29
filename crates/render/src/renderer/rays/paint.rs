@@ -26,10 +26,13 @@ pub(super) const FACE_LIMIT: usize = 1 << 29;
 const SHADOW_ONLY: u32 = 1 << 29;
 const NO_SHADOW: u32 = 1 << 30;
 const BOTH_SIDES: u32 = 1 << 31;
+// In image.y, above the texture width. Only probe captures need to
+// reproduce the fragment discard of a one-sided model cutout.
+const FRONT_ONLY: u32 = 1 << 31;
 
 impl Row {
     pub fn solid(&self) -> bool {
-        self.uv_x[3] == 0. && self.image[3] & (SHADOW_ONLY | NO_SHADOW) == 0
+        self.uv_x[3] == 0. && self.image[3] & (SHADOW_ONLY | NO_SHADOW) == 0 && self.image[1] & FRONT_ONLY == 0
     }
 }
 
@@ -342,6 +345,12 @@ impl Paint {
     }
 }
 
+/// Whether `model_surface.wgsl` leaves out the back of it.
+fn card(material: &Material) -> bool {
+    let front = |(name, value): &(String, Uniform)| name == "double_sided" && matches!(value, Uniform::Unsigned(0));
+    matches!(material.shader(), "model_cut" | "soft_model_cut") && material.fields().iter().any(front)
+}
+
 /// One per view. An edited material or a newly resident image replaces this
 /// table. A moving copy updates only its material row and transform.
 pub(super) struct Palette {
@@ -389,9 +398,15 @@ impl Palette {
             return Ok(old.clone());
         }
         let mut images = Images::new(gpu.device.limits().max_texture_array_layers, old.map(Arc::as_ref));
+        let mirrors = batch.environment.rays.is_some_and(|r| r.mirrors);
         let mut paints = Vec::with_capacity(batch.materials.len());
         for (i, material) in batch.materials.iter().enumerate() {
-            paints.push(state(i).map(|s| Paint::new(material, s, &mut images)).transpose()?);
+            let mut paint = state(i).map(|s| Paint::new(material, s, &mut images)).transpose()?;
+            // A mirror shows a one-sided card only from its front, as the camera does.
+            if let Some(paint) = paint.as_mut().filter(|_| mirrors && card(material)) {
+                paint.row.image[1] |= FRONT_ONLY;
+            }
+            paints.push(paint);
         }
         let (masks, bytes) = images.upload(gpu)?;
         Ok(Arc::new(Self {

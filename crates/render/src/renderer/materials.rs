@@ -68,6 +68,8 @@ pub struct Extra {
     pub polish: bool,
     /// Search the solid picture at full resolution, only in that second drawing.
     pub polish_fine: bool,
+    /// `RAYS` in `include/exit.wgsl`, for the drawings that ask for rays and use them.
+    pub rays: u8,
     /// Both drawings need to agree on depth when motion or reflections redraw a surface.
     pub invariant: bool,
     pub motion: bool,
@@ -93,6 +95,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         cover: env.cover.is_some(),
         polish: false,
         polish_fine: false,
+        rays: 0,
         motion,
         invariant: motion || mirrors.is_some_and(|m| m.screen),
         probes,
@@ -114,6 +117,7 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.cover != other.2.cover, "cloud cover"),
         (extra.polish != other.2.polish, "polish"),
         (extra.polish_fine != other.2.polish_fine, "fine screen reflections"),
+        (extra.rays != other.2.rays, "ray reflections"),
         (extra.motion != other.2.motion, "pixel motion"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
@@ -143,7 +147,7 @@ struct Slot {
 }
 
 /// The constants that the renderer gives to pipelines. In a material a field with such a name is something else.
-const OWN: [&str; 17] = [
+const OWN: [&str; 18] = [
     "AFTER_CURVE",
     "AIR",
     "AT_CUBEMAP_PASS",
@@ -156,6 +160,7 @@ const OWN: [&str; 17] = [
     "POLISH_FINE",
     "PRESERVE_ALPHA",
     "PROBES",
+    "RAYS",
     "ROOMS",
     "SCENE_LIGHT",
     "SKY_SIDES",
@@ -1146,6 +1151,7 @@ impl Materials {
             tell(extra.cover, "COVER", 1.);
             tell(polish, "POLISH", 1.);
             tell(extra.polish_fine, "POLISH_FINE", 1.);
+            tell(extra.rays != 0, "RAYS", f64::from(extra.rays));
             tell(extra.probes > 0, "PROBES", f64::from(extra.probes));
             tell(extra.occlusion, "OCCLUDED", if s.pass == crate::Pass::Opaque { 1. } else { 2. });
             tell(extra.air, "AIR", if s.blend == Blend::Add { 2. } else { 1. });
@@ -1177,7 +1183,10 @@ impl Materials {
                     depth_compare: Some(CompareFunction::Equal),
                     ..depth_state(DEPTH, false, true)
                 };
-                let second = Recipe { depth: Some(depth), ..color };
+                let mut second = Recipe { depth: Some(depth), ..color };
+                if extra.rays == 1 {
+                    second.fragment = &[HALF];
+                }
                 if kind.module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("EVERY_LIGHT")) {
                     add(format!("{} plain", kind.label), name, plain(second.clone()))?;
                 }
@@ -1895,12 +1904,12 @@ impl Programs {
                 let recipes = scene.materials.iter().map(|m| (m.shader().to_owned(), constants(m))).collect();
                 let (_, format, extra) = target(quality, &view.environment);
                 add(format, extra, recipes, view.environment.cloud_shadows);
-                if let Some(fine) = super::polish::quality(&view.environment) {
+                for second in super::polish::redraws(gpu, &view.environment, extra) {
                     let marked = super::polish::marked(&scene, camera_layers)
                         .filter(|m| super::polish::eligible(&self.sources[m.shader()]));
                     let shaders = marked.map(|m| (m.shader().to_owned(), constants(m))).collect::<Vec<_>>();
                     if !shaders.is_empty() {
-                        add(format, super::polish::extra(extra, fine), shaders, false);
+                        add(format, second, shaders, false);
                     }
                 }
             }
@@ -1997,8 +2006,7 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         let (_, format, extra) = main;
-        let polished = super::polish::quality(env).and_then(|fine| {
-            let second = super::polish::extra(extra, fine);
+        let polished = super::polish::redraws(gpu, env, extra).into_iter().filter_map(|second| {
             // Another cell can be the first one with a polished material. As for ordinary
             // solids, the index names shader families before their parameters are known.
             let marked = self
@@ -2016,6 +2024,7 @@ impl Programs {
             let shaders = marked.chain(later).collect::<Vec<_>>();
             (!shaders.is_empty()).then_some((second, shaders))
         });
+        let polished: Vec<_> = polished.collect();
         // A motion diagnostic can be followed immediately by an ordinary
         // picture of the same map. Prepare both keys before sealing it.
         let ordinary = extra.motion.then(|| Extra {
@@ -2032,7 +2041,7 @@ impl Programs {
                     self.focus(gpu, shaders, layouts, key, None)?;
                 }
             }
-            if let Some((second, used)) = &polished {
+            for (second, used) in &polished {
                 let requests = used.iter().map(|(name, values)| (name.as_str(), values.clone())).collect::<Vec<_>>();
                 self.ensure(gpu, shaders, layouts, (samples, format, Extra { holes, ..*second }), &requests)?;
             }
@@ -2260,7 +2269,16 @@ mod tests {
     fn check_standard(programs: &Programs, made: &Draft) {
         let whole = &programs.sources["standard"].module;
         let left = &made.part("standard").expect("it draws with that").functions;
-        for off in ["air_and_fog", "scene_alpha", "sun_through", "water_trace", "screen_crossing", "polished_hit"] {
+        for off in [
+            "air_and_fog",
+            "scene_alpha",
+            "sun_through",
+            "water_trace",
+            "screen_crossing",
+            "polished_hit",
+            "mirror_request",
+            "with_ray",
+        ] {
             assert!(whole.functions.iter().any(|(_, f)| f.name.as_deref() == Some(off)), "{off}");
             assert!(left.iter().all(|name| name != off), "{off}");
         }

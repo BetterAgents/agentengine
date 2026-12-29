@@ -1,466 +1,435 @@
-//! The fallback and shader validation run on any card. Only actual ray results require hardware.
+//! Rays in polished surfaces. The way without them runs on any card, the rest needs one with ray queries.
 #[path = "ray_mirrors/fixture.rs"]
 mod fixture;
 
 use agentengine_core::{Color, Result, Vec3};
-use agentengine_gpu::{Gpu, Graph};
+use agentengine_gpu::Gpu;
 use agentengine_render::{
-    library::{Standard, Unshaded, cuboid},
+    library::{GradientSky, Standard, Unshaded},
     *,
 };
-use fixture::{at, paint, plate, post, scene, view};
-
-const W: usize = 240;
-const H: usize = 160;
-
-fn quality(samples: u32) -> Quality {
-    Quality { size: [W as u32, H as u32], samples, shadow_size: 64, ..Default::default() }
-}
-
-fn native() -> Result<Option<Gpu>> {
-    let gpu = Gpu::with_rays()?;
-    if let Err(reason) = gpu.can_trace() {
-        eprintln!("No native mirror queries on {}. {reason}", gpu.adapter.get_info().name);
-        assert!(!reason.fix.is_empty());
-        return Ok(None);
-    }
-    Ok(Some(gpu))
-}
-
-fn picture(r: &mut Renderer, gpu: &Gpu, graph: &mut Graph, scene: &Scene, view: &View) -> Result<Vec<u8>> {
-    r.draw(gpu, graph, scene, view)?.0.wait(gpu)?;
-    r.read_back(gpu)
-}
-
-fn rgb(image: &[u8], x: usize, y: usize) -> [u8; 3] {
-    let i = 4 * (y * W + x);
-    image[i..i + 3].try_into().unwrap()
-}
-
-fn centre(image: &[u8]) -> [u8; 3] {
-    rgb(image, W / 2, H / 2)
-}
-
-fn same(a: &[u8], b: &[u8]) {
-    assert_eq!(a.len(), W * H * 4);
-    assert_eq!(a.len(), b.len());
-    let different = a.chunks_exact(4).zip(b.chunks_exact(4)).position(|(a, b)| a != b);
-    if let Some(i) = different {
-        let (x, y) = (i % W, i / W);
-        panic!("first changed pixel at {x},{y} {:?} vs {:?}", &a[4 * i..4 * i + 4], &b[4 * i..4 * i + 4]);
-    }
-}
+use fixture::*;
 
 #[test]
-fn both_material_routes_and_the_compute_shader_validate_without_a_ray_device() -> Result<()> {
+fn a_card_without_rays_draws_what_the_screen_alone_gives() -> Result<()> {
     agentengine_gpu::compose("ray_mirror.wgsl")?;
-    agentengine_gpu::compose("standard.wgsl")?;
-    agentengine_gpu::compose("soft.wgsl")?;
-    Ok(())
-}
-
-#[test]
-fn a_regular_device_preserves_the_screen_or_the_first_drawing_byte_for_byte() -> Result<()> {
-    let gpu = Gpu::headless()?;
-    let reason = gpu.can_trace().unwrap_err();
-    let mut graph = Graph::new(&gpu, 0)?;
-    let (scene, _, screen) = post()?;
-    let mut plain = screen.clone();
-    plain.environment.mirrors = None;
+    let (scene, _, view) = post()?;
+    let plain = without_rays(&view);
     for samples in [1, 4] {
-        let mut r = Renderer::new(&gpu, "", quality(samples))?;
-        for wanted in [&plain, &screen] {
-            let mut ordinary = wanted.clone();
-            ordinary.environment.rays = None;
-            r.load(&gpu, &scene, &ordinary)?;
-            let loaded = r.pipeline_count();
-            r.load(&gpu, &scene, wanted)?;
-            assert_eq!(loaded, r.pipeline_count());
-        }
-        r.finish_loading();
-        let made = gpu.pipelines_made();
-        let mut pictures = Vec::new();
-        for wanted in [&plain, &screen] {
-            let mut ordinary = wanted.clone();
-            ordinary.environment.rays = None;
-            let before = picture(&mut r, &gpu, &mut graph, &scene, &ordinary)?;
-            let allocations = r.view_allocations();
-            assert!(r.ray_report().is_none() && r.ray_mirror_report().is_none());
-            r.set_ray_mirror_overlay(true);
-            let missing = picture(&mut r, &gpu, &mut graph, &scene, wanted)?;
-            assert_eq!(r.recorded_samples()?, samples);
-            assert_eq!(r.view_allocations(), allocations);
-            assert_eq!(r.ray_report().unwrap().fault.as_ref(), Some(&reason));
-            assert!(r.ray_group().is_none() && r.ray_mirror_report().is_none());
-            assert_eq!(r.polish().is_some(), wanted.environment.mirrors.is_some());
-            same(&before, &missing);
-            r.set_ray_mirror_overlay(false);
-            same(&before, &picture(&mut r, &gpu, &mut graph, &scene, &ordinary)?);
-            pictures.push(before);
-        }
-        // The fallback really has an on-screen reflection to preserve.
-        assert!(rgb(&pictures[0], W / 2, 125)[0] < 32 && rgb(&pictures[1], W / 2, 125)[0] > 160);
-        assert_eq!(gpu.pipelines_made(), made);
+        let mut s = Stage::new(Gpu::headless()?, samples)?;
+        let reason = s.gpu.can_trace().unwrap_err();
+        s.r.load(&s.gpu, &scene, &plain)?;
+        let count = s.r.pipeline_count();
+        let made = s.load(&scene, &[&view])?;
+        assert_eq!(s.r.pipeline_count(), count);
+        let before = s.draw(&scene, &plain)?;
+        assert!(rgb(&before, W / 2, 125)[0] > 160, "the screen has a reflection to keep");
+        same(&before, &s.draw(&scene, &view)?);
+        assert_eq!(s.r.ray_report().unwrap().fault.as_ref(), Some(&reason));
+        assert!(s.r.ray_mirror_report().is_none() && s.r.polish().is_some());
+        assert_eq!(s.gpu.pipelines_made(), made);
     }
     Ok(())
 }
 
 #[test]
-fn the_first_box_behind_the_eye_moves_and_a_miss_never_reuses_its_colour() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
+fn a_box_behind_the_eye_shows_in_the_floor_and_leaves_with_the_box() -> Result<()> {
     for samples in [1, 4] {
+        let Some(mut s) = Stage::with_rays(samples)? else { return Ok(()) };
         let (mut scene, floor, lamp) = scene()?;
-        let green =
-            scene.add(Node::from(cuboid(Vec3::new(1., 0.15, 0.8))?).material(paint(0., 1., 0.)).at(at(2., 4., 0.)));
-        let mut r = Renderer::new(&gpu, "", quality(samples))?;
-        for screen in [false, true] {
-            r.load(&gpu, &scene, &view(screen, false))?;
-        }
-        r.finish_loading();
-        let made = gpu.pipelines_made();
-        for (screen, parallel) in [(false, false), (true, false), (true, true), (false, true)] {
-            let view = view(screen, parallel);
-            let mut draw = |r: &mut Renderer, scene: &Scene| picture(r, &gpu, &mut graph, scene, &view);
-            r.skip = Some("rays".into());
-            let without = draw(&mut r, &scene)?;
-            assert!(r.ray_group().is_none() && r.ray_mirror_report().is_none());
-            r.skip = Some("ray mirror".into());
-            same(&without, &draw(&mut r, &scene)?);
-            assert!(r.ray_group().is_some() && r.ray_mirror_report().is_none());
-            r.skip = None;
-            let red = draw(&mut r, &scene)?;
-            let report = r.ray_mirror_report().expect("a marked floor");
-            assert!(report.fault.is_none(), "{report:?}");
-            assert_eq!((report.draws, report.triangles, report.screen, report.samples), (1, 12, screen, samples));
-            assert_eq!(report.bytes, (W * H * 8) as u64 * u64::from(1 + samples));
-            assert_eq!(r.polish().unwrap().levels > 0, screen);
-            assert!(matches!(centre(&red), [170.., 0..=12, 0..=12]));
-            assert!(centre(&without)[0] < 15);
-            scene[green].transform.origin.x = 0.;
-            let blocked = draw(&mut r, &scene)?;
-            assert!(matches!(centre(&blocked), [0..=12, 170.., 0..=12]));
-            scene[green].transform.origin.x = 2.;
-            same(&red, &draw(&mut r, &scene)?);
-            scene[lamp].transform.origin.x = -1.4;
-            let moved = draw(&mut r, &scene)?;
-            assert_eq!(centre(&moved), centre(&without));
-            let left = if parallel { 64 } else { 95 };
-            assert!(rgb(&moved, left, H / 2)[0] > 160);
-            scene[lamp].transform.origin.x = 0.;
-            same(&red, &draw(&mut r, &scene)?);
-            let metal = scene[floor].material_override.clone().unwrap();
-            let mut line = Vec::new();
-            for roughness in [0.12, 0.32, 0.4, 0.7] {
-                metal.edit::<Standard>(|p| p.roughness = roughness)?;
-                let image = draw(&mut r, &scene)?;
-                line.push(centre(&image)[0]);
-                if roughness >= 0.4 {
-                    r.skip = Some("rays".into());
-                    same(&image, &draw(&mut r, &scene)?);
-                    r.skip = None;
-                }
+        let green = scene.add(cube(Vec3::new(1., 0.15, 0.8), paint(0., 1., 0.), at(2., 4., 0.))?);
+        let mut view = above();
+        let made = s.load(&scene, &[&view, &without_rays(&view)])?;
+        for projection in [Projection::Perspective { fov_y: 60. }, Projection::Orthographic { height: 4. }] {
+            view.projection = projection;
+            let without = s.draw(&scene, &without_rays(&view))?;
+            assert!(centre(&without)[0] < 15 && s.r.ray_mirror_report().is_none());
+            for part in ["rays", "ray mirror"] {
+                same(&without, &s.skipping(part, &scene, &view)?);
             }
-            assert!(line[0] > line[1] && line[1] > line[2] && line[2] == line[3], "{line:?}");
-            metal.edit::<Standard>(|p| p.roughness = 0.06)?;
+            let red = s.draw(&scene, &view)?;
+            assert!(is_red(centre(&red)), "{:?}", centre(&red));
+            let report = s.sent();
+            assert_eq!((report.draws, report.bytes), (1, (W * H * 8) as u64 * u64::from(1 + samples)));
+            // Nearer to the floor than the other one.
+            scene[green].transform.origin.x = 0.;
+            assert!(is_green(centre(&s.draw(&scene, &view)?)));
+            scene[green].transform.origin.x = 2.;
+            same(&red, &s.draw(&scene, &view)?);
+            scene[lamp].transform.origin.x = -1.4;
+            assert_eq!(centre(&s.draw(&scene, &view)?), centre(&without));
+            scene[lamp].transform.origin.x = 0.;
         }
-        scene.remove(lamp);
-        scene.remove(green);
-        let view = view(true, false);
-        let miss = picture(&mut r, &gpu, &mut graph, &scene, &view)?;
-        r.skip = Some("rays".into());
-        same(&miss, &picture(&mut r, &gpu, &mut graph, &scene, &view)?);
-        r.skip = None;
-        r.set_ray_mirror_overlay(true);
-        assert_eq!(centre(&picture(&mut r, &gpu, &mut graph, &scene, &view)?), [0, 0, 255]);
-        assert_eq!(gpu.pipelines_made(), made);
+        let metal = scene[floor].material_override.clone().unwrap();
+        let mut line = Vec::new();
+        for roughness in [0.12, 0.32, 0.4] {
+            metal.edit::<Standard>(|p| p.roughness = roughness)?;
+            let image = s.draw(&scene, &view)?;
+            line.push(centre(&image)[0]);
+            if roughness >= 0.4 {
+                same(&image, &s.draw(&scene, &without_rays(&view))?);
+            }
+        }
+        // Half of the way to 0.4 it is clearly weaker, not only a little.
+        assert!(line[0] - line[1] > 30 && line[1] > line[2], "{line:?}");
+        assert_eq!(s.gpu.pipelines_made(), made);
     }
     Ok(())
 }
 
 #[test]
-fn a_full_screen_hit_spends_no_ray_and_a_partial_hit_shares_one_reflection() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
-    for samples in [1, 4] {
-        let (mut scene, panel, hybrid) = post()?;
-        let mut screen = hybrid.clone();
-        screen.environment.rays = None;
-        let mut ray = hybrid.clone();
-        ray.environment.mirrors = None;
-        let mut r = Renderer::new(&gpu, "", quality(samples))?;
-        for v in [&screen, &hybrid, &ray] {
-            r.load(&gpu, &scene, v)?;
+fn what_the_eye_does_not_show_is_not_in_the_mirror_either() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
+    let (mut scene, _, lamp) = scene()?;
+    let mut view = above();
+    s.load(&scene, &[&view])?;
+    assert!(is_red(centre(&s.draw(&scene, &view)?)));
+    scene[lamp].layers = 2;
+    view.layers = 1;
+    let without = s.draw(&scene, &view)?;
+    s.sent();
+    assert!(centre(&without)[0] < 15);
+    view.layers = 3;
+    assert!(is_red(centre(&s.draw(&scene, &view)?)));
+    scene[lamp].shadow = Shadow::Only;
+    same(&without, &s.draw(&scene, &view)?);
+    Ok(())
+}
+
+#[test]
+fn a_ray_goes_through_the_back_of_a_surface_with_one_side() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
+    let (mut scene, floor, _) = scene()?;
+    let surface = |up: f32| {
+        let positions = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(x, z)| Vec3::new(x, 0., z));
+        Mesh::single(Surface {
+            positions: positions.to_vec(),
+            normals: vec![Vec3::new(0., up, 0.); 4],
+            indices: if up > 0. { vec![0, 1, 2, 0, 2, 3] } else { vec![0, 2, 1, 0, 3, 2] },
+            ..Default::default()
+        })
+    };
+    let view = above();
+    let mut greens = vec![paint(0., 1., 0.)];
+    // The hardware draws both sides of this one, and its shader leaves out the back.
+    #[cfg(feature = "models")]
+    greens.push(Material::new(models::CutLook { albedo: Color::rgb(0., 1., 0.), unlit: true, ..Default::default() }));
+    // Sheets below the red box. Of each material one shows its back to the floor and one its front.
+    let mut sheets = Vec::new();
+    for green in greens {
+        for up in [1., -1.] {
+            sheets.push(scene.add(Node::from(surface(up)?).material(green.clone()).at(at(0., 4., 0.))));
         }
-        r.finish_loading();
-        let made = gpu.pipelines_made();
-        let mut draw = |r: &mut Renderer, scene: &Scene, v: &View| picture(r, &gpu, &mut graph, scene, v);
-        let seen = draw(&mut r, &scene, &screen)?;
-        let filled = draw(&mut r, &scene, &hybrid)?;
-        r.set_ray_mirror_overlay(true);
-        let queries = draw(&mut r, &scene, &hybrid)?;
-        assert!(r.ray_mirror_report().unwrap().inspection);
-        // Well inside the foot of the post. Compare all four bytes at every fully covered pixel.
+    }
+    s.load(&scene, &[&view])?;
+    let mut through = Vec::new();
+    for &shown in &sheets {
+        for &id in &sheets {
+            scene[id].visible = id == shown;
+        }
+        // The camera below them looks up and decides.
+        let mut up = view.clone();
+        up.camera = at(0., 0.5, 0.).looking_at(Vec3::new(0., 5., 0.), Vec3::new(0., 0., -1.)).into();
+        scene[floor].visible = false;
+        let direct = centre(&s.draw(&scene, &up)?);
+        scene[floor].visible = true;
+        let mirrored = centre(&s.draw(&scene, &view)?);
+        s.sent();
+        s.steady(&scene, &view)?;
+        assert_eq!((is_red(direct), is_green(direct)), (is_red(mirrored), is_green(mirrored)));
+        through.push(is_red(mirrored));
+    }
+    for pair in through.chunks(2) {
+        assert_ne!(pair[0], pair[1], "one of them hides the box");
+    }
+    Ok(())
+}
+
+#[test]
+fn screen_and_ray_share_one_reflection_without_a_seam() -> Result<()> {
+    for samples in [1, 4] {
+        let Some(mut s) = Stage::with_rays(samples)? else { return Ok(()) };
+        let (mut scene, post, view) = post()?;
+        let plain = without_rays(&view);
+        let made = s.load(&scene, &[&view, &plain])?;
+        let [screen, both] = [s.draw(&scene, &plain)?, s.draw(&scene, &view)?];
+        // Where the screen is sure the ray changes nothing.
         for y in 120..135 {
             for x in 114..126 {
-                let i = 4 * (W * y + x);
-                assert!(seen[i] > 160, "no screen hit at {x},{y}");
-                assert_eq!(rgb(&queries, x, y), [0; 3], "spent a ray at {x},{y}");
-                assert_eq!(seen[i..i + 4], filled[i..i + 4], "{samples} samples at {x},{y}");
+                assert!(rgb(&screen, x, y)[0] > 160, "no answer from the screen at {x},{y}");
+                assert_eq!(rgb(&screen, x, y), rgb(&both, x, y), "{samples} samples, {x},{y}");
             }
         }
-        // Move it into the screen confidence fade. Both answers see solid red. Adding them
-        // twice would be too bright, throwing away either share would be too dark.
-        scene[panel].transform.origin.x = 2.95;
-        scene[panel].material_override.as_ref().unwrap().edit::<Unshaded>(|p| p.albedo = Color::rgb(0.72, 0., 0.))?;
-        let queries = draw(&mut r, &scene, &hybrid)?;
-        r.set_ray_mirror_overlay(false);
-        let seen = draw(&mut r, &scene, &screen)?;
-        let filled = draw(&mut r, &scene, &hybrid)?;
-        let whole = draw(&mut r, &scene, &ray)?;
+        // At the edge of the picture it gets unsure. Both show the same red, so together they are neither too
+        // bright nor too dark.
+        scene[post].transform.origin.x = 2.95;
+        let red = scene[post].material_override.clone().unwrap();
+        red.edit::<Unshaded>(|p| p.albedo = Color::rgb(0.72, 0., 0.))?;
+        let [screen, both] = [s.draw(&scene, &plain)?, s.draw(&scene, &view)?];
+        s.sent();
+        s.steady(&scene, &view)?;
         let mut checked = 0;
-        for y in 120..135 {
-            for x in 220..234 {
-                let partial = rgb(&queries, x, y);
-                let screen = rgb(&seen, x, y)[0];
-                let full = rgb(&whole, x, y)[0];
-                if partial[0] > 240 && partial[1] > 240 && (38..150).contains(&screen) && full > 160 {
-                    let combined = rgb(&filled, x, y)[0];
-                    assert!(
-                        combined.abs_diff(full) <= 3,
-                        "{samples}x, {x},{y} screen {screen}, ray {full}, combined {combined}"
-                    );
-                    checked += 1;
-                }
+        let mut reds = Vec::new();
+        for (x, y) in (120..135).flat_map(|y| (220..234).map(move |x| (x, y))) {
+            if (38..150).contains(&rgb(&screen, x, y)[0]) {
+                reds.push(rgb(&both, x, y)[0]);
+                checked += 1;
             }
         }
-        assert!(checked >= 25, "only {checked} partial hits at {samples}x");
-        assert_eq!(gpu.pipelines_made(), made);
+        let (low, high) = (reds.iter().min().unwrap(), reds.iter().max().unwrap());
+        assert!(checked >= 25 && *low > 160 && high - low <= 6, "{samples}x, {checked} pixels from {low} to {high}");
+        assert_eq!(s.gpu.pipelines_made(), made);
     }
     Ok(())
 }
 
 #[test]
-fn a_one_pixel_strip_straddling_two_pixels_preserves_uncovered_samples() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
+fn metal_shows_the_same_sky_to_a_ray_as_to_the_screen() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
+    let (mut scene, post, mut view) = post()?;
+    let steel = |color| Material::new(Standard { albedo: color, metallic: 1., roughness: 0.3, ..Default::default() });
+    let blue = Color::rgb(0.2, 0.4, 0.9);
+    view.environment.sky = Some(Material::new(GradientSky {
+        top: blue,
+        horizon: blue,
+        ground: blue,
+        sun_color: blue,
+        ..Default::default()
+    }));
+    view.environment.ambient = Color::rgb(0.9, 0.5, 0.1);
+    view.environment.ambient_energy = 0.5;
+    scene[post].material_override = Some(steel(Color::rgb(0.9, 0.9, 0.9)));
+    view.environment.reflection = true;
+    let mut dark = view.clone();
+    dark.environment.reflection = false;
+    s.load(&scene, &[&view, &without_rays(&view), &dark, &without_rays(&dark)])?;
+    // At the edge of the picture the answer goes over from the screen to the ray. The steel stays the same.
+    scene[post].transform.origin.x = 2.95;
+    for view in [&view, &dark] {
+        let plain = s.draw(&scene, &without_rays(view))?;
+        let both = s.draw(&scene, view)?;
+        s.sent();
+        let row = |image: &[u8]| (214..236).map(|x| rgb(image, x, 126)).collect::<Vec<_>>();
+        let (plain, both) = (row(&plain), row(&both));
+        let sure = plain[0];
+        assert!(both.iter().all(|c| c.iter().zip(sure).all(|(a, b)| a.abs_diff(b) <= 3)), "{plain:?}\n{both:?}");
+        if view.environment.reflection {
+            assert!(sure[2] > 60 && plain[21][2] > sure[2] + 30, "the screen alone ends here: {plain:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_thin_strip_keeps_the_samples_beside_it() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(4)? else { return Ok(()) };
     let (mut scene, floor, _) = scene()?;
     scene.remove(floor);
-    // A blue surface below the mirror supplies the other two samples. The lamp is red.
-    scene.add(Node::from(cuboid(Vec3::new(10., 0.2, 10.))?).material(paint(0., 0., 1.)).at(at(0., -1., 0.)));
+    scene.add(cube(Vec3::new(10., 0.2, 10.), paint(0., 0., 1.), at(0., -1., 0.))?);
+    // As wide as a pixel, and half in each of two columns.
     let pixel = 4. / H as f32;
-    let strip = scene.add(Node::from(cuboid(Vec3::new(pixel, 0.1, 2.))?).material(plate()).at(at(0., -0.05, 0.)));
-    let view = view(true, true);
-    let mut r = Renderer::new(&gpu, "", quality(4))?;
-    r.load(&gpu, &scene, &view)?;
-    r.finish_loading();
-    let mut draw = |r: &mut Renderer, scene: &Scene| picture(r, &gpu, &mut graph, scene, &view);
-    r.skip = Some("rays".into());
-    let before = draw(&mut r, &scene)?;
-    r.skip = None;
-    let reflected = draw(&mut r, &scene)?;
-    assert_eq!(r.recorded_samples()?, 4);
-    r.set_ray_mirror_overlay(true);
-    let queries = draw(&mut r, &scene)?;
-    r.set_ray_mirror_overlay(false);
-    scene[strip].transform.origin.x = pixel * 0.5;
-    let solid = draw(&mut r, &scene)?;
+    let strip = scene.add(cube(Vec3::new(pixel, 0.1, 2.), plate(), at(0., -0.05, 0.))?);
+    let mut view = above();
+    view.projection = Projection::Orthographic { height: 4. };
+    s.load(&scene, &[&view])?;
+    let before = s.skipping("ray mirror", &scene, &view)?;
+    let after = s.draw(&scene, &view)?;
+    s.sent();
+    scene[strip].transform.origin.x = pixel / 2.;
+    let whole = s.draw(&scene, &view)?;
     for y in H / 2 - 12..H / 2 + 12 {
-        for x in W / 2 - 1..=W / 2 {
-            let [red, green, blue] = rgb(&reflected, x, y);
-            let query = rgb(&queries, x, y);
-            assert!((124..=131).contains(&query[0]) && query[1..] == [0, 0], "{x},{y} {query:?}");
-            assert!(blue > 95 && blue < 160 && green < 5);
-            assert_eq!(blue, rgb(&before, x, y)[2], "changed uncovered samples at {x},{y}");
-            let full = rgb(&solid, W / 2, y)[0];
-            assert!(full > 170 && (2 * i32::from(red) - i32::from(full)).abs() <= 3, "half {red} vs full {full}");
+        let full = i32::from(rgb(&whole, W / 2, y)[0]);
+        for x in [W / 2 - 1, W / 2] {
+            let [red, _, blue] = rgb(&after, x, y);
+            assert_eq!(blue, rgb(&before, x, y)[2], "other samples at {x},{y}");
+            assert!(full > 170 && (2 * i32::from(red) - full).abs() <= 3, "half {red} of {full}");
         }
         for x in [W / 2 - 2, W / 2 + 1] {
-            assert_eq!(rgb(&queries, x, y), [0; 3]);
-            assert_eq!(rgb(&reflected, x, y), rgb(&before, x, y));
+            assert_eq!(rgb(&after, x, y), rgb(&before, x, y));
         }
     }
     Ok(())
 }
 
 #[test]
-fn independent_views_keep_their_own_reflection_and_abandoned_builds_are_never_queried() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
+fn a_pixel_with_two_mirrors_gets_the_picture_of_neither() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(4)? else { return Ok(()) };
+    let (mut scene, _, _) = scene()?;
+    // A step in the floor, one metre high, that ends in the middle of a column.
+    let pixel = 4. / H as f32;
+    scene.add(cube(Vec3::new(4., 0.1, 4.), plate(), at(2. + pixel / 2., 0.95, 0.))?);
+    let mut view = above();
+    view.projection = Projection::Orthographic { height: 4. };
+    s.load(&scene, &[&view])?;
+    let without = s.skipping("ray mirror", &scene, &view)?;
+    let with = s.draw(&scene, &view)?;
+    s.sent();
+    for y in H / 2 - 12..H / 2 + 12 {
+        assert_eq!(rgb(&with, W / 2, y), rgb(&without, W / 2, y), "row {y}");
+        assert!(is_red(rgb(&with, W / 2 - 1, y)) && is_red(rgb(&with, W / 2 + 1, y)), "row {y}");
+    }
+    Ok(())
+}
+
+#[test]
+fn each_view_has_its_own_mirror_and_a_new_mesh_is_in_the_first_picture() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
     let (mut scene, _, lamp) = scene()?;
-    let first = view(true, false);
-    let mut other = view(true, true);
+    let first = above();
+    let mut other = above();
+    other.projection = Projection::Orthographic { height: 4. };
     other.camera.origin[0] = 1.;
-    let mut r = Renderer::new(&gpu, "", quality(1))?;
-    r.load(&gpu, &scene, &first)?;
-    r.load(&gpu, &scene, &other)?;
-    r.finish_loading();
-    let made = gpu.pipelines_made();
-    let a = picture(&mut r, &gpu, &mut graph, &scene, &first)?;
-    let b = picture(&mut r, &gpu, &mut graph, &scene, &other)?;
+    let made = s.load(&scene, &[&first, &other])?;
+    let [a, b] = [s.draw(&scene, &first)?, s.draw(&scene, &other)?];
     assert_ne!(centre(&a), centre(&b));
-    r.record(&gpu, &mut graph, &scene, &first)?;
-    let saved = r.output()?;
-    r.record(&gpu, &mut graph, &scene, &other)?;
-    graph.submit(&gpu)?.wait(&gpu)?;
-    let mut earlier = gpu.arrived(gpu.bring(saved.texture())?)?;
+    // Both in one submission.
+    s.r.record(&s.gpu, &mut s.graph, &scene, &first)?;
+    let saved = s.r.output()?;
+    s.r.record(&s.gpu, &mut s.graph, &scene, &other)?;
+    s.graph.submit(&s.gpu)?.wait(&s.gpu)?;
+    let mut earlier = s.gpu.arrived(s.gpu.bring(saved.texture())?)?;
     earlier.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
     same(&a, &earlier);
-    same(&b, &r.read_back(&gpu)?);
-
-    // Give the abandoned view an entirely new mesh, not just a new transform or colour.
+    same(&b, &s.r.read_back(&s.gpu)?);
+    // A recording that nobody submits builds the new mesh, and the next one has to do it again.
     scene.remove(lamp);
-    scene.add(Node::from(cuboid(Vec3::new(1.1, 0.5, 1.7))?).material(paint(0., 1., 0.)).at(at(0., 4., 0.)));
-    r.record(&gpu, &mut graph, &scene, &first)?;
-    graph.begin(&gpu);
-    let rebuilt = picture(&mut r, &gpu, &mut graph, &scene, &first)?;
-    assert!(matches!(centre(&rebuilt), [0..=12, 170.., 0..=12]));
-    same(&rebuilt, &picture(&mut r, &gpu, &mut graph, &scene, &first)?);
-    assert_eq!(gpu.pipelines_made(), made);
+    scene.add(cube(Vec3::new(1.1, 0.5, 1.7), paint(0., 1., 0.), at(0., 4., 0.))?);
+    s.r.record(&s.gpu, &mut s.graph, &scene, &first)?;
+    s.graph.begin(&s.gpu);
+    assert!(is_green(centre(&s.draw(&scene, &first)?)));
+    for size in [0.9, 1.3, 1.7] {
+        let blue = paint(0., 0., 1.);
+        let id = scene.add(cube(Vec3::new(size, 0.3, size), blue, at(0., 3.6, 0.))?);
+        let [r, g, b] = centre(&s.draw(&scene, &first)?);
+        assert!(r < 13 && g < 13 && b > 170, "a new mesh is missing: {r} {g} {b}");
+        scene.remove(id);
+        assert!(is_green(centre(&s.draw(&scene, &first)?)));
+    }
+    assert_eq!(s.gpu.pipelines_made(), made);
     Ok(())
 }
 
 #[cfg(feature = "models")]
 #[test]
-fn a_changed_cutout_can_fail_the_scene_for_one_picture_and_recover() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
+fn a_failed_ray_scene_costs_one_picture_its_rays_and_the_next_has_them_again() -> Result<()> {
     for samples in [1, 4] {
+        let Some(mut s) = Stage::with_rays(samples)? else { return Ok(()) };
         let (mut scene, _, _) = scene()?;
         let hole = Texture::rgba8(1, 1, vec![255, 255, 255, 0])?;
         let cut = Material::new(models::CutLook { albedo_texture: hole.clone(), alpha_cut: 0.5, ..Default::default() });
-        scene.add(Node::from(cuboid(Vec3::new(1., 0.1, 1.))?).material(cut.clone()).at(at(0., 4., 0.)));
-        let view = view(true, false);
-        let mut screen = view.clone();
-        screen.environment.rays = None;
-        let mut r = Renderer::new(&gpu, "", quality(samples))?;
-        r.load(&gpu, &scene, &screen)?;
-        r.load(&gpu, &scene, &view)?;
-        r.finish_loading();
-        let made = gpu.pipelines_made();
-        let mut draw = |r: &mut Renderer, v: &View| picture(r, &gpu, &mut graph, &scene, v);
-        let through = draw(&mut r, &view)?;
-        assert!(centre(&through)[0] > 170);
+        scene.add(cube(Vec3::new(1., 0.1, 1.), cut.clone(), at(0., 4., 0.))?);
+        let view = above();
+        let made = s.load(&scene, &[&view, &without_rays(&view)])?;
+        let through = s.draw(&scene, &view)?;
+        assert!(is_red(centre(&through)), "a ray goes through a hole");
         let opaque = Texture::rgba8(1, 1, vec![255; 4])?;
         cut.edit::<models::CutLook>(|p| p.albedo_texture = opaque)?;
-        assert!(centre(&draw(&mut r, &view)?)[0] < 150);
+        assert!(!is_red(centre(&s.draw(&scene, &view)?)));
         let target = Texture::target(2, 2)?;
         cut.edit::<models::CutLook>(|p| p.albedo_texture = target)?;
-        r.set_ray_mirror_overlay(true);
-        let fallback = draw(&mut r, &view)?;
-        assert!(r.ray_group().is_none() && r.ray_mirror_report().is_none());
-        let reason = r.ray_report().unwrap().fault.as_ref().unwrap();
+        let failed = s.draw(&scene, &view)?;
+        let reason = s.r.ray_report().unwrap().fault.clone().unwrap();
         assert!(reason.cause.contains("render target") && !reason.fix.is_empty(), "{reason}");
-        r.set_ray_mirror_overlay(false);
-        same(&fallback, &draw(&mut r, &screen)?);
+        same(&failed, &s.draw(&scene, &without_rays(&view))?);
         cut.edit::<models::CutLook>(|p| p.albedo_texture = hole)?;
-        same(&through, &draw(&mut r, &view)?);
-        assert_eq!(gpu.pipelines_made(), made);
+        same(&through, &s.draw(&scene, &view)?);
+        s.sent();
+        assert_eq!(s.gpu.pipelines_made(), made);
     }
     Ok(())
 }
 
 #[test]
-fn a_screen_hit_on_half_the_samples_still_leaves_the_background_alone() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
-    let mut scene = Scene::new();
-    // At three metres this is one pixel wide, centred between two columns. Only two
-    // samples per column are polished. The background is pure blue, the post pure red.
-    scene.add(Node::from(cuboid(Vec3::new(0.022, 0.1, 6.))?).material(plate()).at(at(0., -0.05, 0.)));
-    scene.add(Node::from(cuboid(Vec3::new(0.84, 1.6, 0.4))?).material(paint(1., 0., 0.)).at(at(0., 0.8, 0.)));
-    let mut hybrid = view(true, false);
-    hybrid.camera = at(0., 1., 4.).into();
-    hybrid.environment.background = Color::rgb(0., 0., 1.);
-    let mut screen = hybrid.clone();
-    screen.environment.rays = None;
-    let mut r = Renderer::new(&gpu, "", quality(4))?;
-    r.load(&gpu, &scene, &screen)?;
-    r.load(&gpu, &scene, &hybrid)?;
-    r.finish_loading();
-    r.skip = Some("polish".into());
-    let first = picture(&mut r, &gpu, &mut graph, &scene, &screen)?;
-    r.skip = None;
-    let seen = picture(&mut r, &gpu, &mut graph, &scene, &screen)?;
-    let both = picture(&mut r, &gpu, &mut graph, &scene, &hybrid)?;
-    r.set_ray_mirror_overlay(true);
-    let queries = picture(&mut r, &gpu, &mut graph, &scene, &hybrid)?;
-    assert_eq!(r.recorded_samples()?, 4);
-    let mut hits = 0;
-    for y in 121..131 {
-        for x in W / 2 - 1..=W / 2 {
-            let [red, _, blue] = rgb(&seen, x, y);
-            if red > 85 && (120..136).contains(&blue) {
-                assert_eq!(blue, rgb(&first, x, y)[2]);
-                assert_eq!(rgb(&queries, x, y), [0; 3]);
-                let i = 4 * (y * W + x);
-                assert_eq!(seen[i..i + 4], both[i..i + 4]);
-                hits += 1;
-            }
-        }
+fn rays_that_nobody_loaded_are_a_fault_and_the_picture_goes_on() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
+    let (scene, _, _) = scene()?;
+    let view = above();
+    let plain = without_rays(&view);
+    let mut idle = view.clone();
+    idle.environment.rays = Some(Rays::default());
+    let made = s.load(&scene, &[&plain, &idle])?;
+    let before = s.draw(&scene, &plain)?;
+    for _ in 0..2 {
+        same(&before, &s.draw(&scene, &view)?);
+        let reason = s.r.ray_mirror_report().unwrap().fault.unwrap();
+        assert!(reason.cause.contains("ay reflection") && reason.fix.contains("finish_loading"), "{reason}");
     }
-    assert!(hits >= 8, "only {hits} half-covered screen hits");
+    assert_eq!(s.gpu.pipelines_made(), made);
     Ok(())
 }
 
 #[test]
-fn the_current_normal_map_and_origin_set_the_direction_and_far_limits_the_hit() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
+fn the_normal_map_the_origin_and_the_far_plane_guide_the_ray() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
     let (scene, floor, _) = scene()?;
     let metal = scene[floor].material_override.clone().unwrap();
     let tilted = Texture::rgba8(1, 1, vec![164, 128, 255, 255])?;
     metal.edit::<Standard>(|p| p.normal_texture = tilted)?;
-    let mut view = view(false, true);
-    let mut r = Renderer::new(&gpu, "", quality(1))?;
-    r.load(&gpu, &scene, &view)?;
-    r.finish_loading();
-    let mut draw = |v: &View| picture(&mut r, &gpu, &mut graph, &scene, v);
-    let first = draw(&view)?;
-    assert!(centre(&first)[0] > 170);
+    let mut view = above();
+    s.load(&scene, &[&view])?;
+    let first = s.draw(&scene, &view)?;
+    assert!(is_red(centre(&first)));
     view.shift = [1024., -256., 512.];
-    assert_eq!(centre(&first), centre(&draw(&view)?));
+    assert_eq!(centre(&first), centre(&s.draw(&scene, &view)?));
     view.far = 4.;
-    assert!(centre(&draw(&view)?)[0] < 15);
+    assert!(centre(&s.draw(&scene, &view)?)[0] < 15);
     view.far = 10.;
-    assert!(centre(&draw(&view)?)[0] > 170);
+    assert!(is_red(centre(&s.draw(&scene, &view)?)));
     metal.edit::<Standard>(|p| p.normal_enabled = true)?;
-    assert!(centre(&draw(&view)?)[0] < 15);
-    metal.edit::<Standard>(|p| p.normal_enabled = false)?;
-    assert_eq!(centre(&first), centre(&draw(&view)?));
+    assert!(centre(&s.draw(&scene, &view)?)[0] < 15);
+    // Seen from the side the same kind of map turns the reflection down into the floor, or up.
+    view.camera = at(4., 2., 0.).looking_at(Vec3::ZERO, Vec3::UP).into();
+    let sent = [84, 172].map(|x| -> Result<_> {
+        let map = Texture::rgba8(1, 1, vec![x, 128, 247, 255])?;
+        metal.edit::<Standard>(|p| p.normal_texture = map)?;
+        Ok(s.draw(&scene, &view)? != s.skipping("ray mirror", &scene, &view)?)
+    });
+    let [down, up] = sent;
+    assert_eq!((down?, up?), (false, true));
     Ok(())
 }
 
 #[test]
-fn the_hit_receives_emission_the_sun_one_shadow_and_a_lamp_outside_the_camera() -> Result<()> {
-    let Some(gpu) = native()? else { return Ok(()) };
-    let mut graph = Graph::new(&gpu, 0)?;
+fn what_a_ray_finds_has_the_sun_its_shadow_a_lamp_and_the_fog() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
     let (mut scene, floor, lamp) = scene()?;
-    // The underside of a white box sees the sun below it. Keep the floor out of the shadow mask.
+    // The sun shines from below at the box that the floor reflects.
     scene[floor].shadow = Shadow::Off;
     let white = Material::new(Standard { metallic_specular: 0., ..Default::default() });
     scene[lamp].material_override = Some(white.clone());
-    let blocker = scene.add(Node::from(cuboid(Vec3::new(1., 0.1, 1.))?).material(paint(1., 0., 0.)).at(at(3., 4., 0.)));
+    let blocker = scene.add(cube(Vec3::new(1., 0.1, 1.), paint(1., 0., 0.), at(3., 4., 0.))?);
     scene[blocker].shadow = Shadow::Only;
-    let mut view = view(false, true);
+    let mut view = above();
+    view.projection = Projection::Orthographic { height: 4. };
     view.environment.ambient_energy = 0.;
-    view.environment.sun = Some(Directional {
+    let sun = Directional {
         pose: at(0., 0., 0.).looking_at(Vec3::UP, Vec3::new(0., 0., -1.)).into(),
         color: Color::rgb(0., 1., 0.),
         specular: 0.,
         ..Default::default()
-    });
-    let mut r = Renderer::new(&gpu, "", quality(1))?;
-    r.load(&gpu, &scene, &view)?;
-    r.finish_loading();
-    let mut draw = |scene: &Scene| picture(&mut r, &gpu, &mut graph, scene, &view);
-    assert!(matches!(centre(&draw(&scene)?), [0..=12, 170.., 0..=12]));
+    };
+    view.environment.sun = Some(sun);
+    let mut soft = view.clone();
+    soft.environment.sun = Some(Directional { energy: 0., ..sun });
+    soft.environment.fill = Some(sun);
+    let mut foggy = view.clone();
+    foggy.environment.fog =
+        Some(Fog { color: Color::rgb(0., 0., 1.), begin: 3.5, end: 4.2, density: 1., curve: 1., ..Default::default() });
+    s.load(&scene, &[&view, &soft, &foggy])?;
+    assert!(is_green(centre(&s.draw(&scene, &view)?)));
+    assert!(is_green(centre(&s.draw(&scene, &soft)?)));
+    let [_, green, blue] = centre(&s.draw(&scene, &foggy)?);
+    assert!(green < 13 && blue > 170, "the box is 4.8 m from the floor, the floor 3 m from the eye: {green} {blue}");
     scene[blocker].transform.origin.x = 0.;
-    assert!(centre(&draw(&scene)?).into_iter().all(|c| c <= 12));
+    for view in [&view, &soft] {
+        assert!(centre(&s.draw(&scene, view)?).into_iter().all(|c| c <= 12));
+    }
     white.edit::<Standard>(|p| p.emission = Color::rgb(0.8, 0., 0.))?;
-    assert!(matches!(centre(&draw(&scene)?), [150.., 0..=12, 0..=12]));
+    let [red, ..] = centre(&s.draw(&scene, &view)?);
+    assert!(red > 150);
     let light = Light { color: Color::rgb(0., 0., 1.), specular: 0., range: 2., ..Default::default() };
     scene.add(Node::from(light).at(at(0., 4.3, 0.)));
-    assert!(matches!(centre(&draw(&scene)?), [150.., 0..=12, 150..]));
-    Ok(())
+    let [red, _, blue] = centre(&s.draw(&scene, &view)?);
+    assert!(red > 150 && blue > 150);
+    s.steady(&scene, &view)
 }

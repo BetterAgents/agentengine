@@ -691,6 +691,46 @@ fn a_polished_floor_can_become_wet_in_play_beside_wet_stone_without_polish() -> 
     Ok(())
 }
 
+/// The same with rays: the general pipelines of both extra drawings, and nothing compiles.
+#[test]
+fn a_floor_that_becomes_wet_in_play_also_gets_its_rays() -> Result<()> {
+    let gpu = Gpu::with_rays()?;
+    if gpu.can_trace().is_err() {
+        return Ok(());
+    }
+    let mut graph = Graph::new(&gpu, 0)?;
+    let wet = Paving { wets: true, wet: 0.9, surface: Vec4::new(0., 0.5, 0., 0.), ..Default::default() };
+    let dry = Paving { wets: false, wet: 0., ..wet.clone() };
+    let slab = Material::new(wet.clone());
+    let mut stone = Material::new(dry.clone());
+    stone.polish = true;
+    let mut pictures = vec![];
+    for loaded in [&wet, &dry] {
+        stone.set(loaded.clone())?;
+        let (mut scene, mut view, _) = paved(&stone, &slab)?;
+        // Above the top of the picture.
+        let red = Material::new(Unshaded { albedo: Color::rgb(1., 0., 0.) });
+        scene.add(Node::from(cuboid(Vec3::new(10., 1., 1.))?).material(red).at(at(0., 4.5, -2.)));
+        view.environment.rays = Some(Rays { mirrors: true, ..Default::default() });
+        let mut r = Renderer::new(&gpu, "", quality(4))?;
+        r.load(&gpu, &scene, &view)?;
+        r.finish_loading();
+        let made = gpu.pipelines_made();
+        draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        stone.set(wet.clone())?;
+        let image = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        let report = r.ray_mirror_report().unwrap();
+        assert!(report.fault.is_none() && report.draws == 1, "{report:?}");
+        assert_eq!(gpu.pipelines_made(), made);
+        r.skip = Some("ray mirror".into());
+        r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        assert!(changed(&image, &r.read_back(&gpu)?) > 400);
+        pictures.push(image);
+    }
+    assert_eq!(changed(&pictures[0], &pictures[1]), 0);
+    Ok(())
+}
+
 #[test]
 fn a_reflection_is_as_bright_at_the_foot_of_a_post_as_higher_up() -> Result<()> {
     let gpu = Gpu::headless()?;
