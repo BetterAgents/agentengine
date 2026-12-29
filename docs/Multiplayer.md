@@ -341,7 +341,7 @@ After the relay restarts, the same room admits a guest without UDP while its fir
 
 Add `"voice"` and `"p2p"` to the features of `agentengine-game` for a live room.
 Voice is off by default. In the game's existing `Game::settings`, turn on push to talk.
-Here music drops by 6 dB while someone is audible.
+Here music drops by up to 6 dB while someone is audible.
 
 ```rust
 fn settings(settings: &mut Settings) {
@@ -371,8 +371,10 @@ fn hears(&self, speaker: net::PeerId, listener: net::PeerId) -> net::Hears {
 }
 ```
 
-The host checks the rule ten times a second and on changes to the room. A closed
-route stops forwarding packets. The listening game uses its own world to place
+The host checks the rule ten times a second of game time and when membership or
+permissions change. A closed route stops forwarding packets. A player joining or
+leaving can briefly interrupt speech while the new listeners are confirmed.
+The listening game uses its own world to place
 the speaker. Return `At` for `(listener, listener)` to place the ear too. Otherwise
 it follows the map anchor or the listener's single owned root. A missing place,
 incompatible dimensions or a distance at or beyond `settings.voice.range` (20 metres
@@ -406,7 +408,8 @@ When `room.voice()` returns `Some(chat)`, use `chat.consent()` for the prompt st
 A dedicated host has no local chat. If the input fails, incoming speech can continue.
 Check microphone access, the selected device and its mute switch. For a custom source,
 supply a `settings.voice.from` factory. To carry audio through a game's own service, install a
-`voice::RoomLine` with `Voice::with_line`. Enforce the host's latest `Routes` before
+`voice::RoomLine` with `Voice::with_line` on the host and every guest.
+Enforce the host's latest `Routes` before
 forwarding and clear queued packets on revocation, replacement or departure.
 
 With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
