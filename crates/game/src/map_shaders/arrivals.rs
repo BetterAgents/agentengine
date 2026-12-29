@@ -134,19 +134,29 @@ fn look(host: &mut Host<Field>, all: bool) -> Result<Vec<Pixels>> {
 }
 
 /// Without a card the processor compiles and draws everything, and each world with its pipelines lies in its memory. So
-/// one test at a time has a world there, and does less. The log says what, also if the test passes.
+/// one test at a time has a world there, and does less unless it is told to do `all`. The log says what, also if the test
+/// passes.
 fn left_out(what: &str) {
     let test = std::thread::current().name().unwrap_or_default().to_owned();
-    let _ = writeln!(std::io::stderr(), "NOT TESTED on a software card: {test}: {what}");
+    let run = "cargo test -p agentengine-game --lib map_shaders::";
+    let _ = writeln!(
+        std::io::stderr(),
+        "NOT TESTED on a software card: {test}: {what}. On a computer with a graphics card run `{run}`, or here with \
+         AGENTENGINE_ARRIVALS=all"
+    );
+}
+fn does_all<T>(software: &Option<T>) -> bool {
+    software.is_none() || std::env::var("AGENTENGINE_ARRIVALS").as_deref() == Ok("all")
 }
 
 /// Let the cell come and go with nothing compiled. On a software card `a_room_with_air` alone does all of [`compare`].
 fn travel(name: &str, root: &Path) -> Result<()> {
     let software = software_world();
-    if software.is_some() {
+    let all = does_all(&software);
+    if !all {
         left_out("one sample, the far view, and the same picture as a map loaded with the cell");
     }
-    compare(name, root, software.is_none())
+    compare(name, root, all)
 }
 
 /// Let the cell come and go with nothing compiled. If `all` is wanted, also with one sample and from far away, and see
@@ -266,7 +276,7 @@ fn clouds_in_water() -> Result<()> {
 #[test]
 fn a_prefab_of_the_program() -> Result<()> {
     let software = software_world();
-    let all = software.is_none();
+    let all = does_all(&software);
     if !all {
         left_out("one sample and the far view");
     }
@@ -301,7 +311,7 @@ fn a_far_view_first() -> Result<()> {
 #[test]
 fn a_hidden_room() -> Result<()> {
     let software = software_world();
-    let all = software.is_none();
+    let all = does_all(&software);
     if !all {
         left_out("one sample and the far view");
     }
@@ -387,7 +397,7 @@ fn coming(host: &Host<Field>, sky: &str) -> Result<[bool; 2]> {
 #[test]
 fn what_may_come_changes_no_picture() -> Result<()> {
     let software = software_world();
-    let all = software.is_none();
+    let all = does_all(&software);
     if !all {
         left_out("one sample, the second sky, grass, glass and water, and the pictures with what came");
     }
@@ -424,7 +434,7 @@ fn what_may_come_changes_no_picture() -> Result<()> {
 /// Ordinary maps for comparison, and one with all of it.
 fn load(name: &str, base: &str, cell: &str) -> Result<()> {
     let software = software_world();
-    let all = software.is_none();
+    let all = does_all(&software);
     if !all {
         left_out("one sample");
     }
@@ -474,7 +484,7 @@ fn a_map_with_everything() -> Result<()> {
 #[test]
 fn an_edit_of_what_is_still_away() -> Result<()> {
     let software = software_world();
-    let all = software.is_none();
+    let all = does_all(&software);
     if !all {
         left_out("one sample");
     }
