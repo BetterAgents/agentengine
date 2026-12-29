@@ -12,7 +12,8 @@ target/debug/agentengine-gate jobs HEAD^1    # what GitHub has to run for the la
 - **What a file reaches** is in [plan.rs](src/plan.rs). A changed crate brings the tests of all that use it. What
   reaches `game` runs one fixed set, so cargo does not build the libraries again for each other set of features.
   `cli`, `kits` and the recipes only run when they are changed. A document runs the examples of the crates that include
-  it. Clippy compiles the whole workspace whenever code changes.
+  it. Clippy compiles the whole workspace whenever code changes. For GitHub, `jobs` names only the crates that a file
+  really reaches, because nothing there stays built. Those that use `game` are a job of their own.
 - **The commit, not the folder, is checked.** It lies in a worktree beside the main one, `NAME-check` or `NAME-full`, which
   the program makes and keeps. One check at a time uses it. What it has built stays warm for the next one.
 - **A small check takes a short turn** and begins at once. A full one takes a long turn.
@@ -34,6 +35,7 @@ turn --long -- target/debug/agentengine-gate --list
 ```
 
 - `-p PACKAGE` selects a package and may be repeated. The default is the whole workspace.
+- What follows `--` goes to each program, for example `-- --skip NAME`.
 - `--list` forwards `--list` as in `cargo test --workspace -- --list`. A custom harness that ignores that
   argument still runs. The list includes ignored tests and doc tests.
 - The times on stderr are in order of completion. The programs' full output follows in Cargo's order.
