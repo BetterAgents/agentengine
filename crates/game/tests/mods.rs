@@ -271,7 +271,10 @@ mod code {
         let save = play.save_bytes();
         play.step(588);
         assert_eq!((play.game().world.len(), play.game().shown), (3, 599));
-        assert!(play.log().is_empty(), "{:?}", play.log());
+        // It looks for three paths that it has no right to. Whoever writes a mod hears of each once, and no player does.
+        let log = play.log();
+        assert!(log.iter().all(|line| line.contains("it looks for `")), "{log:?}");
+        assert_eq!(log.len(), if cfg!(feature = "packaged") { 0 } else { 3 }, "{log:?}");
         // Without its code, as somebody else plays a recording.
         play.check()?;
         let end = play.hash();

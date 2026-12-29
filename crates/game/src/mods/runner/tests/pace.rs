@@ -98,6 +98,7 @@ fn the_worst_ticks_of_a_hostile_mod() {
         _ => json!(["write", format!("world/lamp-{n}/lamp/power"), n % 5]),
     });
     let cases = cases.into_iter().map(|(what, wants, wasm)| (what, 1, wants, wasm));
+    let cases = [("no mod", 0, String::new(), Vec::new())].into_iter().chain(cases);
     let cases = cases.chain([("much", 1, much.clone(), busy.clone()), ("much by 16 mods", 16, much, busy)]);
     for (what, mods, wants, wasm) in cases {
         let root = folder();

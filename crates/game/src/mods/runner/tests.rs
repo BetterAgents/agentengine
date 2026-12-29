@@ -577,4 +577,18 @@ fn a_mod_that_has_said_too_much_rests_and_goes_on() {
     }
     assert!(wrote.starts_with(&[1, 2, 3]) && wrote.contains(&64) && !wrote.contains(&40), "{wrote:?}");
     assert!(told(&play).contains("so it rests for a second"), "{}", told(&play));
+
+    // Its code does not even run while it rests.
+    let session = &play.host.session;
+    let base = session.base();
+    let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, base).0;
+    runner.restore(&Keeps::default());
+    let ran = (1..=64).filter(|tick| {
+        runner.tick(Tick(*tick), &session.state.game, base);
+        let ran = runner.mods[0].ran;
+        runner.keeps();
+        ran
+    });
+    let ran: Vec<u64> = ran.collect();
+    assert!(ran.starts_with(&[1, 2, 3]) && ran.ends_with(&[64]) && !ran.contains(&40), "{ran:?}");
 }
