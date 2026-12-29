@@ -95,8 +95,8 @@ impl Library {
     pub fn add(&mut self, name: &str, model: &Model) -> &mut Self {
         if self.rigs.insert(name.into(), Arc::new(Rig::of(model))).is_some() {
             self.dolls.remove(name);
-            self.forget(|model, _, _| model == name);
         }
+        self.forget();
         self
     }
 
@@ -117,7 +117,7 @@ impl Library {
         }
         self.rigs.insert(model.into(), Arc::new(rig));
         self.dolls.remove(model);
-        self.forget(|name, _, _| name == model);
+        self.forget();
         Ok(names)
     }
 
@@ -139,7 +139,7 @@ impl Library {
                 self.graphs.get(name).is_none_or(|source| !source.graph.clips_from.0.iter().any(|path| path == file))
             });
         }
-        self.forget(|_, _, graph| graph.clips_from.0.iter().any(|path| path == file));
+        self.forget();
         self
     }
 
@@ -227,16 +227,13 @@ impl Library {
             for plans in self.dolls.values_mut() {
                 plans.remove(name);
             }
-            self.forget(|_, graph, _| graph == name);
         }
+        self.forget();
         Ok(self)
     }
 
-    // Poses use machine identity across ticks. A new neighbour arriving in a streamed
-    // cell must not interrupt the interpolation of a figure already in the picture.
-    pub(crate) fn forget(&mut self, affected: impl Fn(&str, &str, &Graph) -> bool) {
-        let machines = self.machines.get_mut().unwrap_or_else(PoisonError::into_inner);
-        machines.retain(|(model, name), machine| !affected(model, name, &machine.graph));
+    pub(crate) fn forget(&mut self) {
+        self.machines.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Whether a graph fits a model: every clip and bone that it names is there. Good for a test, since an

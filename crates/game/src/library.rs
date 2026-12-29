@@ -26,9 +26,8 @@ pub(crate) const PEER_ASSETS: &str = ".x/peer-assets";
 #[derive(Clone)]
 pub struct Library(Rc<Shelf>, #[cfg(feature = "physics")] Given);
 
-/// A read error belongs to one file. Its siblings can still supply a figure.
-type TextFile = (String, String, Result<String>);
-type ModelFile = Result<(String, Arc<Model>)>;
+/// Its name, its path below the assets, and what it says.
+type TextFile = (String, String, String);
 
 /// The models that the physics of a game has, and the version of the files at that time.
 #[cfg(feature = "physics")]
@@ -49,10 +48,8 @@ struct Shelf {
     /// What a name of a sound stands for, as long as no file changes.
     takes: RefCell<HashMap<String, Rc<[String]>>>,
     figures: RefCell<Option<Figures>>,
-    /// Shader discovery and a later arrival must see the same graph, even during a recording.
+    /// The graphs that the skins were prepared for, also when a cell brings a figure after an edit.
     graphs: RefCell<Option<Rc<[TextFile]>>>,
-    /// Only models inspected to prepare a skin or a declared spawn need to stay resident.
-    skin_models: RefCell<BTreeMap<String, ModelFile>>,
     looked: Cell<Instant>,
     /// How many states were begun with it.
     began: Cell<u32>,
@@ -190,8 +187,7 @@ impl Stock {
     /// `edition` is that of the assets before anybody looked at them, for they can change meanwhile.
     fn note(&self, edition: u64, kind: Kind, name: &str, content: Option<String>) {
         let mut used = lock(&self.used);
-        // A second lookup after a background cook must not hide the change from the next poll.
-        used.names.entry((kind, name.to_owned())).or_insert(content);
+        used.names.insert((kind, name.to_owned()), content);
         used.checked = used.checked.filter(|checked| *checked == edition);
     }
     /// Whether something that was asked for is another file now, or is there at last.
@@ -282,7 +278,6 @@ impl Library {
             takes: RefCell::default(),
             figures: RefCell::default(),
             graphs: RefCell::default(),
-            skin_models: RefCell::default(),
             looked: Cell::new(Instant::now()),
             began: Cell::new(0),
             land: RefCell::new(land),
@@ -332,13 +327,10 @@ impl Library {
     pub fn fault(&self, fault: Fault) {
         self.0.faults.borrow_mut().push(fault);
     }
-    /// Keep the initial cook's diagnostics on this shelf before workers borrow the stock.
-    pub(crate) fn collect_stock_faults(&self) {
-        self.0.faults.borrow_mut().append(&mut lock(&self.0.stock.faults));
-    }
     pub fn take_faults(&self) -> Vec<Fault> {
-        self.collect_stock_faults();
-        self.0.faults.take()
+        let mut faults = std::mem::take(&mut *self.0.faults.borrow_mut());
+        faults.append(&mut lock(&self.0.stock.faults));
+        faults
     }
 
     /// Take over changed files. Not while a recording runs: a clip can decide what comes next.
@@ -379,8 +371,7 @@ impl Library {
         self.0.fonts.borrow_mut().clear();
         self.0.takes.borrow_mut().clear();
         *self.0.figures.borrow_mut() = None;
-        self.0.graphs.take();
-        self.0.skin_models.borrow_mut().clear();
+        *self.0.graphs.borrow_mut() = None;
         self.0.heights.borrow_mut().clear();
         self.0.luts.borrow_mut().clear();
         self.0.version.set(self.version() + 1);
@@ -391,20 +382,7 @@ impl Library {
             static OWN: OnceLock<Arc<Model>> = OnceLock::new();
             return Some(OWN.get_or_init(|| Arc::new(animation::mannequin().clone())).clone());
         }
-        self.figure_model(file).map_err(|fault| self.fault(fault)).ok().map(|(_, model)| model)
-    }
-    pub(crate) fn figure_model(&self, name: &str) -> ModelFile {
-        let pinned = self.0.skin_models.borrow().get(name).cloned();
-        pinned.unwrap_or_else(|| self.find(name))
-    }
-    /// Freeze the joint layout until the library accepts a new version, even if the watcher runs meanwhile.
-    pub(crate) fn pin_model(&self, name: &str) -> ModelFile {
-        if let Some(model) = self.0.skin_models.borrow().get(name) {
-            return model.clone();
-        }
-        let model = self.find(name);
-        self.0.skin_models.borrow_mut().insert(name.into(), model.clone());
-        model
+        self.0.stock.find::<Model>(file).map_err(|fault| self.fault(fault)).ok().map(|(_, model)| model)
     }
     pub fn sound(&self, file: &str) -> Result<Arc<Sound>> {
         self.0.stock.find::<Sound>(file).map(|(_, sound)| sound)
@@ -546,33 +524,6 @@ impl Library {
         self.figures()
     }
 
-    /// Use the same files and drafts without changing the set of figures used by the simulation.
-    pub(crate) fn check_figures(&self, pairs: &BTreeSet<(String, String)>) -> Vec<Fault> {
-        if pairs.is_empty() {
-            return Vec::new();
-        }
-        let files = Self::with(self.common());
-        match self.graphs() {
-            Ok(graphs) => files.0.graphs.replace(Some(graphs)),
-            Err(fault) => return vec![fault],
-        };
-        let mut figures = Figures::default();
-        for (model, graph) in pairs {
-            if model.trim().is_empty() || graph.trim().is_empty() {
-                files.fault(
-                    Fault::new(format!("incomplete map figure (`{model}`, `{graph}`)"))
-                        .fix("give both a model and a graph in Settings::map_figures"),
-                );
-            } else {
-                if model != "mannequin" {
-                    files.0.skin_models.borrow_mut().insert(model.clone(), self.pin_model(model));
-                }
-                figures.load(model, graph, &files);
-            }
-        }
-        files.0.faults.take()
-    }
-
     /// Load the models, graphs and fonts that the world names.
     pub fn prepare(&self, world: &World) {
         if world.first::<animation::Animator>().is_some() {
@@ -610,38 +561,23 @@ impl Library {
     pub fn texts(&self, folder: &str) -> Result<Vec<(String, String, String)>> {
         self.texts_with(folder, "toml")
     }
-    /// The same for files with another ending.
-    pub fn texts_with(&self, folder: &str, ending: &str) -> Result<Vec<(String, String, String)>> {
-        self.text_files(folder, ending)?.into_iter().map(|(name, path, text)| Ok((name, path, text?))).collect()
-    }
-
-    fn graphs(&self) -> Result<Rc<[TextFile]>> {
-        if let Some(graphs) = self.0.graphs.borrow().as_ref() {
+    /// The graphs of the game. They stay as they were read until the library takes over changes.
+    pub(crate) fn graphs(&self) -> Result<Rc<[TextFile]>> {
+        if let Some(graphs) = &*self.0.graphs.borrow() {
             return Ok(graphs.clone());
         }
-        let graphs: Rc<[TextFile]> = self.text_files(crate::figures::FOLDER, "toml")?.into();
+        let graphs: Rc<[TextFile]> = self.texts(crate::figures::FOLDER)?.into();
         *self.0.graphs.borrow_mut() = Some(graphs.clone());
         Ok(graphs)
     }
-
-    pub(crate) fn graph_text(&self, graph: &str) -> Result<Option<(String, String)>> {
-        let graphs = self.graphs()?;
-        let Some((_, path, text)) = graphs.iter().find(|(name, ..)| name == graph) else { return Ok(None) };
-        Ok(Some((path.clone(), text.clone()?)))
-    }
-
-    fn text_files(&self, folder: &str, ending: &str) -> Result<Vec<TextFile>> {
+    /// The same for files with another ending.
+    pub fn texts_with(&self, folder: &str, ending: &str) -> Result<Vec<(String, String, String)>> {
         let ending = format!(".{ending}");
         let name = |path: &str| path[folder.len() + 1..].trim_end_matches(&ending).to_owned();
         if let Origin::Cooked(assets) = self.origin()? {
             let Some(assets) = assets else { return Ok(Vec::new()) };
             let all = assets.list(Kind::Text, &format!("{folder}/")).into_iter().filter(|path| path.ends_with(&ending));
-            return Ok(all
-                .map(|path| {
-                    let text = assets.get::<Text>(&path).map(|text| text.0.clone());
-                    (name(&path), path, text)
-                })
-                .collect());
+            return all.map(|path| Ok((name(&path), path.clone(), assets.get::<Text>(&path)?.0.clone()))).collect();
         }
         let mut found = Vec::new();
         let assets = self.0.stock.root.join("assets");
@@ -654,12 +590,12 @@ impl Library {
         let drafts = lock(&self.0.stock.drafts);
         let read = |(path, file): (String, PathBuf)| {
             if let Some(draft) = drafts.get(&path) {
-                return (name(&path), path, Ok(draft.clone()));
+                return Ok((name(&path), path, draft.clone()));
             }
-            let text = std::fs::read_to_string(&file).map_err(|e| Fault::from(e).at(format!("assets/{path}"), 0));
-            (name(&path), path, text)
+            let text = std::fs::read_to_string(&file).map_err(|e| Fault::from(e).at(format!("assets/{path}"), 0))?;
+            Ok((name(&path), path, text))
         };
-        Ok(found.into_iter().map(read).collect())
+        found.into_iter().map(read).collect()
     }
 
     /// Use another text than the file has, until the file is written or `None` comes. [`refresh`](Self::refresh) shows it.

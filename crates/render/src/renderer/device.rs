@@ -13,7 +13,7 @@ use agentengine_core::{Fault, Result};
 use agentengine_gpu::Coming;
 use agentengine_gpu::wgpu::{self, util::TextureBlitter};
 use std::{
-    collections::{BTreeMap, HashSet, btree_map::Entry},
+    collections::{BTreeMap, btree_map::Entry},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, Weak},
 };
@@ -1010,12 +1010,6 @@ impl Renderer {
     /// The actual number of samples per pixel in the last recorded scene.
     pub fn recorded_samples(&self) -> Result<u32> {
         Ok(self.last()?.quality.samples)
-    }
-    /// Figure nodes selected for the last main view, once each even with several material
-    /// passes. A shadow alone or a substitute shown during an upload does not count.
-    pub fn recorded_figures(&self) -> Result<HashSet<crate::NodeId>> {
-        let pass = self.last()?;
-        Ok(pass.world.recorded_figures(&pass.batch))
     }
     /// Keep the last complete world on screen during a landing, even when
     /// a page illustration was the last view recorded.

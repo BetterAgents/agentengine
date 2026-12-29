@@ -213,7 +213,12 @@ pub fn bone(
     let figures = library.figures();
     let skeleton = &figures.rig(&animator.model)?.skeleton;
     let bone = skeleton.find(name)?;
-    let pose = poses.pose_for(world, &figures, entity, weight).or_else(|| figures.pose(world, entity))?;
+    let pose = poses.pose(entity, weight).or_else(|| {
+        // Without a window nobody has kept it.
+        let mut now = Poses::new();
+        now.update(world, &figures);
+        now.pose(entity, 1.)
+    })?;
     Some([&pose, &skeleton.rest].map(|pose| pose.place(skeleton, bone)))
 }
 
@@ -262,43 +267,6 @@ mod tests {
     use super::*;
     use crate::look::Mesh;
     use agentengine_world::Transform;
-
-    #[test]
-    fn a_portrait_never_reads_the_new_head_from_the_old_skeleton() {
-        let mut post = agentengine_assets::Model::default();
-        post.nodes.push(agentengine_assets::Node {
-            name: "post".into(),
-            id: None,
-            parent: None,
-            transform: Transform3D::IDENTITY,
-            visible: true,
-            mesh: None,
-        });
-        let mut source = agentengine_animation::Library::with_mannequin();
-        source.add("post", &post);
-        source.add_graph("tall", "tall.toml", "[figure]\nscale = 1.25\n[states.idle]\nclip = 'idle'").unwrap();
-        let mut world = World::new();
-        let one = world.spawn("one");
-        world.with(one, Animator::new("post"));
-        let mut poses = Poses::new();
-        poses.update(&world, &source);
-        assert_eq!(poses.pose_for(&world, &source, one, 0.5).unwrap().bones.len(), 1);
-
-        world.with(one, Animator::new("mannequin"));
-        assert!(poses.pose_for(&world, &source, one, 0.5).is_none());
-        let library = Library::new(Default::default());
-        let figures = library.figures();
-        let skeleton = &figures.rig("mannequin").unwrap().skeleton;
-        let head = skeleton.find("head").unwrap();
-        assert!(head > 0);
-        let rest = skeleton.rest.place(skeleton, head);
-        assert_eq!(bone("head", one, &world, &poses, 0.5, &library), Some([rest, rest]));
-        poses.update(&world, &source);
-        assert!(poses.pose_for(&world, &source, one, 1.).is_some());
-        assert!(poses.pose_for(&world, &figures, one, 1.).is_none());
-        world.get_mut::<Animator>(one).unwrap().graph = "tall".into();
-        assert!(poses.pose_for(&world, &source, one, 0.5).is_none());
-    }
 
     #[test]
     fn a_face_that_bows_far_stays_in_the_picture() {

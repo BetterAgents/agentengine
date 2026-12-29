@@ -43,8 +43,10 @@ impl Variant {
     fn missing(self) -> Fault {
         let method = if self.dual { "dual or mixed" } else { "linear" };
         let count = if self.eight { 8 } else { 4 };
-        Fault::new(format!("No pipeline for a {method} skin with {count} joints per vertex"))
-            .fix("Call Renderer::anticipate_skin or load a figure of this kind before finish_loading")
+        Fault::new(format!("No pipeline for a {method} skin with {count} joints per vertex")).fix(
+            "In a game write `skin` and `joints` below `[figure]` in a graph in assets/animations, which prepares \
+                 them. Without it call Renderer::anticipate_skin before finish_loading",
+        )
     }
 }
 
@@ -998,113 +1000,6 @@ mod tests {
                 assert_eq!(old, previous.mesh().points(s)[i as usize]);
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn skin_history_selects_the_main_view_once_and_skips_unfinished_cells() -> Result<()> {
-        use crate::{DrawCell, Material, Shadow, StreamBudget, Texture, library::Standard};
-        use std::collections::HashSet;
-        let gpu = Gpu::headless()?;
-        let mut graph = Graph::new(&gpu, 0)?;
-        let quality = Quality { size: [48; 2], samples: 1, shadow_size: 128, ..Quality::default() };
-        let mut renderer = Renderer::new(&gpu, "no folder", quality)?;
-        let mut main = View { layers: 1, ..View::default() };
-        main.camera.origin[2] = 3.;
-        let other = View { layers: 2, camera: main.camera, ..View::to(&Texture::target(32, 32)?)? };
-        let mut scene = Scene::new();
-        let suit = triangle(false, false)?;
-        let a = scene.add(suit.figure().mesh());
-        scene[a].layers = 1;
-        let mut two = Material::new(Standard::default());
-        two.next_pass = Some(Arc::new(Material::new(Standard::default())));
-        scene[a].material_override = Some(two);
-        let b = scene.add(suit.figure().mesh());
-        scene[b].layers = 2;
-        scene[b].material_override = Some(Material::new(Standard::default()));
-        let shadow = scene.add(suit.figure().mesh());
-        scene[shadow].shadow = Shadow::Only;
-        scene[shadow].material_override = Some(Material::new(Standard::default()));
-        let views = [&main, &other];
-        renderer.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
-        renderer.stream_cells(&gpu, &scene, &views, true)?;
-        for view in views {
-            renderer.load(&gpu, &scene, view)?;
-        }
-        renderer.finish_loading();
-        let late = scene.add(suit.figure().mesh());
-        scene[late].layers = 1;
-        let image = Texture::rgba8(16, 16, vec![180; 16 * 16 * 4])?;
-        scene[late].material_override = Some(Material::new(Standard { albedo_texture: image, ..Default::default() }));
-        scene.set_cell(late, Some(DrawCell { name: "0_1".into(), door: false }));
-        assert!(!renderer.stream_cells(&gpu, &scene, &views, false)?);
-        renderer.record(&gpu, &mut graph, &scene, &other)?;
-        assert_eq!(renderer.recorded_figures()?, HashSet::from([b]));
-        renderer.record(&gpu, &mut graph, &scene, &main)?;
-        let first = renderer.recorded_figures()?;
-        assert_eq!(first, HashSet::from([a]));
-        graph.submit(&gpu)?.wait(&gpu)?;
-        assert!(renderer.stream_cells(&gpu, &scene, &views, true)?);
-        renderer.draw(&gpu, &mut graph, &scene, &main)?.0.wait(&gpu)?;
-        assert_eq!(renderer.recorded_figures()?, HashSet::from([a, late]));
-        assert_eq!(first, HashSet::from([a]));
-        Ok(())
-    }
-
-    #[test]
-    fn skin_history_follows_final_camera_calls_even_when_nodes_share_a_page() -> Result<()> {
-        use crate::{
-            BlockerBox, Blockers, Material, RoomBox, Rooms,
-            library::{Glass, Standard},
-        };
-        use std::collections::HashSet;
-        let gpu = Gpu::headless()?;
-        let mut graph = Graph::new(&gpu, 0)?;
-        let quality = Quality { size: [48; 2], samples: 1, shadow_size: 128, ..Quality::default() };
-        let mut renderer = Renderer::new(&gpu, "no folder", quality)?;
-        let mut view = View::default();
-        view.camera.origin[2] = 3.;
-        let mut scene = Scene::new();
-        let mesh = triangle(false, false)?.figure().mesh();
-        let solid = Material::new(Standard::default());
-        let [a, b, behind, pane] = std::array::from_fn(|_| scene.add(mesh.clone()));
-        for id in [a, b, behind] {
-            scene[id].material_override = Some(solid.clone());
-        }
-        scene[behind].transform.origin.z = 6.;
-        scene[pane].material_override = Some(Material::new(Glass::default()));
-        let wall = scene.add(crate::library::cuboid(Vec3::new(4., 4., 0.1))?);
-        scene[wall].material_override = Some(solid);
-        scene[wall].transform.origin.z = 6.;
-        renderer.load(&gpu, &scene, &view)?;
-        renderer.finish_loading();
-        let mut shown = |scene: &Scene, skip: Option<&str>| -> Result<_> {
-            renderer.skip = skip.map(str::to_owned);
-            renderer.draw(&gpu, &mut graph, scene, &view)?.0.wait(&gpu)?;
-            renderer.recorded_figures()
-        };
-        assert_eq!(shown(&scene, None)?, HashSet::from([a, b, pane]));
-        scene[behind].transform.origin.z = 0.;
-        scene[b].transform.origin.z = 6.;
-        assert_eq!(shown(&scene, None)?, HashSet::from([a, behind, pane]));
-        assert_eq!(shown(&scene, Some("solid"))?, HashSet::from([pane]));
-        assert_eq!(shown(&scene, Some("transparent"))?, HashSet::from([a, behind]));
-        assert!(shown(&scene, Some("all"))?.is_empty());
-
-        scene.set_rooms(Some(Rooms {
-            boxes: vec![RoomBox { min: [-1.; 3], max: [2.; 3] }],
-            members: [(a, 0)].into(),
-            ..Rooms::default()
-        }));
-        assert_eq!(shown(&scene, None)?, HashSet::from([behind, pane]));
-        scene.set_rooms(None);
-        scene[wall].transform.origin.z = 2.;
-        let cover = BlockerBox { pose: scene[wall].transform.into(), size: [4., 4., 0.1], inset: false };
-        scene.set_blockers(Some(Blockers { boxes: [(wall, vec![cover])].into(), ..Blockers::default() }));
-        assert!(shown(&scene, None)?.is_empty());
-        scene.set_blockers(None);
-        scene[wall].transform.origin.z = 6.;
-        assert_eq!(shown(&scene, None)?, HashSet::from([a, behind, pane]));
         Ok(())
     }
 

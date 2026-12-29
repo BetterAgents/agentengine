@@ -66,7 +66,7 @@ impl Library {
     /// Supply the set named by `match`. Replacing it also invalidates compiled graphs.
     pub fn add_motions(&mut self, name: &str, motions: Motions) -> &mut Self {
         self.motions.insert(name.into(), Arc::new(motions));
-        self.forget(|_, _, graph| graph.states.values().any(|state| state.r#match == name));
+        self.forget();
         self
     }
 

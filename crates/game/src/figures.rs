@@ -6,6 +6,7 @@ use agentengine_assets::{Kind, Model};
 use agentengine_core::table::Problems;
 use agentengine_core::{Aabb, Fault, Tick, Vec3};
 use agentengine_reflect::closest;
+use agentengine_render::skin::Blend;
 use agentengine_world::{Entity, World};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,9 +67,9 @@ impl Figures {
         found
     }
 
-    pub(crate) fn load(&mut self, model: &str, graph: &str, library: &Library) {
+    fn load(&mut self, model: &str, graph: &str, library: &Library) {
         if !model.is_empty() && self.models.insert(model.into()) {
-            match library.figure_model(model) {
+            match library.find::<Model>(model) {
                 Ok((path, file)) => {
                     self.library.add(model, &file);
                     self.clips(model, &path, library);
@@ -77,8 +78,9 @@ impl Figures {
             }
         }
         if !graph.is_empty() && self.graphs.insert(graph.into()) {
-            let found = match library.graph_text(graph) {
-                Ok(Some((path, text))) => Some((format!("assets/{path}"), text)),
+            let own = library.graphs().map(|all| all.iter().find(|(name, ..)| name == graph).cloned());
+            let found = match own {
+                Ok(Some((_, path, text))) => Some((format!("assets/{path}"), text)),
                 Ok(None) => source(graph).map(|text| (format!("{graph}.toml"), text.to_owned())),
                 Err(fault) => return library.fault(fault),
             };
@@ -121,7 +123,7 @@ impl Figures {
                 self.library.share_clips(file, animation::mannequin());
                 continue;
             }
-            match library.figure_model(file) {
+            match library.find::<Model>(file) {
                 Ok((_, model)) => drop(self.library.share_clips(file, &model)),
                 Err(fault) => problems.at("clips_from", format!("`{file}`: {}", fault.cause), fault.fix),
             }
@@ -148,7 +150,7 @@ impl Figures {
         let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
         for file in library.list(Kind::Model, &format!("{stem}@")) {
             let name = file[stem.len() + 1..].to_owned();
-            let added = library.figure_model(&file).and_then(|(_, from)| self.library.add_clips(model, &name, &from));
+            let added = library.find::<Model>(&file).and_then(|(_, from)| self.library.add_clips(model, &name, &from));
             if let Err(fault) = added {
                 library.fault(if fault.file.is_empty() { fault.at(format!("assets/{file}"), 0) } else { fault });
             }
@@ -187,6 +189,21 @@ fn around_bone(model: &Model, skeleton: &Skeleton, bone: usize) -> Option<Aabb> 
 /// The file of a graph of the engine.
 pub fn source(name: &str) -> Option<&'static str> {
     (name == "person").then_some(PERSON)
+}
+
+/// The ways of bending that the graphs of the game ask for, and whether for eight joints. Every figure that comes in
+/// play has one of these graphs, whoever brings it. Linear with four joints is always ready. A graph with a mistake
+/// shows no figure, and a model can have fewer joints than its graph allows.
+pub fn skins(library: &Library) -> BTreeSet<(Blend, bool)> {
+    let graphs = library.graphs().unwrap_or_default();
+    let mut found = BTreeSet::new();
+    for (_, path, text) in &*graphs {
+        let Ok(graph) = animation::Graph::parse(path, text) else { continue };
+        let blend = if graph.figure.skin == animation::twist::Skin::Linear { Blend::Linear } else { Blend::Dual };
+        found.extend([(blend, false), (blend, graph.figure.joints == 8)]);
+    }
+    found.remove(&(Blend::Linear, false));
+    found
 }
 
 /// Whether something of this module has to happen in a step.
@@ -228,7 +245,11 @@ pub fn shown(world: &World, library: &Library, poses: &Poses, weight: f64, tick:
     if world.first::<Animator>().is_none() {
         return Vec::new();
     }
-    poses.figures_at(world, &library.figures(), weight, tick.0)
+    let kept = if weight < 1. { poses.figures(weight) } else { Vec::new() };
+    if !kept.is_empty() {
+        return kept.into_iter().filter(|(entity, _)| world.has::<Animator>(*entity)).collect();
+    }
+    Poses::current_at(world, &library.figures(), tick.0)
 }
 
 #[test]
@@ -274,5 +295,5 @@ pub fn with_model<T>(name: &str, library: &Library, act: impl FnOnce(&Model) -> 
     if name == "mannequin" {
         return Some(act(animation::mannequin()));
     }
-    library.figure_model(name).ok().map(|(_, model)| act(&model))
+    library.find::<Model>(name).ok().map(|(_, model)| act(&model))
 }

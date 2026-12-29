@@ -2,12 +2,12 @@
 use crate::any::AnyGame;
 use crate::library::Library;
 use crate::picture::Shot;
-use crate::places::{Places, jumps};
+use crate::places::Places;
 use crate::rig;
 use crate::session::Session;
 use crate::stage::{Stage, belongs};
 use crate::view::{Eye, Sight};
-use crate::{Material, Sky};
+use crate::{Material, Rig, Sky};
 use agentengine_core::{Transform3D, Vec2};
 use agentengine_render::{Motion, Mover};
 use agentengine_world::{Entity, World};
@@ -19,26 +19,31 @@ pub(crate) fn shutter_camera(world: &World) -> Option<Entity> {
     (sky.shutter() > 0.).then(|| rig::front(world).map(|(entity, _)| entity))?
 }
 
-/// The previous figure poses belong to the same exposure as the camera. A cut gives
-/// no previous sample, while a stationary camera can still see a figure moving.
-pub(crate) fn motion<'a>(
-    session: &'a Session<dyn AnyGame>,
+pub(crate) fn motion(
+    session: &Session<dyn AnyGame>,
     shot: &Shot,
     eye: &Eye,
     stage: &Stage,
     library: &Library,
     mouse: Vec2,
     fraction: Option<f32>,
-) -> Option<(Arc<Motion>, Option<&'a Places>)> {
+) -> Option<Arc<Motion>> {
     let fraction = fraction.filter(|share| *share > 0. && shot.sight == Sight::Game)?;
     let world = session.world()?;
     let (camera, _) = rig::front(world)?;
+    let places = &session.places;
     // Prepare even the first, still picture. A cut of the eye or its target has
     // no first sample, including when a film draws this tick again later.
-    let still = || Some((Arc::new(Motion { camera: [eye.pose(); 2], movers: vec![], fraction, part: 1. }), None));
-    let Some(places) = session.places.shutter_sample(world, camera, &session.cuts) else {
+    let still = || Some(Arc::new(Motion { camera: [eye.pose(); 2], movers: vec![], fraction, part: 1. }));
+    if places.shutter != Some(camera) {
         return still();
-    };
+    }
+    if !session.cuts.is_empty() {
+        let mount = world.get::<Rig>(camera).and_then(|rig| rig.target).or_else(|| world.parent(camera));
+        if mount.is_some_and(|id| session.cuts.contains(&id)) {
+            return still();
+        }
+    }
     let first = |weight| {
         if let Some(rig) = rig::shown(&session.state.game, library, weight, mouse, session.preferences().shake) {
             (rig.eye.place, rig.place)
@@ -67,7 +72,7 @@ pub(crate) fn motion<'a>(
         }
         movers.push(Mover { place: item.place, bounds: item.bounds, samples });
     }
-    Some((Arc::new(Motion { camera: sensor, movers, fraction, part: 1. }), Some(places)))
+    Some(Arc::new(Motion { camera: sensor, movers, fraction, part: 1. }))
 }
 
 /// For something attached to the rig, follow its two unshaken poses just as the
@@ -93,6 +98,12 @@ fn sample(
         next = world.parent(entity);
     }
     pose
+}
+
+/// A switch without an explicit cut must not paint a streak across the picture.
+fn jumps(a: Transform3D, b: Transform3D) -> bool {
+    (a.origin - b.origin).length_squared() > 16.
+        || (0..3).any(|i| a.basis.column(i).normalized().dot(b.basis.column(i).normalized()) < 0.9)
 }
 
 #[cfg(test)]
@@ -136,7 +147,6 @@ mod tests {
                 4 => ("eye", 0.3),
                 5 => ("eye", -0.3),
                 6 => ("ball", 1.83),
-                8 => ("eye", 5.),
                 _ => return,
             };
             let id = self.world.find(name).unwrap();
@@ -156,48 +166,6 @@ mod tests {
         fn world(&self) -> Option<&World> {
             Some(&self.world)
         }
-        fn world_mut(&mut self) -> Option<&mut World> {
-            Some(&mut self.world)
-        }
-    }
-
-    #[test]
-    fn camera_jumps_and_custom_eyes_reset_skin_motion_too() -> Result<()> {
-        let folder = tempfile::tempdir().unwrap();
-        let mut session = Session::<Crossing>::new(1, None, folder.path().into())?;
-        let world = &mut session.state.game.world;
-        let body = world.spawn("body");
-        world.with(body, Animator::playing("mannequin", "run"));
-        let mut stage = super::Stage::default();
-        let shot = Shot::new([48, 48]);
-        let mut matched = Vec::new();
-        for tick in 1..=9 {
-            session.step();
-            if tick < 7 {
-                continue;
-            }
-            let world = &session.state.game.world;
-            let library = &session.base().library;
-            let shown = agentengine_animation::Poses::current(world, &library.figures_of(world));
-            assert_ne!(session.places.previous_pose(body).unwrap(), &shown[0].1);
-            stage.sync((world, &Sky::default()), &session.places, 1., &shown, library, false);
-            assert!(stage.faults.is_empty(), "{:?}", stage.faults);
-            let eye = super::Eye::of(world).unwrap();
-            for custom in [false, true] {
-                let mut eye = eye;
-                if custom {
-                    eye.place.origin += Vec3::UP;
-                }
-                let (motion, previous) =
-                    super::motion(&session, &shot, &eye, &stage, library, Vec2::ZERO, Some(1.)).unwrap();
-                // Even a stationary camera can see movement within a figure.
-                assert!(!motion.moving());
-                matched.push(stage.previous_frame(world, previous, &session.cuts)?);
-            }
-        }
-        // Each tick, the game eye then a custom eye. Only the game eye jumps on tick eight.
-        assert_eq!(matched, [1, 0, 0, 0, 1, 0]);
-        Ok(())
     }
 
     #[test]

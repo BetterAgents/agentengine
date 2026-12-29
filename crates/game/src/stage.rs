@@ -15,7 +15,7 @@ use crate::surface::{self, Left, Rich, Sway};
 use crate::trail::Trails;
 use crate::veil::{self, Fades, Line};
 use crate::water::{Water, Waters};
-use agentengine_animation::{Animator, Shown};
+use agentengine_animation::{Animator, Shown, twist};
 use agentengine_core::{Aabb, Basis, Color, Fault, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_land::TerrainLook;
 use agentengine_particles::Emitter;
@@ -253,25 +253,17 @@ struct Seen {
     lamp_mask: Option<u32>,
 }
 
-/// Two graphs can bend the same model in different ways.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Bending {
-    method: models::Skinning,
-    joints: u8,
-    twist: bool,
-}
+/// Two graphs can bend the same model in different ways: how, and with how many joints for a vertex.
+type Bending = (models::Skinning, u8);
 
-impl Bending {
-    fn of(animator: &Animator, library: &Library) -> Self {
-        use agentengine_animation::twist::Skin;
-        let rules = library.figures().graph(&animator.graph).map(|g| g.figure).unwrap_or_default();
-        let method = match rules.skin {
-            Skin::Linear => models::Skinning::Linear,
-            Skin::Dual => models::Skinning::Dual,
-            Skin::Mixed => models::Skinning::Mixed,
-        };
-        Self { method, joints: rules.joints, twist: rules.twist }
-    }
+fn bending(animator: &Animator, library: &Library) -> Bending {
+    let rules = library.figures().graph(&animator.graph).map(|graph| graph.figure).unwrap_or_default();
+    let method = match rules.skin {
+        twist::Skin::Linear => models::Skinning::Linear,
+        twist::Skin::Dual => models::Skinning::Dual,
+        twist::Skin::Mixed => models::Skinning::Mixed,
+    };
+    (method, rules.joints)
 }
 
 /// An entity with bones.
@@ -889,7 +881,7 @@ impl Stage {
                 continue;
             }
             let (material, look) = (world.get::<Material>(*entity), world.get::<Look>(*entity));
-            let bending = Bending::of(animator, library);
+            let bending = bending(animator, library);
             let fits = |known: &Dressed| {
                 known.model == animator.model
                     && known.bending == bending
@@ -905,11 +897,6 @@ impl Stage {
             let Some(mut dressed) = known else { continue };
             if let Err(fault) = dressed.figure.pose(&shown.matrices, &shown.morphs) {
                 self.faults.push(fault);
-                // A rejected pose must neither leave the last mesh visible nor enter displayed history.
-                if let Some(node) = dressed.node {
-                    self.scene.remove(node);
-                }
-                continue;
             }
             (dressed.owner, dressed.place) = (self.items.len(), place);
             dressed.unseen = self.unseen.is_some_and(|ends| belongs(world, *entity, ends));
@@ -941,7 +928,7 @@ impl Stage {
                 let mut materials = soft_parts(file, library)?;
                 // For what has none.
                 materials.push(render::Material::new(Soft { alone: true, ..Soft::default() }));
-                let suit = models::skin_with(file, &materials, bending.method, bending.joints)?;
+                let suit = models::skin_with(file, &materials, bending.0, bending.1)?;
                 Ok(Some((suit, materials)))
             });
             let made = made.and_then(|made: Result<_, Fault>| {
@@ -984,45 +971,14 @@ impl Stage {
         })
     }
 
-    /// Retain only the poses that dressed a figure in this picture. A hidden figure that
-    /// returns in a later frame must start still.
-    pub(crate) fn displayed(
-        &self,
-        world: &World,
-        eye: Transform3D,
-        mut shown: Vec<(Entity, Shown)>,
-    ) -> Option<crate::places::Displayed> {
-        shown.retain(|(entity, _)| self.figures.get(entity).is_some_and(|one| !one.unseen));
-        crate::places::Displayed::new(world, eye, self.library, shown)
+    /// The nodes of all figures in the scene.
+    pub(crate) fn dressed(&self) -> impl Iterator<Item = (Entity, NodeId, &Figure)> {
+        self.figures.iter().filter_map(|(entity, one)| Some((*entity, one.node?, &one.figure)))
     }
 
-    pub(crate) fn retain_displayed(
-        &self,
-        frame: &mut crate::places::Displayed,
-        selected: &std::collections::HashSet<NodeId>,
-    ) {
-        frame.retain(|entity| {
-            self.figures.get(&entity).and_then(|one| one.node).is_some_and(|id| selected.contains(&id))
-        });
-    }
-
-    /// Supply motion for this view. A missing sample resets every figure. Drawing a second view
-    /// never advances the sample. Return how many figures had a matching earlier pose.
-    pub(crate) fn previous_frame(
-        &self,
-        world: &World,
-        previous: Option<&Places>,
-        cuts: &[Entity],
-    ) -> Result<usize, Fault> {
-        let mut matched = 0;
-        for (&entity, dressed) in &self.figures {
-            let before = previous
-                .filter(|p| !crate::places::cut(world, cuts, entity) && p.same_figure(world, self.library, entity))
-                .and_then(|p| p.previous_pose(entity));
-            matched += usize::from(before.is_some());
-            dressed.figure.previous_pose(before.map(|pose| (pose.matrices.as_slice(), pose.morphs.as_slice())))?;
-        }
-        Ok(matched)
+    /// How they stand in this picture.
+    pub(crate) fn poses(&self, shown: Vec<(Entity, Shown)>) -> HashMap<NodeId, Shown> {
+        shown.into_iter().filter_map(|(entity, pose)| Some((self.figures.get(&entity)?.node?, pose))).collect()
     }
 
     /// The materials of a file in a look, and their name.
@@ -2563,78 +2519,9 @@ fn the_box_around_a_thing_follows_it() {
 
 #[cfg(not(feature = "packaged"))]
 #[test]
-fn skin_motion_after_tuning_between_ticks_uses_only_accepted_poses() -> Result<(), Fault> {
+fn each_way_of_bending_a_model_has_a_skin_and_a_change_leaves_no_node() -> Result<(), Fault> {
     use agentengine_animation::Poses;
-    use agentengine_core::Tick;
-    let root = tempfile::tempdir().unwrap();
-    let graphs = root.path().join("assets/animations");
-    std::fs::create_dir_all(&graphs)?;
-    let graph = "[figure]\ntwist = true\nscale = 1.25\n[states.run]\nclip = 'run'";
-    std::fs::write(graphs.join("bend.toml"), graph)?;
-    let library = Library::new(root.path().into());
-    let mut world = World::new();
-    let [eye, sky, body] = ["eye", "sky", "body"].map(|name| world.spawn(name));
-    world.with(eye, crate::Camera::lens(35.)).with(eye, agentengine_world::Transform::default());
-    world.with(sky, crate::Sky { motion_blur: Some(1.), ..crate::Sky::default() });
-    world.with(body, Animator::playing("mannequin", "run"));
-    let mut stage = Stage::default();
-    let mut player = Places::default();
-    player.keep(Some(&world));
-    let eye = Transform3D::IDENTITY;
-    let mut poses = Poses::new();
-    poses.update(&world, &library.figures_of(&world));
-    let sync = |stage: &mut Stage, world: &World, shown: &[(Entity, Shown)]| {
-        stage.sync((world, &crate::Sky::default()), &Places::default(), 0.5, shown, &library, false);
-    };
-    let plain = figures::shown(&world, &library, &poses, 0.5, Tick(1));
-    sync(&mut stage, &world, &plain);
-    player.displayed = stage.displayed(&world, eye, plain.clone());
-    let before = player.player_sample(eye).unwrap();
-
-    // Same model, new graph, no intervening update. The previous picture used the plain palette.
-    world.get_mut::<Animator>(body).unwrap().graph = "bend".into();
-    library.prepare(&world);
-    let bent = figures::shown(&world, &library, &poses, 0.5, Tick(2));
-    assert_ne!(bent, plain);
-    assert_eq!(bent, Poses::current_at(&world, &library.figures(), 2));
-    sync(&mut stage, &world, &bent);
-    assert!(stage.faults.is_empty(), "{:?}", stage.faults);
-    assert_eq!(stage.previous_frame(&world, Some(&before), &[])?, 0);
-    player.displayed = stage.displayed(&world, eye, bent.clone());
-    let accepted = player.player_sample(eye).unwrap();
-    assert_eq!(accepted.previous_pose(body), Some(&bent[0].1));
-    poses.update(&world, &library.figures());
-    assert_eq!(poses.pose(body, 0.), poses.pose(body, 1.));
-    let next = figures::shown(&world, &library, &poses, 0.5, Tick(3));
-    sync(&mut stage, &world, &next);
-    assert_eq!(stage.previous_frame(&world, Some(&accepted), &[])?, 1);
-
-    // A reload can change the graph without changing either name.
-    library.draft("animations/bend.toml", Some(graph.replace("1.25", "1.5")));
-    library.refresh();
-    library.prepare(&world);
-    let mut reloaded = figures::shown(&world, &library, &poses, 0.5, Tick(3));
-    assert_ne!(reloaded, bent);
-    assert_eq!(reloaded, Poses::current_at(&world, &library.figures(), 3));
-    sync(&mut stage, &world, &reloaded);
-    assert!(stage.faults.is_empty(), "{:?}", stage.faults);
-    assert_eq!(stage.previous_frame(&world, Some(&accepted), &[])?, 0);
-
-    // A bad palette on a reused suit must not leave its node or poison the next sample.
-    let node = stage.figures[&body].node.unwrap();
-    reloaded[0].1.matrices.clear();
-    sync(&mut stage, &world, &reloaded);
-    assert!(!stage.faults.is_empty());
-    assert!(stage.scene.get(node).is_none());
-    assert!(stage.displayed(&world, eye, reloaded).is_none());
-    Ok(())
-}
-
-#[cfg(not(feature = "packaged"))]
-#[test]
-fn skin_variants_and_motion_belong_to_the_model_and_the_view() -> Result<(), Fault> {
-    use agentengine_animation::Poses;
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir()?;
     let graphs = root.path().join("assets/animations");
     std::fs::create_dir_all(&graphs)?;
     std::fs::write(graphs.join("bend.toml"), "[figure]\nskin = 'mixed'\n[states.run]\nclip = 'run'")?;
@@ -2644,47 +2531,18 @@ fn skin_variants_and_motion_belong_to_the_model_and_the_view() -> Result<(), Fau
     world.with(one, Animator::playing("mannequin", "run"));
     world.with(two, Animator::with_graph("mannequin", "bend"));
     let mut stage = Stage::default();
-    let mut player = Places::default();
     let sync = |stage: &mut Stage, world: &World| {
         let shown = Poses::current(world, &library.figures_of(world));
         stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &shown, &library, false);
         assert!(stage.faults.is_empty(), "{:?}", stage.faults);
-        shown
     };
-    let shown = sync(&mut stage, &world);
+    sync(&mut stage, &world);
     assert_eq!(stage.suits.len(), 2);
-    assert_eq!(stage.previous_frame(&world, None, &[])?, 0);
-    player.keep_figures(&world, library.version(), shown);
-    let held = player.previous_pose(one).unwrap().clone();
-
-    // A portrait is drawn between two player views. It neither replaces nor consumes the held sample.
-    agentengine_animation::animate(&mut world, &library.figures(), 0.1);
-    let other = sync(&mut stage, &world);
-    assert_ne!(other.iter().find(|(id, _)| *id == one).unwrap().1, held);
-    let mut portrait = Places::default();
-    portrait.keep_figures(&world, library.version(), other);
-    assert_eq!(stage.previous_frame(&world, Some(&portrait), &[])?, 2);
-    sync(&mut stage, &world);
-    assert_eq!(stage.previous_frame(&world, Some(&player), &[])?, 2);
-    assert_eq!(player.previous_pose(one), Some(&held));
-    assert_eq!(stage.previous_frame(&world, Some(&player), &[one])?, 1);
-
-    // The new entity reuses the index and the model. A previous pose belongs to the old generation.
-    assert!(world.despawn(two));
-    let next = world.spawn("next");
-    assert_eq!(next.index(), two.index());
-    world.with(next, Animator::with_graph("mannequin", "bend"));
-    sync(&mut stage, &world);
-    assert_eq!(stage.previous_frame(&world, Some(&player), &[])?, 1);
-    assert_eq!(player.previous_pose(one), Some(&held));
-    assert!(player.previous_pose(next).is_none());
-
-    // One entity changes its bending while keeping the same model. Its old node must go too.
     let old = stage.figures[&one].node.unwrap();
     world.with(one, Animator::with_graph("mannequin", "bend"));
     sync(&mut stage, &world);
+    assert_eq!(stage.suits.len(), 2);
     assert!(stage.scene.get(old).is_none());
-    assert_eq!(stage.previous_frame(&world, Some(&player), &[])?, 0);
-    assert_eq!(stage.previous_frame(&world, None, &[])?, 0);
+    assert_ne!(stage.figures[&one].node, Some(old));
     Ok(())
 }

@@ -147,7 +147,7 @@ fn only_the_presented_window_advances_and_a_load_or_a_miss_starts_over() -> Resu
     shot.exact = false;
     host.take(&shot)?;
     token.presented();
-    host.session.motion_history.presented();
+    host.session.motion_history.presented(true);
     host.step();
     shot.weight = 0.5;
     host.show(&shot)?;
@@ -155,18 +155,18 @@ fn only_the_presented_window_advances_and_a_load_or_a_miss_starts_over() -> Resu
     assert_eq!(info["index"], 1, "{info}");
     check(&info, 4., 0.);
     host.painter()?.recorded_motion().unwrap().presented();
-    host.session.motion_history.presented();
+    host.session.motion_history.presented(true);
     host.session.motion_history.missed();
     host.show(&shot)?;
     assert_eq!(read(&mut host, 80)?["reset"], true);
     host.painter()?.recorded_motion().unwrap().presented();
-    host.session.motion_history.presented();
+    host.session.motion_history.presented(true);
     let save = host.session.save();
     host.session.load(&save)?;
     host.show(&shot)?;
     assert_eq!(read(&mut host, 80)?["reset"], true);
     host.painter()?.recorded_motion().unwrap().presented();
-    host.session.motion_history.presented();
+    host.session.motion_history.presented(true);
     host.session.state.game.changed_eye = true;
     host.show(&shot)?;
     assert!(host.painter()?.recorded_motion().is_none());
@@ -260,5 +260,214 @@ mesh = "box"
     assert_eq!(report["stream"]["pending"], 0, "{report}");
     check(&read(&mut host, 80)?, -1., 0.);
     assert_eq!(host.painter()?.gpu.pipelines_made(), count);
+    Ok(())
+}
+
+/// Somebody runs on something that can be put elsewhere. The command says what is cut.
+#[derive(Clone, Reflect)]
+struct Run {
+    world: World,
+}
+
+impl Game for Run {
+    const NAME: &str = "run";
+    type Command = String;
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let [eye, sky, floor, body, other] = ["eye", "sky", "floor", "body", "other"].map(|name| world.spawn(name));
+        world.with(eye, Camera::lens(35.)).with(eye, Transform::at(Vec3::new(0., 1., 4.)));
+        world.with(sky, Sky { shadows: false, motion_blur: Some(0.), ..Default::default() });
+        world.with(floor, Transform::default());
+        world.attach(body, Some(floor)).unwrap();
+        for entity in [body, other] {
+            world.with(entity, Animator::playing("mannequin", "run"));
+        }
+        Ok(Self { world })
+    }
+    fn step(&mut self, step: &mut Step<String>) {
+        step.animate(&mut self.world);
+        match step.commands.first().map(String::as_str) {
+            Some("all") => step.cut_all(),
+            Some(name) => step.cut(self.world.find(name).unwrap()),
+            None => {}
+        }
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Asks {
+    Nothing,
+    Blur,
+    Upscaling,
+}
+
+fn runner(root: &std::path::Path, asks: Asks, smooth: bool) -> Result<Host<Run>> {
+    let mut host = Host::new(Session::<Run>::new(1, None, root.into())?);
+    let world = &mut host.session.state.game.world;
+    let sky = world.find("sky").unwrap();
+    let sky = world.get_mut::<Sky>(sky).unwrap();
+    match asks {
+        Asks::Nothing => {}
+        Asks::Blur => sky.motion_blur = Some(1.),
+        Asks::Upscaling => (sky.render_height, sky.upscale) = (36, crate::Upscale::Fsr),
+    }
+    host.session.smooth = smooth;
+    (0..3).for_each(|_| host.session.step());
+    Ok(host)
+}
+
+fn at(weight: f64) -> Shot {
+    Shot { weight, exact: false, ..Shot::new([96, 64]) }
+}
+
+/// As the window does it.
+fn present(host: &mut Host<Run>, weight: f64) -> Result<()> {
+    host.show(&at(weight))?;
+    let traced = host.painter()?.recorded_motion().map(|motion| motion.presented()).is_some();
+    host.session.motion_history.presented(traced);
+    Ok(())
+}
+
+/// Whose pose the next picture of the window takes from the one before: a broken one is noticed.
+fn follows(host: &mut Host<Run>, name: &str) -> Result<bool> {
+    let entity = host.session.world().unwrap().find(name).unwrap();
+    let node = host.composer.stage.dressed().find(|one| one.0 == entity).unwrap().1;
+    let kept = host.session.motion_history.figures.clone();
+    if let Some(pose) = host.session.motion_history.figures.get_mut(&node) {
+        pose.matrices.clear();
+    }
+    let picture = host.composer.compose_for(&host.session, &at(0.5), &[], true)?;
+    host.session.motion_history.figures = kept;
+    Ok(picture.faults.iter().any(|fault| fault.cause.contains("The pose has 0 joints")))
+}
+
+fn kept(host: &Host<Run>, name: &str) -> Option<super::Shown> {
+    let entity = host.session.world().unwrap().find(name).unwrap();
+    let node = host.composer.stage.dressed().find(|one| one.0 == entity).unwrap().1;
+    host.session.motion_history.figures.get(&node).cloned()
+}
+
+#[test]
+fn figures_go_on_from_the_last_presented_picture() -> Result<()> {
+    for asks in [Asks::Blur, Asks::Upscaling] {
+        let root = tempfile::tempdir()?;
+        let mut host = runner(root.path(), asks, true)?;
+        let body = host.session.world().unwrap().find("body").unwrap();
+        host.show(&at(0.1))?;
+        // Drawn, but not shown.
+        assert!(kept(&host, "body").is_none());
+        assert!(!follows(&mut host, "body")?);
+        present(&mut host, 0.25)?;
+        let first = host.session.poses.figure(body, 0.25);
+        assert_eq!(kept(&host, "body"), first);
+        assert!(follows(&mut host, "body")?, "{asks:?}");
+        // Neither a photograph nor a picture that fails on the way takes its place.
+        host.take(&at(0.4))?;
+        host.show(&at(0.6))?;
+        assert_eq!(kept(&host, "body"), first);
+        // Another one in the same tick does.
+        present(&mut host, 0.75)?;
+        let second = host.session.poses.figure(body, 0.75);
+        assert_ne!(first, second);
+        assert_eq!(kept(&host, "body"), second);
+        host.session.motion_history.missed();
+        assert!(host.session.motion_history.figures.is_empty() && host.session.motion_history.drawn.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cut_figure_starts_still_for_blur_and_for_upscaling() -> Result<()> {
+    for asks in [Asks::Blur, Asks::Upscaling] {
+        // Its floor takes it along. Everybody starts again when the camera is put elsewhere.
+        for (cut, body, other) in [("body", false, true), ("floor", false, true), ("eye", false, false)] {
+            let root = tempfile::tempdir()?;
+            let mut host = runner(root.path(), asks, true)?;
+            present(&mut host, 0.5)?;
+            host.session.send(cut.into());
+            host.session.step();
+            // More ticks can pass before the next picture.
+            host.session.step();
+            assert_eq!(follows(&mut host, "body")?, body, "{asks:?} {cut}");
+            assert_eq!(follows(&mut host, "other")?, other, "{asks:?} {cut}");
+            present(&mut host, 0.5)?;
+            assert!(follows(&mut host, "body")?, "{asks:?} {cut}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_load_a_rewind_and_a_new_level_keep_no_pose() -> Result<()> {
+    for asks in [Asks::Blur, Asks::Upscaling] {
+        let root = tempfile::tempdir()?;
+        let mut host = runner(root.path(), asks, true)?;
+        let (save, moment) = (host.session.save(), host.session.moment());
+        // A saved scene cannot ask for upscaling yet.
+        for way in usize::from(asks == Asks::Upscaling)..3 {
+            present(&mut host, 0.5)?;
+            assert!(kept(&host, "body").is_some());
+            match way {
+                0 => host.session.load(&save)?,
+                1 => host.session.back_to(&moment),
+                _ => {
+                    host.session.send("all".into());
+                    host.session.step();
+                }
+            }
+            assert!(host.session.motion_history.figures.is_empty(), "{way}");
+            assert!(!follows(&mut host, "body")?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn without_motion_no_pose_is_kept_or_read() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = runner(root.path(), Asks::Blur, true)?;
+    present(&mut host, 0.5)?;
+    let world = &mut host.session.state.game.world;
+    let sky = world.find("sky").unwrap();
+    world.get_mut::<Sky>(sky).unwrap().motion_blur = Some(0.);
+    assert!(!follows(&mut host, "body")?);
+    present(&mut host, 0.5)?;
+    assert!(host.session.motion_history.figures.is_empty());
+    // A game without a window keeps the poses of a tick only for an open shutter.
+    for asks in [Asks::Nothing, Asks::Blur] {
+        let host = runner(root.path(), asks, false)?;
+        let body = host.session.world().unwrap().find("body").unwrap();
+        assert_eq!(host.session.poses.figure(body, 0.).is_some(), asks == Asks::Blur);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shot_has_the_poses_of_the_tick_before_also_in_a_copy_and_after_a_rewind() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = runner(root.path(), Asks::Blur, false)?;
+    let session = &mut host.session;
+    let body = session.world().unwrap().find("body").unwrap();
+    let now = |session: &Session<Run>| {
+        session.base().library.figures().show_at(session.world().unwrap(), body, session.tick.0)
+    };
+    let before = now(session);
+    session.step();
+    assert_ne!(now(session), before);
+    assert_eq!(session.poses.figure(body, 0.), before);
+    let (moment, copy) = (session.moment(), session.copy()?);
+    assert_eq!(copy.poses.figure(body, 0.), before);
+    session.step();
+    session.back_to(&moment);
+    assert_eq!(session.poses.figure(body, 0.), before);
+    session.step();
+    session.go_to(copy)?;
+    assert_eq!(session.poses.figure(body, 0.), before);
     Ok(())
 }

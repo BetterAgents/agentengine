@@ -362,7 +362,7 @@ impl<G: Multiplayer> Client<G> {
     }
     pub fn begin(&mut self, session: &mut Session<G>) {
         if let Some(world) = session.state.game.world() {
-            session.places.for_picture(Some(world), true, &session.state.base.library, session.tick);
+            session.places.keep(Some(world));
             session.past.remember(world);
         }
         self.replica.cuts.clear();
@@ -392,7 +392,8 @@ impl<G: Multiplayer> Client<G> {
         }
         self.history = History::new(self.grant);
         self.replica.cuts = self.replica.local.values().copied().collect();
-        session.places.cut(session.state.game.world(), &self.replica.cuts);
+        session.places.cut(&self.replica.cuts);
+        session.motion_history.cut(&self.replica.cuts);
         for &e in &self.replica.cuts {
             session.past.forget(e);
             self.vis.forget(e);
@@ -487,88 +488,6 @@ impl<G: Multiplayer> Client<G> {
         }
         session.tick = tick;
         self.confirmed = Some(tick);
-        Ok(())
-    }
-}
-
-#[cfg(all(test, not(feature = "packaged")))]
-mod tests {
-    use super::*;
-    use crate::places::moving::Moving;
-    use agentengine_animation::{Animator, Library, Poses, animate};
-
-    impl Multiplayer for Moving {
-        type Input = bool;
-        type View = bool;
-        fn input(&self, _: PeerId, _: &crate::Controls) -> bool {
-            false
-        }
-        fn command(_: PeerId, _: bool) {}
-        fn view_for(&self, _: PeerId) -> bool {
-            false
-        }
-        fn apply(&mut self, _: PeerId, later: bool) -> Result {
-            let body = self.world.find("body").unwrap();
-            self.world.with(body, Animator::playing("mannequin", "run"));
-            animate(&mut self.world, &Library::with_mannequin(), if later { 0.2 } else { 0.1 });
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn guest_skin_motion_resets_when_the_camera_parent_is_cut_between_snapshots() -> Result {
-        use agentengine_world::Transform;
-        let root = tempfile::tempdir()?;
-        let mut guest = Session::<Moving>::new(1, None, root.path().into())?;
-        let mut client = Client::new(2);
-        let world = &mut guest.state.game.world;
-        let camera = world.find("eye").unwrap();
-        let body = world.find("body").unwrap();
-        let subject = world.spawn("subject");
-        world.with(subject, Transform::default());
-        world.attach(camera, Some(subject)).unwrap();
-        client.begin(&mut guest);
-        assert!(guest.places.previous_pose(body).is_some());
-        // Replica forwards explicit cuts to Places without adding them to the game's cuts.
-        guest.state.game.world.get_mut::<Transform>(subject).unwrap().position.x = 0.01;
-        guest.places.cut(Some(&guest.state.game.world), &[subject]);
-        assert!(guest.cuts.is_empty());
-        assert!(guest.places.shutter_sample(guest.world().unwrap(), camera, &guest.cuts).is_none());
-        assert!(guest.places.previous_pose(body).is_none());
-        client.begin(&mut guest);
-        assert!(guest.places.shutter_sample(guest.world().unwrap(), camera, &guest.cuts).is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn guest_skin_motion_keeps_the_pose_before_the_next_snapshot() -> Result {
-        let root = tempfile::tempdir()?;
-        let mut guest = Session::<Moving>::new(1, None, root.path().into())?;
-        guest.smooth = true;
-        let mut client = Client::new(2);
-        let plan = Plan::of()?;
-        let body = guest.world().unwrap().find("body").unwrap();
-        let mut before = None;
-        for tick in [Tick(1), Tick(2)] {
-            let sample = Snapshot { revision: 0, arrival: Arrival::default(), view: tick == Tick(2) };
-            client.begin(&mut guest);
-            client.receive(&mut guest, &plan, &encode(SNAPSHOT, tick, &sample)?)?;
-            client.finish(&mut guest, &plan, tick, 0)?;
-            let world = guest.world().unwrap();
-            let library = &guest.base().library;
-            let shown = Poses::current_at(world, &library.figures_of(world), tick.0);
-            let pose = &shown.iter().find(|(entity, _)| *entity == body).unwrap().1;
-            if let Some(before) = &before {
-                assert_ne!(pose, before);
-                assert_eq!(guest.places.previous_pose(body), Some(before));
-                let mut stage = crate::stage::Stage::default();
-                stage.sync((world, &crate::Sky::default()), &guest.places, 1., &shown, library, false);
-                assert_eq!(stage.previous_frame(world, Some(&guest.places), &guest.cuts)?, 1);
-            }
-            before = Some(pose.clone());
-        }
-        guest.places.cut(Some(&guest.state.game.world), &[body]);
-        assert!(guest.places.previous_pose(body).is_none());
         Ok(())
     }
 }

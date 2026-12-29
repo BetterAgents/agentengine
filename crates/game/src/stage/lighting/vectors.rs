@@ -3,15 +3,18 @@
 use crate::any::AnyGame;
 use crate::library::Library;
 use crate::picture::Shot;
-use crate::places::{Places, cut};
+use crate::places::Places;
 use crate::rig;
 use crate::session::Session;
 use crate::stage::Stage;
 use crate::view::{Eye, Sight};
 use crate::{Rig, Water};
-use agentengine_core::{Tick, Transform3D, Vec2};
+use agentengine_animation::Shown;
+use agentengine_core::{Result, Tick, Transform3D, Vec2};
 use agentengine_render::{MotionSample, MotionVectors, NodeId};
 use agentengine_world::{Entity, World};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 type Identity = (Entity, Option<Entity>);
@@ -22,10 +25,17 @@ fn identity(world: &World) -> Option<Identity> {
     Some((camera, subject))
 }
 
+/// How each figure stood. A node belongs to one entity and one skin, and is never used again.
+pub(crate) type Figures = HashMap<NodeId, Shown>;
+
 /// No transforms here. Interpolation and the shutter already have them when
 /// needed. A player without a recorder can still take a single picture.
 #[derive(Default)]
 pub(crate) struct History {
+    /// The figures of the last presented picture, if it asked for motion.
+    figures: Figures,
+    /// Those of a picture that is drawn and may be presented.
+    pub drawn: Figures,
     before: Option<Identity>,
     shown: bool,
     cuts: Vec<Entity>,
@@ -37,20 +47,64 @@ impl History {
     }
 
     pub fn cut(&mut self, cuts: &[Entity]) {
-        if self.shown {
+        if self.shown || !self.figures.is_empty() {
             self.cuts.extend_from_slice(cuts);
         }
     }
 
     pub fn missed(&mut self) {
-        self.shown = false;
+        self.drawn.clear();
+        self.presented(false);
+    }
+
+    /// `traced` if the picture had vectors that the next one can go on from.
+    pub fn presented(&mut self, traced: bool) {
+        self.shown = traced;
+        self.figures = std::mem::take(&mut self.drawn);
         self.cuts.clear();
     }
 
-    pub fn presented(&mut self) {
-        self.shown = true;
-        self.cuts.clear();
+    /// How a figure stood in the last presented picture, unless it was put somewhere since then.
+    fn figure(&self, world: &World, node: NodeId, entity: Entity) -> Option<&Shown> {
+        self.figures.get(&node).filter(|_| !cut(world, &self.cuts, entity))
     }
+}
+
+fn cut(world: &World, cuts: &[Entity], entity: Entity) -> bool {
+    if cuts.is_empty() {
+        return false;
+    }
+    let mut at = Some(entity);
+    while let Some(id) = at {
+        if cuts.contains(&id) {
+            return true;
+        }
+        at = world.parent(id);
+    }
+    false
+}
+
+/// Whether the camera or whom it follows was put somewhere.
+fn starts(world: &World, cuts: &[Entity], (camera, subject): Identity) -> bool {
+    cut(world, cuts, camera) || subject.is_some_and(|entity| cut(world, cuts, entity))
+}
+
+/// Give each figure its pose in the picture before: for the window in the last presented one, for a shot in the
+/// tick before. It starts still without one, after a cut, and in a view that is not the player's own.
+pub(crate) fn bend(session: &Session<dyn AnyGame>, stage: &Stage, window: Option<bool>) -> Result<()> {
+    let Some(world) = session.world() else { return Ok(()) };
+    let history = &session.motion_history;
+    let cuts = if window == Some(true) { &history.cuts } else { &session.cuts };
+    let window = window.filter(|_| identity(world).is_some_and(|id| !starts(world, cuts, id)));
+    for (entity, node, figure) in stage.dressed() {
+        let earlier = match window {
+            Some(true) => history.figure(world, node, entity).map(Cow::Borrowed),
+            Some(false) if !cut(world, cuts, entity) => session.poses.figure(entity, 0.).map(Cow::Owned),
+            _ => None,
+        };
+        figure.previous_pose(earlier.as_ref().map(|pose| (&*pose.matrices, &*pose.morphs)))?;
+    }
+    Ok(())
 }
 
 // The rig moves the camera after interpolation. Its children travel with its
@@ -199,7 +253,7 @@ pub(crate) fn request(
     vectors.subject = subject.map(|entity| entity.to_bits());
     let history = &session.motion_history;
     let cuts = if window { &history.cuts } else { &session.cuts };
-    if cut(world, cuts, camera) || subject.is_some_and(|entity| cut(world, cuts, entity)) {
+    if starts(world, cuts, id) {
         return Arc::new(vectors);
     }
     if window {

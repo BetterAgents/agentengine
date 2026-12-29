@@ -412,7 +412,8 @@ impl Replica {
             .world_mut()
             .ok_or_else(|| Fault::new("a network guest has no mutable world").fix("implement Game::world_mut"))? =
             world;
-        session.places.cut(session.state.game.world(), &cuts);
+        session.places.cut(&cuts);
+        session.motion_history.cut(&cuts);
         for &e in &cuts {
             session.past.forget(e);
         }

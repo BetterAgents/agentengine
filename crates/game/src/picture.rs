@@ -17,7 +17,7 @@ use crate::saves;
 use crate::session::{Live, Session};
 use crate::sky::{Lit, Weather};
 use crate::sound::Ear;
-use crate::stage::{Item, Stage, around, has_scene};
+use crate::stage::{Item, Stage, around, has_scene, lighting::vectors};
 use crate::veil::Line;
 use crate::view::{self, Eye, Sight};
 mod cells;
@@ -164,8 +164,8 @@ fn widened(part: Part, whole: [u32; 2], moving: bool) -> Part {
 
 /// Everything that makes a picture, before the graphics card.
 pub struct Composed {
-    /// The exact poses of this window frame, to promote only if presentation succeeds.
-    pub(crate) displayed: Option<crate::places::Displayed>,
+    /// The poses of a picture for the window, if it asks for motion.
+    pub(crate) figures: vectors::Figures,
     /// What is drawn.
     pub size: [u32; 2],
     /// Where that begins which somebody wants to have of it, and how large it is, if it is not all.
@@ -271,13 +271,14 @@ fn entity(world: &World, name: &str) -> Result<Entity> {
     world.find(name).ok_or_else(|| Fault::new(format!("there is no entity `{name}`")))
 }
 
+type Skins = std::collections::BTreeSet<(agentengine_render::skin::Blend, bool)>;
+
 struct MapShaders {
     name: String,
     files: u64,
-    // Replacing a prefab used only by a spawn or scatter leaves the cell hash unchanged.
-    scenes: Arc<agentengine_scene::Scenes>,
     version: u32,
-    names: Arc<crate::map_shaders::Names>,
+    names: Arc<[String]>,
+    skins: Skins,
     pieces: bool,
     budget: agentengine_render::StreamBudget,
 }
@@ -380,29 +381,14 @@ impl Composer {
         if let Some(map) = map {
             let version = self.library.version();
             if self.map.as_ref().is_none_or(|known| {
-                known.files != map.files_hash()
-                    || known.name != map.name()
-                    || known.version != version
-                    || !Arc::ptr_eq(&known.scenes, &session.base().scenes)
+                known.files != map.files_hash() || known.name != map.name() || known.version != version
             }) {
-                let names = match crate::map_shaders::names(session.base(), map) {
-                    Ok(names) => names.into(),
-                    // A broken edit to a distant cell must leave the window polling for its repair.
-                    Err(fault) if !cfg!(feature = "packaged") => {
-                        let Some(known) = self.map.as_ref().filter(|known| known.name == map.name()) else {
-                            return Err(fault);
-                        };
-                        self.library.fault(fault);
-                        known.names.clone()
-                    }
-                    Err(fault) => return Err(fault),
-                };
                 self.map = Some(MapShaders {
                     name: map.name().to_owned(),
                     files: map.files_hash(),
-                    scenes: session.base().scenes.clone(),
                     version,
-                    names,
+                    names: crate::map_shaders::names(session.base(), map)?.into(),
+                    skins: figures::skins(&self.library),
                     pieces: !session.base().library.list(agentengine_assets::Kind::Pieces, "").is_empty(),
                     budget: session.settings.streaming,
                 });
@@ -810,7 +796,7 @@ impl Composer {
                 }
             }
         }
-        let mut displayed = None;
+        let mut moved = vectors::Figures::new();
         let preferences = session.preferences();
         let render_height = if shot.fine == 1 && shot.part.is_none() {
             preferences.render_height.unwrap_or(sky.render_height)
@@ -827,30 +813,19 @@ impl Composer {
             env.autofocus = auto.is_some();
             env.focus = auto.or_else(|| focus(eye, &self.stage.items, &mut faults));
             env.auto_exposure = !far && sky.auto_exposure == Some(true);
-            let shutter = focus::motion(session, shot, eye, &self.stage, &self.library, motion, sky.motion_blur);
-            env.motion = if let Some((motion, previous)) = shutter {
-                if let Some(world) = scene {
-                    let player;
-                    let previous = if window {
-                        player = previous.and_then(|places| places.player_sample(eye.place));
-                        // A custom view must not seed the next ordinary window frame.
-                        if original_eye.is_some_and(|first| first.place == eye.place) {
-                            displayed = self.stage.displayed(world, eye.place, shown);
-                        }
-                        player.as_ref()
-                    } else {
-                        previous
-                    };
-                    self.stage.previous_frame(world, previous, &session.cuts)?;
+            env.motion = focus::motion(session, shot, eye, &self.stage, &self.library, motion, sky.motion_blur);
+            let traced = motion_overlay
+                || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size);
+            if env.motion.is_some() || traced {
+                let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
+                let earlier = own.then_some(window);
+                faults.extend(vectors::bend(session, &self.stage, earlier).err());
+                if earlier == Some(true) {
+                    moved = self.stage.poses(shown);
                 }
-                Some(motion)
-            } else {
-                None
-            };
-            if motion_overlay
-                || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
-            {
-                env.vectors = Some(crate::stage::lighting::vectors::request(
+            }
+            if traced {
+                env.vectors = Some(vectors::request(
                     session,
                     shot,
                     &self.stage,
@@ -889,7 +864,7 @@ impl Composer {
             }
         }
         let mut composed = Composed {
-            displayed,
+            figures: moved,
             size,
             keep,
             shift: [0.; 2],
@@ -1083,7 +1058,7 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<(Arc<crate::map_shaders::Names>, bool, bool)>,
+    map_shaders: Option<(Arc<[String]>, Skins, bool, bool)>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1189,17 +1164,13 @@ impl Painter {
     }
 
     /// Draw. For the window the renderer keeps its own target, whatever other pictures are taken.
-    pub fn paint(&mut self, picture: Composed, composer: &mut Composer, live: Live, window: bool) -> Result<Painted> {
-        self.paint_for(picture, composer, live, window).map(|(painted, _)| painted)
-    }
-
-    pub(crate) fn paint_for(
+    pub fn paint(
         &mut self,
         mut picture: Composed,
         composer: &mut Composer,
         live: Live,
         window: bool,
-    ) -> Result<(Painted, Option<crate::places::Displayed>)> {
+    ) -> Result<Painted> {
         self.register(&mut picture, &composer.library)?;
         self.effects.follow(&self.gpu, live.trail, &composer.library, picture.weight)?;
         if let Some(particles) = &mut self.effects.particles {
@@ -1230,11 +1201,13 @@ impl Painter {
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
                 let motion = view.environment.vectors.is_some() || view.environment.temporal.is_some();
-                if let Some((loaded, pieces, prepared_motion)) = &self.map_shaders
+                if let Some((loaded, skins, pieces, prepared_motion)) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
                         (map.pieces && !pieces)
                             || (motion && !prepared_motion)
-                            || (!Arc::ptr_eq(loaded, &map.names) && !loaded.covers(&map.names))
+                            || !map.skins.is_subset(skins)
+                            || (!Arc::ptr_eq(loaded, &map.names)
+                                && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
                     })
                 {
                     self.renderer = None;
@@ -1278,10 +1251,10 @@ impl Painter {
                             renderer.load_pieces(&self.gpu)?;
                         }
                         renderer.prepare_enlargement(&self.gpu)?;
-                        for name in map.names.iter() {
+                        for name in &*map.names {
                             renderer.anticipate(&self.gpu, name)?;
                         }
-                        for (blend, eight) in map.names.layouts() {
+                        for &(blend, eight) in &map.skins {
                             renderer.anticipate_skin(&self.gpu, blend, eight)?;
                         }
                     }
@@ -1298,7 +1271,7 @@ impl Painter {
                             }
                         }
                         renderer.finish_loading();
-                        self.map_shaders = Some((map.names.clone(), map.pieces, motion));
+                        self.map_shaders = Some((map.names.clone(), map.skins.clone(), map.pieces, motion));
                     }
                 }
                 if !inside.is_empty() {
@@ -1325,11 +1298,6 @@ impl Painter {
                         renderer.record(&self.gpu, &mut self.graph, scene, &view)?
                     },
                 );
-                // Take the main list now, before any later view can replace it. A cell may
-                // have a dressed figure even while its texture is still on the way.
-                if let Some(frame) = &mut picture.displayed {
-                    composer.stage.retain_displayed(frame, &renderer.recorded_figures()?);
-                }
                 if picture.shows_probes
                     && let Some(report) = renderer.probes()
                 {
@@ -1406,14 +1374,14 @@ impl Painter {
         self.refer();
         self.pending.push(Renderer::submit(&self.gpu, &mut self.graph)?);
         self.look_at_times()?;
-        let Some(([x, y], size)) = picture.keep else { return Ok((painted, picture.displayed)) };
+        let Some(([x, y], size)) = picture.keep else { return Ok(painted) };
         let whole = view.texture().clone();
         let kept = self.flat(size)?.clone();
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let from = wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..whole.as_image_copy() };
         encoder.copy_texture_to_texture(from, kept.as_image_copy(), kept.size());
         self.gpu.queue.submit([encoder.finish()]);
-        Ok((Painted::Flat, picture.displayed))
+        Ok(Painted::Flat)
     }
 
     fn refer(&mut self) {
@@ -2167,7 +2135,7 @@ mod tests {
         let error: u64 = scaled.rgba.iter().zip(&native.rgba).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
         assert!(error < 6 * 320 * 180 * 3, "scene shifted or orientation changed");
         player(&mut host, Some(126));
-        let (display, _) = host.show(&shot)?;
+        let display = host.show(&shot)?;
         assert_eq!(display.texture().width(), 320);
         assert_eq!(host.painter()?.drawn()["scene_size"], json!([224, 126]));
         assert_eq!(host.painter()?.gpu.pipelines_made(), ready);

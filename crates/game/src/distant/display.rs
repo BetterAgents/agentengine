@@ -133,11 +133,6 @@ impl Distant {
         let mut installed = false;
         if changed {
             let inputs = Inputs::new(base, map, cfg!(feature = "packaged"))?;
-            // Opening the stock can also report unrelated edits, such as a broken animation.
-            // Leave those with the editor. A tile must answer only for its own scenery.
-            if !cfg!(feature = "packaged") {
-                base.library.collect_stock_faults();
-            }
             let reset = fresh || layer.source.as_ref().is_some_and(|s| s.natural != natural);
             layer.source = Some(Source { name: map.name().into(), files: map.files_hash(), version, natural });
             layer.failed = None;
