@@ -332,6 +332,8 @@ nothing is kept, and a program for players refuses it. In a test `Choice::with_c
 that names something unknown or something that the game does not allow does not run, and the message says what is meant.
 A right has only letters, digits and `-_.*#:/`, so write `old*lamp` for `old lamp`. `*` leaves out `parent` in what a mod
 may write: name it in `world/*/parent` if a mod may hang one thing on another, or move it with what it hangs on.
+No mod may write to a part outside the world of the game that can have a whole world in it: name the parts beside that
+world. If the game has so much beside its world that the engine does not find the world, no code runs, and the log says so.
 Its files work all the same. If the world is not there at the start, the paths into it are checked when it first is.
 
 A mod sees nothing that a save leaves out: a `transient` field is no right, and a whole value comes without it. `get` goes
@@ -392,29 +394,64 @@ switching a mod off or taking a yes back.
 
 ### Limits
 
-- A game runs the code of at most 16 mods. All together compute at most 8 million units of fuel in a tick, about 4 ms,
-  and one at most 2 million. The share of each depends on how many are on, not on what the others do. A mod that is
-  broken takes one of the 16 places too.
-- That is the time of the mods themselves. The game limits what it does for them: one mod looks at no more than 32,768
-  parts of the state in a tick and changes as many, and adds and removes at most 512 entities. All mods together have
-  four times as much. None adds more to a world of 100,000 entities. Name what you read: `world/*/*` looks at everything.
-  The aim is 8 ms in a tick. 16 mods that all do as much as they may miss it with 10.4 ms among 5,000 entities, until
-  they are switched off within a second.
-- After 8 requests in a tick that cannot be done the rest is left out, and the tick counts as failed.
-- One mod has 16 MB of memory, reads at most 10,000 values or 1 MB in a tick, asks for at most 256 things, keeps at most
-  64 KiB. Read what the game has counted already.
-- One mod answers at most 1,024 questions in a tick, or fewer if its fuel ends before: a small one in Rust, such as
-  `dim`, answers about 120. Then the value of the game stands until the next tick, and the log says so once. What it
-  keeps counts once in a tick, however many it answers.
-- What it does and answers takes at most 2 MB in a recording for 64 ticks. After that it rests until the next 64. Write
-  only what has changed.
+A game runs the code of at most 16 mods. All of them together have a fixed total of everything that costs time, and each
+has the same part of it: the total divided by the number of mods with code that are on. So what one may do gets smaller
+with more mods, and never depends on what the others do. A mod that is broken takes one of the 16 places too. Everything
+is counted and nothing is timed, so every computer decides the same.
+
+| In a tick | All together | Each of 4 | Each of 16 |
+| --- | --- | --- | --- |
+| Fuel, which is what a mod computes | 8 million | 2 million | 500,000 |
+| Memory, always | 8 MB | 2 MB | 1.5 MB |
+| Parts of the state that it looks at | 8,192 | 2,048 | 512 |
+| Bytes that it reads, and as many that it says | 1 MB | 256 KB | 64 KB |
+| Things that it asks for | 256 | 64 | 16 |
+| Parts of the state that change or are made | 4,096 | 1,024 | 256 |
+| Entities that it adds and removes | 256 | 64 | 16 |
+| Questions that it answers | 1,024 | 256 | 64 |
+| Values and keys in what it says and keeps | 16,384 | 4,096 | 1,024 |
+| What it does and answers, in a recording for 64 ticks | 2 MB | 512 KB | 128 KB |
+
+What it means for a mod in Rust:
+
+- A value that has changed since the last tick costs about 7,400 fuel, one that is the same nothing, and a tick or an answer
+  between 65,000 and 90,000. `dim` alone answers about 100 questions in a tick. A load from the memory costs 50, as it can take a
+  hundred times as long as a sum.
+- Each name that a path goes past is a part. `world/*/lamp/power` looks at each entity, so it costs more in a larger
+  world, also if another mod has made it larger. Name what you read: `world/*/*` looks at everything.
+- A list of rights with more than 512 bytes makes each thing that the mod asks for count for one more with each 512
+  bytes. Two `/` have at most four `*` between them. A mod keeps at most 64 KiB.
+
+What happens when the share is over:
+
+| Over | What is left out | What still happens | The log |
+| --- | --- | --- | --- |
+| Reads | The whole tick, and its answers | It is a failed tick | What it reads too much of |
+| Fuel, or too much said, in `tick` | All that this tick asked for, and its answers | It is a failed tick | The limit |
+| Questions, or fuel for one more | The later answers: the value of before stands | The earlier answers and all acts | Once |
+| Fuel, or too much said, in an answer | This answer and the later ones | The acts and earlier answers. It is a failed tick | The limit |
+| Things that it asks for | Those after the last that fits | The first ones | How many it may have |
+| Parts that change, entities | This act, and after 8 such acts all others | The other acts. With 8 it is a failed tick | The act |
+| What a recording holds | Everything until the next 64 ticks | The acts before it | That it rests |
+
+- Mods that all stay just below every limit cost at most about 5 ms in a tick on a fast computer (an M5 Pro), for as long
+  as they like. On one with half the speed that is about twice as long, as an estimate. Other
+  programs that keep the memory busy can make it three times as long. An ordinary mod that reads a hundred values takes
+  less than 0.1 ms.
+- If the mods take more than 8 ms in a tick for four seconds, the log says once which one takes the most, and the page
+  has it in `fault`. Nothing else follows from the time. A build for development does not say it.
 - With the feature `mods-fast` the fuel ends at another place. Whoever compares two runs that both run mods needs the same
   build for both. A recording is the same everywhere.
 - A load forgets the memory of a mod but for what it keeps, how many of its ticks have failed, and how much it has written
   into the recording. So a mod that was off begins anew. With new memory the same work can take a little more or less
   fuel, so a load can move the point where the fuel ends. Let a mod stay well below it, and it does the same after a load.
 - A tick that fails counts for nothing, and the next one begins with what was kept before. After 60 failed ticks among
-  the last 120 the code is off until a load or a new start. The page has the reason in `fault`.
+  the last 120 the code is off until a load or a new start. The page has the reason in `fault`. One mod in a tick starts
+  anew after a failure, each in its turn.
+- If a save comes from the other engine, a mod can need more fuel to begin than it had there. If that is over, it starts
+  from nothing and says so.
+- A game with mods must not set `lto = "off"` for its release profile. Then the interpreter overflows its stack in the
+  first long loop of a mod, and the game ends.
 - A recording holds what mods did and not their code, so nobody needs the code or a yes to play it. A mod with files is
   still needed for them: name it with `--with-mods`, or the player who has it with `--player FILE`. The same is true of a
   rewind and a crash report. A copy of the game that looks ahead gets its own values as answers.
