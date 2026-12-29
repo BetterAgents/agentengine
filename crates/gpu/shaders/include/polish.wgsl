@@ -9,7 +9,7 @@ override POLISH_FINE: bool = false;
 
 // Search in picture pixels. In this picture the source itself has depth, unlike water. Start in
 // the very next pixel so a post can touch its reflection, then take longer steps in empty space.
-fn polished_hit(point: vec3f, way: vec3f, normal: vec3f) -> ScreenHit {
+fn polished_hit(point: vec3f, way: vec3f, normal: vec3f, spread: f32) -> ScreenHit {
     let miss = ScreenHit(SCREEN_UV, point, 0.0, false);
     let maximum = clamp(-point.z * 2.0, 28.0, 80.0);
     let reach = screen_reach(point, way, maximum);
@@ -35,7 +35,8 @@ fn polished_hit(point: vec3f, way: vec3f, normal: vec3f) -> ScreenHit {
             let a = frame.clip[2].w * point.z + frame.clip[3].w;
             let b = frame.clip[2].w * stop.z + frame.clip[3].w;
             let bracket = reach * t * a / mix(vec2f(b), vec2f(a), t);
-            return screen_crossing(point, way, normal, true, maximum, bracket, vec3f(probe.xy, depth));
+            return screen_crossing(point, way, normal, true, maximum, bracket,
+                                   vec4f(probe.xy, depth, probe.z), true, spread);
         }
         if at >= pixels {
             break;
@@ -58,7 +59,8 @@ fn arrive_screen(point: vec3f, way: vec3f, roughness: f32) -> Arrived {
     if roughness >= 0.4 || dot(way, NORMAL) <= 0.0 {
         return miss;
     }
-    let hit = polished_hit(point, way, NORMAL);
+    let spread = roughness * roughness;
+    let hit = polished_hit(point, way, NORMAL, spread);
     if !hit.found || hit.confidence <= 0.0 {
         return miss;
     }
@@ -66,7 +68,7 @@ fn arrive_screen(point: vec3f, way: vec3f, roughness: f32) -> Arrived {
     // A pixel's height in metres depends on W, also for an orthographic camera.
     let w = frame.clip[2].w * hit.point.z + frame.clip[3].w;
     let pixel = 2.0 * frame.pixel.y * abs(w / frame.clip[1].y);
-    let radius = roughness * roughness * distance(hit.point, point) / max(pixel, 1e-7);
+    let radius = spread * distance(hit.point, point) / max(pixel, 1e-7);
     let level = min(log2(max(1.0, radius)), f32(textureNumLevels(scene_color_texture) - 1u));
     let held = textureSampleLevel(scene_color_texture, linear_mipmap_clamp, hit.uv, level);
     return Arrived(scene_to_light(held.rgb), hit.confidence * (1.0 - smoothstep(0.25, 0.4, roughness)));

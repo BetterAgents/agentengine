@@ -355,3 +355,42 @@ fn a_later_cell_can_supply_the_first_polished_floor_at_either_sample_count() -> 
     assert_eq!(gpu.pipelines_made(), made);
     Ok(())
 }
+
+#[test]
+fn a_ribbed_wall_keeps_its_colour_across_depth_changes() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let (mut scene, floor, post) = floor()?;
+    let red = scene[post].material_override.clone().unwrap();
+    scene.remove(post);
+    let metal = scene[floor].material_override.clone().unwrap();
+    metal.edit(|p: &mut Standard| p.roughness = 0.13)?;
+    scene.add(Node::from(cuboid(Vec3::new(14., 5.6, 0.18))?).material(red.clone()).at(at(0., 2.8, -4.8)));
+    for i in -9..=9 {
+        let x = 0.53 * i as f32;
+        scene.add(Node::from(cuboid(Vec3::new(0.17, 4.6, 0.45))?).material(red.clone()).at(at(x, 2.3, -4.49)));
+    }
+    let mut view = camera(false);
+    view.camera = at(0.64, 1.23, 5.5).looking_at(Vec3::new(0., -0.18, -3.), Vec3::UP).into();
+    view.projection = Projection::Perspective { fov_y: 48. };
+    for samples in [1, 4] {
+        let mut r = Renderer::new(&gpu, "", Quality { size: [480, 320], ..quality(samples) })?;
+        r.load(&gpu, &scene, &view)?;
+        r.finish_loading();
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+        let image = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        // Every ray in this part of the floor reaches the red wall or one of its red ribs.
+        let mut gaps = 0;
+        assert_eq!(r.recorded_samples()?, samples);
+        for row in 168..222 {
+            for column in 110..370 {
+                let at = 4 * (row * 480 + column);
+                assert!(plain[at] < 10, "unpolished floor at {column},{row}");
+                gaps += usize::from(image[at] < 160);
+            }
+        }
+        // Allow a few different sample locations among the 14,040 pixels.
+        assert!(gaps <= 6, "{gaps} dark gaps at {samples}x");
+    }
+    Ok(())
+}

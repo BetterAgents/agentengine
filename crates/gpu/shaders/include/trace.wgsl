@@ -23,22 +23,30 @@ fn screen_reach(point: vec3f, ray: vec3f, maximum: f32) -> f32 {
     return clamp(min(end.x, end.y) * 0.9999, 0.0, maximum);
 }
 
-// Both water and polished solids refine a bracket in metres. Keep the UV and depth on the hit side
-// together, even when a binary step lands on the other side of a silhouette.
+// Both water and polished solids refine a bracket in metres. The sample holds UV, scene depth
+// and ray depth. Water always takes the hit side. For a solid, a silhouette may cut across the
+// ray during refinement. Keep the closest agreement in depth, independently of the bracket.
 fn screen_crossing(point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32, bracket: vec2f,
-                   sample: vec3f) -> ScreenHit {
+                   sample: vec4f, solid: bool, spread: f32) -> ScreenHit {
     let miss = ScreenHit(SCREEN_UV, point, 0.0, false);
     var near = bracket.x;
     var far = bracket.y;
     var uv = sample.xy;
     var depth = sample.z;
+    var error = abs(depth - sample.w);
+    var chosen = far;
     for (var j = 0; j < 5; j++) {
         let mid = (near + far) * 0.5;
         let probe = screen_projection(point + ray * mid);
         let z = scene_depth(probe.xy).r;
-        if z >= probe.z {
+        let difference = abs(z - probe.z);
+        if select(z >= probe.z, z > 0.0 && difference < error, solid) {
             uv = probe.xy;
             depth = z;
+            error = difference;
+            chosen = mid;
+        }
+        if z >= probe.z {
             far = mid;
         } else {
             near = mid;
@@ -52,15 +60,21 @@ fn screen_crossing(point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32
         return miss;
     }
     let pixel = 2.0 * frame.pixel.y * abs((frame.clip[2].w * found.z + frame.clip[3].w) / frame.clip[1].y);
-    let tolerance = 0.012 + 3.0 * pixel + 1.5 * (far - near);
-    let gap = abs(delta.z - ray.z * far);
+    var tolerance = 0.012 + 3.0 * pixel + 1.5 * (far - near);
+    var gap = abs(delta.z - ray.z * chosen);
+    if solid {
+        // Compare across the reflection cone. Bound the axial gap as well so an almost
+        // head-on ray cannot reach through an unrelated foreground surface.
+        tolerance = 0.012 + 3.0 * pixel + max(min(spread, 0.035) * chosen, 1.5 * (far - near));
+        gap = max(0.25 * gap, length(cross(delta, ray)));
+    }
     if gap >= tolerance {
         return miss;
     }
     let margin = min(uv, 1.0 - uv);
     let edge = smoothstep(0.0, select(0.04, 0.095, mirror), min(margin.x, margin.y));
     let sure = edge * (1.0 - smoothstep(0.35 * tolerance, tolerance, gap)) *
-               (1.0 - smoothstep(0.8 * end, end, far));
+               (1.0 - smoothstep(0.8 * end, end, chosen));
     // Avoid interpolating across a boundary. A resolved texel can contain foreground samples even if
     // its depth is submerged, so give the foreground one pixel of room on either side.
     let side = select(vec2f(-1.0), vec2f(1.0), fract(uv * frame.viewport) >= vec2f(0.5)) * frame.pixel;
@@ -121,7 +135,8 @@ fn water_trace(ray: vec3f, into: vec3f, maximum: f32, mirror: bool, limit: f32) 
             near = far;
             continue;
         }
-        return screen_crossing(VERTEX, ray, into, mirror, end, vec2f(near, far), vec3f(uv, depth));
+        return screen_crossing(VERTEX, ray, into, mirror, end, vec2f(near, far),
+                               vec4f(uv, depth, projected.z), false, 0.0);
     }
     return miss;
 }
