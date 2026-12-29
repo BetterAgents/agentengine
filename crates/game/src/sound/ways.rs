@@ -1,5 +1,6 @@
 //! Ways to the ear through marked openings, gaps and the walking mesh.
 mod doors;
+mod obstacles;
 mod paths;
 
 use super::rays::Rays;
@@ -7,6 +8,7 @@ use agentengine_audio::Air;
 use agentengine_core::Vec3;
 use agentengine_world::Entity;
 pub use doors::Doors;
+pub(super) use paths::Paths;
 pub use paths::{Shared, Track};
 
 /// At most this many turns on a marked path.

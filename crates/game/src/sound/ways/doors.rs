@@ -4,7 +4,7 @@ use super::{BENDS, Finder, Rays, Route};
 use crate::Opening;
 use crate::sound::rays::Exhausted;
 use crate::sound::space::{Box3, in_space};
-use agentengine_core::{Fault, Transform3D, Vec3};
+use agentengine_core::{Aabb, Fault, Transform3D, Vec3};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cmp::Reverse;
@@ -282,8 +282,21 @@ impl Doors {
             .unwrap_or(self.rooms.len())
     }
 
-    /// Dijkstra, with the two shortest prefixes per room. Keep every last
-    /// doorway to the destination since the source can be next to any of them.
+    /// The bounding box must include the whole aperture and the two outside
+    /// faces, even for a wide mark whose centre is beyond the source's range.
+    pub(super) fn area(&self, mut area: Aabb, ear: Vec3, range: f32, echo: bool) -> Aabb {
+        let origin = echo.then(|| self.room(ear));
+        for door in &self.doors {
+            if door.shape.in_range(ear, range * self.metre) || origin.is_some_and(|room| door.rooms.contains(&room)) {
+                area = area.merge(door.shape.bounds(self.metre));
+            }
+        }
+        area
+    }
+
+    /// Dijkstra, with two prefixes per incoming doorway in each direction.
+    /// The two closest entrances to a room may both have blocked approaches.
+    /// Keep the others until the legs have been tested for this source.
     pub(super) fn start(&mut self, ear: Vec3, range: f32, echo: bool) {
         for ways in &mut self.ways {
             ways.clear();
@@ -295,15 +308,23 @@ impl Doors {
         if self.doors.is_empty() {
             return;
         }
-        let mut seen = vec![0u8; self.edges.len()];
+        let mut seen = vec![[0u8; 2]; self.doors.len()];
         // Nonnegative floats have the same order as their unsigned bits.
         let mut queue = BinaryHeap::from([Reverse((false, 0u32, origin, Chain::default()))]);
         while let Some(Reverse((closed, cost, room, path))) = queue.pop() {
-            if seen[room] >= 2 || path.count == BENDS {
+            if path.count == BENDS {
                 continue;
             }
-            seen[room] += 1;
-            let from = path.steps().last().map_or(ear, |&i| self.doors[i].shape.center);
+            let mut from = ear;
+            if let Some(&i) = path.steps().last() {
+                let door = &self.doors[i];
+                let visits = &mut seen[i][usize::from(door.rooms[1] == room)];
+                if *visits >= 2 {
+                    continue;
+                }
+                *visits += 1;
+                from = door.shape.center;
+            }
             for &index in &self.edges[room] {
                 let door = &self.doors[index];
                 let next = door.other(room);
@@ -316,8 +337,7 @@ impl Doors {
                 // The centre distance orders the search. Only the tightened path
                 // decides the range: the near edge of a wide door may be in reach.
                 let length = f32::from_bits(cost) + from.distance_to(door.shape.center) as f32;
-                let radius = door.shape.x.length() + door.shape.y.length();
-                if ear.distance_to(door.shape.center) - radius > f64::from(range * self.metre) {
+                if !door.shape.in_range(ear, range * self.metre) {
                     continue;
                 }
                 self.ways[next].push(chain);
@@ -333,17 +353,8 @@ impl Doors {
         let room = self.room(sound);
         let ways = &self.ways[room];
         for chain in ways {
-            let mut at = room;
-            for (i, &index) in chain.steps().iter().enumerate().rev() {
+            for &index in chain.steps() {
                 self.doors[index].wanted = true;
-                at = self.doors[index].other(at);
-                // Only two prefixes were expanded from this intermediate
-                // room. A third entrance must still be able to reopen.
-                if i > 0 {
-                    for &other in &self.edges[at] {
-                        self.doors[other].wanted = true;
-                    }
-                }
             }
         }
         !ways.is_empty()
@@ -404,18 +415,29 @@ impl Doors {
         }
     }
 
-    /// No set of probes across a shape change may outlive that shape.
-    pub(super) fn invalidate(&mut self) {
-        self.legs.seen.clear();
-        if self.physics {
-            for door in &mut self.doors {
-                door.partial = 0;
-                door.free = 0;
-                door.clear = 0;
+    /// Invalidate just the probes and legs the changed solids could touch.
+    /// A moving body elsewhere must not keep restarting a five-ray set.
+    pub(super) fn invalidate(&mut self, changes: &[Aabb]) {
+        self.legs.seen.retain(|(a, b, _), _| {
+            let [a, b] = [*a, *b].map(|p| Vec3::from(p.map(f32::from_bits)));
+            !changes.iter().any(|bounds| bounds.intersects_segment(a, b).is_some())
+        });
+        for door in &mut self.doors {
+            let area = door.shape.bounds(self.metre);
+            if let Some(ear) = door.audible
+                && changes.iter().any(|bounds| bounds.intersects(area.expand(ear)))
+            {
                 door.audible = None;
-                if door.open.take().is_some() {
-                    self.generation = self.generation.wrapping_add(1);
-                }
+            }
+            if !changes.iter().any(|bounds| bounds.intersects(area)) {
+                continue;
+            }
+            door.partial = 0;
+            door.free = 0;
+            door.clear = 0;
+            door.audible = None;
+            if door.open.take().is_some() {
+                self.generation = self.generation.wrapping_add(1);
             }
         }
     }
@@ -587,6 +609,15 @@ impl Door {
 }
 
 impl Rectangle {
+    fn in_range(&self, ear: Vec3, reach: f32) -> bool {
+        ear.distance_to(self.center) - (self.x.length() + self.y.length()) <= f64::from(reach)
+    }
+
+    fn bounds(&self, metre: f32) -> Aabb {
+        let half = self.x.abs() + self.y.abs() + self.normal.abs() * (0.3 * f64::from(metre));
+        Aabb::new(self.center - half, half * 2.)
+    }
+
     fn faces(&self, point: Vec3, from: Vec3, metre: f32) -> (Vec3, Vec3) {
         let side = if (from - point).dot(self.normal) < 0. { -1. } else { 1. };
         let across = self.normal * (side * 0.3 * f64::from(metre));

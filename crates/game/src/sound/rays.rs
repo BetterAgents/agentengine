@@ -1,7 +1,8 @@
 //! Count all the questions about one picture, including failed searches and first plays.
 use super::{Around, Ear};
-use agentengine_core::Vec3;
+use agentengine_core::{Aabb, Vec3};
 use agentengine_reflect::{Hit, Reflect, Wall};
+use agentengine_world::Entity;
 use std::cell::Cell;
 
 /// The world's scale and the shared ray count for one picture.
@@ -81,6 +82,44 @@ impl<'a> Rays<'a> {
     pub fn share(&self, rays: u32) -> Self {
         Self { limit: self.limit.min(self.spent.get().saturating_add(rays)), ..*self }
     }
+
+    /// The same physics worlds as the rays. Two worlds may use the same entity
+    /// number. Keep the world in the key even if only one of them has a wall.
+    #[cfg(any(feature = "physics", feature = "physics-flat"))]
+    pub(super) fn walls_in(&self, area: Aabb, mut visit: impl FnMut((usize, Entity), u64, Aabb)) {
+        let Some(game) = self.around.game.filter(|_| self.physics) else { return };
+        let mut world = 0;
+        let mut query = |item: &dyn Reflect| {
+            let Some(any) = item.as_any() else { return };
+            world += 1;
+            #[cfg(feature = "physics")]
+            if !self.flat
+                && let Some(physics) = any.downcast_ref::<agentengine_physics::Physics>()
+            {
+                physics.sound_walls(area.position, area.end(), |entity, key, min, max| {
+                    visit((world, entity), key, Aabb::new(min, max - min));
+                });
+            }
+            #[cfg(feature = "physics-flat")]
+            if self.flat
+                && let Some(physics) = any.downcast_ref::<agentengine_physics::Physics2>()
+            {
+                let xy = |p: Vec3| agentengine_core::Vec2::new(p.x, p.y);
+                physics.sound_walls(xy(area.position), xy(area.end()), |entity, key, min, max| {
+                    let at = Vec3::new(min.x, min.y, 0.);
+                    visit((world, entity), key, Aabb::new(at, Vec3::new(max.x, max.y, 0.) - at));
+                });
+            }
+        };
+        if scale(game, self.flat).is_some() {
+            query(game);
+        } else {
+            super::space::each(game, query);
+        }
+    }
+
+    #[cfg(not(any(feature = "physics", feature = "physics-flat")))]
+    pub(super) fn walls_in(&self, _area: Aabb, _visit: impl FnMut((usize, Entity), u64, Aabb)) {}
 
     fn take(&self) -> Result<(), Exhausted> {
         if self.remaining() == 0 {

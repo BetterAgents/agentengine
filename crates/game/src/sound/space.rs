@@ -239,6 +239,11 @@ impl<'a> Around<'a> {
     /// The echoes at the ear, the strongest first. What the rays have measured fills up where no room is.
     pub fn answers(&self, rooms: &[Box3], measured: Option<(u32, Measured)>) -> Vec<Answer> {
         let Some((head, _)) = self.head() else { return Vec::new() };
+        self.answers_at(head, rooms, measured)
+    }
+
+    /// Inspection of a live picture uses the same head as its wall and door queries.
+    pub(super) fn answers_at(&self, head: Vec3, rooms: &[Box3], measured: Option<(u32, Measured)>) -> Vec<Answer> {
         let parts = self.parts(rooms, head);
         let left = 1. - parts.iter().map(|(_, part)| part).sum::<f32>();
         let mut all: Vec<Answer> = parts.into_iter().map(|(i, part)| Answer { part, ..rooms[i].answer }).collect();

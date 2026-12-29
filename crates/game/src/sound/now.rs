@@ -4,7 +4,7 @@ use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::score::{Score, Tune, VOLUME};
 use super::space::{Around, Whose};
-use super::ways::Shared;
+use super::ways::{Paths, Shared};
 use super::{Ear, Hearing, Music, SoundSource};
 use crate::game::{Place, Sound};
 use crate::inspect::round;
@@ -12,7 +12,7 @@ use crate::library::Library;
 use agentengine_core::{Fault, Tick, Vec2};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
-use std::cell::Cell;
+use std::cell::{Cell, Ref};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 
@@ -135,10 +135,20 @@ impl Now {
         *self.preview.get_mut() = None;
     }
 
-    /// A live picture supersedes any earlier headless answer, even when its
-    /// new listener is still waiting for the speaker to finish that picture.
-    fn picture(&self) -> &Shared {
-        if self.paths.borrow().is_some() { &self.paths } else { &self.preview }
+    /// The loudspeaker hears an interpolated camera. Keep that listener and
+    /// its answers together, even when the inspector sees the exact tick.
+    /// Only a headless preview is computed for the inspector's own camera.
+    fn picture<'a>(&self, around: &Around<'a>) -> (Around<'a>, Option<Ref<'_, Paths>>) {
+        let live = self.paths.borrow();
+        if live.is_some() {
+            let current =
+                Ref::filter_map(live, |cache| cache.as_deref().filter(|p| p.current && p.hearing == around.hearing()))
+                    .ok();
+            let ear = current.as_ref().map_or(around.ear, |paths| paths.ear);
+            return (Around { ear, ..*around }, current);
+        }
+        let preview = Ref::filter_map(self.preview.borrow(), |cache| cache.as_deref().filter(|p| p.fresh(around))).ok();
+        (*around, preview)
     }
 
     /// Bad marks are reported through the same log as bad sound names, even
@@ -395,8 +405,8 @@ impl Now {
                 paths.rays = spent.get();
             }
         }
-        let held = routed.map(|_| self.picture().borrow());
-        let paths = held.as_deref().and_then(|cache| cache.as_deref()).filter(|p| p.fresh(around));
+        let (around, held) = if routed.is_some() { self.picture(around) } else { (*around, None) };
+        let paths = held.as_deref();
         let mut add = |sound: &Sound, by: &str, when: (&str, Value)| {
             let track = paths.and_then(|paths| paths.get(sound));
             let heard = if let Some(at) = track.and_then(|path| path.air.from) {
@@ -468,8 +478,8 @@ impl Now {
     pub fn echo(around: &Around) -> Vec<Value> {
         let measures = around.hearing().is_some_and(|hearing| hearing.measure);
         let routes = around.hearing().is_some_and(Hearing::routes);
-        let paths = around.now.filter(|_| routes).map(|now| now.picture().borrow());
-        let paths = paths.as_deref().and_then(|cache| cache.as_deref()).filter(|p| p.fresh(around));
+        let (around, held) = around.now.filter(|_| routes).map_or((*around, None), |now| now.picture(around));
+        let paths = held.as_deref();
         let measured = if routes {
             paths.and_then(|p| p.measured)
         } else if measures {
@@ -477,7 +487,8 @@ impl Now {
         } else {
             None
         };
-        let answers = around.answers(&around.rooms(), measured.map(|measured| (0, measured)));
+        let Some((ear, _)) = paths.and_then(|p| p.head).or_else(|| around.head()) else { return Vec::new() };
+        let answers = around.answers_at(ear, &around.rooms(), measured.map(|measured| (0, measured)));
         let told = answers.into_iter().map(|answer| {
             let name = match answer.whose {
                 Whose::Room(entity) => around.world.map(|world| world.label(entity)).unwrap_or_default(),
@@ -489,7 +500,7 @@ impl Now {
                 "seconds": round(answer.reverb.decay[1].into(), 2),
                 "size": answer.reverb.size.map(|side| round(side.into(), 1)),
             });
-            if let (Some(paths), Some(world), Some((ear, _))) = (paths, around.world, around.head())
+            if let (Some(paths), Some(world)) = (paths, around.world)
                 && let Some(next) = paths.doors.neighbor(ear)
             {
                 room["neighbor"] = json!({"room": world.label(next.room), "via": world.label(next.opening),

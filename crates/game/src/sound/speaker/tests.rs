@@ -645,6 +645,83 @@ fn a_queued_cue_uses_the_picture_wall_settings() {
 }
 
 #[test]
+fn a_distant_wall_listener_does_not_bypass_a_wall_for_an_audible_camera() {
+    let play = |walls| {
+        let (mut stage, sky, panel) = passage(true);
+        let listener = stage.at(0., 1.5, 65.);
+        let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+        hearing.ear = Some(listener);
+        hearing.walls = walls;
+        stage.world.get_mut::<Transform>(panel).unwrap().position.x = 0.;
+        stage.physics.sync(&mut stage.world);
+        for _ in 0..24 {
+            stage.around(|speaker, around, wanted, library, now| {
+                let live = Around { now: Some(now), ..*around };
+                speaker.listen(&live, wanted, library, 1. / 60.);
+                let list = now.list(&live, Tick(0), library, [1.; 4], 10);
+                assert_eq!(list.len(), 1);
+                assert!(list[0].get("pending").is_none());
+                assert!(list[0]["loud"].as_f64().unwrap() > 0.);
+                if walls {
+                    assert_eq!(list[0]["muffled"], 1.);
+                    let paths = now.paths.borrow();
+                    let track = paths.as_ref().unwrap().get(&speaker.going[0].sound).unwrap();
+                    assert_eq!(track.air, Air::behind(1.));
+                }
+            });
+            stage.room.advance(PICTURE);
+        }
+        loud(&stage.room.frames[16 * PICTURE..])
+    };
+    let (direct, muffled) = (play(false), play(true));
+    assert!(muffled > 0. && muffled < 0.25 * direct, "{muffled} of {direct}");
+}
+
+#[test]
+fn live_inspection_uses_the_published_camera_even_between_ticks() {
+    let (mut stage, sky, _) = passage(true);
+    let courtyard = stage.at(0., 1.5, 4.);
+    stage.world.rename(courtyard, "court");
+    stage.world.with(courtyard, Room { size: Some(Vec3::new(40., 3., 8.)), ..Room::default() });
+    let mark = stage.world.find("hall-door").unwrap();
+    stage.world.get_mut::<crate::Opening>(mark).unwrap().rooms.push("court".into());
+    stage.around(|speaker, around, wanted, library, now| {
+        let count = Cell::new(0);
+        let walls = |a, b, flat| {
+            count.set(count.get() + 1);
+            (around.walls)(a, b, flat)
+        };
+        let picture = Around { now: Some(now), walls: &walls, ..*around };
+        speaker.listen(&picture, wanted, library, 1. / 60.);
+        let published = now.list(&picture, Tick(1), library, [1.; 4], 10);
+        let rooms = Now::echo(&picture);
+        assert_eq!(published[0]["via"], "hall-door");
+        assert_eq!(published[0]["rays"], speaker.space.rays);
+        assert_eq!(rooms[0]["neighbor"]["via"], "hall-door");
+        // The simulation has a different camera pose than the last interpolated picture.
+        let exact = Ear::Space(Transform3D { origin: Vec3::new(-2.8, 1.5, 4.), ..Transform3D::IDENTITY });
+        let tick = Around { ear: exact, ..picture };
+        assert_eq!(now.list(&tick, Tick(1), library, [1.; 4], 10), published);
+        assert_eq!(Now::echo(&tick), rooms);
+        assert_eq!(count.get(), speaker.space.rays);
+    });
+    // A named listener can also move between publication and inspection.
+    stage.room.advance(PICTURE);
+    let listener = stage.at(2.4, 1.5, 4.);
+    stage.world.get_mut::<Hearing>(sky).unwrap().ear = Some(listener);
+    let rooms = stage.around(|speaker, around, wanted, library, now| {
+        let live = Around { now: Some(now), ..*around };
+        speaker.listen(&live, wanted, library, 1. / 60.);
+        Now::echo(&live)
+    });
+    assert_eq!(rooms[0]["room"], "court");
+    stage.world.get_mut::<Transform>(listener).unwrap().position.z = -4.;
+    stage.around(|_, around, _, _, now| {
+        assert_eq!(Now::echo(&Around { now: Some(now), ..*around }), rooms);
+    });
+}
+
+#[test]
 fn inspection_between_ticks_and_pictures_cannot_change_the_mix_or_spend_another_live_budget() {
     let run = |inspect: bool| {
         let (mut stage, sky, panel) = passage(true);

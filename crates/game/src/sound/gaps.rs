@@ -3,7 +3,7 @@
 use super::rays::Rays;
 use super::space::{ABOVE, ASIDE};
 use super::ways::{Finder, Route};
-use agentengine_core::Vec3;
+use agentengine_core::{Aabb, Vec3};
 use agentengine_reflect::Wall;
 
 /// A search for one source, including its last clear edge.
@@ -16,6 +16,8 @@ struct Search {
     wall: Wall,
     ear: Vec3,
     sound: Vec3,
+    /// Includes failed trials and the legs of a partly checked gap.
+    tested: Aabb,
     /// Just before and behind the obstruction on the original line.
     ends: [Vec3; 2],
     side: Vec3,
@@ -37,30 +39,30 @@ struct Search {
 enum Status {
     Looking,
     Found,
-    Checking,
     Failed,
 }
 
 impl Gaps {
-    /// Reuse the straight query. A change of shape invalidates even a failed
-    /// search. A moving object can block the last leg without changing that ray.
-    pub fn behind(&mut self, wall: Wall, ear: Vec3, sound: Vec3, flat: bool, moved: bool) {
-        if let Some(search) = &mut self.search
+    /// A new panel can block the last leg while the straight line still hits
+    /// the old wall. A removed one can open a shorter way, even in a failed
+    /// search. Forget the entire bracket in either case.
+    pub fn invalidate(&mut self, changes: &[Aabb]) {
+        if let Some(search) = &self.search
+            && changes.iter().any(|bounds| bounds.intersects(search.tested))
+        {
+            self.search = None;
+        }
+    }
+
+    /// Reuse the straight query and a nearby search in unchanged geometry.
+    pub fn behind(&mut self, wall: Wall, ear: Vec3, sound: Vec3, flat: bool) {
+        if let Some(search) = &self.search
             && search.wall.entity == wall.entity
             && search.wall.unit == wall.unit
             && ear.distance_to(search.ear) < 0.25 * f64::from(wall.unit)
             && sound.distance_to(search.sound) < 0.25 * f64::from(wall.unit)
         {
-            if !moved {
-                return;
-            }
-            // A clear upper bound or even the first two legs of a trial may
-            // belong to the old geometry. Never publish a half-checked gap.
-            if matches!(search.status, Status::Found | Status::Checking) {
-                search.status = Status::Checking;
-                search.leg = 0;
-                return;
-            }
+            return;
         }
         self.search = Some(Search::new(wall, ear, sound, flat));
     }
@@ -83,6 +85,7 @@ impl Search {
             wall,
             ear,
             sound,
+            tested: Aabb::new(ear, Vec3::ZERO).expand(sound),
             ends: [before, behind].map(|d| ear + ahead * f64::from(d)),
             side,
             aside: 0,
@@ -125,9 +128,8 @@ impl Search {
     /// Test each leg separately. Only the ear and source may start inside
     /// something. In particular, a clear recess with a back wall is no gap.
     fn advance(&mut self, ask: &Rays, ear: Vec3, sound: Vec3) {
-        while ask.remaining() > 0 && matches!(self.status, Status::Looking | Status::Checking) {
-            let checking = self.status == Status::Checking;
-            let offset = if self.clear && !checking { (self.low + self.high) * 0.5 } else { self.high };
+        while ask.remaining() > 0 && self.status == Status::Looking {
+            let offset = if self.clear { (self.low + self.high) * 0.5 } else { self.high };
             let [into, out] = self.points(offset);
             let (from, to) = match self.leg {
                 0 => (ear, into),
@@ -135,6 +137,7 @@ impl Search {
                 _ => (out, sound),
             };
             let Ok(hit) = ask.try_wall_between(from, to) else { break };
+            self.tested = self.tested.expand(from).expand(to);
             let free = hit.is_none_or(|wall| match self.leg {
                 0 => wall.near <= 0. && wall.far > 0.,
                 2 => wall.far <= 0. && wall.near > 0.,
@@ -145,13 +148,7 @@ impl Search {
                 continue;
             }
             self.leg = 0;
-            if checking {
-                if free {
-                    self.status = Status::Found;
-                } else {
-                    *self = Self::new(self.wall, ear, sound, ask.flat);
-                }
-            } else if self.clear {
+            if self.clear {
                 if free {
                     self.high = offset;
                 } else {

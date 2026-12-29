@@ -33,7 +33,7 @@ fn a_recess_blocked_at_the_far_end_is_not_a_gap() {
     let spent = Cell::new(0);
     let rays = Rays::limited(&around, &spent, 160);
     let mut gaps = Gaps::default();
-    gaps.behind(WALL, EAR, SOUND, false, false);
+    gaps.behind(WALL, EAR, SOUND, false);
     assert!(gaps.routes(&rays, EAR, SOUND, 20.).is_none());
     assert!(gaps.failed());
     assert_eq!(checked.get(), 23);
@@ -58,13 +58,14 @@ fn a_panel_can_close_after_the_clear_bound_but_before_the_last_halving() {
         let mut gaps = Gaps::default();
         // One successful trial, but no rays for the first midpoint yet.
         let spent = Cell::new(0);
-        gaps.behind(WALL, EAR, SOUND, false, false);
+        gaps.behind(WALL, EAR, SOUND, false);
         assert!(gaps.routes(&Rays::limited(&around, &spent, 3), EAR, SOUND, 20.).is_none());
         assert!(gaps.search.as_ref().unwrap().clear);
         closed.set(true);
-        for picture in 0..100 {
+        gaps.invalidate(&[Aabb::default().grow(10.)]);
+        for _ in 0..100 {
             let spent = Cell::new(0);
-            gaps.behind(WALL, EAR, SOUND, false, picture == 0);
+            gaps.behind(WALL, EAR, SOUND, false);
             assert!(gaps.routes(&Rays::limited(&around, &spent, 1), EAR, SOUND, 20.).is_none());
             if gaps.failed() {
                 break;
@@ -89,7 +90,7 @@ fn one_ray_at_a_time_finds_the_same_edge_and_checks_a_new_obstruction() {
     for _ in 0..100 {
         let spent = Cell::new(0);
         let rays = Rays::limited(&around, &spent, 1);
-        gaps.behind(WALL, EAR, SOUND, false, false);
+        gaps.behind(WALL, EAR, SOUND, false);
         answer = gaps.routes(&rays, EAR, SOUND, 30.);
         assert!(spent.get() <= 1);
         if answer.is_some() {
@@ -103,15 +104,16 @@ fn one_ray_at_a_time_finds_the_same_edge_and_checks_a_new_obstruction() {
     let spent = Cell::new(0);
     let rays = Rays::limited(&around, &spent, 160);
     let near = EAR + Vec3::RIGHT * 0.24;
-    gaps.behind(WALL, near, SOUND, false, false);
+    gaps.behind(WALL, near, SOUND, false);
     assert!(gaps.routes(&rays, near, SOUND, 30.).is_some());
     assert_eq!(calls.get(), count, "a small move keeps the gap");
     let far = EAR + Vec3::RIGHT * 0.25;
-    gaps.behind(WALL, far, SOUND, false, false);
+    gaps.behind(WALL, far, SOUND, false);
     assert!(gaps.routes(&rays, far, SOUND, 30.).is_some());
     assert!(calls.get() > count, "a quarter metre asks again");
     closed.set(true);
-    gaps.behind(WALL, far, SOUND, false, true);
+    gaps.invalidate(&[Aabb::default().grow(10.)]);
+    gaps.behind(WALL, far, SOUND, false);
     assert!(gaps.routes(&rays, far, SOUND, 30.).is_none());
     assert!(gaps.failed());
 }
@@ -123,7 +125,7 @@ fn no_gap_above_a_flat_wall_and_no_path_out_of_range() {
     let spent = Cell::new(0);
     let rays = Rays::limited(&around, &spent, 160);
     let mut gaps = Gaps::default();
-    gaps.behind(WALL, EAR, SOUND, false, false);
+    gaps.behind(WALL, EAR, SOUND, false);
     let route = gaps.routes(&rays, EAR, SOUND, 10.).unwrap();
     assert!((1.1..1.14).contains(&route.points()[1].y));
     assert!(gaps.routes(&rays, EAR, SOUND, 8.01).is_none());
@@ -136,7 +138,7 @@ fn no_gap_above_a_flat_wall_and_no_path_out_of_range() {
     };
     let around = ask(&walls);
     let rays = Rays::limited(&around, &spent, 160);
-    flat.behind(WALL, ear, sound, true, false);
+    flat.behind(WALL, ear, sound, true);
     assert!(flat.routes(&rays, ear, sound, 20.).is_none());
     assert!(flat.failed());
 }
