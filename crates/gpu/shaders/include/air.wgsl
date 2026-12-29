@@ -49,6 +49,25 @@ fn air_height(point: vec3f) -> f32 {
     return dot(vec3f(frame.inv_view[0].y, frame.inv_view[1].y, frame.inv_view[2].y), point) + frame.air.height;
 }
 
+// The same soft sides seen by a light and by the eye. `own` is in a box from -1 to 1.
+fn cloud_inside(own: vec3f, edge: f32, ball: bool) -> f32 {
+    let soft = 1.0 - smoothstep(vec4f(1.0 - edge), vec4f(1.0), vec4f(abs(own), length(own)));
+    return select(soft.x * soft.y * soft.z, soft.w, ball);
+}
+
+// Sunlight reaches the top of the mist before it reaches the point. Unlike a shadow map, this column never fades.
+fn mist_through(point: vec3f) -> f32 {
+    if frame.mist_sun == 0.0 {
+        return 1.0;
+    }
+    if frame.air.thinner == 0.0 {
+        // Constant density all the way to the sky.
+        return 0.0;
+    }
+    let above = max(1.0 / frame.air.thinner - air_column(air_height(point)), 0.0);
+    return exp(-above * frame.mist_sun);
+}
+
 // The light that thick air has at the end if nothing casts a shadow. `way` leads from the eye into the picture.
 fn air_open(way: vec3f) -> vec3f {
     return frame.air.color * (frame.ambient + frame.air.sun * air_phase(dot(way, frame.air.sun_way)));
@@ -129,7 +148,22 @@ fn air_before(place: vec3f) -> vec4f {
         let way = point - start;
         let long = length(way);
         let more = exp(-frame.air.density * long * air_between(air_height(start), air_height(point)));
-        if COVER {
+        if frame.mist_sun > 0.0 {
+            // Beyond the grid, measure along the ray in optical depth. The light from the sun grows exponentially
+            // as we climb out of the mist, while the light on the way back to the eye falls exponentially.
+            let rise = (air_height(point) - air_height(start)) / long;
+            let rate = 1.0 - rise * frame.mist_sun / frame.air.density;
+            let first = mist_through(start);
+            var sun = first * (frame.air.density * long * air_between(air_height(start), air_height(point)));
+            if abs(rate) > 0.0001 {
+                sun = (first - more * mist_through(point)) / rate;
+            }
+            var from_sun = frame.air.sun * air_phase(dot(way / long, frame.air.sun_way));
+            if COVER {
+                from_sun = covered_air_sun(air_cover(start, way, more)) * air_phase(dot(way / long, frame.air.sun_way));
+            }
+            light += left * frame.air.color * (frame.ambient * (1.0 - more) + from_sun * clamp(sun, 0.0, 1.0 - more));
+        } else if COVER {
             let sun = covered_air_sun(air_cover(start, way, more));
             let open = frame.air.color * (frame.ambient + sun * air_phase(dot(way / long, frame.air.sun_way)));
             light += open * (left * (1.0 - more));

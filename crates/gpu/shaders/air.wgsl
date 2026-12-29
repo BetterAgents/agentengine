@@ -84,8 +84,7 @@ fn thickness(point: vec3f, clouds: array<u32, 2>) -> vec4f {
             left &= left - 1u;
             let here = vec4f(point, 1.0);
             let own = vec3f(dot(cloud.to_own[0], here), dot(cloud.to_own[1], here), dot(cloud.to_own[2], here));
-            let soft = 1.0 - smoothstep(vec4f(1.0 - cloud.edge), vec4f(1.0), vec4f(abs(own), length(own)));
-            let inside = select(soft.x * soft.y * soft.z, soft.w, cloud.round > 0.0);
+            let inside = cloud_inside(own, cloud.edge, cloud.round > 0.0);
             sum += vec4f(cloud.color, 1.0) * (cloud.density * inside);
         }
     }
@@ -187,9 +186,9 @@ fn light(
         if has_sun {
             if COVER {
                 let sun = covered_air_sun(cover_through(point));
-                light += sun * air_phase(dot(way, frame.air.sun_way)) * sun_reaches(point);
+                light += sun * air_phase(dot(way, frame.air.sun_way)) * sun_reaches(point) * mist_through(point);
             } else {
-                light += sunny * sun_reaches(point);
+                light += sunny * sun_reaches(point) * mist_through(point);
             }
         }
         if lit {

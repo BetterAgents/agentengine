@@ -99,7 +99,8 @@ struct Frame {
     time_before: f32,
     // Added to the level of textures. Negative for temporal reconstruction.
     sharper: f32,
-    pad_end: f32,
+    // What a vertical metre of even mist takes from the sun, including its slant.
+    mist_sun: f32,
 }
 
 struct Light {

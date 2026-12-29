@@ -66,6 +66,49 @@ impl Slot {
     fn busy(&self) -> bool {
         self.busy.strong_count() != 0
     }
+    fn same_view(&self, view: &View, quality: Quality) -> bool {
+        let b = &self.pass.batch;
+        let same = |slot: Option<usize>, m: Option<&crate::Material>| match (slot, m) {
+            (None, None) => true,
+            (Some(i), Some(m)) => b.materials[i].same(m),
+            _ => false,
+        };
+        super::targets(&quality, &b.environment) == super::targets(&quality, &view.environment)
+            && same(b.sky, view.environment.behind())
+            && same(b.post, view.environment.post())
+    }
+    /// A parameter edit needs no new targets. A different texture or variant
+    /// needs a new binding.
+    fn patch(&mut self, gpu: &Gpu, index: usize) -> bool {
+        let m = &self.pass.batch.materials[index];
+        let revision = m.revision();
+        if self.material_revisions[index] != revision {
+            let _materials = Phase::Materials.start();
+            if !self.pass.materials.patch(gpu, index, m, self.pass.quality.variants).unwrap_or(false) {
+                return false;
+            }
+            self.material_revisions[index] = revision;
+            self.pass.world.edited(index, &self.pass.batch, &self.pass.materials);
+        }
+        true
+    }
+    /// Keep the complete geometry and its bindings until a replacement is
+    /// ready. The current camera still chooses the sky, lens and targets.
+    fn follow(&mut self, gpu: &Gpu, view: &View, cache: &mut Resources) -> Result<bool> {
+        let b = &self.pass.batch;
+        let quality = self.pass.quality;
+        let view_rows = [b.sky, b.post];
+        if self.same_view(view, quality) && view_rows.into_iter().flatten().all(|i| self.patch(gpu, i)) {
+            return Ok(false);
+        }
+        let (batch, surfaces) = self.pass.batch.with_environment(&view.environment);
+        let mut revisions = self.material_revisions[..surfaces].to_vec();
+        revisions.extend(batch.materials[surfaces..].iter().map(|m| m.revision()));
+        let old = materials::Previous::Visible(&self.pass.materials, surfaces);
+        self.pass = ScenePass::new(gpu, batch, cache, quality, Some(old))?;
+        self.material_revisions = revisions;
+        Ok(true)
+    }
     /// Bring the draw list up to date without making it again. False if that is not enough.
     fn matches(
         &mut self,
@@ -77,19 +120,12 @@ impl Slot {
         uploads: &mut u64,
     ) -> bool {
         let b = &self.pass.batch;
-        let same = |slot: Option<usize>, m: Option<&crate::Material>| match (slot, m) {
-            (None, None) => true,
-            (Some(i), Some(m)) => b.materials[i].same(m),
-            _ => false,
-        };
         let stamp = scene.stamp();
         let compatible = b.origin == view.origin()
             && self.pass.quality == quality
-            && super::targets(&quality, &b.environment) == super::targets(&quality, &view.environment)
+            && self.same_view(view, quality)
             && self.layers == view.layers
-            && self.stamp.0 == stamp.0
-            && same(b.sky, view.environment.behind())
-            && same(b.post, view.environment.post());
+            && self.stamp.0 == stamp.0;
         if !compatible || b.cells.is_some() != stream.cells.is_some() {
             return false;
         }
@@ -104,16 +140,8 @@ impl Slot {
             let _upload = Phase::Upload.start();
             self.pass.world.cover(gpu, next);
         }
-        for (index, (m, saved)) in b.materials.iter().zip(&mut self.material_revisions).enumerate() {
-            let revision = m.revision();
-            if *saved != revision {
-                let _materials = Phase::Materials.start();
-                if !self.pass.materials.patch(gpu, index, m, quality.variants).unwrap_or(false) {
-                    return false;
-                }
-                *saved = revision;
-                self.pass.world.edited(index, &self.pass.batch, &self.pass.materials);
-            }
+        if !(0..b.materials.len()).all(|i| self.patch(gpu, i)) {
+            return false;
         }
         // A mesh gets ready without a change of the scene. Nodes that come and go
         // count only if they draw: many are hidden or still wait for their mesh.
@@ -470,6 +498,11 @@ impl Renderer {
     pub fn warm_texture(&mut self, image: &Texture) {
         self.resources.textures.warm(image);
     }
+    /// Stored and resident payload of loaded ASTC materials. Excludes driver padding and pending uploads.
+    pub fn astc_bytes(&self) -> Option<(usize, usize)> {
+        let bytes = self.resources.textures.astc_bytes;
+        (bytes.0 != 0).then_some(bytes)
+    }
     /// Advance one chain by at most one MiB per displayed frame.
     pub fn advance_textures(&mut self, gpu: &Gpu) -> Result<()> {
         self.resources.textures.advance(gpu, 1024 * 1024)
@@ -488,6 +521,7 @@ impl Renderer {
     }
     fn prepare_scene(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
+        self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
         let mut quality = self.quality;
         if view.environment.mirror.is_some() {
             quality.samples = 1;
@@ -529,12 +563,9 @@ impl Renderer {
                         .fix("Wait for an exact stream_cells request when opening a view"));
                 };
                 if self.slots[i].pass.batch.lists.as_ref().is_none_or(|lists| lists.replaces(&cells.frame)) {
-                    let slot = &mut self.slots[i];
-                    if slot.pass.batch.environment.has_cover() != view.environment.has_cover() {
-                        let pass = slot.pass.pending_cover(gpu, &mut self.resources, &view.environment)?;
-                        slot.material_revisions = pass.batch.materials.iter().map(|m| m.revision()).collect();
-                        slot.pass = pass;
+                    if self.slots[i].follow(gpu, view, &mut self.resources)? {
                         self.allocations += 1;
+                        self.resources.textures.collect();
                     }
                     return Ok(i);
                 }
@@ -636,7 +667,7 @@ impl Renderer {
                     && s.pass.quality.variants == quality.variants
                     && materials::target(&s.pass.quality, &s.pass.batch.environment) == target
             })
-            .map(|s| (&s.pass, &s.material_revisions[..]));
+            .map(|s| materials::Previous::Shared(&s.pass, &s.material_revisions));
         let pass = ScenePass::new(gpu, batch, &mut self.resources, quality, shared)?;
         self.allocations += 1;
         let new_slot = Slot {
@@ -866,6 +897,7 @@ impl Renderer {
         };
         begin(slot);
         let pass = &mut slot.pass;
+        pass.smoke.pipeline.clone_from(&r.programs.cloud_shadow);
         let key = materials::target(&pass.quality, &view.environment);
         let shutter = r.programs.shutter(gpu, &r.shaders, key, &view.environment)?;
         pass.prepare_shutter(gpu, view, shutter)?;

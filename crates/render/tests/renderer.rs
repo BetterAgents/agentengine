@@ -1750,6 +1750,110 @@ fn cell_uploads_share_a_budget_between_resources_and_cameras() -> Result<()> {
 }
 
 #[test]
+fn a_pending_replacement_keeps_the_mesh_but_follows_the_view() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let mesh = triangle(&Material::new(library::Unshaded { albedo: Color::rgb(0., 1., 0.) }))?;
+    let id = scene.add(MultiMesh::new(mesh, vec![Instance::default()]));
+    scene.set_cell(id, Some(DrawCell { name: "0_0".into(), door: false }));
+    let clear = View::default();
+    let mut sky = clear.clone();
+    sky.environment.sky = Some(Material::new(library::GradientSky::default()));
+    let mut mist = clear.clone();
+    mist.environment.air = Some(Air { density: 0.12, ..Default::default() });
+    mist.environment.range = Range::Scene { tone: Tone::Agx, exposure: 0. };
+    r.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+    assert!(r.stream_cells(&gpu, &scene, &[&clear], true)?);
+    for view in [&clear, &sky, &mist] {
+        r.load(&gpu, &scene, view)?;
+    }
+    r.finish_loading();
+    let made = gpu.pipelines_made();
+    let mut draw = |r: &mut Renderer, scene: &Scene, view: &View| {
+        r.draw(&gpu, &mut graph, scene, view)?.0.wait(&gpu)?;
+        r.read_back(&gpu)
+    };
+    let lit = draw(&mut r, &scene, &mist)?;
+    let blue = draw(&mut r, &scene, &sky)?;
+    let black = draw(&mut r, &scene, &clear)?;
+    assert!(lit != black && blue != black && lit != blue);
+
+    let Content::MultiMesh(copies) = &mut scene[id].content else { unreachable!() };
+    copies.instances[0].transform.origin.x += 10.;
+    assert!(!r.stream_cells(&gpu, &scene, &[&clear], false)?);
+    let queued = r.streamed().unwrap().all.uploaded;
+    for (view, expected) in [(&sky, &blue), (&mist, &lit), (&clear, &black), (&mist, &lit)] {
+        assert!(draw(&mut r, &scene, view)? == *expected);
+        let allocations = r.view_allocations();
+        assert!(draw(&mut r, &scene, view)? == *expected);
+        assert_eq!(r.view_allocations(), allocations);
+        let report = r.streamed().unwrap();
+        assert_eq!((report.pending, report.lists, report.all.uploaded), (1, 0, queued));
+    }
+    assert!(r.stream_cells(&gpu, &scene, &[&mist], true)?);
+    assert!(draw(&mut r, &scene, &mist)? != lit);
+    assert_eq!(gpu.pipelines_made(), made);
+    Ok(())
+}
+
+#[test]
+fn a_pending_texture_keeps_its_old_binding_across_targets() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let paint = Material::new(library::Standard::default());
+    let id = scene.add(triangle(&paint)?);
+    scene.set_cell(id, Some(DrawCell { name: "tile".into(), door: false }));
+    let clear = View::default();
+    let mut sky = clear.clone();
+    sky.environment.sky = Some(Material::new(library::GradientSky::default()));
+    let lens = Material::new(library::Grade::default());
+    sky.environment.lens = Some(lens.clone());
+    sky.environment.range = Range::Scene { tone: Tone::Agx, exposure: 0. };
+    // Make sure the two targets have the surface shader at different indices.
+    r.load(&gpu, &Scene::new(), &sky)?;
+    r.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+    assert!(r.stream_cells(&gpu, &scene, &[&clear], true)?);
+    r.load(&gpu, &scene, &clear)?;
+    r.load(&gpu, &scene, &sky)?;
+    r.finish_loading();
+    let made = gpu.pipelines_made();
+    let mut draw = |r: &mut Renderer, view: &View| {
+        r.draw(&gpu, &mut graph, &scene, view)?.0.wait(&gpu)?;
+        r.read_back(&gpu)
+    };
+    let blue = draw(&mut r, &sky)?;
+    let black = draw(&mut r, &clear)?;
+    let red = Texture::rgba8(16, 16, [255, 0, 0, 255].repeat(256))?;
+    paint.edit(|p: &mut library::Standard| p.albedo_texture = red)?;
+    assert!(!r.stream_cells(&gpu, &scene, &[&sky], false)?);
+    let mut missing = sky.clone();
+    missing.environment.air = Some(Air::default());
+    let fault = draw(&mut r, &missing).unwrap_err().to_string();
+    assert!(fault.contains("Unloaded") && fault.contains("preload_with"), "{fault}");
+    assert!(draw(&mut r, &clear)? == black);
+    assert!(draw(&mut r, &sky)? == blue);
+    let allocations = r.view_allocations();
+    lens.edit(|g: &mut library::Grade| g.exposure = 1.)?;
+    let bright = draw(&mut r, &sky)?;
+    assert!(bright != blue);
+    assert_eq!(r.view_allocations(), allocations);
+    assert!(draw(&mut r, &clear)? == black);
+    assert!(draw(&mut r, &sky)? == bright);
+    assert!(r.stream_cells(&gpu, &scene, &[&sky], true)?);
+    let changed = draw(&mut r, &sky)?;
+    assert!(changed != bright);
+    assert_eq!(gpu.pipelines_made(), made);
+    let mut fresh = renderer(&gpu)?;
+    assert!(draw(&mut fresh, &sky)? == changed);
+    assert_eq!(r.streamed().unwrap().pending, 0);
+    Ok(())
+}
+
+#[test]
 fn a_ready_cell_can_draw_while_another_arrives_and_then_leaves() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut r = renderer(&gpu)?;

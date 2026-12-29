@@ -216,6 +216,9 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
             shadow *= cover_through(VERTEX);
         }
     }
+    if AIR != 0u {
+        shadow *= mist_through(VERTEX);
+    }
     if dot(front, frame.fill) > -0.05 {
         add_light(&sun, s, frame.fill, frame.fill_color * saturate(shadow), frame.fill_specular);
     }

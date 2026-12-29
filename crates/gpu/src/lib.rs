@@ -76,6 +76,16 @@ fn adapter(instance: &Instance, surface: Option<&Surface<'_>>, software: bool) -
 }
 
 impl Gpu {
+    /// The device can sample ordinary LDR ASTC textures without a CPU copy in RGBA.
+    pub fn supports_astc(&self) -> bool {
+        self.features.contains(Features::TEXTURE_COMPRESSION_ASTC)
+    }
+
+    /// BC3, BC5 and BC7 support is independent of ASTC.
+    pub fn supports_bc(&self) -> bool {
+        self.features.contains(Features::TEXTURE_COMPRESSION_BC)
+    }
+
     /// Bytes currently allocated by Metal, including private texture storage.
     #[cfg(target_os = "macos")]
     pub fn allocated_bytes(&self) -> Option<usize> {

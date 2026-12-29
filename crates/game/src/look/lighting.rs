@@ -1,5 +1,5 @@
 //! Optional lighting and reconstruction settings. Absent settings leave the picture alone.
-use super::{Air, Material, Sky, SkyAir};
+use super::{Air, Material, Sky};
 use agentengine_core::{Color, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_render as render;

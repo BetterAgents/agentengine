@@ -86,36 +86,6 @@ fn tile(seed: u32) -> Vec<[u8; 2]> {
 }
 
 impl ScenePass {
-    // A cell under replacement still has its old complete list. A new list would leave a hole.
-    // Keep that list and its uploads while changing the light layout, including a plain sky when needed.
-    pub(super) fn pending_cover(
-        &self,
-        gpu: &Gpu,
-        cache: &mut super::device::Resources,
-        env: &Environment,
-    ) -> Result<Self> {
-        let mut batch = self.batch.clone();
-        batch.environment.cover = env.cover;
-        match (batch.sky, batch.environment.behind()) {
-            (None, Some(sky)) => {
-                batch.sky = Some(batch.materials.len());
-                batch.materials.push(sky.clone());
-            }
-            (Some(index), None) => {
-                // The sky and lens come after every material of a surface.
-                batch.materials.remove(index);
-                batch.sky = None;
-                if let Some(post) = &mut batch.post
-                    && *post > index
-                {
-                    *post -= 1;
-                }
-            }
-            _ => {}
-        }
-        Self::new(gpu, batch, cache, self.quality, None)
-    }
-
     pub(super) fn prepare_cover(&mut self, gpu: &Gpu, tiles: &mut Tiles, env: &Environment) -> Result<()> {
         let Some(cover) = env.cover.filter(|_| env.has_cover()) else { return Ok(()) };
         let mut uploaded = 0;

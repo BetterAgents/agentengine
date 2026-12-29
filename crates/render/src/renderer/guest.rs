@@ -239,7 +239,7 @@ impl<'a> Visit<'a> {
         halves: bool,
         lights: Vec<LightView>,
     ) -> Result<Self> {
-        let Some(guest) = guest else { return Ok(Self::default()) };
+        let Some(guest) = guest else { return Ok(Self { lights, ..Self::default() }) };
         let format = materials::screen(&pass.batch.environment);
         let sight = Sight {
             origin: pass.batch.origin,
@@ -256,7 +256,7 @@ impl<'a> Visit<'a> {
             near: view.near,
             depth: &pass.behind_depth,
             halves,
-            lights: &lights,
+            lights: &lights[..pass.smoke.guest_views],
             focus: pass.focus.is_some(),
             parallel: view.parallel,
             planes: view.frustum(view.near, view.far).planes,

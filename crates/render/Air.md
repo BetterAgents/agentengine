@@ -21,9 +21,29 @@ shadow of something it stays dark, which makes a beam. In a game that is `sky.ai
 - **`lamps`** makes only the lamps brighter in the air. A beam at the side of a bright floor is hard to see in reality.
 - A lamp has a shadow in the air when it has one on surfaces: its own map, or one with `Node::casts`. Particles with a
   `shadow` throw theirs into it too.
-- **`Cloud`** is a box or a ball with soft sides, turned and stretched as you like. It adds to the rest, throws no shadow
-  and stands still. Move it, or change its density, to let it drift. A picture has the nearest 64, up to 160 metres from
-  the eye. Behind that the air is even.
+- **`Cloud`** is a box or a ball with soft sides, turned and stretched as you like. Move it, or change its density,
+  to let it drift. A picture has the nearest 64, up to 160 metres from the eye. Behind that the air is even.
+
+## Shadows of the air
+
+Give the view `environment.cloud_shadows = true` when loading, then set each cloud's `shadow` from 0 to 1. A value
+of 1 uses all of its density. Through two metres at a density of 0.5 the light falls to 37%. The shadow lies on
+surfaces, in the cloud itself and in the air behind it, wherever the sun or a lamp has a shadow map. A cloud outside
+the picture can still cast one. The nearest 64 that cast within 160 metres of the eye count.
+
+Each face or cascade with clouds takes one draw. Eight steps through each cloud add up its density along the ray,
+with the same soft edges as the eye sees. Clouds and [particles](../particles/Shadows.md) share maps at half the
+width and height of those for solid things. They store how much light was lost, how far away and how spread out.
+Between two thick clouds one behind the other the light is an estimate. Moving a cloud leaves a lamp's solid map intact.
+
+For even mist, `Air::sun` sets how much of the column above a point weakens the sun. At 1 the whole column counts.
+The lower the sun, the longer the way through the mist, down to two degrees above the horizon. With `height = 0`
+that way is endless, so any positive density and strength stop the sun. This works beyond the maps and without them.
+Both `sun` and `shadow` start at 0.
+
+In a game see [mist shadows](../../docs/recipes/mist-shadows.md). The `soft-shadows` overlay shows the shapes,
+strengths and effective densities. `Renderer::cloud_shadows()` and `drawn.cloud_shadows` report the cloud count,
+instances before the sun and lamps, draws, upload and shared map bytes, and the strength of even mist.
 
 ## With a tone and without
 
@@ -69,7 +89,8 @@ second at a lower one, where the scenes themselves take about twice as long.
 - A pass over the solid scene instead of the lookup in each surface was 0.15 to 0.25 ms slower, because it has to
   keep all samples, and it showed steps at edges.
 - Without `air` there is no pass, no texture and no pipeline, and the pictures are the same bit for bit.
-- A view with air has its own pipelines. Load one before `finish_loading`, and call `Particles::for_air`.
+- A view with air has its own pipelines. Load one before `finish_loading`, and call `Particles::for_environment` for
+  the same view. Cloud shadows add one writer to the smoke pipelines. With no caster there is no draw.
 - If clouds come and go, keep an `Air` with a density of 0. Without it the view is made anew each time, with all of its
   maps. While there is no cloud in the picture, such air costs about 0.1 ms.
 - `cargo run --release -p agentengine-render --example air -- --time` measures it, and with a folder it draws a church,

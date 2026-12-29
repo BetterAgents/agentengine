@@ -535,7 +535,7 @@ impl Unit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub const ALL: [(&str, Reverb); 8] = [
@@ -561,7 +561,7 @@ mod tests {
     }
 
     /// Only what lies around a frequency.
-    fn band(frames: &[Frame], rate: u32, hz: f32) -> Vec<Frame> {
+    pub(crate) fn band(frames: &[Frame], rate: u32, hz: f32) -> Vec<Frame> {
         let turn = f64::from(TAU * hz / rate as f32);
         let alpha = turn.sin() / 2.8;
         let whole = 1. + alpha;
@@ -590,12 +590,12 @@ mod tests {
         parts.collect()
     }
 
-    fn energy(frames: &[Frame]) -> f64 {
+    pub(crate) fn energy(frames: &[Frame]) -> f64 {
         frames.iter().flatten().map(|&x| f64::from(x) * f64::from(x)).sum()
     }
 
     /// Seconds for 60 dB, from the slope between 5 and 30 dB below the start (Schroeder).
-    fn falls_in(frames: &[Frame], rate: u32) -> f32 {
+    pub(crate) fn falls_in(frames: &[Frame], rate: u32) -> f32 {
         let mut left = energy(frames);
         let whole = left;
         let (mut from, mut to) = (None, None);

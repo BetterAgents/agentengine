@@ -1,18 +1,35 @@
 //! Air that one can see, see `air.wgsl`: a grid in front of the camera, from which every surface, the sky and a guest
 //! look up what the air before them does with their light. It uses the shadow maps and the lamps as they are.
 use super::{Gpu, Graph, Result, ScenePass, View, at, linear, materials::buffer_entry};
-use crate::{Air, AirQuality, Environment, pose::*};
+use crate::{Air, AirQuality, Cloud, Environment, pose::*};
 use agentengine_gpu::{Pipeline, Pipelines, wgpu::*};
 use bytemuck::{Pod, Zeroable};
 use std::path::Path;
 
 const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// How far the grid reaches, in metres. It is always the same, or everything in the air would crawl when it changes.
-const END: f64 = 160.;
+pub(super) const END: f64 = 160.;
 /// Up to about here all slices are as thick as the first. Then they grow with the distance.
 const EVEN: f64 = 3.;
 /// `MOST_CLOUDS` in the shader.
-const CLOUDS: usize = 64;
+pub(super) const CLOUDS: usize = 64;
+
+/// Optical depth per vertical metre of mist on the way to the sun. At the horizon use two degrees.
+pub(super) fn sun(env: &Environment) -> f32 {
+    let (Some(air), Some(sun)) = (&env.air, &env.sun) else { return 0. };
+    if air.sun == 0. || air.density <= 0. {
+        return 0.;
+    }
+    let rise = sun.pose.orthonormal().axes[2][1].max(agentengine_core::real::sin(2f64.to_radians()));
+    (f64::from(air.density) * f64::from(air.sun) / rise).min(f64::from(f32::MAX)) as f32
+}
+
+/// From the same unit box or ball in the eye and in the shadows, including the scale of its parents.
+pub(super) fn shape(cloud: &Cloud, origin: V3) -> Pose {
+    let half = cloud.size.to_array().map(|v| f64::from(v) * 0.5);
+    let place = cloud.place.relative(origin);
+    Pose { axes: std::array::from_fn(|i| scale(place.axes[i], half[i])), ..place }
+}
 
 /// Shadows of smoke and of the clouds overhead are independent.
 pub(super) fn variant(smoke: bool, cover: bool) -> usize {
@@ -220,9 +237,7 @@ impl Room {
             .clouds
             .iter()
             .filter_map(|cloud| {
-                let half = cloud.size.to_array().map(|v| f64::from(v) * 0.5);
-                let place = cloud.place.relative(origin);
-                let place = Pose { axes: std::array::from_fn(|i| scale(place.axes[i], half[i])), ..place };
+                let place = shape(cloud, origin);
                 let radius = place.axes.iter().map(|a| dot(*a, *a)).sum::<f64>().sqrt();
                 let middle = place.origin;
                 let there = cloud.density > 0. && planes.iter().all(|p| dot(p.normal, middle) < p.d + radius);
@@ -252,7 +267,7 @@ impl Room {
 }
 
 /// The rows of the way back. None for something flat.
-fn inverse(place: &Pose) -> Option<[[f32; 4]; 3]> {
+pub(super) fn inverse(place: &Pose) -> Option<[[f32; 4]; 3]> {
     let [x, y, z] = place.axes;
     let whole = dot(x, cross(y, z));
     let rows = [cross(y, z), cross(z, x), cross(x, y)].map(|row| scale(row, 1. / whole));

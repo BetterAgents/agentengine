@@ -304,6 +304,27 @@ impl Batch {
         result.post = view.environment.post().map(material);
         result
     }
+
+    /// A visible cell still needs its old mesh and rows while the replacement
+    /// uploads. Only the sky and the lens at the end of the list belong to the view.
+    pub fn with_environment(&self, env: &Environment) -> (Self, usize) {
+        let mut batch = self.clone();
+        batch.environment.clone_from(env);
+        let used = self.instances.iter().flat_map(|o| o.materials.iter().flatten()).max().map_or(0, |&i| i + 1);
+        batch.materials.truncate(used);
+        let mut material = |m: &Material| {
+            if let Some(index) =
+                batch.materials.iter().position(|v| v.same(m) && v.priority == m.priority && v.polish == m.polish)
+            {
+                return index;
+            }
+            batch.materials.push(m.clone());
+            batch.materials.len() - 1
+        };
+        batch.sky = env.behind().map(&mut material);
+        batch.post = env.post().map(material);
+        (batch, used)
+    }
 }
 
 impl Object {

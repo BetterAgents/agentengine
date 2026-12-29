@@ -17,6 +17,7 @@ mod disk;
 mod jobs;
 mod load;
 mod places;
+mod quiet;
 mod rest;
 mod tokens;
 
@@ -25,6 +26,7 @@ use jobs::{BEAT, Ticket};
 pub use jobs::{Job, Kind, State};
 pub use load::{Load, outside};
 pub use places::Places;
+use quiet::Delay;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,14 +72,69 @@ pub fn inside() -> bool {
     std::env::var_os(INSIDE).is_some()
 }
 
+fn configured() -> Option<PathBuf> {
+    match std::env::var_os(SETTING).filter(|value| !value.is_empty()) {
+        Some(own) if own == "off" => None,
+        Some(own) => Some(own.into()),
+        None => usual(),
+    }
+}
+
+/// Read the live tickets without creating a line, taking places or tidying up.
+/// Resolve a relative line folder from `here`, as if a job started there.
+/// Returns `None` when no line is configured and an error for an unreadable line.
+pub fn snapshot(here: &Path) -> io::Result<Option<Vec<Job>>> {
+    configured().map(|folder| jobs::scan(&here.join(folder).join("jobs"), false)).transpose()
+}
+
+/// Keep a linked checkout's build in use for the lifetime of a command, independent of
+/// its line and of any reservation that might expire first. Every linked worktree has a
+/// regular `.git` file of its own. A command in a submodule can use the outer build too.
+pub fn using(folder: &Path) -> io::Result<Vec<fs::File>> {
+    let mut locks = Vec::new();
+    for parent in folder.canonicalize()?.ancestors() {
+        let marker = parent.join(".git");
+        match fs::symlink_metadata(&marker) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(data) if data.is_file() => {}
+            _ => continue,
+        }
+        let file = fs::File::open(marker)?;
+        file.try_lock_shared().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => io::Error::other("the worktree is being cleaned"),
+            fs::TryLockError::Error(error) => error,
+        })?;
+        locks.push(file);
+    }
+    Ok(locks)
+}
+
+/// Exclude commands using a linked worktree until the returned file is dropped.
+/// Git must still be able to read the marker for the final check before cleanup.
+pub fn cleaning(folder: &Path) -> io::Result<fs::File> {
+    let file = fs::File::open(folder.join(".git"))?;
+    #[cfg(not(windows))]
+    file.try_lock()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::LockFile;
+        // Windows enforces byte locks on reads. One byte at 4 GiB is beyond the
+        // marker but inside the whole-file shared lock taken by `using`.
+        // SAFETY: this is an open file handle, kept until cleanup finishes.
+        #[allow(unsafe_code)]
+        if unsafe { LockFile(file.as_raw_handle(), 0, 1, 1, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
 impl Line {
     /// `None` when it is switched off, or when its folder cannot be used: that must not keep anybody from working.
     pub fn here() -> Option<Self> {
-        let folder = match std::env::var_os(SETTING).filter(|value| !value.is_empty()) {
-            Some(own) if own == "off" => return None,
-            Some(own) => own.into(),
-            None => usual()?,
-        };
+        let folder = configured()?;
         let line = Self::at(&folder, std::thread::available_parallelism().map_or(4, usize::from)).ok()?;
         Some(Self { has_turn: inside(), ..line })
     }
@@ -138,13 +195,48 @@ impl Line {
         self.take(what, Kind::Quiet, most, DRAIN, wait)
     }
 
+    /// As [Self::quiet], with the usual reservation for the line at the time of admission.
+    /// Three minutes, or one once other jobs have waited more than ten minutes today.
+    pub fn quiet_default(&self, what: &str, wait: impl FnMut(&[Job]) -> bool) -> io::Result<Option<Turn>> {
+        self.take(what, Kind::Quiet, Duration::ZERO, DRAIN, wait)
+    }
+
+    /// Register a check before it waits for the gate lock. Join the processor queue only when it has
+    /// the lock, behind any measurements already waiting. The caller keeps the file locked for the check.
+    pub fn gate(&self, full: bool, path: &Path, lock: &fs::File) -> io::Result<Turn> {
+        let (what, kind) =
+            if full { ("agentengine-gate check --full", Kind::Long) } else { ("agentengine-gate check", Kind::Short) };
+        let jobs = self.folder.join("jobs");
+        let waiting = Ticket::start(&jobs, what, kind, Some(path), true)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                eprintln!("Waiting for another {}check", if full { "full " } else { "" });
+                lock.lock()?;
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let order = places::open(&self.folder.join("order"))?;
+        jobs::enter(&order)?;
+        let ticket = Ticket::start(&jobs, what, kind, Some(path), false)?;
+        drop(waiting);
+        let mut told = false;
+        let turn = self.admit(ticket, order, Duration::ZERO, DRAIN, |_| {
+            if full && !std::mem::replace(&mut told, true) {
+                eprintln!("Waiting for a long turn");
+            }
+            true
+        })?;
+        Ok(turn.expect("the gate always waits"))
+    }
+
     fn take(
         &self,
         what: &str,
         kind: Kind,
         most: Duration,
         drain: Duration,
-        mut wait: impl FnMut(&[Job]) -> bool,
+        wait: impl FnMut(&[Job]) -> bool,
     ) -> io::Result<Option<Turn>> {
         if self.has_turn && std::env::var_os(INSIDE).is_some_and(|kind| kind == Kind::Quiet.name()) {
             // Keep the outer deadline and environment, even for a spare job.
@@ -157,10 +249,23 @@ impl Line {
         // each see the other waiting and both start. Never hold this lock over a callback, sleep or command.
         let order = places::open(&self.folder.join("order"))?;
         jobs::enter(&order)?;
-        let mut ticket = Ticket::new(&self.folder.join("jobs"), what, kind)?;
+        let ticket = Ticket::new(&self.folder.join("jobs"), what, kind)?;
+        self.admit(ticket, order, most, drain, wait)
+    }
+
+    fn admit(
+        &self,
+        mut ticket: Ticket,
+        order: fs::File,
+        most: Duration,
+        drain: Duration,
+        mut wait: impl FnMut(&[Job]) -> bool,
+    ) -> io::Result<Option<Turn>> {
+        let kind = ticket.job.kind;
         let (mut beat, mut told) = (Instant::now(), None);
         let (mut places, mut calm) = (self.places(), Instant::now());
         let mut clearing: Option<(Instant, String)> = None;
+        let mut delay: Option<Delay> = None;
         loop {
             if self.has_turn {
                 break;
@@ -168,9 +273,14 @@ impl Line {
             if let Some((began, running)) = &clearing
                 && began.elapsed() >= drain
             {
+                let held = delay.take().map_or(Duration::ZERO, |delay| delay.finish(&ticket.job));
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("no quiet after {} s, still running at the last look: {running}", drain.as_secs()),
+                    format!(
+                        "no quiet after {} s, still running at the last look: {running}. Others waited {:.2} s in total",
+                        drain.as_secs(),
+                        held.as_secs_f64()
+                    ),
                 ));
             }
             let before = match ticket.before(calm.elapsed() > CALM) {
@@ -213,12 +323,17 @@ impl Line {
                     before.iter().map(Job::to_string).collect::<Vec<_>>().join(", ")
                 };
                 if ticket.job.until.is_none() {
+                    let start = Instant::now();
+                    delay = Some(Delay::new(&self.folder, start, start + drain));
                     ticket.job.until = Some(SystemTime::now() + drain);
                     ticket.tell()?;
                 }
             }
             if beat.elapsed() >= BEAT {
                 ticket.tell()?;
+                if let Some(delay) = &mut delay {
+                    delay.sample(&ticket.job);
+                }
                 beat = Instant::now();
             }
             order.unlock()?;
@@ -230,6 +345,9 @@ impl Line {
                 }
             }
             if !wait(&before) {
+                if let Some(delay) = delay {
+                    delay.finish(&ticket.job);
+                }
                 return Ok(None);
             }
             if kind == Kind::Long && places.free() < self.all.div_ceil(2) {
@@ -240,7 +358,8 @@ impl Line {
         }
         ticket.job.state = State::Runs;
         if kind == Kind::Quiet {
-            return Turn::quiet(self, ticket, places, most).map(Some);
+            let most = if most.is_zero() { quiet::usual(&self.folder, SystemTime::now()) } else { most };
+            return Turn::quiet(self, ticket, places, most, delay).map(Some);
         }
         ticket.tell()?;
         drop(order);
@@ -270,7 +389,7 @@ pub struct Turn {
     kind: Kind,
     deadline: Option<Instant>,
     end: Option<Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Duration>>,
 }
 
 impl Turn {
@@ -288,10 +407,19 @@ impl Turn {
         self.deadline
     }
 
-    fn quiet(line: &Line, mut ticket: Ticket, places: Places, most: Duration) -> io::Result<Self> {
+    fn quiet(
+        line: &Line,
+        mut ticket: Ticket,
+        mut places: Places,
+        most: Duration,
+        delay: Option<Delay>,
+    ) -> io::Result<Self> {
         // No pipe: after the deadline cargo must be able to finish without our token thread.
         debug_assert_eq!(places.held(), line.all);
-        let deadline = Instant::now() + most;
+        let start = Instant::now();
+        let deadline = start + most;
+        let mut delay = delay.unwrap_or_else(|| Delay::new(&line.folder, start, deadline));
+        delay.reserve(deadline);
         ticket.job.until = Some(SystemTime::now() + most);
         ticket.job.places = places.held();
         ticket.tell()?;
@@ -302,8 +430,11 @@ impl Turn {
                     break;
                 }
                 let _ = ticket.tell();
+                delay.sample(&ticket.job);
             }
-            drop(places);
+            let held = delay.finish(&ticket.job);
+            places.give(places.held());
+            held
         })?;
         Ok(Self {
             flags: None,
@@ -331,7 +462,10 @@ impl Turn {
             share.begin();
         }
         let (end, ends) = channel();
-        let thread = std::thread::Builder::new().name("turn".into()).spawn(move || share.tend(&ends))?;
+        let thread = std::thread::Builder::new().name("turn".into()).spawn(move || {
+            share.tend(&ends);
+            Duration::ZERO
+        })?;
         Ok(Self { flags, jobs: jobs.max(1), kind, deadline: None, end: Some(end), thread: Some(thread) })
     }
 
@@ -345,12 +479,21 @@ impl Turn {
             command.env("CARGO_MAKEFLAGS", flags);
         }
     }
+
+    /// Release this turn and report the combined wait of other jobs during a quiet turn.
+    pub fn finish(mut self) -> Duration {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Duration {
+        drop(self.end.take());
+        self.thread.take().and_then(|thread| thread.join().ok()).unwrap_or_default()
+    }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        drop(self.end.take());
-        self.thread.take().map(JoinHandle::join);
+        self.stop();
     }
 }
 

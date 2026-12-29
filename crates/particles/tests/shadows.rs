@@ -101,6 +101,51 @@ fn smoke_darkens_only_what_is_behind_it() -> Result<()> {
 }
 
 #[test]
+fn smoke_and_a_cloud_share_the_sun_but_each_can_stop_casting() -> Result<()> {
+    let mut stage = yard()?;
+    low_sun(&mut stage);
+    let at = [-3., 3., 0.];
+    let (mut particles, _) = smoke(&stage, &format!("{BALL}shadow = 0.2"), at)?;
+    let place = Transform3D::new(Basis::IDENTITY, Vec3::from(at)).into();
+    let cloud = Cloud { place, size: Vec3::splat(2.), ..Default::default() };
+    let env = &mut stage.view.environment;
+    env.cloud_shadows = true;
+    env.air = Some(Air { density: 0., clouds: vec![cloud], ..Default::default() });
+    particles.for_environment(&stage.gpu, &stage.renderer, 1, env)?;
+    stage.renderer.load(&stage.gpu, &stage.scene, &stage.view)?;
+    particles.finish_loading();
+    stage.renderer.finish_loading();
+    let made = stage.gpu.pipelines_made();
+    let mut take = |smoke, shadow| -> Result<Image> {
+        let env = &mut stage.view.environment;
+        env.guest_shadows = smoke;
+        env.air.as_mut().unwrap().clouds[0].shadow = shadow;
+        let image = stage.draw(&mut particles)?;
+        let report = stage.renderer.cloud_shadows().unwrap();
+        assert_eq!(report.clouds, usize::from(shadow > 0.));
+        Ok(image)
+    };
+    let open = take(false, 0.)?;
+    let smoke = take(true, 0.)?;
+    let cloud = take(false, 1.)?;
+    let both = take(true, 1.)?;
+    for alone in [&smoke, &cloud] {
+        assert!(
+            middle(&both) + 4. < middle(alone) && middle(alone) + 4. < middle(&open),
+            "{} {} {}",
+            middle(&both),
+            middle(alone),
+            middle(&open)
+        );
+    }
+    assert!(take(false, 1.)?.rgba == cloud.rgba);
+    assert!(take(true, 0.)?.rgba == smoke.rgba);
+    assert!(take(false, 0.)?.rgba == open.rgba);
+    assert_eq!(made, stage.gpu.pipelines_made());
+    Ok(())
+}
+
+#[test]
 fn all_that_can_be_drawn_casts_a_shadow() -> Result<()> {
     let mut stage = yard()?;
     low_sun(&mut stage);

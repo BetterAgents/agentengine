@@ -341,6 +341,9 @@ fn lit_surface() -> SurfaceLight {
         if COVER {
             shadow *= cover_through(VERTEX);
         }
+        if AIR != 0u {
+            shadow *= mist_through(VERTEX);
+        }
         add_light(&sun, s, frame.sun, frame.sun_color * shadow, frame.sun_specular);
     }
     // Without shadows the sun is light like any other.
