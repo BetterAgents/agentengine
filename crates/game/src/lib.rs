@@ -57,8 +57,12 @@ mod library;
 mod look;
 mod map_shaders;
 mod matching;
+#[cfg(not(feature = "packaged"))]
+pub use matching::cook_motions;
 mod materials;
 mod menu;
+#[cfg(feature = "mods")]
+mod mods;
 pub mod motion;
 mod names;
 #[cfg(feature = "multiplayer")]
@@ -127,7 +131,7 @@ pub use focus::Focus;
 pub use frame::{Flat, Frame, Marks, Painter2, fonts};
 pub use framing::{FrameSize, Framing, RigFrame, Thirds};
 pub use freeze::Freeze;
-pub use game::{Game, Mouse, Place, Settings, Sound, Spot, Start, Step};
+pub use game::{Game, Mods, Mouse, Place, Settings, Sound, Spot, Start, Step, Voice};
 pub use grip::{Gamepad, Grip};
 pub use look::{
     Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, LayerField, Light, LightChannels, Look, Mapping,
@@ -135,10 +139,10 @@ pub use look::{
 };
 pub use look::{BlocksLight, Cover, MirrorRoom, Rays, Reflections, Upscale};
 pub use look::{ShadowQuality, Sky, SkyAir, SkyField, Smoothing, Style, Tone, Vary, Weathering, types};
-#[cfg(feature = "multiplayer")]
-pub use net::Multiplayer;
 #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]
 pub use net::NetPlay;
+#[cfg(feature = "multiplayer")]
+pub use net::{Hears, Multiplayer};
 pub use order::System;
 pub use pages::{Pages, Preference};
 #[cfg(not(feature = "packaged"))]
@@ -153,7 +157,7 @@ pub use saves::Saved;
 #[cfg(not(feature = "packaged"))]
 pub use session::Moment;
 pub use session::State;
-pub use sound::{Change, Echo, Hearing, LOOPS, Music, Room, SOUNDS, SoundSource, Sounds, Surface};
+pub use sound::{Change, Echo, EchoMode, Hearing, LOOPS, Music, Room, SOUNDS, SoundSource, Sounds, Surface};
 pub use stage::Opening;
 pub use surface::Sway;
 pub use trail::Trail;
@@ -213,7 +217,7 @@ pub mod prelude {
         Trail, Tuning, View, WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
-    pub use crate::{Multiplayer, net};
+    pub use crate::{Hears, Multiplayer, net};
     #[cfg(feature = "physics")]
     pub use crate::{
         Navigation,

@@ -9,6 +9,11 @@ ran over budget at the 95th percentile. In town, the extra time for
 a step with a cell change exceeded 4 ms at the 99th percentile.
 The first response time without a map remains unsettled.
 
+**Note on picture timing.** The 19.853 ms below is for a picture roughly
+once a second. Sleeping between samples can slow the processor. The
+[frame measurements](2026-12-28-walk-frame-times.md) check its speed,
+draw every tick and measure submissions in a separate window run.
+
 ## Results
 
 | Test | Goal | Result | Verdict |

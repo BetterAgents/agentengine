@@ -36,11 +36,26 @@ struct Transient {
 /// One ordered command stream. Submit before reusing transient textures.
 pub struct Graph {
     pub encoder: CommandEncoder,
+    finished: Vec<CommandBuffer>,
     timer: Option<Timer>,
     pool: Vec<Transient>,
     recording: Arc<()>,
+    submission: Option<Submission>,
     used: usize,
     recording_times: Option<RecordingTimes>,
+}
+
+/// Whether one recording reached the queue successfully.
+#[derive(Clone, Debug)]
+pub struct Submission(Arc<AtomicBool>);
+
+impl Submission {
+    /// True once the queue accepted this recording without an error. A recording
+    /// that was abandoned or returned a submission error stays false. This does
+    /// not tell whether work has finished or a frame has been presented.
+    pub fn submitted(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// For a single capture. Starting the next pass closes the previous interval, so setup in
@@ -84,7 +99,9 @@ impl Graph {
         });
         let graph = Self {
             recording: Arc::new(()),
+            submission: None,
             encoder: device.create_command_encoder(&Default::default()),
+            finished: Vec::new(),
             timer,
             pool: Vec::new(),
             used: 0,
@@ -97,12 +114,28 @@ impl Graph {
     /// Start a frame. Discard an abandoned command stream and make its
     /// transients available again after an early return.
     pub fn begin(&mut self, gpu: &Gpu) {
-        self.encoder = gpu.device.create_command_encoder(&Default::default());
+        drop(self.replace_encoder(gpu));
+        self.finished.clear();
         if let Some(t) = &mut self.timer {
             t.labels.clear();
             t.missed = false;
         }
         self.recycle();
+    }
+    fn replace_encoder(&mut self, gpu: &Gpu) -> CommandEncoder {
+        std::mem::replace(&mut self.encoder, gpu.device.create_command_encoder(&Default::default()))
+    }
+    /// Insert a command buffer after the commands so far and continue on a fresh encoder.
+    /// All parts of the recording go to the queue together at [`Self::submit`].
+    ///
+    /// Use the same device for the graph and the buffer. For commands outside wgpu's
+    /// tracking, keep shared resources alive until the GPU finishes and restore the
+    /// states wgpu expects. Initialize even the outputs through wgpu before insertion
+    /// so that a later first read does not clear them.
+    pub fn insert(&mut self, gpu: &Gpu, buffer: CommandBuffer) {
+        let encoder = self.replace_encoder(gpu);
+        self.finished.push(encoder.finish());
+        self.finished.push(buffer);
     }
     /// Measure processor time from the start of each pass to the next, or to submission.
     /// Includes the work in between. No processor clock is read outside a capture.
@@ -113,11 +146,18 @@ impl Graph {
     pub fn take_recording_times(&mut self) -> Vec<(&'static str, Duration)> {
         self.recording_times.take().map(|trace| trace.done).unwrap_or_default()
     }
-    /// Remains live until the encoder is submitted, abandoned or dropped.
+    /// Remains live until the whole recording is submitted, abandoned or dropped.
     pub fn recording(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.recording)
     }
+    /// Follow the current recording across insertions. A native pass that depends
+    /// on its previous commands must drop that history if the recording ended
+    /// without a successful submission. Requesting this allocates once per recording.
+    pub fn submission(&mut self) -> Submission {
+        self.submission.get_or_insert_with(|| Submission(Arc::new(AtomicBool::new(false)))).clone()
+    }
     fn recycle(&mut self) {
+        self.submission = None;
         self.recording = Arc::new(());
         for slot in &mut self.pool[..self.used] {
             slot.idle = false
@@ -211,9 +251,19 @@ impl Graph {
         if let Some(trace) = &mut self.recording_times {
             trace.mark(None);
         }
-        let encoder = std::mem::replace(&mut self.encoder, gpu.device.create_command_encoder(&Default::default()));
+        let encoder = self.replace_encoder(gpu);
+        let submitted = if self.finished.is_empty() {
+            gpu.submit(encoder)
+        } else {
+            // Drain even if device loss prevents the closure from running.
+            let earlier = self.finished.drain(..);
+            gpu.submit_commands(|| earlier.chain([encoder.finish()]))
+        };
+        if let Some(submission) = &self.submission {
+            submission.0.store(submitted.is_ok(), Ordering::Release);
+        }
         self.recycle();
-        let index = gpu.submit(encoder).inspect_err(|_| {
+        let index = submitted.inspect_err(|_| {
             if let Some(timer) = &mut self.timer {
                 timer.labels.clear();
             }
@@ -406,6 +456,116 @@ mod tests {
         drop(graph.compute("after"));
         graph.submit(&gpu)?.wait(&gpu)?;
         assert!(graph.take_recording_times().is_empty());
+        Ok(())
+    }
+    #[test]
+    fn inserted_copies_see_each_pass_in_one_submission() -> Result<()> {
+        let _counters = ONE_AT_A_TIME.lock();
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 3)?;
+        let recording = graph.recording();
+        let first = graph.submission();
+        let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
+        let pixel = |g: &mut Graph| g.transient(&gpu, Extent3d::default(), TextureFormat::Rgba8Unorm, 1, usage);
+        let view = pixel(&mut graph)?;
+        let clear = |g: &mut Graph, name, color| {
+            let attachment = RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(color), store: StoreOp::Store },
+            };
+            drop(g.render(name, &[Some(attachment)], None));
+        };
+        let read = initialized(&gpu, "pixels", &[0; 12], BufferUsages::COPY_DST | BufferUsages::MAP_READ)?;
+        let copy = |encoder: &mut CommandEncoder, offset| {
+            let layout = TexelCopyBufferLayout { offset, ..Default::default() };
+            let to = TexelCopyBufferInfo { buffer: &read, layout };
+            encoder.copy_texture_to_buffer(view.texture().as_image_copy(), to, Extent3d::default());
+        };
+        // Mapping on the first encoder must wait even for the copy on the last.
+        let (tx, rx) = mpsc::channel();
+        graph.encoder.map_buffer_on_submit(&read, MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        graph.start_recording_times();
+        for (offset, name, color) in [(0, "before", Color::RED), (4, "between", Color::GREEN)] {
+            clear(&mut graph, name, color);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            copy(&mut encoder, offset);
+            graph.insert(&gpu, encoder.finish());
+            assert!(recording.ptr_eq(&graph.recording()));
+        }
+        assert_ne!(view.texture(), pixel(&mut graph)?.texture());
+        clear(&mut graph, "after", Color::BLUE);
+        copy(&mut graph.encoder, 8);
+        let last = graph.submission();
+        assert!(!first.submitted() && !last.submitted());
+        let frame = graph.submit(&gpu)?;
+        assert!(first.submitted() && last.submitted());
+        assert!(recording.upgrade().is_none());
+        let times = frame.wait(&gpu)?;
+        let names = ["before", "between", "after"];
+        if gpu.features.contains(Features::TIMESTAMP_QUERY) {
+            assert_eq!(times.unwrap().passes.iter().map(|p| p.0).collect::<Vec<_>>(), names);
+        }
+        assert_eq!(graph.take_recording_times().iter().map(|p| p.0).collect::<Vec<_>>(), names);
+        delivered(&rx)?.map_err(fault)?;
+        let pixels = read.get_mapped_range(..).map_err(fault)?;
+        assert_eq!(&*pixels, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+        Ok(())
+    }
+    #[test]
+    fn abandonment_and_submission_errors_leave_no_pending_buffers() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 0)?;
+        let read = initialized(&gpu, "values", &[1; 16], BufferUsages::COPY_DST | BufferUsages::MAP_READ)?;
+        let record = |g: &mut Graph| {
+            let recording = g.recording();
+            g.encoder.clear_buffer(&read, 0, Some(4));
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.clear_buffer(&read, 4, Some(4));
+            g.insert(&gpu, encoder.finish());
+            g.encoder.clear_buffer(&read, 8, Some(4));
+            recording
+        };
+        let check = |g: &mut Graph, value| -> Result<()> {
+            let bytes = gpu.map_read(&read, g.submit(&gpu)?.index)?;
+            assert_eq!(&bytes[..12], &[value; 12]);
+            assert_eq!(&bytes[12..], &[0; 4]);
+            drop(bytes);
+            read.unmap();
+            Ok(())
+        };
+        let abandoned = record(&mut graph);
+        let cancelled = graph.submission();
+        graph.begin(&gpu);
+        assert!(abandoned.upgrade().is_none());
+        graph.encoder.clear_buffer(&read, 12, Some(4));
+        let ordinary = graph.submission();
+        check(&mut graph, 1)?;
+        assert!(ordinary.submitted() && !cancelled.submitted());
+
+        // An earlier error is reported, but the copies still go to the queue.
+        let submitted = record(&mut graph);
+        let uncertain = graph.submission();
+        gpu.errors.lock().unwrap().first = Some(Fault::new("earlier"));
+        assert_eq!(graph.submit(&gpu).err().unwrap().cause, "earlier");
+        assert!(submitted.upgrade().is_none());
+        assert!(!uncertain.submitted());
+        assert!(graph.finished.is_empty());
+        check(&mut graph, 0)?;
+
+        let failed = record(&mut graph);
+        let lost = graph.submission();
+        gpu.errors.lock().unwrap().lost = true;
+        assert_eq!(graph.submit(&gpu).err().unwrap().cause, DEVICE_LOST);
+        assert!(failed.upgrade().is_none());
+        assert!(!lost.submitted());
+        assert!(graph.finished.is_empty());
+        let pending = graph.submission();
+        drop(graph);
+        assert!(!pending.submitted() && ordinary.submitted());
         Ok(())
     }
     #[test]

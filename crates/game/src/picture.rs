@@ -116,7 +116,7 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 16] = [
+pub const OVERLAYS: [&str; 17] = [
     "names",
     "bounds",
     "axes",
@@ -133,6 +133,7 @@ pub const OVERLAYS: [&str; 16] = [
     "blockers",
     "motion",
     "rays",
+    "sound",
 ];
 /// What a person sees with F3, one after the other.
 pub const STAGES: [&[&str]; 2] = [&["names", "bounds"], &["physics", "nav", "bones", "lights"]];
@@ -1337,7 +1338,7 @@ impl Painter {
             self.pass.draw_layer(&mut pass, 1);
         }
         self.refer();
-        self.pending.push(self.graph.submit(&self.gpu)?);
+        self.pending.push(Renderer::submit(&self.gpu, &mut self.graph)?);
         self.look_at_times()?;
         let Some(([x, y], size)) = picture.keep else { return Ok((painted, picture.displayed)) };
         let whole = view.texture().clone();

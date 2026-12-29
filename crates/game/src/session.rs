@@ -591,8 +591,18 @@ impl Session<dyn AnyGame> {
     /// Ask what somebody hears from a place: `ask` gets the world with its walls and rooms.
     pub fn heard_from<R>(&self, ear: Ear, ask: impl FnOnce(&Around) -> R) -> R {
         let game = &self.state.game;
+        let world = game.world();
+        self.now.refresh_followers(world);
         let walls = |from, to, flat| sound::wall_in(game, from, to, flat);
-        ask(&Around { world: game.world(), ear, walls: &walls, usual: self.settings.hearing })
+        let hits = |from, way, most, flat| sound::hit_in(game, from, way, most, flat);
+        ask(&Around {
+            world,
+            ear,
+            walls: &walls,
+            hits: &hits,
+            motion: self.now.motion.as_deref(),
+            usual: self.settings.hearing,
+        })
     }
     /// What a picture takes from the game itself.
     pub fn live(&self) -> Live<'_> {
@@ -951,6 +961,33 @@ impl Session<dyn AnyGame> {
     /// Take what the tick has told.
     fn listen(&mut self, can_load: bool) {
         let mut told = std::mem::take(&mut self.state.told);
+        if told.cut_all {
+            self.now.leave_world();
+        }
+        told.sounds.retain(|sound| {
+            if let Some(fault) = sound.problem() {
+                told.faults.push(fault);
+                return false;
+            }
+            true
+        });
+        // A cut can be followed by another tick before the next picture. Observe it before draining Told.
+        let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
+        if hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late) {
+            let ear = match (&self.controls.eye, &self.controls.flat) {
+                (Some(eye), _) => Ear::Space(eye.place),
+                (None, Some(flat)) => Ear::Flat {
+                    center: flat.to_world(self.controls.size * 0.5),
+                    height: (self.controls.size.y() / flat.scale) as f32,
+                },
+                _ => Ear::Nowhere,
+            };
+            let mut motion = self.now.motion.take().unwrap_or_default();
+            self.heard_from(ear, |around| motion.tick(around, &told));
+            self.now.motion = Some(motion);
+        } else {
+            self.now.motion = None;
+        }
         #[cfg(feature = "multiplayer")]
         {
             self.emitted = std::mem::take(&mut told.emitted);
@@ -1289,6 +1326,7 @@ impl<G: Game> Session<G> {
             self.places.restore(sample, &mut self.cuts);
         }
         self.trail.begin(self.state.game.world(), self.tick);
+        self.now.leave_world();
         self.quit = false;
         self.queue.clear();
         self.log.clear();
@@ -1397,6 +1435,7 @@ impl Session<dyn AnyGame> {
         (self.seed, self.tick) = (replay.seed, replay.from);
         self.edited();
         self.trail.begin(self.state.game.world(), self.tick);
+        self.now.leave_world();
         self.script = Some(Script { replay, next: 0, differs: false });
         Ok(())
     }

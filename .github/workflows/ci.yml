@@ -8,10 +8,10 @@ on:
   push:
     branches: [main]
 
-# A new push to a pull request ends the run before it. On `main` a run goes on, and only the newest commit waits.
-# Each entry of a merge queue has a ref of its own, so none ends another.
+# A new push to a pull request ends the run before it. Each entry of the merge queue and each commit on `main` has a
+# group of its own, because a commit that changes a dependency has to save the caches.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -44,8 +44,9 @@ env:
     --skip sixty_four_voices_in_two_rooms
 
 jobs:
-  # The gate knows which tests a file reaches, and every other job follows what it says. `main` also runs what takes
-  # minutes after each change of code. The first parent of what GitHub checks out is the commit before it.
+  # The gate knows which tests a file reaches, and every other job follows what it says. The queue has tested the commit
+  # that comes to `main`, which only runs what takes too long for the queue, or everything to save new caches. The first
+  # parent of what GitHub checks out is the commit before it.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -61,6 +62,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - run: cargo build -p agentengine-gate
       - id: jobs
         run: target/debug/agentengine-gate jobs HEAD^1 ${{ github.event_name == 'push' && '--main' || '' }} | tee -a "$GITHUB_OUTPUT"
@@ -94,6 +96,7 @@ jobs:
           key: ${{ matrix.system }}
           workspaces: ". -> target/${{ matrix.system }}"
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - run: sh tools/check-${{ matrix.system }}.sh
 
   # Another set of features, so nothing of it is of use to the other jobs.
@@ -109,6 +112,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - run: cargo test -p agentengine-physics --features threads
 
   # With pictures from Mesa's lavapipe.
@@ -124,6 +128,8 @@ jobs:
     timeout-minutes: 120
     env:
       AGENTENGINE_GPU: software
+      # Mesa compiles each shader for the processor. Kept with the crates, that takes a sixth from the tests.
+      MESA_SHADER_CACHE_DIR: /home/runner/mesa
       PACKAGES: ${{ matrix.packages }}
       ONLY: ${{ matrix.only }}
     steps:
@@ -131,13 +137,15 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           packages="libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers"
-          sudo apt-get install -qy --no-install-recommends $packages ||
-            { sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends $packages; }
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends $packages
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.part }}
+          key: ${{ matrix.part == 'docs' && 'game' || matrix.part }}
+          cache-directories: /home/runner/mesa
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       # The tests build new games without the network.
       - run: cargo fetch --locked
       - run: cargo test $PACKAGES --no-fail-fast -- $ONLY $SLOW
@@ -159,6 +167,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - run: cargo test $PACKAGES --no-fail-fast -- $SLOW
 
   # The one check that a rule for `main` has to name. No Mac is in it: GitHub is often short of them.
