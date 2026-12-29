@@ -110,6 +110,9 @@ pub fn eye(
     }
     let (name, turned) = alone(name).map_or((name, 0.), |own| (own.name, own.turned));
     let entity = find(name)?;
+    // A speaker may carry a turned, animated child. Keep the whole figure on
+    // its own layer but frame the same face that speaks.
+    let entity = if is_whole { entity } else { crate::speak::figure(world, entity) };
     let place = places.global(world, entity, weight);
     if is_whole {
         return Ok(whole(place, body(world, entity, items, library), turned, size));
@@ -220,6 +223,7 @@ pub fn bone(
 pub fn follow(mut eye: Eye, name: &str, world: &World, poses: &Poses, weight: f64, library: &Library) -> Eye {
     let Some(Alone { name, .. }) = alone(name).filter(|_| name.starts_with("face:")) else { return eye };
     let Some(entity) = world.find(name) else { return eye };
+    let entity = crate::speak::figure(world, entity);
     let Some([is, rests]) = bone("head", entity, world, poses, weight, library) else { return eye };
     // A little above the bone, where the face is.
     let place = world.global(entity);
@@ -277,6 +281,36 @@ mod tests {
         assert!(seen(0.).length() < 0.03);
         let way = seen(20.);
         assert!(way.y() < -0.1, "it goes down with the head: {way:?}");
+    }
+
+    #[test]
+    fn a_portrait_of_a_speaker_follows_its_turned_child() {
+        let library = Library::new(std::env::temp_dir().join("no such folder"));
+        let mut world = World::new();
+        let speaker = world.spawn("reader");
+        let figure = world.spawn("body");
+        world.insert(speaker, Transform::at(Vec3::RIGHT * 3.));
+        let position = Vec3::new(0.1, 0.2, 0.);
+        world
+            .with(figure, Transform::at(position).look_at(position + Vec3::new(0., 0., 1.)))
+            .with(figure, Animator::playing("mannequin", "idle"));
+        world.attach(figure, Some(speaker)).unwrap();
+        library.prepare(&world);
+        let bow = world.get_mut::<Animator>(figure).unwrap().look_at("spine", Vec3::new(3., -19., 1.));
+        bow.fade = 0.;
+        crate::figures::animate(&mut world, &library, agentengine_core::Tick(0));
+        let places = Places::default();
+        let portrait = |name: &str| eye((name, [256; 2]), &world, &places, 1., &[], &library).unwrap();
+        let followed = |name: &str| follow(portrait(name), name, &world, &Poses::new(), 1., &library).place;
+        let face = "face:reader@30#102030";
+        let body = "face:body@30#102030";
+        assert_eq!(portrait(face).place, portrait(body).place);
+        assert_eq!(followed(face), followed(body));
+        assert_ne!(followed(body), portrait(body).place);
+        assert_ne!(portrait("figure:reader").place, portrait("figure:body").place);
+        let named = figures(&[(face.into(), [256; 2]), ("figure:reader".into(), [256; 2])], &world);
+        assert_eq!(named, [speaker]);
+        assert_eq!(layers(face, &world, &named), 2);
     }
 
     /// A post of two metres that looks to +X, as no other direction is right by chance.
