@@ -57,6 +57,8 @@ impl Scenes {
         let original = self.sources.as_ref()?.original.as_ref()?;
         let make = || {
             let mut stock = original.with_cache(Default::default());
+            // Both can share a template, and its handles stand for names of this one, also after a reload.
+            stock.later = self.later.clone();
             stock.sources = Some(Arc::default());
             Arc::new(stock)
         };
@@ -113,13 +115,13 @@ impl Scenes {
         }
     }
 
-    /// Apply (layer name, asset path, text) in precedence order. The file read for a
-    /// replacement precedes its addition. A game with no layers need not call this.
+    #[cfg(test)]
     pub fn layered(&self, files: impl IntoIterator<Item = (String, String, String)>) -> Result<Self> {
         self.layered_bounded(files, &mut (512 << 20))
     }
 
-    /// Resolve all scenes against the allowance left by the pack, other documents and tables.
+    /// Apply (layer name, asset path, text) in precedence order. The file read for a replacement precedes its
+    /// addition. `left` are the bytes that the pack, other documents and tables have left, and it goes down.
     pub fn layered_bounded<S: AsRef<str>>(
         &self,
         files: impl IntoIterator<Item = (S, S, S)>,
@@ -665,50 +667,16 @@ mod tests {
         for adopted in [false, true] {
             let (mut hot, mut live, pen) = unowned_pen(adopted)?;
             let empty = Scenes::from_texts([("scenes/main.toml", "")]);
-            let stock = Scenes::from_texts([("scenes/main.toml", "entities.pen.ink.amount = 5")]);
-            for cold in [revision(false, 3)?, revision(false, 4)?, empty.clone(), stock, empty] {
+            for cold in [revision(false, 3)?, revision(false, 4)?, empty] {
                 let (mut next, edits) = hot.towards(&cold);
                 let changes = next.reload(&mut live, &edits).unwrap();
                 if cold.sources.is_some() {
-                    assert!(changes.is_empty() && live.protected_sources().next().is_none());
+                    assert!(changes.is_empty());
                 }
                 hot = next;
                 assert_eq!(live.find("pen"), Some(pen));
                 assert_eq!(live.get::<Ink>(pen).unwrap().amount, 37);
                 assert_eq!(live.source_stamp(pen), None);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ownership_changes_cannot_claim_a_replacement_or_an_unstamped_save() -> Result<()> {
-        let stock = |text| Scenes::from_texts([("scenes/main.toml", text)]);
-        for adopted in [true, false] {
-            let (mut hot, mut live, pen) = unowned_pen(adopted)?;
-            for cold in [
-                revision(true, 2)?,
-                revision(false, 2)?,
-                stock(""),
-                stock("entities.pen.ink.amount = 4"),
-                stock("entities.pen.ink.amount = 5"),
-                revision(false, 6)?,
-                revision(true, 7)?,
-                stock(""),
-            ] {
-                let (mut next, edits) = hot.towards(&cold);
-                let before = agentengine_reflect::save(&live);
-                let changes = next.reload(&mut live, &edits).unwrap();
-                let saved = agentengine_reflect::save(&live);
-                assert_eq!(changes.is_empty(), before == saved, "{changes:?}");
-                assert_eq!(live.find("pen"), Some(pen));
-                assert_eq!(live.get::<Ink>(pen).unwrap().amount, 37);
-                assert_eq!(live.source_stamp(pen), None);
-                assert!(live.protected_sources().eq([pen]));
-                // Even a fresh receiver of the saved world must know whose pen this is.
-                let reader = agentengine_reflect::Reader::strict().give(Arc::new(world().types().clone()));
-                (live, _) = agentengine_reflect::load_with(&saved, reader)?;
-                hot = cold;
             }
         }
         Ok(())
@@ -747,35 +715,6 @@ mod tests {
         assert_eq!(live.parent(clip), Some(cap));
         assert_eq!(live.get::<Ink>(cap).unwrap().amount, 37);
         assert_eq!(live.source_stamp(cap), None);
-        Ok(())
-    }
-
-    #[test]
-    fn adopting_a_prefab_ends_the_protection_of_its_old_parts() -> Result<()> {
-        let base = |tip| Scenes::from_texts([("scenes/main.toml", ""), ("prefabs/tip.toml", tip)]);
-        let layered = base("").layered([layer("draw", "prefabs/tip.add.toml", "parts.cap.ink.amount = 1")])?;
-        let mut live = world();
-        layered.load(&mut live, "main")?;
-        let pen = layered.spawn(&mut live, "tip", "pen", ())?;
-        let cap = live.find("pen.cap").unwrap();
-        let stale = !live.source_stamp(cap).unwrap();
-        live.set_source_stamp(cap, Some(stale));
-        let (mut next, edits) = layered.towards(&base("parts.cap.ink.amount = 2"));
-        let changes = next.reload(&mut live, &edits).unwrap();
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].path, "pen.cap/source_stamp");
-        assert_eq!(changes[0].before, stale);
-        assert_eq!(changes[1].path, "pen.cap/source_protected");
-        assert_eq!(changes[1].after, true);
-        assert_eq!(live.get::<Ink>(cap).unwrap().amount, 1);
-        assert!(live.protected_sources().eq([cap]));
-        crate::adopt(&mut live, pen, "main")?;
-        assert!(live.protected_sources().next().is_none());
-        assert_eq!(live.source_stamp(cap), None);
-        let scene = |n| Edits::new().write("scenes/main.toml", format!("entities.pen.parts.cap.ink.amount = {n}"));
-        next.reload(&mut live, &scene(3)).unwrap();
-        next.reload(&mut live, &scene(4)).unwrap();
-        assert_eq!(live.get::<Ink>(cap).unwrap().amount, 4);
         Ok(())
     }
 
@@ -1493,6 +1432,12 @@ mod tests {
             set.spawn(&mut late, "tip", "", ())?;
         }
         assert!((1..20).contains(&budget::STEPS.get()), "{}", budget::STEPS.get());
+        // Worlds with other types take turns without making anything anew.
+        let template = |live: &World| set.template(live.types(), "prefabs/tip.toml");
+        let first = template(&live)?;
+        for _ in 0..3 {
+            assert!(Arc::ptr_eq(&first, &template(&late)?) && Arc::ptr_eq(&first, &template(&live)?));
+        }
         Ok(())
     }
 
@@ -1535,6 +1480,21 @@ mod tests {
             assert_eq!(fault.cause.matches("(column").count(), 1);
             let fault = set.load(&mut world(), "main").err().unwrap();
             assert_eq!((fault.file.as_str(), fault.line), ("mods/two/scenes/main.add.toml", line), "{fault}");
+        }
+        // To find the line of each costs a look at the whole file, so there is an end.
+        let many = |line: fn(usize) -> String| (0..1000).map(line).collect::<String>();
+        for (path, text) in [
+            ("scenes/main.add.toml", many(|i| format!("entities.e{i}.ink = '$no'\n"))),
+            ("scenes/main.add.toml", many(|i| format!("entities.e{i}.nothing = 1\n"))),
+            ("scenes/main.add.toml", many(|i| format!("values.v{i} = 1\n"))),
+            ("values.add.toml", many(|i| format!("v{i} = 1\n"))),
+        ] {
+            let set = stock().layered([layer("two", path, &text)])?;
+            budget::STEPS.set(0);
+            let told = set.check(world().types()).len();
+            assert!((64..200).contains(&told), "{told}");
+            // One for each entity, and one for each look.
+            assert!(budget::STEPS.get() < 1200, "{} looks for {text:.40}", budget::STEPS.get());
         }
         // A mistake of the game stays in its file.
         let base = Scenes::from_texts([("scenes/main.toml", "\n\nentities.pen.ink = '$nothing'")]);
@@ -1593,6 +1553,87 @@ mod tests {
         let fault = count(&set, "many").unwrap_err();
         assert!(fault.cause.contains("more than 220000"), "{fault}");
         assert_eq!(fault.file, "mods/a/scenes/many.add.toml");
+        // What a new scene includes from the game does not count either.
+        let mine = |more: &str| layer("a", "scenes/mine.toml", &format!("include = ['many', 'deep']\n{more}"));
+        let set = base.layered_bounded([mine("entities.extra = {}")], &mut (1 << 20))?;
+        assert_eq!(count(&set, "mine")?, 120_002);
+        let fault = count(&base.layered([mine(&crowds("more"))])?, "mine").unwrap_err();
+        assert!(fault.cause.contains("more than 220001"), "{fault}");
+        assert_eq!(fault.file, "mods/a/scenes/mine.toml");
+        Ok(())
+    }
+
+    #[derive(Clone, Reflect, Component)]
+    struct Hunt {
+        prey: Option<Entity>,
+    }
+
+    #[test]
+    fn a_reload_with_a_new_layer_keeps_what_each_name_means() -> Result<()> {
+        // The files are read in the order of their names, so the one of the layer comes first.
+        let ant = "parts.leg = {}\nhunt.prey = 'leg'";
+        for both in ["", "\nparts.tail = {}\nparts.paw = {}"] {
+            let beast = |part: &str| {
+                format!(
+                    "hunt.prey = '{part}'{}",
+                    if both.is_empty() { format!("\nparts.{part} = {{}}") } else { both.into() }
+                )
+            };
+            let read = || {
+                Scenes::from_texts([
+                    ("prefabs/bee.toml", beast("tail")),
+                    ("prefabs/cat.toml", beast("paw")),
+                    ("scenes/main.toml", "entities.bee.prefab = 'bee'\nentities.cat.prefab = 'cat'".into()),
+                ])
+            };
+            let mut types = world().types().clone();
+            types.add::<Hunt>();
+            let mut live = World::with_types(types);
+            let hot = read();
+            hot.load(&mut live, "main")?;
+            let mods = [
+                layer("a", "prefabs/ant.toml", ant),
+                layer("a", "scenes/main.add.toml", "entities.ant.prefab = 'ant'"),
+            ];
+            // A game checks what it has read before it takes it, and that meets the names in another order.
+            let ahead = read().layered(mods)?;
+            assert!(ahead.check(live.types()).is_empty());
+            let (mut next, edits) = hot.towards(&ahead);
+            next.reload(&mut live, &edits).map_err(|faults| faults.into_iter().next().unwrap())?;
+            let check = |live: &World| {
+                for (who, part) in [("ant", "leg"), ("bee", "tail"), ("cat", "paw")] {
+                    let prey = live.get::<Hunt>(live.find(who).unwrap()).unwrap().prey;
+                    assert_eq!(prey, live.find(&format!("{who}.{part}")), "{who}");
+                }
+            };
+            check(&live);
+            let text = format!("{}\nink.amount = 3", beast("tail"));
+            let (mut last, edits) = next.towards(&{
+                let edited = read().with([("prefabs/bee.toml".to_owned(), Some(Ok(text)))]);
+                edited.layered([
+                    layer("a", "prefabs/ant.toml", ant),
+                    layer("a", "scenes/main.add.toml", "entities.ant.prefab = 'ant'"),
+                ])?
+            });
+            last.reload(&mut live, &edits).map_err(|faults| faults.into_iter().next().unwrap())?;
+            check(&live);
+            assert_eq!(live.get::<Ink>(live.find("bee").unwrap()).unwrap().amount, 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_the_game_hangs_on_an_entity_of_a_layer_goes_with_it() -> Result<()> {
+        let add = |text| stock().layered([layer("a", "scenes/main.add.toml", text)]);
+        let hot = add("entities.hook = {}")?;
+        let mut live = world();
+        hot.load(&mut live, "main")?;
+        let coat = live.spawn("coat");
+        live.attach(coat, live.find("hook"))?;
+        let (mut next, edits) = hot.towards(&add("entities.shelf = {}")?);
+        next.reload(&mut live, &edits).unwrap();
+        assert!(live.find("hook").is_none() && !live.contains(coat));
+        assert!(live.find("shelf").is_some() && live.find("pen").is_some());
         Ok(())
     }
 

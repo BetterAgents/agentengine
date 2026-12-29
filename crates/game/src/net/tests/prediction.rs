@@ -142,6 +142,89 @@ fn start_stop_reverse_and_jump_respond_on_the_next_sample() -> Result {
     Ok(())
 }
 
+type Heard = std::collections::BTreeMap<(u8, NetId), Vec<(u64, u64)>>;
+
+/// 300 ticks with 200 other roots over a link that takes `rate` bytes a tick. Its queue is like that of QUIC:
+/// 16,000 bytes with 32 for each packet, and what is new pushes out the oldest. Returns all that was sent, and
+/// for each kind and root the ticks that arrived, with when.
+fn over_a_link(rate: usize, tells: bool) -> Result<(Vec<Vec<u8>>, Heard)> {
+    use crate::net::room::Authority;
+    let mut host = Play::<Track>::new(7)?;
+    for _ in 0..200 {
+        let world = &mut host.game_mut().world;
+        let e = world.spawn_unnamed();
+        world.with(e, Pawn).with(e, Transform::default());
+    }
+    let mut authority = Authority::new(&host.host.session)?;
+    authority.admit(2, Tick(1))?;
+    assert_eq!(authority.objects.id(host.game().world.find("pawn").unwrap()), Some(1));
+    authority.outgoing(&host.host.session, 2, true)?;
+    let mut queue = std::collections::VecDeque::<Vec<u8>>::new();
+    let (mut sent, mut heard, mut room) = (Vec::new(), Heard::new(), 0);
+    for now in 1..=300 {
+        authority.step(&mut host.host)?;
+        let waiting: usize = if tells { queue.iter().map(Vec::len).sum() } else { 0 };
+        for packet in authority.outgoing_behind(&host.host.session, 2, false, waiting)?.datagrams {
+            sent.push(packet.clone());
+            while queue.iter().map(|p| p.len() + 32).sum::<usize>() + packet.len() > 16_000 {
+                queue.pop_front();
+            }
+            queue.push_back(packet);
+        }
+        room += rate;
+        while let Some(packet) = queue.pop_front_if(|p| p.len() <= room) {
+            room -= packet.len();
+            let mut bytes = &packet[2..];
+            let tick = u64::read(&mut bytes)?;
+            if packet[1] != 3 {
+                heard.entry((packet[1], 0)).or_default().push((tick, now));
+                continue;
+            }
+            u64::read(&mut bytes)?;
+            while !bytes.is_empty() {
+                let id = NetId::read(&mut bytes)?;
+                agentengine_net::stream::get(&mut bytes)?;
+                heard.entry((3, id)).or_default().push((tick, now));
+            }
+        }
+        if queue.is_empty() {
+            room = 0;
+        }
+    }
+    Ok((sent, heard))
+}
+
+#[test]
+fn a_thin_link_brings_the_view_the_motor_and_the_own_root_and_every_other_in_turn() -> Result {
+    let first: [((u8, NetId), u64); 3] =
+        [((agentengine_net::SNAPSHOT, 0), 1), ((crate::net::motion::OWNER, 0), 3), ((3, 1), 3)];
+    // A sample of everything takes 8,000 bytes. These links take 3,000 and 1,500 in that time.
+    for (rate, late, apart) in [(1000, 9, 21), (500, 18, 45)] {
+        let (_, heard) = over_a_link(rate, true)?;
+        for (what, every) in first {
+            let ticks = &heard[&what];
+            // None is missing but those still on their way.
+            assert!(ticks.iter().zip(1..).all(|(&(tick, _), n)| tick == n * every), "{what:?} at {rate}");
+            assert!(ticks.last().unwrap().0 + late >= 300, "{what:?} at {rate}");
+            assert!(ticks.iter().all(|(tick, now)| now - tick <= late), "{what:?} at {rate}");
+        }
+        for id in 2..=201 {
+            let mut before = 0;
+            for tick in heard[&(3, id)].iter().map(|&(tick, _)| tick).chain([300]) {
+                assert!(tick - before <= apart, "root {id} at {rate}: nothing from {before} to {tick}");
+                before = tick;
+            }
+        }
+    }
+    // Without a word about the queue it is always the front that gets lost.
+    let (_, heard) = over_a_link(1000, false)?;
+    assert!(first.iter().all(|(what, _)| heard.get(what).map_or(0, Vec::len) < 10));
+    // A link that takes everything gets the same bytes either way.
+    let (wide, all) = (over_a_link(100_000, true)?, over_a_link(100_000, false)?);
+    assert!(wide.0 == all.0 && wide.1 == all.1);
+    Ok(())
+}
+
 #[test]
 fn two_lost_packets_recover_three_correct_exactly_eight_moves() -> Result {
     for lost in 1..=3 {

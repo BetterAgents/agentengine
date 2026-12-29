@@ -31,7 +31,6 @@ use agentengine_sim::StateHash;
 use agentengine_world::{AnyComponent, Later, Registration, Transform, Transform2, Types};
 use build::{Builder, PREFAB_WORDS, Template, WORDS};
 use file::{File, Kind, VALUES, short};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -209,7 +208,15 @@ impl Scenes {
         if self.sources.is_some() && !cache.seen.contains(types.registration()) {
             add::step(1);
             let own = self.with_map_types(types);
-            if !cache.types.as_ref().is_some_and(|known| known.same(&own)) {
+            if let Some(known) = cache.types.clone()
+                && (own.covers(&known) || known.covers(&own))
+            {
+                // One more type changes nothing in what has no mistake, as without layers.
+                if !known.covers(&own) {
+                    cache.seen.clear();
+                    cache.types = Some(Arc::new(own.into_owned()));
+                }
+            } else {
                 cache.ready.clear();
                 cache.added.clear();
                 cache.stock = None;
@@ -329,6 +336,9 @@ impl Scenes {
     /// References of a prefab that no scene can satisfy.
     fn lost_names(&self, types: &Types, file: &File, template: &Template, known: &BTreeSet<&str>) -> Vec<Fault> {
         let mut builder = Builder::new(self, types, &file.path, &[], false);
+        if self.sources.is_some() {
+            builder.limit(None);
+        }
         for piece in &template.pieces {
             for link in &piece.links {
                 for (_, target) in &link.targets {
@@ -386,6 +396,9 @@ impl Scenes {
         if let Some(values) = self.files.get(VALUES) {
             for (name, node) in values.root.table().into_iter().flatten() {
                 if !files().any(|file| file.used.contains(name)) {
+                    if self.sources.is_some() && faults.len() >= build::FAULTS {
+                        break;
+                    }
                     let cause = format!("{WARNING}the value `{name}` is not used");
                     faults.push(self.fault(values, node.key, cause, format!("write `\"${name}\"`, or delete it")));
                 }
@@ -401,8 +414,7 @@ impl Scenes {
             // Most files of a game have nothing to do with its layers.
             Some(own) if self.is_unchanged(own) => own.clone(),
             _ => {
-                let known = self.cache_for(types).types.clone();
-                let types = known.as_deref().map_or_else(|| self.with_map_types(types), Cow::Borrowed);
+                let types = self.with_map_types(types);
                 let mut builder = Builder::new(self, &types, &file.path, stack, advise);
                 if self.stock(&types).is_some() {
                     builder.limit(own);

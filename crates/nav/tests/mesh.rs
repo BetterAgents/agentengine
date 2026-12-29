@@ -240,6 +240,21 @@ fn areas_have_a_price() {
     near(mesh.path_for(from, to, &boots).unwrap().length(), 20., 0.05);
 }
 
+#[test]
+fn the_shortest_way_counts_only_metres_and_knows_its_limits() {
+    let mud = Piece::zone(Aabb::new(v(10., -1., 0.), v(10., 2., 24.)), "mud");
+    let mut mesh = build([("floor", floor(0., 0., 30., 30., 0.)), ("mud", mud)]);
+    let (from, to) = (v(5., 0., 12.), v(25., 0., 12.));
+    for cost in [50., f32::INFINITY] {
+        mesh.set_area_cost("mud", cost);
+        assert!(mesh.path(from, to).unwrap().length() > 30.);
+        near(mesh.shortest(from, to, 25., 1000).unwrap().length(), 20., 0.05);
+        assert_eq!(mesh.shortest(from, to, 19., 1000), None);
+        assert_eq!(mesh.shortest(from, to, 25., 1), None);
+    }
+    assert_eq!(mesh.shortest(from, v(60., 0., 12.), 100., 1000), None);
+}
+
 /// Rooms with doors, a hill and pillars, over many tiles.
 fn level(random: &mut Random, lowest: f64) -> Vec<(String, Piece)> {
     let mut pieces = vec![("floor".to_owned(), floor(0., 0., 60., 50., 0.))];

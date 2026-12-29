@@ -1,4 +1,6 @@
 //! The loudspeaker without a device: what comes out is measured.
+mod motion;
+
 use super::super::parts::{Echo, Hearing, Music, Room};
 use super::super::{Asked, Now, wav};
 use super::*;
@@ -294,16 +296,17 @@ fn a_camera_cut_keeps_followers_and_replacing_the_world_detaches_them() -> Resul
     assert_eq!(queued[1].sound.place, at(-9.));
     assert!(queued[1].following.is_none());
     assert!(play.log().iter().any(|line| line.contains("click") && line.contains("`by`")));
-    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(-9.), at(6.)]);
+    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(6.), at(-9.)]);
 
     play.load_bytes(&start)?;
     play.host.step();
-    assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.), at(-3.), at(-9.), at(6.)]);
+    assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.), at(-3.), at(6.), at(-9.)]);
     let queued = std::mem::take(&mut play.host.session.sounds);
     play.step(1);
     play.restart()?;
     play.host.step();
-    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(-9.), at(6.), at(-3.)]);
+    // Those that have a voice go on. One that is still on its way belongs to the world before.
+    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(6.), at(-9.)]);
     Ok(())
 }
 
@@ -888,6 +891,20 @@ fn a_queued_cue_uses_the_picture_wall_settings() {
 }
 
 #[test]
+fn new_sounds_take_no_rays_from_the_others_without_a_voice() {
+    let (mut stage, sky, _) = passage(true);
+    let cue = || Sound::new("notes.wav", Vec3::new(0., 1.5, -4.));
+    stage.play(cue());
+    stage.listen(3);
+    stage.play(cue());
+    let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+    (hearing.doors, hearing.rays) = (false, 1);
+    stage.listen(1);
+    let asked: Vec<_> = stage.speaker.short.iter().map(|one| one.way.asked).collect();
+    assert_eq!(asked, [stage.speaker.space.picture; 2]);
+}
+
+#[test]
 fn a_distant_wall_listener_does_not_bypass_a_wall_for_an_audible_camera() {
     let play = |walls| {
         let (mut stage, sky, panel) = passage(true);
@@ -1251,8 +1268,8 @@ fn turning_off_doors_keeps_the_sealed_wall_on_loops_and_short_sounds() {
         for _ in 0..4 {
             stage.listen(1);
             assert!(stage.speaker.paths.borrow().is_none());
-            for way in [stage.speaker.going[0].way, stage.speaker.short[0].way] {
-                assert_eq!(Air::behind(way.wall), sealed, "after {pictures} pictures, {way:?}");
+            for way in [&stage.speaker.going[0].way, &stage.speaker.short[0].way] {
+                assert_eq!(Air::behind(way.wall), sealed, "after {pictures} pictures, wall {}", way.wall);
             }
         }
     }

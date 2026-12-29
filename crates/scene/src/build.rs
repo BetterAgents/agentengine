@@ -27,7 +27,7 @@ const MOST: usize = 250_000;
 const MORE: usize = 100_000;
 
 /// More mistakes than this in one file of a layer are not worth looking for the closest names.
-const FAULTS: usize = 64;
+pub(crate) const FAULTS: usize = 64;
 
 /// An entity to be.
 #[derive(Clone, Default)]
@@ -172,6 +172,8 @@ pub(crate) struct Builder<'a> {
     most: usize,
     /// What the game needs for this file without any layer is free.
     own: usize,
+    /// The files of the game that are counted in `most` and `own`.
+    counted: BTreeSet<String>,
     /// Whether layers have changed something, so that there is a limit for everything.
     is_limited: bool,
     inside: Inside,
@@ -199,26 +201,53 @@ impl<'a> Builder<'a> {
             ..Template::default()
         };
         let inside = Inside::default();
-        Self { scenes, types, advise, stack, is_full: false, most: MOST, own: 0, is_limited: false, inside, out }
+        Self {
+            scenes,
+            types,
+            advise,
+            stack,
+            is_full: false,
+            most: MOST,
+            own: 0,
+            counted: BTreeSet::new(),
+            is_limited: false,
+            inside,
+            out,
+        }
     }
 
     /// Bound what the layers add to a file. `own` is what the game has there.
     pub fn limit(&mut self, own: Option<Arc<Template>>) {
         self.is_limited = true;
-        let (pieces, copied) = own.map_or((0, 0), |own| (own.pieces.len(), own.copied));
-        (self.most, self.own) = (pieces + MORE, copied);
+        self.most = MORE;
+        self.count(own);
+    }
+
+    /// What the game has by itself does not count.
+    fn count(&mut self, own: Option<Arc<Template>>) {
+        if let Some(own) = own {
+            self.most += own.pieces.len();
+            self.own = self.own.saturating_add(own.copied);
+            self.counted.extend(own.uses.iter().cloned());
+        }
     }
 
     fn fault(&mut self, file: &File, at: u32, cause: impl std::fmt::Display, fix: impl Into<String>) {
-        self.out.faults.push(self.scenes.fault(file, at, cause, fix));
+        if !self.has_enough() {
+            self.out.faults.push(self.scenes.fault(file, at, cause, fix));
+        }
     }
     // A substituted table can give unrelated fields the same offset.
     fn fault_at(&mut self, file: &File, node: &Node, at: u32, cause: impl std::fmt::Display, fix: impl Into<String>) {
-        let (file, at) = self.scenes.source(file, at, Some(node));
-        self.out.faults.push(file.fault(at, cause, fix));
+        if !self.has_enough() {
+            let (file, at) = self.scenes.source(file, at, Some(node));
+            self.out.faults.push(file.fault(at, cause, fix));
+        }
     }
     fn warn(&mut self, file: &File, at: u32, cause: impl std::fmt::Display, fix: impl Into<String>) {
-        self.out.warnings.push(self.scenes.fault(file, at, format!("{}{cause}", crate::WARNING), fix));
+        if !self.is_limited || self.out.warnings.len() < FAULTS {
+            self.out.warnings.push(self.scenes.fault(file, at, format!("{}{cause}", crate::WARNING), fix));
+        }
     }
     /// Many mistakes times many names are too much work.
     fn has_enough(&self) -> bool {
@@ -243,6 +272,14 @@ impl<'a> Builder<'a> {
         self.reserve_copies(file, 0, || crate::add::dependency(&file.path));
         let mut order = Vec::new();
         let _ = self.includes(file, &mut Vec::new(), &mut order);
+        // A layer can include a scene of the game. The ones that include others come later.
+        if let Some(stock) = self.scenes.stock(self.types).filter(|_| self.is_limited) {
+            for (file, _) in order.iter().rev().skip(1) {
+                if !self.counted.contains(&file.path) {
+                    self.count(stock.template_in(self.types, &file.path, &[]));
+                }
+            }
+        }
         // Which file has introduced an entity.
         let mut owners: HashMap<String, usize> = HashMap::new();
         for (i, (file, sees)) in order.iter().enumerate() {

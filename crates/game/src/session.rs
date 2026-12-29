@@ -1222,7 +1222,8 @@ impl Session<dyn AnyGame> {
         });
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
         let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
-        let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late);
+        let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late)
+            || self.now.source_motion(self.state.game.world());
         let routes = hearing.is_some_and(sound::Hearing::routes);
         if !routes {
             self.now.forget_paths();
@@ -1242,6 +1243,7 @@ impl Session<dyn AnyGame> {
             if moving {
                 let mut motion = self.now.motion.take().unwrap_or_default();
                 self.heard_from(ear, |around| motion.tick(around, &told));
+                told.faults.extend(motion.problem());
                 self.now.motion = Some(motion);
             }
         }

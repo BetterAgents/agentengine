@@ -44,8 +44,7 @@ assert!(world.has::<Frozen>(player));
   Both leave a handle that only `resume` can bring back. A game can still `despawn` a live entity permanently.
   For file-backed state, pair `save_except` with `restore_with` and supply the omitted handles on load.
 - A file loader can use `set_source_stamp` and `source_stamp` to identify a particular instance across saves.
-  `protect_source` marks a replacement to keep, and `protected_sources` lists those instances. Both stamps
-  and protection are sparse, count towards the state hash, and go away on suspension or removal.
+  A stamp counts towards the state hash and goes away on suspension or removal.
 - `attach(child, parent)`, `parent`, `children`, `global`. A child goes with its parent.
 - `Transform` for space, `Transform2` for flat games. `Random` for random numbers that a replay repeats.
 - `Types` are the components that scene files, saves and agents can name. What the program inserts is added

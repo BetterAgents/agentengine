@@ -25,6 +25,8 @@ pub const FRAME: usize = 960;
 
 const STEP: Duration = Duration::from_millis(10);
 const TAIL: Duration = Duration::from_millis(200);
+/// A game that stands still this long cannot report a release or a lost focus.
+const ALIVE: Duration = Duration::from_secs(1);
 
 fn gain(volume: f32) -> f32 {
     if volume.is_finite() { volume.clamp(0., 2.) } else { 0. }
@@ -96,9 +98,20 @@ pub trait Line: Send + Sync {
 
 /// Nonblocking destination for decoded mono samples, one stream per speaker.
 pub trait Ear: Send {
+    /// Start a 10 ms playout step before any queue measurements or pushes.
+    /// An adapter with a separate hardware reserve can retire one logical
+    /// block here. A sink reporting direct device reads needs no action.
+    fn advance(&mut self) {}
     /// Append samples at [`RATE`].
     fn push(&mut self, speaker: u8, mono: &[f32]);
-    /// Samples queued for this speaker.
+    /// Append the end of a talkspurt. A device that reserves audio for
+    /// the next read can play these samples without waiting for more.
+    fn push_last(&mut self, speaker: u8, mono: &[f32]) {
+        self.push(speaker, mono);
+    }
+    /// Samples queued for this speaker on the clock described by
+    /// [`Self::read_bound`]. If that clock feeds a separate device buffer,
+    /// count its extra delay separately when measuring end to end.
     fn waiting(&self, speaker: u8) -> usize;
     /// Maximum samples at [`RATE`] the sink can drain before the next 10 ms
     /// worker step, summed across all callbacks. The default covers variable
@@ -126,7 +139,7 @@ pub struct State {
     pub capture: Capture,
     /// Playout for each of the eight voice slots.
     pub speakers: [Speaker; 8],
-    /// Last capture problem, or the listener's latest packet fault.
+    /// Last capture, packet or playout problem.
     pub fault: Option<Fault>,
 }
 
@@ -142,6 +155,8 @@ struct Controls {
     held: bool,
     open: bool,
     until: Option<Instant>,
+    /// The last sign of life from the game.
+    seen: Instant,
     discard: bool,
     clear: u8,
     stop: bool,
@@ -156,6 +171,7 @@ impl Controls {
             input: Some(input),
             held: false,
             until: None,
+            seen: Instant::now(),
             discard: false,
             clear: 0,
             stop: false,
@@ -164,7 +180,17 @@ impl Controls {
         }
     }
 
+    fn alive(&mut self, now: Instant) {
+        if self.held && now.saturating_duration_since(self.seen) >= ALIVE {
+            // The key may have been released meanwhile.
+            self.held = self.open;
+            self.discard = true;
+        }
+        self.seen = now;
+    }
+
     fn talk(&mut self, on: bool, now: Instant) {
+        self.alive(now);
         if on {
             // A stall may hide the entire interval between a release and
             // another press. Discard audio recorded during the closed gate.
@@ -178,7 +204,11 @@ impl Controls {
     }
 
     fn authorized(&self, now: Instant) -> bool {
-        !self.stop && self.input.is_none() && !self.discard && (self.held || self.until.is_some_and(|end| now < end))
+        !self.stop
+            && self.input.is_none()
+            && !self.discard
+            && now.saturating_duration_since(self.seen) < ALIVE
+            && (self.held || self.until.is_some_and(|end| now < end))
     }
 
     fn clear(&mut self, speaker: u8) {
@@ -250,11 +280,20 @@ impl Voice {
         self.controls.lock().unwrap().talk(on, now);
     }
 
+    /// Call this with every step or picture of the game. After a second without
+    /// it the microphone closes, since nobody can report a release or a lost
+    /// focus. Push to talk then needs a fresh press.
+    pub fn alive(&self) {
+        let now = Instant::now();
+        self.controls.lock().unwrap().alive(now);
+    }
+
     /// Replace or disable capture, discarding its gate and pending speech
     /// without interrupting listening. A new source needs a fresh talk press.
     pub fn input(&self, mic: Option<Box<dyn Mic>>, tap: Option<Tap>, how: How) {
         let mut controls = self.controls.lock().unwrap();
         controls.held = false;
+        controls.seen = Instant::now();
         controls.open = how.open;
         controls.until = None;
         controls.discard = false;
@@ -333,12 +372,25 @@ impl Line for Ports<'_> {
     }
 }
 
-impl Ear for Ports<'_> {
-    fn push(&mut self, speaker: u8, mono: &[f32]) {
+impl Ports<'_> {
+    fn deliver(&self, speaker: u8, write: impl FnOnce(&mut dyn Ear)) {
         let mut controls = self.controls.lock().unwrap();
         if !controls.stop && controls.clear & (1 << speaker) == 0 {
-            controls.ear.push(speaker, mono);
+            write(&mut *controls.ear);
         }
+    }
+}
+
+impl Ear for Ports<'_> {
+    fn advance(&mut self) {
+        self.controls.lock().unwrap().ear.advance();
+    }
+
+    fn push(&mut self, speaker: u8, mono: &[f32]) {
+        self.deliver(speaker, |ear| ear.push(speaker, mono));
+    }
+    fn push_last(&mut self, speaker: u8, mono: &[f32]) {
+        self.deliver(speaker, |ear| ear.push_last(speaker, mono));
     }
     fn waiting(&self, speaker: u8) -> usize {
         self.controls.lock().unwrap().ear.waiting(speaker)

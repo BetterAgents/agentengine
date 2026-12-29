@@ -248,10 +248,11 @@ mod tests {
                 let flags = [("SMOKE", f64::from(smoke)), ("COVER", f64::from(cover))];
                 let left = settled(&whole, &[&flags]);
                 let [functions, globals] = names(&left);
-                assert_eq!(functions.contains(&"sun_through"), smoke || cover);
                 assert_eq!(functions.contains(&"smoke_through"), smoke);
                 assert_eq!(functions.contains(&"cover_through"), cover);
+                assert_eq!(functions.contains(&"cloud_noise"), cover);
                 assert_eq!(globals.contains(&"sun_smoke"), smoke);
+                assert_eq!(globals.contains(&"cover_tile"), cover);
                 assert!(!globals.contains(&"MIRROR_LEFT"));
             }
         }

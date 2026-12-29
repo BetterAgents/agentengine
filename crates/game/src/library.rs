@@ -26,6 +26,9 @@ pub(crate) const PEER_ASSETS: &str = ".x/peer-assets";
 #[derive(Clone)]
 pub struct Library(Rc<Shelf>, #[cfg(feature = "physics")] Given);
 
+/// Its name, its path below the assets, and what it says.
+type TextFile = (String, String, String);
+
 /// The models that the physics of a game has, and the version of the files at that time.
 #[cfg(feature = "physics")]
 type Given = Rc<RefCell<BTreeMap<String, u32>>>;
@@ -52,6 +55,8 @@ struct Shelf {
     /// What a name of a sound stands for, as long as no file changes.
     takes: RefCell<HashMap<String, Rc<[String]>>>,
     figures: RefCell<Option<Figures>>,
+    /// The graphs that the skins were prepared for, also when a cell brings a figure after an edit.
+    graphs: RefCell<Option<Rc<[TextFile]>>>,
     looked: Cell<Instant>,
     /// How many states were begun with it.
     began: Cell<u32>,
@@ -451,6 +456,7 @@ impl Library {
             saved: RefCell::default(),
             takes: RefCell::default(),
             figures: RefCell::default(),
+            graphs: RefCell::default(),
             looked: Cell::new(Instant::now()),
             began: Cell::new(0),
             land: RefCell::new(land),
@@ -661,6 +667,7 @@ impl Library {
         self.0.fonts.borrow_mut().clear();
         self.0.takes.borrow_mut().clear();
         *self.0.figures.borrow_mut() = None;
+        *self.0.graphs.borrow_mut() = None;
         self.0.heights.borrow_mut().clear();
         self.0.luts.borrow_mut().clear();
         self.0.version.set(self.0.version.get().wrapping_add(1));
@@ -943,6 +950,15 @@ impl Library {
     /// are read directly during development, except in a live room where the cooked contents must agree.
     pub fn texts(&self, folder: &str) -> Result<Vec<(String, String, String)>> {
         self.texts_with(folder, "toml")
+    }
+    /// The graphs of the game. They stay as they were read until the library takes over changes.
+    pub(crate) fn graphs(&self) -> Result<Rc<[TextFile]>> {
+        if let Some(graphs) = &*self.0.graphs.borrow() {
+            return Ok(graphs.clone());
+        }
+        let graphs: Rc<[TextFile]> = self.texts(crate::figures::FOLDER)?.into();
+        *self.0.graphs.borrow_mut() = Some(graphs.clone());
+        Ok(graphs)
     }
     /// The same for files with another ending.
     pub fn texts_with(&self, folder: &str, ending: &str) -> Result<Vec<(String, String, String)>> {

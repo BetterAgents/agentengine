@@ -19,7 +19,7 @@ default = ["remote", "physics", "physics-flat", "multiplayer"]
 multiplayer = ["dep:agentengine-net", "dep:serde"]
 # Explicit host and join with an authenticated peer connection.
 p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3"]
-voice = ["multiplayer", "dep:agentengine-voice", "agentengine-net/voice"]
+voice = ["multiplayer", "dep:agentengine-voice", "agentengine-net/voice", "dep:getrandom"]
 mods = ["dep:agentengine-mods", "dep:blake3", "dep:semver", "dep:serde", "agentengine-core/table-scopes"]
 mods-fast = ["mods", "agentengine-mods/mods-fast"]
 # The socket for agents, and what counts and samples the work of a game for them.
@@ -62,6 +62,7 @@ agentengine-remote = { workspace = true, optional = true, features = ["server"] 
 agentengine-testkit.workspace = true
 blake3 = { workspace = true, optional = true }
 semver = { version = "1", optional = true }
+getrandom = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
 png.workspace = true

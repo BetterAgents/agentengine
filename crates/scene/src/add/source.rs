@@ -1,5 +1,6 @@
 //! The file and the line of a layer that a place in a resolved file comes from.
 use crate::Scenes;
+use crate::build::FAULTS;
 use crate::file::{Data, File, Node, VALUES};
 use agentengine_core::Fault;
 
@@ -79,7 +80,9 @@ impl Scenes {
             let column = format!(" (column {})", file.place(*at).1);
             source.fault(from, fault.cause.strip_suffix(&column).unwrap_or(&fault.cause), fault.fix.clone())
         };
-        file.faults.iter().map(place).collect()
+        // To find the layer takes a look at the whole file.
+        let most = if self.sources.is_some() { FAULTS } else { usize::MAX };
+        file.faults.iter().take(most).map(place).collect()
     }
 
     /// `node` is exact where a constant gives several the same offset. An offset of 0 alone means the whole file.
@@ -91,11 +94,15 @@ impl Scenes {
         }
         let first = inputs.and_then(|inputs| inputs.first()).map(AsRef::as_ref);
         let mut keys = Vec::new();
+        let looked = || {
+            super::step(1);
+            true
+        };
         let known = match node {
             Some(wanted) if std::ptr::eq(wanted, &file.root) => false,
-            Some(wanted) => path(&file.root, &mut keys, &|node| std::ptr::eq(node, wanted)),
+            Some(wanted) => looked() && path(&file.root, &mut keys, &|node| std::ptr::eq(node, wanted)),
             None if at == 0 => false,
-            None => path(&file.root, &mut keys, &|node| node.key == at || node.at == at),
+            None => looked() && path(&file.root, &mut keys, &|node| node.key == at || node.at == at),
         };
         if known {
             return self.writer(file, &keys).unwrap_or((file, at));

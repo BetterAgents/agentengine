@@ -1993,6 +1993,10 @@ fn distant_cells_share_every_pixel_and_return_to_the_same_picture() -> Result<()
     Ok(())
 }
 
+fn cloud_cover() -> Cover {
+    Cover { amount: 0.5, size: 500., height: 1500., shade: 0.75, ..Default::default() }
+}
+
 #[test]
 fn optional_light_maps_keep_the_texture_budget_of_old_materials() -> Result<()> {
     let gpu = Gpu::headless()?;
@@ -2023,6 +2027,8 @@ fn optional_light_maps_keep_the_texture_budget_of_old_materials() -> Result<()> 
         renderer.load(&gpu, &scene, &view)?;
         gpu.check()?;
         view.environment.cover = Some(Cover::default());
+        renderer.load(&gpu, &scene, &view)?;
+        view.environment.cover = Some(cloud_cover());
         let fault = renderer.load(&gpu, &scene, &view).unwrap_err();
         assert!(fault.cause.contains(name) && fault.cause.contains("textures"), "{fault}");
         assert!(fault.fix.contains("material textures"), "{fault}");
@@ -2045,7 +2051,7 @@ fn optional_light_maps_and_air_are_ready_at_the_end_of_loading() -> Result<()> {
         let mut view = View::default();
         view.environment.air = Some(Air::default());
         view.environment.cloud_shadows = rooms;
-        view.environment.cover = cover.then(Cover::default);
+        view.environment.cover = cover.then(cloud_cover);
         view.environment.mirrors = Some(Mirrors {
             rooms: if rooms {
                 vec![RoomMirror { bounds: [[-2.; 3], [2.; 3]], eye: [0., 0., 1.], ..Default::default() }]
@@ -2079,5 +2085,43 @@ fn only_an_explicit_request_can_enable_ray_queries() -> Result<()> {
     } else {
         assert!(!rays.can_trace().unwrap_err().fix.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn two_cloud_tiles_in_one_submission_stay_with_their_views() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut r = renderer(&gpu)?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let scene = Scene::new();
+    let make = |seed| -> Result<View> {
+        let mut view = View::to(&Texture::target(64, 64)?)?;
+        view.camera.axes = [[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]];
+        view.projection = Projection::Orthographic { height: 500. };
+        view.environment.cover = Some(Cover { seed, draw: true, ..cloud_cover() });
+        Ok(view)
+    };
+    let mut views = [make(1)?, make(2)?];
+    for view in &views {
+        r.load(&gpu, &scene, view)?;
+    }
+    r.finish_loading();
+    let made = gpu.pipelines_made();
+    let mut together = Vec::new();
+    for (view, seed) in views.iter_mut().zip([3, 4]) {
+        view.environment.cover.as_mut().unwrap().seed = seed;
+        r.record(&gpu, &mut graph, &scene, view)?;
+        together.push(r.output()?);
+    }
+    graph.submit(&gpu)?.wait(&gpu)?;
+    let a = pixels(&gpu, together[0].texture())?;
+    let b = pixels(&gpu, together[1].texture())?;
+    assert!(a != b);
+    for (view, expected) in views.iter().zip([a, b]) {
+        r.draw(&gpu, &mut graph, &scene, view)?.0.wait(&gpu)?;
+        assert!(r.read_back(&gpu)? == expected);
+        assert_eq!(r.cover().unwrap().uploaded, 0);
+    }
+    assert_eq!(gpu.pipelines_made(), made);
     Ok(())
 }
