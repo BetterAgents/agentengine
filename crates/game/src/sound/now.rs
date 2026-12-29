@@ -456,7 +456,7 @@ impl Now {
 
     /// Bad marks are reported through the same log as bad sound names, even
     /// when there is no device or the game is being tested without a window.
-    pub(crate) fn openings(&self, around: &Around) -> Vec<Fault> {
+    pub(crate) fn openings(&self, around: &Around, map: Option<&crate::Map>) -> Vec<Fault> {
         let ear = match around.ear {
             Ear::Nowhere
                 if around
@@ -472,7 +472,7 @@ impl Now {
         let mut cache = self.preview.borrow_mut();
         let paths = cache.get_or_insert_with(Box::default);
         paths.prepare(&Rays::limited(&around, &Cell::new(0), 0), &around.rooms());
-        paths.doors.take_faults()
+        paths.doors.take_faults(map)
     }
 
     /// After a jump to another moment: what plays there is not new.

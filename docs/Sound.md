@@ -47,6 +47,7 @@ opening = { size = [2, 2.5], rooms = ["hall"] }
 
 Put the marker at the bottom centre of the gap. Local X spans the width and Y the height. Between two
 rooms, name both in `rooms`. Leave out `rooms` to use the smallest room box 30 cm to each side.
+In a streamed map a mark may come before the room of its place. It counts once the room is there.
 Keep the marker still and slide a solid panel across it. Physics measures the part that stays clear.
 Without physics, set `open = false` in `opening` when the door shuts.
 
