@@ -166,7 +166,7 @@ enum Spent {
 
 /// Single producer. Resources returned by the callback are destroyed here.
 pub struct Controller {
-    queue: Producer<Command>,
+    queue: Option<Producer<Command>>,
     returned: Consumer<Spent>,
     outstanding: usize,
     responses: usize,
@@ -177,6 +177,9 @@ pub struct Controller {
 
 fn full() -> Fault {
     Fault::new("Audio command queue full").fix("Retry next frame")
+}
+fn closed() -> Fault {
+    Fault::new("the audio mixer has closed").fix("create a new mixer and use its controller")
 }
 fn validate(p: Player) -> Result<()> {
     if p.bus >= BUSES
@@ -226,16 +229,21 @@ impl Controller {
             self.outstanding -= 1;
         }
     }
-    fn ready(&mut self) -> Result<()> {
-        self.collect();
-        if self.queue.is_abandoned() {
-            return Err(Fault::new("the audio mixer has closed").fix("create a new mixer and use its controller"));
+    fn queue(&mut self) -> Result<&mut Producer<Command>> {
+        self.queue.as_mut().filter(|q| !q.is_abandoned()).ok_or_else(closed)
+    }
+    /// A play or room that lost a race with the final drain must not keep
+    /// its source or effect alive in an abandoned ring.
+    fn published(&mut self) -> Result<()> {
+        if !self.monitor.published() {
+            self.queue = None;
+            return Err(closed());
         }
         Ok(())
     }
     fn send(&mut self, cmd: Command) -> Result<()> {
-        self.ready()?;
-        self.queue.push(cmd).map_err(|_| full())
+        self.collect();
+        self.queue()?.push(cmd).map_err(|_| full())
     }
     pub fn play(&mut self, player: Player, source: impl Into<Source>) -> Result<Playback> {
         let mut handles = self.play_together([(player, source.into())])?;
@@ -244,12 +252,14 @@ impl Controller {
 
     /// Publish all voices in one SPSC commit. Use for the four score stems.
     pub fn play_together(&mut self, group: impl IntoIterator<Item = (Player, Source)>) -> Result<Vec<Playback>> {
-        self.ready()?;
+        self.collect();
+        let available = COMMANDS - self.outstanding;
+        let queue = self.queue()?;
         let mut handles = Vec::new();
         let mut commands = Vec::new();
         for (player, mut source) in group {
             validate(player)?;
-            if self.outstanding + commands.len() >= COMMANDS {
+            if commands.len() >= available {
                 return Err(full());
             }
             let cursor = source.start(player.start_seconds);
@@ -282,8 +292,11 @@ impl Controller {
             handles.push(handle);
         }
         if !commands.is_empty() {
-            let chunk = self.queue.write_chunk_uninit(commands.len()).map_err(|_| full())?;
+            let chunk = queue.write_chunk_uninit(commands.len()).map_err(|_| full())?;
+            // A final callback can consume and return the play even if
+            // shutdown wins the publication check.
             self.outstanding += chunk.fill_from_iter(commands);
+            self.published()?;
         }
         Ok(handles)
     }
@@ -298,7 +311,7 @@ impl Controller {
         self.send(Command::Stop(id, None, 0.))
     }
     /// Begin fading this player's current voices `after` seconds from now.
-    /// Use the travel time of a departing sound, even when it has yet to arrive.
+    /// The countdown continues during pause, even for a sound yet to arrive.
     /// A later [`Self::stop`] overrides the delay. Both times are in seconds.
     pub fn stop_after(&mut self, id: u32, after: f32, fade: f32) -> Result<()> {
         if !(0. ..=10.).contains(&after) || !(0. ..=600.).contains(&fade) {
@@ -314,9 +327,10 @@ impl Controller {
         if !(0. ..=600.).contains(&fade) || at.is_some_and(|at| !valid_moment(at)) {
             return Err(Fault::new("Invalid time to stop"));
         }
-        self.ready()?;
+        self.collect();
+        let queue = self.queue()?;
         if !ids.is_empty() {
-            let chunk = self.queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
+            let chunk = queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
             chunk.fill_from_iter(ids.iter().map(|&id| Command::Stop(id, at.map(When::At), fade)));
         }
         Ok(())
@@ -329,14 +343,15 @@ impl Controller {
             return Err(Fault::new(format!("there is no room {slot}")).fix(format!("use a slot below {ROOMS}")));
         }
         room.iter().try_for_each(Place::check)?;
-        self.ready()?;
+        self.collect();
+        let queue_full = self.queue()?.is_full();
         // The device can have changed. Then the delays have to be made for its rate.
         let rate = self.monitor.rate();
         let wanted = room.map(|room| (room, rate));
         if self.rooms[slot] == wanted {
             return Ok(());
         }
-        if self.queue.is_full() || wanted.is_some() && self.outstanding >= COMMANDS {
+        if queue_full || wanted.is_some() && self.outstanding >= COMMANDS {
             return Err(full());
         }
         if matches!(wanted, Some((Place::Response(_), _))) && self.responses >= RESPONSES {
@@ -353,9 +368,10 @@ impl Controller {
             }
             Box::new(Unit::new(&room, *rate))
         });
-        self.queue.push(Command::Room(slot, unit)).map_err(|_| full())?;
+        self.queue()?.push(Command::Room(slot, unit)).map_err(|_| full())?;
         self.outstanding += usize::from(wanted.is_some());
         self.responses += usize::from(stats.is_some());
+        self.published()?;
         self.stats[slot] = stats;
         self.rooms[slot] = wanted;
         Ok(())
@@ -393,9 +409,10 @@ impl Controller {
         if !seconds.is_finite() {
             return Err(Fault::new("Invalid playback time"));
         }
-        self.ready()?;
+        self.collect();
+        let queue = self.queue()?;
         if !ids.is_empty() {
-            let chunk = self.queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
+            let chunk = queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
             chunk.fill_from_iter(ids.iter().map(|&id| Command::Seek(id, seconds.max(0.))));
         }
         Ok(())
@@ -517,7 +534,12 @@ impl Voice {
     fn run(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around) -> bool {
         let n = output.len();
         let end = self.end.map_or(n, |(.., end)| end.min(n));
-        if self.first && self.stopping {
+        if self.stopping && self.gain.left == 0 {
+            return false;
+        }
+        // Paused voices do not read samples, even to discover the end of
+        // a live stream. The scheduling pass discarded its last packet.
+        if self.paused && self.gain.left == 0 && self.source.live_drained() {
             return false;
         }
         let mut from = self.begin;
@@ -625,10 +647,10 @@ impl Voice {
     ) -> bool {
         let heard = !self.sent.silent() || self.sent.target != [0.; 2];
         let [one, other] = sent;
-        for (index, out) in output.iter_mut().enumerate() {
-            if (self.stopping || self.paused) && self.gain.left == 0 {
-                break;
-            }
+        // Only a pause or stop can shorten this block. Each sample below
+        // advances the gain exactly once, so choose the extent up front.
+        let n = if self.stopping || self.paused { self.gain.left } else { output.len() };
+        for ((out, one), other) in output.iter_mut().zip(one).zip(other).take(n) {
             let step = step(&mut self.cursor);
             let Some(mut frame) = self.cursor.sample(&mut self.source, step) else {
                 return false;
@@ -639,8 +661,8 @@ impl Voice {
             if heard {
                 let middle = 0.5 * (frame[0] + frame[1]);
                 let sent = self.sent.next();
-                one[index] += middle * sent[0];
-                other[index] += middle * sent[1];
+                *one += middle * sent[0];
+                *other += middle * sent[1];
             }
             let gain = self.gain.next();
             let mut value = [frame[0] * gain[0], frame[1] * gain[1]];
@@ -651,7 +673,10 @@ impl Voice {
             out[1] += value[1];
         }
         if self.paused && self.gain.left == 0 {
-            self.clear_live(true);
+            self.begin_live(true);
+            if self.source.live_drained() {
+                return false;
+            }
         }
         self.handle.position.store(self.cursor.position(self.source.rate).to_bits(), Ordering::Relaxed);
         !(self.stopping && self.gain.left == 0)
@@ -741,7 +766,7 @@ impl Mixer {
         let monitor = Arc::new(Monitor::new(rate));
         (
             Controller {
-                queue: tx,
+                queue: Some(tx),
                 returned: rx,
                 outstanding: 0,
                 responses: 0,
@@ -802,7 +827,7 @@ impl Mixer {
             Command::Update(p) => {
                 for v in &mut self.voices {
                     if v.player.id == p.id && !v.stopping {
-                        v.player = Player { at: v.player.at, ..p };
+                        v.player = Player { at: v.player.at, after: v.player.after, ..p };
                     }
                 }
             }
@@ -811,13 +836,18 @@ impl Mixer {
                     if v.player.id == id && !v.stopping {
                         if v.paused && !paused {
                             // Include input queued after the last paused block.
-                            v.clear_live(true);
+                            v.begin_live(true);
                         }
                         v.paused = paused;
                         if paused {
                             // Consume one fade block before freezing the transport.
                             v.gain.to([0.; 2]);
                             v.sent.to([0.; 2]);
+                            // A play resumes from zero even when paused before
+                            // its first block. Only a travel delay keeps the attack.
+                            if v.player.after == 0. {
+                                v.first = false;
+                            }
                         }
                     }
                 }
@@ -897,7 +927,6 @@ impl Mixer {
             let end = voice.end.map(|(mut when, fade, _)| {
                 let end = match &mut when {
                     When::At(at) => until(*at),
-                    When::After(_) if voice.paused => n,
                     When::After(delay) => delay.take(n, self.rate),
                 };
                 (when, fade, end)

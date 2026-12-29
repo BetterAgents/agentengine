@@ -90,8 +90,15 @@ impl Monitor {
         ring.written.store(at, Ordering::Release);
     }
 
+    /// Order publication against shutdown on one atomic. If the controller
+    /// wins, the final drain sees the commands. Otherwise it must withdraw
+    /// the producer, since the drain may have finished before publication.
+    pub fn published(&self) -> bool {
+        self.connected.compare_exchange(true, true, Ordering::Release, Ordering::Relaxed).is_ok()
+    }
+
     pub fn disconnect(&self) {
-        self.connected.store(false, Ordering::Release);
+        self.connected.swap(false, Ordering::AcqRel);
     }
 }
 

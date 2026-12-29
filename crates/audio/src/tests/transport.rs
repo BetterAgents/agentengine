@@ -93,12 +93,34 @@ fn a_delayed_voice_starts_after_its_gate_with_its_attack_and_offset_intact() {
 }
 
 #[test]
+fn a_clip_paused_before_its_first_mix_resumes_with_a_full_gain_ramp() {
+    for gate in [0, 32] {
+        let (mut c, mut m) = Mixer::new(48000);
+        let at = (gate > 0).then(|| {
+            let quiet = Clip::generated(48000, vec![[0.; 2]; 2048]).unwrap();
+            c.play(Player { id: 1, ..Player::default() }, quiet).unwrap();
+            Moment { id: 1, seconds: (701 + gate) as f64 / 48000. }
+        });
+        let play = c.play(Player { at, ..Player::default() }, constant()).unwrap();
+        c.pause(0, true).unwrap();
+        assert_eq!(loudness(&mixed(&mut m, 701)), 0.);
+        assert_eq!(play.position(), Some(0.));
+        c.pause(0, false).unwrap();
+        let out = mixed(&mut m, gate + 513);
+        for (i, &frame) in out[gate..].iter().enumerate().skip(2) {
+            let expected = 0.5 * i as f32 / 512.;
+            assert_eq!(frame, [expected, -expected]);
+        }
+    }
+}
+
+#[test]
 fn pause_and_device_changes_preserve_the_remaining_delay() {
     let (mut c, mut m) = Mixer::new(48000);
     let play = c.play(Player { after: 0.1, ..Player::default() }, constant()).unwrap();
     mixed(&mut m, 2400);
-    c.pause(0, true).unwrap();
     c.update(Player::default()).unwrap();
+    c.pause(0, true).unwrap();
     m.rate = 24000;
     assert_eq!(loudness(&mixed(&mut m, 4000)), 0.);
     c.pause(0, false).unwrap();
@@ -129,6 +151,25 @@ fn stop_can_precede_arrival_or_follow_it_by_a_fraction_of_a_block() {
         c.stop_after(0, 0.8, 1.).unwrap();
         c.stop(0).unwrap();
         assert_eq!(loudness(&render(&mut m, 2048, split)), 0.);
+        assert!(!play.playing());
+    }
+}
+
+#[test]
+fn a_stop_after_receipt_expires_during_pause_even_before_arrival() {
+    for after in [0., 1.] {
+        let (mut c, mut m) = Mixer::new(48000);
+        let play = c.play(Player { after, ..Player::default() }, constant()).unwrap();
+        mixed(&mut m, 700);
+        c.pause(0, true).unwrap();
+        mixed(&mut m, 512);
+        c.stop_after(0, 0.05, 0.1).unwrap();
+        assert_eq!(loudness(&mixed(&mut m, 1200)), 0.);
+        assert!(play.playing());
+        m.rate = 24000;
+        assert_eq!(loudness(&mixed(&mut m, 599)), 0.);
+        assert!(play.playing());
+        assert_eq!(loudness(&mixed(&mut m, 2)), 0.);
         assert!(!play.playing());
     }
 }

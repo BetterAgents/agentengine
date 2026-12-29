@@ -1,5 +1,9 @@
 //! Mono samples supplied while a sound plays.
-use crate::{Frame, Source};
+use crate::{
+    Frame, LowPass, Source,
+    dsp::{Coeff, Filter},
+    source::ONE,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc,
@@ -36,9 +40,11 @@ pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
         receive,
         shared,
         read: 0,
+        end: u64::MAX,
         cleared: 0,
         fade: (rate as f32 * 0.005).round().max(1.) as u32,
         edge: Edge::default(),
+        band: Band::default(),
     };
     (input, Source::live(rate, reader))
 }
@@ -88,9 +94,49 @@ pub(crate) struct Reader {
     receive: Consumer<f32>,
     shared: Arc<Shared>,
     read: u64,
+    /// Exclusive sample index captured when the mixer schedules this block.
+    end: u64,
     cleared: u64,
     fade: u32,
     edge: Edge,
+    band: Band,
+}
+
+/// Limit live PCM to the output band before skipping any source samples.
+/// The ratio includes pitch as well as the two sample rates.
+#[derive(Default)]
+struct Band {
+    ratio: f32,
+    filters: [Filter; 4],
+}
+
+impl Band {
+    fn sample(&mut self, x: f32, rate: u32, ratio: f32) -> f32 {
+        if ratio <= 1. {
+            self.ratio = 0.;
+            return x;
+        }
+        // Follow a glide in small steps. Fractional clock rounding alone
+        // must not force a new set of coefficients on every sample.
+        if (ratio - self.ratio).abs() > 0.01 * ratio {
+            // Eighth-order Butterworth, cutoff at 84% of output Nyquist.
+            // The four Q values are 1 / (2 cos((2k + 1) pi / 16)).
+            let cutoff_hz = 0.42 * rate as f32 / ratio;
+            let q = [0.5097956, 0.6013449, 0.8999762, 2.5629156];
+            for (filter, resonance) in self.filters.iter_mut().zip(q) {
+                filter.configure(Coeff::low(rate, LowPass { cutoff_hz, resonance, stages: 1 }), 0);
+                if self.ratio == 0. {
+                    filter.reset_history([x; 2]);
+                }
+            }
+            self.ratio = ratio;
+        }
+        let mut frame = [x; 2];
+        for filter in &mut self.filters {
+            frame = filter.process(frame);
+        }
+        frame[0]
+    }
 }
 
 #[derive(Default)]
@@ -106,9 +152,15 @@ impl Reader {
         self.shared.stopped.store(true, Ordering::Release);
     }
 
-    /// Skip a whole obsolete generation in constant time. No ownership of
-    /// either end of the ring changes hands on the audio thread.
-    pub fn clear(&mut self, paused: bool) -> bool {
+    pub fn drained(&self) -> bool {
+        self.receive.is_abandoned() && self.receive.is_empty()
+    }
+
+    /// Freeze the eligible tail *before* reading the clear marker. A refill
+    /// in this snapshot published its clear first. A later refill must wait
+    /// for the next block, when the voice can reset all its filter history.
+    pub fn begin(&mut self, paused: bool) -> bool {
+        self.end = self.read + self.receive.slots() as u64;
         let keep = self.shared.keep.load(Ordering::Acquire);
         if self.cleared == keep && !paused {
             return false;
@@ -116,7 +168,8 @@ impl Reader {
         self.cleared = keep;
         // The live producer has its own clock. Samples made while a voice is
         // paused are already stale when it resumes.
-        let n = if paused { self.receive.slots() } else { keep.saturating_sub(self.read) as usize };
+        let skip_to = if paused { self.end.max(keep) } else { keep };
+        let n = skip_to.saturating_sub(self.read) as usize;
         if n != 0
             && let Ok(chunk) = self.receive.read_chunk(n)
         {
@@ -124,23 +177,27 @@ impl Reader {
             self.read += n as u64;
         }
         self.edge = Edge::default();
+        self.band.ratio = 0.;
         true
     }
 
-    pub fn next(&mut self) -> Option<Frame> {
-        let sample = self.receive.pop().ok();
+    // Keep the live filter's registers and stack out of ordinary clip reads.
+    #[inline(never)]
+    pub fn next(&mut self, rate: u32, step: u64) -> Option<Frame> {
+        let sample = if self.read < self.end { self.receive.pop().ok() } else { None };
         self.read += u64::from(sample.is_some());
+        if sample.is_none() && !self.edge.sound && self.edge.left == 0 && self.drained() {
+            return None;
+        }
         let edge = &mut self.edge;
         if edge.sound != sample.is_some() {
             // Resume from the audible value even when a short gap interrupts a fade.
             edge.sound = sample.is_some();
             edge.left = self.fade;
             edge.start = edge.last;
+            self.band.ratio = 0.;
         }
-        if !edge.sound && edge.left == 0 && self.receive.is_abandoned() && self.receive.is_empty() {
-            return None;
-        }
-        let value = sample.unwrap_or(0.);
+        let value = sample.map_or(0., |x| self.band.sample(x, rate, step as f32 / ONE as f32));
         edge.last = if edge.left == 0 {
             value
         } else {

@@ -29,6 +29,20 @@ fn unity() -> Ramp {
     Ramp { value: [1.; 2], target: [1.; 2], ..Ramp::default() }
 }
 
+/// The first reflection arrives a block later, when a crossfade is already
+/// audible. Ramp each new unit's input without changing the other one's send.
+fn feed(unit: &mut Unit, ramp: &mut Ramp, input: &[f32], output: &mut [Frame]) {
+    if ramp.left == 0 {
+        unit.process(input, output);
+        return;
+    }
+    let mut rising = [0.; BLOCK];
+    for (out, sample) in rising.iter_mut().zip(input) {
+        *out = sample * ramp.next()[0];
+    }
+    unit.process(&rising[..input.len()], output);
+}
+
 impl Default for Slot {
     fn default() -> Self {
         Self {
@@ -78,8 +92,12 @@ impl Slot {
         if self.unit.is_none() {
             return;
         }
-        let side = (self.from.dot(listener.basis.x()) as f32).clamp(-1., 1.);
-        self.pan.to([(1. - side).sqrt(), (1. + side).sqrt()]);
+        if self.from == Vec3::ZERO {
+            self.pan.to([1.; 2]);
+        } else {
+            let side = (self.from.dot(listener.basis.x()) as f32).clamp(-1., 1.);
+            self.pan.to([(1. - side).sqrt(), (1. + side).sqrt()]);
+        }
         let mut offset = 0;
         while offset < output.len() {
             let Some(unit) = self.unit.as_mut() else { break };
@@ -94,25 +112,16 @@ impl Slot {
                 }
                 n = n.min(*length - *at);
             }
-            let input = &mut self.input[offset..offset + n];
-            if self.fed.left != 0 {
-                input.iter_mut().for_each(|x| *x *= self.fed.next()[0]);
-            }
+            let input = &self.input[offset..offset + n];
             let mut wet = [[0.; 2]; BLOCK];
             unit.listen(listener, rate);
-            unit.process(input, &mut wet[..n]);
+            feed(unit, &mut self.fed, input, &mut wet[..n]);
             let dest = &mut output[offset..offset + n];
             if let Change::Cross { at, length } = &mut self.change {
                 let mut new = [[0.; 2]; BLOCK];
                 if let Some(next) = &mut self.next {
-                    // The first transformed sample arrives a block later,
-                    // when the new output gain is already nonzero. Ramp the
-                    // input too, or that first reflection makes a step.
-                    if self.next_fed.left != 0 {
-                        input.iter_mut().for_each(|x| *x *= self.next_fed.next()[0]);
-                    }
                     next.listen(listener, rate);
-                    next.process(input, &mut new[..n]);
+                    feed(next, &mut self.next_fed, input, &mut new[..n]);
                 }
                 for ((out, old), new) in dest.iter_mut().zip(&wet).zip(&new) {
                     let part = *at as f32 / *length as f32;
@@ -127,11 +136,20 @@ impl Slot {
                     self.finish(returned, true);
                 }
             } else {
-                for (out, wet) in dest.iter_mut().zip(&wet) {
-                    let gain = self.gain.next()[0];
-                    let pan = self.pan.next();
-                    out[0] += wet[0] * gain * pan[0];
-                    out[1] += wet[1] * gain * pan[1];
+                if self.pan.left == 0 && self.pan.value == [1.; 2] {
+                    // Keep the original loop when the room has no direction.
+                    for (out, wet) in dest.iter_mut().zip(&wet) {
+                        let gain = self.gain.next()[0];
+                        out[0] += wet[0] * gain;
+                        out[1] += wet[1] * gain;
+                    }
+                } else {
+                    for (out, wet) in dest.iter_mut().zip(&wet) {
+                        let gain = self.gain.next()[0];
+                        let pan = self.pan.next();
+                        out[0] += wet[0] * gain * pan[0];
+                        out[1] += wet[1] * gain * pan[1];
+                    }
                 }
                 if matches!(self.change, Change::Leave) && self.gain.left == 0 {
                     self.finish(returned, false);
@@ -208,6 +226,30 @@ mod tests {
         m.mix(&mut out);
         assert!((out[512][0] - out[512][1]).abs() < 1e-6);
         assert!(out[512][1] > 0.16);
+    }
+
+    #[test]
+    fn both_responses_start_with_independent_input_ramps() {
+        for elapsed in [0, 83, 257] {
+            let (mut c, mut m) = steady();
+            c.room(0, Some(response([1., 0.]))).unwrap();
+            m.mix(&mut [[0.; 2]; BLOCK][..elapsed]);
+            c.room(0, Some(response([0., 1.]))).unwrap();
+            let mut out = [[0.; 2]; 2 * BLOCK];
+            for block in out.chunks_mut(73) {
+                m.mix(block);
+            }
+            // One block of latency, then each channel has its own ramp and
+            // its own share of the 150 ms crossfade. Both get the dry send.
+            for i in 2..BLOCK {
+                let part = (i + BLOCK) as f32 / 7200.;
+                let old = (elapsed + i).min(BLOCK) as f32 / BLOCK as f32;
+                let new = i as f32 / BLOCK as f32;
+                let [left, right] = out[BLOCK + i];
+                assert!((left - (0.125 + 0.0625 * old * (1. - part))).abs() < 1e-6);
+                assert!((right - (0.125 + 0.0625 * new * part)).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

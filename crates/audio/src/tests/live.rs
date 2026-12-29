@@ -57,6 +57,29 @@ fn a_reused_speaker_discards_a_full_queue_and_every_private_delay_line() {
 }
 
 #[test]
+fn live_downsampling_rejects_tones_above_the_device_band() {
+    // Both would land on 4 kHz if the reader simply kept every third sample.
+    let amplitude = |hz: f64| {
+        let (mut c, mut m) = Mixer::new(16000);
+        let (mut input, source) = live(48000, 0.25);
+        let wave: Vec<_> =
+            (0..12000).map(|i| (std::f64::consts::TAU * hz * f64::from(i) / 48000.).sin() as f32 * 0.5).collect();
+        assert_eq!(input.push(&wave), wave.len());
+        c.play(Player::default(), source).unwrap();
+        let out = mixed(&mut m, 4000);
+        let mut bins = [0.; 4];
+        for (i, frame) in out[800..].iter().enumerate() {
+            bins[i % 4] += frame[0];
+        }
+        (bins[0] - bins[2]).hypot(bins[1] - bins[3]) / 1600.
+    };
+    let pass = amplitude(4000.);
+    let alias = amplitude(12000.);
+    assert!((pass - 0.5).abs() < 0.005, "passband {pass}");
+    assert!(alias < 0.01 * pass, "alias {alias} with passband {pass}");
+}
+
+#[test]
 fn live_keeps_the_source_clock_at_fractional_rates_and_through_device_changes() {
     // 16.16 rounding without carrying the remainder drifts several samples.
     for rate in [16000, 44100, 48000] {
@@ -185,6 +208,41 @@ fn paused_live_samples_do_not_play_on_resume() {
     assert_eq!(input.waiting(), 0);
     input.push(&[-0.2; 600]);
     assert!(mixed(&mut m, 400)[399][0] < -0.19);
+}
+
+#[test]
+fn a_paused_live_voice_can_finish_without_a_resume() {
+    for after in [0., 1.] {
+        let (mut c, mut m) = Mixer::new(48000);
+        let (mut input, source) = live(48000, 0.05);
+        let play = c.play(Player { after, ..Player::default() }, source).unwrap();
+        input.push(&[0.5; 1100]);
+        mixed(&mut m, 512);
+        c.pause(0, true).unwrap();
+        mixed(&mut m, 512);
+        assert!(play.playing());
+        input.push(&[0.5; 512]);
+        drop(input);
+        let mut out = [[0.; 2]; 77];
+        crate::allocation::no_heap(|| m.mix(&mut out));
+        assert_eq!(loudness(&out), 0.);
+        assert!(!play.playing());
+    }
+}
+
+#[test]
+fn closing_a_mixer_while_collecting_a_group_rejects_the_whole_play() {
+    let (mut c, m) = Mixer::new(48000);
+    let (first, source) = live(48000, 0.1);
+    let (last, other) = live(48000, 0.1);
+    let group = std::iter::once((Player::default(), source)).chain(std::iter::once_with(|| {
+        drop(m);
+        (Player::default(), other)
+    }));
+    assert!(c.play_together(group).is_err());
+    assert!(!first.connected() && !last.connected());
+    c.collect();
+    assert!(c.play(Player::default(), constant()).is_err());
 }
 
 #[test]

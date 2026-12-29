@@ -111,9 +111,13 @@ impl Source {
         matches!(self.data, Data::Live(_))
     }
 
-    pub(crate) fn clear_live(&mut self, paused: bool) -> bool {
+    pub(crate) fn live_drained(&self) -> bool {
+        matches!(&self.data, Data::Live(reader) if reader.drained())
+    }
+
+    pub(crate) fn begin_live(&mut self, paused: bool) -> bool {
         match &mut self.data {
-            Data::Live(reader) => reader.clear(paused),
+            Data::Live(reader) => reader.begin(paused),
             _ => false,
         }
     }
@@ -375,7 +379,7 @@ fn seek_decoder(decoder: &mut Decoder, music: &Music, index: &PageIndex, target:
     target
 }
 
-const ONE: u64 = 65536;
+pub(super) const ONE: u64 = 65536;
 #[derive(Clone, Default)]
 pub struct Cursor {
     index: i64,
@@ -475,11 +479,14 @@ impl Cursor {
         self.block = (self.block + 1) % 128;
         Some(frame)
     }
-    fn read(&mut self, source: &mut Source) -> Option<Frame> {
+    // The step is already in the interpolation loop. Only the live arm
+    // needs it, so avoid passing it through a call for every clip sample.
+    #[inline(always)]
+    fn read(&mut self, source: &mut Source, step: u64) -> Option<Frame> {
         match &mut source.data {
             Data::Samples(c) => self.clip_frame(c),
             Data::Live(reader) => {
-                let frame = reader.next()?;
+                let frame = reader.next(source.rate, step)?;
                 self.index += 1;
                 Some(frame)
             }
@@ -533,7 +540,7 @@ impl Cursor {
                 self.fraction -= ONE;
             }
             self.started = true;
-            let next = match self.read(source) {
+            let next = match self.read(source, step) {
                 Some(f) => f,
                 None if self.tail < 2 => {
                     self.tail += 1;
@@ -617,7 +624,7 @@ mod tests {
             let mut cursor = stream.start(None);
             stream.prefetch(512);
             for (i, frame) in full[start..start + 512].iter().enumerate() {
-                assert_eq!(cursor.read(&mut stream).as_ref(), Some(frame), "{name} start {start} + {i}");
+                assert_eq!(cursor.read(&mut stream, ONE).as_ref(), Some(frame), "{name} start {start} + {i}");
             }
         }
     }

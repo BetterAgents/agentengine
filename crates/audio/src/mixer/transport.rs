@@ -79,14 +79,14 @@ impl Voice {
                 self.pitch.to(air.pitch);
             }
         }
-        self.clear_live(self.paused && self.gain.left == 0);
+        self.begin_live(self.paused && self.gain.left == 0);
     }
 
-    pub(super) fn clear_live(&mut self, paused: bool) {
-        if self.source.clear_live(paused) {
+    pub(super) fn begin_live(&mut self, paused: bool) {
+        if self.source.begin_live(paused) {
             self.cursor.clear_history();
-            self.shelf.clear_history();
-            self.muffle.clear_history();
+            self.shelf.reset_history([0.; 2]);
+            self.muffle.reset_history([0.; 2]);
         }
     }
 
@@ -138,5 +138,35 @@ impl Voice {
         }
         let step = Cursor::step(self.source.rate, self.player.pitch * pitch.current(), rate);
         elapsed + left.div_ceil(step) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Air, Mixer, Player, live};
+
+    #[test]
+    fn a_speaker_replaced_after_scheduling_waits_for_a_fresh_block() {
+        for (device, remaining) in [(48000, 0), (48000, 37), (16000, 37)] {
+            let (mut c, mut mixer) = Mixer::new(device);
+            let (mut input, source) = live(48000, 0.05);
+            let player = Player { air: Air::behind(0.5), ..Player::default() };
+            c.play(player, source).unwrap();
+            let mut block = [[0.; 2]; 512];
+            let used = 1 + 511 * (48000 / device) as usize;
+            input.push(&[0.5; 1600][..used + remaining]);
+            mixer.mix(&mut block);
+            assert!(block[511][0] > 0.);
+            assert_eq!(input.waiting(), remaining);
+
+            mixer.schedule(block.len());
+            input.clear();
+            assert_eq!(input.push(&[0.; 512]), 512);
+            mixer.render(&mut block);
+            assert_eq!(input.waiting(), 512);
+            mixer.mix(&mut block);
+            assert_eq!(input.waiting(), 0);
+            assert!(block.iter().all(|frame| *frame == [0.; 2]));
+        }
     }
 }
