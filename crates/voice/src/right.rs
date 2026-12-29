@@ -20,6 +20,11 @@ impl Right {
         system::now()
     }
 
+    /// Whether capture may begin, or a fault with the place to change a refusal. False is an open question.
+    pub fn check(self) -> Result<bool> {
+        self.allows(|| ())
+    }
+
     fn allows(self, ask: impl FnOnce()) -> Result<bool> {
         match self {
             Self::Allowed | Self::Untold => Ok(true),
@@ -39,11 +44,11 @@ pub(crate) const CHANGE: &str = if cfg!(target_os = "macos") {
     "allow it in the privacy settings (System Settings > Privacy & Security > Microphone) and turn voice on again. A \
      program that was started from a terminal or an editor has the right of that one"
 } else if cfg!(windows) {
-    "allow it in the privacy settings (Settings > Privacy & security > Microphone), also for desktop apps, and turn \
-     voice on again"
+    "it is probably the privacy settings: allow it there (Settings > Privacy & security > Microphone), also for \
+     desktop apps, and turn voice on again"
 } else {
-    "look at the sound and privacy settings of the desktop and turn voice on again. In a sandbox such as Flatpak the \
-     game needs access to sound"
+    "let this user read the devices in /dev/snd, mostly by the group `audio` and a new login, and turn voice on again. \
+     In a sandbox such as Flatpak the game needs access to sound"
 };
 
 /// Whether capture may begin. If nobody has been asked, the system asks the player now, and this gives false until

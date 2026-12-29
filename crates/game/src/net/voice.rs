@@ -36,6 +36,8 @@ pub enum Consent {
     Pending,
     /// The player opted in. Capture still needs the talk key to arm it.
     Allowed,
+    /// The operating system said yes after the talk key was released. The next press opens the microphone.
+    Ready,
     /// Declined or unavailable. Listening remains enabled.
     Denied,
 }

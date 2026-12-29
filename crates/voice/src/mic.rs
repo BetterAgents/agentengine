@@ -228,8 +228,10 @@ const DENIED: u8 = 3;
 
 /// Windows has no kind of its own for a refusal, and the words are in the language of the computer.
 fn kind(error: &Error) -> ErrorKind {
-    // E_ACCESSDENIED, as an error of the system is printed.
-    let refused = error.message().is_some_and(|text| text.ends_with("(os error -2147024891)"));
+    // E_ACCESSDENIED and ERROR_ACCESS_DENIED, as an error of the system is printed. Elsewhere 5 is another error.
+    let refused = error.message().is_some_and(|text| {
+        text.ends_with("(os error -2147024891)") || cfg!(windows) && text.ends_with("(os error 5)")
+    });
     if refused { ErrorKind::PermissionDenied } else { error.kind() }
 }
 

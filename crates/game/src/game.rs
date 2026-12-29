@@ -252,7 +252,8 @@ pub struct Voice {
     pub permission: Option<fn() -> Result<bool>>,
     /// Localized chat notice. Explain that Enter or Y permits, Esc or N
     /// declines and the host can hear speech, including in automatic mode.
-    /// `Allowed` is for a microphone that gives only silence while talking.
+    /// `Ready` is for a yes of the system after the key was released: the next
+    /// press talks. `Allowed` is for a microphone that gives only silence.
     #[cfg(feature = "voice")]
     pub notice: Option<fn(crate::voice::Consent) -> &'static str>,
     /// A source of the game's own, opened only when voice is requested.

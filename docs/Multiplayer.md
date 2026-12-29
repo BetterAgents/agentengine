@@ -122,8 +122,8 @@ stands still until `step` or `until`. Use `--json` for structured output.
 | `peer 2 until x/1 >= 10 --max 120`, `peer 1 expect x/1 == 10` | Wait for a condition, or check it immediately. Use paths from your own game. |
 | `peer 2 predict off`, `peer 2 predict on` | Compare the same controller with and without local prediction. |
 | `peer 2 link --up-ms 30 --down-ms 70 --loss 0.01` | Replace conditions on this link. Unspecified values return to zero and queued packets keep their times. |
-| `peer 2 speak`, `peer 2 speak off` | Hold the talk key of the game, with a generated voice as the microphone. Needs the feature `voice` and `settings.voice.on`. |
-| `peer 1 hears 2 --max 30`, `peer 3 hears 2 --not` | Whether speech of player 2 was audible here in the last 200 ms, and how many packets the host sent on. `--max` waits for it so many ticks. |
+| `peer 2 speak`, `peer 2 speak off` | Hold the talk key of the game, with a generated voice as the microphone, or take both away. Needs the feature `voice` and `settings.voice.on`. |
+| `peer 1 hears 2 --max 30`, `peer 3 hears 2 --not` | Whether speech of player 2 was audible here in the last 200 ms, how loud, and how many packets the host sent on. `--not` wants 200 ms in which the host had the speech and sent none of it here, or nothing on its way after `speak off`. `--max` waits for either so many ticks. |
 | `peer 2 leave`, `join`, `join --rtt-ms 50` | Remove a peer or add one with a fresh id. A plain join takes the initial settings. |
 | `net stats`, `peer 2 stats` | Read the configured delay and jitter, traffic in both directions, queue sizes, substitutions, prediction, corrections and presentation. |
 | `net check`, `record .x/host.replay` | Verify the host against every recorded hash, or save the recording for `agentengine replay`. |
@@ -396,9 +396,11 @@ privacy, since a sound behind a wall can still be heard.
 Joining a room opens no microphone. Press **V** to request it. After the notice
 appears, **Enter** or **Y** allows capture, **Esc** or **N** keeps the player listening
 only. Hold the talk key through the notice, or press it again after accepting. Then macOS asks
-as well, once, before the microphone opens. After a refusal nothing opens, and the fault says where to
+as well, once, before the microphone opens. If the key is up by the time of a yes, a notice says that the
+next press talks. After a refusal nothing opens, and the fault says where to
 change it. Windows and Linux ask nothing: there the microphone gives an error, or only silence. After a
-second of silence with the key held a notice says so, and what to check, as the reason cannot be known.
+second of silence a notice says so, once for each time the microphone was switched on, and what to check,
+as the reason cannot be known.
 A game that asks the system itself does so in `settings.voice.permission`, and a release cancels the
 request while that returns `false`. Speech can continue for 200 ms after a talk release. If the game stands
 still for 1 s, the microphone closes, and push to talk needs a fresh press. With `settings.voice.open = true`, the same deliberate start
@@ -466,7 +468,12 @@ needs. If you sign it with your own identity, keep that:
 
 ```sh
 codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$IDENTITY" Game.app
+ditto -c -k --keepParent Game.app Game.zip
+xcrun notarytool submit Game.zip --keychain-profile "$PROFILE" --wait && xcrun stapler staple Game.app
 ```
+
+The last two lines let Apple check the game and fasten the answer to it. Without them macOS stops a player who
+opens the downloaded game.
 
 With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
 The game can include it in ordinary input, so other players and replays can see the

@@ -698,11 +698,17 @@ fn talk_windows_reports_a_refusal_by_its_number_in_any_language() {
     let refusal = || Error::with_message(ErrorKind::BackendError, "Zugriff verweigert (os error -2147024891)");
     let mut mic = Cpal::default();
     let fault = mic.read_with(&mut [0.; 480], |_| ready(Err(refusal()))).unwrap_err();
-    assert!(fault.fix.contains("privacy"), "{fault}");
+    assert_eq!(fault.fix, crate::right::CHANGE);
     // It does not try again every second.
     assert!(matches!(mic.state, DeviceState::Denied));
     assert_eq!(mic.read_with(&mut [0.; 480], unexpected).unwrap(), 0);
     let other = Error::with_message(ErrorKind::BackendError, "(os error -2147024882)");
     let mut mic = Cpal::default();
     assert!(!mic.read_with(&mut [0.; 480], |_| ready(Err(other))).unwrap_err().fix.contains("privacy"));
+    // As the system itself prints both of its numbers.
+    #[cfg(windows)]
+    for number in [-2147024891, 5] {
+        let text = std::io::Error::from_raw_os_error(number).to_string();
+        assert_eq!(kind(&Error::with_message(ErrorKind::BackendError, text)), ErrorKind::PermissionDenied);
+    }
 }

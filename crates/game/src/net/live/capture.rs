@@ -10,8 +10,8 @@ use agentengine_platform::{Input, KEY_ENTER, KEY_ESCAPE, KEY_KP_ENTER, KEY_N, KE
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-/// How long a refusal stays on the screen. The input menu can still ask for it.
-const REFUSED: Duration = Duration::from_secs(6);
+/// How long what needs no answer stays on the screen. The input menu can still ask for a refusal.
+const SHOWN: Duration = Duration::from_secs(6);
 
 /// Report an input failure separately from bad incoming packets. A fresh
 /// press can then construct a new source after the user fixes permission.
@@ -52,7 +52,13 @@ pub(super) struct Capture {
     answer_key: Option<u32>,
     answer_text: bool,
     installed: Option<Receiver<Fault>>,
-    refused: Option<Instant>,
+    /// Since when a refusal or the end of the question of the system is shown.
+    told: Option<Instant>,
+    /// The system was asked and has not answered yet.
+    asked: bool,
+    /// The microphone gives nothing but zeros, and since when that is told. Once for each source.
+    zeros: bool,
+    silence: Option<Instant>,
 }
 
 impl Capture {
@@ -83,18 +89,20 @@ impl Capture {
             answer_key: None,
             answer_text: false,
             installed: None,
-            refused: None,
+            told: None,
+            asked: false,
+            zeros: false,
+            silence: None,
         }
     }
 
-    fn refusing(&self) -> bool {
-        self.consent == Consent::Denied && self.refused.is_some_and(|at| at.elapsed() < REFUSED)
+    fn telling(&self) -> bool {
+        self.told.is_some_and(|at| at.elapsed() < SHOWN)
     }
 
-    /// `zeros`: the microphone has given nothing else for a second.
-    pub fn notice(&self, zeros: bool) -> Option<&'static str> {
+    pub fn notice(&self) -> Option<&'static str> {
         let text = match self.consent {
-            Consent::Allowed if self.held && zeros => {
+            Consent::Allowed if self.zeros && self.silence.is_some_and(|at| at.elapsed() < SHOWN) => {
                 "Your microphone gives only silence.\nCheck its switch, the chosen input and the privacy settings."
             }
             Consent::Asking if self.open => {
@@ -104,7 +112,8 @@ impl Capture {
                 "Allow voice chat? The host can hear everything sent.\nYour microphone sends while you hold talk and for 0.2 seconds afterwards.\nEnter or Y to allow, Esc or N to listen only."
             }
             Consent::Pending => "Waiting for microphone permission. Release the talk key to cancel.",
-            Consent::Denied if self.refusing() => {
+            Consent::Ready if self.telling() => "The microphone is allowed now. Press talk to speak.",
+            Consent::Denied if self.telling() => {
                 "Microphone off. You can keep listening.\nCheck microphone access in system settings. Press Esc to dismiss or talk to try again."
             }
             _ => return None,
@@ -120,6 +129,7 @@ impl Capture {
         self.stop(worker);
         self.named = name;
         self.consent = Consent::Idle;
+        self.asked = false;
         self.fault = None;
     }
 
@@ -134,6 +144,7 @@ impl Capture {
         self.answer_key = None;
         self.answer_text = false;
         self.installed = None;
+        (self.zeros, self.silence) = (false, None);
         worker.input(None, None, How::default());
         if matches!(self.consent, Consent::Asking | Consent::Pending) {
             self.consent = Consent::Idle;
@@ -142,7 +153,8 @@ impl Capture {
 
     fn deny(&mut self, fault: Fault) {
         self.consent = Consent::Denied;
-        self.refused = Some(Instant::now());
+        self.told = Some(Instant::now());
+        self.asked = false;
         self.fault = Some(fault);
         self.held = false;
     }
@@ -183,7 +195,7 @@ impl Capture {
                 Fault::new("microphone use was declined")
                     .fix("press the talk key again to allow voice chat in this room"),
             ),
-            (Consent::Denied, KEY_ESCAPE) if self.refusing() => self.refused = None,
+            (Consent::Denied, KEY_ESCAPE) if self.telling() => self.told = None,
             _ => return false,
         }
         self.answer_key = Some(code);
@@ -231,13 +243,35 @@ impl Capture {
         self.held = true;
         if self.installed.is_some() {
             worker.talk(true);
-        } else if self.consent == Consent::Allowed {
+        } else if matches!(self.consent, Consent::Allowed | Consent::Ready) {
             self.consent = Consent::Pending;
         } else {
             self.consent = Consent::Asking;
             self.shown = false;
         }
         false
+    }
+
+    /// Tell of a microphone that is mute, as long as it is, but only once for each time that it was switched on.
+    fn listen(&mut self, zeros: bool) {
+        self.zeros = zeros && self.installed.is_some() && (self.held || self.open);
+        if self.zeros && self.silence.is_none() {
+            self.silence = Some(Instant::now());
+        }
+    }
+
+    /// The player has let the talk key go, or the question of the system took the focus. Without a word here nobody
+    /// would know that the key works now.
+    fn answered(&mut self, right: Result<bool>) {
+        match right {
+            Ok(false) => {}
+            Ok(true) => {
+                self.asked = false;
+                self.consent = Consent::Ready;
+                self.told = Some(Instant::now());
+            }
+            Err(fault) => self.deny(fault),
+        }
     }
 
     /// Poll only the current, still-held request. The source and echo
@@ -247,13 +281,20 @@ impl Capture {
             self.stop(worker);
             return self.deny(fault);
         }
+        self.listen(self.installed.is_some() && worker.state().capture.zeros);
+        if self.asked && self.focused && self.consent == Consent::Allowed {
+            self.answered(agentengine_voice::Right::now().check());
+        }
         if !self.held || self.consent != Consent::Pending {
             return;
         }
-        let permission = self.permission.map_or_else(
-            || if self.source().is_some() { Ok(true) } else { agentengine_voice::allowed() },
-            |check| check(),
-        );
+        let system = self.permission.is_none() && self.source().is_none();
+        let permission = match self.permission {
+            Some(check) => check(),
+            None if system => agentengine_voice::allowed(),
+            None => Ok(true),
+        };
+        self.asked = system && permission == Ok(false);
         match permission {
             Ok(false) => return,
             Err(fault) => return self.deny(fault),
@@ -348,7 +389,7 @@ mod tests {
             assert!(!capture.answer(&answer(false)));
             capture.presented();
             assert!(!capture.answer(&Input::Key { code: KEY_Y, label: 'Н' as u32, down: true, repeat: false }));
-            assert!(capture.notice(false).unwrap().contains("Enter"));
+            assert!(capture.notice().unwrap().contains("Enter"));
             assert!(capture.answer(&answer(false)));
             assert_eq!(capture.consent, expected);
             if matches!(label, KEY_Y | KEY_N) {
@@ -388,7 +429,7 @@ mod tests {
         capture.event(&worker, &key(KEY_V, true), false);
         assert!(!capture.event(&worker, &key(KEY_Y, true), false));
         assert_eq!(capture.consent, Consent::Asking);
-        assert!(capture.notice(false).unwrap().contains("automatically"));
+        assert!(capture.notice().unwrap().contains("automatically"));
         capture.presented();
         assert!(!capture.event(&worker, &key(KEY_Y, true), true));
         assert!(capture.event(&worker, &key(KEY_Y, true), false));
@@ -423,7 +464,7 @@ mod tests {
         let mut capture = Capture::new(&settings);
         for code in [KEY_N, KEY_Y] {
             capture.event(&worker, &key(KEY_V, true), false);
-            assert!(capture.notice(false).is_some());
+            assert!(capture.notice().is_some());
             capture.presented();
             assert!(capture.event(&worker, &key(code, true), false));
             capture.poll(&worker, || panic!("no tap before permission"));
@@ -435,7 +476,7 @@ mod tests {
         let mut capture = Capture::new(&settings);
         capture.event(&worker, &key(KEY_V, true), false);
         assert_eq!(capture.consent, Consent::Idle);
-        assert!(capture.notice(false).is_none());
+        assert!(capture.notice().is_none());
         Ok(())
     }
 
@@ -472,13 +513,13 @@ mod tests {
             capture.event(&worker, &key(KEY_V, true), false);
             capture.presented();
             assert!(capture.answer(&key(KEY_N, true)));
-            assert!(capture.notice(false).is_some());
+            assert!(capture.notice().is_some());
             if wait {
-                capture.refused = Instant::now().checked_sub(REFUSED);
+                capture.told = Instant::now().checked_sub(SHOWN);
             } else {
                 assert!(capture.answer(&key(KEY_ESCAPE, true)));
             }
-            assert!(capture.notice(false).is_none());
+            assert!(capture.notice().is_none());
             assert!(!capture.answer(&key(KEY_ESCAPE, true)));
             assert_eq!(capture.consent, Consent::Denied);
         }
@@ -513,24 +554,69 @@ mod tests {
         Ok(())
     }
 
+    /// Nobody asks the real system here: its answer is given.
     #[test]
-    fn silence_is_told_only_while_talking_and_without_a_reason() -> Result {
+    fn a_yes_to_the_system_after_the_key_was_released_is_told_once() -> Result {
         let worker = worker()?;
         let settings =
-            crate::Voice { on: true, from: Some(|| Ok(Box::new(Tone::new(227., 0.)?))), ..crate::Voice::off() };
+            crate::Voice { on: true, from: Some(|| Ok(Box::new(Tone::new(229., 0.25)?))), ..crate::Voice::off() };
         let mut capture = Capture::new(&settings);
-        assert!(capture.notice(true).is_none());
         capture.event(&worker, &key(KEY_V, true), false);
         capture.presented();
         capture.event(&worker, &key(KEY_Y, true), false);
+        capture.asked = true;
+        capture.event(&worker, &Input::Focus(false), false);
+        capture.event(&worker, &Input::Focus(true), false);
+        capture.answered(Ok(false));
+        assert!(capture.asked && capture.notice().is_none());
+        capture.answered(Ok(true));
+        assert!(!capture.asked && capture.notice().unwrap().contains("Press talk"));
+        // One press is enough, and then nothing stands in the way.
+        capture.event(&worker, &key(KEY_V, true), false);
         capture.poll(&worker, || None);
-        assert!(capture.notice(false).is_none());
-        let text = capture.notice(true).unwrap();
-        assert!(text.contains("silence") && text.contains("privacy") && !text.contains("denied"), "{text}");
-        capture.notice = Some(|consent| if consent == Consent::Allowed { "Stille" } else { "" });
-        assert_eq!(capture.notice(true), Some("Stille"));
-        capture.event(&worker, &key(KEY_V, false), false);
-        assert!(capture.notice(true).is_none());
+        assert!(capture.installed.is_some() && capture.notice().is_none());
+        capture.answered(Err(Fault::new("refused").fix("allow it")));
+        assert!(capture.consent == Consent::Denied && capture.notice().unwrap().contains("Microphone off"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_mute_microphone_is_told_once_for_each_time_it_was_switched_on() -> Result {
+        let worker = worker()?;
+        for open in [false, true] {
+            let settings = crate::Voice {
+                on: true,
+                open,
+                from: Some(|| Ok(Box::new(Tone::new(227., 0.)?))),
+                ..crate::Voice::off()
+            };
+            let mut capture = Capture::new(&settings);
+            capture.listen(true);
+            assert!(capture.notice().is_none());
+            capture.event(&worker, &key(KEY_V, true), false);
+            capture.presented();
+            capture.event(&worker, &key(KEY_Y, true), false);
+            capture.poll(&worker, || None);
+            assert!(capture.notice().is_none());
+            capture.listen(true);
+            let text = capture.notice().unwrap();
+            assert!(text.contains("silence") && text.contains("privacy") && !text.contains("denied"), "{text}");
+            capture.notice = Some(|consent| if consent == Consent::Allowed { "Stille" } else { "" });
+            assert_eq!(capture.notice(), Some("Stille"));
+            // Automatic speech goes on without the key.
+            capture.event(&worker, &key(KEY_V, false), false);
+            capture.listen(true);
+            assert_eq!(capture.notice().is_some(), open);
+            capture.listen(false);
+            assert!(capture.notice().is_none());
+            // Not again with each press, but again after the source was changed.
+            capture.silence = Instant::now().checked_sub(SHOWN);
+            capture.event(&worker, &key(KEY_V, true), false);
+            capture.listen(true);
+            assert!(capture.notice().is_none());
+            capture.stop(&worker);
+            assert!(capture.silence.is_none());
+        }
         Ok(())
     }
 }
