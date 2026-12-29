@@ -309,6 +309,27 @@ fn two_views_can_share_a_build_and_abandoning_one_never_publishes_it() -> Result
 }
 
 #[test]
+fn a_new_mesh_is_visible_to_the_first_query_in_its_recording() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let view = view();
+    let id = scene.add(Node::from(Mesh::single(panel())?).material(paint()).at(at(0., -2.)));
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    for i in 0..12 {
+        let mut new = panel();
+        let depth = 0.125 * (i + 1) as f32;
+        for p in &mut new.positions {
+            p.z -= depth;
+        }
+        scene[id].content = Content::Mesh(Mesh::single(new)?);
+        let hits = stage.ask(&scene, &view, &[forward(0., 10.)])?;
+        assert_eq!(stage.report().built, 1);
+        hits[0].check(2. + depth, true);
+    }
+    Ok(())
+}
+
+#[test]
 fn inverse_transpose_normals_and_floating_origin_agree_with_the_hit() -> Result<()> {
     let Some(gpu) = device()? else { return Ok(()) };
     let mut scene = Scene::new();

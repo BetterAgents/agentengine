@@ -3,7 +3,7 @@
 use super::*;
 use crate::Scene;
 use agentengine_gpu::initialized;
-use mesh::Face;
+use mesh::{Face, Input};
 
 pub(super) struct Picture<'a> {
     pub scene: &'a Scene,
@@ -61,7 +61,7 @@ impl Cache {
         report.instances = count;
         let palette = Palette::prepare(gpu, batch, materials, &chosen, old.as_ref().map(|o| &o.palette))?;
         report.reduced = palette.reduced;
-        let mut encoder = gpu.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("ray build") });
+        let mut inputs = Vec::new();
         let mut starts = vec![None; batch.meshes.len()];
         let mut shapes = Vec::new();
         let mut placements = Vec::with_capacity(count);
@@ -73,7 +73,7 @@ impl Cache {
             let id = mesh.key();
             if starts[source.mesh].is_none() {
                 if self.meshes.get(&id).is_none_or(|g| !g.usable(graph)) {
-                    self.meshes.insert(id, Geometry::new(gpu, graph, &mut encoder, mesh)?);
+                    self.meshes.insert(id, Geometry::new(gpu, graph, &mut inputs, mesh)?);
                     report.built += 1;
                 }
                 let geometry = self.meshes.get_mut(&id).unwrap();
@@ -166,7 +166,11 @@ impl Cache {
         for (slot, instance) in tlas.get_mut_slice(0..count).unwrap().iter_mut().zip(instances) {
             *slot = Some(instance);
         }
-        encoder.build_acceleration_structures(std::iter::empty(), [&tlas]);
+        let mut encoder = gpu.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("ray build") });
+        // One call lets wgpu order the dependent builds. On Metal a separate
+        // call for the TLAS can miss a new mesh for its very first picture.
+        let new_meshes: Vec<_> = inputs.iter().map(Input::entry).collect();
+        encoder.build_acceleration_structures(&new_meshes, [&tlas]);
         let group = reusable.unwrap_or_else(|| {
             gpu.device.create_bind_group(&BindGroupDescriptor {
                 label: Some("ray scene"),

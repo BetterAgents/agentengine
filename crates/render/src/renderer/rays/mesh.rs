@@ -112,6 +112,32 @@ pub(super) struct Geometry {
     build: Build,
 }
 
+// Keep all inputs together until the combined BLAS and TLAS build.
+pub(super) struct Input {
+    size: BlasTriangleGeometrySizeDescriptor,
+    positions: Buffer,
+    indices: Buffer,
+    blas: Blas,
+}
+
+impl Input {
+    pub fn entry(&self) -> BlasBuildEntry<'_> {
+        BlasBuildEntry {
+            blas: &self.blas,
+            geometry: BlasGeometries::TriangleGeometries(vec![BlasTriangleGeometry {
+                size: &self.size,
+                vertex_buffer: &self.positions,
+                first_vertex: 0,
+                vertex_stride: 12,
+                index_buffer: Some(&self.indices),
+                first_index: Some(0),
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }]),
+        }
+    }
+}
+
 impl Geometry {
     pub fn usable(&self, graph: &Graph) -> bool {
         match &self.build {
@@ -120,7 +146,7 @@ impl Geometry {
         }
     }
 
-    pub fn new(gpu: &Gpu, graph: &mut Graph, encoder: &mut CommandEncoder, mesh: &Mesh) -> Result<Self> {
+    pub fn new(gpu: &Gpu, graph: &mut Graph, inputs: &mut Vec<Input>, mesh: &Mesh) -> Result<Self> {
         let data = Data::read(mesh)?;
         let limits = gpu.device.limits();
         if data.faces.is_empty() || data.faces.len() > limits.max_blas_primitive_count as usize {
@@ -147,20 +173,7 @@ impl Geometry {
             BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
         );
         gpu.check()?;
-        let entry = BlasBuildEntry {
-            blas: &blas,
-            geometry: BlasGeometries::TriangleGeometries(vec![BlasTriangleGeometry {
-                size: &size,
-                vertex_buffer: &positions,
-                first_vertex: 0,
-                vertex_stride: 12,
-                index_buffer: Some(&indices),
-                first_index: Some(0),
-                transform_buffer: None,
-                transform_buffer_offset: None,
-            }]),
-        };
-        encoder.build_acceleration_structures([&entry], std::iter::empty());
+        inputs.push(Input { size, positions, indices, blas: blas.clone() });
         let shape = Arc::new(Shape { mesh: mesh.clone(), faces: data.faces, colors: data.colors });
         Ok(Self { shape, blas, build: Build::Recorded(graph.recording(), graph.submission()) })
     }
