@@ -1,4 +1,4 @@
-use crate::Value;
+use crate::{Value, pack};
 
 /// A request that the game checks against the mod's permissions.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +64,21 @@ pub struct Acts {
 }
 
 impl Acts {
+    // Native Try receives typed actions. Check the remaining wire constraints
+    // and normalize a null sound position as the host does after decoding.
+    pub(crate) fn validate(&mut self) -> Result<(), pack::Error> {
+        pack::check_action_count(self.items.len())?;
+        for action in &mut self.items {
+            match action {
+                Act::Spawn { at, .. } => pack::check_position(at)?,
+                Act::Play { at, .. } if at.as_ref().is_some_and(Value::is_null) => *at = None,
+                Act::Play { at: Some(at), .. } => pack::check_position(at)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Send a command, in the form the game describes.
     pub fn send(&mut self, command: impl Into<Value>) {
         self.items.push(Act::Send(command.into()));

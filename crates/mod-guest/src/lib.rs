@@ -3,6 +3,8 @@ extern crate self as agentengine_mod;
 
 mod acts;
 mod finite;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
 pub mod pack;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -96,13 +98,24 @@ pub struct Try<T> {
     staged: Option<Map<String, Value>>,
     saved: Option<Result<Value, String>>,
     output: pack::Encoder,
+    #[cfg(not(target_arch = "wasm32"))]
+    packets: native::Packets,
 }
 
 impl<T: Mod> Try<T> {
     /// Begin on the first tick or question, after setting up the test.
     pub fn new(program: T) -> Self {
         let game = Game { reads: Map::new(), settings: Value::Object(Map::new()) };
-        Self { program, game, begun: false, staged: None, saved: None, output: pack::Encoder::default() }
+        Self {
+            program,
+            game,
+            begun: false,
+            staged: None,
+            saved: None,
+            output: pack::Encoder::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            packets: native::Packets::default(),
+        }
     }
 
     /// Stage a path for the first scheduled tick. Begin sees no initial reads.
@@ -148,6 +161,11 @@ impl<T: Mod> Try<T> {
         matches!(self.saved, Some(Err(_)))
     }
 
+    fn reject(&mut self, error: String) {
+        self.staged = None;
+        self.saved = Some(Err(error));
+    }
+
     // Native and Wasm execution decide what to save in the same call. Wasm
     // hands it to the host for validation, while Try holds onto the result.
     fn run_tick(&mut self) -> Result<(Acts, Value), String> {
@@ -176,9 +194,12 @@ impl<T: Mod> Try<T> {
             // A reply uses the live dictionary. Its other field can also
             // consume the space needed for an otherwise valid save.
             let packet = Value::Array(vec![first(&reply), kept.clone()]);
-            if self.output.encode(&packet).map_err(|e| e.to_string())?.len() > pack::DEFAULT_REPLY {
+            let len = self.output.encode(&packet).map_err(|e| e.to_string())?.len();
+            if len > pack::DEFAULT_REPLY {
                 return Err("mod reply exceeds 256 KiB".into());
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            self.packets.reply(len)?;
             Ok((reply, kept))
         });
         match result {
@@ -187,17 +208,21 @@ impl<T: Mod> Try<T> {
                 Some(reply)
             }
             Err(error) => {
-                self.staged = None;
-                self.saved = Some(Err(error));
+                self.reject(error);
                 None
             }
         }
     }
 
-    /// Run a tick. A failed save discards the actions and new reads. Inspect
+    /// Run a tick. A failed call discards the actions and new reads. Inspect
     /// [`Self::kept`] for the error and [`Self::load`] a good save to continue.
     pub fn tick(&mut self) -> Acts {
         if self.failed() {
+            return Acts::default();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(error) = self.check_tick() {
+            self.reject(error);
             return Acts::default();
         }
         self.begin();
@@ -205,7 +230,10 @@ impl<T: Mod> Try<T> {
             reads.sort_keys();
             std::mem::replace(&mut self.game.reads, reads)
         });
-        let result = self.run_tick();
+        let result = self.run_tick().and_then(|(mut acts, kept)| {
+            acts.validate().map_err(|e| e.to_string())?;
+            Ok((acts, kept))
+        });
         if let Some(acts) =
             self.commit(result, |acts| Value::Array(acts.items.iter().cloned().map(Act::into_value).collect()))
         {
@@ -217,9 +245,14 @@ impl<T: Mod> Try<T> {
         Acts::default()
     }
 
-    /// Ask a question. Return the original value if a save failed.
+    /// Ask a question. Return the original value if the call failed.
     pub fn answer(&mut self, question: &str, asked: Value) -> Value {
         if self.failed() {
+            return asked;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(error) = self.check_answer(question, &asked) {
+            self.reject(error);
             return asked;
         }
         self.begin();
@@ -246,6 +279,8 @@ impl<T: Mod> Try<T> {
         T: Default,
     {
         self.check_save(&kept)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let packets = native::Packets::begin(&self.game, &kept)?;
         let mut fresh = T::default();
         if !kept.is_null() {
             fresh.restore(kept)?;
@@ -253,6 +288,10 @@ impl<T: Mod> Try<T> {
         self.program = fresh;
         self.saved = None;
         self.output = pack::Encoder::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.packets = packets;
+        }
         self.begun = false;
         self.begin();
         Ok(())

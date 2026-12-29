@@ -41,14 +41,14 @@ assert_eq!(test.answer("lights", Value::Null), 2);
   A clean load preserves pending edits. A failed tick or answer discards all pending
   edits and actions. `Try::kept()` keeps the error, edits stop and answers fall back
   to their input until a successful `Try::load`. A rejected load changes nothing.
-  `Try` checks the whole reply against the default 256 KiB limit and checks that a
-  save fits in Begin with the current settings and scheduled reads, including on load.
+  `Try` checks requests before callbacks, then actions, whole replies and saves.
+  Before the first `tick` after creation or load, questions share a separate tick budget.
+  Saves must fit in Begin with settings and scheduled reads.
 - The [host](../mods) checks the reply. The game decides which commands, writes, spawns, removals,
   sounds and messages it permits. A question can return a value but cannot issue actions.
 - Memory lasts between ticks. `Keep` saves named fields with Serde after each successful tick or
   answer. Mark a temporary field `#[keep(skip)]`. On a new instance, missing fields keep their default
-  and removed fields are ignored. Nonfinite floats in a derived field fail the call.
-  `begin` runs after restoration.
+  and removed fields are ignored. Nonfinite floats fail the call. `begin` runs after restoration.
 - For a [custom format](examples/manual.rs), implement `Keep::restore` and `Keep::keep`.
   `act.keep(value)` overrides only the tick's save. It checks Serde values for nonfinite
   floats. Each answer saves the current state via `Keep::keep`, including after loading.
@@ -71,7 +71,8 @@ output offset in its high 32 bits and byte length in its low 32 bits. Keep it va
 | 2 Answer | `[questionString, asked]` | `[answer, keptOrNull]` |
 
 Actions are arrays. Use `["send", value]`, `["write", path, value]`, `["spawn", prefab, name, at]`,
-`["remove", entity]`, `["play", sound, atOrNull]` or `["tell", text]`. A point is `[x,y,z]`.
+`["remove", entity]`, `["play", sound, atOrNull]` or `["tell", text]`. A point is `[x,y,z]` with
+finite `f32` coordinates. The limits are 256 actions per tick and, by default, 256 KiB per reply.
 
 Each packet is one [compact value](src/pack.rs). Integers, counts, lengths and text numbers use
 canonical unsigned LEB128. Each tag occupies one byte.
@@ -91,9 +92,8 @@ order. Dictionaries start empty for a new instance and for each independent save
 allows 1 MiB on the wire, 1 MiB of expanded text, 65,536 values including keys and depth 64.
 
 Tick sends changed and removed paths in lexical order, including after a restart.
-For numeric changes to known paths, the host can send tag 7 keys
-with tag 3, 4 or 5 values and an empty removal list. The guest checks the entire packet
-before updating its existing slots. The ordinary decoder accepts the very same bytes.
-No new call, tag or export is needed.
+For numeric changes to known paths, the host can send tag 7 keys with tag 3, 4 or 5 values
+and no removals. The guest checks the entire packet before updating slots in place.
+The ordinary decoder accepts the same bytes.
 
 Run `cargo test -p agentengine-mod`. The [counter](examples/counter.rs) also runs in both sandboxes.

@@ -4,7 +4,6 @@
 use crate::{Act, Call, Fault, Instance, Limits, Map, Result, Sandbox, Spent, Value, pack};
 use agentengine_core::closest;
 
-const ACTS: usize = 256;
 const STOP: u8 = 60;
 
 // A skipped tick with no questions does not break a run of failures.
@@ -209,9 +208,8 @@ impl Running {
     fn finish_tick(&mut self, reply: Value, reads: &Map<String, Value>, budget: pack::BeginBudget) -> Result<Vec<Act>> {
         let [actions, kept] = pair(reply)?;
         let Value::Array(actions) = actions else { return Err(protocol("expected a list of actions")) };
-        if actions.len() > ACTS {
-            return Err(Fault::new("more than 256 actions in one tick").fix("spread the requests over more ticks"));
-        }
+        pack::check_action_count(actions.len())
+            .map_err(|e| Fault::new(e.to_string()).fix("spread the requests over more ticks"))?;
         let actions = actions.into_iter().map(action).collect::<Result<Vec<_>>>()?;
         self.commit(kept, Some((reads, budget)))?;
         Ok(actions)
@@ -373,16 +371,7 @@ fn action(value: Value) -> Result<Act> {
         Value::String(text) => Ok(text),
         _ => Err(protocol("expected a text argument")),
     };
-    let position = |value: Value| {
-        if value
-            .as_array()
-            .is_some_and(|xyz| xyz.len() == 3 && xyz.iter().all(|v| v.as_f64().is_some_and(|n| (n as f32).is_finite())))
-        {
-            Ok(value)
-        } else {
-            Err(protocol("expected a position with three finite coordinates"))
-        }
-    };
+    let position = |value| pack::check_position(&value).map(|()| value).map_err(protocol);
     let name = text(next()?)?;
     let action = match name.as_str() {
         "send" => Act::Send(next()?),

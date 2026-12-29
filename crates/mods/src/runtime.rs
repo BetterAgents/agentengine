@@ -7,7 +7,6 @@ use crate::{ABI, Call, Fault, Instance, Limits, Result, Sandbox, Spent, Wasmi, m
 use std::ops::Range;
 
 const LOG_BYTES: usize = 4096;
-const CALLS: usize = 258; // recovery begin, tick and up to 256 answers
 
 fn fault(at: &str, reason: impl std::fmt::Display) -> Fault {
     let mut cause = format!("{at}: {reason:#}");
@@ -108,7 +107,7 @@ impl<M: Machine> Loaded<M> {
 
     fn invoke(&mut self, what: Call, bytes: &[u8]) -> Result<Vec<u8>> {
         let live = self.live.as_mut().ok_or_else(stopped)?;
-        if self.budget.calls >= CALLS || bytes.len() > pack::MAX_BYTES - self.budget.sent {
+        if self.budget.calls >= pack::MAX_CALLS || bytes.len() > pack::MAX_BYTES - self.budget.sent {
             return Err(fault("mod_call", "too many calls or more than 1 MiB of requests this tick"));
         }
         self.budget.calls += 1;

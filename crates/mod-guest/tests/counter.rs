@@ -36,6 +36,53 @@ fn an_answer_updates_an_explicit_save_with_or_without_a_reload() {
 }
 
 #[test]
+fn an_invalid_increment_request_cannot_update_the_count_or_stage_a_read() {
+    let allowed = (0..63).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    let deep = Value::Array(vec![allowed.clone()]);
+    let mut test = Try::new(Count::default()).set("score", 11);
+    test.tick();
+    let good = test.kept().unwrap();
+    test.put("score", 12);
+    assert_eq!(test.answer("increment", deep.clone()), deep);
+    assert!(test.kept().unwrap_err().contains("64 levels"));
+    assert_eq!(test.answer("increment", 99.into()), 99);
+    test.load(good).unwrap();
+    assert_eq!(test.answer("increment", allowed), 2);
+    test.tick();
+    assert_eq!(test.answer("score", Value::Null), 11);
+    assert_eq!(test.kept().unwrap(), 3);
+}
+
+#[test]
+fn native_questions_use_the_begin_dictionary_and_the_remaining_tick_bytes() {
+    let mut test = Try::new(Count::default()).setting("increment", true);
+    test.tick();
+    // Empty Tick, two-element array, reference to the setting, string header.
+    let exact = "x".repeat(pack::MAX_BYTES - 6 - 2 - 2 - 4);
+    assert_eq!(test.answer("increment", exact.into()).as_u64(), Some(2));
+    let good = test.kept().unwrap();
+    assert_eq!(test.answer("increment", Value::Null), Value::Null);
+    assert!(test.kept().unwrap_err().contains("1 MiB"));
+    test.load(good).unwrap();
+    test.tick();
+    assert_eq!(test.answer("increment", Value::Null), 4);
+}
+
+#[test]
+fn native_ticks_reset_the_call_budget_and_a_rejected_question_cannot_run() {
+    let mut test = Try::new(Count::default());
+    for _ in 0..2 {
+        test.tick();
+        for _ in 0..257 {
+            assert_eq!(test.answer("unchanged", 7.into()), 7);
+        }
+        assert!(test.kept().is_ok());
+    }
+    assert_eq!(test.answer("increment", Value::Null), Value::Null);
+    assert!(test.kept().unwrap_err().contains("calls"));
+}
+
+#[test]
 fn an_invalid_explicit_save_reports_the_serialization_error() {
     let mut test = Try::new(Count::default()).set("bad_save", true);
     test.tick();
@@ -146,9 +193,23 @@ impl Mod for Stored {
             }
             "reads" => Value::Object(game.reads().clone()),
             "settings" => game.settings().clone(),
+            "large" => "x".repeat(pack::DEFAULT_REPLY - 32).into(),
             _ => asked,
         }
     }
+}
+
+#[test]
+fn the_tick_and_its_answers_share_the_reply_budget() {
+    let mut test = Try::new(Stored::default());
+    for _ in 0..2 {
+        test.tick();
+        for _ in 0..4 {
+            assert!(test.answer("large", Value::Null).is_string());
+        }
+    }
+    assert_eq!(test.answer("large", Value::Null), Value::Null);
+    assert!(test.kept().unwrap_err().contains("1 MiB of replies"));
 }
 
 #[test]

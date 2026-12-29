@@ -17,6 +17,8 @@ pub const DEFAULT_REPLY: usize = 256 * 1024;
 pub const MAX_KEEP: usize = 64 * 1024;
 /// Maximum paths in one permitted snapshot.
 pub const MAX_READS: usize = 10_000;
+/// Total calls in one host tick, including any recovery Begin.
+pub const MAX_CALLS: usize = 258;
 const MAX_NODES: usize = 65_536;
 const MAX_DEPTH: usize = 64;
 const DICTIONARY: usize = 16_384;
@@ -130,6 +132,26 @@ pub fn check_begin_size(bytes: usize) -> Result<(), Error> {
         return Err(Error("begin and an empty tick exceed 1 MiB"));
     }
     Ok(())
+}
+
+/// Validate the length of ABI 1's action list before processing its entries.
+pub fn check_action_count(count: usize) -> Result<(), Error> {
+    if count > 256 {
+        return Err(Error("more than 256 actions in one tick"));
+    }
+    Ok(())
+}
+
+/// Validate a spawn or positional sound point at the game's precision.
+pub fn check_position(at: &Value) -> Result<(), Error> {
+    if at
+        .as_array()
+        .is_some_and(|xyz| xyz.len() == 3 && xyz.iter().all(|v| v.as_f64().is_some_and(|n| (n as f32).is_finite())))
+    {
+        Ok(())
+    } else {
+        Err(Error("expected a position with three finite coordinates"))
+    }
 }
 
 /// Space left in a future Begin packet. The host can check settings once,
