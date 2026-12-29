@@ -298,3 +298,134 @@ fn cancelling_a_replacement_or_failing_a_wait_does_not_publish_partial_rows() ->
     assert_eq!(gpu.pipelines_made(), pipelines);
     Ok(())
 }
+
+#[test]
+fn a_rejected_or_abandoned_capture_keeps_the_visible_rows_and_surface_revision() -> Result<()> {
+    use crate::{
+        Air, Range, Tone,
+        library::{GradientSky, Standard},
+    };
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let quality = Quality { size: [64; 2], shadow_size: 64, samples: 1, ..Default::default() };
+    let mut r = Renderer::new(&gpu, "", quality)?;
+    let mut scene = Scene::new();
+    let paint = Material::new(Standard::default());
+    let triangle = mesh(&paint)?;
+    let left = scene.add(MultiMesh::new(triangle.clone(), vec![copy(-0.65, 0.)]));
+    let right = scene.add(MultiMesh::new(triangle, vec![copy(0.65, 0.)]));
+    scene.set_cell(left, cell("a"));
+    scene.set_cell(right, cell("z"));
+    let mut clear = View::default();
+    clear.environment.ambient = Color::WHITE;
+    let mut sky = clear.clone();
+    sky.environment.sky = Some(Material::new(GradientSky::default()));
+    sky.environment.range = Range::Scene { tone: Tone::Agx, exposure: 0. };
+    let draw = |r: &mut Renderer, graph: &mut Graph, scene: &Scene, view: &View| {
+        r.draw(&gpu, graph, scene, view)?.0.wait(&gpu)?;
+        r.read_back(&gpu)
+    };
+    r.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+    assert!(r.stream_cells(&gpu, &scene, &[&sky], true)?);
+    let blue = draw(&mut r, &mut graph, &scene, &sky)?;
+    // Fill the second physical row with the first logical cell.
+    scene[left].visible = false;
+    r.stream_cells(&gpu, &scene, &[&clear], true)?;
+    r.load(&gpu, &scene, &clear)?;
+    r.finish_loading();
+    let pipelines = gpu.pipelines_made();
+    scene[left].visible = true;
+    r.stream_cells(&gpu, &scene, &[&clear], true)?;
+    let black = draw(&mut r, &mut graph, &scene, &clear)?;
+    assert!(blue != black);
+    let pass = r.last()?;
+    assert_eq!(pass.world.row_of(left), Some(1..2));
+    assert_eq!(pass.world.row_of(right), Some(0..1));
+    let rows = pass.world.rows().clone();
+    let revision = pass.world.revision();
+    let visible = pass.batch.cells.clone().unwrap();
+    let old = paint.revision();
+    let red = Texture::rgba8(16, 16, [255, 0, 0, 255].repeat(256))?;
+    paint.edit(|p: &mut Standard| p.albedo_texture = red)?;
+    assert!(!r.stream_cells(&gpu, &scene, &[&clear], false)?);
+    let incoming = &r.cells.as_ref().unwrap().frame;
+    assert_eq!((incoming.pending, incoming.waiting.len()), (1, 2));
+    assert!(!Arc::ptr_eq(&visible, incoming));
+    let mut missing = sky.clone();
+    missing.environment.air = Some(Air::default());
+    assert!(r.load(&gpu, &scene, &missing).is_err());
+    let pass = r.last()?;
+    assert_eq!((pass.world.rows(), pass.world.revision()), (&rows, revision));
+    assert!(draw(&mut r, &mut graph, &scene, &clear)? == black);
+
+    // The new target can repack the old rows, but cannot publish the new image.
+    r.load(&gpu, &scene, &sky)?;
+    let receipt = graph.submission();
+    r.record(&gpu, &mut graph, &scene, &sky)?;
+    graph.begin(&gpu);
+    assert!(!receipt.submitted());
+    assert!(draw(&mut r, &mut graph, &scene, &sky)? == blue);
+    let slot = &r.slots[r.last.unwrap()];
+    assert!(Arc::ptr_eq(slot.pass.batch.cells.as_ref().unwrap(), &visible));
+    assert_eq!(slot.material_revisions[0], old);
+    assert_ne!(slot.pass.world.revision(), revision);
+    let report = r.streamed().unwrap();
+    assert_eq!((report.list_total, report.lists, report.reused, report.rows), (2, 0, 2, 2));
+    assert!(r.stream_cells(&gpu, &scene, &[&sky], true)?);
+    let changed = draw(&mut r, &mut graph, &scene, &sky)?;
+    assert!(changed != blue);
+    assert_eq!(r.slots[r.last.unwrap()].material_revisions[0], paint.revision());
+    assert_eq!(gpu.pipelines_made(), pipelines);
+    let mut fresh = Renderer::new(&gpu, "", quality)?;
+    assert!(draw(&mut fresh, &mut graph, &scene, &sky)? == changed);
+    Ok(())
+}
+
+#[test]
+fn resuming_a_cell_upload_rebuilds_every_pass_of_an_interrupted_patch() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let quality = Quality { size: [64; 2], shadow_size: 64, samples: 1, ..Default::default() };
+    let mut r = Renderer::new(&gpu, "", quality)?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let plain = Material::new(Unshaded { albedo: Color::rgb(0.05, 0.9, 0.2) });
+    let mut two = plain.clone();
+    two.next_pass = Some(Arc::new(Material::new(Glass { unshaded: true, ..Default::default() })));
+    let local = scene.add(MultiMesh::new(mesh(&two)?, vec![copy(-0.6, -0.5)]));
+    let cell_copy = scene.add(MultiMesh::new(mesh(&plain)?, vec![copy(0.6, -0.5)]));
+    scene.set_cell(cell_copy, cell("right"));
+    let draw = |r: &mut Renderer, graph: &mut Graph, scene: &Scene| {
+        r.draw(&gpu, graph, scene, &view)?.0.wait(&gpu)?;
+        r.read_back(&gpu)
+    };
+    r.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+    r.stream_cells(&gpu, &scene, &[&view], true)?;
+    let old = draw(&mut r, &mut graph, &scene)?;
+    let before = r.last()?.world.revision();
+    r.finish_loading();
+    let pipelines = gpu.pipelines_made();
+    // The first copy can be patched in place. The second needs a different
+    // streamed source, so the patch stops after editing both local passes.
+    for id in [local, cell_copy] {
+        let Content::MultiMesh(m) = &mut scene[id].content else { unreachable!() };
+        m.instances[0].transform.origin.y = 0.5;
+    }
+    assert!(!r.stream_cells(&gpu, &scene, &[&view], false)?);
+    assert!(draw(&mut r, &mut graph, &scene)? == old);
+    assert_eq!(r.last()?.world.revision(), before);
+    assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+    r.load(&gpu, &scene, &view)?;
+    let ready = draw(&mut r, &mut graph, &scene)?;
+    assert!(ready != old);
+    let world = &r.last()?.world;
+    assert_ne!(world.revision(), before);
+    assert_eq!(world.row_of(local), Some(0..2));
+    assert_eq!(world.row_of(cell_copy), Some(2..3));
+    let report = r.streamed().unwrap();
+    assert_eq!((report.list_total, report.lists, report.reused, report.rows), (2, 2, 0, 3));
+    assert_eq!(gpu.pipelines_made(), pipelines);
+    let mut fresh = Renderer::new(&gpu, "", quality)?;
+    assert!(draw(&mut fresh, &mut graph, &scene)? == ready);
+    Ok(())
+}
