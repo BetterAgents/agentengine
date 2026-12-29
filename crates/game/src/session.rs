@@ -664,6 +664,7 @@ impl Session<dyn AnyGame> {
         {
             guest.present(world, &self.state.base.library, tick, &mut self.now, &mut self.sounds);
         }
+        self.start_due_speech();
         self.trail.keep(self.state.game.world(), tick);
         self.pose();
         self.aim();
@@ -1046,6 +1047,7 @@ impl Session<dyn AnyGame> {
             self.sounds.extend(cues.into_iter().filter(Cue::current));
             self.stingers.append(&mut told.stingers);
         }
+        self.start_due_speech();
         for rumble in told.rumbles {
             self.remember(json!({"level": "debug", "rumble": rumble.to_value()}));
             if self.rumbles.len() < 64 {
@@ -1265,6 +1267,15 @@ impl Session<dyn AnyGame> {
             guest.restored(self.state.game.world());
         }
     }
+
+    /// Give a new line for the same speaker the first chance to replace a waiting one.
+    fn start_due_speech(&mut self) {
+        if !self.now.waiting.is_empty()
+            && let Some(world) = self.state.game.world()
+        {
+            crate::speak::due(world, &self.state.base.library, self.tick, &mut self.now, &mut self.sounds);
+        }
+    }
 }
 
 impl<G: Game> Session<G> {
@@ -1400,6 +1411,13 @@ impl Session<dyn AnyGame> {
         self.trail.begin(self.state.game.world(), self.tick);
         // Whoever plays by names begins with free hands.
         self.controls.let_go();
+        // A loudspeaker can still hold the old line when the new world reuses its speaker's handle.
+        self.now.leave_world();
+        self.sounds.retain(Cue::current);
+        #[cfg(feature = "multiplayer")]
+        {
+            self.guest_speech = None;
+        }
         // Everything begins anew, the music too.
         self.now = Now::default();
         Ok(())

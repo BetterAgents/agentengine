@@ -249,8 +249,11 @@ impl<C> Step<'_, C> {
     }
 }
 
-fn voice(world: &World, who: Entity, saying: &Saying, tick: Tick) -> Option<Sound> {
+fn voice(world: &World, library: &Library, who: Entity, saying: &Saying, tick: Tick) -> Option<Sound> {
     let age = tick.0.checked_sub(saying.began)?;
+    if !active(library, saying, tick) {
+        return None;
+    }
     Some(Sound {
         by: Some(who),
         speech: true,
@@ -291,12 +294,41 @@ pub(crate) fn resume(
     let voices = world
         .all::<Face>()
         .filter_map(|(actor, face)| {
-            let saying = face.says.as_ref().filter(|s| active(library, s, tick))?;
-            voice(world, source(world, actor, face), saying, tick)
+            let saying = face.says.as_ref()?;
+            let who = source(world, actor, face);
+            if tick.0 < saying.began {
+                now.waiting.insert(who, (actor, saying.clone()));
+                return None;
+            }
+            voice(world, library, who, saying, tick)
         })
         .take(256)
         .collect();
     enqueue(world, library, tick, now, sounds, voices);
+}
+
+/// A reliable change can arrive before the snapshot that reaches its tick. A save or recording
+/// taken in between must still hear it once, even if the next picture comes several ticks late.
+pub(crate) fn due(world: &World, library: &Library, tick: Tick, now: &mut sound::Now, sounds: &mut Vec<sound::Cue>) {
+    let mut voices = Vec::new();
+    now.waiting.retain(|&who, (actor, saying)| {
+        let Some(face) = world.get::<Face>(*actor) else { return false };
+        if face.says.as_ref() != Some(saying) || source(world, *actor, face) != who {
+            return false;
+        }
+        if tick.0 < saying.began {
+            return true;
+        }
+        if voices.len() < 256
+            && let Some(sound) = voice(world, library, who, saying, tick)
+        {
+            voices.push(sound);
+        }
+        false
+    });
+    if !voices.is_empty() {
+        enqueue(world, library, tick, now, sounds, voices);
+    }
 }
 
 /// A reliable change can arrive before its tick, twice in a cut, or followed by a newer line before
@@ -305,6 +337,7 @@ pub(crate) fn resume(
 #[derive(Default)]
 pub(crate) struct Guest {
     pending: std::collections::BTreeSet<Entity>,
+    /// Lines already started or waiting in Now after a restore. Repeated installs do not restart them.
     heard: BTreeMap<Entity, (Entity, Saying)>,
     last: Option<Tick>,
 }
@@ -362,8 +395,7 @@ impl Guest {
                 now.end_line(by);
             }
             if let Some((who, saying)) = next
-                && active(library, saying, tick)
-                && let Some(sound) = voice(world, who, saying, tick)
+                && let Some(sound) = voice(world, library, who, saying, tick)
             {
                 self.heard.insert(root, (who, saying.clone()));
                 if voices.len() < 256 {

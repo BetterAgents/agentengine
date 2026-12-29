@@ -147,6 +147,10 @@ fn a_recording_beginning_mid_word_enters_once_and_preserves_other_cues() -> Resu
     session.sounds.push(coin);
     session.play(recording.clone())?;
     let earlier = session.sounds[1].clone();
+    let mut broken = recording.clone();
+    broken.start.clear();
+    assert!(session.play(broken).is_err());
+    assert!(earlier.current());
     session.play(recording)?;
     assert!(!earlier.current());
     assert_eq!(session.sounds.len(), 2);
@@ -155,6 +159,43 @@ fn a_recording_beginning_mid_word_enters_once_and_preserves_other_cues() -> Resu
     viewer.step(3);
     assert_eq!(viewer.sounds(), ["coin", "hurt"]);
     assert_eq!(state_hash(viewer.game()), hash);
+    Ok(())
+}
+
+#[test]
+fn a_save_and_a_replay_before_the_first_word_wait_for_the_same_tick() -> Result {
+    let folder = folder()?;
+    let start = || Play::<Talk>::in_folder(folder.path(), 1, None);
+    let mut play = start()?;
+    play.step(3);
+    let actor = play.game().actor();
+    assign(&mut play.game_mut().world, actor, Some(Saying { line: "hurt".into(), began: 5 }), false);
+    let saved = play.save_bytes();
+    play.load_bytes(&saved)?;
+    play.host.session.record()?;
+    play.step(1);
+    assert!(play.heard().is_empty());
+    play.step(7);
+    let recording = play.host.session.finish()?;
+    let mut viewer = start()?;
+    viewer.host.session.play(recording.clone())?;
+    viewer.host.session.play(recording)?;
+    viewer.step(8);
+    for run in [&play, &viewer] {
+        assert_eq!(run.sounds(), ["hurt"]);
+        let (tick, voice) = &run.heard()[0];
+        assert_eq!(*tick, Tick(5));
+        assert_eq!(voice.from, 0.);
+        assert_eq!(voice.by, Some(actor));
+        assert!(voice.follows && voice.speech);
+    }
+    assert_eq!(head(&play), head(&viewer));
+    assert_eq!(state_hash(play.game()), state_hash(viewer.game()));
+    // Beginning another line on the due tick replaces the saved one, even with the same recording.
+    play.load_bytes(&saved)?;
+    play.step(1).send("hurt".into()).step(3);
+    assert_eq!(play.sounds(), ["hurt"]);
+    assert_eq!(play.heard()[0].0, Tick(5));
     Ok(())
 }
 
@@ -271,6 +312,30 @@ fn loading_replaces_only_say_even_after_filtering_an_invalid_sound() -> Result {
     assert!(!resumed.current());
     assert_eq!(play.host.session.sounds.len(), 2);
     assert!(play.host.session.sounds.iter().all(sound::Cue::current));
+    Ok(())
+}
+
+#[test]
+fn only_a_successful_restart_releases_the_line_before_reusing_the_speaker() -> Result {
+    let folder = folder()?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    play.host.step();
+    let actor = play.game().actor();
+    let first = play.host.session.sounds[0].clone();
+    let coin = sound::Cue::plain(Sound::new("coin", ()), &play.host.session.base().library);
+    play.host.session.sounds.push(coin);
+    assert!(play.load_bytes(b"{}").is_err());
+    assert!(play.host.session.restart(Some("missing")).is_err());
+    assert!(first.current());
+    assert_eq!(play.host.session.sounds.len(), 2);
+    assert_eq!(play.tick(), Tick(1));
+    play.restart()?;
+    assert_eq!(play.game().actor(), actor);
+    assert!(!first.current());
+    assert_eq!(play.host.session.sounds.len(), 1);
+    play.step(1);
+    assert_eq!(play.sounds(), ["coin", "hurt"]);
+    assert_eq!(play.heard()[1].1.by, Some(actor));
     Ok(())
 }
 
@@ -583,6 +648,10 @@ mod guests {
         installed(&mut play, 4);
         play.host.session.presented(Tick(3));
         assert!(play.host.session.sounds.is_empty());
+        let before_start = play.save_bytes();
+        play.load_bytes(&before_start)?;
+        play.host.session.presented(Tick(3));
+        assert!(play.host.session.sounds.is_empty());
         play.host.session.presented(Tick(9));
         assert_eq!(play.host.session.sounds.len(), 1);
         let first = play.host.session.sounds.pop().unwrap();
@@ -612,6 +681,17 @@ mod guests {
         play.host.session.guest_speech.as_mut().unwrap().installed(Vec::new(), &[root]);
         play.host.session.presented(Tick(31));
         assert!(!removed.current() && play.host.session.sounds.is_empty());
+        // A replacement can arrive while the saved line is still waiting for its start.
+        play.load_bytes(&before_start)?;
+        installed(&mut play, 8);
+        play.host.session.presented(Tick(4));
+        assert!(play.host.session.sounds.is_empty());
+        play.host.session.presented(Tick(8));
+        assert_eq!(play.host.session.sounds.len(), 1);
+        assert_eq!(play.host.session.sounds[0].sound.from, 0.);
+        play.load_bytes(&before_start)?;
+        play.host.session.presented(Tick(30));
+        assert!(play.host.session.sounds.is_empty(), "the whole recording has already elapsed");
         Ok(())
     }
 

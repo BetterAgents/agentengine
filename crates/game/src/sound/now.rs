@@ -106,6 +106,8 @@ pub struct Now {
     /// One place per moving entity, only while somebody can still hear it.
     followers: BTreeMap<Entity, Weak<Cell<Place>>>,
     lines: BTreeMap<Entity, Weak<Cell<bool>>>,
+    /// A restored speaker whose line begins after the saved tick, with its animated part.
+    pub(crate) waiting: BTreeMap<Entity, (Entity, crate::animation::Saying)>,
     turns: Turns,
     /// What the scene wants to be played, or else the code.
     pub tune: Option<Tune>,
@@ -127,6 +129,7 @@ impl Now {
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
         self.followers.clear();
+        self.waiting.clear();
         for line in std::mem::take(&mut self.lines).into_values().filter_map(|weak| weak.upgrade()) {
             line.set(false);
         }
@@ -134,6 +137,7 @@ impl Now {
 
     /// Revoke this speaker's line, even after its cue has left the session.
     pub(crate) fn end_line(&mut self, speaker: Entity) {
+        self.waiting.remove(&speaker);
         if let Some(line) = self.lines.remove(&speaker).and_then(|weak| weak.upgrade()) {
             line.set(false);
         }
