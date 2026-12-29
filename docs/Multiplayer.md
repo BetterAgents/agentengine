@@ -337,6 +337,82 @@ room. `cargo test -p agentengine-net --features relay-tests` starts a temporary 
 The latter test checks relay-only privacy and a direct path after relay-assisted connection.
 After the relay restarts, the same room admits a guest without UDP while its first guest stays direct.
 
+## Voice chat
+
+Add `"voice"` and `"p2p"` to the features of `agentengine-game` for a live room.
+Voice is off by default. In the game's existing `Game::settings`, turn on push to talk.
+Here music drops by 6 dB while someone is audible.
+
+```rust
+fn settings(settings: &mut Settings) {
+    settings.voice.on = true;
+    settings.voice.duck_db = -6.;
+}
+```
+
+**Choose a host you trust.** The host receives the speech and chooses who gets it.
+The host can hear even a whisper meant for one player. A relay does not change this.
+A recipient can make a separate recording.
+
+### Choose the listeners
+
+By default everyone in the room can hear everyone else, at a steady level
+(`net::Hears::Plain`). For nearby team chat, implement `Multiplayer::hears`. In this
+example the game keeps two maps keyed by `net::PeerId`. One holds team numbers
+and the other holds the current entity for each player.
+
+```rust
+fn hears(&self, speaker: net::PeerId, listener: net::PeerId) -> net::Hears {
+    let Some(team) = self.teams.get(&listener) else { return net::Hears::No };
+    if self.teams.get(&speaker) != Some(team) {
+        return net::Hears::No;
+    }
+    self.players.get(&speaker).copied().map_or(net::Hears::No, net::Hears::At)
+}
+```
+
+The host checks the rule ten times a second and on changes to the room. A closed
+route stops forwarding packets. The listening game uses its own world to place
+the speaker. Return `At` for `(listener, listener)` to place the ear too. Otherwise
+it follows the map anchor or the listener's single owned root. A missing place,
+incompatible dimensions or a distance at or beyond `settings.voice.range` (20 metres
+by default) closes a placed route. Walls and doors shape the sound. Use `No` for
+privacy, since a sound behind a wall can still be heard.
+
+### Let the player decide
+
+Joining a room opens no microphone. Press **V** to request it. After the notice
+appears, **Enter** or **Y** allows capture, **Esc** or **N** keeps the player listening
+only. Hold the talk key through permission, or press it again after accepting. Releasing
+it while the system is deciding cancels that request. Speech can continue for 200 ms
+after a talk release. With `settings.voice.open = true`, the same deliberate start
+enables automatic speech detection until the player leaves or switches windows.
+Localize the notice with `settings.voice.notice`. Keep the host warning, the mode
+and the answer keys visible.
+
+Use the live `Connection` in `Multiplayer::local` for player controls. Identify a player
+with a `PeerId`. A vacant voice slot can be given to somebody else.
+
+| Player action | Call on the connection |
+| --- | --- |
+| Show a speaking indicator | `room.speaking(peer)` measures audible speech from 0 to 1. |
+| Silence one player | `room.mute(peer, true)?` stops reception. Pass `false` to undo it. |
+| Set a slider | `room.volume(peer, gain)?` accepts 0 to 2. Zero closes reception. |
+| Stop both directions | `room.block(peer, true)?` also remembers the identity in the local profile. Guests rely on the host for other guests' identities. |
+| Select a microphone | `room.microphone(Some(name))?` asks again on the next press. `None` selects the system default. |
+
+When `room.voice()` returns `Some(chat)`, use `chat.consent()` for the prompt state,
+`chat.devices()?` on opening the input menu and `chat.state()` for levels and faults.
+A dedicated host has no local chat. If the input fails, incoming speech can continue.
+Check microphone access, the selected device and its mute switch. For a custom source,
+supply a `settings.voice.from` factory. To carry audio through a game's own service, install a
+`voice::RoomLine` with `Voice::with_line`. Enforce the host's latest `Routes` before
+forwarding and clear queued packets on revocation, replacement or departure.
+
+With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
+The game can include it in ordinary input, so other players and replays can see the
+level. The engine keeps speech samples out of game state, saves, recordings and film.
+
 ## Design
 
 See [movement prediction](Prediction.md) for the working motor API, tick algorithm and physics tests.
