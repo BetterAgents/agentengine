@@ -1011,14 +1011,18 @@ impl Mixer {
     pub(crate) fn mix_part(&mut self, output: &mut [Frame], remaining: usize) {
         self.sync_rate();
         if self.request.remaining != remaining {
-            let widest = self.request.widest.max(remaining);
-            self.request = Request { size: remaining, remaining, widest };
+            self.request.begin(remaining, self.rate);
         }
         for block in output.chunks_mut(BLOCK) {
             self.schedule(block.len(), self.request);
             self.render(block);
             self.request.remaining -= block.len();
         }
+    }
+
+    /// The next device has callbacks of its own.
+    pub(crate) fn leave_device(&mut self) {
+        self.request = Request::default();
     }
 
     pub(crate) fn measured(&self, frames: usize, seconds: f32) {

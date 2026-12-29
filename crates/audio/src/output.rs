@@ -64,7 +64,8 @@ struct Loan {
 }
 impl Drop for Loan {
     fn drop(&mut self) {
-        if let Some(mixer) = self.mixer.take() {
+        if let Some(mut mixer) = self.mixer.take() {
+            mixer.leave_device();
             let _ = self.back.push(mixer);
         }
     }
@@ -360,4 +361,70 @@ fn callback_returns_transport() {
     assert!(!fallback.connected());
     fallback.advance(512);
     assert_eq!(handle.position(), Some(1536. / 48000.));
+}
+
+/// Milliseconds from the first block of a new talkspurt to its first audible sample,
+/// with a device that asks for 480 frames each 10 ms.
+#[cfg(test)]
+fn start_ms(mixer: &mut Mixer, input: &mut crate::LiveIn) -> f32 {
+    input.clear();
+    let mut heard = Vec::new();
+    for _ in 0..40 {
+        input.reserve(480);
+        assert_eq!(input.push(&[0.5; 480]), 480);
+        let mut frames = [[0.; 2]; 480];
+        mixer.mix(&mut frames);
+        heard.extend(frames.map(|s| s[0]));
+    }
+    heard.iter().position(|s| *s > 0.1).expect("speech never started") as f32 / 48.
+}
+
+#[test]
+fn one_wide_read_does_not_delay_speech_for_the_rest_of_the_game() {
+    let (mut control, mut mixer) = Mixer::new(48_000);
+    let (mut input, source) = crate::live(48_000, 0.2);
+    let _playing = control.play(Default::default(), source).unwrap();
+    // The control: a device that never read more than 10 ms.
+    mixer.mix(&mut [[0.; 2]; 480]);
+    let before = start_ms(&mut mixer, &mut input);
+    assert!(before < 40., "{before} ms without a wide read");
+    // One wide read while nobody speaks, then a quiet minute of ordinary ones.
+    input.clear();
+    mixer.mix(&mut [[0.; 2]; 6144]);
+    for _ in 0..6000 {
+        mixer.mix(&mut [[0.; 2]; 480]);
+    }
+    let after = start_ms(&mut mixer, &mut input);
+    assert!(after < 40., "speech starts after {after} ms, and after {before} ms before the wide read");
+
+    // The last speech ended without a mark, so the sound ran dry.
+    for _ in 0..10 {
+        mixer.mix(&mut [[0.; 2]; 480]);
+    }
+    assert!(start_ms(&mut mixer, &mut input) > before);
+    input.clear();
+    for _ in 0..600 {
+        mixer.mix(&mut [[0.; 2]; 480]);
+    }
+    assert_eq!(start_ms(&mut mixer, &mut input), before);
+}
+
+#[test]
+fn another_device_at_the_same_rate_does_not_inherit_the_wide_reads_of_the_old_one() {
+    let (mut control, mixer) = Mixer::new(48_000);
+    let (back, mut rx) = RingBuffer::new(1);
+    let mut old = Loan { mixer: Some(mixer), back };
+    old.write(&mut [0f32; 6144], 1);
+    drop(old);
+    // What `refresh` does with the mixer that comes back.
+    let mut mixer = rx.pop().unwrap();
+    mixer.rate = 48_000;
+    // The game gives the new device a new stream.
+    let (mut input, source) = crate::live(48_000, 0.2);
+    let _playing = control.play(Default::default(), source).unwrap();
+    for _ in 0..100 {
+        mixer.mix(&mut [[0.; 2]; 480]);
+    }
+    let after = start_ms(&mut mixer, &mut input);
+    assert!(after < 40., "speech starts after {after} ms");
 }

@@ -34,8 +34,30 @@ pub(crate) struct Request {
     pub size: usize,
     /// What it still has to fill, with this block.
     pub remaining: usize,
-    /// The largest callback since the rate changed.
-    pub widest: usize,
+    /// The largest callback of this stretch of time and of the one before.
+    widest: [usize; 2],
+    /// Frames since this stretch began.
+    age: usize,
+}
+
+/// Seconds of sound after which a wide read or a gap no longer delays a start.
+const MEMORY: usize = 5;
+
+impl Request {
+    /// The device asks for `frames` more.
+    pub fn begin(&mut self, frames: usize, rate: u32) {
+        self.age += frames;
+        if self.age > MEMORY * rate as usize {
+            self.widest = [0, self.widest[0]];
+            self.age = frames;
+        }
+        self.widest[0] = self.widest[0].max(frames);
+        (self.size, self.remaining) = (frames, frames);
+    }
+
+    fn widest(&self) -> usize {
+        self.widest[0].max(self.widest[1])
+    }
 }
 
 /// Make a mono sound at `rate` Hz with room for `seconds` of samples.
@@ -61,7 +83,7 @@ pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
         end: u64::MAX,
         cleared: 0,
         silence: 0,
-        dry: false,
+        dry: 0,
         fade: (rate as f32 * 0.005).round().max(1.) as u32,
         edge: Edge::default(),
         band: Band::default(),
@@ -71,12 +93,12 @@ pub fn live(rate: u32, seconds: f32) -> (LiveIn, Source) {
 
 impl LiveIn {
     /// On a cold start at normal pitch, wait until this many source samples
-    /// would remain after the widest device read since its rate changed.
+    /// would remain after the widest device read of the last seconds.
     /// The silence before it takes no space here, and it never waits for more
     /// than three quarters of the capacity. The first read that is
     /// wider than all before can still leave one gap. A sound that has run
-    /// dry leaves twice as many samples from then on, since its blocks and
-    /// the reads of this device do not meet. Zero (the default) starts
+    /// dry leaves twice as many samples for the next five seconds, since its
+    /// blocks and the reads of this device do not meet. Zero (the default) starts
     /// immediately. Set zero before submitting the last block of a
     /// finite stream.
     pub fn reserve(&mut self, samples: usize) {
@@ -140,8 +162,8 @@ pub(crate) struct Reader {
     end: u64,
     cleared: u64,
     silence: usize,
-    /// Ran out of samples once while more were expected.
-    dry: bool,
+    /// Samples until it is forgotten that this ran out while more were expected.
+    dry: usize,
     fade: u32,
     edge: Edge,
     band: Band,
@@ -239,20 +261,21 @@ impl Reader {
     }
 
     pub fn prepare(&mut self, request: Request, rate: u32, device: u32) {
+        let source = |frames: usize| (frames * rate as usize).div_ceil(device as usize);
         if request.remaining == request.size {
             // Decide again with what has arrived since the last callback.
             self.silence = 0;
+            self.dry = self.dry.saturating_sub(source(request.size));
         }
         if self.edge.sound || self.read >= self.end || self.silence != 0 || request.remaining == 0 {
             return;
         }
-        let reserve = self.shared.reserve.load(Ordering::Acquire) << u32::from(self.dry);
+        let reserve = self.shared.reserve.load(Ordering::Acquire) << u32::from(self.dry != 0);
         if reserve != 0 {
             // The FIFO snapshot already includes every block released
             // while the device was busy with its previous callback. As much
             // arrives until the next one as this one takes, whatever its size.
-            let source = |frames: usize| (frames * rate as usize).div_ceil(device as usize);
-            let widest = request.widest - (request.size - request.remaining);
+            let widest = request.widest() - (request.size - request.remaining);
             // The queue has twice its capacity. Never wait for more than three
             // quarters of that, or one huge read would stop the sound for good.
             let most = (self.receive.buffer().capacity() * 3 / 8).saturating_sub(reserve);
@@ -287,7 +310,9 @@ impl Reader {
         if edge.sound != sample.is_some() {
             // Resume from the audible value even when a short gap interrupts a fade.
             edge.sound = sample.is_some();
-            self.dry |= !edge.sound && self.shared.reserve.load(Ordering::Relaxed) != 0;
+            if !edge.sound && self.shared.reserve.load(Ordering::Relaxed) != 0 {
+                self.dry = MEMORY * rate as usize;
+            }
             edge.left = self.fade;
             edge.start = edge.last;
             self.band.ratio = 0.;
