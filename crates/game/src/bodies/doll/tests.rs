@@ -725,6 +725,74 @@ fn turn_above_floor(height: f64, hips: f64, start: f64, long: bool) {
 }
 
 #[test]
+fn a_turn_rising_through_a_one_way_board_does_not_lift_the_hips() {
+    turn_at_boards(false, false);
+}
+
+#[test]
+fn a_turn_can_pass_through_two_parts_of_a_kinematic_board() {
+    turn_at_boards(true, false);
+}
+
+#[test]
+fn a_turn_from_above_still_lands_on_a_one_way_board() {
+    turn_at_boards(false, true);
+}
+
+fn turn_at_boards(split: bool, above: bool) {
+    use crate::physics::{Piece, Shape};
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(2);
+    plan.apart = vec![(0, 1)];
+    let child = &mut plan.limbs[1];
+    child.axis = Vec3::RIGHT;
+    let axis = if above { Vec3::FORWARD } else { Vec3::BACK };
+    child.middle = Quat::from_axis_angle(axis, 59_f64.to_radians());
+    child.swing = 10.;
+    child.twist = [-30., 30.];
+    figures.add_doll_plan("mannequin", "move", plan);
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    scene.tick(&figures);
+    let world = &mut scene.world;
+    let mut doll = world.get::<Doll>(figure).unwrap().clone();
+    doll.since = 60;
+    doll.quiet = 0;
+    let (root, limb) = (doll.limbs[0], doll.limbs[1]);
+    let start = if above { 0.36 } else { 0.20 };
+    let hips = Vec3::UP * (start + 0.55);
+    world.get_mut::<Joint>(limb).unwrap().to_anchor = Some(Vec3::DOWN * 0.55);
+    world.with(root, Collider::ball(0.05)).with(root, Transform::at(hips));
+    let mut arm = Collider::capsule(0.04, 0.4).at(Vec3::RIGHT * 0.16);
+    arm.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
+    world.with(limb, arm.clone()).with(limb, Transform::at(Vec3::UP * start));
+    let board = world.spawn("board");
+    let size = Vec3::new(1., 0.02, 1.);
+    let shape = if split {
+        world.insert(board, Body::kinematic());
+        let slab = |y| Piece { shape: Shape::Box { size }, offset: Vec3::UP * y, rotation: Quat::IDENTITY };
+        Collider::from(Shape::Compound { parts: vec![slab(0.), slab(-0.025)] })
+    } else {
+        Collider::cuboid(size)
+    };
+    world.with(board, Transform::at(Vec3::UP * 0.28)).with(board, shape.one_way());
+    scene.solver.sync(world);
+    assert!(constrain(world, &scene.solver, &figures, figure, &doll));
+    let here = world.get::<Transform>(limb).unwrap();
+    let (a, b, radius) = arm.capsule_at(here).unwrap();
+    assert!((a.y - b.y).abs() > 0.18, "{a:?} {b:?}");
+    if above {
+        assert!(a.y.min(b.y) >= 0.29 + radius - 0.0001, "{a:?} {b:?}");
+    } else {
+        assert!(a.y.max(b.y) > 0.33);
+        assert!(here.position.distance_to(Vec3::UP * start) < 0.0001, "{here:?}");
+        assert!(world.global(root).origin.distance_to(hips) < 0.0001, "{:?}", world.global(root).origin);
+    }
+}
+
+#[test]
 fn live_capsules_include_the_scale_applied_to_the_limb() {
     let place = Transform::default().scaled(Vec3::new(2., 3., 1.));
     let shape = Collider::capsule(0.1, 0.6).at(Vec3::UP);

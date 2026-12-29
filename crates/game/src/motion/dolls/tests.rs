@@ -6,6 +6,7 @@ use agentengine_animation::mannequin;
 enum Case {
     Fall,
     PullHead,
+    PinHead,
     FrozenHead,
     FrozenOther,
     Implicit,
@@ -157,6 +158,10 @@ impl Game for DropTest {
             }
         }
         step.physics(world, &mut self.physics);
+        if self.case == Case::PinHead && tick == 7 {
+            let child = head(world);
+            world.get_mut::<Body>(child).unwrap().kind = BodyKind::Kinematic;
+        }
         if self.case == Case::PullHead && tick == 7 {
             // Corrupt the handover after the solver so the diagnosis must come from the observed state.
             let head = turn_head(world);
@@ -671,6 +676,21 @@ fn a_one_way_crossing_does_not_count_as_a_sunken_limb() {
     watch.after(&world, &physics);
     let sank = watch.recorded(&world).unwrap().solved[&limb].depth;
     assert!(sank.is_none(), "{sank:?}");
+}
+
+#[test]
+fn a_limb_pinned_after_physics_is_reported_on_the_tick_that_shows_it() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::PinHead;
+    play.step(6);
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    let bad = report.find(About::Dolls).unwrap_or_else(|| panic!("{report}"));
+    assert_eq!((bad.fault, bad.ticks), ("broken", [7; 2]));
+    assert!(bad.what.contains("head") && bad.what.contains("dynamic body"), "{report}");
 }
 
 #[test]
