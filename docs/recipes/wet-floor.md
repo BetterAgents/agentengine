@@ -20,10 +20,15 @@ material = { color = "#596374", roughness = 0.53, wet = 0.94, polish = true }
 at = [[-17.5, 1.08, 0], [-16, 1.08, -1], [-14.5, 1.08, 0]]
 mesh.box.size = [0.35, 2, 0.35]
 material = { color = "#cd3720", emission = "#ff3015", energy = 2.5 }
+
+[entities.floor_view]
+at = [-15.6, 1.3, 5]
+transform.rotation = [-9, 4.6, 0]
+camera = { fov = 52, priority = -1 }
 ```
 
 ```sh
-agentengine run "step 2; expect world/paving/material/polish == true; shot --eye -15.6,1.3,5 --target -16,0.5,0"
+agentengine run "step 2; expect world/paving/material/polish == true; shot --view floor_view"
 ```
 
 The reflection starts to fade at a roughness of 0.25 and disappears at 0.4. Both values apply after wetting.
