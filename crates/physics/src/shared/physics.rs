@@ -2,13 +2,16 @@
 use super::dim::*;
 use super::events::{Event, Listener, Rules};
 use super::push::Push;
-use super::{Body, Joint, ModelTable};
+use super::{Body, Character, Collider, Joint, ModelTable, PreparedColliders};
 use crate::common::{BodyKind, LayerTable, Layers, Model, Problem};
 use agentengine_core::Tick;
 use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, World};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[path = "unchanged.rs"]
+mod unchanged;
 
 /// Moves the bodies and characters of a world, and answers what is where. Keep it in the state of
 /// the game beside the [`World`] and call [`step`](Self::step) once in each step of the game.
@@ -23,6 +26,8 @@ pub struct Physics {
     pub(super) work: Workspace,
     /// The version of the colliders that the state has seen. Only saves time.
     pub(super) colliders_seen: Option<u64>,
+    /// Upper bound for looking up a joint's substeps, valid with `colliders_seen`.
+    pub(super) most_extra: u32,
 }
 
 /// Everything that decides how it goes on. The save holds exactly this.
@@ -53,6 +58,8 @@ pub(super) struct State {
     pub upcoming: Vec<Event>,
     /// Pushes that went wrong in the last step.
     pub problems: Vec<Problem>,
+    /// Optional pair filters and solved joint substeps. Keep last for older saves.
+    pub groups: Groups,
 }
 
 /// An entity as it was last seen, and what stands for it. Whatever differs from this at the
@@ -67,9 +74,11 @@ pub(super) struct Link {
     /// In the world, with all parents.
     pub pose: Pose,
     pub scale: Vector,
+    #[serde(with = "stored_body")]
     pub body: Option<Body>,
     pub collider: Option<Outfit>,
-    pub joint: Option<Joint>,
+    // Most entities have no joint. Leave room for one only where there is one.
+    pub joint: Option<Box<Joint>>,
     pub walks: bool,
     /// The body of Rapier.
     pub rigid: Option<RigidBodyHandle>,
@@ -111,6 +120,7 @@ mod place {
 #[derive(Default)]
 pub(super) struct Workspace {
     pub shapes: Option<super::shape::ModelShapes>,
+    pub unchanged: Option<Box<unchanged::Unchanged>>,
     pipeline: PhysicsPipeline,
     ccd: CCDSolver,
     pub multibodies: MultibodyJointSet,
@@ -126,6 +136,7 @@ impl Clone for Physics {
             state: self.state.clone(),
             work: Workspace { shapes: self.work.shapes.clone(), ..Workspace::default() },
             colliders_seen: None,
+            most_extra: 0,
         }
     }
 }
@@ -156,6 +167,7 @@ impl Physics {
             state: Box::default(),
             work: Workspace::default(),
             colliders_seen: None,
+            most_extra: 0,
         }
     }
 
@@ -176,14 +188,27 @@ impl Physics {
     /// Simulate one step of 1/60 second: take over what has changed in the world, move everything,
     /// and write the places and velocities back.
     pub fn step(&mut self, world: &mut World) {
+        self.step_with_suspended(world, &[]);
+    }
+
+    fn step_world(&mut self, world: &mut World) -> bool {
         self.duck(world);
-        self.sync(world);
+        let same = self.update(world, &PreparedColliders::default());
         self.clear_away();
-        self.fasten(world);
+        let fastened = self.fasten(world);
         self.apply_pushes(world);
         self.drive(world);
         self.walk(world);
         self.steer();
+        let listener = self.solve();
+        self.end_pushes();
+        self.write_back(world);
+        self.take_events(listener);
+        self.break_joints(world);
+        same && fastened
+    }
+
+    fn solve(&mut self) -> Listener {
         let parameters = self.parameters();
         let state = &mut *self.state;
         let listener = Listener::default();
@@ -199,13 +224,11 @@ impl Physics {
             &mut self.work.multibodies,
             &mut self.work.soft,
             &mut self.work.ccd,
-            &Rules(parameters.length_unit),
+            &Rules(parameters.length_unit, &state.groups),
             &listener,
         );
-        self.end_pushes();
-        self.write_back(world);
-        self.take_events(listener);
-        self.break_joints(world);
+        self.remember_steps(parameters.num_solver_iterations);
+        listener
     }
 
     /// Let a step pass in which everything stands still, as in a short pause after a blow. The events of the last step
@@ -300,6 +323,7 @@ impl Physics {
 
     pub(super) fn put_model(&mut self, name: &str, model: std::sync::Arc<Model<Point>>) {
         if self.state.models.get(name).is_none_or(|known| known.hash != model.hash) {
+            self.work.unchanged = None;
             self.state.models.insert(name.to_owned(), model);
             // Look at every collider again.
             self.state
@@ -322,6 +346,24 @@ impl Physics {
     /// Whether a body rests. It costs nothing until something wakes it.
     pub fn is_asleep(&self, entity: Entity) -> bool {
         self.rigid(entity).is_some_and(RigidBody::is_sleeping)
+    }
+    /// Stop a dynamic body after a step. A push or a moving neighbour can wake
+    /// it again. Put all bodies of a chain to sleep together.
+    pub fn sleep(&mut self, world: &mut World, entity: Entity) {
+        self.work.unchanged = None;
+        let state = &mut *self.state;
+        let Some(link) = state.links.get_mut(entity.index()).and_then(Option::as_deref_mut) else { return };
+        if link.entity != entity.to_bits() {
+            return;
+        }
+        let Some(rigid) = link.rigid.and_then(|h| state.bodies.get_mut(h)).filter(|body| body.is_dynamic()) else {
+            return;
+        };
+        let (Some(seen), Some(body)) = (&mut link.body, world.get_mut::<Body>(entity)) else { return };
+        rigid.sleep();
+        link.awake = false;
+        (body.velocity, body.spin) = (Point::ZERO, Spin::default());
+        (seen.velocity, seen.spin) = (body.velocity, body.spin);
     }
     /// In kilograms, with all of its colliders. 0 for what never moves.
     pub fn mass(&self, entity: Entity) -> f32 {

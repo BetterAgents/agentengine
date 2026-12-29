@@ -17,8 +17,7 @@ mod bake;
 mod file;
 mod still;
 use bake::{From, Going, Set, Tools};
-pub(super) use still::hash;
-use still::{Name, Names, Still};
+pub(super) use still::{Name, Names, Still, counts, hash};
 
 /// Texels along a side of the six pictures of a probe, as in `include/probes.wgsl`.
 const SIDE: u32 = 16;
@@ -548,8 +547,8 @@ pub struct ProbeSeen {
     pub light: Option<Vec3>,
 }
 
-/// Where bakes are kept between two starts of a program: read one by its name, and write one. A name begins with that of the
-/// boxes, see [`Probes::name`].
+/// Where bakes are kept between two starts of a program. A name begins with that of the
+/// probe boxes (see [`Probes::name`]) or of a room's capture eye.
 pub trait ProbeStore: Send {
     fn load(&self, name: &str) -> Option<Vec<u8>>;
     fn save(&self, name: &str, bytes: &[u8]);
@@ -792,7 +791,7 @@ pub(super) struct Shown {
     pub lights: TextureView,
     pub parts: TextureView,
     /// Of the baker.
-    edition: u64,
+    pub(super) edition: u64,
     local_only: bool,
     sky: f32,
 }

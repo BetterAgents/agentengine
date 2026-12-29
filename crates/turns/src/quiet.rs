@@ -98,7 +98,14 @@ impl Delay {
     fn save(&self) -> std::io::Result<()> {
         let mut file = open(&self.folder, true)?;
         file.try_lock()?;
-        let previous = match read(&file) {
+        let saved = self.add_to(&mut file);
+        // Closing is not enough, see `Drop` of `Places`: a child that is just starting can have a copy.
+        file.unlock()?;
+        saved
+    }
+
+    fn add_to(&self, file: &mut File) -> std::io::Result<()> {
+        let previous = match read(file) {
             // A suspended owner may wake after another day has already been recorded.
             Some((day, _)) if day > self.day => return Ok(()),
             Some((day, used)) if day == self.day => used,

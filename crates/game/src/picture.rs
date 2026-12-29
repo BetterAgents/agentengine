@@ -1590,6 +1590,15 @@ impl Painter {
                 }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.mirrors() {
+                    value["mirrors"] = json!({
+                        "rooms":report.rooms, "side":report.side, "bytes":report.bytes, "sources":report.sources,
+                        "captured":report.captured, "loaded":report.loaded, "masked":report.masked, "lit":report.lit,
+                    });
+                    if let Some((_, cost)) = self.latest().iter().find(|(name, _)| name == "room mirrors") {
+                        value["mirrors"]["latest_gpu_ms"] = (cost.as_secs_f64() * 1000.).into();
+                    }
+                }
                 if let Some(report) = renderer.streamed() {
                     value["stream"] = streamed(report);
                 }
