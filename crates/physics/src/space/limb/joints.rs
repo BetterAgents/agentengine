@@ -538,7 +538,7 @@ fn a_blow_cannot_turn_a_limb_far_past_its_twist_in_one_step() {
         scene.world.with(arm, tuned()).with(arm, Collider::ball(0.1)).with(arm, Joint::to_world(limb()));
         scene.step();
         // A free limb would turn half a circle in one step.
-        scene.world.get_mut::<Body>(arm).unwrap().spin = Vec3::UP * (way * 180.);
+        scene.world.get_mut::<Body>(arm).unwrap().spin = Vec3::UP * (way * 180. * 60.);
         let mut worst = 0f64;
         for _ in 0..30 {
             scene.step();
@@ -670,6 +670,8 @@ fn a_limb_that_its_joint_held_back_is_heard_when_it_arrives_also_without_the_joi
             other.step();
             assert_eq!(state_hash(&scene), state_hash(&other), "{phase}: step {step}");
             hits.extend(scene.physics.entered(parts[1]).filter(|touch| touch.b == floor).map(|_| step));
+            let near = scene.physics.touching(parts[1]);
+            assert!(!hits.is_empty() || near.is_empty(), "{phase}: touches before it arrives, step {step}");
             scene.world.remove::<Joint>(parts[1]);
         }
         assert_eq!(hits.len(), 1, "{phase}: {hits:?}");
