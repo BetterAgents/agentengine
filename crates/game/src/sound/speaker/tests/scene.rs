@@ -763,13 +763,7 @@ fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
         let (mut stage, _) = crowded(BOXES[1].1, 0);
         stage.file("assets.toml", r#"sound = [{ files = ["*.wav"], compress = false }]"#);
         for hertz in TONES {
-            // So short that it is as wide as a band. A longer one meets too few of the echoes to fall evenly.
-            let samples = tone(8. / hertz, hertz, 0.9);
-            let last = samples.len() as f32;
-            // Without the hard edges, which have every pitch.
-            let soft = |i: usize| (i as f32 / last * std::f32::consts::PI).sin().powi(2);
-            let samples: Vec<_> = samples.iter().enumerate().map(|(i, x)| (f32::from(*x) * soft(i)) as i16).collect();
-            stage.file(&format!("tone{hertz}.wav"), wav(RATE, &samples));
+            stage.file(&format!("tone{hertz}.wav"), wav(RATE, &tone(0.06, hertz, 0.9)));
         }
         stage
     };
@@ -795,32 +789,24 @@ fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
     let mut stage = prepared();
     let at = stage.ear;
     let told = stage.around(|_, around, _, library, _| survey(around, library, at, true)).unwrap();
-    let whole = table(&told);
-    stage.file("echo/hall.echo", whole.encode().unwrap());
-    for band in 0..4 {
-        let mut one = whole.clone();
-        for other in (0..4).filter(|other| *other != band) {
-            (one.early[other], one.late[other]) = ([[0; 4]; 20], [0; 92]);
-            one.reflections.iter_mut().for_each(|tap| tap.gain[other] = 0.);
-        }
-        stage.file(&format!("echo/band{band}.echo"), one.encode().unwrap());
-    }
+    stage.file("echo/hall.echo", table(&told).encode().unwrap());
+    let file = stage.library.echo("hall").unwrap().fit.decay;
     let sky = stage.world.find("sky").unwrap();
     stage.world.get_mut::<Hearing>(sky).unwrap().echo = EchoMode::Kinds;
-    let mut room = |name: String| {
-        stage.world.with(sky, Room { response: Some(name), ..Room::default() });
-        pictures(&mut stage, 1);
-        stage.speaker.space.responses.finish();
-        pictures(&mut stage, 30);
-        assert!(matches!(stage.speaker.responses[0], Some((_, Model::Exact { source: "baked", .. }))));
-        TONES.map(|hertz| falls(&mut stage, hertz))
-    };
-    let baked = room("hall".into());
-    // The filters of the mixer overlap, so in the whole echo a slower band is heard in the one above it too.
-    let alone = [0, 1, 2, 3].map(|band| room(format!("band{band}"))[band]);
-    eprintln!("told {:.2?}, each band {alone:.2?}, together {baked:.2?}, scene {scene:.2?}", told.decay);
+    stage.world.with(sky, Room { response: Some("hall".into()), ..Room::default() });
+    pictures(&mut stage, 1);
+    stage.speaker.space.responses.finish();
+    pictures(&mut stage, 30);
+    assert!(matches!(stage.speaker.responses[0], Some((_, Model::Exact { source: "baked", .. }))));
+    let baked = TONES.map(|hertz| falls(&mut stage, hertz));
+    eprintln!("told {:.2?}, the file {file:.2?}, played {baked:.2?}, scene {scene:.2?}", told.decay);
+    // A file has one time for the two bands in the middle.
+    let [low, a, b, high] = told.decay;
+    for (file, told) in file.into_iter().zip([low, (a * b).sqrt(), high]) {
+        assert!((file / told - 1.).abs() < 0.1, "{file} against {told}");
+    }
     for band in 0..4 {
-        assert!((alone[band] / told.decay[band] - 1.).abs() < 0.1, "{alone:?} against {:?}", told.decay);
+        // The filters of the mixer overlap, so both fall slower in the high bands than the file alone.
         assert!((baked[band] / scene[band] - 1.).abs() < 0.15, "{baked:?} against {scene:?}");
     }
 }

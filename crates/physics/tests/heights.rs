@@ -2,8 +2,8 @@
 #![cfg(feature = "space")]
 mod common;
 use agentengine_core::{Vec2, Vec3};
-use agentengine_physics::{Body, Character, Collider, Filter, Shape};
-use agentengine_world::Entity;
+use agentengine_physics::{Body, BodyKind, Character, Collider, Filter, Shape};
+use agentengine_world::{Entity, Transform};
 use common::{Scene, at, near};
 
 const SIDE: u32 = 33;
@@ -165,4 +165,39 @@ fn the_ground_of_another_world_is_taken_over() {
     scene.run(1);
     let hit = scene.physics.ray(Vec3::new(2., 50., 0.), Vec3::DOWN, 100., &Filter::default()).unwrap();
     near(hit.point.y, 5., 1e-3);
+}
+
+/// Ground and a mesh are hollow, so a ray from below or from within does not begin in them.
+#[test]
+fn a_place_under_ground_or_in_a_wall_is_buried_and_one_in_a_room_or_a_car_is_not() {
+    let corners = |half: f32| {
+        let side = |bit: usize| if bit == 0 { -half } else { half };
+        (0..8).map(|i| Vec3::new(side(i & 1), side(i & 2), side(i & 4))).collect::<Vec<_>>()
+    };
+    // Counterclockwise from outside.
+    let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+    let outward: Vec<[u32; 3]> = faces.iter().flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]]).collect();
+    let inward = outward.iter().map(|[a, b, c]| [*a, *c, *b]).collect();
+    let block = Shape::Mesh { points: corners(2.), triangles: outward };
+    let room = Shape::Mesh { points: corners(2.), triangles: inward };
+    let ground = Shape::Heights { size: Vec2::new(20., 20.), columns: 3, heights: vec![0.; 9] };
+    let cube = Shape::Box { size: Vec3::splat(3.) };
+    let below = Vec3::new(0.3, -2., 0.4);
+    for (name, shape, kind, place, is_in) in [
+        ("under the ground", ground.clone(), None, below, true),
+        ("on a line of the ground", ground.clone(), None, Vec3::DOWN * 2., true),
+        ("on the ground", ground, None, -below, false),
+        ("in a mesh", block.clone(), None, Vec3::new(0.3, 0.2, 0.4), true),
+        ("beside a mesh", block, None, Vec3::RIGHT * 2.5, false),
+        ("in a room", room, None, Vec3::new(0.3, 0.2, 0.4), false),
+        ("in a box", cube.clone(), Some(BodyKind::Fixed), Vec3::ZERO, true),
+        ("in a car", cube.clone(), Some(BodyKind::Dynamic), Vec3::ZERO, false),
+        ("in a lift", cube, Some(BodyKind::Kinematic), Vec3::ZERO, false),
+    ] {
+        let mut scene = Scene::new();
+        let body = kind.map(|kind| Body { kind, ..Body::default() });
+        let thing = scene.add("thing", Transform::default(), body, shape.into());
+        scene.physics.sync(&mut scene.world);
+        assert_eq!(scene.physics.buried(place), is_in.then_some(thing), "{name}");
+    }
 }

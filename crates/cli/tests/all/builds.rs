@@ -227,7 +227,7 @@ fn echo_asks_the_selected_game_and_tells_its_answer_in_words() {
     }
     says(
         &project.bad(2, &["echo", "--at", "1,2,3", "--window"]),
-        &["no option `--window`", "fix: use one of", "--at, --bake, --scene, --seed"],
+        &["no option `--window`", "fix: use one of", "--at, --bake, --scene, --seed, --ticks"],
     );
     project.write("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n");
     std::fs::create_dir(project.root.join("src")).unwrap();
@@ -247,12 +247,14 @@ fn main() {
 "#,
     );
     let mut words = vec!["echo", "--at", "-1,1.5,3", "--scene", "yard", "--bake", "hall"];
-    project.write("answer", "the echo at -1,1.5,3: this point is inside `wall` (fix: choose another)");
-    says(&project.bad(1, &words), &["inside `wall`", "fix: choose another"]);
-    project.write("answer", "there is no argument `--echo-at`");
-    says(&project.bad(1, &words), &["does not know `--echo-at`", "`packaged`"]);
-    project.write("answer", r#"{"at":[-1,1.5,3]}"#);
-    says(&project.bad(4, &words), &["no whole answer", "same version"]);
+    for (code, answer, parts) in [
+        (1, "this point is inside `wall` (fix: choose another)", ["inside `wall`", "fix: choose another"]),
+        (1, "there is no argument `--echo-at`", ["does not know `--echo-at`", "`packaged`"]),
+        (4, r#"{"at":[-1,1.5,3]}"#, ["no whole answer", "same version"]),
+    ] {
+        project.write("answer", answer);
+        says(&project.bad(code, &words), &parts);
+    }
     let answer = concat!(
         r#"{"at":[-1.0,1.5,3.0],"bands":[125.0,500.0],"bytes":732,"decay":[2.5,1.25],"#,
         r#""early":[{"by":"floor","db":-9.8,"from":"below","ms":8.7}],"file":"assets/echo/hall.echo","#,

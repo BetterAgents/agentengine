@@ -14,7 +14,7 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
             .fix("use `agentengine echo --at 0,1.6,3`"));
     }
     let mut options = vec!["--echo-at".to_owned(), point];
-    for name in ["--bake", "--scene", "--seed"] {
+    for name in ["--bake", "--scene", "--seed", "--ticks"] {
         options.extend(args.text(name)?.into_iter().flat_map(|value| [name.to_owned(), value]));
     }
     args.end()?;

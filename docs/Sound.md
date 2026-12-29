@@ -136,8 +136,9 @@ ground still gives one reflection. `seconds` is the time in which it falls by 60
 
 ## Ask how a place sounds, and bake it
 
-You need no ears for it. `agentengine echo` takes one step of the game without a window and measures from a point of
-the world. In the example of the engine, a closed stone chamber of 8 by 4 by 10 metres:
+You need no ears for it. `agentengine echo` starts the game without a window and measures from a point of the world
+after one step. A map gets the steps its cells need to arrive, at most 600, and `--ticks N` takes more. A point in a
+cell that is not there is a fault. In the example of the engine, a closed stone chamber of 8 by 4 by 10 metres:
 
 ```sh
 agentengine echo -p agentengine-game --example echo --at 0,1.5,3
@@ -160,11 +161,12 @@ first echoes: 6, in dB against the sound from one metre away
 ```
 
 `hears` is what a player at this point hears today, and why: `scene`, `network` for the kind of a room or a measured
-one, `baked`, `recording`, `fitted` or `nothing`. Is a place too long or too dull? Look which entities send the first
-echoes, change their `surface`, and ask again. A half open place has its tail from one side, such as `+X, 60 % of it`.
+one, `baked`, `recording`, `fitted` or `nothing`. A flat world is heard as in a picture of its camera, from X and Y.
+Give a Z there too, such as `--at 4,2,0`. Is a place too long or too dull? Look which entities send the first echoes,
+change their `surface`, and ask again. A half open place has its tail from one side, such as `+X, 60 % of it`.
 
-`--bake NAME` traces with 25 times as many rays and writes the echo to `assets/echo/NAME.echo`. A room plays it from
-then on. It costs no more rays, and it does not change when doors and walls do:
+`--bake NAME` traces with 25 times as many rays and writes the echo to `assets/echo/NAME.echo` in the folder of the
+game. A room plays it from then on. It costs no more rays, and it does not change when doors and walls do:
 
 ```sh
 agentengine echo -p agentengine-game --example echo --at 0,1.5,3 --bake stone-room
@@ -177,9 +179,9 @@ room = { response = "stone-room" }
 ```
 
 Ask with `--scene listen` in that example, and `hears` says `baked`. The same scene gives the same bytes. Bake again
-after you have changed the place: that replaces the file, but never a recording `NAME.wav`. The bands of
-the mixer overlap, so high tones fall slower than `decay` says, in a hall at 8000 Hz 1.1 instead of 0.8 s. The echo of
-the scene does the same.
+after you have changed the place: that replaces the file, but never another echo of that name, such as `NAME.wav`. The
+bands of the mixer overlap, so high tones fall slower than `decay` says, in a hall at 8000 Hz about 1 instead of 0.8 s.
+The echo of the scene does the same.
 
 ## The echo of a real place
 

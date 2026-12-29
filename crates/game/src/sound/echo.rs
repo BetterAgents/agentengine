@@ -5,18 +5,44 @@ use crate::any::AnyGame;
 use crate::inspect::round;
 use crate::library::Library;
 use crate::session::Session;
+use agentengine_assets::Kind;
 use agentengine_assets::echo::{Reflection, Table};
 use agentengine_audio::{BANDS, Bounce, linear_to_db};
 use agentengine_core::{Fault, Result, Tick, Transform3D, Vec2, Vec3};
 use agentengine_reflect::{Value, json};
 use agentengine_world::Entity;
+use std::path::Path;
 
-/// Measure at this point after the first step, and with a name write the answer to `assets/echo/NAME.echo`.
-pub(crate) fn measure(session: &mut Session<dyn AnyGame>, at: Vec3, bake: Option<&str>) -> Result<Value> {
-    // The physics has its shapes after a step.
-    session.step();
-    if let Some(fault) = &session.broken {
-        return Err(fault.clone());
+/// So long a map may take for the cells that are under way.
+const MOST: u64 = 10 * Tick::RATE as u64;
+
+/// Measure at this point, and with a name write the answer to `assets/echo/NAME.echo`. The physics has its shapes after
+/// a step, and those of a map once its cells have come. `ticks` is for who wants more steps.
+pub(crate) fn measure(
+    session: &mut Session<dyn AnyGame>,
+    at: Vec3,
+    bake: Option<&str>,
+    ticks: Option<u64>,
+) -> Result<Value> {
+    let least = ticks.unwrap_or(1).max(1);
+    let comes = |session: &Session<dyn AnyGame>| {
+        session.tick.0 < MOST && session.state.game.map().is_some_and(|map| map.pending().next().is_some())
+    };
+    while session.tick.0 < least || comes(session) {
+        session.step();
+        if let Some(fault) = &session.broken {
+            return Err(fault.clone());
+        }
+    }
+    let here =
+        |fault: Fault| Fault { cause: format!("the echo at {},{},{}: {}", at.x, at.y, at.z, fault.cause), ..fault };
+    if let Some(map) = session.state.game.map()
+        && let Some(cell) = map.at(at).filter(|cell| !map.fully_present(cell))
+    {
+        let cause = format!("the cell `{cell}` of the map is not there after {} ticks", session.tick.0);
+        return Err(here(Fault::new(cause).fix(
+            "choose a point near the start, name a scene that starts near this one with --scene, or wait with --ticks N",
+        )));
     }
     // The question is what is heard here, wherever the scene has its own ear.
     if let Some(world) = session.state.game.world_mut()
@@ -26,24 +52,31 @@ pub(crate) fn measure(session: &mut Session<dyn AnyGame>, at: Vec3, bake: Option
         hearing.ear = None;
     }
     let space = Ear::Space(Transform3D { origin: at, ..Transform3D::IDENTITY });
-    let flat = Ear::Flat { center: Vec2::new(at.x, at.y), height: 12. };
-    let fits = |ear| session.heard_from(ear, |around| around.unit().is_some());
-    let ear = if !fits(space) && fits(flat) { flat } else { space };
+    let flat = |height| Ear::Flat { center: Vec2::new(at.x, at.y), height };
+    let unit = |ear| session.heard_from(ear, |around| around.unit());
+    let ear = match (unit(space), unit(flat(12.))) {
+        // As high as a picture of the scene, from which the speaker takes how large a metre is.
+        (None, Some(unit)) => flat(
+            session.controls.flat.as_ref().map_or(12. * unit, |look| (session.controls.size.y() / look.scale) as f32),
+        ),
+        _ => space,
+    };
     let base = session.base();
     session.heard_from(ear, |around| {
-        let told = tell(around, &base.library, session.tick, at, bake.is_some());
-        let (mut told, heard) = told.map_err(|fault| Fault {
-            cause: format!("the echo at {},{},{}: {}", at.x, at.y, at.z, fault.cause),
-            ..fault
-        })?;
         if let Some(name) = bake {
+            free(&base.library, &base.folder, name)?;
+        }
+        let (mut told, heard) = tell(around, &base.library, session.tick, at, bake.is_some()).map_err(here)?;
+        if let Some(name) = bake {
+            if !heard.audible() {
+                return Err(here(
+                    Fault::new("all surfaces around swallow everything, so there is no echo to bake").fix(
+                        "give the walls another `surface`, or lower its numbers in assets/acoustics/absorption.toml",
+                    ),
+                ));
+            }
             let file = format!("assets/echo/{name}.echo");
             let path = base.folder.join(&file);
-            if path.with_extension("wav").exists() {
-                return Err(Fault::new(format!("`{name}` is the name of a recording"))
-                    .at(format!("assets/echo/{name}.wav"), 0)
-                    .fix("give the bake another name"));
-            }
             let bytes = table(&heard).encode()?;
             std::fs::create_dir_all(path.with_file_name(""))
                 .map_err(|e| Fault::from(e).at(&file, 0).fix("make assets/echo a folder that can be written"))?;
@@ -52,6 +85,26 @@ pub(crate) fn measure(session: &mut Session<dyn AnyGame>, at: Vec3, bake: Option
         }
         Ok(told)
     })
+}
+
+/// Whether a room finds only this bake by its name. Some disks take `Hall` and `hall` for one file.
+fn free(library: &Library, folder: &Path, name: &str) -> Result<()> {
+    let own = format!("echo/{name}.echo");
+    let stem =
+        |path: &str| path.rsplit('/').next().and_then(|file| file.rsplit_once('.')).map(|(stem, _)| stem.to_owned());
+    let alike = |path: &String| *path != own && stem(path).is_some_and(|stem| stem.eq_ignore_ascii_case(name));
+    // One that is damaged is no asset, and still somebody's recording.
+    let wav = format!("echo/{name}.wav");
+    let known = library.list(Kind::Echo, "").into_iter().find(alike);
+    let Some(path) = known.or_else(|| folder.join("assets").join(&wav).exists().then_some(wav)) else { return Ok(()) };
+    let fix = if path.eq_ignore_ascii_case(&own) {
+        format!("write --bake {} to replace that bake, or give this one another name", stem(&path).unwrap_or_default())
+    } else {
+        "give the bake another name".into()
+    };
+    Err(Fault::new(format!("a room would not find the bake `{name}` beside this echo"))
+        .at(format!("assets/{path}"), 0)
+        .fix(fix))
 }
 
 /// The file that a room plays as this echo.
@@ -70,11 +123,8 @@ fn tell(around: &Around, library: &Library, tick: Tick, at: Vec3, bake: bool) ->
     let flat = matches!(around.ear, Ear::Flat { .. });
     let metre = around.unit().unwrap_or(1.);
     let label = |id| around.world.map(|world| world.label(Entity::from_bits(id))).unwrap_or_default();
-    // The rays leave out what they begin in, so this would be the echo of both sides of a wall.
-    if let Some(wall) = (around.walls)(at, at + Vec3::UP * f64::from(0.01 * metre), flat)
-        && wall.near <= 0.
-    {
-        return Err(Fault::new(format!("this point is inside `{}`", label(wall.entity)))
+    if let Some(wall) = around.buried(at) {
+        return Err(Fault::new(format!("this point is inside `{}` or under it", label(wall.to_bits())))
             .fix("choose a point in the open, such as 1.6 m above the floor"));
     }
     let heard = survey(around, library, at, bake)?;
@@ -123,8 +173,9 @@ fn side(way: Vec3) -> String {
 
 /// What a player at this point hears of the place, the loudest first, and why it is that.
 fn hears(around: &Around, library: &Library, tick: Tick) -> Vec<Value> {
-    // It finds the ways through the doors, which the next room needs.
-    around.now.inspect(|now| drop(now.list(around, tick, library, [1.; 4], 1)));
+    if let Some(now) = around.now {
+        now.settle(around, tick, library);
+    }
     let hearing = around.hearing();
     let scene = hearing.is_some_and(|hearing| hearing.echo == EchoMode::Scene);
     let mut all = Now::echo(around, library);
@@ -138,9 +189,9 @@ fn hears(around: &Around, library: &Library, tick: Tick) -> Vec<Value> {
         } else if scene {
             "`hearing.echo` is \"scene\"".into()
         } else if room == "measured" {
-            "`hearing.measure` is on, `hearing.echo` is \"kinds\", and no `room` is here".into()
+            "`hearing.measure` is on, and no `room` is here".into()
         } else {
-            format!("the point is in the room `{room}`, and `hearing.echo` is not \"scene\"")
+            format!("the point is in the room `{room}`")
         };
         if one["plays"].is_null() {
             one["plays"] = "network".into();
@@ -149,9 +200,11 @@ fn hears(around: &Around, library: &Library, tick: Tick) -> Vec<Value> {
     }
     if all.is_empty() {
         let why = match hearing {
-            None => "no entity has `hearing`, and no `room` is here",
-            Some(hearing) if hearing.measure => "no `room` is here, and for `hearing.measure` the place is too open",
-            Some(_) => "no `room` is here, and `hearing.echo` is \"kinds\"",
+            None => "no `hearing` and no `room` is here",
+            Some(hearing) if hearing.measure => {
+                "no `room` is here, and it is too open to measure, or `hearing.rays` is too low"
+            }
+            Some(_) => "no `room` is here, and `hearing.measure` is off",
         };
         all.push(json!({"plays": "nothing", "part": 1, "why": why}));
     }

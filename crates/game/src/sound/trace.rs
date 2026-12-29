@@ -42,7 +42,8 @@ pub(crate) struct Survey {
     pub(crate) rays: u32,
 }
 
-/// One whole pass at once, for whoever asks without a loudspeaker. A bake has a hundred times the directions.
+/// One whole pass at once, for whoever asks without a loudspeaker. A bake has 25 times as many directions, a hundred
+/// times those of one pass of the live echo.
 pub(crate) fn survey(around: &Around, library: &Library, at: Vec3, bake: bool) -> Result<Survey> {
     if !at.is_finite() {
         return Err(Fault::new("the listening point is not finite").fix("give three finite coordinates in the scene"));

@@ -172,7 +172,7 @@ fn start<G: Game>(
     (session.files.prepare, session.files.made) = (prepare, made);
     #[cfg(not(feature = "packaged"))]
     if let Some(at) = args.echo_at {
-        println!("{}", crate::sound::echo::measure(&mut session, at, args.bake.as_deref())?);
+        println!("{}", crate::sound::echo::measure(&mut session, at, args.bake.as_deref(), args.ticks)?);
         return Ok(true);
     }
     session.talk();

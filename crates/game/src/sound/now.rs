@@ -723,6 +723,18 @@ impl Now {
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
     }
 
+    /// Without a speaker: go on as one does in the pictures of a second. The sounds, the doors and the room share the
+    /// rays of a picture, so the first one does not know everything.
+    #[cfg(not(feature = "packaged"))]
+    pub(super) fn settle(&self, around: &Around, tick: Tick, library: &Library) {
+        for _ in 0..60 {
+            if let Some(paths) = self.preview.borrow_mut().as_deref_mut() {
+                paths.current = false;
+            }
+            drop(self.list(around, tick, library, [1.; 4], 1));
+        }
+    }
+
     /// Which response a room has, and what is heard of it. Without a speaker, what one would play.
     fn response(around: &Around, whose: Whose, library: &Library, told: &mut Value) {
         let Whose::Room(entity) = whose else { return };

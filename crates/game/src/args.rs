@@ -39,7 +39,7 @@ pub struct Args {
     pub cook_far: bool,
     /// Make the search table of one set of movements, or all sets for `*`.
     pub cook_motions: Option<String>,
-    /// Tell how the scene sounds at this point after its first tick, and end.
+    /// Tell how the scene sounds at this point, and end. With `ticks` after so many, otherwise once it is there.
     pub echo_at: Option<Vec3>,
     /// With `echo_at`: write that echo into `assets/echo` under this name.
     pub bake: Option<String>,
@@ -134,7 +134,7 @@ pub const HELP: &str = "\
                   the easy way to it
 --cook-far        prepare distant scenery for every map, without a window
 --cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
---echo-at X,Y,Z   print how the scene sounds at a point. `agentengine echo` is the easy way to it
+--echo-at X,Y,Z   print how the scene sounds at a point, with --ticks after so many. `agentengine echo` is easier
 --bake NAME       with --echo-at: write that echo into assets/echo/NAME.echo for a room
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
                   Cargo.toml becomes its icon";
@@ -231,6 +231,20 @@ impl Args {
         }
         if out.again.is_some() && out.replay.is_none() {
             return Err(Fault::new("`--again` needs the recording to play").fix("add --replay FILE"));
+        }
+        let others = [
+            (out.replay.is_some(), "--replay"),
+            (out.playtest.is_some(), "--playtest"),
+            (out.export.is_some(), "--export"),
+            (out.cook_far, "--cook-far"),
+            (out.cook_motions.is_some(), "--cook-motions"),
+            (out.state.is_some(), "--state"),
+        ];
+        if out.echo_at.is_some()
+            && let Some((_, other)) = others.iter().find(|(is_given, _)| *is_given)
+        {
+            return Err(Fault::new(format!("`--echo-at` does not go together with `{other}`"))
+                .fix("add only --bake, --scene, --seed or --ticks to --echo-at X,Y,Z"));
         }
         if out.bake.is_some() && out.echo_at.is_none() {
             return Err(Fault::new("`--bake` needs the point to measure").fix("add --echo-at X,Y,Z"));
@@ -359,4 +373,8 @@ fn an_echo_has_a_point_and_a_plain_name() {
         assert!(parse(&format!("--echo-at 1,2,3 --bake {wrong}")).unwrap_err().cause.contains("no name"), "{wrong}");
     }
     assert!(parse("--bake hall").unwrap_err().fix.contains("--echo-at"));
+    for other in ["--replay a", "--playtest {}", "--export a", "--cook-far", "--cook-motions a", "--state a"] {
+        let fault = parse(&format!("--echo-at 1,2,3 {other}")).unwrap_err();
+        assert!(fault.cause.contains(other.split(' ').next().unwrap()) && fault.fix.contains("--echo-at"), "{fault}");
+    }
 }
