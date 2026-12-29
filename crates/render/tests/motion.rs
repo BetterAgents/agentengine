@@ -436,6 +436,49 @@ fn one_cell_replacing_another_cannot_inherit_its_rows() -> Result<()> {
 }
 
 #[test]
+fn two_targets_need_one_complete_cell_list_each_then_share_the_live_budget() -> Result<()> {
+    let mut s = Stage::new(1)?;
+    let mesh = cuboid(Vec3::new(1., 1., 0.2))?;
+    let material = Material::new(Unshaded::default());
+    let first = s.scene.add(Node::from(mesh.clone()).material(material.clone()));
+    s.scene[first].transform.origin.z = -3.;
+    s.scene.set_cell(first, Some(DrawCell { name: "field".into(), door: false }));
+    let capture = View { target: Target::Texture(Texture::target(160, 100)?), ..s.view.clone() };
+    let views = [&capture, &s.view];
+    let budget = StreamBudget { per_picture: 16, ..Default::default() };
+    let r = &mut s.renderer;
+    r.load_cells(&s.gpu, budget)?;
+    assert!(r.stream_cells(&s.gpu, &s.scene, &[&capture], true)?);
+    r.load(&s.gpu, &s.scene, &capture)?;
+    assert!(r.can_keep_cells(&s.scene, &[&capture]));
+    assert!(!r.can_keep_cells(&s.scene, &views));
+    assert!(r.stream_cells(&s.gpu, &s.scene, &views, true)?);
+    r.load(&s.gpu, &s.scene, &s.view)?;
+    r.finish_loading();
+    let pipelines = s.gpu.pipelines_made();
+
+    let copies = MultiMesh::new(mesh, vec![Instance::default(); 1000]);
+    let arriving = s.scene.add(Node::from(copies).material(material));
+    s.scene.set_cell(arriving, Some(DrawCell { name: "hill".into(), door: false }));
+    for _ in 0..2 {
+        let exact = !r.can_keep_cells(&s.scene, &views);
+        assert!(!exact);
+        assert!(!r.stream_cells(&s.gpu, &s.scene, &views, exact)?);
+        assert!(r.streamed().unwrap().all.uploaded <= budget.per_picture);
+        for view in views {
+            r.record(&s.gpu, &mut s.graph, &s.scene, view)?;
+            assert!(!r.can_keep_cells(&s.scene, &[view]));
+        }
+        s.graph.submit(&s.gpu)?.wait(&s.gpu)?;
+    }
+    assert_eq!(pipelines, s.gpu.pipelines_made());
+    r.resize(320, 200);
+    assert!(!r.can_keep_cells(&s.scene, &views));
+    assert!(r.can_keep_cells(&s.scene, &[&capture]));
+    Ok(())
+}
+
+#[test]
 fn motion_can_be_left_out_and_restored_without_changing_the_color_picture() -> Result<()> {
     for samples in [1, 4] {
         let mut s = Stage::new(samples)?;

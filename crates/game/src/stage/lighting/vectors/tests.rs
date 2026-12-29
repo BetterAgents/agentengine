@@ -94,6 +94,12 @@ fn an_isolated_shot_uses_the_previous_tick_with_the_shutter_closed() -> Result<(
         host.step();
         let hash = host.session.hash();
         let a = host.take(&shot)?;
+        if let Some(folder) = std::env::var_os("LOOK") {
+            a.write_png(std::path::Path::new(&folder).join(format!("motion-{player}.png")))?;
+        }
+        let center = (50 * 160 + 80) * 4;
+        let rgb = &a.rgba[center..center + 3];
+        assert!(rgb[0] > rgb[1] && rgb[1] > rgb[2], "moving right should be orange, got {rgb:?}");
         let info = read(&mut host, 80)?;
         assert_eq!(info["size"], json!([160, 100]));
         assert_eq!(info["reset"], false, "{info}");

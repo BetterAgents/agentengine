@@ -1216,7 +1216,8 @@ impl Painter {
                     }
                     let capture = waters.reflection(scene, Some((&view, scene_size)))?;
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
-                    renderer.stream_cells(&self.gpu, scene, &views, !window || loading)?;
+                    let exact = !window || loading || !renderer.can_keep_cells(scene, &views);
+                    renderer.stream_cells(&self.gpu, scene, &views, exact)?;
                     if loading {
                         let mirrors = map.names.iter().any(|s| s == "water");
                         for camera in &views {
