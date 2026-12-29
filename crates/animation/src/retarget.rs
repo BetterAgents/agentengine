@@ -249,6 +249,14 @@ fn known(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether a bone is one of a finger or of the toes.
+fn digit(skeleton: &Skeleton, bone: usize) -> bool {
+    let name = plain(&skeleton.bones[bone].name);
+    let words = ["thumb", "index", "middle", "ring", "pinky", "little", "finger", "toe", "ball"];
+    let limb = |bone: usize| matches!(role(&skeleton.bones[bone].name), Some(("hand" | "foot", _)));
+    words.iter().any(|word| name.contains(word)) && (0..skeleton.len()).any(|k| limb(k) && skeleton.is_below(bone, k))
+}
+
 /// Whether both skeletons are the same as far as the clips touch them.
 fn same(from: &Skeleton, to: &Skeleton, pairs: &[Option<usize>], moved: impl Fn(usize) -> bool) -> bool {
     (0..from.len()).filter(|bone| moved(*bone)).all(|bone| {
@@ -411,8 +419,14 @@ impl<'a> Ground<'a> {
             Some(space::length(place(skeleton, a?) - place(skeleton, b?))).filter(|wide| *wide > 1e-3)
         };
         let thick = wide(there).zip(wide(here)).map_or(1.0 / size, |(a, b)| a / b);
+        // A tail or a cape that the other body lacks may sink in, or it would hold this one up. A second bone of the
+        // back leads to a bone that both have, and fingers and toes belong to a hand or a foot.
+        let holds = |bone: usize| {
+            let mut both = (0..here.len()).filter(|both| pairs[*both].is_some());
+            both.any(|both| here.is_below(both, bone)) || digit(here, bone)
+        };
         let mut skin: Vec<(usize, Option<usize>, Vec<[Vec3; 2]>)> = Vec::new();
-        for &(bone, point) in &*to.hull {
+        for &(bone, point) in to.hull.iter().filter(|(bone, _)| holds(*bone)) {
             if skin.last().is_none_or(|(last, ..)| *last != bone) {
                 skin.push((bone, pairs[bone], Vec::new()));
             }
@@ -614,30 +628,42 @@ mod floor {
     use serde_json::json;
 
     /// Seconds, the height of the hips in legs, and in radians how far the body lies on its back, how far both thighs
-    /// swing ahead and how far both knees bend.
+    /// swing one way and how far both knees bend the other way.
     type Key = [f32; 5];
-
-    const BONES: [&str; 8] = ["hips", "head", "thigh.l", "shin.l", "foot.l", "thigh.r", "shin.r", "foot.r"];
 
     /// A body that stands straight. Around each joint it is a box, `thick` to each side, but the shins reach down to
     /// the feet and the feet are flat.
     fn body(legs: [f32; 2], thick: f32, skin: bool, clips: &[(&str, &[Key])]) -> Model {
+        built(legs, thick, skin, clips, false)
+    }
+
+    /// `more` adds bones that the other body lacks: a waist that is thicker than the hips, a tail, a spur at a foot and
+    /// toes.
+    fn built(legs: [f32; 2], thick: f32, skin: bool, clips: &[(&str, &[Key])], more: bool) -> Model {
         let tall = legs[0] + legs[1] + 0.3 * thick;
-        let places = [
-            [0.0, tall, 0.0],
-            [0.0, 0.6, 0.0],
-            [-thick, 0.0, 0.0],
-            [0.0, -legs[0], 0.0],
-            [0.0, -legs[1], 0.0],
-            [thick, 0.0, 0.0],
-            [0.0, -legs[0], 0.0],
-            [0.0, -legs[1], 0.0],
+        let (waist, up) = if more { (8, 0.3) } else { (0, 0.6) };
+        let mut bones = vec![
+            ("hips", None, [0.0, tall, 0.0]),
+            ("head", Some(waist), [0.0, up, 0.0]),
+            ("thigh.l", Some(0), [-thick, 0.0, 0.0]),
+            ("shin.l", Some(2), [0.0, -legs[0], 0.0]),
+            ("foot.l", Some(3), [0.0, -legs[1], 0.0]),
+            ("thigh.r", Some(0), [thick, 0.0, 0.0]),
+            ("shin.r", Some(5), [0.0, -legs[0], 0.0]),
+            ("foot.r", Some(6), [0.0, -legs[1], 0.0]),
         ];
-        let below: [&[usize]; 8] = [&[1, 2, 5], &[], &[3], &[4], &[], &[6], &[7], &[]];
+        if more {
+            bones.push(("waist", Some(0), [0.0, 0.3, 0.0]));
+            bones.push(("tail", Some(0), [0.0, 0.0, -5.0 * thick]));
+            bones.push(("toe.l", Some(4), [0.0, 0.0, 2.0 * thick]));
+            bones.push(("toe.r", Some(7), [0.0, 0.0, 2.0 * thick]));
+            bones.push(("spur", Some(7), [0.0, 0.0, 6.0 * thick]));
+        }
         let node = |i: usize| {
-            let mut node = json!({"name": BONES[i], "translation": places[i]});
-            if !below[i].is_empty() {
-                node["children"] = json!(below[i]);
+            let mut node = json!({"name": bones[i].0, "translation": bones[i].2});
+            let below: Vec<_> = (0..bones.len()).filter(|child| bones[*child].1 == Some(i)).collect();
+            if !below.is_empty() {
+                node["children"] = json!(below);
             }
             if skin {
                 node["mesh"] = json!(i);
@@ -660,15 +686,17 @@ mod floor {
             views.len() - 1
         };
         // Corners of a box in rows of three: enough triangles to be a mesh.
-        let meshes: Vec<_> = (0..BONES.len())
-            .map(|bone| {
-                let (low, high) = match BONES[bone].split('.').next() {
+        let meshes: Vec<_> = bones
+            .iter()
+            .map(|(bone, ..)| {
+                let deep = if *bone == "waist" { 1.6 } else { 1.0 };
+                let (low, high) = match bone.split('.').next() {
                     Some("shin") => (-legs[1], thick),
-                    Some("foot") => (-0.3 * thick, 0.3 * thick),
+                    Some("foot" | "toe") => (-0.3 * thick, 0.3 * thick),
                     _ => (-thick, thick),
                 };
                 let side = |set: bool| if set { thick } else { -thick };
-                let corner = |i: usize| [side(i & 1 > 0), if i & 2 > 0 { high } else { low }, side(i & 4 > 0)];
+                let corner = |i: usize| [side(i & 1 > 0), if i & 2 > 0 { high } else { low }, deep * side(i & 4 > 0)];
                 let corners: Vec<f32> = [0, 1, 2, 3, 4, 5, 6, 7, 0].into_iter().flat_map(corner).collect();
                 json!({"primitives": [{"attributes": {"POSITION": add(&corners, "VEC3", 3)}}]})
             })
@@ -700,7 +728,7 @@ mod floor {
         let bytes: Vec<u8> = data.iter().flat_map(|number| number.to_le_bytes()).collect();
         let file = json!({
             "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
-            "nodes": (0..BONES.len()).map(node).collect::<Vec<_>>(),
+            "nodes": (0..bones.len()).map(node).collect::<Vec<_>>(),
             "meshes": meshes,
             "buffers": [{"uri": "body.bin", "byteLength": bytes.len()}],
             "bufferViews": views, "accessors": accessors, "animations": animations,
@@ -742,6 +770,15 @@ mod floor {
         rig
     }
 
+    /// To stand, to kneel on all fours, to sit and to lie, in 3 s.
+    fn down() -> Vec<Key> {
+        let hold = |from, to, key: Key| [[from, key[1], key[2], key[3], key[4]], [to, key[1], key[2], key[3], key[4]]];
+        let fours = [0.0, 0.36 / HIPS, BACK, -BACK, -BACK];
+        let sits = [0.0, FLAT, 0.0, -BACK, 0.0];
+        let lies = [0.0, FLAT, BACK, 0.0, 0.0];
+        [hold(0.0, 0.8, STAND), hold(1.0, 1.6, fours), hold(1.8, 2.4, sits), hold(2.6, 3.0, lies)].concat()
+    }
+
     const BACK: f32 = -std::f32::consts::FRAC_PI_2;
     /// The hips of the short one that stands, and how high they are in the clip when it lies. It is a little thicker than
     /// anything here tells.
@@ -754,11 +791,7 @@ mod floor {
 
     #[test]
     fn a_tall_body_kneels_sits_and_lies_on_the_floor_with_the_clip_of_a_short_one() {
-        let hold = |from, to, key: Key| [[from, key[1], key[2], key[3], key[4]], [to, key[1], key[2], key[3], key[4]]];
-        let fours = [0.0, 0.36 / HIPS, BACK, -BACK, -BACK];
-        let sits = [0.0, FLAT, 0.0, -BACK, 0.0];
-        let lies = [0.0, FLAT, BACK, 0.0, 0.0];
-        let keys = [hold(0.0, 0.8, STAND), hold(1.0, 1.6, fours), hold(1.8, 2.4, sits), hold(2.6, 3.0, lies)].concat();
+        let keys = down();
         for rig in borrowed(&tall(), "drop", &keys) {
             let now = heights(&rig, "drop");
             for (from, to, high) in [(0, 6, 0.965), (21, 31, 0.55), (37, 47, 0.05), (53, 60, 0.05)] {
@@ -777,6 +810,17 @@ mod floor {
                 let (mut a, b) = (rig.sample(clip, time), old.sample(&old.clips[0], time));
                 a.bones[0].position.y = b.bones[0].position.y;
                 assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tail_does_not_hold_a_body_up_but_toes_and_the_waist_do() {
+        for rig in borrowed(&built([0.5, 0.45], 0.05, true, &[], true), "drop", &down()) {
+            let now = heights(&rig, "drop").iter().map(|[hips, _]| *hips).collect::<Vec<_>>();
+            // Straight, on the knees, with the toes pointing down, and on the waist with the tail in the floor.
+            for (i, high) in [(3, 0.965), (26, 0.55), (42, 0.15), (57, 0.08)] {
+                assert!((now[i] - high).abs() < 1e-4, "{i}: {} and not {high}", now[i]);
             }
         }
     }
