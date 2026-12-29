@@ -164,3 +164,46 @@ fn small_things_together_keep_their_shadow() -> Result<()> {
     assert!(pictures[1] == pictures[0] && pictures[2] == pictures[0]);
     Ok(())
 }
+
+/// A group in a cell keeps its old copies until the new ones are on the card.
+#[test]
+fn copies_that_arrive_later_get_their_own_detail() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut view = view();
+    view.environment.shadows.as_mut().unwrap().error = 0.5;
+    let mut scene = Scene::new();
+    let id = scene.add(MultiMesh::new(heavy(1024)?, vec![copy(-1.5, 0.1), copy(-1., 0.1)]));
+    scene.set_cell(id, Some(DrawCell { name: "0_0".into(), door: false }));
+    let mut renderer = renderer(&gpu, 1)?;
+    renderer.load_cells(&gpu, StreamBudget { per_picture: 128, ..Default::default() })?;
+    assert!(renderer.stream_cells(&gpu, &scene, &[&view], true)?);
+    renderer.load(&gpu, &scene, &view)?;
+    renderer.finish_loading();
+    let mut count = |renderer: &mut Renderer, scene: &Scene| -> Result<_> {
+        let (frame, stats) = renderer.draw(&gpu, &mut graph, scene, &view)?;
+        frame.wait(&gpu)?;
+        Ok(stats.sun_triangles)
+    };
+    assert_eq!(count(&mut renderer, &scene)?, [2; 2]);
+    // As many as before but larger, more, and fewer.
+    let few = |scale: f32| (0..8).map(|i| copy(0.2 * i as f32 - 1., scale)).collect::<Vec<_>>();
+    let more = few(0.1).into_iter().chain([copy(1.5, 4.)]).collect();
+    let mut before = 2;
+    for (step, (copies, after)) in [(few(4.), 8192), (more, 1032), (few(0.1), 8)].into_iter().enumerate() {
+        let Content::MultiMesh(group) = &mut scene[id].content else { unreachable!() };
+        group.instances = copies;
+        // Another cell enters at the same time.
+        let near = scene.add(MultiMesh::new(heavy(1)?, vec![copy(1000., 1.)]));
+        scene.set_cell(near, Some(DrawCell { name: format!("near{step}").into(), door: true }));
+        for _ in 0..20 {
+            let ready = renderer.stream_cells(&gpu, &scene, &[&view], false)?;
+            let found = count(&mut renderer, &scene)?;
+            assert_eq!(found, [if ready { after } else { before }; 2]);
+        }
+        assert!(renderer.stream_cells(&gpu, &scene, &[&view], true)?);
+        assert_eq!(count(&mut renderer, &scene)?, [after; 2]);
+        before = after;
+    }
+    Ok(())
+}

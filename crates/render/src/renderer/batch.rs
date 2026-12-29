@@ -274,7 +274,9 @@ impl Batch {
                 if let Some(old) = known.filter(|o| o.pose == pose).and_then(|o| o.rows.get()) {
                     rows.get_or_init(|| old.clone());
                 }
-                let stretches = known.map(|o| o.stretches.clone()).unwrap_or_default();
+                let same =
+                    known.filter(|o| o.multimesh.as_ref().zip(multi.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
+                let stretches = same.map(|o| o.stretches.clone()).unwrap_or_default();
                 let mut passes: Vec<_> = (0..mesh.surfaces().len()).map(|i| node.surface_material(mesh, i)).collect();
                 loop {
                     let indices = passes.iter().map(|m| m.map(&mut material)).collect();
