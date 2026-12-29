@@ -631,8 +631,8 @@ wait                      as a command: blocks until the call that was not done 
                           takes, and prints its whole answer, with its exit code. Let it run in the background, and
                           do something else. Nobody needs a loop. --timeout S says how far it is after that time
 wait 0.5s                 as a step: lets real time pass, for a game that runs in a window
-  run, restart, sweep, check, cook, echo, test, critic, playtest, replay, worktree and `record --again` can return code 6
-  during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
+  run, restart, sweep, check, cook, echo, test, critic, playtest, replay, worktree and `record --again` can return
+  code 6 during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("turn", "\
 turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
 turn --quiet [--for 3m] [--strict] -- COMMAND ..    measure alone, then report other work and the clock

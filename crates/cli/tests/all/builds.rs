@@ -225,7 +225,10 @@ fn echo_asks_the_selected_game_and_tells_its_answer_in_words() {
     for words in [&["echo"][..], &["echo", "--at", "1,2"], &["echo", "--at", "1,x,2"], &["echo", "--at=1,2,inf"]] {
         says(&project.bad(2, words), &["`--at X,Y,Z`", "agentengine echo --at 0,1.6,3"]);
     }
-    says(&project.bad(2, &["echo", "--at", "1,2,3", "--window"]), &["--window", "agentengine help echo"]);
+    says(
+        &project.bad(2, &["echo", "--at", "1,2,3", "--window"]),
+        &["no option `--window`", "fix: use one of", "--at, --bake, --scene, --seed"],
+    );
     project.write("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n");
     std::fs::create_dir(project.root.join("src")).unwrap();
     project.write(
