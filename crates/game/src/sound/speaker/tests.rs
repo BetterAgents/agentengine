@@ -657,6 +657,69 @@ fn the_full_house_keeps_every_proven_way_while_the_listener_moves() {
 }
 
 #[test]
+fn moving_from_cold_never_drops_a_proven_house_route() {
+    house_routes(0, 0);
+}
+
+#[test]
+fn distinct_source_heights_keep_their_own_house_bends() {
+    for extra in [1, 2] {
+        house_routes(60, extra);
+        house_routes(0, extra);
+    }
+}
+
+fn house_routes(warm: usize, extra: usize) {
+    let mut stage = house();
+    stage.listen(warm);
+    let sources: Vec<_> = stage.world.all::<SoundSource>().map(|(entity, _)| entity).collect();
+    for &entity in &sources[46..46 + extra] {
+        stage.world.get_mut::<Transform>(entity).unwrap().position.y = 1.7;
+    }
+    let mut reached = [false; 64];
+    for picture in 1..=48 {
+        stage.ear.y += 0.005;
+        let (rays, straight) = house_picture(&mut stage, vec![]);
+        assert_eq!(straight, 64);
+        assert!(rays <= 160);
+        assert_eq!(rays, stage.speaker.space.rays);
+        let paths = stage.speaker.paths.borrow();
+        for (i, voice) in stage.speaker.going.iter().enumerate() {
+            let route = paths.as_ref().unwrap().get(&voice.sound).unwrap().route;
+            if let Some(door) = route.and_then(|way| way.via[0]) {
+                assert_eq!(stage.world.global(door).origin.x, at(voice.sound.place).x);
+                reached[i] = true;
+            } else {
+                assert!(
+                    !reached[i] && warm == 0 && picture < 24,
+                    "voice {i}, picture {picture}, {extra} extra bends, {warm} warm pictures, {rays} rays"
+                );
+            }
+        }
+        stage.room.advance(PICTURE);
+        stage.room.frames.clear();
+    }
+    assert!(reached.into_iter().all(|heard| heard));
+}
+
+#[test]
+fn a_thin_house_wall_keeps_the_bearing_of_each_jamb() {
+    let mut stage = house();
+    stage.listen(60);
+    let paths = stage.speaker.paths.borrow();
+    let (mut measured, mut glided) = (0f64, 0f64);
+    for one in &stage.speaker.going {
+        let track = paths.as_ref().unwrap().get(&one.sound).unwrap();
+        let x = at(one.sound.place).x;
+        let target = stage.ear.direction_to(Vec3::new(x - 0.5 * x.signum(), 1.5, 0.));
+        measured = measured.max(track.route.unwrap().first.angle_to(target).to_degrees());
+        glided = glided.max(stage.ear.direction_to(track.air.from.unwrap()).angle_to(target).to_degrees());
+    }
+    eprintln!("house gap error {measured:.3} degrees measured, {glided:.3} glided");
+    assert!(measured < 3. && glided < 3.);
+}
+
+#[test]
 fn walking_every_picture_leaves_time_for_every_source_and_door() {
     check_house(false);
 }

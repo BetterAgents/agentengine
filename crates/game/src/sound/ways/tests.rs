@@ -52,6 +52,10 @@ fn box_at(world: &mut World, at: Vec3, size: Vec3) -> Entity {
 }
 
 fn door(marked: bool) -> (World, Physics) {
+    doorway(marked, 0.6)
+}
+
+fn doorway(marked: bool, thickness: f32) -> (World, Physics) {
     let mut world = World::new();
     room(&mut world, "hall", SOURCE, Vec3::new(40., 3., 8.));
     room(&mut world, "court", ear(0.), Vec3::new(40., 3., 8.));
@@ -59,9 +63,9 @@ fn door(marked: bool) -> (World, Physics) {
         opening(&mut world, "door", Vec3::ZERO, &[]);
     }
     for side in [-1., 1.] {
-        box_at(&mut world, Vec3::new(side * 10.3, 1.5, 0.), Vec3::new(19.4, 3., 0.6));
+        box_at(&mut world, Vec3::new(side * 10.3, 1.5, 0.), Vec3::new(19.4, 3., thickness));
     }
-    box_at(&mut world, Vec3::new(0., 6., 0.), Vec3::new(40., 6., 0.6));
+    box_at(&mut world, Vec3::new(0., 6., 0.), Vec3::new(40., 6., thickness));
     let mut physics = Physics::new();
     physics.sync(&mut world);
     (world, physics)
@@ -142,6 +146,107 @@ fn five_centimetres_past_the_edge_with_and_without_a_mark() {
 }
 
 #[test]
+fn sliding_panels_keep_the_edge_between_probes() {
+    for width in [0.11, 0.13, 0.17, 0.21, 0.28, 0.34, 0.49, 0.55, 0.61, 0.75, 0.89, 1.05, 1.15] {
+        let edge = width - 0.6;
+        let x = edge * 8. / if edge < 0. { 3.7 } else { 4.3 };
+        panel_steps(true, width, [x + 0.02, x - 0.03]);
+    }
+}
+
+#[test]
+fn a_nearly_open_panel_can_block_the_ideal_bend_between_clear_probes() {
+    panel_steps(true, 1.10, [1., 1.05]);
+}
+
+#[test]
+fn a_narrow_marked_gap_meets_the_straight_ray_smoothly() {
+    panel_steps(true, 0.35, [-0.5, -0.55]);
+}
+
+#[test]
+fn a_narrow_unmarked_gap_meets_the_straight_ray_smoothly() {
+    panel_steps(false, 0.35, [-0.5, -0.55]);
+}
+
+fn panel_steps(marked: bool, opening: f32, positions: [f32; 2]) {
+    let glide = 1. - (-1f32 / (60. * 0.09)).exp();
+    let (mut db, mut turn, mut error) = (0f32, 0f64, 0f64);
+    for side in [1., -1.] {
+        let (mut world, mut physics) = door(marked);
+        box_at(&mut world, Vec3::new(side * opening, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
+        physics.sync(&mut world);
+        for [start, end] in [positions, [positions[1], positions[0]]] {
+            for warm in [1, 30] {
+                let mut paths = Paths::default();
+                let mut previous: Option<(f32, Vec3)> = None;
+                for frame in 0..warm + 30 {
+                    let x = side * if frame < warm { start } else { end };
+                    let (route, air, rays) = here(&mut paths, &world, &physics, x, glide);
+                    assert!(rays <= 160);
+                    let direction = ear(x).direction_to(air.from.unwrap_or(SOURCE));
+                    if let Some((gain, last)) = previous {
+                        db = db.max((20. * (air.gain / gain).log10()).abs());
+                        turn = turn.max(last.angle_to(direction).to_degrees());
+                    }
+                    if let Some(way) = route {
+                        let gap = Vec3::new(side * (opening - 0.6), 1.5, 0.);
+                        error = error.max(way.first.angle_to(ear(x).direction_to(gap)).to_degrees());
+                    }
+                    previous = Some((air.gain, direction));
+                }
+            }
+        }
+    }
+    eprintln!("opening {opening}, marked {marked}, {db:.3} dB, {turn:.3} degrees, gap error {error:.3}");
+    assert!(db < 1. && turn < 1. && error < 3.);
+}
+
+#[test]
+fn closing_the_last_slit_cannot_give_it_the_power_of_a_wide_gap() {
+    let (mut world, mut physics) = door(true);
+    let panel = box_at(&mut world, Vec3::ZERO, Vec3::new(1.2, 3., 0.6));
+    let mut paths = Paths::default();
+    let mut levels = Vec::new();
+    for width in [0.13, 0.11, 0.09, 0.06, 0.04, 0.02, 0.] {
+        world.get_mut::<Transform>(panel).unwrap().position = Vec3::new(width, 1.5, 0.);
+        physics.sync(&mut world);
+        let (route, air, rays) = here(&mut paths, &world, &physics, 0., 1.);
+        assert!(rays <= 160);
+        levels.push((width, route, air.gain));
+    }
+    let gains = levels.iter().map(|&(_, _, gain)| gain).collect::<Vec<_>>();
+    assert!(gains.windows(2).all(|pair| pair[1] <= pair[0] + 1e-5), "{gains:?}");
+    for (width, route, gain) in levels {
+        if width > 0. {
+            let way = route.expect("the marked slit is still open");
+            assert_eq!(way.via[0], world.find("door"));
+            assert!((way.open - width / 1.2).abs() < 0.03, "width {width}, open {}", way.open);
+        } else {
+            assert!(route.is_none());
+            assert_eq!(gain, Air::behind(1.).gain);
+        }
+    }
+}
+
+#[test]
+fn the_edge_of_a_thin_unmarked_wall_is_still_the_bearing() {
+    let mut largest = 0f64;
+    for thickness in [0.04, 0.1, 0.3, 0.6] {
+        let (world, physics) = doorway(false, thickness);
+        for x in [4.8, -4.8, 3., -3., 6., -6.] {
+            let (route, air, rays) = here(&mut Paths::default(), &world, &physics, x, 1.);
+            let target = ear(x).direction_to(Vec3::new(0.6 * x.signum(), 1.5, 0.));
+            assert!(rays <= 160);
+            largest = largest.max(route.unwrap().first.angle_to(target).to_degrees());
+            largest = largest.max(ear(x).direction_to(air.from.unwrap()).angle_to(target).to_degrees());
+        }
+    }
+    eprintln!("thin unmarked gap error {largest:.3} degrees");
+    assert!(largest < 3.);
+}
+
+#[test]
 fn five_centimetres_across_the_edge_of_a_partly_open_panel() {
     let (mut world, mut physics) = door(true);
     box_at(&mut world, Vec3::new(0.59, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
@@ -159,7 +264,7 @@ fn five_centimetres_across_the_edge_of_a_partly_open_panel() {
             assert!(rays <= 160);
             if x == 0. {
                 let path = path.unwrap();
-                assert_eq!(path.open, 0.4);
+                assert!((path.open - 0.59 / 1.2).abs() < 0.01);
                 assert!(path.points()[1].x < -0.01);
             } else if x > -1. {
                 assert_eq!(path, None);

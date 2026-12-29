@@ -60,11 +60,13 @@ pub struct Track {
     reach: f32,
     direct: Option<Direct>,
     marked: bool,
+    proven: bool,
     choice: Choice,
     gaps: Gaps,
     pub wall: f32,
     pub route: Option<Route>,
     pub air: Air,
+    level: f32,
     delta: Vec3,
     started: bool,
 }
@@ -294,6 +296,7 @@ impl Paths {
         for track in &mut self.tracks {
             let wall = track.direct.and_then(|d| d.wall);
             track.marked = (wall.is_some() || !ask.physics) && self.doors.want(track.at);
+            track.proven = track.route.is_some_and(|route| route.via[0].is_some());
             track.wall = wall.map_or_else(
                 || if track.direct.is_none() || track.marked && !ask.physics { 1. } else { 0. },
                 |wall| solid(wall, ear.distance_to(track.at) as f32),
@@ -351,9 +354,15 @@ impl Paths {
         }
         let mut check = self.check;
         let mut limited = None;
-        for n in 0..count {
+        // A newly measured entrance may be affordable only next picture.
+        // Recheck the previously established ones first during that handover.
+        let keep = blocked && self.doors.keep_proven && !unmarked;
+        for n in 0..if keep { count * 2 } else { count } {
             let index = (self.check + n) % count;
             let track = &mut self.tracks[index];
+            if keep && track.proven != (n < count) {
+                continue;
+            }
             let before = legs.remaining();
             track.route = if track.marked {
                 let route = self.doors.for_voice(&legs, allowance, ear, track.at, track.reach, &mut track.choice);
@@ -390,10 +399,8 @@ impl Paths {
             let mut path = track.route.take();
             // Spend only spare approach rays on the precise edge of a
             // shutter. All voices have had their ordinary turn by now.
-            if let Some(route) = &mut path
-                && route.open < 1.
-            {
-                self.doors.refine(&legs, &track.choice, route);
+            if track.marked && ask.physics {
+                self.doors.refine(&legs, &track.choice, ear, track.at, track.reach, &mut path);
             }
             if path.is_none()
                 && (!track.marked || self.doors.measured(track.at) && legs.remaining() > 0)
@@ -437,6 +444,7 @@ impl Track {
             self.started = true;
             self.delta = offset;
             self.air = goal;
+            self.level = goal.gain;
             return;
         }
         self.delta = self.delta.lerp(offset, f64::from(glide));
@@ -444,12 +452,26 @@ impl Track {
             self.delta = Vec3::ZERO;
         }
         self.air.from = (self.delta != Vec3::ZERO).then_some(self.at + self.delta);
-        self.air.gain += (goal.gain - self.air.gain) * glide;
+        if self.direct.is_none() {
+            // Keep the conservative response to a deferred straight check.
+            self.air.gain += (goal.gain - self.air.gain) * glide;
+            self.level = self.air.gain;
+        } else {
+            // A slit can go from almost sealed to a direct line in one
+            // step. Follow the level in dB with two 90 ms poles so a
+            // change of path starts and ends smoothly in either direction.
+            self.level *= (goal.gain / self.level).powf(glide);
+            self.air.gain *= (self.level / self.air.gain).powf(glide);
+        }
         // Interpolate reciprocal cutoff so an open path (infinity) is finite here.
         let current = self.air.cutoff_hz.recip();
         let filtered = current + (goal.cutoff_hz.recip() - current) * glide;
         self.air.cutoff_hz = if filtered < 1e-8 { f32::INFINITY } else { filtered.recip() };
-        if (goal.gain - self.air.gain).abs() < 1e-5 && (goal.cutoff_hz.recip() - filtered).abs() < 1e-8 {
+        if (goal.gain - self.air.gain).abs() < 1e-5
+            && (goal.gain - self.level).abs() < 1e-5
+            && (goal.cutoff_hz.recip() - filtered).abs() < 1e-8
+        {
+            self.level = goal.gain;
             self.air.gain = goal.gain;
             self.air.cutoff_hz = goal.cutoff_hz;
         }

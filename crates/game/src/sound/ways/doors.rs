@@ -35,8 +35,11 @@ pub struct Doors {
     warmup: bool,
     probe_turn: bool,
     approach: u32,
-    /// Checks for one open approach per distinct destination.
+    /// Checks for distinct approaches, including those still waiting for probes.
     active: u32,
+    /// Of those, approaches whose apertures were known before this picture.
+    ready: u32,
+    pub(super) keep_proven: bool,
     extra: usize,
     single: Choice,
     generation: u64,
@@ -66,6 +69,10 @@ struct Ways {
     probes: Vec<usize>,
     /// Set after the shared probe pass, on the first request for this room.
     measured: Option<bool>,
+    /// A single route can share all its checks at exactly equal endpoints.
+    sources: Vec<Vec3>,
+    checks: u32,
+    ready: bool,
 }
 
 impl Ways {
@@ -427,6 +434,8 @@ impl Doors {
         self.priority = None;
         self.approach = 0;
         self.active = 0;
+        self.ready = 0;
+        self.keep_proven = false;
         self.extra = EXTRA_PER_PICTURE;
         #[cfg(test)]
         {
@@ -436,6 +445,7 @@ impl Doors {
         for ways in &mut self.ways {
             ways.chains.clear();
             ways.probes.clear();
+            ways.sources.clear();
             ways.measured = None;
         }
         let origin = self.room(ear);
@@ -492,6 +502,13 @@ impl Doors {
         let room = self.room(sound);
         let ways = &mut self.ways[room];
         if !ways.probes.is_empty() {
+            if ways.chains.len() == 1 && !ways.sources.contains(&sound) {
+                ways.sources.push(sound);
+                self.active += ways.checks;
+                if ways.ready {
+                    self.ready += ways.checks;
+                }
+            }
             return true;
         }
         if self.physics && ways.chains.len() > 1 {
@@ -528,6 +545,14 @@ impl Doors {
             }
         }
         self.active += active;
+        if ways.chains.len() == 1 {
+            ways.sources.push(sound);
+            ways.checks = active;
+            ways.ready = ways.probes.iter().all(|&i| self.doors[i].open.is_some());
+            if ways.ready {
+                self.ready += active;
+            }
+        }
         !ways.probes.is_empty()
     }
 
@@ -617,6 +642,19 @@ impl Doors {
         }
         let pending = wanted.filter(|door| door.open.is_none()).map(|door| 5 - u32::from(door.partial)).sum::<u32>();
         let missing = pending != 0;
+        // When all the ways will fit once measured, a new aperture can
+        // accumulate in the spare rays. Protect the old approaches while
+        // it does. With competing chains or too few rays keep taking turns.
+        if missing
+            && self.ready > 0
+            && self.active <= left
+            && pending + self.active > left
+            && self.later.is_empty()
+            && self.ways.iter().all(|w| w.probes.is_empty() || w.chains.len() == 1)
+        {
+            self.keep_proven = true;
+            return pending.min((left / 4).max(5)).min(left - self.ready);
+        }
         // Changed apertures were invalidated before this pass. Renewing
         // unchanged ones must leave room to prove the moving approaches
         // to all the rooms in use. Voices at the same place share legs.
@@ -899,15 +937,49 @@ impl Doors {
         Ok(route.map(|route| Route { via: ideal.via, ..route }))
     }
 
-    /// A clear probe is a safe first answer, but it can be much farther
-    /// from the panel's edge than the ear. Pull a single proven bend back
-    /// towards the straight line. Never replace a blend of two ways here.
-    pub(super) fn refine(&mut self, ask: &Rays, choice: &Choice, route: &mut Route) {
-        let [Some(chain), None] = choice.previous else { return };
+    /// A sliding panel can leave a slit beyond all five probes, or cover
+    /// just the ideal crossing while all five still pass. Use spare checks
+    /// to locate its edge at the ideal height. Keep the coarse result if
+    /// any part of the new proof has to wait.
+    pub(super) fn refine(
+        &mut self,
+        ask: &Rays,
+        choice: &Choice,
+        ear: Vec3,
+        sound: Vec3,
+        range: f32,
+        path: &mut Option<Route>,
+    ) {
+        let chain = match choice.previous {
+            [Some(chain), None] => chain,
+            [None, None] => {
+                let [only] = self.ways[self.room(sound)].chains.as_slice() else { return };
+                if only.count != 1 || self.doors[only.doors[0]].open != Some(0.) {
+                    return;
+                }
+                *only
+            }
+            _ => return,
+        };
         let &[index] = chain.steps() else { return };
-        let shape = &self.doors[index].shape;
-        let [ear, mut point, sound] = [route.line[0], route.line[1], route.line[2]];
+        let door = &self.doors[index];
+        let shape = &door.shape;
         let ideal = shape.between(ear, sound);
+        if let Ok(Some((point, open))) = shape.slit(ask, &mut self.legs, ear, ideal)
+            && let Some(mut way) = Route::through(ear, &[point], sound, self.metre, open)
+            && way.length <= range
+        {
+            let (into, out) = shape.faces(point, ear, ask.metre);
+            if matches!(self.legs.clear(ask, out, sound, End::Source), Ok(true))
+                && matches!(self.legs.clear(ask, ear, into, End::Ear), Ok(true))
+            {
+                way.via[0] = Some(door.entity);
+                *path = Some(way);
+                return;
+            }
+        }
+        let Some(route) = path else { return };
+        let mut point = route.line[1];
         if point == ideal {
             return;
         }
@@ -1216,6 +1288,39 @@ impl Door {
 }
 
 impl Rectangle {
+    /// A clear and a blocked end bracket the edge. The fractional width
+    /// gives the exposure, including when the edge falls between probes.
+    fn slit(&self, ask: &Rays, legs: &mut Legs, ear: Vec3, ideal: Vec3) -> Result<Option<(Vec3, f32)>, Exhausted> {
+        // The axis dual to X also works when the parent skews the mark.
+        let axis = if self.y == Vec3::ZERO { self.x } else { self.y.cross(self.normal) };
+        let x = (ideal - self.center).dot(axis) / self.x.dot(axis);
+        let middle = ideal - self.x * x;
+        let point = |u: f64| middle + self.x * u;
+        let mut clear = |u| {
+            let (into, out) = self.faces(point(u), ear, ask.metre);
+            legs.clear(ask, into, out, End::Inside)
+        };
+        let left = clear(-0.999)?;
+        let right = clear(0.999)?;
+        if left == right {
+            return Ok(None);
+        }
+        let side = if left { -1. } else { 1. };
+        let mut free = 0.999;
+        let mut blocked = -0.999;
+        for _ in 0..8 {
+            let mid = (free + blocked) * 0.5;
+            if clear(side * mid)? {
+                free = mid;
+            } else {
+                blocked = mid;
+            }
+        }
+        let bend = side * (side * x).clamp(free, 0.999);
+        let open = (0.5 - 0.25 * (free + blocked)) as f32;
+        Ok(clear(bend)?.then(|| (point(bend), open)))
+    }
+
     fn in_range(&self, ear: Vec3, reach: f32) -> bool {
         ear.distance_to(self.center) - (self.x.length() + self.y.length()) <= f64::from(reach)
     }

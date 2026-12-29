@@ -29,6 +29,11 @@ struct Search {
     /// Where the last blocked trial hit the wall, on each side and above.
     /// Keep its leg and fraction so the bend lies on the clear trial.
     edge: [Option<(usize, f64)>; 3],
+    /// A coarse step can go all the way past a narrow slit. When the two
+    /// ends hit different solids, look between them before going farther.
+    obstacle: [u64; 3],
+    hit: u64,
+    split: u8,
     low: f64,
     high: f64,
     clear: bool,
@@ -111,6 +116,9 @@ impl Search {
             above: if flat { ABOVE.len() } else { 0 },
             axis: 0,
             edge: [None; 3],
+            obstacle: [wall.entity; 3],
+            hit: wall.entity,
+            split: 0,
             low: 0.,
             high: 0.,
             clear: false,
@@ -158,7 +166,12 @@ impl Search {
             _ => false,
         };
         if !free {
-            let part = f64::from(wall.near) / from.distance_to(to);
+            self.hit = wall.entity;
+            // The grazing ray touches the near face. The direct ray
+            // measured the depth through to the far side. Aim halfway
+            // through that depth on the clear leg.
+            let depth = (self.ear.distance_to(self.sound) - f64::from(self.wall.near + self.wall.far)).max(0.);
+            let part = (f64::from(wall.near) + depth * 0.5) / from.distance_to(to);
             if part.is_finite() {
                 self.edge[self.axis] = Some((leg as usize, part.clamp(0., 1.)));
             }
@@ -191,7 +204,7 @@ impl Search {
     /// something. In particular, a clear recess with a back wall is no gap.
     fn advance(&mut self, ask: &Rays, ear: Vec3, sound: Vec3) {
         while ask.remaining() > 0 && self.status == Status::Looking {
-            let offset = if self.clear { (self.low + self.high) * 0.5 } else { self.high };
+            let offset = if self.clear || self.split > 0 { (self.low + self.high) * 0.5 } else { self.high };
             let [into, out] = self.points(offset);
             let (from, to) = match self.leg {
                 0 => (ear, into),
@@ -221,8 +234,18 @@ impl Search {
                     self.status = Status::Found;
                 }
             } else if free {
+                self.high = offset;
                 self.clear = true;
+            } else if self.split < 6 && (self.split > 0 || self.hit != self.obstacle[self.axis]) {
+                if self.hit == self.obstacle[self.axis] {
+                    self.low = offset;
+                } else {
+                    self.high = offset;
+                }
+                self.split += 1;
             } else {
+                self.obstacle[self.axis] = self.hit;
+                self.split = 0;
                 self.next();
             }
         }

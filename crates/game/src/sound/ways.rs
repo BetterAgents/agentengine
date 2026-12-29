@@ -81,7 +81,7 @@ impl Route {
         let (left, right) = (a + high_a, b + high_b);
         let mut main = if left >= right { self } else { other };
         main.open = (left * self.open + right * other.open) / (left + right);
-        main.mix(self, other, right / (left + right), [a + b, high_a + high_b], metre);
+        main.mix(self, other, [right / (left + right); 2], [a + b, high_a + high_b], metre);
         main
     }
 
@@ -100,15 +100,20 @@ impl Route {
         // At the ear the wall has already filtered the 500 Hz cue too.
         // Keep its broadband gain for the mixer, which applies that filter.
         let low = through / (1. + (500. / air.cutoff_hz).powi(4));
-        let part = (low + high) / (a + high_a + low + high);
-        self.mix(self, direct, part, [a + through, high_a + high], metre);
+        // Use the high band for the bearing. A thin wall can pass most
+        // of the bass even while the treble comes through the opening.
+        // Once a closing slit contributes less than one unit of precision
+        // to the wall power, only the transmitted direction remains.
+        let bearing = if a <= through * f32::EPSILON { 1. } else { high / (high_a + high) };
+        let distance = (low + high) / (a + high_a + low + high);
+        self.mix(self, direct, [bearing, distance], [a + through, high_a + high], metre);
         self.loss = self.loss.map(|db| db.max(0.));
         self
     }
 
-    fn mix(&mut self, a: Self, b: Self, part: f32, power: [f32; 2], metre: f32) {
+    fn mix(&mut self, a: Self, b: Self, [bearing, part]: [f32; 2], power: [f32; 2], metre: f32) {
         let lean = |a: Vec3, b: Vec3| {
-            let v = a.lerp(b, f64::from(part));
+            let v = a.lerp(b, f64::from(bearing));
             if v.length_squared() < 1e-10 { a } else { v.normalized() }
         };
         self.first = lean(a.first, b.first);
