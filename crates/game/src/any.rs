@@ -66,6 +66,9 @@ pub(crate) trait AnyGame: Reflect + Any {
     fn step(&mut self, commands: &Commands, step: Step<'_, ()>);
     /// Add a command of a recording. One that this game does not have is left out.
     fn read_command(&self, bytes: &[u8], reader: Reader, commands: &mut Commands);
+    /// Whether this is a command of the game.
+    #[cfg(feature = "mods")]
+    fn check_command(&self, command: &Value, reader: Reader) -> Result<()>;
     /// What the game wants to remember of this tick.
     fn previous(&self) -> Option<Box<dyn Any>>;
     /// The first state of the same game.
@@ -216,10 +219,15 @@ impl<G: Game> AnyGame for G {
         Game::controls(self, input, commands.list_mut());
     }
     fn step(&mut self, commands: &Commands, step: Step<'_, ()>) {
-        Game::step(self, &mut step.with(commands.list()));
+        step.run(self, commands.list());
     }
     fn read_command(&self, bytes: &[u8], reader: Reader, commands: &mut Commands) {
         commands.list_mut().extend(State::<G>::command(bytes, reader));
+    }
+    #[cfg(feature = "mods")]
+    fn check_command(&self, command: &Value, reader: Reader) -> Result<()> {
+        // From its text, as whoever plays the recording reads it.
+        State::<G>::command(command.to_string().as_bytes(), reader).map(drop)
     }
     fn previous(&self) -> Option<Box<dyn Any>> {
         Game::previous(self).map(|game| Box::new(game) as Box<dyn Any>)

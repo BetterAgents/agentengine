@@ -581,7 +581,7 @@ fn a_bot_plays_on_in_a_game_that_runs() {
 
     // In small parts it is the same game, and so it is with somebody new.
     for mut other in [game, running("plan", folder.path())] {
-        other.session.back_to(&start);
+        other.session.back_to(&start).unwrap();
         let again = bot(&mut other, json!({"ticks": 900}), Some(1));
         assert_eq!((text(&again), other.session.hash(), other.session.tick), (text(&told), end, tick));
         // Whoever goes on after the end does not end again at once.
@@ -610,9 +610,9 @@ fn settings_go_back_with_the_moment() {
     game.session.change_player("preferences/interface", &json!(2)).unwrap();
     game.session.change_player("keys/jump", &json!(["j"])).unwrap();
     let changed = game.session.moment();
-    game.session.back_to(&start);
+    game.session.back_to(&start).unwrap();
     assert_eq!(game.session.player.profile, usual);
-    game.session.back_to(&changed);
+    game.session.back_to(&changed).unwrap();
     assert_eq!((game.session.preferences().interface, game.session.player.profile.keys.len()), (2., 1));
     game.session.settle(&usual);
     assert_eq!(game.session.player.profile, usual);

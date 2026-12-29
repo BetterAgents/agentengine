@@ -308,6 +308,7 @@ impl ScenePass {
                 self.material(pass, call);
                 pass.set_bind_group(3, &groups[usize::from(reads)], &[]);
                 self.world.bind(pass, call.page);
+                self.world.bind_earlier(pass, call.page);
                 self.issue(pass, call);
                 motion.draws.set(motion.draws.get() + 1);
             }

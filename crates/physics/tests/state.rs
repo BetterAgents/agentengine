@@ -135,6 +135,105 @@ impl Game {
 }
 
 #[test]
+fn a_body_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
+    for (both, joined) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
+        let ball = game.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+        let other = game.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+        let kind = JointKind::Limb {
+            middle: Quat::IDENTITY,
+            axis: Vec3::UP,
+            swing: 75.,
+            twist: [-10., 10.],
+            aim: Quat::IDENTITY,
+            tone: [0., 0.],
+        };
+        let upper = game.add("upper", at(0., 2.2, 0.), Some(Body::dynamic()), Collider::ball(0.5));
+        if joined {
+            game.world.insert(ball, Joint::new(kind, upper).at(Vec3::UP * 0.6));
+        }
+        game.world.get_mut::<Body>(other).unwrap().can_sleep = false;
+        game.physics.step(&mut game.world);
+        let mut replaced = game.clone();
+        game.physics.sleep(&mut game.world, ball);
+        game.physics.sleep(&mut game.world, upper);
+        if both {
+            game.physics.sleep(&mut game.world, other);
+        }
+        let mut cloned = game.clone();
+        let mut loaded = game.again();
+        // Replace a previously stepped solver. An intervening sync must
+        // leave the sleep request for the next actual step.
+        replaced.world = game.world.clone();
+        replaced.physics.set_at(&["state"], &game.physics.to_save()["state"], &mut Reader::tolerant());
+        assert_eq!(save(&game), save(&replaced));
+        replaced.physics.sync(&mut replaced.world);
+        for tick in 0..5 {
+            if tick == 1 {
+                loaded = game.again();
+            }
+            for g in [&mut game, &mut cloned, &mut loaded, &mut replaced] {
+                if tick == 1 {
+                    g.physics.hit(other, Vec3::LEFT * 6.);
+                }
+                g.physics.step(&mut g.world);
+                let v = g.world.get::<Body>(ball).unwrap().velocity;
+                if tick == 0 {
+                    assert_eq!(g.physics.is_asleep(ball), both);
+                    if both {
+                        assert_eq!(v, Vec3::ZERO);
+                    } else {
+                        assert!(v.y < -0.1);
+                    }
+                } else {
+                    assert!(!g.physics.is_asleep(ball) && v.x < -1.);
+                }
+            }
+            for other in [&cloned, &loaded, &replaced] {
+                assert_eq!(state_hash(&game), state_hash(other));
+                assert_eq!(save(&game), save(other));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pile_put_to_sleep_while_it_tumbles_rests_from_then_on() {
+    for before in [25, 70, 150] {
+        let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
+        game.add("floor", at(0., -0.5, 0.), None, Collider::cuboid(Vec3::new(40., 1., 40.)));
+        for i in 0..60 {
+            let place = at((i % 4) as f32 * 0.7 + (i % 3) as f32 * 0.1, 0.6 + (i / 8) as f32 * 1.1, (i / 4 % 2) as f32);
+            let shape = [Collider::ball(0.4), Collider::cuboid(Vec3::ONE * 0.8), Collider::capsule(0.25, 0.9)];
+            game.add("heap", place, Some(Body::dynamic()), shape[i % 3].clone());
+        }
+        (0..before).for_each(|_| game.physics.step(&mut game.world));
+        let all = game.world.having::<&Body>();
+        let place = |game: &Game, i: usize| game.world.get::<Transform>(all[i]).unwrap().position;
+        let was: Vec<_> = (0..all.len()).map(|i| place(&game, i)).collect();
+        all.iter().for_each(|&entity| game.physics.sleep(&mut game.world, entity));
+        for step in 0..10 {
+            let mut loaded = game.again();
+            loaded.physics.step(&mut loaded.world);
+            game.physics.step(&mut game.world);
+            assert_eq!(state_hash(&game), state_hash(&loaded), "{before}: step {step}");
+            for (i, &entity) in all.iter().enumerate() {
+                assert!(game.physics.is_asleep(entity), "{before}: {i} is awake in step {step}");
+                assert_eq!(game.world.get::<Body>(entity).unwrap().velocity, Vec3::ZERO);
+                let now = place(&game, i);
+                assert!((now - was[i]).length() < 0.02, "{before}: {i} went from {:?} to {now:?}", was[i]);
+                // The transform is where the collider is.
+                if i % 3 == 0 {
+                    let hits = game.physics.ray_all(now + Vec3::UP * 9., Vec3::DOWN, 20., &Filter::all());
+                    let top = hits.iter().find(|hit| hit.entity == entity).unwrap().point.y;
+                    assert!((top - now.y - 0.4).abs() < 1e-4, "{before}: {i} is {} off", top - now.y - 0.4);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_loaded_game_goes_on_in_the_same_way() {
     let mut game = Game::new();
     for _ in 0..200 {

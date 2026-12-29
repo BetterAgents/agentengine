@@ -49,6 +49,9 @@ impl World {
             .map(|entity| {
                 let mut one = Map::new();
                 one.insert("id".into(), entity.to_value());
+                if let Some(stamp) = self.source_stamp(entity) {
+                    one.insert("source_stamp".into(), stamp.into());
+                }
                 if let Some(name) = self.name(entity) {
                     one.insert("name".into(), name.into());
                 }
@@ -118,6 +121,13 @@ impl World {
         world.free = free.iter().map(|e| e.index).collect();
         for (entity, one) in ids.iter().zip(entities) {
             reader.within(&entity.to_string(), |reader| {
+                if let Some(stamp) = one.get("source_stamp") {
+                    let Some(stamp) = stamp.as_u64() else {
+                        reader.problem("invalid source stamp", "use an intact save");
+                        return;
+                    };
+                    world.set_source_stamp(*entity, Some(stamp));
+                }
                 if let Some(name) = one["name"].as_str() {
                     world.rename(*entity, name);
                 }
@@ -135,6 +145,10 @@ impl World {
         Some(world)
     }
 
+    fn named(&self, name: &str) -> Option<Entity> {
+        self.find(name).or_else(|| Entity::parse(name).filter(|e| self.contains(*e)))
+    }
+
     /// Change several components of one entity. `parent` attaches it.
     fn set_entity(&mut self, entity: Entity, value: &Value, reader: &mut Reader) {
         let Some(parts) = value.as_object() else {
@@ -146,7 +160,7 @@ impl World {
     }
 
     fn change(&mut self, name: &str, path: &[&str], value: &Value, reader: &mut Reader) {
-        let known = self.find(name).or_else(|| Entity::parse(name).filter(|e| self.contains(*e)));
+        let known = self.named(name);
         match (known, path.split_first()) {
             (Some(entity), None) if value.is_null() => {
                 self.despawn(entity);
@@ -193,6 +207,9 @@ impl World {
 }
 
 impl Reflect for World {
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        visit(self);
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -214,6 +231,15 @@ impl Reflect for World {
                 hash.word(slot.parent.map_or(u64::MAX, Entity::to_bits));
             }
         }
+        // Leave the fingerprint of a world without provenance unchanged.
+        if let Some(sources) = self.sources.as_deref() {
+            hash.bytes(b"source_stamps");
+            hash.word(sources.len() as u64);
+            for (entity, stamp) in sources {
+                hash.word(entity.to_bits());
+                hash.word(*stamp);
+            }
+        }
         // A type without components counts as one that was never used.
         for column in self.sorted() {
             if !column.is_empty() {
@@ -232,13 +258,27 @@ impl Reflect for World {
     }
 
     fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn Reflect)) -> bool {
-        let entity = self.find(key).or_else(|| Entity::parse(key).filter(|e| self.contains(*e)));
-        entity.map(|entity| visit(&View { world: self, entity, columns: &self.sorted() })).is_some()
+        self.named(key).map(|entity| visit(&View { world: self, entity, columns: &self.sorted() })).is_some()
     }
 
     /// `player/health/now` changes a component, `player/health` can add one, `player` can add an
     /// entity, and `null` removes what is there. After a problem the world is as before.
     fn set_at(&mut self, path: &[&str], value: &Value, reader: &mut Reader) {
+        // Many components can be written in a tick, and a copy of a large world takes long. A refused parent or id has
+        // changed nothing, so only the component has to come back.
+        if let [name, part, ..] = path {
+            let old = self.named(name).map(|entity| (entity, self.copy_component(entity, part)));
+            let before = reader.problems().len();
+            reader.within(name, |reader| self.change(name, &path[1..], value, reader));
+            match old {
+                Some((entity, Some(old))) if reader.problems().len() > before => self.put(entity, &old),
+                Some((entity, None)) if reader.problems().len() > before && self.component(entity, part).is_some() => {
+                    self.set_component(entity, part, &[], &Value::Null, &mut Reader::tolerant());
+                }
+                _ => {}
+            }
+            return;
+        }
         let before = (self.clone(), reader.problems().len());
         match path.split_first() {
             Some((name, rest)) => reader.within(name, |reader| self.change(name, rest, value, reader)),
@@ -279,6 +319,7 @@ impl Reflect for World {
             types: self.types.clone(),
             margin: self.margin.clone(),
             slots: self.slots.clone(),
+            sources: self.sources.clone(),
             free: self.free.clone(),
             reserved: self.reserved,
             sparse: self.sparse,
@@ -294,5 +335,64 @@ impl Reflect for World {
 
     fn describe(_: &mut Shapes) -> Shape {
         Shape::Map(Box::new(Shape::Any))
+    }
+}
+
+#[test]
+fn source_stamps_follow_the_saved_instance_and_never_follow_a_reused_slot() {
+    let mut world = World::new();
+    let root = world.spawn("root");
+    let child = world.spawn("child");
+    world.attach(child, Some(root)).unwrap();
+    let hash = |world: &World| {
+        let mut hash = StateHash::new();
+        world.hash_state(&mut hash);
+        hash.finish()
+    };
+    let stock = world.clone();
+    assert!(world.to_save()["entities"][0].get("source_stamp").is_none());
+    assert!(world.sources.is_none());
+    world.set_source_stamp(root, Some(u64::MAX));
+    world.set_source_stamp(child, Some(6));
+    // A recording keeps such a fingerprint.
+    assert_eq!(hash(&stock), 12_941_080_763_351_034_072);
+    assert_eq!(hash(&world), 4_373_539_469_621_820_974);
+    let mut reader = Reader::strict();
+    for mut copy in [
+        world.clone(),
+        world.copy_state(&mut reader).unwrap(),
+        World::from_value(&world.to_save(), &mut reader).unwrap(),
+    ] {
+        assert_eq!(hash(&copy), hash(&world));
+        assert_eq!(copy.source_stamp(root), Some(u64::MAX));
+        copy.despawn(root);
+        let fresh = copy.spawn("root");
+        assert_eq!(fresh.index(), root.index());
+        assert_ne!(fresh, root);
+        copy.set_source_stamp(root, Some(1));
+        assert_eq!(copy.source_stamp(fresh), None);
+        assert_eq!(copy.source_stamp(child), None);
+        assert!(copy.sources.is_none());
+    }
+    world.set_source_stamp(child, None);
+    world.set_source_stamp(root, None);
+    assert!(world.sources.is_none());
+    assert_eq!(world.to_save(), stock.to_save());
+    assert_eq!(hash(&world), hash(&stock));
+    world.set_source_stamp(root, Some(7));
+    assert!(world.suspend(root) && world.resume(root));
+    assert_eq!(world.source_stamp(root), None);
+    assert!(reader.take_problems().is_empty());
+}
+
+#[test]
+fn stock_and_stamped_worlds_keep_their_saved_bytes() {
+    for (stamp, saved) in [
+        (None, r#"{"entities":[{"id":"0v0","name":"pen","with":{}}],"free":[]}"#),
+        (Some(0), r#"{"entities":[{"id":"0v0","source_stamp":0,"name":"pen","with":{}}],"free":[]}"#),
+    ] {
+        let (world, _) = agentengine_reflect::load::<World>(saved.as_bytes()).unwrap();
+        assert_eq!(world.source_stamp(world.find("pen").unwrap()), stamp);
+        assert_eq!(agentengine_reflect::save(&world), saved.as_bytes());
     }
 }

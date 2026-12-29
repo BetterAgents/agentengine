@@ -25,22 +25,28 @@ fn quad_mean(value: f32) -> f32 {
     return row + side.y * dpdyFine(row);
 }
 
+// One smooth look into a map, at a place in texels.
+fn soft_tap(p: SunPlane, place: vec2f) -> vec2f {
+    let corner = round(place);
+    let part = place - corner + 0.5;
+    let x = vec2f(1.0 - part.x, part.x);
+    let nearer = max(sun_rise(p, corner), vec4f(0.0));
+    return sun_share(p, nearer, sun_above(p, nearer, corner), vec4f(x * part.y, x.yx * (1.0 - part.y)));
+}
+
 // How much of the sun is seen. `place` leads into one of the two maps, `first` and `last` are its rows.
-fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f) -> f32 {
+fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
     // Lengths of a metre in the map. Depth is 1 next to the sun.
-    let metre = vec3f(length(vec3f(place[0].x, place[1].x, place[2].x)),
-                      length(vec3f(place[0].y, place[1].y, place[2].y)),
-                      length(vec3f(place[0].z, place[1].z, place[2].z)));
+    let metre = shadow_metre(place);
     let size = vec2f(textureDimensions(shadow_atlas));
     let texel = 1.0 / (metre.x * size.x);
-    let start = VERTEX + normal * texel;
-    let at = (place * vec4f(start, 1.0)).xyz;
     // The surface goes on beside this point, and rises towards the sun or falls away from it. Only what stands
     // above it is in the way: without this a flat floor speckles itself.
-    let facing = (place * vec4f(normal, 0.0)).xyz / metre;
-    let tilt = -facing.xy / max(facing.z, 0.2);
-    let rise = tilt / metre.xy * metre.z;
-    let margin = (0.02 + texel * length(tilt)) * metre.z;
+    var p = sun_plane(place, VERTEX + normal * texel, tilt);
+    p.depth += 0.02 * metre.z;
+    // Texels in a metre, and the rows of this map.
+    let across = metre.xy * size;
+    let limits = rows * size.y;
     // Look for what stands in the way. The sun is a wide one: 5 degrees.
     const WIDE = 0.09;
     let reach = clamp(0.5, 3.0 * texel, 24.0 * texel);
@@ -50,30 +56,29 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f) -> f32 {
     let original = frame.shadow_tests == 0u;
     let tests = i32(select(frame.shadow_tests, 10u, original));
     for (var i = 0; i < tests; i++) {
-        let away = quad_disc(i, tests) * reach * metre.xy;
-        let uv = at.xy + away;
-        let limited = vec2f(uv.x, clamp(uv.y, rows.x, rows.y));
-        let ahead = textureLoad(shadow_atlas, vec2i(limited * size), 0) - at.z - dot(away, rise);
-        if ahead > margin {
+        let spot = p.at + quad_disc(i, tests) * reach * across;
+        let texel = floor(vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
+        let ahead = textureLoad(shadow_atlas, vec2i(texel), 0) - p.depth - max(dot(texel + 0.5 - p.at, p.rise), 0.0);
+        if ahead > 0.0 {
             blocked += 1.0;
-            gap += ahead / metre.z;
+            gap += ahead / metre.z + 0.02;
         }
     }
     // Keep one exit so the pixels that skip the filter rejoin the others before quad_mean takes derivatives.
     var light: f32;
     if blocked == 0.0 {
-        light = textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy, at.z + margin);
+        light = soft_tap(p, p.at).x;
     } else {
         let blur = clamp(gap / blocked * WIDE, 1.2 * texel, reach);
-        var sum = 0.0;
+        // Where things touch. In a wide edge the ground on both sides counts.
+        let touch = vec2f(1.0, saturate(2.0 - blur / (1.2 * texel)));
+        var sum = vec2f(0.0);
         if original {
             for (var i = 0; i < 20; i++) {
-                let away = quad_disc(i, 20) * blur * metre.xy;
-                let uv = at.xy + away;
-                sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
-                                                 at.z + dot(away, rise) + margin);
+                let spot = p.at + quad_disc(i, 20) * blur * across;
+                sum += soft_tap(p, vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
             }
-            light = sum / 20.0;
+            light = sun_sum(sum * touch, 20.0);
         } else {
             let taps = 2 * tests;
             // The next sample of this pixel is four places further around the spiral.
@@ -84,32 +89,31 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f) -> f32 {
             const STEP = vec2f(cos(4.0 * GOLDEN_ANGLE), sin(4.0 * GOLDEN_ANGLE));
             for (var i = 0; i < taps; i++) {
                 let radius = sqrt((f32(i * 4) + lane + 0.5) / f32(taps * 4));
-                let away = ray * radius * blur * metre.xy;
+                let spot = p.at + ray * radius * blur * across;
                 ray = ray * STEP.x + vec2f(-ray.y, ray.x) * STEP.y;
-                let uv = at.xy + away;
-                sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, vec2f(uv.x, clamp(uv.y, rows.x, rows.y)),
-                                                 at.z + dot(away, rise) + margin);
+                sum += soft_tap(p, vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
             }
-            light = sum / f32(taps);
+            light = sun_sum(sum * touch, f32(taps));
         }
     }
     return light;
 }
 
-fn soft_shadow(normal: vec3f) -> f32 {
+fn soft_shadow(normal: vec3f, plane: vec3f) -> f32 {
     // Keep one exit here too. Even pixels outside the shadow maps take part in quad_mean.
     let depth = -VERTEX.z;
     let skip = depth >= frame.shadow_split.y || dot(normal, frame.fill) <= 0.0;
     var shadow = 1.0;
     if !skip {
+        let tilt = sun_tilt(plane, normal);
         // With one map the near one is never looked at.
         let single = frame.shadow_split.x <= 0.0;
         let half_texel = 0.5 / f32(textureDimensions(shadow_atlas).y);
         if single || depth > frame.shadow_split.x * 0.8 {
-            shadow = soft_map(frame.shadow_far, vec2f(select(0.5, 0.0, single) + half_texel, 1.0 - half_texel), normal);
+            shadow = soft_map(frame.shadow_far, vec2f(select(0.5, 0.0, single) + half_texel, 1.0 - half_texel), normal, tilt);
         }
         if depth < frame.shadow_split.x {
-            let near = soft_map(frame.shadow_near, vec2f(half_texel, 0.5 - half_texel), normal);
+            let near = soft_map(frame.shadow_near, vec2f(half_texel, 0.5 - half_texel), normal, tilt);
             shadow = mix(near, shadow, smoothstep(frame.shadow_split.x * 0.8, frame.shadow_split.x, depth));
         }
         if SMOKE {
@@ -163,6 +167,7 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
         SKY_FALLOFF = 0.72 + 0.28 * up;
     }
     let front = select(-normalize(NORMAL), normalize(NORMAL), FRONT_FACING);
+    let plane = triangle_normal(front);
     let albedo = srgb_to_linear(sound_color(ALBEDO));
     // Metal only mirrors, and in an empty scene there is little to mirror. Keep its own colour visible.
     var out = lit_surface();
@@ -210,7 +215,7 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
     // unless the sky keeps the original four-lane mean.
     let receiver = dot(front, frame.fill) > 0.0 || -VERTEX.z >= frame.shadow_split.y;
     let facing = select(0.0, 1.0, frame.shadow_tests == 0u || receiver);
-    var shadow = quad_mean(soft_shadow(front) * facing) / max(0.25, quad_mean(facing));
+    var shadow = quad_mean(soft_shadow(front, plane) * facing) / max(0.25, quad_mean(facing));
     if COVER {
         if fill_is_sun() {
             shadow *= cover_through(VERTEX);

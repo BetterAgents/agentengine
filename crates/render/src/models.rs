@@ -246,6 +246,26 @@ pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit:
     if !matches!(limit, 4 | 8) {
         return Err(Fault::new(format!("{limit} joints per vertex")).fix("Choose 4 or 8 joints"));
     }
+    tailor(model, materials, method, limit, None)
+}
+
+/// How a vertex shares its joints with more of them: its place in the mesh, its joints and its weights.
+type Spread<'a> = &'a dyn Fn(Vec3, &mut [u16; 8], &mut [f32; 8]);
+
+/// As [`skin`] with extra joints that are not in the model. A pose has `joints` matrices, first those of the model.
+/// `spread` gets the row of each vertex, with up to four joints of the model in its first half, and can pass on
+/// weight to others. `twist::Palette` of `agentengine-animation` has both for arms and legs that twist.
+pub fn skin_spread(model: &Model, materials: &[Material], joints: usize, spread: Spread<'_>) -> Result<Skin> {
+    tailor(model, materials, Skinning::Linear, 4, Some((joints, spread)))
+}
+
+fn tailor(
+    model: &Model,
+    materials: &[Material],
+    method: Skinning,
+    limit: u8,
+    extra: Option<(usize, Spread<'_>)>,
+) -> Result<Skin> {
     let (places, joints) = (places(model), model.joints());
     let mut surfaces: Vec<Surface> = Vec::new();
     let mut bends: Vec<Bends> = Vec::new();
@@ -271,6 +291,13 @@ pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit:
             for (k, source) in model.meshes[mesh as usize].surfaces.iter().enumerate() {
                 let (mut surface, mut own) =
                     part(model, source, materials, (skin, whole, scale), (method, limit), &joints)?;
+                if let Some((_, spread)) = extra {
+                    own.more = vec![Default::default(); own.joints.len()];
+                    // What hangs on a bone without a skin stays stiff.
+                    if skin.is_some() {
+                        pass_on(&surface, &mut own, spread);
+                    }
+                }
                 if mirrored {
                     mirror(&mut surface);
                 }
@@ -304,7 +331,18 @@ pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit:
         mix(model, &joints, &surfaces, &mut bends);
     }
     let blend = if method == Skinning::Linear { Blend::Linear } else { Blend::Dual };
-    Skin::blended(Mesh::new(surfaces)?, bends, joints.len(), blend)
+    let joints = extra.map_or(joints.len(), |(count, _)| count);
+    Skin::blended(Mesh::new(surfaces)?, bends, joints, blend)
+}
+
+fn pass_on(surface: &Surface, bends: &mut Bends, spread: Spread<'_>) {
+    for (i, point) in surface.positions.iter().enumerate() {
+        let mut joints: [u16; 8] = bytemuck::cast([bends.joints[i], [0; 4]]);
+        let mut weights: [f32; 8] = bytemuck::cast([bends.weights[i], [0.; 4]]);
+        spread(*point, &mut joints, &mut weights);
+        let ([joints, others], [weights, rest]) = (bytemuck::cast(joints), bytemuck::cast(weights));
+        (bends.joints[i], bends.weights[i], bends.more[i]) = (joints, weights, (others, rest));
+    }
 }
 
 /// One order for joints of equal weight: by node. The first slot of a cooked row holds its rounding error, so

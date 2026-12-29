@@ -185,7 +185,7 @@ impl Presentation {
         &mut self,
         session: &mut Session<G>,
         plan: &Plan<G>,
-        replica: &Replica,
+        replica: &mut Replica,
         owner: Option<Entity>,
         now: Tick,
         delay: u64,
@@ -194,6 +194,7 @@ impl Presentation {
         self.shown = self.shown.max(now.0.saturating_sub(delay + 2 * INTERVAL + self.extra));
         let mut display = Display::default();
         let mut missed = false;
+        let mut limp = Vec::new();
         for (&id, &e) in &replica.local {
             let kind = &plan.kinds[replica.kinds[&id] as usize];
             let sample = |name| kind.fields.iter().any(|f| f.when == When::Sample && f.name == name);
@@ -217,6 +218,11 @@ impl Presentation {
                 track.add(replica.last[&id], pose);
                 let (shown, held) = track.at(self.shown);
                 missed |= held;
+                if let Pose::Space(place) = shown
+                    && replica.down.contains_key(&id)
+                {
+                    limp.push((e, place));
+                }
                 shown
             };
             let previous = track.shown.replace(current).unwrap_or(current);
@@ -230,6 +236,17 @@ impl Presentation {
                 }
                 _ => {}
             }
+        }
+        if !replica.down.is_empty()
+            && let Some(world) = session.state.game.world_mut()
+        {
+            // The limbs have places in the world. The pose has to begin at the root that the picture shows.
+            for (e, place) in limp {
+                world.insert(e, place);
+            }
+            let library = &session.state.base.library;
+            let faults = super::doll::show(&mut replica.down, &replica.local, world, library, owner, Tick(self.shown));
+            faults.iter().for_each(|fault| session.once(fault));
         }
         display.follow(session, &replica.cuts);
         session.places.display = Some(Box::new(display));

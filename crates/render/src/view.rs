@@ -33,7 +33,8 @@ pub struct Shadows {
     pub bias: f64,
     pub normal_bias: f64,
     pub opacity: f32,
-    /// How far a simpler sun caster can differ in texels. Zero uses the camera's detail.
+    /// How far a simpler sun caster can differ in texels. Each copy of a [`MultiMesh`](crate::MultiMesh) of up to 4096
+    /// counts by its own size. Zero uses the camera's detail, and no other number draws more triangles than that.
     pub error: f32,
     /// Samples per pixel used to find blockers of a wide sun, from 1 to 10. The soft edge
     /// uses twice as many. Only pixels facing the sun share their results. None preserves
@@ -308,6 +309,15 @@ impl ProbeGrid {
         is_sound.then(|| self.size.to_array().map(|side| (side / self.spacing).round().clamp(1., 1023.) as u32))
     }
 }
+/// What a view can get later in play, although it has none of it now. Its pipelines have room for both from the start, so
+/// one set does for all. A view that says nothing keeps the pipelines for just what it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coming {
+    /// The first room of [`Environment::mirrors`].
+    pub rooms: bool,
+    /// Another number of grids in [`Environment::probes`]. Those with none stay on their own.
+    pub grids: bool,
+}
 #[derive(Clone, Debug)]
 pub struct Environment {
     /// An opaque, obliquely clipped reflection. Obtain it with [`View::mirror`].
@@ -348,6 +358,8 @@ pub struct Environment {
     pub cover: Option<Cover>,
     /// Reflections of rooms and of the visible scene.
     pub mirrors: Option<Mirrors>,
+    /// For a scene that streams.
+    pub coming: Coming,
     /// Static geometry seen by the rooms. Defaults to the probe layers, or the view's layers without probes.
     pub mirror_layers: Option<u32>,
     /// Moving boxes in the light of the probes. An empty list keeps their pipelines ready.
@@ -416,6 +428,7 @@ impl Default for Environment {
             cloud_shadows: false,
             cover: None,
             mirrors: None,
+            coming: Coming::default(),
             mirror_layers: None,
             blockers: None,
             blocker_panels: None,
@@ -441,6 +454,10 @@ impl Default for Environment {
 impl Environment {
     pub(crate) fn smoke(&self) -> bool {
         self.guest_shadows || self.cloud_shadows
+    }
+    /// Whether its pipelines read the pictures of rooms, also while there is no room.
+    pub fn reads_rooms(&self) -> bool {
+        self.coming.rooms || self.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty())
     }
     /// The bloom, if there is any.
     pub(crate) fn spread(&self) -> Option<&Bloom> {

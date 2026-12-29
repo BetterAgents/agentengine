@@ -22,6 +22,10 @@ pub struct Rig {
     pub(crate) joints: Arc<[Joint]>,
     /// The outermost points of the skin in the space of the bone that moves them.
     pub(crate) hull: Arc<[(usize, Vec3)]>,
+    /// So many of them bend a skin. A stiff mesh hangs on each of the others.
+    pub(crate) skinned: usize,
+    /// More joints for the picture, if the graph asks for them.
+    pub(crate) twist: Option<Arc<crate::twist::Palette>>,
 }
 
 /// What the keys of a clip tell.
@@ -44,8 +48,8 @@ pub(crate) struct Foot {
     pub toe: usize,
 }
 
-/// What a renderer needs to draw a figure: a matrix for each of [`Model::joints`], and the weight of each
-/// morph target.
+/// What a renderer needs to draw a figure: a matrix for each of [`Model::joints`] and then of a
+/// [`crate::twist::Palette`], and the weight of each morph target.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
     pub matrices: Vec<Transform3D>,
@@ -63,6 +67,8 @@ impl Rig {
             others: None,
             joints: model.joints().into(),
             hull: hull(model).into(),
+            skinned: model.skins.iter().map(|skin| skin.joints.len()).sum(),
+            twist: None,
         };
         [rig.feet, rig.others] = feet(&rig.skeleton);
         Clip::of(model).into_iter().for_each(|clip| rig.add_clip(clip));
@@ -115,6 +121,15 @@ impl Rig {
         let mut shown = Shown { matrices: self.joints.iter().map(matrix).collect(), morphs: pose.morphs.clone() };
         crate::twist::apply(self, pose, &places, &mut shown);
         shown
+    }
+
+    /// For each bone whether one of the clips moves it.
+    pub(crate) fn moved(&self) -> Vec<bool> {
+        let mut moved = vec![false; self.skeleton.len()];
+        for clip in &self.clips {
+            moved.iter_mut().zip(clip.moved(self.skeleton.len())).for_each(|(all, own)| *all |= own);
+        }
+        moved
     }
 
     pub(crate) fn learn(&self, clip: &Clip) -> Facts {

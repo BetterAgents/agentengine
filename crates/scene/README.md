@@ -9,7 +9,6 @@ use agentengine_core::Vec3;
 use agentengine_reflect::{Component, Reflect, json};
 use agentengine_scene::{Edits, Scenes, summary};
 use agentengine_world::{Types, World};
-
 #[derive(Clone, Reflect, Component)]
 struct Health { now: i32, #[reflect(default = 100)] most: i32 }
 #[derive(Clone, Reflect, Component)]
@@ -19,7 +18,6 @@ struct Gun { damage: f32, #[reflect(default)] aims_at: Option<agentengine_world:
 let mut types = Types::new();
 agentengine_scene::types(&mut types); // `transform`, `transform2` and `origin`.
 types.add::<Health>().add::<Gun>();
-
 // A game uses `Scenes::open("assets")`.
 let mut scenes = Scenes::from_texts([
     ("prefabs/hero.toml", r#"
@@ -75,8 +73,10 @@ that it is written), `to_prefab`, `diff`, `extends`, `needs` and `remove`.
   itself, and `check` warns when nothing fits. Two that make the same entity are a mistake, unless one includes the other.
 - The same files and calls give the same entities with the same ids. They appear in the order of the file, an
   included scene first and an entity before its parts.
-- A table changes only the fields that it names. Lists and maps are replaced as a whole. `remove` comes
-  before the changes for a component, so removing and setting it starts afresh.
+- A table changes only the fields that it names. Lists and maps are replaced as a whole. Removing and setting a component
+  starts it afresh.
+- `Scenes::layered_bounded` puts additions over the files, all in one call. The last one wins, and only what they add counts
+  toward the limits. A field under both of its names or a part of a `$value` is a mistake. Edit them with `towards`.
 - A name is looked for inside the entity that says it, then around it. `"."` is itself, `".."` the one
   around it, `"/gun"` begins at the top. It can stand further down in the file.
 - Everything made has an `Origin`: file, name in the file, and the `group` of its `load` or `spawn`. It is in

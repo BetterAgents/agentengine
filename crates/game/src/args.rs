@@ -1,5 +1,5 @@
 //! What a game is told when it starts.
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::closest;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,12 @@ pub struct Args {
     pub cook_far: bool,
     /// Make the search table of one set of movements, or all sets for `*`.
     pub cook_motions: Option<String>,
+    /// What `agentengine voice` asks for, as JSON.
+    pub voice: Option<String>,
+    /// Tell how the scene sounds at this point, and end. After at least `ticks`, and once its map is there.
+    pub echo_at: Option<Vec3>,
+    /// With `echo_at`: write that echo into `assets/echo` under this name.
+    pub bake: Option<String>,
     /// The folder with the files of the game, if the program knows a better one than that of its `Cargo.toml`.
     pub files: Option<PathBuf>,
     /// Let bots play, with these options as JSON, and print the result as one line of JSON. `agentengine playtest` asks
@@ -70,6 +76,9 @@ impl Default for Args {
             export: None,
             cook_far: false,
             cook_motions: None,
+            voice: None,
+            echo_at: None,
+            bake: None,
             files: None,
             playtest: None,
             proof: None,
@@ -78,7 +87,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 23] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -97,6 +106,9 @@ const NAMES: [&str; 20] = [
     "--export",
     "--cook-far",
     "--cook-motions",
+    "--voice",
+    "--echo-at",
+    "--bake",
     "--playtest",
     "--help",
 ];
@@ -126,6 +138,9 @@ pub const HELP: &str = "\
                   the easy way to it
 --cook-far        prepare distant scenery for every map, without a window
 --cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
+--voice JSON      send speech from a file over a simulated line. Use `agentengine voice --from a.wav`
+--echo-at X,Y,Z   print how the scene sounds at a point, after at least --ticks. `agentengine echo` is easier
+--bake NAME       with --echo-at: write that echo into assets/echo/NAME.echo for a room
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
                   Cargo.toml becomes its icon";
 
@@ -184,6 +199,25 @@ impl Args {
                     }
                     out.cook_motions = Some(set);
                 }
+                "--voice" if !cfg!(feature = "packaged") => out.voice = Some(value("its options as JSON")?),
+                "--echo-at" if !cfg!(feature = "packaged") => {
+                    let text = value("a point X,Y,Z")?;
+                    let numbers = text.split(',').map(|x| x.trim().parse().ok().filter(|x: &f32| x.is_finite()));
+                    let [Some(x), Some(y), Some(z)] = numbers.collect::<Vec<_>>()[..] else {
+                        return Err(Fault::new(format!("`--echo-at` needs a point X,Y,Z, not `{text}`"))
+                            .fix("write three numbers, such as --echo-at 0,1.6,3"));
+                    };
+                    (out.echo_at, out.headless) = (Some(Vec3::new(x, y, z)), true);
+                }
+                "--bake" if !cfg!(feature = "packaged") => {
+                    let name = value("a name")?;
+                    let fits = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+                    if name.is_empty() || name.starts_with('-') || !name.bytes().all(fits) {
+                        return Err(Fault::new(format!("`{name}` is no name for a bake"))
+                            .fix("use letters, digits, - and _ without a folder or an ending, such as stone-room"));
+                    }
+                    out.bake = Some(name);
+                }
                 "--playtest" => out.playtest = Some(value("its options, such as {}")?),
                 "--proof" => out.proof = Some(value("a folder")?.into()),
                 "--root" => out.root = Some(value("a folder")?.into()),
@@ -203,6 +237,24 @@ impl Args {
         }
         if out.again.is_some() && out.replay.is_none() {
             return Err(Fault::new("`--again` needs the recording to play").fix("add --replay FILE"));
+        }
+        let others = [
+            (out.replay.is_some(), "--replay"),
+            (out.playtest.is_some(), "--playtest"),
+            (out.export.is_some(), "--export"),
+            (out.cook_far, "--cook-far"),
+            (out.cook_motions.is_some(), "--cook-motions"),
+            (out.voice.is_some(), "--voice"),
+            (out.state.is_some(), "--state"),
+        ];
+        if out.echo_at.is_some()
+            && let Some((_, other)) = others.iter().find(|(is_given, _)| *is_given)
+        {
+            return Err(Fault::new(format!("`--echo-at` does not go together with `{other}`"))
+                .fix("add only --bake, --scene, --seed or --ticks to --echo-at X,Y,Z"));
+        }
+        if out.bake.is_some() && out.echo_at.is_none() {
+            return Err(Fault::new("`--bake` needs the point to measure").fix("add --echo-at X,Y,Z"));
         }
         if out.no_gpu && out.window {
             return Err(Fault::new("a window needs the graphics card").fix("leave out --window or --no-gpu"));
@@ -312,4 +364,26 @@ fn arguments_are_read_and_mistakes_named() {
     let blind = parse("--no-gpu").unwrap();
     assert!(blind.no_gpu && blind.headless && parse("--no-gpu --window").unwrap_err().cause.contains("window"));
     assert!(parse("--ticks").is_err() && parse("--speed 0").is_err() && parse("--window --headless").is_err());
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn an_echo_has_a_point_and_a_plain_name() {
+    let parse = |args: &str| Args::parse(args.split_whitespace().map(str::to_owned));
+    let args = parse("--echo-at -2,1.5,3 --bake stone-room --scene hall").unwrap();
+    assert_eq!((args.echo_at, args.bake.as_deref()), (Some(Vec3::new(-2., 1.5, 3.)), Some("stone-room")));
+    assert!(args.headless);
+    for wrong in ["1,2", "1,2,3,4", "1,x,3", "1,2,inf", "1,2,3 --window"] {
+        assert!(!parse(&format!("--echo-at {wrong}")).unwrap_err().fix.is_empty(), "{wrong}");
+    }
+    for wrong in ["../hall", "a/b", "hall.wav", "c:hall", "--scene"] {
+        assert!(parse(&format!("--echo-at 1,2,3 --bake {wrong}")).unwrap_err().cause.contains("no name"), "{wrong}");
+    }
+    assert!(parse("--bake hall").unwrap_err().fix.contains("--echo-at"));
+    for other in
+        ["--replay a", "--playtest {}", "--export a", "--cook-far", "--cook-motions a", "--voice {}", "--state a"]
+    {
+        let fault = parse(&format!("--echo-at 1,2,3 {other}")).unwrap_err();
+        assert!(fault.cause.contains(other.split(' ').next().unwrap()) && fault.fix.contains("--echo-at"), "{fault}");
+    }
 }

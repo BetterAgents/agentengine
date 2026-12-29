@@ -1,0 +1,507 @@
+//! What code of mods does in a tick, and how the same tick is computed again without that code.
+//!
+//! At the start of a tick each act happens in its order. During the tick the game asks, and the answers come from the
+//! mods. Both are written down as [`Done`]. A copy, a recording and a rewind take them from there, so no mod runs twice.
+use super::log::Log;
+use super::record::{self, Question};
+use crate::any::AnyGame;
+use crate::base::{Base, shown};
+use crate::game::{Game, Place, Sound, Told};
+use crate::session::{Session, State};
+use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
+use agentengine_mods::{Act, Answer, Did};
+use agentengine_reflect::{Reader, Reflect, StateHash, Value, closest, json, write_value};
+use agentengine_sim::Replay;
+use agentengine_sprite::Camera2;
+use agentengine_world::World;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::mem::take;
+use std::sync::{Arc, OnceLock};
+
+#[cfg(all(test, not(feature = "packaged")))]
+mod tests;
+
+/// So many different faults of a mod at most are told in so many ticks. One that is wrong in every tick with other words
+/// would leave no place in the log for anything else.
+const FAULTS: usize = 8;
+const FAULT_TICKS: u64 = 64;
+/// So many bytes of what a mod says are shown at once.
+const WORDS: usize = 1024;
+
+/// The mods that run beside a game. Only the session that somebody plays has them, and never a copy of it.
+pub(crate) trait Live: Send {
+    /// What they do at the start of a tick, each act with the number of its mod. The rights are checked already.
+    fn tick(&mut self, tick: Tick, game: &dyn AnyGame) -> Vec<(u8, Act)>;
+    /// Whether one of them has the right to answer this question. It stays so from the end of a `tick` to the next one.
+    fn answers(&self, name: &str) -> bool;
+    /// What they make of the value, one after the other.
+    fn answer(&mut self, name: &str, asked: &Value) -> Value;
+    /// What they want to keep after a tick. One that has kept the same before can be left out.
+    fn keeps(&mut self) -> Vec<(u8, Vec<u8>)>;
+    /// The game goes on from another state. This is what each had kept there, by its name.
+    fn restore(&mut self, keeps: &Keeps);
+}
+
+pub(crate) type Names = Arc<[String]>;
+/// What each mod keeps, by its name.
+pub(crate) type Keeps = BTreeMap<String, Arc<[u8]>>;
+
+/// The work of the mods in one tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Done {
+    /// Whose numbers are in it.
+    pub names: Names,
+    pub did: Did,
+    /// What each answer is an answer to. A file has only the hashes.
+    pub questions: Vec<Question>,
+    /// Questions that are answered from a tick on, or from then on no more.
+    pub turns: Vec<(Question, u64)>,
+}
+
+/// Where the work of a tick will be when that has been computed. Whoever notes the hands before a tick holds it.
+#[derive(Clone, Debug, Default)]
+pub struct Slot(Arc<OnceLock<Arc<Done>>>);
+
+/// The work of all ticks of a recording.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Table {
+    /// Up to this tick no mod runs.
+    pub until: u64,
+    pub ticks: BTreeMap<u64, Arc<Done>>,
+}
+
+/// What goes along with every copy of the state. It is not a part of its hash.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Memory {
+    pub keeps: Keeps,
+    /// Which questions mods answer: from the first tick, no more from the second, again from the third and so on.
+    /// Nothing stands there for one that the game has asked and no mod has answered.
+    pub asks: BTreeMap<Question, Vec<u64>>,
+    /// A recording is played.
+    pub table: Option<Arc<Table>>,
+}
+
+impl Memory {
+    /// What a saved game has of it.
+    pub fn saved(keeps: &Value) -> Result<Self> {
+        Ok(Self { keeps: record::read_keeps(keeps)?, ..Self::default() })
+    }
+    fn answers(&self, name: &str, tick: u64) -> bool {
+        self.asks.get(name).is_some_and(|turns| turns.partition_point(|at| *at <= tick) % 2 == 1)
+    }
+    /// What mods did has to end with the recording. Otherwise they would go on acting in the game that follows, or act
+    /// in the middle of the recording.
+    pub fn check_end(&self, until: Tick) -> Result<()> {
+        match &self.table {
+            Some(table) if table.until != until.0 => {
+                let cause = format!("the recording ends at tick {}, and what the mods did at {}", until.0, table.until);
+                Err(Fault::new(cause).fix("use the file as it was written"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Work {
+    tick: u64,
+    slot: Slot,
+    done: Done,
+    /// It comes from a recording or from the hands of another run.
+    played: bool,
+    left: VecDeque<Answer>,
+    keeps: Vec<(u8, Vec<u8>)>,
+    /// Commands of mods that the step still has to get.
+    sent: Vec<Value>,
+}
+
+/// Mods in the state of a game. There is none without them.
+#[derive(Default)]
+pub(crate) struct Code {
+    memory: Memory,
+    live: Option<(Names, Box<dyn Live>)>,
+    /// The mods have not seen what `memory` keeps.
+    stale: bool,
+    /// Since which tick they run without a break.
+    since: Option<u64>,
+    /// The work for the next tick, taken from another run.
+    given: Option<Slot>,
+    /// For the next tick.
+    slot: Slot,
+    /// While a tick is computed.
+    work: Option<Work>,
+    last: Option<Arc<Done>>,
+    log: Log,
+    /// How many questions of the recording that is played had no answer.
+    unanswered: u64,
+    heard: Heard,
+}
+
+/// The faults of each mod that were told in the last ticks.
+#[derive(Default)]
+struct Heard {
+    window: u64,
+    of: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Heard {
+    fn tell(&mut self, tick: u64, who: &str, fault: Fault, told: &mut Told) {
+        if self.window != tick / FAULT_TICKS {
+            (self.window, self.of) = (tick / FAULT_TICKS, BTreeMap::new());
+        }
+        let known = self.of.entry(who.to_owned()).or_default();
+        let who = if who.is_empty() { "a mod".to_owned() } else { format!("mod `{who}`") };
+        let mut fault = Fault { cause: words(&format!("{who}: {}", fault.cause)), fix: words(&fault.fix), ..fault };
+        match known.len() {
+            _ if known.contains(&fault.cause) => return,
+            ..FAULTS => {}
+            FAULTS => {
+                fault =
+                    Fault::new(format!("{who} has done more that is wrong")).fix("repair what was told before this");
+            }
+            _ => return,
+        }
+        known.insert(fault.cause.clone());
+        told.faults.push(shown(fault));
+    }
+}
+
+/// What a mod says, as somebody can read it.
+fn words(text: &str) -> String {
+    let end = text.floor_char_boundary(WORDS);
+    let short = agentengine_assets::shown(&text[..end]);
+    if end < text.len() { short + ".." } else { short }
+}
+
+impl Code {
+    /// Do what comes before the step of the game.
+    fn begin(&mut self, tick: Tick, game: &mut dyn AnyGame, base: &Base, told: &mut Told) {
+        if self.memory.table.as_ref().is_some_and(|table| table.until < tick.0) {
+            self.memory.table = None;
+        }
+        let (given, table) = (self.given.take(), &self.memory.table);
+        let played = given.is_some() || table.is_some();
+        // Hands from a tick that nobody has computed have nothing in their slot.
+        let recorded = given.and_then(|slot| slot.0.get().cloned());
+        let recorded = recorded.or_else(|| table.as_ref()?.ticks.get(&tick.0).cloned());
+        let mut work = Work { tick: tick.0, slot: self.slot.clone(), played, ..Work::default() };
+        let mut acts = Vec::new();
+        if let Some(done) = recorded {
+            work.done.names = done.names.clone();
+            let Did { acts: all, answers, keeps } = done.did.clone();
+            (acts, work.left, work.keeps) = (all, answers.into(), keeps);
+            work.done.turns.clone_from(&done.turns);
+            for (question, at) in &done.turns {
+                self.memory.asks.entry(question.clone()).or_default().push(*at);
+            }
+        } else if let Some((names, _)) = self.live.as_ref().filter(|_| !played) {
+            work.done.names = names.clone();
+        }
+        // From here on a panic leaves behind what was done before it.
+        let work = self.work.insert(work);
+        self.stale |= played;
+        if let Some((_, live)) = self.live.as_mut().filter(|_| !played) {
+            if take(&mut self.stale) {
+                live.restore(&self.memory.keeps);
+            }
+            acts = live.tick(tick, game);
+        }
+        let live = self.live.as_ref().filter(|_| !played);
+        self.since = live.map(|_| self.since.unwrap_or(tick.0));
+        if !played {
+            for (question, turns) in &mut self.memory.asks {
+                if live.is_some_and(|(_, live)| live.answers(question)) != is_on(turns) {
+                    turns.push(tick.0);
+                    work.done.turns.push((question.clone(), tick.0));
+                }
+            }
+        }
+        for (who, act) in acts {
+            let name = work.done.names.get(usize::from(who)).map_or("", String::as_str);
+            // A recording is read as an older version may have written it. What a mod sends now has to be right.
+            let right = match &act {
+                Act::Send(command) if !played => game.check_command(command, Reader::strict().give(base.types.clone())),
+                _ => Ok(()),
+            };
+            let done = right.and_then(|()| {
+                work.done.did.acts.push((who, act.clone()));
+                apply(act, name, game, base, told, &mut work.sent)
+            });
+            if let Err(fault) = done {
+                self.heard.tell(tick.0, name, fault, told);
+            }
+        }
+    }
+
+    pub fn ask<T: Reflect>(&mut self, name: &str, asked: T, base: &Base, told: &mut Told) -> T {
+        let Some(work) = &mut self.work else { return asked };
+        let live = self.live.as_mut().filter(|_| !work.played);
+        if let Some((_, live)) = &live {
+            let on = live.answers(name);
+            if !self.memory.asks.contains_key(name) {
+                let (question, since) = (Question::from(name), self.since.filter(|_| on));
+                work.done.turns.extend(since.map(|since| (question.clone(), since)));
+                self.memory.asks.insert(question, Vec::from_iter(since));
+            }
+            if !on {
+                return asked;
+            }
+        }
+        let known = self.memory.answers(name, work.tick);
+        if live.is_none() && !(work.played && (known || !work.left.is_empty())) {
+            return asked;
+        }
+        let hash = question(name, &asked);
+        let own = asked.to_save();
+        let value = match live {
+            Some((_, live)) => live.answer(name, &own),
+            None => match work.left.iter().position(|answer| answer.asked == hash) {
+                Some(at) => work.left.remove(at).map_or(Value::Null, |answer| answer.value),
+                None if known => {
+                    self.unanswered += 1;
+                    own.clone()
+                }
+                None => return asked,
+            },
+        };
+        // The value of the game itself stands as it is, also where JSON has no word for it.
+        let (answer, value) = match (value != own).then(|| read::<T>(&value, base)) {
+            Some(Ok(answer)) => (answer, value),
+            Some(Err(fault)) => {
+                let fault = Fault { cause: format!("its answer to `{name}`: {}", fault.cause), ..fault };
+                self.heard.tell(work.tick, "", fault, told);
+                (asked, own)
+            }
+            None => (asked, own),
+        };
+        work.done.did.answers.push(Answer { asked: hash, value });
+        let question = self.memory.asks.get_key_value(name);
+        work.done.questions.push(question.map_or_else(|| name.into(), |(question, _)| question.clone()));
+        answer
+    }
+
+    /// The tick is computed, or it broke. What mods keep comes only from a whole one.
+    fn end(&mut self, tick: Tick, whole: bool, warnings: &mut Vec<Fault>) {
+        self.last = None;
+        // Another tick must not fill the slot of one that broke before its start.
+        self.slot = Slot::default();
+        if !whole {
+            self.log.broke();
+        }
+        let Some(Work { slot, mut done, played, keeps, .. }) = self.work.take() else { return };
+        if whole {
+            let keeps = match &mut self.live {
+                Some((_, live)) if !played => live.keeps(),
+                _ => keeps,
+            };
+            for (who, bytes) in keeps {
+                let Some(name) = done.names.get(usize::from(who)) else { continue };
+                if self.memory.keeps.get(name).is_none_or(|before| **before != *bytes) {
+                    self.memory.keeps.insert(name.clone(), bytes.as_slice().into());
+                    done.did.keeps.push((who, bytes));
+                }
+            }
+            if self.unanswered > 0 && self.memory.table.as_ref().is_some_and(|table| table.until == tick.0) {
+                let cause = format!("{} questions to mods had no recorded answer", self.unanswered);
+                let fix = "the game went on with its own values; play it anew with the mods to hear their answers";
+                warnings.push(Fault::new(cause).fix(fix));
+            }
+        }
+        if done.did != Did::default() || !done.turns.is_empty() {
+            let done = Arc::new(done);
+            // Nobody else fills it.
+            _ = slot.0.set(done.clone());
+            self.last = Some(done);
+        }
+    }
+}
+
+/// Whether the last of these turns was on.
+fn is_on(turns: &[u64]) -> bool {
+    turns.len() % 2 == 1
+}
+
+/// The same question in the same tick has the same number. Then the order tells them apart.
+fn question(name: &str, asked: &dyn Reflect) -> u64 {
+    let mut hash = StateHash::new();
+    hash.bytes(name.as_bytes());
+    asked.hash_state(&mut hash);
+    hash.finish()
+}
+
+fn read<T: Reflect>(value: &Value, base: &Base) -> Result<T> {
+    let mut reader = Reader::strict().give(base.types.clone());
+    let read = T::from_value(value, &mut reader);
+    reader.finish()?;
+    read.ok_or_else(|| Fault::new(format!("{value} does not fit here")))
+}
+
+fn apply(
+    act: Act,
+    who: &str,
+    game: &mut dyn AnyGame,
+    base: &Base,
+    told: &mut Told,
+    sent: &mut Vec<Value>,
+) -> Result<()> {
+    match act {
+        Act::Send(command) => sent.push(command),
+        Act::Write { path, value } => write_value(game, &path, &value)?,
+        Act::Spawn { prefab, name, at } => {
+            let world = world(game)?;
+            let at: Vec3 = read(&at, base)?;
+            if is_flat(world) {
+                base.scenes.spawn(world, &prefab, &name, Vec2::new(at.x, at.y))?;
+            } else {
+                base.scenes.spawn(world, &prefab, &name, at)?;
+            }
+        }
+        Act::Remove { entity } => {
+            let world = world(game)?;
+            let Some(found) = world.find(&entity) else {
+                let names: Vec<String> = world.entities().map(|one| world.label(one)).collect();
+                let fix = closest(&entity, names.iter().map(String::as_str));
+                return Err(Fault::new(format!("there is no entity `{entity}`")).fix(fix));
+            };
+            world.despawn(found);
+        }
+        Act::Play { sound, at } => {
+            let place = match at {
+                None => Place::Everywhere,
+                Some(at) => {
+                    let at: Vec3 = read(&at, base)?;
+                    let flat = game.world().is_some_and(is_flat);
+                    if flat { Place::Flat(Vec2::new(at.x, at.y)) } else { Place::At(at) }
+                }
+            };
+            told.sounds.push(Sound::new(sound, place));
+        }
+        Act::Tell(text) => told.log.push(json!({"level": "info", "text": words(&text), "mod": words(who)})),
+    }
+    Ok(())
+}
+
+fn world(game: &mut dyn AnyGame) -> Result<&mut World> {
+    game.world_mut().ok_or_else(|| {
+        Fault::new("this game has no world that can be changed").fix("add `fn world_mut` to `impl Game`")
+    })
+}
+fn is_flat(world: &World) -> bool {
+    world.first::<Camera2>().is_some()
+}
+
+/// The commands of the player and then those of the mods. `None` if there are none of these.
+pub(crate) fn with_sent<G: Game>(
+    code: &mut Code,
+    commands: &[G::Command],
+    base: &Base,
+    told: &mut Told,
+) -> Option<Vec<G::Command>> {
+    let work = code.work.as_mut()?;
+    let sent = take(&mut work.sent);
+    if sent.is_empty() {
+        return None;
+    }
+    let mut all = commands.to_vec();
+    for value in sent {
+        match State::<G>::command(value.to_string().as_bytes(), base.reader()) {
+            Ok(command) => all.push(command),
+            Err(fault) => code.heard.tell(work.tick, "", fault, told),
+        }
+    }
+    Some(all)
+}
+
+impl State<dyn AnyGame> {
+    pub(crate) fn mods_begin(&mut self, tick: Tick) {
+        if let Some(code) = &mut self.mods {
+            code.begin(tick, &mut self.game, &self.base, &mut self.told);
+        }
+    }
+    pub(crate) fn mods_end(&mut self, tick: Tick, whole: bool) {
+        if let Some(code) = &mut self.mods {
+            code.end(tick, whole, &mut self.told.warnings);
+        }
+    }
+}
+
+impl<G: ?Sized> State<G> {
+    /// What a copy of this state needs. `None` without mods.
+    pub(crate) fn mods_memory(&self) -> Option<Memory> {
+        self.mods.as_ref().map(|code| code.memory.clone())
+    }
+    /// The state is now another one, and this has come with it.
+    pub(crate) fn mods_go_on(&mut self, memory: Option<Memory>) {
+        let live = self.mods.take().and_then(|code| code.live);
+        if live.is_some() || memory.is_some() {
+            let code = Code { memory: memory.unwrap_or_default(), live, stale: true, ..Code::default() };
+            self.mods = Some(Box::new(code));
+        }
+    }
+    /// The same for a recording. No mod runs before its end, also when it knows of none.
+    pub(crate) fn mods_play(&mut self, memory: Option<Memory>, until: Tick) {
+        self.mods_go_on(memory);
+        if let Some(code) = &mut self.mods {
+            code.memory.table.get_or_insert_with(|| Arc::new(Table { until: until.0, ..Table::default() }));
+        }
+    }
+
+    /// Where the work of the next tick will be.
+    pub(crate) fn mods_next(&self) -> Option<Slot> {
+        self.mods.as_ref().map(|code| code.slot.clone())
+    }
+    pub(crate) fn mods_give(&mut self, given: Option<Slot>) {
+        if given.is_some() {
+            self.mods.get_or_insert_default().given = given;
+        }
+    }
+
+    /// After each tick. A recording that `runs` will need what was done in it.
+    pub(crate) fn mods_note(&mut self, tick: Tick, runs: bool) {
+        let Some(code) = &mut self.mods else { return };
+        let last = code.last.take();
+        if runs {
+            code.log.note(tick, last.as_deref(), &code.memory.keeps);
+        } else {
+            code.log.clear();
+        }
+    }
+    pub(crate) fn mods_log(&mut self) -> Option<&mut Log> {
+        self.mods.as_mut().map(|code| &mut code.log)
+    }
+    /// Add what was done since its start to a recording that ends now.
+    pub(crate) fn mods_finish(&self, mut replay: Replay) -> Replay {
+        if let Some(code) = &self.mods {
+            record::finish(&mut replay, &code.memory, code.log.ticks());
+        }
+        replay
+    }
+    /// The start of a recording with what the mods keep.
+    pub(crate) fn mods_start(&self, start: Vec<u8>) -> Vec<u8> {
+        match &self.mods {
+            Some(code) if !code.memory.keeps.is_empty() => record::start(&start, &code.memory.keeps),
+            _ => start,
+        }
+    }
+    /// The same for a saved game. `None` if they keep nothing.
+    pub(crate) fn mods_keeps(&self) -> Option<Value> {
+        let keeps = &self.mods.as_ref()?.memory.keeps;
+        (!keeps.is_empty()).then(|| record::keeps(keeps))
+    }
+    pub(crate) fn mods_check_end(&self, until: Tick) -> Result<()> {
+        self.mods.as_ref().map_or(Ok(()), |code| code.memory.check_end(until))
+    }
+    pub(crate) fn mods_unanswered(&self) -> u64 {
+        self.mods.as_ref().map_or(0, |code| code.unanswered)
+    }
+}
+
+impl<G: ?Sized> Session<G> {
+    /// Let mods run beside this session from the next tick on. A recording is played after this and not before.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the runner of the sandbox comes in here"))]
+    pub(crate) fn run_mods(&mut self, names: &[&str], live: Box<dyn Live>) {
+        let names = names.iter().map(|name| (*name).to_owned()).collect();
+        let code = self.state.mods.get_or_insert_default();
+        (code.live, code.stale, code.since) = (Some((names, live)), true, None);
+    }
+}
