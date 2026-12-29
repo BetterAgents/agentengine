@@ -42,6 +42,10 @@ pub struct Plan {
     /// Type check the other systems too.
     pub systems: bool,
     pub threads: bool,
+    /// Those of `tests` that use the game crate.
+    above: BTreeSet<String>,
+    /// A dependency or the checks may have changed. Then all is tested, and GitHub needs new caches.
+    everything: bool,
 }
 
 impl Workspace {
@@ -97,11 +101,26 @@ impl Workspace {
         owners.max_by_key(|(_, package)| package.folder.len()).map(|(name, _)| name.as_str())
     }
 
-    /// `text` reads a changed file, or gives nothing for one that is gone.
-    pub fn plan(&self, files: &[String], text: impl Fn(&str) -> String) -> Plan {
+    /// `changed` and all that use them.
+    fn users<'a>(&'a self, changed: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+        let mut reached = changed.clone();
+        loop {
+            let more = self.packages.iter().filter(|(_, package)| package.needs.iter().any(|n| reached.contains(&**n)));
+            let more: BTreeSet<&str> = more.map(|(name, _)| name.as_str()).chain(reached.iter().copied()).collect();
+            if more.len() == reached.len() {
+                return reached;
+            }
+            reached = more;
+        }
+    }
+
+    /// `text` reads a changed file, or gives nothing for one that is gone. With `fixed`, what reaches the game crate
+    /// runs one set of packages.
+    pub fn plan(&self, files: &[String], fixed: bool, text: impl Fn(&str) -> String) -> Plan {
         let mut plan = Plan::default();
         let mut changed = BTreeSet::new();
         for file in files {
+            plan.everything |= file.ends_with("Cargo.toml");
             if let Some(piece) = piece(file) {
                 plan.code |= !file.ends_with(".md");
                 plan.pieces.insert(piece);
@@ -121,32 +140,25 @@ impl Workspace {
             } else if file.starts_with("tools/check-") {
                 plan.systems = true;
             } else if file == CHECKS {
-                changed.extend(HEAVY.into_iter().chain([HUB]));
-                plan.threads = true;
+                changed.extend(HEAVY);
+                (plan.everything, plan.threads) = (true, true);
             } else if !file.contains('/') && !file.starts_with("LICENSE") && !file.starts_with(".git")
                 || file.starts_with("vendor/")
                 || file.starts_with(".cargo/")
             {
-                changed.insert(HUB);
-                plan.systems = true;
+                (plan.everything, plan.systems) = (true, true);
             }
         }
         plan.threads |= changed.contains("agentengine-physics");
-        plan.code |= !changed.is_empty();
-        let mut reached: BTreeSet<&str> = changed.clone();
-        loop {
-            let more = self.packages.iter().filter(|(_, package)| package.needs.iter().any(|n| reached.contains(&**n)));
-            let more: BTreeSet<&str> = more.map(|(name, _)| name.as_str()).chain(reached.iter().copied()).collect();
-            if more.len() == reached.len() {
-                break;
-            }
-            reached = more;
-        }
-        if reached.contains(HUB) {
+        plan.code |= plan.everything || !changed.is_empty();
+        let mut reached = self.users(&changed);
+        if plan.everything || fixed && reached.contains(HUB) {
             reached = self.packages.keys().map(String::as_str).collect();
         }
         let wanted = reached.into_iter().filter(|name| changed.contains(name) || !HEAVY.contains(name));
         plan.tests = wanted.filter(|name| self.packages.contains_key(*name)).map(str::to_owned).collect();
+        let above = self.users(&BTreeSet::from([HUB]));
+        plan.above = plan.tests.iter().filter(|name| above.contains(&***name)).cloned().collect();
         plan.docs.retain(|name| !plan.tests.contains(name));
         if plan.tests.contains("kits") {
             plan.pieces.clear();
@@ -156,18 +168,22 @@ impl Workspace {
 }
 
 impl Plan {
-    /// The outputs of the first job in `ci.yml`, one in a line. On `main` code also brings what takes minutes.
+    /// The outputs of the first job in `ci.yml`, one in a line. The merge queue has tested the same commit as `main`,
+    /// which only runs what the queue leaves out, or everything to make new caches.
     pub fn jobs(&self, main: bool) -> String {
+        let again = !main || self.everything;
         fn packages<'a>(names: impl Iterator<Item = &'a str>) -> String {
             names.map(|name| format!("-p {name}")).collect::<Vec<_>>().join(" ")
         }
-        let tests = || self.tests.iter().map(String::as_str);
+        let tests = || self.tests.iter().map(String::as_str).filter(|_| again);
+        let light = |above| tests().filter(move |n| !HEAVY.contains(n) && self.above.contains(*n) == above);
         let heavy = |name: &&str| main && self.code || self.tests.contains(*name);
         let mut jobs = vec![
-            ("crates", packages(tests().filter(|name| !HEAVY.contains(name))), String::new()),
+            ("game", packages(light(true)), String::new()),
+            ("crates", packages(light(false)), String::new()),
             (
                 "docs",
-                if self.docs.is_empty() {
+                if self.docs.is_empty() || !again {
                     String::new()
                 } else {
                     format!("--doc {}", packages(self.docs.iter().map(String::as_str)))
@@ -177,9 +193,9 @@ impl Plan {
             ("cli", packages(HEAVY[..1].iter().copied().filter(heavy)), String::new()),
             ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
         ];
-        if jobs[3].1.is_empty() && !self.pieces.is_empty() {
+        if jobs[4].1.is_empty() && !self.pieces.is_empty() {
             let pieces: String = self.pieces.iter().map(|piece| format!(" pieces::{piece}")).collect();
-            jobs[3] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
+            jobs[4] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
         }
         jobs.retain(|(_, packages, _)| !packages.is_empty());
         let linux: Vec<Value> = jobs
@@ -187,7 +203,7 @@ impl Plan {
             .map(|(part, packages, only)| json!({"part": part, "packages": packages, "only": only}))
             .collect();
         let windows = packages(tests().filter(|name| !draws(name) || *name == "agentengine-gpu"));
-        let (code, threads, linux) = (self.code, self.threads, Value::Array(linux));
+        let (code, threads, linux) = (self.code && again, self.threads && again, Value::Array(linux));
         format!("code={code}\nthreads={threads}\nlinux={linux}\nwindows={windows}\n")
     }
 }
@@ -257,9 +273,14 @@ mod tests {
         all
     }
 
-    fn plan(files: &[&str]) -> Plan {
+    fn planned(files: &[&str], fixed: bool) -> Plan {
         let files: Vec<_> = files.iter().map(|&file| file.to_owned()).collect();
-        workspace().plan(&files, |file| if file.contains("window") { "#[cfg(windows)]".into() } else { String::new() })
+        let text = |file: &str| if file.contains("window") { "#[cfg(windows)]".into() } else { String::new() };
+        workspace().plan(&files, fixed, text)
+    }
+
+    fn plan(files: &[&str]) -> Plan {
+        planned(files, true)
     }
 
     fn names(names: &[&str]) -> BTreeSet<String> {
@@ -302,7 +323,7 @@ mod tests {
 
     #[test]
     fn github_runs_only_what_a_file_reaches() {
-        let jobs = |file: &str, main| plan(&[file]).jobs(main);
+        let jobs = |file: &str, main| planned(&[file], false).jobs(main);
         let nothing = "code=false\nthreads=false\nlinux=[]\nwindows=\n";
         for file in ["docs/Design.md", "AGENTS.md", ".github/workflows/nightly.yml"] {
             assert_eq!((jobs(file, false), jobs(file, true)), (nothing.into(), nothing.into()), "{file}");
@@ -313,11 +334,14 @@ mod tests {
             all.iter().map(|job| job["part"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
         };
         for (file, branch, main) in [
-            ("docs/Interface.md", "docs", "docs"),
+            ("docs/Interface.md", "docs", ""),
             ("crates/cli/src/main.rs", "cli", "cli kits"),
             ("kits/move/car/src/car.rs", "kits", "cli kits"),
-            ("crates/physics/src/lib.rs", "crates", "crates cli kits"),
-            (CHECKS, "crates cli kits", "crates cli kits"),
+            ("crates/physics/src/lib.rs", "game crates", "cli kits"),
+            ("crates/game/src/lib.rs", "game", "cli kits"),
+            ("crates/video/Cargo.toml", "game crates", "game crates cli kits"),
+            ("Cargo.lock", "game crates", "game crates cli kits"),
+            (CHECKS, "game crates cli kits", "game crates cli kits"),
         ] {
             assert_eq!((&*parts(&jobs(file, false)), &*parts(&jobs(file, true))), (branch, main), "{file}");
         }
@@ -326,7 +350,10 @@ mod tests {
         assert!(video.contains("threads=false") && video.ends_with("windows=-p agentengine-video\n"), "{video}");
         let car = jobs("kits/move/car/src/car.rs", false);
         assert!(car.contains("tests:: pieces::move_car") && car.ends_with("windows=\n"), "{car}");
-        assert!(jobs("crates/physics/src/lib.rs", false).contains("threads=true"));
+        let physics = jobs("crates/physics/src/lib.rs", false);
+        assert!(physics.contains("threads=true") && physics.contains(r#""-p agentengine-physics""#), "{physics}");
+        // The queue has checked the rest of the same commit.
+        assert!(jobs("crates/physics/src/lib.rs", true).starts_with("code=false\nthreads=false\n"));
     }
 
     #[test]

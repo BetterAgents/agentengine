@@ -325,7 +325,8 @@ fn a_direct_holder_of_places_must_finish_before_quiet() {
     assert_eq!(held.free(), 0);
     assert_eq!(line.jobs()[0].places, 4);
     drop(turn);
-    assert_eq!(held.free(), 4);
+    // A program that another test has just started holds a copy of the locks for a moment.
+    wait_until("the places come back", || held.free() == 4);
 }
 
 #[test]

@@ -99,6 +99,7 @@ dependencies = [
  "agentengine-reflect",
  "agentengine-testkit",
  "agentengine-world",
+ "blake3",
  "image",
  "serde_json",
  "tempfile",

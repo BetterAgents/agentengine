@@ -61,7 +61,7 @@ fn assets(folder: &Path) -> Result<Option<Assets>> {
 fn asset_digest(assets: Option<&Assets>) -> Result<Digest> {
     let mut sum = Digest::default();
     if let Some(all) = assets {
-        for kind in [Kind::Text, Kind::Model, Kind::Numbers, Kind::Texture, Kind::Font, Kind::Sound] {
+        for kind in [Kind::Text, Kind::Model, Kind::Numbers, Kind::Texture, Kind::Font, Kind::Sound, Kind::Motion] {
             for path in all.list(kind, "") {
                 let blob = all.blob(&path).ok_or_else(|| {
                     Fault::new(format!("asset {path} changed during admission"))
