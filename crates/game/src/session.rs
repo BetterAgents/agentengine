@@ -628,7 +628,9 @@ impl<G: Game> Session<G> {
             let base = session.base();
             let home = session.player.file().and_then(|file| file.parent());
             let now = base.layers.as_ref().map(|layers| layers.selection().clone()).unwrap_or_default();
+            let full = base.layers.as_ref().map(|layers| layers.full.clone()).unwrap_or_default();
             let mods = crate::mods::Choosing::new(&base.folder, home, G::NAME, session.settings.mods, now);
+            let mods = mods.with_full(full);
             session.mods = Rc::new(RefCell::new(mods));
         }
         session.read_bindings();

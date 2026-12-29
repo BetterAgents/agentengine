@@ -2,6 +2,7 @@
 use super::{Choice, Manifest, Selection, bad, package};
 use crate::Mods;
 use agentengine_core::{Fault, Result, Tick};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ pub struct Listed {
     pub on: bool,
     /// What it says of itself. `None` if that cannot be read.
     pub manifest: Option<Manifest>,
-    /// Why it cannot be used. Empty if nothing is known to be wrong.
+    /// Why it cannot be used, or which of its surfaces are off. Empty if nothing is known to be wrong.
     pub fault: String,
 }
 
@@ -32,6 +33,8 @@ pub(crate) struct Choosing {
     choice: Selection,
     listed: Vec<Listed>,
     looked: Option<Instant>,
+    /// Whose surfaces have no room in the game that runs, and the mods of that game.
+    full: (BTreeMap<String, Fault>, Vec<String>),
 }
 
 impl Choosing {
@@ -39,6 +42,16 @@ impl Choosing {
     pub fn new(root: &Path, home: Option<&Path>, game: &'static str, permissions: Mods, now: Selection) -> Self {
         let home = home.map(Path::to_owned);
         Self { root: root.to_owned(), home, game, permissions, choice: now, ..Self::default() }
+    }
+
+    /// The same with [`Layers::full`](super::Layers) of this game.
+    pub fn with_full(mut self, full: BTreeMap<String, Fault>) -> Self {
+        self.full = (full, self.names());
+        self
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.choice.active.iter().map(|choice| choice.name.clone()).collect()
     }
 
     /// For a copy of the game that looks into the future: it shows the same page, and writes nothing.
@@ -91,7 +104,11 @@ impl Choosing {
             }
             Err(fault) => (None, Some(super::named(fault, &one.path))),
         };
-        Listed { name: one.name, on, manifest, fault: fault.map_or_else(String::new, |fault| fault.to_string()) }
+        // With other mods there may be room at the next start.
+        let full = self.full.0.get(&one.name).filter(|_| on && self.full.1 == self.names());
+        let full = full.map(|full| Fault::new(full.cause.trim_start_matches("warning: ")).fix(full.fix.as_str()));
+        let fault = fault.or(full).map_or_else(String::new, |fault| fault.to_string());
+        Listed { name: one.name, on, manifest, fault }
     }
 
     /// What lies in the folder of the player counts. A damaged file is replaced by the next choice.
