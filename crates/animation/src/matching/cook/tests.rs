@@ -44,7 +44,7 @@ fn figure(table: &str) -> Result<(Vec<u8>, String)> {
     })
 }
 
-fn travel(set: Motions, wish: crate::Wish, ticks: u64) -> Vec3 {
+fn travel(set: Motions, wish: impl Fn(u64) -> crate::Wish, ticks: u64) -> Vec3 {
     use crate::{Animator, Library, animate_with};
     use agentengine_world::{Transform, World};
     use std::collections::BTreeMap;
@@ -55,8 +55,9 @@ fn travel(set: Motions, wish: crate::Wish, ticks: u64) -> Vec3 {
     let mut world = World::new();
     let who = world.spawn("walker");
     world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
-    let wishes = BTreeMap::from([(who, wish)]);
+    let mut wishes = BTreeMap::new();
     for tick in 0..ticks {
+        wishes.insert(who, wish(tick));
         animate_with(&mut world, &lib, 1. / 60., tick, &wishes);
     }
     world.global(who).origin
@@ -79,8 +80,40 @@ fn a_delayed_step_does_not_reverse_to_gain_a_longer_take() {
     assert_eq!(set.choose(&q, Some(30), false), Some(0));
     let path = [10, 20, 30].map(|i| (set.frames[i].root - set.frames[0].root, 0.));
     let wish = crate::Wish { path: Some(path), ..crate::Wish::default() };
-    let travelled = travel(set, wish, 66);
+    let travelled = travel(set, |_| wish, 66);
     assert!((travelled.z + 0.04).abs() < 1e-4, "{travelled:?}");
+}
+
+#[test]
+fn small_changes_to_speed_do_not_rewind_a_delayed_step() {
+    let text = recording(34, |i| (0., -4. * i.saturating_sub(7) as f32, 0.));
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let travelled = travel(
+        set,
+        |tick| crate::Wish {
+            speed: Vec3::new(0., 0., if tick % 2 == 0 { -0.60 } else { -0.61 }),
+            ..Default::default()
+        },
+        60,
+    );
+    assert!(travelled.z < -0.8, "{travelled:?}");
+}
+
+#[test]
+fn a_stop_keeps_a_sway_instead_of_a_long_backward_walk() {
+    let (bytes, _) = make("motions/steps.toml", "from = ['sway.bvh', 'back.bvh']", |file| {
+        let text = if file.ends_with("sway.bvh") {
+            recording(33, |i| (0., if i == 15 { 0.1 } else { 0. }, 0.))
+        } else {
+            recording(36, |i| (0., 4. * i as f32, 0.))
+        };
+        Ok(vec![Input::Bvh { name: file.into(), text }])
+    })
+    .unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let travelled = travel(set, |_| crate::Wish::default(), 60);
+    assert!(travelled.length() < 0.002, "{travelled:?}");
 }
 
 #[test]
@@ -97,7 +130,7 @@ fn a_short_take_can_start_moving_after_its_last_searchable_frame() {
         let first = set.search(&set.query(None, &wish), None).unwrap() as usize;
         let expected = set.frames[first + 30].root - set.frames[first].root;
         assert!(expected.length() > 0.8, "{frames} frames start at {first} with {expected:?}");
-        let travelled = travel(set, wish, 60);
+        let travelled = travel(set, |_| wish, 60);
         assert!((travelled - expected).length() < 1e-4, "{frames} frames: {travelled:?} vs {expected:?}");
     }
 }

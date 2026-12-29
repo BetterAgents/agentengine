@@ -30,7 +30,7 @@ pub struct Cut {
     pub clip: u16,
     /// Second of the chosen frame. The oldest of two or three keeps its final sample instead.
     pub time: f64,
-    /// Seconds of playback since that choice, or since the oldest was interrupted.
+    /// Age of the fading difference in seconds. The playhead is in `Playing::time`.
     pub since: f64,
 }
 

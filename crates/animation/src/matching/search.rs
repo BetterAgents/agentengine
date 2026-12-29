@@ -98,9 +98,27 @@ impl Motions {
     pub(super) fn choose(&self, query: &[i16; 32], current: Option<u32>, stop: bool) -> Option<u32> {
         let best = self.search(query, current)?;
         if stop && !self.can_stop(best as usize) {
-            return self.nearest(query, current, |i| self.can_stop(i)).or(Some(best));
+            // Room for another search is useful only if the replacement brings
+            // the path at least as close to rest. Ignore the current pose and momentum.
+            let limit = self.drift(best as usize);
+            return self.nearest(query, current, |i| self.can_stop(i) && self.drift(i) <= limit).or(Some(best));
         }
         Some(best)
+    }
+
+    // The three predicted displacements and the turn at a metre's reach.
+    fn drift(&self, row: usize) -> f32 {
+        let start = &self.frames[row];
+        let mut sum = 0.;
+        for ahead in [10, 20, 30] {
+            let Some(end) = self.frames.get(row + ahead).filter(|f| f.clip == start.clip) else {
+                return f32::INFINITY;
+            };
+            let d = end.root - start.root;
+            let turn = end.yaw - start.yaw;
+            sum += d.x * d.x + d.z * d.z + turn * turn;
+        }
+        sum
     }
 
     pub(super) fn can_stop(&self, i: usize) -> bool {

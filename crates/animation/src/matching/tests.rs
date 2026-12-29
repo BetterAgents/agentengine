@@ -347,6 +347,41 @@ fn a_fourth_cut_carries_the_interrupted_pose_even_when_two_shares_tie() {
 }
 
 #[test]
+fn returning_to_an_earlier_pose_retains_both_axes_of_an_interrupted_fade() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = walks();
+    let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
+    let targets = [Vec3::new(0.2, 1., 0.), Vec3::new(0., 1., 0.2), Vec3::UP];
+    for (clip, target) in set.clips.iter_mut().zip(targets) {
+        let mut pose = Clip::empty("pose", 4.);
+        pose.push(vec![0.], hips, Path::Translation, Interpolation::Step, &target.to_array(), 3);
+        *clip = Arc::new(pose);
+    }
+    lib.add_motions("walks", set);
+    let mut expected = targets[0];
+    let weight = real::exp(-std::f64::consts::LN_2 * DT / 0.1);
+    let lead_in = [0, 1, 1, 1, 1, 1, 1, 2, 0];
+    let mut restored: Option<World> = None;
+    for (tick, index) in lead_in.into_iter().chain([1, 2, 0].into_iter().cycle().take(90)).enumerate() {
+        go(&mut world, &lib, who, tick as u64, DT, index as f32);
+        expected = targets[index] + (expected - targets[index]) * weight;
+        let actual = lib.pose(&world, who).unwrap().bones[hips].position;
+        assert!((actual - expected).length() < 0.001, "{tick}: {actual:?} vs {expected:?}");
+        if tick >= lead_in.len() - 1 {
+            assert!((current(&world, who).time - DT).abs() < 1e-9);
+        }
+        assert!(current(&world, who).cuts.len() <= 3);
+        if let Some(other) = &mut restored {
+            go(other, &lib, who, tick as u64, DT, index as f32);
+            assert_eq!(lib.pose(other, who), lib.pose(&world, who));
+            assert_eq!(current(other, who), current(&world, who));
+        } else if tick == lead_in.len() - 1 {
+            restored = Some(load_with(&save(&world), Reader::tolerant().give(Arc::new(types()))).unwrap().0);
+        }
+    }
+}
+
+#[test]
 fn alternating_large_turns_and_changes_of_size_follow_the_fading_difference() {
     let (mut world, mut lib, who) = stage(GRAPH);
     let mut set = walks();
@@ -564,6 +599,24 @@ fn a_short_transfer_does_not_keep_the_layer_stepping_in_a_long_hold() {
             assert!(!world.get::<Animator>(who).unwrap().has_fired("footstep"));
         }
     }
+}
+
+#[test]
+fn two_transfers_between_long_holds_give_a_layer_just_two_steps() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}{SWING}"));
+    let mut set = walks();
+    Arc::make_mut(&mut set.clips[0]).events.clear();
+    for row in &mut set.frames[..121] {
+        let right = (30..45).contains(&row.index);
+        row.planted = [!right, right];
+    }
+    lib.add_motions("walks", set);
+    let mut events = Vec::new();
+    for tick in 1..=120 {
+        go(&mut world, &lib, who, tick, DT, 0.);
+        events.extend_from_slice(&world.get::<Animator>(who).unwrap().fired);
+    }
+    assert_eq!(events, ["footstep", "footstep"]);
 }
 
 #[test]
