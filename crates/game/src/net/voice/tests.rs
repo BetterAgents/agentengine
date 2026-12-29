@@ -8,45 +8,52 @@ use agentengine_reflect::Reflect;
 
 /// The only control this game ever samples is a byte. No scene or guest
 /// data is needed for plain chat.
-#[derive(Clone, Default, Reflect)]
-pub(in crate::net) struct Meter {
-    level: u8,
-}
+macro_rules! meter {
+    ($name:ident, $title:literal, $open:literal) => {
+        #[derive(Clone, Default, Reflect)]
+        pub(in crate::net) struct $name {
+            level: u8,
+        }
 
-impl Game for Meter {
-    const NAME: &str = "meter";
-    type Command = u8;
-    fn settings(settings: &mut Settings) {
-        settings.voice.on = true;
-        settings.voice.mic_axis = true;
-        settings.voice.from = Some(|| Ok(Box::new(Tone::new(242., 0.6)?)));
-    }
-    fn new(_: &mut Start) -> Result<Self> {
-        Ok(Self::default())
-    }
-    fn step(&mut self, step: &mut Step<u8>) {
-        self.level = step.commands.iter().copied().max().unwrap_or_default();
-    }
+        impl Game for $name {
+            const NAME: &str = $title;
+            type Command = u8;
+            fn settings(settings: &mut Settings) {
+                settings.voice.on = true;
+                settings.voice.open = $open;
+                settings.voice.mic_axis = true;
+                settings.voice.from = Some(|| Ok(Box::new(Tone::new(242., 0.6)?)));
+            }
+            fn new(_: &mut Start) -> Result<Self> {
+                Ok(Self::default())
+            }
+            fn step(&mut self, step: &mut Step<u8>) {
+                self.level = step.commands.iter().copied().max().unwrap_or_default();
+            }
+        }
+        impl Multiplayer for $name {
+            type Input = u8;
+            type View = u8;
+            fn input(&self, _: PeerId, controls: &Controls) -> u8 {
+                let scaled = 255. * controls.axis("mic");
+                assert!((scaled.round() - scaled).abs() < 0.0001);
+                scaled.round() as u8
+            }
+            fn command(_: PeerId, level: u8) -> u8 {
+                level
+            }
+            fn view_for(&self, _: PeerId) -> u8 {
+                self.level
+            }
+            fn apply(&mut self, _: PeerId, level: u8) -> Result {
+                self.level = level;
+                Ok(())
+            }
+        }
+    };
 }
-impl Multiplayer for Meter {
-    type Input = u8;
-    type View = u8;
-    fn input(&self, _: PeerId, controls: &Controls) -> u8 {
-        let scaled = 255. * controls.axis("mic");
-        assert!((scaled.round() - scaled).abs() < 0.0001);
-        scaled.round() as u8
-    }
-    fn command(_: PeerId, level: u8) -> u8 {
-        level
-    }
-    fn view_for(&self, _: PeerId) -> u8 {
-        self.level
-    }
-    fn apply(&mut self, _: PeerId, level: u8) -> Result {
-        self.level = level;
-        Ok(())
-    }
-}
+meter!(Meter, "meter", false);
+meter!(Automatic, "automatic", true);
 
 pub(in crate::net) fn wav(hz: f32) -> Result<Box<dyn Mic>> {
     let mut samples = vec![0.; RATE as usize * 4];
@@ -153,6 +160,47 @@ fn words_reach_every_ear_in_time_over_links_with_loss_and_jitter() -> Result {
             let first: Vec<_> = runs.iter().map(|run| run[route][0].1).collect();
             assert!(legs == 2 || first.iter().all(|&blocks| blocks >= 30), "{report}, first words {first:?}");
         }
+    }
+    Ok(())
+}
+
+/// Three speak over a bad line. One of them loses everything for a moment, and once the game stands still.
+#[test]
+fn speech_returns_after_a_burst_and_never_goes_to_who_muted_or_blocked_it() -> Result {
+    let line = |loss| Conditions { delay_ms: 20, jitter_ms: 80, loss, duplicate: 0. };
+    for loss in [0.05, 0.12] {
+        let mut room =
+            NetPlay::<Meter>::with(73, 5, Network { to_host: line(loss), to_guest: line(loss), lead: None })?;
+        room.speak(2, Box::new(Tone::new(241., 0.6)?))?.speak(3, Box::new(Tone::new(357., 0.6)?))?;
+        room.speak(5, Box::new(Tone::new(466., 0.6)?))?.hold(5, "v")?;
+        room.hold(2, "v")?.hold(3, "v")?.mute(4, 2, true)?.block(5, 3, true)?.step(60)?;
+        for tick in 0..240 {
+            // For 120 ms nothing arrives.
+            let loss = if tick % 120 < 7 { 1. } else { loss };
+            room.link(2, line(loss), line(loss))?;
+            room.step(1)?;
+            for (listener, speaker) in [(4, 2), (5, 3), (3, 5)] {
+                silent(&room, listener, speaker)?;
+            }
+            // 200 ms after the burst. Over both legs the line still loses up to 23 %, and what is filled fades.
+            if tick % 120 > 30 {
+                for (listener, speaker) in [(1, 2), (3, 2), (5, 2), (1, 3), (4, 3)] {
+                    let blocks = room.blocks(listener, speaker)?;
+                    let heard = blocks.iter().filter(|&&level| level > 0.1).count();
+                    assert!(heard >= 10, "loss {loss}, tick {tick}, {speaker} to {listener}: {blocks:?}");
+                }
+            }
+        }
+        // 300 ms without a tick of the game. Who speaks is still heard, and nobody else hears them.
+        room.stall(18)?;
+        for (listener, speaker) in [(4, 2), (5, 3), (3, 5)] {
+            silent(&room, listener, speaker)?;
+        }
+        for (listener, speaker) in [(1, 2), (3, 2), (1, 3), (4, 3), (1, 5)] {
+            let blocks = room.blocks(listener, speaker)?;
+            assert!(blocks.iter().filter(|&&level| level > 0.1).count() >= 10, "{speaker} to {listener}: {blocks:?}");
+        }
+        room.check()?;
     }
     Ok(())
 }
@@ -462,16 +510,20 @@ pub(in crate::net) mod placement {
 
 #[test]
 fn the_host_withholds_missing_distant_and_forbidden_speech_even_if_the_guest_wants_it() -> Result {
-    let mut room = NetPlay::<placement::Places>::new(9, 3)?;
-    room.speak(2, wav(356.)?)?.hold(2, "v")?.step(20)?;
-    for key in ["left", "right", "space"] {
+    for (jitter_ms, loss) in [(0, 0.), (80, 0.12)] {
+        let line = Conditions { delay_ms: 0, jitter_ms, loss, duplicate: 0. };
+        let mut room = NetPlay::<placement::Places>::with(9, 3, Network { to_host: line, to_guest: line, lead: None })?;
+        room.speak(2, Box::new(Tone::new(356., 0.6)?))?.hold(2, "v")?.step(30)?;
+        for key in ["left", "right", "space"] {
+            assert!(room.hears(3, 2)?);
+            room.hold(1, key)?.step(18)?;
+            let heard = room.heard(3, 2)?;
+            assert_eq!((heard.ms, heard.forwarded, heard.packets, heard.level), (200, 0, 0, 0.), "{key}, loss {loss}");
+            assert!(room.hears(1, 2)?);
+            room.release(1, key)?.step(30)?;
+        }
         assert!(room.hears(3, 2)?);
-        room.hold(1, key)?.step(18)?;
-        let heard = room.heard(3, 2)?;
-        assert_eq!((heard.ms, heard.forwarded, heard.packets, heard.level), (200, 0, 0, 0.), "{key}");
-        assert!(room.hears(1, 2)?);
-        room.release(1, key)?.step(18)?;
+        room.check()?;
     }
-    assert!(room.hears(3, 2)?);
-    room.check()
+    Ok(())
 }

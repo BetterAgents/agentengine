@@ -2,7 +2,7 @@
 //! No device and no socket. The microphone, the line and the loudspeakers are samples in memory.
 use super::{output::Output, pack, unpack};
 use agentengine_audio::{Mixer, Player, live};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, math::real};
 use agentengine_voice::{FRAME, File, How, Line, Listener, Mic, Packet, RATE, Speaker, Talker};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, f32::consts::TAU, path::Path, sync::Mutex};
@@ -58,6 +58,52 @@ impl Mic for Samples {
     fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
         // A person who has said everything still holds the key for a moment.
         mono.fill_with(|| self.0.next().unwrap_or(0.));
+        Ok(mono.len())
+    }
+}
+
+/// A made-up voice: 18 harmonics below two moving formants. As a microphone it has four syllables a second and never
+/// pauses, so whoever hears it hears it in every window.
+pub(crate) struct Babble {
+    pitch: f32,
+    phase: f32,
+    at: u32,
+}
+
+impl Babble {
+    /// `pitch` in Hz, such as 110 for a low voice and 220 for a high one.
+    pub fn new(pitch: f32) -> Self {
+        Self { pitch, phase: 0., at: 0 }
+    }
+
+    fn next(&mut self) -> f32 {
+        let moves = real::sinf(TAU * 1.6 * self.time());
+        // All that moves here repeats after 5 s.
+        self.at = (self.at + 1) % (5 * RATE);
+        let hz = self.pitch * (1. + 0.2 * moves);
+        self.phase = (self.phase + TAU * hz / RATE as f32) % TAU;
+        let voice = (1..19).fold(0., |sum, k| {
+            let peak = |center: f32, width: f32| {
+                let away = (hz * k as f32 - center) / width;
+                1. / (1. + away * away)
+            };
+            let formants = peak(570. + 190. * moves, 120.) + 0.5 * peak(1730. - 290. * moves, 160.);
+            sum + real::sinf(k as f32 * self.phase) * formants
+        });
+        voice * 0.15
+    }
+
+    fn time(&self) -> f32 {
+        self.at as f32 / RATE as f32
+    }
+}
+
+impl Mic for Babble {
+    fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
+        mono.fill_with(|| {
+            let loud = 0.25 + 0.75 * real::sinf(TAU * 2. * self.time()).abs();
+            self.next() * loud
+        });
         Ok(mono.len())
     }
 }
@@ -332,23 +378,12 @@ pub(crate) fn run(options: &str) -> Result<Value> {
 pub(super) mod tests {
     use super::*;
 
-    /// Words of 400 ms with a pause of 200 ms. The voice has 18 harmonics below two moving formants.
+    /// Words of 400 ms with a pause of 200 ms.
     pub fn words(pitch: f32) -> Vec<f32> {
-        let mut phase = 0.;
+        let mut babble = Babble::new(pitch);
         let sample = |i: usize| {
-            let t = i as f32 / RATE as f32;
-            let moves = (TAU * t * 1.6).sin();
-            let hz = pitch * (1. + 0.2 * moves);
-            phase = (phase + TAU * hz / RATE as f32) % TAU;
-            let voice = (1..19).fold(0., |sum, k| {
-                let peak = |center: f32, width: f32| 1. / (1. + ((hz * k as f32 - center) / width).powi(2));
-                let formants = peak(570. + 190. * moves, 120.) + 0.5 * peak(1730. - 290. * moves, 160.);
-                sum + (k as f32 * phase).sin() * formants
-            });
-            voice
-                * 0.15
-                * (TAU * t / 1.2).sin().abs().powf(0.3)
-                * f32::from(u8::from(i % (SECOND * 3 / 5) < SECOND * 2 / 5))
+            let loud = real::sinf(TAU * i as f32 / RATE as f32 / 1.2).abs();
+            babble.next() * real::powf(loud, 0.3) * f32::from(u8::from(i % (SECOND * 3 / 5) < SECOND * 2 / 5))
         };
         (0..3 * SECOND).map(sample).collect()
     }

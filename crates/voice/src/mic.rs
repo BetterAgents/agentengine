@@ -226,6 +226,15 @@ const XRUN: u8 = 1;
 const DISCONNECTED: u8 = 2;
 const DENIED: u8 = 3;
 
+/// Windows has no kind of its own for a refusal, and the words are in the language of the computer.
+fn kind(error: &Error) -> ErrorKind {
+    // E_ACCESSDENIED and ERROR_ACCESS_DENIED, as an error of the system is printed. Elsewhere 5 is another error.
+    let refused = error.message().is_some_and(|text| {
+        text.ends_with("(os error -2147024891)") || cfg!(windows) && text.ends_with("(os error 5)")
+    });
+    if refused { ErrorKind::PermissionDenied } else { error.kind() }
+}
+
 fn stream_error(flag: &AtomicU8, kind: ErrorKind) {
     // A later disconnection must not turn a refusal into an automatic retry.
     let status = match kind {
@@ -360,7 +369,7 @@ impl Cpal {
     }
 
     fn failed(&mut self, error: Error) -> Fault {
-        self.state = if error.kind() == ErrorKind::PermissionDenied {
+        self.state = if kind(&error) == ErrorKind::PermissionDenied {
             DeviceState::Denied
         } else {
             DeviceState::Retry(Instant::now() + Duration::from_secs(1))
@@ -390,8 +399,8 @@ impl Mic for Cpal {
 }
 
 fn device_fault(name: &str, error: Error) -> Fault {
-    let fix = match error.kind() {
-        ErrorKind::PermissionDenied => "allow microphone access in the system privacy settings and re-enable voice",
+    let fix = match kind(&error) {
+        ErrorKind::PermissionDenied => crate::right::CHANGE,
         ErrorKind::DeviceBusy => "close other programs using the microphone or choose another input",
         ErrorKind::Xrun => "reduce the microphone buffer size or choose another input",
         ErrorKind::UnsupportedConfig => "select a microphone with an uncompressed PCM input format",
@@ -426,7 +435,7 @@ fn prepare(failed: &AtomicU8, open: impl FnOnce() -> Result<Input, Error>) -> Re
     if failed.load(Ordering::Acquire) == DENIED {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    open().inspect_err(|e| stream_error(failed, e.kind()))
+    open().inspect_err(|e| stream_error(failed, kind(e)))
 }
 
 fn begin(mic: &Cpal) -> Result<Option<Opening>> {
@@ -548,7 +557,7 @@ where
     let stream = choice.device.build_input_stream(
         config,
         move |data: &[T], _| record(data),
-        move |error| stream_error(&failed, error.kind()),
+        move |error| stream_error(&failed, kind(&error)),
         Some(Duration::from_secs(2)),
     )?;
     Ok(Input { name: choice.name, id: choice.id, play: Box::new(move || stream.play()), read })

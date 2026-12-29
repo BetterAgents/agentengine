@@ -58,6 +58,13 @@ impl Line for Queue {
 struct Player {
     mic: Option<Talker>,
     held: bool,
+    /// It had a source at some time.
+    spoke: bool,
+    /// The first and the last block in which its speech reached the host, without a gap of a whole window between them.
+    reached: Option<[u64; 2]>,
+    /// When the last packet to the host arrives, and the last one of each speaker to this player.
+    up_due: Tick,
+    down_due: [Tick; PLAYERS],
     up: Link,
     down: Link,
     speaker: Speaker,
@@ -78,6 +85,10 @@ impl Player {
         Ok(Self {
             mic: None,
             held: false,
+            spoke: false,
+            reached: None,
+            up_due: Tick(0),
+            down_due: [Tick(0); PLAYERS],
             up: Link::new(seed, up)?,
             down: Link::new(seed ^ 1, down)?,
             speaker,
@@ -94,6 +105,7 @@ impl Player {
 
     fn close(&mut self, slot: usize) {
         self.active &= !(1 << slot);
+        self.down_due[slot] = Tick(0);
         self.listener.reset(slot as u8);
         self.output.clear(slot as u8);
         self.history[slot].clear();
@@ -165,8 +177,25 @@ fn decode(bytes: &[u8]) -> Option<(u64, Packet)> {
     Some((u64::from_le_bytes(time.try_into().ok()?), unpack(payload)?))
 }
 
+/// What `hears --not` has to know before silence means anything.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::net) struct Speech {
+    /// The speaker had a source at some time, and still has one.
+    pub spoke: bool,
+    pub speaks: bool,
+    /// The host would send it on to this listener. Only four louder speakers can still keep it back.
+    pub open: bool,
+    /// Some of it reached the host, and for so many ms it has done so without a gap.
+    pub reached: bool,
+    pub reaches_ms: u64,
+    /// Something is still on the way to this listener, or to the host after the speaker has stopped.
+    pub in_flight: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Room {
+    /// The links of speech have a clock of their own, as in a live room, where a game that stands still stops no voice.
+    now: Tick,
     peers: [PeerId; PLAYERS],
     players: [Option<Box<Player>>; PLAYERS],
     remainder: u32,
@@ -257,15 +286,10 @@ impl Room {
         Ok(())
     }
 
-    pub(super) fn tick<G: Multiplayer>(&mut self, game: &mut NetPlay<G>, now: Tick) -> Result {
+    pub(super) fn tick<G: Multiplayer>(&mut self, game: &mut NetPlay<G>) -> Result {
         self.sync(game)?;
         self.prepare(game)?;
-        self.remainder += 100;
-        while self.remainder >= Tick::RATE {
-            self.remainder -= Tick::RATE;
-            self.block(now)?;
-            self.step += 1;
-        }
+        self.advance()?;
         for (i, seat) in self.players.iter().enumerate() {
             if let Some(mic) = seat.as_ref().and_then(|p| p.mic.as_ref()) {
                 let session = &mut game.player(self.peers[i])?.host.session;
@@ -273,6 +297,17 @@ impl Room {
                     session.controls.microphone(mic.state().level);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self) -> Result {
+        self.now = self.now.next();
+        self.remainder += 100;
+        while self.remainder >= Tick::RATE {
+            self.remainder -= Tick::RATE;
+            self.block(self.now)?;
+            self.step += 1;
         }
         Ok(())
     }
@@ -288,7 +323,10 @@ impl Room {
                     if let Some(payload) = pack(&packet, i as u8) {
                         let mut bytes = self.step.to_le_bytes().to_vec();
                         bytes.extend_from_slice(&payload);
-                        player.up.send(now, bytes)?;
+                        let sent = player.up.schedule(now, bytes)?;
+                        if sent.copies > 0 {
+                            player.up_due = player.up_due.max(sent.at);
+                        }
                     }
                 }
             }
@@ -296,6 +334,10 @@ impl Room {
                 if let Some((step, packet)) = decode(&bytes)
                     && usize::from(packet.speaker) == i
                 {
+                    player.reached = Some(match player.reached {
+                        Some([first, last]) if self.step - last < WINDOW as u64 => [first, self.step],
+                        _ => [self.step; 2],
+                    });
                     // Match the live switch's trailing 200 ms ranking.
                     // An ineligible speaker never consumes a listener's seat.
                     self.levels[i][usize::from(packet.level)] = Some(self.step);
@@ -321,7 +363,10 @@ impl Room {
                     && *step >= player.since[*slot]
                     && (player.active & louder).count_ones() < 4
                 {
-                    player.down.send(now, bytes.clone())?;
+                    let sent = player.down.schedule(now, bytes.clone())?;
+                    if sent.copies > 0 {
+                        player.down_due[*slot] = player.down_due[*slot].max(sent.at);
+                    }
                     forwarded[*slot] += 1;
                 }
             }
@@ -337,6 +382,14 @@ fn disabled() -> Fault {
 }
 
 impl<G: Multiplayer> NetPlay<G> {
+    /// Speech knows of a new guest at once, before the next tick.
+    pub(super) fn meet(&mut self) -> Result {
+        if self.voice.is_some() {
+            self.chat()?;
+        }
+        Ok(())
+    }
+
     fn chat(&mut self) -> Result<&mut Room> {
         if !self.host.host.session.settings.voice.on {
             return Err(disabled());
@@ -363,8 +416,45 @@ impl<G: Multiplayer> NetPlay<G> {
         for player in room.players.iter_mut().flatten() {
             player.close(slot);
         }
-        room.player(peer)?.mic = Some(talker);
+        let player = room.player(peer)?;
+        player.mic = Some(talker);
+        player.spoke = true;
+        player.reached = None;
         Ok(self)
+    }
+
+    /// Take the source away, as if somebody unplugged it. What is on its way still arrives.
+    pub(in crate::net) fn hush(&mut self, peer: PeerId) -> Result {
+        self.chat()?.player(peer)?.mic = None;
+        let session = &mut self.player(peer)?.host.session;
+        if session.settings.voice.mic_axis {
+            session.controls.microphone(0.);
+        }
+        Ok(())
+    }
+
+    /// How far the speech of one player came on its way to another.
+    pub(in crate::net) fn speech(&self, listener: PeerId, speaker: PeerId) -> Result<Speech> {
+        let room = self.voice.as_deref().ok_or_else(disabled)?;
+        let slot = room.slot(speaker)?;
+        let from = room.players[slot].as_ref().ok_or_else(|| absent(speaker))?;
+        let to = room.players[room.slot(listener)?].as_ref().ok_or_else(|| absent(listener))?;
+        let reaches = from.reached.filter(|[_, last]| room.step - last <= WINDOW as u64);
+        Ok(Speech {
+            spoke: from.spoke,
+            speaks: from.mic.is_some(),
+            open: to.active & (1 << slot) != 0,
+            reached: from.reached.is_some(),
+            reaches_ms: reaches.map_or(0, |[first, _]| (room.step - first) * 10),
+            in_flight: from.mic.is_none() && from.up_due > room.now || to.down_due[slot] > room.now,
+        })
+    }
+
+    /// The game stands still for so many ticks, and speech goes on.
+    #[cfg(test)]
+    pub(in crate::net) fn stall(&mut self, ticks: u32) -> Result {
+        let room = self.chat()?;
+        (0..ticks).try_for_each(|_| room.advance())
     }
 
     /// Recent decoded level and packet counts, including host refusal.

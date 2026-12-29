@@ -1,4 +1,5 @@
 use super::*;
+use crate::right::CHANGE;
 use std::sync::atomic::AtomicUsize;
 
 fn prepared(name: &str, active: Arc<AtomicUsize>, rate: u32) -> Input {
@@ -98,7 +99,7 @@ fn talk_does_not_start_a_late_or_denied_microphone() {
     assert_eq!(starts.load(Ordering::Relaxed), 0);
 
     let error = mic.read_with(&mut block, |_| ready(Err(ErrorKind::PermissionDenied.into()))).unwrap_err();
-    assert!(error.fix.contains("privacy") && error.cause.contains("microphone"));
+    assert!(error.fix.contains(CHANGE) && error.cause.contains("microphone"));
     mic.close();
     assert_eq!(mic.read_with(&mut block, unexpected).unwrap(), 0);
     assert!(matches!(mic.state, DeviceState::Denied));
@@ -161,7 +162,7 @@ fn talk_startup_failure_backs_off_and_revocation_discards_queued_samples() {
     stream_error(&failed, ErrorKind::PermissionDenied);
     stream_error(&failed, ErrorKind::DeviceNotAvailable);
     mono.fill(0.);
-    assert!(mic.read_with(&mut mono, unexpected).unwrap_err().fix.contains("privacy"));
+    assert!(mic.read_with(&mut mono, unexpected).unwrap_err().fix.contains(CHANGE));
     assert_eq!(mono, [0.; 480]);
     assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
 }
@@ -183,7 +184,7 @@ fn talk_denial_survives_closing_before_or_after_the_setup_result() {
         // A competing press may already have reached the setup slot.
         assert!(prepare(&failed, || panic!("second permission request")).is_err());
         let problem = mic.read_with(&mut mono, unexpected).unwrap_err();
-        assert!(problem.fix.contains("privacy"));
+        assert!(problem.fix.contains(CHANGE));
         assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
         mic.close();
         assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
@@ -201,7 +202,7 @@ fn talk_a_stopped_stream_revoked_before_play_never_starts() {
             ready(Ok(input))
         })
         .unwrap_err();
-    assert!(problem.fix.contains("privacy"));
+    assert!(problem.fix.contains(CHANGE));
     assert_eq!(starts.load(Ordering::Relaxed), 0);
 }
 
@@ -216,7 +217,7 @@ fn talk_closing_after_revocation_reports_it_before_any_new_request() {
     mic.close();
     mic.close();
     let fault = mic.read_with(&mut mono, unexpected).unwrap_err();
-    assert!(fault.fix.contains("privacy") && fault.cause.contains("headset"));
+    assert!(fault.fix.contains(CHANGE) && fault.cause.contains("headset"));
     mic.close();
     assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
 }
@@ -233,7 +234,7 @@ fn talk_a_driver_overrun_discards_pending_samples_without_hiding_a_revocation() 
     assert_eq!(mic.read_block_with(&mut one, false, unexpected).unwrap(), (0, false));
     stream_error(&failed, ErrorKind::PermissionDenied);
     stream_error(&failed, ErrorKind::Xrun);
-    assert!(mic.read_with(&mut one, unexpected).unwrap_err().fix.contains("privacy"));
+    assert!(mic.read_with(&mut one, unexpected).unwrap_err().fix.contains(CHANGE));
 }
 
 #[test]
@@ -689,5 +690,26 @@ fn talk_render_and_capture_blocks_keep_the_fractional_source_frame() {
             consumed += n;
         }
         assert_eq!(consumed, rate as usize);
+    }
+}
+
+#[test]
+fn talk_windows_reports_a_refusal_by_its_number_in_any_language() {
+    // The kind and the text that cpal makes of E_ACCESSDENIED.
+    let refusal = || Error::with_message(ErrorKind::BackendError, "Zugriff verweigert (os error -2147024891)");
+    let mut mic = Cpal::default();
+    let fault = mic.read_with(&mut [0.; 480], |_| ready(Err(refusal()))).unwrap_err();
+    assert_eq!(fault.fix, CHANGE);
+    // It does not try again every second.
+    assert!(matches!(mic.state, DeviceState::Denied));
+    assert_eq!(mic.read_with(&mut [0.; 480], unexpected).unwrap(), 0);
+    let other = Error::with_message(ErrorKind::BackendError, "(os error -2147024882)");
+    let mut mic = Cpal::default();
+    assert!(!mic.read_with(&mut [0.; 480], |_| ready(Err(other))).unwrap_err().fix.contains(CHANGE));
+    // As the system itself prints both of its numbers.
+    #[cfg(windows)]
+    for number in [-2147024891, 5] {
+        let text = std::io::Error::from_raw_os_error(number).to_string();
+        assert_eq!(kind(&Error::with_message(ErrorKind::BackendError, text)), ErrorKind::PermissionDenied);
     }
 }
