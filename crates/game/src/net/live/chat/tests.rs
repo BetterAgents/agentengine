@@ -255,6 +255,129 @@ fn a_block_follows_a_rejoining_identity_but_not_the_next_occupant_of_its_slot() 
 }
 
 #[test]
+fn an_unrelated_mute_preserves_playout_but_a_new_roster_requires_a_fresh_grant() -> Result {
+    let (home, a, b) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 17, None, Route::local(), true)?;
+    let mut talker = pair(&mut host, a.path())?;
+    let mut other = pair(&mut host, b.path())?;
+    wait(|| {
+        host.step()?;
+        talker.step()?;
+        other.step()?;
+        Ok((granted(&host, 2) && granted(&host, 3) && granted(&other, 2)).then_some(()))
+    })?;
+    let (output, slot, _controller, mut mixer) = hear(&host, 2)?;
+    start(&mut talker);
+    wait(|| {
+        host.step()?;
+        talker.step()?;
+        other.step()?;
+        Ok((output.queued(slot) >= 2400).then_some(()))
+    })?;
+    let before = output.queued(slot);
+    assert!(before > 0);
+    host.connection.mute(3, true)?;
+    assert!(granted(&host, 2));
+    assert!(output.queued(slot) >= before);
+    let mut frames = [[0.; 2]; 1440];
+    mixer.mix(&mut frames);
+    assert!(frames.iter().any(|s| s[0].abs() > 0.001));
+    assert!(host.connection.speaking(2) > 0.);
+    host.connection.remove(3)?;
+    other.close();
+    assert!(!granted(&host, 2));
+    assert_eq!(host.connection.speaking(2), 0.);
+    assert_eq!(output.queued(slot), 0);
+    mixer.mix(&mut frames);
+    assert!(frames.iter().all(|&s| s == [0.; 2]));
+    connected(&mut host, &mut talker)?;
+    assert_eq!(host.connection.voice().unwrap().slot(2), Some(slot));
+    wait(|| {
+        host.step()?;
+        talker.step()?;
+        mixer.mix(&mut frames);
+        Ok(frames.iter().any(|s| s[0].abs() > 0.001).then_some(()))
+    })
+}
+
+/// Measure the actual silent blocks heard by a playing authority and
+/// another guest while the room confirms its new membership.
+#[test]
+#[ignore = "measure regrant on an idle loopback connection"]
+fn continuing_speech_after_a_guest_departs() -> Result {
+    use crate::sound::{Ear, Speaker};
+    use std::time::{Duration, Instant};
+    let (home, a, b, c) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 71, None, Route::local(), true)?;
+    let mut talker = pair(&mut host, a.path())?;
+    let mut listener = pair(&mut host, b.path())?;
+    let mut leaving = pair(&mut host, c.path())?;
+    wait(|| {
+        host.step()?;
+        talker.step()?;
+        listener.step()?;
+        leaving.step()?;
+        Ok((granted(&host, 2) && granted(&listener, 2) && granted(&listener, 4)).then_some(()))
+    })?;
+    let mut ears = [Speaker::offline(), Speaker::offline()];
+    start(&mut talker);
+    let mut warm = [0; 2];
+    let mut pending = [0; 2];
+    let mut missing = [0; 2];
+    let mut resumed = [None; 2];
+    let mut tail = [0; 2];
+    let first = Instant::now();
+    for step in 0..90 {
+        let due = first + Duration::from_millis(step * 10);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        if step == 30 {
+            host.connection.remove(4)?;
+            leaving.connection.leave();
+            assert!(!granted(&host, 2));
+        }
+        // Tick both replicas and the host at the engine rate.
+        if step * 60 / 100 != (step + 1) * 60 / 100 {
+            host.step()?;
+            talker.step()?;
+            listener.step()?;
+            if step < 30 {
+                leaving.step()?;
+            }
+        }
+        for (i, room) in [&host, &listener].into_iter().enumerate() {
+            let (speaker, mixer) = &mut ears[i];
+            let session = &room.host.session;
+            speaker.voices(Some(room.connection.voice().unwrap().voices()));
+            session.heard_from(Ear::Nowhere, |around| speaker.hear_players(around, &session.preferences()));
+            let mut samples = [[0.; 2]; 480];
+            mixer.mix(&mut samples);
+            let heard = samples.iter().flatten().any(|s| s.abs() > 1e-4);
+            if !granted(room, 2) {
+                assert!(!heard, "voice while waiting for a grant at block {step}");
+                pending[i] += 1;
+            }
+            if (20..30).contains(&step) {
+                warm[i] += usize::from(heard);
+            } else if step >= 30 {
+                missing[i] += usize::from(!heard);
+                if heard && pending[i] > 0 {
+                    resumed[i].get_or_insert(step - 30);
+                }
+                if step >= 80 {
+                    tail[i] += usize::from(heard);
+                }
+            }
+        }
+    }
+    println!(
+        "10 ms blocks for host and guest, warm {warm:?}, unconfirmed {pending:?}, silent in 60 {missing:?}, first regranted sound {resumed:?}, final ten {tail:?}"
+    );
+    assert!(warm.iter().chain(&tail).all(|&n| n >= 8));
+    assert!(granted(&host, 2) && granted(&listener, 2));
+    Ok(())
+}
+
+#[test]
 fn a_dedicated_host_forwards_only_after_both_guests_confirm_the_current_roster() -> Result {
     let (home, a, b, c) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
     let mut host = Endpoint::host_in(home.path(), 21, None, Route::local(), false)?;
