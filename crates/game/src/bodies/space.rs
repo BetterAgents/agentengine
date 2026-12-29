@@ -3,7 +3,7 @@ use super::{Solid, Toward, Turns};
 use crate::library::Library;
 use crate::look::Mesh;
 use crate::physics::{Body, BodyKind, Character, Collider, Physics, Shape};
-use agentengine_animation::{Animator, Attached, Doll, Parameter, Wish};
+use agentengine_animation::{Animator, Attached, Doll, Feet, Parameter, Wish};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Transform3D, Vec3};
 use agentengine_nav::Walker;
@@ -117,6 +117,22 @@ pub fn triangles(name: &str, library: &Library) -> Option<(Vec<Vec3>, Vec<[u32; 
 
 fn walks(world: &World, entity: Entity) -> Option<&Character> {
     world.get(entity).or_else(|| world.get(world.parent(entity)?))
+}
+
+/// The character of each figure that is a child of one and goes by recordings: it stands inside of the collider, which
+/// is no ground for its feet.
+pub fn carriers(world: &World, figures: &agentengine_animation::Library) -> BTreeMap<Entity, Entity> {
+    let mut all = BTreeMap::new();
+    if figures.motion_sets().next().is_some() {
+        let own = world.all::<Feet>().filter(|(figure, _)| {
+            world.get::<Animator>(*figure).is_some_and(|animator| crate::matching::matches(figures, animator))
+        });
+        all.extend(own.filter_map(|(figure, _)| {
+            let carrier = world.parent(figure).filter(|above| world.has::<Character>(*above))?;
+            Some((figure, carrier))
+        }));
+    }
+    all
 }
 
 /// Let one step pass. A figure in a state with `walk = 0` stands meanwhile, one that is down lies, and one that stands

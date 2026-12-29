@@ -326,3 +326,32 @@ body = {{ kind = "kinematic", velocity = [{}, {}, 0] }}
         play.check().unwrap();
     }
 }
+
+#[test]
+fn the_collider_above_a_figure_is_no_ground_for_its_feet() {
+    let child = r#"
+[entities.hero]
+at = [0, 0, 0]
+character = {}
+collider = { shape.capsule = { radius = 0.3, height = 1.8 }, offset = [0, 0.9, 0] }
+turns = {}
+[entities.figure]
+parent = "hero"
+animator = { model = "mannequin", graph = "going" }
+feet = { stay = true }
+"#;
+    let (_folder, mut play) = scene("game", &[GROUND, child]);
+    let (mut slid, mut way) = (0., 0.);
+    for walk in [Vec3::FORWARD * 1.3, Vec3::RIGHT * 1.3, Vec3::ZERO] {
+        play.send(walk);
+        for _ in 0..60 {
+            let (more, further) = slides(&mut play, 1);
+            (slid, way) = (slid + more, way + further);
+            let feet = play.game().world.get::<Feet>(figure(&play)).unwrap();
+            assert!([feet.left, feet.right].iter().all(|sole| sole.lift.abs() < 0.02), "{feet:?}");
+        }
+        assert!((wish(&play).speed.length() - walk.length()).abs() < 0.05, "{:?}", wish(&play));
+    }
+    assert!(way > 2. && slid < 0.019 * way, "{slid} m of {way} m");
+    play.check().unwrap();
+}

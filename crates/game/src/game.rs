@@ -1190,8 +1190,11 @@ impl<C> Step<'_, C> {
     pub fn plant_feet(&mut self, world: &mut World, physics: &crate::physics::Physics) {
         self.animate(world);
         let library = self.base.library.figures();
+        let carriers = crate::bodies::carriers(world, &library);
         agentengine_animation::plant_feet_on(world, &library, Tick::DT, |entity, from, depth| {
-            let hit = physics.ray(from, Vec3::DOWN, depth as f32, &crate::physics::Filter::all().without(entity))?;
+            let mut filter = crate::physics::Filter::all().without(entity);
+            filter.without.extend(carriers.get(&entity));
+            let hit = physics.ray(from, Vec3::DOWN, depth as f32, &filter)?;
             let moved = physics.velocity_at(hit.entity, hit.point) * Tick::DT;
             Some(agentengine_animation::Floor { point: hit.point, normal: hit.normal, moved })
         });

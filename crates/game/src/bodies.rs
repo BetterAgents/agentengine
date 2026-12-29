@@ -9,7 +9,7 @@ mod space;
 #[cfg(feature = "physics-flat")]
 pub use flat::fit2;
 #[cfg(feature = "physics")]
-pub use space::{fit, give_models, hold, step, tell, triangles, turn, wishes};
+pub use space::{carriers, fit, give_models, hold, step, tell, triangles, turn, wishes};
 #[cfg(feature = "physics")]
 use {agentengine_core::Vec3, agentengine_world::Entity};
 
