@@ -8,7 +8,7 @@ use crate::session::Session;
 use agentengine_core::{Aabb, Fault, Result, Tick};
 use agentengine_net::stream::{FRAME, get, malformed, put};
 use agentengine_world::{Entity, World};
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -31,13 +31,14 @@ fn exhausted() -> Fault {
     Fault::new("the room has used up its network numbers").fix("open a new room")
 }
 
-#[derive(Clone, Copy)]
 struct Root {
     id: NetId,
     kind: u8,
     owner: PeerId,
     /// Known once there are more roots than one guest sees.
     size: Option<Aabb>,
+    /// The sampled fields of this tick, encoded once for all guests.
+    sample: OnceCell<Arc<[u8]>>,
 }
 
 /// Entity includes the generation. A marker change also ends a lifetime.
@@ -47,14 +48,11 @@ pub(super) struct Objects {
     roots: BTreeMap<Entity, Root>,
     owned: BTreeMap<PeerId, Vec<Entity>>,
     down: BTreeMap<Entity, Body>,
-    /// The sampled fields of this tick, encoded once for all guests.
-    samples: RefCell<BTreeMap<NetId, Arc<[u8]>>>,
 }
 impl Objects {
     pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>, library: &Library) -> Result<BTreeSet<PeerId>> {
         let mut changed = BTreeSet::new();
         let mut now = BTreeMap::new();
-        self.samples.get_mut().clear();
         self.owned.clear();
         if let Some(world) = game.world() {
             for (index, kind) in plan.kinds.iter().enumerate() {
@@ -81,7 +79,8 @@ impl Objects {
                     if owner != 0 {
                         self.owned.entry(owner).or_default().push(entity);
                     }
-                    let root = Root { id, kind: index as u8, owner, size: previous.and_then(|old| old.size) };
+                    let size = previous.and_then(|old| old.size);
+                    let root = Root { id, kind: index as u8, owner, size, sample: OnceCell::new() };
                     if let Some(other) = now.insert(entity, root) {
                         return Err(Fault::new(format!(
                             "{} has both network markers `{}` and `{}`",
@@ -158,8 +157,8 @@ impl Objects {
         entity: Entity,
         names: &Names,
     ) -> Result<Arc<[u8]>> {
-        let root = self.roots[&entity];
-        if let Some(known) = self.samples.borrow().get(&root.id) {
+        let root = &self.roots[&entity];
+        if let Some(known) = root.sample.get() {
             return Ok(known.clone());
         }
         let mut bytes = Vec::new();
@@ -170,12 +169,12 @@ impl Objects {
             }
         }
         let bytes: Arc<[u8]> = bytes.into();
-        self.samples.borrow_mut().insert(root.id, bytes.clone());
-        Ok(bytes)
+        Ok(root.sample.get_or_init(|| bytes).clone())
     }
 }
 
 struct Sent {
+    entity: Entity,
     owner: PeerId,
     values: BTreeMap<u8, Vec<u8>>,
     sampled: Tick,
@@ -325,7 +324,7 @@ impl Projection {
     /// What this root needs now, compared to what the guest knows.
     fn operation<G: Multiplayer>(&self, scope: &Scope<'_, G>, names: &Names, entity: Entity) -> Result<Option<Op>> {
         let &Scope { objects, world, plan, peer, cuts } = scope;
-        let root = objects.roots[&entity];
+        let root = &objects.roots[&entity];
         let (id, owner) = (root.id, root.owner);
         let sent = self.sent.get(&id);
         let new = sent.is_none();
@@ -471,15 +470,22 @@ impl Projection {
             }
             None => Load { roots: names.len(), ..Load::default() },
         };
-        let live: BTreeSet<_> = names.values().copied().collect();
-        for (id, sent) in &mut self.sent {
-            sent.leaves |= !live.contains(id);
+        let mut live: Vec<_> = names.values().copied().collect();
+        live.sort_unstable();
+        // Both are in the order of their numbers.
+        let (mut rest, mut leave) = (live.iter().copied().peekable(), false);
+        for (&id, sent) in &mut self.sent {
+            while rest.next_if(|&other| other < id).is_some() {}
+            sent.leaves |= rest.peek() != Some(&id);
+            leave |= sent.leaves;
         }
-        let stays = |id: &NetId| live.contains(id) && self.sent.get(id).is_none_or(|sent| !sent.leaves);
+        let stays = |id: &NetId| live.binary_search(id).is_ok() && self.sent.get(id).is_none_or(|sent| !sent.leaves);
         self.down.retain(|id, _| stays(id));
         self.late.retain(|id, _| stays(id));
         // One that is visible again before the guest has heard that it left comes back as a new one, a tick later.
-        names.retain(|_, id| self.sent.get(id).is_none_or(|sent| !sent.leaves));
+        if leave {
+            names.retain(|_, id| self.sent.get(id).is_none_or(|sent| !sent.leaves));
+        }
         let mut ops = Vec::new();
         let gone: Vec<_> = self.sent.iter().filter(|(_, sent)| sent.leaves).map(|(&id, _)| id).collect();
         for id in gone.into_iter().take(space.all / 9) {
@@ -531,6 +537,7 @@ impl Projection {
             structural |= op.new || op.cut || op.turns;
             ops.extend(op.bytes);
             let sent = self.sent.entry(op.id).or_insert_with(|| Sent {
+                entity: op.entity,
                 owner: 0,
                 values: BTreeMap::new(),
                 sampled: Tick(0),
@@ -626,7 +633,8 @@ impl Projection {
         let packets = PACKETS + usize::from(!poses.is_empty());
         let most = packets.saturating_sub(behind);
         let mut places = Vec::new();
-        for (&entity, &id) in &self.names {
+        for (&id, sent) in self.sent.iter().filter(|(_, sent)| !sent.leaves) {
+            let entity = sent.entity;
             let root = &objects.roots[&entity];
             let kind = &plan.kinds[root.kind as usize];
             let posed = poses.contains_key(&id);
@@ -638,7 +646,6 @@ impl Projection {
             // A root whose fields fill a packet has to wait for the pose in which its figure comes to rest. That pose
             // is not sent, but it has had its turn, or it would stand in the way of all others.
             let pose = poses.remove(&id).filter(|(pose, _)| 13 + fields.len() + pose.len() <= BYTES);
-            let sent = &self.sent[&id];
             let place = Place {
                 id,
                 other: sent.owner != peer,
