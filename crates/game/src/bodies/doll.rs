@@ -5,7 +5,7 @@ use crate::animation::{
     doll::{DollStart, Rules},
 };
 use crate::library::Library;
-use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics, Shape};
+use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics};
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use agentengine_world::{Entity, Transform, World};
 
@@ -342,20 +342,11 @@ fn follow(world: &mut World, physics: &Physics, carrier: Entity, doll: &mut Doll
     true
 }
 
-/// The live collider already includes the scale of the animated pose at handover.
-pub(crate) fn capsule(here: &Transform, collider: &Collider) -> Option<(Vec3, Vec3, f32)> {
-    let Shape::Capsule { radius, height } = collider.shape else { return None };
-    let middle = here.position + here.rotation * collider.offset;
-    let half = here.rotation * collider.rotation * Vec3::UP * f64::from((height * 0.5 - radius).max(0.));
-    Some((middle - half, middle + half, radius))
-}
-
-fn blocked(physics: &Physics, limb: Entity, here: &Transform, shape: &Collider, travel: Vec3) -> bool {
-    let Some((a, b, radius)) = capsule(here, shape) else { return false };
-    let reach = travel.length() as f32 + radius;
-    [a, b, (a + b) * 0.5]
-        .into_iter()
-        .any(|point| physics.ray_for(limb, point, travel, reach, &Filter::all().still()).is_some())
+/// How much of a joint correction the limb can make without a new collision.
+/// The solver still holds the initial positions until the whole chain is ready.
+fn clear(physics: &Physics, limb: Entity, shift: Vec3, motion: Vec3) -> Vec3 {
+    let Some(hit) = physics.sweep(limb, shift, motion, &Filter::all().still()) else { return motion };
+    motion.normalized() * f64::from(hit.distance)
 }
 
 // A fast sweep can stop just one limb. Keep each joint attached to the corrected
@@ -381,6 +372,7 @@ fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library,
     // If pulling the child back would force it through the surface that stopped
     // it, take up the slack towards the hips first. Only the part of the pull
     // that cannot fit in the next joint has to go any farther up the chain.
+    let original = poses;
     let mut moved = [false; 24];
     for (i, (p, &limb)) in plan.limbs.iter().zip(&doll.limbs).enumerate().rev() {
         let Some(parent) = p.parent.map(usize::from).filter(|&j| j < i) else { continue };
@@ -391,9 +383,12 @@ fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library,
             continue;
         }
         let push = gap - gap.normalized() * space;
-        if moved[i] || world.get::<Collider>(limb).is_some_and(|shape| blocked(physics, limb, &poses[i], shape, -push))
-        {
-            poses[parent].position += push;
+        // A limb already holding a child in place passes its own pull on.
+        let pull = if moved[i] { Vec3::ZERO } else { clear(physics, limb, Vec3::ZERO, -push) };
+        let rest = push + pull;
+        if rest.length_squared() > 1e-14 {
+            let shift = up.position - original[parent].position;
+            poses[parent].position += clear(physics, doll.limbs[parent], shift, rest);
             moved[parent] = true;
         }
     }
@@ -412,7 +407,12 @@ fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library,
         }
         let rotation = angle.map_or(b.rotation, |turn| (up.rotation * turn).normalized());
         let remaining = if gap.length_squared() > space * space { gap.normalized() * space } else { gap };
-        let position = up.position + up.rotation * *anchor + remaining;
+        let pull = remaining - gap;
+        let position = if pull.length_squared() > 1e-14 {
+            b.position + clear(physics, limb, b.position - original[i].position, pull)
+        } else {
+            b.position
+        };
         poses[i] = Transform { position, rotation, ..b };
         moved[i] = true;
     }

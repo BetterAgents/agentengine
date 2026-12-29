@@ -33,8 +33,9 @@ pub(crate) fn tell(model: &Model, rig: &Rig, graph: Option<&Graph>) -> Vec<Strin
     let skeleton = &rig.skeleton;
     let rest = skeleton.rest.places(skeleton);
     let name = |limb: &LimbPlan| skeleton.bones[limb.bone].name.as_str();
+    let basis = if graph.is_some() { "" } else { " (embedded clips and default rules)" };
     let mut lines = vec![
-        format!("doll, {} limbs, limits from {} clips", plan.limbs.len(), rig.clips.len()),
+        format!("doll, {} limbs, limits from {} clips{basis}", plan.limbs.len(), rig.clips.len()),
         format!(
             "  {:<16} {:<16} {:>8} {:>8} {:>8} {:>14}",
             "bone", "parent", "length m", "mass kg", "swing °", "twist °"

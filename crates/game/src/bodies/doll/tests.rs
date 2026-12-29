@@ -405,6 +405,52 @@ fn a_stopped_limb_pushes_back_only_against_ground_it_can_hit() {
 }
 
 #[test]
+fn a_pull_can_leave_the_floor_and_shares_only_the_blocked_distance() {
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(2);
+    plan.apart = vec![(0, 1)];
+    figures.add_doll_plan("mannequin", "move", plan);
+    for (foot_y, hip_y, expected) in [(-0.10, 0.65, 0.06), (0.20, 0.55, 0.05)] {
+        let mut scene = Scene::new();
+        let figure = scene.figure("move");
+        begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+        scene.tick(&figures);
+        let world = &mut scene.world;
+        let doll = world.get::<Doll>(figure).unwrap().clone();
+        let (root, foot) = (doll.limbs[0], doll.limbs[1]);
+        if foot_y > 0. {
+            // The hips have room to give another 20 mm before reaching the ceiling.
+            let ceiling = world.spawn("ceiling");
+            world
+                .with(ceiling, Transform::at(Vec3::UP * 0.63))
+                .with(ceiling, Collider::cuboid(Vec3::new(3., 0.02, 3.)));
+        }
+        for (limb, y) in [(root, hip_y), (foot, foot_y)] {
+            world.with(limb, Collider::capsule(0.04, 0.10)).with(limb, Transform::at(Vec3::UP * y));
+        }
+        let anchor = Vec3::DOWN * 0.55;
+        world.get_mut::<Joint>(foot).unwrap().to_anchor = Some(anchor);
+        scene.solver.sync(world);
+        assert!(constrain(world, &scene.solver, &figures, figure, &doll));
+        let at = world.global(foot).origin;
+        let hip = world.global(root).origin;
+        assert!((at.y - expected).abs() < 0.001, "foot {at:?}, hips {hip:?}");
+        assert!(at.distance_to(hip + anchor) < 0.041);
+        assert!(if foot_y < 0. { hip.y == hip_y as f32 } else { hip.y < 0.571 });
+    }
+}
+
+#[test]
+fn live_capsules_include_the_scale_applied_to_the_limb() {
+    let place = Transform::default().scaled(Vec3::new(2., 3., 1.));
+    let shape = Collider::capsule(0.1, 0.6).at(Vec3::UP);
+    let (a, b, r) = shape.capsule_at(&place).unwrap();
+    assert!((r - 0.2).abs() < 1e-6);
+    assert!((a.y - 2.3).abs() < 1e-6 && (b.y - 3.7).abs() < 1e-6);
+}
+
+#[test]
 fn a_fall_keeps_its_attachment_and_every_bit_of_a_save() {
     let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
     let mut scene = Scene::new();

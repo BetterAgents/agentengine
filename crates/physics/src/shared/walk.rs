@@ -81,7 +81,7 @@ fn along(motion: Vector, normal: Vector, up: Vector) -> Vector {
 }
 
 /// The simple shapes of a thing that come near the box, which is seen from there.
-fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose, &dyn Form)) {
+pub(super) fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose, &dyn Form)) {
     let Some(parts) = form.as_composite_shape() else { return look(at, form) };
     for part in parts.bvh().leaves(|node| node.aabb().intersects(near)) {
         parts.map_part_at(part, &mut |within, form, _| match within {

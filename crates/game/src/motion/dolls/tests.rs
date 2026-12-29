@@ -7,6 +7,8 @@ enum Case {
     Fall,
     PullHead,
     RemoveJoint,
+    OtherFirst,
+    OtherLast,
     RemoveFigure,
     FromHeight,
     Replace,
@@ -22,16 +24,28 @@ struct DropTest {
     case: Case,
 }
 
-fn turn_head(world: &mut World) -> Entity {
-    let (head, rotation) = world
+fn head(world: &World) -> Entity {
+    world
         .all::<Joint>()
         .find_map(|(child, joint)| {
-            let JointKind::Limb { middle, axis, twist, .. } = &joint.kind else { return None };
-            let up = world.get::<Transform>(joint.to?)?;
-            let turn = Quat::from_axis_angle(*axis, -95_f64.to_radians());
-            (*twist == [-8., 17.]).then_some((child, up.rotation * *middle * turn))
+            let JointKind::Limb { twist, .. } = &joint.kind else { return None };
+            (*twist == [-8., 17.]).then_some(child)
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn reject_head(world: &mut World) {
+    let head = head(world);
+    let JointKind::Limb { axis, .. } = &mut world.get_mut::<Joint>(head).unwrap().kind else { unreachable!() };
+    *axis = Vec3::ZERO;
+}
+
+fn turn_head(world: &mut World) -> Entity {
+    let head = head(world);
+    let joint = world.get::<Joint>(head).unwrap();
+    let JointKind::Limb { middle, axis, .. } = &joint.kind else { unreachable!() };
+    let up = world.get::<Transform>(joint.to.unwrap()).unwrap();
+    let rotation = up.rotation * *middle * Quat::from_axis_angle(*axis, -95_f64.to_radians());
     world.get_mut::<Transform>(head).unwrap().rotation = rotation;
     head
 }
@@ -68,6 +82,27 @@ impl Game for DropTest {
                 (Case::RemoveJoint, 7) => {
                     let head = turn_head(world);
                     world.remove::<Joint>(head);
+                }
+                (Case::OtherFirst | Case::OtherLast, 7..=9) => {
+                    // Identical handles in two independent worlds. Only the last fault is on display.
+                    let mut other = world.clone();
+                    let mut solver = self.physics.clone();
+                    match tick {
+                        7 => {
+                            let head = turn_head(&mut other);
+                            other.remove::<Joint>(head);
+                        }
+                        8 => reject_head(&mut other),
+                        _ => reject_head(world),
+                    }
+                    if self.case == Case::OtherFirst {
+                        step.physics(&mut other, &mut solver);
+                    }
+                    step.physics(world, &mut self.physics);
+                    if self.case == Case::OtherLast {
+                        step.physics(&mut other, &mut solver);
+                    }
+                    return;
                 }
                 (Case::RemoveFigure, 7) => {
                     world.despawn(figure);
@@ -172,6 +207,88 @@ fn a_joint_lost_before_physics_is_reported_even_if_the_solver_removes_every_limb
         }
         assert!(play.host.session.state.order.dolls.is_none());
     }
+}
+
+#[test]
+fn a_joint_refused_by_the_solver_is_broken_even_when_its_component_remains() {
+    let (_folder, mut play) = start();
+    play.step(6);
+    let head = head(&play.game().world);
+    assert!(play.game().physics.joint_force(head).is_some());
+    reject_head(&mut play.game_mut().world);
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    let game = play.game();
+    assert!(game.physics.joint_force(head).is_none());
+    let world = &game.world;
+    let joint = world.get::<Joint>(head).unwrap();
+    let up = world.get::<Transform>(joint.to.unwrap()).unwrap();
+    let here = world.get::<Transform>(head).unwrap();
+    let library = play.host.composer.library.figures();
+    let plan = library.doll_plan("mannequin", "fit").unwrap();
+    let part = &plan.limbs[usize::from(world.get::<Limb>(head).unwrap().part)];
+    let (swing, twist) = part.angles(up.rotation.inverse() * here.rotation);
+    let bad = report.find(About::Dolls).unwrap();
+    assert_eq!((&*bad.entity, bad.fault, bad.ticks), ("figure", "broken", [7; 2]));
+    assert!(
+        bad.what.contains("head") && bad.what.contains(&format!("swing {swing:.1}°, twist {twist:.1}°")),
+        "{report}"
+    );
+    assert!(report.check().unwrap_err().cause.contains("tick 7"));
+}
+
+#[test]
+fn only_the_world_on_display_can_contribute_a_missing_or_refused_joint() {
+    for case in [Case::OtherFirst, Case::OtherLast] {
+        let (_folder, mut play) = start();
+        play.game_mut().case = case;
+        let clean = play
+            .motion(|p| {
+                p.step(8);
+            })
+            .unwrap();
+        clean.check().unwrap();
+        assert_eq!(clean.dolls.len(), 1);
+        assert_eq!(clean.dolls[0].ticks, [2, 8]);
+        let broken = play
+            .motion(|p| {
+                p.step(1);
+            })
+            .unwrap();
+        let bad = broken.find(About::Dolls).unwrap();
+        assert_eq!((bad.fault, bad.ticks), ("broken", [9; 2]));
+        assert!(bad.what.contains("head"), "{broken}");
+    }
+}
+
+#[test]
+fn starting_a_watch_while_frozen_does_not_replay_the_first_solve() {
+    let (_folder, mut play) = start();
+    play.step(2);
+    let world = &mut play.game_mut().world;
+    // Give both the retained aim and the visible pose a measurable excess.
+    let head = turn_head(world);
+    let JointKind::Limb { middle, axis, aim, .. } = &mut world.get_mut::<Joint>(head).unwrap().kind else {
+        unreachable!()
+    };
+    *aim = *middle * Quat::from_axis_angle(*axis, -95_f64.to_radians());
+    crate::freeze::begin(world, 1);
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    let fall = &report.dolls[0];
+    assert_eq!((fall.ticks, fall.steps), ([3; 2], 1));
+    assert!(fall.initial.is_none() && fall.first.is_none(), "{report}");
+    assert!(fall.under_25.is_none() && fall.under_5.is_none());
+    assert_eq!(fall.angle, fall.added);
+    let peak = fall.angle.as_ref().unwrap();
+    assert_eq!((&*peak.bone, peak.tick, peak.initial), ("head", 3, None));
+    assert!((peak.over - 87.).abs() < 0.001);
 }
 
 #[test]
@@ -383,9 +500,21 @@ impl Sample {
 
     fn pose_at(&mut self, tick: u64, age: u32, twist: f32) {
         self.world.insert(self.limbs[1], Transform::default().turned(Vec3::UP, twist));
-        self.world.get_mut::<Doll>(self.figure).unwrap().since = age;
+        let doll = self.world.get_mut::<Doll>(self.figure).unwrap();
+        let advanced = doll.since != age;
+        let asleep = doll.phase == DollPhase::Lying;
+        doll.since = age;
+        // These poses stand in for completed solver steps. A repeated age is a frozen tick.
+        let mut observation = DollObservation::default();
+        if advanced {
+            let step = observation.sample(&self.world);
+            for entity in self.limbs {
+                let held = self.world.has::<Joint>(entity);
+                step.solved.insert(entity, Solved { held, asleep, depth: None });
+            }
+        }
         let beat = Beat { tick, ..Beat::default() };
-        self.falls.record(&self.world, &self.library, None, &beat);
+        self.falls.record(&self.world, &self.library, Some(&observation), &beat);
     }
 
     fn finish(self) -> (Fall, Vec<Finding>) {
@@ -554,7 +683,11 @@ fn sinking_uses_the_solid_floor_and_not_the_world_origin_or_another_limb() {
         sample.world.insert(entity, Transform::at(Vec3::UP * 4.1));
     }
     physics.sync(&mut sample.world);
-    assert!(depth(&physics, &Transform::at(Vec3::UP * 4.3), &shape).is_none());
+    sample.world.insert(root, Transform::at(Vec3::UP * 4.3));
+    physics.sync(&mut sample.world);
+    assert!(depth(&physics, root).is_none());
+    sample.world.insert(root, Transform::at(Vec3::UP * 4.1));
+    physics.sync(&mut sample.world);
     let beat = Beat { tick: 51, ..Beat::default() };
     let mut observation = DollObservation::default();
     observation.after(&sample.world, &physics);
@@ -563,6 +696,43 @@ fn sinking_uses_the_solid_floor_and_not_the_world_origin_or_another_limb() {
     assert!((fall.sank.unwrap().size - 100.).abs() < 0.1);
     for fault in ["sank", "flew"] {
         assert!(findings.iter().any(|f| f.fault == fault && f.ticks == [51; 2]), "{findings:?}");
+    }
+}
+
+#[test]
+fn a_recording_only_counts_the_solid_parts_the_limb_can_hit() {
+    use crate::physics::{Piece, Shape};
+    let mut sample = Sample::new();
+    let mut physics = Physics::new();
+    let floor = sample.world.spawn("shelf, wall and floor");
+    let part = |offset, size| Piece { shape: Shape::Box { size }, offset, rotation: Quat::IDENTITY };
+    let mut geometry: Collider = Shape::Compound {
+        parts: vec![
+            part(Vec3::DOWN * 0.5, Vec3::new(4., 1., 4.)),
+            part(Vec3::UP * 0.25, Vec3::new(2., 0.1, 2.)),
+            part(Vec3::new(0.51, 1., 0.), Vec3::new(1., 2., 4.)),
+        ],
+    }
+    .into();
+    geometry.layers = "floor".into();
+    geometry.hits = "floor".into();
+    sample.world.with(floor, Transform::default()).with(floor, geometry);
+    let mut shape = Collider::capsule(0.15, 0.4);
+    shape.layers = "figure".into();
+    shape.hits = "floor".into();
+    let root = sample.limbs[0];
+    sample.world.with(root, shape).with(root, Transform::at(Vec3::UP * 0.10));
+    let mut watch = DollObservation::default();
+    for (hits, height, expected) in [("floor", 0.1, None), ("figure", 0.1, Some(0.1)), ("figure", 0., Some(0.2))] {
+        sample.world.get_mut::<Collider>(floor).unwrap().hits = hits.into();
+        sample.world.insert(root, Transform::at(Vec3::UP * height));
+        physics.sync(&mut sample.world);
+        watch.after(&sample.world, &physics);
+        let got = watch.recorded(&sample.world).unwrap().solved[&root].depth;
+        assert_eq!(got.is_some(), expected.is_some(), "{hits} {height} {got:?}");
+        if let Some(amount) = expected {
+            assert!((got.unwrap() - amount).abs() < 1e-5, "{height} {got:?}");
+        }
     }
 }
 
@@ -576,7 +746,10 @@ fn the_inside_probe_is_measured_to_the_floor_even_with_a_shelf_over_it() {
     let mut physics = Physics::new();
     physics.sync(&mut world);
     // The lower cap centre is 50 mm below the floor and the cap reaches 150 mm farther.
-    let sank = depth(&physics, &Transform::default(), &Collider::capsule(0.15, 0.4)).unwrap();
+    let limb = world.spawn("limb");
+    world.with(limb, Transform::default()).with(limb, Collider::capsule(0.15, 0.4));
+    physics.sync(&mut world);
+    let sank = depth(&physics, limb).unwrap();
     assert!((sank - 0.2).abs() < 1e-5, "{sank}");
 }
 
@@ -592,7 +765,10 @@ fn sinking_is_perpendicular_to_a_slope_on_both_sides_of_its_surface() {
     let shape = Collider::capsule(0.15, 0.4);
     for (distance, expected) in [(0.60, 0.10), (0.50, 0.20)] {
         let place = Transform { position: normal * distance, ..slope };
-        let sank = depth(&physics, &place, &shape).unwrap();
+        let limb = world.spawn_unnamed();
+        world.with(limb, place).with(limb, shape.clone()).with(limb, Body::dynamic());
+        physics.sync(&mut world);
+        let sank = depth(&physics, limb).unwrap();
         assert!((sank - expected).abs() < 1e-5, "{sank}");
     }
 }

@@ -1,10 +1,9 @@
 //! One sample per physics tick, even off camera. Keep the peaks, not a copy of every limb at every tick.
 use super::record::Beat;
 use super::{About, Fall, Finding, JointAngle, LimbPeak, Recovery};
-use crate::bodies::doll::capsule;
 use crate::physics::{Body, BodyKind, Character, Collider, Filter, Joint, JointKind, Physics};
 use agentengine_animation::{Animator, Doll, DollPhase, Library, Limb, LimbPlan, Overlay};
-use agentengine_core::{Tick, Vec3};
+use agentengine_core::Tick;
 use agentengine_world::{Entity, Transform, World};
 use std::collections::BTreeMap;
 
@@ -20,11 +19,19 @@ const FAST: f64 = 50.;
 /// What can only be seen inside Step::physics. These samples belong to one tick, never to a save.
 #[derive(Default)]
 pub(crate) struct DollObservation {
+    // Cloned worlds can have identical handles. Compare their locations only within this tick,
+    // before copying any measurements to the log. Neither a save nor a hash sees these keys.
+    worlds: BTreeMap<usize, WorldStep>,
+}
+
+#[derive(Default)]
+struct WorldStep {
     lost: Vec<Lost>,
     solved: BTreeMap<Entity, Solved>,
 }
 
 struct Solved {
+    held: bool,
     asleep: bool,
     depth: Option<f64>,
 }
@@ -44,6 +51,7 @@ struct Missing {
 }
 
 const DISCONNECTED: &str = "is missing or disconnected";
+const UNFASTENED: &str = "was not fastened by the solver";
 
 fn observed(doll: &Doll) -> bool {
     doll.physical() && matches!(doll.phase, DollPhase::Falling | DollPhase::Lying)
@@ -83,12 +91,19 @@ fn disconnected(world: &World, figure: Entity, doll: &Doll, i: usize, part: &Lim
 
 impl DollObservation {
     pub(super) fn clear(&mut self) {
-        self.lost.clear();
-        self.solved.clear();
+        self.worlds.clear();
+    }
+
+    fn sample(&mut self, world: &World) -> &mut WorldStep {
+        self.worlds.entry(std::ptr::from_ref(world).addr()).or_default()
+    }
+
+    fn recorded(&self, world: &World) -> Option<&WorldStep> {
+        self.worlds.get(&std::ptr::from_ref(world).addr())
     }
 
     pub(super) fn lost_joint(&self) -> bool {
-        !self.lost.is_empty()
+        self.worlds.values().any(|step| !step.lost.is_empty())
     }
 
     /// A broken chain is discarded before the solver runs. A removed figure has no chain to check.
@@ -114,7 +129,7 @@ impl DollObservation {
                     })
                     .map(|((_, here), (_, up))| part.angles(up.rotation.inverse() * here.rotation));
                 let joint = Missing { bone: bone.name.clone(), problem, angles };
-                self.lost.push(Lost { figure, plan: plan.id, limbs: doll.limbs.clone(), joint });
+                self.sample(world).lost.push(Lost { figure, plan: plan.id, limbs: doll.limbs.clone(), joint });
                 break;
             }
         }
@@ -122,12 +137,14 @@ impl DollObservation {
 
     /// Use the solver that actually stepped the limbs. A game can own several.
     pub(crate) fn after(&mut self, world: &World, physics: &Physics) {
+        let step = self.sample(world);
         for (_, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
             for &entity in &doll.limbs {
-                let Some(here) = world.get::<Transform>(entity) else { continue };
                 let asleep = physics.is_asleep(entity);
-                let depth = world.get::<Collider>(entity).and_then(|shape| depth(physics, here, shape));
-                self.solved.insert(entity, Solved { asleep, depth });
+                let depth = depth(physics, entity);
+                // A refused joint can keep both its component and its target. Zero force still means fastened.
+                let held = physics.joint_force(entity).is_some();
+                step.solved.insert(entity, Solved { held, asleep, depth });
             }
         }
     }
@@ -182,6 +199,7 @@ impl Falls {
         beat: &Beat,
     ) {
         let tick = beat.tick;
+        let observation = observation.and_then(|o| o.recorded(world));
         for lost in observation.into_iter().flat_map(|o| &o.lost) {
             if !world.has::<Animator>(lost.figure) {
                 continue;
@@ -226,7 +244,6 @@ impl Falls {
                 index
             });
             let own = &mut self.seen[index];
-            let first = previous.is_none() && !lying && doll.since == 1;
             let fall = &mut own.fall;
             fall.ticks[1] = tick;
             if lying && fall.rest_tick.is_none() {
@@ -243,15 +260,16 @@ impl Falls {
             let place = |i| limb(world, figure, doll, i);
             for (i, part) in plan.limbs.iter().enumerate() {
                 let Some(bone) = rig.skeleton.bones.get(part.bone).map(|bone| bone.name.as_str()) else { continue };
-                let broken = |angles| (Missing { bone: bone.to_owned(), problem: DISCONNECTED, angles }, tick);
+                let broken = |problem, angles| (Missing { bone: bone.to_owned(), problem, angles }, tick);
                 let Some((entity, here)) = place(i) else {
-                    own.broken.get_or_insert_with(|| broken(None));
+                    own.broken.get_or_insert_with(|| broken(DISCONNECTED, None));
                     continue;
                 };
                 if let Some(body) = world.get::<Body>(entity) {
                     peak(&mut fall.speed, bone, tick, body.velocity.length());
                 }
-                if let Some(solved) = observation.and_then(|o| o.solved.get(&entity)) {
+                let solved = observation.and_then(|o| o.solved.get(&entity));
+                if let Some(solved) = solved {
                     if lying && !solved.asleep {
                         own.awake.get_or_insert_with(|| (bone.to_owned(), tick));
                     }
@@ -260,9 +278,14 @@ impl Falls {
                     }
                 }
                 let Some((parent, up)) = part.parent.and_then(|p| place(usize::from(p))) else { continue };
+                // Starting a watch during a freeze can show age one for a solve that happened earlier.
+                let first = previous.is_none() && !lying && doll.since == 1 && solved.is_some();
                 let relative = up.rotation.inverse() * here.rotation;
                 let joint = world.get::<Joint>(entity).filter(|joint| joint.to == Some(parent));
                 if let Some(Joint { anchor, to_anchor: Some(other), kind: JointKind::Limb { aim, .. }, .. }) = joint {
+                    if solved.is_some_and(|sample| !sample.held) {
+                        own.broken.get_or_insert_with(|| broken(UNFASTENED, Some(part.angles(relative))));
+                    }
                     let gap = (here.matrix() * *anchor).distance_to(up.matrix() * *other) * 1e3;
                     peak(&mut fall.gap, bone, tick, gap);
                     if lying {
@@ -274,7 +297,7 @@ impl Falls {
                         own.inherited[i] = Handover { start: Some(start), left: start };
                     }
                 } else {
-                    own.broken.get_or_insert_with(|| broken(Some(part.angles(relative))));
+                    own.broken.get_or_insert_with(|| broken(DISCONNECTED, Some(part.angles(relative))));
                 }
                 let outside = part.excess(relative);
                 for (side, raw) in outside.into_iter().enumerate() {
@@ -352,39 +375,21 @@ impl Angle<'_> {
 pub(crate) fn doll_overlay(world: &World, library: &Library) -> Overlay {
     let mut out = Overlay::default();
     agentengine_animation::doll::overlay_with(world, library, &mut out, |entity, here| {
-        capsule(here, world.get::<Collider>(entity)?)
+        world.get::<Collider>(entity)?.capsule_at(here)
     });
     out
 }
 
-/// Test the end caps and the middle against scenery. A slope's normal gives the depth,
-/// and the other limbs of a pile cannot be mistaken for the floor.
-fn depth(physics: &Physics, here: &Transform, collider: &Collider) -> Option<f64> {
-    let (a, b, radius) = capsule(here, collider)?;
-    let below = |point: Vec3| {
-        let mut filter = Filter::all().still();
-        let mut deepest = None;
-        while let Some(hit) = physics.closest(point, radius, &filter) {
-            if hit.distance > 0. {
-                if hit.normal.y > 0.5 {
-                    // Every remaining surface is farther away.
-                    return Some(deepest.unwrap_or(f64::from((radius - hit.distance).max(0.))));
-                }
-            } else {
-                // Inside a solid, measure back to its own upper face. A shelf above it can be nearer to the ray.
-                let up = radius.max(0.5);
-                let top = physics.ray_all(point + Vec3::UP * f64::from(up), Vec3::DOWN, up, &filter);
-                if let Some(face) = top.iter().find(|h| h.entity == hit.entity && h.normal.y > 0.5) {
-                    let amount = f64::from(radius) + (face.point - point).dot(face.normal);
-                    deepest = Some(amount.max(deepest.unwrap_or(0.)));
-                }
-            }
-            // A nearby wall can hide the floor from the first closest-point query.
-            filter = filter.without(hit.entity);
+/// The deepest supporting face of any part. Inspect the same shapes and layer
+/// masks that stopped the limb, even when a wall and the floor share a collider.
+fn depth(physics: &Physics, limb: Entity) -> Option<f64> {
+    let mut deepest: Option<f64> = None;
+    physics.penetrations(limb, &Filter::all().still(), |_, normal, distance| {
+        if normal.y > 0.5 {
+            deepest = Some(f64::from(distance).max(deepest.unwrap_or_default()));
         }
-        deepest
-    };
-    [a, (a + b) * 0.5, b].into_iter().filter_map(below).reduce(f64::max)
+    });
+    deepest
 }
 
 impl Observed {
@@ -407,6 +412,11 @@ impl Observed {
         if let Some((Missing { bone, problem, angles }, tick)) = self.broken {
             let measured =
                 angles.map_or_else(String::new, |(swing, twist)| format!(", swing {swing:.1}°, twist {twist:.1}°"));
+            let fix = if problem == UNFASTENED {
+                "check `physics/problems` for this limb and correct the joint axis, anchors or limits"
+            } else {
+                "keep each limb as a separate dynamic body with its collider and joint until the figure gets up"
+            };
             bad(
                 "broken",
                 tick,
@@ -414,7 +424,7 @@ impl Observed {
                 "joint",
                 format!("the joint at `{bone}` {problem}{measured}"),
                 "the limb no longer belongs to an intact chain of bodies",
-                "keep each limb as a separate dynamic body with its collider and joint until the figure gets up",
+                fix,
             );
         }
         // The handover explains a peak. Every solved pose must still respect the limit.

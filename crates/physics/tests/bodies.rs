@@ -418,6 +418,34 @@ fn a_ray_for_a_collider_requires_both_layer_masks() {
 }
 
 #[test]
+fn a_sweep_can_leave_a_floor_and_stops_short_of_a_second_surface() {
+    let mut scene = Scene::new();
+    let actor = scene.add(
+        "actor",
+        at(0., 0.1, 0.),
+        Some(Body::dynamic()),
+        Collider::capsule(0.1, 0.4).on("actor").hitting("room"),
+    );
+    let slab = Collider::cuboid(Vec3::new(3., 0.2, 3.)).on("room").hitting("actor");
+    let floor = scene.add("floor", at(0., -0.1, 0.), None, slab.clone());
+    scene.add("trim", at(0., 0.4, 0.), None, slab.clone().hitting("trim"));
+    let top = scene.add("ceiling", at(0., 1., 0.), None, slab);
+    scene.physics.sync(&mut scene.world);
+    let filter = Filter::all();
+    let sweep = |offset| scene.physics.sweep(actor, Vec3::UP * offset, Vec3::UP, &filter).unwrap();
+    assert_eq!(sweep(0.).entity, top);
+    near(sweep(0.).distance, 0.6, 0.001);
+    near(sweep(0.2).distance, 0.4, 0.001);
+    let mut found = Vec::new();
+    scene.physics.penetrations(actor, &filter, |e, normal, depth| found.push((e, normal, depth)));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, floor);
+    assert!(found[0].1.y > 0.999);
+    near(found[0].2, 0.1, 0.001);
+    assert_eq!(scene.place(actor), Vec3::UP * 0.1);
+}
+
+#[test]
 fn questions() {
     let mut scene = Scene::with_floor();
     let [near_by, far] = [3., 6.].map(|x| scene.crate_at(x, 1., 0.));

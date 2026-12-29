@@ -238,6 +238,58 @@ impl Physics {
         })
     }
 
+    /// Move the collider from its last solved position plus a translation. Use its actual
+    /// shape and collision layers, skip its own body and let it leave an existing overlap.
+    /// Only a question, like [Self::cast]. It does not move the body.
+    pub fn sweep(&self, entity: Entity, shift: Point, motion: Point, filter: &Filter) -> Option<Hit> {
+        let handle = self.link(entity)?.collider.as_ref()?.handle?;
+        let source = self.state.colliders.get(handle)?;
+        let mut from = *source.position();
+        from.translation += inward(shift);
+        let motion = inward(motion);
+        let options = ShapeCastOptions {
+            max_time_of_impact: 1.,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: true,
+            ..Default::default()
+        };
+        self.asking(filter, |mut ask| {
+            ask.filter.groups = Some(source.collision_groups());
+            ask.filter.exclude_collider = Some(handle);
+            ask.filter.exclude_rigid_body = source.parent();
+            let (other, hit) = ask.cast_shape(&from, motion, source.shape(), options)?;
+            let solid = self.state.colliders.get(other)?;
+            let normal = if hit.time_of_impact == 0. { Vector::ZERO } else { hit.normal1 };
+            Some(Hit::new(solid, hit.witness1, normal, hit.time_of_impact * motion.length()))
+        })
+    }
+
+    /// Visit the penetrations of a collider at its last step or sync. For each overlapping
+    /// part give its entity, the direction out and the depth. A wall and floor in a single
+    /// compound can both contribute. Use both sides' collision layers and skip the same body.
+    pub fn penetrations(&self, entity: Entity, filter: &Filter, mut visit: impl FnMut(Entity, Point, f32)) {
+        let Some(handle) = self.link(entity).and_then(|l| l.collider.as_ref()?.handle) else { return };
+        let Some(source) = self.state.colliders.get(handle) else { return };
+        let query = self.state.narrow.query_dispatcher();
+        self.asking(filter, |mut ask| {
+            ask.filter.groups = Some(source.collision_groups());
+            ask.filter.exclude_collider = Some(handle);
+            ask.filter.exclude_rigid_body = source.parent();
+            for (_, other) in ask.intersect_aabb_conservative(source.compute_aabb()) {
+                let relative = other.position().inv_mul(source.position());
+                let bounds = source.shape().compute_aabb(&relative);
+                super::walk::each_part(other.position(), other.shape(), &bounds, &mut |at, part| {
+                    let relative = at.inv_mul(source.position());
+                    if let Ok(Some(hit)) = query.contact(&relative, part, source.shape(), 0.)
+                        && hit.dist < 0.
+                    {
+                        visit(Entity::from_bits(other.user_data as u64), outward(at.rotation * hit.normal1), -hit.dist);
+                    }
+                });
+            }
+        });
+    }
+
     /// Everything that a shape is in, sorted by entity.
     pub fn overlap(&self, shape: &Shape, place: &Place, filter: &Filter) -> Vec<Entity> {
         let Ok(shape) = build(shape, inward(place.scale), &self.state.models) else { return Vec::new() };
