@@ -60,7 +60,13 @@ pub(super) fn hears<G: Multiplayer>(
         heard.ms
     );
     let problem = if not {
-        if audible || speech.speaks && heard.forwarded > 0 {
+        if speech.speaks && speech.open && heard.forwarded == 0 && !audible {
+            // Also for the fifth who speaks: it takes only one of the others to stop.
+            Some(
+                "the host would send it on: it is still on its way, or four others are louder just now. Look at \
+                 Multiplayer::hears and settings.voice.range",
+            )
+        } else if audible || speech.speaks && (speech.open || heard.forwarded > 0) {
             Some("look at Multiplayer::hears and settings.voice.range. After a change or `speak off` give --max 60")
         } else if !speech.reached || speech.speaks && speech.reaches_ms < 200 {
             // Silence says something only if there was speech to hear, for a whole window.

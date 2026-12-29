@@ -123,7 +123,7 @@ stands still until `step` or `until`. Use `--json` for structured output.
 | `peer 2 predict off`, `peer 2 predict on` | Compare the same controller with and without local prediction. |
 | `peer 2 link --up-ms 30 --down-ms 70 --loss 0.01` | Replace conditions on this link. Unspecified values return to zero and queued packets keep their times. |
 | `peer 2 speak`, `peer 2 speak off` | Hold the talk key of the game, with a generated voice as the microphone, or take both away. Needs the feature `voice` and `settings.voice.on`. |
-| `peer 1 hears 2 --max 30`, `peer 3 hears 2 --not` | Whether speech of player 2 was audible here in the last 200 ms, how loud, and how many packets the host sent on. `--not` wants 200 ms in which the host had the speech and sent none of it here, or nothing on its way after `speak off`. `--max` waits for either so many ticks. |
+| `peer 1 hears 2 --max 30`, `peer 3 hears 2 --not` | Whether speech of player 2 was audible here in the last 200 ms, how loud, and how many packets the host sent on. `--not` wants 200 ms in which the host had the speech and would send none of it here, or nothing on its way after `speak off`. Four louder speakers are no reason for it. `--max` waits for either so many ticks. |
 | `peer 2 leave`, `join`, `join --rtt-ms 50` | Remove a peer or add one with a fresh id. A plain join takes the initial settings. |
 | `net stats`, `peer 2 stats` | Read the configured delay and jitter, traffic in both directions, queue sizes, substitutions, prediction, corrections and presentation. |
 | `net check`, `record .x/host.replay` | Verify the host against every recorded hash, or save the recording for `agentengine replay`. |
@@ -470,10 +470,11 @@ needs. If you sign it with your own identity, keep that:
 codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$IDENTITY" Game.app
 ditto -c -k --keepParent Game.app Game.zip
 xcrun notarytool submit Game.zip --keychain-profile "$PROFILE" --wait && xcrun stapler staple Game.app
+ditto -c -k --keepParent Game.app Game.zip
 ```
 
-The last two lines let Apple check the game and fasten the answer to it. Without them macOS stops a player who
-opens the downloaded game.
+The third line lets Apple check the game and fastens the answer to it. Without it macOS stops a player who
+opens the downloaded game. The last one packs it again, with the answer, for the players.
 
 With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
 The game can include it in ordinary input, so other players and replays can see the

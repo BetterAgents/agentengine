@@ -183,6 +183,8 @@ pub(in crate::net) struct Speech {
     /// The speaker had a source at some time, and still has one.
     pub spoke: bool,
     pub speaks: bool,
+    /// The host would send it on to this listener. Only four louder speakers can still keep it back.
+    pub open: bool,
     /// Some of it reached the host, and for so many ms it has done so without a gap.
     pub reached: bool,
     pub reaches_ms: u64,
@@ -380,6 +382,14 @@ fn disabled() -> Fault {
 }
 
 impl<G: Multiplayer> NetPlay<G> {
+    /// Speech knows of a new guest at once, before the next tick.
+    pub(super) fn meet(&mut self) -> Result {
+        if self.voice.is_some() {
+            self.chat()?;
+        }
+        Ok(())
+    }
+
     fn chat(&mut self) -> Result<&mut Room> {
         if !self.host.host.session.settings.voice.on {
             return Err(disabled());
@@ -433,6 +443,7 @@ impl<G: Multiplayer> NetPlay<G> {
         Ok(Speech {
             spoke: from.spoke,
             speaks: from.mic.is_some(),
+            open: to.active & (1 << slot) != 0,
             reached: from.reached.is_some(),
             reaches_ms: reaches.map_or(0, |[first, _]| (room.step - first) * 10),
             in_flight: from.mic.is_none() && from.up_due > room.now || to.down_due[slot] > room.now,

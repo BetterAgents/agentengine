@@ -68,22 +68,27 @@ struct Rights(PathBuf);
 
 impl Rights {
     fn new() -> Result<Self> {
+        Self::with(|mut file| file.write_all(format!("{HEAD}\t<key>{MICROPHONE}</key>\n\t<true/>\n{TAIL}").as_bytes()))
+    }
+
+    fn with(write: impl Fn(std::fs::File) -> std::io::Result<()>) -> Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         loop {
             let name = format!("agentengine-{}-{}.entitlements", std::process::id(), NEXT.fetch_add(1, Relaxed));
             let path = std::env::temp_dir().join(name);
+            let fault = |e| {
+                Fault::new(format!("cannot write {}: {e}", path.display()))
+                    .fix("make room in the folder for temporary files, or name another in TMPDIR")
+            };
             match std::fs::File::create_new(&path) {
-                Ok(mut file) => {
-                    let rights = Self(path);
-                    file.write_all(format!("{HEAD}\t<key>{MICROPHONE}</key>\n\t<true/>\n{TAIL}").as_bytes())?;
+                Ok(file) => {
+                    let rights = Self(path.clone());
+                    write(file).map_err(fault)?;
                     return Ok(rights);
                 }
                 // One that an earlier program with this number left behind.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(Fault::new(format!("cannot write {}: {e}", path.display()))
-                        .fix("make room in the folder for temporary files, or name another in TMPDIR"));
-                }
+                Err(e) => return Err(fault(e)),
             }
         }
     }
@@ -182,5 +187,8 @@ fn the_right_to_the_microphone_is_in_the_seal_and_stays_in_the_next_one() -> Res
     assert!(std::fs::read_to_string(&file)?.contains(MICROPHONE));
     drop(rights);
     assert!(!file.exists());
+    // A disk that is full in the middle of it.
+    let full = Rights::with(|_| Err(std::io::ErrorKind::StorageFull.into())).err().unwrap();
+    assert!(full.fix.contains("make room"), "{full}");
     Ok(())
 }

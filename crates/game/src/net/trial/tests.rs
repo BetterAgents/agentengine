@@ -116,15 +116,25 @@ fn a_script_lets_players_speak_and_says_who_hears_them() -> Result {
 fn silence_is_no_answer_before_the_speech_could_have_arrived() -> Result {
     use crate::net::voice::tests::Meter;
     let folder = tempfile::tempdir()?;
-    let run = |steps: Value| {
-        let setup = json!({"seed":7,"players":3,"link":{"up":500,"down":500,"jitter":0,"loss":0.,"duplicate":0.}});
+    let run_with = |players: u32, steps: Value| {
+        let setup =
+            json!({"seed":7,"players":players,"link":{"up":500,"down":500,"jitter":0,"loss":0.,"duplicate":0.}});
         trial::<Meter>(folder.path(), &json!({"test":{"setup":setup,"steps":steps}}).to_string())
     };
+    let run = |steps| run_with(3, steps);
     let speak = |enabled: bool| json!({"do":"speak","peer":2,"enabled":enabled});
     let step = |count: u64| json!({"do":"step","count":count});
     let deaf = |max: u64| json!({"do":"hears","peer":3,"speaker":2,"not":true,"max":max});
+    // The host has speech, but only from before the route to this listener opened. The rest is on its way.
+    for (players, steps) in [
+        (3, json!([speak(true), step(60), speak(false), speak(true), step(15), deaf(0)])),
+        (2, json!([speak(true), step(60), {"do":"join"}, step(15), deaf(0)])),
+    ] {
+        let fault = run_with(players, steps).unwrap_err().to_string();
+        assert!(fault.contains("the host would send it on"), "{fault}");
+    }
     for (steps, part) in [
-        (json!([speak(true), step(12), deaf(0)]), "silence says nothing"),
+        (json!([speak(true), step(12), deaf(0)]), "the host would send it on"),
         (json!([speak(true), step(40), deaf(0)]), "Multiplayer::hears"),
         // It stopped, and what it said is on its way to the host, and later to the listener.
         (json!([speak(true), step(20), speak(false), step(5), deaf(0)]), "silence says nothing"),
@@ -137,6 +147,39 @@ fn silence_is_no_answer_before_the_speech_could_have_arrived() -> Result {
     }
     let answer = run(json!([speak(true), step(20), speak(false), deaf(200)]))?;
     assert!(answer["results"][0]["tick"].as_u64() > Some(80), "{answer}");
+    Ok(())
+}
+
+#[cfg(feature = "voice")]
+#[test]
+fn somebody_who_came_just_now_is_waited_for() -> Result {
+    use crate::net::voice::tests::Meter;
+    let folder = tempfile::tempdir()?;
+    let answer = trial::<Meter>(
+        folder.path(),
+        &request(json!([
+            {"do":"speak","peer":2,"enabled":true},
+            {"do":"step","count":20},
+            {"do":"join"},
+            {"do":"hears","peer":3,"speaker":2,"not":false,"max":60}
+        ]))
+        .to_string(),
+    )?;
+    assert!(answer["tick"].as_u64() > Some(20), "{answer}");
+    Ok(())
+}
+
+/// The rule keeps the speech away here, and even that is known only after some has reached the host.
+#[cfg(feature = "voice")]
+#[test]
+fn a_closed_route_is_silent_only_once_there_was_speech_for_it() -> Result {
+    use crate::net::voice::tests::Meter;
+    let mut room = crate::net::NetPlay::<Meter>::with(7, 3, crate::net::Network::rtt(400))?;
+    super::voice::speak(&mut room, 2, true)?;
+    room.mute(3, 2, true)?.step(20)?;
+    assert!(super::voice::hears(&room, 3, 2, true)?.unwrap_err().fix.contains("silence says nothing"));
+    room.step(20)?;
+    super::voice::hears(&room, 3, 2, true)??;
     Ok(())
 }
 

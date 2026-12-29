@@ -56,9 +56,12 @@ pub(super) struct Capture {
     told: Option<Instant>,
     /// The system was asked and has not answered yet.
     asked: bool,
-    /// The microphone gives nothing but zeros, and since when that is told. Once for each source.
-    zeros: bool,
+    /// What the system says about the microphone, after it was asked if need be, and without that.
+    system: [fn() -> Result<bool>; 2],
+    /// Since when it is told that the microphone gives nothing but zeros, once for each source, and whether sound has
+    /// come since then.
     silence: Option<Instant>,
+    sound: bool,
 }
 
 impl Capture {
@@ -91,8 +94,9 @@ impl Capture {
             installed: None,
             told: None,
             asked: false,
-            zeros: false,
+            system: [agentengine_voice::allowed, || agentengine_voice::Right::now().check()],
             silence: None,
+            sound: false,
         }
     }
 
@@ -102,7 +106,7 @@ impl Capture {
 
     pub fn notice(&self) -> Option<&'static str> {
         let text = match self.consent {
-            Consent::Allowed if self.zeros && self.silence.is_some_and(|at| at.elapsed() < SHOWN) => {
+            Consent::Allowed if !self.sound && self.silence.is_some_and(|at| at.elapsed() < SHOWN) => {
                 "Your microphone gives only silence.\nCheck its switch, the chosen input and the privacy settings."
             }
             Consent::Asking if self.open => {
@@ -144,7 +148,7 @@ impl Capture {
         self.answer_key = None;
         self.answer_text = false;
         self.installed = None;
-        (self.zeros, self.silence) = (false, None);
+        self.silence = None;
         worker.input(None, None, How::default());
         if matches!(self.consent, Consent::Asking | Consent::Pending) {
             self.consent = Consent::Idle;
@@ -252,12 +256,13 @@ impl Capture {
         false
     }
 
-    /// Tell of a microphone that is mute, as long as it is, but only once for each time that it was switched on.
-    fn listen(&mut self, zeros: bool) {
-        self.zeros = zeros && self.installed.is_some() && (self.held || self.open);
-        if self.zeros && self.silence.is_none() {
-            self.silence = Some(Instant::now());
+    /// Tell of a microphone that is mute, also after a short press, until sound comes. Only once for each time that it
+    /// was switched on.
+    fn listen(&mut self, input: &agentengine_voice::Capture) {
+        if input.zeros && self.silence.is_none() {
+            (self.silence, self.sound) = (Some(Instant::now()), false);
         }
+        self.sound |= input.level > 0.;
     }
 
     /// The player has let the talk key go, or the question of the system took the focus. Without a word here nobody
@@ -281,9 +286,11 @@ impl Capture {
             self.stop(worker);
             return self.deny(fault);
         }
-        self.listen(self.installed.is_some() && worker.state().capture.zeros);
+        if self.installed.is_some() {
+            self.listen(&worker.state().capture);
+        }
         if self.asked && self.focused && self.consent == Consent::Allowed {
-            self.answered(agentengine_voice::Right::now().check());
+            self.answered(self.system[1]());
         }
         if !self.held || self.consent != Consent::Pending {
             return;
@@ -291,7 +298,7 @@ impl Capture {
         let system = self.permission.is_none() && self.source().is_none();
         let permission = match self.permission {
             Some(check) => check(),
-            None if system => agentengine_voice::allowed(),
+            None if system => self.system[0](),
             None => Ok(true),
         };
         self.asked = system && permission == Ok(false);
@@ -554,69 +561,71 @@ mod tests {
         Ok(())
     }
 
-    /// Nobody asks the real system here: its answer is given.
+    /// The answers of the system are made up, and no real microphone is opened.
     #[test]
     fn a_yes_to_the_system_after_the_key_was_released_is_told_once() -> Result {
         let worker = worker()?;
-        let settings =
-            crate::Voice { on: true, from: Some(|| Ok(Box::new(Tone::new(229., 0.25)?))), ..crate::Voice::off() };
-        let mut capture = Capture::new(&settings);
+        let mut capture = Capture::new(&crate::Voice { on: true, ..crate::Voice::off() });
+        capture.system = [|| Ok(false), || Ok(false)];
         capture.event(&worker, &key(KEY_V, true), false);
         capture.presented();
         capture.event(&worker, &key(KEY_Y, true), false);
-        capture.asked = true;
+        let poll = |capture: &mut Capture| capture.poll(&worker, || None);
+        poll(&mut capture);
+        assert_eq!(capture.consent, Consent::Pending);
         capture.event(&worker, &Input::Focus(false), false);
+        capture.system[1] = || Ok(true);
+        poll(&mut capture);
+        assert!(capture.notice().is_none(), "nobody looks at the window");
         capture.event(&worker, &Input::Focus(true), false);
-        capture.answered(Ok(false));
-        assert!(capture.asked && capture.notice().is_none());
-        capture.answered(Ok(true));
-        assert!(!capture.asked && capture.notice().unwrap().contains("Press talk"));
+        poll(&mut capture);
+        assert_eq!(capture.consent, Consent::Ready);
+        assert!(capture.notice().unwrap().contains("Press talk"));
         // One press is enough, and then nothing stands in the way.
+        capture.from = Some(|| Ok(Box::new(Tone::new(229., 0.25)?)));
         capture.event(&worker, &key(KEY_V, true), false);
-        capture.poll(&worker, || None);
+        poll(&mut capture);
         assert!(capture.installed.is_some() && capture.notice().is_none());
-        capture.answered(Err(Fault::new("refused").fix("allow it")));
+        // A no, after the key was released.
+        let mut capture = Capture::new(&crate::Voice { on: true, ..crate::Voice::off() });
+        capture.system = [|| Ok(false), || Err(Fault::new("refused").fix("allow it"))];
+        (capture.consent, capture.asked) = (Consent::Allowed, true);
+        poll(&mut capture);
         assert!(capture.consent == Consent::Denied && capture.notice().unwrap().contains("Microphone off"));
         Ok(())
     }
 
     #[test]
     fn a_mute_microphone_is_told_once_for_each_time_it_was_switched_on() -> Result {
+        use agentengine_voice::Capture as Heard;
         let worker = worker()?;
-        for open in [false, true] {
-            let settings = crate::Voice {
-                on: true,
-                open,
-                from: Some(|| Ok(Box::new(Tone::new(227., 0.)?))),
-                ..crate::Voice::off()
-            };
-            let mut capture = Capture::new(&settings);
-            capture.listen(true);
-            assert!(capture.notice().is_none());
-            capture.event(&worker, &key(KEY_V, true), false);
-            capture.presented();
-            capture.event(&worker, &key(KEY_Y, true), false);
-            capture.poll(&worker, || None);
-            assert!(capture.notice().is_none());
-            capture.listen(true);
-            let text = capture.notice().unwrap();
-            assert!(text.contains("silence") && text.contains("privacy") && !text.contains("denied"), "{text}");
-            capture.notice = Some(|consent| if consent == Consent::Allowed { "Stille" } else { "" });
-            assert_eq!(capture.notice(), Some("Stille"));
-            // Automatic speech goes on without the key.
-            capture.event(&worker, &key(KEY_V, false), false);
-            capture.listen(true);
-            assert_eq!(capture.notice().is_some(), open);
-            capture.listen(false);
-            assert!(capture.notice().is_none());
-            // Not again with each press, but again after the source was changed.
-            capture.silence = Instant::now().checked_sub(SHOWN);
-            capture.event(&worker, &key(KEY_V, true), false);
-            capture.listen(true);
-            assert!(capture.notice().is_none());
-            capture.stop(&worker);
-            assert!(capture.silence.is_none());
-        }
+        let settings =
+            crate::Voice { on: true, from: Some(|| Ok(Box::new(Tone::new(227., 0.)?))), ..crate::Voice::off() };
+        let mut capture = Capture::new(&settings);
+        capture.event(&worker, &key(KEY_V, true), false);
+        capture.presented();
+        capture.event(&worker, &key(KEY_Y, true), false);
+        capture.poll(&worker, || None);
+        assert!(capture.notice().is_none());
+        capture.listen(&Heard { zeros: true, ..Heard::default() });
+        let text = capture.notice().unwrap();
+        assert!(text.contains("silence") && text.contains("privacy") && !text.contains("denied"), "{text}");
+        capture.notice = Some(|consent| if consent == Consent::Allowed { "Stille" } else { "" });
+        assert_eq!(capture.notice(), Some("Stille"));
+        // After a short press there is still time to read it.
+        capture.event(&worker, &key(KEY_V, false), false);
+        capture.listen(&Heard::default());
+        assert!(capture.notice().is_some());
+        capture.listen(&Heard { level: 0.1, ..Heard::default() });
+        assert!(capture.notice().is_none());
+        // Not again with each press, but again after the source was changed.
+        capture.listen(&Heard { zeros: true, ..Heard::default() });
+        capture.sound = false;
+        capture.silence = Instant::now().checked_sub(SHOWN);
+        capture.listen(&Heard { zeros: true, ..Heard::default() });
+        assert!(capture.notice().is_none());
+        capture.stop(&worker);
+        assert!(capture.silence.is_none());
         Ok(())
     }
 }

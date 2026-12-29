@@ -202,6 +202,8 @@ impl<G: Multiplayer> NetPlay<G> {
     pub fn join(&mut self, network: Network) -> Result<PeerId> {
         let id = self.authority.next();
         self.connect(id, network)?;
+        #[cfg(feature = "voice")]
+        self.meet()?;
         Ok(id)
     }
     /// Discard this connection and all its pending messages. Rejoining gives a new identity.
