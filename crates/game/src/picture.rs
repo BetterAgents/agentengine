@@ -775,6 +775,7 @@ impl Composer {
                 &session.places,
                 shot.weight,
                 &self.library,
+                &self.stage,
                 &mut faults,
             );
             if let Some(eye) = &eye {

@@ -164,6 +164,7 @@ impl Slot {
         }
         if stream.cells.is_some() {
             self.pass.batch.cells.clone_from(&stream.cells);
+            self.pass.batch.update_panels(scene, &view.environment);
         }
         true
     }
@@ -754,7 +755,7 @@ impl Renderer {
         self.baker.prepare_live(gpu, r, view.environment.blockers.is_some())?;
         if view.environment.rays.is_some() {
             r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
-            self.slots[i].pass.load_rays(gpu, &mut r.rays, scene, view)?;
+            self.slots[i].pass.load_rays(gpu, &mut r.rays, view)?;
         }
         self.slots[i].pass.load_mirrors(gpu, scene, view, r)?;
         self.slots[i].loaded = true;
@@ -910,7 +911,7 @@ impl Renderer {
         } else {
             None
         };
-        self.slots[index].pass.step_rays(gpu, graph, &mut self.resources.rays, scene, view, self.skip.as_deref())?;
+        self.slots[index].pass.step_rays(gpu, graph, &mut self.resources.rays, view, self.skip.as_deref())?;
         let probes = view.environment.probes.as_ref();
         if let Some(wanted) = probes {
             let pass = &self.slots[index].pass;
