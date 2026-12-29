@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub(super) fn validate(options: &Options) -> Result {
-    let special = options.crossings != 0 || options.edits != 0 || options.reload != 0 || options.paced;
+    let special = options.crossings != 0 || options.edits != 0 || options.reload != 0 || options.hz.is_some();
     if special && (options.geometry.focus.is_some() || options.hashes.is_some()) {
         return Err(Fault::new("a walk experiment needs its own run").fix("omit --focus and --hashes"));
     }
@@ -19,7 +19,7 @@ pub(super) fn validate(options: &Options) -> Result {
     }
     if options.reload > 0
         && (options.edits > 0
-            || options.paced
+            || options.hz.is_some()
             || options.crossings != 0
             || options.until != u32::MAX
             || options.pictures.is_some()
@@ -66,15 +66,18 @@ pub(super) fn prepare(fixture: &mut fixture::Fixture, options: &Options) -> Resu
     Ok(())
 }
 
-pub(super) fn waits(play: &Play<impl Route>, since: Tick) {
+pub(super) fn waits(play: &Play<impl Route>, since: Tick) -> usize {
+    let mut count = 0;
     for (_, event) in play.log_since(since) {
         if event["wait_ms"].is_number() && event["cell"].is_string() {
+            count += 1;
             println!(
                 "{}",
                 json!({"wait":event, "route_tick":event["tick"].as_u64().unwrap_or(0).saturating_sub(SETTLE)})
             );
         }
     }
+    count
 }
 
 #[derive(Default)]
