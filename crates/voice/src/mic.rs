@@ -554,15 +554,45 @@ where
     Ok(Input { name: choice.name, id: choice.id, play: Box::new(move || stream.play()), read })
 }
 
+// The input and worker clocks are independent. Measure the low point of
+// the queue over two seconds so a burst of callbacks cannot speed up a
+// single block. Keep just over one worker step in hand for a late callback.
+struct InputClock {
+    nominal: u32,
+    low: usize,
+    blocks: u32,
+}
+
+impl InputClock {
+    fn new(nominal: u32) -> Self {
+        Self { nominal, low: usize::MAX, blocks: 0 }
+    }
+
+    fn observe(&mut self, remaining: usize, rate: &mut Resample) {
+        self.low = self.low.min(remaining);
+        self.blocks += 1;
+        if self.blocks == 200 {
+            // Pay back the error over four seconds, at most 0.2% faster
+            // or slower. Keep the interpolation phase across corrections.
+            let target = self.nominal as i32 * 12 / 1000;
+            let limit = self.nominal as i32 / 500;
+            let offset = ((self.low as i32 - target) / 4).clamp(-limit, limit);
+            rate.rate = self.nominal.saturating_add_signed(offset);
+            *self = Self::new(self.nominal);
+        }
+    }
+}
+
 fn buffer<T>(channels: usize, mut rate: Resample) -> (impl FnMut(&[T]), ReadBlock)
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    // A partial block can delay a read by a full worker step. Leave room
-    // for both when the next 1024-frame callback arrives just before a read.
+    // A partial block can delay a read by a full worker step. Allow for
+    // both, the clock reserve and a callback just before a read.
+    let mut clock = InputClock::new(rate.rate);
     let hz = rate.rate as usize;
-    let capacity = hz.div_ceil(10).max(1024 + 2 * hz.div_ceil(100)) * channels;
+    let capacity = hz.div_ceil(10).max(1024 + 3 * hz.div_ceil(100)) * channels;
     let (mut send, mut ring) = RingBuffer::new(capacity);
     let overrun = Arc::new(AtomicBool::new(false));
     let lost = overrun.clone();
@@ -574,8 +604,9 @@ where
     let receive = move |out: &mut [f32], missed: bool| {
         // Keep a partial capture block for the next read. Padding a gap
         // here would split every callback that straddles two worker steps.
-        let ready = ring.slots() / channels >= rate.needed(out.len().min(crate::clean::BLOCK));
-        let count = if ready && !missed && !overrun.load(Ordering::Acquire) {
+        let queued = ring.slots() / channels;
+        let needed = rate.needed(out.len().min(crate::clean::BLOCK));
+        let count = if queued >= needed && !missed && !overrun.load(Ordering::Acquire) {
             read(&mut ring, channels, &mut rate, out)
         } else {
             0
@@ -591,8 +622,13 @@ where
                 pending.commit_all();
             }
             rate.reset();
+            rate.rate = clock.nominal;
+            clock = InputClock::new(clock.nominal);
             // A late worker alone is no sign of life from a silent device.
             return (0, lost || queued != 0);
+        }
+        if out.len() == crate::clean::BLOCK && count == out.len() {
+            clock.observe(queued - needed, &mut rate);
         }
         (count, false)
     };

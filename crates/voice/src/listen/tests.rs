@@ -562,6 +562,26 @@ fn callbacks(blocks: &[usize], batches: Vec<Vec<Packet>>, warmup: i64) -> (Speak
 }
 
 #[test]
+fn the_read_bound_can_grow_past_a_whole_queued_packet() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock { bound: Some(480), ..Clock::default() };
+    let input = packets(3, false);
+    wire.offer(input[0].clone());
+    steps(&mut listener, &wire, &mut ear, 2);
+    wire.offer(input[1].clone());
+    listener.step(&wire, &mut ear);
+    ear.queued -= 480;
+    listener.step(&wire, &mut ear);
+    ear.queued -= 480;
+    assert_eq!(ear.queued, FRAME);
+    ear.bound = Some(1024);
+    listener.step(&wire, &mut ear);
+    assert!(ear.queued >= 1024, "only {} queued", ear.queued);
+    assert_eq!(listener.state()[0].filled, 1);
+}
+
+#[test]
 fn widening_the_read_bound_after_smooth_playback_protects_the_next_callback() {
     let wire = Wire::default();
     let mut listener = Listener::new();
@@ -629,7 +649,7 @@ fn burst_callbacks_have_a_reserve_without_adding_a_packet_to_the_jitter_target()
             assert!(peak <= variation + 40, "{peak} ms with {} callback sizes, jitter {jitter}", blocks.len());
             assert!(shortfall * 100 < input.len() * FRAME, "{shortfall} missing samples");
             if loss == 0 {
-                assert!(report.filled * 100 < input.len() as u64);
+                assert!(report.filled * 100 < input.len() as u64, "{report:?}, blocks {}, jitter {jitter}", blocks[0]);
                 assert_eq!(report.decoded + report.late, input.len() as u64);
             } else {
                 assert!(report.repaired > 0 && report.filled > 0, "{report:?} jitter {jitter}");
@@ -658,7 +678,12 @@ fn faster_and_slower_ears_and_senders_do_not_run_away_from_the_playout_clock() {
                 next += 1;
             }
             listener.step(&wire, &mut ear);
-            assert!(ear.queued <= 3 * FRAME);
+            assert!(
+                ear.queued <= 3 * FRAME,
+                "tick {tick}, interval {interval}, device {device}, {} {:?}",
+                ear.queued,
+                listener.state()[0]
+            );
             peak = peak.max(listener.state()[0].delay_ms);
         }
         let report = listener.state()[0];

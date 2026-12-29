@@ -1,7 +1,7 @@
 //! One playout clock, decoder and packet queue per slot. None of these follow game ticks.
 use crate::{
     Ear, FRAME, Line, Packet, RATE,
-    stretch::Stretch,
+    stretch::{Stretch, Timing},
     wait::{Arrival, Wait},
 };
 use agentengine_core::{Fault, Result};
@@ -297,7 +297,7 @@ impl Slot {
         matches!(arrival, Arrival::Restart(_))
     }
 
-    // Exclude samples already due from the time left to wait for repair.
+    // Exclude samples already due from the estimated playout delay.
     fn available(&mut self, queued: usize, bound: usize) -> usize {
         let step = STEP as usize;
         let consumed = self.queued.saturating_sub(queued);
@@ -314,7 +314,7 @@ impl Slot {
             let remaining = self.callback_lag.map_or(limit, |lag| (lag + step).saturating_sub(consumed));
             self.callback_lag = Some(remaining.min(limit));
         }
-        // A tighter bound permits waiting longer for repair. It says
+        // A tighter bound limits the current lag estimate. It says
         // nothing about the callback phase if the bound changes later.
         queued.saturating_sub(self.callback_lag.unwrap_or(0).min(bound.saturating_sub(step)))
     }
@@ -334,8 +334,9 @@ impl Slot {
         report.target_ms = (target / MS) as u32;
         let earliest = self.wait.earliest(seq);
         let queued = ear.waiting(speaker);
-        let available = self.available(queued, ear.read_bound(speaker));
-        if queued >= RESERVE {
+        let bound = ear.read_bound(speaker);
+        let available = self.available(queued, bound);
+        if queued >= RESERVE.max(bound) {
             return Ok(());
         }
         let at = now + queued as i64;
@@ -347,7 +348,30 @@ impl Slot {
             now + available as i64
         };
         let present = self.packets.front().is_some_and(|&(n, _)| n == seq);
-        if start >= now + STEP && (start > at || !present) {
+        // History estimates delay, but only the sink can bound its next
+        // pull. Wait for repair only if that entire pull is covered.
+        if self.buffered && !present {
+            if queued >= bound {
+                return Ok(());
+            }
+            // Playout may have held back the end of an already decoded
+            // wave. Use it before declaring the next packet lost.
+            let deficit = bound - queued;
+            if let Some(stream) = &mut self.stream
+                && let Some(tail) = stream.stretch.take(deficit)
+            {
+                let mut extra = [0.; FRAME];
+                report.level = 0.;
+                for (sample, &v) in extra.iter_mut().zip(tail) {
+                    *sample = (v * stream.gain).clamp(-1., 1.);
+                    report.level = report.level.max(sample.abs());
+                }
+                ear.push(speaker, &extra[..deficit]);
+                self.queued += deficit;
+                self.due += deficit as i64;
+                return Ok(());
+            }
+        } else if start >= now + STEP && (start > at || !present) {
             return Ok(());
         }
         self.played = Some(seq);
@@ -357,11 +381,15 @@ impl Slot {
             self.stream = Some(Box::new(Stream::new(speaker)?));
         }
         let stream = self.stream.as_mut().unwrap();
+        // One step before the latest expected arrival, keep enough in the
+        // ear for the entire read. The advertised jitter target stays put.
+        let jitter = target - FRAME as i64;
+        let reserve = if self.buffered { (jitter - STEP).max(0) + bound.min(RESERVE) as i64 } else { 0 };
         let delay = (start - earliest).max(0);
         report.delay_ms = ((delay + stream.stretch.pending() as i64 + MS / 2) / MS) as u32;
         let mut out = [0.; 2 * FRAME];
-        let (len, last) =
-            stream.render(speaker, packet.as_ref(), following, delay, target, volume, report, &mut out)?;
+        let timing = Timing { delay, target, reserve };
+        let (len, last) = stream.render(speaker, packet.as_ref(), following, timing, volume, report, &mut out)?;
         self.due = start + len as i64;
         ear.push(speaker, &out[..len]);
         self.queued += len;
@@ -398,8 +426,7 @@ impl Stream {
         speaker: u8,
         packet: Option<&Packet>,
         following: Option<&Packet>,
-        delay: i64,
-        target: i64,
+        timing: Timing,
         volume: f32,
         report: &mut Speaker,
         out: &mut [f32; 2 * FRAME],
@@ -440,7 +467,7 @@ impl Stream {
         }
 
         let last = packet.is_some_and(|p| p.last) || self.missing == FILL;
-        let timing = (self.missing == 0).then_some((delay, target));
+        let timing = (self.missing == 0).then_some(timing);
         let len = self.stretch.process(&pcm, timing, last, out);
         let gain = volume * (1. - f32::from(self.missing) / f32::from(FILL));
         let fade = 5 * MS as usize;

@@ -16,7 +16,7 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
 - `set(slot, volume)` uses linear gain from 0 to 2. Zero mutes and clears the
   decoder, pending speech and measurements. A temporary mute keeps the newest
   discarded packet number so delayed copies stay silent. When a player leaves,
-  close reception and call [`Voice::reset`] outside adapter locks. It clears
+  close reception and call [`Voice::reset`]. It clears
   the old queue before returning and forgets the packet number so a
   replacement can start at zero. Clear saved discard numbers before
   enabling the new peer. The slot stays muted until a positive
@@ -25,6 +25,8 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
   against the active roster. A slot alone cannot distinguish a delayed packet
   from a former occupant. Reject stale memberships in both [`Line::next`]
   and [`Line::clear`] before handing packets to the listener.
+  Call [`Voice::set`] and [`Voice::reset`] outside adapter locks. Keep adapters
+  bounded and avoid calling back into the worker from them.
   Buffered adapters must implement [`Line::clear`] and [`Ear::clear`]. Detach that
   slot's bounded packet queue and release any locks before passing the removed
   packets to `discarded`. Clear queued audio even on a quick mute and unmute.
@@ -42,6 +44,9 @@ zeros can also mean a silent device or a hardware mute.
 Buffered inputs implement [`Mic::read_block`] to discard stale samples on a
 missed deadline or overrun. Report an interruption so the worker drops partial
 packets and realigns echo cancellation. [`Mic::close`] also clears pending input.
+For live capture the worker tracks the lowest queue depth over two seconds.
+It adjusts the conversion rate by at most 0.2% to keep a small reserve as
+the device clock drifts. A missed deadline or overrun resets the correction.
 
 `File::wav(bytes)` accepts mono and stereo WAV with 8, 16, 24 or 32-bit PCM or
 32-bit float samples. `Tone::new(hz, amplitude)` supplies a generated signal.
@@ -63,7 +68,8 @@ the total samples the sink can take in the next 10 ms. The default of 1,504
 covers variable callbacks up to 1,024 samples. A sink guaranteed to consume
 480 samples per step can return 480 to leave more time for repair.
 
-The listener waits while queued samples can cover the next read,
+The listener can release the unplayed end of a decoded wave to cover the next
+read. It waits for a missing packet only while the queue covers that read,
 then uses repair data from the following packet when available or up to 100 ms
 of fading Opus concealment. A gap after `last` is silence. A jump over five
 seconds starts anew. The first packet supplies 960 samples. A sink that may

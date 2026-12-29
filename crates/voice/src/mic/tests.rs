@@ -333,6 +333,81 @@ fn talk_recurring_1024_frame_callbacks_at_8_khz_keep_every_sample() {
 }
 
 #[test]
+fn talk_capture_tracks_fast_and_slow_clocks_without_growing_delay() {
+    // Start at 2.5 ms. At 8 kHz and +100 ppm, callback 355 arrives just
+    // before worker tick 4531. A bigger ring alone only postpones the loss.
+    for (hz, size, drift) in [
+        (8000, 1024, 100),
+        (11025, 512, 500),
+        (44100, 256, 500),
+        (48000, 1024, 100),
+        (48000, 480, 500),
+        (96000, 1024, 500),
+    ] {
+        for ppm in [drift, -drift] {
+            let (mut record, mut read) = buffer(1, Resample::new(hz).unwrap());
+            let mut mono = [0.; 480];
+            let mut data = vec![0f32; size];
+            let scale = 256. * hz as f32;
+            let phase = u64::from(hz) / 400;
+            let mut written = 0u64;
+            let mut low = f32::MAX;
+            let mut high = f32::MIN;
+            // Simulate more than two whole steps of accumulated drift.
+            let ticks = if drift == 100 { 24_000 } else { 6000 };
+            for tick in 0..=ticks {
+                let now = tick * u64::from(hz) * (1_000_000 + ppm) as u64 / 100_000_000;
+                while phase + written <= now {
+                    // The ramp encodes the original sample position. Read
+                    // latency from the output, including any resampling.
+                    for sample in &mut data {
+                        written += 1;
+                        *sample = written as f32 / scale;
+                    }
+                    record(&data);
+                }
+                let (n, interrupted) = read(&mut mono, false);
+                assert!(!interrupted, "overrun at {hz} Hz, {ppm} ppm, tick {tick}");
+                if tick >= 200 {
+                    assert_eq!(n, 480, "starvation at {hz} Hz, {ppm} ppm, tick {tick}");
+                }
+                if tick >= 2000 {
+                    let delay = (now - phase) as f32 - mono[479] * scale;
+                    let ms = delay * 1000. / hz as f32;
+                    low = low.min(ms);
+                    high = high.max(ms);
+                }
+            }
+            assert!(high <= 20. && high - low < 15., "{hz} Hz, {ppm} ppm, {low}..{high} ms");
+        }
+    }
+}
+
+#[test]
+fn talk_capture_forgets_the_clock_correction_after_a_gap() {
+    for missed in [false, true] {
+        let (mut record, mut read) = buffer(1, Resample::new(RATE).unwrap());
+        let mut mono = [0.; 480];
+        for _ in 0..275 {
+            record(&[0.5f32; 480]);
+            assert_eq!(read(&mut mono, false), (480, false));
+        }
+        if !missed {
+            record(&[1.; 4800]);
+        }
+        // The clock has built up a reserve despite the exact 480-frame
+        // callbacks. Neither it nor its old rate may survive the flush.
+        assert_eq!(read(&mut mono, missed), (0, true));
+        let ramp: [f32; 480] = std::array::from_fn(|i| i as f32 / 480.);
+        for _ in 0..200 {
+            record(&ramp);
+            assert_eq!(read(&mut mono, false), (480, false));
+            assert_eq!(mono, ramp);
+        }
+    }
+}
+
+#[test]
 fn talk_recovers_after_a_full_low_rate_ring_and_reports_persistent_overruns() {
     let (mut record, read) = buffer(1, Resample::new(8000).unwrap());
     let input = Input { name: "test".into(), id: "test".into(), play: Box::new(|| Ok(())), read };
