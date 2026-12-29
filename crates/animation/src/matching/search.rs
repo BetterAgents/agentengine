@@ -479,15 +479,16 @@ impl Motions {
             None => [19, 20].map(|lane| [low[lane].into(), high[lane].into()]),
             Some((speed, span)) => span.ends(span.haste(speed)),
         };
-        let off = |lane: usize, x: f32, [from, to]: [i64; 2]| {
+        let off = |lane: usize, x: f64, [from, to]: [i64; 2]| {
             let [mean, scale] = self.scale[lane].map(f64::from);
-            // A millimetre more on both sides makes up for rounding. What lies beyond the largest number has no limit.
-            let from =
-                if from > i16::MIN.into() { from as f64 * scale / f64::from(UNIT) + mean - 0.001 } else { f64::MIN };
-            let to = if to < i16::MAX.into() { to as f64 * scale / f64::from(UNIT) + mean + 0.001 } else { f64::MAX };
-            f64::from(x) - f64::from(x).max(from).min(to)
+            let unit = scale / f64::from(UNIT);
+            // A little more on both sides makes up for rounding. What lies beyond the largest number has no limit.
+            let more = unit + 0.001;
+            let from = if from > i16::MIN.into() { from as f64 * unit + mean - more } else { f64::MIN };
+            let to = if to < i16::MAX.into() { to as f64 * unit + mean + more } else { f64::MAX };
+            x - x.max(from).min(to)
         };
-        real::hypot(off(19, place.x, ends[0]), off(20, place.z, ends[1])) > reach
+        real::hypot(off(19, place.x(), ends[0]), off(20, place.z(), ends[1])) > reach
     }
 
     // The cheapest row that `allow` takes. It takes none that ends its second farther from a place than `within` says,
@@ -539,6 +540,8 @@ impl Motions {
                 if (small(first, best.0), first) >= best {
                     continue;
                 }
+                #[cfg(test)]
+                BOXES.set(BOXES.get() + 1);
                 for i in first..(first + SMALL).min(n) {
                     // Ask last, and only for a row that would win. It costs more than the distance.
                     let row = (cost(i, best.0), i);
@@ -629,5 +632,7 @@ fn the_spring_halves_the_error_at_a_fifth_of_a_second() {
 #[cfg(test)]
 thread_local! {
     pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The small boxes whose rows were compared.
+    pub(super) static BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

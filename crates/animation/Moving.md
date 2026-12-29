@@ -15,8 +15,10 @@ clips_from = "animations/person.glb"          # Or several. Each is read once, w
 - Who lies, sits or kneels in a clip does so on the floor, whatever the length of the legs. For that each figure keeps
   its own height of the hips, worked out from its skin when it is loaded. In the air, on a wall and on a chair the hips
   keep the height of the clip. A fast roll can still sink in or hover, and tails, cloaks and held things may sink in.
-  A clip with a word in its name that starts with `swim`, `float` or `dive` has no floor and is played as it is, so one
-  that lands on a floor, such as `dive_roll`, needs another name.
+  So does an arm that is longer than that of the file and goes through the floor for a moment.
+- A clip with a word in its name that starts with `swim`, `float` or `dive` has no floor and is played as it is.
+  `[clips.drown]` with `floor = false` says so of another one, and `[clips.dive_roll]` with `floor = true` gives a floor to
+  one that lands. `agentengine check --model hero.glb --graph fighter` names those without a floor, and why.
 - A model that is only a part of a body, such as the arms of a first person view, is not brought to the floor.
 - If fewer than the most important bones fit, a fault names the file, the line and the bones that are missing.
 - [tidy](Tidy.md) makes such files. A changed file counts while the game runs.
