@@ -94,7 +94,8 @@ impl Speeds {
 fn own(set: &Motions, i: usize) -> f32 {
     let at = [0., 10., 20., 30.].map(|rows| set.later(i, rows).0);
     let third = |k: usize| real::hypot((at[k + 1].x - at[k].x).into(), (at[k + 1].z - at[k].z).into());
-    (3. * third(0).max(third(1)).max(third(2))) as f32
+    // To the millimetre. Else noise in the places hurries a step a little that goes just as fast as the wish.
+    ((3000. * third(0).max(third(1)).max(third(2))).round() / 1000.) as f32
 }
 
 impl Span {

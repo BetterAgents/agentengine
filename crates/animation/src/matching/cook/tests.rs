@@ -457,7 +457,9 @@ fn a_recording_that_goes_as_fast_as_the_wish_comes_before_one_that_is_hurried_or
     let speeds = Speeds::of(&set);
     for (speed, clip) in [(1., 0), (1.2, 0), (1.6, 1), (2., 1)] {
         let wish = crate::Wish { speed: Vec3::new(0., 0., -speed), ..Default::default() };
-        let best = set.best(&set.query(None, &wish), None, Aim { wish: &wish, speeds: Some(&speeds) }).unwrap();
+        // Somebody who goes so fast already. Else a step that ends early fits a start best.
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
+        let best = set.best(&set.query_at(Some(40), aim, aim.haste(40)), None, aim).unwrap();
         assert_eq!(set.frames[best as usize].clip, clip, "{speed} m/s");
     }
 }
@@ -1061,7 +1063,7 @@ fn a_cut_keeps_only_those_seconds_of_a_recording() {
     let set = Motions::read("steps", &cut("[2.5, 4.5]").unwrap().0).unwrap();
     assert_eq!((set.clips[0].length, set.frames.len()), (2., 61));
     for i in 0..60 {
-        let step = (set.frames[i + 1].root - set.frames[i].root).length() * HZ;
+        let step = (set.frames[i + 1].root - set.frames[i].root).length() * f64::from(HZ);
         // The path is an average over a third of a second, which is shorter at both ends.
         assert!((step - 1.6).abs() < 0.01 || !(5..55).contains(&i), "{step} m/s at row {i}");
         assert!(step > 0.7, "stands at row {i}");
@@ -1086,7 +1088,7 @@ fn a_cut_outside_of_the_recording_names_its_length() {
     assert!(cause.contains("`walk.bvh` lasts 2.66 s") && cause.contains("1 to 3") && fix.contains("2.66"), "{cause}");
     assert!(bvh(&walk(), "[cut]\n'walk.bvh' = [1, 2.66]").is_ok());
     for range in ["[nan, 1]", "[0, inf]", "[1]"] {
-        assert!(!wrong(&format!("'walk.bvh' = {range}")).1.is_empty(), "{range}");
+        assert!(!wrong(&format!("'walk.bvh' = {range}")).0.is_empty(), "{range}");
     }
     for range in ["[2, 1]", "[1, 1]", "[-1, 1]"] {
         let (cause, fix) = wrong(&format!("'walk.bvh' = {range}"));

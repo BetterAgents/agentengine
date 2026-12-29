@@ -321,7 +321,9 @@ fn go(world: &mut World, library: &Library, entity: Entity, tick: u64, seconds: 
 
 #[test]
 fn a_cut_keeps_the_difference_at_the_switch_even_during_another_fade() {
-    let (mut world, lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(GRAPH);
+    // A step at twice its speed costs just the default `feel` more than one that goes so fast.
+    lib.add_motions("walks", Motions { feel: 0., ..walks() });
     let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
     let pose = |world: &World| lib.pose(world, who).unwrap();
     let x = |world: &World| pose(world).bones[hips].position.x;
@@ -393,7 +395,8 @@ fn a_fourth_cut_carries_the_interrupted_pose_even_when_two_shares_tie() {
 #[test]
 fn returning_to_an_earlier_pose_retains_both_axes_of_an_interrupted_fade() {
     let (world, mut lib, who) = stage(GRAPH);
-    let mut set = walks();
+    // A step at twice its speed costs just the default `feel` more than one that goes so fast.
+    let mut set = Motions { feel: 0., ..walks() };
     let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
     let targets = [Vec3::new(0.2, 1., 0.), Vec3::new(0., 1., 0.2), Vec3::UP];
     for (clip, target) in set.clips.iter_mut().zip(targets) {
@@ -464,7 +467,9 @@ fn alternating_large_turns_and_changes_of_size_follow_the_fading_difference() {
 
 #[test]
 fn after_equal_six_tick_intervals_the_newer_samples_win_a_tie() {
-    let (mut world, lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(GRAPH);
+    // A step at twice its speed costs just the default `feel` more than one that goes so fast.
+    lib.add_motions("walks", Motions { feel: 0., ..walks() });
     go(&mut world, &lib, who, 0, DT, 0.);
     for tick in 1..=12 {
         go(&mut world, &lib, who, tick, DT, if tick <= 6 { 1. } else { 2. });
