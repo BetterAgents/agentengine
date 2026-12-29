@@ -51,22 +51,28 @@ impl Ear {
         }
     }
 
+    /// How far a sound is heard, from the ear or the middle of a flat picture. `None` for one that is heard everywhere.
+    pub fn range(&self, sound: &Sound) -> Option<f32> {
+        match (sound.place, *self) {
+            _ if is_everywhere(sound.range) => None,
+            (Place::At(_), Self::Space(_)) => Some(sound.range.unwrap_or(RANGE)),
+            (Place::Flat(_), Self::Flat { height, .. }) => Some(sound.range.unwrap_or(height * 1.5)),
+            _ => None,
+        }
+    }
+
     /// What the mixer has to know about the place of a sound. `None` for one that is as loud everywhere.
     pub fn spatial(&self, sound: &Sound) -> Option<Spatial> {
-        let range = sound.range;
-        if is_everywhere(range) {
-            return None;
-        }
+        let range = self.range(sound)?;
         // However near it is, it is no louder than recorded.
         let usual = Spatial { max_db: linear_to_db(sound.volume), ..Spatial::default() };
         match (sound.place, *self) {
             (Place::At(position), Self::Space(_)) => {
-                let range = range.unwrap_or(RANGE);
                 Some(Spatial { position, unit_size: range * 0.2, max_distance: range, ..usual })
             }
             (Place::Flat(at), Self::Flat { height, .. }) => {
                 let near = height * 0.5;
-                let far = range.unwrap_or(height * 1.5).hypot(near);
+                let far = range.hypot(near);
                 // So that the middle of the picture is as loud as recorded, though the ear is not there.
                 let loss = linear_to_db(1. - near / far);
                 Some(Spatial {

@@ -43,6 +43,7 @@ mod frame;
 mod frame_log;
 mod framing;
 mod freeze;
+mod functions;
 mod game;
 mod geometry;
 #[cfg(all(test, not(feature = "packaged")))]

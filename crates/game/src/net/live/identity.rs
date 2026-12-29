@@ -170,6 +170,15 @@ fn source<'a>(
     })
 }
 
+/// Increase it when the engine sends something else than before. A build with another number is told that it has another
+/// protocol version.
+const ENGINE: u32 = 1;
+
+/// The number of the game and that of the engine.
+fn protocol(game: u32) -> u32 {
+    game.wrapping_add(ENGINE << 16)
+}
+
 pub(super) fn of<G: Multiplayer>(scene: Option<&str>, plan: &Plan<G>, content: [u8; 32]) -> Identity {
     let digest = |name: &str| blake3::hash(name.as_bytes()).into();
     let mut rules = Digest::default();
@@ -186,7 +195,7 @@ pub(super) fn of<G: Multiplayer>(scene: Option<&str>, plan: &Plan<G>, content: [
     Identity {
         game: digest(G::NAME),
         rate: Tick::RATE,
-        protocol: G::PROTOCOL,
+        protocol: protocol(G::PROTOCOL),
         scene: scene_id.finish(),
         schema: digest(&plan.describe()),
         content,
@@ -325,6 +334,22 @@ mod tests {
         assert_ne!(first, next);
         std::fs::write(&path, [0xff])?;
         assert_eq!(configure(dir.path(), None, make).err().unwrap().file, "level.json");
+        Ok(())
+    }
+    #[test]
+    fn a_build_from_before_hears_that_the_protocol_version_differs() -> Result {
+        use crate::net::tests::live::wait;
+        use agentengine_net::peer::{Node, Route};
+        let now = of(None, &Plan::<Line>::of()?, [0; 32]);
+        let before = Identity { protocol: Line::PROTOCOL, ..now };
+        let mut host = Node::listen(Route::local(), now)?;
+        let pass = wait(|| {
+            host.poll()?;
+            Ok(if host.ready() { Some(host.invite(std::time::Duration::from_secs(30))?) } else { None })
+        })?;
+        let mut guest = Node::join(Route::local(), before, &pass)?;
+        let fault = wait(|| Ok(guest.poll().err()))?;
+        assert!(fault.cause.contains("different protocol version"), "{fault}");
         Ok(())
     }
 }

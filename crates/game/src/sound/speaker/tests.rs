@@ -148,6 +148,32 @@ fn loud(heard: &[Frame]) -> f32 {
 fn jump(heard: &[Frame]) -> f32 {
     heard.windows(2).map(|pair| (pair[1][0] - pair[0][0]).abs().max((pair[1][1] - pair[0][1]).abs())).fold(0., f32::max)
 }
+/// A WAV with two channels.
+fn stereo(heard: &[Frame]) -> Vec<u8> {
+    let size = heard.len() as u32 * 4;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    out.extend(RATE.to_le_bytes());
+    out.extend((RATE * 4).to_le_bytes());
+    out.extend(b"\x04\0\x10\0data");
+    out.extend(size.to_le_bytes());
+    for &x in heard.iter().flatten() {
+        out.extend(((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
+    }
+    out
+}
+/// Leave what is heard for somebody with ears, in the folder that `AGENTENGINE_SOUND_DIR` names.
+fn capture(name: &str, heard: &[Frame]) -> agentengine_core::Result<()> {
+    let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
+        .ok_or_else(|| agentengine_core::Fault::new("no output directory").fix("set AGENTENGINE_SOUND_DIR"))?;
+    std::fs::create_dir_all(&path)?;
+    assert!(loud(heard) > 0.01 && heard.iter().flatten().all(|x| x.is_finite()));
+    std::fs::write(Path::new(&path).join(format!("{name}.wav")), stereo(heard))?;
+    let seconds = heard.len() as f32 / RATE as f32;
+    eprintln!("{name}: {seconds} s, RMS {:.5}, largest step {:.5}", loud(heard), jump(heard));
+    Ok(())
+}
 fn tone(seconds: f32, hertz: f32, loud: f32) -> Vec<i16> {
     let wave = |i: usize| (i as f32 / 48000. * hertz * std::f32::consts::TAU).sin() * loud * 32767.;
     (0..(seconds * 48000.) as usize).map(|i| wave(i).round() as i16).collect()
@@ -1011,7 +1037,7 @@ fn live_inspection_uses_the_published_camera_even_between_ticks() {
         let published = now.list(&picture, Tick(1), library, [1.; 4], 10);
         let rooms = Now::echo(&picture, library);
         assert_eq!(published[0]["via"], "hall-door");
-        assert_eq!(published[0]["rays"], speaker.space.rays);
+        assert_eq!(now.cost(&picture).unwrap()["rays"], speaker.space.rays);
         assert_eq!(rooms[0]["neighbor"]["via"], "hall-door");
         // The simulation has a different camera pose than the last interpolated picture.
         let exact = Ear::Space(Transform3D { origin: Vec3::new(-2.8, 1.5, 4.), ..Transform3D::IDENTITY });
@@ -1034,6 +1060,40 @@ fn live_inspection_uses_the_published_camera_even_between_ticks() {
     stage.around(|_, around, _, library, now| {
         assert_eq!(Now::echo(&Around { now: Some(now), ..*around }, library), rooms);
     });
+}
+
+#[test]
+fn inspect_names_the_loops_that_found_no_voice() {
+    let mut stage = Stage::new();
+    for i in 0..GOING + 3 {
+        let who = stage.at(i as f32 * 0.05, 0., -3.);
+        stage.world.with(who, SoundSource::new("fire"));
+    }
+    // It would not be heard with a voice either.
+    let far = stage.at(500., 0., 0.);
+    stage.world.with(far, SoundSource::new("fire"));
+    let silent = |stage: &mut Stage| {
+        let rows = stage.around(|speaker, around, wanted, library, now| {
+            let live = Around { now: Some(now), ..*around };
+            speaker.listen(&live, wanted, library, 1. / 60.);
+            now.list(&live, Tick(1), library, [1.; 4], 200)
+        });
+        let why = rows.iter().filter_map(|row| row["silent"].as_str().map(str::to_owned));
+        why.collect::<Vec<_>>()
+    };
+    let why = silent(&mut stage);
+    assert_eq!(stage.speaker.going.len(), GOING);
+    assert_eq!(why.iter().filter(|why| why.contains("no voice is free")).count(), 3, "{why:?}");
+    assert!(why.len() == 4 && why.iter().any(|why| why.contains("heard up to 40")), "{why:?}");
+    // With fewer of them each has a voice again.
+    let going: Vec<_> = stage.speaker.going.iter().take(3).map(|one| one.entity).collect();
+    for who in going {
+        assert!(stage.world.despawn(who));
+    }
+    for _ in 0..30 {
+        silent(&mut stage);
+    }
+    assert_eq!(silent(&mut stage).len(), 1);
 }
 
 #[test]
@@ -1062,7 +1122,7 @@ fn inspection_between_ticks_and_pictures_cannot_change_the_mix_or_spend_another_
                     (around.walls)(a, b, flat)
                 };
                 let around = Around { walls: &walls, now: Some(now), ..*around };
-                assert!(now.openings(&around).is_empty());
+                assert!(now.openings(&around, None).is_empty());
                 speaker.play(cues, &around, library);
                 if inspect {
                     let _ = now.list(&around, tick, library, [1.; 4], 20);
@@ -1071,7 +1131,7 @@ fn inspection_between_ticks_and_pictures_cannot_change_the_mix_or_spend_another_
                 speaker.listen(&around, wanted, library, 1. / 60.);
                 if inspect {
                     let list = now.list(&around, tick, library, [1.; 4], 20);
-                    assert_eq!(list[0]["rays"], speaker.space.rays);
+                    assert_eq!(now.cost(&around).unwrap()["rays"], speaker.space.rays);
                     let _ = Now::echo(&around, library);
                     assert_eq!(list, now.list(&around, tick, library, [1.; 4], 20));
                 }
@@ -1420,10 +1480,6 @@ fn walls_off_ignore_doors_bit_for_bit() {
 #[test]
 #[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
 fn capture_doors() -> agentengine_core::Result<()> {
-    let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
-        .ok_or_else(|| agentengine_core::Fault::new("no output directory").fix("set AGENTENGINE_SOUND_DIR"))?;
-    let path = Path::new(&path);
-    std::fs::create_dir_all(path)?;
     for (name, factor, closing) in [
         ("door-past-old", None, false),
         ("door-past-06", Some(0.6), false),
@@ -1449,28 +1505,8 @@ fn capture_doors() -> agentengine_core::Result<()> {
             frames.extend(stage.listen(1));
             max_rays = max_rays.max(stage.speaker.space.rays);
         }
-        assert_eq!(frames.len(), 10 * RATE as usize);
-        assert!(loud(&frames) > 0.01 && frames.iter().flatten().all(|x| x.is_finite()));
-        let size = frames.len() as u32 * 4;
-        let mut out = b"RIFF".to_vec();
-        out.extend((36 + size).to_le_bytes());
-        out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-        out.extend(RATE.to_le_bytes());
-        out.extend((RATE * 4).to_le_bytes());
-        out.extend(b"\x04\0\x10\0data");
-        out.extend(size.to_le_bytes());
-        for &x in frames.iter().flatten() {
-            out.extend(((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
-        }
-        let file = path.join(format!("{name}.wav"));
-        std::fs::write(&file, out)?;
-        eprintln!(
-            "{}  {RATE} Hz, {} frames, RMS {:.5}, largest sample step {:.5}, max routed rays {max_rays}",
-            file.display(),
-            frames.len(),
-            loud(&frames),
-            jump(&frames)
-        );
+        capture(name, &frames)?;
+        eprintln!("  at most {max_rays} rays for the ways");
     }
     Ok(())
 }

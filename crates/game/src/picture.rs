@@ -232,11 +232,7 @@ impl Composed {
     }
     /// From where it is heard.
     pub fn ear(&self) -> Ear {
-        match (&self.eye, self.flat_eye()) {
-            (Some(eye), _) => Ear::Space(eye.place),
-            (None, Some(eye)) => Ear::Flat { center: eye.center, height: eye.height },
-            (None, None) => Ear::Nowhere,
-        }
+        ear(self.eye.as_ref(), self.flat_eye())
     }
     /// Keep only a part.
     fn cut(&mut self, part: Part) {
@@ -257,16 +253,26 @@ impl Composed {
         eye.projection().part(pixels(whole), corner, pixels(self.size))
     }
     fn flat_eye(&self) -> Option<FlatEye> {
-        match self.look.map(|look| look.drawn()) {
-            Some(look) => Some(FlatEye {
-                center: look.focus(),
-                height: look.size[1] as f32 / look.scale,
-                degrees: look.degrees,
-                size: look.size,
-            }),
-            None if self.eye.is_some() => None,
-            None => self.flat.map(|flat| plane::flat_eye(&flat, self.place, self.size)),
-        }
+        flat_eye(self.look, self.flat.filter(|_| self.eye.is_none()), self.place, self.size)
+    }
+}
+
+/// From where a flat world is seen, whether a camera shows it or the game draws it by itself.
+fn flat_eye(look: Option<View2>, flat: Option<crate::Flat>, place: Transform2D, size: [u32; 2]) -> Option<FlatEye> {
+    let seen = look.map(|look| look.drawn()).map(|look| FlatEye {
+        center: look.focus(),
+        height: look.size[1] as f32 / look.scale,
+        degrees: look.degrees,
+        size: look.size,
+    });
+    seen.or_else(|| flat.map(|flat| plane::flat_eye(&flat, place, size)))
+}
+
+fn ear(eye: Option<&Eye>, flat: Option<FlatEye>) -> Ear {
+    match (eye, flat) {
+        (Some(eye), _) => Ear::Space(eye.place),
+        (None, Some(eye)) => Ear::Flat { center: eye.center, height: eye.height },
+        (None, None) => Ear::Nowhere,
     }
 }
 
@@ -548,6 +554,11 @@ impl Composer {
         let mut place =
             Transform2D { x: Vec2::new(scale as f32, 0.), y: Vec2::new(0., scale as f32), origin: Vec2::ZERO };
         let bounds = self.stage.bounds();
+        let whole = bounds.unwrap_or(Aabb::new(Vec3::splat(-1.), Vec3::splat(2.)));
+        let usual = || eye.unwrap_or_else(|| view::fit(whole, view::SIDES[0].1, aspect));
+        // Another view shows the ways to the ear of the game, not to its own eye.
+        let shows_sound = shot.overlays.iter().any(|name| name == "sound");
+        let ear = shows_sound.then(|| ear(scene.map(|_| usual()).as_ref(), flat_eye(look, flat, place, size)));
         // Another view of the flat world, or of the scene without it.
         let flat_sight = match (&shot.sight, world, look) {
             (_, _, None) | (_, None, _) | (Sight::Game, ..) => None,
@@ -598,7 +609,6 @@ impl Composer {
                     .fix("leave out the view, or name an entity"));
             }
             (Some(world), sight) => {
-                let whole = bounds.unwrap_or(Aabb::new(Vec3::splat(-1.), Vec3::splat(2.)));
                 if *sight != Sight::Game {
                     canvas.clear();
                 } else {
@@ -608,7 +618,7 @@ impl Composer {
                 Some(match sight {
                     Sight::Map => cells::above(need_map()?, aspect),
                     Sight::Game if show_cells && eye.is_none() && bounds.is_none() => cells::above(need_map()?, aspect),
-                    Sight::Game => eye.unwrap_or_else(|| view::fit(whole, view::SIDES[0].1, aspect)),
+                    Sight::Game => usual(),
                     Sight::Side(direction) => view::fit(whole, *direction, aspect),
                     Sight::All => view::fit(whole, view::SIDES[0].1, aspect),
                     Sight::Flat { .. } => {
@@ -649,6 +659,9 @@ impl Composer {
         };
         if let Some(world) = world {
             self.overlay(world, session, shot, eye.is_some(), look.is_none() && flat.is_some(), &mut marks);
+        }
+        if let Some(ear) = ear {
+            crate::overlays::sound::draw(session, ear, shot.sight == Sight::Game, &self.library, &mut marks);
         }
         // The fog is made for the player, who is not as far away as somebody who sees all.
         let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
@@ -707,14 +720,21 @@ impl Composer {
                 shot.sight == Sight::Map,
             );
         }
-        let project = |at: Vec3| match (&eye, flat) {
+        // A plan cuts off the ceilings, but no way of a sound and no ear above them.
+        let marked = eye.map(|mut eye| {
+            if shows_sound && matches!(shot.sight, Sight::Plan(_)) {
+                eye.lens.near = 0.1;
+            }
+            eye
+        });
+        let project = |at: Vec3| match (&marked, flat) {
             (Some(eye), _) => eye.project(at, pixels),
             _ if look.is_some() => look.map(|look| look.to_screen(Vec2::new(at.x, at.y))),
             (None, Some(flat)) => Some(place * flat.to_canvas(Vec2::new(at.x, at.y))),
             _ => Some(place * Vec2::new(at.x, at.y)),
         };
         for (from, to, color) in &marks.lines {
-            let line = match &eye {
+            let line = match &marked {
                 Some(eye) => eye.project_line(*from, *to, pixels),
                 None => project(*from).zip(project(*to)),
             };
@@ -734,6 +754,11 @@ impl Composer {
         }
         if motion_overlay && !shot.bare {
             crate::overlays::motion::legend(corner, seen.x, unit, |text, at, size, ink| {
+                caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
+            });
+        }
+        if shows_sound && !shot.bare {
+            crate::overlays::sound::legend(corner, seen.x, unit, |text, at, size, ink| {
                 caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
             });
         }
@@ -1138,6 +1163,8 @@ pub struct Painter {
     /// Of what is in front of particles in a flat world.
     above: Tessellator,
     shaders: std::path::PathBuf,
+    /// The surface functions that the renderer has got.
+    functions: Option<Arc<crate::functions::Functions>>,
     fine: bool,
     timings: Vec<(String, Duration)>,
     /// What the last picture of a scene was made of.
@@ -1192,7 +1219,8 @@ impl Painter {
             sprites: None,
             effects: Effects::default(),
             above: Tessellator::default(),
-            shaders: root.join("shaders"),
+            shaders: root.join(crate::functions::FOLDER),
+            functions: None,
             fine,
             timings: Vec::new(),
             drawn: None,
@@ -1314,6 +1342,7 @@ impl Painter {
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
                     None => {
+                        self.functions = None;
                         let mut new = renderer(&self.gpu, &self.shaders, quality)?;
                         // A figure can come later also without a map, which prepares its own below.
                         if composer.map.is_none() {
@@ -1324,6 +1353,12 @@ impl Painter {
                         self.renderer.insert(new)
                     }
                 };
+                // Before anything loads, and after an edit in `reload`.
+                let functions = composer.library.functions();
+                if self.functions.as_ref().is_none_or(|known| !Arc::ptr_eq(known, &functions)) {
+                    renderer.set_functions(functions.all().to_vec())?;
+                    self.functions = Some(functions);
+                }
                 renderer.set_ray_overlay(false);
                 if view.environment.rays.is_some() {
                     renderer.prepare_rays(&self.gpu);
@@ -1881,10 +1916,23 @@ impl Painter {
     }
 
     /// Read the shaders again. After a fault the old ones stay.
-    pub fn reload(&mut self, stage: &Scene) -> Result<()> {
+    pub fn reload(&mut self, stage: &Scene, library: &Library) -> Result<()> {
         let size = [64, 64];
         let Some(renderer) = &mut self.renderer else { return Ok(()) };
-        let view = View::to(&Texture::target(size[0], size[1])?)?;
+        let functions = library.functions();
+        let known = self.functions.replace(functions.clone());
+        // The scene is as it was, and can still show one whose file is gone.
+        let gone = known.iter().flat_map(|known| known.all()).filter(|one| functions.get(one.name()).is_none());
+        let all = functions.all().iter().chain(gone).take(agentengine_render::FUNCTIONS).cloned();
+        renderer.set_functions(all.collect())?;
+        let is_new = |name: &str| known.as_ref().is_none_or(|known| known.get(name).is_none());
+        if self.map_shaders.is_some() && functions.all().iter().any(|one| is_new(one.name())) {
+            // A map has every pipeline before it begins to play, so it loads again.
+            (self.renderer, self.map_shaders) = (None, None);
+            return Ok(());
+        }
+        // A map uploads nothing for the layer of the probes, and refuses a camera that asks for it.
+        let view = View { layers: !probes::LAYER, ..View::to(&Texture::target(size[0], size[1])?)? };
         #[cfg(not(feature = "packaged"))]
         {
             self.passes = None;

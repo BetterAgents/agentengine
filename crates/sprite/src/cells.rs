@@ -351,7 +351,7 @@ impl Cells {
                 if let Some(tile) = tile {
                     self.fill([x, y, count, 1], tile);
                 }
-                x += count;
+                x = x.saturating_add(count);
             }
         }
     }
@@ -374,6 +374,22 @@ impl fmt::Debug for Cells {
         let (at, rows) = self.rows();
         f.debug_struct("Cells").field("at", &at).field("rows", &rows).finish()
     }
+}
+
+/// The bytes for a map with all chunks between the first and the last of these rows. Empty ones take no memory, but
+/// whoever writes or draws the map goes through them. Nothing if a cell lies outside of all numbers.
+fn bytes([left, low]: [i32; 2], rows: &[&str], letters: bool) -> Option<usize> {
+    let count = |token: &str| token.split_once('*').and_then(|(count, _)| count.parse::<u32>().ok()).unwrap_or(1);
+    let long = |row: &&str| match letters {
+        true => row.chars().count(),
+        false => row.split_whitespace().map(|token| count(token).min(1_000_000) as usize).sum(),
+    };
+    let chunks = |from: i32, count: usize| {
+        let after = from.checked_add(i32::try_from(count).ok()?)?;
+        Some(if count == 0 { 0 } else { ((after - 1).div_euclid(SIDE) - from.div_euclid(SIDE)) as usize + 1 })
+    };
+    let wide = chunks(left, rows.iter().map(long).max().unwrap_or(0))?;
+    Some(wide.saturating_mul(chunks(low, rows.len())?).saturating_mul(size_of::<Chunk>()))
 }
 
 const PARTS: [&str; 3] = ["at", "rows", "legend"];
@@ -463,6 +479,14 @@ impl Reflect for Cells {
         let legend = map.get("legend").map(|legend| reader.within("legend", |r| read_legend(legend, r)));
         let mut cells = Self::default();
         let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let Some(bytes) = bytes(at, &rows, legend.is_some()) else {
+            reader
+                .problem("the last cell lies too far away", "begin with a lower number in `at`, or write fewer cells");
+            return None;
+        };
+        if !reader.make(bytes) {
+            return None;
+        }
         cells.read_rows(at, &rows, legend.as_ref(), &mut |row, cause, fix| {
             reader.within("rows", |r| r.within(&row.to_string(), |r| r.problem(cause, fix)));
         });

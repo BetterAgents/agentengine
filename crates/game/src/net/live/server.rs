@@ -152,7 +152,15 @@ impl Member {
         if let Some(fault) = self.voice.as_mut().and_then(|r| r.fault.take()) {
             return Err(fault);
         }
-        let view = room.outgoing_behind(session, id, false, self.pipe.waiting())?;
+        // The last baseline stays, however long the guest loads. What finds no space beside it comes when it has joined.
+        let line = match &self.waiting {
+            Some(wait) => {
+                let last = wait.serial == agentengine_net::peer::BASELINES;
+                Line::loading(if last { (wait.bytes, wait.catch_up.len()) } else { (0, 0) })
+            }
+            None => Line::new(self.pipe.waiting(), self.pipe.queue()),
+        };
+        let view = room.outgoing_on(session, id, false, line)?;
         if let Some(wait) = &mut self.waiting {
             for frame in view.reliable {
                 wait.bytes += frame.len();

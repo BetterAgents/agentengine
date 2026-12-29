@@ -26,6 +26,10 @@ impl Pending for Sky {
 }
 
 fn fault(field: &str) -> Fault {
+    if field == "sky.rays.sun" {
+        return Fault::new(format!("`{field}` was tried and put aside, because shadow maps are faster and cleaner"))
+            .fix(format!("leave out `{field}`, `shadows = true` in the sky is enough"));
+    }
     Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
 

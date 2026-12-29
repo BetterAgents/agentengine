@@ -5,6 +5,7 @@ mod pages;
 mod rooms;
 use crate::dye;
 use crate::figures;
+use crate::functions::{self, Called, Drawn};
 use crate::library::Library;
 use crate::look::{Finish, Flash, Hidden, Light, Look, Material, Mesh, NoReflection};
 use crate::places::Places;
@@ -20,8 +21,8 @@ use agentengine_core::{Aabb, Basis, Color, Fault, Transform3D, Vec2, Vec3, Vec4}
 use agentengine_land::TerrainLook;
 use agentengine_particles::Emitter;
 use agentengine_render::{
-    self as render, Content, Figure, Instance, LampShadow, MultiMesh, Node, NodeId, Scene, Shadow, Skin as Suit, Spot,
-    Surface, Texture, models, params,
+    self as render, Content, Figure, Function, Instance, LampShadow, MultiMesh, Node, NodeId, Scene, Shadow,
+    Skin as Suit, Spot, Surface, Texture, models, params,
 };
 use agentengine_world::{Entity, World};
 pub use rooms::Opening;
@@ -54,6 +55,29 @@ params! {
     struct Contact("contact") {
         radius: f32 = 0.5,
         strength: f32 = 1.,
+    }
+}
+
+impl Soft {
+    /// The material, or the same with a surface function of the game in it.
+    fn with(self, function: Option<&Called>) -> render::Material {
+        let Some(own) = function else { return render::Material::new(self) };
+        let Self { unshaded, normal_scale, alone, tint, surface, albedo_texture, normal_texture, metal_texture } = self;
+        let numbers = own.numbers();
+        render::Material::with_function(
+            &own.name,
+            Drawn {
+                unshaded,
+                normal_scale,
+                alone,
+                tint,
+                surface,
+                numbers,
+                albedo_texture,
+                normal_texture,
+                metal_texture,
+            },
+        )
     }
 }
 
@@ -122,12 +146,15 @@ struct Skin {
     band: Option<Box<crate::water::Band>>,
     /// What needs another shader, in place of the pictures above.
     rich: Option<Rich>,
+    /// The surface function of the game, beside the pictures above.
+    function: Option<Called>,
     /// All opaque parts of a bank share one editable material per slot in the world.
     bank: Option<usize>,
 }
 
 impl Skin {
-    fn of(look: &Material, wind: Option<(&Sway, Vec4)>) -> Self {
+    fn of(look: &Material, wind: Option<(&Sway, Vec4)>, library: &Library) -> Self {
+        let function = Called::of(look, library).filter(|_| wind.is_none());
         let rich = Rich::new(look, wind);
         let lit = look.finish == Finish::Lit && rich.is_none();
         Self {
@@ -138,24 +165,26 @@ impl Skin {
             file: None,
             band: None,
             rich,
+            function,
             bank: None,
         }
     }
 
     fn plain(&self, library: &Library) -> render::Material {
-        render::Material::new(Soft {
+        let soft = Soft {
             unshaded: self.finish == Finish::Unshaded,
             normal_scale: self.normal.as_ref().map_or(0., |(_, strength)| f32::from_bits(*strength)),
             albedo_texture: self.texture.as_ref().map_or(Texture::White, |file| library.texture(file)),
             normal_texture: self.normal.as_ref().map_or(Texture::White, |(file, _)| library.texture(file)),
             ..Soft::default()
-        })
+        };
+        soft.with(self.function.as_ref())
     }
 }
 
 /// The same opaque finish on an assembly of scattered models as on one mesh.
 pub(crate) fn coating(look: &Material, wind: Option<(&Sway, Vec4)>, library: &Library) -> render::Material {
-    let skin = Skin::of(look, wind);
+    let skin = Skin::of(look, wind, library);
     let mut material = match &skin.rich {
         Some(rich) => rich.material(library),
         None => skin.plain(library),
@@ -674,7 +703,7 @@ impl Stage {
                 }
                 // A cutout's supporting card is not a solid wall. Use the real material
                 // of each part so a camera fade cannot remove a pier from the water.
-                if contact.is_some() && !group.glass && !group.material.shader().contains("_cut") {
+                if contact.is_some() && !group.glass && !functions::is_cutout(&group.material) {
                     self.waters.obstacle(&group.mesh, place * part.place);
                 }
                 group.owners.push(owner);
@@ -1546,6 +1575,7 @@ impl Stage {
                 file: None,
                 band: None,
                 rich: None,
+                function: None,
                 bank: Some(entity.index()),
             };
             let material = self.scenery.bank(look, library, self.skins.get(&skin));
@@ -1609,6 +1639,7 @@ impl Stage {
                             file,
                             band: waterline.map(|line| Box::new(crate::water::Band::new(line))),
                             rich: None,
+                            function: None,
                             bank: None,
                         };
                         let group =
@@ -1643,7 +1674,7 @@ impl Stage {
         let textured =
             match Rich::new(own, None) {
                 Some(rich) => rich.needs_uv(),
-                None => own.texture.is_some() || own.normal.is_some(),
+                None => own.texture.is_some() || own.normal.is_some() || own.shader.is_some(),
             } || (self.weather.current.is_some() && own.height.is_some() && own.mapping == crate::look::Mapping::Mesh);
         let repeat = if textured { 1. / own.tile.max(1e-3) } else { 1. };
         let bounds = Aabb::new(-size * 0.5, size);
@@ -1691,6 +1722,7 @@ impl Stage {
         let mut wet;
         let look = if self.waters.wet
             && look.waterline.is_none()
+            && look.shader.is_none()
             && look.finish == Finish::Lit
             && look.cut == 0.
             && let Some(mesh) = self.meshes.get(&form)
@@ -1703,7 +1735,7 @@ impl Stage {
             look
         };
         let glass = look.finish.transparent();
-        let mut skin = Skin::of(look, wind);
+        let mut skin = Skin::of(look, wind, library);
         let weather = self.weather.current.filter(|w| w.applies(self.meshes.get(&form)));
         if let Some(weather) = weather {
             skin.rich = Some(Rich::weathered(look, weather));
@@ -1753,7 +1785,7 @@ impl Stage {
             self.spare.retain(|spare| *spare != group);
             return group;
         }
-        if key.skin.rich.is_some() || key.skin.band.is_some() {
+        if key.skin.rich.is_some() || key.skin.band.is_some() || key.skin.function.is_some() {
             let like = |i: &usize| self.groups[*i].key.is_like(&key);
             if let Some(at) = self.spare.iter().position(like) {
                 let index = self.spare.swap_remove(at);
@@ -1762,6 +1794,10 @@ impl Stage {
                     rich.update(&group.material, library);
                 } else if let Some(band) = &key.skin.band {
                     band.update(&group.material);
+                } else if let Some(own) = &key.skin.function
+                    && let Some(before) = group.material.get::<Drawn>()
+                {
+                    let _ = group.material.set(Drawn { numbers: own.numbers(), ..before });
                 }
                 let old = std::mem::replace(&mut group.key, key.clone());
                 self.keys.remove(&old);
@@ -1819,6 +1855,9 @@ impl Stage {
         // One for each group, because its numbers may change with that.
         if let Some(rich) = &skin.rich {
             return rich.material(library);
+        }
+        if skin.function.is_some() {
+            return skin.plain(library);
         }
         if let Some(band) = &skin.band {
             let mut dry = skin.clone();
@@ -1935,7 +1974,13 @@ impl Key {
     fn is_like(&self, other: &Self) -> bool {
         let rich = match (&self.skin.rich, &other.skin.rich) {
             (Some(a), Some(b)) => a.is_like(b),
-            (None, None) => self.skin.band.is_some() && other.skin.band.is_some() && self.skin.file == other.skin.file,
+            (None, None) => match (&self.skin.function, &other.skin.function) {
+                (Some(a), Some(b)) => {
+                    let pictures = |skin: &Skin| (skin.finish, skin.texture.clone(), skin.normal.clone());
+                    a.name == b.name && pictures(&self.skin) == pictures(&other.skin)
+                }
+                _ => self.skin.band.is_some() && other.skin.band.is_some() && self.skin.file == other.skin.file,
+            },
             _ => false,
         };
         rich && self.cell == other.cell
@@ -2070,14 +2115,15 @@ fn figure_material(own: &Material, library: &Library) -> render::Material {
     }
     let texture = |file: &Option<String>| file.as_ref().map_or(Texture::White, |file| library.texture(file));
     let light = own.emission.srgb_to_linear();
-    render::Material::new(Soft {
+    let soft = Soft {
         unshaded: own.finish == Finish::Unshaded,
         normal_scale: if own.normal.is_some() { 1. } else { 0. },
         alone: true,
         albedo_texture: texture(&own.texture),
         normal_texture: texture(&own.normal),
         ..colors(own.color, [own.metallic, own.roughness], [light.r, light.g, light.b].map(|v| v * own.energy))
-    })
+    };
+    soft.with(Called::of(own, library).as_ref())
 }
 
 fn colors(color: Color, [metallic, roughness]: [f32; 2], light: [f32; 3]) -> Soft {
@@ -2176,13 +2222,25 @@ fn shining(base: &render::Material, known: Option<&render::Material>, flash: [f3
             _ => render::Material::new(params),
         }
     }
-    if let Some(own) = base.get::<Soft>() {
-        if own.unshaded {
-            return Some(put(Soft { tint: Color { a: own.tint.a, ..mixed(own.tint, flash) }, ..own }, known));
+    // The color and the light, which a surface function has too.
+    let shone = |unshaded: bool, tint: Color, surface: Vec4| {
+        if unshaded {
+            return (Color { a: tint.a, ..mixed(tint, flash) }, surface);
         }
-        let [r, g, b] = lighter([own.surface.z, own.surface.w, own.tint.a], flash);
-        let tint = Color { a: b, ..darker(own.tint, flash[3]) };
-        return Some(put(Soft { tint, surface: Vec4::new(own.surface.x, own.surface.y, r, g), ..own }, known));
+        let [r, g, b] = lighter([surface.z, surface.w, tint.a], flash);
+        (Color { a: b, ..darker(tint, flash[3]) }, Vec4::new(surface.x, surface.y, r, g))
+    };
+    if let Some(own) = base.get::<Soft>() {
+        let (tint, surface) = shone(own.unshaded, own.tint, own.surface);
+        return Some(put(Soft { tint, surface, ..own }, known));
+    }
+    if let Some(own) = base.get::<Drawn>() {
+        let (tint, surface) = shone(own.unshaded, own.tint, own.surface);
+        let new = Drawn { tint, surface, ..own };
+        return Some(match known {
+            Some(known) if known.set(new.clone()).is_ok() => known.clone(),
+            _ => render::Material::with_function(Function::named(base.shader())?, new),
+        });
     }
     if let Some(own) = base.get::<SoftGlass>() {
         return Some(put(SoftGlass { tint: mixed(own.tint, flash) }, known));
@@ -2210,7 +2268,18 @@ fn sieved(base: &render::Material, known: Option<&render::Material>, left: f32) 
         }
     }
     let gone = 1. - left;
-    if let Some(own) = base.get::<Soft>() {
+    // Without its surface function.
+    let plain = base.get::<Drawn>().map(|own| Soft {
+        unshaded: own.unshaded,
+        normal_scale: own.normal_scale,
+        alone: own.alone,
+        tint: own.tint,
+        surface: own.surface,
+        albedo_texture: own.albedo_texture,
+        normal_texture: own.normal_texture,
+        metal_texture: own.metal_texture,
+    });
+    if let Some(own) = base.get::<Soft>().or(plain) {
         let light = Color::new(own.surface.z, own.surface.w, own.tint.a, 1.).linear_to_srgb();
         let look = models::SoftLook {
             albedo: Color { a: 1., ..own.tint },
@@ -2588,4 +2657,21 @@ fn each_way_of_bending_a_model_has_a_skin_and_a_change_leaves_no_node() -> Resul
     };
     assert_eq!(joints(true), joints(false) + 24);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_figure_that_fades_leaves_its_surface_function_for_the_plain_color() {
+        let called = Called::named("lava");
+        let soft = Soft { alone: true, surface: Vec4::new(0.2, 0.7, 0., 0.), tint: Color::RED, ..Soft::default() };
+        let plain = soft.clone().with(None);
+        let own = soft.with(Some(&called));
+        assert_eq!((plain.shader(), own.shader()), ("soft", "surface/lava"));
+        let [plain, own] = [plain, own].map(|base| sieved(&base, None, 0.4).unwrap());
+        assert_eq!(own.shader(), "soft_model");
+        assert_eq!(format!("{:?}", own.fields()), format!("{:?}", plain.fields()));
+    }
 }

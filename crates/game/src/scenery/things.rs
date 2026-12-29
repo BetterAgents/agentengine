@@ -53,6 +53,10 @@ impl Damp {
         library: &Library,
         materials: &mut Vec<render::Material>,
     ) -> Result<render::Mesh, Fault> {
+        // A surface function stays as it is in the water too.
+        if look.is_some_and(|look| look.shader.is_some()) {
+            return Ok(mesh.clone());
+        }
         let band = Band::new(line);
         if let Some((_, _, known)) = self.0.iter().find(|(old, key, _)| old.same(mesh) && *key == band) {
             return Ok(known.clone());
