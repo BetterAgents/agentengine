@@ -4,9 +4,10 @@ use std::f64::consts::FRAC_PI_4;
 
 impl<C> Step<'_, C> {
     /// Let a fallen figure get up, from its front or its back, as soon as it lies still and has room. It needs a clip
-    /// whose name begins with `rise`. The animator fires `rose` when the figure is under its clips again, but not
-    /// if it has begun to die by then, with a state named `die` or one that `stays`. While it has to stay down,
-    /// `problem` of its [`Doll`] says why, and it tries again every half second.
+    /// whose name begins with `rise`. The animator fires `rose` when that clip has ended, but not if the figure has begun
+    /// to die by then, with a state named `die` or one that `stays`. While it has to stay down, `problem` of its
+    /// [`Doll`] says why, and it tries again every half second. A [`limp`](Self::limp) before it begins to rise takes
+    /// this back.
     pub fn rise(&mut self, world: &mut World, figure: Entity) {
         let result = {
             let figures = self.base.library.figures_of(world);
@@ -43,7 +44,7 @@ pub(super) fn request_rise(world: &mut World, figures: &animation::Library, figu
     }
     let name = figures.rise_clip(animator)?;
     if let Some(doll) = world.get_mut::<Doll>(figure) {
-        // Only the side on which it comes to rest decides which clip it is.
+        // Which clip it is decides the pose in which it comes to rest.
         doll.clip = name;
         doll.problem.clear();
     }
@@ -57,14 +58,14 @@ const DROPS: [f64; 5] = [0.02, 0.1, 0.2, 0.3, 0.4];
 const ASIDE: [f64; 4] = [0.15, 0.3, 0.45, 0.6];
 
 /// Where the carrier stands with its hips over those that lie there or as close to that as there is room, or what is in
-/// the way.
+/// the way. With it comes a point of the ground and the way up from there.
 pub(super) fn standing(
     world: &World,
     physics: &Physics,
     carrier: Entity,
     doll: &Doll,
     frame: &animation::doll::RiseFrame,
-) -> Result<Transform> {
+) -> Result<(Transform, Option<[Vec3; 2]>)> {
     use crate::physics::Shape;
     let current = world.global(carrier);
     let parent = world.parent(carrier).map_or(agentengine_core::Transform3D::IDENTITY, |up| world.global(up));
@@ -104,6 +105,7 @@ pub(super) fn standing(
     let mut fault = None;
     for aside in std::iter::once(Vec3::ZERO).chain(around) {
         let mut at = over + aside;
+        let mut ground = None;
         // Never through a wall.
         let way = Vec3::new(at.x - doll.hips.x, 0., at.z - doll.hips.z);
         let level = Filter::all().still();
@@ -124,6 +126,7 @@ pub(super) fn standing(
                 continue;
             };
             at.y = hit.point.y;
+            ground = Some([hit.point, hit.normal]);
         }
         match shape.as_ref().map_or(Ok(at.y), |shape| land(world, physics, doll, carrier, shape, at, falls)) {
             Ok(height) => {
@@ -131,7 +134,7 @@ pub(super) fn standing(
                 let gap = if shape.is_some() && world.has::<Character>(carrier) { 0.01 } else { 0. };
                 at.y = height + gap;
                 place.position = parent.affine_inverse() * at;
-                return Ok(place);
+                return Ok((place, ground));
             }
             Err(other) => _ = fault.get_or_insert_with(|| blocked(other)),
         }
@@ -216,7 +219,7 @@ fn stand(
     doll.since = 0;
     let unfit = Fault::new(format!("{} cannot stand up with {}", world.label(entity), doll.clip))
         .fix("choose a state of its graph with a single clip");
-    let Some((frame, last)) =
+    let Some((mut frame, last)) =
         figures.rise_frame(world, entity, doll, tick).zip(figures.fallen(world, entity, doll, tick))
     else {
         return Err(unfit);
@@ -226,7 +229,8 @@ fn stand(
         return Err(Fault::new(format!("{} has nothing below it to stand on", world.label(carrier)))
             .fix("it tries again when it has landed"));
     }
-    let next = standing(world, physics, carrier, doll, &frame)?;
+    let next;
+    (next, frame.ground) = standing(world, physics, carrier, doll, &frame)?;
     let old = world.get::<Transform>(carrier).copied().unwrap_or_default();
     world.insert(carrier, next);
     if frame.hand_over(figures, world, doll, last, animated).is_none() {

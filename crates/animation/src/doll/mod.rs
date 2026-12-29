@@ -1,5 +1,6 @@
 //! Limbs that follow a figure or take over from its clips.
 mod fall;
+mod floor;
 mod guest;
 mod plan;
 mod rise;
@@ -108,6 +109,8 @@ pub struct DollPlan {
     /// Pairs of limbs that do not collide.
     pub apart: Vec<(u16, u16)>,
     pub notes: Vec<String>,
+    /// What the ground holds up while the figure stands up again. It is worked out on installation too.
+    pub skin: Skin,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +167,9 @@ impl Library {
             id.word((u64::from(a) << 16) | u64::from(b));
         }
         plan.id = id.finish().max(1);
+        if let Some((rig, hips)) = rig.zip(plan.limbs.first()) {
+            plan.skin = Skin::new(rig, hips.bone);
+        }
         self.dolls.entry(model.into()).or_default().insert(graph.into(), plan);
         self
     }
@@ -244,13 +250,14 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
         if doll.sampled() {
             guest::apply(&machine.rig.skeleton, own, pose, doll, plan);
         } else if !doll.physical() {
-            rise::apply(doll, animator, pose);
+            rise::apply(&machine.rig.skeleton, plan, doll, animator, pose);
         } else if doll.intact(world, entity, plan) {
             fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
         }
     }
 }
 
+pub use floor::Skin;
 pub use plan::MAX_LIMBS;
 pub use tell::overlay_with;
 pub(crate) use tell::{overlay, tell};

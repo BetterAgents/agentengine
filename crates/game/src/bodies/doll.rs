@@ -629,7 +629,8 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         }
         let Some(known) = world.get::<Doll>(entity) else { continue };
         if !fresh && !known.physical() {
-            if known.kept.is_empty() && matches!(known.phase, DollPhase::Falling | DollPhase::Lying) {
+            let empty = known.kept.is_empty() && matches!(known.phase, DollPhase::Falling | DollPhase::Lying);
+            if empty || !world.has::<Animator>(entity) {
                 discard(world, physics, entity);
             }
             continue;

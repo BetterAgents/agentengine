@@ -1,7 +1,8 @@
 //! The same limits in the model report, in the picture and in a recording of a fall.
 use super::{Doll, DollPlan, Graph, Library, LimbPlan, Model, Overlay, Rig};
-use crate::Animator;
+use crate::retarget::part;
 use crate::space::{By, unit};
+use crate::{Animator, Clip};
 use agentengine_core::{Color, Quat, Vec3, math::real};
 use agentengine_world::{Entity, Transform, World};
 
@@ -62,17 +63,35 @@ pub(crate) fn tell(model: &Model, rig: &Rig, graph: Option<&Graph>) -> Vec<Strin
         ));
     }
     lines.extend(plan.notes.into_iter().map(|note| format!("  {note}")));
-    lines.extend(one_sided(rig, plan.limbs[0].bone).map(|advice| format!("  {advice}")));
+    lines.extend(no_way_up(rig, plan.limbs[0].bone).map(|advice| format!("  {advice}")));
     lines
 }
 
-/// Who falls can come to rest on either side, but a clip to stand up with begins on one.
-fn one_sided(rig: &Rig, hip: usize) -> Option<String> {
+/// What is missing for getting up. Who falls can come to rest on either side, but a clip to stand up with begins on one,
+/// or does not begin lying at all.
+fn no_way_up(rig: &Rig, hip: usize) -> Option<String> {
     let skeleton = &rig.skeleton;
     let turned = |pose: &crate::Pose| unit(pose.places(skeleton)[hip].basis.get_rotation_quaternion());
     let front = turned(&skeleton.rest).inverse() * skeleton.facing()?;
     let clips = rig.clips.iter().filter(|clip| clip.name.starts_with("rise") && clip.length > 0.);
-    let backs: Vec<_> = clips.map(|clip| (turned(&rig.sample(clip, 0.)) * front).y > 0.).collect();
+    let top = ["head", "neck", "chest"].into_iter().find_map(|name| part(skeleton, name, None))?;
+    // Degrees between its trunk and the vertical.
+    let leans = |clip: &Clip| {
+        let places = rig.sample(clip, 0.).places(skeleton);
+        let trunk = places[top].origin - places[hip].origin;
+        real::atan2(real::hypot(trunk.x(), trunk.z()), trunk.y()).to_degrees()
+    };
+    let (lying, others): (Vec<_>, Vec<_>) = clips.partition(|clip| leans(clip) > 45.);
+    if let (true, Some(clip)) = (lying.is_empty(), others.first()) {
+        return Some(format!(
+            "no clip to stand up with begins lying. `{}` begins with the trunk {:.0} degrees from upright, so whoever \
+             fell hangs in the air on the way there. fix: add one whose first pose lies on the ground, named \
+             `rise_front` or `rise_back`",
+            clip.name,
+            leans(clip)
+        ));
+    }
+    let backs: Vec<_> = lying.into_iter().map(|clip| (turned(&rig.sample(clip, 0.)) * front).y > 0.).collect();
     let (here, there) = match (backs.contains(&true), backs.contains(&false)) {
         (true, false) => ("back", "front"),
         (false, true) => ("front", "back"),
@@ -285,6 +304,13 @@ mod tests {
         assert!(report(&[-back, -back]).contains("named `rise_back`"));
         assert!(!report(&[back, -back]).contains("stand up"));
         assert!(!report(&[]).contains("stand up"));
+        let upright = report(&[0.]);
+        assert!(
+            upright.contains("`rise0` begins with the trunk") && upright.contains("whose first pose lies"),
+            "{upright}"
+        );
+        // One that lies is enough, and its side is what counts then.
+        assert!(report(&[0., back]).contains("named `rise_front`"));
     }
 
     #[test]

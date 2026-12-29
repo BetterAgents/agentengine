@@ -32,9 +32,13 @@ the side that is missing. When the figure lies still, the engine compares its li
 takes the clip that is closest. The figure turns to where its limbs are, comes to that pose in 0.4 to 1.6 seconds and
 then plays the clip.
 
-The animator fires `rose` once when the clip has the whole figure again, and never if it dies on the way, in a state
-named `die` or one with `stays = true`. If it has to stay down, `doll/problem` says why. Without room or ground it tries
-again every half second.
+The animator fires `rose` once when that clip has ended, and never if the figure dies on the way, in a state named `die`
+or one with `stays = true`. If it has to stay down, `doll/problem` says why. Without room or ground it tries again every
+half second, and meanwhile the engine looks at every figure that rests in each tick. Another `step.limp` before it begins
+takes the request back, so whoever dies lying there stays down.
+
+`stand_up` of the animator on a figure that lies there goes the same way, with the state and the fade that you give it:
+the limbs go, and the figure stands where they were.
 
 ## How to check a fall without looking
 

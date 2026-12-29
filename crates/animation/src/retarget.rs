@@ -268,6 +268,29 @@ fn digit(skeleton: &Skeleton, bone: usize) -> bool {
         && std::iter::successors(Some(bone), |bone| skeleton.bones[*bone].parent).any(limb)
 }
 
+/// What holds a body up, with its outermost points for each bone: the known parts with what is between them, the fingers
+/// and the toes. A tail, a cape or a thing in the hand may sink in, and so may the hem of a cloak, which hangs from the
+/// trunk to below the knees.
+pub(crate) fn holding(rig: &Rig) -> Vec<(usize, Vec<Vec3>)> {
+    let skeleton = &*rig.skeleton;
+    let part_of = |bone: usize| role(&skeleton.bones[bone].name).map(|(role, _)| role);
+    let mut holds = vec![false; skeleton.len()];
+    for bone in (0..skeleton.len()).filter(|bone| part_of(*bone).is_some() || digit(skeleton, *bone)) {
+        std::iter::successors(Some(bone), |bone| skeleton.bones[*bone].parent).for_each(|bone| holds[bone] = true);
+    }
+    let places = skeleton.rest.places(skeleton);
+    let knee = part(skeleton, "shin", Some(0)).map_or(f32::NEG_INFINITY, |bone| places[bone].origin.y);
+    let trunk = |bone: usize| matches!(part_of(bone), Some("hips" | "spine" | "chest"));
+    let bones = rig.hull.chunk_by(|a, b| a.0 == b.0).filter(|points| holds[points[0].0]);
+    bones
+        .map(|points| {
+            let bone = points[0].0;
+            let points = points.iter().map(|(_, point)| *point);
+            (bone, points.filter(|point| !trunk(bone) || (places[bone] * *point).y > knee).collect())
+        })
+        .collect()
+}
+
 /// Whether both skeletons are the same as far as the clips touch them.
 fn same(from: &Skeleton, to: &Skeleton, pairs: &[Option<usize>], moved: impl Fn(usize) -> bool) -> bool {
     (0..from.len()).filter(|bone| moved(*bone)).all(|bone| {
@@ -437,19 +460,9 @@ impl<'a> Ground<'a> {
             Some(space::length(place(skeleton, a?) - place(skeleton, b?))).filter(|wide| *wide > 1e-3)
         };
         let thick = wide(there).zip(wide(here)).map_or(1.0 / size, |(a, b)| a / b);
-        // What holds a body up: its known parts with what is between them, the fingers and the toes. A tail, a cape or
-        // a thing in the hand may sink in, and so may the hem of a cloak, which hangs from the trunk to below the knees.
-        let part_of = |bone: usize| role(&here.bones[bone].name).map(|(role, _)| role);
-        let mut holds = vec![false; here.len()];
-        for bone in (0..here.len()).filter(|bone| part_of(*bone).is_some() || digit(here, *bone)) {
-            std::iter::successors(Some(bone), |bone| here.bones[*bone].parent).for_each(|bone| holds[bone] = true);
-        }
         let places = here.rest.places(here);
-        let knee = part(here, "shin", Some(0)).map_or(f32::NEG_INFINITY, |bone| places[bone].origin.y);
-        let trunk = |bone: usize| matches!(part_of(bone), Some("hips" | "spine" | "chest"));
         let mut skin = Vec::new();
-        for points in to.hull.chunk_by(|a, b| a.0 == b.0).filter(|points| holds[points[0].0]) {
-            let bone = points[0].0;
+        for (bone, points) in holding(to) {
             // A limb is as long as its bone.
             let mut below = here.children(bone).filter(|child| pairs[*child].is_some());
             let (mut way, mut more) = (Vec3::ZERO, 0.0);
@@ -460,13 +473,12 @@ impl<'a> Ground<'a> {
                     (way, more) = (direction(here.rest.bones[child].position, Vec3::ZERO), long / own - thick);
                 }
             }
-            let points = points.iter().map(|(_, point)| *point);
-            let points = points.filter(|point| !trunk(bone) || (places[bone] * *point).y > knee);
             let guess = |point: Vec3| point.by(thick) + way.by(space::dot(point, way) * more);
-            skin.push((bone, pairs[bone], points.map(|point| [guess(point), point]).collect()));
+            skin.push((bone, pairs[bone], points.into_iter().map(|point| [guess(point), point]).collect()));
         }
-        let covers =
-            |wanted: &[&str]| skin.iter().any(|(bone, ..)| part_of(*bone).is_some_and(|p| wanted.contains(&p)));
+        let covers = |wanted: &[&str]| {
+            skin.iter().any(|(bone, ..)| role(&here.bones[*bone].name).is_some_and(|(p, _)| wanted.contains(&p)))
+        };
         if !covers(&["hips", "spine", "chest"]) || !covers(&["foot", "toe"]) {
             return None;
         }

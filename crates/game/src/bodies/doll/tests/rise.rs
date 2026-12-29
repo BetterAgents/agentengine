@@ -607,7 +607,7 @@ fn an_end_of_a_tilted_and_scaled_capsule_touches_the_slope() {
         scene.solver.sync(world);
         let doll = world.get::<Doll>(figure).unwrap();
         let frame = figures.rise_frame(world, figure, doll, 0).unwrap();
-        let place = standing(world, &scene.solver, figure, doll, &frame).unwrap();
+        let (place, _) = standing(world, &scene.solver, figure, doll, &frame).unwrap();
         // Ask the solver itself: twice the gap of a character lower, it is as deep in the slope as it was above it.
         world.insert(figure, place);
         let shape = world.get::<Collider>(figure).unwrap().clone();
