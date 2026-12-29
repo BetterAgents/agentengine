@@ -53,9 +53,9 @@ physics.step(&mut world);
 | `Joint` | Fixed, hinge, slider, ball, spring, rope; limits, motors, a strength at which it breaks |
 | `Character` | Walks, jumps, crouches, slopes, steps, corners, lifts, a pull of its own; pushes bodies |
 
-- Questions: `ray`, `ray_all`, `cast`, `overlap`, `closest`. Contacts: `events`, `entered`, `left`, `contacts`,
-  `touching`. Also `is_asleep`, `mass`, `joint_position`, `joint_force`, and `wall` for sound. For ways around things: `scenery` with `surface`
-  is what stands still, `moving` what does not. In the plane: `scenery2`, `block2`, `moving2`.
+- Use `ray`, `ray_all`, `cast`, `overlap`, `closest` for shapes and `events`, `entered`, `left`, `contacts`, `touching` for contacts.
+  Also `is_asleep`, `mass`, `joint_position`, `joint_force`. For sound, `wall` checks a ray and `sound_walls` visits obstacles in a box.
+  Paths use `scenery` with `surface` for fixed obstacles and `moving` for others. In the plane use `scenery2`, `block2`, `moving2`.
 - `types(&mut types)` registers the components. Agents read `physics/counts`, `physics/contacts`,
   `physics/problems` and `physics/bodies/<name>`, and write `physics/gravity`.
 
