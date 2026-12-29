@@ -209,7 +209,8 @@ pub struct Figure {
     /// How many joints can move one vertex, 4 or 8.
     #[reflect(added)]
     pub joints: u8,
-    /// Spread a twist over extra joints when drawing.
+    /// Spread the twist of a hand, a forearm, a foot or a shin over extra joints when drawing, so that the limb
+    /// keeps its width. Only with `skin = "linear"` and `joints = 4`.
     #[reflect(added)]
     pub twist: bool,
 }
