@@ -51,6 +51,10 @@ How far low feet slide, in millimetres for each metre of the way, in 12 directio
 | half a turn on the spot in a second, in all | 1170 mm | 151 mm |
 | start, 1.5 m/s for a second, stop, in all | 295 mm | 45 mm |
 
+These numbers count toes that are less than 12 mm above their place at rest. **A figure that is dragged along in its idle
+gets 0 there**, because its feet hang in the air. So the example now counts the feet that stand and have their sole on the
+ground, and says beside it how much of the time a sole is there, how far one goes into the ground, and the old number.
+
 ### On four legs
 
 An animal has two more feet if their bones are called like the others with `fore` or `front`: `foot.l`, `foot.r`,
