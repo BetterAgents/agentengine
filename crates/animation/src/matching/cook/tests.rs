@@ -86,7 +86,7 @@ fn a_delayed_step_does_not_reverse_to_gain_a_longer_take() {
 
 #[test]
 fn small_changes_to_speed_do_not_rewind_a_delayed_step() {
-    for (count, delay, speed) in [(34, 7, 0.60), (37, 10, 0.85)] {
+    for (count, delay, speed) in [(34, 7, 0.60), (37, 10, 0.85), (121, 68, 0.84), (181, 68, 0.84)] {
         let text = recording(count, |i| (0., -4. * i.saturating_sub(delay) as f32, 0.));
         let (bytes, _) = bvh(&text, "").unwrap();
         let set = Motions::read("steps", &bytes).unwrap();
@@ -104,18 +104,35 @@ fn small_changes_to_speed_do_not_rewind_a_delayed_step() {
 
 #[test]
 fn stopping_before_a_delayed_step_cancels_it() {
-    let text = recording(62, |i| (0., -4. * i.saturating_sub(36) as f32, 0.));
-    let (bytes, _) = bvh(&text, "").unwrap();
-    let set = Motions::read("steps", &bytes).unwrap();
-    let travelled = travel(
-        set,
-        |tick| crate::Wish {
-            speed: if tick == 0 { Vec3::new(0., 0., -1.2) } else { Vec3::ZERO },
-            ..Default::default()
-        },
-        60,
-    );
-    assert!(travelled.length() < 0.001, "{travelled:?}");
+    for (count, delay, end) in [(62, 36, 1), (61, 35, 4), (100, 74, 4)] {
+        let text = recording(count, |i| (0., -4. * i.saturating_sub(delay) as f32, 0.));
+        let (bytes, _) = bvh(&text, "").unwrap();
+        let set = Motions::read("steps", &bytes).unwrap();
+        let moving = crate::Wish { speed: Vec3::new(0., 0., -1.2), ..Default::default() };
+        let at = travel(set.clone(), |_| moving, end);
+        assert!(at.length() < 0.001, "{count} frames: {at:?}");
+        let travelled = travel(set, |tick| if tick < end { moving } else { crate::Wish::default() }, end + 240);
+        assert!(travelled.length() < 0.001, "{count} frames: {travelled:?}");
+    }
+}
+
+#[test]
+fn stopping_during_a_stride_finds_the_quiet_part_of_the_recording() {
+    for (count, delay) in [(100, 35), (181, 68), (121, 36), (73, 36), (62, 36)] {
+        let text = recording(count, |i| (0., -4. * i.saturating_sub(delay) as f32, 0.));
+        let (bytes, _) = bvh(&text, "").unwrap();
+        let set = Motions::read("steps", &bytes).unwrap();
+        for end in [4, 18, 48, 62] {
+            let wish = |tick| crate::Wish {
+                speed: if tick < end { Vec3::new(0., 0., -1.2) } else { Vec3::ZERO },
+                ..Default::default()
+            };
+            let [release, after, held] = [0, 60, 300].map(|more| travel(set.clone(), wish, end + more));
+            // The spring can still carry a 1.2 m/s stride for about 28.6 cm.
+            assert!(release.distance_to(after) < 0.30, "{count} frames at {end}: {release:?} to {after:?}");
+            assert!(after.distance_to(held) < 0.001, "{count} frames at {end}: {after:?} to {held:?}");
+        }
+    }
 }
 
 #[test]

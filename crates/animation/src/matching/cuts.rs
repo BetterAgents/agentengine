@@ -342,9 +342,7 @@ pub(crate) fn step(
     // actual pose for the query and discount the anchor for continuity.
     let prediction = playing.cuts.last().filter(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
-        playing.time - cut.time + 1e-9 < 1.
-            && playing.time < f64::from(sequence.clip.length)
-            && sequence.anchor.is_some_and(|last| sequence.row(cut.time) <= last && last < sequence.row(cut.time + 1.))
+        playing.time - cut.time + 1e-9 < 1. && playing.time < f64::from(sequence.clip.length)
     });
     let anchor = playing.cuts.last().and_then(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
@@ -364,23 +362,21 @@ pub(crate) fn step(
         let restart = !stop && new_wish && left.is_some_and(|d| starting || d <= 1e-12);
         let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
-        // The predicted step can begin in the tail, even on a long take.
-        // Let it play for its one second without rewinding the same clip.
-        // A stop can cancel a step before it begins. While moving, do not rewind into an
-        // overlapping prediction of the same step. Even adjacent starting rows can alternate
-        // forever with small changes of speed, before the recorded foot has begun to move.
+        // Respect the predicted second wherever it starts. Even adjacent starting rows can
+        // alternate forever before the recorded foot has begun to move. A stop
+        // can return to the quiet part of a clip at every search to avoid an unwanted step.
         let replay = |next: u32| {
             if stop && left.is_some_and(|d| set.excursion(next as usize) > d.max(1e-12)) {
                 return true;
             }
-            if restart && set.excursion(next as usize) > 1e-12 {
+            if stop || (restart && set.excursion(next as usize) > 1e-12) {
                 return false;
             }
             prediction.is_some_and(|cut| {
                 let row = &set.frames[next as usize];
                 row.clip == cut.clip
                     && current.is_some_and(|i| next as usize <= i)
-                    && (!new_wish || !stop && f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
+                    && (!new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
             })
         };
         if let Some(next) = next.filter(|&next| Some(next) != seed && !replay(next)) {

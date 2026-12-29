@@ -92,18 +92,37 @@ impl Motions {
         self.nearest(query, current, |_| true)
     }
 
-    /// On a stop, prefer a resting tail or enough room to search again before
-    /// committing to the tail. A moving wish keeps the best full prediction,
-    /// even when its first few frames stand still.
+    /// On a stop, prefer a recorded pause or a stride that slows down. Leave
+    /// room to search again before the tail unless that tail is at rest.
     pub(super) fn choose(&self, query: &[i16; 32], current: Option<u32>, stop: bool) -> Option<u32> {
         let best = self.search(query, current)?;
-        if stop && !self.can_stop(best as usize) {
+        if stop && (!self.can_stop(best as usize) || !self.slows(best as usize)) {
             // Room for another search is useful only if the replacement brings
             // the path at least as close to rest. Ignore the current pose and momentum.
             let limit = self.drift(best as usize);
-            return self.nearest(query, current, |i| self.can_stop(i) && self.drift(i) <= limit).or(Some(best));
+            let fits = |i| self.can_stop(i) && self.drift(i) <= limit;
+            if let Some(brake) = self.nearest(query, current, |i| self.slows(i) && fits(i)) {
+                return Some(brake);
+            }
+            if !self.can_stop(best as usize) {
+                return self.nearest(query, current, fits).or(Some(best));
+            }
         }
         Some(best)
+    }
+
+    // A match for the current foot speed can keep a stride going indefinitely.
+    // On a stop, look for a pause until the next search or a recorded brake.
+    fn slows(&self, i: usize) -> bool {
+        let Some(steps) = self.frames.get(i..=i + 30) else { return false };
+        let distance = |a: usize, b: usize| {
+            let d = steps[b].root - steps[a].root;
+            let turn = steps[b].yaw - steps[a].yaw;
+            d.x * d.x + d.z * d.z + turn * turn
+        };
+        // Compare squared distances. A brake covers less than half as much
+        // ground in the last third of the prediction as in the first.
+        (1..=ROWS).all(|k| distance(0, k) <= 1e-12) || distance(20, 30) < 0.25 * distance(0, 10)
     }
 
     // The three predicted displacements and the turn at a metre's reach.
