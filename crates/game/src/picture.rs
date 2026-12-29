@@ -850,7 +850,9 @@ impl Composer {
             {
                 let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
                 let earlier = own.then_some(window);
-                faults.extend(vectors::bend(session, &self.stage, earlier).err());
+                let past = if earlier == Some(false) { vectors::earlier(session, &self.stage) } else { None };
+                let past = past.as_deref();
+                faults.extend(vectors::bend(session, &self.stage, &self.library, earlier, past).err());
                 if earlier == Some(true) {
                     moved = self.stage.poses(shown);
                 }
@@ -861,6 +863,7 @@ impl Composer {
                     &self.library,
                     motion,
                     window,
+                    past,
                     original_eye,
                     eye,
                 ));

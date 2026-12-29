@@ -1275,6 +1275,12 @@ impl World {
         pass.set_vertex_buffer(1, part.geometry.slice(part.attributes..part.indices));
         pass.set_index_buffer(part.geometry.slice(part.indices..), IndexFormat::Uint32);
     }
+    /// The third buffer, only for motion: where the vertices of a figure were in the previous picture, or where they are.
+    pub fn bind_earlier(&self, pass: &mut RenderPass, page: usize) {
+        let part = &self.parts[page];
+        let bent = part.figure.as_ref().and_then(|figure| figure.previous());
+        pass.set_vertex_buffer(2, bent.map_or(part.geometry.slice(..part.attributes), |b| b.slice(..)));
+    }
     pub(super) fn take_written_rows(&mut self) -> usize {
         self.blocks.as_mut().map_or(0, |b| std::mem::take(&mut b.written))
     }

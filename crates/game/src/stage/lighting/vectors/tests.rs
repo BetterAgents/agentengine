@@ -440,3 +440,114 @@ fn an_open_shutter_alone_keeps_no_pose() -> Result<()> {
     assert!(host.session.motion_history.figures.is_empty());
     Ok(())
 }
+
+/// Four things seen in perspective: a box and a figure that move as a whole, one that is put elsewhere, and one that
+/// only moves its limbs. Corners are darkened, as they are without any setting.
+#[derive(Clone, Reflect)]
+struct Row {
+    world: World,
+}
+
+const STEP: f32 = 0.1;
+const NAMES: [&str; 4] = ["box", "whole", "put", "limbs"];
+
+impl Game for Row {
+    const NAME: &str = "row";
+    type Command = ();
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let [eye, sky] = ["eye", "sky"].map(|name| world.spawn(name));
+        world.with(eye, Camera::lens(35.)).with(eye, Transform::at(Vec3::new(0., 1., 6.)));
+        world.with(sky, Sky { shadows: false, motion_blur: Some(0.), ..Default::default() });
+        for (i, name) in NAMES.into_iter().enumerate() {
+            let one = world.spawn(name);
+            // Each in the middle of its quarter of the picture.
+            world.with(one, Transform::at(Vec3::new(2.3 * i as f32 - 3.45, 0., 0.)));
+            if name == "box" {
+                world.with(one, Mesh::cuboid(0.6, 1.6, 0.6));
+            } else {
+                let speed = f64::from(name == "limbs");
+                world.with(one, Animator { speed, ..Animator::playing("mannequin", "run") });
+            }
+        }
+        Ok(Self { world })
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        // There and back, to stay in the picture.
+        let x = if step.tick.0.is_multiple_of(2) { STEP } else { -STEP };
+        for (name, x) in [("box", x), ("whole", x), ("put", 2. * x)] {
+            let one = self.world.find(name).unwrap();
+            self.world.get_mut::<Transform>(one).unwrap().position.x += x;
+        }
+        step.cut(self.world.find("put").unwrap());
+        step.animate(&mut self.world);
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+}
+
+/// How far each pixel of the four things went, and how much of it is rejected.
+fn field(host: &mut Host<Row>, shot: &Shot) -> Result<[Vec<[f64; 3]>; 4]> {
+    let picture = host.take(shot)?;
+    if let Some(folder) = std::env::var_os("LOOK") {
+        let kind = if host.session.smooth { "smooth" } else { "ticks" };
+        picture.write_png(std::path::Path::new(&folder).join(format!("row-{kind}.png")))?;
+    }
+    let [width, height] = shot.size;
+    let mut all: [Vec<_>; 4] = Default::default();
+    for y in (0..height).step_by(4) {
+        for x in (0..width).step_by(4) {
+            let pixel = host.other("drawn", &json!({"at":[x, y]})).unwrap()?["motion"]["pixel"].clone();
+            let number = |value: &Value| value.as_f64().unwrap();
+            if number(&pixel["depth"]) > 0. {
+                let [x_ward, y_ward] = [0, 1].map(|i| number(&pixel["pixels"][i]));
+                all[(x * 4 / width) as usize].push([x_ward, y_ward, number(&pixel["reactive"])]);
+            }
+        }
+    }
+    Ok(all)
+}
+
+#[test]
+fn every_pixel_of_a_figure_has_its_motion() -> Result<()> {
+    // With an open shutter the session keeps the places of the tick before, but no poses.
+    for (smooth, shutter) in [(false, 0.), (false, 1.), (true, 0.)] {
+        let root = tempfile::tempdir()?;
+        let mut host = Host::new(Session::<Row>::new(1, None, root.path().into())?);
+        let world = &mut host.session.state.game.world;
+        let sky = world.find("sky").unwrap();
+        world.get_mut::<Sky>(sky).unwrap().motion_blur = Some(shutter);
+        host.session.smooth = smooth;
+        (0..12).for_each(|_| host.step());
+        let shot = Shot { overlays: vec!["motion".into()], ..Shot::new([360, 160]) };
+        let [moved, whole, put, limbs] = field(&mut host, &shot)?;
+        let told = format!("smooth {smooth}, shutter {shutter}");
+        for (name, all) in NAMES.iter().zip([&moved, &whole, &put, &limbs]) {
+            assert!(all.len() > 30, "{told}: only {} pixels of {name}", all.len());
+        }
+        // The lens is 35 mm above a picture 24 mm high. All of a thing is within half a metre of 6 m away, which
+        // decides how many pixels one step is. A tenth of a pixel is for the numbers of half precision.
+        let away = |metres: f64| f64::from(STEP) * 160. * 35. / 24. / metres;
+        let range = away(6.5) - 0.1..away(5.5) + 0.1;
+        for (name, all, most) in [("box", &moved, 0.), ("whole", &whole, 0.5)] {
+            for [x, y, reject] in all {
+                // The darkening of a corner takes some trust away, and no motion.
+                let fits = range.contains(x) && y.abs() < 0.1 && *reject >= most - 0.01 && *reject < 0.95;
+                assert!(fits, "{told}: {name} went {x} and {y} pixels, rejected {reject}");
+            }
+        }
+        assert!(put.iter().all(|[.., reject]| *reject > 0.99), "{told}: {put:?}");
+        // Some of the limbs swing one way while others swing back, and all of them stay near.
+        for side in [[-1., 0.], [1., 0.], [0., -1.], [0., 1.]] {
+            assert!(limbs.iter().any(|[x, y, _]| x * side[0] + y * side[1] > 0.5), "{told}: none towards {side:?}");
+        }
+        let moving = limbs.iter().filter(|[x, y, _]| x.hypot(*y) > 0.5).count();
+        assert!(moving * 5 > limbs.len(), "{told}: only {moving} of {} move", limbs.len());
+        assert!(limbs.iter().all(|[x, y, reject]| x.hypot(*y) < 8. && *reject < 0.95), "{told}: {limbs:?}");
+    }
+    Ok(())
+}
