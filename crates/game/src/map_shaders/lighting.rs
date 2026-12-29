@@ -259,3 +259,39 @@ fn focused(env: &mut Environment, sky: &Sky, lens: Option<&Camera>) {
         env.motion.get_or_insert_with(|| Arc::new(still));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_configured_cloud_layer_comes_and_goes() {
+        let layers = |cover| covers(&Environment { cover, ..Default::default() }).len();
+        assert_eq!(layers(None), 1);
+        assert_eq!(layers(Some(crate::Cover::default().into())), 1);
+        let layer = crate::Cover { size: 500., height: 800., draw: true, ..Default::default() };
+        assert_eq!(layers(Some(layer.into())), 2);
+        assert_eq!(layers(Some(crate::Cover { amount: 0.4, ..layer }.into())), 2);
+    }
+
+    #[test]
+    fn a_map_without_any_keeps_its_own_light() {
+        let (now, lens) = (Environment::default(), Camera::default());
+        let mut reach = Reach::default();
+        reach.sky.note(true);
+        reach.skies.push(Sky::default());
+        let lights = |reach: &Reach| {
+            let all = reach.lights(&now, &Sky::default(), &lens, None, |_| unreachable!("only one sky"));
+            all.iter()
+                .map(|env| (env.air.is_some(), env.mirrors.is_some(), env.probes.is_some()))
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(lights(&reach), [(false, false, false)].into());
+        reach.air.note(false);
+        assert_eq!(lights(&reach), [(false, false, false), (true, false, false)].into());
+        reach.air.note(true);
+        reach.rooms.note(true);
+        // Both stay. What is there now can still be without them.
+        assert_eq!(lights(&reach), [(false, false, false), (true, true, false)].into());
+    }
+}

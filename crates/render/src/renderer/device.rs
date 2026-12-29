@@ -488,9 +488,9 @@ impl Renderer {
     pub fn load_cell_targets(&mut self, gpu: &Gpu, view: &View, mirrors: bool) -> Result<()> {
         self.load_cell_lights(gpu, view, std::slice::from_ref(&view.environment), mirrors)
     }
-    /// The same for all the light that cells can bring to this loaded view or take from it: the first room with
-    /// mirrors, mist, clouds or probes, or another sky. It takes the materials of the view, and draws nothing. Only
-    /// what an environment has counts, so a room needs no size and a grid of probes no place.
+    /// The same for all the light that cells can bring to this loaded view or take from it, its own included: the first
+    /// room with mirrors, mist, clouds or probes, or another sky. It takes the materials of the view, and draws nothing.
+    /// Only what an environment has counts, so a room needs no size and a grid of probes no place.
     pub fn load_cell_lights(
         &mut self,
         gpu: &Gpu,

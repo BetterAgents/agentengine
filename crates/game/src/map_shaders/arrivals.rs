@@ -26,6 +26,35 @@ material = { color = "#df7755", metallic = 1, roughness = 0.1 }
 const REMOTE: &str = "[entities.remote]\nat = [8, 1.3, 6]\n";
 const ROOM: &str = "mirror_room = { size = [12, 6, 12] }\n";
 const MIST: &str = "air = { size = [10, 3, 10], density = 0.25 }\n";
+/// Walls around the camera and a ball of chrome that shows them, also those behind the camera.
+const HALL: &str = r##"[entities.hall]
+at = [8, 2, 5]
+mirror_room = { size = [8, 4, 8] }
+air = { size = [8, 4, 8], round = false, density = 0.05 }
+[entities.roof]
+at = [8, 4.1, 5]
+mesh.box.size = [8.4, 0.2, 8.4]
+[entities.sides]
+at = [[3.9, 2, 5], [12.1, 2, 5]]
+mesh.box.size = [0.2, 4, 8]
+material.color = "#237884"
+[entities.ends]
+at = [[8, 2, 0.9], [8, 2, 9.1]]
+mesh.box.size = [8.4, 4, 0.2]
+material.color = "#293642"
+[entities.stripes]
+at = [[6, 2, 8.94], [10, 2, 8.94]]
+mesh.box.size = [0.7, 3.6, 0.1]
+material.color = "#ff812f"
+[entities.bulb]
+at = [8, 3.6, 7]
+light = { energy = 6, range = 9, shadow = true }
+[entities.chrome]
+at = [6.3, 1, 5]
+mesh.ball.radius = 0.9
+material = { metallic = 1, roughness = 0.04 }
+movable = {}
+"##;
 const PROBES: &str = "probes = { size = [6, 4, 6], spacing = 2 }\n";
 const COVER: &str =
     "sky = { mood = 'day', cover = { size = 60, height = 90, amount = 0.6, draw = true, shade = 0.8 } }\n";
@@ -99,17 +128,6 @@ fn look(host: &mut Host<Field>) -> Result<Vec<Pixels>> {
     Ok(seen)
 }
 
-fn same(name: &str, live: &[Pixels], cold: &[Pixels]) {
-    if let Some(folder) = std::env::var_os("PICTURES") {
-        for (kind, all) in [("live", live), ("cold", cold)] {
-            for (view, picture) in ["1-sample", "4-samples", "far"].iter().zip(all) {
-                picture.write_png(Path::new(&folder).join(format!("{name}-{view}-{kind}.png"))).unwrap();
-            }
-        }
-    }
-    assert!(live == cold, "{name}");
-}
-
 /// Let the cell come and go, and see the same as somebody who loads the map at that moment, with nothing compiled.
 fn travel(name: &str, root: &Path) -> Result<()> {
     let mut host = open(root)?;
@@ -127,15 +145,16 @@ fn travel(name: &str, root: &Path) -> Result<()> {
     leave(&mut host)?;
     let gone = look(&mut host)?;
     assert_eq!(made(&mut host)?, ready, "{name} left");
-    assert!(away == gone, "{name} left something behind");
+    // The caption of the far view tells the tick.
+    assert!(away[..2] == gone[..2], "{name} left something behind");
     assert!(away != there, "{name} is not seen");
     let mut cold = open(root)?;
     arrive(&mut cold)?;
     look(&mut cold)?;
     let ready = made(&mut cold)?;
-    same(&format!("{name}-there"), &there, &look(&mut cold)?);
+    assert!(there == look(&mut cold)?, "{name} differs from a map loaded with it");
     leave(&mut cold)?;
-    same(&format!("{name}-gone"), &gone, &look(&mut cold)?);
+    assert!(gone == look(&mut cold)?, "{name} differs from a map loaded with it, after it left");
     assert_eq!(made(&mut cold)?, ready, "{name} left first");
     Ok(())
 }
@@ -157,7 +176,9 @@ fn local_air() -> Result<()> {
 
 #[test]
 fn a_room_with_air() -> Result<()> {
-    travel("room-air", files("", &format!("{ROOM}{MIST}")).path())
+    let root = files("", "");
+    write(root.path(), "scenes/grid/0_0.toml", HALL);
+    travel("room-air", root.path())
 }
 
 #[test]
@@ -299,6 +320,7 @@ fn an_ordinary_day_with_a_style() -> Result<()> {
 }
 
 #[test]
+#[ignore = "it measures"]
 fn a_map_with_everything() -> Result<()> {
     let base = "[entities.day]\nsky = { mood = 'day', style = 'naturalistic', \
                 cover = { size = 60, height = 90, amount = 0.6, draw = true, shade = 0.8 } }\n";

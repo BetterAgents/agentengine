@@ -82,9 +82,10 @@ agentengine run "send look yaw=90 pitch=3; step 15; expect map/world/house there
 
 A cell may bring the first `mirror_room`, `air`, `probes`, cloudy `sky`, `emitter` or flat sprite of the
 map. The map loads for all of them before its first picture, so nothing stutters at the door. What only
-your code adds needs a prefab that says so, here in `assets/prefabs/steam.toml`:
+your code adds needs a prefab that says so:
 
 ```toml
+# In `assets/prefabs/steam.toml`:
 spawned = true                              # Loaded with the map, though no cell has it.
 air = { size = [4, 2, 4], density = 0.4 }
 ```
