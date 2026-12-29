@@ -811,3 +811,63 @@ fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
         assert!((baked[band] / told.decay[band] - 1.).abs() < 0.1, "{baked:?} against {:?}", told.decay);
     }
 }
+
+/// The same knocks in one stone room, whose echo is that of the scene, of its bake, and of a balloon that bursts there.
+#[cfg(not(feature = "packaged"))]
+#[test]
+#[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
+fn capture_echoes() -> agentengine_core::Result<()> {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let chamber = || {
+        let mut stage = Stage::new();
+        let sky = stage.world.spawn("sky");
+        stage.world.with(sky, Hearing { echo: EchoMode::Scene, ..Hearing::default() });
+        enclosure(&mut stage.world, Vec3::ZERO, Vec3::new(8., 4., 10.), None, "stone", 1.);
+        stage.ear = Vec3::new(4., 1.5, 8.);
+        stage.physics.sync(&mut stage.world);
+        stage
+    };
+    let mut stage = chamber();
+    let at = stage.ear;
+    let told = stage.around(|_, around, _, library, _| survey(around, library, at, true)).unwrap();
+    let baked = table(&told).encode().unwrap();
+    // The balloon is a metre away, where a sound of the game is as loud as its file.
+    pictures(&mut stage, 60);
+    knock(&mut stage, at + Vec3::FORWARD);
+    let heard = pictures(&mut stage, 180);
+    let most = heard.iter().flatten().fold(0f32, |most, x| most.max(x.abs()));
+    let recording = stereo(&heard.iter().map(|two| two.map(|x| x / most * 0.9)).collect::<Vec<_>>());
+
+    for (name, source) in [("echo-scene", None), ("echo-baked", Some("baked")), ("echo-recorded", Some("recording"))] {
+        let mut stage = chamber();
+        stage.file("echo/baked.echo", &baked);
+        stage.file("echo/recording.wav", &recording);
+        if let Some(source) = source {
+            let sky = stage.world.find("sky").unwrap();
+            stage.world.get_mut::<Hearing>(sky).unwrap().echo = EchoMode::Kinds;
+            stage.world.with(sky, Room { response: Some(source.into()), ..Room::default() });
+            pictures(&mut stage, 1);
+            stage.speaker.space.responses.finish();
+        }
+        pictures(&mut stage, 60);
+        match source {
+            None => assert_eq!(exact(&stage).len(), 1),
+            Some(wanted) => {
+                let plays = stage.speaker.responses[0].unwrap().1;
+                assert!(matches!(plays, Model::Exact { source, .. } if source == wanted), "{plays:?}");
+            }
+        }
+        let mut frames = Vec::with_capacity(10 * RATE as usize);
+        for i in 0..600 {
+            if i % 120 == 15 {
+                stage.play(Sound::new("hit", Vec3::new(4., 0.75, 5.)));
+            }
+            frames.extend(picture(&mut stage));
+        }
+        capture(name, &frames)?;
+        // From a quarter of a second after a knock until the next one there is only the echo.
+        let echo: Vec<_> = frames.chunks(120 * PICTURE).flat_map(|two| two[30 * PICTURE..].to_vec()).collect();
+        eprintln!("  its echo alone: RMS {:.5}", loud(&echo));
+    }
+    Ok(())
+}

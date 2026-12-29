@@ -566,6 +566,9 @@ talk or the headset setting is better there. The music would have to fall when s
 echo can count as speech too: a melody without other instruments kept itself low for most of a minute with nobody speaking.
 Such a melody is hardly removed at all, so the others hear it from loudspeakers.
 
+**One piece of music can be much worse than these means.** In another trial over loud loudspeakers 24 of 41 pieces of
+speech arrived, and 31 with the music 12 dB lower. Without music all 41 did.
+
 All voices were made by the computer, and no real device or headset was measured.
 
 ## Design
