@@ -252,10 +252,10 @@ fn a_fading_clock_needs_a_voice_but_leaves_its_player_free() {
 
 #[test]
 fn an_ordinary_group_must_protect_its_fading_clock_before_the_first_eviction() {
-    for elapsed in [0, 64] {
+    for (elapsed, later) in [(0, false), (0, true), (64, false), (64, true)] {
         let (mut c, mut m) = Mixer::new(48000);
         let clip = quiet();
-        c.play_together((1..=VOICES as u32).map(|id| (player(id), clip.clone().into()))).unwrap();
+        let old = c.play_together((1..=VOICES as u32).map(|id| (player(id), clip.clone().into()))).unwrap();
         let mut block = [[0.; 2]; BLOCK];
         no_heap(|| m.mix(&mut block[..64]));
         c.stop_at(&[1, 2, 3], None, 2.).unwrap();
@@ -264,14 +264,14 @@ fn an_ordinary_group_must_protect_its_fading_clock_before_the_first_eviction() {
             c.play(Player { at: at(100), ..player(300) }, clip.clone()).unwrap();
             no_heap(|| m.schedule(elapsed));
         }
-        let group = || [(player(400), clip.clone().into()), (Player { at: at(300), ..player(401) }, needle())];
-        assert!(c.play_together(group()).is_err());
-        let [first, second] = group();
-        let both = c.play_together([second, first]).unwrap();
+        let plain = (player(400), clip.into());
+        let gated = (Player { at: at(300), ..player(401) }, needle());
+        let both = c.play_together(if later { [plain, gated] } else { [gated, plain] }).unwrap();
         if elapsed != 0 {
             no_heap(|| m.render(&mut block[..elapsed]));
         }
         no_heap(|| m.mix(&mut block));
+        assert!(old[0].playing() && !old[1].playing() && !old[2].playing());
         assert!(both.iter().all(Playback::playing));
         assert_eq!(block.iter().position(|f| f[0] > 0.), Some(238 - elapsed));
     }
@@ -421,7 +421,237 @@ fn cancelling_a_queued_retrigger_does_not_restore_the_play_it_displaced() {
 }
 
 #[test]
-fn an_opening_gate_can_change_which_voice_the_retrigger_fades() {
+fn a_replacement_behind_a_queued_retrigger_keeps_its_attack() {
+    // All six ways to interleave the two submissions with schedule and
+    // render. End before, exactly on, and just beyond the original gate.
+    for n in [64, 300, 301, BLOCK] {
+        for trigger in 0..=2 {
+            for replace in trigger..=2 {
+                let (mut c, mut m) = Mixer::new(48000);
+                let clip = quiet();
+                let pair = Player { polyphony: 2, ..player(2) };
+                c.play(player(1), clip.clone()).unwrap();
+                c.play(Player { at: at(300), ..pair }, clip.clone()).unwrap();
+                c.play(pair, clip.clone()).unwrap();
+                let mut block = [[0.; 2]; 3 * BLOCK];
+                let mut group = vec![(pair, needle())];
+                let mut next = None;
+                let mut elapsed = n;
+                for phase in 0..=2 {
+                    if phase == trigger {
+                        c.play(pair, clip.clone()).unwrap();
+                    }
+                    if phase == replace {
+                        if phase == 2 && n > 300 {
+                            // The gate is already open. Both surviving plays
+                            // must fit alongside the replacement.
+                            if trigger == 2 {
+                                // This ordinary retrigger followed the opening.
+                                // Its choice is known after one drain.
+                                assert!(c.replace_together(&[2], at(300), 0., &mut group).unwrap().is_none());
+                                assert_eq!((group.len(), m.queue.slots()), (1, 1));
+                                no_heap(|| m.mix(&mut block[n..n + 1]));
+                                elapsed += 1;
+                            }
+                            let queued = m.queue.slots();
+                            assert!(c.replace_together(&[2], at(300), 0., &mut group).is_err());
+                            assert_eq!((group.len(), m.queue.slots()), (1, queued));
+                            group[0].0.polyphony = 3;
+                        }
+                        next = c.replace_together(&[2], at(300), 0., &mut group).unwrap();
+                    }
+                    match phase {
+                        0 => no_heap(|| m.schedule(n)),
+                        1 => no_heap(|| m.render(&mut block[..n])),
+                        _ => no_heap(|| m.mix(&mut block[elapsed..])),
+                    }
+                }
+                let start = if replace == 0 { 300 } else { elapsed.max(300) };
+                let attacks: Vec<_> = block.iter().enumerate().filter(|(_, f)| f[0] > 0.).collect();
+                assert_eq!(attacks, [(start + 2, &[0.5; 2])], "{n} {trigger} {replace}");
+                assert_eq!(next.unwrap()[0].position(), Some((block.len() - start) as f64 / 48000.));
+                c.collect();
+                assert_eq!(c.outstanding, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_group_behind_a_scheduled_fade_keeps_its_clock() {
+    for n in [35, 36, 37, 64] {
+        for submit in 0..=2 {
+            let (mut c, mut m) = Mixer::new(48000);
+            let clip = quiet();
+            let old = c.play_together((1..=VOICES as u32).map(|id| (player(id), clip.clone().into()))).unwrap();
+            let mut block = [[0.; 2]; BLOCK];
+            no_heap(|| m.mix(&mut block[..64]));
+            c.stop_at(&[1], at(100), 2.).unwrap();
+            c.stop_at(&[2], None, 2.).unwrap();
+            if submit > 0 {
+                no_heap(|| m.schedule(n));
+            }
+            if submit == 2 {
+                no_heap(|| m.render(&mut block[..n]));
+            }
+            let group = [(player(400), clip.into()), (Player { at: at(300), ..player(401) }, needle())];
+            let both = c.play_together(group).unwrap();
+            if submit == 1 {
+                no_heap(|| m.render(&mut block[..n]));
+            }
+            let elapsed = if submit == 0 { 0 } else { n };
+            no_heap(|| m.mix(&mut block));
+            assert_eq!(block.iter().position(|f| f[0] > 0.), Some(238 - elapsed));
+            assert!(old[0].playing() && !old[1].playing() && both.iter().all(Playback::playing));
+        }
+    }
+}
+
+#[test]
+fn a_full_group_protects_each_external_clock_in_every_order() {
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let (mut c, mut m) = Mixer::new(48000);
+        let clip = quiet();
+        let old = c.play_together((1..=VOICES as u32).map(|id| (player(id), clip.clone().into()))).unwrap();
+        let mut block = [[0.; 2]; BLOCK];
+        no_heap(|| m.mix(&mut block[..64]));
+        c.stop_at(&[1, 2, 3], None, 2.).unwrap();
+        let group = order.map(|id| {
+            if id == 0 {
+                (player(400), clip.clone().into())
+            } else {
+                let at = Some(Moment { id, seconds: f64::from(200 + 100 * id) / 48000. });
+                (Player { at, ..player(400 + id) }, needle())
+            }
+        });
+        let next = c.play_together(group).unwrap();
+        c.play(player(500), clip).unwrap();
+        no_heap(|| m.mix(&mut block[..128]));
+        no_heap(|| m.mix(&mut block[128..]));
+        assert!(old[0].playing() && old[1].playing() && !old[2].playing());
+        assert!(next.iter().all(Playback::playing));
+        let attacks: Vec<_> = block.iter().enumerate().filter_map(|(i, f)| (f[0] > 0.).then_some(i)).collect();
+        assert_eq!(attacks, [238, 338], "{order:?}");
+    }
+}
+
+#[test]
+fn a_later_play_cannot_steal_an_immediate_stem_before_the_group_is_heard() {
+    let (mut c, mut m) = Mixer::new(48000);
+    let clip = quiet();
+    c.play(player(1), clip.clone()).unwrap();
+    c.play_together((2..VOICES as u32 - 1).map(|id| (Player { at: at(300), ..player(id) }, clip.clone().into())))
+        .unwrap();
+    let both = c.play_together([(player(400), needle()), (Player { at: at(300), ..player(401) }, needle())]).unwrap();
+    let mut extra = vec![(player(402), clip.into())];
+    assert!(c.replace_together(&[], None, 0., &mut extra).unwrap().is_none());
+    assert_eq!((extra.len(), m.queue.slots()), (1, VOICES));
+    let mut block = [[0.; 2]; BLOCK];
+    no_heap(|| m.mix(&mut block[..64]));
+    assert!(both[0].playing() && both[1].waiting());
+    let last = c.replace_together(&[], None, 0., &mut extra).unwrap().unwrap();
+    no_heap(|| m.mix(&mut block[64..]));
+    assert_eq!(block[2], [0.5; 2]);
+    assert_eq!(block[302], [0.5; 2]);
+    assert!(!both[0].playing() && both[1].playing() && last[0].playing());
+}
+
+#[test]
+fn rejected_groups_do_not_bind_a_missing_clock_or_publish_a_stop() {
+    let (mut c, mut m) = Mixer::new(48000);
+    let old = c.play(player(2), quiet()).unwrap();
+    let serial = c.admission.serial;
+    let mut group = vec![(player(2), needle())];
+    assert!(c.replace_together(&[2], at(300), 0., &mut group).is_err());
+    let gated = Player { at: at(300), ..player(3) };
+    assert!(c.play_together([(gated, needle()), (gated, needle())]).is_err());
+    assert_eq!((c.admission.serial, c.outstanding, m.queue.slots()), (serial, 1, 1));
+    assert!(c.admission.expected.is_empty() && c.admission.plays[0].stop.is_none());
+    group[0].0.polyphony = 2;
+    let next = c.replace_together(&[2], at(300), 0., &mut group).unwrap().unwrap();
+    let clock = c.play(player(1), quiet()).unwrap();
+    let mut block = [[0.; 2]; 1024];
+    no_heap(|| m.mix(&mut block));
+    assert_eq!(block.iter().position(|f| f[0] > 0.), Some(302));
+    assert!(clock.playing() && !old.playing() && next[0].playing());
+}
+
+#[test]
+fn an_ordinary_retrigger_waits_for_natural_ends_before_counting_the_overlap() {
+    for (ends, unrelated) in [(None, false), (Some(0), false), (Some(1), false), (Some(1), true)] {
+        let (mut c, mut m) = Mixer::new(48000);
+        c.play(player(1), quiet()).unwrap();
+        let pair = Player { polyphony: 2, ..player(2) };
+        let old = [0, 1].map(|i| {
+            let clip = if ends == Some(i) { Clip::generated(48000, vec![[0.; 2]; 8]).unwrap() } else { quiet() };
+            c.play(pair, clip).unwrap()
+        });
+        if unrelated {
+            c.play(Player { at: at(300), ..player(9) }, quiet()).unwrap();
+        }
+        let mut block = [[0.; 2]; 1024];
+        no_heap(|| m.schedule(64));
+        let third = c.play(pair, quiet()).unwrap();
+        let mut group = vec![(Player { polyphony: 3, ..pair }, needle())];
+        assert!(c.replace_together(&[2], at(300), 0., &mut group).unwrap().is_none());
+        assert_eq!((group.len(), m.queue.slots()), (1, 1));
+        // An unrelated gate does not rely on which of the two will fade.
+        let other = c.play(Player { at: at(300), ..player(3) }, quiet()).unwrap();
+        no_heap(|| m.render(&mut block[..64]));
+        no_heap(|| m.mix(&mut block[..64]));
+        assert!(third.playing() && other.waiting());
+        if let Some(i) = ends {
+            assert!(!old[i].playing() && old[1 - i].playing());
+            assert!(!old[1 - i].progress.stopping.load(Ordering::Relaxed));
+        } else {
+            assert!(old[0].progress.stopping.load(Ordering::Relaxed));
+            assert!(!old[1].progress.stopping.load(Ordering::Relaxed));
+        }
+        let new = c.replace_together(&[2], at(300), 0., &mut group).unwrap().unwrap();
+        no_heap(|| m.mix(&mut block));
+        assert_eq!(block.iter().position(|f| f[0] > 0.), Some(174));
+        assert_eq!(other.position(), new[0].position());
+        assert!(old.iter().all(|p| !p.playing()) && !third.playing());
+    }
+}
+
+#[test]
+fn an_earlier_queued_eviction_must_drain_before_choosing_another_clock() {
+    for short in [false, true] {
+        let (mut c, mut m) = Mixer::new(48000);
+        let clip = quiet();
+        let old = c
+            .play_together((1..=VOICES as u32).map(|id| {
+                let sound =
+                    if short && id == 5 { Clip::generated(48000, vec![[0.; 2]; 96]).unwrap() } else { clip.clone() };
+                (player(id), sound.into())
+            }))
+            .unwrap();
+        let mut block = [[0.; 2]; 1024];
+        no_heap(|| m.mix(&mut block[..64]));
+        c.stop_at(&[2], None, 2.).unwrap();
+        no_heap(|| m.schedule(64));
+        let extra = c.play(player(400), clip.clone()).unwrap();
+        let mut group = vec![(player(401), needle()), (player(402), clip.clone().into())];
+        assert!(c.replace_together(&[3], at(300), 0., &mut group).unwrap().is_none());
+        assert!(c.play(Player { at: at(300), ..player(403) }, clip).is_err());
+        assert!(c.stop_at(&[4], at(300), 0.).is_err());
+        assert_eq!((group.len(), m.queue.slots(), c.outstanding), (2, 1, VOICES + 1));
+        no_heap(|| m.render(&mut block[..64]));
+        no_heap(|| m.mix(&mut block[..64]));
+        assert!(old[0].playing() && old[2].playing() && extra.playing());
+        assert_eq!(old[1].playing(), short);
+        let next = c.replace_together(&[3], at(300), 0., &mut group).unwrap().unwrap();
+        assert!(group.is_empty());
+        no_heap(|| m.mix(&mut block));
+        assert_eq!(block.iter().position(|f| f[0] > 0.), Some(110));
+        assert_eq!(next[0].position(), next[1].position());
+        assert!(old[0].playing() && !old[2].playing() && next.iter().all(Playback::playing));
+    }
+}
+
+#[test]
+fn opening_a_gate_does_not_change_a_published_retrigger() {
     let (mut c, mut m) = Mixer::new(48000);
     let clip = quiet();
     let pair = Player { polyphony: 2, ..player(2) };
@@ -430,12 +660,12 @@ fn an_opening_gate_can_change_which_voice_the_retrigger_fades() {
     let second = c.play(pair, clip.clone()).unwrap();
     let mut block = [[0.; 2]; BLOCK];
     no_heap(|| m.schedule(BLOCK));
-    // The oldest play is still protected here. It will be eligible when
-    // the mixer actually drains the retrigger, so the second must count.
+    // The oldest play is still protected here. Opening its gate cannot
+    // change the victim halfway through a sequence of queued commands.
     let third = c.play(pair, clip).unwrap();
     no_heap(|| m.render(&mut block));
     no_heap(|| m.mix(&mut block));
-    assert!(!first.playing() && second.playing() && third.playing());
+    assert!(first.playing() && !second.playing() && third.playing());
     let mut group = vec![(pair, needle())];
     assert!(c.replace_together(&[2], at(1200), 0., &mut group).is_err());
     group[0].0.polyphony = 3;

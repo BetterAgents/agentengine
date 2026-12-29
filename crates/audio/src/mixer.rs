@@ -125,7 +125,7 @@ pub struct Bus {
 /// start gate opened, so position alone cannot describe a reservation.
 struct Progress {
     id: u32,
-    /// Cleared after the mixer publishes the fades caused by this play.
+    /// Cleared after the callback has applied the play and published its fades.
     queued: AtomicBool,
     waiting: AtomicBool,
     /// A start scheduled for this block can time commands for the next one,
@@ -228,18 +228,31 @@ struct StopPlan<'a> {
     at_start: BTreeSet<u64>,
 }
 
+/// What the controller must account for until this play is drained.
+enum Pending {
+    Ordinary,
+    /// An ordinary retrigger can spare an older play if a newer one
+    /// ends naturally. The exact overlap of this ID is not yet known.
+    Retrigger,
+    /// An immediate member of a timed group still needs its first block.
+    Stem,
+}
+
 /// One entry per outstanding play, including those still in the command
 /// queue. Only the controller writes stop requests, in publication order.
 struct Reservation {
     progress: Arc<Progress>,
     serial: u64,
-    /// Until a retrigger reaches the mixer, account for the fade it will
-    /// start. A later stop of the retrigger does not undo that fade.
-    displaced_by: Option<Arc<Progress>>,
     start: Option<Gate>,
     stop: Option<Gate>,
     empty: bool,
     cancelled: bool,
+    pending: Pending,
+    /// A stop or an ordinary retrigger can move this play to the front
+    /// of the eviction order during a render.
+    may_fade: bool,
+    /// A queued play may already have claimed this physical slot.
+    at_risk: bool,
 }
 
 impl Reservation {
@@ -248,9 +261,7 @@ impl Reservation {
     }
 
     fn fading(&self) -> bool {
-        self.cancelled
-            || self.displaced_by.as_ref().is_some_and(|p| p.queued.load(Ordering::Acquire))
-            || self.progress.stopping.load(Ordering::Acquire)
+        self.cancelled || self.progress.stopping.load(Ordering::Acquire)
     }
 
     fn live(&self) -> bool {
@@ -261,9 +272,23 @@ impl Reservation {
         self.start.filter(|_| self.progress.waiting.load(Ordering::Acquire))
     }
 
+    fn queued_stem(&self) -> bool {
+        matches!(self.pending, Pending::Stem) && self.progress.queued.load(Ordering::Acquire)
+    }
+
     fn gates(&self) -> impl Iterator<Item = Gate> {
         [self.waiting(), self.stop].into_iter().flatten()
     }
+}
+
+/// A timed play carries the decisions admission relied on. A gate can open
+/// or a clock can start fading between publication and the next drain.
+#[derive(Default)]
+struct Plan {
+    /// None leaves an ordinary ID's polyphony to the callback.
+    fade: Option<Vec<u64>>,
+    /// Shared by the group only where it can reach the physical voice limit.
+    keep: Option<Arc<BTreeSet<u64>>>,
 }
 
 /// The producer chooses the clock and reserves the overlap before publishing
@@ -289,6 +314,10 @@ pub struct Controller {
 
 fn full() -> Fault {
     Fault::new("Audio command queue full").fix("Retry next frame")
+}
+fn busy() -> Fault {
+    Fault::new("audio voices are still reserved by earlier commands")
+        .fix("retry the whole group after the mixer advances")
 }
 fn closed() -> Fault {
     Fault::new("the audio mixer has closed").fix("create a new mixer and use its controller")
@@ -357,60 +386,134 @@ impl Admission {
         voice.serial = expected.unwrap_or_else(|| self.serial());
     }
 
-    fn reserve(&mut self, voice: &mut Voice, start: Option<Gate>) {
+    /// A previously queued play may still retire the clock we would choose.
+    /// Once those commands have drained their actual survivors are known.
+    fn settled(&self, outgoing: &[u32], clock: u64) -> bool {
+        let overflow = self.plays.len() > VOICES;
+        if !overflow && outgoing.is_empty() {
+            return true;
+        }
+        !self.plays.iter().any(|p| {
+            let id = p.progress.id;
+            overflow && p.at_risk && (clock == p.serial || outgoing.contains(&id))
+                || matches!(p.pending, Pending::Retrigger)
+                    && outgoing.contains(&id)
+                    && p.progress.queued.load(Ordering::Acquire)
+        })
+    }
+
+    /// At a full drain at most `len - VOICES` of these earlier plays can
+    /// be absent. An active play with more eligible predecessors is safe.
+    /// A fade, even one that starts during render, can go before all of them.
+    fn eviction(&mut self, pinned: Option<&BTreeSet<u64>>) {
+        let len = self.plays.len();
+        let mut earlier = 0;
+        for play in &mut self.plays {
+            if len == VOICES {
+                play.at_risk = false;
+            }
+            if pinned.is_some_and(|set| set.contains(&play.serial)) {
+                continue;
+            }
+            play.at_risk |= earlier <= len - VOICES || play.cancelled || play.may_fade;
+            earlier += 1;
+        }
+    }
+
+    fn timed(&self) -> bool {
+        self.plays
+            .iter()
+            .any(|p| !p.empty && (p.stop.is_some() || p.waiting().is_some() || p.queued_stem()) && p.live())
+    }
+
+    fn retrigger(&mut self, voice: &mut Voice, pinned: Option<&BTreeSet<u64>>, timed_group: bool) -> Pending {
+        let id = voice.player.id;
+        let limit = voice.player.polyphony;
+        // Count protected plays first. Give the other places to the newest
+        // plays, including all earlier members of this group. Rendering can
+        // only reduce these counts before the next drain.
+        let fixed = pinned.map_or(0, |set| {
+            self.plays.iter().filter(|p| p.progress.id == id && p.live() && set.contains(&p.serial)).count()
+        });
+        if let Some(pinned) = pinned
+            && (timed_group || fixed != 0)
+        {
+            let free = limit - 1 - fixed;
+            let mut fade = Vec::new();
+            let eligible =
+                self.plays.iter_mut().rev().filter(|p| p.progress.id == id && p.live() && !pinned.contains(&p.serial));
+            for play in eligible.skip(free) {
+                play.cancelled = true;
+                fade.push(play.serial);
+            }
+            // A clock promised to an earlier gate can have a lower serial.
+            fade.sort_unstable();
+            voice.plan.fade = Some(fade);
+            if timed_group && voice.start.is_none() {
+                return Pending::Stem;
+            }
+        } else if limit == 1 {
+            // Every earlier play of this ID is either gone or fading.
+            for play in self.plays.iter_mut().filter(|p| p.progress.id == id) {
+                play.cancelled = true;
+            }
+        } else if self.plays.iter().filter(|p| p.progress.id == id && p.live()).nth(limit - 1).is_some() {
+            for play in self.plays.iter_mut().filter(|p| p.progress.id == id) {
+                play.may_fade = true;
+            }
+            return Pending::Retrigger;
+        }
+        Pending::Ordinary
+    }
+
+    fn reserve(
+        &mut self,
+        voice: &mut Voice,
+        start: Option<Gate>,
+        pinned: Option<&Arc<BTreeSet<u64>>>,
+        timed_group: bool,
+    ) {
         voice.start = start;
-        self.retrigger(voice);
+        let pending = self.retrigger(voice, pinned.map(Arc::as_ref), timed_group);
+        if self.plays.len() >= VOICES {
+            voice.plan.keep = pinned.cloned();
+            self.eviction(voice.plan.keep.as_deref());
+        }
         self.plays.push(Reservation {
             progress: voice.handle.progress.clone(),
             serial: voice.serial,
-            displaced_by: None,
             start,
             stop: None,
             empty: false,
             cancelled: false,
+            pending,
+            may_fade: false,
+            at_risk: false,
         });
-    }
-
-    /// Apply each play's limit before a later command can cancel its start
-    /// or change which clocks are protected. Once the mixer has applied the
-    /// play, its own stopping flags take over, even if a gate opened meanwhile.
-    fn retrigger(&mut self, voice: &Voice) {
-        let id = voice.player.id;
-        let count = self.plays.iter().filter(|p| p.progress.id == id && p.live()).count();
-        let excess = (count + 1).saturating_sub(voice.player.polyphony);
-        if excess == 0 {
-            return;
-        }
-        let mut reserved = BTreeSet::new();
-        reserved.extend(voice.start.map(|g| g.clock));
-        for play in self.plays.iter().filter(|p| !p.empty && p.live()) {
-            for gate in play.gates() {
-                reserved.insert(play.serial);
-                reserved.insert(gate.clock);
-            }
-        }
-        let eligible =
-            self.plays.iter_mut().filter(|p| p.progress.id == id && p.live() && !reserved.contains(&p.serial));
-        for play in eligible.take(excess) {
-            play.displaced_by = Some(voice.handle.progress.clone());
-        }
     }
 
     fn ordinary(&mut self, voices: &mut [Box<Voice>]) -> Result<()> {
         // Resolve each external clock once for the whole group. A new clock
         // in this group takes the place of any unpinned play with its ID.
         let mut clocks = BTreeMap::new();
-        let mut has_gates = false;
+        let has_gates = voices.iter().any(|voice| voice.player.at.is_some());
         for at in voices.iter().filter_map(|voice| voice.player.at) {
-            has_gates = true;
             if !voices.iter().any(|voice| voice.player.id == at.id && voice.player.at.is_none()) {
-                clocks.entry(at.id).or_insert_with(|| self.clock(at.id));
+                let clock = *clocks.entry(at.id).or_insert_with(|| self.clock(at.id));
+                if !self.settled(&[], clock) {
+                    return Err(busy());
+                }
             }
         }
-        let timed = has_gates || self.plays.iter().any(|p| !p.cancelled && (p.stop.is_some() || p.waiting().is_some()));
-        if (voices.len() > 1 || timed) && !self.overlap(None, &clocks, voices.iter().map(|voice| voice.player))? {
-            return Err(Fault::new("a scheduled transition needs these audio voices")
-                .fix("retry the whole group after its start or stop moment"));
+        let timed = has_gates || self.timed();
+        let pinned = if voices.len() > 1 || timed {
+            let keep = self.overlap(None, &clocks, voices.iter().map(|voice| voice.player))?.ok_or_else(busy)?;
+            timed.then(|| Arc::new(keep))
+        } else {
+            None
+        };
+        for (&id, clock) in &mut clocks {
+            self.promise(id, clock);
         }
         // A clock may come after its dependants. Number the plays before
         // binding their gates, keeping submission order for mixing and eviction.
@@ -422,7 +525,7 @@ impl Admission {
         }
         for voice in voices {
             let start = voice.player.at.map(|at| Gate { at, clock: clocks[&at.id] });
-            self.reserve(voice, start);
+            self.reserve(voice, start, pinned.as_ref(), has_gates);
         }
         Ok(())
     }
@@ -430,30 +533,31 @@ impl Admission {
     /// Pick a clock once, on the producer. If it is missing, a play that
     /// arrives later in this drain can still supply it. Without such a play
     /// the callback finds no matching serial and the moment is now.
-    fn clock(&mut self, id: u32) -> u64 {
+    fn clock(&self, id: u32) -> u64 {
         // A fade frees a polyphony slot immediately, but its cursor keeps
         // advancing until the mixer actually returns the voice.
         let clock =
             self.plays.iter().rev().find(|play| {
                 play.progress.id == id && play.progress.clock_ready.load(Ordering::Acquire) && play.present()
             });
-        if let Some(play) = clock {
-            play.serial
-        } else if let Some(&serial) = self.expected.get(&id) {
-            serial
-        } else {
-            let serial = self.serial();
-            self.expected.insert(id, serial);
-            serial
+        clock.map(|p| p.serial).or_else(|| self.expected.get(&id).copied()).unwrap_or(0)
+    }
+
+    /// Zero is an unbound clock during validation only. Rejected groups
+    /// must not reserve a serial for a future play or change a stop.
+    fn promise(&mut self, id: u32, clock: &mut u64) {
+        if *clock == 0 {
+            *clock = self.serial();
+            self.expected.insert(id, *clock);
         }
     }
 
-    fn stops<'a>(&mut self, ids: &'a [u32], when: Option<When>, fade: f32, replacing: bool) -> StopPlan<'a> {
+    fn stops<'a>(&self, ids: &'a [u32], when: Option<When>, fade: f32, replacing: bool) -> StopPlan<'a> {
         let gate = match when {
             Some(When::At(at)) => Some(Gate { at, clock: self.clock(at.id) }),
             _ => None,
         };
-        let command = Stop { when, gate, fade, serial: self.serial(), replacing };
+        let command = Stop { when, gate, fade, serial: 0, replacing };
         let mut at_start = BTreeSet::new();
         if gate.is_some() && !ids.is_empty() {
             for play in &self.plays {
@@ -465,10 +569,15 @@ impl Admission {
         StopPlan { ids, command, at_start }
     }
 
-    fn reserve_stops(&mut self, stops: &StopPlan<'_>) {
-        let stop = stops.command;
+    fn reserve_stops(&mut self, stops: StopPlan<'_>) -> Stop {
+        let mut stop = stops.command;
+        if let Some(gate) = &mut stop.gate {
+            self.promise(gate.at.id, &mut gate.clock);
+        }
+        stop.serial = self.serial();
         for play in &mut self.plays {
             if !play.cancelled && stops.ids.contains(&play.progress.id) {
+                play.may_fade = true;
                 play.stop = stop.gate;
                 play.empty = stops.at_start.contains(&play.serial);
                 if play.empty {
@@ -481,6 +590,7 @@ impl Admission {
                 play.cancelled = stop.immediate() || play.empty && stop.replacing;
             }
         }
+        stop
     }
 
     /// Count the overlap twice. The two groups must fit on their own. Other
@@ -489,8 +599,8 @@ impl Admission {
         &self,
         stops: Option<&StopPlan<'_>>,
         clocks: &BTreeMap<u32, u64>,
-        group: impl ExactSizeIterator<Item = Player> + Clone,
-    ) -> Result<bool> {
+        group: impl ExactSizeIterator<Item = Player>,
+    ) -> Result<Option<BTreeSet<u64>>> {
         let stop = stops.map_or(&[][..], |s| s.ids);
         let at = stops.and_then(|s| s.command.gate);
         let mut old = BTreeMap::<u32, usize>::new();
@@ -518,7 +628,9 @@ impl Admission {
                 // Fades release polyphony, but a clock still needs its own
                 // mixer slot until the last gate using it opens.
                 if clock {
-                    // Zero distinguishes this clock from a missing one below.
+                    // Protect it from the group's first eviction. It takes
+                    // a physical slot but none of this ID's polyphony.
+                    pending.insert(play.serial);
                     old.entry(id).or_default();
                     fading_clocks += 1;
                 } else {
@@ -529,6 +641,7 @@ impl Admission {
             // A stop applies to every play of an ID. A clock needs only one.
             if targeted || clock {
                 *old.entry(id).or_default() += 1;
+                pending.insert(play.serial);
             } else {
                 other.push(play);
             }
@@ -537,9 +650,12 @@ impl Admission {
             if !targeted && play.empty {
                 continue;
             }
+            if play.queued_stem() {
+                pending.insert(play.serial);
+            }
             for gate in play.gates() {
                 if at.is_some() && Some(gate) != at && (targeted || stop.contains(&gate.at.id)) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 pending.insert(play.serial);
                 pending.insert(gate.clock);
@@ -559,29 +675,13 @@ impl Admission {
                 .fix(format!("use at most {VOICES} voices across the two groups and their clock")));
         }
         let pinned_fades = fading.iter().filter(|serial| pending.contains(serial)).count();
-        // An earlier gate may open before the next drain. Count on protection
-        // only from the first member of this group that uses the clock.
-        let mut available = true;
-        if stops.is_none() {
-            let occupied = required - group.len() + other.len();
-            for (&id, &active) in &old {
-                let earlier = group.clone().take_while(|p| p.at.is_none_or(|at| at.id != id)).count();
-                // An active clock outlasts unreserved fades. A fading clock
-                // can be the very first victim.
-                let fades = if active == 0 { fading.len() } else { pinned_fades };
-                if earlier > 0 && occupied + fades + earlier > VOICES {
-                    available = false;
-                    break;
-                }
-            }
-        }
         let mut pinned = BTreeMap::<u32, usize>::new();
         for play in other {
             if pending.contains(&play.serial) {
                 *pinned.entry(play.progress.id).or_default() += 1;
             }
         }
-        available &= required + pinned.values().sum::<usize>() + pinned_fades <= VOICES;
+        let mut available = required + pinned.values().sum::<usize>() + pinned_fades <= VOICES;
         let mut started = BTreeMap::new();
         for player in group {
             let id = &player.id;
@@ -596,7 +696,7 @@ impl Admission {
                 available = false;
             }
         }
-        Ok(available)
+        Ok(available.then_some(pending))
     }
 }
 
@@ -708,7 +808,7 @@ impl Controller {
             serial: 0,
             start: None,
             stop_clock: None,
-            empty: false,
+            plan: Plan::default(),
             end: None,
             stopping: false,
             arrival_fade: false,
@@ -759,16 +859,24 @@ impl Controller {
             let chunk = queue.write_chunk_uninit(stop.len() + group.len()).map_err(|_| full())?;
             let stops = admission.stops(stop, at.map(When::At), fade, true);
             let gate = stops.command.gate;
-            let clocks = gate.into_iter().map(|g| (g.at.id, g.clock)).collect();
-            if !group.is_empty() && !admission.overlap(Some(&stops), &clocks, group.iter().map(|(p, _)| *p))? {
+            if gate.is_some_and(|g| !admission.settled(stop, g.clock)) {
                 return Ok(None);
             }
-            admission.reserve_stops(&stops);
-            let commands = stop.iter().map(|&id| Command::Stop(id, stops.command));
+            let clocks = gate.into_iter().map(|g| (g.at.id, g.clock)).collect();
+            let pinned = if group.is_empty() {
+                None
+            } else {
+                let Some(keep) = admission.overlap(Some(&stops), &clocks, group.iter().map(|(p, _)| *p))? else {
+                    return Ok(None);
+                };
+                (gate.is_some() || admission.timed()).then(|| Arc::new(keep))
+            };
+            let command = admission.reserve_stops(stops);
+            let commands = stop.iter().map(|&id| Command::Stop(id, command));
             let plays = group.drain(..).map(|(player, source)| {
                 let (mut voice, handle) = Self::voice(Player { at, ..player }, source);
                 admission.identify(&mut voice);
-                admission.reserve(&mut voice, gate);
+                admission.reserve(&mut voice, command.gate, pinned.as_ref(), at.is_some());
                 handles.push(handle);
                 Command::Play(voice)
             });
@@ -812,8 +920,11 @@ impl Controller {
         if !ids.is_empty() {
             let chunk = queue.write_chunk_uninit(ids.len()).map_err(|_| full())?;
             let stops = admission.stops(ids, when, fade, false);
-            admission.reserve_stops(&stops);
-            chunk.fill_from_iter(ids.iter().map(|&id| Command::Stop(id, stops.command)));
+            if stops.command.gate.is_some_and(|g| !admission.settled(ids, g.clock)) {
+                return Err(busy());
+            }
+            let command = admission.reserve_stops(stops);
+            chunk.fill_from_iter(ids.iter().map(|&id| Command::Stop(id, command)));
         }
         Ok(())
     }
@@ -1012,8 +1123,8 @@ struct Voice {
     /// may have seen the play waiting on this exact clock.
     start: Option<Gate>,
     stop_clock: Option<u64>,
-    /// An ordinary stop at exactly the start leaves no samples to protect.
-    empty: bool,
+    /// Returned with the voice for destruction on the controller.
+    plan: Plan,
     /// When it stops, how fast, and where in the block that is.
     end: Option<(When, f32, usize)>,
     stopping: bool,
@@ -1302,8 +1413,6 @@ pub struct Mixer {
     // Moving ownership through the queues must never move or free sample buffers.
     #[allow(clippy::vec_box)]
     voices: Vec<Box<Voice>>,
-    /// Scratch for at most one start and one stop per voice during a queue drain.
-    clocks: Vec<u64>,
     buses: Vec<Channel>,
     rooms: Box<[Slot; ROOMS]>,
     /// What the whole is turned down by, as long as it is louder than a loudspeaker can be.
@@ -1336,7 +1445,6 @@ impl Mixer {
                 queue,
                 returned,
                 voices: Vec::with_capacity(VOICES),
-                clocks: Vec::with_capacity(2 * VOICES),
                 buses: (0..BUSES).map(|_| Channel::default()).collect(),
                 rooms: Box::default(),
                 held: 1.,
@@ -1365,38 +1473,32 @@ impl Mixer {
         match command {
             Command::Play(voice) => {
                 let p = voice.player;
-                let clock = voice.start.map(|gate| gate.clock);
-                // A fade no longer has gates of its own. Other voices can
-                // still depend on its cursor, even at the voice limit.
-                let reserved = |v: &Voice| {
-                    !v.stopping && !v.empty && (v.player.at.is_some() || v.stop_clock.is_some())
-                        || Some(v.serial) == clock
-                        || self.clocks.contains(&v.serial)
-                };
-                let same = |v: &Voice| v.player.id == p.id && !v.stopping;
-                let mut count = 1 + self.voices.iter().filter(|v| same(v) && reserved(v)).count();
-                if count > p.polyphony {
-                    return self.return_voice(voice);
-                }
-                for v in self.voices.iter_mut().rev().filter(|v| same(v) && !reserved(v)) {
-                    count += 1;
-                    if count > p.polyphony {
+                let same = self.voices.iter_mut().filter(|v| v.player.id == p.id && !v.stopping);
+                if let Some(fade) = &voice.plan.fade {
+                    if !fade.is_empty() {
+                        for v in same {
+                            if fade.binary_search(&v.serial).is_ok() {
+                                v.stop(None, BLOCK);
+                            }
+                        }
+                    }
+                } else {
+                    // Unrelated gates do not affect ordinary oldest-first
+                    // polyphony. A natural end may have freed a place.
+                    for v in same.rev().skip(p.polyphony - 1) {
                         v.stop(None, BLOCK);
                     }
                 }
                 if self.voices.len() == VOICES {
+                    let keep = voice.plan.keep.as_ref();
+                    let eligible = |v: &Voice| keep.is_none_or(|set| !set.contains(&v.serial));
                     let oldest = self
                         .voices
                         .iter()
-                        .position(|v| v.stopping && !reserved(v))
-                        .or_else(|| self.voices.iter().position(|v| !reserved(v)));
-                    // Every slot may already belong to an impending transition.
-                    // Return a displaced voice without ever freeing it here.
-                    let Some(oldest) = oldest else { return self.return_voice(voice) };
+                        .position(|v| v.stopping && eligible(v))
+                        .or_else(|| self.voices.iter().position(|v| eligible(v)))
+                        .expect("admission reserved a slot for every group member");
                     self.retire(oldest);
-                }
-                if let Some(clock) = clock {
-                    self.clocks.push(clock);
                 }
                 voice.handle.progress.queued.store(false, Ordering::Release);
                 self.voices.push(voice);
@@ -1446,9 +1548,9 @@ impl Mixer {
                         // stop is due now, even on a short looping clock.
                         // Several queued stops can match that gate. The marker
                         // names the last one published while still waiting.
-                        v.empty = stop.gate.is_some() && stop.gate == v.start && stop.serial <= cancel_on;
+                        let empty = stop.gate.is_some() && stop.gate == v.start && stop.serial <= cancel_on;
                         v.stop_clock =
-                            if v.empty && v.player.at.is_none() { None } else { stop.gate.map(|gate| gate.clock) };
+                            if empty && v.player.at.is_none() { None } else { stop.gate.map(|gate| gate.clock) };
                         v.end = stop.when.map(|when| (when, stop.fade, 0));
                     }
                 }
@@ -1468,23 +1570,8 @@ impl Mixer {
         }
     }
     fn commands(&mut self) {
-        let mut current = false;
         for _ in 0..self.queue.slots() {
             if let Ok(cmd) = self.queue.pop() {
-                // A stop can cancel a start or replace an earlier stop in this
-                // very drain. Only the gates still in force protect their clocks.
-                if matches!(cmd, Command::Stop(..)) {
-                    current = false;
-                } else if !current && matches!(cmd, Command::Play(_)) {
-                    self.clocks.clear();
-                    for v in self.voices.iter().filter(|v| !v.empty) {
-                        if v.player.at.is_some() {
-                            self.clocks.extend(v.start.map(|gate| gate.clock));
-                        }
-                        self.clocks.extend(v.stop_clock);
-                    }
-                    current = true;
-                }
                 self.apply(cmd);
             }
         }

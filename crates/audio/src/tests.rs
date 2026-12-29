@@ -790,22 +790,27 @@ fn replacement_does_not_split_an_ordinary_group_when_only_one_slot_is_free() {
 
 #[test]
 fn replacement_protects_the_clock_of_a_later_ordinary_stem() {
-    let (mut c, mut m) = Mixer::new(48000);
-    let clip = constant();
-    let play = |id| (Player { id, ..Player::default() }, Source::from(clip.clone()));
-    let old = c.play_together((1..=VOICES as u32).map(play)).unwrap();
-    mixed(&mut m, 64);
-    let group = || {
-        let mut later = play(401);
-        later.0.at = Some(Moment { id: 1, seconds: 2048. / 48000. });
-        [play(400), later]
-    };
-    assert!(c.play_together(group()).is_err());
-    c.stop(2).unwrap();
-    c.stop(3).unwrap();
-    let both = c.play_together(group()).unwrap();
-    crate::allocation::no_heap(|| m.mix(&mut [[0.; 2]; 512]));
-    assert!(old[0].playing() && both[0].playing() && both[1].waiting());
+    for fading in [false, true] {
+        let (mut c, mut m) = Mixer::new(48000);
+        let clip = Clip::generated(48000, vec![[0.; 2]; 4096]).unwrap();
+        let play = |id| (Player { id, ..Player::default() }, Source::from(clip.clone()));
+        let old = c.play_together((1..=VOICES as u32).map(play)).unwrap();
+        mixed(&mut m, 64);
+        if fading {
+            c.stop(2).unwrap();
+            c.stop(3).unwrap();
+        }
+        let at = Some(Moment { id: 1, seconds: 2048. / 48000. });
+        let later = (Player { id: 401, at, ..Player::default() }, constant().into());
+        let both = c.play_together([play(400), later]).unwrap();
+        let mut heard = [[0.; 2]; 2048];
+        crate::allocation::no_heap(|| m.mix(&mut heard[..512]));
+        assert!(old[0].playing() && both[0].playing() && both[1].waiting());
+        crate::allocation::no_heap(|| m.mix(&mut heard[512..]));
+        assert_eq!(heard.iter().position(|f| f[0] > 0.), Some(2048 - 64 + 2));
+        assert!(old[0].playing() && both.iter().all(Playback::playing));
+        assert!(!old[1].playing() && !old[2].playing());
+    }
 }
 
 #[test]
