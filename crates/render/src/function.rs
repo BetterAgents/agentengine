@@ -2,6 +2,7 @@
 //! engine writes the shader around it. All that can be wrong with one is found here, without a card.
 mod count;
 mod scan;
+mod size;
 
 use agentengine_core::{Fault, Result, closest};
 use scan::{Word, declared, words};
@@ -72,8 +73,10 @@ impl Function {
             let line = fault.line;
             fault.at(file, line)
         };
+        size::length(text).map_err(here)?;
         let numbers = first_line(text).map_err(here)?;
         let words = words(text).map_err(here)?;
+        size::deep(&words).and_then(|()| size::written_out(&words)).map_err(here)?;
         names(&words).map_err(here)?;
 
         // The text of the author first: then all lines are right.
