@@ -160,6 +160,43 @@ fn a_new_direction_can_reverse_an_unfinished_prediction() {
 }
 
 #[test]
+fn turning_sideways_interrupts_the_step_still_ahead() {
+    let text =
+        recording(62, |i| (4. * i.saturating_sub(10).min(7) as f32, -4. * i.saturating_sub(35).min(7) as f32, 0.));
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let wish = |row: usize| crate::Wish {
+        path: Some([10, 20, 30].map(|i| (set.frames[row + i].root - set.frames[row].root, 0.))),
+        ..Default::default()
+    };
+    let travelled = travel(set.clone(), |tick| wish(if tick == 0 { 29 } else { 0 }), 60);
+    assert!(travelled.distance_to(Vec3::new(0.28, 0., 0.)) < 0.001, "{travelled:?}");
+}
+
+#[test]
+fn a_held_stop_cannot_keep_restarting_the_mirror_of_the_same_brake() {
+    let source = recording(36, |i| {
+        let x = match i {
+            1 => 1.,
+            4 => -1.,
+            _ => 0.,
+        };
+        let z = [0., -1., 1., -1., -2., 3., -3., -3., -3.].get(i).copied().unwrap_or(0.);
+        (x, z, 0.)
+    });
+    let (bytes, _) = bvh(&source, "mirror = true").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let wish = |_| crate::Wish { path: Some([(Vec3::ZERO, 0.); 3]), ..Default::default() };
+    let [once, held] = [60, 240].map(|ticks| travel(set.clone(), wish, ticks));
+    // The starting row is smoothed. Match the travel of the original take
+    // and check that no further displacement accumulates after it settles.
+    let single = Motions::read("steps", &bvh(&source, "").unwrap().0).unwrap();
+    let expected = travel(single, wish, 60);
+    assert!(once.distance_to(expected) < 1e-5, "{once:?} vs {expected:?}");
+    assert!(once.distance_to(held) < 1e-5, "{once:?} to {held:?}");
+}
+
+#[test]
 fn a_tiny_sway_at_rest_does_not_start_a_step() {
     for count in [36, 33, 38] {
         for x in [[0.1, -0.1, 0.], [0.56, -1.20, 0.64]] {

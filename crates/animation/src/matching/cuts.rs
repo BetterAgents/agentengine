@@ -114,22 +114,26 @@ impl Sequence {
         set.quiet(self.row(origin), i, rows)
     }
 
-    // A changed destination can be behind the current stride even if its
-    // recording overlaps the one we are playing. Compare both paths in
-    // local space, including a turn in place at a metre's reach.
-    fn reverses(&self, set: &Motions, i: usize, wish: &Wish) -> bool {
+    // Compare directions at matching times, including yaw at a metre's reach.
+    // A step that starts later or changes speed can still point the same way.
+    fn changes_direction(&self, set: &Motions, i: usize, wish: &Wish) -> bool {
         let start = &set.frames[i];
         let back = Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw));
         let mut alignment = 0.;
+        let mut weight = 0.;
         let path = wish.search_trajectory(set.velocity(i as u32));
         let end = self.start + self.count - 1;
         for (ahead, (offset, heading)) in [10, 20, 30].into_iter().zip(path) {
             let row = &set.frames[(i + ahead).min(end)];
             let delta = space::turn(back, row.root - start.root);
             let turn = (heading + PI).rem_euclid(TAU) - PI;
-            alignment += f64::from(delta.x * offset.x + delta.z * offset.z) + f64::from(row.yaw - start.yaw) * turn;
+            let old = Vec3::new(delta.x, row.yaw - start.yaw, delta.z);
+            let new = Vec3::new(offset.x, turn as f32, offset.z);
+            alignment += old.dot(new);
+            weight += old.length() * new.length();
         }
-        alignment < -f64::from(SWAY_SQUARED)
+        // Open the cut once the path points more across the step than along it.
+        weight > f64::from(SWAY_SQUARED) && alignment < std::f64::consts::FRAC_1_SQRT_2 * weight
     }
 
     fn ground(&self, set: &Motions, second: f64) -> (Vec3, f32) {
@@ -394,7 +398,7 @@ pub(crate) fn step(
                     || left.is_some_and(|d| d <= SWAY_SQUARED)
                     || playing.cuts.last().is_some_and(|cut| {
                         let sequence = &matched.clips[usize::from(cut.clip)];
-                        set.quiet(sequence.row(cut.time), i, 32) || sequence.reverses(set, i, &wish)
+                        set.quiet(sequence.row(cut.time), i, 32) || sequence.changes_direction(set, i, &wish)
                     })
             });
         let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
@@ -418,6 +422,12 @@ pub(crate) fn step(
             // A new stop can cancel a delayed step. A new step can leave a pause.
             if stop && !was_stopped || restart && set.excursion(next) > SWAY_SQUARED {
                 return false;
+            }
+            // An unfinished brake can be chosen again in a different clip,
+            // including its mirror. Finish it before starting another brake.
+            // A genuine pause can still stop the figure immediately.
+            if stop && !pause && prediction.is_some() {
+                return true;
             }
             let row = &set.frames[next];
             if next > i || row.clip != set.frames[i].clip {
