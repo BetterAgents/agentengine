@@ -693,6 +693,8 @@ pub(crate) struct Told {
     #[cfg(feature = "multiplayer")]
     pub effects: Vec<crate::net::Effect>,
     pub sounds: Vec<Sound>,
+    /// The spoken lines, each as a sound for whoever has no record of it.
+    pub said: Vec<(Sound, usize)>,
     /// `Some(None)` stops the music.
     pub music: Option<Option<String>>,
     pub heat: Option<f32>,

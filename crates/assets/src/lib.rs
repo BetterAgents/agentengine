@@ -60,3 +60,10 @@ pub use store::{hidden, shown, write_pack};
 pub use text::Text;
 pub use texture::{Format, Region, Texture, add_levels, picture};
 pub use watch::{Change, Touched, Watcher};
+
+/// The 32 hexadecimal digits used to identify source bytes before cooking.
+pub fn source_hash(source: impl std::io::Read) -> std::io::Result<String> {
+    let mut digest = blake3::Hasher::new();
+    digest.update_reader(source)?;
+    Ok(digest.finalize().to_hex()[..32].to_owned())
+}

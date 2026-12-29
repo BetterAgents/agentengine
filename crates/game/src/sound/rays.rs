@@ -141,7 +141,6 @@ impl<'a> Rays<'a> {
     }
 
     /// The first surface in the given direction, for the scene echo.
-    #[allow(dead_code, reason = "for the scene tracer")]
     pub fn first_hit(&self, from: Vec3, way: Vec3, most: f32) -> Option<Hit> {
         self.take().ok()?;
         (self.around.hits)(from, way, most, self.flat)

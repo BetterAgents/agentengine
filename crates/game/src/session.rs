@@ -181,6 +181,9 @@ impl State<dyn AnyGame> {
         if !still && !self.told.animated && figures::moves(world) {
             Step::empty(tick, sprite_events, &mut self.told, &self.base, &mut self.kept, &mut self.order)
                 .animate_figures(world);
+        } else if !self.told.animated {
+            // A recording can end even if its animator is frozen or has gone away.
+            crate::speak::advance(world, library, tick);
         }
         freeze::pass(world, still);
         Flash::pass(world);
@@ -659,6 +662,10 @@ impl Session<dyn AnyGame> {
     #[cfg(feature = "multiplayer")]
     pub(crate) fn presented(&mut self, tick: Tick) {
         self.tick = tick;
+        if let Some(world) = self.state.game.world_mut() {
+            crate::speak::advance(world, &self.state.base.library, tick);
+        }
+        self.speak();
         self.trail.keep(self.state.game.world(), tick);
         self.pose();
         self.aim();
@@ -978,8 +985,14 @@ impl Session<dyn AnyGame> {
             }
             true
         });
+        // Whoever watches the tick finds the spoken lines among its sounds.
+        let (said, said_in): (Vec<_>, Vec<_>) = std::mem::take(&mut told.said).into_iter().unzip();
+        told.sounds.splice(0..0, said);
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
         let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
+        if let Some(world) = self.state.game.world() {
+            self.now.follow_cuts(world, hearing, &told);
+        }
         let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late)
             || self.now.source_motion(self.state.game.world());
         let routes = hearing.is_some_and(sound::Hearing::routes);
@@ -1020,7 +1033,11 @@ impl Session<dyn AnyGame> {
         let world = self.state.game.world();
         let library = &self.state.base.library;
         let asked = Asked { music: told.music.as_ref(), heat: told.heat, stingers: &told.stingers };
-        let sounds = std::mem::take(&mut told.sounds);
+        let mut sounds = std::mem::take(&mut told.sounds);
+        // The state itself begins the voice of a line that it has.
+        let others: Vec<_> =
+            sounds.drain(..said_in.len()).zip(said_in).filter_map(|said| crate::speak::unseen(world, said)).collect();
+        sounds.splice(0..0, others);
         let (cues, heard) = self.now.hear(world, self.tick, sounds, asked, library);
         let missing = self.now.problems(world, &cues, &told.stingers, library);
         heard.into_iter().for_each(|event| self.remember(event));
@@ -1038,8 +1055,10 @@ impl Session<dyn AnyGame> {
             }
         }
         // Nobody may listen for hours.
-        if self.sounds.len() < 256 {
-            self.sounds.extend(cues);
+        self.sounds.retain(Cue::current);
+        let room = self.sounds.len() < 256;
+        self.sounds.extend(cues.into_iter().filter(|cue| room || cue.is_line()));
+        if room {
             self.stingers.append(&mut told.stingers);
         }
         for rumble in told.rumbles {
@@ -1246,6 +1265,22 @@ impl Session<dyn AnyGame> {
         self.edited();
         self.trail.begin(self.state.game.world(), self.tick);
         self.now.jump(self.state.game.world());
+        self.resume_speech();
+    }
+
+    /// Let the voices follow the state where no step has asked for sounds.
+    fn speak(&mut self) {
+        let world = self.state.game.world();
+        let cues = self.now.speak(world, self.tick, &mut Vec::new());
+        let missing = self.now.problems(world, &cues, &[], &self.state.base.library);
+        missing.iter().for_each(|fault| self.once(fault));
+        self.sounds.retain(Cue::current);
+        self.sounds.extend(cues);
+    }
+    /// The state is another one, and it can be in the middle of a word.
+    fn resume_speech(&mut self) {
+        self.now.end_lines();
+        self.speak();
     }
 }
 
@@ -1353,6 +1388,7 @@ impl<G: Game> Session<G> {
         self.queue.clear();
         self.log.clear();
         self.forget_told();
+        self.resume_speech();
     }
 }
 
@@ -1382,8 +1418,10 @@ impl Session<dyn AnyGame> {
         self.trail.begin(self.state.game.world(), self.tick);
         // Whoever plays by names begins with free hands.
         self.controls.let_go();
+        self.now.end_lines();
         // Everything begins anew, the music too.
         self.now = Now::default();
+        self.speak();
         Ok(())
     }
     fn loaded(&self) -> Vec<String> {
@@ -1458,6 +1496,7 @@ impl Session<dyn AnyGame> {
         self.edited();
         self.trail.begin(self.state.game.world(), self.tick);
         self.now.leave_world();
+        self.resume_speech();
         self.script = Some(Script { replay, next: 0, differs: false });
         Ok(())
     }
