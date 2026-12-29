@@ -122,6 +122,11 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
     } else if COVER {
         fill *= fill_through(point, radius);
     }
+    if AIR != 0u {
+        if dot(frame.fill, frame.sun) >= 0.999 {
+            fill *= mist_through(point);
+        }
+    }
     let thin = select(exp(-1.1 * inside), 1.0, hard);
     let lamps = glow + lamps_here(point, select(vec3f(0.0), normal, kind.draw == DRAW_MESH), radius);
     var base = (frame.ambient + frame.fill_color * (fill / PI) + lamps) * albedo;
@@ -133,6 +138,9 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
         }
     } else if !SMOKE || any(frame.sun_color > vec3f(0.0)) {
         reach = sun_reaches_ball(point, radius);
+    }
+    if AIR != 0u {
+        reach *= mist_through(point);
     }
     var sun = frame.sun_color * (facing * thin * reach / PI) * albedo;
     if frame.shadow_split.y <= 0.0 {

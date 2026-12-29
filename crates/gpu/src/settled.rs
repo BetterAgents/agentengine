@@ -275,7 +275,13 @@ mod tests {
         for (shader, _) in LIBRARY.iter().filter(|(name, _)| !name.contains('/') && *name != "air.wgsl") {
             let whole = reflect(shader)?.module;
             let left = settled::<&str>(&whole, &[&[]]);
-            let [functions, _] = names(&left);
+            let [functions, globals] = names(&left);
+            // A cloud casts with the same shape as the air, but never samples the air or any shadow map.
+            if *shader == "cloud_shadow.wgsl" {
+                assert_eq!(functions, ["cloud_inside"]);
+                assert!(globals.is_empty(), "{globals:?}");
+                continue;
+            }
             for (constant, part) in parts {
                 let text = library(&format!("include/{part}.wgsl")).expect("in the library");
                 let has = |name: &&&str| text.contains(&format!("fn {name}("));

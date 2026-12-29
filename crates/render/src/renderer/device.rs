@@ -517,6 +517,7 @@ impl Renderer {
     }
     fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
+        self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
         let mut quality = self.quality;
         if view.environment.mirror.is_some() {
             quality.samples = 1;
@@ -917,6 +918,7 @@ impl Renderer {
         };
         begin(slot);
         let pass = &mut slot.pass;
+        pass.smoke.pipeline.clone_from(&r.programs.cloud_shadow);
         let key = materials::target(&pass.quality, &view.environment);
         let shutter = r.programs.shutter(gpu, &r.shaders, key, &view.environment)?;
         pass.prepare_shutter(gpu, view, shutter)?;

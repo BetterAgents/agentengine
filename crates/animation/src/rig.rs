@@ -216,7 +216,7 @@ impl Rig {
     }
 
     /// How fast the ground moves below the feet of a clip that walks in place.
-    fn measure(&self, clip: &Clip) -> Option<f32> {
+    pub(crate) fn measure(&self, clip: &Clip) -> Option<f32> {
         let step = clip.length / STEPS as f32;
         let mut speeds = Vec::new();
         for path in &self.toes(clip)? {

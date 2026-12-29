@@ -1611,6 +1611,7 @@ pub(super) struct Programs {
     pub occlusion: Option<Arc<super::occlusion::Tools>>,
     /// See `air::variant`.
     pub air: [Option<Arc<super::air::Tools>>; 4],
+    pub cloud_shadow: Option<RenderPipeline>,
     pub smooth: Option<Arc<super::smooth::Tools>>,
     pub enlarge: Option<Arc<super::enlarge::Tools>>,
     pub bloom: Option<Arc<super::bloom::Tools>>,
@@ -1655,6 +1656,7 @@ impl Programs {
             cell_fade: self.cell_fade,
             occlusion: self.occlusion.clone(),
             air: self.air.clone(),
+            cloud_shadow: self.cloud_shadow.clone(),
             smooth: self.smooth.clone(),
             enlarge: self.enlarge.clone(),
             bloom: self.bloom.clone(),
@@ -1694,6 +1696,7 @@ impl Programs {
         for (own, new) in self.air.iter_mut().zip(compiled.air) {
             *own = own.take().or(new);
         }
+        self.cloud_shadow = self.cloud_shadow.take().or(compiled.cloud_shadow);
         self.smooth = self.smooth.take().or(compiled.smooth);
         self.enlarge = self.enlarge.take().or(compiled.enlarge);
         self.bloom = self.bloom.take().or(compiled.bloom);
@@ -1707,6 +1710,7 @@ impl Programs {
         let one = usize::from;
         let tools = 4 * one(self.occlusion.is_some())
             + 2 * self.air.iter().flatten().count()
+            + one(self.cloud_shadow.is_some())
             + 4 * one(self.smooth.is_some())
             + one(self.enlarge.is_some())
             + 3 * one(self.bloom.is_some())
@@ -1770,6 +1774,7 @@ impl Programs {
             let mut own: Vec<(TextureFormat, Extra, Vec<ShaderRecipe>)> =
                 vec![(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect())];
             for (scene, view) in &set.scenes {
+                self.prepare_clouds(gpu, shaders, view.environment.cloud_shadows)?;
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
                 let scene = Batch::new(scene, view, &Default::default(), assemblies, None);
@@ -1781,7 +1786,11 @@ impl Programs {
                 let (_, format, extra) = target(quality, &view.environment);
                 own.push((format, extra, recipes));
             }
-            for (format, extra, recipes) in own.iter().filter(|(.., recipes)| !recipes.is_empty()) {
+            for (i, (format, extra, recipes)) in own.iter().enumerate() {
+                // The air alone can make a picture even without a material.
+                if recipes.is_empty() && (i == 0 || !set.scenes[i - 1].1.environment.cloud_shadows) {
+                    continue;
+                }
                 let key = (quality.samples, *format, *extra);
                 match targets.iter_mut().find(|(k, _)| *k == key) {
                     Some((_, all)) => all.extend_from_slice(recipes),
@@ -1822,6 +1831,7 @@ impl Programs {
     }
     pub fn reload(&self, gpu: &Gpu, shaders: &Path, layouts: &Layouts) -> Result<Self> {
         let mut out = Self { cell_fade: self.cell_fade, ..Self::default() };
+        out.prepare_clouds(gpu, shaders, self.cloud_shadow.is_some())?;
         for name in &self.anticipated {
             out.anticipate(gpu, shaders, name)?;
         }
