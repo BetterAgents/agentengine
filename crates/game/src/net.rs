@@ -6,6 +6,7 @@ pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 mod character;
 mod cue;
+mod doll;
 pub(crate) use cue::Effect;
 #[cfg(feature = "p2p")]
 mod live;

@@ -1,4 +1,4 @@
-use super::room::{Authority, Client, absent, snapshot};
+use super::room::{Authority, Client, absent, same_snapshot, snapshot};
 use super::{Conditions, HOST, InputStats, Multiplayer, PLAYERS, PeerId, Traffic};
 use super::{NetId, Plan, Receipt, Wire};
 use crate::blame;
@@ -82,7 +82,10 @@ impl<G: Multiplayer> Guest<G> {
         let session = &mut self.play.host.session;
         self.client.receive(session, plan, packet)?;
         if self.client.confirmed != previous
-            && snapshot(session, self.client.id, self.client.replica.revision, self.client.arrival)? != packet
+            && !same_snapshot(
+                snapshot(session, self.client.id, self.client.replica.revision, self.client.arrival)?,
+                packet,
+            )?
         {
             return Err(Fault::new(format!(
                 "player {} applied a different view at tick {}",
