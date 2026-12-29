@@ -20,6 +20,12 @@ pub struct Rig {
     /// The other two of somebody who goes on four, such as `forefoot.l` and `forefoot.r` beside `foot.l` and `foot.r`.
     pub(crate) others: Option<[Foot; 2]>,
     pub(crate) joints: Arc<[Joint]>,
+    /// The outermost points of the skin in the space of the bone that moves them.
+    pub(crate) hull: Arc<[(usize, Vec3)]>,
+    /// So many of them bend a skin. A stiff mesh hangs on each of the others.
+    pub(crate) skinned: usize,
+    /// More joints for the picture, if the graph asks for them.
+    pub(crate) twist: Option<Arc<crate::twist::Palette>>,
 }
 
 /// What the keys of a clip tell.
@@ -42,8 +48,8 @@ pub(crate) struct Foot {
     pub toe: usize,
 }
 
-/// What a renderer needs to draw a figure: a matrix for each of [`Model::joints`], and the weight of each
-/// morph target.
+/// What a renderer needs to draw a figure: a matrix for each of [`Model::joints`] and then of a
+/// [`crate::twist::Palette`], and the weight of each morph target.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
     pub matrices: Vec<Transform3D>,
@@ -60,6 +66,9 @@ impl Rig {
             feet: None,
             others: None,
             joints: model.joints().into(),
+            hull: hull(model).into(),
+            skinned: model.skins.iter().map(|skin| skin.joints.len()).sum(),
+            twist: None,
         };
         [rig.feet, rig.others] = feet(&rig.skeleton);
         Clip::of(model).into_iter().for_each(|clip| rig.add_clip(clip));
@@ -184,9 +193,10 @@ impl Rig {
         (real::atan2(y, x) / std::f64::consts::TAU).rem_euclid(1.0)
     }
 
-    /// The ways of both toes, in even steps.
+    /// The ways of both toes over the ground of the keys, in even steps.
     fn toes(&self, clip: &Clip) -> Option<[Vec<Vec3>; 2]> {
         let feet = self.feet.filter(|_| clip.length > 0.0)?;
+        let clip = clip.clone().lifted(None);
         let step = clip.length / STEPS as f32;
         let mut pose = self.skeleton.rest.clone();
         let mut path = [const { Vec::new() }; 2];
@@ -248,8 +258,54 @@ fn near_ground(path: &[Vec3]) -> f32 {
     low + (high - low) * 0.12
 }
 
+/// For each bone the points that lie furthest out in 26 directions.
+fn hull(model: &Model) -> Vec<(usize, Vec3)> {
+    let joints = model.joints();
+    let side = |i: i32| [0.0, 1.0, -1.0][i as usize % 3];
+    let ways: Vec<Vec3> = (1..27).map(|i| Vec3::new(side(i), side(i / 3), side(i / 9))).collect();
+    let mut found = vec![None::<Vec<(f32, Vec3)>>; model.nodes.len()];
+    for (i, node) in model.nodes.iter().enumerate().filter(|(_, node)| node.visible) {
+        let Some(mesh) = node.mesh.and_then(|mesh| model.meshes.get(mesh as usize)) else { continue };
+        let (skin, whole) = model.joints_of(i as u32);
+        for surface in &mesh.surfaces {
+            let weights = skin.map(|_| model.influences(surface)).unwrap_or_default();
+            for (k, point) in model.points(surface).into_iter().enumerate() {
+                let strongest = weights.get(k).and_then(|(joints, weights)| {
+                    let most = (0..4).max_by(|a, b| weights[*a].total_cmp(&weights[*b]))?;
+                    (weights[most] > 0.0).then_some(skin? + u32::from(joints[most]))
+                });
+                let Some(joint) = joints.get(strongest.unwrap_or(whole) as usize) else { continue };
+                let point = join(&joint.inverse_bind, &Transform3D { origin: point, ..Transform3D::IDENTITY }).origin;
+                let Some(best) = found.get_mut(joint.node as usize) else { continue };
+                let best = best.get_or_insert_with(|| vec![(f32::NEG_INFINITY, Vec3::ZERO); ways.len()]);
+                for (best, way) in best.iter_mut().zip(&ways) {
+                    let far = space::dot(point, *way);
+                    if far > best.0 {
+                        *best = (far, point);
+                    }
+                }
+            }
+        }
+    }
+    let mut hull = Vec::new();
+    for (bone, best) in found.into_iter().enumerate() {
+        let first = hull.len();
+        for (_, point) in best.into_iter().flatten() {
+            if !hull[first..].contains(&(bone, point)) {
+                hull.push((bone, point));
+            }
+        }
+    }
+    hull
+}
+
 /// Whether the name of a clip says that it goes on foot, so that its steps can run along with others.
 fn is_gait(name: &str) -> bool {
+    says(name, &["walk", "run", "jog", "sprint", "strafe", "march", "trot", "gallop", "sneak"])
+}
+
+/// Whether a word in the name of a clip starts with one of these.
+pub(crate) fn says(name: &str, starts: &[&str]) -> bool {
     let mut words = vec![String::new()];
     let mut small = false;
     for c in name.chars() {
@@ -261,8 +317,7 @@ fn is_gait(name: &str) -> bool {
             words.last_mut().into_iter().for_each(|word| word.extend(c.to_lowercase()));
         }
     }
-    let gaits = ["walk", "run", "jog", "sprint", "strafe", "march", "trot", "gallop", "sneak"];
-    words.iter().any(|word| gaits.iter().any(|gait| word.starts_with(gait)))
+    words.iter().any(|word| starts.iter().any(|start| word.starts_with(start)))
 }
 
 /// Which side of the body a bone is on, from its name: `Left`, `_l`, `.L`, `L_`.

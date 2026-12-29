@@ -263,16 +263,16 @@ pub fn source(name: &str) -> Option<&'static str> {
     (name == "person").then_some(PERSON)
 }
 
-/// The ways of bending that the graphs of the game ask for, and whether for eight joints. Every figure that comes in
-/// play has one of these graphs, whoever brings it. Linear with four joints is always ready. A graph with a mistake
-/// shows no figure, and a model can have fewer joints than its graph allows.
+/// The ways of bending that the graphs of the game ask for, and whether for eight joints, as the extra ones for a twist
+/// need. Every figure that comes in play has one of these graphs, whoever brings it. Linear with four joints is always
+/// ready. A graph with a mistake shows no figure, and a model can have fewer joints than its graph allows.
 pub fn skins(library: &Library) -> BTreeSet<(Blend, bool)> {
     let graphs = library.graphs().unwrap_or_default();
     let mut found = BTreeSet::new();
     for (_, path, text) in &*graphs {
         let Ok(graph) = animation::Graph::parse(path, text) else { continue };
         let blend = if graph.figure.skin == animation::twist::Skin::Linear { Blend::Linear } else { Blend::Dual };
-        found.extend([(blend, false), (blend, graph.figure.joints == 8)]);
+        found.extend([(blend, false), (blend, graph.figure.joints == 8 || graph.figure.twist)]);
     }
     found.remove(&(Blend::Linear, false));
     found

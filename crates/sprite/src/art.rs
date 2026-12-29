@@ -305,9 +305,18 @@ impl Art {
         self.held().pictures.keys().cloned().collect()
     }
 
-    /// Add a font from the bytes of a TTF or OTF file, for [`Text2::font`](crate::Text2).
+    /// Add a font from the bytes of a TTF or OTF file, for [`Text2::font`](crate::Text2). C code reads them, so they
+    /// have to come with the game.
     pub fn add_font(&self, name: &str, bytes: impl Into<Arc<[u8]>>) -> Result<()> {
-        self.letters().add(name, bytes.into())
+        self.letters().add(name, |fonts| fonts.add(bytes.into(), 0))
+    }
+    /// The same for a font that did not come with the game, such as one of a mod. Only safe Rust reads its bytes.
+    pub fn add_untrusted_font(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.letters().add(name, |fonts| fonts.add_untrusted(bytes, 0))
+    }
+    /// How many fonts C code reads, with the two that are always there, and how many only safe Rust reads.
+    pub fn font_readers(&self) -> [usize; 2] {
+        self.letters().readers()
     }
     pub(crate) fn letters(&self) -> MutexGuard<'_, Lettering> {
         self.letters.lock().unwrap_or_else(PoisonError::into_inner)

@@ -1192,7 +1192,7 @@ impl Session<dyn AnyGame> {
                 || before != base.scenes.hash()
                 || next.gameplay.get() != current.gameplay.get();
             self.files.mods = self.files.retry.take();
-            for hint in &next.hints {
+            for hint in next.hints.iter().filter(|hint| !current.hints.contains(hint)) {
                 base.library.fault(hint.clone());
             }
             self.files.texts_changed = false;

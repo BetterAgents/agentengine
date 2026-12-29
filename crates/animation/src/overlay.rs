@@ -19,7 +19,7 @@ const RIGHT: Color = Color::rgb(1.0, 0.4, 0.4);
 pub(crate) const GOAL: Color = Color::rgb(0.4, 1.0, 0.5);
 
 /// Overlays that see all the figures of a world. Each runs only when asked for by name.
-pub const OVERLAYS: [&str; 5] = ["dolls", "matching", "faces", "correctives", "twist"];
+pub const OVERLAYS: [&str; 4] = ["dolls", "matching", "faces", "correctives"];
 
 /// `wishes` are those that the figures are animated with.
 pub fn overlay_named(world: &World, library: &Library, wishes: &BTreeMap<Entity, Wish>, name: &str) -> Option<Overlay> {
@@ -29,7 +29,6 @@ pub fn overlay_named(world: &World, library: &Library, wishes: &BTreeMap<Entity,
         "matching" => crate::matching::overlay(world, library, wishes, &mut out),
         "faces" => crate::face::overlay(world, library, &mut out),
         "correctives" => crate::correct::overlay(world, library, &mut out),
-        "twist" => crate::twist::overlay(world, library, &mut out),
         _ => return None,
     }
     Some(out)

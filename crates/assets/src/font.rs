@@ -16,7 +16,7 @@ pub(crate) fn cook(bytes: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 /// Every table must be there, whole, and have the checksum the file gives it.
-fn check(file: &[u8]) -> Result<()> {
+pub(crate) fn check(file: &[u8]) -> Result<()> {
     let bad = |what: String| Fault::new(what).fix("copy the font file again");
     let outlines: &[&[u8; 4]] = match file.get(..4) {
         Some(b"\0\x01\0\0") => &[b"glyf", b"loca"],
@@ -31,10 +31,16 @@ fn check(file: &[u8]) -> Result<()> {
             return Err(bad(format!("the font has no `{}` table", String::from_utf8_lossy(*name))));
         }
     }
+    let mut read = 0;
     for record in records {
         let word = |i: usize| u32::from_be_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
         let (start, length) = (word(8) as usize, word(12) as usize);
         let table = start.checked_add(length).and_then(|end| file.get(start..end)).ok_or_else(cut)?;
+        // Otherwise a small file with thousands of large tables on top of each other takes minutes.
+        read += length;
+        if read > file.len().saturating_mul(4) {
+            return Err(bad("the tables of the font overlap".into()));
+        }
         if checksum(table, record.starts_with(b"head")) != word(4) {
             return Err(bad(format!("the font's `{}` table is damaged", String::from_utf8_lossy(&record[..4]))));
         }

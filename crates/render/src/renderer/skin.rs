@@ -44,8 +44,8 @@ impl Variant {
         let method = if self.dual { "dual or mixed" } else { "linear" };
         let count = if self.eight { 8 } else { 4 };
         Fault::new(format!("No pipeline for a {method} skin with {count} joints per vertex")).fix(
-            "In a game write `skin` and `joints` below `[figure]` in a graph in assets/animations, which prepares \
-                 them. Without it call Renderer::anticipate_skin before finish_loading",
+            "In a game write `skin`, `joints` or `twist` below `[figure]` in a graph in assets/animations, which \
+                 prepares them. Without it call Renderer::anticipate_skin before finish_loading",
         )
     }
 }
@@ -803,6 +803,47 @@ mod tests {
                     assert!((processor - 0.001).abs() < 1e-6 && (graphics - 0.001).abs() < 1e-6);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// What rays read: the positions after `bend`, also for joints that the model does not have.
+    #[cfg(feature = "models")]
+    #[test]
+    fn a_figure_with_extra_joints_leaves_its_bent_positions_in_the_buffer() -> Result<()> {
+        use crate::models::{skin_spread, tests as made};
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 0)?;
+        let pipeline = reader(&gpu);
+        let mut skins = Skins::default();
+        let model = made::model(5, &[(&[0, 1, 2, 3, 4], made::pivot_corners(false))])?;
+        let count = model.joints().len();
+        // The last of eight places goes to the extra joint.
+        let suit = skin_spread(&model, &[], count + 1, &|_, joints, weights| {
+            (joints[7], weights[7], weights[0]) = (count as u16, weights[0] / 2., weights[0] / 2.);
+        })?;
+        let figure = suit.figure();
+        let mut pose = vec![Transform3D::IDENTITY; count + 1];
+        figure.pose(&pose, &[])?;
+        pose[count] = made::turned(1);
+        pose[count].origin = Vec3::RIGHT * 8.;
+        figure.pose(&pose, &[])?;
+        figure.previous_pose(None)?;
+        let bent = figure.mesh();
+        skins.prepare(&gpu, std::slice::from_ref(&bent))?;
+        let part = skins.add(&gpu, &bent, 0, true)?;
+        let place = part.figure.as_ref().unwrap();
+        bend(&gpu, &mut graph, vec![place])?;
+        let got = read(&gpu, &mut graph, &pipeline, place)?;
+        let shape = &suit.mesh().surfaces()[0];
+        let apart = weld::same(shape.positions.len(), |i| suit.surfaces()[0].joints[i]);
+        let kept = load_apart(shape, true, &apart)?.kept;
+        let points = bent.points(0);
+        assert_eq!((got.len(), place.vertex_count()), (3, 3));
+        for ([now, _], &i) in got.into_iter().zip(&kept) {
+            let i = i as usize;
+            assert!((now - points[i]).length() < 1e-5, "{now:?} {:?}", points[i]);
+            assert!((now - shape.positions[i]).length() > 0.5);
         }
         Ok(())
     }

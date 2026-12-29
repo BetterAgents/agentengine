@@ -74,7 +74,7 @@ fn water_focus(bed: vec3f, uv: vec2f, size: f32, trans: vec3f) -> f32 {
         // The shadow belongs to the bed, not to the sheet above it.
         let surface = VERTEX;
         VERTEX = bed;
-        strength *= sun_shadow(normal);
+        strength *= sun_shadow(normal, normal);
         VERTEX = surface;
     }
     if COVER {
