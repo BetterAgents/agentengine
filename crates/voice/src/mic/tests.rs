@@ -438,14 +438,16 @@ fn talk_tone_checks_range_and_keeps_phase() {
     assert!(Tone::new(300., -1.).is_err());
     assert!(Tone::new(300., f32::NAN).is_err());
     let mut a = Tone::new(1234., 0.5).unwrap();
-    let mut b = Tone::new(1234., 0.5).unwrap();
     let mut one = [0.; 480];
-    let mut many = [0.; 480];
     a.read(&mut one).unwrap();
-    for chunk in many.chunks_mut(31) {
-        b.read(chunk).unwrap();
+    for size in [1, 31, 64, 257] {
+        let mut b = Tone::new(1234., 0.5).unwrap();
+        let mut many = [0.; 480];
+        for chunk in many.chunks_mut(size) {
+            b.read(chunk).unwrap();
+        }
+        assert_eq!(one, many, "tone split into reads of {size} samples");
     }
-    assert_eq!(one, many);
     assert!(one.iter().all(|s| s.abs() <= 0.5));
 }
 

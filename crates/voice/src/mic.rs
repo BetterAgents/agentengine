@@ -1,5 +1,5 @@
 use crate::{Mic, RATE};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, math::real};
 use cpal::{
     Device, Error, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -205,7 +205,9 @@ impl Tone {
 impl Mic for Tone {
     fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
         for v in &mut *mono {
-            *v = self.phase.sin() * self.amplitude;
+            // Splitting a read can select a different vectorized system sine.
+            // Use the same scalar result for every size of recording buffer.
+            *v = real::sinf(self.phase) * self.amplitude;
             self.phase = (self.phase + self.step) % TAU;
         }
         Ok(mono.len())
