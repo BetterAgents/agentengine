@@ -171,7 +171,7 @@ impl State {
         }
         let (mut asked, mut work) = (0, 0);
         for body in self.islands.active_bodies().step_by(moving.div_ceil(ASKED)) {
-            let solids = self.bodies[body].colliders();
+            let solids = self.bodies.get(body).map_or(&[][..], RigidBody::colliders);
             let pairs: usize = solids.iter().map(|&solid| self.narrow.contact_pairs_with(solid).count()).sum();
             asked += 1;
             work += 1 + pairs + 3 * self.joints.attached_joints(body).count();
@@ -589,6 +589,49 @@ fn a_step_is_shared_out_if_what_moves_touches_or_holds_much() {
         threads
     };
     assert_eq!([false, true].map(threads), [1, agentengine_core::jobs::together(rayon::current_num_threads)]);
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn many_bodies_may_go_between_two_large_steps() {
+    use agentengine_reflect::state_hash;
+
+    let run = |team: Option<Arc<Team>>| {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        physics.step_with(team.as_ref());
+        let mut balls = Vec::new();
+        for i in 0..1200 {
+            let at = Point::RIGHT * ((i % 30) as f64 * 0.99) + Point::UP * ((i / 30) as f64 * 0.99);
+            let ball = world.spawn("");
+            let body = Body { can_sleep: false, ..Body::dynamic() };
+            world.with(ball, Place::at(at)).with(ball, Collider::ball(0.5)).with(ball, body);
+            balls.push(ball);
+        }
+        let mut hashes = Vec::new();
+        // The second of so many each stays, and in the end none.
+        for each in [2, 7, 0] {
+            (0..5).for_each(|_| physics.step(&mut world));
+            hashes.push(state_hash(&physics));
+            let (stay, go): (Vec<_>, Vec<_>) =
+                balls.into_iter().enumerate().partition(|(i, _)| each > 0 && i % each == 1);
+            go.into_iter().for_each(|(_, ball)| drop(world.despawn(ball)));
+            balls = stay.into_iter().map(|(_, ball)| ball).collect();
+            // As the next step does before it looks how large it is. Rapier takes them out of its list at once.
+            physics.sync(&mut world);
+            physics.clear_away();
+            let state = &physics.state;
+            assert_eq!(state.islands.active_bodies().filter(|&body| state.bodies.contains(body)).count(), balls.len());
+            assert_eq!(state.islands.num_active_bodies(), balls.len());
+        }
+        physics.step(&mut world);
+        hashes.push(state_hash(&physics));
+        hashes
+    };
+    let one = run(Some(Arc::new(Team::new(1))));
+    for threads in [2, 3, 6] {
+        assert_eq!(run(Some(Arc::new(Team::new(threads)))), one, "{threads} threads");
+    }
+    assert_eq!(run(None), one);
 }
 
 #[test]
