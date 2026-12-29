@@ -2,17 +2,19 @@
 use super::motion::Motion;
 use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
+use super::response::{self, Model};
 use super::score::{Score, Tune, VOLUME};
 use super::space::{Around, Whose};
 use super::ways::{Paths, Shared};
-use super::{Ear, Hearing, Music, SoundSource};
+use super::{Ear, Hearing, Music, Room, SoundSource};
 use crate::game::{Place, Sound};
 use crate::inspect::round;
 use crate::library::Library;
+use agentengine_audio::ROOMS;
 use agentengine_core::{Fault, Tick, Vec2};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
-use std::cell::{Cell, Ref};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 
@@ -91,6 +93,13 @@ pub struct Asked<'a> {
     pub stingers: &'a [String],
 }
 
+/// A named response in a slot of the mixer.
+struct Playing {
+    whose: Whose,
+    name: String,
+    model: Model,
+}
+
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
@@ -99,6 +108,10 @@ pub struct Now {
     /// Graph validation and on-demand answers without a speaker. An inspector
     /// must never advance live probes or snap a voice to the end of its glide.
     preview: Shared,
+    /// Created only for rooms that need to distinguish two worlds with the same entity numbers.
+    room_world: OnceCell<Rc<()>>,
+    /// The rooms and names of the responses that the mixer has taken into its slots. `None` without a speaker.
+    responses: RefCell<Option<[Option<Playing>; ROOMS]>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// The entities whose [`SoundSource`] plays, with its file.
@@ -117,6 +130,20 @@ pub struct Now {
 }
 
 impl Now {
+    pub(super) fn room_world(&self) -> Weak<()> {
+        Rc::downgrade(self.room_world.get_or_init(Rc::default))
+    }
+
+    /// The speaker tells what the mixer has accepted, and nothing that it has only asked for.
+    pub(super) fn accepted(&self, slot: usize, response: Option<(Whose, &str, Model)>) {
+        let mut slots = self.responses.borrow_mut();
+        let own = &mut slots.get_or_insert_default()[slot];
+        match (own, response) {
+            (Some(own), Some((whose, name, model))) if own.whose == whose && own.name == name => own.model = model,
+            (own, new) => *own = new.map(|(whose, name, model)| Playing { whose, name: name.to_owned(), model }),
+        }
+    }
+
     /// Edits can move entities even while the game is paused.
     pub fn refresh_followers(&self, world: Option<&World>) {
         for (entity, place) in &self.followers {
@@ -127,6 +154,8 @@ impl Now {
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
         self.followers.clear();
+        self.room_world = OnceCell::new();
+        *self.responses.get_mut() = None;
         self.forget_paths();
     }
 
@@ -499,8 +528,52 @@ impl Now {
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
     }
 
+    /// Which response a room has, and what is heard of it. Without a speaker, what one would play.
+    fn response(around: &Around, whose: Whose, library: &Library, told: &mut Value) {
+        let Whose::Room(entity) = whose else { return };
+        let Some(room) = around.world.and_then(|world| world.get::<Room>(entity)) else { return };
+        let Some(name) = &room.response else { return };
+        told["response"] = name.as_str().into();
+        // The size and the time are those of the kind, which a response replaces.
+        for key in ["seconds", "size"] {
+            told.as_object_mut().map(|told| told.remove(key));
+        }
+        let file = library.echo(name);
+        if let Ok(file) = &file {
+            told["seconds"] = json!(round(file.fit.decay[1].into(), 2));
+        }
+        let slots = around.now.map(|now| now.responses.borrow());
+        let model = match slots.as_deref() {
+            Some(Some(slots)) => {
+                slots.iter().flatten().find(|own| own.whose == whose && own.name == *name).map(|own| own.model)
+            }
+            _ => Some(file.as_ref().map_or(Model::Missing, |file| response::wanted(file, room.response_exact))),
+        };
+        match model {
+            // The mixer still has what was there before.
+            None => told["pending"] = true.into(),
+            Some(Model::Missing) => {
+                told["plays"] = "nothing".into();
+                if let Err(fault) = file {
+                    told["problem"] = fault.to_string().into();
+                }
+            }
+            Some(Model::Fitted { reason, .. }) => {
+                told["plays"] = "fitted".into();
+                told["because"] = reason.into();
+            }
+            Some(Model::Exact { source, seconds, limited }) => {
+                told["plays"] = source.into();
+                told["length"] = json!(round(seconds.into(), 2));
+                if limited {
+                    told["limited"] = true.into();
+                }
+            }
+        }
+    }
+
     /// The rooms that the ear is in, the one that is heard most first.
-    pub fn echo(around: &Around) -> Vec<Value> {
+    pub fn echo(around: &Around, library: &Library) -> Vec<Value> {
         let measures = around.hearing().is_some_and(|hearing| hearing.measure);
         let routes = around.hearing().is_some_and(Hearing::routes);
         let (around, held) = around.now.filter(|_| routes).map_or((*around, None), |now| now.picture(around));
@@ -525,6 +598,7 @@ impl Now {
                 "seconds": round(answer.reverb.decay[1].into(), 2),
                 "size": answer.reverb.size.map(|side| round(side.into(), 1)),
             });
+            Self::response(&around, answer.whose, library, &mut room);
             if let (Some(paths), Some(world)) = (paths, around.world)
                 && let Some(next) = paths.doors.neighbor(ear)
             {

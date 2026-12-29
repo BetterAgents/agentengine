@@ -12,7 +12,14 @@ use agentengine_gpu::wgpu::*;
 use mesh::{Geometry, Shape};
 use paint::{Palette, Row};
 use show::{Overlay, Tools};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// The last picture's ray scene. A fault leaves the ordinary picture intact.
 /// No report is made for a view that did not request rays.
@@ -83,7 +90,12 @@ impl Cache {
         // Never rewrite the inputs of an earlier query in the recording.
         let old = previous.filter(|t| t.recording.strong_count() == 0);
         *report = RayReport::default();
-        let result = self.build(gpu, graph, source, old, report);
+        let copied = Arc::new(AtomicBool::new(false));
+        let result = self.build(gpu, graph, source, old, report, &copied);
+        // One callback for all the meshes whose compact copy began here.
+        if Arc::strong_count(&copied) > 1 {
+            gpu.queue.on_submitted_work_done(move || copied.store(true, Ordering::Release));
+        }
         // An aborted build has not entered the graph. Drop its new meshes
         // before another batch in this recording can find them.
         self.collect();
