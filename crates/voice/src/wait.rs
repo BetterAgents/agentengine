@@ -9,6 +9,9 @@ const MAX_JUMP: i64 = 5 * SECOND;
 const HISTORY: usize = 640;
 // At half a turn of the 16-bit clock a signed distance becomes ambiguous.
 const HALF_CYCLE: i64 = (1 << 15) * FRAME as i64;
+// A second of speech shows the jitter of a line. Until then a late packet says more than the window.
+const LEARNED: usize = 50;
+const PATIENCE: i64 = SECOND / 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Arrival {
@@ -27,6 +30,8 @@ pub(super) struct Wait {
     seen: u64,
     arrivals: VecDeque<(i64, i64)>,
     bins: BTreeMap<i64, usize>,
+    /// The target before a long silence, until the line has shown its jitter again.
+    known: i64,
 }
 
 impl Wait {
@@ -65,6 +70,10 @@ impl Wait {
         }
         if let Some((head, at)) = self.newest {
             if delta.abs() * FRAME as i64 > MAX_JUMP || now - at > MAX_JUMP {
+                // Numbers advance through silence. If they agree with our clock it is the same line.
+                let passed = ((now - at) / FRAME as i64) as u16;
+                let same = number.wrapping_sub(head as u16).wrapping_sub(passed) as i16;
+                self.known = if same.unsigned_abs() < LEARNED as u16 { self.target() } else { 0 };
                 self.arrivals.clear();
                 self.bins.clear();
                 self.seen = 0;
@@ -113,16 +122,30 @@ impl Wait {
         self.bins.first_key_value().map_or(0, |(&transit, _)| transit)
     }
 
-    /// Nearest-rank 97th percentile plus a whole packet for in-band repair.
+    /// Whether a packet missing at its deadline may still come. Once later
+    /// packets arrive as steadily as the first, it is lost and not late.
+    pub fn may_come(&self, seq: i64, now: i64) -> bool {
+        self.arrivals.len() < LEARNED
+            && now + FRAME as i64 <= self.earliest(seq) + PATIENCE
+            && (self.spread() >= FRAME as i64 || self.newest.is_none_or(|(head, _)| head < seq))
+    }
+
+    /// How long after its earliest arrival a packet plays, up to 200 ms.
     pub fn target(&self) -> i64 {
+        let target = (self.spread() + FRAME as i64).min(SECOND / 5);
+        if self.arrivals.len() < LEARNED { target.max(self.known) } else { target }
+    }
+
+    /// Nearest-rank 97th percentile. The target adds a whole packet for in-band repair.
+    fn spread(&self) -> i64 {
         let mut skip = self.arrivals.len() * 3 / 100;
         for (&transit, &count) in self.bins.iter().rev() {
             if skip < count {
-                return (transit - self.fastest() + FRAME as i64).min(SECOND / 5);
+                return transit - self.fastest();
             }
             skip -= count;
         }
-        FRAME as i64
+        0
     }
 }
 
