@@ -1,12 +1,15 @@
 //! A cleanup suggestion and the explicit command have the same requirements. Never infer a
 //! finished build from a name, a missing branch, or the timestamp of the top directory alone.
+mod inventory;
+
 use super::{Worktree, all, common, git, git_bytes, kept, last, meant, real, resolve, top};
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use agentengine_turns::{Job, snapshot};
+use inventory::Inventory;
 use serde_json::json;
 use std::fs::{self, File, Metadata};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 const DAY: Duration = Duration::from_hours(24);
@@ -149,8 +152,12 @@ fn no_mounts(_: &Path) -> Result<()> {
 /// Linux can bind a single file as well as a directory.
 #[cfg(target_os = "linux")]
 fn mount_id(path: &Path, data: &Metadata) -> Result<u64> {
+    file_mount(path, &open_entry(path, data, true)?)
+}
+
+#[cfg(target_os = "linux")]
+fn file_mount(path: &Path, entry: &File) -> Result<u64> {
     use std::os::fd::AsRawFd;
-    let entry = open_entry(path, data, true)?;
     let info = format!("/proc/self/fdinfo/{}", entry.as_raw_fd());
     fs::read_to_string(info).ok().and_then(|text| mount_number(&text)).ok_or_else(|| {
         Problem::no(format!("cannot check the mount of {}", path.display())).fix("check access to /proc/self/fdinfo")
@@ -185,18 +192,30 @@ fn checked(path: &Path) -> Result<Metadata> {
     Ok(data)
 }
 
+#[cfg(unix)]
+fn flags(_path_only: bool) -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    #[cfg(target_os = "linux")]
+    if _path_only {
+        return flags | OFlags::PATH;
+    }
+    flags | OFlags::RDONLY | OFlags::NONBLOCK
+}
+
 /// Refuse a replacement between symlink_metadata and open. With O_PATH,
 /// O_NOFOLLOW opens the link itself, so compare the descriptor before using it.
 fn open_entry(path: &Path, before: &Metadata, _path_only: bool) -> Result<File> {
-    let mut options = File::options();
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mode = if _path_only { libc::O_PATH } else { libc::O_NONBLOCK };
-        options.custom_flags(libc::O_NOFOLLOW | mode);
-    }
     let fail = |e| Problem::file(path, &e);
-    let file = options.read(true).open(path).map_err(fail)?;
+    #[cfg(unix)]
+    let file =
+        File::from(rustix::fs::open(path, flags(_path_only), rustix::fs::Mode::empty()).map_err(|e| fail(e.into()))?);
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).map_err(fail)?
+    };
     let after = file.metadata().map_err(fail)?;
     if linked(&after) || !same_entry(before, &after) {
         return Err(
@@ -212,6 +231,13 @@ fn same_entry(before: &Metadata, after: &Metadata) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         if before.dev() != after.dev() || before.ino() != after.ino() {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if before.creation_time() != after.creation_time() {
             return false;
         }
     }
@@ -239,7 +265,11 @@ impl Build {
     }
 }
 
-fn old_build(target: &Path, mut remember: impl FnMut(PathBuf, Metadata)) -> Result<Build> {
+fn cargo_lock(path: &Path) -> bool {
+    path.ends_with(".cargo-lock") || path.ends_with(".cargo-build-lock")
+}
+
+fn old_build(target: &Path, mut inventory: Option<&mut Inventory>) -> Result<Build> {
     no_mounts(target)?;
     let now = SystemTime::now();
     let mut build = Build {
@@ -263,12 +293,17 @@ fn old_build(target: &Path, mut remember: impl FnMut(PathBuf, Metadata)) -> Resu
             if !same_disk(target, &path) {
                 return Err(Problem::no(format!("{} is on another disk", path.display())).fix("choose another build"));
             }
+            let start = open.len();
             for entry in fs::read_dir(&path).map_err(fail)? {
                 open.push(entry.map_err(fail)?.path());
             }
+            // Take the profile locks before walking its artifacts.
+            if inventory.is_some() {
+                open[start..].sort_unstable_by_key(|path| cargo_lock(path));
+            }
         } else {
             build.bytes = build.bytes.saturating_add(data.len());
-            if path.ends_with(".cargo-lock") || path.ends_with(".cargo-build-lock") {
+            if cargo_lock(&path) {
                 let lock = open_entry(&path, &data, false)?;
                 lock.try_lock().map_err(|_| {
                     Problem::no(format!("a build holds {}", path.display())).fix("let Cargo finish first")
@@ -279,7 +314,9 @@ fn old_build(target: &Path, mut remember: impl FnMut(PathBuf, Metadata)) -> Resu
                 tagged = std::io::read_to_string(file).map_err(fail)?.lines().next() == kept::TAG.lines().next();
             }
         }
-        remember(path, data);
+        if let Some(entries) = &mut inventory {
+            entries.record(path, data)?;
+        }
     }
     if !tagged && build.locks.is_empty() {
         return Err(Problem::no("no Cargo build lock or cache tag identifies this target")
@@ -379,35 +416,28 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         };
         unchanged()?;
         let lock = exclusive(&one.place)?;
-        let mut entries = Vec::new();
-        let mut build = old_build(&target, |path, data| entries.push((path, data)))?;
+        let mut entries = Inventory::new(&one.place)?;
+        let mut build = old_build(&target, Some(&mut entries))?;
         build.locks.push(lock);
         // Git can still switch or lock this checkout while we walk a large build.
         unchanged()?;
-        // Git ignores build output. Recheck in walk order so a directory
-        // replaced by a link is rejected before any path beneath it.
-        let now = SystemTime::now();
-        for (path, before) in entries {
-            let after = build.entry(&path, now)?;
-            if !same_entry(&before, &after) || before.len() != after.len() {
-                return Err(Problem::no(format!("{} changed during the check", path.display()))
-                    .fix("try again when the build is idle"));
-            }
-        }
-        // The second walk can take time too. Check Git and the line again
-        // with the checkout and Cargo locks held through deletion.
+        entries.verify(&build)?;
         unchanged()?;
+        // Git ignores build output. Check the entire deletion list after Git
+        // returns, then delete only those names, with both sets of locks held.
+        entries.verify(&build)?;
+        idle(&one.place, &line(&context.folder)?)?;
         no_mounts(&target)?;
-        Ok(build)
+        Ok((build, entries))
     };
-    let build = inspect().map_err(|mut problem: Problem| {
+    let (build, entries) = inspect().map_err(|mut problem: Problem| {
         problem.cause = format!("kept {}: {}", target.display(), problem.cause);
         if problem.fix.is_empty() {
             problem.fix = "check the worktree, its files and its branch before trying again".into();
         }
         problem
     })?;
-    fs::remove_dir_all(&target).map_err(|e| Problem::file(&target, &e).fix("check permissions in the build folder"))?;
+    entries.remove(&build)?;
     let text = format!("removed {}. The worktree and branch stay", target.display());
     context.answer(vec![text], &json!({"cleaned":target, "bytes":build.bytes}), "");
     Ok(())
@@ -436,7 +466,7 @@ pub fn room(folder: &Path) -> String {
             }
             if finished(&here, &trees[0].place, one, &jobs).is_ok()
                 && exclusive(&one.place).is_ok()
-                && let Ok(build) = old_build(&one.place.join("target"), |_, _| {})
+                && let Ok(build) = old_build(&one.place.join("target"), None)
             {
                 found.push((build.bytes, name));
             }

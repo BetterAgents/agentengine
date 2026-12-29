@@ -424,13 +424,14 @@ fn clean_rechecks_the_checkout_after_inspecting_the_build() {
     let one = Repository::new();
     let root = &one.root;
     let two = finished(root, "two");
-    // The link case restores the parent's timestamp with touch, even on
-    // systems where it copies only whole seconds.
-    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-    fs::File::open(two.join("target/debug")).unwrap().set_modified(old).unwrap();
+    let debug = two.join("target/debug");
+    let deps = debug.join("deps");
+    let artifact = deps.join("code.o");
+    fs::write(deps.join("sibling.o"), "keep").unwrap();
+    age(&deps);
     let tools = root.with_file_name("tools");
-    // Change the checkout before either build walk, or publish a job at the
-    // last Git check. None of these changes touches the target folder itself.
+    // Change the checkout or the ignored output during a Git check, even
+    // after the last worktree list. The target folder's timestamp stays put.
     write(
         &tools,
         "git",
@@ -457,7 +458,18 @@ else
         lock) git -C "$TREE" worktree lock . ;;
         dirty) echo changed > "$TREE/note.txt" ;;
         marker) cp "$TREE/.git" "$TREE/copy" && mv "$TREE/copy" "$TREE/.git" ;;
-        output) printf redo > "$TREE/target/debug/deps/code.o" ;;
+        output|rewrite) printf redo > "$TREE/target/debug/deps/code.o" ;;
+        add|replace)
+            deps="$TREE/target/debug/deps"
+            touch -r "$deps" "$POINT.stamp"
+            if [ "$CHANGE" = add ]; then
+                printf new > "$deps/new.o"
+            else
+                printf swap > "$POINT.new"
+                touch -r "$deps/code.o" "$POINT.new"
+                mv "$POINT.new" "$deps/code.o"
+            fi
+            touch -r "$POINT.stamp" "$deps" ;;
         link)
             touch -r "$TREE/target/debug" "$POINT.stamp"
             mv "$TREE/target/debug/deps" "$POINT.saved"
@@ -472,7 +484,6 @@ fi
     fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var_os("PATH").unwrap();
     let with_tools = std::env::join_paths([tools.clone()].into_iter().chain(std::env::split_paths(&path))).unwrap();
-    let artifact = two.join("target/debug/deps/code.o");
     let jobs = root.with_file_name("line").join("jobs");
     fs::create_dir_all(&jobs).unwrap();
     let ticket = jobs.join("00000000000000000001-1-0");
@@ -486,11 +497,25 @@ fi
         ("dirty", 2),
         ("marker", 2),
         ("output", 2),
+        ("output", 3),
         ("lock", 3),
         ("dirty", 3),
         ("link", 3),
+        ("link", 4),
+        ("rewrite", 3),
+        ("rewrite", 4),
+        ("add", 3),
+        ("add", 4),
+        ("replace", 3),
+        ("replace", 4),
         ("job", 4),
     ] {
+        // touch -r can copy only whole seconds on some systems. Replacing
+        // code.o preserves both its size and timestamp and that of its parent.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        for path in [&debug, &deps, &artifact] {
+            fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
         let point = tools.join(format!("{change}-{when}"));
         let out = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN)
             .env("PATH", &with_tools)
@@ -506,15 +531,20 @@ fi
         assert_eq!(out.status.code(), Some(1), "{change} at {when}: {out:?}");
         let error = String::from_utf8(out.stderr).unwrap();
         says(&error, &["kept"]);
+        assert!(debug.join(".cargo-build-lock").is_file() && debug.join(".cargo-lock").is_file());
         if change == "link" {
             says(&error, &["deps is a link or special file"]);
-            let deps = two.join("target/debug/deps");
             assert!(deps.is_symlink());
             fs::remove_file(&deps).unwrap();
             fs::rename(point.with_extension("saved"), &deps).unwrap();
-            age(&two.join("target"));
         }
-        assert!(artifact.is_file());
+        assert_eq!(fs::read_to_string(deps.join("sibling.o")).unwrap(), "keep");
+        let expected = match change {
+            "output" | "rewrite" => "redo",
+            "replace" => "swap",
+            _ => "code",
+        };
+        assert_eq!(fs::read_to_string(&artifact).unwrap(), expected);
         match change {
             "branch" => good(&two, "git", &["switch", "-q", "two"]),
             "lock" => {
@@ -530,10 +560,18 @@ fi
                 says(&error, &["still uses this worktree"]);
                 continue;
             }
-            "output" => {
-                says(&error, &["code.o", "last 24 hours"]);
-                assert_eq!(fs::read_to_string(&artifact).unwrap(), "redo");
-                age(&artifact);
+            "output" | "rewrite" | "replace" => {
+                if change == "replace" {
+                    says(&error, &["code.o", "changed"]);
+                } else {
+                    says(&error, &["code.o", "last 24 hours"]);
+                }
+                fs::write(&artifact, "code").unwrap();
+                continue;
+            }
+            "add" => {
+                assert_eq!(fs::read_to_string(deps.join("new.o")).unwrap(), "new");
+                fs::remove_file(deps.join("new.o")).unwrap();
                 continue;
             }
             _ => continue,
