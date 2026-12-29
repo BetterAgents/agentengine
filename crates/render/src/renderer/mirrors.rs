@@ -1,5 +1,368 @@
-use super::{Graph, ScenePass};
+//! A room is captured once, even if many views use it. The masks depend on the
+//! places of the lamps. Each view lights its own cube from these immutable inputs.
+mod cache;
+mod capture;
+mod light;
+mod tools;
+
+use super::{Batch, Gpu, Graph, Materials, ProbeStore, Quality, Renderer, Result, ScenePass, at, device::Resources};
+use crate::{
+    Mirrors, RoomMirror, Scene, View,
+    pose::{Bounds, sub},
+};
+use agentengine_gpu::{initialized, wgpu::*};
+use bytemuck::{Pod, Zeroable};
+pub(super) use cache::Cache;
+use cache::{Bake, From, tools};
+use light::Job;
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+pub(super) use tools::Tools;
+
+const SIDE: u32 = 128;
+const LEVELS: u32 = 6;
+const TEXELS: usize = (SIDE * SIDE * 6) as usize;
+/// Three words for the surface and one mask, then linear RGBA16F at each level.
+const BYTES: usize = {
+    let mut bytes = TEXELS * 16;
+    let mut level = 0;
+    while level < LEVELS {
+        bytes += (TEXELS >> (2 * level)) * 8;
+        level += 1;
+    }
+    bytes
+};
+const _: () = assert!(BYTES <= 2_800_000);
+
+/// Room mirrors used by the last recorded view. All counts are of this picture.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorReport {
+    /// Boxes that reach the view.
+    pub rooms: usize,
+    /// Texels along a face of the sharpest level.
+    pub side: u32,
+    /// Bytes of surfaces, visibility and lit levels, excluding temporary maps and device alignment.
+    pub bytes: usize,
+    /// Light sources across the rooms, including lamps currently turned off.
+    pub sources: usize,
+    /// Room eyes drawn for the first time.
+    pub captured: usize,
+    /// Captures read from the store instead.
+    pub loaded: usize,
+    /// Rooms with new light masks.
+    pub masked: usize,
+    /// Rooms lit again in this picture.
+    pub lit: usize,
+}
+
+impl Renderer {
+    /// The room mirrors of the last picture, or none for a view without them.
+    pub fn mirrors(&self) -> Option<MirrorReport> {
+        self.last().ok()?.mirrors.as_ref().map(|picture| picture.report)
+    }
+}
+
+fn layers(view: &View) -> u32 {
+    let env = &view.environment;
+    env.mirror_layers.or_else(|| env.probes.as_ref().map(|p| p.layers)).unwrap_or(view.layers)
+}
+
+pub(super) fn with_walls(view: &View) -> Cow<'_, View> {
+    if view.environment.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()) && layers(view) & !view.layers != 0 {
+        Cow::Owned(View { layers: view.layers | layers(view), ..view.clone() })
+    } else {
+        Cow::Borrowed(view)
+    }
+}
+
+fn materials(gpu: &Gpu, batch: &Batch, quality: Quality, cache: &mut Resources) -> Result<Materials> {
+    Materials::new(gpu, batch, &cache.shaders, &cache.layouts, &quality, &mut cache.programs, &mut cache.textures, None)
+}
+
+fn visible(view: &View, size: [u32; 2], mirrors: &Mirrors) -> Result<Vec<RoomMirror>> {
+    let camera = super::View::new(view, size);
+    let frustum = camera.frustum(camera.near, camera.far);
+    let mut rooms = mirrors
+        .rooms
+        .iter()
+        .copied()
+        .filter(|room| {
+            let [low, high] = room.bounds;
+            let margin = f64::from(room.soft);
+            Bounds { min: low.map(|v| v - margin), max: high.map(|v| v + margin) }.inside(&frustum.planes)
+        })
+        .collect::<Vec<_>>();
+    if rooms.len() > Mirrors::IN_VIEW {
+        return Err(Mirrors::too_many(&rooms, Mirrors::IN_VIEW));
+    }
+    rooms.sort_by(RoomMirror::order);
+    Ok(rooms)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+struct BoxInView {
+    low: [f32; 3],
+    soft: f32,
+    high: [f32; 3],
+    layer: u32,
+    eye: [f32; 3],
+    pad: u32,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+struct Rooms {
+    count: u32,
+    strength: f32,
+    pad: [u32; 2],
+    boxes: [BoxInView; Mirrors::IN_VIEW],
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    name: cache::Key,
+    lights: u64,
+    probes: u64,
+    local: bool,
+    sky: f32,
+}
+
+struct Layer {
+    stamp: Stamp,
+    done: Arc<AtomicBool>,
+}
+
+struct Draw {
+    light: BindGroup,
+    blur: Vec<BindGroup>,
+    done: Arc<AtomicBool>,
+}
+
+pub(super) struct Picture {
+    rooms: Rooms,
+    layers: Vec<Option<Layer>>,
+    pending: Vec<Draw>,
+    light: ComputePipeline,
+    blur: ComputePipeline,
+    probes: BindGroup,
+    report: MirrorReport,
+}
+
+fn buffer(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
+    BindGroupEntry { binding, resource: buffer.as_entire_binding() }
+}
+fn sampler(binding: u32, sampler: &Sampler) -> BindGroupEntry<'_> {
+    BindGroupEntry { binding, resource: BindingResource::Sampler(sampler) }
+}
+
+impl Picture {
+    fn probes(pass: &ScenePass, light: &ComputePipeline) -> BindGroup {
+        let around = pass.around();
+        pass.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("light reaching the walls"),
+            layout: &light.get_bind_group_layout(2),
+            entries: &[
+                buffer(8, &around.head),
+                at(9, &around.depths),
+                at(10, &around.lights),
+                buffer(11, &around.homes),
+                at(12, &around.parts),
+            ],
+        })
+    }
+
+    fn new(gpu: &Gpu, pass: &mut ScenePass, tools: &Tools, count: usize) -> Self {
+        // A cube binding is still needed while all the boxes are out of view.
+        let (side, levels) = if count == 0 { (1, 1) } else { (SIDE, LEVELS) };
+        let size = Extent3d { width: side, height: side, depth_or_array_layers: (count.max(1) * 6) as u32 };
+        let cube = gpu.device.create_texture(&TextureDescriptor {
+            label: Some("lit rooms"),
+            size,
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        pass.light_maps.room_mirrors = cube.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::CubeArray),
+            ..Default::default()
+        });
+        pass.light_maps.rooms = gpu.device.create_buffer(&BufferDescriptor {
+            label: Some("room boxes"),
+            size: size_of::<Rooms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        pass.relight();
+        Self {
+            rooms: Rooms::default(),
+            layers: (0..count).map(|_| None).collect(),
+            pending: vec![],
+            light: tools.light.clone(),
+            blur: tools.blur.clone(),
+            probes: Self::probes(pass, &tools.light),
+            report: MirrorReport::default(),
+        }
+    }
+
+    fn prepare(&mut self, from: &From, bake: &Bake, job: &Job, layer: usize, stamp: Stamp) -> Result<()> {
+        if self.layers[layer].as_ref().is_some_and(|old| old.stamp == stamp && old.done.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+        let pass = from.pass;
+        if self.pending.is_empty() {
+            self.probes = Self::probes(pass, &self.light);
+        }
+        let slice = |level, dimension| {
+            pass.light_maps.room_mirrors.texture().create_view(&TextureViewDescriptor {
+                dimension: Some(dimension),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                base_array_layer: (layer * 6) as u32,
+                array_layer_count: Some(6),
+                ..Default::default()
+            })
+        };
+        let uniforms = initialized(from.gpu, "lighting a room", bytemuck::bytes_of(job), BufferUsages::UNIFORM)?;
+        let light = pass.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("lighting a room"),
+            layout: &self.light.get_bind_group_layout(0),
+            entries: &[
+                buffer(0, &uniforms),
+                buffer(1, &bake.seen),
+                buffer(2, &bake.mask),
+                at(4, &slice(0, TextureViewDimension::D2Array)),
+                sampler(5, &pass.samplers[2]),
+                sampler(6, &pass.samplers[0]),
+            ],
+        });
+        let blur = (1..LEVELS)
+            .map(|level| {
+                pass.device.create_bind_group(&BindGroupDescriptor {
+                    label: Some("rougher room reflection"),
+                    layout: &self.blur.get_bind_group_layout(0),
+                    entries: &[
+                        at(4, &slice(level, TextureViewDimension::D2Array)),
+                        sampler(5, &pass.samplers[2]),
+                        at(7, &slice(level - 1, TextureViewDimension::Cube)),
+                    ],
+                })
+            })
+            .collect();
+        let done = Arc::new(AtomicBool::new(false));
+        self.layers[layer] = Some(Layer { stamp, done: done.clone() });
+        self.pending.push(Draw { light, blur, done });
+        Ok(())
+    }
+}
 
 impl ScenePass {
-    pub(super) fn step_mirrors(&self, _graph: &mut Graph) {}
+    pub(super) fn load_mirrors(&self, gpu: &Gpu, scene: &Scene, view: &View, cache: &mut Resources) -> Result<()> {
+        if let Cow::Owned(all) = with_walls(view) {
+            let batch = Batch::new(scene, &all, &Default::default(), Default::default(), None);
+            materials(gpu, &batch, self.quality, cache)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_mirrors(
+        &mut self,
+        gpu: &Gpu,
+        scene: &Scene,
+        view: &View,
+        cache: &mut Resources,
+        rooms: &mut Option<Box<Cache>>,
+        store: Option<&dyn ProbeStore>,
+    ) -> Result<()> {
+        let env = &view.environment;
+        let Some(mirrors) = env.mirrors.as_ref().filter(|m| !m.rooms.is_empty()) else { return Ok(()) };
+        let selected = visible(view, self.quality.size, mirrors)?;
+        let count = selected.len();
+        let mut report = MirrorReport { rooms: count, side: SIDE, bytes: BYTES * count, ..Default::default() };
+        let mut numbers = Rooms { count: count as u32, strength: env.background_energy, ..Default::default() };
+        let mut picture = match self.mirrors.take() {
+            Some(old) if old.layers.len() == count => old,
+            _ => Box::new(Picture::new(gpu, self, tools(cache)?, count)),
+        };
+        picture.pending.clear();
+        if !selected.is_empty() {
+            let from = From { gpu, scene, view, pass: self, store };
+            let saved = rooms.get_or_insert_with(Default::default);
+            let still = saved.follow(&from, cache)?;
+            let lamps = if layers(view) == view.layers {
+                still.lamps
+            } else {
+                self.batch
+                    .lamps
+                    .iter()
+                    .map(|lamp| {
+                        let mut pose = lamp.pose;
+                        pose.origin = crate::pose::add(pose.origin, self.batch.origin);
+                        (pose, lamp.light, lamp.casts.map_or(0., |shadow| shadow.near))
+                    })
+                    .collect()
+            };
+            for (layer, room) in selected.iter().enumerate() {
+                let here = |point| sub(point, self.batch.origin).map(|v| v as f32);
+                let [low, high] = room.bounds.map(here);
+                numbers.boxes[layer] =
+                    BoxInView { low, high, soft: room.soft, eye: here(room.eye), layer: layer as u32, pad: 0 };
+                let job = Job::new(room, env, &lamps);
+                let (mask_key, lights) = job.keys();
+                let bake = saved.get(&from, cache, room, &job, mask_key, &mut report)?;
+                let stamp = Stamp {
+                    name: bake.name,
+                    lights,
+                    probes: self.around().edition,
+                    local: env.local_probes,
+                    sky: env.probe_sky,
+                };
+                picture.prepare(&from, bake, &job, layer, stamp)?;
+                report.sources += job.count as usize;
+            }
+        }
+        if numbers != picture.rooms {
+            gpu.queue.write_buffer(&self.light_maps.rooms, 0, bytemuck::bytes_of(&numbers));
+            picture.rooms = numbers;
+        }
+        report.lit = picture.pending.len();
+        picture.report = report;
+        self.mirrors = Some(picture);
+        Ok(())
+    }
+
+    pub(super) fn step_mirrors(&self, graph: &mut Graph) {
+        let Some(picture) = self.mirrors.as_ref().filter(|p| !p.pending.is_empty()) else { return };
+        let mut step = graph.compute("room mirrors");
+        step.set_pipeline(&picture.light);
+        step.set_bind_group(2, &picture.probes, &[]);
+        for draw in &picture.pending {
+            step.set_bind_group(0, &draw.light, &[]);
+            step.dispatch_workgroups(SIDE / 8, SIDE / 8, 6);
+        }
+        step.set_pipeline(&picture.blur);
+        for draw in &picture.pending {
+            for (i, group) in draw.blur.iter().enumerate() {
+                let side = (SIDE >> (i + 1)).div_ceil(8);
+                step.set_bind_group(0, group, &[]);
+                step.dispatch_workgroups(side, side, 6);
+            }
+        }
+        drop(step);
+        // A recording can be discarded. Until its work is known to be done the
+        // next use must fill the cube again, even if the lights are unchanged.
+        for draw in &picture.pending {
+            let done = draw.done.clone();
+            graph.encoder.on_submitted_work_done(move || done.store(true, Ordering::Release));
+        }
+    }
 }

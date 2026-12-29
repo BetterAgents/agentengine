@@ -98,12 +98,34 @@ impl Upscale {
     }
 }
 
-/// Reflect the room as seen from the place of this entity.
+/// Reflect the room in metal, water and other shiny surfaces. Place the entity in free space
+/// near the middle of the room. Its box should meet the walls. Adjacent boxes blend at a doorway.
+/// `shot --overlay mirrors` shows the eye and the box.
+///
+/// Only what stands still appears in the reflection. Mark things that move with `movable`.
+/// Lamps can move, change colour or go out. Neither a sky nor probes are required.
+/// Use up to 32 rooms with at most 16 in view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
-#[reflect(default, check = read)]
+#[reflect(default, check = Self::read)]
 pub struct MirrorRoom {
-    /// Size of the box in metres, centred on the entity.
+    /// Full width, height and depth in metres, centred on the entity. The enclosing box
+    /// along the world axes is used if the entity turns.
     pub size: Vec3,
+}
+
+impl MirrorRoom {
+    fn problem(&self) -> Option<agentengine_core::Fault> {
+        (!self.size.is_finite() || self.size.to_array().iter().any(|&v| v <= 0.)).then(|| {
+            agentengine_core::Fault::new(format!("invalid mirror_room size {:?}", self.size.to_array()))
+                .fix("Give three positive lengths in metres, for example size = [8, 3, 6]")
+        })
+    }
+
+    fn read(&self, _: &agentengine_reflect::Value, reader: &mut agentengine_reflect::Reader) {
+        if let Some(fault) = self.problem() {
+            reader.within("size", |reader| reader.problem(fault.cause, fault.fix));
+        }
+    }
 }
 
 /// A moving box that blocks and reflects the light of probes.
