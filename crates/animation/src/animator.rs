@@ -695,8 +695,12 @@ impl Slot<'_> {
             if i + 1 == count {
                 let heaviest = mix.clips.iter().fold((usize::MAX, 0.0), |a, b| if b.1 > a.1 { *b } else { a }).0;
                 if let Some(facts) = machine.clips.get(heaviest) {
-                    let begins = if from_time < 0.0 { playing.time >= 0.0 } else { fresh && from_time == 0.0 };
-                    let first = if begins && from_phase <= 0.0 { -1.0 } else { now(facts, from_time, from_phase) };
+                    let begins = if from_time < 0.0 {
+                        playing.time >= 0.0
+                    } else {
+                        fresh && from_time == 0.0 && from_phase == 0.0
+                    };
+                    let first = if begins { -1.0 } else { now(facts, from_time, from_phase) };
                     let last = now(facts, playing.time, playing.phase);
                     if self.layer.is_empty()
                         && let Some(at) = state.limp
