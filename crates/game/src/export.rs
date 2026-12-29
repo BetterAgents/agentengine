@@ -87,7 +87,13 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     let shaders = shaders::copy(folder, &files)?;
     let notices::Player { notices, packages, peers } = notices::of(folder, &PACKAGED)?;
     let pack = pack::<G>(&base, &files, peers)?;
-    let undrawn = light::<G>(folder, crate::probes::scenes(&base));
+    // The bake key includes each texture's format and bytes. An editor may use another
+    // format, a faster encoder or even a newer revision of a wall.
+    let base = match &pack {
+        Some(file) => cooked::<G>(folder, file)?,
+        None => base,
+    };
+    let undrawn = light::<G>(&base, crate::probes::scenes(&base));
     let bakes = probes(folder, &files)?;
     beside(folder, &files, "input.toml")?;
     let credits = beside(folder, &files, CREDITS)?;
@@ -165,7 +171,7 @@ fn fresh(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Everything below `assets`, as the program for players reads it.
-fn pack<G: Game>(base: &Base, out: &Path, peers: bool) -> Result<Option<PathBuf>> {
+pub(super) fn pack<G: Game>(base: &Base, out: &Path, peers: bool) -> Result<Option<PathBuf>> {
     let folder = &base.folder;
     let assets = folder.join("assets");
     let file = out.join("assets.pack");
@@ -191,8 +197,7 @@ fn pack<G: Game>(base: &Base, out: &Path, peers: bool) -> Result<Option<PathBuf>
     // An assets.toml can leave files out, including cells matched by a map's grid.
     let packed;
     let source = if base.scenes.maps().next().is_some() {
-        let library = Library::from_origin(folder.clone(), Origin::Cooked(Some(Assets::open(&cooked)?)));
-        packed = Base::from_library::<G>(folder, library)?;
+        packed = self::cooked::<G>(folder, &cooked)?;
         &packed
     } else {
         base
@@ -203,9 +208,14 @@ fn pack<G: Game>(base: &Base, out: &Path, peers: bool) -> Result<Option<PathBuf>
     Ok(Some(file))
 }
 
+pub(super) fn cooked<G: Game>(folder: &Path, path: &Path) -> Result<Base> {
+    let library = Library::from_origin(folder.to_owned(), Origin::Cooked(Some(Assets::open(path)?)));
+    Base::from_library::<G>(folder, library)
+}
+
 /// Draw these scenes as they begin, so that the light of their probes is in files. With a change in the code the walls can be
 /// others than when somebody last took a picture. Gives those that cannot be drawn.
-pub fn light<G: Game>(folder: &Path, scenes: Vec<(String, String)>) -> Vec<(String, String, Fault)> {
+pub fn light<G: Game>(base: &Base, scenes: Vec<(String, String)>) -> Vec<(String, String, Fault)> {
     let mut host: Option<Host<G>> = None;
     let mut draw = |scene: &str| {
         let host = match &mut host {
@@ -213,7 +223,23 @@ pub fn light<G: Game>(folder: &Path, scenes: Vec<(String, String)>) -> Vec<(Stri
                 host.session.restart(Some(scene))?;
                 host
             }
-            None => host.insert(Host::new(Session::new(1, Some(scene), folder.to_owned())?)),
+            None => {
+                let mut settings = Settings::of::<G>();
+                if crate::files::read_tables(&base.folder, &settings.tables) {
+                    settings = Settings::of::<G>();
+                }
+                let mut files = crate::files::Files::new(&base.folder, &settings.tables);
+                let faults = files.read(true);
+                host.insert(Host::new(Session::from_base(
+                    1,
+                    Some(scene),
+                    Default::default(),
+                    settings,
+                    base.clone(),
+                    crate::files::Files::none(),
+                    faults,
+                )?))
+            }
         };
         // What the code puts there can come with the first step.
         for _ in 0..2 {
@@ -349,8 +375,7 @@ fn map_shaders_follow_the_pack_without_the_source_folder() -> Result<()> {
     let file = pack::<Stand>(&base, out.path(), false)?.unwrap();
     let index = out.path().join("map-shaders.json");
     std::fs::remove_dir_all(&assets)?;
-    let library = Library::from_origin(out.path().to_owned(), Origin::Cooked(Some(Assets::open(file)?)));
-    let cooked = Base::from_library::<Stand>(out.path(), library)?;
+    let cooked = cooked::<Stand>(out.path(), &file)?;
     let map = cooked.scenes.map(&cooked.types, "field")?;
     assert_ne!(map.files_hash(), base.scenes.map(&base.types, "field")?.files_hash());
     let shaders = crate::map_shaders::read(&cooked, &map)?;

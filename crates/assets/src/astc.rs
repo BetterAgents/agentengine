@@ -57,6 +57,13 @@ pub(crate) fn check(format: Format, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// The surface decoder prepares lookup tables for an entire image. A probe hits only one block.
+pub(crate) fn alpha(format: Format, block: &[u8; 16], texel: usize) -> Option<u8> {
+    let mut pixels = [[0; 4]; 6 * 6];
+    let status = astc::decode_block_rgba8(block, footprint(format), AstcProfile::Ldr, &mut pixels);
+    matches!(status, astc::AstcBlockStatus::Ok).then(|| pixels[texel][3])
+}
+
 pub(crate) fn decode(format: Format, w: u32, h: u32, bytes: &[u8]) -> Result<Vec<u8>> {
     let mut rgba = vec![0; Format::Rgba8.size(w, h)];
     let report = astc::decode_rgba8_into(bytes, w, h, 1, footprint(format), AstcProfile::Ldr, &mut rgba)

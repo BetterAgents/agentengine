@@ -116,7 +116,7 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 16] = [
+pub const OVERLAYS: [&str; 17] = [
     "names",
     "bounds",
     "axes",
@@ -133,6 +133,7 @@ pub const OVERLAYS: [&str; 16] = [
     "blockers",
     "motion",
     "rays",
+    "textures",
 ];
 /// What a person sees with F3, one after the other.
 pub const STAGES: [&[&str]; 2] = [&["names", "bounds"], &["physics", "nav", "bones", "lights"]];
@@ -997,6 +998,7 @@ pub struct Painter {
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
+    warned_astc: bool,
     library: u32,
     /// Of pictures beside the window, by their size.
     targets: Vec<([u32; 2], Texture)>,
@@ -1037,6 +1039,11 @@ fn scene_size([w, h]: [u32; 2], height: u32) -> [u32; 2] {
     [width.max(1) as u32, height]
 }
 
+fn astc_fallback() -> Fault {
+    Fault::new("warning: This card cannot read ASTC. Textures use decoded RGBA8")
+        .fix("Export on this system or remove the small compression rule from assets.toml")
+}
+
 impl Painter {
     pub fn new(gpu: Arc<Gpu>, root: &std::path::Path, fine: bool) -> Result<Self> {
         Ok(Self {
@@ -1046,6 +1053,7 @@ impl Painter {
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
+            warned_astc: false,
             library: 0,
             targets: Vec::new(),
             seconds: HashMap::new(),
@@ -1231,6 +1239,12 @@ impl Painter {
                 (Painted::Flat, view, wgpu::LoadOp::Clear(clear))
             }
         };
+        if !self.warned_astc
+            && !self.gpu.supports_astc()
+            && self.renderer.as_ref().and_then(Renderer::astc_bytes).is_some()
+        {
+            self.warn_astc(&composer.library);
+        }
         let art = composer.library.art();
         let shot = picture.plane(live, &art);
         let mut spray = match picture.flat_eye() {
@@ -1365,6 +1379,11 @@ impl Painter {
         Ok(all)
     }
 
+    fn warn_astc(&mut self, library: &Library) {
+        self.warned_astc = true;
+        library.fault(astc_fallback());
+    }
+
     /// Give the canvas its pictures, and the pictures their size.
     fn register(&mut self, picture: &mut Composed, library: &Library) -> Result<()> {
         // Pictures of saved games come and go with their page.
@@ -1388,6 +1407,13 @@ impl Painter {
                     let [width, height] = texture.size();
                     let image = Image::new(file.as_str(), width, height);
                     self.pass.image(&self.gpu, image.clone(), &upload(&self.gpu, &texture)?)?;
+                    if !self.warned_astc
+                        && !self.gpu.supports_astc()
+                        && let Texture::Image(p) | Texture::Mipmapped(p, _) = &texture
+                        && matches!(p.format, agentengine_render::Format::Astc4 | agentengine_render::Format::Astc6)
+                    {
+                        self.warn_astc(library);
+                    }
                     Some(image)
                 }
             };
@@ -1515,9 +1541,7 @@ impl Painter {
                 if let Some((stored, resident)) = renderer.astc_bytes() {
                     value["astc"] = json!({"stored_bytes": stored, "resident_bytes": resident});
                     if !self.gpu.supports_astc() {
-                        let fault = Fault::new("This card cannot read ASTC. Materials use decoded RGBA8")
-                            .fix("Export on this system or remove the small compression rule from assets.toml");
-                        value["astc"]["fault"] = json!(fault);
+                        value["astc"]["fault"] = json!(astc_fallback());
                     }
                 }
                 value["view_allocations"] = renderer.view_allocations().into();

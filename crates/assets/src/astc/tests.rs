@@ -7,6 +7,9 @@ fn partial_rows_and_bad_blocks_are_checked_even_without_the_encoder() {
     let block = [0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 71, 71, 32, 32, 9, 9, 0, 0];
     for format in [Format::Astc4, Format::Astc6] {
         let side = format.block();
+        assert_eq!(crate::block_alpha(format, &block, (side * side - 1) as usize), Some(0));
+        assert_eq!(crate::block_alpha(format, &block, (side * side) as usize), None);
+        assert_eq!(crate::block_alpha(format, &[0; 16], 0), None);
         assert_eq!(format.rows(side + 1, 1), (32, 1));
         let level = decode_checked(format, side + 1, 1, &block.repeat(2)).unwrap();
         assert_eq!(level, [71, 32, 9, 0].repeat(side as usize + 1));
@@ -83,6 +86,27 @@ mod cook {
         let mut blocks = vec![0; Format::Astc6.size(side, side)];
         encoder::Encoder::new(6, thorough).unwrap().write(side, side, rgba, &mut blocks).unwrap();
         blocks
+    }
+
+    #[test]
+    fn one_probe_hit_matches_the_whole_cutout() {
+        for format in [Format::Astc4, Format::Astc6] {
+            let side = format.block();
+            let width = side * 2;
+            let rgba =
+                (0..width * side).flat_map(|i| [37, 148, 93, (i * 19 + i / width * 11) as u8]).collect::<Vec<_>>();
+            let mut blocks = [0; 32];
+            encoder::Encoder::new(side, false).unwrap().write(width, side, &rgba, &mut blocks).unwrap();
+            let whole = decode_checked(format, width, side, &blocks).unwrap();
+            assert!(whole.chunks_exact(4).any(|pixel| pixel[3] != whole[3]));
+            for y in 0..side {
+                for x in 0..width {
+                    let block = &blocks.as_chunks::<16>().0[(x / side) as usize];
+                    let alpha = crate::block_alpha(format, block, (y * side + x % side) as usize);
+                    assert_eq!(alpha, Some(whole[((y * width + x) * 4 + 3) as usize]));
+                }
+            }
+        }
     }
 
     #[test]

@@ -60,6 +60,21 @@ pub fn decode_checked(format: Format, width: u32, height: u32, bytes: &[u8]) -> 
     Ok(decode(format, width, height, bytes))
 }
 
+/// The alpha of one texel, counted along rows from the upper left of a compressed block.
+/// A ray through a cutout needs no allocation and no other part of the picture.
+pub fn block_alpha(format: Format, block: &[u8; 16], texel: usize) -> Option<u8> {
+    if texel >= format.block().pow(2) as usize {
+        return None;
+    }
+    match format {
+        Format::Rgba8 => None,
+        Format::Bc3 => Some(channel_texels(&block[..8])[texel]),
+        Format::Bc5 => Some(255),
+        Format::Bc7 => Some(color_texels(block)[texel][3]),
+        Format::Astc4 | Format::Astc6 => crate::astc::alpha(format, block, texel),
+    }
+}
+
 /// One level as RGBA8, for whatever cannot read blocks. The blue of bumps is made again from the other two.
 /// Use [`decode_checked`] for untrusted slices. A malformed ASTC level here gives an empty image.
 pub fn decode(format: Format, width: u32, height: u32, bytes: &[u8]) -> Vec<u8> {

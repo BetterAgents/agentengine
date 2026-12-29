@@ -56,9 +56,11 @@ impl Mask {
             (_, Some(kind)) => {
                 let side = kind.block() as usize;
                 let index = (y / side * (wide as usize).div_ceil(side) + x / side) * 16;
-                let block = &bytes[index..index + 16];
-                let rgba = agentengine_assets::decode(kind, kind.block(), kind.block(), block);
-                rgba.get(((y % side) * side + x % side) * 4 + 3).copied().unwrap_or(255)
+                bytes
+                    .get(index..)
+                    .and_then(|slice| slice.first_chunk())
+                    .and_then(|block| agentengine_assets::block_alpha(kind, block, y % side * side + x % side))
+                    .unwrap_or(255)
             }
             _ => 255,
         };

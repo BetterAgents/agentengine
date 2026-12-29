@@ -80,6 +80,7 @@ Most files need no rule. Those that do have one in `assets/assets.toml`, and a l
 For colors, `compress = "small"` also works on large pictures inside a model. On Apple silicon, use sides
 divisible by 6 for ASTC. The cooker can try 4 by 4, BC7 or plain pixels to keep each picture above 40 dB
 and every alpha exact. Peer games export the same BC7 or plain pictures on every system.
+Use `shot --overlay textures` to read the format, dimensions and stored bytes of the largest picture on each mesh.
 
 `agentengine check --model FILE` tells the triangles of a model, near and far, and what it costs.
 "#;
