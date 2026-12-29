@@ -23,7 +23,8 @@
 //! # }
 //! ```
 use crate::{
-    Bends, Declaration, Light, Lod, Material, Mesh, Pixels, Shaders, Skin, Spot, Surface, Texture, params, skin::Blend,
+    Bends, Declaration, Light, Lod, Material, Mesh, Pixels, Shaders, Skin, Spot, Surface, Texture, params,
+    skin::{Alternates, Blend},
 };
 use agentengine_assets::{Alpha, Finish, Joint, LightKind, Model};
 use agentengine_core::{Color, Fault, Result, Transform3D, Vec3, Vec4};
@@ -282,7 +283,8 @@ pub fn skin_with(
     }
     let mut surfaces: Vec<Surface> = Vec::new();
     let mut bends: Vec<Bends> = Vec::new();
-    let mut ties = Vec::new();
+    let mut alternate = Alternates::new();
+    let defer = method == Skinning::Linear && palette.is_none();
     // Small parts with one material become one surface.
     let mut open: HashMap<Option<u32>, usize> = HashMap::new();
     // Rig and clip weights follow model.morphs, once per mesh even if several nodes show it.
@@ -317,16 +319,17 @@ pub fn skin_with(
                             return Err(Fault::new(format!("Missing joint in a tie at vertex {i} of mesh {mesh}"))
                                 .fix("Include all tied joints in the skin of this mesh"));
                         }
-                        let mut other = global.map(|j| j as u16);
-                        if method == Skinning::Linear && own.joints[i] == other {
+                        let mut other = own.row(i);
+                        other.joints = global.map(|j| j as u16);
+                        if own.joints[i] == other.joints {
                             continue;
                         }
                         // Keep only the rows that differ, so changing the blend later
                         // can recover even a joint that was fifth in the source.
-                        if method != Skinning::Linear {
-                            std::mem::swap(&mut own.joints[i], &mut other);
+                        if !defer {
+                            other.swap(&mut own, i);
                         }
-                        ties.push((s, base + i, other));
+                        alternate.insert((s, base + i), other);
                     }
                 }
                 if let Some(known) = known {
@@ -355,14 +358,20 @@ pub fn skin_with(
         return Err(Fault::new("The model shows no mesh").fix("Export at least one visible mesh with it"));
     }
     let mesh = Mesh::new(surfaces)?;
-    if method != Skinning::Linear {
-        shares(model, &joints, mesh.surfaces(), &mut bends, method == Skinning::Mixed);
-        // At a seam the same binding may have come from the other skin.
-        ties.retain(|&(s, i, other)| bends[s].joints[i] != other);
+    let bindings = binding_slots(&joints);
+    if !defer {
+        let source = if method == Skinning::Mixed { Seams::Mixed(model, &joints) } else { Seams::Imported };
+        reconcile(mesh.surfaces(), &mut bends, &bindings, &mut alternate, source);
+        // A palette runs once, on the rows of the requested blend.
+        if method == Skinning::Linear {
+            for (&(s, i), row) in &mut alternate {
+                row.swap(&mut bends[s], i);
+            }
+        }
     }
     let mut redistributed = Vec::new();
     if let Some(palette) = &palette {
-        let original: Vec<_> = ties.iter().map(|&(s, i, _)| bends[s].joints[i]).collect();
+        let original: Vec<_> = alternate.keys().map(|&(s, i)| bends[s].row(i)).collect();
         for (surface, own) in mesh.surfaces().iter().zip(&mut bends) {
             let mut changed = Vec::with_capacity(surface.positions.len());
             for (i, &point) in surface.positions.iter().enumerate() {
@@ -384,19 +393,31 @@ pub fn skin_with(
         }
         // A later change of blend must never undo a palette's replacements.
         let mut original = original.into_iter();
-        ties.retain(|&(s, i, _)| original.next() == Some(bends[s].joints[i]) && !redistributed[s][i]);
+        alternate.retain(|&(s, i), _| original.next() == Some(bends[s].row(i)));
     }
     let blend = if method == Skinning::Linear { Blend::Linear } else { Blend::Dual };
-    Ok(Skin::prepare(mesh, bends, count, Some(redistributed))?.blend(blend).with_ties(ties))
+    Ok(Skin::prepare(mesh, bends, count, Some(redistributed))?
+        .blend(blend)
+        .with_alternate(alternate, defer.then_some(bindings)))
 }
 
 /// A cooked quartet gives its rounding error to the first joint. Equal weights can then
 /// differ by two units, or three after the second quartet has taken its share. Keep the
 /// exact set of weights but ignore the order of the joints within such a tie.
-fn seam_key(own: &Bends, i: usize, bindings: &[u16]) -> ([u32; 8], [u16; 8]) {
+fn seam_key(own: &Bends, i: usize, bindings: &[u16], prepared: bool) -> ([u32; 8], [u16; 8]) {
     let mut parts = [(0, 0.); 8];
     for (part, (j, w)) in parts.iter_mut().zip(own.parts(i)) {
         *part = (bindings[usize::from(j)], w);
+    }
+    // The deferred pass sees the weights after Skin::prepare. Use the same
+    // normalization, in slot order, before comparing newly imported rows.
+    if !prepared {
+        let sum: f32 = parts.iter().map(|(_, w)| w).sum();
+        if sum > 0. && sum != 1. {
+            for (_, w) in &mut parts {
+                *w /= sum;
+            }
+        }
     }
     parts.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     let weights = parts.map(|(_, w)| w);
@@ -411,16 +432,32 @@ fn seam_key(own: &Bends, i: usize, bindings: &[u16]) -> ([u32; 8], [u16; 8]) {
     (weights.map(f32::to_bits), joints)
 }
 
-/// Copies at a normal, UV or material split need identical weights and the same hemisphere
-/// pivot, even with pure dual blending. Only a mixed skin needs the graph of neighbouring vertices.
-fn shares(model: &Model, joints: &[Joint], surfaces: &[Surface], bends: &mut [Bends], mixed: bool) {
+fn binding_slots(joints: &[Joint]) -> Vec<u16> {
     // Two skins may number the same bindings differently. Keep the seam key small
     // by naming each distinct binding with its first slot in the model.
     let mut slots = HashMap::new();
-    let bindings: Vec<_> =
-        joints.iter().enumerate().map(|(i, j)| *slots.entry(j.binding()).or_insert(i as u16)).collect();
-    let adjacent = |a: u32, b: u32| {
-        a == b || model.nodes[a as usize].parent == Some(b) || model.nodes[b as usize].parent == Some(a)
+    joints.iter().enumerate().map(|(i, j)| *slots.entry(j.binding()).or_insert(i as u16)).collect()
+}
+
+pub(crate) enum Seams<'a> {
+    Imported,
+    Mixed(&'a Model, &'a [Joint]),
+    Prepared,
+}
+
+/// Copies at a normal, UV or material split need identical weights and the same hemisphere
+/// pivot, even with pure dual blending. Only a mixed skin needs the graph of neighbouring vertices.
+pub(crate) fn reconcile(
+    surfaces: &[Surface],
+    bends: &mut [Bends],
+    bindings: &[u16],
+    alternate: &mut Alternates,
+    source: Seams<'_>,
+) {
+    let prepared = matches!(source, Seams::Prepared);
+    let mixed = match source {
+        Seams::Mixed(model, joints) => Some((model, joints)),
+        _ => None,
     };
     let mut known = HashMap::new();
     let mut vertices = Vec::new();
@@ -432,24 +469,27 @@ fn shares(model: &Model, joints: &[Joint], surfaces: &[Surface], bends: &mut [Be
             let own = &bends[s];
             let point = p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
             let next = known.len();
-            let (id, first, k) = *known.entry((point, seam_key(own, i, &bindings))).or_insert((next, s, i));
+            let (id, first, k) = *known.entry((point, seam_key(own, i, bindings, prepared))).or_insert((next, s, i));
             if (first, k) != (s, i) {
-                // The same blend byte alone would still leave different weights or pivots.
-                bends[s].joints[i] = bends[first].joints[k];
-                bends[s].weights[i] = bends[first].weights[k];
-                if !bends[s].more.is_empty() {
-                    bends[s].more[i] = bends[first].more[k];
+                let mut row = bends[first].row(k);
+                if row != own.row(i) {
+                    row.swap(&mut bends[s], i);
+                    // A tie may already have saved the original linear row.
+                    alternate.entry((s, i)).or_insert(row);
                 }
-            } else if mixed {
+            } else if let Some((model, joints)) = mixed {
+                let adjacent = |a: u32, b: u32| {
+                    a == b || model.nodes[a as usize].parent == Some(b) || model.nodes[b as usize].parent == Some(a)
+                };
                 let bones = own.parts(i).map(|(joint, _)| joints[usize::from(joint)].node);
                 let together = bones.clone().all(|a| bones.clone().all(|b| adjacent(a, b)));
                 share.push(f32::from(together));
             }
-            if mixed {
+            if mixed.is_some() {
                 vertices.push(id);
             }
         }
-        if !mixed {
+        if mixed.is_none() {
             continue;
         }
         for face in surface.indices.as_chunks::<3>().0 {
@@ -461,7 +501,8 @@ fn shares(model: &Model, joints: &[Joint], surfaces: &[Surface], bends: &mut [Be
             }
         }
     }
-    if !mixed {
+    alternate.retain(|&(s, i), row| *row != bends[s].row(i));
+    if mixed.is_none() {
         return;
     }
     // A branch must stay linear. Feather its boundary outwards, counting each neighbour once.
@@ -966,9 +1007,14 @@ fn skin_uses_the_same_eighth_bone_on_both_sides_of_a_split_and_in_both_skins() -
     let tied = agentengine_assets::read_gltf("split.gltf", text, |_| Some(data.clone()))?.model;
     let linear = skin(&tied, &[])?;
     let dual = linear.clone().blend(Blend::Dual);
+    let direct = skin_with(&tied, &[], Skinning::Dual, 4, None)?;
+    assert_eq!(dual.surfaces()[0].joints, direct.surfaces()[0].joints);
+    let joints = tied.joints();
     for (i, base) in [(0, 0), (6, 9)] {
         assert_eq!(linear.surfaces()[0].joints[i], [8, 7, 6, 5].map(|j| j + base));
-        assert_eq!(dual.surfaces()[0].joints[i], [0, 1, 2, 3].map(|j| j + base));
+        // Coincident copies may use each other's slots for identical bindings.
+        let binding = |j: u16| joints[usize::from(j)].binding();
+        assert_eq!(dual.surfaces()[0].joints[i].map(binding), [0, 1, 2, 3].map(|j| binding(j + base)));
     }
     // Only the new joints move. The box must follow the selected quartet too.
     let mut pose = vec![Transform3D::IDENTITY; dual.joints()];
@@ -1017,7 +1063,14 @@ fn skin_branches_stay_linear_and_their_neighbours_fade_over_three_rounds() {
     };
     // Each round leaves the middle at zero and multiplies both ends by 2/3.
     let mut bends = [own.clone()];
-    shares(&model, &model.joints(), std::slice::from_ref(&surface), &mut bends, true);
+    let joints = model.joints();
+    reconcile(
+        std::slice::from_ref(&surface),
+        &mut bends,
+        &binding_slots(&joints),
+        &mut Alternates::new(),
+        Seams::Mixed(&model, &joints),
+    );
     assert_eq!(bends[0].dual, [76, 0, 76]);
 
     // Another surface shares the first vertex, with its own normal and neighbours, and the
@@ -1031,7 +1084,13 @@ fn skin_branches_stay_linear_and_their_neighbours_fade_over_three_rounds() {
     let mut other = own.clone();
     other.joints = vec![[1, 0, 0, 0]; 3];
     let mut bends = [own, other];
-    shares(&model, &model.joints(), &[surface, split], &mut bends, true);
+    reconcile(
+        &[surface, split],
+        &mut bends,
+        &binding_slots(&joints),
+        &mut Alternates::new(),
+        Seams::Mixed(&model, &joints),
+    );
     let byte = bends[0].dual[0];
     assert!(byte > 0 && byte < 255);
     assert_eq!(byte, bends[1].dual[0]);
@@ -1050,17 +1109,17 @@ fn skin_seams_recognize_a_tie_across_quartets_but_keep_distinct_weights_apart() 
         ..Default::default()
     };
     let bindings = [0, 1, 2, 3, 4, 5, 6, 7];
-    assert_eq!(seam_key(&own, 0, &bindings), seam_key(&own, 1, &bindings));
+    assert_eq!(seam_key(&own, 0, &bindings, false), seam_key(&own, 1, &bindings, false));
     for row in &mut own.weights {
         row[0] += 0.01;
         row[1] -= 0.01;
     }
-    assert_ne!(seam_key(&own, 0, &bindings), seam_key(&own, 1, &bindings));
+    assert_ne!(seam_key(&own, 0, &bindings, false), seam_key(&own, 1, &bindings, false));
 }
 
 #[cfg(test)]
-pub(crate) fn pivot_model(exact: bool) -> Result<Model> {
-    let text = br#"{
+fn pivot_triangles(bytes: Vec<u8>) -> Result<Model> {
+    let text = r#"{
         "asset":{"version":"2.0"},
         "nodes":[{"mesh":0,"skin":0},{},{},{},{},{}],
         "skins":[{"joints":[1,2,3,4,5]}],
@@ -1075,6 +1134,14 @@ pub(crate) fn pivot_model(exact: bool) -> Result<Model> {
             {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":32,"count":3},
             {"bufferView":0,"componentType":5126,"type":"VEC4","byteOffset":36,"count":3}]
     }"#;
+    let text = text
+        .replace("156", &bytes.len().to_string())
+        .replace("\"count\":3", &format!("\"count\":{}", bytes.len() / 52));
+    Ok(agentengine_assets::read_gltf("pivot.gltf", text.as_bytes(), |_| Some(bytes.clone()))?.model)
+}
+
+#[cfg(test)]
+pub(crate) fn pivot_model(exact: bool) -> Result<Model> {
     // Near ties put the winner after a zero. Exact ties permute the first four.
     // Only the origin needs a fifth joint, so both layouts see the same edge.
     let mut bytes = Vec::new();
@@ -1094,7 +1161,114 @@ pub(crate) fn pivot_model(exact: bool) -> Result<Model> {
             bytes.extend([0.25 + delta, fifth, 0., 0.].into_iter().flat_map(f32::to_le_bytes));
         }
     }
-    Ok(agentengine_assets::read_gltf("pivot.gltf", text, |_| Some(bytes.clone()))?.model)
+    pivot_triangles(bytes)
+}
+
+#[cfg(test)]
+fn split_triangles(five: bool) -> Result<Model> {
+    let mut bytes = Vec::new();
+    for (second, side) in [(false, Vec3::LEFT), (true, Vec3::RIGHT)] {
+        let delta = if second { 1. / 1_048_576. } else { 0. };
+        let (ids, weights, fifth, extra) = if five {
+            let (a, b) = if second { (4, 3) } else { (3, 4) };
+            ([0, 1, 2, a], [0.25, 0.25, 0.2, 0.150001], b, 0.149999)
+        } else {
+            ([1, 3, 0, 2], [0.25 + delta, 0.25, 0.25, 0.25 - delta], 4, 0.)
+        };
+        for p in [Vec3::UP, Vec3::ZERO, side] {
+            bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend(ids);
+            bytes.extend(weights.into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend([fifth, 0, 0, 0]);
+            bytes.extend([extra, 0., 0., 0.].into_iter().flat_map(f32::to_le_bytes));
+        }
+    }
+    pivot_triangles(bytes)
+}
+
+#[cfg(test)]
+fn seam_gap(suit: &Skin, pose: &[Transform3D]) -> Result<f64> {
+    let figure = suit.figure();
+    figure.pose(pose, &[])?;
+    let mesh = figure.mesh();
+    let points = mesh.points(0);
+    Ok((points[0] - points[3]).length())
+}
+
+#[test]
+fn skin_switch_to_dual_reconciles_exact_and_rounded_copies() -> Result<()> {
+    let model = split_triangles(false)?;
+    let plain = skin(&model, &[])?;
+    let direct = skin_with(&model, &[], Skinning::Dual, 4, None)?;
+    let mut pose = vec![Transform3D::IDENTITY; plain.joints()];
+    for (joint, angle) in [(1, 120_f64), (2, -120_f64)] {
+        pose[joint].basis = agentengine_core::Quat::from_axis_angle(Vec3::RIGHT, angle.to_radians()).into();
+    }
+    let mut switched = plain.clone();
+    assert_eq!(seam_gap(&direct, &pose)?, 0.);
+    for _ in 0..3 {
+        switched = switched.blend(Blend::Dual);
+        let gap = seam_gap(&switched, &pose)?;
+        eprintln!("switch to dual, coincident copies {gap} m apart");
+        assert_eq!(gap, 0.);
+        assert_eq!(switched.surfaces()[0].joints, direct.surfaces()[0].joints);
+        switched = switched.blend(Blend::Linear);
+        assert_eq!(switched.surfaces()[0].joints, plain.surfaces()[0].joints);
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_switch_to_linear_restores_both_quartets_at_a_seam() -> Result<()> {
+    let model = split_triangles(true)?;
+    let plain = skin_with(&model, &[], Skinning::Linear, 8, None)?;
+    let mut pose = vec![Transform3D::IDENTITY; plain.joints()];
+    pose[4].origin = Vec3::RIGHT;
+    let reference = seam_gap(&plain, &pose)?;
+    assert_eq!(reference, 0.);
+    let same = |a: &Skin, b: &Skin| {
+        let (a, b) = (&a.surfaces()[0], &b.surfaces()[0]);
+        assert_eq!(a.joints, b.joints);
+        assert_eq!(a.weights, b.weights);
+        assert_eq!(a.more, b.more);
+    };
+    for method in [Skinning::Dual, Skinning::Mixed] {
+        let direct = skin_with(&model, &[], method, 8, None)?;
+        same(&plain.clone().blend(Blend::Dual), &direct);
+        let mut switched = direct.clone();
+        for _ in 0..3 {
+            switched = switched.blend(Blend::Linear);
+            let gap = seam_gap(&switched, &pose)?;
+            eprintln!("{method:?} to linear, direct {reference} m, switched {gap} m");
+            assert_eq!(gap, reference);
+            same(&switched, &plain);
+            switched = switched.blend(Blend::Dual);
+            same(&switched, &direct);
+            assert_eq!(switched.surfaces()[0].dual, direct.surfaces()[0].dual);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_switch_keeps_a_palette_edit_to_only_the_second_quartet() -> Result<()> {
+    let model = split_triangles(true)?;
+    let extra = model.joints().len();
+    for method in [Skinning::Linear, Skinning::Dual, Skinning::Mixed] {
+        let calls = std::cell::Cell::new(0);
+        let replace = |_: Vec3, j: &mut [u16], _: &mut [f32]| {
+            calls.set(calls.get() + 1);
+            j[4] = extra as u16;
+        };
+        let palette = Palette { joints: extra + 1, spread: &replace };
+        let mut suit = skin_with(&model, &[], method, 8, Some(palette))?;
+        for blend in [Blend::Linear, Blend::Dual, Blend::Linear, Blend::Dual] {
+            suit = suit.blend(blend);
+            assert!(suit.surfaces()[0].more.iter().all(|(j, _)| j[0] == extra as u16));
+            assert_eq!(calls.get(), 6);
+        }
+    }
+    Ok(())
 }
 
 #[test]

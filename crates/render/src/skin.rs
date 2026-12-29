@@ -56,7 +56,43 @@ pub struct Bends {
     pub morphs: Vec<Vec<(Vec3, Vec3)>>,
 }
 
+/// A complete row that changes when choosing another blend. Seam reconciliation
+/// can replace the second quartet and the weights as well as the first four IDs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Influences {
+    pub joints: [u16; 4],
+    weights: [f32; 4],
+    more: Option<([u16; 4], [f32; 4])>,
+}
+
+pub(crate) type Alternates = BTreeMap<(usize, usize), Influences>;
+
+impl Influences {
+    pub(crate) fn swap(&mut self, own: &mut Bends, i: usize) {
+        std::mem::swap(&mut self.joints, &mut own.joints[i]);
+        std::mem::swap(&mut self.weights, &mut own.weights[i]);
+        if let Some(more) = &mut self.more {
+            std::mem::swap(more, &mut own.more[i]);
+        }
+    }
+
+    fn normalize(&mut self, sum: f32) {
+        if sum > 0. {
+            self.weights = self.weights.map(|w| w / sum);
+            if let Some((_, weights)) = &mut self.more {
+                *weights = weights.map(|w| w / sum);
+            }
+        } else {
+            (self.weights, self.joints) = ([1., 0., 0., 0.], [0; 4]);
+        }
+    }
+}
+
 impl Bends {
+    pub(crate) fn row(&self, i: usize) -> Influences {
+        Influences { joints: self.joints[i], weights: self.weights[i], more: self.more.get(i).copied() }
+    }
+
     pub(crate) fn parts(&self, i: usize) -> impl Clone + Iterator<Item = (u16, f32)> + '_ {
         let more = self.more.get(i).into_iter().flat_map(|(j, w)| j.iter().zip(w));
         self.joints[i].iter().zip(&self.weights[i]).chain(more).filter_map(|(&j, &w)| (w > 0.).then_some((j, w)))
@@ -128,8 +164,10 @@ pub(crate) struct Rest {
     /// Imported rows are sorted before rounding. Only a palette can change their weights.
     /// No mask is needed without a palette. Procedural skins have no source order.
     redistributed: Option<Vec<Vec<bool>>>,
-    /// The other joint order, only for tied rows that change with the blend.
-    ties: Box<[(usize, usize, [u16; 4])]>,
+    alternate: Alternates,
+    /// Defer the seam pass until a linear skin first asks for dual blending.
+    #[cfg(feature = "models")]
+    pending: Option<Vec<u16>>,
     /// What each joint moves: the lowest and the highest corner before it is bent.
     boxes: Vec<Option<[Vec3; 2]>>,
     /// The points bent by the same joints, with the strongest joint first. Only for dual blending.
@@ -207,14 +245,9 @@ impl Skin {
                 if !sum.is_finite() || parts.clone().any(|(&j, &w)| w < 0. || (w > 0. && usize::from(j) >= joints)) {
                     return wrong(&format!("invalid joints or weights at vertex {k} for {joints} joints"));
                 }
-                if sum > 0. {
-                    own.weights[k] = own.weights[k].map(|w| w / sum);
-                    if let Some((_, weights)) = own.more.get_mut(k) {
-                        *weights = weights.map(|w| w / sum);
-                    }
-                } else {
-                    (own.weights[k], own.joints[k]) = ([1., 0., 0., 0.], [0; 4]);
-                }
+                let mut row = own.row(k);
+                row.normalize(sum);
+                row.swap(own, k);
                 include(&mut boxes, own, k, *point);
             }
             for (reach, offsets) in reach.iter_mut().zip(&own.morphs) {
@@ -229,7 +262,9 @@ impl Skin {
             targets,
             blend: Blend::Linear,
             redistributed,
-            ties: Box::default(),
+            alternate: Alternates::new(),
+            #[cfg(feature = "models")]
+            pending: None,
             boxes,
             shared: BTreeMap::new(),
             reach,
@@ -237,10 +272,14 @@ impl Skin {
     }
 
     #[cfg(feature = "models")]
-    pub(crate) fn with_ties(mut self, ties: Vec<(usize, usize, [u16; 4])>) -> Self {
-        if !ties.is_empty() {
-            Arc::make_mut(&mut self.0).ties = ties.into_boxed_slice();
+    pub(crate) fn with_alternate(mut self, mut rows: Alternates, pending: Option<Vec<u16>>) -> Self {
+        let rest = Arc::make_mut(&mut self.0);
+        for row in rows.values_mut() {
+            let extra = row.more.iter().flat_map(|(_, w)| w);
+            row.normalize(row.weights.iter().chain(extra).sum());
         }
+        rest.alternate = rows;
+        rest.pending = pending;
         self
     }
 
@@ -250,10 +289,21 @@ impl Skin {
             let rest = Arc::make_mut(&mut self.0);
             rest.blend = blend;
             rest.shared.clear();
-            if !rest.ties.is_empty() {
-                for (s, i, other) in rest.ties.iter_mut() {
-                    std::mem::swap(&mut rest.surfaces[*s].joints[*i], other);
-                }
+            let changed = !rest.alternate.is_empty();
+            for (&(s, i), row) in &mut rest.alternate {
+                row.swap(&mut rest.surfaces[s], i);
+            }
+            #[cfg(feature = "models")]
+            if let Some(bindings) = rest.pending.take() {
+                crate::models::reconcile(
+                    rest.mesh.surfaces(),
+                    &mut rest.surfaces,
+                    &bindings,
+                    &mut rest.alternate,
+                    crate::models::Seams::Prepared,
+                );
+            }
+            if changed || !rest.alternate.is_empty() {
                 // A tie across fourth place can change the set of bones, too.
                 rest.boxes.fill(None);
                 for (own, shape) in rest.surfaces.iter().zip(rest.mesh.surfaces()) {
