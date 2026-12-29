@@ -1,6 +1,6 @@
 //! The shadows of particles before the sun and before lamps.
 mod common;
-use agentengine_core::{Basis, Result, Transform3D, Vec3};
+use agentengine_core::{Basis, Color, Result, Transform3D, Vec3};
 use agentengine_particles::*;
 use agentengine_render::{
     Air, Cloud, Directional, LampQuality, LampShadow, Light, Node, NodeId, Projection, Range, Shadows, Spot, Tone,
@@ -367,5 +367,53 @@ fn with_a_shadow_nothing_compiles_after_loading_either() -> Result<()> {
     late.follow(&world, 31);
     let fault = stage.draw(&mut late).expect_err("it has no pipelines");
     assert!(fault.to_string().contains("for_scene"), "{fault}");
+    Ok(())
+}
+
+#[test]
+fn overhead_clouds_filter_sun_and_aligned_fill_without_smoke_or_maps() -> Result<()> {
+    use agentengine_render::Cover;
+    let mut stage = Stage::new(SMALL, 1)?;
+    stage.look([0., 0., 4.], [0.; 3]);
+    stage.sun(1.);
+    stage.view.environment.ambient_energy = 0.04;
+    let sun = stage.view.environment.sun.unwrap();
+    let other = Transform3D::IDENTITY.looking_at(Vec3::new(0.5, -1., -0.6), Vec3::UP);
+    let fill = Directional { layers: 0, ..sun };
+    let apart = Directional { pose: other.into(), ..fill };
+    let blue = Directional { color: Color::rgb(0.5, 0.75, 1.), ..fill };
+    let layer = Cover { amount: 1., shade: 1., size: 500., height: 80., ..Default::default() };
+    let (mut particles, _) = smoke(&stage, &format!("{BALL}lit = true"), [0.; 3])?;
+    for cover in [None, Some(layer)] {
+        stage.view.environment.cover = cover;
+        stage.renderer.load(&stage.gpu, &stage.scene, &stage.view)?;
+        particles.for_environment(&stage.gpu, &stage.renderer, 1, &stage.view.environment)?;
+    }
+    particles.finish_loading();
+    stage.renderer.finish_loading();
+    let made = stage.gpu.pipelines_made();
+    for (energy, second, dims) in [
+        (1., None, true),
+        (0., Some(fill), true),
+        (1., Some(fill), true),
+        (0., Some(apart), false),
+        (0., Some(blue), false),
+        (0., Some(Directional { layers: 1, ..fill }), false),
+    ] {
+        stage.view.environment.sun = Some(Directional { energy, ..sun });
+        stage.view.environment.fill = second;
+        let mut take = |cover| {
+            stage.view.environment.cover = cover;
+            stage.draw(&mut particles)
+        };
+        let clear = take(None)?;
+        let dark = take(Some(layer))?;
+        if dims {
+            assert!(middle(&clear) > middle(&dark) + 10., "{} vs {}", middle(&clear), middle(&dark));
+        } else {
+            assert!(clear.rgba == dark.rgba);
+        }
+    }
+    assert_eq!(stage.gpu.pipelines_made(), made);
     Ok(())
 }

@@ -728,3 +728,6 @@ fn the_last_bit_of_the_mask_reaches_the_mark() -> Result<()> {
     assert_eq!(r.mirrors().unwrap().masked, 0);
     Ok(())
 }
+
+#[path = "mirrors/cover.rs"]
+mod cover;

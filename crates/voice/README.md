@@ -11,6 +11,8 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
   With no microphone the worker still receives speech. Dropping its handle joins it.
 - Obtain local consent before the first `talk(true)`. That press arms capture,
   including with `How { open: true }`. Push to talk keeps a 200 ms tail on release.
+  Call [`Voice::alive`] with every step or picture. After 1 s without it capture closes
+  and push to talk needs a fresh press.
   Use `input(None, None, How::default())` to stop without the tail. Installing a
   new input needs another press. Input failures leave the listener running.
 - `set(slot, volume)` uses linear gain from 0 to 2. Zero mutes and clears the
