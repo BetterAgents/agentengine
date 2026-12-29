@@ -228,6 +228,11 @@ impl Mods {
     pub fn off() -> Self {
         Self::default()
     }
+    /// Whether a player can choose mods at all.
+    #[cfg(feature = "mods")]
+    pub(crate) fn any(&self) -> bool {
+        self.files || self.code
+    }
 }
 
 /// Voice between players. Off unless explicitly enabled by the game.
@@ -679,6 +684,11 @@ pub(crate) enum Ask {
     },
     #[cfg(feature = "mods")]
     Mods(Vec<String>),
+    #[cfg(feature = "mods")]
+    ModCode {
+        name: String,
+        digest: String,
+    },
     Quit,
 }
 
@@ -1375,6 +1385,13 @@ impl<C> Step<'_, C> {
     #[cfg(feature = "mods")]
     pub fn choose_mods(&mut self, names: &[String]) {
         self.told.asks.push(Ask::Mods(names.to_vec()));
+    }
+    /// The player says yes to the code of a mod, from the next start on. `digest` is that of
+    /// [`Listed`](crate::mods::Listed), so the yes is for what its page has shown and for nothing that came later. The mod
+    /// is switched on with it. An empty `digest` takes the yes back, and the files of the mod stay on.
+    #[cfg(feature = "mods")]
+    pub fn allow_mod_code(&mut self, name: &str, digest: &str) {
+        self.told.asks.push(Ask::ModCode { name: name.into(), digest: digest.into() });
     }
     /// End the program after this tick.
     pub fn quit(&mut self) {

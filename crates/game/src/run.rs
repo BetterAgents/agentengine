@@ -230,7 +230,7 @@ fn replay_base<G: Game>(args: &Args) -> Result<Base> {
     if let Some(profile) = &args.player {
         let _stock = agentengine_core::table::Scope::enter(None);
         let settings = Settings::of::<G>();
-        if settings.mods.files
+        if settings.mods.any()
             && let Some(home) = std::path::absolute(profile)?.parent()
         {
             let choices = crate::mods::Selection::load(home, G::NAME)?;

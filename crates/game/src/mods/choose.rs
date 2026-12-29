@@ -1,9 +1,10 @@
 //! What a page shows of the installed mods, what the player chooses there, and whether the game lives with it.
-use super::{Choice, Manifest, Selection, bad, package};
+use super::{Choice, Code, Consent, Manifest, Selection, bad, package, rights};
 use crate::Mods;
 use agentengine_core::{Fault, Result, Tick};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How often a page looks whether somebody has installed one.
 const OFTEN: Duration = Duration::from_secs(1);
@@ -17,8 +18,15 @@ pub struct Listed {
     pub on: bool,
     /// What it says of itself. `None` if that cannot be read.
     pub manifest: Option<Manifest>,
-    /// Why it cannot be used. Empty if nothing is known to be wrong.
+    /// Why it or its code cannot be used. Empty if nothing is known to be wrong.
     pub fault: String,
+    /// What its code can do if the player allows it, in sentences to read before that. Empty if it has none, or if the
+    /// game lets mods run no code.
+    pub wants: Vec<String>,
+    /// Whether the player has allowed just this code and what it wants.
+    pub allowed: bool,
+    /// Which code that is, for [`Step::allow_mod_code`](crate::Step::allow_mod_code).
+    pub digest: String,
 }
 
 /// The mods and the choice of one player.
@@ -32,6 +40,17 @@ pub(crate) struct Choosing {
     choice: Selection,
     listed: Vec<Listed>,
     looked: Option<Instant>,
+    /// What is wrong with the code that runs, by the name of its mod.
+    broken: BTreeMap<String, String>,
+    /// The code that was read, for as long as its file and what it asks for stay the same.
+    read: BTreeMap<PathBuf, Known>,
+}
+
+#[derive(Clone)]
+struct Known {
+    stamp: (Option<SystemTime>, u64),
+    code: Code,
+    digest: String,
 }
 
 impl Choosing {
@@ -57,14 +76,14 @@ impl Choosing {
 
     fn look(&mut self) {
         self.listed.clear();
-        if !self.permissions.files {
+        if !self.permissions.any() {
             return;
         }
-        self.read();
+        self.load();
         let home = self.home.as_deref();
         let (mut found, faults) = package::candidates(&self.root, home, None);
         let mut listed = Vec::new();
-        for Choice { name, .. } in &self.choice.active {
+        for Choice { name, .. } in &self.choice.active.clone() {
             let key = name.to_ascii_lowercase();
             listed.push(match found.get(&key).is_some_and(|one| one.name == *name).then(|| found.remove(&key)) {
                 Some(Some(one)) => self.describe(one, true),
@@ -83,37 +102,174 @@ impl Choosing {
         self.home.as_deref().map(|home| Selection::path(home, self.game))
     }
 
-    fn describe(&self, one: package::Candidate, on: bool) -> Listed {
-        let (manifest, fault) = match one.usable.and_then(|()| package::inspect(&one.path, &one.name)) {
+    fn describe(&mut self, one: package::Candidate, on: bool) -> Listed {
+        let (manifest, mut fault) = match one.usable.and_then(|()| package::inspect(&one.path, &one.name)) {
             Ok(manifest) => {
                 let accepted = manifest.accepts(self.game, self.permissions.version);
                 (Some(manifest), accepted.err())
             }
             Err(fault) => (None, Some(super::named(fault, &one.path))),
         };
-        Listed { name: one.name, on, manifest, fault: fault.map_or_else(String::new, |fault| fault.to_string()) }
+        let mut listed = Listed { name: one.name, on, ..Listed::default() };
+        let code = manifest.as_ref().and_then(|manifest| manifest.code.as_ref()).filter(|_| self.permissions.code);
+        if let Some(code) = code {
+            match self.digest(&listed.name, &one.path, code) {
+                Ok(digest) => {
+                    let consent = self.choice.active.iter().find(|choice| choice.name == listed.name);
+                    let consent = consent.and_then(|choice| choice.code.as_ref());
+                    listed.allowed = consent.is_some_and(|consent| consent.is_for(&digest, &one.path));
+                    let before = match consent {
+                        Some(Consent::Exact { rights, .. }) if !listed.allowed => Some(rights),
+                        _ => None,
+                    };
+                    listed.wants = wants(code, before);
+                    listed.digest = digest;
+                }
+                Err(wrong) => fault = fault.or(Some(super::named(wrong, &one.path))),
+            }
+        }
+        listed.manifest = manifest;
+        listed.fault = match (fault, self.broken.get(&listed.name)) {
+            (Some(fault), _) => fault.to_string(),
+            (None, Some(broken)) if on && listed.allowed => broken.clone(),
+            _ => String::new(),
+        };
+        listed
+    }
+
+    /// Of the code as it lies there now.
+    fn digest(&mut self, name: &str, path: &Path, code: &Code) -> Result<String> {
+        let file = if path.is_dir() { path.join(&code.file) } else { path.to_owned() };
+        let meta = package::plain(&file)?;
+        let stamp = (meta.modified().ok(), meta.len());
+        if let Some(known) = self.read.get(&file).filter(|known| known.stamp == stamp && known.code == *code) {
+            return Ok(known.digest.clone());
+        }
+        let digest = rights::digest(name, code, &package::code(path, code)?.0);
+        self.read.insert(file, Known { stamp, code: code.clone(), digest: digest.clone() });
+        Ok(digest)
+    }
+
+    /// What is wrong with the code that runs now.
+    pub fn tell(&mut self, broken: &BTreeMap<String, String>) {
+        if self.broken != *broken {
+            (self.broken, self.looked) = (broken.clone(), None);
+        }
     }
 
     /// What lies in the folder of the player counts. A damaged file is replaced by the next choice.
-    fn read(&mut self) {
+    fn load(&mut self) {
         if let Some(home) = &self.home {
             self.choice = Selection::load(home, self.game).unwrap_or_default();
         }
     }
 
-    /// Keep these for the next start, the first with the lowest priority.
+    /// Keep these for the next start, the first with the lowest priority. What the player has said of one that stays on
+    /// goes on to count.
     pub fn choose(&mut self, names: &[String]) -> Result<()> {
-        if !self.permissions.files {
+        if !self.permissions.any() {
             return Err(bad("this game has not enabled mod files"));
         }
-        let choice = Selection { active: names.iter().map(Choice::files).collect() };
+        self.load();
+        let mut before = std::mem::take(&mut self.choice.active);
+        let choice = |name: &String| {
+            let at = before.iter().position(|choice| choice.name == *name);
+            let old =
+                at.map_or_else(|| Choice { name: name.clone(), ..Choice::default() }, |at| before.swap_remove(at));
+            Choice { files: self.permissions.files, ..old }
+        };
+        let active: Vec<_> = names.iter().map(choice).collect();
+        if let Some(one) = active.iter().find(|choice| !choice.files && choice.code.is_none()) {
+            self.looked = None;
+            return Err(Fault::new(format!("the player has not allowed the code of `{}`", one.name))
+                .fix("ask for it with `Step::allow_mod_code`, which switches the mod on too"));
+        }
+        self.keep(Selection { active })
+    }
+
+    /// Let this code of a mod run from the next start on, or no code of it if `digest` is empty.
+    pub fn allow_code(&mut self, name: &str, digest: &str) -> Result<()> {
+        if !self.permissions.code {
+            return Err(bad("this game lets mods run no code"));
+        }
+        self.load();
+        let mut next = self.choice.clone();
+        let at = next.active.iter().position(|choice| choice.name == name);
+        if digest.is_empty() {
+            let Some(at) = at else { return Ok(()) };
+            next.active[at].code = None;
+            next.active.retain(|choice| choice.files || choice.code.is_some());
+            return self.keep(next);
+        }
+        let (mut found, _) = package::candidates(&self.root, self.home.as_deref(), None);
+        let one = found.remove(&name.to_ascii_lowercase()).filter(|one| one.name == name);
+        let one =
+            one.ok_or_else(|| Fault::new(format!("the mod `{name}` is not installed")).fix("install it again"))?;
+        one.usable?;
+        let manifest = package::inspect(&one.path, name)?;
+        let code = manifest.code.ok_or_else(|| bad(format!("the mod `{name}` has no code")))?;
+        if self.digest(name, &one.path, &code)? != digest {
+            self.looked = None;
+            return Err(Fault::new(format!("the code of `{name}` is not the one that was shown"))
+                .fix("look at what it wants now, and allow that"));
+        }
+        let consent = Consent::to(digest, code, &one.path)?;
+        let at = at.unwrap_or_else(|| {
+            next.active.push(Choice { name: name.into(), files: self.permissions.files, ..Choice::default() });
+            next.active.len() - 1
+        });
+        next.active[at].code = Some(consent);
+        self.keep(next)
+    }
+
+    fn keep(&mut self, choice: Selection) -> Result<()> {
+        // Whatever goes wrong here, the page looks anew at what counts.
+        self.looked = None;
         choice.check()?;
         if let Some(home) = &self.home {
             choice.save(home, self.game)?;
         }
-        (self.choice, self.looked) = (choice, None);
+        self.choice = choice;
         Ok(())
     }
+}
+
+/// What the code of a mod can do, for whoever has to decide about it. `before` is what they have allowed already.
+fn wants(code: &Code, before: Option<&Code>) -> Vec<String> {
+    let mut all = vec!["It cannot reach your files, the network or other programs.".to_owned()];
+    if before.is_some() {
+        all.insert(0, "It has changed since you allowed it.".to_owned());
+    }
+    let mut say = |words: &str, now: Vec<&str>, then: Option<Vec<&str>>| {
+        if now.is_empty() {
+            return;
+        }
+        let one = |name: &&str| {
+            let is_new = then.as_ref().is_some_and(|then| !then.contains(name));
+            format!("`{}`{}", agentengine_assets::shown(name), if is_new { " (new)" } else { "" })
+        };
+        all.push(format!("{words} {}.", now.iter().map(one).collect::<Vec<_>>().join(", ")));
+    };
+    fn list(all: &[String]) -> Vec<&str> {
+        all.iter().map(String::as_str).collect()
+    }
+    fn does<'a>(code: &'a Code, verb: &str) -> Vec<&'a str> {
+        code.does.iter().filter_map(|right| right.strip_prefix(verb)).collect()
+    }
+    say("It reads", list(&code.reads), before.map(|code| list(&code.reads)));
+    say("It changes", does(code, "write:"), before.map(|code| does(code, "write:")));
+    say("It adds", does(code, "spawn:"), before.map(|code| does(code, "spawn:")));
+    say("It removes", does(code, "remove:"), before.map(|code| does(code, "remove:")));
+    say("It gives the commands", list(&code.sends), before.map(|code| list(&code.sends)));
+    say("It decides about", list(&code.answers), before.map(|code| list(&code.answers)));
+    for (word, text) in [("play", "It plays sounds"), ("tell", "It writes into the log")] {
+        let has = |code: &Code| code.does.iter().any(|right| right == word);
+        if has(code) {
+            let is_new = before.is_some_and(|before| !has(before));
+            all.push(format!("{text}{}.", if is_new { " (new)" } else { "" }));
+        }
+    }
+    all
 }
 
 /// A file beside the choices, for as long as nobody knows whether the game lives with them. A game that hangs, stops or
