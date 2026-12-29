@@ -15,5 +15,5 @@ mod processes;
 mod sweep;
 #[cfg(unix)]
 mod turns;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod worktree;
