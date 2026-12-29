@@ -4,7 +4,7 @@ use crate::clip::{Travel, between_times};
 use crate::condition::Situation;
 use crate::graph::{FADE, Root};
 use crate::machine::{ClipFacts, Machine, Pace, Ready, weights};
-use crate::matching::{self, Cut};
+use crate::matching::{self, Cut, Wish};
 use crate::space::By;
 use crate::value::{Beginning, Parameter};
 use agentengine_core::math::real;
@@ -500,7 +500,15 @@ struct Slot<'a> {
 impl Animator {
     /// Let `seconds` pass. Returns how far root motion moves the entity, in its own space. The steps of the figure are
     /// `size` times longer than those of its model.
-    pub(crate) fn step(&mut self, machine: &Machine, seconds: f64, size: f64, entity: Entity, tick: u64) -> Travel {
+    pub(crate) fn step(
+        &mut self,
+        machine: &Machine,
+        seconds: f64,
+        size: f64,
+        entity: Entity,
+        tick: u64,
+        wish: Option<&Wish>,
+    ) -> Travel {
         self.fired.clear();
         self.problem.clear();
         if self.paused > 0 {
@@ -536,12 +544,15 @@ impl Animator {
 
         let (fade, passed) = (self.fade, seconds * self.speed);
         let before = std::mem::take(&mut self.open);
-        let mut told = Told { fired: &mut self.fired, open: &mut self.open, before: &before, problem: &mut problem };
-        let time = Passed { seconds, clip: passed, size, entity, tick };
+        let mut told =
+            Told { fired: &mut self.fired, open: &mut self.open, before: &before, problem: &mut problem, phase: None };
+        let mut time = Passed { seconds, clip: passed, size, entity, tick, wish, phase: None };
         let given = &self.parameters;
         let mut slot = Slot { layer: "", state: &mut self.state, playing: &mut self.playing };
         let travel = slot.step(machine, given, fade, time, &mut told);
         self.down = machine.find(&self.state).is_some_and(|state| machine.states[state].stays);
+        // A gait on a layer follows the feet of the matched base, including a change of clip.
+        time.phase = told.phase;
         for (name, track) in &mut self.layers {
             let waits = machine.layers.get(name).is_some_and(|layer| !layer.during.is_empty());
             if self.down && !track.state.is_empty() && !waits {
@@ -586,13 +597,16 @@ impl Animator {
 
 /// How much time passes in a step.
 #[derive(Clone, Copy)]
-pub(crate) struct Passed {
+pub(crate) struct Passed<'a> {
     pub seconds: f64,
     /// For the clips, which can run faster.
     pub clip: f64,
     pub size: f64,
     pub entity: Entity,
     pub tick: u64,
+    pub wish: Option<&'a Wish>,
+    /// Stride interval of a matched base, for the layers above it.
+    pub phase: Option<[f64; 2]>,
 }
 
 /// What a step has to say.
@@ -602,6 +616,8 @@ pub(crate) struct Told<'a> {
     /// The windows that were open before.
     pub before: &'a [String],
     pub problem: &'a mut String,
+    /// A cut skips to the first of these phases without playing the intervening events.
+    pub phase: Option<[f64; 2]>,
 }
 
 impl Slot<'_> {
@@ -610,7 +626,7 @@ impl Slot<'_> {
         machine: &Machine,
         given: &BTreeMap<String, Parameter>,
         fade: f64,
-        time: Passed,
+        time: Passed<'_>,
         told: &mut Told,
     ) -> Travel {
         let Passed { seconds, clip: passed, size, .. } = time;
@@ -621,8 +637,22 @@ impl Slot<'_> {
                 push(self.playing, Playing { state: self.state.clone(), fade, ..Playing::default() });
             }
         }
-        if let Some(name) = self.playing.iter().map(|p| &p.state).find(|n| !n.is_empty() && machine.find(n).is_none()) {
-            *told.problem = format!("there is no state or clip `{name}`: {}", machine.advice(name));
+        for playing in &mut *self.playing {
+            let name = &playing.state;
+            if name.is_empty() {
+                continue;
+            }
+            let Some(index) = machine.find(name) else {
+                *told.problem = format!("there is no state or clip `{name}`: {}", machine.advice(name));
+                break;
+            };
+            if !playing.cuts.is_empty() && machine.states[index].matching.is_none() {
+                // A reloaded graph kept the state name but replaced its matching table with ordinary clips.
+                // The old wish and path identity mean nothing in the new blend space.
+                playing.cuts.clear();
+                playing.at = playing.target(machine, &machine.states[index], given);
+                (playing.time, playing.phase, playing.warp) = (0., 0., 0.);
+            }
         }
         if !self.layer.is_empty() && machine.mask(self.layer).is_none() && !machine.layers.contains_key(self.layer) {
             let advice = machine.rig.skeleton.advice(self.layer);
@@ -632,7 +662,8 @@ impl Slot<'_> {
         // One foot stays before the other in a change from walking to running.
         let gaits = |playing: &Playing| {
             let state = machine.find(&playing.state).map(|state| &machine.states[state]);
-            state.is_some_and(|state| state.clips.iter().any(|(clip, _)| machine.clips[*clip].gait))
+            !playing.cuts.is_empty()
+                || state.is_some_and(|state| state.clips.iter().any(|(clip, _)| machine.clips[*clip].gait))
         };
         for i in 1..self.playing.len() {
             let next = &self.playing[i];
@@ -643,6 +674,7 @@ impl Slot<'_> {
 
         let count = self.playing.len();
         let mut travel = Travel::default();
+        let mut recorded = None;
         let mut visible = 1.0;
         for (i, playing) in self.playing.iter_mut().enumerate().rev() {
             let fresh = playing.seconds == 0.0;
@@ -653,7 +685,7 @@ impl Slot<'_> {
             let Some(state) = machine.find(&playing.state).map(|state| &machine.states[state]) else { continue };
             if let Some(matched) = &state.matching {
                 let events = (i + 1 == count).then_some(&mut *told);
-                matching::step(machine, matched, playing, given, time, events, &mut travel);
+                matching::step(machine, matched, playing, given, time, events, recorded.get_or_insert_default());
                 continue;
             }
             let target = playing.target(machine, state, given);
@@ -669,11 +701,16 @@ impl Slot<'_> {
             let near = if fresh { 1.0 } else { 1.0 - real::exp(-seconds / 0.06) };
             playing.warp += (mix.warp - playing.warp) * near;
             let ends = playing.once || state.once;
-            let (from_time, from_phase) = (playing.time, playing.phase);
+            let (from_time, mut from_phase) = (playing.time, playing.phase);
             playing.time += passed * state.speed;
             playing.phase += passed * state.speed * mix.cycles;
             if ends {
                 playing.phase = playing.phase.min(1.0);
+            } else if let Some([from, phase]) =
+                time.phase.filter(|_| mix.clips.iter().any(|(i, _)| machine.clips[*i].gait))
+            {
+                from_phase = from.rem_euclid(1.);
+                playing.phase = phase.rem_euclid(1.);
             } else {
                 playing.phase -= playing.phase.floor();
             }
@@ -685,14 +722,28 @@ impl Slot<'_> {
             if i + 1 == count {
                 let heaviest = mix.clips.iter().fold((usize::MAX, 0.0), |a, b| if b.1 > a.1 { *b } else { a }).0;
                 if let Some(facts) = machine.clips.get(heaviest) {
-                    let first = if fresh && from_time == 0.0 && from_phase == 0.0 {
+                    let strides = time.phase.filter(|_| !ends && facts.gait);
+                    let first = if fresh && strides.is_none() && from_time == 0.0 && from_phase == 0.0 {
                         -1.0
                     } else {
                         now(facts, from_time, from_phase)
                     };
                     let last = now(facts, playing.time, playing.phase);
                     let began = told.fired.len();
-                    told.fired.extend(between_times(&facts.events, first, last).map(|event| event.name.clone()));
+                    let mut hear = |a, b| {
+                        told.fired.extend(between_times(&facts.events, a, b).map(|event| event.name.clone()));
+                    };
+                    let wraps =
+                        strides.map_or(0, |[a, b]| ((b + facts.shift).floor() - (a + facts.shift).floor()) as usize);
+                    if wraps == 0 {
+                        hear(first, last);
+                    } else if !facts.events.is_empty() {
+                        hear(first, f32::INFINITY);
+                        for _ in 1..wraps {
+                            hear(-1., f32::INFINITY);
+                        }
+                        hear(-1., last);
+                    }
                     for (window, from, to) in &facts.windows {
                         if (*from..*to).contains(&last) {
                             told.open.push(window.clone());
@@ -717,6 +768,12 @@ impl Slot<'_> {
         if machine.graph.figure.turn != 0.0 {
             let turn = Quat::from_axis_angle(Vec3::UP, machine.graph.figure.turn.to_radians());
             travel.distance = crate::space::turn(turn, travel.distance);
+        }
+        // Recorded paths are already in metres, facing -Z. Only authored keys needed
+        // the model's conversion of units and axes above.
+        if let Some(recorded) = recorded {
+            travel.distance += recorded.distance;
+            travel.turn += recorded.turn;
         }
         // What is covered completely can go.
         if let Some(last) = self.playing.iter().rposition(|playing| cover(playing) >= 1.0) {

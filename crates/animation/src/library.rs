@@ -9,7 +9,7 @@ use crate::rig::{Facts, Rig, Shown};
 use crate::skeleton::{Pose, Skeleton, plain};
 use crate::space;
 use crate::space::By;
-use crate::{DollPlan, Motions, Mouth, retarget};
+use crate::{DollPlan, Motions, Mouth, Wish, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3};
@@ -419,6 +419,11 @@ pub fn animate(world: &mut World, library: &Library, seconds: f64) {
 
 /// As [`animate`], with the simulation tick for decisions staggered between figures.
 pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64) {
+    animate_with(world, library, seconds, tick, &BTreeMap::new());
+}
+
+/// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
+pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
     let mut last: Option<(String, String, Arc<Machine>)> = None;
@@ -440,7 +445,7 @@ pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64)
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let mut travel = animator.step(&machine, seconds, size, entity, tick);
+        let mut travel = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity));
         travel.distance = if size == 1.0 { travel.distance } else { travel.distance.by(size as f32) };
         if let Some(transform) = transform.filter(|_| travel.distance != Vec3::ZERO || travel.turn != 0.0) {
             transform.position += space::turn(transform.rotation, space::times(travel.distance, transform.scale));

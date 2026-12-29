@@ -1,0 +1,142 @@
+//! The feet and hips are taken as they are. The path and heading are those the figure wants.
+use super::{Motions, Wish};
+use crate::space::{self, By};
+use agentengine_core::math::real;
+use agentengine_core::{Quat, Tick, Vec3};
+use std::f64::consts::{PI, TAU};
+
+const UNIT: f32 = 4096.0;
+const SMALL: usize = 16;
+const LARGE: usize = 64;
+pub(super) const EVERY: u64 = 6;
+
+// Remaining fraction of a critically damped change starting at rest, and its time integral.
+// (1 + x) exp(-x) = 1/2 at x = 1.67835, so both speed and heading halve their error at 0.2 s.
+fn spring(t: f64) -> (f64, f64) {
+    const RATE: f64 = 1.678_346_990_016_660_5 / 0.2;
+    let e = real::exp(-RATE * t);
+    ((1. + RATE * t) * e, (2. / RATE) * (1. - e) - t * e)
+}
+
+impl Wish {
+    /// Offsets and headings at 1/3, 2/3 and 1 second, starting now, without the search lead.
+    pub fn trajectory(&self, velocity: Vec3) -> [(Vec3, f64); 3] {
+        self.ahead(velocity, 0.)
+    }
+
+    /// The path used by [`Motions::query`]. A prediction anticipates the next search in six ticks.
+    /// Its offsets start there. Explicit waypoints always keep their own times and headings.
+    pub fn search_trajectory(&self, velocity: Vec3) -> [(Vec3, f64); 3] {
+        self.ahead(velocity, EVERY as f64 * Tick::DT)
+    }
+
+    fn ahead(&self, velocity: Vec3, lead: f64) -> [(Vec3, f64); 3] {
+        if let Some(path) = self.path {
+            return path;
+        }
+        let start = spring(lead).1;
+        let angle = (self.heading + PI).rem_euclid(TAU) - PI;
+        [1.0 / 3.0, 2.0 / 3.0, 1.0].map(|t| {
+            let (left, carry) = spring(lead + t);
+            let place = self.speed * t + (velocity - self.speed) * (carry - start);
+            (place, angle * (1. - left))
+        })
+    }
+}
+
+impl Motions {
+    /// The smoothed ground velocity at a row, expressed in that frame's horizontal space.
+    pub fn velocity(&self, row: u32) -> Vec3 {
+        let i = row as usize;
+        let Some(frame) = self.frames.get(i) else { return Vec3::ZERO };
+        let distance = if let Some(next) = self.frames.get(i + 1).filter(|next| next.clip == frame.clip) {
+            next.root - frame.root
+        } else if let Some(last) = self.frames.get(i.saturating_sub(1)).filter(|last| last.clip == frame.clip) {
+            frame.root - last.root
+        } else {
+            Vec3::ZERO
+        };
+        space::turn(Quat::from_axis_angle(Vec3::UP, -f64::from(frame.yaw)), distance.by(30.0))
+    }
+
+    /// A search row in the units of this set. Without a current frame, start from the mean pose at rest.
+    pub fn query(&self, current: Option<u32>, wish: &Wish) -> [i16; 32] {
+        let mut row = [0; 32];
+        if let Some(now) = current.and_then(|i| self.features.get(i as usize)) {
+            row[..15].copy_from_slice(&now[..15]);
+        }
+        let path = wish.search_trajectory(current.map_or(Vec3::ZERO, |i| self.velocity(i)));
+        for (k, (offset, heading)) in path.into_iter().enumerate() {
+            let (s, c) = real::sincosf(heading as f32);
+            for (at, x) in [(15, offset.x), (16, offset.z), (21, -s), (22, -c)] {
+                let lane = at + 2 * k;
+                let [mean, scale] = self.scale[lane];
+                row[lane] = (UNIT * (x - mean) / scale).round() as i16;
+            }
+        }
+        row
+    }
+
+    /// The best eligible row. With a current row, `feel` discounts its cost by up to one squared spread.
+    /// Ties go to the lower row, including ties with the discounted cost.
+    pub fn search(&self, query: &[i16; 32], current: Option<u32>) -> Option<u32> {
+        let n = self.frames.len().min(self.features.len());
+        let mut best = (i64::MAX, usize::MAX);
+        if let Some(i) = current.map(|i| i as usize).filter(|&i| i < n && !self.frames[i].last) {
+            let stay = (self.feel.clamp(0., 1.) * UNIT * UNIT).round() as i64;
+            best = (distance(query, &self.features[i]) - stay, i);
+        }
+        // Every row in a box is at least as far as its nearest point. Include the first index in the
+        // comparison: the current frame can be later than a tying row in a box we have yet to visit.
+        for start in (0..n).step_by(LARGE) {
+            if (0, start) >= best {
+                break;
+            }
+            if self.large.get(start / LARGE).is_some_and(|b| (bound(query, b), start) >= best) {
+                continue;
+            }
+            for first in (start..(start + LARGE).min(n)).step_by(SMALL) {
+                if self.small.get(first / SMALL).is_some_and(|b| (bound(query, b), first) >= best) {
+                    continue;
+                }
+                for i in first..(first + SMALL).min(n) {
+                    if !self.frames[i].last {
+                        best = best.min((distance(query, &self.features[i]), i));
+                    }
+                }
+            }
+        }
+        (best.1 != usize::MAX).then_some(best.1 as u32)
+    }
+}
+
+// Widen before subtraction: even the square of a single difference can exceed i32::MAX.
+#[inline]
+fn distance(query: &[i16; 32], row: &[i16; 32]) -> i64 {
+    let mut sum = 0;
+    for i in 0..32 {
+        let d = i64::from(query[i]) - i64::from(row[i]);
+        sum += d * d;
+    }
+    sum
+}
+
+#[inline]
+fn bound(query: &[i16; 32], [low, high]: &[[i16; 32]; 2]) -> i64 {
+    let mut sum = 0;
+    for i in 0..32 {
+        let near = query[i].max(low[i]).min(high[i]);
+        let d = i64::from(query[i]) - i64::from(near);
+        sum += d * d;
+    }
+    sum
+}
+
+#[test]
+fn the_spring_halves_the_error_at_a_fifth_of_a_second() {
+    assert_eq!(spring(0.), (1., 0.));
+    assert!((spring(0.2).0 - 0.5).abs() < 1e-12);
+    // The derivative of carried distance is the fraction of the initial velocity still left.
+    let speed = (spring(0.20001).1 - spring(0.19999).1) / 0.00002;
+    assert!((speed - 0.5).abs() < 1e-8);
+}

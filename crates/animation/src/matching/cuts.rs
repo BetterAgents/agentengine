@@ -1,0 +1,357 @@
+//! A cut starts at a frame of a clip. Its predecessor tells where the bones were at that instant.
+use super::search::EVERY;
+use super::{Cut, Frame, Lead, Matched, Motions, Wish};
+use crate::animator::{Passed, Told};
+use crate::clip::Travel;
+use crate::machine::Machine;
+use crate::space::{self, By};
+use crate::{Clip, Parameter, Playing, Pose};
+use agentengine_core::math::real;
+use agentengine_core::{Fault, Quat, Result, Vec3};
+use std::collections::BTreeMap;
+use std::f64::consts::LN_2;
+use std::sync::Arc;
+
+const HZ: f64 = 30.;
+
+/// Clip and table rows for this skeleton. Each stance is a time and a number of half strides.
+#[derive(Debug)]
+pub(super) struct Sequence {
+    clip: Arc<Clip>,
+    start: usize,
+    count: usize,
+    stances: Vec<(f64, usize)>,
+}
+
+pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Result<Vec<Sequence>> {
+    let wrong = || {
+        Fault::new(format!("the frames in motion set `{name}` do not follow its clips"))
+            .fix(format!("cook again with `agentengine motions {name}`"))
+    };
+    let mut sequences = Vec::with_capacity(clips.len());
+    let mut start = 0;
+    for (i, clip) in clips.into_iter().enumerate() {
+        let rest = &set.frames[start..];
+        let count = rest.iter().take_while(|frame| usize::from(frame.clip) == i).count();
+        let rows = &rest[..count];
+        if count == 0 || rows.iter().enumerate().any(|(index, frame)| frame.index as usize != index) {
+            return Err(wrong());
+        }
+        let mut stances = Vec::new();
+        for foot in 0..2 {
+            let mut at = 0;
+            for run in rows.chunk_by(|a, b| a.planted[foot] == b.planted[foot]) {
+                if run[0].planted[foot] {
+                    stances.push(((at as f64 + 0.5 * run.len() as f64) / HZ, foot));
+                }
+                at += run.len();
+            }
+        }
+        stances.sort_by(|a, b| a.0.total_cmp(&b.0));
+        stances.dedup_by(|a, b| a.0 == b.0);
+        // Even half strides land on the left. Two successive landings on one foot span a full cycle.
+        for i in 1..stances.len() {
+            let previous = stances[i - 1].1;
+            stances[i].1 = previous + if previous % 2 == stances[i].1 { 2 } else { 1 };
+        }
+        sequences.push(Sequence { clip, start, count, stances });
+        start += count;
+    }
+    if start != set.frames.len() {
+        return Err(wrong());
+    }
+    Ok(sequences)
+}
+
+impl Sequence {
+    fn row(&self, second: f64) -> usize {
+        // A sum of sixtieths can fall just short of an exact frame.
+        self.start + (((second * HZ + 1e-9) as usize).min(self.count - 1))
+    }
+
+    fn ground(&self, set: &Motions, second: f64) -> (Vec3, f32) {
+        let i = self.row(second);
+        let a = &set.frames[i];
+        let b = &set.frames[(i + 1).min(self.start + self.count - 1)];
+        let part = (second * HZ - f64::from(a.index)).clamp(0., 1.) as f32;
+        (space::mix(a.root, b.root, part), a.yaw + (b.yaw - a.yaw) * part)
+    }
+
+    /// Keep whole cycles too: a layer can play a full stride and end at the same phase.
+    fn strides(&self, second: f64) -> f64 {
+        if self.stances.len() < 2 {
+            return second / f64::from(self.clip.length).max(1e-3);
+        }
+        let next = self.stances.partition_point(|&(at, _)| at <= second).clamp(1, self.stances.len() - 1);
+        let ((a, start), (b, end)) = (self.stances[next - 1], self.stances[next]);
+        0.5 * (start as f64 + (end - start) as f64 * (second - a) / (b - a))
+    }
+}
+
+impl Matched {
+    fn wish(&self, machine: &Machine, given: &BTreeMap<String, Parameter>) -> Wish {
+        let value = |name: &str| machine.parameter(name, given);
+        let (side, ahead) = match self.pace.as_slice() {
+            [side, ahead] => (value(side), value(ahead)),
+            [speed] => (0., value(speed)),
+            _ if given.contains_key("ahead") || given.contains_key("side") => (value("side"), value("ahead")),
+            _ => (0., value("speed")),
+        };
+        Wish { speed: Vec3::new(side as f32, 0., -ahead as f32), heading: value("heading"), path: None }
+    }
+}
+
+/// Only the input is compared, never the prediction, which changes as the clip advances.
+fn changed(playing: &mut Playing, wish: &Wish) -> bool {
+    let at = match &wish.path {
+        None => [wish.speed.x(), wish.speed.z()],
+        Some(path) => {
+            // An explicit path replaces the velocity. Keep the two halves of its identity exactly in
+            // the blend coordinates, so even a change to an intermediate waypoint wakes the search.
+            let key = agentengine_reflect::state_hash(path);
+            [f64::from((key >> 32) as u32), f64::from(key as u32)]
+        }
+    };
+    let changed = playing.at != at || playing.warp != wish.heading;
+    playing.at = at;
+    playing.warp = wish.heading;
+    changed
+}
+
+fn decay(since: f64) -> f32 {
+    real::exp(-LN_2 * since / HALF_LIFE) as f32
+}
+
+const HALF_LIFE: f64 = 0.1;
+
+// The first sample only supplies the outgoing pose. Store its exact time and the age of
+// its correction separately. Neither changes when an intermediate choice is discarded.
+fn forget_first(cuts: &mut Vec<Cut>) {
+    cuts.remove(0);
+    if let [first, last] = cuts.as_mut_slice() {
+        first.time += first.since - last.since;
+        first.since = last.since;
+    }
+}
+
+// A rotation vector on the shorter arc, so opposite quaternion signs describe the same change.
+fn turn_vector(q: Quat) -> Vec3 {
+    let axis = Vec3::new(q.x, q.y, q.z);
+    let length = f64::from(space::length(axis));
+    if length < 1e-8 {
+        return Vec3::ZERO;
+    }
+    let angle = 2. * real::atan2(length, f64::from(q.w.abs()));
+    axis.by((angle / length) as f32 * q.w.signum())
+}
+
+// How much squared error is removed by projecting the wanted correction onto this single difference?
+// Compare turns and changes of scale as displacements over a bone's length.
+fn fit(base: &Pose, wanted: &Pose, sample: &Pose, age: f64) -> (f64, f64) {
+    let (mut along, mut squared) = (0., 0.);
+    let mut measure = |want: f32, have: f32| {
+        along += f64::from(want) * f64::from(have);
+        squared += f64::from(have) * f64::from(have);
+    };
+    for ((a, b), c) in base.bones.iter().zip(&wanted.bones).zip(&sample.bones) {
+        let arm = space::length(a.position).max(0.1);
+        let turn = |rotation| turn_vector(space::conjugate(a.rotation) * rotation).by(arm);
+        for (want, have) in [
+            (b.position - a.position, c.position - a.position),
+            ((b.scale - a.scale).by(arm), (c.scale - a.scale).by(arm)),
+            (turn(b.rotation), turn(c.rotation)),
+        ] {
+            measure(want.x, have.x);
+            measure(want.y, have.y);
+            measure(want.z, have.z);
+        }
+    }
+    for ((a, b), c) in base.morphs.iter().zip(&wanted.morphs).zip(&sample.morphs) {
+        measure(b - a, c - a);
+    }
+    if along <= 0. || squared <= 0. {
+        return (0., 10. * HALF_LIFE);
+    }
+    let weight = (along / squared).min(f64::from(decay(age)));
+    let since = (-real::log(weight) * HALF_LIFE / LN_2).max(age);
+    (weight * (2. * along - weight * squared), since)
+}
+
+fn push(cuts: &mut Vec<Cut>, next: &Frame, sample: impl Fn(&Cut) -> Pose) {
+    let next = Cut { clip: next.clip, time: f64::from(next.index) / HZ, since: 0. };
+    let same = |cut: &Cut| cut.clip == next.clip && cut.time == next.time;
+    match cuts.as_mut_slice() {
+        [] => cuts.reserve_exact(3),
+        [only] => {
+            only.time += only.since;
+            only.since = 0.;
+        }
+        [_, middle, last] if same(middle) && same(last) => {
+            // Restarting the same row again would add the same partial step twice.
+            cuts.remove(1);
+        }
+        [first, middle, last] => {
+            // At a fourth switch there is room for only one of the two old corrections. Rebuild
+            // their sum at the entry of the interrupted clip, whose final sample we keep exactly.
+            let mut previous = *middle;
+            previous.time += middle.since - last.since;
+            let (a, b, base) = (sample(first), sample(&previous), sample(last));
+            let mut wanted = base.clone();
+            wanted.add(&base, &b, decay(last.since), None);
+            wanted.add(&sample(middle), &a, decay(first.since), None);
+            // A replacement can carry both shares. Keeping the oldest cannot renew its influence.
+            let old = fit(&base, &wanted, &a, first.since);
+            let recent = fit(&base, &wanted, &b, 0.);
+            *first =
+                if old.0 > recent.0 { Cut { since: old.1, ..*first } } else { Cut { since: recent.1, ..previous } };
+            cuts.remove(1);
+        }
+        _ => {}
+    }
+    cuts.push(next);
+}
+
+pub(crate) fn step(
+    machine: &Machine,
+    matched: &Matched,
+    playing: &mut Playing,
+    given: &BTreeMap<String, Parameter>,
+    time: Passed<'_>,
+    told: Option<&mut Told>,
+    travel: &mut Travel,
+) {
+    let Some(set) = matched.motions.as_deref().filter(|_| matched.problem.is_empty()) else {
+        if let Some(told) = told {
+            told.problem.clone_from(&matched.problem);
+        }
+        return;
+    };
+    let cuts = &mut playing.cuts;
+    // A reloaded set may no longer have a clip from the save.
+    if cuts.len() > 3 || cuts.iter().any(|cut| usize::from(cut.clip) >= matched.clips.len()) {
+        cuts.clear();
+    }
+    let current = cuts.last().map(|cut| matched.clips[usize::from(cut.clip)].row(cut.time + cut.since));
+    let elapsed = (time.clip * matched.speed).max(0.);
+    if elapsed == 0. && cuts.len() == 3 {
+        // No fourth sample fits without losing part of the pose that must still be shown.
+        // Keep the previous wish too, so the first advancing tick sees the change.
+        if let Some(told) = told {
+            told.phase = Some([playing.phase; 2]);
+        }
+        return;
+    }
+    let mut wish = time.wish.copied().unwrap_or_else(|| matched.wish(machine, given));
+    if time.size != 1. {
+        let scale = (1. / time.size) as f32;
+        wish.speed = wish.speed.by(scale);
+        if let Some(path) = &mut wish.path {
+            path.iter_mut().for_each(|(offset, _)| *offset = offset.by(scale));
+        }
+    }
+    // animate() has no clock argument. Its fixed steps still share the work between figures.
+    let tick = if time.tick == 0 && time.seconds > 0. {
+        (playing.seconds / time.seconds - 1.).round() as u64
+    } else {
+        time.tick
+    };
+    let due = changed(playing, &wish) || tick % EVERY == time.entity.index() as u64 % EVERY;
+    let once = playing.once || matched.once;
+    let mut switched = false;
+    if current.is_none_or(|i| !once && (due || set.frames[i].last)) {
+        let row = current.map(|i| i as u32);
+        let query = set.query(row, &wish);
+        if let Some(next) = set.search(&query, row).filter(|&next| Some(next) != row) {
+            push(&mut playing.cuts, &set.frames[next as usize], |cut| {
+                let mut pose = machine.rig.skeleton.rest.clone();
+                matched.clips[usize::from(cut.clip)].clip.sample(cut.time as f32, &mut pose);
+                pose
+            });
+            switched = true;
+        }
+    }
+    let Some(cut) = playing.cuts.last() else { return };
+    let sequence = &matched.clips[usize::from(cut.clip)];
+    let length = f64::from(sequence.clip.length);
+    let from = (cut.time + cut.since).min(length);
+    let to = (cut.time + (cut.since + elapsed)).min(length);
+    for cut in &mut playing.cuts {
+        cut.since += elapsed;
+    }
+    playing.time = to;
+    let strides = sequence.strides(to);
+    playing.phase = strides.rem_euclid(1.);
+    if let Some(told) = told {
+        told.phase = Some([sequence.strides(from), strides]);
+        let before = current.map(|i| set.frames[i].planted);
+        let after = set.frames[sequence.row(from)].planted;
+        if switched && before.is_some_and(|was| (0..2).any(|foot| !was[foot] && after[foot])) {
+            told.fired.push("footstep".into());
+        }
+        // Never replay events skipped over by a cut. A foot already down on both sides stays silent.
+        let events = &sequence.clip.events;
+        let a = events.partition_point(|e| e.time < from as f32);
+        for event in events[a..].iter().take_while(|e| e.time <= to as f32) {
+            if event.time > from as f32 || switched && (before.is_none() || event.name != "footstep") {
+                told.fired.push(event.name.clone());
+            }
+        }
+    }
+    if matched.lead == Lead::Clip {
+        // Both samples belong to the new clip. Its recording origin must never move the entity.
+        let (a, yaw) = sequence.ground(set, from);
+        let (b, end) = sequence.ground(set, to);
+        let back = Quat::from_axis_angle(Vec3::UP, -f64::from(yaw));
+        let weight = playing.weight as f32;
+        travel.distance += space::turn(back, b - a).by(weight);
+        travel.turn += (end - yaw) * weight;
+    }
+    // After ten half-lives the difference is less than a thousandth of the original.
+    while playing.cuts.len() > 1 && playing.cuts[0].since >= 10. * HALF_LIFE {
+        forget_first(&mut playing.cuts);
+    }
+}
+
+pub(crate) fn left(matched: &Matched, playing: &Playing) -> f64 {
+    let Some(cut) = playing.cuts.last() else { return f64::INFINITY };
+    let Some(sequence) = matched.clips.get(usize::from(cut.clip)) else { return f64::INFINITY };
+    f64::from(sequence.clip.length) - (cut.time + cut.since)
+}
+
+pub(crate) fn base(machine: &Machine, matched: &Matched, playing: &Playing, pose: &mut Pose) {
+    sample(matched, playing, &machine.rig.skeleton.rest, pose, false);
+}
+
+/// Reference for an additive layer, with exactly the same changes of clip as the layer itself.
+pub(crate) fn first(matched: &Matched, playing: &Playing, pose: &mut Pose) {
+    sample(matched, playing, &pose.clone(), pose, true);
+}
+
+fn sample(matched: &Matched, playing: &Playing, rest: &Pose, pose: &mut Pose, first: bool) {
+    let mut cuts = playing.cuts.as_slice();
+    // At the very instant of a switch the old sample is exact, even for antipodal quaternions.
+    while cuts.len() > 1 && cuts.last().is_some_and(|cut| cut.since == 0.) {
+        cuts = &cuts[..cuts.len() - 1];
+    }
+    let Some(latest) = cuts.last() else { return };
+    let play = |cut: &Cut, at: f64, pose: &mut Pose| {
+        if let Some(sequence) = matched.clips.get(usize::from(cut.clip)) {
+            sequence.clip.sample(if first { 0. } else { at as f32 }, pose);
+        }
+    };
+    play(latest, latest.time + latest.since, pose);
+    // Reconstruct both sides at the instant of each cut. The older clip does not keep walking
+    // under the new one. Rotations compose newest first, so an interrupted fade stays continuous.
+    for (i, pair) in cuts.windows(2).enumerate().rev() {
+        let (before, after) = (&pair[0], &pair[1]);
+        let (mut a, mut b) = (rest.clone(), rest.clone());
+        let (at, age) = if i == 0 {
+            (before.time, before.since)
+        } else {
+            (before.time + (before.since - after.since), after.since)
+        };
+        play(before, at, &mut a);
+        play(after, after.time, &mut b);
+        pose.add(&b, &a, decay(age), None);
+    }
+}

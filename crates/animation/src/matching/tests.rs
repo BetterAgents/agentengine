@@ -1,0 +1,652 @@
+use super::*;
+use crate::{Animator, Event, Playing, animate_at, animate_with};
+use agentengine_assets::{Interpolation, Path};
+use agentengine_core::Quat;
+use agentengine_core::math::real;
+use agentengine_reflect::{Reader, load_with, save, state_hash};
+use agentengine_world::{Entity, Transform, Types};
+use std::collections::BTreeMap;
+
+fn index(set: &mut Motions) {
+    let boxes = |n| {
+        set.features
+            .chunks(n)
+            .map(|part| {
+                let mut bounds = [[i16::MAX; 32], [i16::MIN; 32]];
+                for row in part {
+                    for k in 0..32 {
+                        bounds[0][k] = bounds[0][k].min(row[k]);
+                        bounds[1][k] = bounds[1][k].max(row[k]);
+                    }
+                }
+                bounds
+            })
+            .collect()
+    };
+    set.large = boxes(64);
+    set.small = boxes(16);
+}
+
+fn plain(set: &Motions, q: &[i16; 32], current: Option<u32>) -> Option<u32> {
+    set.frames
+        .iter()
+        .zip(&set.features)
+        .enumerate()
+        .filter(|(_, (frame, _))| !frame.last)
+        .map(|(i, (_, row))| {
+            let cost = (0..27).map(|k| (i64::from(row[k]) - i64::from(q[k])).pow(2)).sum::<i64>();
+            let discount = if current == Some(i as u32) { (set.feel * 16_777_216.).round() as i64 } else { 0 };
+            (cost - discount, i as u32)
+        })
+        .min()
+        .map(|(_, i)| i)
+}
+
+/// Distinct strides and turns, including incomplete boxes and boxes containing parts of two clips.
+fn walker(n: usize) -> Motions {
+    let mut set = Motions { scale: [[0., 1.]; 27], ..Motions::default() };
+    for i in 0..n {
+        let step = i % 173;
+        let time = step as f32 / 30.;
+        let speed = 0.35 + (i / 173 % 23) as f32 * 0.07;
+        let turn = (i / 173 % 13) as f32 * 0.15 - 0.9;
+        let (s, c) = real::sincosf(time * (5. + speed));
+        let mut row = [0; 32];
+        for (k, x) in [-0.1, s.max(0.), c, 0.1, (-s).max(0.), -c, 0., c, -s, 0., -c, s, s * 0.1, c * 0.2, -speed]
+            .into_iter()
+            .enumerate()
+        {
+            row[k] = (x * 4096.).round() as i16;
+        }
+        for (k, t) in [1. / 3., 2. / 3., 1.].into_iter().enumerate() {
+            let (s, c) = real::sincosf(turn * t);
+            for (lane, x) in [(15, -t * speed * s), (16, -t * speed * c), (21, -s), (22, -c)] {
+                row[lane + 2 * k] = (x * 4096.).round() as i16;
+            }
+        }
+        set.frames.push(Frame {
+            clip: (i / 173) as u16,
+            index: step as u32,
+            last: step + 32 >= 173 || i + 32 >= n,
+            root: Vec3::new(0., 0., -time * speed),
+            yaw: time * turn,
+            planted: [s < 0., s >= 0.],
+        });
+        set.features.push(row);
+    }
+    index(&mut set);
+    set
+}
+
+#[test]
+fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
+    for (rows, count) in [(173 * 9 + 77, 1_000), (54_000, 16)] {
+        let mut set = walker(rows);
+        for i in 0..count {
+            let current = (i % 4 != 0).then_some(((i * 7919) % rows) as u32);
+            set.feel = (i % 11) as f32 / 10.;
+            let (s, c) = real::sincosf(i as f32 * 0.13);
+            let wish = Wish { speed: Vec3::new(s, 0., -1.3 * c), heading: f64::from(s), path: None };
+            let q = set.query(current, &wish);
+            assert_eq!(set.search(&q, current), plain(&set, &q, current), "query {i}, {rows} rows");
+        }
+    }
+}
+
+#[test]
+fn ties_include_the_seed_and_boxes_even_at_the_limits_of_i16() {
+    let mut set = walker(173);
+    let mut q = [0; 32];
+    q[..27].fill(i16::MAX);
+    for row in &mut set.features {
+        row[..27].fill(i16::MIN);
+    }
+    // All the differences and their squares must be widened before adding.
+    set.features[79][0] += 1;
+    set.features[141] = q;
+    index(&mut set);
+    assert_eq!(set.search(&q, Some(141)), Some(79));
+    set.features[8] = set.features[79];
+    index(&mut set);
+    assert_eq!(set.search(&q, Some(79)), Some(8));
+
+    set.features[8] = q;
+    set.features[79] = q;
+    set.features[79][8] -= 4095;
+    set.feel = 1.;
+    index(&mut set);
+    assert_eq!(set.search(&q, Some(79)), Some(79));
+    set.features[79][8] -= 1;
+    index(&mut set);
+    assert_eq!(set.search(&q, Some(79)), Some(8));
+    set.frames.iter_mut().for_each(|frame| frame.last = true);
+    assert_eq!(set.search(&q, Some(79)), None);
+    assert_eq!(Motions::default().search(&q, None), None);
+}
+
+#[test]
+fn the_query_preserves_pose_and_uses_own_space_and_left_positive_yaw() {
+    let mut set = walker(173);
+    set.frames[0].yaw = std::f32::consts::FRAC_PI_2;
+    set.frames[1].root = Vec3::new(-1. / 30., 0., 0.);
+    assert!((set.velocity(0) - Vec3::FORWARD).length() < 1e-6);
+    let wish = Wish { speed: Vec3::FORWARD, heading: 0., path: None };
+    let q = set.query(Some(0), &wish);
+    assert_eq!(q[..15], set.features[0][..15]);
+    assert_eq!(&q[15..21], &[0, -1365, 0, -2731, 0, -4096]);
+    assert_eq!(&q[21..27], &[0, -4096, 0, -4096, 0, -4096]);
+    assert_eq!(&q[27..], &[0; 5]);
+    let [a, b, c] = wish.trajectory(Vec3::ZERO);
+    assert!(0. > a.0.z && a.0.z > b.0.z && b.0.z > c.0.z && c.0.z > -1.);
+    set.scale[15] = [1., 2.];
+    let mut path = [(Vec3::new(2., 0., -3.), std::f64::consts::FRAC_PI_2); 3];
+    path[1].0 = Vec3::new(-100., 0., 100.);
+    let q = set.query(None, &Wish { path: Some(path), ..wish });
+    assert_eq!(&q[15..19], &[2048, -12288, i16::MIN, i16::MAX]);
+    assert_eq!(&q[21..27], &[-4096, 0, -4096, 0, -4096, 0]);
+}
+
+const DT: f64 = 1. / 60.;
+const GRAPH: &str = "start = 'move'\n[parameters]\nspeed = 0.0\n[states.move]\nmatch = 'walks'\n";
+
+/// Three different starts, each on a different stretch of ground. Position and rotation keep changing
+/// after the switch, so blending two running clips would give a different answer than a fading difference.
+fn walks() -> Motions {
+    let rig = Rig::of(mannequin());
+    let hips = rig.skeleton.find("hips").unwrap();
+    let chest = rig.skeleton.find("chest").unwrap();
+    let mut set = Motions { feel: 0.5, scale: [[0., 1.]; 27], ..Motions::default() };
+    for (i, name) in ["stand", "step", "hurry"].into_iter().enumerate() {
+        let speed = i as f32;
+        let mut clip = Clip::empty(name, 4.);
+        let y = rig.skeleton.rest.bones[hips].position.y;
+        let places = [0.2 * speed, y, 0., 2.2 * speed, y, 0.];
+        clip.push(vec![0., 4.], hips, Path::Translation, Interpolation::Linear, &places, 3);
+        let turn = |angle: f64| {
+            let q = Quat::from_axis_angle(Vec3::UP, angle);
+            [q.x, q.y, q.z, q.w]
+        };
+        let angles = [turn(0.3 + i as f64 * 0.2), turn(1.3 + i as f64 * 0.2)].concat();
+        clip.push(vec![0., 4.], chest, Path::Rotation, Interpolation::Linear, &angles, 4);
+        clip.events = [(0., "footstep"), (0.05, "beat"), (0.5, "footstep")]
+            .map(|(time, name)| Event { time, name: name.into() })
+            .to_vec();
+        set.clips.push(Arc::new(clip));
+        for k in 0..=120 {
+            let t = k as f32 / 30.;
+            let left = (k / 15) % 2 == u32::from(i != 0);
+            set.frames.push(Frame {
+                clip: i as u16,
+                index: k,
+                last: k + 32 >= 121,
+                planted: [left, !left],
+                root: Vec3::new(10. * speed - t * speed, 0., 3. * speed),
+                yaw: std::f32::consts::FRAC_PI_2,
+            });
+            let mut row = [0; 32];
+            for k in 0..3 {
+                row[16 + 2 * k] = (-speed * (k + 1) as f32 * 4096. / 3.).round() as i16;
+                row[22 + 2 * k] = -4096;
+            }
+            set.features.push(row);
+        }
+    }
+    index(&mut set);
+    set
+}
+
+#[test]
+fn the_search_path_reproduces_the_choice_without_a_second_lead() {
+    let set = walks();
+    let wish = Wish { speed: Vec3::new(0., 0., -2. / 3.), ..Wish::default() };
+    let query = set.query(None, &wish);
+    let path = wish.search_trajectory(Vec3::ZERO);
+    assert_eq!(set.search(&query, None), Some(121));
+    let explicit = Wish { path: Some(path), ..wish };
+    assert_eq!(explicit.search_trajectory(Vec3::RIGHT), path);
+    assert_eq!(set.query(None, &explicit), query);
+    let now = Wish { path: Some(wish.trajectory(Vec3::ZERO)), ..wish };
+    assert_eq!(set.search(&set.query(None, &now), None), Some(0));
+    let from = set.velocity(121);
+    let explicit = Wish { path: Some(wish.search_trajectory(from)), ..wish };
+    assert_eq!(set.query(Some(121), &explicit), set.query(Some(121), &wish));
+}
+
+fn types() -> Types {
+    let mut types = Types::new();
+    types.add::<Transform>();
+    crate::types(&mut types);
+    types
+}
+
+fn stage(graph: &str) -> (World, Library, Entity) {
+    let mut library = Library::with_mannequin();
+    library.add_motions("walks", walks());
+    library.add_graph("person", "person.toml", graph).unwrap();
+    library.check("mannequin", "person").unwrap();
+    let mut world = World::with_types(types());
+    let entity = world.spawn("walker");
+    world.with(entity, Transform::default()).with(entity, Animator::with_graph("mannequin", "person"));
+    (world, library, entity)
+}
+
+fn current(world: &World, entity: Entity) -> &Playing {
+    world.get::<Animator>(entity).unwrap().current().unwrap()
+}
+
+fn go(world: &mut World, library: &Library, entity: Entity, tick: u64, seconds: f64, speed: f32) {
+    let path = [1., 2., 3.].map(|k| (Vec3::new(0., 0., -speed * k / 3.), 0.));
+    let wish = Wish { path: Some(path), ..Wish::default() };
+    animate_with(world, library, seconds, tick, &BTreeMap::from([(entity, wish)]));
+}
+
+#[test]
+fn a_cut_keeps_the_difference_at_the_switch_even_during_another_fade() {
+    let (mut world, lib, who) = stage(GRAPH);
+    let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
+    let pose = |world: &World| lib.pose(world, who).unwrap();
+    let x = |world: &World| pose(world).bones[hips].position.x;
+    go(&mut world, &lib, who, 1, 0.2, 0.);
+    let before = pose(&world);
+    go(&mut world, &lib, who, 2, 0., 1.);
+    assert_eq!(pose(&world), before);
+    go(&mut world, &lib, who, 3, 0.1, 1.);
+    assert!((x(&world) - 0.15).abs() < 1e-6);
+    let before = pose(&world);
+    go(&mut world, &lib, who, 4, 0., 2.);
+    assert_eq!(pose(&world), before);
+    go(&mut world, &lib, who, 5, 0.1, 2.);
+    assert!((x(&world) - 0.375).abs() < 1e-6);
+    assert_eq!(current(&world, who).cuts.len(), 3);
+    // A fourth choice at the same instant has no room to discard any of the visible
+    // samples. It must leave the wish alone so it will be acted on when time resumes.
+    let paused = current(&world, who).clone();
+    let before = pose(&world);
+    go(&mut world, &lib, who, 6, 0., 0.);
+    assert_eq!(pose(&world), before);
+    assert_eq!(current(&world, who), &paused);
+    go(&mut world, &lib, who, 7, DT, 0.);
+    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 0);
+    for i in 8..90 {
+        go(&mut world, &lib, who, i, DT, (i % 3) as f32);
+        assert!(current(&world, who).cuts.len() <= 3);
+    }
+    go(&mut world, &lib, who, 90, 1., 2.);
+    assert_eq!(current(&world, who).cuts.len(), 1);
+    assert_eq!(world.get::<Transform>(who).unwrap().position, Vec3::ZERO);
+}
+
+#[test]
+fn rapid_alternation_cannot_keep_the_first_pose_alive() {
+    let (mut world, lib, who) = stage(GRAPH);
+    go(&mut world, &lib, who, 0, DT, 0.);
+    let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
+    for tick in 1..=120 {
+        go(&mut world, &lib, who, tick, DT, 2. - (tick % 2) as f32);
+        let cuts = &current(&world, who).cuts;
+        assert!(cuts.len() <= 3);
+        if tick > 60 {
+            assert!(cuts.iter().all(|cut| cut.clip != 0));
+            assert!(lib.pose(&world, who).unwrap().bones[hips].position.x > 0.18);
+        }
+    }
+}
+
+#[test]
+fn a_fourth_cut_carries_the_interrupted_pose_even_when_two_shares_tie() {
+    let (mut world, lib, who) = stage(GRAPH);
+    let rig = lib.rig("mannequin").unwrap();
+    let hips = rig.skeleton.find("hips").unwrap();
+    go(&mut world, &lib, who, 0, DT, 0.);
+    for tick in 1..=6 {
+        go(&mut world, &lib, who, tick, DT, 2.);
+    }
+    go(&mut world, &lib, who, 7, DT, 0.);
+    let before = lib.pose(&world, who).unwrap().bones[hips].position.x;
+    assert!((before - 0.26727).abs() < 1e-5);
+    go(&mut world, &lib, who, 8, DT, 2.);
+    let after = lib.pose(&world, who).unwrap().bones[hips].position.x;
+    let expected = 0.4 + DT as f32 + (before - 0.4) * real::exp(-std::f64::consts::LN_2 * DT / 0.1) as f32;
+    assert!((after - expected).abs() < 0.001, "{before} to {after}, expected {expected}");
+    assert!((after - before).abs() < 0.035);
+}
+
+#[test]
+fn alternating_large_turns_and_changes_of_size_follow_the_fading_difference() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = walks();
+    let rig = lib.rig("mannequin").unwrap();
+    let chest = rig.skeleton.find("chest").unwrap();
+    for i in [0, 2] {
+        let mut clip = Clip::empty("pose", 4.);
+        let q = Quat::from_axis_angle(Vec3::UP, if i == 0 { -1.3 } else { 1.3 });
+        let rotation = if i == 0 { [q.x, q.y, q.z, q.w] } else { [-q.x, -q.y, -q.z, -q.w] };
+        clip.push(vec![0.], chest, Path::Rotation, Interpolation::Step, &rotation, 4);
+        let scale = if i == 0 { [1.; 3] } else { [1.7, 0.6, 1.4] };
+        clip.push(vec![0.], chest, Path::Scale, Interpolation::Step, &scale, 3);
+        set.clips[i] = Arc::new(clip);
+    }
+    lib.add_motions("walks", set);
+    let rig = lib.rig("mannequin").unwrap();
+    let clips = &lib.motions("walks").unwrap().clips;
+    let mut expected = rig.sample(&clips[0], 0.);
+    go(&mut world, &lib, who, 0, DT, 0.);
+    let weight = real::exp(-std::f64::consts::LN_2 * DT / 0.1) as f32;
+    for tick in 1..=120 {
+        let index = 2 * (tick % 2) as usize;
+        go(&mut world, &lib, who, tick, DT, index as f32);
+        let mut next = rig.sample(&clips[index], 0.);
+        next.blend(&expected, weight);
+        expected = next;
+        let actual = lib.pose(&world, who).unwrap();
+        let (a, b) = (actual.bones[chest], expected.bones[chest]);
+        assert!((a.scale - b.scale).length() < 0.002, "tick {tick}, {:?} vs {:?}", a.scale, b.scale);
+        assert!((a.rotation * Vec3::FORWARD - b.rotation * Vec3::FORWARD).length() < 0.003, "tick {tick}");
+    }
+}
+
+#[test]
+fn after_equal_six_tick_intervals_the_newer_samples_win_a_tie() {
+    let (mut world, lib, who) = stage(GRAPH);
+    go(&mut world, &lib, who, 0, DT, 0.);
+    for tick in 1..=12 {
+        go(&mut world, &lib, who, tick, DT, if tick <= 6 { 1. } else { 2. });
+    }
+    go(&mut world, &lib, who, 13, DT, 1.);
+    let history = &current(&world, who).cuts;
+    assert_eq!(history.iter().map(|cut| cut.clip).collect::<Vec<_>>(), [1, 2, 1]);
+}
+
+#[test]
+fn overshooting_the_last_eligible_frame_keeps_the_actual_outgoing_pose() {
+    let (mut world, lib, who) = stage(GRAPH);
+    let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
+    go(&mut world, &lib, who, 1, 3., 1.);
+    let before = lib.pose(&world, who).unwrap().bones[hips].position.x;
+    assert!((before - 1.7).abs() < 1e-6);
+    go(&mut world, &lib, who, 2, 0.1, 2.);
+    let after = lib.pose(&world, who).unwrap().bones[hips].position.x;
+    assert!((after - (0.5 + 0.5 * (before - 0.4))).abs() < 1e-6);
+}
+
+#[test]
+fn a_recorded_metre_does_not_take_on_the_models_units_or_facing() {
+    let (mut world, lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n[figure]\nscale = 0.01\nturn = 180"));
+    go(&mut world, &lib, who, 1, 1., 1.);
+    let travelled = world.get::<Transform>(who).unwrap().position;
+    assert!((travelled - Vec3::FORWARD).length() < 1e-5, "{travelled:?}");
+    assert_eq!(world.get::<Animator>(who).unwrap().moved, travelled);
+}
+
+const SWING: &str = "
+        [layers.arms]
+        start = 'swing'
+        mask = ['chest']
+        [states.swing]
+        layer = 'arms'
+        clip = 'walk'";
+
+#[test]
+fn a_layer_does_not_sound_the_steps_skipped_by_a_cut() {
+    let (mut world, lib, who) = stage(&format!("{GRAPH}{SWING}"));
+    go(&mut world, &lib, who, 1, 0.75, 0.);
+    assert_eq!(current(&world, who).phase, 0.5);
+    go(&mut world, &lib, who, 2, 0., 1.);
+    let animator = world.get::<Animator>(who).unwrap();
+    assert_eq!(animator.layers["arms"].playing[0].phase, 0.25);
+    assert!(animator.fired.is_empty(), "{:?}", animator.fired);
+}
+
+#[test]
+fn a_layer_counts_complete_strides_but_stops_with_a_finished_one_shot() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}once = true\n{SWING}"));
+    let mut set = walks();
+    Arc::make_mut(&mut set.clips[0]).events.clear();
+    lib.add_motions("walks", set);
+    let events = |world: &World| world.get::<Animator>(who).unwrap().fired.clone();
+    go(&mut world, &lib, who, 1, 1., 0.);
+    assert_eq!(current(&world, who).phase, 0.75);
+    assert_eq!(events(&world), ["footstep", "footstep"]);
+    go(&mut world, &lib, who, 2, 2., 0.);
+    assert_eq!(events(&world), ["footstep"; 4]);
+    go(&mut world, &lib, who, 3, 1., 0.);
+    let end = current(&world, who).phase;
+    for tick in 4..=8 {
+        go(&mut world, &lib, who, tick, DT, 0.);
+        assert_eq!(current(&world, who).phase, end);
+        assert!(events(&world).is_empty(), "tick {tick}");
+    }
+}
+
+#[test]
+fn a_reloaded_ordinary_clip_does_not_inherit_a_heading_or_path_identity() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let wish = Wish { heading: std::f64::consts::FRAC_PI_2, path: Some([(Vec3::ZERO, 0.); 3]), ..Wish::default() };
+    animate_with(&mut world, &lib, DT, 1, &BTreeMap::from([(who, wish)]));
+    assert_ne!(current(&world, who).at, [0.; 2]);
+    assert_ne!(current(&world, who).warp, 0.);
+    lib.add_graph("person", "person.toml", "[states.move]\nclip = 'idle'").unwrap();
+    let other = world.spawn("new");
+    world.with(other, Transform::default()).with(other, Animator::with_graph("mannequin", "person"));
+    animate_at(&mut world, &lib, DT, 2);
+    let played = current(&world, who);
+    assert!(played.cuts.is_empty());
+    assert_eq!((played.warp, played.at), (0., [0.; 2]));
+    assert_eq!(lib.pose(&world, who), lib.pose(&world, other));
+}
+
+#[test]
+fn only_a_new_contact_sounds_on_a_cut_and_only_the_recorded_delta_moves_the_figure() {
+    let (mut world, lib, who) = stage(&format!("{GRAPH}lead = 'clip'"));
+    let fired = |world: &World| world.get::<Animator>(who).unwrap().fired.clone();
+    go(&mut world, &lib, who, 1, DT, 0.);
+    assert_eq!(fired(&world), ["footstep"]);
+    go(&mut world, &lib, who, 2, 0.05, 1.);
+    assert_eq!(fired(&world), ["footstep", "beat"]);
+    go(&mut world, &lib, who, 3, 0.1, 2.);
+    assert_eq!(fired(&world), ["beat"]);
+    let place = world.get::<Transform>(who).unwrap().position;
+    assert!((place - Vec3::new(0., 0., -0.25)).length() < 1e-5, "{place:?}");
+    go(&mut world, &lib, who, 4, 0.4, 2.);
+    assert_eq!(fired(&world), ["footstep"]);
+    go(&mut world, &lib, who, 5, DT, 2.);
+    assert!(fired(&world).is_empty());
+}
+
+#[test]
+fn the_six_slots_share_the_work_but_a_changed_wish_or_the_end_cannot_wait() {
+    let (mut world, lib, first) = stage(GRAPH);
+    let mut group = vec![first];
+    for i in 1..6 {
+        let who = world.spawn(&format!("walker{i}"));
+        world.insert(who, Animator::with_graph("mannequin", "person"));
+        group.push(who);
+    }
+    animate_at(&mut world, &lib, DT, 0);
+    // Put everybody on a moving clip with a standing wish. Only the appointed slot should notice.
+    for &who in &group {
+        world.get_mut::<Animator>(who).unwrap().playing[0].cuts[0].clip = 1;
+    }
+    for tick in 1..=6 {
+        animate_at(&mut world, &lib, DT, tick);
+        let standing = group.iter().filter(|&&who| current(&world, who).cuts.last().unwrap().clip == 0);
+        assert_eq!(standing.count(), tick as usize);
+    }
+    world.get_mut::<Animator>(first).unwrap().set("speed", 2.);
+    animate_at(&mut world, &lib, DT, 7);
+    assert_ne!(current(&world, first).cuts.last().unwrap().clip, 0);
+    let cut = world.get_mut::<Animator>(first).unwrap().playing[0].cuts.last_mut().unwrap();
+    cut.time = 3.5;
+    animate_at(&mut world, &lib, DT, 8);
+    assert!(current(&world, first).time < 3.);
+}
+
+#[test]
+fn a_change_to_just_the_middle_waypoint_wakes_the_search() {
+    let (mut world, lib, who) = stage(GRAPH);
+    go(&mut world, &lib, who, 1, DT, 0.);
+    let mut path = [(Vec3::ZERO, 0.); 3];
+    path[1].0 = Vec3::new(0., 0., -2.);
+    let wish = Wish { path: Some(path), ..Wish::default() };
+    let off_slot = who.index() as u64 + 7;
+    animate_with(&mut world, &lib, DT, off_slot, &BTreeMap::from([(who, wish)]));
+    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+}
+
+#[test]
+fn restarting_the_only_eligible_row_still_lets_the_first_pose_fade() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut short = walks();
+    short.clips.truncate(2);
+    Arc::make_mut(&mut short.clips[1]).length = 32. / 30.;
+    short.frames.truncate(121 + 33);
+    short.features.truncate(short.frames.len());
+    short.frames[122..].iter_mut().for_each(|frame| frame.last = true);
+    index(&mut short);
+    lib.add_motions("walks", short);
+    go(&mut world, &lib, who, 0, DT, 0.);
+    for tick in 1..=30 {
+        go(&mut world, &lib, who, tick, DT, 1.);
+    }
+    let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
+    let x = lib.pose(&world, who).unwrap().bones[hips].position.x;
+    // The hips begin at 0.2 m and move 1/60 m per recorded frame. Neither the old standing
+    // pose nor the remainder of the short clip can have taken over after five half-lives.
+    assert!((0.2..0.24).contains(&x), "{x}");
+}
+
+#[test]
+fn a_save_in_an_interrupted_fade_gives_the_same_future_and_layers() {
+    let graph = format!(
+        "{GRAPH}lead = 'clip'
+        [layers.arms]
+        start = 'swing'
+        mask = ['chest']
+        during = ['move']
+        [states.swing]
+        layer = 'arms'
+        clip = 'walk'
+        [states.strike]
+        clip = 'wave'
+        once = true
+        then = 'move'
+        [[transitions]]
+        from = 'move'
+        to = 'strike'
+        when = 'speed > 3'
+        fade = 0.1
+    "
+    );
+    let (mut world, lib, who) = stage(&graph);
+    for (tick, speed) in [0., 1., 2.].into_iter().enumerate() {
+        go(&mut world, &lib, who, tick as u64, 0.15, speed);
+    }
+    assert_eq!(current(&world, who).cuts.len(), 3);
+    let saved = save(&world);
+    let mut again: World = load_with(&saved, Reader::tolerant().give(Arc::new(types()))).unwrap().0;
+    let mut strike = false;
+    for tick in 3..=180 {
+        assert_eq!(state_hash(&world), state_hash(&again), "tick {tick}");
+        assert_eq!(save(&world), save(&again));
+        assert_eq!(lib.show(&world, who), lib.show(&again, who));
+        let animator = world.get::<Animator>(who).unwrap();
+        let base = current(&world, who);
+        if base.state == "move" {
+            assert_eq!(animator.layers["arms"].playing[0].phase, base.phase);
+        } else {
+            assert_eq!(base.state, "strike");
+            strike = true;
+        }
+        for w in [&mut world, &mut again] {
+            w.get_mut::<Animator>(who).unwrap().set("speed", if tick == 12 { 4. } else { 0. });
+            go(w, &lib, who, tick, DT, (tick / 28 % 3) as f32);
+        }
+    }
+    assert!(strike);
+    assert_eq!(current(&world, who).state, "move");
+    assert!(!current(&world, who).cuts.is_empty());
+}
+
+#[test]
+fn an_additive_matching_layer_uses_the_first_pose_of_the_selected_clip() {
+    let graph = "start = 'rest'
+        [states.rest]
+        clip = 'idle'
+        [states.sway]
+        layer = 'arms'
+        match = 'walks'
+        [layers.arms]
+        mask = ['chest']
+        start = 'sway'
+        additive = true";
+    let (mut world, lib, who) = stage(graph);
+    go(&mut world, &lib, who, 1, 0.4, 1.);
+    let rig = lib.rig("mannequin").unwrap();
+    let set = lib.motions("walks").unwrap();
+    let mask = rig.skeleton.mask(["chest"]).unwrap();
+    let mut expected = rig.sample(rig.clip("idle").unwrap(), 0.4);
+    expected.add(&rig.sample(&set.clips[1], 0.), &rig.sample(&set.clips[1], 0.4), 1., Some(&mask));
+    assert_eq!(lib.pose(&world, who).unwrap(), expected);
+}
+
+#[test]
+fn a_matching_state_can_end_and_hand_its_stride_to_a_gait() {
+    let graph = format!("{GRAPH}once = true\nthen = 'gait'\nspeed = 2\n[states.gait]\nclip = 'walk'");
+    let (mut world, lib, who) = stage(&graph);
+    go(&mut world, &lib, who, 1, 1.9, 1.);
+    let phase = current(&world, who).phase;
+    go(&mut world, &lib, who, 2, 0., 2.);
+    assert_eq!(current(&world, who).state, "gait");
+    assert_eq!(current(&world, who).phase, phase);
+    assert!(current(&world, who).cuts.is_empty());
+}
+
+#[test]
+fn a_missing_set_names_the_nearest_one_and_a_changed_set_restarts_safely() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    go(&mut world, &lib, who, 1, DT, 2.);
+    let mut shorter = walks();
+    shorter.clips.truncate(1);
+    shorter.frames.truncate(121);
+    shorter.features.truncate(121);
+    index(&mut shorter);
+    lib.add_motions("walks", shorter);
+    go(&mut world, &lib, who, 2, DT, 2.);
+    assert_eq!(current(&world, who).cuts[0].clip, 0);
+    lib.add_graph("person", "person.toml", "[states.move]\nmatch='wakls'").unwrap();
+    let faults = lib.check("mannequin", "person").unwrap_err();
+    assert_eq!(faults[0].line, 2);
+    assert!(faults[0].cause.contains("wakls") && faults[0].fix.contains("walks"));
+    animate_at(&mut world, &lib, DT, 3);
+    assert!(world.get::<Animator>(who).unwrap().problem.contains("walks"));
+    assert!(lib.show(&world, who).is_some());
+    lib.add_motions("wakls", Motions::default());
+    assert!(lib.check("mannequin", "person").unwrap_err()[0].fix.contains("agentengine motions wakls"));
+}
+
+#[test]
+fn cuts_fit_a_different_skeleton_once_when_the_graph_is_prepared() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut other = Model::default();
+    for (i, name) in ["root", "pelvis", "chest"].into_iter().enumerate() {
+        let mut transform = agentengine_core::Transform3D::IDENTITY;
+        transform.origin.y = [0., 1.5, 0.3][i];
+        other.nodes.push(agentengine_assets::Node {
+            name: name.into(),
+            parent: i.checked_sub(1).map(|j| j as u32),
+            id: None,
+            transform,
+            visible: true,
+            mesh: None,
+        });
+    }
+    lib.add("other", &other);
+    lib.check("other", "person").unwrap();
+    world.get_mut::<Animator>(who).unwrap().model = "other".into();
+    go(&mut world, &lib, who, 1, 0.2, 1.);
+    let pose = lib.pose(&world, who).unwrap();
+    assert_eq!(pose.bones[0].position, Vec3::ZERO);
+    assert!(pose.bones[1].position.x > 0.3);
+    assert!((pose.bones[1].position.y - 1.5).abs() < 1e-5);
+    assert_ne!(pose.bones[2].rotation, Quat::IDENTITY);
+}
