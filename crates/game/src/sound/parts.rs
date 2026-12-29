@@ -30,11 +30,14 @@ pub struct SoundSource {
     pub repeat: bool,
     /// Whether it plays.
     pub on: bool,
+    /// How much motion changes this sound's pitch. Without it the setting of `hearing` applies.
+    #[reflect(added, min = 0)]
+    pub doppler: Option<f32>,
 }
 
 impl Default for SoundSource {
     fn default() -> Self {
-        Self { file: String::new(), volume: 1., pitch: 1., range: None, repeat: true, on: true }
+        Self { file: String::new(), volume: 1., pitch: 1., range: None, repeat: true, on: true, doppler: None }
     }
 }
 impl SoundSource {
@@ -153,12 +156,25 @@ pub struct Room {
     /// How many metres, or units of a flat world, it takes to come in.
     #[reflect(min = 0)]
     pub edge: f32,
+    /// Name of a recorded or baked response in `echo`.
+    #[reflect(added)]
+    pub response: Option<String>,
 }
 
 impl Default for Room {
     fn default() -> Self {
-        Self { size: None, kind: Echo::SmallRoom, level: 1., decay: None, edge: 2. }
+        Self { size: None, kind: Echo::SmallRoom, level: 1., decay: None, edge: 2., response: None }
     }
+}
+
+/// Where the echo of a place comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub enum EchoMode {
+    /// The kinds of room and the distances to walls.
+    #[default]
+    Kinds,
+    /// Reflections in the scene.
+    Scene,
 }
 
 /// Lets sounds know the place: `hearing = {}` on one entity of the scene, such as the one with the sky, or
@@ -179,11 +195,31 @@ pub struct Hearing {
     /// How many rays it may cost in each picture. What is left over waits for the next one.
     #[reflect(min = 0, max = 10000)]
     pub rays: u32,
+    /// Look for ways through doors and gaps.
+    #[reflect(added)]
+    pub doors: bool,
+    /// How much motion changes pitch, from 0 for none to 1 for the natural shift.
+    #[reflect(added, min = 0)]
+    pub doppler: f32,
+    /// Let a sound take time to reach the ear.
+    #[reflect(added)]
+    pub late: bool,
+    #[reflect(added)]
+    pub echo: EchoMode,
 }
 
 impl Default for Hearing {
     fn default() -> Self {
-        Self { walls: true, measure: true, ear: None, rays: 160 }
+        Self {
+            walls: true,
+            measure: true,
+            ear: None,
+            rays: 160,
+            doors: false,
+            doppler: 0.,
+            late: false,
+            echo: EchoMode::Kinds,
+        }
     }
 }
 

@@ -22,13 +22,13 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   critic [SCRIPT | FILE]       before you call it finished: play it and tell what players would criticise, with
                                places and fixes. Then `motion` for what moves, playtest, and `tune` with a person
   net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
+  echo, voice, mod             not built yet
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
   list, log, quit [--all]      what runs here; what happened and was printed; end it
   turn [--long] -- COMMAND     share processors with other builds. Use --quiet for measurements
   worktree NAME, doctor, mcp, hook   reuse a build in git, check this computer, serve MCP, errors after an edit
-
 Steps, alone as commands or in a SCRIPT:
   step [N] [--watch PATH,..] [--every K] [--diff [PATH]]     let ticks pass (60 a second); table or changes
   until PATH [OP VALUE] [--unless ..] [--max N]     step until it is so. OP: == != < <= > >= in gone there

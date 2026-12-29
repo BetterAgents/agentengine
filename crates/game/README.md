@@ -1,7 +1,7 @@
 # agentengine-game
 
 A whole game on top of the engine: the loop, input, pictures, sound, scenes, physics, and the socket for agents. What
-a game writes is its state, its commands and one step.
+a game writes is its state, its commands and one step. `settings.voice` and `settings.mods` are off by default.
 
 ```rust,no_run
 use agentengine_game::prelude::*;

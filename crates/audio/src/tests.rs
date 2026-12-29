@@ -365,7 +365,7 @@ fn jump(frames: &[Frame]) -> f32 {
 fn a_wall_takes_the_high_tones_and_some_of_the_rest() {
     let heard = |hz: f32, wall: f32| {
         let (mut c, mut m) = Mixer::new(48000);
-        let air = Air { wall, ..Air::default() };
+        let air = Air::behind(wall);
         c.play(Player { air, ..Player::default() }, tone(hz, 1.)).unwrap();
         loudness(&mixed(&mut m, 24000)[4800..])
     };
@@ -387,7 +387,7 @@ fn what_lies_in_between_changes_without_a_click() {
     let mut worst = 0f32;
     let mut before = [0.; 2];
     for wall in [1., 0., 0.4, 1., 0.2, 0.] {
-        play.set_air(Air { wall, ..Air::default() });
+        play.set_air(Air::behind(wall));
         let part = mixed(&mut m, 1500);
         worst = worst.max(jump(&part)).max((part[0][0] - before[0]).abs().min(jump(&part)));
         before = *part.last().unwrap();
@@ -404,11 +404,26 @@ fn what_lies_in_between_changes_without_a_click() {
 }
 
 #[test]
+fn a_room_send_preserves_the_history_for_the_next_wall() {
+    let (mut c, mut m) = Mixer::new(48000);
+    let air = Air { rooms: [0., 0.5], ..Air::default() };
+    let play = c.play(Player { air, ..Player::default() }, constant()).unwrap();
+    mixed(&mut m, 64);
+    play.set_air(Air::default());
+    mixed(&mut m, 64);
+
+    // Keep the gain at unity to hear just the filter. A low pass preserves
+    // a constant signal throughout its ramp only with the full history.
+    play.set_air(Air { cutoff_hz: 450., ..Air::default() });
+    assert_eq!(mixed(&mut m, 512), vec![[0.5, -0.5]; 512]);
+}
+
+#[test]
 fn a_room_answers_what_is_sent_to_it() {
     let burst = Clip::generated(48000, tone(500., 0.2).frames().to_vec()).unwrap();
     let after = |rooms: [f32; 2]| {
         let (mut c, mut m) = Mixer::new(48000);
-        c.room(0, Some(Reverb::CAVE)).unwrap();
+        c.room(0, Some(Place::Network(Reverb::CAVE))).unwrap();
         c.play(Player { air: Air { rooms, ..Air::default() }, ..Player::default() }, burst.clone()).unwrap();
         let out = mixed(&mut m, 48000);
         [&out[..9600], &out[14400..24000], &out[38400..]].map(loudness)
@@ -422,7 +437,7 @@ fn a_room_answers_what_is_sent_to_it() {
     assert!((half / soon - 0.5).abs() < 0.02, "{half} of {soon}");
     // A bus that is shut does not come back as an echo.
     let (mut c, mut m) = Mixer::new(48000);
-    c.room(0, Some(Reverb::CAVE)).unwrap();
+    c.room(0, Some(Place::Network(Reverb::CAVE))).unwrap();
     c.bus(1, Bus { mute: true, ..Bus::default() }).unwrap();
     mixed(&mut m, 1024);
     let air = Air { rooms: [1., 0.], ..Air::default() };
@@ -434,20 +449,20 @@ fn a_room_answers_what_is_sent_to_it() {
 fn rooms_cross_over_and_change_without_a_click() {
     let (mut c, mut m) = Mixer::new(48000);
     let air = |rooms: [f32; 2]| Air { rooms, ..Air::default() };
-    c.room(0, Some(Reverb::HALL)).unwrap();
+    c.room(0, Some(Place::Network(Reverb::HALL))).unwrap();
     let play = c.play(Player { air: air([1., 0.]), ..Player::default() }, tone(220., 1.)).unwrap();
     mixed(&mut m, 96000);
     let calm = jump(&mixed(&mut m, 9600));
     let mut worst = 0f32;
     // From the hall to a cave in the other slot, then another place in the first one while it sounds.
-    c.room(1, Some(Reverb::CAVE)).unwrap();
+    c.room(1, Some(Place::Network(Reverb::CAVE))).unwrap();
     for step in 0..=60 {
         play.set_air(air([1. - step as f32 / 60., step as f32 / 60.]));
         worst = worst.max(jump(&mixed(&mut m, 800)));
     }
     for room in [Some(Reverb::STREET), Some(Reverb::FOREST), None, Some(Reverb::SMALL_ROOM)] {
         play.set_air(air([1., 1.]));
-        c.room(0, room).unwrap();
+        c.room(0, room.map(Place::Network)).unwrap();
         for _ in 0..12 {
             worst = worst.max(jump(&mixed(&mut m, 800)));
         }
@@ -463,15 +478,15 @@ fn rooms_cross_over_and_change_without_a_click() {
     let mut out = mixed(&mut m, 4800);
     assert_eq!(loudness(&out), 0.);
     // A device with another rate gets a room of its own, and the same one twice costs nothing.
-    c.room(0, Some(Reverb::HALL)).unwrap();
+    c.room(0, Some(Place::Network(Reverb::HALL))).unwrap();
     mixed(&mut m, 512);
     m.rate = 44100;
     mixed(&mut m, 512);
-    c.room(0, Some(Reverb::HALL)).unwrap();
+    c.room(0, Some(Place::Network(Reverb::HALL))).unwrap();
     out = mixed(&mut m, 9600);
     assert!(out.iter().flatten().all(|x| x.is_finite()));
     assert!(c.room(2, None).is_err());
-    assert!(c.room(0, Some(Reverb { size: [0., 1., f32::NAN], ..Reverb::HALL })).is_err());
+    assert!(c.room(0, Some(Place::Network(Reverb { size: [0., 1., f32::NAN], ..Reverb::HALL }))).is_err());
 }
 
 #[test]
@@ -587,8 +602,8 @@ fn sixty_four_voices_in_two_rooms() {
         }
         start.elapsed().as_secs_f64() * 1e6 / blocks as f64
     };
-    c.room(0, Some(Reverb::CATHEDRAL)).unwrap();
-    c.room(1, Some(Reverb::CAVE)).unwrap();
+    c.room(0, Some(Place::Network(Reverb::CATHEDRAL))).unwrap();
+    c.room(1, Some(Place::Network(Reverb::CAVE))).unwrap();
     let clip = tone(330., 1.);
     let play = |id: u32, air: Air| {
         let spatial = Spatial { position: Vec3::new(id as f32 - 32., 1., -18.), ..Default::default() };
@@ -599,7 +614,7 @@ fn sixty_four_voices_in_two_rooms() {
     };
     let plays = c.play_together((0..64).map(|id| play(id, Air::default()))).unwrap();
     let plain = time(&mut mixer);
-    plays.iter().for_each(|play| play.set_air(Air { wall: 0.5, rooms: [0.7, 0.3] }));
+    plays.iter().for_each(|play| play.set_air(Air { rooms: [0.7, 0.3], ..Air::behind(0.5) }));
     let all = time(&mut mixer);
     eprintln!("a block of 512 frames has 10667 us: 64 voices {plain:.0} us, with walls and two rooms {all:.0} us");
     assert!(all < 10667. / 2.);
@@ -641,4 +656,26 @@ fn many_loud_sounds_are_turned_down_and_nothing_else_is() {
     eprintln!("a tone of {pure:.3} and {rest:.4} of something else");
     assert!(rest < 0.05 * pure, "{rest} beside a tone of {pure}");
     assert_eq!(calm, again, "a sound below 1 was changed");
+}
+
+#[test]
+fn air_is_validated_before_it_reaches_the_callback() {
+    let (mut c, mut mixer) = Mixer::new(48000);
+    let air = Air { gain: 0.25, ..Air::default() };
+    let play = c.play(Player { air, ..Player::default() }, constant()).unwrap();
+    for air in [
+        Air { gain: f32::NAN, ..air },
+        Air { cutoff_hz: -1., ..air },
+        Air { pitch: 2.1, ..air },
+        Air { from: Some(Vec3::new(1., f32::INFINITY, 0.)), ..air },
+        Air { rooms: [1.1, 0.], ..air },
+    ] {
+        assert!(c.update(Player { air, ..Player::default() }).is_err());
+        play.set_air(air);
+    }
+    for after in [-1., 10.1, f32::NAN] {
+        assert!(c.update(Player { after, ..Player::default() }).is_err());
+    }
+    let heard = mixed(&mut mixer, 1024);
+    assert_eq!(heard[1023], [0.125, -0.125]);
 }
