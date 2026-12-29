@@ -1,5 +1,6 @@
 //! Arrival times belong to the output clock. Pitch advances the source clock.
 use super::{Cursor, Moment, Request, Voice};
+use crate::source::ONE;
 
 /// Remaining time in seconds. Round to device frames before subtracting a block,
 /// so arriving on a sample stays exact even through a change of device.
@@ -94,6 +95,22 @@ impl Voice {
     fn fastest(&self, rate: u32) -> u64 {
         let multiplier = self.pitch.current().max(self.pitch.target);
         Cursor::step(self.source.rate, self.player.pitch * multiplier, rate)
+    }
+
+    /// How much would be lost without it: least for a voice that stops, most for one without an end.
+    /// Then the device frames until it is over, also those before it begins.
+    pub(super) fn left(&self, rate: u32) -> (bool, bool, u64) {
+        let step = Cursor::step(self.source.rate, self.player.pitch * self.pitch.target, rate);
+        // Nobody knows how long it waits for a moment.
+        let wait = if self.player.at.is_some() { u64::MAX } else { self.delay.frames(rate) as u64 };
+        let end = self.cursor.left(&self.source).map(|left| wait.saturating_add(left * ONE / step));
+        let stop = match self.end {
+            _ if self.stopping => Some(self.gain.left as u64),
+            Some((When::After(delay), fade, _)) => Some((delay.frames(rate) + (fade * rate as f32) as usize) as u64),
+            _ => None,
+        };
+        let left = end.into_iter().chain(stop).min();
+        (!self.stopping, left.is_none(), left.unwrap_or(0))
     }
 
     pub(super) fn prefetch(&mut self, n: usize, rate: u32) {

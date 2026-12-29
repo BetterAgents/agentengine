@@ -138,15 +138,6 @@ impl Source {
         }
     }
 
-    /// Whether it goes on until somebody stops it.
-    pub(crate) fn endless(&self) -> bool {
-        match &self.data {
-            Data::Samples(clip) => clip.mode != LoopMode::Disabled,
-            Data::Vorbis(stream) => stream.looping,
-            Data::Live(_) => true,
-        }
-    }
-
     /// Length in seconds at the original pitch, before any looping.
     /// A live source has no fixed end and returns infinity.
     pub fn duration(&self) -> f64 {
@@ -528,6 +519,16 @@ impl Cursor {
         }
         let owed = if self.started { self.fraction } else { ONE };
         ((owed + (frames - 1) as u64 * fastest) / ONE) as usize
+    }
+
+    /// Source frames until the end, or none if it goes on until somebody stops it.
+    pub(crate) fn left(&self, source: &Source) -> Option<u64> {
+        let end = match &source.data {
+            Data::Samples(c) if c.mode == LoopMode::Disabled => c.frames.len() as i64,
+            Data::Vorbis(s) if !s.looping => i64::from(s.length),
+            _ => return None,
+        };
+        Some((end - self.index).max(0) as u64)
     }
 
     /// Distance in 16.16 source frames until the moment at `seconds` is read.
