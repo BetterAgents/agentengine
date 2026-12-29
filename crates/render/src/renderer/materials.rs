@@ -377,6 +377,11 @@ impl Kind {
         }
         Ok(selected)
     }
+    /// Whether one of the numbers that ask for the smaller levels is above zero.
+    fn levels(&self, fields: &Fields) -> bool {
+        let shines = |name: &String| parameter(fields, name).is_some_and(|(_, v)| v.first().is_some_and(|v| *v > 0.));
+        self.state.levels.is_empty() || self.state.levels.iter().any(shines)
+    }
     fn image<'a>(&self, fields: &'a Fields, name: &str) -> &'a Image {
         match fields.get(name) {
             Some(Uniform::Texture(t)) => t,
@@ -508,6 +513,8 @@ pub struct Bound {
     textures: Vec<Image>,
     /// Equal for materials that can share one draw call state.
     pub group: usize,
+    /// Whether a lens with the values of this row reads the smaller levels, see `ShaderState::levels`.
+    pub levels: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -917,7 +924,7 @@ pub fn depth_state(format: TextureFormat, write: bool, test: bool) -> DepthStenc
 impl Materials {
     /// Change one parameter row in place, without flattening an assembly
     /// or invalidating its indirect commands. A new binding needs a rebuild.
-    pub fn patch(&self, gpu: &Gpu, index: usize, material: &crate::Material, variants: bool) -> Result<bool> {
+    pub fn patch(&mut self, gpu: &Gpu, index: usize, material: &crate::Material, variants: bool) -> Result<bool> {
         let Some(bound) = &self.bound[index] else { return Ok(false) };
         let k = &self.kinds[bound.base];
         let fields: Fields = material.fields().into_iter().collect();
@@ -929,8 +936,12 @@ impl Materials {
         }
         let mut row = vec![];
         k.pack(&fields, index, &mut row)?;
+        let levels = k.levels(&fields);
         if let Some(start) = bound.row {
             gpu.queue.write_buffer(&bound.table.buffer, u64::from(start), &row);
+        }
+        if let Some(bound) = &mut self.bound[index] {
+            bound.levels = levels;
         }
         Ok(true)
     }
@@ -1088,6 +1099,7 @@ impl Materials {
                         kind: first + selected,
                         row,
                         group,
+                        levels: kind.levels(&fields[m]),
                     });
                 }
             }

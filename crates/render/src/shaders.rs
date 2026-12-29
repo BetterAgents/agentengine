@@ -45,6 +45,9 @@ pub struct ShaderState {
     pub reads_scene: bool,
     pub half: bool,
     pub early: bool,
+    /// Numbers of a `pass=post`. Only while one of them is above zero it reads the smaller levels of the picture and what
+    /// `fs_half` draws. Without a name it always does.
+    pub levels: Vec<String>,
     pub own_shadow: bool,
     /// It casts none, and is in no picture of the depth alone: its vertices are not where the mesh has them.
     pub no_shadow: bool,
@@ -105,6 +108,7 @@ impl ShaderState {
             reads_scene: false,
             half: false,
             early: false,
+            levels: vec![],
             own_shadow: false,
             no_shadow: false,
             black: vec![],
@@ -138,6 +142,9 @@ impl ShaderState {
                 ("reads", "scene") => s.reads_scene = true,
                 ("size", "half") => s.half = true,
                 ("early", "half") => s.early = true,
+                ("levels", names) if pass == Pass::Post && names.split(',').all(|n| !n.is_empty()) => {
+                    s.levels = names.split(',').map(str::to_owned).collect()
+                }
                 ("shadow", "own") => s.own_shadow = true,
                 ("shadow", "none") => s.no_shadow = true,
                 ("shadow", "shared") => s.own_shadow = false,
@@ -227,6 +234,14 @@ impl ShaderState {
             {
                 return Err(Fault::new(format!("Invalid zero parameter {name}"))
                     .fix("List each optional scalar or vector in Material once and leave out fields of a define"));
+            }
+        }
+        for name in &self.levels {
+            let is_number =
+                |f: &naga::StructMember| f.name.as_ref() == Some(name) && matches!(m.types[f.ty].inner, Ty::Scalar(_));
+            if !fields.iter().any(is_number) {
+                return Err(Fault::new(format!("Invalid number {name} for levels"))
+                    .fix("Name scalars of Material, or leave out `levels` so that they are always drawn"));
             }
         }
         for (name, params) in &self.defines {
