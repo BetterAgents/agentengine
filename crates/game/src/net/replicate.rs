@@ -288,6 +288,12 @@ impl Projection {
         self.late.get(&id).is_some_and(|late| late.cut)
     }
 
+    /// From now on the guest waits for what it does not have. Until now it was loading.
+    pub fn joins(&mut self) {
+        self.late.values_mut().for_each(|late| late.since = self.turn);
+        self.load.since = 0;
+    }
+
     /// The roots that this guest should know, at most [`ROOTS`]. With more of them it keeps the nearest for a while.
     fn choose<G: Multiplayer>(
         &mut self,
@@ -407,14 +413,12 @@ impl Projection {
 
     fn all_fit(&self, ops: &[Op], space: Space) -> bool {
         ops.iter().map(|op| op.bytes.len()).sum::<usize>() <= space.all
-            && self.sent.len() + ops.iter().filter(|op| op.new).count() <= ROOTS
             && !ops.iter().any(|op| op.large || self.late.contains_key(&op.id))
     }
 
     /// Which of these go in this tick when not all fit. The own roots are first, then a part of what has waited, the
     /// longest first, and then the rest in the order of [`crowd::order`].
     fn pick(&self, ops: &[Op], peer: PeerId, space: Space, order: &BTreeMap<NetId, usize>) -> BTreeSet<NetId> {
-        let mut free = ROOTS.saturating_sub(self.sent.len());
         let since = |op: &Op| self.late.get(&op.id).filter(|_| op.owner != peer).map(|late| late.since);
         let mut ops: Vec<_> = ops.iter().filter(|op| !op.large).collect();
         ops.sort_by_key(|op| (op.owner != peer, since(op).unwrap_or(u64::MAX), order.get(&op.id).copied()));
@@ -422,9 +426,6 @@ impl Projection {
         for op in ops {
             let size = op.bytes.len();
             let waits = since(op).is_some();
-            if op.new && free == 0 {
-                continue;
-            }
             if used + size > space.all {
                 // Nothing smaller may fill the space for which the first one waits.
                 if op.owner == peer || waits && late == 0 {
@@ -440,7 +441,6 @@ impl Projection {
                 late += size;
             }
             used += size;
-            free -= usize::from(op.new);
             go.insert(op.id);
         }
         go
@@ -996,5 +996,38 @@ impl Replica {
             self.last.insert(id, tick);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places(ids: std::ops::Range<NetId>, player: bool, moved: bool) -> Vec<Place> {
+        let fields: Arc<[u8]> = vec![0; 490].into();
+        let place = |id| Place {
+            id,
+            other: true,
+            posed: false,
+            player,
+            sampled: Tick(0),
+            moved,
+            again: false,
+            fields: fields.clone(),
+            pose: None,
+        };
+        ids.map(place).collect()
+    }
+
+    /// Each place has 500 bytes.
+    #[test]
+    fn neither_players_with_many_roots_nor_what_stands_can_take_the_whole_sample() {
+        let all = [places(0..1000, false, false), places(1000..1020, false, true), places(1020..1040, true, true)];
+        let order: Vec<_> = crowded(all.into_iter().flatten().collect(), false, 2100).iter().map(|p| p.id).collect();
+        // Eight for the players, four by age, and then what moves.
+        assert_eq!(order[..8], (1020..1028).collect::<Vec<_>>());
+        assert_eq!(order[8..12], [0, 1, 2, 3]);
+        assert_eq!(order[12..44], (1000..1020).chain(1028..1040).collect::<Vec<_>>());
+        assert_eq!(order.len(), 1040);
     }
 }

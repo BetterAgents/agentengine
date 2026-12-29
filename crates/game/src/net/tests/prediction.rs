@@ -611,3 +611,14 @@ fn a_trace_finds_the_first_visible_field_that_changed() -> Result {
     assert!(e.fix.contains("net replay"));
     Ok(())
 }
+
+/// The guest would slide its figure to where the host has put it.
+#[test]
+fn the_motor_waits_for_a_cut_that_has_no_space() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    room.step(5)?.narrow(2, Some((0, 0)))?.press(2, "t")?.step(9)?;
+    assert_eq!((motor(&room, HOST).x, motor(&room, 2).x), (500, 0));
+    room.narrow(2, None)?.step(3)?;
+    assert_eq!((motor(&room, 2).x, x(&room, 2)), (500, 50.));
+    Ok(())
+}

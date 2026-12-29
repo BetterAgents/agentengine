@@ -281,7 +281,7 @@ fn host_only() -> Fault {
 
 /// A live player or an unattended authority. For a deterministic test use NetPlay.
 pub struct Room<G: Multiplayer> {
-    host: Host<G>,
+    pub(super) host: Host<G>,
     pub connection: Connection<G>,
 }
 impl<G: Multiplayer> Room<G> {

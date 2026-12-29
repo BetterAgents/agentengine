@@ -141,6 +141,7 @@ impl<G: Multiplayer> Authority<G> {
             return Err(malformed());
         }
         player.active = true;
+        player.projection.joins();
         player.inputs = Inputs::new(player.grant, first);
         self.joining.push(id);
         Ok(())
@@ -285,10 +286,9 @@ impl<G: Multiplayer> Authority<G> {
             peer.changed = false;
         }
         let before = view.revision;
-        // Roots that have waited give way to speech and movement, but not for ever. Who has yet to join has no use for
-        // them, and its space is for what changes until then.
+        // Roots that have waited give way to speech and movement, but not for ever.
         let turn = line.waiting == 0 || (session.tick.0 + u64::from(id)).is_multiple_of(SHARE);
-        let late = if peer.active && turn { PART } else { 0 };
+        let late = if turn { PART } else { 0 };
         let space = Space { all: line.free.min(FRAME).saturating_sub(HEAD), late };
         if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts, space)? {
             let mut packet = vec![messages::CHANGES];

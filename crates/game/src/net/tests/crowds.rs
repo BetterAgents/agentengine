@@ -2,7 +2,8 @@
 use super::*;
 use crate::net::crowd::{self, Load, PATIENCE, Watch};
 use crate::net::replicate::{HEAD, Objects, PART, Projection, ROOTS, Replica, Space};
-use agentengine_net::stream::{FRAME, get};
+use crate::net::room::Line;
+use agentengine_net::stream::{BACKLOG, FRAME, get};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Reflect, Component)]
@@ -129,6 +130,9 @@ impl Multiplayer for Yard {
         Order::Key(peer, key)
     }
     fn view_for(&self, _: PeerId) {}
+    fn map_anchor(&self, _: PeerId) -> Option<Entity> {
+        self.world.find("gate")
+    }
     fn apply(&mut self, _: PeerId, _: ()) -> Result {
         Ok(())
     }
@@ -232,17 +236,22 @@ fn a_live_guest_joins_and_stays_where_a_frame_is_too_small() -> Result {
 #[cfg(feature = "p2p")]
 #[test]
 fn a_guest_who_loads_for_long_joins_a_world_that_never_rests() -> Result {
+    // Three baselines and what catches up with each of them last for fewer ticks: 128 changes, or 128 KiB.
+    loads_while("n", "o", 600)?;
+    loads_while("m", "w", 400)
+}
+#[cfg(feature = "p2p")]
+fn loads_while(makes: &str, writes: &str, ticks: u64) -> Result {
     let folder = tempfile::tempdir()?;
     let mut host = Room::<Yard>::host_in(folder.path(), 7, None, Route::local(), true)?;
-    hold(&mut host, "n", 1)?;
+    hold(&mut host, makes, 1)?;
     let pass = super::live::ticket(&mut host)?;
     let mut join = Room::<Yard>::join_in(folder.path(), None, Route::local(), &pass)?;
     super::live::wait(|| {
         host.step()?;
         Ok(host.connection.stats(2).ok())
     })?;
-    // Three baselines and what catches up with each of them last for fewer ticks.
-    hold(&mut host, "o", 600)?;
+    hold(&mut host, writes, ticks)?;
     assert!(host.connection.stats(2).is_ok());
     let labels = host.game().labels();
     let mut guest = super::live::wait(|| {
@@ -253,7 +262,11 @@ fn a_guest_who_loads_for_long_joins_a_world_that_never_rests() -> Result {
         host.step()?;
         guest.step()?;
         Ok((guest.game().labels() == labels).then_some(()))
-    })
+    })?;
+    // It had to wait because it loaded, and that is no fault.
+    let log = host.host.session.log(Tick(0));
+    assert!(log.iter().all(|(_, event)| !event.to_string().contains("has waited")), "{log:?}");
+    Ok(())
 }
 
 /// Voice and samples can keep a link busy for as long as the room lasts.
@@ -267,10 +280,16 @@ fn what_waits_arrives_although_the_link_always_has_datagrams_to_send() -> Result
     let waiting = room.stats(2)?.waiting_roots;
     assert!(waiting > 0);
     assert_eq!(room.peer(2)?.game().labels().len(), 200 - waiting);
-    // A second without a share for them would be too long.
-    room.step(60)?;
-    assert!(room.stats(2)?.waiting_roots < waiting);
-    room.step(180)?;
+    // A second without a share for them would be too long, and more than one share a second would delay the datagrams.
+    let (mut shares, mut before) = (0, waiting);
+    for _ in 0..240 {
+        room.step(1)?;
+        let now = room.stats(2)?.waiting_roots;
+        assert!(before - now <= PART / 400);
+        shares += usize::from(now < before);
+        before = now;
+    }
+    assert!((2..=4).contains(&shares), "{shares}");
     assert_eq!(room.peer(2)?.game().labels(), labels);
     assert_eq!(room.stats(2)?.waiting_roots, 0);
     walks(&mut room, 2)
@@ -351,6 +370,7 @@ impl Pair {
             self.replica.changes(session, &self.plan, 2, self.view.revision, Tick(self.tick), &self.ops)?;
         }
         assert!(self.view.names.values().all(|id| self.replica.local.contains_key(id)));
+        assert!(self.replica.local.len() <= ROOTS);
         Ok(self.ops.len())
     }
     /// The samples of this tick, each with its roots.
@@ -617,13 +637,18 @@ fn the_nearest_come_in_and_the_far_ones_leave_when_the_guest_walks_on() -> Resul
     // At the edge nothing comes and goes with every step.
     let revision = pair.view.revision;
     for tick in 0..90 {
-        pair.put(pair.walker, Vec3::BACK * f64::from(tick % 10));
+        pair.put(pair.walker, Vec3::BACK * f64::from(515 + tick % 10));
         assert_eq!(pair.step(WHOLE, PART, &[])?, 0);
     }
     assert_eq!(pair.view.revision, revision);
     pair.put(pair.walker, Vec3::BACK * 1200.);
     pair.settle()?;
     assert!(pair.seen().into_iter().eq(1200 - NEAREST + 1..=1200));
+    // What becomes a secret goes at once, although the host chooses again only later.
+    pair.yard.world.insert(pair.parcels[1100], Tucked);
+    pair.step(WHOLE, PART, &[])?;
+    assert!(pair.local(pair.parcels[1100]).is_none());
+    pair.yard.world.remove::<Tucked>(pair.parcels[1100]);
     // Whoever is put somewhere else sees at once what is there.
     pair.put(pair.walker, Vec3::ZERO);
     pair.step(WHOLE, PART, &[pair.walker])?;
@@ -675,9 +700,11 @@ fn what_the_player_needs_comes_before_what_is_near() -> Result {
     let linked = [stood, stood_flat, held, held_flat, far[4], carried];
     let wanted = [&[pair.walker][..], &linked, &[other, monument, nowhere, near[0], near[1], wide, small]].concat();
     assert_eq!(order, wanted);
-    // Somebody whose figure is not there yet has nothing near.
+    // For somebody whose figure is not there yet the place of the map counts.
+    let gate = pair.yard.world.spawn("gate");
+    pair.yard.world.with(gate, Transform::at(Vec3::BACK * 4000.));
     let order = crowd::order(&pair.objects, &pair.yard, &pair.plan, 9, &names, |_| false);
-    assert_eq!(order.len(), names.len());
+    assert_eq!((order.len(), order.last().map(|last| last.0)), (names.len(), Some(near[0])));
     Ok(())
 }
 
@@ -750,7 +777,7 @@ fn what_stops_stands_in_the_right_place_soon_even_with_loss() -> Result {
     }
     let after = |ticks: usize| wrong[59 + ticks];
     eprintln!("wrong places after 0, 12, 24, 36, 120 and 240 ticks: {:?}", [0, 12, 24, 36, 120, 240].map(after));
-    assert!(after(0) > 0 && after(15) <= 40 && after(30) <= 8 && after(240) == 0);
+    assert!(after(0) > 0 && after(15) <= 40 && after(24) == 0 && after(240) == 0);
     Ok(())
 }
 
@@ -789,8 +816,125 @@ fn the_host_hears_once_what_its_guests_miss_until_the_room_has_been_calm() -> Re
     Ok(())
 }
 
-/// What a tick may hold and the header are one frame.
+/// What a tick may hold and the header are one frame, and half of the queue is for everything else.
 #[test]
 fn the_space_of_a_tick_leaves_the_header_its_place() {
     assert_eq!(WHOLE + HEAD, FRAME);
+    assert_eq!(Line::new(0, BACKLOG / 2 - 7).free, 7);
+    assert_eq!(Line::new(0, BACKLOG).free, 0);
+}
+
+#[test]
+fn in_a_small_space_the_own_come_first_then_what_waits_and_then_the_nearest() -> Result {
+    let mut pair = Pair::settled(10)?;
+    let own = pair.parcel(5000.);
+    pair.yard.world.insert(own, Owner(2));
+    // The oldest are the farthest.
+    for i in 0..10 {
+        pair.put(pair.parcels[i], Vec3::BACK * (10 - i) as f64);
+    }
+    pair.settle()?;
+    for i in 0..10 {
+        pair.write(pair.parcels[i], 1);
+    }
+    let next = |pair: &mut Pair, word| -> Result<Vec<usize>> {
+        pair.step(ONE_LABEL, ONE_LABEL, &[])?;
+        Ok((0..10).filter(|&i| pair.word(pair.parcels[i]) == Some(word)).collect())
+    };
+    assert_eq!(next(&mut pair, 1)?, [9]);
+    assert_eq!(next(&mut pair, 1)?, [8, 9]);
+    pair.write(own, 2);
+    assert_eq!(next(&mut pair, 1)?, [8, 9]);
+    assert_eq!(pair.word(own), Some(2));
+    // What is new and near does not pass what has waited.
+    pair.write(pair.parcels[9], 3);
+    assert_eq!(next(&mut pair, 1)?, [7, 8, 9]);
+    Ok(())
+}
+
+/// Small ones could fill the queue again and again, and a large one would never find its space.
+#[test]
+fn nothing_small_takes_the_space_for_which_a_large_one_waits() -> Result {
+    let mut pair = Pair::settled(1)?;
+    let large = pair.parcels[0];
+    pair.write(large, 1);
+    assert_eq!(pair.step(300, 300, &[])?, 0);
+    for _ in 0..5 {
+        pair.parcel(1.);
+        assert_eq!(pair.step(300, 300, &[])?, 0);
+    }
+    pair.step(ONE_LABEL, ONE_LABEL, &[])?;
+    assert_eq!(pair.word(large), Some(1));
+    Ok(())
+}
+
+#[test]
+fn what_has_waited_takes_only_its_part_of_a_tick() -> Result {
+    let mut pair = Pair::settled(100)?;
+    for i in 0..100 {
+        pair.write(pair.parcels[i], 1);
+    }
+    assert!(pair.step(ONE_LABEL, 0, &[])? > 0);
+    assert_eq!(pair.step(WHOLE, 0, &[])?, 0);
+    let bytes = pair.step(WHOLE, PART, &[])?;
+    assert!(PART / 2 < bytes && bytes <= PART, "{bytes}");
+    // The space is for removals as well.
+    for i in 60..100 {
+        pair.yard.world.despawn(pair.parcels[i]);
+    }
+    assert_eq!(pair.step(ONE_LABEL, ONE_LABEL, &[])?, 40 * 9);
+    Ok(())
+}
+
+/// Below the limits the order is as old as the network: the own roots, and then by age and number.
+#[test]
+fn where_all_fit_nothing_goes_ahead_in_a_sample() -> Result {
+    let mut pair = Pair::settled(5)?;
+    pair.samples()?;
+    pair.put(pair.parcels[3], Vec3::UP);
+    pair.step(WHOLE, PART, &[])?;
+    let wanted: Vec<_> = [pair.walker].iter().chain(&pair.parcels).map(|&root| pair.id(root)).collect();
+    let [(ids, _)] = &pair.samples()?[..] else { panic!("one packet") };
+    assert_eq!(ids, &wanted);
+    Ok(())
+}
+
+/// The host counts what a slow link has yet to take.
+#[test]
+fn a_long_way_with_large_changes_in_every_tick_throws_nobody_out() -> Result {
+    let far = Network { to_guest: Conditions { delay_ms: 400, ..Conditions::default() }, ..Network::default() };
+    let mut room = NetPlay::<Yard>::with(7, 2, far)?;
+    room.step(1)?;
+    fill(&mut room, 152)?;
+    room.hold(HOST, "w")?.step(240)?.release(HOST, "w")?.step(240)?;
+    let labels = room.peer(HOST)?.game().labels();
+    assert_eq!((labels.len(), room.peer(2)?.game().labels()), (150, labels.clone()));
+    walks_later(&mut room)
+}
+fn walks_later(room: &mut NetPlay<Yard>) -> Result {
+    let place = |room: &NetPlay<Yard>| {
+        let yard = room.peer(HOST).unwrap().game();
+        yard.world.get::<Transform>(yard.walker(2).unwrap()).unwrap().position.x
+    };
+    let before = place(room);
+    room.hold(2, "right")?.step(60)?;
+    assert!(place(room) > before);
+    Ok(())
+}
+
+#[cfg(feature = "physics")]
+#[test]
+fn the_box_of_a_root_has_its_collider_and_not_the_roots_that_hang_on_it() -> Result {
+    use crate::physics::Collider;
+    let mut world = World::new();
+    let [root, part, other] = [0; 3].map(|_| world.spawn_unnamed());
+    world.with(root, Collider { offset: Vec3::UP, ..Collider::cuboid(Vec3::new(2., 2., 2.)) });
+    world.with(part, Transform::at(Vec3::RIGHT * 5.)).with(part, Collider::cuboid(Vec3::new(2., 2., 2.)));
+    world.with(other, Transform::at(Vec3::LEFT * 90.)).with(other, Collider::cuboid(Vec3::new(2., 2., 2.)));
+    world.attach(part, Some(root))?;
+    world.attach(other, Some(root))?;
+    let library = Play::<Yard>::new(7)?;
+    let size = crowd::size(&world, &library.host.session.base().library, root, |e| e == other);
+    assert_eq!((size.position, size.end()), (Vec3::new(-1., -1., -1.), Vec3::new(6., 2., 1.)));
+    Ok(())
 }
