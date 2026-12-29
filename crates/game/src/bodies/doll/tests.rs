@@ -365,6 +365,36 @@ fn a_limb_stopped_by_the_floor_takes_its_children_with_it() {
 }
 
 #[test]
+fn a_pull_is_corrected_even_when_the_solver_chose_the_other_anchor() {
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(2);
+    plan.apart = vec![(0, 1)];
+    figures.add_doll_plan("mannequin", "move", plan);
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    scene.tick(&figures);
+    let world = &mut scene.world;
+    let doll = world.get::<Doll>(figure).unwrap().clone();
+    let (parent, child) = (doll.limbs[0], doll.limbs[1]);
+    for limb in [parent, child] {
+        world.get_mut::<Transform>(limb).unwrap().position.y += 4.;
+    }
+    world.get_mut::<Joint>(child).unwrap().to_anchor = None;
+    scene.solver.step(world);
+    let (here, there) = scene.solver.joint_anchors(child, world.get::<Joint>(child).unwrap()).unwrap();
+    let offset = world.global(parent) * there - world.global(child) * here;
+    world.get_mut::<Transform>(child).unwrap().position += offset;
+    let gap = |world: &World| (world.global(child) * here).distance_to(world.global(parent) * there);
+    assert!(gap(world) < 0.001);
+    world.get_mut::<Transform>(child).unwrap().position += Vec3::RIGHT * 0.2;
+    assert!(gap(world) > 0.19);
+    assert!(constrain(world, &scene.solver, &figures, figure, &doll));
+    assert!(gap(world) < 0.041, "gap {}", gap(world));
+}
+
+#[test]
 fn a_stopped_limb_pushes_back_only_against_ground_it_can_hit() {
     let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
@@ -477,6 +507,15 @@ fn a_pull_that_first_reaches_the_floor_at_the_grandchild_moves_the_hips() {
 
 #[test]
 fn a_turn_and_a_pull_leave_room_for_the_far_end_of_the_limb() {
+    turn_above_floor(1., 0.54, 0.20);
+}
+
+#[test]
+fn a_clear_arm_stays_above_a_thin_floor_when_it_turns() {
+    turn_above_floor(0.02, 0.75, 0.042);
+}
+
+fn turn_above_floor(height: f64, hips: f64, start: f64) {
     let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
     plan.limbs.truncate(2);
@@ -492,16 +531,20 @@ fn a_turn_and_a_pull_leave_room_for_the_far_end_of_the_limb() {
     begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
     scene.tick(&figures);
     let world = &mut scene.world;
+    let floor = world.find("floor").unwrap();
+    world
+        .with(floor, Transform::at(Vec3::DOWN * (height * 0.5)))
+        .with(floor, Collider::cuboid(Vec3::new(20., height as f32, 20.)));
     let mut doll = world.get::<Doll>(figure).unwrap().clone();
     doll.since = 60;
     doll.quiet = 0;
     let (root, limb) = (doll.limbs[0], doll.limbs[1]);
     let anchor = Vec3::DOWN * 0.55;
     world.get_mut::<Joint>(limb).unwrap().to_anchor = Some(anchor);
-    world.with(root, Collider::ball(0.05)).with(root, Transform::at(Vec3::UP * 0.54));
+    world.with(root, Collider::ball(0.05)).with(root, Transform::at(Vec3::UP * hips));
     let mut arm = Collider::capsule(0.04, 0.4).at(Vec3::RIGHT * 0.16);
     arm.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
-    world.with(limb, arm.clone()).with(limb, Transform::at(Vec3::UP * 0.20));
+    world.with(limb, arm.clone()).with(limb, Transform::at(Vec3::UP * start));
     scene.solver.sync(world);
     assert!(constrain(world, &scene.solver, &figures, figure, &doll));
     let here = world.get::<Transform>(limb).unwrap();

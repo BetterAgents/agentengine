@@ -142,16 +142,24 @@ fn a_manual_sleep_and_a_blow_from_a_neighbour_survive_a_save() {
         let other = game.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
         game.world.get_mut::<Body>(other).unwrap().can_sleep = false;
         game.physics.step(&mut game.world);
+        let mut replaced = game.clone();
         game.physics.sleep(&mut game.world, ball);
         if both {
             game.physics.sleep(&mut game.world, other);
         }
+        let mut cloned = game.clone();
         let mut loaded = game.again();
+        // Replace a previously stepped solver. An intervening sync must
+        // leave the sleep request for the next actual step.
+        replaced.world = game.world.clone();
+        replaced.physics.set_at(&["state"], &game.physics.to_save()["state"], &mut Reader::tolerant());
+        assert_eq!(save(&game), save(&replaced));
+        replaced.physics.sync(&mut replaced.world);
         for tick in 0..5 {
             if tick == 1 {
                 loaded = game.again();
             }
-            for g in [&mut game, &mut loaded] {
+            for g in [&mut game, &mut cloned, &mut loaded, &mut replaced] {
                 if tick == 1 {
                     g.physics.hit(other, Vec3::LEFT * 6.);
                 }
@@ -168,8 +176,10 @@ fn a_manual_sleep_and_a_blow_from_a_neighbour_survive_a_save() {
                     assert!(!g.physics.is_asleep(ball) && v.x < -1.);
                 }
             }
-            assert_eq!(state_hash(&game), state_hash(&loaded));
-            assert_eq!(save(&game), save(&loaded));
+            for other in [&cloned, &loaded, &replaced] {
+                assert_eq!(state_hash(&game), state_hash(other));
+                assert_eq!(save(&game), save(other));
+            }
         }
     }
 }

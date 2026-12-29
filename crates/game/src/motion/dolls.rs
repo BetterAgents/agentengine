@@ -3,7 +3,7 @@ use super::record::Beat;
 use super::{About, Fall, Finding, JointAngle, LimbPeak, Recovery};
 use crate::physics::{Body, BodyKind, Character, Collider, Filter, Joint, JointKind, Physics};
 use agentengine_animation::{Animator, Doll, DollPhase, Library, Limb, LimbPlan, Overlay};
-use agentengine_core::Tick;
+use agentengine_core::{Tick, Vec3};
 use agentengine_world::{Entity, ObservationToken, Transform, World};
 use std::collections::{BTreeMap, HashMap};
 
@@ -32,7 +32,7 @@ struct WorldStep {
 }
 
 struct Solved {
-    anchors: Option<(agentengine_core::Vec3, agentengine_core::Vec3)>,
+    anchors: Option<(Vec3, Vec3)>,
     asleep: bool,
     depth: Option<f64>,
 }
@@ -176,16 +176,33 @@ struct Observed {
     plan: u64,
     limbs: Vec<Entity>,
     limit: f32,
-    inherited: Vec<Handover>,
+    joints: Vec<WatchedJoint>,
     broken: Option<(Missing, u64)>,
     awake: Option<(String, u64)>,
 }
 
-/// Keep the start and what is still left of it, separately for swing and each end of the twist.
 #[derive(Clone, Copy, Debug, Default)]
-struct Handover {
+struct WatchedJoint {
+    // The start and what is still left of it, separately for swing and each end of the twist.
     start: Option<[f32; 3]>,
     left: [f32; 3],
+    held: Option<Held>,
+}
+
+/// A freeze leaves the joint fastened. Only the offsets survive, never sleep or contact samples.
+#[derive(Clone, Copy)]
+struct Held {
+    world: ObservationToken,
+    axis: Vec3,
+    anchor: Vec3,
+    to_anchor: Option<Vec3>,
+    offsets: (Vec3, Vec3),
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.offsets.fmt(f)
+    }
 }
 
 fn peak(best: &mut Option<LimbPeak>, bone: &str, tick: u64, size: f64) {
@@ -242,7 +259,7 @@ impl Falls {
             let previous = self.previous(figure, plan.id, &doll.limbs, beat).filter(|&i| {
                 let old = &self.seen[i];
                 (lying || old.fall.rest_tick.is_none() && old.fall.steps <= doll.since)
-                    && old.inherited.len() == plan.limbs.len()
+                    && old.joints.len() == plan.limbs.len()
             });
             let index = previous.unwrap_or_else(|| {
                 let index = self.seen.len();
@@ -251,7 +268,7 @@ impl Falls {
                     fall: Fall { name: world.label(figure), ticks: [tick; 2], ..Fall::default() },
                     plan: plan.id,
                     limbs: doll.limbs.clone(),
-                    inherited: vec![Handover::default(); plan.limbs.len()],
+                    joints: vec![WatchedJoint::default(); plan.limbs.len()],
                     limit: if animator.model == "mannequin" { 40. } else { 25. },
                     ..Observed::default()
                 });
@@ -270,9 +287,12 @@ impl Falls {
                 fall.steps = doll.since;
             }
 
+            let token = world.observation_token();
             let mut remaining = 0_f32;
             let place = |i| limb(world, figure, doll, i);
             for (i, part) in plan.limbs.iter().enumerate() {
+                let watch = &mut own.joints[i];
+                let old = watch.held.take();
                 let Some(bone) = rig.skeleton.bones.get(part.bone).map(|bone| bone.name.as_str()) else { continue };
                 let broken = |problem, angles| (Missing { bone: bone.to_owned(), problem, angles }, tick);
                 let Some((entity, here)) = place(i) else {
@@ -296,32 +316,45 @@ impl Falls {
                 let first = previous.is_none() && !lying && doll.since == 1 && solved.is_some();
                 let relative = up.rotation.inverse() * here.rotation;
                 let joint = world.get::<Joint>(entity).filter(|joint| joint.to == Some(parent));
-                if let Some(Joint { anchor, to_anchor: Some(other), kind: JointKind::Limb { aim, .. }, .. }) = joint {
-                    let held = solved.and_then(|sample| sample.anchors);
-                    if solved.is_some() && held.is_none() {
+                if let Some(Joint { anchor, to_anchor, kind: JointKind::Limb { aim, axis, .. }, .. }) = joint {
+                    // The solver bakes the scale at fastening and can choose the parent offset itself.
+                    // A new solve supersedes the old frames even when it refused the joint.
+                    watch.held = if observation.is_some() {
+                        solved.and_then(|s| s.anchors).map(|offsets| Held {
+                            world: token,
+                            axis: *axis,
+                            anchor: *anchor,
+                            to_anchor: *to_anchor,
+                            offsets,
+                        })
+                    } else {
+                        old.filter(|h| {
+                            h.world == token && h.axis == *axis && h.anchor == *anchor && h.to_anchor == *to_anchor
+                        })
+                    };
+                    if let Some(Held { offsets: (anchor, other), .. }) = watch.held {
+                        let rigid = |place: Transform| place.scaled(Vec3::ONE).matrix();
+                        let gap = (rigid(here) * anchor).distance_to(rigid(up) * other) * 1e3;
+                        peak(&mut fall.gap, bone, tick, gap);
+                        if lying {
+                            peak(&mut fall.rest_gap, bone, tick, gap);
+                        }
+                    } else if solved.is_some() {
                         own.broken.get_or_insert_with(|| broken(UNFASTENED, Some(part.angles(relative))));
-                    }
-                    // The solver baked the scale when it fastened the joint. Use the final visible
-                    // poses, even after a game edit. Without a solve, dolls start with unit limb scales.
-                    let (anchor, other) = held.unwrap_or((*anchor, *other));
-                    let rigid = |place: Transform| place.scaled(agentengine_core::Vec3::ONE).matrix();
-                    let gap = (rigid(here) * anchor).distance_to(rigid(up) * other) * 1e3;
-                    peak(&mut fall.gap, bone, tick, gap);
-                    if lying {
-                        peak(&mut fall.rest_gap, bone, tick, gap);
                     }
                     // Waking resets the clock, but the motor still holds the original handover pose.
                     if first && !doll.resumed {
                         let start = part.excess(*aim);
-                        own.inherited[i] = Handover { start: Some(start), left: start };
+                        watch.start = Some(start);
+                        watch.left = start;
                     }
                 } else {
                     own.broken.get_or_insert_with(|| broken(DISCONNECTED, Some(part.angles(relative))));
                 }
                 let outside = part.excess(relative);
                 for (side, raw) in outside.into_iter().enumerate() {
-                    let initial = own.inherited[i].start.map(|start| start[side]);
-                    let left = &mut own.inherited[i].left[side];
+                    let initial = watch.start.map(|start| start[side]);
+                    let left = &mut watch.left[side];
                     if initial.is_some_and(|start| start > 0.) {
                         remaining = remaining.max(raw);
                     }

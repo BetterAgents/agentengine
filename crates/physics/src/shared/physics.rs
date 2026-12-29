@@ -58,6 +58,10 @@ pub(super) struct State {
     pub upcoming: Vec<Event>,
     /// Pushes that went wrong in the last step.
     pub problems: Vec<Problem>,
+    // A clone keeps this hint with the same islands. Loading a save,
+    // including into an existing Physics, checks the active set once.
+    #[serde(skip)]
+    sleep_checked: bool,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -218,15 +222,18 @@ impl Physics {
         // response of a dynamic body. Ask for immediate eligibility instead,
         // so the solver either parks the island or moves the body normally.
         let mut pending = Vec::new();
-        for handle in state.islands.active_bodies() {
-            if let Some(body) = state.bodies.get(handle)
-                && body.is_sleeping()
-                && body.is_dynamic()
-            {
-                pending.push((handle, *body.activation()));
-                let active = state.bodies[handle].activation_mut();
-                active.wake_up(false);
-                active.time_until_sleep = 0.;
+        if !state.sleep_checked {
+            state.sleep_checked = true;
+            for handle in state.islands.active_bodies() {
+                if let Some(body) = state.bodies.get(handle)
+                    && body.is_sleeping()
+                    && body.is_dynamic()
+                {
+                    pending.push((handle, *body.activation()));
+                    let active = state.bodies[handle].activation_mut();
+                    active.wake_up(false);
+                    active.time_until_sleep = 0.;
+                }
             }
         }
         self.work.pipeline.step(
@@ -386,6 +393,7 @@ impl Physics {
         };
         let (Some(seen), Some(body)) = (&mut link.body, world.get_mut::<Body>(entity)) else { return };
         rigid.sleep();
+        state.sleep_checked = false;
         link.awake = false;
         (body.velocity, body.spin) = (Point::ZERO, Spin::default());
         (seen.velocity, seen.spin) = (body.velocity, body.spin);

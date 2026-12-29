@@ -349,6 +349,29 @@ fn clear(physics: &Physics, limb: Entity, from: &Transform, motion: Vec3) -> Vec
     motion.normalized() * f64::from(hit.distance)
 }
 
+// After a large turn the closest way out of a thin surface can be through
+// its back. Move the far cap by less than a radius at a time so each contact
+// is resolved on the side where it began. Offset capsules rotate about the joint.
+fn turn_clear(world: &World, physics: &Physics, limb: Entity, place: &mut Transform, to: Quat) {
+    let from = place.rotation;
+    let mut steps = 1;
+    if let Some((a, b, radius)) = world.get::<Collider>(limb).and_then(|c| c.capsule_at(place))
+        && radius > 0.
+    {
+        let reach = place.position.distance_to(a).max(place.position.distance_to(b));
+        steps = ((from.angle_to(to) * reach / (0.75 * f64::from(radius))).ceil() as u32).max(1);
+    }
+    // Bound work on very long, narrow shapes. Finish the turn on later ticks.
+    for i in 1..=steps.min(64) {
+        place.rotation = if i == steps { to } else { from.slerp(to, f64::from(i) / f64::from(steps)).normalized() };
+        let mut offset = Vec3::ZERO;
+        physics.penetrations(limb, Some(place), &Filter::all().still(), |_, normal, depth| {
+            offset += normal * (f64::from(depth) - normal.dot(offset)).max(0.);
+        });
+        place.position += offset;
+    }
+}
+
 // A fast sweep can stop just one limb. Keep each joint attached to the corrected
 // parent while leaving a child on the floor whenever its solved pose still fits.
 fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library, entity: Entity, doll: &Doll) -> bool {
@@ -377,18 +400,17 @@ fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library,
     for (i, (p, &limb)) in plan.limbs.iter().zip(&doll.limbs).enumerate() {
         let Some(parent) = p.parent.map(usize::from).filter(|&j| j < i) else { continue };
         let Some(joint) = world.get::<Joint>(limb) else { continue };
-        let Joint { kind: JointKind::Limb { aim, .. }, to_anchor: Some(other), .. } = joint else { continue };
+        let JointKind::Limb { aim, .. } = &joint.kind else { continue };
+        let Some((here, there)) =
+            physics.joint_anchors(limb, joint).or_else(|| joint.to_anchor.map(|other| (joint.anchor, other)))
+        else {
+            continue;
+        };
         let up = poses[parent];
         let b = &mut poses[i];
         if let Some(turn) = turn_back(p, up.rotation.inverse() * b.rotation, *aim, elapsed, quiet) {
-            b.rotation = (up.rotation * turn).normalized();
-            let mut offset = Vec3::ZERO;
-            physics.penetrations(limb, Some(b), &Filter::all().still(), |_, normal, depth| {
-                offset += normal * (f64::from(depth) - normal.dot(offset)).max(0.);
-            });
-            b.position += offset;
+            turn_clear(world, physics, limb, b, (up.rotation * turn).normalized());
         }
-        let (here, there) = physics.joint_anchors(limb, joint).unwrap_or((joint.anchor, *other));
         anchors[i] = Some((parent, up.rotation * there - b.rotation * here));
     }
 

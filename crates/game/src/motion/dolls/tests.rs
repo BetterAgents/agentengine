@@ -6,6 +6,7 @@ use agentengine_animation::mannequin;
 enum Case {
     Fall,
     PullHead,
+    Implicit,
     RemoveJoint,
     MovedLoss,
     MovedRefusal,
@@ -82,6 +83,10 @@ impl Game for DropTest {
                 (Case::Leap, 3) => world.get_mut::<Transform>(figure).unwrap().position.y += 1.,
                 (Case::FromHeight, 3) => step.limp(world, figure, Blow { at: Vec3::UP, way: Vec3::ZERO }),
                 (Case::Leap | Case::FromHeight, _) => {}
+                (Case::Implicit, 7) => {
+                    let child = head(world);
+                    world.get_mut::<Joint>(child).unwrap().to_anchor = None;
+                }
                 (Case::RemoveJoint, 7) => {
                     let head = turn_head(world);
                     world.remove::<Joint>(head);
@@ -207,6 +212,25 @@ fn a_broken_joint_is_named_with_angle_bone_and_tick() {
         overlay.write_png(folder.join("head-dolls.png")).unwrap();
         println!("{report}");
     }
+}
+
+#[test]
+fn the_solver_can_supply_the_other_anchor_of_a_limb() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::Implicit;
+    play.step(6);
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    let game = play.game();
+    let child = head(&game.world);
+    let joint = game.world.get::<Joint>(child).unwrap();
+    assert!(joint.to_anchor.is_none());
+    assert!(game.physics.joint_anchors(child, joint).is_some());
+    assert_eq!(report.dolls[0].ticks, [7; 2]);
+    assert!(report.find(About::Dolls).is_none(), "{report}");
 }
 
 #[test]
@@ -644,6 +668,94 @@ impl Sample {
     }
 }
 
+/// The parent offset was one metre when fastened, even though it reads half that in the joint.
+fn fastened(implicit: bool) -> Sample {
+    let mut sample = Sample::new();
+    let child = sample.limbs[1];
+    sample.world.get_mut::<Joint>(child).unwrap().to_anchor = (!implicit).then_some(Vec3::UP * 0.5);
+    sample.world.insert(child, Transform::at(Vec3::UP));
+    let mut watch = DollObservation::default();
+    let anchors = Some((Vec3::ZERO, Vec3::UP));
+    watch.sample(&sample.world).solved.insert(child, Solved { anchors, asleep: false, depth: None });
+    sample.falls.record(&sample.world, &sample.library, Some(&watch), &Beat { tick: 7, ..Beat::default() });
+    sample
+}
+
+#[test]
+fn a_frozen_gap_uses_the_held_frames_and_the_current_pose() {
+    for implicit in [false, true] {
+        let mut sample = fastened(implicit);
+        let mut world = std::mem::take(&mut sample.world);
+        sample.falls.record(&world, &sample.library, None, &Beat { tick: 8, ..Beat::default() });
+        world.get_mut::<Transform>(sample.limbs[1]).unwrap().position.x += 0.12;
+        sample.falls.record(&world, &sample.library, None, &Beat { tick: 9, ..Beat::default() });
+        let (fall, findings) = sample.finish();
+        let gap = fall.gap.unwrap();
+        assert_eq!(gap.tick, 9);
+        assert!((gap.size - 120.).abs() < 0.001, "{gap:?}");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].fault, "gap");
+    }
+}
+
+#[test]
+fn a_frozen_joint_does_not_borrow_offsets_from_another_world_or_fastening() {
+    use agentengine_reflect::{Reader, load_with, save};
+    use std::sync::Arc;
+
+    for change in ["clone", "restore", "anchor", "axis"] {
+        let mut sample = fastened(false);
+        let child = sample.limbs[1];
+        let world = &mut sample.world;
+        match change {
+            "clone" => *world = world.clone(),
+            "restore" => {
+                let reader = Reader::strict().give(Arc::new(world.types().clone()));
+                *world = load_with::<World>(&save(world), reader).unwrap().0;
+            }
+            "anchor" => world.get_mut::<Joint>(child).unwrap().to_anchor = None,
+            _ => {
+                let JointKind::Limb { axis, .. } = &mut world.get_mut::<Joint>(child).unwrap().kind else {
+                    unreachable!()
+                };
+                *axis = Vec3::RIGHT;
+            }
+        }
+        world.get_mut::<Transform>(child).unwrap().position.y = 0.5;
+        sample.falls.record(world, &sample.library, None, &Beat { tick: 8, ..Beat::default() });
+        let (fall, findings) = sample.finish();
+        assert_eq!(fall.ticks, [7, 8], "{change}");
+        assert_eq!(fall.gap.unwrap().size, 0., "{change}");
+        assert!(findings.is_empty(), "{change}: {findings:?}");
+    }
+}
+
+#[test]
+fn an_implicit_joint_can_be_refused_after_a_good_solve() {
+    let mut sample = fastened(true);
+    let child = sample.limbs[1];
+    let mut watch = DollObservation::default();
+    watch.sample(&sample.world).solved.insert(child, Solved { anchors: None, asleep: false, depth: None });
+    sample.falls.record(&sample.world, &sample.library, Some(&watch), &Beat { tick: 8, ..Beat::default() });
+    sample.world.get_mut::<Transform>(child).unwrap().position.x += 0.12;
+    sample.falls.record(&sample.world, &sample.library, None, &Beat { tick: 9, ..Beat::default() });
+    let (fall, findings) = sample.finish();
+    assert_eq!(fall.gap.unwrap().size, 0.);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!((findings[0].fault, findings[0].ticks), ("broken", [8; 2]));
+    assert!(findings[0].what.contains(UNFASTENED));
+}
+
+#[test]
+fn a_watch_started_frozen_has_no_evidence_of_the_fastening_scale() {
+    let mut sample = fastened(false);
+    sample.falls = Falls::default();
+    sample.falls.record(&sample.world, &sample.library, None, &Beat { tick: 8, ..Beat::default() });
+    let (fall, findings) = sample.finish();
+    assert!(fall.gap.is_none(), "{fall:?}");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
 #[test]
 fn the_first_solve_is_checked_even_when_most_of_the_twist_was_inherited() {
     let mut sample = Sample::new();
@@ -786,7 +898,9 @@ fn a_short_script_cannot_hide_a_bad_rest_or_a_missing_joint() {
 fn changing_a_live_limb_scale_does_not_refasten_the_anchors_in_the_report() {
     // First double a parent with a 550 mm offset. Then fasten both ends at non-unit
     // scales and move the child after the solve, so the real gap must still be seen.
-    for (parent_scale, child_scale, own, moved) in [(1., 1., Vec3::ZERO, 0.), (2., 1.5, Vec3::RIGHT * 0.1, 0.12)] {
+    for (parent_scale, child_scale, own, moved) in
+        [(1., 1., Vec3::ZERO, 0.), (2., 1., Vec3::ZERO, 0.), (2., 1.5, Vec3::RIGHT * 0.1, 0.12)]
+    {
         let mut sample = Sample::new();
         let [parent, child, _] = sample.limbs;
         let world = &mut sample.world;
@@ -811,6 +925,9 @@ fn changing_a_live_limb_scale_does_not_refasten_the_anchors_in_the_report() {
         watch.after(world, &physics);
         world.get_mut::<Transform>(child).unwrap().position.z += moved;
         sample.falls.record(world, &sample.library, Some(&watch), &Beat { tick: 7, ..Beat::default() });
+        // A frozen tick leaves the same scaled offsets fastened in the solver.
+        watch.clear();
+        sample.falls.record(world, &sample.library, Some(&watch), &Beat { tick: 8, ..Beat::default() });
         let (fall, findings) = sample.finish();
         let gap = fall.gap.unwrap();
         assert!((gap.size - f64::from(moved) * 1000.).abs() < 0.001, "{gap:?}");
