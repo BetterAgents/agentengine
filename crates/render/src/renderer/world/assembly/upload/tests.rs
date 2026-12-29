@@ -33,13 +33,14 @@ fn the_worker_groups_the_original_slots_even_after_edits() -> Result<()> {
     let mut parts = Assembly::new(vec![part(&a, 2.), part(&b, 3.), part(&b, 6.), part(&a, 10.), part(&b, 11.)])?;
     parts.set(1, None)?;
     let version = (parts.identity.0, parts.generation, parts.revision());
-    let upload = Upload::start(&parts);
+    let upload = Upload::start(&parts, Features::empty());
     parts.set(0, None)?;
     parts.set(1, Some(part(&a, 7.)))?;
     let Stage::Preparing(Some(job)) = upload.stage else { unreachable!() };
     let transfer = job.collect().unwrap();
     let bank = &transfer.bank;
     assert!(bank.buffers.is_none());
+    assert!(bank.ray_copies.is_none());
     assert_eq!((bank.identity, bank.generation, bank.revision), version);
     assert_eq!(bank.membership, [Some(0), None, Some(1), Some(0), Some(1)]);
     assert_eq!(transfer.packed.source[0].model[0][3], 2.);
@@ -61,7 +62,7 @@ fn the_worker_groups_the_original_slots_even_after_edits() -> Result<()> {
 fn polling_a_late_worker_keeps_its_result_for_an_exact_picture() -> Result<()> {
     let gpu = Gpu::headless()?;
     let parts = Assembly::default();
-    let mut upload = Upload::start(&parts);
+    let mut upload = Upload::start(&parts, Features::empty());
     // Hold the result back, independent of the speed and size of the job pool.
     let Stage::Preparing(job) = &mut upload.stage else { unreachable!() };
     let result = job.take().unwrap().collect().unwrap();
@@ -89,8 +90,8 @@ fn only_requested_bytes_cross_to_the_card_even_across_the_two_buffers() -> Resul
     let mesh = triangle()?;
     let mut parts = Assembly::new(vec![part(&mesh, 2.), part(&mesh, 6.), part(&mesh, 11.)])?;
     parts.set(1, None)?;
-    let mut upload = Upload::start(&parts);
-    let expected = Bank::new(&parts, 3).fill(parts.slots()).arrays().concat();
+    let mut upload = Upload::start(&parts, Features::empty());
+    let expected = Bank::new(&parts, 3).fill(parts.slots(), Features::empty()).arrays().concat();
     let mut scene = Scene::new();
     let id = scene.add(parts);
     let mut view = Assemblies::default();
@@ -133,7 +134,7 @@ fn views_keep_the_old_bank_until_adoption_but_do_not_keep_its_geometry() -> Resu
     let mesh = triangle()?;
     let mut scene = Scene::new();
     let parts = Assembly::new(vec![part(&mesh, 2.)])?;
-    let mut old = Upload::start(&parts);
+    let mut old = Upload::start(&parts, Features::EXPERIMENTAL_RAY_QUERY);
     let id = scene.add(parts);
     let bytes = old.finish(&gpu, true)?.unwrap();
     old.write(&gpu, 0..bytes)?;
@@ -141,6 +142,7 @@ fn views_keep_the_old_bank_until_adoption_but_do_not_keep_its_geometry() -> Resu
     first.adopt(id, &old)?;
     second.adopt(id, &old)?;
     assert_eq!(first.buffers(id), second.buffers(id));
+    assert!(std::ptr::eq(first.ray_copies(id).unwrap(), second.ray_copies(id).unwrap()));
     assert!(Arc::ptr_eq(&first.groups(id).next().unwrap().slots, &second.groups(id).next().unwrap().slots));
     let surface = upload_part(&gpu.device, load(&mesh.surfaces()[0], true)?)?;
     let weak = Arc::downgrade(&surface);
@@ -157,7 +159,7 @@ fn views_keep_the_old_bank_until_adoption_but_do_not_keep_its_geometry() -> Resu
     assert_eq!(first.banks[&id].bank().revision, 0);
     let mut empty = Assembly::new(vec![part(&mesh, 3.)])?;
     empty.set(0, None)?;
-    let mut new = Upload::start(&empty);
+    let mut new = Upload::start(&empty, Features::EXPERIMENTAL_RAY_QUERY);
     scene[id].content = Content::Assembly(empty);
     first.sync_filtered(&gpu, &scene, 1, &mut uploaded, |_| true)?;
     assert_eq!(uploaded, 0);
@@ -170,6 +172,8 @@ fn views_keep_the_old_bank_until_adoption_but_do_not_keep_its_geometry() -> Resu
     drop((old, new));
     let Content::Assembly(a) = &scene[id].content else { unreachable!() };
     assert!(first.is_vacant(id, a));
+    assert_eq!(first.ray_copies(id).unwrap().get(0), None);
+    assert_eq!(second.ray_copies(id).unwrap().get(0), Some(part(&mesh, 2.).instance));
     assert_eq!(second.groups(id).count(), 1);
     assert_ne!(first.buffers(id), second.buffers(id));
     scene.remove(id);
@@ -199,5 +203,30 @@ fn eager_loading_skips_streamed_nodes_including_hidden_siblings() -> Result<()> 
     scene[hidden].visible = true;
     view.sync(&gpu, &scene, 1, &mut uploaded)?;
     assert_eq!(uploaded, 16_387);
+    Ok(())
+}
+
+#[test]
+fn sparse_ray_copies_share_untouched_pages_and_preserve_holes() -> Result<()> {
+    let mesh = triangle()?;
+    let mut parts = vec![None; Assembly::MAX];
+    let last = parts.len() - 1;
+    parts[0] = Some(part(&mesh, 0.1));
+    parts[last] = Some(part(&mesh, 0.35));
+    let before = RayCopies::new(&parts, parts.len());
+    let mut after = before.clone();
+    assert_eq!(before.pages.iter().flatten().count(), 2);
+    assert_eq!(before.get(last + 1), None);
+    after.set(1, Some(&part(&mesh, 0.125)));
+    after.set(0, None);
+    assert_eq!(before.get(0), Some(part(&mesh, 0.1).instance));
+    assert_eq!(before.get(1), None);
+    assert_eq!(after.get(0), None);
+    assert_eq!(after.get(1), Some(part(&mesh, 0.125).instance));
+    let i = last / PAGE;
+    assert!(Arc::ptr_eq(before.pages[i].as_ref().unwrap(), after.pages[i].as_ref().unwrap()));
+    after.set(last, None);
+    assert_eq!(after.pages.iter().flatten().count(), 1);
+    assert_eq!(before.get(last), Some(part(&mesh, 0.35).instance));
     Ok(())
 }
