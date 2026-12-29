@@ -387,3 +387,35 @@ fn new_code_takes_over_what_the_old_one_has_kept() {
     // The recording of all that needs no reload.
     play.check().unwrap();
 }
+
+#[test]
+fn a_question_counts_only_since_the_mod_may_answer_it() {
+    let (root, mut play) = with("answers = ['price']", &fixed(json!([]), json!(1)));
+    play.step(20);
+    install(root.path(), "lamps", "answers = ['price', 'damage']", &fixed(json!([]), json!(1)));
+    std::thread::sleep(std::time::Duration::from_millis(130));
+    play.step(10).send(Command::Hit(2.)).step(1);
+    assert_eq!(play.game().life, 999., "{}", told(&play));
+    let asks = play.host.session.state.mods_memory().unwrap().asks;
+    assert_eq!(asks["price"], [1]);
+    assert!(asks["damage"].len() == 1 && asks["damage"][0] > 20, "{asks:?}");
+    play.check().unwrap();
+}
+
+#[test]
+fn a_save_asks_for_a_mod_with_code_alone_and_a_recording_does_not() {
+    let (root, mut play) = with(WANTS, &counting());
+    go(&mut play, 50);
+    let save = play.save_bytes();
+    let file = root.path().join("a.replay");
+    play.record(&file).unwrap();
+    let replay = agentengine_sim::Replay::from_bytes(&fs::read(&file).unwrap()).unwrap();
+    let mut plain = Play::<Town>::at(root.path().into(), 1, None).unwrap();
+    assert!(crate::recording::missing_mods(&replay, plain.host.session.base()).is_empty());
+    let fault = plain.load_bytes(&save).unwrap_err().to_string();
+    assert!(fault.contains("lamps"), "{fault}");
+    plain.load_without_missing_mods(&save).unwrap();
+    assert_eq!((plain.tick(), plain.game().score), (Tick(50), play.game().score));
+    plain.step(10);
+    assert_eq!(plain.game().score, play.game().score, "nobody writes it any more");
+}

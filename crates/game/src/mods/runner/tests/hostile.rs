@@ -8,7 +8,7 @@ fn code_that_never_ends_or_breaks_stops_nothing_and_is_off_after_a_while() {
     let endless = "loop br 0 end unreachable";
     let quiet = packed(json!([[], null]));
     for (begin, tick, answer) in [("", endless, REPLY), ("", "unreachable", REPLY), (endless, REPLY, REPLY)] {
-        let (_root, mut play) = with(WANTS, &guest(begin, tick, answer, &[quiet.clone()]));
+        let (_root, mut play) = with(WANTS, &guest(begin, tick, answer, std::slice::from_ref(&quiet)));
         go(&mut play, 100);
         assert_eq!((play.tick().0, play.game().price), (100, 200));
         let log = told(&play);
@@ -23,6 +23,33 @@ fn code_that_never_ends_or_breaks_stops_nothing_and_is_off_after_a_while() {
     go(&mut play, 100);
     assert_eq!(play.game().price, 200);
     play.check().unwrap();
+}
+
+#[test]
+fn a_mod_that_wants_more_memory_than_there_is_for_it_is_stopped() {
+    let grow = "loop i32.const 1 memory.grow i32.const -1 i32.ne br_if 0 end REPLY0";
+    let (_root, mut play) = with(WANTS, &guest("", grow, "REPLY0", &[packed(json!([[["write", "score", 5]], null]))]));
+    go(&mut play, 100);
+    assert_eq!((play.game().score, play.game().price), (0, 200));
+    assert!(told(&play).contains("disabled after 60 consecutive failed ticks"), "{}", told(&play));
+    play.check().unwrap();
+}
+
+#[test]
+fn a_mod_can_keep_much_in_every_tick_but_not_more_than_its_share() {
+    let kept = packed(json!([[], "x".repeat(60_000)]));
+    let (_root, mut play) = with("", &guest("", "REPLY0", "REPLY0", &[kept]));
+    play.step(200);
+    assert!(play.log().is_empty(), "{}", told(&play));
+    // A save has it once, with two letters for a byte.
+    let size = play.save_bytes().len();
+    assert!((120_000..130_000).contains(&size), "{size}");
+    play.check().unwrap();
+    // More than that is a failed tick.
+    let large = packed(json!([[["write", "score", 5]], "x".repeat(70_000)]));
+    let (_root, mut play) = with(WANTS, &guest("", "REPLY0", "REPLY0", &[large]));
+    play.step(3);
+    assert!(play.game().score == 0 && told(&play).contains("mod `lamps`: "), "{}", told(&play));
 }
 
 #[test]

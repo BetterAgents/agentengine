@@ -26,7 +26,9 @@ fn a_tick_with_a_hundred_reads() {
         let mut play = play(&root, &["lamps"]);
         let world = &mut play.game_mut().world;
         let lamps: Vec<_> = (2..100).map(|at| world.spawn(&format!("lamp-{at}"))).collect();
-        lamps.iter().for_each(|one| drop(world.insert(*one, Lamp { power: 1. })));
+        for one in &lamps {
+            world.insert(*one, Lamp { power: 1. });
+        }
         (100..many).for_each(|at| _ = world.spawn(&format!("stone-{at}")));
         let base = play.host.session.base().clone();
         let layers = base.layers.as_ref().unwrap();

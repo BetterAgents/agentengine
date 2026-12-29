@@ -1,5 +1,6 @@
 //! Files that mods put over those of a game. Installing one does nothing: the game has to allow it with
 //! `settings.mods.files`, and the player has to choose it in a [Selection]. `docs/Mods.md` has the guide.
+//! Their code needs `settings.mods.code` and a [Consent] of its own, and runs in a sandbox.
 //!
 //! ```no_run
 //! # use agentengine_game::mods::{Choice, Selection};
