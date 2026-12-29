@@ -1,6 +1,6 @@
 use crate::{
     Air, Frame, Listener, LowPass, Place, Source, Spatial, Tap,
-    air::Shared,
+    air::{Falloff, Shared},
     db_to_linear,
     dsp::{Coeff, Filter},
     respond::Unit,
@@ -138,10 +138,21 @@ impl Playback {
     /// What lies between this play and the ear from now on. It takes no command, so it can change
     /// for each sound in each picture. Pitch glides over 1024 frames.
     /// Gains and filters glide over 512 frames unless the player requests a longer volume glide.
+    /// Restores the player's own falloff after [`Self::set_air_with_falloff`].
     /// Out-of-range values leave the previous settings in place.
     pub fn set_air(&self, air: Air) {
         if air.good() {
-            self.air.store(air.for_mixer());
+            self.air.store(air.for_mixer(), None);
+        }
+    }
+
+    /// Like [`Self::set_air`], also overriding this play's spatial unit size,
+    /// maximum distance and maximum dB. Useful when a flat camera zooms.
+    /// Other spatial settings, including position, stay with the player.
+    pub fn set_air_with_falloff(&self, air: Air, spatial: Spatial) {
+        let Spatial { unit_size, max_distance, max_db, .. } = spatial;
+        if air.good() && unit_size.is_finite() && unit_size > 0. && max_distance.is_finite() && valid_volume(max_db) {
+            self.air.store(air.for_mixer(), Some(Falloff { unit_size, max_distance, max_db }));
         }
     }
 }
@@ -278,6 +289,7 @@ impl Controller {
                 shelf: Filter::default(),
                 muffle: Filter::default(),
                 air,
+                falloff: None,
                 version: 0,
                 filtered: false,
                 sent: Ramp::default(),
@@ -516,6 +528,7 @@ struct Voice {
     muffle: Filter,
     /// Last complete value, retained while a writer is busy.
     air: Air,
+    falloff: Option<Falloff>,
     version: u64,
     filtered: bool,
     sent: Ramp,
@@ -607,6 +620,11 @@ impl Voice {
             let frames = (p.glide * rate as f32) as usize;
             let volume = db_to_linear(p.volume_db);
             let (mut gain, near) = if let Some(mut spatial) = p.spatial {
+                if let Some(falloff) = self.falloff {
+                    spatial.unit_size = falloff.unit_size;
+                    spatial.max_distance = falloff.max_distance;
+                    spatial.max_db = falloff.max_db;
+                }
                 if let Some(from) = air.from {
                     spatial.position = from;
                 }
