@@ -51,8 +51,14 @@ Keep the marker still and slide a solid panel across it. Physics measures the pa
 Without physics, set `open = false` in `opening` when the door shuts.
 
 In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
-listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
+listener, a single name for one opening, `"gap"` for an unmarked path around the nearest wall or `"mesh"`
+for a longer one, as below. `way` is the distance travelled,
 `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+
+A game with a `Navigation` needs no marks for its doorways. Where no gap is near, the sound takes the walking
+path from the ear, if the physics leaves it free at the height of a head. A way with more than eight turns counts
+as blocked: the sound comes dull through the wall, and `inspect` shows `muffled` instead of `via`. Mark a window or
+a hatch, as nobody walks through it. A closed door stops the sound even if the mesh leads through it.
 
 ## Hear motion and distance
 

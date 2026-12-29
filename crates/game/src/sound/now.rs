@@ -536,6 +536,7 @@ impl Now {
             if let Some(route) = route {
                 let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
                 entry["via"] = match via.as_slice() {
+                    [] if track.is_some_and(|track| track.via_mesh) => "mesh".into(),
                     [] => "gap".into(),
                     [one] => one.as_str().into(),
                     _ => json!(via),

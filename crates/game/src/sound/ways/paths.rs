@@ -4,7 +4,7 @@ use super::doors::Choice;
 use super::obstacles::Obstacles;
 use super::{Doors, Finder, Route};
 use crate::game::{Place, Sound};
-use crate::sound::far::Mesh;
+use crate::sound::far::{Mesh, Trail};
 use crate::sound::gaps::Gaps;
 use crate::sound::motion::Motion;
 use crate::sound::rays::Rays;
@@ -25,7 +25,7 @@ pub type Shared = RefCell<Option<Box<Paths>>>;
 #[derive(Default)]
 pub struct Paths {
     pub doors: Doors,
-    mesh: Mesh,
+    pub(in crate::sound) mesh: Mesh,
     tracks: Vec<Track>,
     picture: u64,
     next: usize,
@@ -67,6 +67,9 @@ pub struct Track {
     proven: bool,
     choice: Choice,
     gaps: Gaps,
+    trail: Trail,
+    /// Whether the route comes from the walking mesh.
+    pub via_mesh: bool,
     pub wall: f32,
     pub route: Option<Route>,
     pub air: Air,
@@ -120,6 +123,7 @@ impl Paths {
             && self.poses == poses(around)
             && places.eq(self.preview.iter().copied())
             && self.doors.matches(&ask, &around.rooms())
+            && self.mesh.fresh(&ask)
             && self.obstacles.matches(&ask)
     }
 
@@ -139,16 +143,15 @@ impl Paths {
             track.direct = None;
             track.choice = Choice::default();
             track.gaps = Gaps::default();
+            track.trail = Trail::default();
             track.route = None;
         }
     }
 
-    /// Cover the straight lines, the largest unmarked detour and the marks in
-    /// range. A cached gap may still be a quarter metre from the new endpoints.
-    fn walls(&mut self, ask: &Rays, ear: Vec3, range: f32, echo: bool) {
-        if !ask.physics || self.tracks.is_empty() && !echo {
-            return;
-        }
+    /// Cover the straight lines, the largest unmarked detour, the ways over
+    /// the mesh and the marks in range. A cached gap may still be a quarter
+    /// metre from the new endpoints.
+    fn area(&self, ask: &Rays, ear: Vec3, range: f32, echo: bool) -> Aabb {
         let mut area = Aabb::new(ear, Vec3::ZERO);
         if !self.tracks.is_empty() {
             for track in &self.tracks {
@@ -157,7 +160,17 @@ impl Paths {
             let margin = ASIDE[ASIDE.len() - 1].max(ABOVE[ABOVE.len() - 1]) + 0.25;
             area = area.grow(margin * f64::from(ask.metre));
         }
-        let area = self.doors.area(area, ear, range, echo);
+        for trail in self.tracks.iter().filter_map(|track| track.trail.area()) {
+            area = area.merge(trail);
+        }
+        self.doors.area(area, ear, range, echo)
+    }
+
+    fn walls(&mut self, ask: &Rays, ear: Vec3, range: f32, echo: bool) {
+        if !ask.physics || self.tracks.is_empty() && !echo {
+            return;
+        }
+        let area = self.area(ask, ear, range, echo);
         let changes = self.obstacles.changes(ask, area);
         if changes.is_empty() {
             return;
@@ -170,6 +183,7 @@ impl Paths {
                 track.direct = None;
             }
             track.gaps.invalidate(&changes);
+            track.trail.invalidate(&changes);
         }
     }
 
@@ -327,6 +341,7 @@ impl Paths {
             );
             if track.wall == 0. {
                 track.gaps = Gaps::default();
+                track.trail = Trail::default();
             } else if !track.marked
                 && let Some(wall) = wall
             {
@@ -416,11 +431,19 @@ impl Paths {
         // 3. The unmarked edges, then the walking mesh. A search stopped in
         // mid-leg continues next picture, starting with the next waiting sound.
         let mut next = self.gap;
-        let mut far = 0;
+        self.mesh = Mesh::default();
+        // A known way over the mesh needs only its two ends. Check them
+        // before new searches can use up the rays.
+        for track in &mut self.tracks {
+            if track.route.is_none() && track.trail.is_open() {
+                self.mesh.route(ask, &mut track.trail, ear, track.at, track.reach);
+            }
+        }
         for n in 0..count {
             let index = (self.gap + n) % count;
             let track = &mut self.tracks[index];
             let mut path = track.route.take();
+            track.via_mesh = false;
             // Spend only spare approach rays on the precise edge of a
             // shutter. All voices have had their ordinary turn by now.
             if track.marked && ask.physics {
@@ -433,17 +456,16 @@ impl Paths {
                 if track.marked {
                     track.gaps.behind(wall, ear, track.at, flat);
                 }
-                let before = ask.remaining();
+                let (before, searches) = (ask.remaining(), self.mesh.searches);
                 path = track.gaps.routes(&ask.share(96), ear, track.at, track.reach);
-                if track.marked && path.as_ref().is_some_and(|way| self.doors.crosses_closed(track.at, way)) {
-                    path = None;
+                let closed = |way: &Route| track.marked && self.doors.crosses_closed(track.at, way);
+                let shut = path.as_ref().is_some_and(closed);
+                if shut || path.is_none() && (track.gaps.failed() || track.trail.is_open()) {
+                    path = self.mesh.route(ask, &mut track.trail, ear, track.at, track.reach);
+                    path = path.filter(|way| !closed(way));
+                    track.via_mesh = path.is_some();
                 }
-                if path.is_none() && track.gaps.failed() && ask.remaining() > 0 && far < 2 {
-                    far += 1;
-                    next = index + 1;
-                    path = self.mesh.routes(ask, ear, track.at, track.reach);
-                }
-                if ask.remaining() < before {
+                if ask.remaining() < before || self.mesh.searches > searches {
                     next = index + 1;
                 }
             }
@@ -455,6 +477,12 @@ impl Paths {
             track.follow(glide);
         }
         self.gap = next;
+        if self.mesh.searches > 0 {
+            // A new way can reach outside the old box. Record those walls
+            // now, so that one removed before the next picture is seen.
+            let area = self.area(ask, ear, range, echo);
+            self.obstacles.changes(ask, area);
+        }
         self.rays = ask.spent.get();
     }
 }

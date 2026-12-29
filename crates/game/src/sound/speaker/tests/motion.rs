@@ -1172,6 +1172,98 @@ fn a_disabled_scene_and_sounds_without_a_place_keep_the_same_samples() {
 }
 
 #[test]
+#[cfg(feature = "physics")]
+fn a_mesh_turn_sets_the_onset_the_pitch_and_the_stop() {
+    use crate::sound::far::tests::{EAR, Hall, SOURCE, corner};
+
+    fn picture(stage: &mut Stage, hall: &Hall) -> Vec<Frame> {
+        let cues = observe(stage, Told::default());
+        stage.around(|speaker, around, wanted, library, now| {
+            let actual = Cell::new(0);
+            let walls = |from, to, flat| {
+                actual.set(actual.get() + 1);
+                hall.physics.wall_between(from, to, flat)
+            };
+            let live =
+                Around { game: Some(hall), motion: now.motion.as_deref(), now: Some(now), walls: &walls, ..*around };
+            speaker.play(cues, &live, library);
+            speaker.listen(&live, wanted, library, 1. / 60.);
+            assert_eq!(speaker.space.rays, actual.get());
+            assert!(actual.get() <= 160);
+        });
+        stage.room.advance(PICTURE);
+        std::mem::take(&mut stage.room.frames)
+    }
+
+    let mut stage = Stage::new();
+    let (world, mut hall) = corner();
+    stage.world = world;
+    stage.ear = EAR;
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, Hearing { walls: true, doors: true, ..hearing(true) });
+    stage.file("assets.toml", r#"sound = [{ files = ["note.wav"], compress = false }]"#);
+    stage.file("note.wav", wav(RATE, &tone(1., 1000., 0.25)));
+    let who = stage.at(SOURCE.x, SOURCE.y, SOURCE.z);
+    stage.world.with(who, SoundSource { range: Some(150.), ..SoundSource::new("note.wav") });
+    let mut frames = picture(&mut stage, &hall);
+    let delay = stage.speaker.going[0].way.after;
+    {
+        let paths = stage.now.paths.borrow();
+        let path = paths.as_ref().unwrap().get(&stage.speaker.going[0].sound).unwrap();
+        assert!(path.via_mesh);
+        assert_eq!(delay, path.route.unwrap().length / 343.);
+        assert!(delay > EAR.distance_to(SOURCE) as f32 / 343.);
+    }
+    for _ in 1..18 {
+        frames.extend(picture(&mut stage, &hall));
+    }
+    let first = frames.iter().position(|&sample| sample != [0.; 2]).unwrap();
+    assert!(first.abs_diff((delay * RATE as f32).round() as usize) < 8, "first frame {first}, delay {delay}");
+
+    // Travel towards the last turn, nearly across the direct line of sight.
+    let mut moving = Vec::new();
+    let mut expected = 0.;
+    for frame in 0..10 {
+        stage.world.get_mut::<Transform>(who).unwrap().position.x += 0.5;
+        let samples = picture(&mut stage, &hall);
+        if frame >= 4 {
+            let paths = stage.now.paths.borrow();
+            let path = paths.as_ref().unwrap().get(&stage.speaker.going[0].sound).unwrap();
+            assert!(path.via_mesh);
+            let last = path.route.unwrap().last;
+            expected += 1000. * 343. / (343. + 30. * last.x);
+            moving.extend(samples);
+        }
+    }
+    let expected = expected / 6.;
+    let measured = hertz(&moving);
+    assert!(expected > 1060. && (measured / expected - 1.).abs() < 0.003, "{measured} Hz, expected {expected}");
+
+    // The door shuts as the loop stops. The end still takes the way it knew.
+    let detour = stage.speaker.going[0].way.detour;
+    assert!(detour > 1.);
+    stage.wall([21., 12., 0.], [6., 24., 0.25]);
+    hall.physics.sync(&mut stage.world);
+    stage.world.get_mut::<SoundSource>(who).unwrap().on = false;
+    let mut tail = picture(&mut stage, &hall);
+    let after = (EAR.distance_to(stage.world.global(who).origin) as f32 + detour) / 343.;
+    {
+        let one = &stage.speaker.going[0];
+        let paths = stage.now.paths.borrow();
+        let path = paths.as_ref().unwrap().get(&one.sound).unwrap();
+        assert!(!path.via_mesh && path.route.is_none() && path.wall > 0.99);
+        assert!((one.way.after - after).abs() < 1. / RATE as f32);
+    }
+    for _ in 1..24 {
+        tail.extend(picture(&mut stage, &hall));
+    }
+    let last = tail.iter().rposition(|&frame| frame != [0.; 2]).unwrap();
+    let expected = ((after + FADE) * RATE as f32).round() as usize;
+    assert!(last.abs_diff(expected) < 8, "last frame {last}, expected {expected}");
+    assert!(stage.speaker.going.is_empty());
+}
+
+#[test]
 #[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
 fn capture_car() -> Result<()> {
     let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
