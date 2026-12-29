@@ -499,14 +499,21 @@ struct Slot<'a> {
 
 impl Animator {
     /// Let `seconds` pass. Returns how far root motion moves the entity, in its own space. The steps of the figure are
-    /// `size` times longer than those of its model.
-    pub(crate) fn step(&mut self, machine: &Machine, seconds: f64, size: f64, entity: Entity, tick: u64) -> Travel {
+    /// `size` times longer than those of its model. The flag is a timed handover on the base track.
+    pub(crate) fn step(
+        &mut self,
+        machine: &Machine,
+        seconds: f64,
+        size: f64,
+        entity: Entity,
+        tick: u64,
+    ) -> (Travel, bool) {
         self.fired.clear();
         self.problem.clear();
         if self.paused > 0 {
             self.paused -= 1;
             self.moved = Vec3::ZERO;
-            return Travel::default();
+            return (Travel::default(), false);
         }
         let mut problem = String::new();
         for (name, first) in &machine.graph.parameters {
@@ -536,7 +543,8 @@ impl Animator {
 
         let (fade, passed) = (self.fade, seconds * self.speed);
         let before = std::mem::take(&mut self.open);
-        let mut told = Told { fired: &mut self.fired, open: &mut self.open, before: &before, problem: &mut problem };
+        let mut told =
+            Told { fired: &mut self.fired, open: &mut self.open, before: &before, problem: &mut problem, limp: false };
         let time = Passed { seconds, clip: passed, size, entity, tick };
         let given = &self.parameters;
         let mut slot = Slot { layer: "", state: &mut self.state, playing: &mut self.playing };
@@ -551,6 +559,7 @@ impl Animator {
             let mut slot = Slot { layer: name, state: &mut track.state, playing: &mut track.playing };
             slot.step(machine, given, fade, time, &mut told);
         }
+        let limp = told.limp;
         for closed in before.iter().filter(|window| !self.open.contains(window)) {
             self.fired.push(format!("{closed}.end"));
         }
@@ -580,7 +589,7 @@ impl Animator {
         }
         self.moved = travel.distance;
         self.problem = problem;
-        travel
+        (travel, limp)
     }
 }
 
@@ -602,6 +611,7 @@ pub(crate) struct Told<'a> {
     /// The windows that were open before.
     pub before: &'a [String],
     pub problem: &'a mut String,
+    pub limp: bool,
 }
 
 impl Slot<'_> {
@@ -691,6 +701,18 @@ impl Slot<'_> {
                         now(facts, from_time, from_phase)
                     };
                     let last = now(facts, playing.time, playing.phase);
+                    if self.layer.is_empty()
+                        && let Some(at) = state.limp
+                        && (0.0..=facts.length as f32).contains(&(at as f32))
+                    {
+                        // Equal endpoints can still enclose a whole cycle.
+                        // Gaits keep phase together even across clips of different lengths.
+                        let elapsed = passed * state.speed;
+                        let cycle = if facts.gait { elapsed * mix.cycles >= 1. } else { elapsed >= facts.length };
+                        let at = at as f32;
+                        told.limp = (!ends && cycle)
+                            || if first > last { first < at || at <= last } else { first < at && at <= last };
+                    }
                     let began = told.fired.len();
                     told.fired.extend(between_times(&facts.events, first, last).map(|event| event.name.clone()));
                     for (window, from, to) in &facts.windows {
