@@ -31,7 +31,7 @@ pub struct Doors {
     physics: bool,
     next: usize,
     next_chain: usize,
-    priority: Chain,
+    priority: Option<(usize, Chain)>,
     probe_turn: bool,
     approach: u32,
     extra: usize,
@@ -58,6 +58,8 @@ struct Room {
 #[derive(Clone, Default)]
 struct Ways {
     chains: Vec<Chain>,
+    /// This picture's complete probe turn also gets the first leg checks.
+    first: Option<usize>,
     /// The apertures for this destination, including deferred approaches.
     /// All voices in the room share the same list.
     probes: Vec<usize>,
@@ -411,7 +413,7 @@ impl Doors {
     /// now, and resume the others if a complete way fails its checks.
     pub(super) fn start(&mut self, ear: Vec3, range: f32, echo: bool) {
         self.later.clear();
-        self.priority = Chain::default();
+        self.priority = None;
         self.approach = 0;
         self.extra = EXTRA_PER_PICTURE;
         #[cfg(test)]
@@ -421,6 +423,7 @@ impl Doors {
         }
         for ways in &mut self.ways {
             ways.chains.clear();
+            ways.first = None;
             ways.probes.clear();
             ways.measured = None;
         }
@@ -526,29 +529,66 @@ impl Doors {
         self.ways[self.room(sound)].measured == Some(true)
     }
 
-    /// Two separate probe sets may be useless unless they belong to the
-    /// same route. Rotate among the ways that can finish their missing
-    /// sets and still check every leg between the ear and the source.
-    fn probe_chain(&self, left: u32) -> Option<(usize, Chain, u32)> {
-        let ways = self.ways.iter().filter(|ways| !ways.probes.is_empty()).flat_map(|ways| &ways.chains);
-        let mut eligible = ways.enumerate().filter_map(|(index, &way)| {
-            let mut probes = 0;
-            for &i in way.steps() {
-                let door = &self.doors[i];
-                match door.open {
-                    Some(0.) => return None,
-                    Some(_) => {}
-                    None => probes += 5 - u32::from(door.partial),
-                }
-            }
-            let legs = way.count as u32 + 1;
-            (probes > 0 && probes + legs <= left).then_some((index, way, probes))
-        });
-        let first = eligible.next()?;
-        if first.0 >= self.next_chain {
-            return Some(first);
+    /// Give one way a complete turn. Between sweeps, and whenever the
+    /// selected way cannot fit from cold, let the ordinary door cursor
+    /// build up measurements that can survive until another picture.
+    fn probe_chain(&mut self, left: u32) -> Option<(usize, Chain, u32)> {
+        let rooms = self.ways.iter().enumerate().filter(|(_, ways)| !ways.probes.is_empty());
+        let count = rooms.clone().map(|(_, ways)| ways.chains.len()).sum::<usize>();
+        if count == 0 {
+            return None;
         }
-        eligible.find(|(index, ..)| *index >= self.next_chain).or(Some(first))
+        let width = count + usize::from(count > 1 || !self.later.is_empty());
+        let turn = self.next_chain;
+        self.next_chain = turn.wrapping_add(1);
+        let mut choices = rooms.flat_map(|(room, ways)| ways.chains.iter().map(move |&way| (room, way)));
+        let (room, mut way) = choices.nth(turn % width)?;
+
+        // A deferred entrance may be the only clear one. Vary the prefix
+        // at each join on successive sweeps, building just one complete
+        // candidate, even when there are many entrances and many exits.
+        let mut sweep = turn / width;
+        let mut end = room;
+        let mut pos = way.count;
+        while sweep > 0 && pos > 0 {
+            pos -= 1;
+            let index = way.doors[pos];
+            if pos + 1 < way.count
+                && let Some(others) = self.later.get(&(index, end))
+            {
+                // The room at the join already has every incoming prefix,
+                // including the two that Dijkstra expanded. Keep all of
+                // them in mark order when their distance ranking changes.
+                let incoming = &mut self.ways[end];
+                if incoming.probes.is_empty() {
+                    incoming.chains.sort_unstable();
+                }
+                let mut prefixes = incoming
+                    .chains
+                    .iter()
+                    .filter(|prefix| prefix.count < BENDS && prefix.steps().last() == Some(&index));
+                let count = others.len() + 2;
+                let prefix = prefixes.nth(sweep % count)?;
+                sweep /= count;
+                way = prefix.then(&self.doors, end, &way.steps()[pos + 1..])?;
+                pos = prefix.count - 1;
+            }
+            end = self.doors[index].other(end);
+        }
+
+        let mut probes = 0;
+        for &i in way.steps() {
+            let door = &self.doors[i];
+            match door.open {
+                Some(0.) => return None,
+                Some(_) => {}
+                None => probes += 5 - u32::from(door.partial),
+            }
+        }
+        if probes + way.count as u32 + 1 > left {
+            return None;
+        }
+        Some((room, way, probes))
     }
 
     /// Leave room for the legs leading to and from openings, and for unmarked
@@ -560,17 +600,21 @@ impl Doors {
             return 0;
         }
         let legs = self.approach.max(2);
-        if need + legs <= left {
-            return need;
-        }
+        let full = need + legs <= left;
+        let missing = wanted.any(|door| door.open.is_none());
         // Unknown bends may turn out to lie on measured points. Finish
         // their probes before deciding how many crossings are needed.
         if legs > 3
-            && let Some((index, way, probes)) = self.probe_chain(left)
+            && (!self.later.is_empty() || !full && missing)
+            && let Some((room, way, probes)) = self.probe_chain(left)
         {
-            self.next_chain = index + 1;
-            self.priority = way;
-            return probes.max((left / 4).min(left.saturating_sub(legs)));
+            self.priority = Some((room, way));
+            if !full && missing {
+                return probes.max((left / 4).min(left.saturating_sub(legs)));
+            }
+        }
+        if full {
+            return need;
         }
         if need <= left && left.saturating_sub(legs) >= 5 {
             return need.min(left - legs);
@@ -581,8 +625,8 @@ impl Doors {
         }
         // A moving shutter may lose every partial set. When one complete
         // measurement would displace a complete approach, take turns.
-        if wanted.clone().any(|door| door.open.is_none()) {
-            if !wanted.any(|door| door.open.is_some_and(|open| open > 0.)) {
+        if missing {
+            if !self.doors.iter().any(|door| door.wanted && door.open.is_some_and(|open| open > 0.)) {
                 return probes;
             }
             self.probe_turn = !self.probe_turn;
@@ -604,8 +648,10 @@ impl Doors {
         self.legs.picture = picture;
         self.legs.seen.retain(|_, (used, _)| picture.saturating_sub(*used) <= 2);
         let start = ask.remaining();
-        let priority = std::mem::take(&mut self.priority);
-        if priority.count > 0 {
+        let count = self.doors.len();
+        let need = self.doors.iter().filter(|door| door.wanted).count() * 5;
+        let every_picture = need <= start as usize;
+        if !every_picture && let Some((_, priority)) = self.priority {
             let mut checks = priority.count as u32 + 1;
             for &index in priority.steps() {
                 if self.doors[index].open.is_none() && !self.probe(index, ask, picture) {
@@ -615,9 +661,6 @@ impl Doors {
             }
             self.approach = checks;
         }
-        let count = self.doors.len();
-        let need = self.doors.iter().filter(|door| door.wanted).count() * 5;
-        let every_picture = need <= ask.remaining() as usize;
         // If a whole new measurement fits, start there. Renewals can use
         // the spare rays, including a partial set. With less than five keep
         // the cursor on the set already in progress.
@@ -895,6 +938,7 @@ impl Doors {
                 more.pending.push_back(list);
             }
             if let Some(chain) = joined
+                && self.priority.is_none_or(|(_, first)| chain != first)
                 && other.steps().iter().all(|&i| self.doors[i].open.is_some())
             {
                 return Some((chain, other.count));
@@ -942,9 +986,22 @@ impl Doors {
             if !measured {
                 ways.chains.retain(|chain| chain.steps().iter().all(known));
             }
+            // A measured deferred way gets its own turn even if neither
+            // primary entrance has a complete measurement. It uses the
+            // same first attempt and retry allowance as any other way.
+            if let Some((end, way)) = self.priority
+                && end == room
+                && way.steps().iter().all(known)
+            {
+                ways.first = Some(ways.chains.iter().position(|&other| other == way).unwrap_or_else(|| {
+                    ways.chains.push(way);
+                    ways.chains.len() - 1
+                }));
+            }
             ways.measured = Some(measured);
         }
         let count = ways.chains.len();
+        let start = ways.first.unwrap_or(choice.next);
         let limit = self.extra.min(EXTRA_PER_VOICE);
         let mut more = Alternatives { left: limit, sweep: choice.sweep, ..Alternatives::default() };
         let mut best = [None; 2];
@@ -964,8 +1021,8 @@ impl Doors {
                 if tried > 0 {
                     more.left -= 1;
                 }
+                let index = (start + tried) % count;
                 tried += 1;
-                let index = choice.next % count;
                 let chain = self.ways[room].chains[index];
                 (chain, chain.count, Some(index))
             };

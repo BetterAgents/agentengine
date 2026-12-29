@@ -537,6 +537,50 @@ fn changing_competing_openings_get_whole_turns_at_small_budgets() {
 }
 
 #[test]
+fn a_moving_shortcut_cannot_prevent_a_longer_route_from_warming_up() {
+    let (mut world, physics) = parallel_openings(0., 5.);
+    let first = world.find("first").unwrap();
+    let second = world.find("second").unwrap();
+    let at = Vec3::new(0., 1.5, -10.);
+    room(&mut world, "back", at, Vec3::new(20., 3., 4.));
+    world.get_mut::<Opening>(first).unwrap().rooms.push("back".into());
+    let exit = opening(&mut world, "exit", Vec3::new(0., 0., -8.), &[]);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let bell = Sound::new("bell", at);
+    // At twelve rays the blocked shortcut fits from cold, but the two
+    // stationary openings must accumulate their probes across pictures.
+    for moving_exit in [false, true] {
+        let fits = if moving_exit { 11 } else { 6 };
+        for budget in fits..=21 {
+            let mut paths = Paths::default();
+            let mut reached = false;
+            for picture in 0..64 {
+                let shift = if picture % 2 == 0 { 0.02 } else { -0.02 };
+                world.get_mut::<Transform>(first).unwrap().position.x = shift;
+                if moving_exit {
+                    world.get_mut::<Transform>(exit).unwrap().position.x = shift;
+                }
+                let head = ear(0.) + Vec3::UP * (0.01 * f64::from(picture + 1));
+                let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+                around.usual.as_mut().unwrap().rays = budget;
+                let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+                assert!(rays <= budget);
+                if let Some(way) = route.filter(|way| way.via[0].is_some()) {
+                    assert_eq!(way.via, [Some(second), Some(exit), None, None]);
+                    reached = true;
+                }
+                if picture % 16 == 15 {
+                    if picture >= 16 {
+                        assert!(reached, "moving exit {moving_exit}, {budget} rays, picture {picture}");
+                    }
+                    reached = false;
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_moving_blocked_approach_cannot_starve_the_other_opening() {
     let (world, physics) = parallel_openings(0., 5.);
     let walls = |a, b, flat| physics.wall_between(a, b, flat);
@@ -906,6 +950,26 @@ fn a_detached_ear_returns_to_the_camera_even_when_its_slot_is_reused() {
 }
 
 #[test]
+fn scaled_overlapping_rooms_keep_the_same_shares_without_doors() {
+    let mut world = World::new();
+    let inside = room(&mut world, "inside", Vec3::ZERO, Vec3::new(4., 4., 4.));
+    world.get_mut::<Transform>(inside).unwrap().scale.x = 2.;
+    room(&mut world, "middle", Vec3::new(-1., 0., 0.), Vec3::new(10., 10., 10.));
+    room(&mut world, "outside", Vec3::ZERO, Vec3::new(20., 20., 20.));
+    let mut around = scene(&world, space(ear(0.)));
+    around.usual.as_mut().unwrap().doors = false;
+    let rooms = around.rooms();
+    assert_eq!(around.parts(&rooms, Vec3::ZERO), [(0, 1.)]);
+    // Two edges at x=4, one scaled. Each takes a share of what is left.
+    for (x, part) in [(3.5, 0.84375), (4., 0.5), (4.5, 0.15625)] {
+        let at = Vec3::new(x, 0., 0.);
+        let second = (1. - part) * part;
+        assert_eq!(around.room_parts(&rooms, at).next(), Some((0, part)));
+        assert_eq!(around.parts(&rooms, at), [(0, part), (1, second), (2, 1. - part - second)]);
+    }
+}
+
+#[test]
 fn the_smallest_box_places_an_opening_and_the_largest_open_neighbor_gets_the_echo() {
     let mut world = World::new();
     let large = room(&mut world, "hall", SOURCE, Vec3::new(30., 3., 8.));
@@ -1025,9 +1089,7 @@ fn a_closed_middle_door_keeps_its_turn_at_the_probes() {
     }
 }
 
-#[test]
-fn the_third_entrance_stays_reachable_beyond_a_shared_doorway() {
-    use agentengine_reflect::Wall;
+fn shared_doorways() -> (World, Physics) {
     let mut world = World::new();
     let sound = Vec3::new(0., 1.5, -6.);
     let farther = Vec3::new(0., 1.5, -10.);
@@ -1038,17 +1100,104 @@ fn the_third_entrance_stays_reachable_beyond_a_shared_doorway() {
     room(&mut world, "back", beyond, Vec3::new(20., 3., 4.));
     opening(&mut world, "first", Vec3::ZERO, &[]);
     opening(&mut world, "second", Vec3::new(-2., 0., 0.), &[]);
-    let third = opening(&mut world, "third", Vec3::new(5., 0., 0.), &[]);
-    let last = opening(&mut world, "last", Vec3::new(0., 0., -4.), &[]);
-    let extra = opening(&mut world, "extra", Vec3::new(0., 0., -8.), &[]);
+    opening(&mut world, "third", Vec3::new(5., 0., 0.), &[]);
+    opening(&mut world, "last", Vec3::new(0., 0., -4.), &[]);
+    opening(&mut world, "extra", Vec3::new(0., 0., -8.), &[]);
     opening(&mut world, "blind", Vec3::new(0., 0., -12.), &[]);
-    let exit = opening(&mut world, "exit", Vec3::new(5., 0., -12.), &[]);
+    opening(&mut world, "exit", Vec3::new(5., 0., -12.), &[]);
     // This partition blocks just the approaches to the first two entrances.
     box_at(&mut world, Vec3::new(-0.5, 1.5, 2.), Vec3::new(3.5, 3., 0.3));
     // Beyond the two shared doors only the second exit can reach the source.
     box_at(&mut world, Vec3::new(0., 1.5, -13.), Vec3::new(2.4, 3., 0.3));
     let mut physics = Physics::new();
     physics.sync(&mut world);
+    (world, physics)
+}
+
+#[test]
+fn changing_shared_doors_and_entrances_leave_a_turn_for_the_third_approach() {
+    let bell = Sound::new("bell", Vec3::new(0., 1.5, -10.));
+    // Include the cold start at 23 rays where only the last shared door
+    // moves, and repeat with every subset of the five marks in motion.
+    for moving in 0u32..32 {
+        let (mut world, physics) = shared_doorways();
+        let marks = ["first", "second", "third", "last", "extra"].map(|name| world.find(name).unwrap());
+        let walls = |a, b, flat| physics.wall_between(a, b, flat);
+        // A straight line, seven approach checks, and one complete set
+        // for each moving mark along the only reachable way.
+        let fits = 8 + 5 * (moving >> 2).count_ones();
+        for budget in fits..=33 {
+            let mut paths = Paths::default();
+            let mut reached = false;
+            for picture in 0..64 {
+                let shift = if picture % 2 == 0 { 0.02 } else { -0.02 };
+                for (i, &mark) in marks.iter().enumerate() {
+                    if moving & (1 << i) != 0 {
+                        world.get_mut::<Transform>(mark).unwrap().position.x = [0., -2., 5., 0., 0.][i] + shift;
+                    }
+                }
+                let head = ear(0.) + Vec3::UP * (0.01 * f64::from((picture - 31).max(0)));
+                let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+                around.usual.as_mut().unwrap().rays = budget;
+                let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+                assert!(rays <= budget && paths.doors.retries <= 32 && paths.doors.attempts <= 33);
+                if let Some(way) = route.filter(|way| way.via[0].is_some()) {
+                    assert_eq!(way.via, [Some(marks[2]), Some(marks[3]), Some(marks[4]), None]);
+                    reached = true;
+                }
+                if picture % 16 == 15 {
+                    if picture >= 16 {
+                        assert!(reached, "moving {moving:05b}, {budget} rays, picture {picture}");
+                    }
+                    reached = false;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_entrance_keeps_its_turn_when_it_changes_between_primary_and_deferred() {
+    let (mut world, mut physics) = shared_doorways();
+    let marks = ["first", "second", "third", "last", "extra"].map(|name| world.find(name).unwrap());
+    box_at(&mut world, Vec3::new(-2.5, 1.5, 2.), Vec3::new(2.4, 3., 0.3));
+    physics.sync(&mut world);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let bell = Sound::new("bell", Vec3::new(0., 1.5, -10.));
+    for phase in 0..6 {
+        let mut paths = Paths::default();
+        let mut reached = false;
+        for picture in 0..48 {
+            // Three pictures with the clear entrance farther than the
+            // blocked pair, then three where it is nearer.
+            let shift = [0.02, 0.01, 0.02, -0.02, -0.01, -0.02][(picture + phase) % 6];
+            for (mark, x) in marks.into_iter().zip([-5., -5., 5., 0., 0.]) {
+                world.get_mut::<Transform>(mark).unwrap().position.x = x + shift;
+            }
+            let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+            around.usual.as_mut().unwrap().rays = 23;
+            let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+            assert!(rays <= 23);
+            if let Some(way) = route.filter(|way| way.via[0].is_some()) {
+                assert_eq!(way.via, [Some(marks[2]), Some(marks[3]), Some(marks[4]), None]);
+                reached = true;
+            }
+            if picture % 16 == 15 {
+                assert!(reached, "phase {phase}, picture {picture}");
+                reached = false;
+            }
+        }
+    }
+}
+
+#[test]
+fn the_third_entrance_stays_reachable_beyond_a_shared_doorway() {
+    use agentengine_reflect::Wall;
+    let (world, physics) = shared_doorways();
+    let sound = Vec3::new(0., 1.5, -6.);
+    let farther = Vec3::new(0., 1.5, -10.);
+    let beyond = Vec3::new(0., 1.5, -14.);
+    let [third, last, extra, exit] = ["third", "last", "extra", "exit"].map(|name| world.find(name).unwrap());
     let shut = Cell::new(true);
     let middle = Cell::new(false);
     let partition = Cell::new(false);

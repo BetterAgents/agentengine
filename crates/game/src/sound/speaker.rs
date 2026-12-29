@@ -405,7 +405,7 @@ impl Speaker {
         let starting = self.starting.iter().map(|start| (start.sound.place, 0.5));
         for (place, loud) in short.chain(starting).chain(going).filter(|(_, loud)| *loud > QUIET) {
             let (Place::At(_) | Place::Flat(_)) = place else { continue };
-            let Some((index, part)) = around.parts(rooms, at(place)).into_iter().next() else { continue };
+            let Some((index, part)) = around.room_parts(rooms, at(place)).next() else { continue };
             let answer = rooms[index].answer(0.);
             if part > 0.5 && answer.whose != own && best.is_none_or(|(most, _)| loud > most) {
                 best = Some((loud, answer));
@@ -730,12 +730,18 @@ impl Space {
             return Air::default();
         }
         let mut sends = [0.; ROOMS];
-        let own = around.parts(rooms, at(place));
+        for (index, part) in around.room_parts(rooms, at(place)) {
+            let whose = Whose::Room(rooms[index].entity);
+            for (slot, send) in self.slots.iter().zip(&mut sends) {
+                if slot.is_some_and(|slot| slot.answer.whose == whose) {
+                    *send = part;
+                }
+            }
+        }
         let mut dull = 0f32;
         for (slot, send) in self.slots.iter().zip(&mut sends) {
             let Some(slot) = slot else { continue };
-            let inside = own.iter().find(|(index, _)| rooms[*index].answer(0.).whose == slot.answer.whose);
-            let inside = inside.map_or(0., |(_, part)| *part);
+            let inside = *send;
             // Everything that reaches the ear sounds in its room. From another one its own echo comes along.
             *send = slot.part.max(inside * 0.7).clamp(0., 1.);
             dull = dull.max(slot.answer.dull * slot.part.max(inside));

@@ -122,6 +122,7 @@ pub struct Measured {
 pub struct Box3 {
     pub(super) entity: Entity,
     pub(super) inverse: Transform3D,
+    scale: [f32; 3],
     /// Half of the size, or nothing for the whole scene.
     pub(super) half: Option<Vec3>,
     edge: f32,
@@ -215,7 +216,9 @@ impl<'a> Around<'a> {
             let whose = Whose::Room(entity);
             let answer = Answer { whose, part: 0., reverb, level: room.level.clamp(0., 4.), dull: room.kind.dull() };
             let half = room.size.map(|size| size * 0.5);
-            all.push(Box3 { entity, inverse: place.affine_inverse(), half, edge: room.edge.max(0.), volume, answer });
+            let inverse = place.affine_inverse();
+            let scale = inverse.basis.rows.map(|axis| (axis.length() as f32).max(1e-6));
+            all.push(Box3 { entity, inverse, scale, half, edge: room.edge.max(0.), volume, answer });
         }
         all.sort_by(|a, b| a.volume.total_cmp(&b.volume).then(a.entity.cmp(&b.entity)));
         all
@@ -223,17 +226,27 @@ impl<'a> Around<'a> {
 
     /// How much a place is in each of the rooms, all together at most 1.
     pub fn parts(&self, rooms: &[Box3], at: Vec3) -> Vec<(usize, f32)> {
+        self.room_parts(rooms, at).collect()
+    }
+
+    /// The speaker can use the first room or fill its two sends directly.
+    pub(super) fn room_parts<'r>(&self, rooms: &'r [Box3], at: Vec3) -> impl Iterator<Item = (usize, f32)> + 'r {
         let flat = matches!(self.ear, Ear::Flat { .. });
         let mut left = 1.;
-        let mut found = Vec::new();
-        for (index, room) in rooms.iter().enumerate() {
-            let part = room.holds(at, flat) * left;
-            if part > 0.001 {
-                left -= part;
-                found.push((index, part));
+        let mut rooms = rooms.iter().enumerate();
+        std::iter::from_fn(move || {
+            if left <= 0. {
+                return None;
             }
-        }
-        found
+            for (index, room) in rooms.by_ref() {
+                let part = room.holds(at, flat) * left;
+                if part > 0.001 {
+                    left -= part;
+                    return Some((index, part));
+                }
+            }
+            None
+        })
     }
 
     /// The echoes at the ear, the strongest first. What the rays have measured fills up where no room is.
@@ -377,12 +390,11 @@ impl Box3 {
         let Some(half) = self.half else { return 1. };
         let own = self.inverse * at;
         // How far it is to the nearest side, in the units of the world, and below 0 outside.
-        let grown = self.inverse.basis.rows;
         let sides = [(own.x, half.x, 0), (own.y, half.y, 1), (own.z, half.z, 2)];
-        let depth = sides.iter().take(if flat { 2 } else { 3 }).map(|(at, half, axis)| {
-            let scale = (grown[*axis].length() as f32).max(1e-6);
-            (half.abs() - at.abs()) / scale
-        });
+        let depth = sides
+            .iter()
+            .take(if flat { 2 } else { 3 })
+            .map(|(at, half, axis)| (half.abs() - at.abs()) / self.scale[*axis]);
         let depth = depth.fold(f32::INFINITY, f32::min);
         if self.edge < 1e-3 {
             return f32::from(u8::from(depth >= 0.));
