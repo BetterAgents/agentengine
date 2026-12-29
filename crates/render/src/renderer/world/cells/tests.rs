@@ -318,3 +318,51 @@ fn resident_pictures_renew_both_active_and_pinned_allocations_before_pressure() 
     }
     Ok(())
 }
+
+/// What the rays at the probes see of a list that has just been made.
+fn probed(p: &Pictures, scene: &Scene, view: &View) -> Vec<NodeId> {
+    let stream = super::super::Stream { cells: Some(p.cells.frame.clone()), ..Default::default() };
+    let batch = Batch::new(scene, view, &stream, Default::default(), None);
+    let input = super::super::super::probes::Input { scene, visible: batch.probe_input.as_deref() };
+    let mut seen = Vec::new();
+    input.visit(2, |id, _, _| seen.push(id));
+    seen
+}
+
+fn with_probe_rays() -> View {
+    let mut view = View { layers: 1, projection: Projection::Orthographic { height: 1.25 }, ..View::default() };
+    view.environment.probes = Some(Arc::new(crate::Probes { layers: 2, ..Default::default() }));
+    view.environment.rays = Some(crate::Rays { probes: true, ..Default::default() });
+    view
+}
+
+#[test]
+fn probes_see_a_lamp_unless_its_cell_waits_or_is_hidden() -> Result<()> {
+    let mut p = Pictures::new(1024)?;
+    let mut scene = Scene::new();
+    let view = with_probe_rays();
+    let lamp = scene.add(Node { layers: 3, ..Node::from(crate::Light::default()) });
+    p.draw(&scene, &[&view], true, &[])?;
+    assert_eq!(probed(&p, &scene, &view), [lamp]);
+    scene.set_cell(lamp, cell("near"));
+    p.draw(&scene, &[&view], true, &[])?;
+    assert_eq!(probed(&p, &scene, &view), [lamp], "a cell with nothing else");
+    for name in ["near", "far", "block"] {
+        let id = scene.add(triangle()?);
+        scene.set_cell(id, cell(name));
+    }
+    p.draw(&scene, &[&view], false, &[])?;
+    assert!(p.cells.frame.waiting.contains("near"));
+    assert_eq!(probed(&p, &scene, &view), []);
+    p.draw(&scene, &[&view], true, &[])?;
+    assert_eq!(probed(&p, &scene, &view), [lamp]);
+    let level = |name: &str, error| DistantLevel { name: name.into(), corner: [0.; 2], side: 1., error };
+    scene.set_distant(vec![DistantBlock {
+        far: level("block", 0.1),
+        cells: vec![CellDetail { near: "near".into(), live: true, far: level("far", 0.9 / 64.) }],
+    }]);
+    p.draw(&scene, &[&view], true, &[])?;
+    assert!(p.cells.frame.hidden.contains("near"));
+    assert_eq!(probed(&p, &scene, &view), []);
+    Ok(())
+}

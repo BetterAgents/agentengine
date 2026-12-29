@@ -329,12 +329,16 @@ impl Batch {
     /// Only when adopting a draw list, never while following a pending view.
     pub fn update_panels(&mut self, scene: &Scene, view: &View) {
         let env = &view.environment;
-        let Some(lists) = &self.lists else { return };
+        let (Some(lists), Some(cells)) = (&self.lists, &self.cells) else { return };
         let old = self.probe_input.take();
         let objects = &self.instances;
         // Nothing waits outside cells.
         let shown = |id, listed: &dyn Fn(std::ops::Range<usize>) -> bool| {
             let Some(cell) = scene.cell(id) else { return scene.get(id).is_some() };
+            // The lists have no lamps.
+            if scene.get(id).is_some_and(|node| matches!(node.content, Content::Light(_))) {
+                return !cells.waiting_for(scene, id);
+            }
             lists.cell(Some(&cell.name)).is_some_and(|i| listed(lists.cells[i].nodes.clone()))
         };
         self.panels = super::probes::Panels::visible(env, |id| {
