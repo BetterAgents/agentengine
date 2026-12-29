@@ -151,7 +151,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
 fn the_new_overlays_leave_a_picture_alone() {
     let mut marks = crate::Marks::default();
     let (world, places, stage) = (World::new(), Places::default(), crate::stage::Stage::default());
-    for name in ["soft-shadows", "mirrors", "polish", "blockers", "motion", "rays"] {
+    for name in ["soft-shadows", "mirrors", "polish", "blockers", "motion", "upscale", "rays"] {
         assert!(crate::picture::OVERLAYS.contains(&name));
         crate::overlays::draw(name, &world, &places, 1., &stage, &mut marks);
     }
