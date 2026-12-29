@@ -443,6 +443,7 @@ with a `PeerId`. A vacant voice slot can be given to somebody else.
 
 | Player action | Call on the connection |
 | --- | --- |
+| All of these, ready to use | `agentengine add system/voice` brings a sign over whoever speaks and a list with mute, volume and block. |
 | Show a speaking indicator | `room.speaking(peer)` measures audible speech from 0 to 1. |
 | Silence one player | `room.mute(peer, true)?` stops reception. Pass `false` to undo it. |
 | Set a slider | `room.volume(peer, gain)?` accepts 0 to 2. Zero closes reception. |
