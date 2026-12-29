@@ -1589,6 +1589,63 @@ fn a_said_line_replaces_a_pending_word_even_in_a_full_picture() {
 }
 
 #[test]
+fn a_line_that_a_full_queue_refuses_starts_with_the_next_picture_as_far_in_as_it_is() {
+    for doors in [false, true] {
+        let (mut stage, _, _) = passage(doors);
+        let who = stage.world.first::<SoundSource>().unwrap().0;
+        stage.world.remove::<SoundSource>(who);
+        stage.listen(1);
+        stage.tell(who, "notes.wav", 1);
+        let cues = stage.speak(1);
+        stage.begin(cues);
+        assert!((0..10_000).any(|_| stage.speaker.controller.stop(0).is_err()));
+        stage.listen(1);
+        assert!(stage.speaker.short.is_empty(), "the queue was full, doors {doors}");
+        // The state still says that somebody speaks, and gives no second cue.
+        assert!(stage.speak(4).is_empty());
+        let heard = stage.listen(2);
+        assert_eq!(stage.speaker.short.len(), 1, "doors {doors}");
+        assert_eq!(stage.speaker.short[0].sound.from, 3. / 60.);
+        assert!((stage.speaker.short[0].play.position().unwrap() - 5. / 60.).abs() < 0.002);
+        assert!(loud(&heard) > 0.001, "doors {doors}");
+        stage.listen(1);
+        assert_eq!(stage.speaker.short.len(), 1, "it begins once");
+    }
+}
+
+#[test]
+fn a_crowd_that_speaks_at_once_loses_nobody() {
+    let mut stage = Stage::new();
+    let many = AT_ONCE + 6;
+    let speakers: Vec<_> = (0..many).map(|_| stage.at(1., 0., 0.)).collect();
+    speakers.iter().for_each(|&who| stage.tell(who, "win", 1));
+    stage.listen(1);
+    let mut cues = vec![Cue::plain(Sound::new("click", ()), &stage.library); AT_ONCE];
+    cues.extend(stage.speak(1));
+    stage.begin(cues);
+    stage.listen(1);
+    let lines = |stage: &Stage| stage.speaker.short.iter().filter(|one| one.line.is_some()).count();
+    assert_eq!(lines(&stage), AT_ONCE, "the work in one picture has a limit");
+    stage.speak(2);
+    stage.listen(1);
+    assert_eq!(lines(&stage), many);
+}
+
+#[test]
+fn a_line_resumed_in_a_word_is_not_silent_for_as_long_as_its_way() {
+    let arrives = |from: f64, after| {
+        let mut own = Player { start_seconds: (from > 0.).then_some(from), after, ..Player::default() };
+        travel(&mut own);
+        (own.start_seconds, own.after)
+    };
+    // It takes half a second. After two, the ear is at what was said half a second ago.
+    assert_eq!(arrives(2., 0.5), (Some(1.5), 0.));
+    assert_eq!(arrives(0.25, 0.5), (None, 0.25));
+    assert_eq!(arrives(0., 0.5), (None, 0.5));
+    assert_eq!(arrives(2., 0.), (Some(2.), 0.));
+}
+
+#[test]
 fn a_said_line_stays_muted_across_updates_before_the_first_pull() {
     let hear = |master: bool, updates: usize| {
         let mut stage = Stage::new();

@@ -108,6 +108,19 @@ fn line_gain(buses: &[Level; 4], bus: usize, tagged: bool) -> f32 {
     if tagged && (buses[0].volume == 0. || buses[bus].volume == 0.) { 0. } else { 1. }
 }
 
+/// A full queue has refused this voice. A line waits for the next picture, which starts it as far in as it is by then.
+/// Any other sound is one that nobody misses among so many.
+fn again(sound: Sound, following: Option<Following>, line: Option<Rc<Line>>) -> Option<Cue> {
+    line.map(|line| Cue { file: sound.name.clone(), sound, following, line: Some(line) })
+}
+
+/// A line that began a while ago is on its way already. Only what is left of the way is silent.
+fn travel(own: &mut Player) {
+    let (from, late) = (own.start_seconds.unwrap_or(0.), f64::from(own.after));
+    own.start_seconds = Some(from - late).filter(|from| *from > 0.);
+    own.after = (late - from).max(0.) as f32;
+}
+
 struct Start {
     sound: Sound,
     own: Player,
@@ -349,22 +362,20 @@ impl Speaker {
         let mut attempts = 0;
         let mut checked_lines = false;
         for cue in sounds {
-            if attempts == AT_ONCE {
-                break;
-            }
             if !cue.current() {
                 continue;
             }
-            if cue.line.is_some() && !listening {
+            if cue.is_line() && (!listening || attempts == AT_ONCE) {
                 if !checked_lines {
                     self.short.retain(|one| !one.replaced(&mut self.controller));
                     self.pending_lines.retain(Cue::current);
                     checked_lines = true;
                 }
-                if self.pending_lines.len() < AT_ONCE {
-                    self.pending_lines.push(cue);
-                    attempts += 1;
-                }
+                self.pending_lines.push(cue);
+                continue;
+            }
+            // A line can still come after the last sound that has a place.
+            if attempts == AT_ONCE {
                 continue;
             }
             let Cue { mut sound, file, following, line } = cue;
@@ -419,10 +430,14 @@ impl Speaker {
                 way = Way { wall: way.goal, asked: self.space.picture, ..way };
                 (own.air, own.after) = self.space.arrival(around, &rooms, &sound, way.wall, None);
             }
-            // A full queue loses a sound, which nobody misses among so many.
-            if let Ok(play) = self.controller.play(own, clip)
-                && (line.is_some() || following.is_some() || matters && self.short.len() < 128)
-            {
+            if line.is_some() {
+                travel(&mut own);
+            }
+            let Ok(play) = self.controller.play(own, clip) else {
+                self.pending_lines.extend(again(sound, following, line));
+                continue;
+            };
+            if line.is_some() || following.is_some() || matters && self.short.len() < 128 {
                 self.short.push(Short { play, id, bus, sound, following, line, way });
             }
         }
@@ -616,7 +631,13 @@ impl Speaker {
                 }
                 (own.air, own.after) = self.space.arrival(around, rooms, &sound, way.wall, None);
             }
-            let Ok(play) = self.controller.play(own, source) else { continue };
+            if line.is_some() {
+                travel(&mut own);
+            }
+            let Ok(play) = self.controller.play(own, source) else {
+                self.pending_lines.extend(again(sound, following, line));
+                continue;
+            };
             if let Some(entity) = looping {
                 let name = sound.name.clone();
                 self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus });

@@ -7,6 +7,11 @@ use std::fs;
 #[derive(Clone, Default, Reflect, Component)]
 struct Speaker;
 
+/// A speaker that guests build without a prefab.
+#[cfg(feature = "multiplayer")]
+#[derive(Clone, Default, Reflect, Component)]
+struct Crier;
+
 #[cfg(feature = "multiplayer")]
 #[derive(Clone, Reflect, Component)]
 struct Target(Option<Entity>);
@@ -18,6 +23,10 @@ struct Talk {
 
 impl Talk {
     fn actor(&self) -> Entity {
+        #[cfg(feature = "multiplayer")]
+        if let Some((who, _)) = self.world.first::<Crier>() {
+            return who;
+        }
         self.world.first::<Speaker>().unwrap().0
     }
 
@@ -32,7 +41,7 @@ impl Game for Talk {
     fn types(types: &mut Types) {
         types.add::<Speaker>();
         #[cfg(feature = "multiplayer")]
-        types.add::<Target>();
+        types.add::<Target>().add::<Crier>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
@@ -363,6 +372,18 @@ fn loading_replaces_only_say_even_after_filtering_an_invalid_sound() -> Result {
     assert!(!resumed.current());
     assert_eq!(play.host.session.sounds.len(), 2);
     assert!(play.host.session.sounds.iter().all(sound::Cue::current));
+    Ok(())
+}
+
+#[test]
+fn a_line_is_kept_when_too_many_sounds_wait_for_a_listener() -> Result {
+    let folder = folder()?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let coin = sound::Cue::plain(Sound::new("coin", ()), &play.host.session.base().library);
+    play.host.session.sounds = vec![coin; 256];
+    play.host.step();
+    assert_eq!(play.host.session.sounds.len(), 257);
+    assert_eq!(play.host.session.sounds[256].file, "hurt");
     Ok(())
 }
 
@@ -966,6 +987,7 @@ mod guests {
         fn network(plan: &mut Plan<Self>) {
             // In the failed-install test a field after speech deliberately drops its reference.
             plan.prefab::<Speaker>("speaker").speech().reference::<Target>(|target| target.0, |_| Target(None));
+            plan.entity::<Crier>().speech();
             plan.request::<u8>(|_, _, n| Ok(["hurt", "child", "hush"][usize::from(n)].into()));
         }
         fn input(&self, _: PeerId, _: &Controls) {}
@@ -1067,6 +1089,12 @@ mod guests {
 
     #[test]
     fn a_guest_without_the_animated_child_hears_it_and_keeps_the_session() -> Result {
+        bare(false)?;
+        bare(true)
+    }
+
+    /// The root of a guest is that of a prefab without the child, or an empty entity of `plan.entity`.
+    fn bare(empty: bool) -> Result {
         let folder = folder()?;
         fs::write(folder.path().join("assets/prefabs/speaker.toml"), "transform = {}")?;
         let mut host = Play::<Talk>::in_folder(folder.path(), 1, None)?;
@@ -1075,6 +1103,10 @@ mod guests {
         let body = world.spawn("body");
         world.attach(body, Some(root))?;
         world.insert(body, Animator::with_graph("mannequin", "talk"));
+        if empty {
+            world.remove::<Speaker>(root);
+            world.insert(root, Crier);
+        }
         let mut room = NetPlay::from_play(host, 2, Network::default())?;
         let heard = |room: &NetPlay<Talk>, id, began: u64, first: u64| -> Result {
             let guest = room.peer(id)?;
@@ -1106,6 +1138,13 @@ mod guests {
             let guest = room.peer(id)?;
             assert!(guest.host.session.sounds.is_empty());
             assert!(guest.game().world.first::<SpokenLine>().is_none());
+        }
+        // The session goes on with another word.
+        room.request(1, 0u8)?;
+        room.step(4)?;
+        let began = room.tick().0 - 3;
+        for id in [2, late, later] {
+            heard(&room, id, began, began)?;
         }
         room.check()?;
         Ok(())

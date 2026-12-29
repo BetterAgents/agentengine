@@ -102,6 +102,10 @@ impl Cue {
         Self { sound, file, following: None, line: None }
     }
 
+    /// Whether it is the voice of a spoken line. Everybody has one at most, and it may wait but never get lost.
+    pub(crate) fn is_line(&self) -> bool {
+        self.line.is_some()
+    }
     pub(crate) fn current(&self) -> bool {
         self.line.as_ref().is_none_or(|line| line.age.get().is_some())
     }

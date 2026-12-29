@@ -1050,8 +1050,9 @@ impl Session<dyn AnyGame> {
         }
         // Nobody may listen for hours.
         self.sounds.retain(Cue::current);
-        if self.sounds.len() < 256 {
-            self.sounds.extend(cues);
+        let room = self.sounds.len() < 256;
+        self.sounds.extend(cues.into_iter().filter(|cue| room || cue.is_line()));
+        if room {
             self.stingers.append(&mut told.stingers);
         }
         for rumble in told.rumbles {
