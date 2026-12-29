@@ -151,11 +151,10 @@ impl Gpu {
     pub fn headless() -> Result<Self> {
         Self::open(Self::instance(), None)
     }
-    /// As [`Self::headless`], opting into experimental ray queries where supported.
-    pub fn with_rays() -> Result<Self> {
-        Self::open_with_rays(Self::instance(), None)
-    }
     pub fn for_window<'a>(window: impl Into<SurfaceTarget<'a>>) -> Result<(Self, Surface<'a>)> {
+        Self::window(window, false)
+    }
+    fn window<'a>(window: impl Into<SurfaceTarget<'a>>, rays: bool) -> Result<(Self, Surface<'a>)> {
         let instance = Self::instance();
         // On X11 and Wayland the window supplies both handles here. Vulkan needs neither at instance creation.
         let surface = instance.create_surface(window).map_err(|e| {
@@ -165,27 +164,22 @@ impl Gpu {
                 fault(e)
             }
         })?;
-        Ok((Self::open(instance, Some(&surface))?, surface))
+        let gpu =
+            if rays { Self::open_with_rays(instance, Some(&surface)) } else { Self::open(instance, Some(&surface)) };
+        Ok((gpu?, surface))
     }
     pub fn open(instance: Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
         Self::request(instance, surface, false)
     }
-    /// Open a device for the surface with experimental ray queries if possible.
-    /// On other cards drawing still works. [`Self::can_trace`] tells why rays are off.
-    pub fn open_with_rays(instance: Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
-        match Self::request(instance.clone(), surface, true) {
-            Ok(gpu) => Ok(gpu),
-            Err(reason) => {
-                // A driver can advertise ray queries but fail to open a device with them.
-                let mut gpu = Self::request(instance, surface, false)?;
-                gpu.trace_failure = Some(reason);
-                Ok(gpu)
-            }
-        }
-    }
     fn request(instance: Instance, surface: Option<&Surface<'_>>, rays: bool) -> Result<Self> {
         let software = std::env::var("AGENTENGINE_GPU").as_deref() == Ok("software");
         let adapter = adapter(&instance, surface, software)?;
+        let descriptor = Self::descriptor(&adapter, rays);
+        let (device, queue) = block_on(adapter.request_device(&descriptor)).map_err(fault)?;
+        Self::from_device(adapter, device, queue)
+    }
+
+    fn descriptor(adapter: &Adapter, rays: bool) -> DeviceDescriptor<'static> {
         let mut wanted = Features::TIMESTAMP_QUERY
             | Features::INDIRECT_FIRST_INSTANCE
             | Features::TEXTURE_COMPRESSION_BC
@@ -222,13 +216,11 @@ impl Gpu {
         } else {
             ExperimentalFeatures::disabled()
         };
-        let (device, queue) = block_on(adapter.request_device(&DeviceDescriptor {
-            required_features: features,
-            required_limits,
-            experimental_features,
-            ..Default::default()
-        }))
-        .map_err(fault)?;
+        DeviceDescriptor { required_features: features, required_limits, experimental_features, ..Default::default() }
+    }
+
+    fn from_device(adapter: Adapter, device: Device, queue: Queue) -> Result<Self> {
+        let features = device.features();
         let errors = Arc::new(Mutex::new(Errors::default()));
         let uncaptured = errors.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
@@ -251,29 +243,6 @@ impl Gpu {
         };
         gpu.check()?;
         Ok(gpu)
-    }
-    /// Whether this device can run shaders with ray queries.
-    pub fn can_trace(&self) -> Result<()> {
-        if self.features.contains(Features::EXPERIMENTAL_RAY_QUERY) {
-            return Ok(());
-        }
-        if let Some(reason) = &self.trace_failure {
-            return Err(reason.clone());
-        }
-        if self.adapter.features().contains(Features::EXPERIMENTAL_RAY_QUERY) {
-            return Err(Fault::new("Ray queries were not requested when opening the device")
-                .fix("Open it with Gpu::with_rays or Gpu::open_with_rays"));
-        }
-        let info = self.adapter.get_info();
-        let fix = match info.backend {
-            Backend::Metal => "Use macOS 15 or later and a GPU in the Apple6 family or newer",
-            Backend::Dx12 => {
-                "Use a Direct3D 12 tier 1.1 ray tracing card, a current driver and the DXC compiler (dxcompiler.dll)"
-            }
-            Backend::Vulkan => "Use a Vulkan card and driver with VK_KHR_ray_query and VK_KHR_acceleration_structure",
-            _ => "Use a device with ray queries on Metal, Direct3D 12 or Vulkan",
-        };
-        Err(Fault::new(format!("{} ({:?}, {}) offers no ray queries", info.name, info.backend, info.driver)).fix(fix))
     }
     /// Keep a window or a scaled world target within the device and pixel budgets.
     /// Scale both axes together so the camera and the pointer keep the same aspect.
@@ -538,6 +507,7 @@ impl Gpu {
 mod bundle;
 pub use bundle::*;
 mod pipelines;
+mod rays;
 pub use pipelines::*;
 mod settled;
 pub use settled::settled;
