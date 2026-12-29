@@ -2,12 +2,13 @@
 //! has to pull the last few candidate ways tight through their rectangles.
 use super::{BENDS, Finder, Rays, Route};
 use crate::Opening;
+use crate::sound::rays::Exhausted;
 use crate::sound::space::{Box3, in_space};
 use agentengine_core::{Fault, Transform3D, Vec3};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// The room graph and the most recent complete probes of its openings.
 #[derive(Default)]
@@ -23,6 +24,9 @@ pub struct Doors {
     next: usize,
     generation: u64,
     faults: Vec<Fault>,
+    /// A part of a way can be shared by several voices and can take several
+    /// pictures to finish. Only exact endpoints in unchanged geometry match.
+    legs: Legs,
 }
 
 struct Room {
@@ -47,10 +51,45 @@ struct Door {
     rooms: [usize; 2],
     shape: Rectangle,
     open: Option<f32>,
+    /// Bit i is set when the ith probe passed all the way through the aperture.
+    clear: u8,
+    /// Ear for which the approach to a clear point on this mark was proved.
+    audible: Option<Vec3>,
     partial: u8,
     free: u8,
     asked: u64,
     wanted: bool,
+}
+
+/// The two outer ends may sit inside their own colliders. No other end may.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum End {
+    Ear,
+    Inside,
+    Source,
+}
+
+#[derive(Default)]
+struct Legs {
+    picture: u64,
+    seen: HashMap<([u32; 3], [u32; 3], End), (u64, bool)>,
+}
+
+impl Legs {
+    fn clear(&mut self, ask: &Rays, from: Vec3, to: Vec3, end: End) -> Result<bool, Exhausted> {
+        let key = (from.to_array().map(f32::to_bits), to.to_array().map(f32::to_bits), end);
+        if let Some((picture, clear)) = self.seen.get_mut(&key) {
+            *picture = self.picture;
+            return Ok(*clear);
+        }
+        let clear = ask.try_wall_between(from, to)?.is_none_or(|wall| match end {
+            End::Ear => wall.near <= 0. && wall.far > 0.,
+            End::Source => wall.far <= 0. && wall.near > 0.,
+            End::Inside => false,
+        });
+        self.seen.insert(key, (self.picture, clear));
+        Ok(clear)
+    }
 }
 
 /// The centre and two half-edges. In the plane a mark is a single segment.
@@ -115,29 +154,37 @@ impl Doors {
 
     /// Compare actual poses, including parents. A moving source can change the
     /// world's transform version every picture without moving any openings.
-    pub(super) fn refresh(&mut self, ask: &Rays, rooms: &[Box3]) -> bool {
+    pub(super) fn matches(&self, ask: &Rays, rooms: &[Box3]) -> bool {
         let world = ask.around.world;
         let flat = ask.flat;
-        let boxes = || boxes(rooms, flat);
-        let openings = || world.into_iter().flat_map(|w| openings(w, flat));
         let name = |entity| world.and_then(|world| world.name(entity)).unwrap_or("");
-        if self.metre == ask.metre
+        self.metre == ask.metre
             && self.flat == flat
             && self.physics == ask.physics
-            && boxes()
+            && boxes(rooms, flat)
                 .map(|(r, h)| (r.entity, name(r.entity), r.inverse, h))
                 .eq(self.rooms.iter().map(|r| (r.entity, r.name.as_str(), r.inverse, r.half)))
-            && openings()
-                .map(|(e, at, o)| (e, name(e), at, o))
-                .eq(self.marks.iter().map(|m| (m.entity, m.name.as_str(), m.at, &m.opening)))
-        {
+            && world
+                .into_iter()
+                .flat_map(|w| openings(w, flat))
+                .map(|(e, at, o)| (e, name(e), at, o.size, &o.rooms, ask.physics || o.open))
+                .eq(self.marks.iter().map(|m| {
+                    (m.entity, m.name.as_str(), m.at, m.opening.size, &m.opening.rooms, ask.physics || m.opening.open)
+                }))
+    }
+
+    pub(super) fn refresh(&mut self, ask: &Rays, rooms: &[Box3]) -> bool {
+        if self.matches(ask, rooms) {
             return false;
         }
+        let world = ask.around.world;
+        let flat = ask.flat;
+        let name = |entity| world.and_then(|world| world.name(entity)).unwrap_or("");
         self.metre = ask.metre;
         self.flat = flat;
         self.physics = ask.physics;
         self.generation = self.generation.wrapping_add(1);
-        self.rooms = boxes()
+        self.rooms = boxes(rooms, flat)
             .map(|(r, half)| Room {
                 entity: r.entity,
                 name: name(r.entity).to_owned(),
@@ -146,12 +193,15 @@ impl Doors {
                 volume: r.volume,
             })
             .collect();
-        self.marks = openings()
+        self.marks = world
+            .into_iter()
+            .flat_map(|w| openings(w, flat))
             .map(|(entity, at, opening)| Mark { entity, at, name: name(entity).to_owned(), opening: opening.clone() })
             .collect();
         self.edges = vec![Vec::new(); self.rooms.len() + 1];
         self.ways = vec![Vec::new(); self.edges.len()];
         self.doors.clear();
+        self.legs.seen.clear();
         self.faults.clear();
         self.next = 0;
         for mark in &self.marks {
@@ -212,6 +262,8 @@ impl Doors {
             rooms,
             shape,
             open: (!self.physics).then_some(if opening.open { 1. } else { 0. }),
+            clear: 0,
+            audible: None,
             partial: 0,
             free: 0,
             asked: 0,
@@ -281,11 +333,39 @@ impl Doors {
         let room = self.room(sound);
         let ways = &self.ways[room];
         for chain in ways {
-            for &index in chain.steps() {
+            let mut at = room;
+            for (i, &index) in chain.steps().iter().enumerate().rev() {
                 self.doors[index].wanted = true;
+                at = self.doors[index].other(at);
+                // Only two prefixes were expanded from this intermediate
+                // room. A third entrance must still be able to reopen.
+                if i > 0 {
+                    for &other in &self.edges[at] {
+                        self.doors[other].wanted = true;
+                    }
+                }
             }
         }
         !ways.is_empty()
+    }
+
+    pub(super) fn measured(&self, sound: Vec3) -> bool {
+        self.ways[self.room(sound)].iter().all(|way| way.steps().iter().all(|&i| self.doors[i].open.is_some()))
+    }
+
+    /// Leave room for the legs leading to and from openings, and for unmarked
+    /// gaps. Under a very small allowance finish a first set one ray at a time.
+    pub(super) fn allowance(&self, left: u32, picture: u64) -> u32 {
+        let mut wanted = self.doors.iter().filter(|door| door.wanted);
+        let need = wanted.clone().count() as u32 * 5;
+        if need + 3 <= left {
+            return need;
+        }
+        if left <= 2 {
+            let first = wanted.any(|door| door.open.is_none());
+            return if first || picture.is_multiple_of(8) { left } else { 0 };
+        }
+        (left / 4).max(1).min(need)
     }
 
     /// A moving shutter or a crate covering the mark takes precedence over
@@ -294,9 +374,11 @@ impl Doors {
         if !self.physics {
             return;
         }
+        self.legs.picture = picture;
+        self.legs.seen.retain(|_, (used, _)| picture.saturating_sub(*used) <= 2);
         let count = self.doors.len();
         let need = self.doors.iter().filter(|door| door.wanted).count() * 5;
-        let every_picture = need + 13 <= ask.remaining() as usize;
+        let every_picture = need <= ask.remaining() as usize;
         for _ in 0..count {
             let door = &mut self.doors[self.next];
             if door.wanted && (every_picture || door.open.is_none() || picture.saturating_sub(door.asked) >= 3) {
@@ -304,13 +386,15 @@ impl Doors {
                     let p = door.shape.sample(door.partial);
                     let across = door.shape.normal * (0.3 * f64::from(ask.metre));
                     let Ok(wall) = ask.try_wall_between(p - across, p + across) else { return };
-                    door.free += u8::from(wall.is_none());
+                    door.free |= u8::from(wall.is_none()) << door.partial;
                     door.partial += 1;
                 }
-                let open = f32::from(door.free) / 5.;
-                if door.open != Some(open) {
+                let open = door.free.count_ones() as f32 / 5.;
+                if door.open != Some(open) || door.clear != door.free {
                     self.generation = self.generation.wrapping_add(1);
+                    door.audible = None;
                 }
+                door.clear = door.free;
                 door.open = Some(open);
                 door.asked = picture;
                 door.free = 0;
@@ -322,10 +406,13 @@ impl Doors {
 
     /// No set of probes across a shape change may outlive that shape.
     pub(super) fn invalidate(&mut self) {
+        self.legs.seen.clear();
         if self.physics {
             for door in &mut self.doors {
                 door.partial = 0;
                 door.free = 0;
+                door.clear = 0;
+                door.audible = None;
                 if door.open.take().is_some() {
                     self.generation = self.generation.wrapping_add(1);
                 }
@@ -338,11 +425,37 @@ impl Doors {
         self.generation
     }
 
+    /// Even an empty room can send an echo. Its entrance has to be reachable
+    /// from the listener, just like the first opening on a source's route.
+    pub(super) fn listen(&mut self, ask: &Rays, ear: Vec3) {
+        if !self.physics {
+            return;
+        }
+        for &i in &self.edges[self.room(ear)] {
+            let door = &mut self.doors[i];
+            if door.audible == Some(ear) {
+                continue;
+            }
+            let mut tried = 0;
+            while let Some(point) = door.next_point(ear, &mut tried) {
+                let (into, _) = door.shape.faces(point, ear, self.metre);
+                let Ok(clear) = self.legs.clear(ask, ear, into, End::Ear) else { return };
+                if clear {
+                    door.audible = Some(ear);
+                    break;
+                }
+            }
+        }
+    }
+
     /// The largest adjacent room behind an open door, for the directional echo.
     pub fn neighbor(&self, ear: Vec3) -> Option<Neighbor> {
         let from = self.room(ear);
         let candidates = self.edges.get(from)?.iter().filter_map(|&index| {
             let door = &self.doors[index];
+            if self.physics && door.audible != Some(ear) {
+                return None;
+            }
             let open = door.open.filter(|v| *v > 0.)?;
             let room = self.rooms.get(door.other(from))?;
             let center = door.shape.center;
@@ -375,13 +488,68 @@ impl Doors {
         }
         Some(route)
     }
+
+    /// An aperture by itself proves nothing about the approach. A second
+    /// partition can block the way even when every aperture probe was clear.
+    /// On a partial opening, constrain the bend to an actual clear probe.
+    fn checked(doors: &[Door], legs: &mut Legs, chain: &Chain, ask: &Rays, ideal: Route) -> Option<Route> {
+        let mut line = ideal.line;
+        let mut tried = [0u8; BENDS];
+        for (i, &index) in chain.steps().iter().enumerate() {
+            let door = &doors[index];
+            if door.clear != 0b11111 {
+                line[i + 1] = door.next_point(ideal.line[i + 1], &mut tried[i])?;
+            }
+        }
+        loop {
+            // Start at the source. Even a one-ray share can make progress
+            // while the listener moves at the other end of the chain.
+            let mut next = line[chain.count + 1];
+            let mut blocked = None;
+            for (i, &index) in chain.steps().iter().enumerate().rev() {
+                let door = &doors[index];
+                let shape = &door.shape;
+                let point = line[i + 1];
+                // The mathematical minimum is often exactly on the frame.
+                // Keep the probes just inside it to avoid hitting that frame.
+                let sampled = tried[i] != 0 || point == shape.center;
+                let center = if sampled { point } else { point.lerp(shape.center, 0.001) };
+                let (into, out) = shape.faces(center, line[i], ask.metre);
+                let end = if i + 1 == chain.count { End::Source } else { End::Inside };
+                if !sampled && !legs.clear(ask, into, out, End::Inside).ok()?
+                    || !legs.clear(ask, out, next, end).ok()?
+                    || i == 0 && !legs.clear(ask, line[0], into, End::Ear).ok()?
+                {
+                    blocked = Some(i);
+                    break;
+                }
+                next = into;
+            }
+            let Some(i) = blocked else { break };
+            // Try other measured points before giving up on this chain.
+            let door = &doors[chain.doors[i]];
+            line[i + 1] = door.next_point(ideal.line[i + 1], &mut tried[i])?;
+        }
+        if line == ideal.line {
+            return Some(ideal);
+        }
+        let mut route = Route::through(line[0], &line[1..=chain.count], line[chain.count + 1], ask.metre, ideal.open)?;
+        route.via = ideal.via;
+        Some(route)
+    }
 }
 
 impl Finder for Doors {
-    fn routes(&mut self, _ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
+    fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
         let mut best: [Option<Route>; 2] = [None, None];
         for chain in self.ways.get(self.room(sound))? {
             let Some(mut route) = self.tighten(chain, ear, sound).filter(|way| way.length <= range) else { continue };
+            if self.physics {
+                let checked = Self::checked(&self.doors, &mut self.legs, chain, ask, route);
+                let Some(way) = checked.filter(|way| way.length <= range) else { continue };
+                self.doors[chain.doors[0]].audible = Some(ear);
+                route = way;
+            }
             for slot in &mut best {
                 if slot.is_none_or(|old| (route.loss[0], route.length) < (old.loss[0], old.length)) {
                     let Some(old) = slot.replace(route) else { break };
@@ -395,12 +563,36 @@ impl Finder for Doors {
 }
 
 impl Door {
+    fn next_point(&self, ideal: Vec3, tried: &mut u8) -> Option<Vec3> {
+        let mut nearest = None;
+        let mut distance = f64::INFINITY;
+        for i in 0..5 {
+            if self.clear & !*tried & (1 << i) != 0 {
+                let point = self.shape.sample(i);
+                let cost = point.distance_to(ideal);
+                if cost < distance {
+                    nearest = Some((i, point));
+                    distance = cost;
+                }
+            }
+        }
+        let (i, point) = nearest?;
+        *tried |= 1 << i;
+        Some(point)
+    }
+
     fn other(&self, room: usize) -> usize {
         if self.rooms[0] == room { self.rooms[1] } else { self.rooms[0] }
     }
 }
 
 impl Rectangle {
+    fn faces(&self, point: Vec3, from: Vec3, metre: f32) -> (Vec3, Vec3) {
+        let side = if (from - point).dot(self.normal) < 0. { -1. } else { 1. };
+        let across = self.normal * (side * 0.3 * f64::from(metre));
+        (point + across, point - across)
+    }
+
     fn new(mark: &Mark, flat: bool) -> Option<Self> {
         let size = mark.opening.size;
         if !size.is_finite() || size.x <= 0. || (!flat && size.y <= 0.) || !mark.at.is_finite() {

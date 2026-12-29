@@ -278,9 +278,16 @@ impl Speaker {
 
     pub fn play(&mut self, sounds: Vec<Cue>, around: &Around, library: &Library) {
         self.refresh(library);
-        let matters = around.matters();
-        let routed = matters && !sounds.is_empty() && around.hearing().is_some_and(Hearing::routes);
-        let rooms = if matters && !sounds.is_empty() && !routed { around.rooms() } else { Vec::new() };
+        // A tick can ask for a fixed sound before the first picture has a
+        // camera. Resolve its position with all the other starts in listen().
+        let routed = around.hearing().is_some_and(Hearing::routes);
+        if routed && let Some(now) = around.now {
+            // From now on inspection reads the last picture. Even before the
+            // first picture, only the speaker may spend the live ray budget.
+            now.paths.borrow_mut().get_or_insert_with(Box::default);
+        }
+        let matters = !routed && !sounds.is_empty() && around.matters();
+        let rooms = if matters { around.rooms() } else { Vec::new() };
         let mut attempts = 0;
         for Cue { mut sound, file, following } in sounds {
             if attempts == AT_ONCE {
@@ -346,7 +353,7 @@ impl Speaker {
         }
         self.space.used = true;
         self.space.picture += 1;
-        if !around.hearing().is_some_and(Hearing::routes) {
+        if !around.hearing().is_some_and(|hearing| hearing.routes() && hearing.measure) {
             self.space.measure(&Rays::new(around, &Cell::new(0)), seconds);
         }
         let rooms = around.rooms();
@@ -508,11 +515,15 @@ impl Speaker {
             let (id, bus) = (own.id, own.bus);
             // The camera or the scene may have changed between the tick and the picture.
             own.spatial = around.ear.spatial(&sound);
+            let mut way = Way::default();
             if !routed {
-                (own.air, own.after) = self.space.arrival(around, rooms, &sound, 0., None);
+                if around.hearing().is_some_and(|hearing| hearing.walls) && self.ear.hears(&sound).loud > QUIET {
+                    let wall = around.wall(sound.place, &Cell::new(0));
+                    way = Way { wall, goal: wall, asked: self.space.picture };
+                }
+                (own.air, own.after) = self.space.arrival(around, rooms, &sound, way.wall, None);
             }
             let Ok(play) = self.controller.play(own, source) else { continue };
-            let way = Way::default();
             if let Some(entity) = looping {
                 let name = sound.name.clone();
                 self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus });

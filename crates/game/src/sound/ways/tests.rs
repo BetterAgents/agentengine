@@ -184,11 +184,11 @@ fn a_single_ray_can_finish_a_set_of_probes_over_several_pictures() {
     let sound = Sound::new("bell", SOURCE);
     let mut paths = Paths::default();
     around.usual.as_mut().unwrap().rays = 0;
-    assert_eq!(hear(&mut paths, &around, &sound, 1.).2, 0);
+    assert_eq!(hear(&mut paths, &around, &sound, 1.), (None, Air::behind(1.), 0));
     assert_eq!(calls.get(), 0);
     around.usual.as_mut().unwrap().rays = 1;
     let mut way = None;
-    for picture in 1..=10 {
+    for picture in 1..=24 {
         let (route, _, rays) = hear(&mut paths, &around, &sound, 1.);
         assert_eq!((rays, calls.get()), (1, picture));
         if route.is_some() {
@@ -197,7 +197,124 @@ fn a_single_ray_can_finish_a_set_of_probes_over_several_pictures() {
         }
     }
     assert_eq!(way.unwrap().via[0], world.find("door"));
-    assert!(calls.get() >= 6);
+    assert!(calls.get() >= 8, "the two approaches must also have been tested");
+}
+
+#[test]
+fn a_burst_with_too_few_rays_keeps_only_known_clear_lines_at_full_gain() {
+    let (world, physics) = door(true);
+    let walls = |from, to, flat| physics.wall_between(from, to, flat);
+    let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+    let mut paths = Paths::default();
+    let clear = Sound::new("clear", SOURCE);
+    let blocked = Sound::new("blocked", Vec3::new(4., 1.5, -4.));
+    let batch = |paths: &mut Paths, around: &Around, budget| {
+        let spent = Cell::new(0);
+        let ask = Rays::limited(around, &spent, budget);
+        paths.work(&ask, &around.rooms(), [&clear, &blocked].into_iter(), 1.);
+        assert_eq!(spent.get(), budget);
+    };
+    batch(&mut paths, &around, 1);
+    assert_eq!(paths.get(&clear).unwrap().air, Air::default());
+    assert_eq!(paths.get(&blocked).unwrap().air, Air::behind(1.));
+    batch(&mut paths, &around, 0);
+    assert_eq!(paths.get(&clear).unwrap().air, Air::default());
+    assert_eq!(paths.get(&blocked).unwrap().air, Air::behind(1.));
+    around.ear = space(ear(4.));
+    batch(&mut paths, &around, 0);
+    assert_eq!(paths.get(&clear).unwrap().air, Air::behind(1.));
+    around.ear = space(ear(1.1));
+    assert_eq!(hear(&mut paths, &around, &clear, 1.).1, Air::default());
+    around.ear = space(ear(1.15));
+    around.usual.as_mut().unwrap().rays = 0;
+    assert_eq!(hear(&mut paths, &around, &clear, 1.).1, Air::behind(1.));
+}
+
+#[test]
+fn a_fixed_cue_does_not_inherit_a_different_pose_of_its_entity() {
+    let (mut world, physics) = door(true);
+    let by = Some(world.spawn("player"));
+    let a = Sound { by, ..Sound::new("click", SOURCE) };
+    let b = Sound { by, ..Sound::new("click", Vec3::new(2., 1.5, 3.)) };
+    let c = Sound { by, ..Sound::new("click", Vec3::new(3., 1.5, 2.)) };
+    let walls = |from, to, flat| physics.wall_between(from, to, flat);
+    let around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(3.))) };
+    let mut paths = Paths::default();
+    let spent = Cell::new(0);
+    let ask = Rays::limited(&around, &spent, 160);
+    paths.work(&ask, &around.rooms(), [&a, &b].into_iter(), 1.);
+    assert!(paths.get(&a).unwrap().air.from.is_some());
+    assert_eq!(paths.get(&b).unwrap().air, Air::default());
+    assert_eq!(hear(&mut paths, &around, &b, 0.1).1, Air::default());
+    hear(&mut paths, &around, &a, 1.);
+    assert_eq!(hear(&mut paths, &around, &c, 0.1).1, Air::default());
+    let followed = Sound { follows: true, ..a };
+    let moved = Sound { follows: true, ..b };
+    hear(&mut paths, &around, &followed, 1.);
+    assert!(hear(&mut paths, &around, &moved, 0.1).1.from.is_some(), "a follower keeps its glide");
+}
+
+#[test]
+fn an_open_mark_cannot_carry_sound_through_another_wall() {
+    for z in [-2., 2.] {
+        let (mut world, mut physics) = door(true);
+        let mut paths = Paths::default();
+        let before = here(&mut paths, &world, &physics, 3., 1.).0.unwrap();
+        assert_eq!(before.via[0], world.find("door"));
+        let barrier = box_at(&mut world, Vec3::new(0., 1.5, z), Vec3::new(40., 15., 0.6));
+        physics.sync(&mut world);
+        for x in [0., 3., 2.5, 0.] {
+            let (route, air, count) = here(&mut paths, &world, &physics, x, 1.);
+            assert!(route.is_none(), "an extra wall at {z} blocks an otherwise open mark, {route:?}");
+            assert_eq!(air, Air::behind(1.));
+            assert!(count <= 160);
+        }
+        world.get_mut::<Transform>(barrier).unwrap().position.x = 50.;
+        physics.sync(&mut world);
+        assert!(here(&mut paths, &world, &physics, 3., 1.).0.is_some());
+        world.get_mut::<Transform>(barrier).unwrap().position.x = 0.;
+        physics.sync(&mut world);
+        assert!(here(&mut paths, &world, &physics, 3., 1.).0.is_none());
+    }
+}
+
+#[test]
+fn a_sliding_panel_moves_the_way_into_the_clear_part_of_the_opening() {
+    let (mut world, mut physics) = door(true);
+    let panel = box_at(&mut world, Vec3::new(0.6, 1.5, 0.), Vec3::new(1.3, 3., 0.6));
+    let mut paths = Paths::default();
+    let mut generation = 0;
+    for side in [1., -1., 1., -1.] {
+        world.get_mut::<Transform>(panel).unwrap().position.x = 0.6 * side;
+        physics.sync(&mut world);
+        let (route, _, count) = here(&mut paths, &world, &physics, 3., 1.);
+        let route = route.unwrap();
+        assert_eq!(route.via[0], world.find("door"));
+        assert!(route.open > 0. && route.open < 1.);
+        assert!(route.points()[1].x * side < -0.05, "way cuts through the panel, {route:?}");
+        assert!(paths.doors.generation() > generation, "the clear side changed at the same open fraction");
+        generation = paths.doors.generation();
+        assert!(count <= 160);
+    }
+}
+
+#[test]
+fn a_neighbor_behind_a_second_wall_cannot_send_an_echo() {
+    let (mut world, mut physics) = door(true);
+    let partition = box_at(&mut world, Vec3::new(0., 1.5, 2.), Vec3::new(40., 15., 0.6));
+    let mut paths = Paths::default();
+    for x in [0., 50., 0.] {
+        world.get_mut::<Transform>(partition).unwrap().position.x = x;
+        physics.sync(&mut world);
+        let walls = |from, to, flat| physics.wall_between(from, to, flat);
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(3.))) };
+        around.usual.as_mut().unwrap().echo = crate::sound::EchoMode::Scene;
+        let spent = Cell::new(0);
+        let ask = Rays::limited(&around, &spent, 10);
+        paths.work(&ask, &around.rooms(), std::iter::empty(), 1.);
+        assert_eq!(paths.doors.neighbor(ear(3.)).is_some(), x > 0.);
+        assert!((6..=10).contains(&spent.get()));
+    }
 }
 
 #[test]
@@ -355,6 +472,51 @@ fn a_closed_middle_door_keeps_its_turn_at_the_probes() {
 }
 
 #[test]
+fn the_third_closed_entrance_is_still_measured_when_the_source_is_two_rooms_away() {
+    use agentengine_reflect::Wall;
+    let mut world = World::new();
+    let sound = Vec3::new(0., 1.5, -6.);
+    room(&mut world, "middle", Vec3::new(0., 1.5, -2.), Vec3::new(20., 3., 4.));
+    room(&mut world, "end", sound, Vec3::new(20., 3., 4.));
+    opening(&mut world, "first", Vec3::ZERO, &[]);
+    opening(&mut world, "second", Vec3::new(-2., 0., 0.), &[]);
+    let third = opening(&mut world, "third", Vec3::new(5., 0., 0.), &[]);
+    let last = opening(&mut world, "last", Vec3::new(0., 0., -4.), &[]);
+    let physics = Physics::new();
+    let shut = Cell::new(true);
+    let middle = Cell::new(false);
+    let walls = |a: Vec3, b: Vec3, _| {
+        let entry = a.z * b.z < 0. && (shut.get() || (a.x + b.x) * 0.5 < 4.);
+        let between = middle.get() && (a.z + 2.) * (b.z + 2.) < 0.;
+        (entry || between).then_some(Wall { entity: 1, unit: 1., near: 0.1, far: 0.1 })
+    };
+    let around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+    let mut doors = Doors::default();
+    let mut ask = |picture, changed| {
+        let spent = Cell::new(0);
+        let rays = Rays::limited(&around, &spent, 64);
+        doors.refresh(&rays, &around.rooms());
+        if changed {
+            doors.invalidate();
+        }
+        doors.start(ear(0.), 30., false);
+        assert!(doors.want(sound));
+        doors.measure(&rays, picture);
+        let route = doors.routes(&rays, ear(0.), sound, 30.);
+        assert!(spent.get() <= 64);
+        route
+    };
+    for picture in 1..=5 {
+        assert!(ask(picture, false).is_none());
+    }
+    shut.set(false);
+    let route = (6..=10).find_map(|picture| ask(picture, false)).expect("the far entrance opened");
+    assert_eq!(route.via, [Some(third), Some(last), None, None]);
+    middle.set(true);
+    assert!(ask(11, true).is_none(), "a wall between two doors blocks the whole chain");
+}
+
+#[test]
 fn faults_name_the_mark_the_closest_room_and_the_orientation() {
     let mut world = World::new();
     let hall = room(&mut world, "kitchen", SOURCE, Vec3::new(12., 3., 8.));
@@ -400,11 +562,18 @@ fn inspect_reuses_the_same_answers_and_a_world_cut_forgets_them() {
     };
     let first = inspect(&now, &world);
     assert_eq!(first[0]["via"], "door");
-    assert_eq!(first[0]["rays"], 6);
+    // Straight, five probes, and entry, crossing and exit at the tight point.
+    assert_eq!(first[0]["rays"], 9);
     assert!(first[0]["from"].is_array() && first[0]["way"].as_f64().unwrap() > 8.);
     assert!(first[0]["loss"].is_array() && first[0]["detour"].as_f64().unwrap() > 0.);
     assert_eq!(first, inspect(&now, &world));
-    assert_eq!(calls.get(), 6);
+    assert_eq!(calls.get(), 9);
+    assert!(now.paths.borrow().is_none(), "headless inspection must never create a live picture");
+    let mut around = Around { game: Some(&physics), walls: &walls, now: Some(&now), ..scene(&world, space(ear(3.))) };
+    around.usual.as_mut().unwrap().rays = 0;
+    let current = now.list(&around, Tick(1), &library, [1.; 4], 10);
+    assert_eq!(current[0]["rays"], 0, "the current settings supersede a cached allowance");
+    assert_eq!(calls.get(), 9);
     now.jump(None);
     let mut next = World::new();
     let other = next.spawn("bell");

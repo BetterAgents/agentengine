@@ -52,6 +52,7 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
         pitch: source.pitch,
         range: source.range,
         by: Some(entity),
+        follows: source.repeat,
         ..Sound::new(&source.file, place_of(world, entity))
     }
 }
@@ -93,8 +94,11 @@ pub struct Asked<'a> {
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
-    /// No solver is allocated until the scene asks for ways around walls.
+    /// The speaker publishes its picture here. Inspect can only read it.
     pub(super) paths: Shared,
+    /// Graph validation and on-demand answers without a speaker. An inspector
+    /// must never advance live probes or snap a voice to the end of its glide.
+    preview: Shared,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// The entities whose [`SoundSource`] plays, with its file.
@@ -128,6 +132,13 @@ impl Now {
 
     pub(crate) fn forget_paths(&mut self) {
         *self.paths.get_mut() = None;
+        *self.preview.get_mut() = None;
+    }
+
+    /// A live picture supersedes any earlier headless answer, even when its
+    /// new listener is still waiting for the speaker to finish that picture.
+    fn picture(&self) -> &Shared {
+        if self.paths.borrow().is_some() { &self.paths } else { &self.preview }
     }
 
     /// Bad marks are reported through the same log as bad sound names, even
@@ -145,7 +156,7 @@ impl Now {
             ear => ear,
         };
         let around = Around { ear, ..*around };
-        let mut cache = self.paths.borrow_mut();
+        let mut cache = self.preview.borrow_mut();
         let paths = cache.get_or_insert_with(Box::default);
         paths.prepare(&Rays::limited(&around, &Cell::new(0), 0), &around.rooms());
         paths.doors.take_faults()
@@ -169,7 +180,7 @@ impl Now {
         asked: Asked,
         library: &Library,
     ) -> (Vec<Cue>, Vec<Value>) {
-        if let Some(paths) = self.paths.get_mut() {
+        if let Some(paths) = self.preview.get_mut() {
             paths.current = false;
         }
         let mut told = Vec::new();
@@ -363,13 +374,15 @@ impl Now {
             }
         };
         let hearing = around.hearing().filter(|hearing| hearing.walls);
-        let mut cache = hearing.filter(|h| h.routes()).map(|h| (h, self.paths.borrow_mut()));
-        let paths = cache.as_mut().map(|(hearing, held)| {
+        let routed = hearing.filter(|h| h.routes());
+        if let Some(hearing) = routed
+            && self.paths.borrow().is_none()
+        {
+            let mut held = self.preview.borrow_mut();
             let paths = held.get_or_insert_with(Box::default);
             let spent = Cell::new(0);
             let ask = Rays::limited(around, &spent, hearing.rays);
             let rooms = around.rooms();
-            paths.prepare(&ask, &rooms);
             if !paths.fresh(around) {
                 let mut batch = Vec::new();
                 visit(&mut |sound, _, _| batch.push(sound.clone()));
@@ -381,8 +394,9 @@ impl Now {
                 };
                 paths.rays = spent.get();
             }
-            &**paths
-        });
+        }
+        let held = routed.map(|_| self.picture().borrow());
+        let paths = held.as_deref().and_then(|cache| cache.as_deref()).filter(|p| p.fresh(around));
         let mut add = |sound: &Sound, by: &str, when: (&str, Value)| {
             let track = paths.and_then(|paths| paths.get(sound));
             let heard = if let Some(at) = track.and_then(|path| path.air.from) {
@@ -395,7 +409,10 @@ impl Now {
                 around.ear.hears(sound)
             };
             let mut loud = heard.loud * all_of_it * f64::from(if sound.speech { speech } else { sounds });
-            let wall = if paths.is_none() && hearing.is_some() && loud > 0. {
+            let pending = routed.is_some() && track.is_none() && heard.distance.is_some() && loud > 0.;
+            let wall = if pending {
+                1.
+            } else if routed.is_none() && hearing.is_some() && loud > 0. {
                 around.wall(sound.place, &Cell::new(0))
             } else {
                 track.map_or(0., |track| track.wall)
@@ -403,10 +420,13 @@ impl Now {
             loud *=
                 f64::from(track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain));
             let mut entry = json!({"sound": sound.name, "loud": round(loud, 3)});
-            if let Some(paths) = paths {
-                entry["rays"] = json!(paths.rays);
-                if hearing.is_some_and(|h| h.echo == super::EchoMode::Scene) {
-                    entry["echo_rays"] = json!(paths.echo_rays);
+            if let Some(hearing) = routed {
+                entry["rays"] = json!(paths.map_or(0, |p| p.rays));
+                if pending {
+                    entry["pending"] = true.into();
+                }
+                if hearing.echo == super::EchoMode::Scene {
+                    entry["echo_rays"] = json!(paths.map_or(0, |p| p.echo_rays));
                 }
             }
             if let Some(route) = track.and_then(|track| track.route.as_ref()) {
@@ -448,7 +468,7 @@ impl Now {
     pub fn echo(around: &Around) -> Vec<Value> {
         let measures = around.hearing().is_some_and(|hearing| hearing.measure);
         let routes = around.hearing().is_some_and(Hearing::routes);
-        let paths = around.now.filter(|_| routes).map(|now| now.paths.borrow());
+        let paths = around.now.filter(|_| routes).map(|now| now.picture().borrow());
         let paths = paths.as_deref().and_then(|cache| cache.as_deref()).filter(|p| p.fresh(around));
         let measured = if routes {
             paths.and_then(|p| p.measured)

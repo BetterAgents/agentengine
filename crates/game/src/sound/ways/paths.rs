@@ -5,10 +5,10 @@ use crate::game::{Place, Sound};
 use crate::sound::far::Mesh;
 use crate::sound::gaps::Gaps;
 use crate::sound::rays::Rays;
-use crate::sound::space::{Box3, Measured, solid};
-use crate::sound::{Around, Ear, EchoMode, Hearing};
+use crate::sound::space::{Box3, Measured, in_space, solid};
+use crate::sound::{Around, Ear, EchoMode, Hearing, SoundSource};
 use agentengine_audio::Air;
-use agentengine_core::Vec3;
+use agentengine_core::{Transform3D, Vec3};
 use agentengine_reflect::Wall;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cell::RefCell;
@@ -25,10 +25,15 @@ pub struct Paths {
     tracks: Vec<Track>,
     picture: u64,
     next: usize,
+    check: usize,
     gap: usize,
     head: Option<(Vec3, bool)>,
+    ear: Ear,
+    hearing: Option<Hearing>,
+    sources: u64,
     shapes: u64,
     poses: u64,
+    colliders: Vec<(Entity, Transform3D)>,
     layout: u64,
     pub current: bool,
     pub rays: u32,
@@ -44,6 +49,7 @@ pub struct Paths {
 pub struct Track {
     by: Option<Entity>,
     place: Place,
+    follows: bool,
     range: Option<f32>,
     at: Vec3,
     reach: f32,
@@ -88,8 +94,12 @@ impl Paths {
     pub fn fresh(&self, around: &Around) -> bool {
         self.current
             && self.layout == self.doors.generation()
+            && self.hearing == around.hearing()
+            && self.ear == around.ear
             && self.head == around.head()
+            && self.sources == around.world.map_or(0, World::version::<SoundSource>)
             && (self.shapes, self.poses) == versions(around.world, matches!(around.ear, Ear::Flat { .. }))
+            && self.doors.matches(&Rays::limited(around, &std::cell::Cell::new(0), 0), &around.rooms())
     }
 
     /// Validate the graph even for a game that never plays to a device.
@@ -108,10 +118,54 @@ impl Paths {
         }
     }
 
+    /// A tick may move a listener or a source without moving any obstruction.
+    /// Only invalidate work on the actual walls. Otherwise a walk would keep
+    /// discarding partly measured openings and partly checked legs.
+    fn walls_changed(&mut self, world: Option<&World>, flat: bool) -> bool {
+        let (shapes, poses) = versions(world, flat);
+        let mut changed = shapes != self.shapes;
+        if !changed && poses == self.poses {
+            return false;
+        }
+        (self.shapes, self.poses) = (shapes, poses);
+        let Some(world) = world else {
+            self.colliders.clear();
+            return changed;
+        };
+        if changed {
+            self.colliders.clear();
+            #[cfg(feature = "physics-flat")]
+            if flat {
+                self.colliders.extend(
+                    world
+                        .all::<agentengine_physics::Collider2>()
+                        .filter(|(e, collider)| !collider.sensor && !world.has::<agentengine_physics::Character2>(*e))
+                        .map(|(e, _)| (e, Transform3D::IDENTITY)),
+                );
+            }
+            #[cfg(feature = "physics")]
+            if !flat {
+                self.colliders.extend(
+                    world
+                        .all::<agentengine_physics::Collider>()
+                        .filter(|(e, collider)| !collider.sensor && !world.has::<agentengine_physics::Character>(*e))
+                        .map(|(e, _)| (e, Transform3D::IDENTITY)),
+                );
+            }
+        }
+        for (entity, pose) in &mut self.colliders {
+            let now = if flat { in_space(world, *entity) } else { world.global(*entity) };
+            changed |= *pose != now;
+            *pose = now;
+        }
+        changed
+    }
+
     /// Ask about all starts and updates together. A glide of one gives the
     /// instantaneous answer for inspection without a speaker.
     pub fn work<'a>(&mut self, ask: &Rays, rooms: &[Box3], sounds: impl Iterator<Item = &'a Sound>, glide: f32) {
         let around = ask.around;
+        let pending = self.tracks.iter().any(|track| track.direct.is_some() && track.wall > 0.);
         self.prepare(ask, rooms);
         self.picture = self.picture.wrapping_add(1);
         self.head = around.head();
@@ -119,13 +173,15 @@ impl Paths {
             self.tracks.clear();
             return;
         };
-        let (shapes, poses) = versions(around.world, flat);
-        let moved = self.poses != poses;
-        if shapes != self.shapes {
+        let moved = self.walls_changed(around.world, flat);
+        if moved {
             self.doors.invalidate();
             self.invalidate();
         }
-        (self.shapes, self.poses) = (shapes, poses);
+        self.sources = around.world.map_or(0, World::version::<SoundSource>);
+        self.ear = around.ear;
+        self.hearing = around.hearing();
+        self.echo_rays = 0;
         self.current = true;
 
         // Preserve progress when a voice ends or another is inserted before it.
@@ -144,13 +200,20 @@ impl Paths {
                 || reach <= 0.
                 || !at.is_finite()
                 || ear.distance_to(at) >= f64::from(far)
-                || around.ear.hears(sound).loud <= 0.01
+                || around.ear.hears(sound).loud <= 0.
             {
                 continue;
             }
-            if let Some(offset) = self.tracks[count..].iter().position(|old| {
-                old.matches(sound) || sound.by.is_some() && sound.by == old.by && old.range == sound.range
-            }) {
+            let rest = &self.tracks[count..];
+            let exact = rest.iter().position(|old| old.matches(sound));
+            let previous = exact.or_else(|| {
+                if sound.follows && sound.by.is_some() {
+                    rest.iter().position(|old| old.follows && sound.by == old.by && old.range == sound.range)
+                } else {
+                    None
+                }
+            });
+            if let Some(offset) = previous {
                 self.tracks.swap(count, count + offset);
             } else {
                 self.tracks.push(Track::default());
@@ -159,31 +222,35 @@ impl Paths {
             }
             let track = &mut self.tracks[count];
             (track.by, track.place, track.range) = (sound.by, sound.place, sound.range);
+            track.follows = sound.follows;
             (track.at, track.reach) = (at, reach);
             range = range.max(reach);
             count += 1;
         }
         self.tracks.truncate(count);
 
-        // 1. All straight lines first. Spread renewals out when there are
-        // more voices than rays, leaving time for the interrupted searches.
+        // 1. The first picture starts with every straight line that fits.
+        // Once searches are under way, reserve part of even a moving ear's
+        // budget for them. With just one ray, rotate the phases over time.
         let interval = (count as u32).div_ceil(ask.remaining().max(1)).saturating_add(1).max(3);
-        let check_motion = moved && ask.remaining() as usize >= count + 5;
+        let limit = match ask.remaining() {
+            all if !pending => all,
+            1 => u32::from(self.picture.is_multiple_of(3)),
+            all => all.div_ceil(3),
+        };
+        let direct = ask.share(limit);
         let mut next = self.next;
         for n in 0..count {
             let index = (self.next + n) % count;
             let track = &mut self.tracks[index];
             let old = track.direct;
             let due = old.is_none_or(|old| {
-                check_motion
-                    || old.at != track.at
-                    || old.ear != ear
-                    || self.picture.saturating_sub(old.picture) >= u64::from(interval)
+                old.at != track.at || old.ear != ear || self.picture.saturating_sub(old.picture) >= u64::from(interval)
             });
             if !due {
                 continue;
             }
-            if let Ok(wall) = ask.try_wall_between(ear, track.at) {
+            if let Ok(wall) = direct.try_wall_between(ear, track.at) {
                 let wall = wall.filter(|w| {
                     w.parts() && w.unit.is_finite() && w.unit > 0. && w.near.is_finite() && w.far.is_finite()
                 });
@@ -191,7 +258,12 @@ impl Paths {
                 next = index + 1;
             } else if old.is_some_and(|p| {
                 let far = 0.25 * f64::from(ask.metre);
-                p.at.distance_to(track.at) >= far || p.ear.distance_to(ear) >= far
+                // A blocked line is conservative for a small move, and each
+                // marked leg still has to pass. A clear line is only evidence
+                // for its exact endpoints, even just across a thin frame.
+                p.wall.is_none() && (p.at != track.at || p.ear != ear)
+                    || p.at.distance_to(track.at) >= far
+                    || p.ear.distance_to(ear) >= far
             }) {
                 track.direct = None;
                 track.gaps = Gaps::default();
@@ -210,7 +282,7 @@ impl Paths {
             let wall = track.direct.and_then(|d| d.wall);
             track.marked = (wall.is_some() || !ask.physics) && self.doors.want(track.at);
             track.wall = wall.map_or_else(
-                || if track.marked && !ask.physics { 1. } else { 0. },
+                || if track.direct.is_none() || track.marked && !ask.physics { 1. } else { 0. },
                 |wall| solid(wall, ear.distance_to(track.at) as f32),
             );
             if track.wall == 0. {
@@ -218,9 +290,32 @@ impl Paths {
             }
         }
         if blocked || echo {
-            self.doors.measure(ask, self.picture);
+            let probes = self.doors.allowance(ask.remaining(), self.picture);
+            self.doors.measure(&ask.share(probes), self.picture);
         }
         self.layout = self.doors.generation();
+
+        // Prove the approach to each door before spending anything on gaps.
+        // A failed or deferred proof leaves the wall in place. Exact shared
+        // legs stay available even when the allowance runs out.
+        let unmarked = self.tracks.iter().any(|track| !track.marked && track.wall > 0.);
+        let left = ask.remaining();
+        let reserve = if unmarked && (left > 1 || self.picture.is_multiple_of(2)) { left.div_ceil(4) } else { 0 };
+        let legs = ask.share(left - reserve);
+        let mut check = self.check;
+        for n in 0..count {
+            let index = (self.check + n) % count;
+            let track = &mut self.tracks[index];
+            let before = legs.remaining();
+            track.route = if track.marked { self.doors.routes(&legs, ear, track.at, track.reach) } else { None };
+            if legs.remaining() < before {
+                check = index + 1;
+            }
+        }
+        self.check = check;
+        if echo {
+            self.doors.listen(&legs, ear);
+        }
 
         // 3. The unmarked edges, then the walking mesh. A search stopped in
         // mid-leg continues next picture, starting with the next waiting sound.
@@ -229,8 +324,9 @@ impl Paths {
         for n in 0..count {
             let index = (self.gap + n) % count;
             let track = &mut self.tracks[index];
-            let mut path = if track.marked { self.doors.routes(ask, ear, track.at, track.reach) } else { None };
+            let mut path = track.route.take();
             if path.is_none()
+                && (!track.marked || self.doors.measured(track.at) && legs.remaining() > 0)
                 && let Some(wall) = track.direct.and_then(|d| d.wall)
             {
                 track.gaps.behind(wall, ear, track.at, flat, moved);
@@ -259,7 +355,7 @@ impl Paths {
 
 impl Track {
     fn matches(&self, sound: &Sound) -> bool {
-        self.by == sound.by && self.place == sound.place && self.range == sound.range
+        self.by == sound.by && self.place == sound.place && self.range == sound.range && self.follows == sound.follows
     }
 
     fn follow(&mut self, glide: f32) {

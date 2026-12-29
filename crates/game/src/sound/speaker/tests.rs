@@ -564,6 +564,143 @@ fn sixty_four_sounds_share_thirty_doors_from_the_first_picture() {
     assert_eq!(stage.speaker.space.rays, rays);
 }
 
+#[test]
+fn walking_every_picture_leaves_time_for_every_source_and_door() {
+    for budget in [160, 64] {
+        let mut stage = house();
+        let listener = stage.at(0., 1.5, 4.);
+        stage.world.with(listener, Collider::ball(0.5).sensor());
+        let sky = stage.world.find("courtyard").unwrap();
+        let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+        hearing.rays = budget;
+        hearing.ear = Some(listener);
+        let mut heard = std::collections::BTreeSet::new();
+        let mut doors = std::collections::BTreeSet::new();
+        for frame in 0..48 {
+            // Both the camera and an actual entity move, without moving a wall.
+            stage.ear.x = ((frame % 20) as f32 - 10.).abs() * 0.02 - 0.1;
+            stage.world.get_mut::<Transform>(listener).unwrap().position = stage.ear;
+            stage.physics.sync(&mut stage.world);
+            let (rays, straight) = house_picture(&mut stage, vec![]);
+            assert!(rays <= budget, "{rays} rays with a budget of {budget}");
+            assert_eq!(rays, stage.speaker.space.rays);
+            if frame == 0 {
+                assert_eq!(straight, 64);
+            }
+            // Everyone must be heard through the right door in each stretch,
+            // even after the initial set of clear apertures has been measured.
+            if frame == 24 {
+                assert_eq!((heard.len(), doors.len()), (64, 30), "first stretch, {budget} rays");
+                heard.clear();
+                doors.clear();
+            }
+            let paths = stage.speaker.paths.borrow();
+            for one in &stage.speaker.going {
+                let track = paths.as_ref().unwrap().get(&one.sound).unwrap();
+                if let Some(door) = track.route.and_then(|route| route.via[0]) {
+                    assert_eq!(stage.world.global(door).origin.x, at(one.sound.place).x);
+                    doors.insert(door);
+                    heard.insert(one.entity);
+                }
+            }
+            stage.room.advance(PICTURE);
+            stage.room.frames.clear();
+        }
+        assert_eq!((heard.len(), doors.len()), (64, 30), "second stretch, {budget} rays");
+    }
+}
+
+#[test]
+fn a_fixed_first_sound_waits_for_the_first_listener() {
+    let (mut stage, _, _) = passage(true);
+    let sound = Sound::new("notes.wav", Vec3::new(0., 1.5, -4.));
+    let cues = stage.tick(vec![sound.clone()]);
+    stage.around(|speaker, around, _, library, _| {
+        speaker.play(cues, &Around { ear: Ear::Nowhere, ..*around }, library);
+    });
+    assert!(stage.speaker.short.is_empty());
+    assert_eq!(stage.speaker.starting.len(), 1);
+    stage.ear.x = 3.;
+    let heard = stage.listen(1);
+    assert_eq!(stage.speaker.short.len(), 1);
+    let paths = stage.speaker.paths.borrow();
+    let route = paths.as_ref().unwrap().get(&sound).unwrap().route.unwrap();
+    assert_eq!(route.via[0], stage.world.find("hall-door"));
+    assert!(side(&heard, 0) > side(&heard, 1));
+}
+
+#[test]
+fn a_queued_cue_uses_the_picture_wall_settings() {
+    for walls in [true, false] {
+        let (mut stage, sky, _) = passage(true);
+        stage.play(Sound::new("notes.wav", Vec3::new(0., 1.5, -4.)));
+        assert_eq!(stage.speaker.starting.len(), 1);
+        let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+        hearing.doors = false;
+        hearing.walls = walls;
+        stage.listen(1);
+        assert_eq!(stage.speaker.short[0].way.wall > 0., walls);
+        assert!(stage.speaker.paths.borrow().is_none());
+    }
+}
+
+#[test]
+fn inspection_between_ticks_and_pictures_cannot_change_the_mix_or_spend_another_live_budget() {
+    let run = |inspect: bool| {
+        let (mut stage, sky, panel) = passage(true);
+        let mut history = Vec::new();
+        if inspect {
+            // No speaker has published anything yet. Give the headless solver
+            // a different listener so its route must never seed the live glide.
+            stage.ear.x = -3.;
+            assert!(stage.inspect()[0].get("via").is_some());
+        }
+        for frame in 0..36 {
+            stage.ear.x = 2. + frame as f32 * 0.04;
+            let budget = [16, 1, 8, 0][frame % 4];
+            stage.world.get_mut::<Hearing>(sky).unwrap().rays = budget;
+            stage.world.get_mut::<Transform>(panel).unwrap().position.x = ((frame as f32 - 18.).abs() * 0.1).min(1.25);
+            stage.physics.sync(&mut stage.world);
+            let cues = stage.tick(vec![]);
+            let tick = stage.tick;
+            stage.around(|speaker, around, wanted, library, now| {
+                let count = Cell::new(0);
+                let walls = |a, b, flat| {
+                    count.set(count.get() + 1);
+                    (around.walls)(a, b, flat)
+                };
+                let around = Around { walls: &walls, now: Some(now), ..*around };
+                assert!(now.openings(&around).is_empty());
+                speaker.play(cues, &around, library);
+                if inspect {
+                    let _ = now.list(&around, tick, library, [1.; 4], 20);
+                    let _ = Now::echo(&around);
+                }
+                speaker.listen(&around, wanted, library, 1. / 60.);
+                if inspect {
+                    let list = now.list(&around, tick, library, [1.; 4], 20);
+                    assert_eq!(list[0]["rays"], speaker.space.rays);
+                    let _ = Now::echo(&around);
+                    assert_eq!(list, now.list(&around, tick, library, [1.; 4], 20));
+                }
+                assert_eq!(count.get(), speaker.space.rays);
+                assert!(count.get() <= budget);
+                let paths = now.paths.borrow();
+                let sound = &speaker.going[0].sound;
+                let track = paths.as_ref().unwrap().get(sound).unwrap();
+                history.push((track.air, track.route, count.get()));
+            });
+            stage.room.advance(PICTURE);
+        }
+        assert!(loud(&stage.room.frames) > 0.01);
+        (history, stage.room.frames)
+    };
+    let (plain, samples) = run(false);
+    let (inspected, other) = run(true);
+    assert_eq!(plain, inspected);
+    assert!(samples == other);
+}
+
 /// A row of rooms on a courtyard. The straight lines from the ear hit the walls
 /// between the openings. Two or three voices share each way out.
 fn house() -> Stage {

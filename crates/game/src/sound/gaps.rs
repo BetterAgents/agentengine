@@ -51,13 +51,15 @@ impl Gaps {
             && ear.distance_to(search.ear) < 0.25 * f64::from(wall.unit)
             && sound.distance_to(search.sound) < 0.25 * f64::from(wall.unit)
         {
-            match search.status {
-                Status::Failed if moved => {}
-                Status::Found if moved => {
-                    search.status = Status::Checking;
-                    return;
-                }
-                _ => return,
+            if !moved {
+                return;
+            }
+            // A clear upper bound or even the first two legs of a trial may
+            // belong to the old geometry. Never publish a half-checked gap.
+            if matches!(search.status, Status::Found | Status::Checking) {
+                search.status = Status::Checking;
+                search.leg = 0;
+                return;
             }
         }
         self.search = Some(Search::new(wall, ear, sound, flat));
@@ -172,7 +174,7 @@ impl Finder for Gaps {
     fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
         let search = self.search.as_mut()?;
         search.advance(ask, ear, sound);
-        if !matches!(search.status, Status::Found | Status::Checking) {
+        if search.status != Status::Found {
             return None;
         }
         let path = Route::through(ear, &search.points(search.high), sound, ask.metre, 1.)?;

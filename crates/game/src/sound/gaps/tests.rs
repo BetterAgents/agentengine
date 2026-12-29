@@ -41,6 +41,40 @@ fn a_recess_blocked_at_the_far_end_is_not_a_gap() {
 }
 
 #[test]
+fn a_panel_can_close_after_the_clear_bound_but_before_the_last_halving() {
+    for blocked in 0..3 {
+        let closed = Cell::new(false);
+        let walls = |a: Vec3, b: Vec3, _: bool| {
+            let leg = if a == EAR {
+                0
+            } else if b == SOUND {
+                2
+            } else {
+                1
+            };
+            (closed.get() && leg == blocked).then_some(WALL)
+        };
+        let around = ask(&walls);
+        let mut gaps = Gaps::default();
+        // One successful trial, but no rays for the first midpoint yet.
+        let spent = Cell::new(0);
+        gaps.behind(WALL, EAR, SOUND, false, false);
+        assert!(gaps.routes(&Rays::limited(&around, &spent, 3), EAR, SOUND, 20.).is_none());
+        assert!(gaps.search.as_ref().unwrap().clear);
+        closed.set(true);
+        for picture in 0..100 {
+            let spent = Cell::new(0);
+            gaps.behind(WALL, EAR, SOUND, false, picture == 0);
+            assert!(gaps.routes(&Rays::limited(&around, &spent, 1), EAR, SOUND, 20.).is_none());
+            if gaps.failed() {
+                break;
+            }
+        }
+        assert!(gaps.failed(), "a blocked leg {blocked} must rule out the old upper bound");
+    }
+}
+
+#[test]
 fn one_ray_at_a_time_finds_the_same_edge_and_checks_a_new_obstruction() {
     let closed = Cell::new(false);
     let calls = Cell::new(0);
