@@ -1,5 +1,5 @@
 //! Give the limbs back to the animator without losing the last physical pose.
-use super::{Doll, DollPhase, DollPlan, fall};
+use super::{Doll, DollPhase, DollPlan, LimbPlan, fall};
 use crate::animator::cover;
 use crate::library::Own;
 use crate::machine::Machine;
@@ -33,6 +33,8 @@ pub struct RiseFrame {
     /// How high the hips stand.
     pub height: f64,
     /// How well the side it lies on agrees, from -1 to 1.
+    /// How far the limbs are from the first pose of the clip, and 1 on the side of the hips or -1 on the other.
+    far: f64,
     side: f64,
     player: Animator,
     fade: f64,
@@ -56,8 +58,7 @@ fn duration(machine: &Machine, name: &str) -> Option<f64> {
 }
 
 impl Library {
-    /// Check the request now. The direction of the hips only decides the
-    /// actual clip when the fall has come to rest.
+    /// Check the request now. Which clip it is decides the pose in which the fall comes to rest.
     #[doc(hidden)]
     pub fn rise_clip(&self, animator: &Animator) -> Result<String> {
         let machine = self.machine(&animator.model, &animator.graph)?;
@@ -82,7 +83,7 @@ impl Library {
         Some(Fallen { frame: own.place, pose })
     }
 
-    /// Who lies gets the clip for that side, or the state that the game has named itself.
+    /// Who lies gets the clip that begins closest to it, or the state that the game has named itself.
     #[doc(hidden)]
     pub fn rise_frame(&self, world: &World, figure: Entity, doll: &Doll, tick: u64) -> Option<RiseFrame> {
         let a = world.get::<Animator>(figure)?;
@@ -97,12 +98,29 @@ impl Library {
     }
 }
 
-// Compare up in the two hip frames. Turning the actor around world up
-// cannot change which side it is lying on. Break ties by clip name.
+// The clip whose first pose is the closest, so that the fade has the least to do. The hips alone would not tell: who lies
+// on its side with twisted hips would turn over in the air. Ties go to the first name.
 fn closest_start(machine: &Machine, own: &Own, plan: &DollPlan, actual: &[Transform]) -> Option<RiseFrame> {
-    candidates(machine)
-        .filter_map(|name| frame_at(machine, own, plan, actual, name))
-        .min_by(|a, b| b.side.total_cmp(&a.side).then_with(|| a.clip.cmp(&b.clip)))
+    let frames: Vec<_> = candidates(machine).filter_map(|name| frame_at(machine, own, plan, actual, name)).collect();
+    // Only who has no clip for its side is told to get one.
+    let side = frames.iter().map(|frame| frame.side).fold(-1., f64::max);
+    let best = frames.into_iter().min_by(|a, b| a.far.total_cmp(&b.far).then_with(|| a.clip.cmp(&b.clip)))?;
+    Some(RiseFrame { side, ..best })
+}
+
+/// The square metres between the limbs of a clip and those that lie there, seen from the hips and with `turn` between
+/// them. A limb that is tilted or rolled counts as far as that moves its other end.
+fn distance(limbs: &[LimbPlan], target: &[Transform3D], actual: &[Transform], turn: Quat) -> Option<f64> {
+    let (a, b) = (target.first()?.origin, actual.first()?.position);
+    let one = |((limb, t), p): ((&LimbPlan, &Transform3D), &Transform)| {
+        let scale = t.basis.get_scale().abs();
+        let thick = 2. * f64::from(limb.radius * scale.x.max(scale.y).max(scale.z));
+        let long = (*t * limb.a).distance_to(*t * limb.b) + thick;
+        let up = unit(t.basis.get_rotation_quaternion()).inverse() * Vec3::UP;
+        let tilt = up.distance_squared_to(p.rotation.inverse() * Vec3::UP);
+        (turn * (t.origin - a)).distance_squared_to(p.position - b) + long * long * tilt
+    };
+    Some(limbs.iter().zip(target).zip(actual).map(one).sum())
 }
 
 fn frame_at(machine: &Machine, own: &Own, plan: &DollPlan, actual: &[Transform], name: &str) -> Option<RiseFrame> {
@@ -130,8 +148,9 @@ fn frame_at(machine: &Machine, own: &Own, plan: &DollPlan, actual: &[Transform],
         * machine.graph.figure.scale
         * own.build.map_or(1., |b| b.height);
     let turn = heading(&target, actual)?;
+    let far = distance(&plan.limbs, &target, actual, turn)?;
     let (entity, tick, clip) = (own.above.entity, own.above.tick, name.to_owned());
-    Some(RiseFrame { entity, tick, clip, turn, hip: hip.origin, height, side, player, fade })
+    Some(RiseFrame { entity, tick, clip, turn, hip: hip.origin, height, far, side, player, fade })
 }
 
 // The yaw that brings the limbs of the clip closest to those that lie there, seen from the hips.
@@ -381,7 +400,7 @@ mod tests {
     use crate::Local;
 
     #[test]
-    fn front_and_back_depend_on_the_hips_independently_of_heading_and_clip_order() {
+    fn front_and_back_do_not_depend_on_heading_and_clip_order() {
         use agentengine_assets::{Interpolation, Path};
         use agentengine_core::table::Problems;
         use std::f64::consts::FRAC_PI_2;
@@ -416,6 +435,56 @@ mod tests {
                 }
             }
             order.reverse();
+        }
+    }
+
+    #[test]
+    fn twisted_hips_do_not_choose_the_clip_for_the_whole_body() {
+        use agentengine_assets::{Interpolation, Path};
+        let lib = Library::with_mannequin();
+        let plan = lib.make_doll_plan("mannequin", "", crate::mannequin()).unwrap();
+        let mut rig = lib.rig("mannequin").unwrap().clone();
+        let hip = plan.limbs[0].bone;
+        let above = rig.skeleton.bones[hip]
+            .parent
+            .map_or(Transform3D::IDENTITY, |up| rig.skeleton.rest.places(&rig.skeleton)[up]);
+        for (name, degrees) in [("rise", 90_f64), ("rise_back", -90.)] {
+            let turn = Quat::from_axis_angle(Vec3::RIGHT, degrees.to_radians());
+            let q = unit(above.basis.get_rotation_quaternion()).inverse() * turn;
+            let mut clip = crate::Clip::empty(name, 0.5);
+            clip.push(vec![0.], hip, Path::Rotation, Interpolation::Step, &[q.x, q.y, q.z, q.w], 4);
+            rig.add_clip(clip);
+        }
+        let machine = Machine::new(&lib, rig.into(), Default::default(), &mut Default::default());
+        let mut world = World::new();
+        let actor = world.spawn("actor");
+        world.with(actor, Animator { down: true, ..Animator::new("mannequin") }).with(actor, Transform::default());
+        let own = Own::of(&world, actor, &lib, 0);
+        let skeleton = &machine.rig.skeleton;
+        for (name, other) in [("rise", "rise_back"), ("rise_back", "rise")] {
+            let mut pose = skeleton.rest.clone();
+            machine.rig.clip(name).unwrap().sample(0., &mut pose);
+            let places = pose.places(skeleton);
+            // Somewhere else and turned to another side.
+            let away = Quat::from_axis_angle(Vec3::UP, 2.);
+            let mut actual: Vec<_> = plan
+                .limbs
+                .iter()
+                .map(|limb| Transform {
+                    rotation: away * unit(places[limb.bone].basis.get_rotation_quaternion()),
+                    ..Transform::at(away * places[limb.bone].origin + Vec3::new(3., 1., 2.))
+                })
+                .collect();
+            let first = closest_start(&machine, &own, &plan, &actual).unwrap();
+            assert_eq!(first.clip, name);
+            assert!(first.far < 1e-6 && first.side > 0.999, "{} {}", first.far, first.side);
+            // More than half over, about their own length.
+            actual[0].rotation *= Quat::from_axis_angle(Vec3::UP, 100_f64.to_radians());
+            let side = |name| frame_at(&machine, &own, &plan, &actual, name).unwrap().side;
+            assert!(side(name) < 0. && side(other) > 0.);
+            let twisted = closest_start(&machine, &own, &plan, &actual).unwrap();
+            assert_eq!(twisted.clip, name);
+            assert!(twisted.side > 0., "there is a clip for that side, so nobody is told to add one");
         }
     }
 

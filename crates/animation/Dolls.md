@@ -27,11 +27,14 @@ fires `limp` when the limbs take over and `lies` when they rest. `doll/phase` of
 ## Getting up again
 
 `step.rise(&mut self.world, figure)` once is enough, also while the figure still falls. It needs a clip whose name
-begins with `rise`. Give it two, such as `rise` from the front and `rise_back` from the back: the engine takes the one
-for the side it lies on, and `agentengine check` names the side that is missing. The figure turns to where its limbs
-are, comes to the first pose of the clip and then plays it. The animator fires `rose` once when the clip has the whole
-figure again, and never if it dies on the way, in a state named `die` or one with `stays = true`. If it has to stay
-down, `doll/problem` says why. Without room or ground it tries again every half second.
+begins with `rise`. Give it two, such as `rise` from the front and `rise_back` from the back: `agentengine check` names
+the side that is missing. When the figure lies still, the engine compares its limbs with the first pose of each clip and
+takes the clip that is closest. The figure turns to where its limbs are, comes to that pose in 0.4 to 1.6 seconds and
+then plays the clip.
+
+The animator fires `rose` once when the clip has the whole figure again, and never if it dies on the way, in a state
+named `die` or one with `stays = true`. If it has to stay down, `doll/problem` says why. Without room or ground it tries
+again every half second.
 
 ## How to check a fall without looking
 
@@ -66,4 +69,10 @@ figures on one heap: `cargo run -p agentengine-game --example dolls -- --check` 
 - **Something very heavy can push a limb through a thin shelf.** 500 kg from 5 m do not, 3 tonnes from 5 m can.
 - A one-way platform lets each limb through by itself. A figure that turns back halfway can stay hanging in it.
 - The numbers of `motion --check` fit a figure about as large as a person. For a giant of 6 m, 80 mm are little.
+- **A limb can sink into the floor for some moments on the way up**, while it comes to the first pose of the clip. In 13
+  of 48 trial falls a joint went more than 100 mm below it, at worst 411 mm. A figure that lies much like its clip
+  begins hardly does.
+- **The way to the first pose takes at most 1.6 s.** Limbs that lie very differently move faster instead: by up to 59 mm
+  a tick in the trial falls. Let the clip begin flat on the floor. One that begins sitting is sat up by this way and not
+  by the clip.
 - 10 falling figures cost about 1.4 ms a step, 30 about 5 ms, and 30 that lie still 0.05 ms, on an Apple M5 Pro.
