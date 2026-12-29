@@ -599,6 +599,12 @@ fn scheduled_callbacks(
     assert_eq!(report.dropped, 0);
     assert_eq!(report.lost, report.repaired + report.filled);
     assert!(ear.jump < 0.16, "callback join {}", ear.jump);
+    let frames = (report.decoded + report.lost) as usize;
+    assert!(
+        ear.sent <= frames * FRAME * 115 / 100 && ear.sent >= frames * FRAME * 85 / 100,
+        "{} samples from {frames} frames",
+        ear.sent
+    );
     (report, peak, shortfall)
 }
 

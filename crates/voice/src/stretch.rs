@@ -22,13 +22,16 @@ pub(super) struct Stretch {
     pending: usize,
     // Unused part of the 15% allowance for the most recent packet.
     extension: usize,
+    // Remaining growth across this talkspurt, including early reads.
+    // A negative balance must be repaid by the next packet, even at last.
+    allowance: i64,
     adjusting: i64,
     started: bool,
 }
 
 impl Default for Stretch {
     fn default() -> Self {
-        Self { audio: [0.; 2 * FRAME], pending: 0, extension: 0, adjusting: 0, started: false }
+        Self { audio: [0.; 2 * FRAME], pending: 0, extension: 0, allowance: 0, adjusting: 0, started: false }
     }
 }
 
@@ -40,6 +43,11 @@ impl Stretch {
     /// Release a saved tail. Before the next packet can have arrived,
     /// a larger read can also use the previous packet's remaining stretch.
     pub fn take(&mut self, count: usize, room: i64) -> Option<&[f32]> {
+        // A following packet earns LIMIT and can give up at most LIMIT
+        // more by shortening. A read must leave that option open.
+        if count > (self.allowance + 2 * LIMIT) as usize {
+            return None;
+        }
         if count > self.pending {
             let room = room - self.pending as i64;
             if count > self.extension || room < OVERLAP as i64 {
@@ -50,15 +58,25 @@ impl Stretch {
             let end = self.audio.len() - self.pending;
             let longest = room.min(LONGEST as i64) as usize;
             self.pending += self.period(end - OVERLAP, true, OVERLAP..=longest);
+            // A matching period need not fit the search window. Align
+            // the two waves at the last sample already sent, then fade
+            // the difference away over the overlap, including any tail.
+            let start = self.audio.len() - self.pending;
+            let offset = self.audio[end - 1] - self.audio[start - 1];
+            for (i, v) in self.audio[start..start + OVERLAP].iter_mut().enumerate() {
+                let fade = (OVERLAP - 1 - i) as f32 / OVERLAP as f32;
+                *v = (*v + offset * fade).clamp(-1., 1.);
+            }
         }
         let start = self.audio.len() - self.pending;
         self.pending = self.pending.checked_sub(count)?;
+        self.allowance -= count as i64;
         self.extension = self.extension.saturating_sub(count);
         Some(&self.audio[start..start + count])
     }
 
-    /// Correct toward the target without hunting. Concealment has no timing
-    /// request, so five missing packets still give exactly 100 ms of filling.
+    /// Correct toward the target without hunting. Concealment requests no
+    /// new adjustment, but still accounts for audio sent on an early read.
     pub fn process(
         &mut self,
         input: &[f32; FRAME],
@@ -68,14 +86,17 @@ impl Stretch {
     ) -> usize {
         self.audio.copy_within(FRAME.., 0);
         self.audio[FRAME..].copy_from_slice(input);
-        let mut repeat = OVERLAP..=LONGEST;
-        if let Some(Timing { delay, target, reserve, tail, uncertainty }) = timing {
+        let mut needed = 0;
+        let mut longest = 0;
+        if let Some(Timing { delay, target, reserve, tail, uncertainty }) = timing
+            && !last
+        {
             let error = target - delay;
             // Repeating a wave commits its full length, even though only
             // part of it reaches the sink in this step. Count the tail too.
             let room = error + FRAME as i64 - self.pending as i64 - uncertainty;
-            let longest = room.clamp(OVERLAP as i64, LONGEST as i64) as usize;
-            repeat = tail.saturating_sub(self.pending).clamp(OVERLAP, longest)..=longest;
+            longest = room.clamp(0, LONGEST as i64) as usize;
+            needed = tail.saturating_sub(self.pending);
             // A fast device can exhaust the minimum reserve before the
             // difference reaches a packet. Leave a step each for arrival
             // quantization and writing to the ear.
@@ -88,23 +109,34 @@ impl Stretch {
             }
             // We can still release a saved tail, but starting another
             // pitch period needs at least one whole overlap of headroom.
-            if self.adjusting > 0 && self.pending < LIMIT as usize && room < OVERLAP as i64 {
+            if self.adjusting > 0 && self.pending < LIMIT as usize && longest < OVERLAP {
                 self.adjusting = 0;
             }
         } else {
             self.adjusting = 0;
         }
-        let len = if last {
-            FRAME + self.pending // drain the tail before silence
+        let requested = if last {
+            FRAME + self.pending
         } else if self.started {
             (FRAME as i64 + self.adjusting * LIMIT) as usize
         } else {
             FRAME
         };
 
+        let available = FRAME as i64 + LIMIT + self.allowance;
+        let len = requested.min(available as usize);
         let old = FRAME - self.pending;
-        let start = if old + len > self.audio.len() {
-            old - self.period(old, true, repeat)
+        // Even a tail that covers this adjustment can be too short
+        // for the next read. Keep at most LONGEST samples for later.
+        let growth = len.saturating_sub(FRAME);
+        let longest = longest.min(LONGEST + growth - self.pending);
+        let start = if last {
+            // Keep the end of the final packet. If the full repeated
+            // period would run long, join across its excess below.
+            self.audio.len() - len
+        } else if growth > 0 && (growth > self.pending || needed > 0) && longest >= OVERLAP {
+            let shortest = needed.clamp(OVERLAP, longest);
+            old - self.period(old, true, shortest..=longest)
         } else if old + len + LONGEST < self.audio.len() {
             old + self.period(old, false, OVERLAP..=LONGEST)
         } else {
@@ -118,6 +150,8 @@ impl Stretch {
             }
         }
         self.pending = self.audio.len() - start - len;
+        // A whole saved tail is the most we could ever drain.
+        self.allowance = if last { 0 } else { (available - len as i64).min(LONGEST as i64) };
         self.extension = if timing.is_some() && !last && len <= FRAME { LIMIT as usize } else { 0 };
         self.started = !last;
         len
@@ -150,14 +184,149 @@ impl Stretch {
 mod tests {
     use super::*;
 
+    fn early_read(period: f32, phase: f32, count: usize, packets: usize) -> Vec<f32> {
+        let mut stretch = Stretch::default();
+        let mut out = [0.; 2 * FRAME];
+        let mut audio = Vec::new();
+        for n in 0..packets {
+            let input =
+                std::array::from_fn(|i| 0.5 * (std::f32::consts::TAU * (n * FRAME + i) as f32 / period + phase).sin());
+            let timing = Timing { delay: FRAME as i64, target: FRAME as i64, ..Timing::default() };
+            let len = stretch.process(&input, Some(timing), n + 1 == packets, &mut out);
+            audio.extend_from_slice(&out[..len]);
+            if n + 2 == packets {
+                audio.extend_from_slice(stretch.take(count, FRAME as i64).unwrap());
+            }
+        }
+        assert_eq!(stretch.pending(), 0);
+        audio
+    }
+
     #[test]
-    fn an_early_read_repeats_one_matching_wave_and_carries_its_tail() {
-        for (period, count) in [(384, 64), (320, 128), (480, LIMIT as usize)] {
+    fn a_wave_longer_than_the_search_window_does_not_jump_at_an_early_read() {
+        let audio = early_read(800., 0., 64, 3);
+        let step = (audio[2 * FRAME] - audio[2 * FRAME - 1]).abs();
+        assert!(step < 0.01, "step {step}");
+    }
+
+    #[test]
+    fn the_last_packet_includes_early_reads_in_the_duration_limit() {
+        let audio = early_read(800., 0., 64, 3);
+        assert_eq!(audio.len(), 3 * (FRAME + LIMIT as usize));
+    }
+
+    #[test]
+    fn short_and_long_waves_join_smoothly_and_keep_the_end_of_the_last_packet() {
+        for period in [64., 109., 173., 239., 240., 275., 384., 560., 719., 720., 721., 800., 960., 1280., 1600.] {
+            for phase in [0., 0.7, 1.57, 3.1] {
+                for count in [1, 64, 128, LIMIT as usize] {
+                    for packets in [2, 3, 6] {
+                        let audio = early_read(period, phase, count, packets);
+                        let step = audio.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+                        assert!(
+                            step < 0.16,
+                            "step {step}, period {period}, phase {phase}, read {count}, packets {packets}"
+                        );
+                        assert!(audio.len() >= packets * FRAME + count);
+                        assert!(audio.len() <= packets * (FRAME + LIMIT as usize));
+                        let last = (packets * FRAME - 1) as f32;
+                        assert_eq!(*audio.last().unwrap(), 0.5 * (std::f32::consts::TAU * last / period + phase).sin());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_talkspurt_earns_its_own_stretch_allowance() {
+        let mut stretch = Stretch::default();
+        let mut out = [0.; 2 * FRAME];
+        for packets in [8, 3, 2, 5] {
+            let mut samples = 0;
+            for n in 0..packets {
+                let input = std::array::from_fn(|i| {
+                    let at = (n * FRAME + i) % LONGEST;
+                    (std::f32::consts::TAU * at as f32 / LONGEST as f32).sin()
+                });
+                let timing = Timing { delay: FRAME as i64, target: FRAME as i64, ..Timing::default() };
+                samples += stretch.process(&input, Some(timing), n + 1 == packets, &mut out);
+                if n + 2 == packets {
+                    samples += stretch.take(64, FRAME as i64).unwrap().len();
+                }
+            }
+            assert_eq!(samples, packets * FRAME + LONGEST.min(packets * LIMIT as usize));
+            assert_eq!(stretch.pending(), 0);
+            assert!(stretch.take(1, FRAME as i64).is_none());
+        }
+    }
+
+    #[test]
+    fn a_partial_wave_must_cover_both_the_adjustment_and_the_next_read() {
+        for period in [312, 356] {
             let mut stretch = Stretch::default();
             let mut out = [0.; 2 * FRAME];
-            let input = std::array::from_fn(|i| (std::f32::consts::TAU * i as f32 / period as f32).sin());
-            let timing = Timing { delay: FRAME as i64, target: FRAME as i64, ..Timing::default() };
-            assert_eq!(stretch.process(&input, Some(timing), false, &mut out), FRAME);
+            let mut audio = Vec::new();
+            let input = |n: usize| {
+                std::array::from_fn(|i| {
+                    let at = (n * FRAME + i) % period;
+                    0.5 * (std::f32::consts::TAU * at as f32 / period as f32).sin()
+                })
+            };
+            for n in 0..3 {
+                // After a 768-sample callback we may still need 96 samples
+                // beyond the 144 used to extend this packet.
+                let tail = if n == 2 { 240 } else { 0 };
+                let timing = Timing { delay: 784, target: FRAME as i64, reserve: 1504, tail, ..Timing::default() };
+                let len = stretch.process(&input(n), Some(timing), false, &mut out);
+                audio.extend_from_slice(&out[..len]);
+                if n == 1 {
+                    assert!((LIMIT as usize..240).contains(&stretch.pending()));
+                }
+            }
+            audio.extend_from_slice(stretch.take(96, 960).unwrap());
+            let len = stretch.process(&input(3), None, true, &mut out);
+            audio.extend_from_slice(&out[..len]);
+            assert!(audio.len() <= 4 * (FRAME + LIMIT as usize));
+            assert!(audio.windows(2).all(|w| (w[0] - w[1]).abs() < 0.04));
+        }
+    }
+
+    #[test]
+    fn a_large_early_read_can_be_repaid_even_if_the_next_packet_is_last() {
+        let mut stretch = Stretch::default();
+        let mut out = [0.; 2 * FRAME];
+        let input = [0.25; FRAME];
+        let mut samples = 0;
+        for _ in 0..2 {
+            let timing = Timing { delay: 700, target: FRAME as i64, tail: LONGEST, ..Timing::default() };
+            samples += stretch.process(&input, Some(timing), false, &mut out);
+        }
+        assert!(stretch.take(3 * LIMIT as usize + 1, 0).is_none());
+        samples += stretch.take(304, 0).unwrap().len();
+        let len = stretch.process(&input, None, true, &mut out);
+        assert_eq!(len, 944);
+        assert_eq!(samples + len, 3 * (FRAME + LIMIT as usize));
+        assert_eq!(stretch.pending(), 0);
+        assert_eq!(out[..len], [0.25; 944]);
+    }
+
+    #[test]
+    fn an_early_read_repeats_the_full_matching_wave_when_the_budget_allows_it() {
+        for (period, count) in [(384, 64), (320, 128), (480, LIMIT as usize), (720, 64)] {
+            let mut stretch = Stretch::default();
+            let mut out = [0.; 2 * FRAME];
+            let frame = |n: usize| {
+                std::array::from_fn(|i| {
+                    let at = (n * FRAME + i) % period;
+                    (std::f32::consts::TAU * at as f32 / period as f32).sin()
+                })
+            };
+            // Five packets can pay for a whole 15 ms period.
+            for n in 0..4 {
+                let timing = Timing { delay: FRAME as i64, target: FRAME as i64, ..Timing::default() };
+                assert_eq!(stretch.process(&frame(n), Some(timing), false, &mut out), FRAME);
+            }
+            let input = frame(3);
             assert!(stretch.take(count, OVERLAP as i64 - 1).is_none());
             assert!(stretch.take(LIMIT as usize + 1, FRAME as i64).is_none());
             assert_eq!(stretch.pending(), 0);
@@ -167,7 +336,7 @@ mod tests {
             assert_eq!(wave, &input[start..start + count]);
             assert!((wave[0] - input[FRAME - 1]).abs() < 0.025);
             assert_eq!(stretch.pending(), period - count);
-            let next = [0.25; FRAME];
+            let next = frame(4);
             let len = stretch.process(&next, None, true, &mut out);
             assert_eq!(len, FRAME + period - count);
             assert_eq!(out[..period - count], input[start + count..]);
@@ -275,7 +444,8 @@ mod tests {
                 let step = audio.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
                 assert!(step < 0.04, "step {step} at {frequency} Hz");
                 let tail = stretch.pending();
-                assert_eq!(stretch.process(&[0.; FRAME], None, true, &mut out), FRAME + tail);
+                let limit = 101 * (FRAME + LIMIT as usize) - audio.len();
+                assert_eq!(stretch.process(&[0.; FRAME], None, true, &mut out), (FRAME + tail).min(limit));
                 assert_eq!(stretch.pending(), 0);
             }
         }

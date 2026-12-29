@@ -62,11 +62,13 @@ of transit above the fastest arrival in ten seconds plus one packet for repair,
 bounded to 20–200 ms. Delay excludes network travel on the fastest path.
 
 During speech the listener matches overlapping waves 5–15 ms apart to change
-duration by up to 15% without shifting pitch. It follows [`Ear::waiting`] in
-samples at 48 kHz. An unbuffered sink returns zero. [`Ear::read_bound`] limits
-the total samples the sink can take in the next 10 ms. The default of 1,504
-covers variable callbacks up to 1,024 samples. A sink guaranteed to consume
-480 samples per step can return 480 to leave more time for repair.
+duration by up to 15% without shifting pitch. This limit covers the whole
+talkspurt, including early reads and the end of the last packet.
+The listener follows [`Ear::waiting`] in samples at 48 kHz. An unbuffered
+sink returns zero. [`Ear::read_bound`] limits the total samples the sink can
+take in the next 10 ms. The default of 1,504 covers variable callbacks up
+to 1,024 samples. A sink guaranteed to consume 480 samples per step can
+return 480 to leave more time for repair.
 
 The listener waits for a missing packet until its target playout time.
 Pausing reads does not move that deadline. To cover a larger read it can
