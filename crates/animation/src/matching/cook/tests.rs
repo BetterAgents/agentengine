@@ -103,6 +103,22 @@ fn small_changes_to_speed_do_not_rewind_a_delayed_step() {
 }
 
 #[test]
+fn stopping_before_a_delayed_step_cancels_it() {
+    let text = recording(62, |i| (0., -4. * i.saturating_sub(36) as f32, 0.));
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let travelled = travel(
+        set,
+        |tick| crate::Wish {
+            speed: if tick == 0 { Vec3::new(0., 0., -1.2) } else { Vec3::ZERO },
+            ..Default::default()
+        },
+        60,
+    );
+    assert!(travelled.length() < 0.001, "{travelled:?}");
+}
+
+#[test]
 fn a_stop_keeps_a_sway_instead_of_a_long_backward_walk() {
     let (bytes, _) = make("motions/steps.toml", "from = ['sway.bvh', 'back.bvh']", |file| {
         let text = if file.ends_with("sway.bvh") {

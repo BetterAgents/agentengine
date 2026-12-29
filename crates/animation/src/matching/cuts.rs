@@ -351,18 +351,19 @@ pub(crate) fn step(
     if current.is_none_or(|i| !once && (due || (set.frames[i].last && anchor.is_none()))) {
         let query = set.query(current.map(|i| i as u32), &wish);
         let seed = anchor.or(current).map(|i| i as u32);
-        let next = set.choose(&query, seed, wish.stops());
+        let stop = wish.stops();
+        let next = set.choose(&query, seed, stop);
         // The predicted step can begin in the tail, even on a long take.
         // Let it play for its one second without rewinding the same clip.
-        // A changed wish may select a different take or jump ahead. Do not rewind into
-        // an overlapping prediction. Even adjacent starting rows can alternate forever
-        // with small changes of speed, before the recorded foot has begun to move.
+        // A stop can cancel a step before it begins. While moving, do not rewind into an
+        // overlapping prediction of the same step. Even adjacent starting rows can alternate
+        // forever with small changes of speed, before the recorded foot has begun to move.
         let replay = |next: u32| {
             prediction.is_some_and(|cut| {
                 let row = &set.frames[next as usize];
                 row.clip == cut.clip
                     && current.is_some_and(|i| next as usize <= i)
-                    && (!new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
+                    && (!new_wish || !stop && f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
             })
         };
         if let Some(next) = next.filter(|&next| Some(next) != seed && !replay(next)) {
