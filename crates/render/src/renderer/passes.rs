@@ -579,7 +579,7 @@ fn distance(view: &View, depth: f32) -> f32 {
 }
 
 /// A number with 16 bits.
-fn small(bytes: [u8; 2]) -> f32 {
+pub(super) fn small(bytes: [u8; 2]) -> f32 {
     let bits = u16::from_le_bytes(bytes);
     let (exponent, rest) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023));
     let size = match exponent {
