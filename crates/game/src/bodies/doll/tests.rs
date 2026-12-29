@@ -29,7 +29,7 @@ impl Scene {
         entity
     }
     fn animate(&mut self, figures: &animation::Library) {
-        let ready = figures.animate_collect(&mut self.world, Tick::DT, 0);
+        let ready = figures.animate_collect(&mut self.world, Tick::DT, 0, &Default::default());
         after_animation(&mut self.world, figures, ready);
     }
     fn tick(&mut self, figures: &animation::Library) {

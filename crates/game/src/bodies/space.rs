@@ -3,11 +3,12 @@ use super::{Solid, Toward, Turns};
 use crate::library::Library;
 use crate::look::Mesh;
 use crate::physics::{Body, BodyKind, Character, Collider, Physics, Shape};
-use agentengine_animation::{Animator, Attached, Doll, Parameter};
+use agentengine_animation::{Animator, Attached, Doll, Parameter, Wish};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Transform3D, Vec3};
+use agentengine_nav::Walker;
 use agentengine_world::{Entity, Transform, World};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Give everything the collider that it asks for with `solid`. A character with a figure gets one that begins at its
 /// feet, because that is where a figure begins.
@@ -295,6 +296,80 @@ pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
     }
 }
 
+/// What each figure on a character wants, for the states that go by recordings: the way it is asked to walk, and how
+/// far it still has to turn. Where a wall stops the character, only what is left of its way counts. Who follows a
+/// path also looks a second ahead around its corners.
+pub fn wishes(world: &World, figures: &agentengine_animation::Library) -> BTreeMap<Entity, Wish> {
+    let mut all = BTreeMap::new();
+    if figures.motion_sets().next().is_none() {
+        return all;
+    }
+    for (entity, animator) in
+        world.all::<Animator>().filter(|(_, animator)| crate::matching::matches(figures, animator))
+    {
+        let Some(character) = walks(world, entity) else { continue };
+        let flat = |way: Vec3| way - character.up * way.dot(character.up);
+        let asked = flat(character.walk) * figures.walk(animator);
+        let wall = character.wall.filter(|wall| asked.dot(*wall) < 0.);
+        let goes = match wall {
+            None => asked,
+            Some(_) => flat(character.velocity),
+        };
+        let looks = world.global(entity).basis;
+        let (front, right) = (looks * Vec3::FORWARD, looks * Vec3::RIGHT);
+        // In the size of the figure.
+        let own = |way: Vec3| {
+            let part = |axis: Vec3| way.dot(axis) / axis.length_squared().max(1e-12);
+            Vec3::new(part(right) as f32, 0., -part(front) as f32)
+        };
+        let turns = world.get::<Turns>(entity).or_else(|| world.get(world.parent(entity)?));
+        let left = |way: Vec3| if way.length() < 0.05 { 0. } else { around(yaw(way) - yaw(front)) };
+        let follows = turns.is_some_and(|turns| turns.at == Toward::Walk);
+        let heading = match turns {
+            Some(turns) => left(flat(if follows { asked } else { sight(world, entity, turns).unwrap_or(front) })),
+            None => 0.,
+        };
+        let walker =
+            world.get::<Walker>(entity).or_else(|| world.get(world.parent(entity)?)).filter(|_| wall.is_none());
+        let from = world.global(entity).origin;
+        let path = walker.and_then(|walker| ahead(walker.path(), from, goes.length())).map(|path| {
+            path.map(|(way, angle)| (own(way), if follows { around(angle - yaw(front)) } else { heading }))
+        });
+        all.insert(entity, Wish { speed: own(goes), heading, path });
+    }
+    all
+}
+
+/// Where a walker with this speed is after each third of a second on the way to these stops, seen from where it is
+/// now, and how it looks there, in radians to the left of -Z. `None` if all of that is straight: the speed says it.
+fn ahead(mut stops: impl Iterator<Item = Vec3>, from: Vec3, speed: f64) -> Option<[(Vec3, f64); 3]> {
+    let level = |at: Vec3| Vec3::new(at.x, 0., at.z);
+    let from = level(from);
+    let (mut at, mut to) = (from, level(stops.next()?));
+    if speed < 0.05 || (to - at).length() > speed {
+        return None;
+    }
+    let mut way = to - at;
+    Some([(); 3].map(|()| {
+        let mut left = speed / 3.;
+        loop {
+            let rest = to - at;
+            let far = rest.length();
+            if far > 1e-4 {
+                way = rest;
+            }
+            if far > left {
+                at += rest * (left / far);
+                break;
+            }
+            (at, left) = (to, left - far);
+            let Some(next) = stops.next() else { break };
+            to = level(next);
+        }
+        (at - from, yaw(way))
+    }))
+}
+
 pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
     let mut news = Vec::new();
     for (entity, turns) in world.all::<Turns>() {
@@ -373,4 +448,21 @@ pub fn hold(world: &mut World) {
             (body.velocity, body.spin) = (Vec3::ZERO, Vec3::ZERO);
         }
     }
+}
+
+#[test]
+fn only_a_corner_within_a_second_makes_a_path() {
+    let from = Vec3::new(1., 0.5, 1.);
+    let route = [Vec3::new(1., 0., 0.), Vec3::new(3., 0., 0.)];
+    assert_eq!(ahead(route.into_iter(), from, 0.9), None);
+    assert_eq!(ahead([].into_iter(), from, 2.), None);
+    // A metre ahead, then to the right.
+    let path = ahead(route.into_iter(), from, 1.5).unwrap();
+    for ((way, angle), (x, z, wanted)) in path.into_iter().zip([(0., -0.5, 0.), (0., -1., 0.), (0.5, -1., -90f64)]) {
+        assert!(way.distance_to(Vec3::new(x, 0., z)) < 1e-5, "{way:?}");
+        assert!((angle.to_degrees() - wanted).abs() < 1e-3, "{angle}");
+    }
+    // It stays at its goal.
+    let path = ahead([route[0]].into_iter(), from, 6.).unwrap();
+    assert!(path.iter().all(|(way, angle)| way.distance_to(Vec3::FORWARD) < 1e-5 && *angle == 0.), "{path:?}");
 }

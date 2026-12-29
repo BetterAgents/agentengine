@@ -975,7 +975,9 @@ impl Composer {
             }
         }
         for name in agentengine_animation::OVERLAYS.into_iter().filter(|name| has(name)) {
-            if let Some(overlay) = agentengine_animation::overlay_named(world, &self.library.figures(), name) {
+            let figures = self.library.figures();
+            let wishes = crate::matching::wishes(world, &figures);
+            if let Some(overlay) = agentengine_animation::overlay_named(world, &figures, &wishes, name) {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
                 overlay.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
             }
