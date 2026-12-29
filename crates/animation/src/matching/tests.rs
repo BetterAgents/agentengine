@@ -158,7 +158,7 @@ fn winding(n: usize) -> Motions {
             planted: [true; 2],
         });
         let (s, c) = real::sincosf(yaw);
-        root = root + Vec3::new(-s, 0., -c) * f64::from(speed / 30.);
+        root += Vec3::new(-s, 0., -c) * f64::from(speed / 30.);
         yaw += [0.02, -0.05, 0.][part % 3];
     }
     for i in 0..n {
