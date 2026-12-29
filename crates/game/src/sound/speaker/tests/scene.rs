@@ -2,7 +2,11 @@
 use super::responses::{WORKERS, files};
 use super::*;
 use crate::sound::Surface;
+#[cfg(not(feature = "packaged"))]
+use crate::sound::echo::table;
 use crate::sound::space::{ABOVE, ASIDE};
+#[cfg(not(feature = "packaged"))]
+use crate::sound::trace::survey;
 use crate::sound::trace::tests::{BOXES, enclosure, hall};
 use crate::sound::trace::{MOST, allowance};
 use agentengine_core::Vec2;
@@ -747,4 +751,62 @@ fn capture_scene() -> agentengine_core::Result<()> {
         eprintln!("{name}: RMS {:.5}, largest step {:.5}", loud(&frames), jump(&frames));
     }
     Ok(())
+}
+
+/// What the command prints, what a room plays of its file, and what the scene plays there are one echo.
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
+    const TONES: [f32; 4] = [125., 500., 2000., 8000.];
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prepared = || {
+        let (mut stage, _) = crowded(BOXES[1].1, 0);
+        stage.file("assets.toml", r#"sound = [{ files = ["*.wav"], compress = false }]"#);
+        for hertz in TONES {
+            stage.file(&format!("tone{hertz}.wav"), wav(RATE, &tone(0.06, hertz, 0.9)));
+        }
+        stage
+    };
+    // Seconds for 60 dB, from the energy that is still to come after 0.2 s.
+    let falls = |stage: &mut Stage, hertz: f32| {
+        let name = format!("tone{hertz}.wav");
+        stage.play(Sound::new(&name, stage.ear + Vec3::RIGHT));
+        let mut left = 0.;
+        let mut rest: Vec<f64> = Vec::new();
+        for [a, b] in pictures(stage, 240).into_iter().skip(RATE as usize / 5).rev() {
+            left += f64::from(a * a + b * b);
+            rest.push(left);
+        }
+        rest.reverse();
+        let at = |db: f64| rest.iter().position(|e| *e < rest[0] * 10_f64.powf(db / 10.)).unwrap() as f32;
+        (at(-25.) - at(-5.)) / RATE as f32 * 3.
+    };
+    let mut stage = prepared();
+    pictures(&mut stage, 60);
+    assert_eq!(exact(&stage).len(), 1);
+    let scene = TONES.map(|hertz| falls(&mut stage, hertz));
+
+    let mut stage = prepared();
+    let at = stage.ear;
+    let told = stage.around(|_, around, _, library, _| survey(around, library, at, true)).unwrap();
+    stage.file("echo/hall.echo", table(&told).encode().unwrap());
+    let file = stage.library.echo("hall").unwrap().fit.decay;
+    let sky = stage.world.find("sky").unwrap();
+    stage.world.get_mut::<Hearing>(sky).unwrap().echo = EchoMode::Kinds;
+    stage.world.with(sky, Room { response: Some("hall".into()), ..Room::default() });
+    pictures(&mut stage, 1);
+    stage.speaker.space.responses.finish();
+    pictures(&mut stage, 30);
+    assert!(matches!(stage.speaker.responses[0], Some((_, Model::Exact { source: "baked", .. }))));
+    let baked = TONES.map(|hertz| falls(&mut stage, hertz));
+    eprintln!("told {:.2?}, the file {file:.2?}, played {baked:.2?}, scene {scene:.2?}", told.decay);
+    // A file has one time for the two bands in the middle.
+    let [low, a, b, high] = told.decay;
+    for (file, told) in file.into_iter().zip([low, (a * b).sqrt(), high]) {
+        assert!((file / told - 1.).abs() < 0.1, "{file} against {told}");
+    }
+    for band in 0..4 {
+        // The filters of the mixer overlap, so both fall slower in the high bands than the file alone.
+        assert!((baked[band] / scene[band] - 1.).abs() < 0.15, "{baked:?} against {scene:?}");
+    }
 }

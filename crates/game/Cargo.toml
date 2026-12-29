@@ -87,6 +87,10 @@ name = "yard"
 test = true
 
 [[example]]
+name = "echo"
+required-features = ["physics"]
+
+[[example]]
 name = "dolls"
 required-features = ["physics"]
 

@@ -134,6 +134,57 @@ while the computer is too busy, `"measuring"`, or `"nothing"` where no shape is 
 ground still gives one reflection. `seconds` is the time in which it falls by 60 dB, `decay` the same in the four bands,
 `length` how long the filter is, and `open` how much of the surroundings is sky. The next room has its door in `via`.
 
+## Ask how a place sounds, and bake it
+
+You need no ears for it. `agentengine echo` starts the game without a window and measures from a point of the world
+after one step, or after at least N with `--ticks N`. A map also gets the steps its cells need to arrive, at most 600.
+A point in a cell that is not there is a fault. Another cell within 120 m that is not there, though rays reach it,
+stands under `missing`, and then nothing is baked: start nearer, or give the map a larger `near`. In the example of the
+engine, a closed stone chamber of 8 by 4 by 10 metres:
+
+```sh
+agentengine echo -p agentengine-game --example echo --at 0,1.5,3
+```
+
+```text
+at 0,1.5,3
+size    8 x 4 x 10 m along X, Y and Z, 0 % open
+decay   4.06 s at 125 Hz, 3.2 s at 500 Hz, 2.55 s at 2000 Hz, 1.42 s at 8000 Hz, to fall by 60 dB
+tail    from all around
+rays    4102
+hears   scene, 100 %: `hearing.echo` is "scene"
+first echoes: 6, in dB against the sound from one metre away
+     8.7 ms  -11.0 dB  below  slabs-1
+    11.7 ms  -13.5 dB  +Z  ends-2
+    14.6 ms  -15.5 dB  above  slabs-2
+    23.3 ms  -19.5 dB  +X  sides-2
+    23.3 ms  -19.5 dB  -X  sides-1
+    46.6 ms  -25.6 dB  -Z  ends-1
+```
+
+`hears` is what a player at this point hears today, and why: `scene`, `network` for the kind of a room or a measured
+one, `baked`, `recording`, `fitted` or `nothing`. A flat world is heard as in a picture of its camera, from X and Y.
+Give a Z there too, such as `--at 4,2,0`. Is a place too long or too dull? Look which entities send the first echoes,
+change their `surface`, and ask again. A half open place has its tail from one side, such as `+X, 60 % of it`.
+
+`--bake NAME` traces with 25 times as many rays and writes the echo to `assets/echo/NAME.echo` in the folder of the
+game. A room plays it from then on. It costs no more rays, and it does not change when doors and walls do:
+
+```sh
+agentengine echo -p agentengine-game --example echo --at 0,1.5,3 --bake stone-room
+```
+
+```toml
+[entities.camera]
+hearing = { echo = "kinds" }
+room = { response = "stone-room" }
+```
+
+Ask with `--scene listen` in that example, and `hears` says `baked`. The same scene gives the same bytes. Bake again
+after you have changed the place: that replaces the file, but never another echo of that name, such as `NAME.wav`. The
+bands of the mixer overlap, so high tones fall slower than `decay` says, in a hall at 8000 Hz about 1 instead of 0.8 s.
+The echo of the scene does the same.
+
 ## The echo of a real place
 
 Put a recording of the place into `assets/echo`, here `assets/echo/church.wav`, and name it in the room:

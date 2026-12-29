@@ -46,6 +46,27 @@ impl Default for Figures {
     }
 }
 
+/// The host and a guest without physics must map rotations to the same
+/// bones. Build their common plan after loading the model and shared clips.
+#[cfg(any(feature = "physics", feature = "multiplayer"))]
+pub(crate) fn load_doll(library: &Library, figures: &mut animation::Library, model: &str, graph: &str) {
+    let Some(asked) = figures.graph(graph) else {
+        return;
+    };
+    if asked.doll.is_none() && !asked.states.values().any(|state| state.limp.is_some()) {
+        return;
+    }
+    let Some(mesh) = library.model(model) else {
+        return;
+    };
+    match figures.make_doll_plan(model, graph, &mesh) {
+        Ok(plan) => {
+            figures.add_doll_plan(model, graph, plan);
+        }
+        Err(fault) => library.fault(fault),
+    }
+}
+
 impl Figures {
     pub fn prepare(&mut self, world: &World, library: &Library) {
         let mut last = None;
@@ -122,8 +143,8 @@ impl Figures {
             }
         }
         if self.library.rig(model).is_some() && (graph.is_empty() || self.library.graph(graph).is_some()) {
-            #[cfg(feature = "physics")]
-            crate::bodies::doll::load(library, &mut self.library, model, graph);
+            #[cfg(any(feature = "physics", feature = "multiplayer"))]
+            load_doll(library, &mut self.library, model, graph);
             if !graph.is_empty()
                 && let Err(faults) = self.library.check(model, graph)
             {

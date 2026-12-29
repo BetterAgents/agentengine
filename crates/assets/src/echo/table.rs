@@ -17,8 +17,8 @@ pub struct Reflection {
     pub from: [f32; 3],
 }
 
-/// The answer of a scene, for the bake of the engine itself, which is not there yet. Do not write one
-/// by hand. A file is exactly `700 + 32 * count` bytes. All floats are little-endian f32.
+/// The answer of a scene, which `agentengine echo --bake NAME` writes. A file is exactly
+/// `700 + 32 * count` bytes. All floats are little-endian f32.
 ///
 /// * `AER1`, duration in seconds, then one byte giving the number of reflections (0 to 24).
 /// * 691 bytes in field order, innermost index fastest. Zero means silence. Other levels
@@ -40,7 +40,7 @@ pub struct Table {
 }
 
 fn bad(cause: impl Into<String>) -> Fault {
-    Fault::new(cause).fix("use a recording of the place instead, as a WAV of the same name")
+    Fault::new(cause).fix("bake it again with `agentengine echo --at X,Y,Z --bake NAME`, or use a recording as a WAV")
 }
 
 impl Table {

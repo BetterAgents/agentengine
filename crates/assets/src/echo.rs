@@ -3,8 +3,8 @@
 //! Put `echo/NAME.wav` below the asset root. A recording is mono or stereo PCM (8, 16, 24 or 32
 //! bits) or 32-bit float, at 8 to 192 kHz. Keep at most six seconds from the impulse on. Cooking
 //! cuts what comes before it, takes the impulse itself out, converts both ears together and fits a
-//! cheaper network of delays. The format of [`Table`] is for echoes that the engine computes
-//! itself. Nothing writes one yet.
+//! cheaper network of delays. `echo/NAME.echo` is a [`Table`], which `agentengine echo --bake NAME`
+//! computes from a scene.
 
 mod fit;
 mod table;
