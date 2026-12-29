@@ -110,16 +110,18 @@ impl Scenes {
     /// Add one prefab to a world. With an empty name it has none, which is best for bullets and
     /// the like. `changes` is a place, or the table that a scene file would have:
     /// see [`Changes`]. After a fault the world is as before.
+    /// Changing fields of a layer's part leaves it under that layer's control.
+    /// Removing it and adding a part of the same name makes a separate part that survives the layer.
     pub fn spawn(&self, world: &mut World, prefab: &str, name: &str, changes: impl Into<Changes>) -> Result<Entity> {
         let path = Kind::Prefab.path(prefab);
         let template = self.template(world.types(), &path)?;
+        let mut inherited = template.pieces.len();
         let (changes, mut template, mut parent) = (changes.into(), Cow::Borrowed(&*template), None);
         if let Changes::Table(table) = &changes {
             let mut builder = Builder::new(self, world.types(), "", &[], false);
             builder.out.pieces = template.pieces.clone();
             builder.out.by_name = template.by_name.clone();
-            builder.changes(&Node::from_value(table));
-            builder.finish_changes();
+            inherited = builder.changes(&Node::from_value(table));
             if let Some(name) = table.get("parent") {
                 parent = name.as_str().and_then(|name| world.find(name));
                 if parent.is_none() {
@@ -135,7 +137,7 @@ impl Scenes {
         }
         let instances = instantiate(world, &template, &path, Names::Root(name), None)?;
         if self.sources.is_some() {
-            self.mark_instances(world, instances.iter().copied());
+            self.mark_instances(world, instances.iter().take(inherited).copied());
         }
         let root = instances[0];
         match changes {

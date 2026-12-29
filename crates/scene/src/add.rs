@@ -72,7 +72,10 @@ impl Written {
         source: &str,
         warnings: &mut Vec<Fault>,
     ) {
-        if let Some(table) = value.as_object().filter(|t| !t.is_empty()) {
+        // Adding an empty table over fields keeps their writers. A replacement
+        // clears them. An empty component of its own still has a writer.
+        let keep_fields = !replace && !self.fields.is_empty();
+        if let Some(table) = value.as_object().filter(|t| keep_fields || !t.is_empty()) {
             self.owner = None;
             if replace {
                 self.fields.retain(|key, _| table.contains_key(key));
@@ -1575,6 +1578,42 @@ mod tests {
     }
 
     #[test]
+    fn manual_prefab_replacements_do_not_belong_to_the_layer() -> Result<()> {
+        let stock = Scenes::from_texts([("prefabs/tip.toml", "")]);
+        let layered = stock.layered([layer(
+            "draw",
+            "prefabs/tip.add.toml",
+            "parts.cap.ink.amount = 1\nparts.cap.parts.clip = {}\nparts.nib.ink.amount = 2",
+        )])?;
+        let mut live = world();
+        let changes = agentengine_reflect::json!({
+            "remove": ["parts.cap"],
+            "parts": {
+                "cap": {"ink": {"amount": 37}, "parts": {"clip": {}}},
+                "nib": {"ink": {"amount": 38}}
+            }
+        });
+        let pen = layered.spawn(&mut live, "tip", "pen", changes)?;
+        let cap = live.find("pen.cap").unwrap();
+        let clip = live.find("pen.cap.clip").unwrap();
+        let nib = live.find("pen.nib").unwrap();
+        // A save missing this layer should omit only the original part with a field override.
+        for id in [cap, clip, nib] {
+            let origin = live.get::<crate::Origin>(id).unwrap();
+            assert_eq!(stock.missing_instance(&live, id, origin), id == nib);
+        }
+        let (mut next, edits) = layered.towards(&stock);
+        next.reload(&mut live, &edits).unwrap();
+        assert!(!live.contains(nib));
+        assert_eq!(live.find("pen.cap"), Some(cap));
+        assert_eq!(live.parent(cap), Some(pen));
+        assert_eq!(live.parent(clip), Some(cap));
+        assert_eq!(live.get::<Ink>(cap).unwrap().amount, 37);
+        assert_eq!(live.source_stamp(cap), None);
+        Ok(())
+    }
+
+    #[test]
     fn adopting_a_prefab_ends_the_protection_of_its_old_parts() -> Result<()> {
         let base = |tip| Scenes::from_texts([("scenes/main.toml", ""), ("prefabs/tip.toml", tip)]);
         let layered = base("").layered([layer("draw", "prefabs/tip.add.toml", "parts.cap.ink.amount = 1")])?;
@@ -1663,6 +1702,49 @@ mod tests {
             assert_eq!(world.find("bonus"), Some(adopted));
             assert_eq!(world.parent(adopted), None);
             assert_eq!(world.get::<Ink>(adopted).unwrap().amount, 37);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protected_hierarchies_keep_their_attachments_in_either_spawn_order() -> Result<()> {
+        let stock = Scenes::from_texts([("scenes/main.toml", "")]);
+        let current = stock.layered([layer(
+            "draw",
+            "scenes/main.add.toml",
+            "entities.temporary = {}\nentities.pen = {}\nentities.cap = {}",
+        )])?;
+        for (order, indirect) in [(["cap", "pen"], false), (["pen", "cap"], false), (["cap", "pen"], true)] {
+            let mut live = world();
+            current.load(&mut live, "main")?;
+            let temporary = live.find("temporary").unwrap();
+            for name in order {
+                assert!(live.despawn(live.find(name).unwrap()));
+            }
+            for name in order {
+                let replacement = live.spawn(name);
+                crate::adopt(&mut live, replacement, "main")?;
+            }
+            let pen = live.find("pen").unwrap();
+            let cap = live.find("cap").unwrap();
+            let parent = if indirect {
+                let holder = live.spawn("holder");
+                live.attach(holder, Some(pen))?;
+                holder
+            } else {
+                pen
+            };
+            live.attach(cap, Some(parent))?;
+            live.attach(pen, Some(temporary))?;
+            let (mut next, edits) = current.towards(&stock);
+            next.reload(&mut live, &edits).unwrap();
+            assert!(!live.contains(temporary));
+            assert!(live.contains(pen));
+            assert_eq!(live.parent(pen), None);
+            assert_eq!(live.parent(cap), Some(parent), "{order:?}");
+            if indirect {
+                assert_eq!(live.parent(parent), Some(pen));
+            }
         }
         Ok(())
     }
@@ -2441,6 +2523,20 @@ mod tests {
         let mut current = world();
         scenes.load(&mut current, "main")?;
         assert_eq!(current.get::<Ink>(current.find("pen39").unwrap()).unwrap().amount, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_table_forgets_earlier_writers_only_in_a_replacement() -> Result<()> {
+        for (middle, conflicts) in [("data.add.toml", true), ("data.toml", false)] {
+            let mut doc = Overlay::new("data.toml", Some(String::new()));
+            doc.put("red", "data.add.toml", "ink.amount = 1")?;
+            doc.put("empty", middle, "ink = {}")?;
+            doc.put("gold", "data.add.toml", "ink.amount = 2")?;
+            let (_, hints) = doc.finish();
+            let both = hints.iter().any(|hint| hint.cause.contains("red") && hint.cause.contains("gold"));
+            assert_eq!(both, conflicts, "{middle}: {hints:?}");
+        }
         Ok(())
     }
 

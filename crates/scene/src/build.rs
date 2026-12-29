@@ -769,15 +769,17 @@ impl<'a> Builder<'a> {
         true
     }
 
-    /// Everything that the table of one entity says.
-    pub fn changes(&mut self, node: &Node) {
+    /// Apply spawn changes and return the number of surviving prefab pieces.
+    pub fn changes(&mut self, node: &Node) -> usize {
         let nowhere = File::parse("", Kind::Prefab, "", None);
+        let original = self.out.pieces.len();
         self.body(&nowhere, 0, node, Role::Spawned);
         self.place_again(&nowhere, 0, node);
-    }
-
-    pub fn finish_changes(&mut self) {
-        self.finish(&File::parse("", Kind::Prefab, "", None));
+        // New parts are appended, even when reusing a removed name. Finishing
+        // compacts the survivors in order, so the originals still come first.
+        let inherited = self.out.pieces[..original].iter().filter(|piece| !piece.gone).count();
+        self.finish(&nowhere);
+        inherited
     }
 
     /// A part that is new, stands nowhere and has only what one beside it has too, under a name that is almost the same:

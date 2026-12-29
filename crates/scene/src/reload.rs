@@ -213,15 +213,19 @@ impl Update<'_> {
         }
     }
 
-    /// An entity goes with its parent, so take off those that the new file still has. `update` attaches them.
+    /// Detach the roots of surviving subtrees before removing their ancestors.
+    /// `update` can then attach the ones that still follow the file.
     fn free(&mut self, gone: &[&Piece], protected: &BTreeSet<Entity>) {
         let gone: BTreeSet<Entity> = gone.iter().filter_map(|piece| self.alive(&piece.name)).collect();
         if gone.is_empty() {
             return;
         }
-        let kept: Vec<Entity> = self.new.pieces.iter().filter_map(|piece| self.alive(&piece.name)).collect();
-        for entity in kept.into_iter().chain(protected.iter().copied()) {
-            let mut above = std::iter::successors(self.world.parent(entity), |parent| self.world.parent(*parent));
+        let kept: BTreeSet<Entity> = self.new.pieces.iter().filter_map(|piece| self.alive(&piece.name)).collect();
+        for &entity in kept.union(protected) {
+            // A surviving ancestor takes the whole subtree with it, even if
+            // we encounter a child first or the game put other entities between.
+            let mut above = std::iter::successors(self.world.parent(entity), |parent| self.world.parent(*parent))
+                .take_while(|parent| !kept.contains(parent) && !protected.contains(parent));
             if above.any(|parent| gone.contains(&parent)) && self.world.attach(entity, None).is_ok() {
                 self.freed.insert(entity);
             }

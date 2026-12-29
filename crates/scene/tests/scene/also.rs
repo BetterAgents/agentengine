@@ -99,6 +99,29 @@ fn reordering_aliases_over_a_stock_field_changes_the_result_and_hash() {
 }
 
 #[test]
+fn empty_additions_keep_the_order_of_alias_writers() {
+    let base = scenes("entities.a.sees.far = 1");
+    let layer = |name: &str, text: &str| (name.to_owned(), "scenes/level.add.toml".to_owned(), text.to_owned());
+    let far = layer("near", "entities.a.sees.far = 3");
+    let feet = layer("high", "entities.a.sees.feet = 20");
+    for text in ["entities.a.sees = {}", "entities.a = {}", "entities = {}", ""] {
+        let empty = layer("empty", text);
+        assert_eq!(base.layered([empty.clone()]).unwrap().hash(), base.hash());
+        let before = base.layered([far.clone(), empty.clone(), feet.clone()]).unwrap();
+        let after = base.layered([feet.clone(), empty, far.clone()]).unwrap();
+        let mut live = load(&before);
+        assert_eq!(get::<Sees>(&live, "a").far, 5.);
+        assert_eq!(get::<Sees>(&load(&after), "a").far, 3.);
+        let (mut next, edits) = before.towards(&after);
+        assert!(!edits.is_empty(), "{text}");
+        next.reload(&mut live, &edits).unwrap();
+        assert_eq!(get::<Sees>(&live, "a").far, 3., "{text}");
+        assert_ne!(before.hash(), after.hash(), "{text}");
+        assert_eq!(next.where_from(&live, "a/sees/far").unwrap().lines[0].0, "mods/near/scenes/level.add.toml");
+    }
+}
+
+#[test]
 fn aliases_inside_a_shared_table_follow_the_writers_of_its_fields() {
     for key in ["look", "parts", "entities"] {
         check_shared_aliases(key);
@@ -115,10 +138,16 @@ fn check_shared_aliases(key: &str) {
     let layer = |name: &str, text: &str| (name.to_owned(), "values.add.toml".to_owned(), format!("{key}.{text}"));
     let far = layer("near", "far = 3");
     let feet = layer("high", "feet = 20");
+    let empty = ("empty".to_owned(), "values.add.toml".to_owned(), format!("{key} = {{}}"));
     let mut hot = base.clone();
     let mut live = load(&hot);
     let mut map = hot.map(&types(), "field").unwrap();
-    for (layers, expected, winner) in [([far.clone(), feet.clone()], 5., "high"), ([feet, far], 3., "near")] {
+    for (layers, expected, winner) in [
+        (vec![far.clone(), feet.clone()], 5., "high"),
+        (vec![feet.clone(), far.clone()], 3., "near"),
+        (vec![far.clone(), empty.clone(), feet.clone()], 5., "high"),
+        (vec![feet, empty, far], 3., "near"),
+    ] {
         let cold = base.layered(layers).unwrap();
         let faults = cold.check(&types());
         assert!(
