@@ -812,6 +812,38 @@ fn a_fallen_part_moves_neither_its_root_nor_what_stands_beside_it() -> Result {
     Ok(())
 }
 
+/// The line goes with the fields of the root and the fall beside them, also when both change in one tick.
+#[test]
+fn a_figure_that_speaks_while_it_falls_sends_both() -> Result {
+    use crate::speak::{Spoken, SpokenLine};
+    let mut pair = Pair::new()?;
+    pair.plan.kinds[0].speech();
+    pair.host.stand();
+    pair.send(1, &[])?;
+    pair.fall();
+    // It cries as it falls, once more in the air, and when it lies.
+    for tick in 2..=8 {
+        let figure = pair.host.figure();
+        if [2, 4, 7].contains(&tick) {
+            let last = Spoken { line: format!("cry {tick}"), began: tick, until: tick + 60 };
+            pair.host.world.insert(figure, SpokenLine { last, before: None });
+        }
+        match tick {
+            3..=6 => pair.host.set(tick as f32),
+            7 => pair.host.lie(),
+            _ => {}
+        }
+        pair.send(tick, &[])?;
+        pair.show(tick);
+        let guest = &pair.guest.game().world;
+        assert_eq!(guest.get::<SpokenLine>(pair.guest.game().root()), pair.host.world.get::<SpokenLine>(figure));
+        assert!(pair.hips().is_some(), "tick {tick}");
+    }
+    let doll = pair.guest.game().world.first::<Doll>().unwrap().1;
+    assert!(doll.phase == DollPhase::Lying && doll.hips.x == 6.);
+    Ok(())
+}
+
 /// The limbs have places in the world, so the pose must begin at the root that the picture shows and not at the last
 /// one that has arrived.
 #[test]
