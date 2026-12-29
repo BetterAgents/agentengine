@@ -1,0 +1,60 @@
+# Letting a figure fall
+
+A blow, a death or a step into the void: the limbs of a figure become bodies of the physics, joined at its joints, and
+the clip lets go. The engine fits the limbs to the model and learns from its clips how far each joint turns.
+
+## What to write
+
+```toml
+# in the graph of the figure
+[doll]                                        # Alone it is enough. These are the defaults.
+mass = 70                                     # Kilograms for the whole figure, shared out by the size of the limbs.
+tone = 20                                     # How firmly the limbs hold their pose at first. 0 lets them hang.
+limit = 8                                     # No new fall while so many figures are falling.
+leave_out = ["tail"]                          # Bones that get no limb of their own and move with the one above.
+[doll.limits]                                 # Degrees, where the clips show too little or too much.
+head = { swing = 40, twist = [-50, 50] }
+[states.die]
+clip = "fall"
+limp = 0.35                                   # Seconds into the clip at which the limbs take over.
+```
+
+Or from code, in a step before `step.physics`: `step.limp(&mut self.world, figure, Blow { at, way })`. `at` is a place
+in the world and `way` an impulse in newton seconds. 40 to 130 at the chest knock over a figure of 70 kg. The animator
+fires `limp` when the limbs take over and `lies` when they rest. `doll/phase` of the figure is `falling` and then
+`lying`. A save in the middle of a fall goes on in the same way.
+
+## How to check a fall without looking
+
+`agentengine check --model hero.glb --graph fighter` lists the limbs before anything falls: bone, parent, length, mass
+and the two limits. A limit that is too narrow or too wide for the joint belongs in `[doll.limits]`.
+
+`agentengine motion "press g; step 360" --check` measures the fall and fails when something is bad:
+
+| Finding | It means | Bad from |
+|---|---|---|
+| `gap` | The two ends of a joint are apart | 80 mm in the fall, 5 mm at rest |
+| `angle` | The fall turns a joint past its limit | 25° in the fall, 5° at rest |
+| `sank` | A limb is deep in something solid | 80 mm |
+| `flew` | A limb is faster than a fall can make it | 50 m/s |
+| `awake` | It does not come to rest | 6 s |
+| `broken` | A limb is gone, pinned or no longer joined | at once |
+| `start` | The clip itself held a joint 25° or more past its limit | a note, never a failure |
+
+Without a finding the report still gives the worst gap and angle with bone and tick, the seconds to rest, the fastest
+limb and the depth. `agentengine shot --overlay dolls` draws the capsules and cones, a limb past its limit in another
+colour with its degrees, also on a figure that has not fallen yet. The example `dolls` of `agentengine-game` drops 30
+figures on one heap: `cargo run -p agentengine-game --example dolls -- --check` tells whether all of them rest.
+
+## Limits
+
+- **`start`: a pose of the clip can lie past the limits.** The limb is not snapped back. It eases back within a few
+  ticks: the worst of our models begins 39° past and is below 25° after 4 ticks. If it shows, widen that bone in
+  `[doll.limits]` or start from another pose.
+- **A hard hit opens the joints for a moment**, by up to about 100 mm at 10 m/s, 180 mm at 20 m/s and 230 mm at 30 m/s.
+  At the speed of an ordinary fall it is below 30 mm. They close again within a few ticks.
+- **Above 20 m/s a limb can come through a wall 20 mm thin.** Make such walls thicker where figures are thrown.
+- **Something very heavy can push a limb through a thin shelf.** 500 kg from 5 m do not, 3 tonnes from 5 m can.
+- A one-way platform lets each limb through by itself. A figure that turns back halfway can stay hanging in it.
+- The numbers of `motion --check` fit a figure about as large as a person. For a giant of 6 m, 80 mm are little.
+- 10 falling figures cost about 1.4 ms a step, 30 about 5 ms, and 30 that lie still 0.05 ms, on an Apple M5 Pro.
