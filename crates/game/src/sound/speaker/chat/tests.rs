@@ -318,5 +318,45 @@ fn opposite_listeners_share_one_door_budget_without_publishing_a_conversation() 
         around.usual.as_mut().unwrap().rays = 0;
         speaker.hear_players(&around, &Default::default());
         assert_eq!(out.route(1), (false, [None; 4]));
+        if limit < 8 {
+            continue;
+        }
+
+        // Both sets of paths must forget a closed aperture even in a
+        // picture without one spare ray. Reopen it with the same players.
+        speaker.voices(Some(chat(court)));
+        let mut picture = |world: &World, physics: &Physics, rays| {
+            let calls = Cell::new(0);
+            let walls = |from, to, flat| {
+                calls.set(calls.get() + 1);
+                physics.wall_between(from, to, flat)
+            };
+            let here = Around {
+                ear: Ear::Space(Transform3D { origin: hall, ..Transform3D::IDENTITY }),
+                walls: &walls,
+                game: Some(physics),
+                now: Some(&now),
+                usual: Some(crate::Hearing { rays, ..scene }),
+                ..environment(Some(world))
+            };
+            speaker.listen(&here, &Default::default(), &library, 1. / 60.);
+            mixer.mix(&mut [[0.; 2]; 480]);
+            let public = now.list(&here, Tick(100), &library, [1.; 4], 10);
+            assert_eq!(calls.get(), speaker.space.rays);
+            assert!(calls.get() <= rays);
+            (public[0]["via"] == "door", out.route(1).1[0] == Some(door))
+        };
+        assert!((0..12).any(|_| picture(&world, &physics, limit) == (true, true)));
+        let shutter = world.spawn("shutter");
+        world
+            .with(shutter, Transform::at(Vec3::new(0., 1.5, 0.)))
+            .with(shutter, Collider::cuboid(Vec3::new(1.5, 3., 0.6)));
+        physics.sync(&mut world);
+        assert_eq!(picture(&world, &physics, 0), (false, false));
+        world.get_mut::<Transform>(shutter).unwrap().position.x = 3.;
+        physics.sync(&mut world);
+        assert!((0..12).any(|_| picture(&world, &physics, limit) == (true, true)));
+        world.despawn(shutter);
+        physics.sync(&mut world);
     }
 }
