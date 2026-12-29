@@ -122,6 +122,81 @@ fn a_small_change_in_speed_cannot_keep_trading_two_delayed_starts() {
 }
 
 #[test]
+fn two_recordings_of_a_step_do_not_repeatedly_restart_each_other() {
+    for (frames, delay, pace, minimum) in [(33, 0, 4.1, 1.03), (39, 7, 4.6, 0.91)] {
+        let (bytes, _) = make("motions/steps.toml", "from = ['left.bvh', 'right.bvh']", |file| {
+            let (side, pace) = if file.ends_with("right.bvh") { (-1., pace) } else { (1., 4.) };
+            let text = recording(frames, |i| {
+                let x = match i {
+                    1 => side,
+                    4 => -side,
+                    _ => 0.,
+                };
+                (x, -pace * i.saturating_sub(delay) as f32, 0.)
+            });
+            Ok(vec![Input::Bvh { name: file.into(), text }])
+        })
+        .unwrap();
+        let set = Motions::read("steps", &bytes).unwrap();
+        for variation in [0., 0.01] {
+            let travelled = travel(
+                set.clone(),
+                |tick| crate::Wish {
+                    speed: Vec3::new(0., 0., -1.2 - (tick % 2) as f32 * variation),
+                    ..Default::default()
+                },
+                60,
+            );
+            assert!(travelled.z < -minimum, "{travelled:?}");
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_turn_allows_a_faster_walk() {
+    let (bytes, _) = make("motions/steps.toml", "from = ['slow.bvh', 'fast.bvh']", |file| {
+        let pace = if file.ends_with("slow.bvh") { 1. } else { 2. };
+        let text = recording(33, |i| {
+            let frame = i.saturating_sub(8) as f32;
+            (0., -pace * frame, 5. * frame)
+        });
+        Ok(vec![Input::Bvh { name: file.into(), text }])
+    })
+    .unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let wishes = [0, 33].map(|start| {
+        let here = &set.frames[start];
+        let path = [10, 20, 30].map(|i| {
+            let row = &set.frames[start + i];
+            (row.root - here.root, f64::from(row.yaw - here.yaw))
+        });
+        crate::Wish { path: Some(path), ..Default::default() }
+    });
+    let expected = set.frames[60].root - set.frames[33].root;
+    let travelled = travel(set, |tick| wishes[usize::from(tick >= 6)], 60);
+    assert!(travelled.distance_to(expected) < 0.001, "{travelled:?} vs {expected:?}");
+}
+
+#[test]
+fn a_resting_figure_keeps_the_staggered_search_interval() {
+    let text = recording(38, |i| (0., -4. * i.saturating_sub(10).min(7) as f32, 0.));
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let held = travel(
+        set,
+        |tick| {
+            if tick == 120 {
+                crate::matching::search::SEARCHES.set(0);
+            }
+            crate::Wish { speed: Vec3::new(0., 0., if tick < 34 { -1.2 } else { 0. }), ..Default::default() }
+        },
+        180,
+    );
+    assert!((held.z + 0.28).abs() < 0.001, "{held:?}");
+    assert_eq!(crate::matching::search::SEARCHES.get(), 10);
+}
+
+#[test]
 fn an_acceleration_can_overlap_the_previous_step_in_the_same_recording() {
     let text = recording(61, |i| (0., -2. * i as f32 - 6. * i.saturating_sub(11).min(12) as f32, 0.));
     let (bytes, _) = bvh(&text, "").unwrap();

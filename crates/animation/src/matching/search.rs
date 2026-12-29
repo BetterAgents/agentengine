@@ -105,6 +105,8 @@ impl Motions {
     /// On a stop, prefer a recorded pause or a stride that slows down. Leave
     /// room to search again before the tail unless that tail is at rest.
     pub(super) fn choose(&self, query: &[i16; 32], current: Option<u32>, stop: bool) -> Option<u32> {
+        #[cfg(test)]
+        SEARCHES.set(SEARCHES.get() + 1);
         let best = self.search(query, current)?;
         if stop && (!self.can_stop(best as usize) || !self.slows(best as usize)) {
             // Room for another search is useful only if the replacement brings
@@ -170,12 +172,18 @@ impl Motions {
             let end = self.frames.get(i + 30).filter(|f| f.clip == start.clip)?;
             let walked = horizontal(end.root - start.root);
             let turned = f64::from(end.yaw - start.yaw);
-            let error = (distance - walked).abs() + (heading - turned).abs();
-            Some((error, walked + turned.abs()))
+            Some((walked, turned))
         };
-        let (Some((before, old)), Some((after, new))) = (pace(from), pace(next)) else { return false };
-        // Save at least one search interval's travel out of a second.
-        after + old.max(new) * EVERY as f64 * Tick::DT < before
+        let (Some((walk, turn)), Some((next_walk, next_turn))) = (pace(from), pace(next)) else { return false };
+        // Require one search interval of improvement in the changing component.
+        // A shared turn must not drown out an acceleration, or vice versa.
+        let better = |wanted: f64, a: f64, b: f64| {
+            let margin = a.abs().max(b.abs()) * EVERY as f64 * Tick::DT;
+            (wanted - a).abs() - (wanted - b).abs() > margin
+        };
+        let error = |d: f64, t: f64| (distance - d).abs() + (heading - t).abs();
+        error(next_walk, next_turn) < error(walk, turn)
+            && (better(distance, walk, next_walk) || better(heading, turn, next_turn))
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
@@ -205,7 +213,11 @@ impl Motions {
     }
 
     pub(super) fn can_stop(&self, i: usize) -> bool {
-        self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last) || self.still(i)
+        self.room_to_search(i) || self.still(i)
+    }
+
+    pub(super) fn room_to_search(&self, i: usize) -> bool {
+        self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last)
     }
 
     // Farthest excursion from this pose, in metres squared with a turn at a metre's
@@ -292,4 +304,9 @@ fn the_spring_halves_the_error_at_a_fifth_of_a_second() {
     // The derivative of carried distance is the fraction of the initial velocity still left.
     let speed = (spring(0.20001).1 - spring(0.19999).1) / 0.00002;
     assert!((speed - 0.5).abs() < 1e-8);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

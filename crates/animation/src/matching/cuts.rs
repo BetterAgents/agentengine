@@ -397,9 +397,11 @@ pub(crate) fn step(
         })
     });
     let mut switched = false;
-    if current.is_none_or(|i| !once && (due || (set.frames[i].last && anchor.is_none()))) {
+    // A held stop can reject every moving candidate. A new wish already
+    // wakes the search, so there is no need to retry it on every tick.
+    let stop = wish.stops();
+    if current.is_none_or(|i| !once && (due || (!stop && set.frames[i].last && anchor.is_none()))) {
         let query = set.query(current.map(|i| i as u32), &wish);
-        let stop = wish.stops();
         // Compare a replacement with how far the current step still has to go. When
         // the feet have stopped, the same starting row can be a genuinely new step.
         let left = current.filter(|&i| if stop { set.frames[i].last } else { new_wish }).map(|i| set.excursion(i));
@@ -487,7 +489,10 @@ pub(crate) fn step(
                 {
                     return true;
                 }
-                if set.lead_in(start) && set.lead_in(next) {
+                // Near the tail we cannot keep this row eligible until the
+                // next search. Finish the predicted step even when a different
+                // take offers a slightly better opening on the other foot.
+                if !set.room_to_search(i) || set.lead_in(start) && set.lead_in(next) {
                     return true;
                 }
                 let old = current_clip.directions(set, start);
