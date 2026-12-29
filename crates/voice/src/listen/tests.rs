@@ -464,6 +464,9 @@ impl Ear for Clock {
         self.queued += mono.len();
         self.sent += mono.len();
         self.jump = self.jump.max((mono[0] - self.end).abs());
+        for pair in mono.windows(2) {
+            self.jump = self.jump.max((pair[1] - pair[0]).abs());
+        }
         self.end = *mono.last().unwrap();
     }
     fn waiting(&self, _: u8) -> usize {

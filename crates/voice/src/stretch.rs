@@ -17,6 +17,10 @@ pub(super) struct Timing {
 
 pub(super) struct Stretch {
     audio: [f32; 2 * FRAME],
+    // A join may span an early read and the next render. Its correction
+    // belongs only to playback, never to the waves searched for a match.
+    offset: f32,
+    fade: usize,
     // Unplayed end of the preceding packet. A 10 ms pitch period can be
     // repeated once, then paid out over several 3 ms adjustments.
     pending: usize,
@@ -31,7 +35,16 @@ pub(super) struct Stretch {
 
 impl Default for Stretch {
     fn default() -> Self {
-        Self { audio: [0.; 2 * FRAME], pending: 0, extension: 0, allowance: 0, adjusting: 0, started: false }
+        Self {
+            audio: [0.; 2 * FRAME],
+            offset: 0.,
+            fade: 0,
+            pending: 0,
+            extension: 0,
+            allowance: 0,
+            adjusting: 0,
+            started: false,
+        }
     }
 }
 
@@ -42,7 +55,8 @@ impl Stretch {
 
     /// Release a saved tail. Before the next packet can have arrived,
     /// a larger read can also use the previous packet's remaining stretch.
-    pub fn take(&mut self, count: usize, room: i64) -> Option<&[f32]> {
+    pub fn take<'a>(&mut self, count: usize, room: i64, out: &'a mut [f32]) -> Option<&'a mut [f32]> {
+        let out = out.get_mut(..count)?;
         // A following packet earns LIMIT and can give up at most LIMIT
         // more by shortening. A read must leave that option open.
         if count > (self.allowance + 2 * LIMIT) as usize {
@@ -58,21 +72,26 @@ impl Stretch {
             let end = self.audio.len() - self.pending;
             let longest = room.min(LONGEST as i64) as usize;
             self.pending += self.period(end - OVERLAP, true, OVERLAP..=longest);
-            // A matching period need not fit the search window. Align
-            // the two waves at the last sample already sent, then fade
-            // the difference away over the overlap, including any tail.
+            // Align the waves at the last sample already sent.
             let start = self.audio.len() - self.pending;
-            let offset = self.audio[end - 1] - self.audio[start - 1];
-            for (i, v) in self.audio[start..start + OVERLAP].iter_mut().enumerate() {
-                let fade = (OVERLAP - 1 - i) as f32 / OVERLAP as f32;
-                *v = (*v + offset * fade).clamp(-1., 1.);
-            }
+            self.offset = self.audio[end - 1] - self.audio[start - 1];
+            self.fade = OVERLAP;
         }
         let start = self.audio.len() - self.pending;
         self.pending = self.pending.checked_sub(count)?;
         self.allowance -= count as i64;
         self.extension = self.extension.saturating_sub(count);
-        Some(&self.audio[start..start + count])
+        out.copy_from_slice(&self.audio[start..start + count]);
+        self.correct(out);
+        Some(out)
+    }
+
+    fn correct(&mut self, out: &mut [f32]) {
+        for sample in out.iter_mut().take(self.fade) {
+            self.fade -= 1;
+            let fade = self.fade as f32 / OVERLAP as f32;
+            *sample = (*sample + self.offset * fade).clamp(-1., 1.);
+        }
     }
 
     /// Correct toward the target without hunting. Concealment requests no
@@ -142,13 +161,17 @@ impl Stretch {
         } else {
             old
         };
-        out[..len].copy_from_slice(&self.audio[start..start + len]);
+        // Continue the outgoing wave's correction before mixing in the
+        // new match. The incoming wave always uses the original samples.
+        out[..OVERLAP].copy_from_slice(&self.audio[old..old + OVERLAP]);
+        self.correct(&mut out[..OVERLAP]);
         if old != start {
             for (i, sample) in out[..OVERLAP].iter_mut().enumerate() {
                 let mix = (i + 1) as f32 / OVERLAP as f32;
-                *sample = self.audio[old + i] * (1. - mix) + *sample * mix;
+                *sample = *sample * (1. - mix) + self.audio[start + i] * mix;
             }
         }
+        out[OVERLAP..len].copy_from_slice(&self.audio[start + OVERLAP..start + len]);
         self.pending = self.audio.len() - start - len;
         // A whole saved tail is the most we could ever drain.
         self.allowance = if last { 0 } else { (available - len as i64).min(LONGEST as i64) };
@@ -195,7 +218,7 @@ mod tests {
             let len = stretch.process(&input, Some(timing), n + 1 == packets, &mut out);
             audio.extend_from_slice(&out[..len]);
             if n + 2 == packets {
-                audio.extend_from_slice(stretch.take(count, FRAME as i64).unwrap());
+                audio.extend_from_slice(stretch.take(count, FRAME as i64, &mut out).unwrap());
             }
         }
         assert_eq!(stretch.pending(), 0);
@@ -207,6 +230,61 @@ mod tests {
         let audio = early_read(800., 0., 64, 3);
         let step = (audio[2 * FRAME] - audio[2 * FRAME - 1]).abs();
         assert!(step < 0.01, "step {step}");
+    }
+
+    fn repeat_after_silence(onset: usize, period: usize, reads: &[usize]) -> Vec<f32> {
+        let mut stretch = Stretch::default();
+        let mut out = [0.; 2 * FRAME];
+        let mut audio = Vec::new();
+        let input = |n: usize| {
+            std::array::from_fn(|i| {
+                let t = (n * FRAME + i).saturating_sub(onset);
+                0.5 * (std::f32::consts::TAU * t as f32 / period as f32).sin()
+            })
+        };
+        for n in 0..2 {
+            let timing = Timing { delay: FRAME as i64, target: FRAME as i64, ..Timing::default() };
+            assert_eq!(stretch.process(&input(n), Some(timing), false, &mut out), FRAME);
+            audio.extend_from_slice(&out[..FRAME]);
+        }
+        let history = stretch.audio;
+        for &count in reads {
+            audio.extend_from_slice(stretch.take(count, 960, &mut out).unwrap());
+            assert!(stretch.audio == history, "early read changed the search history");
+        }
+        let timing = Timing { delay: 577, target: 960, reserve: 1504, tail: 447, uncertainty: 447 };
+        let len = stretch.process(&input(2), Some(timing), false, &mut out);
+        assert_eq!(len, FRAME + LIMIT as usize);
+        let step = out[..len].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+        assert!(step < 0.16, "step {step} inside the following block, onset {onset}, period {period}");
+        audio.extend_from_slice(&out[..len]);
+        let last = stretch.process(&input(3), None, true, &mut out);
+        audio.extend_from_slice(&out[..last]);
+        assert!(audio.len() <= 4 * (FRAME + LIMIT as usize));
+        assert!(audio.windows(2).all(|w| (w[1] - w[0]).abs() < 0.16), "onset {onset}, period {period}");
+        audio
+    }
+
+    #[test]
+    fn a_repeat_after_silence_does_not_replay_the_early_read_correction() {
+        // The first repetition starts at the end of silence. The next
+        // match crosses the same sample well inside its output block.
+        let whole = repeat_after_silence(1680, 320, &[64]);
+        let third = &whole[2 * FRAME + 64..3 * FRAME + 64 + LIMIT as usize];
+        assert!(third.windows(2).all(|w| (w[1] - w[0]).abs() < 0.02));
+        assert!(whole == repeat_after_silence(1680, 320, &[1, 11, 52]));
+    }
+
+    #[test]
+    fn moving_the_start_of_speech_across_the_match_keeps_every_join_smooth() {
+        for onset in [1200, 1440, 1600, 1679, 1680, 1681, 1840, 1919, 1920, 1921] {
+            for period in [64, 109, 173, 240, 320, 384, 560, 720, 800, 1280] {
+                repeat_after_silence(onset, period, &[1]);
+                let whole = repeat_after_silence(onset, period, &[LIMIT as usize]);
+                let split = repeat_after_silence(onset, period, &[64, LIMIT as usize - 64]);
+                assert!(whole == split, "onset {onset}, period {period}");
+            }
+        }
     }
 
     #[test]
@@ -251,12 +329,12 @@ mod tests {
                 let timing = Timing { delay: FRAME as i64, target: FRAME as i64, ..Timing::default() };
                 samples += stretch.process(&input, Some(timing), n + 1 == packets, &mut out);
                 if n + 2 == packets {
-                    samples += stretch.take(64, FRAME as i64).unwrap().len();
+                    samples += stretch.take(64, FRAME as i64, &mut out).unwrap().len();
                 }
             }
             assert_eq!(samples, packets * FRAME + LONGEST.min(packets * LIMIT as usize));
             assert_eq!(stretch.pending(), 0);
-            assert!(stretch.take(1, FRAME as i64).is_none());
+            assert!(stretch.take(1, FRAME as i64, &mut out).is_none());
         }
     }
 
@@ -283,7 +361,7 @@ mod tests {
                     assert!((LIMIT as usize..240).contains(&stretch.pending()));
                 }
             }
-            audio.extend_from_slice(stretch.take(96, 960).unwrap());
+            audio.extend_from_slice(stretch.take(96, 960, &mut out).unwrap());
             let len = stretch.process(&input(3), None, true, &mut out);
             audio.extend_from_slice(&out[..len]);
             assert!(audio.len() <= 4 * (FRAME + LIMIT as usize));
@@ -301,8 +379,8 @@ mod tests {
             let timing = Timing { delay: 700, target: FRAME as i64, tail: LONGEST, ..Timing::default() };
             samples += stretch.process(&input, Some(timing), false, &mut out);
         }
-        assert!(stretch.take(3 * LIMIT as usize + 1, 0).is_none());
-        samples += stretch.take(304, 0).unwrap().len();
+        assert!(stretch.take(3 * LIMIT as usize + 1, 0, &mut out).is_none());
+        samples += stretch.take(304, 0, &mut out).unwrap().len();
         let len = stretch.process(&input, None, true, &mut out);
         assert_eq!(len, 944);
         assert_eq!(samples + len, 3 * (FRAME + LIMIT as usize));
@@ -327,12 +405,13 @@ mod tests {
                 assert_eq!(stretch.process(&frame(n), Some(timing), false, &mut out), FRAME);
             }
             let input = frame(3);
-            assert!(stretch.take(count, OVERLAP as i64 - 1).is_none());
-            assert!(stretch.take(LIMIT as usize + 1, FRAME as i64).is_none());
+            assert!(stretch.take(count, FRAME as i64, &mut out[..count - 1]).is_none());
+            assert!(stretch.take(count, OVERLAP as i64 - 1, &mut out).is_none());
+            assert!(stretch.take(LIMIT as usize + 1, FRAME as i64, &mut out).is_none());
             assert_eq!(stretch.pending(), 0);
 
             let start = FRAME - period;
-            let wave = stretch.take(count, period as i64).unwrap();
+            let wave = stretch.take(count, period as i64, &mut out).unwrap();
             assert_eq!(wave, &input[start..start + count]);
             assert!((wave[0] - input[FRAME - 1]).abs() < 0.025);
             assert_eq!(stretch.pending(), period - count);
@@ -351,14 +430,14 @@ mod tests {
         let mut out = [0.; 2 * FRAME];
         let input = [0.25; FRAME];
         stretch.process(&input, None, false, &mut out);
-        assert!(stretch.take(1, FRAME as i64).is_none());
+        assert!(stretch.take(1, FRAME as i64, &mut out).is_none());
         let timing = Timing { delay: 0, target: FRAME as i64, ..Timing::default() };
         assert_eq!(stretch.process(&input, Some(timing), false, &mut out), FRAME + LIMIT as usize);
         let tail = stretch.pending();
         assert!(tail > 0);
-        assert!(stretch.take(tail + 1, FRAME as i64).is_none());
-        assert_eq!(stretch.take(tail, 0).unwrap().len(), tail);
-        assert!(stretch.take(1, FRAME as i64).is_none());
+        assert!(stretch.take(tail + 1, FRAME as i64, &mut out).is_none());
+        assert_eq!(stretch.take(tail, 0, &mut out).unwrap().len(), tail);
+        assert!(stretch.take(1, FRAME as i64, &mut out).is_none());
     }
 
     #[test]
@@ -378,8 +457,8 @@ mod tests {
             assert!(tail > 0);
             assert!(delay as usize + audio.len() - 2 * FRAME + tail <= 2 * FRAME);
             if early {
-                assert!(stretch.take(tail + 1, 0).is_none());
-                audio.extend_from_slice(stretch.take(tail / 2, 0).unwrap());
+                assert!(stretch.take(tail + 1, 0, &mut out).is_none());
+                audio.extend_from_slice(stretch.take(tail / 2, 0, &mut out).unwrap());
             }
             let n = stretch.process(&input, None, true, &mut out);
             audio.extend_from_slice(&out[..n]);

@@ -369,17 +369,17 @@ impl Slot {
             // arrival. Let the previous wave bridge that gap, counting
             // the full repeated period against the delay budget.
             let room = if now < earliest { deadline + FRAME as i64 - now - latest as i64 } else { 0 };
+            let mut extra = [0.; FRAME];
             if now < deadline
                 && let Some(stream) = &mut self.stream
-                && let Some(tail) = stream.stretch.take(deficit, room)
+                && let Some(tail) = stream.stretch.take(deficit, room, &mut extra)
             {
-                let mut extra = [0.; FRAME];
                 report.level = 0.;
-                for (sample, &v) in extra.iter_mut().zip(tail) {
-                    *sample = (v * stream.gain).clamp(-1., 1.);
+                for sample in tail.iter_mut() {
+                    *sample = (*sample * stream.gain).clamp(-1., 1.);
                     report.level = report.level.max(sample.abs());
                 }
-                ear.push(speaker, &extra[..deficit]);
+                ear.push(speaker, tail);
                 self.queued += deficit;
                 self.due += deficit as i64;
                 return Ok(());
