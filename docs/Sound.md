@@ -109,7 +109,7 @@ nobody hears last. Of each kind it tells 40, and `more` says how many it leaves 
 
 | Question | Look at |
 | --- | --- |
-| Is it quiet? | `loud` is 1 as it was recorded. The parts of `db` add up to it: its own `volume`, the `distance`, the `way` with all walls and doors on it, and the `settings` for how loud all, sounds and speech are. A part that is missing is 0. Music has `layers`, and `lowered` while players talk, instead of `db` |
+| Is it quiet? | `loud` is 1 as it was recorded. The parts of `db` add up to it, from -10 dB down in whole ones: its own `volume`, the `distance`, the `way` with all walls and doors on it, and the `settings` for how loud all, sounds and speech are. A part that is missing is 0. Music has `layers`, and `lowered` while players talk, instead of `db` |
 | Is it dull? | `muffled` is the part of a wall that is between, from 0 to 1. On a way around it, `loss` has the dB at 500 Hz and at 4 kHz, and `open` how much of the narrowest door is clear |
 | Is it missing? | `silent` has the reason: no such file, out of `range`, `volume` 0, `on` false, turned off in the settings, no layer of the music at this `heat`, or no voice is free. `pending` waits for a ray. Without a window it goes away after a step, when you ask again |
 | Is it late? | `late` is the delay in seconds. `pitch` is the multiplier of `doppler`, and `speed` how many metres a second it comes closer |
@@ -130,6 +130,13 @@ With `walls` and `doors` there is also `hearing`: the `rays` of the last picture
 In a window `inspect` reads with `doors` what the game has found, and sends no rays for it. Without a window it sends
 those of one picture itself, and for `echo = "scene"` a whole pass at once, which `echo_rays` does not count. With
 `doors` off it sends one ray for each sound in the open, and up to 70 for one behind something.
+
+`agentengine shot --view top --overlay sound` draws the same: the way of each sound to the ear is green if it is
+straight, yellow through a door or a gap, and red through a wall. At the sound stand its name, how loud it is in dB, and
+its delay, or why it is silent. A roof hides nothing of it, as it lies over the picture. `--view plan` takes the
+ceilings away. In the player's own view each way ends in the eye, so only the labels help there. With `range = 0` a
+sound has a label and no way. What has no place, such as music and wind, is not drawn. What lies outside the picture is
+not hinted at: `inspect` has all of them.
 
 ## The echo of the scene itself
 
