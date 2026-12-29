@@ -24,16 +24,53 @@ pub enum Format {
     Bc3,
     Bc5,
     Bc7,
+    /// LDR UNORM, 16 bytes per 4 x 4 or 6 x 6 texels.
+    Astc4,
+    Astc6,
 }
+
+#[cfg(feature = "models")]
+impl From<agentengine_assets::Format> for Format {
+    fn from(format: agentengine_assets::Format) -> Self {
+        use agentengine_assets::Format as Stored;
+        match format {
+            Stored::Rgba8 => Self::Rgba8,
+            Stored::Bc3 => Self::Bc3,
+            Stored::Bc5 => Self::Bc5,
+            Stored::Bc7 => Self::Bc7,
+            Stored::Astc4 => Self::Astc4,
+            Stored::Astc6 => Self::Astc6,
+        }
+    }
+}
+
 impl Format {
+    /// Which block decoder to use for an image on the CPU.
+    #[cfg(feature = "models")]
+    pub fn compressed(self) -> Option<agentengine_assets::Format> {
+        use agentengine_assets::Format as Stored;
+        Some(match self {
+            Self::Bc3 => Stored::Bc3,
+            Self::Bc5 => Stored::Bc5,
+            Self::Bc7 => Stored::Bc7,
+            Self::Astc4 => Stored::Astc4,
+            Self::Astc6 => Stored::Astc6,
+            _ => return None,
+        })
+    }
+
     /// The side of a block of texels.
-    pub(crate) fn block(self) -> u32 {
-        if matches!(self, Self::Bc3 | Self::Bc5 | Self::Bc7) { 4 } else { 1 }
+    pub fn block(self) -> u32 {
+        match self {
+            Self::Bc3 | Self::Bc5 | Self::Bc7 | Self::Astc4 => 4,
+            Self::Astc6 => 6,
+            _ => 1,
+        }
     }
     /// Of a texel, or of a block of them.
     pub fn bytes(self) -> usize {
         match self {
-            Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
+            Self::Bc3 | Self::Bc5 | Self::Bc7 | Self::Astc4 | Self::Astc6 => 16,
             Self::R8 => 1,
             Self::Rg8 => 2,
             Self::Rgba16Float | Self::Rg32Float => 8,
@@ -49,6 +86,64 @@ pub struct Pixels {
     pub format: Format,
     pub bytes: Vec<u8>,
 }
+impl Pixels {
+    pub(crate) fn check(&self, levels: u32) -> Result<()> {
+        let [w, h, d] = self.size;
+        let side = if self.kind == TextureKind::D3 { w.max(h).max(d) } else { w.max(h) };
+        if levels == 0 || levels > 32 - side.leading_zeros() {
+            return Err(Fault::new("Invalid mip count").fix("Supply one level or a chain down to at most one texel"));
+        }
+        let block = self.format.block();
+        let bytes = (0..levels).try_fold(0usize, |total, i| {
+            let shrink = |x: u32| (x >> i).max(1);
+            let size = [
+                shrink(w).div_ceil(block),
+                shrink(h).div_ceil(block),
+                if self.kind == TextureKind::D3 { shrink(d) } else { d },
+            ];
+            total.checked_add(size.into_iter().try_fold(self.format.bytes(), |n, k| n.checked_mul(k as usize))?)
+        });
+        if self.size.contains(&0)
+            || bytes != Some(self.bytes.len())
+            || (self.kind == TextureKind::D2 && d != 1)
+            || (self.kind == TextureKind::Cube && (d != 6 || w != h))
+            // A graphics card takes no half blocks at the edge of the largest level.
+            || block > 1 && (!w.is_multiple_of(block) || !h.is_multiple_of(block) || self.kind == TextureKind::D3)
+        {
+            return Err(Fault::new(format!(
+                "Wrong dimensions or byte count for {:?} texture {:?}",
+                self.format, self.size
+            ))
+            .fix(format!("Supply all mip levels of each layer and sides divisible by {block}")));
+        }
+        Ok(())
+    }
+
+    /// All levels of each layer as RGBA8, for a canvas or a card that cannot read the blocks.
+    #[cfg(feature = "models")]
+    pub fn rgba8(&self, levels: u32) -> Result<std::borrow::Cow<'_, [u8]>> {
+        self.check(levels)?;
+        if matches!(self.format, Format::Rgba8 | Format::Srgb8) {
+            return Ok(self.bytes.as_slice().into());
+        }
+        let format = self.format.compressed().ok_or_else(|| {
+            Fault::new(format!("Cannot read {:?} as RGBA8", self.format)).fix("Supply RGBA8 or a compressed picture")
+        })?;
+        let (mut out, mut rest) = (Vec::new(), self.bytes.as_slice());
+        for _ in 0..self.size[2] {
+            for level in 0..levels {
+                let [w, h] = [self.size[0], self.size[1]].map(|side| (side >> level).max(1));
+                let (row, rows) = format.rows(w, h);
+                // check() verified the product and the complete chain, including partial edge blocks.
+                let (one, next) = rest.split_at(row * rows);
+                out.extend(agentengine_assets::decode_checked(format, w, h, one)?);
+                rest = next;
+            }
+        }
+        Ok(out.into())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Texture {
     White,
@@ -73,30 +168,7 @@ impl Texture {
         Self::mipmapped(p, 1)
     }
     pub fn mipmapped(p: Pixels, levels: u32) -> Result<Self> {
-        let [w, h, d] = p.size;
-        let side = if p.kind == TextureKind::D3 { w.max(h).max(d) } else { w.max(h) };
-        if levels == 0 || levels > 32 - side.leading_zeros() {
-            return Err(Fault::new("Invalid mip count"));
-        }
-        let bytes = (0..levels).try_fold(0usize, |total, i| {
-            let shrink = |x: u32| (x >> i).max(1);
-            let block = p.format.block();
-            let size = [
-                shrink(w).div_ceil(block),
-                shrink(h).div_ceil(block),
-                if p.kind == TextureKind::D3 { shrink(d) } else { d },
-            ];
-            total.checked_add(size.into_iter().try_fold(p.format.bytes(), |n, k| n.checked_mul(k as usize))?)
-        });
-        if p.size.contains(&0)
-            || bytes != Some(p.bytes.len())
-            || (p.kind == TextureKind::D2 && d != 1)
-            || (p.kind == TextureKind::Cube && (d != 6 || w != h))
-            // A graphics card takes no half blocks at the edge of the largest level.
-            || p.format.block() > 1 && (w % 4 != 0 || h % 4 != 0 || p.kind == TextureKind::D3)
-        {
-            return Err(Fault::new("Wrong texture dimensions or byte count"));
-        }
+        p.check(levels)?;
         Ok(if levels == 1 { Self::Image(Arc::new(p)) } else { Self::Mipmapped(Arc::new(p), levels) })
     }
     pub fn size(&self) -> [u32; 2] {
