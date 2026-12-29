@@ -322,7 +322,7 @@ pub struct Running {
 
 impl Running {
     pub fn start(root: &Path, name: &str, mut game: Game, window: bool) -> Self {
-        let options = Options { root: root.to_owned(), build: BUILD.into() };
+        let options = Options { root: root.to_owned(), build: BUILD.into(), held: false };
         let (server, mut sim, mut render) = Server::start(options, name).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let renderer = window.then(|| {

@@ -164,7 +164,7 @@ mod tests {
         let lock = entry(root.path(), 0).lock().unwrap();
         let ready = Barrier::new(3);
         let start = || {
-            let options = Options { root: root.path().into(), build: String::new() };
+            let options = Options { root: root.path().into(), build: String::new(), held: false };
             ready.wait();
             Server::start(options, "ball")
         };

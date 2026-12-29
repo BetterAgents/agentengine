@@ -316,11 +316,8 @@ mod socket {
             let built = std::env::current_exe().and_then(|exe| exe.metadata()?.modified());
             let built = built.ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
             let build = built.map_or_else(String::new, |time| time.as_secs().to_string());
-            let options = Options { root: host.session.root.clone(), build };
-            let (server, mut sim, render) = Server::start(options, G::NAME)?;
-            if hold {
-                sim.hold();
-            }
+            let options = Options { root: host.session.root.clone(), build, held: hold };
+            let (server, sim, render) = Server::start(options, G::NAME)?;
             Ok(Self { sim, render, server })
         }
         /// Answer everybody. `true` if the world has to stand still.
