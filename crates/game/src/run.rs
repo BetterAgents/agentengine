@@ -11,7 +11,7 @@ use crate::host::Host;
 use crate::picture::{Pixels, Shot};
 use crate::player::{self, Player};
 use crate::proof::Proof;
-use crate::recording::{again, play, recorded_reason, same_scenes, was_won};
+use crate::recording::{again, missing_mods, play, recorded_reason, same_scenes, was_won};
 use crate::rumble::Shaker;
 use crate::saves::{Saves, shared};
 use crate::session::Session;
@@ -164,6 +164,14 @@ fn start<G: Game>(
     let mut session = guard(|| Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player))
         .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
     (session.files.prepare, session.files.made) = (prepare, made);
+    #[cfg(feature = "mods")]
+    if session.settings.mods.files
+        && session.player.file().is_none()
+        && !crate::mods::discover(&args.folder(), None).is_empty()
+    {
+        let cause = "warning: the installed mods are off, because nobody has chosen them without a player";
+        session.fault(&Fault::new(cause).fix("give the player who has: `--player .x/saves/player.profile.json`"));
+    }
     session.talk();
     if let Some(root) = root {
         session.write_to(root);
@@ -233,7 +241,14 @@ pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool>
     let _selected =
         loaded.as_ref().ok().filter(|base| base.layers.is_some()).map(|base| (base.for_replay(), base.tables()));
     if let Some(out) = &args.again {
-        let answer = loaded.and_then(|base| again::<G>(replay, base, out));
+        let answer = loaded.and_then(|base| {
+            let missing = missing_mods(replay, &base);
+            let mut answer = again::<G>(replay, base, out)?;
+            if !missing.is_empty() {
+                answer["without_mods"] = json!(missing);
+            }
+            Ok(answer)
+        });
         println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
         return Ok(answer.is_ok());
     }
@@ -243,6 +258,10 @@ pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool>
     let seconds = began.elapsed().as_secs_f64();
     let ticks = replay.until.0 - replay.from.0;
     let mut out = json!({"game": G::NAME, "ticks": ticks, "from": replay.from.0, "until": replay.until.0});
+    let missing = missing_mods(replay, &base);
+    if !missing.is_empty() {
+        out["without_mods"] = json!(missing);
+    }
     let mut ok = match played {
         Err(fault) => {
             out["fault"] = fault.to_string().into();
@@ -281,13 +300,13 @@ pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool>
                     }
                     Err(_) => {}
                 }
-                if let Some(own) = recorded_reason(replay) {
-                    out["fix"] = format!("{}: {}", own.cause, own.fix).into();
-                }
                 false
             }
         },
     };
+    if !ok && let Some(own) = recorded_reason(replay, &base) {
+        out["fix"] = format!("{}: {}", own.cause, own.fix).into();
+    }
     course.tell(&mut out);
     if was_won(replay) {
         out["was_won"] = true.into();
@@ -802,7 +821,7 @@ impl<G: Game> Screen<G> {
             let size = self.host.size;
             if let Err(fault) = self.host.describe_ui(size, false) {
                 self.host.session.fault(&fault);
-                self.host.session.broken = Some(fault);
+                self.host.session.break_off(fault);
             }
         }
         self.advance(held, elapsed)?;

@@ -328,20 +328,6 @@ pub struct Common {
     land: agentengine_land::Store,
 }
 
-impl Common {
-    /// Workers inspecting models need the same winning path as the running
-    /// game, without registering a dependency for every file they inspect.
-    pub(crate) fn resolved<T: Asset>(&self, name: &str) -> Option<(String, Arc<T>)> {
-        let Found { assets, mut paths, .. } = self.stock.lookup(T::KIND, name, false)?;
-        if paths.len() != 1 {
-            return None;
-        }
-        let path = paths.pop()?;
-        let asset = assets.get(&path).ok()?;
-        Some((path, asset))
-    }
-}
-
 impl Library {
     pub fn new(root: PathBuf) -> Self {
         Self::from_origin(root, Origin::Folder)
@@ -396,14 +382,19 @@ impl Library {
         selected
     }
 
-    /// The resolved text can combine many authors' files. It has no single writable home.
+    /// The game shows what the files of the game and of its mods give together, which nobody can write back. `file` is
+    /// empty for all of them.
     #[cfg(feature = "mods")]
-    pub(crate) fn allow_stock_edit(&self) -> Result<()> {
-        if self.0.stock.mods.get().is_some() {
-            return Err(Fault::new("file mods are active")
-                .fix("edit the files of the mod directly, or disable mods before editing the game's files"));
-        }
-        Ok(())
+    pub(crate) fn allow_stock_edit(&self, file: &str) -> Result<()> {
+        let Some(layers) = self.mods() else { return Ok(()) };
+        let own = layers.setters(file);
+        let cause = if own.is_empty() {
+            let all: Vec<_> = layers.active().map(|one| one.manifest.name.as_str()).collect();
+            format!("the mods `{}` are on", all.join("`, `"))
+        } else {
+            format!("`{file}` has values of the mods `{}`", own.join("`, `"))
+        };
+        Err(Fault::new(cause).fix("edit the files of the mod, or switch it off before you edit those of the game"))
     }
 
     #[cfg(feature = "mods")]
@@ -436,12 +427,6 @@ impl Library {
         drop(old);
         let used = std::mem::take(&mut *lock(&candidate.0.stock.used));
         *lock(&self.0.stock.used) = used;
-    }
-
-    /// The exact order of the file layers used by this session's saves.
-    #[cfg(feature = "mods")]
-    pub fn file_mods(&self) -> Vec<crate::mods::Identity> {
-        self.mods().map_or_else(Vec::new, |layers| layers.active().map(|a| a.identity.clone()).collect())
     }
 
     pub fn common(&self) -> Common {

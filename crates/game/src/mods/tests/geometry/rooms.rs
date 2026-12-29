@@ -61,8 +61,8 @@ fn delivered(mods: &[&str]) -> Result<(tempfile::TempDir, Play<Room>)> {
 }
 
 #[test]
-fn resuming_a_room_uses_the_live_box_after_deleting_the_model() -> Result<()> {
-    for stock in [false, true] {
+fn resuming_a_room_uses_the_model_or_box_of_now() -> Result<()> {
+    for (stock, model, wanted) in [(false, None, 8.), (true, None, 8.), (true, Some(3.), 7.)] {
         let (_root, folder, mut play) = if stock {
             let (root, play) = delivered(&["notes"])?;
             let assets = root.path().join("assets");
@@ -74,8 +74,12 @@ fn resuming_a_room_uses_the_live_box_after_deleting_the_model() -> Result<()> {
         remember_all(&mut play);
         play.step(2);
         let third = play.host.session.copy()?;
-        fs::remove_file(folder.join("platform.glb"))?;
-        write(&folder, "scenes/main.toml", "[entities.platform]\nat=[8,0,9]\nmesh.box.size=[4,4,4]\nsolid={}");
+        if let Some(height) = model {
+            platform(&folder, height)?;
+        } else {
+            fs::remove_file(folder.join("platform.glb"))?;
+            write(&folder, "scenes/main.toml", "[entities.platform]\nat=[8,0,9]\nmesh.box.size=[4,4,4]\nsolid={}");
+        }
         if stock {
             play.host.session.base().library.cook_now();
         }
@@ -83,7 +87,7 @@ fn resuming_a_room_uses_the_live_box_after_deleting_the_model() -> Result<()> {
         let accepted = play.file_mods();
         let check = |play: &mut Play<Room>| {
             assert_eq!(play.file_mods(), accepted);
-            assert!((distance(play.step(1)) - 8.).abs() < 0.001, "stock {stock}");
+            assert!((distance(play.step(1)) - wanted).abs() < 0.001, "stock {stock}, model {model:?}");
         };
         check(&mut play);
         assert_eq!(play.host.back(2)?.0, 2);
@@ -95,20 +99,6 @@ fn resuming_a_room_uses_the_live_box_after_deleting_the_model() -> Result<()> {
         assert_eq!(play.tick().0, 3);
         check(&mut play);
     }
-    Ok(())
-}
-
-#[test]
-fn a_rewound_room_gets_the_accepted_stock_model() -> Result<()> {
-    let (root, mut play) = delivered(&["notes"])?;
-    let old = play.copy();
-    let branch = play.host.session.copy()?;
-    platform(&root.path().join("assets"), 3.)?;
-    play.host.session.base().library.cook_now();
-    assert!((distance(play.step(1)) - 7.).abs() < 0.001);
-    assert!((distance(play.back(&old).step(1)) - 7.).abs() < 0.001);
-    play.host.session.go_to(branch)?;
-    assert!((distance(play.step(1)) - 7.).abs() < 0.001);
     Ok(())
 }
 

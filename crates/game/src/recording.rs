@@ -140,8 +140,9 @@ impl Course {
 }
 
 /// Add how it began and ended, so that `again` can tell what is different. A game that is won here has to be won
-/// whenever this is played. `own` are the [`own_models`](crate::library::Library::own_models) of its files.
-pub(crate) fn complete(mut replay: Replay, begun: &Begun, end: &dyn AnyGame, own: &[String]) -> Replay {
+/// whenever this is played.
+pub(crate) fn complete(mut replay: Replay, begun: &Begun, end: &dyn AnyGame, base: &Base) -> Replay {
+    let own = base.library.own_models();
     let mut more = match begun {
         Begun::Anew(scene) => json!({"scene": scene}),
         // From the beginning on, the game puts its triangles there again.
@@ -150,6 +151,10 @@ pub(crate) fn complete(mut replay: Replay, begun: &Begun, end: &dyn AnyGame, own
     };
     if Standing::of(end) == Some(Standing::Won) {
         more["won"] = true.into();
+    }
+    #[cfg(feature = "mods")]
+    if base.layers.is_some() {
+        more["mods"] = json!(base.file_mods());
     }
     let mut more = more.to_string();
     more.pop();
@@ -170,8 +175,7 @@ pub(crate) fn same_scenes(replay: &Replay, base: &Base) -> bool {
 
 /// Whether the game was won when this was recorded.
 pub(crate) fn was_won(replay: &Replay) -> bool {
-    let more = unwrap(&replay.start).and_then(|opened| from_slice::<Value>(opened.more).ok());
-    more.is_some_and(|more| more["won"] == true)
+    more(replay)["won"] == true
 }
 
 /// What the game is told, and what a recording has to say when it cannot give the same again.
@@ -188,9 +192,26 @@ pub(crate) fn own_reason(models: &[String]) -> Option<Fault> {
     (!models.is_empty()).then(|| own_triangles(&models.join("`, `")))
 }
 
-/// The same for a recording that had begun with them.
-pub(crate) fn recorded_reason(replay: &Replay) -> Option<Fault> {
-    let more = unwrap(&replay.start).and_then(|opened| from_slice::<Value>(opened.more).ok())?;
+fn more(replay: &Replay) -> Value {
+    unwrap(&replay.start).and_then(|opened| from_slice(opened.more).ok()).unwrap_or_default()
+}
+
+/// The mods of a recording that are not on here.
+pub(crate) fn missing_mods(replay: &Replay, base: &Base) -> Vec<String> {
+    let on = base.mod_names();
+    let more = more(replay);
+    let then = more["mods"].as_array().into_iter().flatten().filter_map(|one| one["name"].as_str());
+    then.filter(|name| !on.iter().any(|own| own == name)).map(agentengine_assets::shown).collect()
+}
+
+/// Why a recording cannot give the same again here, if it says so itself.
+pub(crate) fn recorded_reason(replay: &Replay, base: &Base) -> Option<Fault> {
+    let missing = missing_mods(replay, base);
+    if !missing.is_empty() {
+        let cause = format!("the recording was made with the mods `{}`, which are not on here", missing.join("`, `"));
+        return Some(Fault::new(cause).fix("switch them on, and give a replay their player with `--player FILE`"));
+    }
+    let more = more(replay);
     let names: Vec<_> = more["own_models"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
     own_reason(&names)
 }
@@ -241,7 +262,7 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
     let scenes_changed = !same_scenes(old, &base);
     let types = base.types.clone();
     let scenes = base.scenes.clone();
-    let (new, game, course, own) = guard(|| -> Result<(Replay, G, Course, Vec<String>)> {
+    let (new, game, course, base) = guard(|| -> Result<(Replay, G, Course, Base)> {
         let mut state = match &begun {
             // From the files, because they are a part of what is accepted.
             Begun::Anew(scene) => {
@@ -269,8 +290,7 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
             recorder.record(tick, &commands, &state);
             course.look(tick, &state.game);
         }
-        let own = state.base.library.own_models();
-        Ok((recorder.finish(&state), state.game, course, own))
+        Ok((recorder.finish(&state), state.game, course, state.base))
     })??;
     if more["won"] == true && !course.is_won() {
         return Err(Fault::new(format!("this was a game that is won, and now {}", course.text(old.until)))
@@ -306,7 +326,7 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
     }
     if differs.is_some() || mended || !known {
         let file = |e: std::io::Error| Fault::from(e).at(out.display().to_string(), 0);
-        std::fs::write(out, complete(new, &begun, &game, &own).to_bytes()).map_err(file)?;
+        std::fs::write(out, complete(new, &begun, &game, &base).to_bytes()).map_err(file)?;
     }
     Ok(answer)
 }
@@ -364,7 +384,8 @@ mod tests {
     fn the_recording_keeps_the_exact_state_and_counts_the_end_in_bytes() {
         let replay = Replay { start: wrap(7, &Kept::default(), b"{}"), ..Replay::default() };
         let begun = Begun::Anew(Some("é\"}".into()));
-        let replay = complete(replay, &begun, &Way { at: 3, speed: 2 }, &[]);
+        let base = Base::open::<Way>(tempfile::tempdir().unwrap().path()).unwrap();
+        let replay = complete(replay, &begun, &Way { at: 3, speed: 2 }, &base);
         let bytes = concat!(
             r#"{"scenes":"0000000000000007","state":{},"more":"#,
             r#"{"scene":"é\"}","won":true,"end":{"at":3,"speed":2}},"bytes":"0000000000000035"}"#,

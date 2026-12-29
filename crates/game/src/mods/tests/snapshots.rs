@@ -2,57 +2,6 @@
 use super::*;
 use agentengine_core::{Color, Rect2, Vec2};
 
-#[test]
-fn a_retained_tick_reports_the_file_identities_in_its_own_save() -> Result<()> {
-    let root = tempdir()?;
-    stock(root.path());
-    let layer = install(root.path(), "edit", "");
-    write(&layer, "tune.add.toml", "rate = 3");
-    let mut live = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["edit"]))?;
-    remember_all(&mut live);
-    let before = live.file_mods();
-    live.step(2);
-    write(&layer, "tune.add.toml", "rate = 11");
-    live.host.session.reload_scenes().unwrap();
-    live.step(1);
-    assert_ne!(live.file_mods(), before);
-
-    let tape = live.host.history.get::<crate::tape::Tape<Sample>>().unwrap();
-    let mut retained = Play::from_session(tape.stretches()[0].start.copy()?).still();
-    retained.step(1);
-    assert_eq!((retained.tick().0, retained.game().points), (1, 3));
-    assert_eq!(retained.host.session.base().file_mods(), before);
-    assert_eq!(retained.file_mods(), before);
-    let saved: Value = serde_json::from_slice(&retained.save_bytes()).unwrap();
-    assert_eq!(saved["file_mods"], json!(retained.file_mods()));
-    assert_ne!(live.file_mods(), retained.file_mods());
-    Ok(())
-}
-
-#[test]
-fn a_rejected_new_scene_is_absent_from_both_lookup_and_read() -> Result<()> {
-    let root = tempdir()?;
-    stock(root.path());
-    let layer = install(root.path(), "blue", "");
-    write(&layer, "tune.add.toml", "rate = 3");
-    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["blue"]))?;
-    let extra = "assets/scenes/extra.toml";
-    let text = "entities.pen.ink.amount = 42";
-    let read = |run: &Play<Sample>| Start::new(1, None, run.host.session.base(), &Default::default()).read(extra);
-    assert!(read(&play).is_err());
-    write(root.path(), extra, text);
-    write(&layer, "tune.add.toml", "rate = 'bad'");
-    assert!(play.host.session.reload_scenes().is_err());
-    assert!(!play.host.session.base().has_scene("extra"));
-    let fault = read(&play).unwrap_err();
-    assert!(!fault.fix.is_empty(), "{fault}");
-    write(&layer, "tune.add.toml", "rate = 11");
-    play.host.session.reload_scenes().unwrap();
-    assert!(play.host.session.base().has_scene("extra"));
-    assert_eq!(read(&play)?, text);
-    Ok(())
-}
-
 #[derive(Clone, Reflect)]
 pub(super) struct Card {}
 impl Game for Card {

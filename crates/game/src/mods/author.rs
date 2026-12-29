@@ -29,14 +29,13 @@ fn scan(folder: &Path) -> Result<Sources> {
             let path = item.path();
             let name = item.file_name().into_string().map_err(|_| bad("mod file names must be UTF-8"))?;
             let lower = name.to_ascii_lowercase();
+            // Deeper down these are folders like any other.
+            let is_work = prefix.is_empty() && !inside && matches!(lower.as_str(), "src" | "target" | "build" | "keys");
             if name.starts_with('.')
+                || is_work
                 || matches!(
                     lower.as_str(),
-                    "src"
-                        | "target"
-                        | "build"
-                        | "keys"
-                        | "node_modules"
+                    "node_modules"
                         | "mod.toml"
                         | "cargo.toml"
                         | "cargo.lock"
@@ -143,8 +142,7 @@ impl Watch {
     fn stamps(&self) -> Result<Stamps> {
         let mut all = Self::bases(&self.bases);
         for folder in &self.folders {
-            all.push(manifest_stamp(folder)?);
-            all.extend(scan(folder)?.into_values());
+            all.append(&mut stamps(folder)?);
         }
         Ok(all)
     }
@@ -183,7 +181,16 @@ fn manifest_stamp(folder: &Path) -> Result<(PathBuf, Stamp)> {
     Ok((path, (meta.modified().ok(), meta.len())))
 }
 
-pub(super) fn cook(folder: &Path, remaining: usize) -> Result<(Vec<u8>, Vec<u8>, Stamps)> {
+/// How the files of a mod are now, as [`cook`] has seen them.
+pub(super) fn stamps(folder: &Path) -> Result<Stamps> {
+    let mut all = vec![manifest_stamp(folder)?];
+    all.extend(scan(folder)?.into_values());
+    Ok(all)
+}
+
+/// `kept` is a folder for the cooked files of all mods. Then the next edit only cooks what is new, and pictures with the
+/// effort for edits. Without it everything is made as for players.
+pub(super) fn cook(folder: &Path, kept: Option<&Path>) -> Result<(Vec<u8>, Vec<u8>, Stamps)> {
     let meta = plain(folder)?;
     if !meta.is_dir() {
         return Err(bad("expected a mod directory"));
@@ -196,31 +203,32 @@ pub(super) fn cook(folder: &Path, remaining: usize) -> Result<(Vec<u8>, Vec<u8>,
     }
     let sources = scan(folder)?;
     let stage = Stage::new()?;
-    let (input, output) = (stage.0.join("in"), stage.0.join("out"));
+    let input = stage.0.join("in");
+    let output = kept.map_or_else(|| stage.0.join("out"), |kept| kept.join(&manifest.name));
     fs::create_dir(&input)?;
-    let mut left = remaining.min(LIMIT).checked_sub(text.len()).ok_or_else(|| bad("mod exceeds 512 MiB"))?;
-    let mut expanded = left;
     let mut names = std::collections::BTreeSet::new();
     for (name, (file, _)) in &sources {
         if !names.insert(name.to_lowercase()) {
             return Err(bad("two source names differ only in case").at(name, 0));
         }
-        let bytes = read_file(file, left)?;
-        left -= bytes.len();
+        let bytes = read_file(file, LIMIT)?;
         let companion = |path: &str| {
             let (file, _) = sources.get(path)?;
             read_file(file, LIMIT).ok()
         };
-        let cost = Assets::mod_source_size(name, &bytes, companion).map_err(|fault| fault.at(name, 0))?;
-        expanded = expanded.checked_sub(cost).ok_or_else(|| bad("expanded mod assets exceed 512 MiB").at(name, 0))?;
+        // Each alone, so that the cook stays small. What all of them take is counted when their pack is opened: a picture
+        // is much smaller there than here.
+        if Assets::mod_source_size(name, &bytes, companion).map_err(|fault| fault.at(name, 0))? > LIMIT {
+            return Err(bad("one file of a mod takes more than 512 MiB when it is unpacked").at(name, 0));
+        }
         let to = input.join(name);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(to, bytes)?;
     }
-    // Use identical compression settings for editing and packing so an unchanged layer keeps its identity.
-    let report = agentengine_assets::cook(&[Root::new("", &input)], &output)?;
+    let cook = if kept.is_some() { agentengine_assets::cook_for_edit } else { agentengine_assets::cook };
+    let report = cook(&[Root::new("", &input)], &output)?;
     if let Some(mut fault) = report.faults.into_iter().next() {
         if let Ok(relative) = Path::new(&fault.file).strip_prefix(&input) {
             fault.file = relative.display().to_string();

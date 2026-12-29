@@ -4,7 +4,7 @@ mod packaged {
     use agentengine_assets::{Assets, Root, cook};
     use agentengine_core::Result;
     use agentengine_game::mods::{Choice, Selection, discover};
-    use agentengine_game::{Game, Mods, Play, Settings, Start, Step};
+    use agentengine_game::{Game, Play, Settings, Start, Step};
     use agentengine_reflect::Reflect;
     use std::fs;
 
@@ -55,22 +55,17 @@ mod packaged {
         pack.extend(assets);
         fs::write(mods.join("sample.mod"), &pack)?;
         let choice = Selection { active: vec![Choice::files("sample")] };
-        let permissions = Mods { files: true, ..Mods::off() };
-        let layers = choice.resolve(root.path(), None, "test", permissions)?;
-        assert_eq!(layers.active().next().unwrap().identity.name, "sample");
         let mut play = Play::<Sample>::with_mods(root.path(), 3, None, &choice)?;
         assert_eq!(play.game().greeting, "ready");
         assert_eq!(play.step(3).game().count, 4);
-        assert_eq!(play.file_mods()[0], layers.active().next().unwrap().identity);
+        assert_eq!(play.file_mods()[0].name, "sample");
         let saved = play.save_bytes();
         play.step(1).load_bytes(&saved)?;
         assert_eq!(play.game().count, 4);
         *pack.last_mut().unwrap() ^= 1;
         fs::write(mods.join("sample.mod"), pack)?;
-        assert!(choice.resolve(root.path(), None, "test", permissions).is_err());
         assert!(Play::<Sample>::with_mods(root.path(), 3, None, &choice).is_err());
         assert_eq!(play.step(1).game().count, 5);
-        assert!(layers.digest().is_some());
         Ok(())
     }
 }

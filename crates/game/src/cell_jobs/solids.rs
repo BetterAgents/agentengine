@@ -5,7 +5,9 @@ use crate::Navigation;
 use crate::base::{Base, shown};
 use crate::library::{self, Library};
 use agentengine_core::{Fault, Result};
-use agentengine_nav::{NavMap, NavMesh, PreparedTiles, TileResolver};
+#[cfg(feature = "mods")]
+use agentengine_nav::NavMesh;
+use agentengine_nav::{NavMap, PreparedTiles, TileResolver};
 use agentengine_physics::{Collider, ColliderResolver, Physics, PreparedColliders, Shape};
 use agentengine_reflect::{Key, Reader};
 use agentengine_scene::map::{Batch, CellFiles};

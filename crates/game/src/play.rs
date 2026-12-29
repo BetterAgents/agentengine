@@ -138,8 +138,8 @@ impl<G: Game> Play<G> {
         Ok(())
     }
 
-    /// Explicitly continue without missing file mods, returning every omission. A changed
-    /// version, digest, order or damaged state still fails without changing this run.
+    /// Explicitly continue without missing file mods, returning every omission. A damaged
+    /// state still fails without changing this run.
     #[cfg(feature = "mods")]
     pub fn load_without_missing_mods(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
         let omissions = self.host.session.load_files(bytes, true)?;
@@ -289,6 +289,16 @@ impl<G: Game> Play<G> {
 
     pub fn game(&self) -> &G {
         &self.host.session.state.game
+    }
+    /// Look at the game with the tables of its file mods. Outside of it a test sees those of the plain game.
+    ///
+    /// ```ignore
+    /// let speed = play.with_tables(|_| TUNE.speed);
+    /// ```
+    pub fn with_tables<R>(&self, look: impl FnOnce(&G) -> R) -> R {
+        #[cfg(feature = "mods")]
+        let _tables = self.host.session.base().tables();
+        look(self.game())
     }
     /// To prepare something. A recording starts again after it.
     pub fn game_mut(&mut self) -> &mut G {
@@ -558,7 +568,7 @@ impl<G: Game> Play<G> {
                 difference.agreed.unwrap_or(replay.from).0,
                 difference.tick.0
             );
-            if let Some(own) = crate::recording::recorded_reason(&replay) {
+            if let Some(own) = crate::recording::recorded_reason(&replay, self.host.session.base()) {
                 return Err(Fault::new(format!("{cause}: {}", own.cause)).fix(own.fix));
             }
             #[cfg(not(feature = "packaged"))]

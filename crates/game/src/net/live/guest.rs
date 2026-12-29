@@ -10,10 +10,11 @@ pub struct Joining<G: Multiplayer> {
     pipe: Option<Pipe>,
     staged: Option<(u32, Client<G>, Session<G>)>,
     since: Instant,
+    without_mods: Option<Fault>,
 }
 impl<G: Multiplayer> Joining<G> {
     pub(super) fn new(folder: &std::path::Path, scene: Option<&str>, route: Route, pass: &Invitation) -> Result<Self> {
-        let identity::Setup { base, content, .. } = identity::open::<G>(folder)?;
+        let identity::Setup { base, content, without_mods, .. } = identity::open::<G>(folder)?;
         let plan = Plan::<G>::of()?;
         let identity = identity::of(scene, &plan, content);
         let node = Node::join(route, identity, pass)?;
@@ -25,6 +26,7 @@ impl<G: Multiplayer> Joining<G> {
             pipe: None,
             staged: None,
             since: Instant::now(),
+            without_mods,
         })
     }
     /// Returns a room exactly once, after the host has confirmed the same baseline.
@@ -77,8 +79,9 @@ impl<G: Multiplayer> Joining<G> {
             {
                 return Err(malformed());
             }
-            let (_, mut client, session) = self.staged.take().ok_or_else(malformed)?;
+            let (_, mut client, mut session) = self.staged.take().ok_or_else(malformed)?;
             client.timing = Timing::with_lead(lead);
+            identity::tell(&mut session, self.without_mods.take());
             let guest = Guest {
                 pipe: self.pipe.take().ok_or_else(malformed)?,
                 plan: self.plan.take().ok_or_else(malformed)?,

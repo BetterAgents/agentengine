@@ -1,4 +1,5 @@
-//! A choice to continue without a missing mod never approves a replacement or a change of order.
+//! What a save says of its mods. A missing one is a fault until the player chooses to go on without it. Anything else that
+//! has changed since is only told, like a changed scene file of the game.
 use super::{Identity, Layers, manifest::MAX_MODS};
 use crate::any::AnyGame;
 use crate::base::Base;
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(cause: impl Into<String>) -> Fault {
-    Fault::new(cause).fix("use an intact save and enable its original file mods in the same order")
+    Fault::new(cause).fix("use an intact save")
 }
 
 /// Sorted once per accepted set. A checksum catches damage to the list before it
@@ -71,9 +72,10 @@ fn checksum(entries: &[Added], models: &[String]) -> String {
 
 pub(crate) struct Recovery {
     pub omissions: Vec<String>,
+    /// How the mods of now differ from those of the save, apart from the missing ones.
+    pub changed: Option<Fault>,
     absent: BTreeMap<String, Vec<String>>,
     /// The model files of all mods at the time of the save.
-    #[cfg_attr(not(feature = "physics"), expect(dead_code))]
     models: Vec<String>,
 }
 
@@ -88,7 +90,7 @@ pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing
     let mut seen = BTreeSet::new();
     let mut omitted = Vec::new();
     let mut missing_names = BTreeSet::new();
-    let mut next = 0;
+    let (mut then, mut changes) = (Vec::new(), Vec::new());
     for entry in list {
         let id: Identity = serde_json::from_value(entry.take())
             .map_err(|error| invalid(format!("invalid file mod in this save: {error}")))?;
@@ -105,21 +107,23 @@ pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing
             omitted.push(missing);
             continue;
         };
-        if current != &id {
-            return Err(Fault::new(format!(
-                "this save needs the original files of mod `{}` version {}",
-                id.name, id.version
-            ))
-            .fix(format!("restore `{}` with digest {} and reopen the save", id.name, id.digest)));
+        if current.version != id.version {
+            changes.push(format!("`{}` was version {} and is {}", id.name, id.version, current.version));
+        } else if current.digest != id.digest {
+            changes.push(format!("`{}` has other files", id.name));
         }
-        if active.get(next) != Some(&id) {
-            return Err(invalid(format!("the order of the file mods differs at `{}` version {}", id.name, id.version)));
-        }
-        next += 1;
+        then.push(id.name);
     }
-    if let Some(extra) = active.get(next) {
-        return Err(invalid(format!("file mod `{}` version {} was not in this save", extra.name, extra.version)));
+    let (common, added): (Vec<_>, Vec<_>) = active.iter().partition(|id| then.contains(&id.name));
+    if !common.iter().map(|id| &id.name).eq(&then) {
+        let now: Vec<_> = common.iter().map(|id| id.name.as_str()).collect();
+        changes.push(format!("the order is now `{}`", now.join("`, `")));
     }
+    changes.extend(added.iter().map(|id| format!("`{}` was added", id.name)));
+    let changed = (!changes.is_empty()).then(|| {
+        let cause = "warning: the mods have changed since this state was saved, and it goes on with those of now";
+        Fault::new(format!("{cause}: {}", changes.join(", "))).fix("`scene NAME` or `run` begins anew with them")
+    });
     let (mut absent, mut supplied) = (BTreeMap::new(), Vec::new());
     if let Some(value) = entries {
         #[derive(Deserialize)]
@@ -157,7 +161,7 @@ pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing
         }
         supplied = models;
     }
-    Ok(Recovery { omissions: omitted, absent, models: supplied })
+    Ok(Recovery { omissions: omitted, changed, absent, models: supplied })
 }
 
 /// Only prune scene and prefab entities whose definition really is absent. Runtime-spawned
@@ -196,13 +200,11 @@ pub(crate) fn omit_unknown(base: &Base, state: &mut dyn AnyGame, recovery: &mut 
     Ok(())
 }
 
-/// An existing stock entity can have gained both its drawing and its
+/// An existing stock entity can have gained its drawing and its
 /// collision model from a missing layer. A saved physics still has those
 /// triangles even after the file is gone. Keep the entity and other shapes.
-#[cfg(feature = "physics")]
 pub(crate) fn omit_models(base: &Base, state: &mut dyn AnyGame, recovery: &mut Recovery) -> Result<()> {
-    use crate::physics::{Collider, Shape};
-    use crate::{Mesh, Solid};
+    use crate::Mesh;
 
     let Some(world) = state.world() else { return Ok(()) };
     // A file is found by each end of its path, with or without the ending.
@@ -214,27 +216,37 @@ pub(crate) fn omit_models(base: &Base, state: &mut dyn AnyGame, recovery: &mut R
             supplied.extend(full.match_indices('/').map(|(at, _)| &full[at + 1..]));
         }
     }
-    let supplied = |name: &str| supplied.contains(name.split_once('#').map_or(name, |(file, _)| file));
+    let file = |name: &str| name.split_once('#').map_or(name, |(file, _)| file).to_owned();
+    let supplied = |name: &str| supplied.contains(&*file(name));
     let mut seen = BTreeMap::new();
     let mut missing = |name: &str| {
         *seen.entry(name.to_owned()).or_insert_with(|| {
-            let file = name.split_once('#').map_or(name, |(file, _)| file);
-            (file != "mannequin" && base.library.path(Kind::Model, file).is_none())
+            let file = file(name);
+            let gone = file != "mannequin" && base.library.path(Kind::Model, &file).is_none();
+            #[cfg(feature = "physics")]
+            let gone = gone
                 || (name.contains('#')
-                    && crate::bodies::triangles(name, &base.library).is_none_or(|(_, faces)| faces.is_empty()))
+                    && crate::bodies::triangles(name, &base.library).is_none_or(|(_, faces)| faces.is_empty()));
+            gone
         })
     };
     let mut meshes = BTreeMap::new();
-    for (id, _) in world.all::<Solid>() {
-        let Some(Mesh::Model { file, part }) = world.get::<Mesh>(id) else { continue };
+    for (id, mesh) in world.all::<Mesh>() {
+        let Mesh::Model { file, part } = mesh else { continue };
         let name = if part.is_empty() { file.clone() } else { format!("{file}#{part}") };
-        if (world.has::<Origin>(id) || supplied(&name)) && missing(&name) {
+        #[cfg(feature = "physics")]
+        let needed = world.has::<Origin>(id) && world.has::<crate::Solid>(id);
+        #[cfg(not(feature = "physics"))]
+        let needed = false;
+        if (needed || supplied(&name)) && missing(&name) {
             meshes.insert(id, name);
         }
     }
-    let mut colliders = BTreeMap::new();
-    for (id, collider) in world.all::<Collider>() {
-        let Shape::Model { name, .. } = &collider.shape else { continue };
+    #[cfg_attr(not(feature = "physics"), expect(unused_mut))]
+    let mut colliders = BTreeMap::<_, String>::new();
+    #[cfg(feature = "physics")]
+    for (id, collider) in world.all::<crate::physics::Collider>() {
+        let crate::physics::Shape::Model { name, .. } = &collider.shape else { continue };
         if !crate::ground::is_land(name) && (meshes.get(&id) == Some(name) || supplied(name)) && missing(name) {
             colliders.insert(id, name.clone());
         }
@@ -247,11 +259,13 @@ pub(crate) fn omit_models(base: &Base, state: &mut dyn AnyGame, recovery: &mut R
     })?;
     for (&id, name) in &meshes {
         world.remove::<Mesh>(id);
-        world.remove::<Solid>(id);
+        #[cfg(feature = "physics")]
+        world.remove::<crate::Solid>(id);
         recovery.omissions.push(format!("omitted model `{name}` on {}", world.label(id)));
     }
     for (&id, name) in &colliders {
-        world.remove::<Collider>(id);
+        #[cfg(feature = "physics")]
+        world.remove::<crate::physics::Collider>(id);
         if meshes.get(&id) != Some(name) {
             recovery.omissions.push(format!("omitted collider `{name}` on {}", world.label(id)));
         }

@@ -83,7 +83,7 @@ pub(super) fn declaration(bytes: &[u8]) -> Result<Manifest> {
     Manifest::parse(std::str::from_utf8(bytes).map_err(|_| bad("mod.toml is not UTF-8"))?)
 }
 
-fn inspect(path: &Path, name: &str) -> Result<Installed> {
+pub(super) fn inspect(path: &Path, name: &str) -> Result<Installed> {
     let info = plain(path)?;
     let manifest = if info.is_dir() && !cfg!(feature = "packaged") {
         declaration(&read_file(&path.join("mod.toml"), MANIFEST)?)?
@@ -204,37 +204,40 @@ pub(super) struct Opened {
     pub identity: Identity,
 }
 
-pub(super) fn open(path: &Path, remaining: &mut usize) -> Result<Opened> {
+/// `root` is the folder of the game, where a development build keeps what it has cooked.
+pub(super) fn open(path: &Path, root: &Path) -> Result<Opened> {
+    #[cfg(feature = "packaged")]
+    let _ = root;
     #[cfg(not(feature = "packaged"))]
     if plain(path)?.is_dir() {
-        let (text, files, stamps) = super::author::cook(path, *remaining)?;
+        let (text, files, stamps) = super::author::cook(path, Some(&root.join(".x/mods")))?;
         let manifest = declaration(&text)?;
-        let mut opened = validated(manifest, files, text.len(), remaining)?;
+        let mut opened = validated(manifest, files, text.len())?;
         opened.stamps = Some(stamps);
         return Ok(opened);
     }
     // Check the small fixed header and both lengths before allocating even for a sparse file.
     let meta = plain(path)?;
-    if !meta.is_file() || meta.len() > (*remaining).min(LIMIT) as u64 {
-        return Err(bad("expected a .mod file within the remaining 512 MiB budget"));
+    if !meta.is_file() || meta.len() > LIMIT as u64 {
+        return Err(bad("expected a .mod file of at most 512 MiB"));
     }
     let mut file = File::open(path)?;
     let mut head = [0; HEADER];
     file.read_exact(&mut head).map_err(|_| bad("short AMOD1 header"))?;
     lengths(&head, meta.len())?;
-    from_bytes(read_rest(path, file, &head, meta.len() as usize)?, remaining)
+    from_bytes(read_rest(path, file, &head, meta.len() as usize)?)
 }
 
-pub(super) fn from_bytes(mut bytes: Vec<u8>, remaining: &mut usize) -> Result<Opened> {
+pub(super) fn from_bytes(mut bytes: Vec<u8>) -> Result<Opened> {
     let [length, _] = lengths(&bytes, bytes.len() as u64)?;
     let first = HEADER + length;
     let manifest = declaration(&bytes[HEADER..first])?;
     bytes.drain(..first);
-    validated(manifest, bytes, first, remaining)
+    validated(manifest, bytes, first)
 }
 
-fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize, remaining: &mut usize) -> Result<Opened> {
-    let mut allowance = (*remaining).min(LIMIT).checked_sub(other).ok_or_else(|| bad("mod is over budget"))?;
+fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened> {
+    let mut allowance = LIMIT - other;
     if bytes.len() > allowance {
         return Err(bad("more than 512 MiB of mod files"));
     }
@@ -253,10 +256,7 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize, remaining: &mut u
         version: manifest.version.clone(),
         digest: hash.finalize().to_hex().to_string(),
     };
-    let length = bytes.len();
-    let before = allowance;
     let assets = Assets::from_mod_pack(bytes, &mut allowance)?;
-    *remaining -= other + length.max(before - allowance);
     Ok(Opened {
         #[cfg(not(feature = "packaged"))]
         stamps: None,
@@ -270,7 +270,7 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize, remaining: &mut u
 /// outside both discovery roots while developing, to avoid installing a name twice.
 #[cfg(not(feature = "packaged"))]
 pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
-    let (text, files, _) = super::author::cook(folder, LIMIT)?;
+    let (text, files, _) = super::author::cook(folder, None)?;
     let manifest = declaration(&text)?;
     let total = HEADER + text.len() + files.len();
     if total > LIMIT {
@@ -283,9 +283,8 @@ pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
     }
     bytes.extend(text);
     bytes.extend_from_slice(&files);
-    let mut left = LIMIT;
     let other = total - files.len();
-    let opened = validated(manifest, files, other, &mut left)?;
+    let opened = validated(manifest, files, other)?;
     publish(destination, &bytes)?;
     Ok(opened.identity)
 }

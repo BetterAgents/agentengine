@@ -13,6 +13,7 @@
 //! still has keeps its value. Rules between several tables belong in `Table::checked`, which sees all of them.
 #[cfg(not(feature = "packaged"))]
 mod author;
+mod choose;
 mod manifest;
 mod package;
 mod saves;
@@ -23,15 +24,15 @@ mod tests;
 
 #[cfg(not(feature = "packaged"))]
 pub(crate) use author::Watch;
+pub use choose::Listed;
+pub(crate) use choose::{Choosing, Trial};
 pub use manifest::{Choice, Identity, Manifest, Selection};
 #[cfg(not(feature = "packaged"))]
 pub use package::pack;
 pub use package::{Installed, discover};
-#[cfg(feature = "physics")]
-pub(crate) use saves::omit_models;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub(crate) use saves::start_physics_over;
-pub(crate) use saves::{omit_unknown, requirements};
+pub(crate) use saves::{omit_models, omit_unknown, requirements};
 
 use crate::library::{Library, Origin};
 use crate::{Game, Mods, Play};
@@ -79,17 +80,15 @@ struct Layer {
     assets: Assets,
     path: PathBuf,
     #[cfg(not(feature = "packaged"))]
-    bytes: usize,
-    #[cfg(not(feature = "packaged"))]
     stamps: Option<author::Stamps>,
 }
 
 /// A validated, immutable set of file layers in precedence order, lowest first.
-pub struct Layers {
+pub(crate) struct Layers {
     layers: Vec<Arc<Layer>>,
     /// Local installation identity only. Paths never enter a save or digest.
     root: PathBuf,
-    /// One allowance for decoded assets, resolved tables and expanded scene values.
+    /// One allowance for the texts that the mods change together: tables, scenes and all others.
     remaining: usize,
     pub(crate) tables: agentengine_core::table::Scope,
     /// The relative file path, and each layer's matching replacement or addition.
@@ -152,13 +151,7 @@ impl Layers {
         if let Some(stock) = stock {
             for (tag, kind) in [(0, Kind::Model), (1, Kind::Numbers)] {
                 for path in stock.list(kind, "") {
-                    // Names also accepts each path suffix with or without
-                    // the last extension. A match for either full spelling
-                    // covers all its suffixes, but a doubled extension can
-                    // hide the path while leaving its stem reachable.
-                    let covered = |name: &str| self.assets().any(|layer| !layer.named(kind, name).is_empty());
-                    let stem = path.rsplit_once('.').filter(|(stem, ext)| !stem.is_empty() && !ext.contains('/'));
-                    if covered(&path) && stem.is_none_or(|(name, _)| covered(name)) {
+                    if self.owner(kind, &path).is_some() {
                         continue;
                     }
                     if let Some(blob) = stock.blob(&path) {
@@ -206,6 +199,20 @@ impl Layers {
             .is_some_and(|(folder, name)| name.rsplit_once('.').is_some_and(|(_, ending)| self.watches(folder, ending)))
     }
 
+    /// The mods that change this file of the game.
+    pub(crate) fn setters(&self, path: &str) -> Vec<&str> {
+        let all = self.documents.get(tables::relative(path)).into_iter().flatten();
+        let mut names: Vec<_> = all.map(|(name, ..)| name.as_str()).collect();
+        names.dedup();
+        names
+    }
+
+    /// The mod whose file such a name stands for.
+    pub(crate) fn owner(&self, kind: Kind, name: &str) -> Option<&str> {
+        let layer = self.layers.iter().rev().find(|layer| !layer.assets.named(kind, name).is_empty())?;
+        Some(&layer.active.manifest.name)
+    }
+
     pub(crate) fn text(&self, path: &str) -> Option<&String> {
         self.texts.get(path).or_else(|| self.gameplay.get()?.stock.get(path))
     }
@@ -231,14 +238,13 @@ fn copy_text(path: &str, text: &str, left: usize) -> Result<String> {
 impl Selection {
     /// Check the game and player choices, installed names, manifest requirements, dependency
     /// order and assets. A disabled or unrelated installation is never opened.
-    pub fn resolve(&self, root: &Path, player: Option<&Path>, game: &str, permissions: Mods) -> Result<Layers> {
+    pub(crate) fn resolve(&self, root: &Path, player: Option<&Path>, game: &str, permissions: Mods) -> Result<Layers> {
         self.check()?;
         if !permissions.files && self.active.iter().any(|c| c.files) {
             return Err(bad("this game has not enabled mod files"));
         }
         let (found, faults) =
             if self.active.is_empty() { Default::default() } else { package::candidates(root, player, Some(self)) };
-        let mut left = package::LIMIT;
         let mut layers = Vec::new();
         for choice in &self.active {
             let own = found.get(&choice.name.to_ascii_lowercase());
@@ -251,17 +257,15 @@ impl Selection {
                 faults.first().cloned().unwrap_or(missing)
             })?;
             own.usable.clone().map_err(|fault| named(fault, &own.path))?;
-            layers.push(Layer::open(choice, &own.path, game, permissions, &mut left)?);
+            layers.push(Layer::open(choice, &own.path, root, game, permissions)?);
         }
-        Layers::new(layers, self.clone(), game, permissions, left, root)
+        Layers::new(layers, self.clone(), game, permissions, root)
     }
 }
 
 impl Layer {
-    fn open(choice: &Choice, path: &Path, game: &str, permissions: Mods, left: &mut usize) -> Result<Arc<Self>> {
-        #[cfg(not(feature = "packaged"))]
-        let before = *left;
-        let opened = package::open(path, left).map_err(|fault| named(fault, path))?;
+    fn open(choice: &Choice, path: &Path, root: &Path, game: &str, permissions: Mods) -> Result<Arc<Self>> {
+        let opened = package::open(path, root).map_err(|fault| named(fault, path))?;
         let manifest = opened.manifest;
         if manifest.name != choice.name {
             return Err(named(bad(format!("expected mod `{}`, found `{}`", choice.name, manifest.name)), path));
@@ -274,10 +278,14 @@ impl Layer {
             assets: opened.assets,
             path: path.into(),
             #[cfg(not(feature = "packaged"))]
-            bytes: before - *left,
-            #[cfg(not(feature = "packaged"))]
             stamps: opened.stamps,
         }))
+    }
+
+    /// A pack stays as it was, and a folder until one of its files is another one.
+    #[cfg(not(feature = "packaged"))]
+    fn is_current(&self) -> bool {
+        self.stamps.as_ref().is_none_or(|then| author::stamps(&self.path).is_ok_and(|now| now == *then))
     }
 }
 
@@ -315,7 +323,6 @@ impl Layers {
         selection: Selection,
         game: &str,
         permissions: Mods,
-        remaining: usize,
         root: &Path,
     ) -> Result<Self> {
         // Removing the first ready entry preserves the player's order among ties.
@@ -353,7 +360,7 @@ impl Layers {
         let hints = overrides(&layers);
         Ok(Self {
             layers,
-            remaining,
+            remaining: package::LIMIT,
             tables: Default::default(),
             documents,
             texts: BTreeMap::new(),
@@ -370,7 +377,7 @@ impl Layers {
     }
 
     /// The declarations, effective settings and file identities in the order in which they apply.
-    pub fn active(&self) -> impl Iterator<Item = &Active> {
+    pub(crate) fn active(&self) -> impl Iterator<Item = &Active> {
         self.layers.iter().map(|layer| &layer.active)
     }
 
@@ -399,7 +406,7 @@ impl Layers {
     }
 
     /// The digest of the ordered file requirements. No active layers have no digest.
-    pub fn digest(&self) -> Option<[u8; 32]> {
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
         if self.layers.is_empty() {
             return None;
         }
@@ -486,10 +493,9 @@ impl Layers {
         Watch::new(folders, bases)
     }
 
-    /// Keep both the original selection and the original packed bytes during an authoring reload.
+    /// The same mods with their files of now. Those that nobody has edited are not read again.
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn reread(&self) -> Result<Self> {
-        let mut left = package::LIMIT;
         let mut layers = Vec::new();
         for choice in &self.selection.active {
             let layer = self
@@ -497,14 +503,13 @@ impl Layers {
                 .iter()
                 .find(|l| l.active.manifest.name == choice.name)
                 .ok_or_else(|| bad("the active mod list changed"))?;
-            if layer.stamps.is_some() {
-                layers.push(Layer::open(choice, &layer.path, &self.game, self.permissions, &mut left)?);
-            } else {
-                left = left.checked_sub(layer.bytes).ok_or_else(|| bad("the mod set exceeds 512 MiB"))?;
+            if layer.is_current() {
                 layers.push(layer.clone());
+            } else {
+                layers.push(Layer::open(choice, &layer.path, &self.root, &self.game, self.permissions)?);
             }
         }
-        Self::new(layers, self.selection.clone(), &self.game, self.permissions, left, &self.root)
+        Self::new(layers, self.selection.clone(), &self.game, self.permissions, &self.root)
     }
 }
 
@@ -521,7 +526,7 @@ impl<G: Game> Play<G> {
 
     /// Name, version and digest for each file layer in the save, in precedence order.
     pub fn file_mods(&self) -> Vec<Identity> {
-        self.host.session.base().library.file_mods()
+        self.host.session.base().file_mods()
     }
 
     /// The active declarations and their effective settings. The list is empty by default.

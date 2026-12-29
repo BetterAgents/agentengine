@@ -64,12 +64,86 @@ install the pack in one of them.
 - A `mods` folder beside the game's `assets` holds mods for everyone who uses that installation.
 - A `mods` folder in the player's profile directory holds that player's mods.
 
-A packaged game reads packs only. A development build also reads folders. Keep just one copy of
-a name across both places, including the source folder. `mods::discover(root, Some(player))`
-lists every installation without activating anything: its declaration, or the fault that makes it unusable.
-To keep a player's choices, call `choice.save(player, G::NAME)?` with the directory containing the
-profile. They apply at next start. If a mod that is switched on cannot be used then, the game starts without
-mods, shows the fault for ten seconds and keeps it in the log. The choices stay as they are.
+A packaged game reads packs only. A development build also reads folders. Keep just one copy of a name across both
+places, including the source folder.
+
+| | Beside `assets` | Of the player |
+| --- | --- | --- |
+| A window of `cargo run` | `mods` | `.x/saves/mods` |
+| A game for players on Windows or Linux | `mods` beside the program | `%APPDATA%\NAME\mods`, `~/.local/share/NAME/mods` |
+| An application for the Mac | `NAME.app/Contents/Resources/mods` | `~/Library/Application Support/NAME/mods` |
+
+The player chooses on a page of the game. `ui.mods()` lists what is installed, and `step.choose_mods(names)` keeps a
+choice for the next start. The running game goes on as it is.
+
+```rust
+use agentengine_game::prelude::*;
+
+#[derive(Clone, Reflect)]
+struct Sample {}
+
+#[derive(Clone, Reflect)]
+enum Command {
+    Mods(Vec<String>),
+}
+
+impl Game for Sample {
+    const NAME: &str = "sample";
+    type Command = Command;
+    fn settings(settings: &mut Settings) {
+        settings.mods.files = true;
+        settings.mods.version = env!("CARGO_PKG_VERSION");
+    }
+    fn new(_: &mut Start) -> Result<Self> {
+        Ok(Self {})
+    }
+    fn step(&mut self, step: &mut Step<Command>) {
+        for Command::Mods(names) in step.commands {
+            step.choose_mods(names);
+        }
+    }
+    fn ui(&self, ui: &mut Ui, send: &mut Vec<Command>) {
+        ui.anchor(Anchor::Center).width(480).id("mods").panel(|ui| {
+            ui.label("Mods count from the next start on.");
+            let all = ui.mods();
+            for one in &all {
+                let mut on = one.on;
+                if ui.id(&one.name).toggle(&one.name, &mut on).changed() {
+                    // In their order: the last one has the highest priority.
+                    let others = all.iter().filter(|other| other.on && other.name != one.name);
+                    let mut names: Vec<_> = others.map(|other| other.name.clone()).collect();
+                    names.extend(on.then(|| one.name.clone()));
+                    send.push(Command::Mods(names));
+                }
+                // One that is broken or gone stays in the list, and says why.
+                let about = one.manifest.as_ref().map_or("", |manifest| &manifest.about);
+                ui.label(if one.fault.is_empty() { about } else { &one.fault });
+            }
+        });
+    }
+}
+
+# fn main() -> Result<()> {
+# let folder = std::env::temp_dir().join(format!("mods-page-{}", std::process::id()));
+# std::fs::create_dir_all(folder.join("mods/lamps"))?;
+# std::fs::write(folder.join("mods/lamps/mod.toml"), "name = 'lamps'\nversion = '1.0.0'\ngame = 'sample'")?;
+let mut play = Play::<Sample>::in_folder(&folder, 1, None)?;
+play.click("mods/lamps")?.step(1);
+assert!(play.ui()?.contains("toggle \"lamps\" = true"));
+# std::fs::remove_dir_all(&folder)?;
+# Ok(())
+# }
+```
+
+A run without a window, a test and a playtest have no player, so they start without mods and forget such a choice at the
+end. Give a run the choices of a player with `--player .x/saves/player.profile.json`. A tool of your own can use
+`mods::discover(root, Some(player))` and `choice.save(player, G::NAME)?` with the folder of the profile.
+
+If a mod that is switched on cannot be used at the start, the game starts without mods, shows the fault for ten seconds
+and keeps it in the log. The choices stay as they are. It does the same once if the last start with mods did not last a
+second, because the game stopped or hung. A mod that was broken at the start is not watched: start again after the repair.
+
+A room of a [multiplayer game](Multiplayer.md) has the plain game for everybody, and says so to a player whose mods are on.
 
 ## Which file wins
 
@@ -88,30 +162,39 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 
-The complete set has a 512 MiB limit. A picture can be at most 8,192 pixels on either side, a sound ten
-minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene 100,000 entities and a model two
-million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show at most 65,536 surfaces
-together, and with a skin or an animation it has at most 1,024 nodes. Leave shaders, fonts and SVG files out
-of file mods. File names have no control characters and none that a reader cannot see.
+Each mod has at most 512 MiB. Pictures count as they are cooked, and sounds as they are played: a song of four minutes
+takes 92 MB, stereo or mono. The texts that all mods change together have the same limit. A picture can be at most
+8,192 pixels on either side, a sound ten minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene
+100,000 entities and a model two million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show
+at most 65,536 surfaces together, and if it moves it has at most 1,024 nodes. Its animations last 20 minutes together,
+and a clip has one channel for each node and path. Leave shaders, fonts and SVG files out of file mods. The folders
+`src`, `target`, `build` and `keys` stay out of the pack beside `mod.toml`, and deeper down they are folders like any
+other. File names have no control characters and none that a reader cannot see.
 
 The engine checks a whole pack before the game gets any of it. A library in C, zstd, unpacks its data: one frame
-for each file, with a limited window and never more than the 512 MiB.
+for each file, with a limited window and never more than the 512 MiB of the mod.
 
 ## Open a save
 
-Saves record the name, version and content digest of each enabled file mod in order.
-Restore that set to play the save as it was. A different file under the same name and version
-can still change the world, so the reader checks the digest too.
+Saves record the name, version and content digest of each enabled file mod in order. If one of them is missing, loading
+is a fault, and the game can offer a choice: switch the mod on again, or go on without it. Only after the player has chosen
+that, use `Step::load_without_missing_mods` for a slot or `Play::load_without_missing_mods` for bytes. Show the player
+what was left out: `ui.saved()` has it as `omitted`, and `Play` returns it.
 
-If a mod is missing, offer the player a choice. They can restore it, or try to continue without
-it. Only after they choose to continue, use `Step::load_without_missing_mods` for a slot or
-`Play::load_without_missing_mods` for bytes. Show the omissions to the player. This option
-still rejects changed versions, changed contents and changes in the order of the remaining mods.
+All else loads with the mods of now: an edited file, another version or order, and a mod that was added. The log then has
+one notice that names them. When a slot is written while a mod of the old save in it is off, that old save stays as
+`NAME with mods`.
+
 Something of the game that hangs on an object of a missing mod is detached and stays, and the omissions say so. An edit
 that removes the object while the game runs removes what hangs on it too, as any edit of a scene does.
 
 A state from `Play::copy` goes back only into a game with the same set of mods, such as one from
 `Play::another`; an edited file does not make another set. Use a save to change the set.
+
+A recording names its mods, and playing it without one of them says which.
+
+In a test `play.with_tables(|game| ..)` reads the tables as the mods have made them. Outside of it a test sees those of the
+plain game. The tuning panel does not edit a file with values of a mod, and names the mod.
 
 A game can give its physics triangles with `Physics::add_model`. With mods, do not use the name of a model
 file for them: an edit, a load, a replay or a rewind takes the triangles of the file again. The engine tells

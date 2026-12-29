@@ -372,17 +372,16 @@ pub(crate) fn colliders(
     crate::ground::fit(world, &base.library);
     let prepared = active.filter(|_| sync).and_then(|cells| cells.install(physics, &base.library));
     crate::bodies::give_models(world, physics, &base.library, None, active);
-    if let Some(prepared) = prepared {
-        physics.sync_prepared(world, &prepared);
-        return;
-    }
     // A replacement can be the first solid of a map with no named models.
     // Only this caller knows which physics belongs to the map. Always show
     // navigation the current poses, including a move just after a rewind.
     // Physics can decide internally how much work the sync needs.
     #[cfg(feature = "mods")]
-    if sync && active.is_some() && base.layers.is_some() {
+    if prepared.is_none() && sync && active.is_some() && base.layers.is_some() {
         physics.sync(world);
+    }
+    if let Some(prepared) = prepared {
+        physics.sync_prepared(world, &prepared);
     }
 }
 
@@ -623,9 +622,18 @@ impl Sound {
 /// What the program around the state is asked to do after a tick.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ask {
-    Save { name: String, about: Value, picture: bool },
+    Save {
+        name: String,
+        about: Value,
+        picture: bool,
+    },
     Delete(String),
-    Load { name: String, allow_missing: bool },
+    Load {
+        name: String,
+        allow_missing: bool,
+    },
+    #[cfg(feature = "mods")]
+    Mods(Vec<String>),
     Quit,
 }
 
@@ -1269,10 +1277,16 @@ impl<C> Step<'_, C> {
         self.told.asks.push(Ask::Load { name: name.into(), allow_missing: false });
     }
     /// After the player's explicit choice, continue without missing file mods. The log lists
-    /// omissions. Damaged saves, changed files and a different order still fail.
+    /// omissions, and so does [`Saved::omitted`](crate::Saved::omitted). A damaged save still fails.
     #[cfg(feature = "mods")]
     pub fn load_without_missing_mods(&mut self, name: &str) {
         self.told.asks.push(Ask::Load { name: name.into(), allow_missing: true });
+    }
+    /// Keep these file mods for the next start, by the names that [`ui.mods()`](crate::Pages::mods) lists. The last one
+    /// has the highest priority, and those that are not here are off. This game goes on as it is.
+    #[cfg(feature = "mods")]
+    pub fn choose_mods(&mut self, names: &[String]) {
+        self.told.asks.push(Ask::Mods(names.to_vec()));
     }
     /// End the program after this tick.
     pub fn quit(&mut self) {

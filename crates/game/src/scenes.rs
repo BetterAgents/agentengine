@@ -92,7 +92,7 @@ impl Host<dyn AnyGame> {
         known(args, "scene_text", &["name", "adopt", "save"])?;
         #[cfg(feature = "mods")]
         if args["save"] == true {
-            self.session.base().library.allow_stock_edit()?;
+            self.session.base().library.allow_stock_edit("")?;
         }
         let all = self.session.world().map(loaded).unwrap_or_default();
         let name = match (args["name"].as_str(), &all[..]) {

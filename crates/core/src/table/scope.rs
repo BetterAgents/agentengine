@@ -126,11 +126,6 @@ impl Scope {
         self.0.versions.get(&key(table))?.value.downcast_ref()
     }
 
-    /// The exact input accepted for this table, even if the file has changed since.
-    pub fn text(&self, table: &dyn Reload) -> Option<&str> {
-        self.0.versions.get(&key(table)).map(|version| version.text.as_ref())
-    }
-
     /// Insert a parsed table. A repeat of the same input shares its original value.
     pub fn stage<T: Send + Sync + 'static>(
         &mut self,
@@ -221,8 +216,6 @@ mod tests {
         let make = |name, list| Scope::build(&[(&TOOL, name), (&MATERIALS, list)]);
         let one = make(r#""tin""#, r#"["iron","tin"]"#).unwrap();
         let two = make(r#""lead""#, r#"["lead"]"#).unwrap();
-        assert_eq!(one.text(&TOOL), Some(r#""tin""#));
-        assert_eq!(two.text(&TOOL), Some(r#""lead""#));
         assert!(make(r#""tin""#, r#"["iron"]"#).is_err());
         assert_eq!(TOOL.get(), "iron");
         {

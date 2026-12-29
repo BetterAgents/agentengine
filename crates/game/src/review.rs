@@ -16,21 +16,13 @@ use std::path::{Component, Path, PathBuf};
 /// A line for each model of the game that is hardly meant to be as it is. What a scene or a graph can put right counts
 /// only where one of them shows the model as it is.
 pub fn warnings(base: &Base) -> Vec<Fault> {
-    let paths = base.library.list(Kind::Model, "");
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let library = base.library.common();
+    let Some(assets) = base.library.assets() else { return Vec::new() };
     let rules = rules(&base.folder.join("assets"));
     let one = |path: &String| {
-        let (winner, model) = library.resolved::<Model>(path)?;
-        // A short root name can also have resolved to a nested model listed separately.
-        (winner == *path).then(|| {
-            let images = pictures(&rules, path, &model, |name| Some(library.resolved::<Texture>(name)?.1));
-            (winner, review(path, &model, &images))
-        })
+        let model = assets.get::<Model>(path).ok()?;
+        Some((path.clone(), review(path, &model, &pictures(&assets, &rules, path, &model))))
     };
-    let reviews: Vec<(String, Review)> = jobs::map(&paths, one).into_iter().flatten().collect();
+    let reviews: Vec<(String, Review)> = jobs::map(&assets.list(Kind::Model, ""), one).into_iter().flatten().collect();
     let is_asked = reviews.iter().flat_map(|(_, review)| &review.findings).any(|f| f.sure && f.remedy.is_some());
     let shown = if is_asked { shown(base) } else { BTreeMap::new() };
     let warning = |(path, review): &(String, Review)| {
@@ -124,11 +116,15 @@ pub fn one(base: &Base, name: &str) -> Result<String> {
     }
     let inside = inside.to_string_lossy().replace('\\', "/");
     let inside = inside.trim_start_matches("./").trim_start_matches("assets/");
+    #[cfg(feature = "mods")]
+    if let Some(own) = base.layers.as_ref().and_then(|layers| layers.owner(Kind::Model, inside)) {
+        return Err(
+            Fault::new(format!("`{inside}` is a file of the mod `{own}`")).fix("give the whole path of the file")
+        );
+    }
     let (path, model) = base.library.find::<Model>(inside)?;
-    let library = base.library.common();
-    let images = pictures(&rules(&folder), &path, &model, |name| Some(library.resolved::<Texture>(name)?.1));
-    let review = review_text(&path, &model, &images, None);
-    Ok(format!("assets/{path}\n{review}"))
+    let assets = base.library.assets().ok_or_else(|| Fault::new("the game has no assets"))?;
+    Ok(format!("assets/{path}\n{}", look(&assets, &rules(&folder), &path, &model)))
 }
 
 /// The path of a file below a folder, also when one of them is written with `..` or leads through a link.
@@ -146,15 +142,14 @@ fn rules(sources: &Path) -> Rules {
     Rules::read(sources).unwrap_or_default()
 }
 
-fn pictures(
-    rules: &Rules,
-    path: &str,
-    model: &Model,
-    texture: impl Fn(&str) -> Option<std::sync::Arc<Texture>>,
-) -> BTreeMap<String, Picture> {
+fn look(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> String {
+    review_text(path, model, &pictures(assets, rules, path, model), None)
+}
+
+fn pictures(assets: &Assets, rules: &Rules, path: &str, model: &Model) -> BTreeMap<String, Picture> {
     let asked = rules.compresses(path);
     let picture = |image: &&str| {
-        let picture = Picture::from(&*texture(image)?);
+        let picture = Picture::from(&*assets.get::<Texture>(image).ok()?);
         Some(((*image).to_owned(), Picture { asked: asked && image.contains('#'), ..picture }))
     };
     model.images().iter().filter_map(picture).collect()
@@ -196,10 +191,10 @@ fn outside(file: &Path, game: &Path) -> Result<String> {
     }
     let (assets, rules) = (Assets::open(&out)?, rules(&sources));
     // Without its pictures it is not cooked, and there is still something to say.
-    let cooked = assets.get::<Model>(&name).ok();
-    let model = cooked.as_deref().unwrap_or(&gltf.model);
-    let images = pictures(&rules, &name, model, |image| assets.get(image).ok());
-    let review = review_text(&name, model, &images, None);
+    let review = match assets.get::<Model>(&name) {
+        Ok(model) => look(&assets, &rules, &name, &model),
+        Err(_) => look(&assets, &rules, &name, &gltf.model),
+    };
     Ok(format!("{shown}, not in the game yet\n{review}"))
 }
 

@@ -201,6 +201,8 @@ impl Heeded {
             Ask::Save { name, .. } => format!("saves `{name}`"),
             Ask::Delete(name) => format!("deletes the saved game `{name}`"),
             Ask::Load { name, .. } => format!("loads the saved game `{name}`"),
+            #[cfg(feature = "mods")]
+            Ask::Mods(names) => format!("chooses the mods `{}`", names.join("`, `")),
             Ask::Quit => "ends the program".into(),
         };
         self.asks = told.asks.iter().map(ask).collect();

@@ -328,6 +328,20 @@ impl Base {
         Scope::enter(self.layers.as_deref().map(|layer| &layer.tables))
     }
 
+    pub(crate) fn mod_names(&self) -> Vec<String> {
+        #[cfg(feature = "mods")]
+        let names = self.file_mods().into_iter().map(|id| id.name).collect();
+        #[cfg(not(feature = "mods"))]
+        let names = Vec::new();
+        names
+    }
+
+    /// Whether the last game of this kind on this thread has mods.
+    #[cfg(all(feature = "mods", feature = "p2p"))]
+    pub(crate) fn plays_with_mods<G: Game>() -> bool {
+        Self::latest::<G, _>(|base| base.layers.is_some()).unwrap_or(false)
+    }
+
     #[cfg(feature = "mods")]
     pub(crate) fn file_mods(&self) -> Vec<crate::mods::Identity> {
         self.layers.as_ref().map_or_else(Vec::new, |layers| layers.active().map(|a| a.identity.clone()).collect())
@@ -348,11 +362,6 @@ impl Base {
             (None, None) => true,
             _ => false,
         }
-    }
-
-    #[cfg(feature = "mods")]
-    pub(crate) fn table_text(&self, table: &dyn agentengine_core::Reload) -> Option<&str> {
-        self.layers.as_ref()?.tables.text(table)
     }
 
     #[cfg(feature = "mods")]
