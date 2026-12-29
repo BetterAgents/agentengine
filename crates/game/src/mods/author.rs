@@ -1,5 +1,5 @@
 //! Only development builds read source folders. Stage just the assets in a fresh directory.
-//! In particular a guest workspace, local settings and private keys never reach the cooker.
+//! In particular source trees, local settings and private keys never reach the cooker.
 use super::{
     bad, named,
     package::{self, LIMIT, MANIFEST, plain, read_file},
@@ -190,7 +190,7 @@ pub(super) fn cook(folder: &Path, remaining: usize) -> Result<(Vec<u8>, Vec<u8>,
     }
     let mut stamps = vec![manifest_stamp(folder)?];
     let text = read_file(&folder.join("mod.toml"), MANIFEST)?;
-    let manifest = package::declaration(&text, None)?;
+    let manifest = package::declaration(&text)?;
     if folder.file_name().and_then(|s| s.to_str()) != Some(&manifest.name) {
         return Err(bad(format!("name the mod folder `{}` as in mod.toml", manifest.name)));
     }

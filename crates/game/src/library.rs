@@ -26,10 +26,9 @@ pub(crate) const PEER_ASSETS: &str = ".x/peer-assets";
 #[derive(Clone)]
 pub struct Library(Rc<Shelf>, #[cfg(feature = "physics")] Given);
 
-/// The file revision delivered to this game's physics. None means the
-/// model is still installed but an accepted edit needs a fresh delivery.
+/// The models that the physics of a game has, and the version of the files at that time.
 #[cfg(feature = "physics")]
-type Given = Rc<RefCell<BTreeMap<String, Option<u32>>>>;
+type Given = Rc<RefCell<BTreeMap<String, u32>>>;
 
 struct Shelf {
     stock: Arc<Stock>,
@@ -52,10 +51,6 @@ struct Shelf {
     saved: RefCell<BTreeMap<String, crate::saves::Shown>>,
     /// What a name of a sound stands for, as long as no file changes.
     takes: RefCell<HashMap<String, Rc<[String]>>>,
-    // A renderer can draw other selections between two pictures of this
-    // library. Keep fallback definitions here across broken stock edits.
-    #[cfg(feature = "mods")]
-    effects: RefCell<BTreeMap<String, agentengine_particles::Effect>>,
     figures: RefCell<Option<Figures>>,
     looked: Cell<Instant>,
     /// How many states were begun with it.
@@ -66,6 +61,11 @@ struct Shelf {
     luts: RefCell<BTreeMap<String, Lut>>,
     /// The materials with a name, and the version of the files that they were read from.
     materials: RefCell<(Option<u32>, Rc<Materials>)>,
+    /// Of the triangles that the physics got from the files, as long as mods are active.
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    handed: RefCell<BTreeMap<String, u64>>,
+    /// The model files whose triangles the game has replaced with its own meanwhile.
+    own_models: RefCell<BTreeSet<String>>,
 }
 
 /// A table of colors and how many it has along a side. Nothing after a fault.
@@ -368,15 +368,6 @@ impl Library {
         self.0.stock.mods()
     }
 
-    /// A selection validates all its effects before publication. Only plain
-    /// stock reads can see a broken file between two successful reads.
-    #[cfg(feature = "mods")]
-    pub(crate) fn stock_effects(
-        &self,
-    ) -> Option<std::cell::RefMut<'_, BTreeMap<String, agentengine_particles::Effect>>> {
-        self.0.stock.mods.get().is_none().then(|| self.0.effects.borrow_mut())
-    }
-
     /// Equal version numbers in independent libraries need not identify the
     /// same files. Each consumer remembers the last selection it used.
     #[cfg(feature = "mods")]
@@ -408,7 +399,7 @@ impl Library {
     /// The resolved text can combine many authors' files. It has no single writable home.
     #[cfg(feature = "mods")]
     pub(crate) fn allow_stock_edit(&self) -> Result<()> {
-        if self.has_file_mods() {
+        if self.0.stock.mods.get().is_some() {
             return Err(Fault::new("file mods are active")
                 .fix("edit the files of the mod directly, or disable mods before editing the game's files"));
         }
@@ -474,8 +465,6 @@ impl Library {
             fonts: RefCell::default(),
             saved: RefCell::default(),
             takes: RefCell::default(),
-            #[cfg(feature = "mods")]
-            effects: RefCell::default(),
             figures: RefCell::default(),
             looked: Cell::new(Instant::now()),
             began: Cell::new(0),
@@ -483,6 +472,9 @@ impl Library {
             heights: RefCell::default(),
             luts: RefCell::default(),
             materials: RefCell::default(),
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            handed: RefCell::default(),
+            own_models: RefCell::default(),
         };
         Self(
             Rc::new(shelf),
@@ -524,203 +516,49 @@ impl Library {
     pub(crate) fn shapes(&self) -> &crate::physics::ModelShapes {
         &self.0.stock.shapes
     }
-    /// Layered geometry changes only when the session accepts a snapshot.
-    /// An unrelated texture or shader can clear caches between two ticks.
-    #[cfg(feature = "physics")]
-    fn model_revision(&self) -> u32 {
-        #[cfg(feature = "mods")]
-        if self.0.stock.mods.get().is_some() {
-            return self.0.stock.edition.load(std::sync::atomic::Ordering::Acquire);
-        }
-        self.version()
-    }
-
     /// Whether the physics has got a model as it is now.
     #[cfg(feature = "physics")]
     pub fn gave(&self, model: &str) -> bool {
-        let revision = self.model_revision();
-        self.1.borrow().get(model) == Some(&Some(revision))
+        self.1.borrow().get(model) == Some(&self.version())
     }
     #[cfg(feature = "physics")]
     pub fn give(&self, model: &str) {
-        let revision = self.model_revision();
-        self.1.borrow_mut().insert(model.into(), Some(revision));
+        self.1.borrow_mut().insert(model.into(), self.version());
     }
-
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    pub(crate) fn file_models(&self, world: Option<&World>) -> Option<crate::mods::FileModels> {
-        self.capture_models(world, false)
-    }
-
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    pub(crate) fn recording_models(&self, world: Option<&World>) -> Option<crate::mods::FileModels> {
-        self.capture_models(world, true)
-    }
-
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    fn capture_models(&self, world: Option<&World>, recording: bool) -> Option<crate::mods::FileModels> {
-        use crate::physics::{Collider, Shape};
-        use crate::{Mesh, Solid};
-
-        let layers = self.mods()?;
-        let revision = Some(self.model_revision());
-        let given = self.1.borrow();
-        let active = layers.active().next().is_some();
-        let pending = given.values().any(|when| *when != revision);
-        if !active && !pending {
-            return None; // The ordinary stock format, including an unchanged empty selection.
-        }
-        // Pending models still identify explicit colliders supplied by a
-        // missing layer. A recording can also replace warm physics before
-        // the first fit has delivered any model.
-        if given.is_empty()
-            && (!recording
-                || !world.is_some_and(|world| {
-                    world.all::<Collider>().any(|(_, c)| matches!(c.shape, Shape::Model { .. }))
-                        || world.all::<Solid>().any(|(id, _)| matches!(world.get::<Mesh>(id), Some(Mesh::Model { .. })))
-                }))
+    /// The same for the triangles of a file. Their hash tells later whether the game has put its own there.
+    #[cfg(feature = "physics")]
+    pub(crate) fn hand(&self, model: &str, _hash: Option<u64>) {
+        #[cfg(feature = "mods")]
+        if self.0.stock.mods.get().is_some()
+            && let Some(hash) = _hash
         {
-            return None;
+            self.0.handed.borrow_mut().insert(model.into(), hash);
         }
-        if given.is_empty() {
-            return crate::mods::FileModels::capture(|_| [0; 32], std::iter::empty());
-        }
-        drop(given);
-        self.model_snapshot(world)
+        self.give(model);
     }
-
-    /// A rewind replaces the physics even for a stock game. Keep its
-    /// deliveries in memory independently of the save and recording format.
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    pub(crate) fn model_snapshot(&self, world: Option<&World>) -> Option<crate::mods::FileModels> {
-        let revision = Some(self.model_revision());
-        let given = self.1.borrow();
-        if given.is_empty() {
-            return None;
-        }
-        crate::mods::FileModels::capture(
-            self.model_sources(world),
-            given.iter().map(|(name, when)| (name, *when == revision)),
-        )
-    }
-
-    /// A terrain name includes the effective height field. A scatter also
-    /// depends on the model files it uses. Ordinary models depend only on
-    /// the winning blob for the file (the part is in the model name).
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    fn model_sources<'a>(&'a self, world: Option<&'a World>) -> impl Fn(&str) -> [u8; 32] + 'a {
-        use crate::physics::{Collider, Shape};
-
-        let mut scatters = BTreeMap::new();
-        if let Some(world) = world {
-            for (id, scatter) in world.all::<agentengine_land::Scatter>() {
-                if let Some(Collider { shape: Shape::Model { name, .. }, .. }) = world.get::<Collider>(id) {
-                    scatters.insert(name.as_str(), &scatter.models);
-                }
-            }
-        }
-        move |name| {
-            let mut hash = blake3::Hasher::new();
-            let mut add = |model: &str| {
-                let file = model.split_once('#').map_or(model, |(file, _)| file);
-                if let Some(found) = self.0.stock.lookup(Kind::Model, file, false)
-                    && let Some(blob) = content(&found.assets, &found.paths)
-                {
-                    hash.update(blob.as_bytes());
-                } else {
-                    hash.update(&[0]);
-                }
-            };
-            if !crate::ground::is_land(name) {
-                add(name);
-            } else if let Some(files) = scatters.get(name) {
-                for file in files.iter() {
-                    add(file);
-                }
-            }
-            *hash.finalize().as_bytes()
-        }
-    }
-
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    pub(crate) fn delivered(&self) -> Vec<String> {
-        let revision = Some(self.model_revision());
-        self.1.borrow().iter().filter(|(_, when)| **when == revision).map(|(name, _)| name.clone()).collect()
-    }
-
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    pub(crate) fn inherit_models(&self, game: &mut dyn crate::any::AnyGame, old: &Library) {
-        if self.mods().is_none() || old.mods().is_none() {
-            return;
-        }
-        if old.1.borrow().is_empty() {
-            self.forget_models();
-            return;
-        }
-        let entries = {
-            let before = old.model_sources(game.world());
-            let after = self.model_sources(game.world());
-            let revision = Some(old.model_revision());
-            old.1
-                .borrow()
-                .iter()
-                .map(|(name, when)| (name.clone(), *when == revision && before(name) == after(name)))
-                .collect()
-        };
-        self.retain_models(game, entries);
-    }
-
-    /// A stock receiver can also be warm when another installation supplies
-    /// the state. Its old records describe the replaced physics.
+    /// The next step gives the physics all models anew.
     #[cfg(all(feature = "mods", feature = "physics"))]
     pub(crate) fn forget_models(&self) {
         self.1.borrow_mut().clear();
     }
-
+    /// A game can put its own triangles under the name of a model file. With mods they are gone after a load or a
+    /// replay, so tell it once.
     #[cfg(all(feature = "mods", feature = "physics"))]
-    pub(crate) fn restore_models(&self, game: &mut dyn crate::any::AnyGame, saved: Option<&crate::mods::FileModels>) {
-        if saved.is_none() && !self.has_file_mods() {
+    pub(crate) fn notice_own(&self, model: &str, physics: &crate::physics::Physics) {
+        if self.0.stock.mods.get().is_none() {
             return;
         }
-        self.restore_snapshot(game, saved.filter(|models| self.mods().is_some() && models.intact()));
-    }
-
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    pub(crate) fn restore_snapshot(&self, game: &mut dyn crate::any::AnyGame, saved: Option<&crate::mods::FileModels>) {
-        let Some(saved) = saved else {
-            self.forget_models();
-            return;
-        };
-        let entries = {
-            let source = self.model_sources(game.world());
-            saved
-                .names
-                .iter()
-                .enumerate()
-                .map(|(index, name)| (name.clone(), saved.matches(index, source(name))))
-                .chain(saved.pending.iter().map(|name| (name.clone(), false)))
-                .collect()
-        };
-        self.retain_models(game, entries);
-    }
-
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    fn retain_models(&self, game: &mut dyn crate::any::AnyGame, entries: Vec<(String, bool)>) {
-        self.forget_models();
-        if entries.is_empty() {
-            return;
+        let handed = self.0.handed.borrow().get(model).copied();
+        if handed.is_some()
+            && handed != physics.model_hash(model)
+            && self.0.own_models.borrow_mut().insert(model.into())
+        {
+            self.fault(crate::recording::own_triangles(model));
         }
-        let revision = self.model_revision();
-        let mut given = self.1.borrow_mut();
-        game.visit_mut(&mut |item| {
-            if let Some(physics) = item.downcast_ref::<crate::physics::Physics>() {
-                for (name, delivered) in &entries {
-                    if physics.has_model(name) {
-                        given.insert(name.clone(), delivered.then_some(revision));
-                    }
-                }
-            }
-        });
+    }
+    /// The names that [`notice_own`](Self::notice_own) has told of. None without mods.
+    pub(crate) fn own_models(&self) -> Vec<String> {
+        self.0.own_models.borrow().iter().cloned().collect()
     }
 
     pub fn fault(&self, fault: Fault) {
@@ -852,11 +690,6 @@ impl Library {
     }
     pub fn sound(&self, file: &str) -> Result<Arc<Sound>> {
         self.0.stock.find::<Sound>(file).map(|(_, sound)| sound)
-    }
-
-    #[cfg(feature = "mods")]
-    pub(crate) fn has_file_mods(&self) -> bool {
-        self.mods().is_some_and(|layers| layers.active().next().is_some())
     }
 
     /// What tells the content of a sound from that of any other. It is watched like the file itself.

@@ -72,16 +72,12 @@ pub(crate) trait AnyGame: Reflect + Any {
     fn start(&self, start: &mut Start) -> Result<Box<dyn AnyGame>>;
     /// Play a recording up to the tick before `tick`, for as long as `goes_on` says so. Returns its last tick with what the
     /// player has kept and the state.
-    fn play_until(&self, replay: &Replay, tick: Tick, goes_on: &mut dyn FnMut() -> bool) -> Option<BeforeCrash>;
-}
-
-/// All fields come from the same completed tick of the replay.
-pub(crate) struct BeforeCrash {
-    pub tick: Tick,
-    pub kept: Value,
-    pub state: Value,
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    pub models: Option<crate::mods::FileModels>,
+    fn play_until(
+        &self,
+        replay: &Replay,
+        tick: Tick,
+        goes_on: &mut dyn FnMut() -> bool,
+    ) -> Option<(Tick, Value, Value)>;
 }
 
 /// Commands for one kind of game.
@@ -231,7 +227,12 @@ impl<G: Game> AnyGame for G {
     fn start(&self, start: &mut Start) -> Result<Box<dyn AnyGame>> {
         Ok(Box::new(G::new(start)?))
     }
-    fn play_until(&self, replay: &Replay, tick: Tick, goes_on: &mut dyn FnMut() -> bool) -> Option<BeforeCrash> {
+    fn play_until(
+        &self,
+        replay: &Replay,
+        tick: Tick,
+        goes_on: &mut dyn FnMut() -> bool,
+    ) -> Option<(Tick, Value, Value)> {
         let mut player = Player::<State<G>>::new(replay).ok()?;
         while player.tick().next() < tick {
             player.step().ok()?;
@@ -239,13 +240,7 @@ impl<G: Game> AnyGame for G {
                 return None;
             }
         }
-        Some(BeforeCrash {
-            tick: player.tick(),
-            kept: player.sim().kept.to_json(),
-            state: player.sim().game.to_save(),
-            #[cfg(all(feature = "mods", feature = "physics"))]
-            models: player.sim().base.library.file_models(Game::world(&player.sim().game)),
-        })
+        Some((player.tick(), player.sim().kept.to_json(), player.sim().game.to_save()))
     }
 }
 

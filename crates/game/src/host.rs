@@ -242,7 +242,6 @@ impl<G: Game> Host<G> {
         self.step_from(None);
     }
     pub(crate) fn step_from(&mut self, commands: Option<Commands>) {
-        let Some(tick) = self.session.next_tick() else { return };
         let prepared = self.session.prepare_layers();
         #[cfg(feature = "mods")]
         let _tables = self.session.base().tables();
@@ -264,11 +263,11 @@ impl<G: Game> Host<G> {
         if let Some(mut watch) = self.watch.take::<Watch<G>>() {
             watch.before(&mut self.session);
             let began = Instant::now();
-            self.session.advance_prepared(tick, commands, prepared);
+            self.session.advance_prepared(commands, prepared);
             watch.after(self, began.elapsed());
             self.watch.put(watch);
         } else {
-            self.session.advance_prepared(tick, commands, prepared);
+            self.session.advance_prepared(commands, prepared);
         }
         self.tune.stepped(&mut self.session);
         self.film_now();

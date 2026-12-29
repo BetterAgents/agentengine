@@ -381,7 +381,7 @@ pub(crate) fn colliders(
     // navigation the current poses, including a move just after a rewind.
     // Physics can decide internally how much work the sync needs.
     #[cfg(feature = "mods")]
-    if sync && active.is_some() && base.layers.as_ref().is_some_and(|layers| layers.active().next().is_some()) {
+    if sync && active.is_some() && base.layers.is_some() {
         physics.sync(world);
     }
 }

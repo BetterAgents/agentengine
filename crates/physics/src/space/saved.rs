@@ -219,31 +219,16 @@ impl PreparedColliders {
     /// the same batch from that key. Repeating an active key does nothing, even after edits.
     /// Use a new key for changed inputs. A new version of a name replaces its old sources.
     pub fn install_models_from(&self, physics: &mut Physics, key: &str) {
-        self.install_models_from_preserving(physics, key, |_| false);
-    }
-
-    /// Like [Self::install_models_from], but keep a runtime model when
-    /// the caller knows its file input is unchanged. Such a model stays
-    /// inline in saves even if it happens to match the prepared geometry.
-    /// Models still owned by other batches share ownership as usual.
-    pub fn install_models_from_preserving(&self, physics: &mut Physics, key: &str, mut keep: impl FnMut(&str) -> bool) {
         if self.models.is_empty() || physics.state.models.sources.contains_key(key) {
             return;
         }
-        let models = self
-            .models
-            .iter()
-            .map(|(name, model)| {
-                let table = &physics.state.models;
-                if keep(name) && table.all.contains_key(name) && !table.owners.contains_key(name) {
-                    return (name.clone(), None);
-                }
-                physics.put_model(name, model.clone());
-                let matches = physics.state.models.all.get(name).is_some_and(|known| same_model(known, model));
-                (name.clone(), matches.then_some(model.hash))
-            })
-            .collect();
-        physics.state.models.remember(Arc::from(key), models, self);
+        self.install_models(physics);
+        let table = &mut physics.state.models;
+        let models = self.models.iter().map(|(name, model)| {
+            let matches = table.all.get(name).is_some_and(|known| same_model(known, model));
+            (name.clone(), matches.then_some(model.hash))
+        });
+        table.remember(Arc::from(key), models.collect(), self);
     }
 }
 
@@ -489,42 +474,6 @@ mod tests {
         let state = State::resolve(count, &bytes, &reader).unwrap();
         assert!(!codec::encode(&state.groups).is_empty());
         assert_eq!(codec::encode(&state), codec::encode(&*physics.state));
-    }
-
-    #[test]
-    fn a_kept_runtime_model_stays_inline_even_when_the_batch_matches() {
-        let ready = batch();
-        for height in [1., 5.] {
-            let mut physics = Physics::new();
-            ready.install_models_from(&mut physics, "first");
-            physics.add_heights("ground", Vec2::splat(4.), 2, &[0., 7., 2., 3.]);
-            physics.add_heights("ground", Vec2::splat(4.), 2, &[0., height, 2., 3.]);
-            let own = physics.state.models["ground"].clone();
-            ready.install_models_from_preserving(&mut physics, "next", |name| name == "ground");
-            assert!(Arc::ptr_eq(&own, &physics.state.models["ground"]));
-            assert_eq!(physics.state.models.sources["next"]["ground"], None);
-            let (count, bytes) = physics.state.prepared().unwrap();
-            // No resolver is needed for a batch containing just overrides.
-            let saved = State::resolve(count, &bytes, &Reader::tolerant()).unwrap();
-            assert!(same_model(&own, &saved.models["ground"]));
-            physics.release_models_from("first");
-            physics.release_models_from("next");
-            assert!(physics.has_model("ground"));
-        }
-    }
-
-    #[test]
-    fn a_second_owner_still_keeps_the_prepared_model_until_both_depart() {
-        let ready = batch();
-        let mut physics = Physics::new();
-        ready.install_models_from(&mut physics, "first");
-        ready.install_models_from_preserving(&mut physics, "next", |_| true);
-        ready.install_models_from_preserving(&mut physics, "next", |_| panic!("already active"));
-        assert_eq!(physics.state.models.owners["ground"], 2);
-        physics.release_models_from("first");
-        assert!(physics.has_model("ground"));
-        physics.release_models_from("next");
-        assert!(!physics.has_model("ground"));
     }
 
     #[test]

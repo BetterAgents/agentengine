@@ -53,7 +53,7 @@ const FAMILIES: &[(&str, &[&str])] = &[
 pub(crate) fn names(base: &Base, map: &Map) -> Result<Vec<String>> {
     // The exported list describes stock files. Collect the resolved prefabs while loading.
     #[cfg(feature = "mods")]
-    if base.library.mods().is_some_and(|layers| layers.active().next().is_some()) {
+    if base.layers.is_some() {
         return collect(base, map).map(|(shaders, _)| shaders);
     }
     if cfg!(feature = "packaged") {

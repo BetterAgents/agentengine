@@ -1,8 +1,7 @@
 # File mods
 
 A mod can move one object in a scene without distributing a copy of the scene. The game decides
-whether to accept file mods. Each player chooses which ones to use. Installing a file gives it no
-permission to run code.
+whether to accept file mods. Each player chooses which ones to use. A mod runs no code.
 
 ## Move a lamp
 
@@ -101,3 +100,7 @@ still rejects changed versions, changed contents and changes in the order of the
 
 A state from `Play::copy` goes back only into a game with the same set of mods, such as one from
 `Play::another`; an edited file does not make another set. Use a save to change the set.
+
+A game can give its physics triangles with `Physics::add_model`. With mods, do not use the name of a model
+file for them: an edit, a load, a replay or a rewind takes the triangles of the file again. The engine tells
+the game once if that happens.

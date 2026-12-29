@@ -3,24 +3,12 @@ use super::*;
 use crate::physics::Collider;
 use crate::picture::Pixels;
 
-#[derive(Clone, Copy, Debug)]
-enum Files {
-    Plain,
-    Empty,
-    Notes,
-}
+/// The game alone, and with a mod that has nothing to do with the room.
+const RECEIVERS: [&[&str]; 2] = [&[], &["notes"]];
 
-impl Files {
-    fn open(self, root: &Path) -> Result<Play<Room>> {
-        match self {
-            Self::Plain => Play::in_folder(root, 1, None),
-            Self::Empty => Play::with_mods(root, 1, None, &selected(&[])),
-            Self::Notes => Play::with_mods(root, 1, None, &selected(&["notes"])),
-        }
-    }
+fn open(root: &Path, mods: &[&str]) -> Result<Play<Room>> {
+    Play::with_mods(root, 1, None, &selected(mods))
 }
-
-const RECEIVERS: [Files; 3] = [Files::Plain, Files::Empty, Files::Notes];
 
 fn scene(text: &str) -> Result<tempfile::TempDir> {
     let root = tempdir()?;
@@ -51,57 +39,17 @@ fn recovery_drops_an_explicit_model_pending_at_the_save_tick() -> Result<()> {
     donor.host.session.reload_scenes().unwrap();
     assert!(!donor.host.session.base().library.gave("platform.glb"));
     let saved = donor.save_bytes();
-    for files in RECEIVERS {
-        let mut room = files.open(root.path())?;
+    for mods in RECEIVERS {
+        let mut room = open(root.path(), mods)?;
         assert!(room.load_bytes(&saved).is_err());
         let omissions = room.load_without_missing_mods(&saved)?;
-        assert!(clear(&room), "{files:?}, {omissions:?}");
+        assert!(clear(&room), "{mods:?}, {omissions:?}");
         assert!(omissions.iter().any(|s| s.contains("platform.glb")), "{omissions:?}");
         let world = &room.game().world;
         assert!(!world.has::<Collider>(world.find("platform").unwrap()));
         assert!(clear(room.step(2)));
     }
     assert!((distance(donor.step(1)) - 5.).abs() < 0.001);
-    Ok(())
-}
-
-#[test]
-fn a_recovered_room_cannot_hit_a_removed_entity() -> Result<()> {
-    let root = scene("entities.kept.at=[1,0,2]")?;
-    let donor = with_platform(root.path(), "at=[8,0,9]\nmesh.model.file='platform.glb'\nsolid={}")?;
-    let saved = donor.save_bytes();
-    for files in RECEIVERS {
-        let mut room = files.open(root.path())?;
-        let omissions = room.load_without_missing_mods(&saved)?;
-        assert!(room.game().world.find("kept").is_some());
-        assert!(room.game().world.find("platform").is_none(), "{omissions:?}");
-        assert!(clear(&room), "{files:?}, {omissions:?}");
-        assert!(clear(room.step(2)));
-    }
-    Ok(())
-}
-
-#[test]
-fn recovery_retires_an_entity_even_when_the_scene_already_removed_its_collider() -> Result<()> {
-    let root = scene("entities.kept.at=[1,0,2]")?;
-    let mut donor = with_platform(root.path(), "at=[8,0,9]\nmesh.model.file='platform.glb'\nsolid={}")?;
-    write(
-        root.path(),
-        "mods/bridge/scenes/main.add.toml",
-        "[entities.platform]\nat=[8,0,9]\nmesh.model.file='platform.glb'",
-    );
-    donor.host.session.reload_scenes().unwrap();
-    let world = &donor.game().world;
-    assert!(!world.has::<Collider>(world.find("platform").unwrap()));
-    // Save between the scene edit and the next physics step.
-    let saved = donor.save_bytes();
-    for files in RECEIVERS {
-        let mut room = files.open(root.path())?;
-        let omissions = room.load_without_missing_mods(&saved)?;
-        assert!(room.game().world.find("platform").is_none(), "{omissions:?}");
-        assert!(clear(&room), "{files:?}, {omissions:?}");
-        assert!(clear(room.step(1)));
-    }
     Ok(())
 }
 
@@ -148,10 +96,10 @@ fn removing_the_last_terrain_retires_the_fitted_height_collider() -> Result<()> 
     Ok(())
 }
 
-fn delivered(files: Files) -> Result<(tempfile::TempDir, Play<Room>)> {
+fn delivered(mods: &[&str]) -> Result<(tempfile::TempDir, Play<Room>)> {
     let root = scene("[entities.platform]\nat=[8,0,9]\nmesh.model.file='platform.glb'\nsolid={}")?;
     platform(&root.path().join("assets"), 1.)?;
-    let mut play = files.open(root.path())?;
+    let mut play = open(root.path(), mods)?;
     assert!((distance(play.step(1)) - 9.).abs() < 0.001);
     Ok((root, play))
 }
@@ -160,7 +108,7 @@ fn delivered(files: Files) -> Result<(tempfile::TempDir, Play<Room>)> {
 fn resuming_a_room_uses_the_live_box_after_deleting_the_model() -> Result<()> {
     for stock in [false, true] {
         let (_root, folder, mut play) = if stock {
-            let (root, play) = delivered(Files::Empty)?;
+            let (root, play) = delivered(&["notes"])?;
             let assets = root.path().join("assets");
             (root, assets, play)
         } else {
@@ -195,40 +143,33 @@ fn resuming_a_room_uses_the_live_box_after_deleting_the_model() -> Result<()> {
 }
 
 #[test]
-fn a_room_rewind_rechecks_deliveries_against_the_accepted_stock_model() -> Result<()> {
-    for files in [Files::Empty, Files::Notes, Files::Plain] {
-        let (root, mut play) = delivered(files)?;
-        let old = play.copy();
-        let branch = play.host.session.copy()?;
-        platform(&root.path().join("assets"), 3.)?;
-        play.host.session.base().library.cook_now();
-        assert!((distance(play.step(1)) - 7.).abs() < 0.001, "{files:?}");
-        assert!((distance(play.back(&old).step(1)) - 7.).abs() < 0.001, "{files:?}");
-        play.host.session.go_to(branch)?;
-        assert!((distance(play.step(1)) - 7.).abs() < 0.001, "{files:?}");
-    }
+fn a_rewound_room_gets_the_accepted_stock_model() -> Result<()> {
+    let (root, mut play) = delivered(&["notes"])?;
+    let old = play.copy();
+    let branch = play.host.session.copy()?;
+    platform(&root.path().join("assets"), 3.)?;
+    play.host.session.base().library.cook_now();
+    assert!((distance(play.step(1)) - 7.).abs() < 0.001);
+    assert!((distance(play.back(&old).step(1)) - 7.).abs() < 0.001);
+    play.host.session.go_to(branch)?;
+    assert!((distance(play.step(1)) - 7.).abs() < 0.001);
     Ok(())
 }
 
 #[test]
-fn recording_the_last_ticks_keeps_an_already_delivered_runtime_model() -> Result<()> {
-    for files in [Files::Empty, Files::Notes, Files::Plain] {
-        let (_root, mut play) = delivered(files)?;
+fn own_triangles_with_the_name_of_a_model_file_are_told_once_and_are_the_reason_of_a_replay() -> Result<()> {
+    for mods in RECEIVERS {
+        let (_root, mut play) = delivered(mods)?;
         let (mut points, faces) = crate::bodies::triangles("platform.glb", &play.host.session.base().library).unwrap();
-        for point in &mut points {
-            point.y += 2.;
-        }
+        points.iter_mut().for_each(|point| point.y += 2.);
         play.game_mut().physics.add_model("platform.glb", points, faces);
-        remember_all(&mut play);
-        assert!((distance(play.step(2)) - 7.).abs() < 0.001);
-        let history = play.host.history.get::<crate::tape::Tape<Room>>().unwrap();
-        let replay = history.record_last(&play.host.session, 2, || Ok(()))?()?;
-        assert_eq!((replay.from.0, replay.until.0), (1, 3));
-        if !matches!(files, Files::Notes) {
-            assert!(crate::recording::unwrap(&replay.start).unwrap().file_models()?.is_none());
-        }
-        play.host.session.play(replay)?;
-        assert!((distance(play.step(2)) - 7.).abs() < 0.001, "{files:?}");
+        assert!((distance(play.step(3)) - 7.).abs() < 0.001, "{mods:?}");
+        let told = play.log().iter().filter(|line| line.contains("own:platform")).count();
+        assert_eq!(told, mods.len(), "{:?}", play.log());
+        // Without mods it is as ever: nothing knows of the triangles.
+        let fault = play.check().err().map(|fault| fault.to_string()).unwrap_or_default();
+        assert_eq!(fault.contains("its own triangles for `platform.glb`"), !mods.is_empty(), "{fault}");
+        assert_eq!(fault.contains("own:platform"), !mods.is_empty(), "{fault}");
     }
     Ok(())
 }

@@ -340,40 +340,26 @@ impl Tune {
     }
 
     fn open(&mut self, session: &Session<dyn AnyGame>, file: &str) -> Result<()> {
-        // A mounted layer may change on reload. Keep inspection on the resolved text.
         let base = session.base();
-        let place = base.folder.join(file);
         let table = session.settings.tables.iter().copied().find(|table| table.path() == file);
-        let read = || std::fs::read_to_string(&place).map_err(|e| Fault::from(e).at(file, 0));
+        // With mods it is the text that they give together. Nobody writes to that, and another reload can change it.
         #[cfg(feature = "mods")]
-        let layers = base.library.mods();
+        let given = base.layers.as_ref().and_then(|layers| {
+            let own = || layers.text(file.strip_prefix(ASSETS).unwrap_or(file)).map(String::as_str);
+            table.and_then(|table| base.table_text(table)).or_else(own)
+        });
         #[cfg(not(feature = "mods"))]
-        let layered = false;
-        #[cfg(feature = "mods")]
-        let layered = layers.is_some();
-        if !layered && self.drafts.contains_key(file) {
+        let given: Option<&str> = None;
+        if self.drafts.get(file).is_some_and(|draft| given.is_none_or(|text| text == draft.disk)) {
             return Ok(());
         }
-        #[cfg(feature = "mods")]
-        let disk = match table
-            .and_then(|table| base.table_text(table))
-            .or_else(|| layers.as_ref()?.text(file.strip_prefix(ASSETS).unwrap_or(file)).map(String::as_str))
-        {
-            Some(text) if self.drafts.get(file).is_some_and(|draft| draft.disk == text) => return Ok(()),
+        let place = base.folder.join(file);
+        let disk = match given {
             Some(text) => text.to_owned(),
-            None => read()?,
+            None => std::fs::read_to_string(&place).map_err(|e| Fault::from(e).at(file, 0))?,
         };
-        #[cfg(not(feature = "mods"))]
-        let disk = read()?;
-        if self.drafts.get(file).is_some_and(|draft| draft.disk == disk) {
-            return Ok(());
-        }
-        // A new accepted input may include another editor's changes.
-        // Apply outstanding edits to that input before it becomes a draft.
-        let seen = changed(&place);
-        let text = if layered { with_edits(file, &disk, &self.changes) } else { disk.clone() };
-        let waits = text != disk;
-        let mut draft = Draft { table, disk, text, seen, notes: BTreeMap::new(), value: Value::Null, waits };
+        let (seen, text) = (changed(&place), disk.clone());
+        let mut draft = Draft { table, disk, text, seen, notes: BTreeMap::new(), value: Value::Null, waits: false };
         draft.read().map_err(|fault| Fault { file: file.into(), ..fault })?;
         self.drafts.insert(file.into(), draft);
         Ok(())
@@ -621,7 +607,7 @@ impl Tune {
             match draft.table {
                 Some(table) => {
                     draft.waits = false;
-                    if let Err(faults) = publish(session, table, &draft.text) {
+                    if let Err(faults) = table.replace(&draft.text) {
                         faults.into_iter().for_each(|fault| library.fault(fault));
                     }
                     session.edits += 1;
@@ -847,14 +833,6 @@ impl Tune {
         for (file, draft) in &mut self.drafts {
             if let Some(text) = texts.get(file) {
                 draft.disk.clone_from(text);
-                #[cfg(feature = "mods")]
-                if session.base().layers.is_some() && draft.text != *text {
-                    // The merged file passed reload. Publish exactly the
-                    // saved values, keeping any edits still outstanding.
-                    draft.text = with_edits(file, text, &self.changes);
-                    draft.notes.clear();
-                    draft.read().map_err(|fault| Fault { file: file.clone(), ..fault })?;
-                }
                 draft.seen = changed(&folder.join(file));
                 draft.waits = true;
             }
@@ -929,12 +907,9 @@ impl Tune {
 
     /// Somebody else has written a file. The changes go into its new text.
     fn look_at_files(&mut self, session: &mut Session<dyn AnyGame>) {
+        // With mods a reload checks all files together, and `open` looks at the outcome.
         #[cfg(feature = "mods")]
-        if session.base().library.mods().is_some() {
-            for file in self.drafts.keys().cloned().collect::<Vec<_>>() {
-                let _ = self.open(session, &file);
-            }
-            self.take_over(session, true);
+        if session.base().layers.is_some() {
             return;
         }
         let folder = session.base().folder.clone();
@@ -949,8 +924,16 @@ impl Tune {
             if disk == draft.disk {
                 continue;
             }
-            draft.text = with_edits(file, &disk, &self.changes);
-            draft.disk = disk;
+            let mut text = disk.clone();
+            for change in &self.changes {
+                if let Spot::File(own, inside) = &change.spot
+                    && own == file
+                    && let Ok((new, _)) = put_text(&text, &inside.split('/').collect::<Vec<_>>(), &change.now)
+                {
+                    text = new;
+                }
+            }
+            (draft.disk, draft.text) = (disk, text);
             // A half written file is read again when it is whole.
             draft.waits = draft.read().is_ok();
         }
@@ -1057,19 +1040,6 @@ impl Tune {
 }
 
 pub const CHANGES: &str = ".x/tune/changes.json";
-
-fn with_edits(file: &str, disk: &str, changes: &[Change]) -> String {
-    let mut text = disk.to_owned();
-    for change in changes {
-        if let Spot::File(own, inside) = &change.spot
-            && own == file
-            && let Ok((new, _)) = put_text(&text, &inside.split('/').collect::<Vec<_>>(), &change.now)
-        {
-            text = new;
-        }
-    }
-    text
-}
 
 impl Draft {
     fn read(&mut self) -> Result<()> {
@@ -1230,27 +1200,10 @@ fn kind_of(shape: Shape, shapes: &Shapes, steps: &[&str]) -> Option<String> {
     Some(name)
 }
 
-fn publish(_session: &mut Session<dyn AnyGame>, table: &'static dyn Reload, text: &str) -> Result<(), Vec<Fault>> {
-    #[cfg(feature = "mods")]
-    return _session.state.base.tune_table(&_session.settings.tables, table, text);
-    #[cfg(not(feature = "mods"))]
-    table.replace(text)
-}
-
 /// Read a changed text before the game does.
-fn check(session: &mut Session<dyn AnyGame>, file: &str, table: Option<&'static dyn Reload>, text: &str) -> Result<()> {
-    if let Some(table) = table {
-        #[cfg(feature = "mods")]
-        if session.base().layers.is_some() {
-            return publish(session, table, text).map_err(|faults| {
-                faults.into_iter().next().unwrap_or_else(|| {
-                    Fault::new("the table edit was rejected").at(file, 0).fix("check its fields and references")
-                })
-            });
-        }
-        return table.reload(text);
-    }
+fn check(session: &Session<dyn AnyGame>, file: &str, table: Option<&'static dyn Reload>, text: &str) -> Result<()> {
     let faults = match file.strip_prefix(ASSETS).and_then(|file| file.split_once('/')) {
+        _ if table.is_some() => return table.map_or(Ok(()), |table| table.reload(text)),
         Some((crate::effects::FOLDER, _)) => agentengine_particles::read(file, text).err(),
         Some((crate::ground::FOLDER, _)) => crate::library::read::<agentengine_land::Decal>(file, text).err(),
         Some((crate::sound::MUSIC, _)) => crate::sound::read(file, text, &session.base().library).err(),

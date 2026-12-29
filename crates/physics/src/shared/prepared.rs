@@ -87,6 +87,11 @@ impl PreparedColliders {
             && self.models.iter().all(|(name, model)| other.models.get(name).is_some_and(|it| same_model(model, it)))
     }
 
+    /// The same as [`Physics::model_hash`] for a model of this batch.
+    pub fn model_hash(&self, name: &str) -> Option<u64> {
+        self.models.get(name).map(|model| model.hash)
+    }
+
     /// Give a physics the named models used here. Like [`Physics::add_model`], this replaces
     /// an older model of the same name. Omit this when the physics already has its own models.
     pub fn install_models(&self, physics: &mut Physics) {

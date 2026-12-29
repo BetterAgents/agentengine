@@ -292,6 +292,7 @@ impl<G: Game> Tape<G> {
             parts.push((hands, end.tick, end.state.game.clone()));
         }
         let tables = crate::tuning::apart();
+        let reason = crate::recording::own_reason(&live.base().library.own_models());
         Ok(move || {
             go_on()?;
             crate::tuning::go_on_with(tables);
@@ -320,6 +321,9 @@ impl<G: Game> Tape<G> {
                 }
                 go_on()?;
                 if copy.tick != tick || copy.hash() != agentengine_reflect::state_hash(&end) {
+                    if let Some(reason) = reason {
+                        return Err(reason);
+                    }
                     return Err(Fault::new(format!(
                         "the old build no longer reaches the recorded state at tick {}",
                         tick.0

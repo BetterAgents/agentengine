@@ -558,6 +558,9 @@ impl<G: Game> Play<G> {
                 difference.agreed.unwrap_or(replay.from).0,
                 difference.tick.0
             );
+            if let Some(own) = crate::recording::recorded_reason(&replay) {
+                return Err(Fault::new(format!("{cause}: {}", own.cause)).fix(own.fix));
+            }
             #[cfg(not(feature = "packaged"))]
             if let Ok(Some(blame)) = blame::twice::<G>(&replay, difference.tick) {
                 let cause = format!("{cause}. Two more runs part {blame}");

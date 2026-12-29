@@ -48,7 +48,7 @@ mod packaged {
         let assets = Assets::pack_mod(&cooked)?;
         let declaration = b"name='sample'\nversion='1.0.0'\ngame='test'";
         let mut pack = b"AMOD1".to_vec();
-        for n in [declaration.len(), 0, assets.len()] {
+        for n in [declaration.len(), assets.len()] {
             pack.extend((n as u32).to_le_bytes());
         }
         pack.extend(declaration);

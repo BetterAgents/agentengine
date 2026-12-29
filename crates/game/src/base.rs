@@ -5,9 +5,9 @@ use crate::bodies::removed_solid;
 use crate::game::{Game, Settings};
 use crate::library::{self, Library};
 use agentengine_assets::{Kind, Text};
-use agentengine_core::{Fault, Result};
 #[cfg(feature = "mods")]
-use agentengine_core::{Reload, table::Scope};
+use agentengine_core::table::Scope;
+use agentengine_core::{Fault, Result};
 use agentengine_reflect::Reader;
 use agentengine_scene::Scenes;
 use agentengine_world::{Types, World};
@@ -36,11 +36,9 @@ pub(crate) struct Base {
     pub title: Arc<str>,
     /// There was a folder `assets` when the scenes were read.
     assets: bool,
+    /// Of the active mods. Without any the game is the plain one.
     #[cfg(feature = "mods")]
     pub(crate) layers: Option<Arc<crate::mods::Layers>>,
-    /// Tuning an isolated stock session must not publish to a sibling.
-    #[cfg(feature = "mods")]
-    drafts: Option<Scope>,
 }
 
 /// What bases on several threads have in common.
@@ -56,8 +54,6 @@ pub(crate) struct Common {
     assets: bool,
     #[cfg(feature = "mods")]
     layers: Option<Arc<crate::mods::Layers>>,
-    #[cfg(feature = "mods")]
-    drafts: Option<Scope>,
 }
 
 thread_local! {
@@ -154,7 +150,7 @@ impl Base {
         #[cfg(feature = "mods")]
         let layers = library.mods();
         #[cfg(feature = "mods")]
-        let _selected = agentengine_core::table::Scope::enter(layers.as_deref().map(|layer| &layer.tables));
+        let _selected = Scope::enter(layers.as_deref().map(|layer| &layer.tables));
         let scenes = read(folder, &library)?;
         let settings = Settings::by(kind);
         let base = Self {
@@ -168,8 +164,6 @@ impl Base {
             assets: folder.join("assets").is_dir(),
             #[cfg(feature = "mods")]
             layers,
-            #[cfg(feature = "mods")]
-            drafts: None,
         };
         // A broken layer must not become the known base, even if the game starts in another scene.
         #[cfg(feature = "mods")]
@@ -300,18 +294,15 @@ impl Base {
     }
 
     /// A map goes back to its files of then. Another run may still use their registrations, so
-    /// this one gets its own. A value that is being tuned stays unless its table was another one.
+    /// this one gets its own.
     #[cfg(feature = "mods")]
     pub(crate) fn restore_layers(
         &mut self,
         scenes: Arc<Scenes>,
         layers: Arc<crate::mods::Layers>,
         cells: crate::cell_jobs::Jobs,
-        tables: &[&'static dyn Reload],
     ) {
-        // Every text in it was accepted before, so the set can be built again.
-        self.drafts = self.draft_tables(tables, &layers.tables, None).unwrap_or_default();
-        let _tables = Scope::enter(Some(self.drafts.as_ref().unwrap_or(&layers.tables)));
+        let _tables = Scope::enter(Some(&layers.tables));
         self.types = types(self.kind, &scenes);
         if let Some(fixed) = layers.registered.get() {
             self.types.publish_files(fixed);
@@ -337,8 +328,6 @@ impl Base {
             cells: self.cells.clone(),
             #[cfg(feature = "mods")]
             layers: self.layers.clone(),
-            #[cfg(feature = "mods")]
-            drafts: self.drafts.clone(),
         }
     }
     pub fn with(common: Common) -> Self {
@@ -353,8 +342,6 @@ impl Base {
             cells: common.cells,
             #[cfg(feature = "mods")]
             layers: common.layers,
-            #[cfg(feature = "mods")]
-            drafts: common.drafts,
         };
         base.keep();
         base
@@ -362,49 +349,7 @@ impl Base {
 
     #[cfg(feature = "mods")]
     pub(crate) fn tables(&self) -> agentengine_core::table::Entered {
-        Scope::enter(self.drafts.as_ref().or_else(|| self.layers.as_deref().map(|layer| &layer.tables)))
-    }
-
-    /// Validate the complete table set together. Keep an unsaved change
-    /// across reloads of unrelated files, until its own disk input changes.
-    #[cfg(feature = "mods")]
-    fn draft_tables(
-        &self,
-        tables: &[&'static dyn Reload],
-        accepted: &Scope,
-        edit: Option<(&'static str, &str)>,
-    ) -> Result<Option<Scope>, Vec<Fault>> {
-        if self.drafts.is_none() && edit.is_none() {
-            return Ok(None);
-        }
-        let inputs: Vec<_> = tables
-            .iter()
-            .copied()
-            .filter_map(|table| {
-                let disk = accepted.text(table);
-                let text = match edit {
-                    Some((path, text)) if path == table.path() => text,
-                    _ if self.table_text(table) == disk => self.drafts.as_ref().and_then(|d| d.text(table)).or(disk)?,
-                    _ => disk?,
-                };
-                Some((table, text))
-            })
-            .collect();
-        let scope = Scope::build(&inputs)?;
-        Ok((!scope.same(accepted)).then_some(scope))
-    }
-
-    #[cfg(feature = "mods")]
-    pub(crate) fn tune_table(
-        &mut self,
-        tables: &[&'static dyn Reload],
-        table: &'static dyn Reload,
-        text: &str,
-    ) -> Result<(), Vec<Fault>> {
-        let Some(layers) = &self.layers else { return table.replace(text) };
-        self.drafts = self.draft_tables(tables, &layers.tables, Some((table.path(), text)))?;
-        self.keep();
-        Ok(())
+        Scope::enter(self.layers.as_deref().map(|layer| &layer.tables))
     }
 
     #[cfg(feature = "mods")]
@@ -416,13 +361,12 @@ impl Base {
     pub(crate) fn same_recording_files(&self, other: &Self) -> bool {
         match (&self.layers, &other.layers) {
             (Some(left), Some(right)) => {
-                self.drafts.as_ref().unwrap_or(&left.tables).same(other.drafts.as_ref().unwrap_or(&right.tables))
-                    && (Arc::ptr_eq(left, right)
-                        || (left.tables.same(&right.tables)
-                            && left.digest() == right.digest()
-                            && left.geometry_digest() == right.geometry_digest()
-                            && left.texts == right.texts
-                            && left.gameplay.get() == right.gameplay.get()))
+                (Arc::ptr_eq(left, right)
+                    || (left.tables.same(&right.tables)
+                        && left.digest() == right.digest()
+                        && left.geometry_digest() == right.geometry_digest()
+                        && left.texts == right.texts
+                        && left.gameplay.get() == right.gameplay.get()))
                     && (Arc::ptr_eq(&self.scenes, &other.scenes) || self.scenes.hash() == other.scenes.hash())
             }
             (None, None) => true,
@@ -459,19 +403,11 @@ impl Base {
 
     /// Without a session before, the files come from the present folder, where cargo starts tests.
     pub fn known<G: Game>() -> Result<Self> {
-        // Active layers carry delivery records in the replay itself. Empty
-        // selections use the stock format and the original local deliveries.
         let known = Self::latest::<G, _>(|base| {
+            // A replay of a game with mods plays with the files that are accepted now.
             #[cfg(feature = "mods")]
             if base.layers.is_some() {
-                let copy = base.for_copy();
-                #[cfg(feature = "physics")]
-                if !base.library.has_file_mods() {
-                    for name in base.library.delivered() {
-                        copy.library.give(&name);
-                    }
-                }
-                return copy;
+                return base.for_copy();
             }
             base.clone()
         });
@@ -590,8 +526,7 @@ impl Base {
         settings: &Settings,
     ) -> Result<(Vec<agentengine_scene::Change>, bool), Vec<Fault>> {
         let library = Library::from_origin(self.folder.clone(), self.library.origin().map_err(|f| vec![f])?);
-        let drafts = self.draft_tables(&settings.tables, &layers.tables, None)?;
-        let _tables = Scope::enter(Some(drafts.as_ref().unwrap_or(&layers.tables)));
+        let _tables = Scope::enter(Some(&layers.tables));
         library.mount(layers.clone());
         let scenes = read(&self.folder, &library).map_err(|f| vec![f])?;
         let next = Self {
@@ -602,14 +537,9 @@ impl Base {
             scenes: Arc::new(scenes),
             library,
             layers: Some(layers.clone()),
-            drafts,
             ..self.clone()
         };
         next.check_layers()?;
-        // Start with the unchanged deliveries, then add any models installed
-        // while staging the map. A changed name remains pending until fitted.
-        #[cfg(feature = "physics")]
-        next.library.inherit_models(game, &self.library);
         let live = self.types.clone();
         let (mut scenes, edits) = self.scenes.towards(&next.scenes);
         // Code may have created new animators since the game began. Check only
@@ -695,13 +625,10 @@ impl Base {
             let _ = layers.registered.set(next.types);
         }
         self.layers = next.layers;
-        self.drafts = next.drafts;
         if geometry_changed {
             self.library.accept_stock(&next.library);
         }
         self.library.mount(layers);
-        #[cfg(feature = "physics")]
-        self.library.inherit_models(game, &next.library);
         self.keep();
         Ok((changes, geometry_changed))
     }
@@ -778,9 +705,7 @@ pub(crate) fn shown(mut fault: Fault) -> Fault {
 fn read(folder: &Path, library: &Library) -> Result<Scenes> {
     let stock = read_stock(folder, library)?;
     #[cfg(feature = "mods")]
-    if let Some(layers) = library.mods()
-        && layers.active().next().is_some()
-    {
+    if let Some(layers) = library.mods() {
         return layers.scenes(&stock);
     }
     Ok(stock)

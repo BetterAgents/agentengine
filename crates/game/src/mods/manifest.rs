@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub(super) const MAX_MODS: usize = 256;
 const PREFERENCES: usize = 1 << 20;
 
-/// A mod's mod.toml. A declaration alone never activates files or code.
+/// A mod's mod.toml. A declaration alone never activates anything.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -35,53 +35,9 @@ pub struct Manifest {
     /// Defaults for the player's choices.
     #[serde(default)]
     pub settings: Map<String, Value>,
-    /// Requests for code, independent of the files.
-    #[serde(default)]
-    pub code: Option<Code>,
 }
 
-/// Requests declared in `[code]`. The files loader never executes a guest.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Code {
-    /// A relative .wasm file, kept outside the assets.
-    pub file: String,
-    /// State paths.
-    #[serde(default)]
-    pub reads: Vec<String>,
-    /// Commands.
-    #[serde(default)]
-    pub sends: Vec<String>,
-    /// Actions such as `spawn:lamp`, `write:score`, `play` and `tell`.
-    #[serde(default)]
-    pub does: Vec<String>,
-    /// Questions.
-    #[serde(default)]
-    pub answers: Vec<String>,
-    /// Ticks between calls, at least one.
-    #[serde(default = "one")]
-    pub every: u32,
-}
-
-fn one() -> u32 {
-    1
-}
-
-/// Explicit player choices for code. Settings and file permission never imply any of these.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Grants {
-    /// State paths.
-    pub reads: Vec<String>,
-    /// Commands.
-    pub sends: Vec<String>,
-    /// Actions.
-    pub does: Vec<String>,
-    /// Questions.
-    pub answers: Vec<String>,
-}
-
-/// One enabled mod. Files and code require separate consent.
+/// One enabled mod.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
@@ -90,16 +46,13 @@ pub struct Choice {
     /// Allow its file layer.
     #[serde(default)]
     pub files: bool,
-    /// Absent means no code, even in a pack containing both.
-    #[serde(default)]
-    pub code: Option<Grants>,
     /// Overrides of settings declared in the manifest.
     #[serde(default)]
     pub settings: Map<String, Value>,
 }
 
 impl Choice {
-    /// Enable files alone.
+    /// Enable its files.
     pub fn files(name: impl Into<String>) -> Self {
         Self { name: name.into(), files: true, ..Self::default() }
     }
@@ -113,7 +66,7 @@ pub struct Selection {
     pub active: Vec<Choice>,
 }
 
-/// The identity saved for a file layer. The digest covers its files and their interpretation, independently of code.
+/// The identity saved for a file layer. The digest covers its files and their interpretation.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -160,20 +113,8 @@ fn check_settings(values: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-fn check_rights(lists: [&[String]; 4]) -> Result<()> {
-    for list in lists {
-        let mut known = BTreeSet::new();
-        if list.len() > 256
-            || list.iter().any(|s| s.is_empty() || s.len() > 512 || s.chars().any(char::is_control) || !known.insert(s))
-        {
-            return Err(bad("expected at most 256 different, nonempty rights per list"));
-        }
-    }
-    Ok(())
-}
-
 impl Manifest {
-    /// Parse and check the declaration without granting it any rights.
+    /// Parse and check the declaration.
     pub fn parse(text: &str) -> Result<Self> {
         if text.len() > package::MANIFEST {
             return Err(bad("mod.toml exceeds 64 KiB").at("mod.toml", 0));
@@ -202,20 +143,6 @@ impl Manifest {
             return Err(bad("too many dependencies in `after`"));
         }
         check_settings(&self.settings)?;
-        if let Some(code) = &self.code {
-            if !code.file.ends_with(".wasm")
-                || code.file.len() > 256
-                || code.file.contains(['/', '\\'])
-                || code.file.starts_with('.')
-                || agentengine_assets::Assets::check_mod_path(&format!("{}.bin", code.file)).is_err()
-            {
-                return Err(bad("give the name of a .wasm file beside mod.toml"));
-            }
-            if code.every == 0 {
-                return Err(bad("`code.every` must be at least one tick"));
-            }
-            check_rights([&code.reads, &code.sends, &code.does, &code.answers])?;
-        }
         Ok(())
     }
 
@@ -271,7 +198,7 @@ impl Identity {
 }
 
 impl Selection {
-    /// The preferences beside one game's player profile. Different games never share grants.
+    /// The preferences beside one game's player profile. Different games never share them.
     pub fn path(player: &Path, game: &str) -> PathBuf {
         let id = blake3::hash(game.as_bytes()).to_hex();
         player.join(format!("player.mods.{}.json", &id[..32]))
@@ -312,13 +239,10 @@ impl Selection {
             if !names.insert(choice.name.to_ascii_lowercase()) {
                 return Err(bad(format!("mod `{}` is enabled twice", choice.name)));
             }
-            if !choice.files && choice.code.is_none() {
+            if !choice.files {
                 return Err(bad(format!("remove disabled mod `{}` from the active list", choice.name)));
             }
             check_settings(&choice.settings)?;
-            if let Some(g) = &choice.code {
-                check_rights([&g.reads, &g.sends, &g.does, &g.answers])?;
-            }
         }
         Ok(())
     }

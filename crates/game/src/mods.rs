@@ -1,24 +1,5 @@
-//! Optional file layers for a game. Discovery only reads declarations. A layer needs both
-//! `settings.mods.files` and an explicit choice in the player's [Selection].
-//!
-//! Enable the crate feature `mods` and set `settings.mods.files = true` in the game. Set
-//! `settings.mods.version = env!("CARGO_PKG_VERSION")` there to support `needs`. Install a
-//! `mods/lights.mod` below the game or the player folder. An author can instead use a folder
-//! `mods/lights` containing this `mod.toml` and files such as `scenes/main.add.toml`.
-//!
-//! ```toml
-//! name = "lights"
-//! version = "1.0.0"
-//! game = "sample"
-//! needs = "1.4"
-//! after = []
-//! ```
-//!
-//! Files have the paths they would have under the game's `assets`. You may put all of them
-//! under `assets/` inside the mod instead. A file replaces the one below it. An `.add.toml`
-//! changes just the named fields, for instance `entities.lamp.light.energy = 2.0`. A scene
-//! can use `remove = ["spare"]`. An addition needs an existing document. Later layers win,
-//! with a warning if two mods write the same field. List required earlier mods in `after`.
+//! Files that mods put over those of a game. Installing one does nothing: the game has to allow it with
+//! `settings.mods.files`, and the player has to choose it in a [Selection]. `docs/Mods.md` has the guide.
 //!
 //! ```no_run
 //! # use agentengine_game::mods::{Choice, Selection};
@@ -27,26 +8,9 @@
 //! selection.save(player, "sample")?;
 //! # Ok(()) }
 //! ```
-//! Pass the folder containing the player's profile to [Selection::save]. Choices apply
-//! on the next start. Use [Play::with_mods] for an isolated run. In a development build
-//! use `pack` with an output path outside discovery. The player build reads only packs.
-//! The session and its copies select the same snapshot of registered tables for game
-//! callbacks. Parsing and defaults must use only the file being parsed. Cross-table
-//! rules belong in `Table::checked`, which sees the complete set. Static references
-//! already returned keep their values. Identical inputs reuse those versions.
-//! While file mods are active, edit their source files directly. Editor inspection shows
-//! the combined values and file saves are disabled to protect the game's originals.
-//! Installing files never starts code. A code request and a player's grant are distinct.
-//!
-//! [Play::file_mods] lists the ordered requirements of a save. An explicit player choice
-//! can use [Play::load_without_missing_mods] for bytes or [crate::Step::load_without_missing_mods]
-//! for a slot. Changes of version, digest and order still fail. Each omission is logged.
-//! Saves record the definitions added by the accepted files. Recovery keeps runtime
-//! additions and, for older saves without those definitions, keeps uncertain entities.
-//!
-//! Run `cargo test -p agentengine-game --features mods --lib -- library:: mods::` for the
-//! authoring checks and `cargo test -p agentengine-game --no-default-features --features mods,packaged --test mods`
-//! for the installed reader.
+//! A session and its copies have one accepted set of files and tables, which nothing changes. An edit of a file makes
+//! another set, and only one that is right as a whole takes its place. A reference to a value of a table that somebody
+//! still has keeps its value. Rules between several tables belong in `Table::checked`, which sees all of them.
 #[cfg(not(feature = "packaged"))]
 mod author;
 mod manifest;
@@ -59,14 +23,14 @@ mod tests;
 
 #[cfg(not(feature = "packaged"))]
 pub(crate) use author::Watch;
-pub use manifest::{Choice, Code, Grants, Identity, Manifest, Selection};
+pub use manifest::{Choice, Identity, Manifest, Selection};
 #[cfg(not(feature = "packaged"))]
 pub use package::pack;
 pub use package::{Installed, discover};
+#[cfg(feature = "physics")]
+pub(crate) use saves::omit_models;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub(crate) use saves::start_physics_over;
-#[cfg(feature = "physics")]
-pub(crate) use saves::{FileModels, omit_models};
 pub(crate) use saves::{omit_unknown, requirements};
 
 use crate::library::{Library, Origin};
@@ -95,7 +59,7 @@ fn named(mut fault: Fault, path: &Path) -> Fault {
     fault
 }
 
-/// A selected layer, independent of any code that may share its pack.
+/// A selected layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Active {
     /// What the mod declares.
@@ -268,12 +232,6 @@ impl Selection {
         if !permissions.files && self.active.iter().any(|c| c.files) {
             return Err(bad("this game has not enabled mod files"));
         }
-        if let Some(c) = self.active.iter().find(|c| c.code.is_some()) {
-            let why =
-                if permissions.code { "this loader supports files only" } else { "this game has not enabled mod code" };
-            return Err(Fault::new(format!("mod `{}` requested code but {why}", c.name))
-                .fix("select its files alone or disable it"));
-        }
         let paths =
             if self.active.is_empty() { BTreeMap::new() } else { package::candidates(root, player, Some(self))? };
         let mut left = package::LIMIT;
@@ -350,10 +308,8 @@ impl Layers {
         let mut owners = BTreeMap::<String, String>::new();
         for layer in &layers {
             let name = &layer.active.manifest.name;
-            let mut has_files = false;
             for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Texture, Kind::Text] {
                 let mut paths = layer.assets.list(kind, "");
-                has_files |= !paths.is_empty();
                 // A layer can supply both the file and a patch of it.
                 if kind == Kind::Text {
                     paths.sort_by_key(|path| target(path) != *path);
@@ -370,9 +326,6 @@ impl Layers {
                         );
                     }
                 }
-            }
-            if !has_files && layer.active.manifest.code.is_some() {
-                return Err(bad(format!("mod `{name}` has no files to enable independently of its code")));
             }
         }
         Ok(Self {

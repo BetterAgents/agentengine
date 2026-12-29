@@ -1,4 +1,4 @@
-//! AMOD1, then three little-endian u32 lengths, then mod.toml, optional Wasm and an ACP1 file layer.
+//! AMOD1, then two little-endian u32 lengths, then mod.toml and an ACP1 file layer.
 //! Discovery reads the declaration alone. Only selection opens the complete file layer.
 use super::{Identity, Manifest, bad, manifest::check_name, named};
 use agentengine_assets::Assets;
@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 5] = b"AMOD1";
-const HEADER: usize = 17;
+const HEADER: usize = 13;
 pub(super) const MANIFEST: usize = 64 << 10;
 pub(super) const LIMIT: usize = 512 << 20;
-pub(super) const CODE: usize = 16 << 20;
 
 pub(super) fn plain(path: &Path) -> Result<fs::Metadata> {
     let data = fs::symlink_metadata(path).map_err(|e| named(e.into(), path))?;
@@ -59,53 +58,43 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     done.map_err(|e| named(e.into(), path))
 }
 
-/// An installed mod, whether enabled or not. Its author and requests come from mod.toml.
+/// An installed mod, whether enabled or not. Its author comes from mod.toml.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Installed {
     /// Authoring directory or installed .mod file.
     pub path: PathBuf,
-    /// The declaration, with no rights applied.
+    /// The declaration.
     pub manifest: Manifest,
 }
 
-fn lengths(head: &[u8], total: u64) -> Result<[usize; 3]> {
+fn lengths(head: &[u8], total: u64) -> Result<[usize; 2]> {
     let wrong = || bad("invalid AMOD1 header or section lengths");
-    let fields = head.strip_prefix(MAGIC).and_then(|rest| rest.first_chunk::<12>()).ok_or_else(wrong)?;
-    let [a, b, c] = *fields.as_chunks::<4>().0.first_chunk::<3>().ok_or_else(wrong)?;
-    let [text, code, files] = [a, b, c].map(|field| u32::from_le_bytes(field) as usize);
-    if text == 0
-        || text > MANIFEST
-        || code > CODE
-        || files > LIMIT
-        || total > LIMIT as u64
-        || total != (HEADER + text + code + files) as u64
+    let fields = head.strip_prefix(MAGIC).and_then(|rest| rest.first_chunk::<8>()).ok_or_else(wrong)?;
+    let [a, b] = *fields.as_chunks::<4>().0.first_chunk::<2>().ok_or_else(wrong)?;
+    let [text, files] = [a, b].map(|field| u32::from_le_bytes(field) as usize);
+    if text == 0 || text > MANIFEST || files > LIMIT || total > LIMIT as u64 || total != (HEADER + text + files) as u64
     {
         return Err(wrong());
     }
-    Ok([text, code, files])
+    Ok([text, files])
 }
 
-pub(super) fn declaration(bytes: &[u8], code: Option<usize>) -> Result<Manifest> {
-    let text = std::str::from_utf8(bytes).map_err(|_| bad("mod.toml is not UTF-8"))?;
-    let manifest = Manifest::parse(text)?;
-    if code.is_some_and(|len| (len > 0) != manifest.code.is_some()) {
-        return Err(bad("the code section does not agree with mod.toml"));
-    }
-    Ok(manifest)
+pub(super) fn declaration(bytes: &[u8]) -> Result<Manifest> {
+    Manifest::parse(std::str::from_utf8(bytes).map_err(|_| bad("mod.toml is not UTF-8"))?)
 }
 
 fn inspect(path: &Path, name: &str) -> Result<Installed> {
     let info = plain(path)?;
     let manifest = if info.is_dir() && !cfg!(feature = "packaged") {
-        declaration(&read_file(&path.join("mod.toml"), MANIFEST)?, None)?
+        declaration(&read_file(&path.join("mod.toml"), MANIFEST)?)?
     } else {
         let mut file = File::open(path)?;
         let mut head = [0u8; HEADER];
         file.read_exact(&mut head).map_err(|_| bad("short AMOD1 header"))?;
-        let [length, code, _] = lengths(&head, info.len())?;
+        let [length, _] = lengths(&head, info.len())?;
         let mut text = vec![0; length];
         file.read_exact(&mut text).map_err(|_| bad("short mod.toml in pack"))?;
-        declaration(&text, Some(code))?
+        declaration(&text)?
     };
     if manifest.name != name {
         return Err(bad(format!("installed as `{name}`, but mod.toml declares `{}`", manifest.name)));
@@ -113,7 +102,7 @@ fn inspect(path: &Path, name: &str) -> Result<Installed> {
     Ok(Installed { path: path.to_owned(), manifest })
 }
 
-/// List both roots in name order. No selection, asset cooking, code execution or profile writes.
+/// List both roots in name order. No selection, asset cooking or profile writes.
 pub fn discover(root: &Path, player: Option<&Path>) -> Result<Vec<Installed>> {
     candidates(root, player, None)?
         .into_iter()
@@ -193,12 +182,12 @@ pub(super) fn open(path: &Path, remaining: &mut usize) -> Result<Opened> {
     #[cfg(not(feature = "packaged"))]
     if plain(path)?.is_dir() {
         let (text, files, stamps) = super::author::cook(path, *remaining)?;
-        let manifest = declaration(&text, None)?;
+        let manifest = declaration(&text)?;
         let mut opened = validated(manifest, files, text.len(), remaining)?;
         opened.stamps = Some(stamps);
         return Ok(opened);
     }
-    // Check the small fixed header and all three lengths before allocating even for a sparse file.
+    // Check the small fixed header and both lengths before allocating even for a sparse file.
     let meta = plain(path)?;
     if !meta.is_file() || meta.len() > (*remaining).min(LIMIT) as u64 {
         return Err(bad("expected a .mod file within the remaining 512 MiB budget"));
@@ -211,10 +200,9 @@ pub(super) fn open(path: &Path, remaining: &mut usize) -> Result<Opened> {
 }
 
 pub(super) fn from_bytes(mut bytes: Vec<u8>, remaining: &mut usize) -> Result<Opened> {
-    let [length, code, _] = lengths(&bytes, bytes.len() as u64)?;
-    let manifest = declaration(&bytes[HEADER..HEADER + length], Some(code))?;
-    // A files-only choice never hands these bytes to a guest or a compiler.
-    let first = HEADER + length + code;
+    let [length, _] = lengths(&bytes, bytes.len() as u64)?;
+    let first = HEADER + length;
+    let manifest = declaration(&bytes[HEADER..first])?;
     bytes.drain(..first);
     validated(manifest, bytes, first, remaining)
 }
@@ -257,28 +245,17 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize, remaining: &mut u
 #[cfg(not(feature = "packaged"))]
 pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
     let (text, files, _) = super::author::cook(folder, LIMIT)?;
-    let manifest = declaration(&text, None)?;
-    let code = match &manifest.code {
-        None => Vec::new(),
-        Some(request) => {
-            let code = read_file(&folder.join(&request.file), CODE)?;
-            if !code.starts_with(b"\0asm\x01\0\0\0") {
-                return Err(bad("expected a WebAssembly module").at(&request.file, 0));
-            }
-            code
-        }
-    };
-    let total = HEADER + text.len() + code.len() + files.len();
+    let manifest = declaration(&text)?;
+    let total = HEADER + text.len() + files.len();
     if total > LIMIT {
         return Err(bad("the complete mod exceeds 512 MiB"));
     }
     let mut bytes = Vec::with_capacity(total);
     bytes.extend(MAGIC);
-    for n in [text.len(), code.len(), files.len()] {
+    for n in [text.len(), files.len()] {
         bytes.extend((n as u32).to_le_bytes());
     }
     bytes.extend(text);
-    bytes.extend(code);
     bytes.extend_from_slice(&files);
     let mut left = LIMIT;
     let other = total - files.len();

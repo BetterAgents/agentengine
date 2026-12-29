@@ -219,16 +219,9 @@ impl Active {
         let mut ready = PreparedColliders::default();
         for (product, _, _) in &self.cells {
             let solids = &product.geometry.solids;
-            #[cfg(feature = "mods")]
-            if library.mods().is_some() {
-                solids.ready.install_models_from_preserving(physics, &product.key, |name| library.gave(name));
-            } else {
-                solids.ready.install_models_from(physics, &product.key);
-            }
-            #[cfg(not(feature = "mods"))]
             solids.ready.install_models_from(physics, &product.key);
             for name in &solids.names {
-                library.give(name);
+                library.hand(name, solids.ready.model_hash(name));
             }
             ready.extend(&solids.ready);
         }

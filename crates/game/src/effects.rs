@@ -212,31 +212,9 @@ impl Effects {
         particles.set_halves(self.quick);
         if let Some(files) = files {
             self.shadows = false;
-            #[cfg(feature = "mods")]
-            let mut stock = library.stock_effects();
-            #[cfg(feature = "mods")]
-            let mut previous = stock.as_deref_mut().map(std::mem::take);
             for (name, path, text) in files {
                 if let Err(faults) = particles.read(&name, &format!("assets/{path}"), &text) {
                     faults.into_iter().for_each(|fault| library.fault(fault));
-                    // A fresh renderer or a different selection starts with
-                    // engine defaults. Keep a running emitter intact in place.
-                    #[cfg(feature = "mods")]
-                    if let Some(stock) = &mut stock
-                        && let Some(effect) = previous.as_mut().and_then(|last| last.remove(&name))
-                    {
-                        if particles.effect(&name) != Some(&effect) {
-                            particles.add(&name, effect.clone());
-                        }
-                        stock.insert(name.clone(), effect);
-                    }
-                } else {
-                    #[cfg(feature = "mods")]
-                    if let Some(stock) = &mut stock
-                        && let Some(effect) = particles.effect(&name)
-                    {
-                        stock.insert(name.clone(), effect.clone());
-                    }
                 }
                 // A broken edit leaves the last good effect in place.
                 self.shadows |= particles

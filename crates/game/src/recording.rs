@@ -26,42 +26,12 @@ const AFTER: &str = "},\"state\":";
 const MORE: &str = ",\"more\":";
 const BYTES: &str = ",\"bytes\":\"";
 
-// The optional delivery record lies between the state and the optional
-// ending. Like the ending it can be found without decoding the game.
-#[cfg(all(feature = "mods", feature = "physics"))]
-const MODELS: &str = ",\"file_models\":";
-#[cfg(all(feature = "mods", feature = "physics"))]
-const MODEL_BYTES: &str = ",\"file_model_bytes\":\"";
-#[cfg(all(feature = "mods", feature = "physics"))]
-const MAX_MODEL_BYTES: usize = 16 << 20;
-
 pub(crate) struct Opened<'a> {
     /// The hash of the scene files.
     pub scenes: u64,
     pub kept: Kept,
     pub state: &'a [u8],
     more: &'a [u8],
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    models: Option<&'a [u8]>,
-}
-
-#[cfg(all(feature = "mods", feature = "physics"))]
-impl Opened<'_> {
-    pub(crate) fn file_models(&self) -> Result<Option<crate::mods::FileModels>> {
-        self.models.map(|bytes| crate::mods::FileModels::recorded(from_slice(bytes))).transpose()
-    }
-}
-
-#[cfg(all(feature = "mods", feature = "physics"))]
-pub(crate) fn with_models(mut start: Vec<u8>, models: Option<crate::mods::FileModels>) -> Vec<u8> {
-    if let Some(models) = models {
-        let value = json!(models).to_string();
-        start.pop();
-        start.extend_from_slice(MODELS.as_bytes());
-        start.extend_from_slice(value.as_bytes());
-        start.extend_from_slice(format!("{MODEL_BYTES}{:016x}\"}}", value.len()).as_bytes());
-    }
-    start
 }
 
 pub(crate) fn wrap(scenes: u64, kept: &Kept, state: &[u8]) -> Vec<u8> {
@@ -96,28 +66,7 @@ pub(crate) fn unwrap(bytes: &[u8]) -> Option<Opened<'_>> {
         Some((state.strip_suffix(MORE.as_bytes())?, more))
     };
     let (state, more) = split().unwrap_or((state, b""));
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    let (state, models) = if let Some((before, digits)) =
-        state.strip_suffix(b"\"").and_then(|rest| rest.split_last_chunk::<16>())
-        && let Some(before) = before.strip_suffix(MODEL_BYTES.as_bytes())
-    {
-        let size = usize::try_from(number(digits)?).ok()?;
-        if size > MAX_MODEL_BYTES {
-            return None;
-        }
-        let (body, value) = before.split_at_checked(before.len().checked_sub(size)?)?;
-        (body.strip_suffix(MODELS.as_bytes())?, Some(value))
-    } else {
-        (state, None)
-    };
-    Some(Opened {
-        scenes: number(scenes)?,
-        kept,
-        state,
-        more,
-        #[cfg(all(feature = "mods", feature = "physics"))]
-        models,
-    })
+    Some(Opened { scenes: number(scenes)?, kept, state, more })
 }
 
 /// Where a recording has begun.
@@ -191,10 +140,12 @@ impl Course {
 }
 
 /// Add how it began and ended, so that `again` can tell what is different. A game that is won here has to be won
-/// whenever this is played.
-pub(crate) fn complete(mut replay: Replay, begun: &Begun, end: &dyn AnyGame) -> Replay {
+/// whenever this is played. `own` are the [`own_models`](crate::library::Library::own_models) of its files.
+pub(crate) fn complete(mut replay: Replay, begun: &Begun, end: &dyn AnyGame, own: &[String]) -> Replay {
     let mut more = match begun {
         Begun::Anew(scene) => json!({"scene": scene}),
+        // From the beginning on, the game puts its triangles there again.
+        Begun::Later if !own.is_empty() => json!({"later": true, "own_models": own}),
         Begun::Later => json!({"later": true}),
     };
     if Standing::of(end) == Some(Standing::Won) {
@@ -221,6 +172,27 @@ pub(crate) fn same_scenes(replay: &Replay, base: &Base) -> bool {
 pub(crate) fn was_won(replay: &Replay) -> bool {
     let more = unwrap(&replay.start).and_then(|opened| from_slice::<Value>(opened.more).ok());
     more.is_some_and(|more| more["won"] == true)
+}
+
+/// What the game is told, and what a recording has to say when it cannot give the same again.
+pub(crate) fn own_triangles(models: &str) -> Fault {
+    Fault::new(format!(
+        "the game gave the physics its own triangles for `{models}`, which is the name of a model file: with mods, an \
+         edit, a copy, a load, a replay or a rewind takes those of the file again"
+    ))
+    .fix("give them a name of their own, such as `own:platform`")
+}
+
+/// Why nothing can give the same again as a game with such triangles.
+pub(crate) fn own_reason(models: &[String]) -> Option<Fault> {
+    (!models.is_empty()).then(|| own_triangles(&models.join("`, `")))
+}
+
+/// The same for a recording that had begun with them.
+pub(crate) fn recorded_reason(replay: &Replay) -> Option<Fault> {
+    let more = unwrap(&replay.start).and_then(|opened| from_slice::<Value>(opened.more).ok())?;
+    let names: Vec<_> = more["own_models"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    own_reason(&names)
 }
 
 /// Play a recording to its end, also when it comes to another state than it did, for then somebody wants to know what
@@ -269,7 +241,7 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
     let scenes_changed = !same_scenes(old, &base);
     let types = base.types.clone();
     let scenes = base.scenes.clone();
-    let (new, game, course) = guard(|| -> Result<(Replay, G, Course)> {
+    let (new, game, course, own) = guard(|| -> Result<(Replay, G, Course, Vec<String>)> {
         let mut state = match &begun {
             // From the files, because they are a part of what is accepted.
             Begun::Anew(scene) => {
@@ -297,7 +269,8 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
             recorder.record(tick, &commands, &state);
             course.look(tick, &state.game);
         }
-        Ok((recorder.finish(&state), state.game, course))
+        let own = state.base.library.own_models();
+        Ok((recorder.finish(&state), state.game, course, own))
     })??;
     if more["won"] == true && !course.is_won() {
         return Err(Fault::new(format!("this was a game that is won, and now {}", course.text(old.until)))
@@ -333,7 +306,7 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
     }
     if differs.is_some() || mended || !known {
         let file = |e: std::io::Error| Fault::from(e).at(out.display().to_string(), 0);
-        std::fs::write(out, complete(new, &begun, &game).to_bytes()).map_err(file)?;
+        std::fs::write(out, complete(new, &begun, &game, &own).to_bytes()).map_err(file)?;
     }
     Ok(answer)
 }
@@ -365,31 +338,6 @@ mod tests {
         assert!(unwrap(b"{\"scenes\":\"").is_none() && unwrap(b"").is_none());
     }
 
-    #[cfg(all(feature = "mods", feature = "physics"))]
-    #[test]
-    fn optional_deliveries_are_bounded_and_leave_the_state_and_ending_exact() {
-        use crate::mods::FileModels;
-        let state = br#"{"file_models":[0],"last":"a string"}"#;
-        let start = wrap(7, &Kept::default(), state);
-        assert_eq!(with_models(start.clone(), None), start);
-        let names = ["a.glb#é".to_owned(), "b\\\".glb".to_owned()];
-        let start = with_models(start, FileModels::capture(|_| [1; 32], names.iter().map(|name| (name, true))));
-        let opened = unwrap(&start).unwrap();
-        assert_eq!(opened.state, state);
-        assert_eq!(opened.file_models().unwrap().unwrap().names, names);
-        let count = start.len() - 18;
-        for bad in [b"ffffffffffffffff", b"0000000000000001", b"0000000000000z01"] {
-            let mut damaged = start.clone();
-            damaged[count..count + 16].copy_from_slice(bad);
-            assert!(unwrap(&damaged).is_none());
-        }
-        let replay = complete(Replay { start, ..Replay::default() }, &Begun::Later, &Way { at: 3, speed: 1 });
-        let opened = unwrap(&replay.start).unwrap();
-        assert_eq!(opened.state, state);
-        assert_eq!(opened.file_models().unwrap().unwrap().names, names);
-        assert!(was_won(&replay));
-    }
-
     /// Three steps to the right win. Whoever takes one to the left has lost.
     #[derive(Clone, agentengine_reflect::Reflect)]
     struct Way {
@@ -416,7 +364,7 @@ mod tests {
     fn the_recording_keeps_the_exact_state_and_counts_the_end_in_bytes() {
         let replay = Replay { start: wrap(7, &Kept::default(), b"{}"), ..Replay::default() };
         let begun = Begun::Anew(Some("é\"}".into()));
-        let replay = complete(replay, &begun, &Way { at: 3, speed: 2 });
+        let replay = complete(replay, &begun, &Way { at: 3, speed: 2 }, &[]);
         let bytes = concat!(
             r#"{"scenes":"0000000000000007","state":{},"more":"#,
             r#"{"scene":"é\"}","won":true,"end":{"at":3,"speed":2}},"bytes":"0000000000000035"}"#,

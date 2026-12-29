@@ -238,25 +238,6 @@ fn layered_models_and_scene_edits_replace_exported_tiles_only_in_memory() -> Res
     let (cached, _) = again.tile(moved)?;
     assert!(cached.picture.walls.unwrap().model.meshes[0].bounds.end().y > 25.);
     assert_eq!(fs::read(&path)?, before);
-
-    write(here, "prefabs/marker.toml", "mesh.model.file = 'wall'");
-    for (name, height) in [("short", 2.), ("tall", 12.)] {
-        let layer = here.join("mods").join(name);
-        let folder = layer.join("assets").join(name);
-        fs::create_dir_all(&folder)?;
-        fs::write(layer.join("mod.toml"), format!("name = '{name}'\nversion = '1.0.0'\ngame = 'stand'"))?;
-        model(&folder, height)?;
-    }
-    let resolve = |names: &[&str]| -> Result<(u64, f32)> {
-        let (_, _, inputs) = open(names)?;
-        let request = &inputs.requests[west(&inputs)];
-        let (tile, _) = inputs.tile(request)?;
-        Ok((request.key, tile.picture.walls.unwrap().model.meshes[0].bounds.end().y))
-    };
-    let (short, low) = resolve(&["tall", "short"])?;
-    let (tall, high) = resolve(&["short", "tall"])?;
-    assert_ne!(short, tall);
-    assert!(low < 10. && high > 10.);
     Ok(())
 }
 

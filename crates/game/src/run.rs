@@ -11,7 +11,7 @@ use crate::host::Host;
 use crate::picture::{Pixels, Shot};
 use crate::player::{self, Player};
 use crate::proof::Proof;
-use crate::recording::{again, play, same_scenes, was_won};
+use crate::recording::{again, play, recorded_reason, same_scenes, was_won};
 use crate::rumble::Shaker;
 use crate::saves::{Saves, shared};
 use crate::session::Session;
@@ -212,7 +212,7 @@ fn replay_base<G: Game>(args: &Args) -> Result<Base> {
     if let Some(profile) = &args.player {
         let _stock = agentengine_core::table::Scope::enter(None);
         let settings = Settings::of::<G>();
-        if (settings.mods.files || settings.mods.code)
+        if settings.mods.files
             && let Some(home) = std::path::absolute(profile)?.parent()
         {
             let choices = crate::mods::Selection::load(home, G::NAME)?;
@@ -230,11 +230,8 @@ fn replay_base<G: Game>(args: &Args) -> Result<Base> {
 pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool> {
     let loaded = replay_base::<G>(args);
     #[cfg(feature = "mods")]
-    let _selected = loaded
-        .as_ref()
-        .ok()
-        .filter(|base| base.library.mods().is_some())
-        .map(|base| (base.for_replay(), base.tables()));
+    let _selected =
+        loaded.as_ref().ok().filter(|base| base.layers.is_some()).map(|base| (base.for_replay(), base.tables()));
     if let Some(out) = &args.again {
         let answer = loaded.and_then(|base| again::<G>(replay, base, out));
         println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
@@ -283,6 +280,9 @@ pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool>
                         }
                     }
                     Err(_) => {}
+                }
+                if let Some(own) = recorded_reason(replay) {
+                    out["fix"] = format!("{}: {}", own.cause, own.fix).into();
                 }
                 false
             }

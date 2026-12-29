@@ -2,6 +2,7 @@
 use super::{Identity, Layers, manifest::MAX_MODS};
 use crate::any::AnyGame;
 use crate::base::Base;
+use agentengine_assets::Kind;
 use agentengine_core::{Fault, Result};
 use agentengine_scene::Origin;
 use serde::{Deserialize, Serialize};
@@ -10,162 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(cause: impl Into<String>) -> Fault {
     Fault::new(cause).fix("use an intact save and enable its original file mods in the same order")
-}
-
-/// The player's current physics can contain a runtime replacement for a
-/// delivered model. Keep that fact apart from the geometry and state hashes.
-#[cfg(feature = "physics")]
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FileModels {
-    digest: String,
-    #[serde(deserialize_with = "model_names")]
-    pub(crate) names: Vec<String>,
-    /// One fixed-width fingerprint per name. An unrelated edit must not
-    /// discard the other deliveries. Older records have no fingerprints.
-    #[serde(default)]
-    sources: String,
-    #[serde(default, deserialize_with = "model_names", skip_serializing_if = "Vec::is_empty")]
-    pub(crate) pending: Vec<String>,
-}
-
-#[cfg(feature = "physics")]
-impl FileModels {
-    // Escaping quotes and backslashes can double the text on the wire.
-    const COUNT: usize = 100_000;
-    const TEXT: usize = 4 << 20;
-    const NAME: usize = 4096;
-
-    pub(crate) fn supplied(&self, name: &str) -> bool {
-        self.names.binary_search_by(|known| known.as_str().cmp(name)).is_ok()
-            || self.pending.binary_search_by(|known| known.as_str().cmp(name)).is_ok()
-    }
-
-    fn accepts(names: &[String], name: &str, left: &mut usize) -> bool {
-        if names.len() >= Self::COUNT
-            || name.is_empty()
-            || name.len() > Self::NAME
-            || name.len() > *left
-            || name.chars().any(char::is_control)
-            || names.last().is_some_and(|last| last.as_str() >= name)
-        {
-            return false;
-        }
-        *left -= name.len();
-        true
-    }
-
-    pub(crate) fn capture<'a>(
-        source: impl Fn(&str) -> [u8; 32],
-        entries: impl Iterator<Item = (&'a String, bool)>,
-    ) -> Option<Self> {
-        let (mut names, mut pending, mut sources) = (Vec::new(), Vec::new(), String::new());
-        let mut left = Self::TEXT;
-        for (name, given) in entries {
-            if names.len() + pending.len() >= Self::COUNT {
-                return None;
-            }
-            let list = if given { &mut names } else { &mut pending };
-            if !Self::accepts(list, name, &mut left) {
-                return None;
-            }
-            list.push(name.clone());
-            if given {
-                sources.push_str(blake3::Hash::from(source(name)).to_hex().as_str());
-            }
-        }
-        let mut result = Self { names, pending, sources, digest: String::new() };
-        result.digest = result.checksum();
-        Some(result)
-    }
-
-    fn checksum(&self) -> String {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"AMOD1-models");
-        for names in [&self.names, &self.pending] {
-            hash.update(&(names.len() as u64).to_le_bytes());
-            for name in names {
-                hash.update(&(name.len() as u64).to_le_bytes());
-                hash.update(name.as_bytes());
-            }
-        }
-        hash.update(self.sources.as_bytes());
-        hash.finalize().to_hex().to_string()
-    }
-
-    pub(crate) fn decode(result: serde_json::Result<Self>) -> Result<Self> {
-        let models = Self::recorded(result)?;
-        if models.names.is_empty() && models.pending.is_empty() {
-            return Err(invalid("empty file model deliveries"));
-        }
-        Ok(models)
-    }
-
-    pub(crate) fn recorded(result: serde_json::Result<Self>) -> Result<Self> {
-        let models = result.map_err(|_| invalid("invalid file model deliveries"))?;
-        let hex = |s: &str| s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-        if models.digest.len() != 64
-            || !hex(&models.digest)
-            || models.sources.len() > Self::COUNT * 64
-            || !hex(&models.sources)
-            || !models.sources.len().is_multiple_of(64)
-        {
-            return Err(invalid("invalid file model digest"));
-        }
-        if models.names.len() + models.pending.len() > Self::COUNT
-            || models.names.iter().chain(&models.pending).map(String::len).sum::<usize>() > Self::TEXT
-            || models.pending.iter().any(|name| models.names.binary_search(name).is_ok())
-        {
-            return Err(invalid("invalid or excessive file model names"));
-        }
-        Ok(models)
-    }
-
-    /// An older or damaged list is never evidence for retaining a model.
-    pub(crate) fn intact(&self) -> bool {
-        self.sources.len() == 64 * self.names.len() && self.checksum() == self.digest
-    }
-
-    pub(crate) fn matches(&self, index: usize, source: [u8; 32]) -> bool {
-        self.sources.as_bytes().chunks_exact(64).nth(index) == Some(blake3::Hash::from(source).to_hex().as_bytes())
-    }
-}
-
-#[cfg(feature = "physics")]
-fn model_names<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Vec<String>, D::Error> {
-    use serde::de::{Error, SeqAccess, Visitor};
-    struct Names;
-    impl<'de> Visitor<'de> for Names {
-        type Value = Vec<String>;
-        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            out.write_str("sorted file model names")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<String>, A::Error> {
-            let (mut names, mut left) = (Vec::new(), FileModels::TEXT);
-            while let Some(name) = seq.next_element::<String>()? {
-                if !FileModels::accepts(&names, &name, &mut left) {
-                    return Err(A::Error::custom("invalid or excessive file model names"));
-                }
-                names.push(name);
-            }
-            Ok(names)
-        }
-    }
-    input.deserialize_seq(Names)
-}
-
-#[cfg(all(test, feature = "physics"))]
-#[test]
-fn count_and_text_limits_apply_before_another_name_is_retained() {
-    let names = (0..FileModels::COUNT).map(|i| format!("{i:06}")).collect::<Vec<_>>();
-    let mut left = FileModels::TEXT;
-    assert!(!FileModels::accepts(&names, "zz", &mut left));
-    let mut left = 3;
-    assert!(FileModels::accepts(&[], "abc", &mut left));
-    assert!(!FileModels::accepts(&[], "d", &mut left));
-    let mut payload = json!({"digest":"0".repeat(64),"names":names});
-    payload["names"].as_array_mut().unwrap().push(json!("zz"));
-    assert!(FileModels::decode(serde_json::from_value(payload)).is_err());
 }
 
 /// Sorted once per accepted set. A checksum catches damage to the list before it
@@ -179,6 +24,7 @@ struct Added {
 }
 
 impl Layers {
+    /// What a save has to say of the set, so that a player can go on without a mod of it.
     pub(crate) fn save_requirements(&self, base: &Base, header: &mut Value) {
         let ids: Vec<_> = self.active().map(|layer| &layer.identity).collect();
         if ids.is_empty() {
@@ -202,7 +48,16 @@ impl Layers {
                     });
                 }
             });
-            (!entries.is_empty()).then(|| json!({"entries":entries, "check":checksum(&entries)}))
+            let models: BTreeSet<_> = self.assets().flat_map(|assets| assets.list(Kind::Model, "")).collect();
+            let models: Vec<_> = models.into_iter().collect();
+            if entries.is_empty() && models.is_empty() {
+                return None;
+            }
+            let mut added = json!({"entries":entries, "check":checksum(&entries, &models)});
+            if !models.is_empty() {
+                added["models"] = json!(models);
+            }
+            Some(added)
         });
         if let Some(added) = added {
             header["file_entities"] = added.clone();
@@ -210,13 +65,16 @@ impl Layers {
     }
 }
 
-fn checksum(entries: &[Added]) -> String {
-    blake3::hash(json!(entries).to_string().as_bytes()).to_hex().to_string()
+fn checksum(entries: &[Added], models: &[String]) -> String {
+    blake3::hash(json!([entries, models]).to_string().as_bytes()).to_hex().to_string()
 }
 
 pub(crate) struct Recovery {
     pub omissions: Vec<String>,
     absent: BTreeMap<String, Vec<String>>,
+    /// The model files of all mods at the time of the save.
+    #[cfg_attr(not(feature = "physics"), expect(dead_code))]
+    models: Vec<String>,
 }
 
 pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing: bool) -> Result<Recovery> {
@@ -262,19 +120,22 @@ pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing
     if let Some(extra) = active.get(next) {
         return Err(invalid(format!("file mod `{}` version {} was not in this save", extra.name, extra.version)));
     }
-    let mut absent = BTreeMap::new();
+    let (mut absent, mut supplied) = (BTreeMap::new(), Vec::new());
     if let Some(value) = entries {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Definitions {
             entries: Vec<Added>,
+            #[serde(default)]
+            models: Vec<String>,
             check: String,
         }
         let broken = || invalid("invalid file entity definitions in this save");
-        let Definitions { entries, check } = serde_json::from_value(value).map_err(|_| broken())?;
-        if entries.is_empty()
+        let Definitions { entries, models, check } = serde_json::from_value(value).map_err(|_| broken())?;
+        if entries.is_empty() && models.is_empty()
             || !entries.windows(2).all(|pair| pair[0].file < pair[1].file)
-            || checksum(&entries) != check
+            || !models.windows(2).all(|pair| pair[0] < pair[1])
+            || checksum(&entries, &models) != check
         {
             return Err(broken());
         }
@@ -294,8 +155,9 @@ pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing
                 absent.insert(row.file, row.names);
             }
         }
+        supplied = models;
     }
-    Ok(Recovery { omissions: omitted, absent })
+    Ok(Recovery { omissions: omitted, absent, models: supplied })
 }
 
 /// Only prune scene and prefab entities whose definition really is absent. Runtime-spawned
@@ -336,25 +198,21 @@ pub(crate) fn omit_unknown(base: &Base, state: &mut dyn AnyGame, recovery: &mut 
 /// collision model from a missing layer. A saved physics still has those
 /// triangles even after the file is gone. Keep the entity and other shapes.
 #[cfg(feature = "physics")]
-pub(crate) fn omit_models(
-    base: &Base,
-    state: &mut dyn AnyGame,
-    records: Option<&FileModels>,
-    recovery: &mut Recovery,
-) -> Result<()> {
+pub(crate) fn omit_models(base: &Base, state: &mut dyn AnyGame, recovery: &mut Recovery) -> Result<()> {
     use crate::physics::{Collider, Shape};
     use crate::{Mesh, Solid};
-    use agentengine_assets::Kind;
 
     let Some(world) = state.world() else { return Ok(()) };
-    let records = match records {
-        Some(list) if list.intact() => Some(list),
-        Some(list) if !list.sources.is_empty() || !list.pending.is_empty() => {
-            return Err(invalid("damaged file model deliveries in this save"));
+    // A file is found by each end of its path, with or without the ending.
+    let mut supplied = BTreeSet::new();
+    for path in &recovery.models {
+        let stem = path.rsplit_once('.').map_or(path.as_str(), |(stem, _)| stem);
+        for full in [path.as_str(), stem] {
+            supplied.insert(full);
+            supplied.extend(full.match_indices('/').map(|(at, _)| &full[at + 1..]));
         }
-        _ => None, // The older format did not identify individual files.
-    };
-    let supplied = |name: &str| records.is_some_and(|list| list.supplied(name));
+    }
+    let supplied = |name: &str| supplied.contains(name.split_once('#').map_or(name, |(file, _)| file));
     let mut seen = BTreeMap::new();
     let mut missing = |name: &str| {
         *seen.entry(name.to_owned()).or_insert_with(|| {
