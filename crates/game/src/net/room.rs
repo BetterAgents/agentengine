@@ -12,7 +12,7 @@ use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode, stream::malformed};
 use std::collections::BTreeMap;
 
-const SAMPLE: u8 = 3;
+pub(super) const SAMPLE: u8 = 3;
 use agentengine_net::Arrival;
 
 mod scenery;
@@ -64,7 +64,7 @@ impl<G: Multiplayer> Authority<G> {
         let plan = Plan::of()?;
         plan.check(session)?;
         let mut objects = Objects::default();
-        objects.sync(&session.state.game, &plan)?;
+        objects.sync(&session.state.game, &plan, &session.state.base.library)?;
         let mut room = Self {
             plan,
             objects,
@@ -214,7 +214,7 @@ impl<G: Multiplayer> Authority<G> {
         for reply in self.players.get_mut(&HOST).expect("host stays").inbox.replies.drain(..) {
             self.requests.receive(&reply[1..])?;
         }
-        for peer in self.objects.sync(&host.session.state.game, &self.plan)? {
+        for peer in self.objects.sync(&host.session.state.game, &self.plan, &host.session.state.base.library)? {
             if let Some(player) = self.players.get_mut(&peer).filter(|p| p.active) {
                 player.grant = player.grant.checked_add(1).ok_or_else(malformed)?;
                 player.inputs = Inputs::new(player.grant, tick.next());
@@ -284,7 +284,7 @@ impl<G: Multiplayer> Authority<G> {
         let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
         if (sample_now || baseline || before != view.revision)
             && let Some(packet) =
-                self.plan.checkpoint(game, id, &view.names, session.tick, view.revision, peer.grant)?
+                self.plan.checkpoint(game, &self.objects, id, &view.names, session.tick, view.revision, peer.grant)?
         {
             out.datagrams.push(packet);
         }
@@ -385,7 +385,7 @@ impl<G: Multiplayer> Client<G> {
         self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
         session.state.game.present(self.id);
         if !plan.kinds.is_empty() {
-            self.vis.show(session, plan, &self.replica, self.motion.entity(), now, delay);
+            self.vis.show(session, plan, &mut self.replica, self.motion.entity(), now, delay);
         }
         self.scenery.present(session, self.id)?;
         self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;
