@@ -131,8 +131,8 @@ fn an_incomplete_or_unrecognised_index_tells_which_map_to_export_again() -> Resu
 }
 
 #[derive(Clone, Reflect)]
-struct Field {
-    map: Map,
+pub(super) struct Field {
+    pub map: Map,
 }
 impl Game for Field {
     const NAME: &str = "field";

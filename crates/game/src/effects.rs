@@ -167,6 +167,8 @@ pub struct Effects {
     epoch: u64,
     reached: u64,
     version: Option<u32>,
+    /// A map can bring an emitter later, also with an effect of the engine.
+    pub expected: bool,
     #[cfg(feature = "mods")]
     selection: Option<std::sync::Weak<crate::mods::Layers>>,
     /// Can a mark appear, or smoke throw a shadow, even when there are none in this picture?
@@ -204,7 +206,9 @@ impl Effects {
         } else {
             None
         };
-        if self.particles.is_none() && (!trail.is_empty() || files.as_ref().is_some_and(|f| !f.is_empty())) {
+        if self.particles.is_none()
+            && (self.expected || !trail.is_empty() || files.as_ref().is_some_and(|f| !f.is_empty()))
+        {
             self.particles = Some(Particles::new(gpu, Tick::RATE)?);
         }
         self.version = Some(version);
@@ -288,6 +292,35 @@ impl Effects {
             particles.for_flat_lit(gpu)?;
         }
         Ok(Spray { items, layers })
+    }
+
+    /// While a map loads, everything that its views can need in all of this light, and in its flat world. Then a cell
+    /// can bring the first emitter.
+    pub fn load(
+        &mut self,
+        gpu: &Gpu,
+        renderer: &Renderer,
+        lights: &[Environment],
+        flat: Option<bool>,
+        format: wgpu::TextureFormat,
+    ) -> Result<()> {
+        let Some(particles) = &mut self.particles else { return Ok(()) };
+        // One sample, and as many as the player can choose.
+        for samples in BTreeSet::from([1, agentengine_render::Quality::sample_counts(gpu)[2]]) {
+            for light in lights {
+                particles.for_environment(gpu, renderer, samples, light)?;
+            }
+        }
+        if lights.iter().any(|light| light.focus.is_some()) {
+            particles.for_focus(gpu)?;
+        }
+        if let Some(is_lit) = flat {
+            particles.for_flat(gpu, FlatTarget { format, samples: 1, depth: None })?;
+            if is_lit {
+                particles.for_flat_lit(gpu)?;
+            }
+        }
+        Ok(())
     }
 
     /// For a scene, in the range of the view and in its air. `None` if there are no particles.

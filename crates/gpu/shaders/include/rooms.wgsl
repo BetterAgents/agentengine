@@ -1,6 +1,8 @@
 #include "arrive.wgsl"
 
 override ROOMS: bool = false;
+// The first room can come later, see `Coming::rooms`.
+override ROOMS_COME: bool = false;
 
 struct RoomMirror {
     // All three positions are relative to the floating origin.
@@ -33,7 +35,17 @@ fn room_sample(room: RoomMirror, at: vec3f, ray: vec3f, level: f32) -> vec4f {
     let t = select(vec3f(1e30), beyond / max(abs(ray), vec3f(1e-8)), abs(ray) > vec3f(1e-8));
     let to = start - room.eye + ray * min(t.x, min(t.y, t.z));
     var sample = textureSampleLevel(room_mirrors, linear_mipmap_clamp, to, room.layer, level);
-    if PROBES != 0u {
+    if PROBES == 3u {
+        if probes.grids > PROBE_GRIDS {
+            return sample;
+        }
+        // The same as below. Another text there would round the pictures of scenes that never stream in another way.
+        let eye = probe_light(room.eye + frame.origin, vec3f(0.0), ray, probes.grids == 1u);
+        let luma = vec3f(0.299, 0.587, 0.114);
+        let gain = (dot(MIRRORED, luma) + 0.0001) / (dot(eye.mirrored * eye.mirrored, luma) + 0.0001);
+        let sure = select(1.0, min(eye.sure, 1.0 - OPEN_SKY), probes.local_only != 0u);
+        sample = vec4f(sample.rgb * mix(1.0, clamp(gain, 0.0, 2.0), sure), sample.a);
+    } else if PROBES != 0u {
         // A surface deep in shade should not show the full light of a bright
         // part of the room. ambient_around already asked the probes here.
         let eye = probe_light(room.eye + frame.origin, vec3f(0.0), ray, PROBES == 1u);
@@ -47,6 +59,12 @@ fn room_sample(room: RoomMirror, at: vec3f, ray: vec3f, level: f32) -> vec4f {
 
 // Both the point and the reflected direction are in view space.
 fn arrive_room(point: vec3f, way: vec3f, roughness: f32) -> Arrived {
+    if ROOMS_COME {
+        // Never go round the loop below more often than there are boxes.
+        if rooms.count == 0u || rooms.count > 16u {
+            return Arrived(vec3f(0.0), 0.0);
+        }
+    }
     let at = (frame.inv_view * vec4f(point, 1.0)).xyz;
     let ray = mat3_from4(frame.inv_view) * way;
     let level = sqrt(saturate(roughness)) * f32(textureNumLevels(room_mirrors) - 1u);

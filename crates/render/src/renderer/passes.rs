@@ -303,6 +303,7 @@ impl Recipe {
             (extra.smoke, "SMOKE", 1.),
             (extra.air && look == Look::Surface, "AIR", 1.),
             (extra.rooms, "ROOMS", 1.),
+            (extra.rooms_come, "ROOMS_COME", 1.),
             (extra.cover, "COVER", 1.),
             (extra.probes > 0, "PROBES", f64::from(extra.probes)),
             (extra.occlusion, "OCCLUDED", if is_solid { 1. } else { 2. }),
