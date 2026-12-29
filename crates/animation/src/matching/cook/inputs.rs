@@ -66,6 +66,12 @@ pub(super) struct Loaded {
 }
 
 impl Selection<'_> {
+    /// A role can name its entry in `from` or the exact clip selected by a pattern.
+    pub fn matches(&self, label: &str) -> bool {
+        self.pattern == label
+            || label.strip_prefix(&self.name).and_then(|s| s.strip_prefix('#')) == Some(self.clip.as_str())
+    }
+
     fn load(&self, resolve: &mut impl FnMut(&str) -> Result<Vec<Input>>) -> Result<Arc<Model>> {
         if let Some(model) = self.model.upgrade() {
             return Ok(model);
