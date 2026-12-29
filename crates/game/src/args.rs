@@ -37,6 +37,8 @@ pub struct Args {
     pub export: Option<PathBuf>,
     /// Build the distant views of the maps and print their sizes.
     pub cook_far: bool,
+    /// Make the search table of one set of movements, or all sets for `*`.
+    pub cook_motions: Option<String>,
     /// The folder with the files of the game, if the program knows a better one than that of its `Cargo.toml`.
     pub files: Option<PathBuf>,
     /// Let bots play, with these options as JSON, and print the result as one line of JSON. `agentengine playtest` asks
@@ -67,6 +69,7 @@ impl Default for Args {
             mute: false,
             export: None,
             cook_far: false,
+            cook_motions: None,
             files: None,
             playtest: None,
             proof: None,
@@ -75,7 +78,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 20] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -93,6 +96,7 @@ const NAMES: [&str; 19] = [
     "--mute",
     "--export",
     "--cook-far",
+    "--cook-motions",
     "--playtest",
     "--help",
 ];
@@ -121,6 +125,7 @@ pub const HELP: &str = "\
 --playtest JSON   let bots play and look for mistakes, and print what they found as JSON. `agentengine playtest` is
                   the easy way to it
 --cook-far        prepare distant scenery for every map, without a window
+--cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
                   Cargo.toml becomes its icon";
 
@@ -172,6 +177,13 @@ impl Args {
                     }
                     out.cook_far = true;
                 }
+                "--cook-motions" if !cfg!(feature = "packaged") => {
+                    let set = value("the name of a motion set")?;
+                    if out.cook_motions.is_some() || set.is_empty() || set.starts_with('-') {
+                        return Err(Fault::new("expected one motion set").fix("use `agentengine motions walks`"));
+                    }
+                    out.cook_motions = Some(set);
+                }
                 "--playtest" => out.playtest = Some(value("its options, such as {}")?),
                 "--proof" => out.proof = Some(value("a folder")?.into()),
                 "--root" => out.root = Some(value("a folder")?.into()),
@@ -183,6 +195,11 @@ impl Args {
         }
         if out.cook_far && (out.export.is_some() || out.playtest.is_some() || out.replay.is_some() || out.window) {
             return Err(Fault::new("cooking distant scenery runs on its own").fix("run the game with only --cook-far"));
+        }
+        if out.cook_motions.is_some()
+            && (out.cook_far || out.export.is_some() || out.playtest.is_some() || out.replay.is_some() || out.window)
+        {
+            return Err(Fault::new("cooking motions runs on its own").fix("run the game with only --cook-motions NAME"));
         }
         if out.again.is_some() && out.replay.is_none() {
             return Err(Fault::new("`--again` needs the recording to play").fix("add --replay FILE"));
@@ -197,6 +214,7 @@ impl Args {
             && (out.headless
                 || out.export.is_some()
                 || out.cook_far
+                || out.cook_motions.is_some()
                 || out.playtest.is_some()
                 || out.again.is_some()
                 || (out.replay.is_some() && !out.window && !out.hold))
@@ -251,6 +269,18 @@ fn a_far_cook_has_its_own_entry_point() {
     assert!(parse("--cook-far").unwrap().cook_far);
     for mode in ["--cook-far --cook-far", "--cook-far=1", "--export out --cook-far", "--cook-far --window"] {
         assert!(parse(mode).is_err());
+    }
+}
+
+#[test]
+#[cfg(not(feature = "packaged"))]
+fn cooking_motions_selects_a_set_or_all_sets() {
+    let parse = |args: &str| Args::parse(args.split_whitespace().map(str::to_owned));
+    for name in ["*", "walks", "people/walks"] {
+        assert_eq!(parse(&format!("--cook-motions {name}")).unwrap().cook_motions.as_deref(), Some(name));
+    }
+    for wrong in ["", "=", " --window", " walks --cook-far", " a --cook-motions b", " a --export out"] {
+        assert!(parse(&format!("--cook-motions{wrong}")).is_err());
     }
 }
 

@@ -57,6 +57,8 @@ mod library;
 mod look;
 mod map_shaders;
 mod matching;
+#[cfg(not(feature = "packaged"))]
+pub use matching::cook_motions;
 mod materials;
 mod menu;
 pub mod motion;
