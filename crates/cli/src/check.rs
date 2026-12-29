@@ -65,7 +65,7 @@ pub fn run(context: &mut Context, start: &Start, types_only: bool) -> Result<()>
 }
 
 /// What there is to know about one model before it is in a scene: a file anywhere, or the name of one in the game.
-pub fn model(context: &mut Context, start: &Start, name: &str) -> Result<()> {
+pub fn model(context: &mut Context, start: &Start, name: &str, graph: Option<&str>) -> Result<()> {
     let built = compile::build(context, &start.build)?;
     context.is_built();
     let mut aside = launch::aside(context, &built, &start.args, Some(&[]))?;
@@ -73,7 +73,11 @@ pub fn model(context: &mut Context, start: &Start, name: &str) -> Result<()> {
     let near = [context.folder.join(name), context.folder.join("assets").join(name)];
     let file = near.iter().find(|path| path.is_file()).and_then(|path| std::path::absolute(path).ok());
     let name = file.map_or_else(|| name.to_owned(), |path| path.display().to_string());
-    let answer = aside.game.call(context, "check", json!({"model": name})).map_err(|problem| {
+    let mut request = json!({"model": name});
+    if let Some(graph) = graph {
+        request["graph"] = graph.into();
+    }
+    let answer = aside.game.call(context, "check", request).map_err(|problem| {
         if !problem.cause.contains("unknown verb") {
             return problem;
         }

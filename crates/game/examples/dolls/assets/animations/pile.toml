@@ -1,0 +1,5 @@
+[states.ready]
+clip = "idle"
+
+[doll]
+limit = 30

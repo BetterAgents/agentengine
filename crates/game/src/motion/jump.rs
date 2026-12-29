@@ -39,7 +39,7 @@ fn heights(scene: &Scene, id: Id, track: &Track) -> Vec<Vec<Height>> {
         return runs;
     }
     let ends = log.beats.iter().map(|beat| beat.picture);
-    let start = log.start.iter().find(|stand| Id::Entity(stand.entity) == id);
+    let start = log.start.iter().find(|stand| Id::Entity(stand.entity) == id && !stand.physical);
     if let (Some(stand), Some(beat)) = (start, log.beats.first()) {
         let (up, stands) = (stand.walk.map_or(Vec3::UP, |walk| walk.up), stand.walk.map(|walk| walk.on_ground));
         runs[0].push(Height { tick: beat.tick.saturating_sub(1), up: stand.root.dot(up), stands });
@@ -47,6 +47,13 @@ fn heights(scene: &Scene, id: Id, track: &Track) -> Vec<Vec<Height>> {
     let mut carried = Vec3::ZERO;
     for (beat, (_, place)) in log.beats.iter().zip(track.at(ends)) {
         let stand = beat.stands.iter().find(|stand| Id::Entity(stand.entity) == id);
+        // The arc of a falling body is not a jump. Keep any jumps before the fall or after getting up.
+        if stand.is_some_and(|stand| stand.physical) {
+            if runs.last().is_some_and(|run| !run.is_empty()) {
+                runs.push(Vec::new());
+            }
+            continue;
+        }
         let cut = matches!(id, Id::Entity(entity) if beat.cuts.contains(&entity) && !scene.always.contains(&entity));
         if beat.broken || cut {
             runs.push(Vec::new());
