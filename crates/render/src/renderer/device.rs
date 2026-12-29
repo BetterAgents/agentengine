@@ -744,6 +744,7 @@ impl Renderer {
         if view.environment.focus.is_some() {
             r.programs.focus(gpu, &r.shaders, &r.layouts, key, Some(&self.slots[i].pass.materials))?;
         }
+        self.baker.prepare_live(gpu, r, view.environment.blockers.is_some())?;
         if view.environment.rays.is_some() {
             r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
             self.slots[i].pass.load_rays(gpu, &mut r.rays, view)?;
@@ -765,6 +766,8 @@ impl Renderer {
         let r = &mut self.resources;
         let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &sets)?;
         self.first = (sets.len() > 1).then_some(first);
+        let live = sets.iter().flat_map(|(_, set)| &set.scenes).any(|(_, v)| v.environment.blockers.is_some());
+        self.baker.prepare_live(gpu, r, live)?;
         if sets.iter().any(|(_, set)| set.scenes.iter().any(|(_, view)| view.environment.rays.is_some())) {
             self.prepare_rays(gpu);
         }
@@ -904,7 +907,7 @@ impl Renderer {
         let probes = view.environment.probes.as_ref();
         if let Some(wanted) = probes {
             let pass = &self.slots[index].pass;
-            self.baker.follow(gpu, scene, view, wanted, pass, &mut self.resources)?;
+            self.baker.follow(gpu, scene, view, wanted, (pass, graph), &mut self.resources)?;
         } else if view.environment.mirror.is_none() {
             self.baker.rest();
         }
@@ -976,8 +979,17 @@ impl Renderer {
         self.last.and_then(|i| self.slots.get(i)).map(|s| &s.pass).ok_or_else(|| Fault::new("No recorded view"))
     }
     /// The probes of the last picture, if it had some, see [`Probes`](crate::Probes).
+    /// Reading individual live values waits for their submission. For counters alone use [`Self::probe_stats`].
     pub fn probes(&self) -> Option<super::ProbeReport> {
-        self.baker.report()
+        self.baker.report(true)
+    }
+    /// Counts and costs of the last picture, without reading individual values from the card.
+    pub fn probe_stats(&self) -> Option<super::ProbeReport> {
+        self.baker.report(false)
+    }
+    /// When drawing the probe overlay, make live values available even before the view is submitted.
+    pub fn inspect_probes(&mut self, inspect: bool) {
+        self.baker.inspect = inspect;
     }
     /// Where the light of probes and the surfaces and masks of rooms are kept between two starts.
     pub fn keep_probes(&mut self, store: Option<Box<dyn super::ProbeStore>>) {

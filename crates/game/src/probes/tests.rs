@@ -78,6 +78,74 @@ fn keep(image: &Pixels, name: &str) {
 }
 
 #[test]
+fn a_moving_box_keeps_one_bake_and_both_overlays_see_its_new_place() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let panel = entity(&host, "box");
+    let world = &mut host.session.state.game.world;
+    world.with(panel, crate::BlocksLight { size: Some(Vec3::splat(0.6)), color: Some(Color::rgb(0.9, 0.1, 0.1)) });
+    let first = take(&mut host);
+    keep(&first, "blocker-before");
+    let report = host.painter().unwrap().drawn();
+    assert_eq!(report["blockers"]["boxes"], 1);
+    assert_eq!(report["blockers"]["updates"], 1);
+    assert_eq!(report["blockers"]["rays_per_probe"], 1536);
+    assert_eq!(report["blockers"]["bounce_rays_per_probe"], 1536);
+    let mut shot = Shot::new([320, 180]);
+    shot.overlays.push("blockers".into());
+    let overlay = host.take(&shot).unwrap();
+    assert!(first.rgba != overlay.rgba);
+    keep(&overlay, "blockers");
+    assert_eq!(host.painter().unwrap().drawn()["blockers"]["rays"], 0);
+    host.session.state.game.world.with(panel, at(0.2, 0.3, -0.3));
+    shot.overlays = vec!["probes".into()];
+    let probes = host.take(&shot).unwrap();
+    keep(&probes, "moving-probes");
+    let after = take(&mut host);
+    keep(&after, "blocker-after");
+    assert!(after.rgba != probes.rgba && after.rgba != first.rgba);
+    let report = host.painter().unwrap().drawn();
+    assert_eq!(report["blockers"]["updates"], 2);
+    assert_eq!(report["blockers"]["changed"], false);
+    assert_eq!(bakes(&mut host), 1);
+    host.session.state.game.world.with(panel, crate::Hidden);
+    take(&mut host);
+    assert!(host.painter().unwrap().drawn()["blockers"].is_null());
+    assert_eq!(bakes(&mut host), 1);
+    host.session.state.game.world.remove::<crate::Hidden>(panel);
+    assert!(take(&mut host).rgba == after.rgba);
+    assert_eq!(bakes(&mut host), 1);
+}
+
+#[test]
+fn a_moving_parent_keeps_its_child_out_of_the_bake_in_both_cameras() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = house(root.path());
+    let child = entity(&host, "box");
+    let world = &mut host.session.state.game.world;
+    let panel = world.spawn("panel");
+    let start = at(-1., 0.6, 0.);
+    world.with(panel, start).with(panel, crate::BlocksLight { size: Some(Vec3::new(0.3, 1.2, 1.5)), color: None });
+    world.attach(child, Some(panel)).unwrap();
+    world.with(child, Transform::default()).with(child, Mesh::cuboid(0.3, 1.2, 1.5));
+    host.session.state.game.page = "camera:eye".into();
+    let mut light_at = |place, expected| {
+        host.session.state.game.world.with(panel, place);
+        take(&mut host);
+        let report = host.painter().unwrap().probes().unwrap();
+        assert_eq!((report.bakes, report.blockers, report.updates), (1, 1, expected));
+        report.probes.into_iter().map(|p| p.light).collect::<Vec<_>>()
+    };
+    let a = light_at(start, 1);
+    let end = at(0.4, 0.6, 0.2).turned(Vec3::UP, 45.);
+    let b = light_at(end, 2);
+    assert_ne!(a, b);
+    assert_eq!(light_at(end, 2), b);
+    assert_eq!(light_at(start, 3), a);
+    assert_eq!(current(root.path()).len(), 1);
+}
+
+#[test]
 fn a_suggested_grid_brings_the_color_of_a_red_wall_to_a_white_one() {
     let root = tempfile::tempdir().unwrap();
     let mut host = house(root.path());

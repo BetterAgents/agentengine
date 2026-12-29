@@ -595,6 +595,7 @@ impl View {
         {
             return Err(Fault::new(format!("A soft sun shadow with {tests} samples")).fix("Give a count from 1 to 10"));
         }
+        self.environment.check_blockers()?;
         if !(0. ..=1.).contains(&self.environment.probe_sky) {
             return Err(Fault::new(format!("A probe_sky share of {}", self.environment.probe_sky))
                 .fix("Give the share of sky light from 0 to 1"));
