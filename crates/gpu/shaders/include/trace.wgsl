@@ -65,7 +65,13 @@ fn screen_crossing(point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32
     if solid {
         // Compare across the reflection cone. Bound the axial gap as well so an almost
         // head-on ray cannot reach through an unrelated foreground surface.
-        tolerance = 0.012 + 3.0 * pixel + max(min(spread, 0.035) * chosen, 1.5 * (far - near));
+        let radius = min(spread, 0.035) * chosen;
+        tolerance = 0.012 + 3.0 * pixel + max(radius, 1.5 * (far - near));
+        if chosen < far {
+            // A match before the crossing can sit behind a foreground edge. Never pull
+            // that surface out from behind it by more than the filtered footprint.
+            tolerance = max(3.0 * pixel, radius);
+        }
         gap = max(0.25 * gap, length(cross(delta, ray)));
     }
     if gap >= tolerance {

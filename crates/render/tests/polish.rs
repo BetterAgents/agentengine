@@ -394,3 +394,51 @@ fn a_ribbed_wall_keeps_its_colour_across_depth_changes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_near_object_that_hides_a_hit_never_paints_its_own_colour_on_the_floor() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let (mut scene, floor, _) = floor()?;
+    let metal = scene[floor].material_override.clone().unwrap();
+    let blue = Material::new(Unshaded { albedo: Color::rgb(0., 0., 1.) });
+    let screen = scene.add(Node::from(cuboid(Vec3::new(1.05, 0.82, 0.13))?).material(blue).at(at(1.8, 1., 2.6)));
+    for (samples, fine) in [(1, false), (4, false), (1, true), (4, true)] {
+        let mut view = camera(fine);
+        view.environment.sky = Some(Material::new(GradientSky::default()));
+        view.environment.reflection = true;
+        let mut r = Renderer::new(&gpu, "", quality(samples))?;
+        r.load(&gpu, &scene, &view)?;
+        r.finish_loading();
+        for roughness in [0.13, 0.32] {
+            metal.edit(|p: &mut Standard| p.roughness = roughness)?;
+            let open = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+            // First the blue panel is nearer than the floor pixels whose rays point away
+            // from it. Then it lies between them and the post. The rays pass under the panel
+            // but the camera sees blue in place of the hit. Both must keep the original sky.
+            for (z, first_row) in [(2.6, 128), (1., 137)] {
+                scene[screen].transform = at(0., 1., z);
+                let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+                let hidden = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+                assert_eq!(r.recorded_samples()?, samples);
+                let source = 4 * (W * 95 + W / 2);
+                assert!(open[source] > 200 && hidden[source + 2] > 200);
+                for y in first_row..143 {
+                    for x in 114..126 {
+                        let p = 4 * (W * y + x);
+                        assert!(open[p] > plain[p].saturating_add(20), "no red post at {x},{y}");
+                        assert_eq!(
+                            &plain[p..p + 4],
+                            &hidden[p..p + 4],
+                            "foreground leak at {x},{y} with panel at {z}, {samples}x, {roughness}, fine={fine}"
+                        );
+                    }
+                }
+            }
+            scene[screen].transform = at(1.8, 1., 2.6);
+            let back = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+            assert_eq!(changed(&open, &back), 0);
+        }
+    }
+    Ok(())
+}
