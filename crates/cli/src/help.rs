@@ -133,7 +133,9 @@ run [SCRIPT] [OPTIONS]
   While the game runs, saving source files starts a quiet build after 200 ms. AGENTENGINE_EAGER=off disables it.
   The next matching build waits for it. Cargo checks the files again and reports any errors.
   The output of the game is in .x/log, and `log` shows its end.
-  On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks."),
+  On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks.
+  There a game with the feature `shared` (see `doctor`) has the engine in a library while developing, which makes
+  an edit faster. AGENTENGINE_SHARED=off builds one program as before."),
     ("restart", "\
 restart [SCRIPT] [--no-effect | --effect]
   For a change in the code without losing the situation: builds, saves the state of the running game,

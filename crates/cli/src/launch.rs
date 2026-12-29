@@ -12,6 +12,7 @@ use crate::games::{self, Game, Record, crashed, folder, last_words, prune};
 use crate::out::{Context, PATIENCE};
 use crate::problem::{Kind, Problem, Result};
 use crate::process;
+use crate::shared;
 use crate::step::{self, Step};
 use agentengine_remote::{crashes, entries};
 use serde_json::{Value, json};
@@ -363,6 +364,9 @@ pub fn wait(context: &Context, child: &mut Child, root: &Path, record: &Record) 
         if let Some(status) = ended {
             if let Some(crash) = crashes(root).into_iter().find(|crash| crash.pid == record.pid) {
                 return Err(crashed(&crash));
+            }
+            if let Some(problem) = shared::unloadable(&record.output(40).join("\n")) {
+                return Err(problem);
             }
             let words = last_words(&record.output(12));
             let cause = format!("the game ended before it answered ({status}){words}");

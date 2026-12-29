@@ -51,7 +51,7 @@ Other optional verbs include `ui`, `act`, `scenes`, `scene`, `reload_scenes`, `i
 - What an answer leaves out is said in its last line, with the option that shows it. `--json` leaves out nothing.
 - Scripts are read in full before running. They stop at the first failure and continue if a reader leaves (`| head`).
 - `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` leave it alone.
-  They use `.x/aside`. On macOS, `.x/bin` keeps the newest three builds and those in use for faster launches.
+  They use `.x/aside`. On macOS, `.x/bin` keeps the newest three builds and those used, each with its [library](../shared).
 - `restart` compares the last 5 s. `--effect` waits longer, `--no-effect` skips it. Only `record --again` accepts changes.
 - Writes stay in `.x` (ignored by Git), the build, named files, temporary files, the line of `turns` and the caches
   below, apart from what Cargo and calls write. `worktree --clean` briefly holds the linked worktree's `index.lock`.

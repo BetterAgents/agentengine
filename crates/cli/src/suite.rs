@@ -5,6 +5,7 @@ use crate::launch::{self, Start};
 use crate::out::{Context, LONG};
 use crate::play;
 use crate::problem::{Kind, Problem, Result};
+use crate::shared;
 use crate::step::{self, Step};
 use crate::turn;
 use crate::words::{self, Word};
@@ -409,7 +410,10 @@ pub fn with_input(
         std::thread::sleep(Duration::from_millis(3));
     };
     let [out, errors] = pipes.map(|pipe| pipe.and_then(|pipe| pipe.join().ok()).unwrap_or_default());
-    Ok((status, out, errors))
+    match shared::unloadable(&errors).filter(|_| !status.success()) {
+        Some(problem) => Err(problem),
+        None => Ok((status, out, errors)),
+    }
 }
 
 fn reader(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {

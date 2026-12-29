@@ -5,6 +5,7 @@
 //! name of the package, and of two games with the same name it would start the wrong one.
 use crate::compile::program_of;
 use crate::doctor::free;
+use crate::shared;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -21,6 +22,8 @@ const LARGEST: u64 = 4 << 30;
 const FREE: f64 = 10.;
 /// After so many compiled crates another copy is worth its time.
 const MANY: usize = 10;
+/// At the end of the features of a game that also needs the library of the engine.
+const LIBRARY: &str = " shared";
 /// In the folder of a profile: what this program has done there.
 const MARK: &str = ".agentengine";
 /// The file with which backups and searches know a folder that can be made again.
@@ -132,9 +135,11 @@ impl Kept {
     pub fn keep(&self, folder: &Path, words: &[&str], messages: &[Value]) {
         let Some(root) = root(folder) else { return };
         let mark = root.join("target").join(profile(words)).join(MARK);
-        let built = messages.iter().filter(|m| m["reason"] == "compiler-artifact" && m["fresh"] == false).count();
+        let built = messages.iter().filter(|m| m["reason"] == "compiler-artifact" && m["fresh"] == false);
+        let library = built.clone().any(|m| m["target"]["name"] == "agentengine_shared");
+        let built = built.count();
         // Without the file the first build was long, and perhaps the call before this one did not wait for its end.
-        if mark.exists() && built < MANY {
+        if mark.exists() && built < MANY && !library {
             return;
         }
         if let Some(site) = Site::of(folder, &root, words) {
@@ -153,7 +158,10 @@ impl Kept {
         let mut seed =
             json!({"engine": site.engine.name(), "profile": site.profile, "settings": site.settings, "rust": rust});
         let place = self.folder.join(format!("{:016x}", hash(&seed.to_string())));
-        if place.join("seed.json").exists() && !again {
+        // One from before a game had the library of the engine lacks only that.
+        let lacks =
+            |seed: Value| site.features.ends_with(LIBRARY) && !texts(&seed["features"]).contains(&site.features);
+        if place.join("seed.json").exists() && !again && !read(&place).is_some_and(lacks) {
             return Ok(());
         }
         let profile = site.root.join("target").join(&site.profile);
@@ -289,7 +297,9 @@ impl Site {
             )),
             _ => return None,
         };
-        let features = format!("{:?} {:?}", from.get("default-features"), from.get("features"));
+        // Its library is one more part of the engine to build.
+        let library = if shared::program(folder, words).is_some() { LIBRARY } else { "" };
+        let features = format!("{:?} {:?}{library}", from.get("default-features"), from.get("features"));
         let settings = manifest(root)?.get("profile").map(toml::Value::to_string).unwrap_or_default();
         (!elsewhere(root)).then(|| Self { root: root.to_owned(), profile: profile(words), engine, settings, features })
     }
@@ -351,12 +361,19 @@ pub fn is_elsewhere(root: &Path) -> bool {
 }
 /// Whether a file of cargo names one.
 fn elsewhere(root: &Path) -> bool {
+    names_in_build(root, &["target-dir", "build-dir", "target"])
+}
+/// Whether cargo builds for another computer than this one.
+pub fn is_for_another(root: &Path) -> bool {
+    std::env::var_os("CARGO_BUILD_TARGET").is_some_and(|value| !value.is_empty()) || names_in_build(root, &["target"])
+}
+fn names_in_build(root: &Path, keys: &[&str]) -> bool {
     let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(".cargo")));
     let folders = root.ancestors().map(|folder| folder.join(".cargo")).chain(home);
     folders.flat_map(|folder| [folder.join("config.toml"), folder.join("config")]).any(|file| {
         let table = fs::read_to_string(file).ok().and_then(|text| text.parse::<toml::Table>().ok());
         let build = table.as_ref().and_then(|table| table.get("build"));
-        build.is_some_and(|build| ["target-dir", "build-dir", "target"].iter().any(|key| build.get(key).is_some()))
+        build.is_some_and(|build| keys.iter().any(|key| build.get(key).is_some()))
     })
 }
 /// Whether cargo has never finished a program here. It writes a file with this ending beside each one.
@@ -602,6 +619,43 @@ mod tests {
         let (fifth, _) = game(folder.path(), "fifth", inside);
         assert_eq!(kept.plant(&fifth, &["build"]), Some(false));
         assert_eq!(built(&fifth), ["serde/0a1b"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_library_of_the_engine_is_kept_for_the_next_game_too() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir_all(folder.path().join("engine/crates/game")).unwrap();
+        let kept = Kept { folder: folder.path().join("kept"), free: 0. };
+        let beside = "path = \"../engine/crates/game\"";
+        let (old, messages) = game(folder.path(), "old", beside);
+        build(&old, &messages);
+        kept.keep(&old, &["build"], &messages);
+        let with = |name: &str| {
+            let (root, mut messages) = game(folder.path(), name, beside);
+            let own = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+            let own = format!("[package]\nname = {name:?}\n[features]\nshared = [\"dep:agentengine-shared\"]\n{own}");
+            fs::write(root.join("Cargo.toml"), own).unwrap();
+            fs::create_dir(root.join("src")).unwrap();
+            fs::write(root.join("src/main.rs"), crate::new::MAIN).unwrap();
+            let mut library = messages[1].clone();
+            library["target"] = json!({"name": "agentengine_shared"});
+            let text = library.to_string().replace("agentengine-game", "agentengine-shared");
+            messages.push(serde_json::from_str(&text).unwrap());
+            (root, messages)
+        };
+        let (first, messages) = with("first");
+        assert_eq!(kept.plant(&first, &["build"]), Some(false), "the older game had no library");
+        build(&first, &messages);
+        // Few crates were compiled, and this is not the first build here.
+        fs::write(first.join("target/debug").join(MARK), "").unwrap();
+        kept.keep(&first, &["build"], &messages);
+        let (second, _) = with("second");
+        assert_eq!(kept.plant(&second, &["build"]), Some(true));
+        assert!(built(&second).contains(&"agentengine-shared/0a1b".to_owned()));
+        // Those without it still find all of theirs.
+        let (third, _) = game(folder.path(), "third", beside);
+        assert_eq!(kept.plant(&third, &["build"]), Some(true));
     }
 
     #[test]

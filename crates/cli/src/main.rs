@@ -44,6 +44,7 @@ mod recipes;
 mod reel;
 mod seen;
 mod setup;
+mod shared;
 mod sheets;
 mod show;
 mod step;
