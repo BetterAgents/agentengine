@@ -173,6 +173,8 @@ struct Rise {
     /// Metres a second: the largest change, and by how much one is above the largest of that bone in the clip.
     change: f64,
     over: f64,
+    /// The same as `over`, where the clip starts to move after its first pose has stood still.
+    begins: f64,
 }
 
 /// `show` gets each picture from the request on.
@@ -231,7 +233,7 @@ fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, mut show
     // Afterwards it should be the clip and nothing else.
     let fading = (told.fade / Tick::DT).ceil() as usize + 1;
     told.left = largest((fading..clip.len() - 1).flat_map(|picture| apart(&seen[released + picture], &clip[picture])));
-    let lowest = |all: &[Vec3]| all.iter().map(|p| f64::from(p.y())).fold(0., f64::min);
+    let lowest = |all: &[Vec3]| all.iter().map(|p| p.y()).fold(0., f64::min);
     let floor = lowest(&seen[released]).min(clip.iter().map(|all| lowest(all)).fold(0., f64::min));
     let during = seen[released..].iter().take(fading).map(|all| lowest(all)).fold(0., f64::min);
     told.below = floor - during;
@@ -240,7 +242,8 @@ fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, mut show
     for i in released..shown.len().min(released + fading + 2) {
         for (change, most) in apart(&shown[i], &shown[i - 1]).into_iter().zip(&most) {
             told.change = told.change.max(change * 60.);
-            told.over = told.over.max(change * 60. - most);
+            let over = if i + 2 < released + fading { &mut told.over } else { &mut told.begins };
+            *over = over.max(change * 60. - most);
         }
     }
     told
@@ -323,7 +326,7 @@ fn measure(starts: impl Iterator<Item = usize> + Clone) {
             let (scene, figure) = fallen(&figures, clips[start], start);
             let rise = rise(&figures, scene, figure, |_| {});
             println!(
-                "{name} {start:2} {:9} in {:2}, hips {:3.0} deg, fade {:.2} s{}, first {:5.1} mm, added {:5.1} mm at {:2} {:12}, change {:.2} m/s, over {:.2}, below {:3.0} mm, left {:.1} mm",
+                "{name} {start:2} {:9} in {:2}, hips {:3.0} deg, fade {:.2} s{}, first {:5.1} mm, added {:5.1} mm at {:2} {:12}, change {:.2} m/s, over {:.2} and {:.2} as the clip begins, below {:3.0} mm, left {:.1} mm",
                 rise.clip,
                 rise.ticks,
                 rise.turned,
@@ -335,6 +338,7 @@ fn measure(starts: impl Iterator<Item = usize> + Clone) {
                 rise.at.1,
                 rise.change,
                 rise.over,
+                rise.begins,
                 rise.below * 1e3,
                 rise.left * 1e3,
             );
