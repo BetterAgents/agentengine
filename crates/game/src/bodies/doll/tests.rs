@@ -442,6 +442,76 @@ fn a_pull_can_leave_the_floor_and_shares_only_the_blocked_distance() {
 }
 
 #[test]
+fn a_pull_that_first_reaches_the_floor_at_the_grandchild_moves_the_hips() {
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(3);
+    plan.apart = vec![(0, 1), (1, 2)];
+    for (parent, part) in plan.limbs[1..].iter_mut().enumerate() {
+        part.parent = Some(parent as u16);
+        part.middle = Quat::IDENTITY;
+    }
+    figures.add_doll_plan("mannequin", "move", plan);
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    scene.tick(&figures);
+    let world = &mut scene.world;
+    let mut doll = world.get::<Doll>(figure).unwrap().clone();
+    doll.phase = DollPhase::Lying;
+    let (hips, arm, hand) = (doll.limbs[0], doll.limbs[1], doll.limbs[2]);
+    // The hand starts on the floor, exactly attached. Pulling the arm
+    // towards the hips would leave a gap of almost five centimetres.
+    for (limb, height) in [(hips, 0.70), (arm, 0.50), (hand, 0.05)] {
+        world.with(limb, Collider::ball(0.05)).with(limb, Transform::at(Vec3::UP * height));
+    }
+    world.get_mut::<Joint>(arm).unwrap().to_anchor = Some(Vec3::DOWN * 0.25);
+    world.get_mut::<Joint>(hand).unwrap().to_anchor = Some(Vec3::DOWN * 0.45);
+    scene.solver.sync(world);
+    assert!(constrain(world, &scene.solver, &figures, figure, &doll));
+    let y = |limb| world.global(limb).origin.y;
+    assert!(y(hand) >= 0.04999);
+    assert!((y(arm) - y(hand) - 0.45).abs() < 0.005, "{} {}", y(arm), y(hand));
+    assert!((y(hips) - y(arm) - 0.25).abs() < 0.005);
+}
+
+#[test]
+fn a_turn_and_a_pull_leave_room_for_the_far_end_of_the_limb() {
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(2);
+    plan.apart = vec![(0, 1)];
+    let child = &mut plan.limbs[1];
+    child.axis = Vec3::RIGHT;
+    child.middle = Quat::from_axis_angle(Vec3::FORWARD, 44_f64.to_radians());
+    child.swing = 10.;
+    child.twist = [-30., 30.];
+    figures.add_doll_plan("mannequin", "move", plan);
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    scene.tick(&figures);
+    let world = &mut scene.world;
+    let mut doll = world.get::<Doll>(figure).unwrap().clone();
+    doll.since = 60;
+    doll.quiet = 0;
+    let (root, limb) = (doll.limbs[0], doll.limbs[1]);
+    let anchor = Vec3::DOWN * 0.55;
+    world.get_mut::<Joint>(limb).unwrap().to_anchor = Some(anchor);
+    world.with(root, Collider::ball(0.05)).with(root, Transform::at(Vec3::UP * 0.54));
+    let mut arm = Collider::capsule(0.04, 0.4).at(Vec3::RIGHT * 0.16);
+    arm.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
+    world.with(limb, arm.clone()).with(limb, Transform::at(Vec3::UP * 0.20));
+    scene.solver.sync(world);
+    assert!(constrain(world, &scene.solver, &figures, figure, &doll));
+    let here = world.get::<Transform>(limb).unwrap();
+    let (a, b, radius) = arm.capsule_at(here).unwrap();
+    assert!((a.y - b.y).abs() > 0.10, "{a:?}, {b:?}");
+    assert!(a.y.min(b.y) >= radius - 0.0001, "{a:?}, {b:?}");
+    assert!(here.position.distance_to(world.global(root) * anchor) < 0.041);
+}
+
+#[test]
 fn live_capsules_include_the_scale_applied_to_the_limb() {
     let place = Transform::default().scaled(Vec3::new(2., 3., 1.));
     let shape = Collider::capsule(0.1, 0.6).at(Vec3::UP);

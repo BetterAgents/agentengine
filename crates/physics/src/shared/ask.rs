@@ -1,7 +1,9 @@
 //! Questions about what is where.
 use super::dim::*;
+use super::events::one_way;
 use super::physics::Physics;
 use super::shape::build;
+use super::walk::{Moving, each_part};
 use super::{Place, Shape};
 use crate::common::Layers;
 use agentengine_reflect::Wall;
@@ -238,52 +240,71 @@ impl Physics {
         })
     }
 
-    /// Move the collider from its last solved position plus a translation. Use its actual
-    /// shape and collision layers, skip its own body and let it leave an existing overlap.
-    /// Only a question, like [Self::cast]. It does not move the body.
-    pub fn sweep(&self, entity: Entity, shift: Point, motion: Point, filter: &Filter) -> Option<Hit> {
-        let handle = self.link(entity)?.collider.as_ref()?.handle?;
+    // The body may be turned since the solve. Keep the local offset of its collider.
+    fn at_body(&self, entity: Entity, at: Option<&Place>) -> Option<(ColliderHandle, &Solid, Pose)> {
+        let link = self.link(entity)?;
+        let handle = link.collider.as_ref()?.handle?;
         let source = self.state.colliders.get(handle)?;
-        let mut from = *source.position();
-        from.translation += inward(shift);
-        let motion = inward(motion);
-        let options = ShapeCastOptions {
-            max_time_of_impact: 1.,
-            stop_at_penetration: false,
-            compute_impact_geometry_on_penetration: true,
-            ..Default::default()
+        let from = match at {
+            None => *source.position(),
+            Some(place) if place_is_finite(place) => {
+                let offset =
+                    source.position_wrt_parent().copied().unwrap_or_else(|| link.pose.inv_mul(source.position()));
+                pose_of(place) * offset
+            }
+            Some(_) => return None,
         };
+        Some((handle, source, from))
+    }
+
+    /// Sweep the collider from a pose of its body in world space. Its shape, scale,
+    /// offset and layers come from the last sync. Skip its own body and let it leave
+    /// a contact or pass up through a one-way platform. The body itself stays put.
+    pub fn sweep(&self, entity: Entity, from: &Place, motion: Point, filter: &Filter) -> Option<Hit> {
+        let (handle, source, from) = self.at_body(entity, Some(from))?;
+        let motion = inward(motion);
+        if !motion.is_finite() || motion == Vector::ZERO {
+            return None;
+        }
         self.asking(filter, |mut ask| {
             ask.filter.groups = Some(source.collision_groups());
             ask.filter.exclude_collider = Some(handle);
             ask.filter.exclude_rigid_body = source.parent();
-            let (other, hit) = ask.cast_shape(&from, motion, source.shape(), options)?;
-            let solid = self.state.colliders.get(other)?;
-            let normal = if hit.time_of_impact == 0. { Vector::ZERO } else { hit.normal1 };
-            Some(Hit::new(solid, hit.witness1, normal, hit.time_of_impact * motion.length()))
+            let moving = Moving { state: &self.state, form: source.shape(), exact_faces: true };
+            let stop = moving.sweep(ask, from, motion, 0.000001 * self.unit, |solid, normal| {
+                one_way(solid).is_none_or(|up| motion.dot(up) <= 0. && normal.dot(up) > 0.7)
+            })?;
+            let solid = self.state.colliders.get(stop.solid)?;
+            let normal = if stop.time == 0. { Vector::ZERO } else { stop.normal };
+            Some(Hit::new(solid, stop.point, normal, stop.time * motion.length()))
         })
     }
 
-    /// Visit the penetrations of a collider at its last step or sync. For each overlapping
-    /// part give its entity, the direction out and the depth. A wall and floor in a single
-    /// compound can both contribute. Use both sides' collision layers and skip the same body.
-    pub fn penetrations(&self, entity: Entity, filter: &Filter, mut visit: impl FnMut(Entity, Point, f32)) {
-        let Some(handle) = self.link(entity).and_then(|l| l.collider.as_ref()?.handle) else { return };
-        let Some(source) = self.state.colliders.get(handle) else { return };
-        let query = self.state.narrow.query_dispatcher();
+    /// Visit the penetrations of a collider at its last step or sync, or at a given body pose
+    /// as in [Self::sweep]. Each overlapping part gives its entity, the direction out and the
+    /// depth. A wall and floor in one compound can both contribute. Use both colliders' layers.
+    pub fn penetrations(
+        &self,
+        entity: Entity,
+        at: Option<&Place>,
+        filter: &Filter,
+        mut visit: impl FnMut(Entity, Point, f32),
+    ) {
+        let Some((handle, source, from)) = self.at_body(entity, at) else { return };
+        let moving = Moving { state: &self.state, form: source.shape(), exact_faces: true };
         self.asking(filter, |mut ask| {
             ask.filter.groups = Some(source.collision_groups());
             ask.filter.exclude_collider = Some(handle);
             ask.filter.exclude_rigid_body = source.parent();
-            for (_, other) in ask.intersect_aabb_conservative(source.compute_aabb()) {
-                let relative = other.position().inv_mul(source.position());
+            for (_, other) in ask.intersect_aabb_conservative(source.shape().compute_aabb(&from)) {
+                let relative = other.position().inv_mul(&from);
                 let bounds = source.shape().compute_aabb(&relative);
-                super::walk::each_part(other.position(), other.shape(), &bounds, &mut |at, part| {
-                    let relative = at.inv_mul(source.position());
-                    if let Ok(Some(hit)) = query.contact(&relative, part, source.shape(), 0.)
-                        && hit.dist < 0.
+                each_part(other.position(), other.shape(), &bounds, &mut |at, part| {
+                    if let Some(hit) = moving.nearest(at, part, &from, 0.)
+                        && hit.distance < 0.
+                        && one_way(other).is_none_or(|up| hit.normal.dot(up) > 0.7)
                     {
-                        visit(Entity::from_bits(other.user_data as u64), outward(at.rotation * hit.normal1), -hit.dist);
+                        visit(Entity::from_bits(other.user_data as u64), outward(hit.normal), -hit.distance);
                     }
                 });
             }

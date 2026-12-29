@@ -418,6 +418,71 @@ fn a_ray_for_a_collider_requires_both_layer_masks() {
 }
 
 #[test]
+fn a_sleeper_and_its_collider_stay_together_beside_an_active_body() {
+    let mut scene = Scene::new();
+    let resting = scene.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    let other = scene.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    scene.body(other).can_sleep = false;
+    scene.run(1);
+    scene.physics.sleep(&mut scene.world, resting);
+    for _ in 0..8 {
+        scene.run(1);
+        let centre = scene.place(resting);
+        let hit = scene.physics.ray(centre + Vec3::UP, Vec3::DOWN, 2., &Filter::all().without(other)).unwrap();
+        assert_eq!(hit.entity, resting);
+        near(hit.distance, 0.5, 1e-6);
+        if scene.physics.is_asleep(resting) {
+            assert_eq!(scene.body(resting).velocity, Vec3::ZERO);
+        }
+    }
+}
+
+#[test]
+fn a_shallow_capsule_contact_does_not_depend_on_the_width_of_the_slope() {
+    let slope = Quat::from_axis_angle(Vec3::RIGHT, 15_f64.to_radians());
+    let up = slope * Vec3::UP;
+    let a = Vec3::new(0.3635197, 0.0011388, 0.5897357);
+    let b = Vec3::new(0.3842451, -0.0801638, 0.4336161);
+    let radius = 0.039909486;
+    for width in [3., 30., 1000.] {
+        let mut scene = Scene::new();
+        let place = Transform { position: up * -0.5, rotation: slope, ..Default::default() };
+        let floor = scene.add("floor", place, None, Collider::cuboid(Vec3::new(width, 1., width)));
+        let place = Transform {
+            position: (a + b) * 0.5,
+            rotation: Quat::from_vectors(Vec3::UP, (a - b).normalized()),
+            ..Default::default()
+        };
+        let actor = scene.add(
+            "stick",
+            place,
+            Some(Body::dynamic()),
+            Collider::capsule(radius, (a - b).length() as f32 + 2. * radius),
+        );
+        scene.physics.sync(&mut scene.world);
+        let mut found = Vec::new();
+        scene.physics.penetrations(actor, None, &Filter::all(), |e, n, d| found.push((e, n, d)));
+        assert_eq!(found.len(), 1, "{width}");
+        assert_eq!(found[0].0, floor);
+        assert!(found[0].1.dot(up) > 0.999);
+        near(found[0].2, radius - b.dot(up) as f32, 1e-5);
+    }
+}
+
+#[test]
+fn a_sweep_passes_up_through_a_platform_but_lands_on_top() {
+    let mut scene = Scene::new();
+    let actor = scene.add("ball", at(0., 0.2, 0.), Some(Body::dynamic()), Collider::ball(0.05));
+    let board = scene.add("board", at(0., 0.28, 0.), None, Collider::cuboid(Vec3::new(1., 0.02, 1.)).one_way());
+    scene.physics.sync(&mut scene.world);
+    let filter = Filter::all().still();
+    assert!(scene.physics.sweep(actor, &at(0., 0.2, 0.), Vec3::UP * 0.2, &filter).is_none());
+    let hit = scene.physics.sweep(actor, &at(0., 0.4, 0.), Vec3::DOWN * 0.2, &filter).unwrap();
+    assert_eq!(hit.entity, board);
+    near(hit.distance, 0.06, 0.0001);
+}
+
+#[test]
 fn a_sweep_can_leave_a_floor_and_stops_short_of_a_second_surface() {
     let mut scene = Scene::new();
     let actor = scene.add(
@@ -432,12 +497,12 @@ fn a_sweep_can_leave_a_floor_and_stops_short_of_a_second_surface() {
     let top = scene.add("ceiling", at(0., 1., 0.), None, slab);
     scene.physics.sync(&mut scene.world);
     let filter = Filter::all();
-    let sweep = |offset| scene.physics.sweep(actor, Vec3::UP * offset, Vec3::UP, &filter).unwrap();
+    let sweep = |offset: f32| scene.physics.sweep(actor, &at(0., 0.1 + offset, 0.), Vec3::UP, &filter).unwrap();
     assert_eq!(sweep(0.).entity, top);
     near(sweep(0.).distance, 0.6, 0.001);
     near(sweep(0.2).distance, 0.4, 0.001);
     let mut found = Vec::new();
-    scene.physics.penetrations(actor, &filter, |e, normal, depth| found.push((e, normal, depth)));
+    scene.physics.penetrations(actor, None, &filter, |e, normal, depth| found.push((e, normal, depth)));
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, floor);
     assert!(found[0].1.y > 0.999);

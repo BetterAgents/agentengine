@@ -274,6 +274,18 @@ impl Physics {
         }
     }
 
+    /// Where the solver holds a joint, in the local space of its body and then the other body.
+    /// The offsets include the scale at fastening. For a joint to the world the second point is in world space.
+    /// Return nothing if the solver refused the joint or the requested frames differ.
+    pub fn joint_anchors(&self, entity: Entity, wanted: &Joint) -> Option<(Point, Point)> {
+        let link = self.link(entity)?;
+        if !same_place(link.joint.as_deref()?, wanted) {
+            return None;
+        }
+        let joint = self.state.joints.get(link.held()?)?;
+        Some((outward(joint.data.local_frame2.translation), outward(joint.data.local_frame1.translation)))
+    }
+
     /// How hard the joint of an entity was pulled in the last step, in newtons.
     pub fn joint_force(&self, entity: Entity) -> Option<f32> {
         let joint = self.state.joints.get(self.link(entity)?.held()?)?;

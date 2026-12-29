@@ -135,6 +135,46 @@ impl Game {
 }
 
 #[test]
+fn a_manual_sleep_and_a_blow_from_a_neighbour_survive_a_save() {
+    for both in [false, true] {
+        let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
+        let ball = game.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+        let other = game.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+        game.world.get_mut::<Body>(other).unwrap().can_sleep = false;
+        game.physics.step(&mut game.world);
+        game.physics.sleep(&mut game.world, ball);
+        if both {
+            game.physics.sleep(&mut game.world, other);
+        }
+        let mut loaded = game.again();
+        for tick in 0..5 {
+            if tick == 1 {
+                loaded = game.again();
+            }
+            for g in [&mut game, &mut loaded] {
+                if tick == 1 {
+                    g.physics.hit(other, Vec3::LEFT * 6.);
+                }
+                g.physics.step(&mut g.world);
+                let v = g.world.get::<Body>(ball).unwrap().velocity;
+                if tick == 0 {
+                    assert_eq!(g.physics.is_asleep(ball), both);
+                    if both {
+                        assert_eq!(v, Vec3::ZERO);
+                    } else {
+                        assert!(v.y < -0.1);
+                    }
+                } else {
+                    assert!(!g.physics.is_asleep(ball) && v.x < -1.);
+                }
+            }
+            assert_eq!(state_hash(&game), state_hash(&loaded));
+            assert_eq!(save(&game), save(&loaded));
+        }
+    }
+}
+
+#[test]
 fn a_loaded_game_goes_on_in_the_same_way() {
     let mut game = Game::new();
     for _ in 0..200 {

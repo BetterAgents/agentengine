@@ -344,8 +344,8 @@ fn follow(world: &mut World, physics: &Physics, carrier: Entity, doll: &mut Doll
 
 /// How much of a joint correction the limb can make without a new collision.
 /// The solver still holds the initial positions until the whole chain is ready.
-fn clear(physics: &Physics, limb: Entity, shift: Vec3, motion: Vec3) -> Vec3 {
-    let Some(hit) = physics.sweep(limb, shift, motion, &Filter::all().still()) else { return motion };
+fn clear(physics: &Physics, limb: Entity, from: &Transform, motion: Vec3) -> Vec3 {
+    let Some(hit) = physics.sweep(limb, from, motion, &Filter::all().still()) else { return motion };
     motion.normalized() * f64::from(hit.distance)
 }
 
@@ -369,56 +369,70 @@ fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library,
     let elapsed = if resting || doll.resumed { 60 } else { doll.since };
     let space = 0.002 + 0.038 * (1. - f64::from(quiet));
     let span = space + 0.0015 * f64::from(quiet);
+    // The joint frames were scaled when the solver fastened them. Turn from
+    // the hips out so a child's correction already knows its parent's angle.
+    // An offset collider can swing into the floor even before the pull.
+    let original = poses;
+    let mut anchors = [None; 24];
+    for (i, (p, &limb)) in plan.limbs.iter().zip(&doll.limbs).enumerate() {
+        let Some(parent) = p.parent.map(usize::from).filter(|&j| j < i) else { continue };
+        let Some(joint) = world.get::<Joint>(limb) else { continue };
+        let Joint { kind: JointKind::Limb { aim, .. }, to_anchor: Some(other), .. } = joint else { continue };
+        let up = poses[parent];
+        let b = &mut poses[i];
+        if let Some(turn) = turn_back(p, up.rotation.inverse() * b.rotation, *aim, elapsed, quiet) {
+            b.rotation = (up.rotation * turn).normalized();
+            let mut offset = Vec3::ZERO;
+            physics.penetrations(limb, Some(b), &Filter::all().still(), |_, normal, depth| {
+                offset += normal * (f64::from(depth) - normal.dot(offset)).max(0.);
+            });
+            b.position += offset;
+        }
+        let (here, there) = physics.joint_anchors(limb, joint).unwrap_or((joint.anchor, *other));
+        anchors[i] = Some((parent, up.rotation * there - b.rotation * here));
+    }
+
     // If pulling the child back would force it through the surface that stopped
     // it, take up the slack towards the hips first. Only the part of the pull
     // that cannot fit in the next joint has to go any farther up the chain.
-    let original = poses;
-    let mut moved = [false; 24];
-    for (i, (p, &limb)) in plan.limbs.iter().zip(&doll.limbs).enumerate().rev() {
-        let Some(parent) = p.parent.map(usize::from).filter(|&j| j < i) else { continue };
-        let Some(anchor) = world.get::<Joint>(limb).and_then(|j| j.to_anchor) else { continue };
-        let up = poses[parent];
-        let gap = poses[i].position - up.position - up.rotation * anchor;
-        if gap.length_squared() <= span * span {
-            continue;
+    // Pulling a parent can bring an initially aligned grandchild into
+    // contact. Give that new contact one pass back up the chain too.
+    for _ in 0..2 {
+        let mut blocked = false;
+        let mut held = [false; 24];
+        for (i, &limb) in doll.limbs.iter().enumerate().rev() {
+            let Some((parent, anchor)) = anchors[i] else { continue };
+            let up = poses[parent];
+            let gap = poses[i].position - up.position - anchor;
+            if gap.length_squared() <= span * span {
+                continue;
+            }
+            let push = gap - gap.normalized() * space;
+            // A limb already holding a child in place passes its own pull on.
+            let pull = if held[i] { Vec3::ZERO } else { clear(physics, limb, &poses[i], -push) };
+            let rest = push + pull;
+            if rest.length_squared() > 1e-14 {
+                poses[parent].position += clear(physics, doll.limbs[parent], &up, rest);
+                held[parent] = true;
+            }
         }
-        let push = gap - gap.normalized() * space;
-        // A limb already holding a child in place passes its own pull on.
-        let pull = if moved[i] { Vec3::ZERO } else { clear(physics, limb, Vec3::ZERO, -push) };
-        let rest = push + pull;
-        if rest.length_squared() > 1e-14 {
-            let shift = up.position - original[parent].position;
-            poses[parent].position += clear(physics, doll.limbs[parent], shift, rest);
-            moved[parent] = true;
+        for (i, &limb) in doll.limbs.iter().enumerate() {
+            let Some((parent, anchor)) = anchors[i] else { continue };
+            let b = poses[i];
+            let gap = b.position - poses[parent].position - anchor;
+            if gap.length_squared() > span * span {
+                let pull = clear(physics, limb, &b, gap.normalized() * space - gap);
+                poses[i].position += pull;
+                blocked |= (gap + pull).length_squared() > span * span + 1e-9;
+            }
         }
-    }
-    for (i, (p, &limb)) in plan.limbs.iter().zip(&doll.limbs).enumerate() {
-        let Some(parent) = p.parent.map(usize::from).filter(|&j| j < i) else { continue };
-        let Some(Joint { kind: JointKind::Limb { aim, .. }, to_anchor: Some(anchor), .. }) = world.get::<Joint>(limb)
-        else {
-            continue;
-        };
-        let b = poses[i];
-        let up = poses[parent];
-        let gap = b.position - up.position - up.rotation * *anchor;
-        let angle = turn_back(p, up.rotation.inverse() * b.rotation, *aim, elapsed, quiet);
-        if angle.is_none() && gap.length_squared() <= span * span {
-            continue;
+        if !blocked {
+            break;
         }
-        let rotation = angle.map_or(b.rotation, |turn| (up.rotation * turn).normalized());
-        let remaining = if gap.length_squared() > space * space { gap.normalized() * space } else { gap };
-        let pull = remaining - gap;
-        let position = if pull.length_squared() > 1e-14 {
-            b.position + clear(physics, limb, b.position - original[i].position, pull)
-        } else {
-            b.position
-        };
-        poses[i] = Transform { position, rotation, ..b };
-        moved[i] = true;
     }
     let mut edited = false;
     for (i, &limb) in doll.limbs.iter().enumerate() {
-        if moved[i] {
+        if poses[i] != original[i] {
             world.insert(limb, poses[i]);
             edited = true;
         }

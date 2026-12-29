@@ -7,6 +7,9 @@ enum Case {
     Fall,
     PullHead,
     RemoveJoint,
+    MovedLoss,
+    MovedRefusal,
+    RestoreCopy,
     OtherFirst,
     OtherLast,
     RemoveFigure,
@@ -82,6 +85,28 @@ impl Game for DropTest {
                 (Case::RemoveJoint, 7) => {
                     let head = turn_head(world);
                     world.remove::<Joint>(head);
+                }
+                (Case::MovedLoss | Case::MovedRefusal, 7) => {
+                    let mut moved = std::mem::take(world);
+                    if self.case == Case::MovedLoss {
+                        let head = turn_head(&mut moved);
+                        moved.remove::<Joint>(head);
+                    } else {
+                        reject_head(&mut moved);
+                    }
+                    step.physics(&mut moved, &mut self.physics);
+                    *world = moved;
+                    // A subsequent write can change the column version in the same tick.
+                    let _ = world.get_mut::<Doll>(figure);
+                    return;
+                }
+                (Case::RestoreCopy, 7) => {
+                    let copy = (world.clone(), self.physics.clone());
+                    let head = turn_head(world);
+                    world.remove::<Joint>(head);
+                    step.physics(world, &mut self.physics);
+                    (*world, self.physics) = copy;
+                    return;
                 }
                 (Case::OtherFirst | Case::OtherLast, 7..=9) => {
                     // Identical handles in two independent worlds. Only the last fault is on display.
@@ -262,6 +287,101 @@ fn only_the_world_on_display_can_contribute_a_missing_or_refused_joint() {
         assert_eq!((bad.fault, bad.ticks), ("broken", [9; 2]));
         assert!(bad.what.contains("head"), "{broken}");
     }
+}
+
+#[test]
+fn a_world_moved_out_for_physics_keeps_its_lost_and_refused_joints() {
+    for case in [Case::MovedLoss, Case::MovedRefusal] {
+        let (_folder, mut play) = start();
+        play.game_mut().case = case;
+        play.step(6);
+        let report = play
+            .motion(|p| {
+                p.step(1);
+            })
+            .unwrap();
+        let bad = report.find(About::Dolls).unwrap_or_else(|| panic!("{report}"));
+        assert_eq!((&*bad.entity, bad.fault, bad.ticks), ("figure", "broken", [7; 2]));
+        assert!(bad.what.contains("head") && bad.what.contains("swing"), "{report}");
+        if case == Case::MovedLoss {
+            assert!(bad.what.contains("twist -95.0°"), "{report}");
+            assert!(play.game().world.first::<Doll>().is_none());
+        } else {
+            assert!(bad.what.contains("not fastened"), "{report}");
+        }
+    }
+}
+
+#[test]
+fn replacing_the_stepped_world_by_a_copy_drops_its_joint_failure() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::RestoreCopy;
+    play.step(6);
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    assert!(report.find(About::Dolls).is_none(), "{report}");
+    assert_eq!(report.dolls.len(), 1);
+    assert_eq!(report.dolls[0].ticks, [7; 2]);
+}
+
+#[test]
+fn a_tick_belongs_to_the_world_that_ran_it_even_when_the_copies_are_still_identical() {
+    use agentengine_reflect::{Reader, load_with, save};
+    use std::sync::Arc;
+
+    let mut world = World::new();
+    let entity = world.spawn("body");
+    world.insert(entity, Transform::default());
+    let mut watch = DollObservation::default();
+    watch.sample(&world);
+    let bytes = save(&world);
+    let reader = Reader::strict().give(Arc::new(world.types().clone()));
+    let restored = load_with::<World>(&bytes, reader).unwrap().0;
+    for mut other in [world.clone(), world.copy_state(&mut Reader::strict()).unwrap(), restored] {
+        assert!(watch.recorded(&other).is_none());
+        std::mem::swap(&mut world, &mut other);
+        assert!(watch.recorded(&world).is_none());
+        assert!(watch.recorded(&other).is_some());
+        std::mem::swap(&mut world, &mut other);
+    }
+    world.get_mut::<Transform>(entity).unwrap().position.x += 1.;
+    assert!(watch.recorded(&world).is_some());
+    watch.clear();
+    assert!(watch.recorded(&world).is_none());
+    let copy = world.clone();
+    watch.sample(&copy);
+    assert!(watch.recorded(&copy).is_some());
+    assert!(watch.recorded(&world).is_none());
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn recording_a_moved_world_preserves_the_save_and_hash_across_rollback() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::MovedLoss;
+    play.step(6);
+    let before = play.copy();
+    let saved = play.save_bytes();
+    let hash = play.hash();
+    play.step(1);
+    assert!(play.host.session.state.order.dolls.is_none());
+    let after = play.save_bytes();
+    let end_hash = play.hash();
+    play.back(&before);
+    assert_eq!(play.hash(), hash);
+    assert!(play.save_bytes() == saved);
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    assert_eq!(report.find(About::Dolls).unwrap().ticks, [7; 2]);
+    assert_eq!(play.hash(), end_hash);
+    assert!(play.save_bytes() == after);
+    assert!(play.host.session.state.order.dolls.is_none());
 }
 
 #[test]
@@ -509,8 +629,8 @@ impl Sample {
         if advanced {
             let step = observation.sample(&self.world);
             for entity in self.limbs {
-                let held = self.world.has::<Joint>(entity);
-                step.solved.insert(entity, Solved { held, asleep, depth: None });
+                let anchors = self.world.get::<Joint>(entity).and_then(|j| j.to_anchor.map(|other| (j.anchor, other)));
+                step.solved.insert(entity, Solved { anchors, asleep, depth: None });
             }
         }
         let beat = Beat { tick, ..Beat::default() };
@@ -660,6 +780,43 @@ fn a_short_script_cannot_hide_a_bad_rest_or_a_missing_joint() {
     sample.world.remove::<Joint>(sample.limbs[1]);
     sample.pose(1, 0.);
     assert_eq!(sample.finish().1[0].fault, "broken");
+}
+
+#[test]
+fn changing_a_live_limb_scale_does_not_refasten_the_anchors_in_the_report() {
+    // First double a parent with a 550 mm offset. Then fasten both ends at non-unit
+    // scales and move the child after the solve, so the real gap must still be seen.
+    for (parent_scale, child_scale, own, moved) in [(1., 1., Vec3::ZERO, 0.), (2., 1.5, Vec3::RIGHT * 0.1, 0.12)] {
+        let mut sample = Sample::new();
+        let [parent, child, _] = sample.limbs;
+        let world = &mut sample.world;
+        for limb in sample.limbs {
+            world.with(limb, Body { group: Some(sample.figure), ..Body::dynamic() }).with(limb, Collider::ball(0.02));
+        }
+        let other = Vec3::UP * 0.55;
+        let joint = world.get_mut::<Joint>(child).unwrap();
+        joint.anchor = own;
+        joint.to_anchor = Some(other);
+        world.get_mut::<Transform>(parent).unwrap().scale = Vec3::ONE * parent_scale;
+        world.insert(child, Transform::at(other * parent_scale - own * child_scale).scaled(Vec3::ONE * child_scale));
+        let mut physics = Physics::new();
+        physics.gravity = Vec3::ZERO;
+        physics.step(world);
+        assert!(physics.joint_force(child).is_some());
+        world.get_mut::<Transform>(parent).unwrap().scale = Vec3::new(1., 2. / parent_scale as f32, 1.);
+        world.get_mut::<Transform>(child).unwrap().scale = Vec3::new(0.5, 1., 1.);
+        physics.sync(world);
+        assert!(physics.joint_force(child).is_some());
+        let mut watch = DollObservation::default();
+        watch.after(world, &physics);
+        world.get_mut::<Transform>(child).unwrap().position.z += moved;
+        sample.falls.record(world, &sample.library, Some(&watch), &Beat { tick: 7, ..Beat::default() });
+        let (fall, findings) = sample.finish();
+        let gap = fall.gap.unwrap();
+        assert!((gap.size - f64::from(moved) * 1000.).abs() < 0.001, "{gap:?}");
+        assert_eq!(findings.iter().any(|f| f.fault == "gap"), moved > 0.);
+        assert!(!findings.iter().any(|f| f.fault == "broken"));
+    }
 }
 
 #[test]

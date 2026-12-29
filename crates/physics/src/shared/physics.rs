@@ -212,6 +212,23 @@ impl Physics {
         let parameters = self.parameters();
         let state = &mut *self.state;
         let listener = Listener::default();
+        // Rapier decides sleep for a whole contact island. A manual sleep
+        // marks one body immediately, but an awake neighbour can keep it in
+        // the solve. A flagged body there feels gravity without the contact
+        // response of a dynamic body. Ask for immediate eligibility instead,
+        // so the solver either parks the island or moves the body normally.
+        let mut pending = Vec::new();
+        for handle in state.islands.active_bodies() {
+            if let Some(body) = state.bodies.get(handle)
+                && body.is_sleeping()
+                && body.is_dynamic()
+            {
+                pending.push((handle, *body.activation()));
+                let active = state.bodies[handle].activation_mut();
+                active.wake_up(false);
+                active.time_until_sleep = 0.;
+            }
+        }
         self.work.pipeline.step(
             inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO }),
             &parameters,
@@ -227,6 +244,14 @@ impl Physics {
             &Rules(parameters.length_unit, &state.groups),
             &listener,
         );
+        for (handle, previous) in pending {
+            let active = state.bodies[handle].activation_mut();
+            if active.sleeping {
+                *active = previous;
+            } else {
+                active.time_until_sleep = previous.time_until_sleep;
+            }
+        }
         self.remember_steps(parameters.num_solver_iterations);
         listener
     }

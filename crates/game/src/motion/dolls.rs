@@ -4,8 +4,8 @@ use super::{About, Fall, Finding, JointAngle, LimbPeak, Recovery};
 use crate::physics::{Body, BodyKind, Character, Collider, Filter, Joint, JointKind, Physics};
 use agentengine_animation::{Animator, Doll, DollPhase, Library, Limb, LimbPlan, Overlay};
 use agentengine_core::Tick;
-use agentengine_world::{Entity, Transform, World};
-use std::collections::BTreeMap;
+use agentengine_world::{Entity, ObservationToken, Transform, World};
+use std::collections::{BTreeMap, HashMap};
 
 #[cfg(test)]
 mod tests;
@@ -19,19 +19,20 @@ const FAST: f64 = 50.;
 /// What can only be seen inside Step::physics. These samples belong to one tick, never to a save.
 #[derive(Default)]
 pub(crate) struct DollObservation {
-    // Cloned worlds can have identical handles. Compare their locations only within this tick,
-    // before copying any measurements to the log. Neither a save nor a hash sees these keys.
-    worlds: BTreeMap<usize, WorldStep>,
+    // Reuse the storage, but match each tick against the world on display at its end.
+    worlds: Vec<WorldStep>,
 }
 
 #[derive(Default)]
 struct WorldStep {
+    token: Option<ObservationToken>,
     lost: Vec<Lost>,
-    solved: BTreeMap<Entity, Solved>,
+    // Lookups only. The order of measurements comes from the world and the limb plan.
+    solved: HashMap<Entity, Solved>,
 }
 
 struct Solved {
-    held: bool,
+    anchors: Option<(agentengine_core::Vec3, agentengine_core::Vec3)>,
     asleep: bool,
     depth: Option<f64>,
 }
@@ -91,19 +92,32 @@ fn disconnected(world: &World, figure: Entity, doll: &Doll, i: usize, part: &Lim
 
 impl DollObservation {
     pub(super) fn clear(&mut self) {
-        self.worlds.clear();
+        for step in &mut self.worlds {
+            step.token = None;
+            step.lost.clear();
+            step.solved.clear();
+        }
     }
 
     fn sample(&mut self, world: &World) -> &mut WorldStep {
-        self.worlds.entry(std::ptr::from_ref(world).addr()).or_default()
+        let token = world.observation_token();
+        // Fill the empty slots in order. A second physics call for the same world shares its slot.
+        let index =
+            self.worlds.iter().position(|step| step.token.is_none_or(|t| t == token)).unwrap_or(self.worlds.len());
+        if index == self.worlds.len() {
+            self.worlds.push(WorldStep::default());
+        }
+        let step = &mut self.worlds[index];
+        step.token = Some(token);
+        step
     }
 
     fn recorded(&self, world: &World) -> Option<&WorldStep> {
-        self.worlds.get(&std::ptr::from_ref(world).addr())
+        self.worlds.iter().find(|step| step.token.is_some_and(|token| token == world.observation_token()))
     }
 
     pub(super) fn lost_joint(&self) -> bool {
-        self.worlds.values().any(|step| !step.lost.is_empty())
+        self.worlds.iter().any(|step| !step.lost.is_empty())
     }
 
     /// A broken chain is discarded before the solver runs. A removed figure has no chain to check.
@@ -142,9 +156,9 @@ impl DollObservation {
             for &entity in &doll.limbs {
                 let asleep = physics.is_asleep(entity);
                 let depth = depth(physics, entity);
-                // A refused joint can keep both its component and its target. Zero force still means fastened.
-                let held = physics.joint_force(entity).is_some();
-                step.solved.insert(entity, Solved { held, asleep, depth });
+                // A refused joint can keep both its component and its target.
+                let anchors = world.get::<Joint>(entity).and_then(|joint| physics.joint_anchors(entity, joint));
+                step.solved.insert(entity, Solved { anchors, asleep, depth });
             }
         }
     }
@@ -283,10 +297,15 @@ impl Falls {
                 let relative = up.rotation.inverse() * here.rotation;
                 let joint = world.get::<Joint>(entity).filter(|joint| joint.to == Some(parent));
                 if let Some(Joint { anchor, to_anchor: Some(other), kind: JointKind::Limb { aim, .. }, .. }) = joint {
-                    if solved.is_some_and(|sample| !sample.held) {
+                    let held = solved.and_then(|sample| sample.anchors);
+                    if solved.is_some() && held.is_none() {
                         own.broken.get_or_insert_with(|| broken(UNFASTENED, Some(part.angles(relative))));
                     }
-                    let gap = (here.matrix() * *anchor).distance_to(up.matrix() * *other) * 1e3;
+                    // The solver baked the scale when it fastened the joint. Use the final visible
+                    // poses, even after a game edit. Without a solve, dolls start with unit limb scales.
+                    let (anchor, other) = held.unwrap_or((*anchor, *other));
+                    let rigid = |place: Transform| place.scaled(agentengine_core::Vec3::ONE).matrix();
+                    let gap = (rigid(here) * anchor).distance_to(rigid(up) * other) * 1e3;
                     peak(&mut fall.gap, bone, tick, gap);
                     if lying {
                         peak(&mut fall.rest_gap, bone, tick, gap);
@@ -384,7 +403,7 @@ pub(crate) fn doll_overlay(world: &World, library: &Library) -> Overlay {
 /// masks that stopped the limb, even when a wall and the floor share a collider.
 fn depth(physics: &Physics, limb: Entity) -> Option<f64> {
     let mut deepest: Option<f64> = None;
-    physics.penetrations(limb, &Filter::all().still(), |_, normal, distance| {
+    physics.penetrations(limb, None, &Filter::all().still(), |_, normal, distance| {
         if normal.y > 0.5 {
             deepest = Some(f64::from(distance).max(deepest.unwrap_or_default()));
         }
