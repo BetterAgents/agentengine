@@ -569,6 +569,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
             fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn #root::Reflect)) -> bool {
                 #of_self #root::Reflect::with_part(#held, key, visit)
             }
+            fn is_cheap(&self, key: &str) -> bool { #of_self #root::Reflect::is_cheap(#held, key) }
             fn is_transient(&self, key: &str) -> bool { #of_self #root::Reflect::is_transient(#held, key) }
             fn when_absent(strict: bool) -> Option<Self> {
                 <#kind as #root::Reflect>::when_absent(strict).map(|v| Self { 0: v })
@@ -693,6 +694,7 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
     let roles = say_roles(roles);
     Ok(quote! {
         fn more_bytes(&self, _: #root::Cost) -> usize { 0 }
+        fn is_cheap(&self, _: &str) -> bool { true }
         fn part_kind(&self) -> #root::Kind {
             let unit = match self { #(#kinds)* };
             if unit { #root::Kind::Leaf } else { #root::Kind::Object }

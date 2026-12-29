@@ -111,11 +111,11 @@ impl<G: Game> State<G> {
         Ok(state)
     }
 
-    pub(crate) fn command(bytes: &[u8], mut reader: Reader) -> Result<G::Command> {
+    pub(crate) fn command(bytes: &[u8], reader: &mut Reader) -> Result<G::Command> {
         let value = agentengine_reflect::serde_json::from_slice(bytes)
             .map_err(|e| Fault::new(format!("a command of the recording is damaged: {e}")))?;
-        let command = G::Command::from_value(&value, &mut reader);
-        reader.finish()?;
+        let command = G::Command::from_value(&value, reader);
+        reader.check()?;
         command.ok_or_else(|| Fault::new(format!("this game has no command {value}")))
     }
 
@@ -302,7 +302,7 @@ impl<G: Game> Simulation for State<G> {
         out.extend(command.to_save().to_string().into_bytes());
     }
     fn read_command(bytes: &[u8]) -> Result<G::Command> {
-        Self::command(bytes, Base::command_reader::<G>())
+        Self::command(bytes, &mut Base::command_reader::<G>())
     }
 }
 

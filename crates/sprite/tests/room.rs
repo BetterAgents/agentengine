@@ -97,6 +97,11 @@ fn a_mod_makes_no_large_map() {
     let refused = faults("'1'", &wide, 32 << 20);
     assert!(refused.iter().any(|f| f.cause.contains("this takes 154 MB, and there is room for 32 MB")), "{refused:?}");
     assert!(refused.iter().all(|f| f.file == "mods/wide/scenes/main.toml" && f.line == 2), "{refused:?}");
+    // The game itself has much room, but a long name comes again with each run.
+    let long = scene(&format!("'4*1 4*{}'", "a".repeat(65)));
+    let refused = Scenes::from_texts([("scenes/main.toml", long)]).check(&types());
+    assert!(refused.iter().any(|f| f.cause.contains("`aaaaaaaaaaaaaaaaaaaa..` is too long")), "{refused:?}");
+    assert!(refused.iter().all(|f| f.file == "scenes/main.toml" && f.line == 2), "{refused:?}");
     // Several share the room, and what is of the game itself takes nothing from it.
     let half = scene("'100000*1'") + "\n" + &scene("'100000*1'").replace("ground]", "hill]");
     let both = modded("'1'", half, 20 << 20).unwrap().check(&types());

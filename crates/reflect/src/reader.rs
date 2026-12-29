@@ -43,6 +43,8 @@ pub struct Reader {
     context: Vec<Arc<dyn Any + Send + Sync>>,
     room: usize,
     made: usize,
+    place: usize,
+    reserved: usize,
     lacks_room: bool,
 }
 
@@ -59,6 +61,8 @@ impl Reader {
             // What the program has saved fits again.
             room: if strict { ROOM } else { usize::MAX },
             made: 0,
+            place: if strict { ROOM } else { usize::MAX },
+            reserved: 0,
             lacks_room: false,
         }
     }
@@ -97,27 +101,43 @@ impl Reader {
     }
     /// Allow less than usual for what a short text stands for, see [`make`](Self::make).
     pub fn room(mut self, bytes: usize) -> Self {
-        self.room = self.room.min(bytes);
+        (self.room, self.place) = (self.room.min(bytes), self.place.min(bytes));
+        self
+    }
+    /// Allow another amount than [`room`](Self::room) for what is only reserved.
+    pub fn place(mut self, bytes: usize) -> Self {
+        self.place = bytes;
         self
     }
     /// A type whose text can stand for more than it says asks before it makes so many bytes. Without room this is a
     /// problem, and it must make nothing.
     pub fn make(&mut self, bytes: usize) -> bool {
-        let Some(left) = self.room.checked_sub(bytes) else {
-            self.lacks_room = true;
-            self.problem(
-                format!("this takes {}, and there is room for {}", size(bytes), size(self.room)),
-                "write less, or divide it into several",
-            );
-            return false;
-        };
+        let Some(left) = self.room.checked_sub(bytes) else { return self.lack(bytes, self.room) };
         self.room = left;
         self.made += bytes;
         true
     }
+    /// The same for what takes no work now and counts as long as it is there, such as the empty place between two tiles.
+    pub fn reserve(&mut self, bytes: usize) -> bool {
+        let Some(left) = self.place.checked_sub(bytes) else { return self.lack(bytes, self.place) };
+        self.place = left;
+        self.reserved += bytes;
+        true
+    }
+    fn lack(&mut self, bytes: usize, room: usize) -> bool {
+        self.lacks_room = true;
+        self.problem(
+            format!("this takes {}, and there is room for {}", size(bytes), size(room)),
+            "write less, or divide it into several",
+        );
+        false
+    }
     /// What all has asked for.
     pub fn made(&self) -> usize {
         self.made
+    }
+    pub fn reserved(&self) -> usize {
+        self.reserved
     }
     /// Whether something was not made because there was no room.
     pub fn lacks_room(&self) -> bool {

@@ -15,6 +15,7 @@ use tempfile::TempDir;
 mod consent;
 #[cfg(feature = "mods-fast")]
 mod engines;
+mod honest;
 mod hostile;
 mod order;
 mod pace;
@@ -200,6 +201,21 @@ fn play(root: &TempDir, names: &[&str]) -> Play<Town> {
     let choices = Selection { active: names.iter().map(|name| Choice::with_code(*name)).collect() };
     Play::with_mods(root.path(), 1, None, &choices).unwrap()
 }
+/// A game with one mod, which has the share of one of so many.
+fn beside(root: &TempDir, sandbox: &dyn Sandbox, mods: usize) -> Play<Town> {
+    let mut play = play(root, &["lamps"]);
+    let session = &mut play.host.session;
+    let base = session.base().clone();
+    let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, &base).0;
+    runner.share = Share::of(mods);
+    let one = &mut runner.mods[0];
+    one.share = runner.share;
+    let limits = one.share.limits;
+    one.module = Some(sandbox.compile(&one.program.as_ref().unwrap().wasm, limits).unwrap());
+    session.run_mods(&["lamps".to_owned()], Box::new(runner));
+    play.still()
+}
+
 /// A game with one mod.
 fn with(wants: &str, wasm: &[u8]) -> (TempDir, Play<Town>) {
     let root = folder();

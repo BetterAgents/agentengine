@@ -50,6 +50,7 @@ struct Found {
     left: usize,
     /// So many bytes have place.
     room: usize,
+    wrong: Option<Fault>,
 }
 
 impl Found {
@@ -58,11 +59,15 @@ impl Found {
         self.all.insert(path, value);
     }
     fn is_full(&self) -> bool {
-        self.left == 0 || self.size > self.room
+        self.left == 0 || self.size > self.room || self.wrong.is_some()
     }
     /// What is at this path below `item`. What a right names can be away for a while, such as an entity.
     fn look(&mut self, item: &dyn Reflect, path: &str, before: &str) {
-        for (path, value) in find_within(item, path, &mut self.left).unwrap_or_default() {
+        let found = find_within(item, path, &mut self.left).unwrap_or_else(|fault| {
+            self.wrong = Some(fault);
+            None
+        });
+        for (path, value) in found.unwrap_or_default() {
             self.add(format!("{before}{path}"), value);
         }
     }
@@ -86,6 +91,9 @@ pub(super) fn gather(paths: &[String], place: &Place, game: &dyn AnyGame, share:
         found.left = found.left.saturating_sub(1 + path.len() / PATH);
         if !of_components(path, place, game, &mut found) {
             found.look(game, path, "");
+        }
+        if let Some(fault) = found.wrong {
+            return Err(Fault { cause: format!("it reads `{path}`, but {}", fault.cause), ..fault });
         }
         if found.is_full() {
             let fix = "narrow `reads` in its mod.toml, or read what the game has counted already";

@@ -326,6 +326,9 @@ impl<T: Reflect> Reflect for Option<T> {
     fn more_bytes(&self, cost: Cost) -> usize {
         self.as_ref().map_or(0, |item| item.more_bytes(cost))
     }
+    fn is_cheap(&self, key: &str) -> bool {
+        self.as_ref().is_none_or(|item| item.is_cheap(key))
+    }
     fn is_transient(&self, key: &str) -> bool {
         self.as_ref().is_some_and(|item| item.is_transient(key))
     }
@@ -384,6 +387,9 @@ impl<T: Reflect> Reflect for Box<T> {
     }
     fn more_bytes(&self, cost: Cost) -> usize {
         (**self).more_bytes(cost)
+    }
+    fn is_cheap(&self, key: &str) -> bool {
+        (**self).is_cheap(key)
     }
     fn is_transient(&self, key: &str) -> bool {
         (**self).is_transient(key)

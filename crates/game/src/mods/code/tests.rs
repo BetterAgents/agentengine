@@ -77,7 +77,7 @@ impl Live for Helper {
     fn answers(&mut self, name: &str) -> bool {
         name == "damage"
     }
-    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<usize>) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: Fits<'_>) -> Value {
         self.count += 1;
         json!(asked.as_f64().unwrap() * 0.7 + f64::from(self.count) * 0.01)
     }
@@ -418,7 +418,7 @@ impl Live for Large {
     fn answers(&mut self, _: &str) -> bool {
         false
     }
-    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<usize>) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: Fits<'_>) -> Value {
         asked.clone()
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -558,7 +558,7 @@ impl Live for Wrong {
     fn answers(&mut self, _: &str) -> bool {
         true
     }
-    fn answer(&mut self, _: Tick, _: &str, _: &Value, _: &dyn Fn(&Value) -> Result<usize>) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, _: &Value, _: Fits<'_>) -> Value {
         json!({"no": "number"})
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -592,7 +592,7 @@ impl Live for Loud {
     fn answers(&mut self, _: &str) -> bool {
         false
     }
-    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<usize>) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: Fits<'_>) -> Value {
         asked.clone()
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -692,7 +692,7 @@ impl Live for Shift {
     fn answers(&mut self, name: &str) -> bool {
         self.now && name == "damage"
     }
-    fn answer(&mut self, _: Tick, _: &str, _: &Value, _: &dyn Fn(&Value) -> Result<usize>) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, _: &Value, _: Fits<'_>) -> Value {
         json!(0.5)
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -854,7 +854,7 @@ impl Live for Pair {
     fn answers(&mut self, name: &str) -> bool {
         name == "more"
     }
-    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<usize>) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: Fits<'_>) -> Value {
         self.count += 1;
         json!(asked.as_f64().unwrap() + f64::from(self.count))
     }
@@ -918,7 +918,7 @@ fn a_mod_sends_only_what_the_game_knows() {
     assert_eq!(sent.collect::<Vec<_>>(), right);
     for command in &right {
         let bytes = command.to_string();
-        let read = |reader: Reader| State::<Room>::command(bytes.as_bytes(), reader).unwrap().to_save();
+        let read = |mut reader: Reader| State::<Room>::command(bytes.as_bytes(), &mut reader).unwrap().to_save();
         assert_eq!(read(Reader::strict()), read(Reader::tolerant()));
     }
     same_in::<Room>(&replay);

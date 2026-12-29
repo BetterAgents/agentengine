@@ -72,7 +72,7 @@ pub(crate) trait AnyGame: Reflect + Any {
     fn read_command(&self, bytes: &[u8], reader: Reader, commands: &mut Commands);
     /// How many parts this has as a command of the game, see [`held`](agentengine_reflect::held). A fault if it is none.
     #[cfg(feature = "mods")]
-    fn check_command(&self, command: &Value, reader: Reader) -> Result<usize>;
+    fn check_command(&self, command: &Value, reader: &mut Reader) -> Result<usize>;
     /// What the game wants to remember of this tick.
     fn previous(&self) -> Option<Box<dyn Any>>;
     /// The first state of the same game.
@@ -225,11 +225,11 @@ impl<G: Game> AnyGame for G {
     fn step(&mut self, commands: &Commands, step: Step<'_, ()>) {
         step.run(self, commands.list());
     }
-    fn read_command(&self, bytes: &[u8], reader: Reader, commands: &mut Commands) {
-        commands.list_mut().extend(State::<G>::command(bytes, reader));
+    fn read_command(&self, bytes: &[u8], mut reader: Reader, commands: &mut Commands) {
+        commands.list_mut().extend(State::<G>::command(bytes, &mut reader));
     }
     #[cfg(feature = "mods")]
-    fn check_command(&self, command: &Value, reader: Reader) -> Result<usize> {
+    fn check_command(&self, command: &Value, reader: &mut Reader) -> Result<usize> {
         // From its text, as whoever plays the recording reads it.
         State::<G>::command(command.to_string().as_bytes(), reader).map(|made| agentengine_reflect::held(&made, ""))
     }

@@ -3,6 +3,7 @@
 //! At the start of a tick each act happens in its order. During the tick the game asks, and the answers come from the
 //! mods. Both are written down as [`Done`]. A copy, a recording and a rewind take them from there, so no mod runs twice.
 use super::log::Log;
+use super::paid::{self, PART, Room, paid};
 use super::reads;
 use super::record::{self, Question};
 use super::rights::{Site, world_at};
@@ -14,7 +15,9 @@ use crate::game::{Game, Place, Sound, Told};
 use crate::session::{Session, State};
 use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
 use agentengine_mods::{Act, Answer, Did};
-use agentengine_reflect::{Cost, Kind, Reader, Reflect, StateHash, Value, closest, held, json, weigh, write_by};
+use agentengine_reflect::{
+    Cost, Kind, Reader, Reflect, StateHash, Value, closest, held, is_open, json, weigh, write_by,
+};
 use agentengine_sim::Replay;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -45,6 +48,9 @@ const BESIDE: usize = 128;
 pub(super) const FOR_AUTHORS: bool = cfg!(not(feature = "packaged"));
 /// So many bytes of what a mod says are shown at once.
 const WORDS: usize = 1024;
+
+/// Whether the game can read this value. What that makes beyond its text goes from the parts that are left.
+pub(crate) type Fits<'a> = &'a dyn Fn(&Value, &mut usize) -> Result<()>;
 
 /// The mods that run beside a game. Only the session that somebody plays has them, and never a copy of it.
 pub(crate) trait Live: Send {
@@ -86,9 +92,8 @@ pub(crate) trait Live: Send {
     }
     /// Whether one of them has the right to answer this question. It stays so from the end of a `tick` to the next one.
     fn answers(&mut self, name: &str) -> bool;
-    /// What they make of the value, one after the other. `fits` says whether the game can read what one has made of it, and
-    /// how many bytes that makes beyond its text.
-    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: &dyn Fn(&Value) -> Result<usize>) -> Value;
+    /// What they make of the value, one after the other. `fits` says whether the game can read what one has made of it.
+    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: Fits<'_>) -> Value;
     /// What they want to keep after a tick. One that has kept the same before can be left out.
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)>;
     /// The game goes on from another state. This is what each had kept there, by its name.
@@ -340,30 +345,33 @@ impl Code {
                 }
                 None => Ok(None),
             };
-            let mut reader = reader(base).room(spent.as_ref().map_or(usize::MAX, |spent| spent.room));
-            let done = right.and_then(|written| {
+            let mut free = usize::MAX;
+            let (left, room) =
+                spent.as_deref_mut().map_or((&mut free, Room::ALL), |spent| (&mut spent.parts, spent.room));
+            let (done, reader) = paid(base, left, room, |reader| {
+                let written = right?;
                 work.done.did.acts.push((who, act.clone()));
                 let made = match act {
                     Act::Tell(text) => {
                         self.heard.say(tick.0, name, &text, told);
                         None
                     }
-                    act => apply(act, name, game, base, &mut reader, told, &mut work.sent)?,
+                    act => apply(act, name, game, base, reader, told, &mut work.sent)?,
                 };
                 Ok((written, made))
             });
             if let Some(spent) = spent.as_mut().filter(|_| reader.lacks_room()) {
                 // It has changed nothing, and whoever computes the tick again does not know how much room there was.
                 work.done.did.acts.pop();
-                spent.is_full = spent.is_short;
+                spent.is_full = spent.is_short && reader.made() == 0;
             }
             if let Some((_, live)) = self.live.as_mut().filter(|_| !played) {
                 if let Ok((written, made)) = &done {
                     if let (Some(written), Some(spent)) = (written, &mut spent) {
                         let now = held(game, &written.path);
-                        // What the act has made was not there when its parts were counted.
-                        let more = now.saturating_sub(written.before).max(reader.made() / PART);
-                        spent.parts = spent.parts.saturating_sub(more);
+                        // What was not there when the parts of the act were counted, nor made by the reader.
+                        let known = written.before + (reader.reserved() + reader.made()) / PART;
+                        spent.parts = spent.parts.saturating_sub(now.saturating_sub(known));
                         live.grew(who, Grown { now, ..written.clone() });
                     }
                     let world = game.world().filter(|_| made.is_some());
@@ -411,13 +419,9 @@ impl Code {
         let own = asked.to_save();
         let value = match live {
             Some((names, live)) => {
-                let room = live.share().limits.answer;
-                let fits = |value: &Value| {
-                    let mut reader = reader(base).room(room);
-                    let read = T::from_value(value, &mut reader).map(drop);
-                    reader.check()?;
-                    read.map(|()| reader.made()).ok_or_else(|| no_fit(value))
-                };
+                let most = live.share().limits.answer / PART;
+                let room = Room { make: most, place: most };
+                let fits = |value: &Value, left: &mut usize| paid::value::<T>(value, base, left, room).map(drop);
                 let answer = live.answer(Tick(work.tick), name, &own, &fits);
                 self.heard.wrong(work.tick, names, live.wrong(), told);
                 answer
@@ -499,17 +503,17 @@ struct Spent {
     parts: usize,
     entities: usize,
     refused: usize,
-    /// So many bytes may the write that comes now make beyond its text.
-    room: usize,
+    /// What the act that comes now may make beyond its text.
+    room: Room,
     /// The store has less room than the tick, so it is the one that is full.
     is_short: bool,
     is_full: bool,
 }
 
-/// One part of the state stands for so many bytes, see [`weigh`].
-const PART: usize = 64;
-/// With so much less than nothing in its store a mod may only remove. A value can become more than its text says, and
-/// otherwise that would have no end.
+/// Deeper in a tree of entities a mod hangs nothing. Whoever asks where an entity is goes the whole way up.
+const HANGS: usize = 64;
+/// With so much less than nothing in its store a mod may only remove and empty. A value can become more than its text says,
+/// and otherwise that would have no end.
 const OWED: i64 = -8192;
 
 /// A part of the state that a mod has written, and how many parts it had and has, see [`held`].
@@ -523,7 +527,7 @@ pub(crate) struct Grown {
 }
 /// A place for an entity counts as so many parts. With that all mods together can take about 60,000 of [`ENTITIES`], and
 /// the game keeps the others.
-const ENTITY: usize = 64;
+pub(super) const ENTITY: usize = 64;
 
 /// So many parts has this value at least when it is in the state.
 fn parts(value: &Value) -> usize {
@@ -546,7 +550,7 @@ impl Spent {
             parts: share.changed,
             entities: share.entities,
             refused: 0,
-            room: usize::MAX,
+            room: Room::ALL,
             is_short: false,
             is_full: false,
         }
@@ -562,23 +566,24 @@ impl Spent {
         store: i64,
         advise: bool,
     ) -> Result<Option<Grown>> {
-        self.room = usize::MAX;
+        self.room = Room::ALL;
         match act {
             Act::Send(command) => {
-                let made = game.check_command(command, reader(base).room(self.parts * PART))?;
-                self.parts = self.parts.saturating_sub(made);
+                let read = |reader: &mut Reader| game.check_command(command, reader);
+                let (held, reader) = paid(base, &mut self.parts, Room::ALL, read);
+                self.parts = self.parts.saturating_sub(held?.saturating_sub(reader.made() / PART));
                 self.has_parts()?;
             }
             Act::Write { path, value } => {
                 let site = site.get_or_insert_with(|| world_at(game));
-                let written = self.write(path.trim_matches('/'), game, site, advise)?;
-                let is_more = store <= 0 && parts(value) > held(game, path);
-                self.is_full = is_more || store < OWED;
+                let written = self.write(path.trim_matches('/'), value, game, site, advise)?;
+                let size = parts(value);
+                self.is_full = store <= 0 && size > held(game, path) || store < OWED && size > 1;
                 if self.is_full {
                     return Err(full());
                 }
                 let store = usize::try_from(store).unwrap_or(0);
-                (self.room, self.is_short) = (self.parts.min(store).saturating_mul(PART), store < self.parts);
+                (self.room, self.is_short) = (Room { make: store, place: store }, store < self.parts);
                 return Ok(Some(written));
             }
             Act::Spawn { prefab, .. } => {
@@ -627,10 +632,11 @@ impl Spent {
         Ok(())
     }
 
-    fn write(&mut self, path: &str, game: &dyn AnyGame, site: &Site, advise: bool) -> Result<Grown> {
+    fn write(&mut self, path: &str, value: &Value, game: &dyn AnyGame, site: &Site, advise: bool) -> Result<Grown> {
         // Nothing at all is the whole state.
         let keys: Vec<&str> = path.split('/').filter(|_| !path.is_empty()).collect();
         site.check()?;
+        is_open(game, path)?;
         let place = site.keys().filter(|own| keys.len() > own.len() + 1 && own.iter().eq(&keys[..own.len()]));
         // A component is copied before one of its parts is changed.
         let mut left = self.parts;
@@ -645,6 +651,11 @@ impl Spent {
                 let (name, mut found) = (keys[own.len()], Err(Fault::new("the world of the game is gone")));
                 reads::at(game, own, &mut |world| {
                     found = called(world, name).ok_or_else(|| missing(world, name, advise));
+                    if let (Ok(one), "parent") = (&found, keys[own.len() + 1])
+                        && let Err(fault) = self.hangs(world, *one, value, advise)
+                    {
+                        found = Err(fault);
+                    }
                 });
                 (Some(found?), keys[..own.len() + 2].iter().map(|key| key.len() + 1).sum::<usize>() - 1)
             }
@@ -656,6 +667,33 @@ impl Spent {
         self.parts = copied.min(shown);
         self.has_parts()?;
         Ok(Grown { at, path: path[..whole].to_owned(), before: held(game, &path[..whole]), now: 0 })
+    }
+
+    /// To move an entity takes a look at those beside it, at all below it and at the way up from its new place.
+    fn hangs(&mut self, world: &World, one: Entity, value: &Value, advise: bool) -> Result<()> {
+        let parent = match value.as_str() {
+            Some(name) => Some(called(world, name).ok_or_else(|| missing(world, name, advise))?),
+            None => None,
+        };
+        let beside = |parent: Option<Entity>| parent.map_or(0, |parent| world.children(parent).len()) / BESIDE;
+        self.parts = self.parts.saturating_sub(beside(world.parent(one)) + beside(parent));
+        let deep = std::iter::successors(parent, |above| world.parent(*above)).take(HANGS + 1).count();
+        let mut below = vec![(one, deep)];
+        while let Some((one, deep)) = below.pop().filter(|_| parent.is_some()) {
+            self.parts = self.parts.saturating_sub(1);
+            self.has_parts()?;
+            if deep > HANGS {
+                let fault = Fault::new(format!("an entity would hang more than {HANGS} below each other"));
+                return Err(fault.fix("hang it on one farther up"));
+            }
+            let children = world.children(one);
+            if children.len() > self.parts {
+                self.parts = 0;
+                return self.has_parts();
+            }
+            below.extend(children.iter().map(|child| (*child, deep + 1)));
+        }
+        Ok(())
     }
 
     fn has_parts(&self) -> Result<()> {
@@ -712,20 +750,10 @@ fn question(name: &str, asked: &dyn Reflect) -> u64 {
     hash.finish()
 }
 
-/// For what a mod says, now or in a recording.
-fn reader(base: &Base) -> Reader {
-    Reader::strict().finite().give(base.types.clone())
-}
-
+/// For what was read and paid before.
 fn read<T: Reflect>(value: &Value, base: &Base) -> Result<T> {
-    let mut reader = reader(base);
-    let read = T::from_value(value, &mut reader);
-    reader.finish()?;
-    read.ok_or_else(|| no_fit(value))
-}
-
-fn no_fit(value: &Value) -> Fault {
-    Fault::new(format!("{value} does not fit here"))
+    let mut left = usize::MAX;
+    paid::value(value, base, &mut left, Room::ALL)
 }
 
 /// What a mod adds is called after it, so it never takes a name that the game has or looks for.
@@ -805,7 +833,7 @@ pub(crate) fn with_sent<G: Game>(
     code.sent = true;
     let mut all = commands.to_vec();
     for value in sent {
-        match State::<G>::command(value.to_string().as_bytes(), base.reader().finite()) {
+        match State::<G>::command(value.to_string().as_bytes(), &mut base.reader().finite()) {
             Ok(command) => all.push(command),
             Err(fault) => code.heard.tell(work.tick, "", fault, told),
         }

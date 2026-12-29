@@ -1,7 +1,7 @@
 //! A grid as text: its rows can be read and written by people and agents.
 use super::{Grid, Neighbours};
 use agentengine_core::{Color, Vec2, Vec3};
-use agentengine_reflect::{Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
+use agentengine_reflect::{Cost, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
 
 mod file {
     use super::*;
@@ -85,6 +85,13 @@ impl Reflect for Grid {
         self.radius.hash_state(hash);
         hash.word(self.version);
         hash.bytes(&self.cells);
+    }
+    /// Its rows are made to show it.
+    fn more_bytes(&self, _: Cost) -> usize {
+        self.cells.len()
+    }
+    fn is_cheap(&self, _: &str) -> bool {
+        false
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.file().each_part(visit)

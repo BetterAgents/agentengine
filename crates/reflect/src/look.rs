@@ -10,12 +10,37 @@ pub fn find(root: &dyn Reflect, path: &str) -> Result<Vec<(String, Value)>> {
 
 /// Like [`find`], for a path that a stranger has written. Each part that is looked at or read takes one from `left`.
 /// `None` if that was not enough. What is not there is no fault, and nobody looks for the name that was meant. `transient`
-/// fields are not there: a save has none, so whoever sees them goes on differently after a load.
-pub fn find_within(root: &dyn Reflect, path: &str, left: &mut usize) -> Option<Vec<(String, Value)>> {
-    let mut walk = Walk { look: &mut lasting, found: Vec::new(), left: Some(left), is_told: false };
+/// fields are not there: a save has none, so whoever sees them goes on differently after a load. A path past
+/// [`is_cheap`](Reflect::is_cheap) is a fault.
+pub fn find_within(root: &dyn Reflect, path: &str, left: &mut usize) -> Result<Option<Vec<(String, Value)>>> {
+    let mut walk =
+        Walk { look: &mut lasting, found: Vec::new(), left: Some(left), is_told: false, any: false, closed: None };
     let done = walk.go(root, &split(path), "", false);
-    let found = walk.found;
-    if *left == 0 { None } else { Some(done.map_or_else(|_| Vec::new(), |()| found)) }
+    let (found, closed) = (walk.found, walk.closed);
+    if let Some(fault) = closed {
+        return Err(fault);
+    }
+    Ok(if *left == 0 { None } else { Some(done.map_or_else(|_| Vec::new(), |()| found)) })
+}
+
+/// Whether a stranger may go down this path: a fault if that is past [`is_cheap`](Reflect::is_cheap). What is not there is
+/// no fault.
+pub fn is_open(root: &dyn Reflect, path: &str) -> Result<()> {
+    fn way(item: &dyn Reflect, keys: &[&str]) -> Result<()> {
+        let Some((key, rest)) = keys.split_first() else { return Ok(()) };
+        if !item.is_cheap(key) {
+            return Err(closed(key));
+        }
+        let mut open = Ok(());
+        item.with_part(key, &mut |part| open = way(part, rest));
+        open
+    }
+    way(root, &split(path))
+}
+fn closed(key: &str) -> Fault {
+    let key = &key[..key.floor_char_boundary(64)];
+    Fault::new(format!("`{key}` is not there by itself: the engine would have to make all that is around it"))
+        .fix("name the whole, or a part that it has by itself, such as one cell of a map")
 }
 
 /// Whether there is something at `path`. Each of its parts takes one from `left`, and one more for each 64 bytes of its
@@ -27,11 +52,15 @@ pub fn weigh(root: &dyn Reflect, path: &str, cost: Cost, left: &mut usize) -> bo
 /// The same without a limit: how much a program holds of what is at `path`. A long name of its place counts too. 0 if
 /// there is nothing.
 pub fn held(root: &dyn Reflect, path: &str) -> usize {
-    let mut left = usize::MAX;
+    held_within(root, path, usize::MAX)
+}
+/// The same for whoever does not count further than `most`.
+pub fn held_within(root: &dyn Reflect, path: &str, most: usize) -> usize {
+    let mut left = most;
     if down(root, &split(path), &mut |item| count(item, Cost::Hold, &mut left)) {
-        left -= path.rsplit('/').next().map_or(0, str::len) / 64;
+        left = left.saturating_sub(path.rsplit('/').next().map_or(0, str::len) / 64);
     }
-    usize::MAX - left
+    most - left
 }
 
 /// Visit what is there without a word if it is not.
@@ -151,7 +180,7 @@ type Look<'a> = &'a mut dyn FnMut(&dyn Reflect) -> Value;
 
 /// `is_told` says whether somebody reads the fault. To look for the name that was meant takes time in a large state.
 fn visit(root: &dyn Reflect, path: &str, is_told: bool, look: Look<'_>) -> Result<Vec<(String, Value)>> {
-    let mut walk = Walk { look, found: Vec::new(), left: None, is_told };
+    let mut walk = Walk { look, found: Vec::new(), left: None, is_told, any: false, closed: None };
     walk.go(root, &split(path), "", false)?;
     Ok(walk.found)
 }
@@ -168,6 +197,10 @@ struct Walk<'a> {
     /// So many parts may still be touched, if there is a limit.
     left: Option<&'a mut usize>,
     is_told: bool,
+    /// The next part is one of those that a `*` stands for.
+    any: bool,
+    /// Why it did not go on.
+    closed: Option<Fault>,
 }
 
 impl Walk<'_> {
@@ -193,18 +226,32 @@ impl Walk<'_> {
         };
         let join = |key: &str| if at.is_empty() { key.to_owned() } else { format!("{at}/{key}") };
         let mut result = Ok(());
+        let any = std::mem::take(&mut self.any);
+        if self.left.is_some() {
+            if item.is_transient(key) {
+                return if starred { Ok(()) } else { Err(Fault::new("")) };
+            }
+            if !item.is_cheap(key) {
+                // Nobody has meant this one, and most have no parts at all.
+                if any {
+                    return Ok(());
+                }
+                self.closed = Some(closed(key));
+                return Err(Fault::new(""));
+            }
+        }
         if key.contains('*') {
             item.each_part(&mut |part| {
                 let is_seen = part.saved || self.left.is_none() || !item.is_transient(part.key);
                 if result.is_ok() && self.spend() && is_seen && fits(key, part.key) {
+                    self.any = true;
                     result = self.go(part.item, rest, &join(part.key), true);
                 }
             });
             return result;
         }
-        let is_seen = self.left.is_none() || !item.is_transient(key);
         let here = item.with_part(key, &mut |part| {
-            if self.spend() && is_seen {
+            if self.spend() {
                 result = self.go(part, rest, &join(key), starred);
             }
         });

@@ -34,6 +34,7 @@ struct Yard {
 enum Order {
     Say(String),
     Show(Frames),
+    Mark(Vec<Cells>),
     Clear,
 }
 impl Game for Yard {
@@ -88,17 +89,27 @@ fn yard(wants: &str, acts: Value, store: i64) -> (TempDir, Play<Yard>) {
     fs::write(prefabs.join("nest.toml"), "spawned = true\nglow.power = 2\n[parts.egg]\nglow.power = 1").unwrap();
     fs::write(prefabs.join("poster.toml"), format!("spawned = true\nsign.text = '{}'", "x".repeat(4 << 20))).unwrap();
     install(root.path(), "lamps", wants, &fixed(acts, json!(1)));
-    let mut play =
-        Play::<Yard>::with_mods(root.path(), 1, None, &Selection { active: vec![Choice::with_code("lamps")] });
-    if let Ok(play) = &mut play {
-        let session = &mut play.host.session;
-        let base = session.base().clone();
-        let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, &base).0;
-        runner.mods.iter_mut().for_each(|one| one.share.store = store);
-        session.run_mods(&["lamps".to_owned()], Box::new(runner));
+    let play = yard_in(&root, store);
+    (root, play)
+}
+/// The same for the mods in this folder.
+fn yard_in(root: &TempDir, store: i64) -> Play<Yard> {
+    let mut names: Vec<String> = fs::read_dir(root.path().join("mods"))
+        .unwrap()
+        .map(|one| one.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    let active = names.iter().map(Choice::with_code).collect();
+    let mut play = Play::<Yard>::with_mods(root.path(), 1, None, &Selection { active }).unwrap();
+    let session = &mut play.host.session;
+    let base = session.base().clone();
+    let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, &base).0;
+    for one in &mut runner.mods {
+        (one.share.store, one.store) = (store, store);
     }
+    session.run_mods(&names, Box::new(runner));
     // A look at the files would bring the usual share back.
-    (root, play.unwrap().still())
+    play.still()
 }
 fn log(play: &Play<Yard>) -> String {
     play.log().iter().map(|line| &line[..line.floor_char_boundary(300)]).collect::<Vec<_>>().join("\n")
@@ -316,10 +327,180 @@ fn a_map_takes_its_memory_from_the_store() {
 fn a_mod_that_owes_much_may_only_remove() {
     let many = |count: usize| json!(["write", "lists", { "a": vec![1; count] }]);
     let acts = json!([many(3000), ["write", "lists/a", [1]], ["remove", "gate"]]);
-    let (_root, mut play) = yard("does = ['write:lists/**', 'remove:*']\nevery = 5", acts, 100);
-    play.step(1);
-    assert_eq!(play.game().world.len(), 2);
-    play.host.session.state.mods_live().grew(0, Grown { now: 9000, path: "x".into(), ..Grown::default() });
-    play.step(5);
+    let (_root, mut play) = yard("does = ['write:lists/**', 'remove:*']\nevery = 5", acts, -10_000);
+    play.step(6);
     assert!(play.game().lists.is_empty() && play.game().world.len() == 1 && log(&play).contains(FULL));
+}
+
+/// 32 rows of 1,568 cells take nearly all that one mod may make in a tick.
+fn wide(last: &str) -> Value {
+    let mut rows = vec!["1568*1".to_owned(); 32];
+    rows[31] += last;
+    json!(rows)
+}
+fn cells_of(play: &Play<Yard>, name: &str) -> usize {
+    let one = play.game().world.find(name).unwrap();
+    play.game().world.get::<Sign>(one).unwrap().cells.count()
+}
+
+/// Whoever makes something pays for it, whatever comes of it.
+#[test]
+fn what_is_made_and_then_refused_is_paid() {
+    let wants = "does = ['write:world/*/sign/**']\nsends = ['*']";
+    let small = json!(["write", "world/gate/sign/cells", ["900*1"]]);
+    let both = json!({ "cells": wide(""), "frames": "0-100000" });
+    for (act, count, store) in [
+        // The last tile of the map is wrong.
+        (json!(["write", "world/hall/sign/cells", wide(" 0*1")]), 1, MUCH),
+        // There is room for the map and not for the frames, also if it is the store that has less.
+        (json!(["write", "world/hall/sign", both]), 1, MUCH),
+        (json!(["write", "world/hall/sign", both]), 200, 4096),
+        (json!(["send", { "Mark": [wide(" 0*1")] }]), 1, MUCH),
+    ] {
+        let mut acts = vec![act.clone(); count];
+        acts.push(small.clone());
+        let (_root, mut play) = yard(wants, Value::Array(acts), store);
+        play.step(1);
+        assert_eq!((cells_of(&play, "hall"), cells_of(&play, "gate")), (0, 0), "{act:.60}: {}", log(&play));
+        play.check().unwrap();
+    }
+    let (_root, mut play) = yard(wants, json!([small]), MUCH);
+    play.step(1);
+    assert_eq!(cells_of(&play, "gate"), 900, "{}", log(&play));
+}
+
+/// The game takes a text away in each tick, as one does with orders. The mod owes only what is there.
+#[test]
+fn what_the_game_has_taken_away_is_no_debt() {
+    let acts = json!([["write", "world/hall/sign/text", "x".repeat(6400)], ["write", "lists/a", vec![1; 100]]]);
+    let (_root, mut play) = yard("does = ['write:world/*/sign/**', 'write:lists/**']", acts, 1000);
+    for tick in 0..300 {
+        play.step(1);
+        let hall = play.game().world.find("hall").unwrap();
+        let sign = play.game_mut().world.get_mut::<Sign>(hall).unwrap();
+        assert_eq!(sign.text.len(), 6400, "tick {tick}: the store is empty, and nothing is there");
+        sign.text.clear();
+        assert_eq!(play.game_mut().lists.remove("a").map(|list| list.len()), Some(100), "tick {tick}");
+    }
+}
+
+/// It wrote only once, so nothing but the look at what is still there can give it back.
+#[test]
+fn what_is_gone_comes_back_without_another_write() {
+    let once = packed(json!([
+        [["write", "world/hall/sign/text", "x".repeat(6400)], ["write", "lists/a", vec![1; 100]]],
+        null
+    ]));
+    let never = packed(json!([[], null]));
+    let tick = "global.get $n i32.eqz if i32.const 1 global.set $n REPLY0 return end REPLY1";
+    let (root, _) = yard("does = ['write:world/*/sign/**', 'write:lists/**']", json!([]), MUCH);
+    let wants = "does = ['write:world/*/sign/**', 'write:lists/**']";
+    install(root.path(), "lamps", wants, &guest("", tick, "unreachable", &[once, never]));
+    let mut play = yard_in(&root, 100_000);
+    let left = |play: &mut Play<Yard>| play.host.session.state.mods_live().store(0);
+    play.step(1);
+    let before = left(&mut play);
+    assert!((99_700..99_800).contains(&before), "{before}: {}", log(&play));
+    let hall = play.game().world.find("hall").unwrap();
+    play.game_mut().world.get_mut::<Sign>(hall).unwrap().text.truncate(640);
+    play.game_mut().lists.clear();
+    // The 16 of a tick would take longer.
+    play.step(3);
+    assert!((99_975..=100_000).contains(&left(&mut play)), "{}", left(&mut play));
+}
+
+/// One mod cannot empty the store of another.
+#[test]
+fn a_mod_does_not_pay_for_what_another_does() {
+    let (root, _) = yard("", json!([]), MUCH);
+    let wants = "does = ['write:world/*/sign/**']";
+    let write = |text: String| fixed(json!([["write", "world/hall/sign/text", text]]), json!(1));
+    install(root.path(), "lamps", wants, &write("x".repeat(6400)));
+    install(root.path(), "moths", wants, &write(String::new()));
+    let mut play = yard_in(&root, 2000);
+    play.step(300);
+    let live = play.host.session.state.mods_live();
+    let left = [live.store(0), live.store(1)];
+    assert!(left[0] > 1800 && left[1] == 2000, "{left:?}: {}", log(&play));
+}
+
+/// A short path must not make the engine write a whole map as text.
+#[test]
+fn nobody_goes_down_to_what_is_only_made_to_be_shown() {
+    for part in ["rows/0", "rows", "at", "ro*"] {
+        let (_root, mut play) = yard(&format!("reads = ['world/*/sign/cells/{part}']"), json!([]), MUCH);
+        play.step(1);
+        assert!(log(&play).contains("is not there by itself"), "{part}: {}", log(&play));
+    }
+    for (path, value, fits) in [("cells/rows", json!(["1"]), false), ("cells/0,0", json!(1), true)] {
+        let act = json!([["write", format!("world/hall/sign/{path}"), value]]);
+        let (_root, mut play) = yard("does = ['write:world/*/sign/**']", act, MUCH);
+        play.step(1);
+        assert_eq!(cells_of(&play, "hall"), usize::from(fits), "{}", log(&play));
+        assert_eq!(log(&play).contains("is not there by itself"), !fits, "{}", log(&play));
+    }
+    // All of it is read by its price.
+    let (_root, mut play) = yard("reads = ['world/*/sign/cells']", json!([]), MUCH);
+    play.step(1);
+    assert!(log(&play).is_empty(), "{}", log(&play));
+}
+
+/// Whoever asks where an entity is goes up all of its parents.
+#[test]
+fn a_mod_hangs_nothing_deep_down_and_pays_for_those_beside() {
+    let row = |play: &mut Play<Yard>, count: usize| {
+        let world = &mut play.game_mut().world;
+        let mut end = world.find("hall").unwrap();
+        for at in 1..count {
+            let next = world.spawn(&if at + 1 == count { "end".to_owned() } else { String::new() });
+            world.attach(next, Some(end)).unwrap();
+            end = next;
+        }
+    };
+    let hangs = |act: Value, count: usize, one: &str| {
+        let (_root, mut play) = yard("does = ['write:world/*/parent']", json!([act]), MUCH);
+        row(&mut play, count);
+        play.step(1);
+        let world = &play.game().world;
+        (world.parent(world.find(one).unwrap()).is_some(), log(&play))
+    };
+    for (count, fits) in [(64, true), (65, false)] {
+        // Below the last one, and all of them below another. The gate itself is one more.
+        for (one, to, count) in [("gate", "end", count), ("hall", "gate", count)] {
+            let (is_there, told) = hangs(json!(["write", format!("world/{one}/parent"), to]), count, one);
+            assert_eq!(is_there, fits, "{one}: {count}, {told}");
+            assert_eq!(told.contains("below each other"), !fits, "{told}");
+        }
+    }
+    let there = json!(["write", "world/gate/parent", "hall"]);
+    let back = json!(["write", "world/gate/parent", null]);
+    let (_root, mut play) = yard("does = ['write:world/*/parent']", json!([there, back, there, back]), MUCH);
+    let world = &mut play.game_mut().world;
+    let hall = world.find("hall").unwrap();
+    for _ in 0..200_000 {
+        let one = world.spawn("");
+        world.attach(one, Some(hall)).unwrap();
+    }
+    play.step(1);
+    assert!(log(&play).contains("too large for one tick"), "{}", log(&play));
+}
+
+/// With a debt it still makes smaller what is there.
+#[test]
+fn a_mod_can_always_empty_what_it_has_written() {
+    let wants = "does = ['write:world/*/sign/**']";
+    for (store, act, goes) in [
+        (-5, json!(["write", "world/hall/sign/text", "x".repeat(640)]), true),
+        (-10_000, json!(["write", "world/hall/sign/text", ""]), true),
+        (-10_000, json!(["write", "world/hall/sign/pages", []]), true),
+        (-10_000, json!(["write", "world/hall/sign/size", 0]), true),
+        (-10_000, json!(["write", "world/hall/sign/text", "x".repeat(640)]), false),
+    ] {
+        let (_root, mut play) = yard(wants, json!([act]), store);
+        let hall = play.game().world.find("hall").unwrap();
+        let sign = play.game_mut().world.get_mut::<Sign>(hall).unwrap();
+        (sign.text, sign.pages, sign.size) = ("x".repeat(6400), vec![1; 100], 3.);
+        play.step(1);
+        assert_eq!(log(&play).contains(FULL), !goes, "{act:.60}: {}", log(&play));
+    }
 }

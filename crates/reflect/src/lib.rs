@@ -21,7 +21,8 @@ pub use fields::{Group, same_name, whole};
 #[doc(hidden)]
 pub use fields::{hash_added, says_something};
 pub use look::{
-    find, find_within, fits, held, meant, outline, state_hash, variant, weigh, write, write_by, write_value, write_with,
+    find, find_within, fits, held, held_within, is_open, meant, outline, state_hash, variant, weigh, write, write_by,
+    write_value, write_with,
 };
 pub use reader::{Problem, Reader, exact};
 pub use roles::{LeftOut, Marked};
@@ -132,6 +133,13 @@ pub trait Reflect: Send + Sync {
             }
         });
         found
+    }
+
+    /// Whether the part with this key is there without making the whole. A stranger goes down to no other part, because a
+    /// short path would make the engine do much work. A key with a `*` asks for [`each_part`](Self::each_part). A type
+    /// that makes its parts only to show them says no, and tells in `more_bytes` how much that is.
+    fn is_cheap(&self, _key: &str) -> bool {
+        self.part_kind() != Kind::Leaf
     }
 
     /// Whether the field with this key is `transient`. An `added` one is not, also while a save leaves it out.

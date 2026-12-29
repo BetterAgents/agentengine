@@ -340,6 +340,8 @@ A mod sees and writes nothing that a save leaves out: a `transient` field is no 
 An entity has one name here: `#2` finds only one that has no other name. `get` goes
 down into a value, so `world/*/lamp` is enough for `world/hall/lamp/power`. It gives `None` for what is not there. If no
 right stands for the path, the log says so once. `log(..)` writes there too, for whoever develops the mod.
+Some parts are only made to be shown, and nobody can name them alone: the rows of a tile map, the cells of a navigation
+grid, the shapes of a mesh. Read or write the whole value. One cell of a tile map can be written, as in `cells/3,4`.
 
 All mods see the state as it was before the tick. Then their requests happen, one mod after the other in the order of the
 player, and then the step of the game with the commands of the player before those of the mods. An answer goes from mod to
@@ -422,10 +424,16 @@ What it means for a mod in Rust:
 - Each name that a path goes past is a part. `world/*/lamp/power` looks at each entity, so it costs more in a larger
   world, also if another mod has made it larger. Name what you read: `world/*/*` looks at everything.
 - A part is one value, or 64 bytes of a text or a tile map. What a short text stands for counts as if it were written out:
-  `1000*7` in the rows of a map, or `"0-100"` for frames. One without room makes nothing.
-- What a mod adds to the state takes from its store until it is gone, whoever removes it: an entity 64 parts and its
-  components, a longer text or list the difference. 16 parts come back in each tick for all mods together. With an empty
-  store a mod adds nothing more. That is no mistake, and what makes nothing larger goes on.
+  `1000*7` in the rows of a map, or `"0-100"` for frames. One without room makes nothing. What was made counts, also if
+  the rest of the value has a mistake and nothing is written.
+- To write a value costs as much as a copy of its component. For one cell of a tile map that is one part for each four
+  squares of 32 by 32 cells, so fill a large map with some cells in each tick.
+- What a mod adds to the state takes from its store until it is gone, whoever removes it or makes it shorter: an entity
+  64 parts and its components, a longer text or list the difference. What others do is seen some ticks later. 16 parts
+  come back in each tick for all mods together. With an empty store a mod adds nothing more. That is no mistake, and what
+  makes nothing larger goes on. If it owes more than 8,192 parts, it can only remove and write empty values or numbers.
+- A mod hangs entities at most 64 below each other. A new parent costs one part for each entity that moves with it, and
+  some for those beside it.
 - A list of rights with more than 512 bytes makes each thing that the mod asks for count for one more with each 512
   bytes. A right has at most 16 keys, and two `/` have at most four `*` between them. The name of
   a command has at most 512 bytes. A mod keeps at most 64 KiB.
@@ -451,7 +459,8 @@ What happens when the share is over:
   loads or starts again. The page has it in `fault`. That happens only in a build for players, in the window. Elsewhere
   the log only tells it, and a recording plays the same. A mod that stays below 12 ms divided by the number of mods never
   goes off for that. One above it on a slow computer can, although it keeps all limits. One that stalls the game now and
-  then stays on, because that could be the computer.
+  then stays on, because that could be the computer. The net sees only what the mods and their acts take. It does not see
+  what the engine does later because of them, such as drawing what they have added.
 - Some rights let a mod give the engine much work with one number, and nobody counts that: to write or spawn `terrain`,
   `scatter` or particles, or to write a navigation grid or the links of a mesh. Give them only if the game needs it.
 - With the feature `mods-fast` the fuel ends at another place. Whoever compares two runs that both run mods needs the same

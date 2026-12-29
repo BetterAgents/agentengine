@@ -74,7 +74,8 @@ enum without data be the key of a `BTreeMap`.
   problem, and all problems are told at once. A save is read by a tolerant one, so it survives new and
   removed fields.
 - A type written by hand whose text can stand for more than it says, such as `1000*7`, asks `reader.make(bytes)` first and
-  makes nothing if that is `false`. A strict reader has room for 512 MB, and `room` gives it less.
+  makes nothing if that is `false`. A strict reader has room for 512 MB, and `room` gives it less. `reserve` asks for what
+  takes no memory, but work later, such as the empty place between two tiles.
 - `weigh` and `held` count what a value takes, for whoever has a limit: one for each part, and one for 64 bytes of its text. A
   type that holds more than it shows as JSON tells it in `more_bytes`.
 - A rotation can be written as `[x, y, z]` in degrees, a colour as `"#ff8800"` or `"orange"`.

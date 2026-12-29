@@ -1,6 +1,7 @@
 //! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
-use super::code::{Broken, FOR_AUTHORS, Grown, Keeps, Live, REFUSED, Wrong};
+use super::code::{Broken, ENTITY, FOR_AUTHORS, Fits, Grown, Keeps, Live, REFUSED, Wrong};
+use super::paid::PART;
 use super::reads::{Place, at, gather};
 use super::rights::{Rights, Site, digest, world_at};
 use super::share::{Share, WINDOW};
@@ -9,8 +10,8 @@ use crate::any::AnyGame;
 use crate::base::Base;
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_mods::{Act, Module, Running, Sandbox, pack};
-use agentengine_reflect::{Map, Value, serde_json};
-use agentengine_world::{Entity, World};
+use agentengine_reflect::{Map, Value, held_within, serde_json};
+use agentengine_world::Entity;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -49,6 +50,25 @@ pub(crate) struct Runner {
 /// So many entities with something from a mod are looked at in a tick, whether they are still there. More than a mod can
 /// add.
 const SWEPT: usize = 512;
+/// To see how much of it is still there takes longer, so a mod has a quarter of its share for that. One look takes as long
+/// as so many parts.
+const WEIGHED: usize = 4;
+const LOOK: usize = 8;
+
+/// How much of what a mod has made is still there, up to that.
+fn still((at_entity, path): &Made, made: usize, world: Option<&[String]>, game: &dyn AnyGame) -> usize {
+    let Some(one) = *at_entity else { return held_within(game, path, made) };
+    let mut now = 0;
+    at(game, world.unwrap_or_default(), &mut |world| {
+        // The game can have given it another name.
+        let label = world.label(one);
+        now = match path.rsplit('/').next().unwrap_or_default() {
+            "" => ENTITY.min(made) + held_within(world, &label, made.saturating_sub(ENTITY)),
+            component => held_within(world, &format!("{label}/{component}"), made),
+        };
+    });
+    now
+}
 
 /// The net below the limits that are counted: no list of prices can be proven to be complete. It is all that depends on
 /// the computer, so it only tells, unless somebody plays: see [`Live::watch`]. A recording has what the mods did, also
@@ -130,6 +150,7 @@ struct One {
     /// What each place has from this mod, and where the search for entities that are gone goes on.
     made: BTreeMap<Made, usize>,
     swept: Option<Made>,
+    weighed: Option<Made>,
     /// The window after the last one in which somebody has looked for a name that it could have meant.
     advised: u64,
 }
@@ -276,9 +297,7 @@ impl Live for Runner {
         let mut acts = Vec::new();
         for (who, one) in (0..).zip(&mut self.mods) {
             let began = Instant::now();
-            if let Some(keys) = self.place.keys() {
-                at(game, keys, &mut |world| one.sweep(world));
-            }
+            one.sweep(self.place.keys(), game);
             one.store = (one.store + one.share.filled).min(one.share.store);
             let wanted = one.tick(tick, &self.place, game).unwrap_or_else(|fault| {
                 self.wrong.push(one.wrong(who, fault));
@@ -367,7 +386,7 @@ impl Live for Runner {
         self.answering(name).iter().any(|who| self.mods[usize::from(*who)].open)
     }
 
-    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: &dyn Fn(&Value) -> Result<usize>) -> Value {
+    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: Fits<'_>) -> Value {
         let mut value = asked.clone();
         for &who in &*self.answering(name) {
             let one = &mut self.mods[usize::from(who)];
@@ -387,15 +406,21 @@ impl Live for Runner {
                 // Each answer is written down, also one that changes nothing.
                 Ok(answer) if !one.spend(tick, HASH + text(&answer)) => self.wrong.push(one.wrong(who, too_much())),
                 Ok(answer) if pack::same(&answer, &value) => {}
-                Ok(answer) => match fits(&answer) {
-                    // What a short text stands for counts as if it were written out.
-                    Ok(made) if made > 0 && !one.spend(tick, made) => self.wrong.push(one.wrong(who, too_much())),
-                    Ok(_) => value = answer,
-                    Err(fault) => {
-                        let cause = format!("its answer to `{name}`: {}", fault.cause);
-                        self.wrong.push(one.wrong(who, Fault { cause, ..fault }));
+                Ok(answer) => {
+                    // What a short text stands for counts as if it were written out, also if it does not fit.
+                    let had = one.share.text.saturating_sub(one.used.1) / PART;
+                    let mut left = had;
+                    let done = fits(&answer, &mut left);
+                    let made = (had - left) * PART;
+                    match done {
+                        _ if made > 0 && !one.spend(tick, made) => self.wrong.push(one.wrong(who, too_much())),
+                        Ok(()) => value = answer,
+                        Err(fault) => {
+                            let cause = format!("its answer to `{name}`: {}", fault.cause);
+                            self.wrong.push(one.wrong(who, Fault { cause, ..fault }));
+                        }
                     }
-                },
+                }
                 Err(fault) => {
                     one.failed = true;
                     if !skipped {
@@ -563,6 +588,7 @@ impl One {
             store: 0,
             made: BTreeMap::new(),
             swept: None,
+            weighed: None,
             advised: 0,
         }
     }
@@ -650,28 +676,58 @@ impl One {
         fits
     }
 
-    /// Whoever writes a text shorter gets back what it took before, but nothing for what the game has made.
+    /// Whoever writes a text shorter gets back what it took before, but nothing for what the game has made. It owes no more
+    /// than is there: somebody else can have made it shorter in between.
     fn grew(&mut self, Grown { at, path, before, now }: Grown) {
         let key = (at, path);
         let made = self.made.get(&key).copied().unwrap_or(0);
-        let after = (made + now).saturating_sub(before);
-        self.store += made as i64 - after as i64;
-        if after > 0 {
-            self.made.insert(key, after);
+        self.owes(key, made, (made + now).saturating_sub(before).min(now));
+    }
+    fn owes(&mut self, key: Made, before: usize, now: usize) {
+        self.store += before as i64 - now as i64;
+        if now > 0 {
+            self.made.insert(key, now);
         } else {
             self.made.remove(&key);
         }
     }
 
-    /// Give back what was in entities that are gone, whoever has removed them.
-    fn sweep(&mut self, world: &World) {
-        let from = self.swept.take().map_or(Bound::Unbounded, Bound::Excluded);
-        let some: Vec<_> =
-            self.made.range((from, Bound::Unbounded)).take(SWEPT).map(|(made, _)| made.clone()).collect();
-        self.swept = some.last().filter(|_| some.len() == SWEPT).cloned();
-        for made in some.into_iter().filter(|(at, _)| at.is_some_and(|at| !world.contains(at))) {
-            self.store += self.made.remove(&made).unwrap_or(0) as i64;
+    /// Give back what is gone, whoever has removed it or made it shorter.
+    fn sweep(&mut self, world: Option<&[String]>, game: &dyn AnyGame) {
+        // To see whether an entity is there takes nearly nothing.
+        for key in self.next(&self.swept, SWEPT) {
+            let mut is_there = key.0.is_none();
+            if let (Some(one), Some(world)) = (key.0, world) {
+                at(game, world, &mut |world| is_there = world.contains(one));
+            }
+            if !is_there {
+                let made = self.made[&key];
+                self.owes(key.clone(), made, 0);
+            }
+            self.swept = Some(key);
         }
+        let mut left = self.share.changed / WEIGHED;
+        for key in self.next(&self.weighed, left / LOOK + 1) {
+            let made = self.made[&key];
+            let now = still(&key, made, world, game);
+            if now < made {
+                self.owes(key.clone(), made, now);
+            }
+            self.weighed = Some(key);
+            left = left.saturating_sub(LOOK + now);
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    /// Those after this one, and from the first again after the last.
+    fn next(&self, last: &Option<Made>, count: usize) -> Vec<Made> {
+        let from = last.clone().map_or(Bound::Unbounded, Bound::Excluded);
+        let next: Vec<_> = self.made.range((from, Bound::Unbounded)).take(count).map(|(key, _)| key.clone()).collect();
+        if !next.is_empty() {
+            return next;
+        }
+        self.made.keys().take(count).cloned().collect()
     }
 
     /// What it has written into its log in this tick, and while it began.
@@ -743,7 +799,8 @@ impl One {
         };
         let running = Running::start(&*module, &self.name, limits, own, settings, &reads)?;
         self.begun = running.log().to_owned();
-        (self.store, self.made, self.swept) = (self.share.store, BTreeMap::new(), None);
+        (self.store, self.made) = (self.share.store, BTreeMap::new());
+        (self.swept, self.weighed) = (None, None);
         self.running = Some(running);
         self.pending = pending;
         Ok(())

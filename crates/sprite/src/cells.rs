@@ -145,6 +145,8 @@ pub(crate) fn place_of(x: i32, y: i32) -> (ChunkPlace, usize) {
 /// legend = { "#" = "grass", "o" = 12 }      # A dot and a space are empty.
 /// ```
 ///
+/// The name of a terrain has at most 64 bytes.
+///
 /// A letter can stand for an entity instead: write `o = "."` here and `at = { letter = "o", rows = "$plan" }` there,
 /// with the rows as one of the `values` of the scene.
 ///
@@ -161,6 +163,9 @@ pub struct Cells {
     chunks: BTreeMap<ChunkPlace, Arc<Chunk>>,
     /// Names, and what they add to the sum. The order depends on the past, so nobody may see it.
     terrains: Vec<(String, u64)>,
+    /// About how long the text of all runs is, as `rows` writes them. Kept up to date, so that nobody goes through the
+    /// cells to know what a map holds.
+    text: usize,
 }
 
 impl Cells {
@@ -261,10 +266,20 @@ impl Cells {
 
     fn put(&mut self, [x, y]: [i32; 2], code: Code) {
         let (place, within) = place_of(x, y);
-        let old = self.chunks.get(&place).map_or(0, |chunk| chunk.cells[within]);
+        let there = self.chunks.get(&place);
+        let old = there.map_or(0, |chunk| chunk.cells[within]);
         if old == code {
             return;
         }
+        // Those beside it can lie in other chunks.
+        let beside = |by: i32| match (there, x.rem_euclid(SIDE) + by) {
+            (Some(chunk), 0..SIDE) => chunk.cells[within.wrapping_add_signed(by as isize)],
+            (None, 0..SIDE) => 0,
+            _ => x.checked_add(by).map_or(0, |x| self.code(x, y)),
+        };
+        let (left, right) = (beside(-1), beside(1));
+        let runs = |code: Code| self.run_from(left, code) + self.run_from(code, right);
+        let text = self.text + runs(code) - runs(old);
         let part = |code: Code| self.part_of_sum(within, code);
         let change = part(old) ^ part(code);
         let empty = || Arc::new(Chunk { cells: [0; (SIDE * SIDE) as usize], sum: 0, used: 0 });
@@ -275,6 +290,12 @@ impl Cells {
         if chunk.used == 0 {
             self.chunks.remove(&place);
         }
+        self.text = text;
+    }
+    /// The text of the run that begins with this cell, if one does.
+    fn run_from(&self, left: Code, code: Code) -> usize {
+        let name = |code: Code| if code & TERRAIN == 0 { 0 } else { self.terrains[number_of(code)].0.len() };
+        if code == 0 || code == left { 0 } else { RUN + name(code) }
     }
     /// The same for two maps with the same tiles, also when their terrains have other numbers.
     fn part_of_sum(&self, within: usize, code: Code) -> u64 {
@@ -463,7 +484,11 @@ fn have_place<'a>(new: impl Iterator<Item = &'a str>, known: usize, reader: &mut
     let (new, mut bytes) = (new.collect::<BTreeSet<_>>(), 0);
     for name in &new {
         if name.len() > NAME {
-            reader.problem(format!("the name of a terrain has at most {NAME} bytes"), "give it a shorter one");
+            let begin = &name[..name.floor_char_boundary(20)];
+            reader.problem(
+                format!("`{begin}..` is too long: the name of a terrain has at most {NAME} bytes"),
+                "give it a shorter one, here and in the file of the tiles",
+            );
             return false;
         }
         bytes += size_of::<(String, u64)>() + name.len();
@@ -491,22 +516,14 @@ impl Cells {
         };
         long(&mut places().map(|(y, _)| y)).saturating_mul(long(&mut places().map(|(_, x)| x)))
     }
-    /// The text of all runs, as `rows` writes them.
-    fn text(&self) -> usize {
-        let name = |code: Code| if code & TERRAIN == 0 { 0 } else { self.terrains[number_of(code)].0.len() };
-        let runs = self.chunks.iter().flat_map(|((y, x), chunk)| {
-            let left = self.chunks.get(&(*y, x - 1));
-            let before = move |i: usize| match i % SIDE as usize {
-                0 => left.map_or(0, |left| left.cells[i + SIDE as usize - 1]),
-                _ => chunk.cells[i - 1],
-            };
-            (0..).zip(&chunk.cells).filter(move |(i, code)| **code != 0 && **code != before(*i)).map(|(_, code)| *code)
-        });
-        runs.map(|code| RUN + name(code)).sum()
+    /// Bytes of a square of cells, for a reader that makes the map in another way.
+    pub(crate) const CHUNK: usize = size_of::<Chunk>();
+    pub(crate) fn has_chunk(&self, [x, y]: [i32; 2]) -> bool {
+        self.chunks.contains_key(&place_of(x, y).0)
     }
-    /// What the map takes, for a reader that has made it in another way.
+    /// And of the empty place between all of them.
     pub(crate) fn rectangle(&self) -> usize {
-        self.spread(None).saturating_mul(EMPTY + size_of::<Chunk>())
+        self.spread(None).saturating_mul(EMPTY)
     }
     /// The same question for one cell. A single tile far away makes a map between the two.
     fn may_set(&self, cell @ [x, y]: [i32; 2], tile: &Tile, reader: &mut Reader) -> bool {
@@ -522,7 +539,8 @@ impl Cells {
         let more = self.spread(Some(cell)) - self.spread(None);
         let chunk = if self.chunks.contains_key(&place_of(x, y).0) { 0 } else { size_of::<Chunk>() };
         have_place(new.into_iter(), self.terrains.len(), reader)
-            && reader.make(more.saturating_mul(EMPTY).saturating_add(chunk))
+            && reader.reserve(more.saturating_mul(EMPTY))
+            && reader.make(chunk)
     }
 }
 
@@ -541,9 +559,9 @@ impl Reflect for Cells {
         let empty = self.spread(None).saturating_mul(EMPTY);
         names.saturating_add(match cost {
             // Copies share the chunks.
-            Cost::Copy => empty / 4,
-            Cost::Show => (empty / 4).saturating_add(self.text()),
-            Cost::Hold => empty.saturating_add(self.chunks.len() * size_of::<Chunk>() + self.text()),
+            Cost::Copy => self.chunks.len() * size_of::<(ChunkPlace, Arc<Chunk>)>(),
+            Cost::Show => (empty / 4).saturating_add(self.text),
+            Cost::Hold => empty.saturating_add(self.chunks.len() * size_of::<Chunk>() + self.text),
         })
     }
     fn to_save(&self) -> Value {
@@ -561,6 +579,9 @@ impl Reflect for Cells {
         let (at, rows) = self.rows();
         visit(Part { key: "at", item: &at, saved: true });
         visit(Part { key: "rows", item: &rows, saved: true });
+    }
+    fn is_cheap(&self, key: &str) -> bool {
+        cell(key).is_some()
     }
     fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn Reflect)) -> bool {
         if let Some(cell) = cell(key) {
@@ -732,7 +753,7 @@ mod tests {
         let set = |cells: &mut Cells, path: &str, value: &str, room: usize| {
             let mut reader = Reader::strict().room(room);
             cells.set_at(&[path], &json!(value), &mut reader);
-            (reader.made(), reader.finish().map_err(|fault| fault.to_string()))
+            (reader.made() + reader.reserved(), reader.finish().map_err(|fault| fault.to_string()))
         };
         let mut cells = Cells::default();
         let chunk = EMPTY + size_of::<Chunk>();
@@ -777,6 +798,36 @@ mod tests {
         }
     }
 
+    fn text_of(cells: &Cells) -> usize {
+        cells.codes().map(|([x, y], code)| cells.run_from(cells.code(x - 1, y), code)).sum()
+    }
+    /// Also when tiles come and go in any order, and at the edges of the chunks.
+    #[test]
+    fn the_length_of_the_text_stays_right() {
+        let mut cells = Cells::default();
+        let mut seed = 1_u32;
+        for step in 0..20_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [x, y] = [seed >> 8 & 127, seed >> 16 & 3].map(|at| at as i32 - 50);
+            match seed >> 24 & 3 {
+                0 => cells.clear([x, y]),
+                1 => cells.set([x, y], "grass"),
+                number => cells.set([x, y], number),
+            }
+            if step % 1000 == 0 {
+                assert_eq!(cells.text, text_of(&cells));
+            }
+        }
+        cells.fill([-50, -50, 128, 4], 1);
+        assert_eq!(cells.text, 4 * RUN);
+        for x in [i32::MIN, i32::MAX] {
+            cells.set([x, 0], 1);
+            cells.clear([x, 0]);
+        }
+        (-50..78).for_each(|x| (-50..-46).for_each(|y| cells.clear([x, y])));
+        assert_eq!((cells.text, cells.is_empty()), (0, true));
+    }
+
     /// Whoever counts for a limit must not find less than there is.
     #[test]
     fn a_map_is_counted_for_what_it_holds_and_shows() {
@@ -795,6 +846,7 @@ mod tests {
             let memory = cells.chunks.len() * size_of::<Chunk>();
             let text = cells.to_value().to_string().len();
             let held = cells.more_bytes(Cost::Hold);
+            assert_eq!(cells.text, text_of(&cells));
             assert!(held >= memory + text / 2 && made >= held, "{made}, {held}, {memory}, {text}");
             assert!(2 * cells.more_bytes(Cost::Show) >= text, "{} {text}", cells.more_bytes(Cost::Show));
             assert!(from_stranger(&value, made - 1).is_err());

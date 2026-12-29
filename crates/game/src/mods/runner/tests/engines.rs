@@ -6,20 +6,6 @@ use agentengine_mods::{Wasmi, Wasmtime};
 fn on(root: &TempDir, sandbox: &dyn Sandbox) -> Play<Town> {
     beside(root, sandbox, 1)
 }
-/// The same with the share that it has as one of so many.
-fn beside(root: &TempDir, sandbox: &dyn Sandbox, mods: usize) -> Play<Town> {
-    let mut play = play(root, &["lamps"]);
-    let session = &mut play.host.session;
-    let base = session.base().clone();
-    let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, &base).0;
-    runner.share = Share::of(mods);
-    let one = &mut runner.mods[0];
-    one.share = runner.share;
-    let limits = one.share.limits;
-    one.module = Some(sandbox.compile(&one.program.as_ref().unwrap().wasm, limits).unwrap());
-    session.run_mods(&["lamps".to_owned()], Box::new(runner));
-    play.still()
-}
 
 #[test]
 fn both_give_the_same_states_and_recordings() {

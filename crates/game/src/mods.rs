@@ -19,6 +19,7 @@ pub(crate) mod code;
 mod log;
 mod manifest;
 mod package;
+mod paid;
 mod reads;
 pub(crate) mod record;
 mod rights;

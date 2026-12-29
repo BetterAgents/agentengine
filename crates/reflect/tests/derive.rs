@@ -352,7 +352,7 @@ struct Ship {
 fn what_a_stranger_reads_has_no_transient_fields() {
     let haul = Some(Box::new(Haul::Heavy { weight: 2., shine: 3. }));
     let ship = Ship { crew: Crew { shout: 7., size: 1, ..Default::default() }, haul, flag: 0, wake: vec![1.] };
-    let found = |path: &str| find_within(&ship, path, &mut 1000).unwrap();
+    let found = |path: &str| find_within(&ship, path, &mut 1000).unwrap().unwrap();
     let whole = found("").remove(0).1;
     // A field that came later has its default, which a save leaves out.
     assert_eq!((&whole["flag"], &whole["haul"]), (&json!(0), &json!({"heavy": {"weight": 2.}})));
@@ -695,6 +695,6 @@ fn a_long_text_weighs_more_than_one_part() {
     assert!(weight(&BTreeSet::from([text.clone()])) > 100);
     assert!(weight(&json!([{ "deep": text }])) > 100 && weight(&json!(vec![0; 6400])) > 100);
     // A read takes the same before anything is copied.
-    assert!(find_within(&Label(text.clone()), "", &mut 100).is_none());
-    assert_eq!(find_within(&Label(text), "", &mut 102).unwrap().len(), 1);
+    assert!(find_within(&Label(text.clone()), "", &mut 100).unwrap().is_none());
+    assert_eq!(find_within(&Label(text), "", &mut 102).unwrap().unwrap().len(), 1);
 }

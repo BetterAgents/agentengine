@@ -72,7 +72,7 @@ slopes = { 30 = [0, 1] }                            # Ground that rises to the r
 ```
 
 A map is text too: `Tilemap::from_text("tiles.png", "gg..g", &[('g', "grass")])`. A tile `12xy` is number 12 with both
-flips, and `1:12` is from the second set. `problems(&world, &art)` lists wrong names, frames, clips and tiles.
+flips, `1:12` is from the second set. A terrain has a name of at most 64 bytes. `problems(&world, &art)` lists mistakes.
 
 ## Rules
 

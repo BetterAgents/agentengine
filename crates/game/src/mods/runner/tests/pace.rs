@@ -52,7 +52,7 @@ fn a_tick_with_a_hundred_reads() {
         let asked = json!(2.);
         let answer = median(|at| {
             runner.tick(Tick(at), &*game, &base);
-            black_box(runner.answer(Tick(at), "damage", &asked, &|_| Ok(0)));
+            black_box(runner.answer(Tick(at), "damage", &asked, &|_, _| Ok(())));
         });
         runner.mods[0].program.as_mut().unwrap().every = 1_000_000;
         let idle = median(|at| drop(black_box(runner.tick(Tick(at + 1), &*game, &base))));
@@ -147,6 +147,7 @@ fn the_lasting_cost_of_mods_below_their_limits() {
         "maps",
         "beside",
         "shows",
+        "cells",
         "all",
         "all with calls",
     ]);
@@ -189,6 +190,10 @@ fn lasting(what: &str, mods: usize) -> String {
         }
         for at in 0..if has("beside") { below(share.changed) / 170 } else { 0 } {
             acts.push(json!(["write", format!("world/lamp-{at}/field"), { "size": at }]));
+        }
+        // One cell of a map that is as large as it may be for that, there and back.
+        for at in 0..if has("cells") { share.acts.min(2 * LETTERS) } else { 0 } {
+            acts.push(json!(["write", format!("world/lamp-{}/field/cells/0,0", at / 2), 2 + at % 2]));
         }
         let left = share.acts - acts.len();
         let kind = ["writes", "sends", "tells", "large"].into_iter().find(|kind| has(kind));
@@ -257,11 +262,12 @@ fn lasting(what: &str, mods: usize) -> String {
             world.insert(one, Lamp { power: 1. });
             if at < LETTERS {
                 world.insert(one, Notes { all: vec![1.; each] });
-                if ["maps", "beside", "shows"].contains(&what) {
+                if ["maps", "beside", "shows", "cells"].contains(&what) {
                     // For its share of what may be looked at.
                     let wide = match what {
                         "maps" => 1,
                         "beside" => 40,
+                        "cells" => (below(share.changed) / share.acts.min(2 * LETTERS)).saturating_sub(6) * 4,
                         _ => below(share.parts) / LETTERS / 5,
                     };
                     let mut field = Field::default();
