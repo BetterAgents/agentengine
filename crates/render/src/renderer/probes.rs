@@ -5,7 +5,7 @@
 //! source of light alone what comes to the probe from it, also over several walls. What a picture needs is the sum of
 //! that with the colors of its lamps. So a lamp that flickers costs a sum and no bake, and since the sum begins anew
 //! each time, a picture never depends on the ones before.
-use super::{Gpu, Result, ScenePass, device::Resources, linear};
+use super::{Gpu, Graph, Result, ScenePass, device::Resources, linear};
 use crate::{Environment, Pose, Probes, Scene, View, pose::*, view::PROBE_SUNS};
 use agentengine_core::{Fault, Vec3};
 use agentengine_gpu::wgpu::*;
@@ -15,9 +15,15 @@ use std::time::Instant;
 
 mod bake;
 mod file;
+mod panels;
+mod shade;
 mod still;
-use bake::{From, Going, Set, Tools};
+mod visible;
+use bake::{From, Going, Set, Tools, live};
+pub(super) use panels::Panels;
+use shade::Shade;
 pub(super) use still::{Name, Names, Still, counts, hash};
+pub(super) use visible::{Input, Visible};
 
 /// Texels along a side of the six pictures of a probe, as in `include/probes.wgsl`.
 const SIDE: u32 = 16;
@@ -54,6 +60,8 @@ pub struct Plan {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Grid {
+    /// Position in the view before we put finer grids first.
+    index: usize,
     /// Where the first probe is, without its shift.
     first: V3,
     cell: V3,
@@ -70,6 +78,13 @@ impl Grid {
         self.count.iter().zip(self.parts).map(|(count, parts)| (count * parts) as usize).product()
     }
 }
+
+/// Ask each selected neighbour to test the depth, as in `asked(mask, mask)` in probes.wgsl.
+fn ask(mask: u8) -> u32 {
+    let bits = u16::from_le_bytes([mask; 2]);
+    u32::from_le_bytes([(bits & 63) as u8, ((bits >> 6) & 31) as u8, (bits >> 11) as u8, -127_i8 as u8])
+}
+
 impl Probes {
     /// The hard limit across all grids. [`Self::check`] also checks their shape and packing.
     pub const MAX_PROBES: usize = MOST;
@@ -105,7 +120,7 @@ impl Plan {
             );
         }
         let mut plan = Self { layers: wanted.layers, ..Self::default() };
-        for own in &wanted.grids {
+        for (index, own) in wanted.grids.iter().enumerate() {
             let count = own.count().ok_or_else(|| {
                 Fault::new(format!("a grid of probes of {:?} metres with one every {} metres", own.size, own.spacing))
                     .fix("give a `size` and a `spacing` above 0")
@@ -114,7 +129,16 @@ impl Plan {
             let cell: V3 = std::array::from_fn(|i| size[i] / f64::from(count[i]));
             let center = own.center.to_array().map(f64::from);
             let first = std::array::from_fn(|i| center[i] - size[i] * 0.5 + cell[i] * 0.5);
-            plan.grids.push(Grid { first, cell, count, start: plan.count, parts: [0; 3], part: 0, row: plan.rows });
+            plan.grids.push(Grid {
+                index,
+                first,
+                cell,
+                count,
+                start: plan.count,
+                parts: [0; 3],
+                part: 0,
+                row: plan.rows,
+            });
             plan.rows += 3 * count[1];
             plan.count += count.iter().map(|n| *n as usize).product::<usize>();
         }
@@ -166,10 +190,9 @@ impl Plan {
     /// `probe_parts` of `include/probes.wgsl`, from what `sort` in `probes.wgsl` has found. Around that and without it
     /// everyone has to be asked.
     fn known(&self, parts: &[u32]) -> Vec<u32> {
-        const ALL: u32 = u32::from_le_bytes([63, 31, 31, -127_i8 as u8]);
         let size = self.around();
         let [width, height] = [size.width, size.height].map(|v| v as usize);
-        let mut texels = vec![ALL; width * height * size.depth_or_array_layers as usize];
+        let mut texels = vec![ask(255); width * height * size.depth_or_array_layers as usize];
         let mut row = 0;
         for grid in &self.grids {
             let [x, y, _]: [usize; 3] = std::array::from_fn(|i| (grid.count[i] * grid.parts[i]) as usize);
@@ -251,7 +274,13 @@ impl Plan {
     /// `probe_parts` there. Without `parts` everyone has to be asked everywhere.
     fn parts_on_card(&self, gpu: &Gpu, parts: &[u32]) -> TextureView {
         let size = self.around();
-        let view = solid(gpu, "parts of probes", size, TextureFormat::Rgba8Snorm, TextureUsages::COPY_DST);
+        let view = solid(
+            gpu,
+            "parts of probes",
+            size,
+            TextureFormat::Rgba8Snorm,
+            TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        );
         fill(gpu, &view, &self.known(parts), size);
         view
     }
@@ -355,6 +384,16 @@ fn average_of(source: &Source) -> [f32; 4] {
     [x * part, y * part, z * part, mean]
 }
 
+fn outside(colors: &[(Source, [f32; 3])]) -> Light {
+    let mut outside = Light::default();
+    for (source, color) in colors {
+        for (to, color) in outside.iter_mut().zip(color) {
+            to.iter_mut().zip(average_of(source)).for_each(|(to, light)| *to += light * color);
+        }
+    }
+    outside
+}
+
 /// All light of a scene, each with its color.
 fn sources(
     env: &Environment,
@@ -386,9 +425,10 @@ fn sources(
         }
     }
     sunlight(env, &mut all);
+    let live = env.blockers.as_ref().is_some_and(|boxes| !boxes.is_empty());
     for (pose, light, near) in lamps {
         let at = pose.origin;
-        if !(light.range > 0. && light.energy > 0. && plan.is_near(at, light.range)) {
+        if !(light.range > 0. && (live || light.energy > 0.) && plan.is_near(at, light.range)) {
             continue;
         }
         // Turning a lamp that shines everywhere changes nothing.
@@ -408,13 +448,21 @@ fn sources(
 /// Include even the dark directions on the first picture. Later we need only change their colors,
 /// just as for a lamp that flickers. Interpolate on the sphere, also across north and over the zenith.
 fn sunlight(env: &Environment, all: &mut Vec<(Source, [f32; 3])>) {
+    directions(env.sun, env.fill, &env.probe_suns, all);
+}
+fn directions(
+    sun: Option<crate::Directional>,
+    fill: Option<crate::Directional>,
+    prepared: &[Vec3],
+    all: &mut Vec<(Source, [f32; 3])>,
+) {
     // The usual steps of about a degree are also the keys of the light kept in a file.
     let source = |to: V3| {
         let rounded = normalize(to.map(|v| (v * 64.).round()));
         [SUN].into_iter().chain(rounded.map(|v| (v as f32).to_bits())).collect()
     };
-    let suns = [&env.sun, &env.fill].into_iter().flatten().filter(|sun| sun.energy > 0.);
-    let count = env.probe_suns.len();
+    let suns = [sun, fill].into_iter().flatten().filter(|sun| sun.energy > 0.);
+    let count = prepared.len();
     if count == 0 {
         for sun in suns {
             all.push((source(sun.pose.orthonormal().axes[2]), linear(sun.color.to_array(), sun.energy)));
@@ -424,7 +472,7 @@ fn sunlight(env: &Environment, all: &mut Vec<(Source, [f32; 3])>) {
 
     let mut directions = [[0.; 3]; PROBE_SUNS];
     let start = all.len();
-    for (to, v) in directions.iter_mut().zip(&env.probe_suns) {
+    for (to, v) in directions.iter_mut().zip(prepared) {
         *to = normalize(v.to_array().map(f64::from));
         all.push((source(*to), [0.; 3]));
     }
@@ -494,17 +542,27 @@ impl Bake {
         Self { key, plan, places, depths, parts, view, homes, known, sums: HashMap::new(), seconds: None, set: None }
     }
     /// The light of one picture.
-    fn light(&self, sources: &[(Source, [f32; 3])]) -> Vec<Light> {
+    fn light(&self, sources: &[(Source, [f32; 3])], shade: Option<&Shade>) -> Vec<Light> {
         let mut all = vec![Light::default(); self.plan.count];
-        for (source, color) in sources {
+        for (index, (source, color)) in sources.iter().enumerate() {
             if *color == [0.; 3] {
                 continue;
             }
             let Some(sum) = self.sums.get(source) else { continue };
-            for (to, light) in all.iter_mut().zip(&sum.light) {
-                for ((to, light), color) in to.iter_mut().zip(light).zip(color) {
-                    (0..4).for_each(|i| to[i] += light[i] * color);
+            let mut add = |range: std::ops::Range<usize>, color: [f32; 3]| {
+                for (to, light) in all[range.clone()].iter_mut().zip(&sum.light[range]) {
+                    for ((to, light), color) in to.iter_mut().zip(light).zip(color) {
+                        (0..4).for_each(|i| to[i] += light[i] * color);
+                    }
                 }
+            };
+            if let Some(shade) = shade.filter(|_| source[0] == SUN) {
+                for grid in &self.plan.grids {
+                    let end = grid.start + grid.count.into_iter().product::<u32>() as usize;
+                    add(grid.start..end, shade.color(index, grid.index, *color));
+                }
+            } else {
+                add(0..self.plan.count, *color);
             }
         }
         all
@@ -524,7 +582,32 @@ fn buffer(gpu: &Gpu, bytes: &[u8], usage: BufferUsages) -> Buffer {
 /// How the light of the probes was made, see [`Renderer::probes`](crate::Renderer::probes).
 #[derive(Clone, Debug, Default)]
 pub struct ProbeReport {
+    /// Individual values when requested. Empty for a counts-only report.
     pub probes: Vec<ProbeSeen>,
+    /// Points in the grids and how many of them are inside a solid.
+    pub points: usize,
+    /// A counts-only report includes the boxes. An inspection also counts
+    /// homes inside current ray geometry, which are known only on the GPU.
+    pub inside: usize,
+    /// Moving boxes in this view. Each grid uses the nearest 32.
+    pub blockers: usize,
+    /// Directions per point used for visibility and direct light. Zero for the drawn bake.
+    pub rays: u32,
+    /// The last submitted ray scene used by this light, if any.
+    pub ray_revision: Option<u64>,
+    /// The most primary queries that this picture could need. Zero on reuse and fallback.
+    pub ray_queries: u64,
+    /// The queries that it made, for the rays that could meet a change, and the points with such a ray.
+    /// The card counts them, so only an inspection knows.
+    pub ray_traced: Option<u64>,
+    pub ray_points: Option<usize>,
+    /// Why this picture used the drawn bake despite having a ray scene.
+    pub ray_fault: Option<Fault>,
+    /// Rays per point on each of the three later bounces.
+    pub bounce_rays: u32,
+    /// Live updates since the start, and whether this picture needed one.
+    pub updates: u64,
+    pub changed: bool,
     /// Seconds that the last bake took, or `None` if it came from the store.
     pub seconds: Option<f64>,
     /// Lamps and suns that shine on the probes.
@@ -558,6 +641,14 @@ pub trait ProbeStore: Send {
 #[derive(Default)]
 pub(super) struct Baker {
     tools: Option<Tools>,
+    live_programs: Option<live::Programs>,
+    wants_live: bool,
+    live: Option<Box<live::State>>,
+    tracer: bake::current::Tracer,
+    live_updates: u64,
+    live_changed: bool,
+    /// Draw the probe overlay before submitting the view.
+    pub inspect: bool,
     names: Names,
     /// What stood still in the last picture, and since when `bake` is of that.
     stamp: Option<Name>,
@@ -573,6 +664,7 @@ pub(super) struct Baker {
     sky: f32,
     /// What they are of, and how often they were new.
     colors: Vec<(Source, [f32; 3])>,
+    shade: Option<Shade>,
     edition: u64,
     bakes: u64,
     lit: u64,
@@ -590,7 +682,7 @@ impl Baker {
     /// Make all pipelines that views with probes can need, for the materials that are loaded for such views.
     pub fn load(&mut self, gpu: &Gpu, cache: &Resources) -> Result<()> {
         let with_probes = cache.programs.loaded.iter().filter(|((.., extra), _)| extra.probes != 0);
-        let mut kinds = with_probes.flat_map(|(_, materials)| &materials.kinds).peekable();
+        let mut kinds = with_probes.flat_map(|(_, materials)| &*materials.kinds).peekable();
         if kinds.peek().is_none() {
             return Ok(());
         }
@@ -609,12 +701,38 @@ impl Baker {
         scene: &Scene,
         view: &View,
         wanted: &Probes,
-        pass: &ScenePass,
+        (pass, graph): (&ScenePass, &mut Graph),
         cache: &mut Resources,
     ) -> Result<()> {
-        let from = &From { scene, env: &view.environment, wanted, pass };
+        let env = pass.batch.panels.light(&view.environment, pass.batch.cells.is_some())?;
+        let scene = Input { scene, visible: pass.batch.probe_input.as_deref() };
+        let from = &From { scene, env: &env, wanted, pass };
+        let moving = from.env.blockers.as_ref().is_some_and(|boxes| !boxes.is_empty());
+        if moving {
+            self.prepare_live(gpu, cache, true)?;
+        }
         self.sky = view.environment.probe_sky.clamp(0., 1.);
         self.local_only = view.environment.local_probes || self.sky > 0.;
+        self.live_changed = false;
+        if self.trace(gpu, graph, from, cache)? {
+            return Ok(());
+        }
+        if self.stop_trace() {
+            cache.rays.collect();
+        }
+        let still = self.authored(gpu, from, cache)?;
+        if moving {
+            self.moving(gpu, graph, from, &still.lamps, cache, None)
+        } else {
+            if self.live.take().is_some() {
+                self.colors.clear();
+            }
+            self.shine(gpu, from, &still.lamps, cache)
+        }
+    }
+
+    fn authored(&mut self, gpu: &Gpu, from: &From, cache: &mut Resources) -> Result<Still> {
+        let &From { scene, wanted, .. } = from;
         let still = Still::new(scene, wanted);
         (self.nodes, self.unused) = (still.nodes, 0);
         let text = self.tools(gpu, cache)?.text;
@@ -635,7 +753,7 @@ impl Baker {
                 break;
             }
         }
-        self.shine(gpu, from, &still.lamps, cache)
+        Ok(still)
     }
 
     /// Another scene stands still now. Take it from the store, or begin to work it out.
@@ -664,7 +782,7 @@ impl Baker {
     }
     /// Another bake has other light, even if all lamps are those of the last picture.
     fn change(&mut self, bake: Option<Bake>) {
-        (self.bake, self.colors) = (bake, Vec::new());
+        (self.bake, self.colors, self.live) = (bake, Vec::new(), None);
     }
 
     /// The sum of all light, for the colors of this picture.
@@ -678,7 +796,7 @@ impl Baker {
         let &From { env, wanted, .. } = from;
         let Some(bake) = &mut self.bake else {
             // Nothing is known yet, so it is as light as outside.
-            self.show(sources(env, &[], &Plan::default(), wanted));
+            self.show(sources(env, &[], &Plan::default(), wanted), None);
             return Ok(());
         };
         let colors = sources(env, lamps, &bake.plan, wanted);
@@ -728,19 +846,16 @@ impl Baker {
                 store.save(&bake.key, &bake.write());
             }
         }
-        self.show(colors);
+        let shade = Shade::of(env, wanted, &colors);
+        self.show(colors, shade);
         Ok(())
     }
     /// The sum of this light, if it is another than in the last picture.
-    fn show(&mut self, colors: Vec<(Source, [f32; 3])>) {
-        if self.colors != colors {
-            self.light = self.bake.as_ref().map(|bake| bake.light(&colors)).unwrap_or_default();
-            self.outside = Light::default();
-            for (source, color) in &colors {
-                for (to, color) in self.outside.iter_mut().zip(color) {
-                    to.iter_mut().zip(average_of(source)).for_each(|(to, light)| *to += light * color);
-                }
-            }
+    fn show(&mut self, colors: Vec<(Source, [f32; 3])>, shade: Option<Shade>) {
+        if self.colors != colors || self.shade != shade {
+            self.light = self.bake.as_ref().map(|bake| bake.light(&colors, shade.as_ref())).unwrap_or_default();
+            self.outside = outside(&colors);
+            self.shade = shade;
             (self.colors, self.edition) = (colors, self.edition + 1);
         }
     }
@@ -748,26 +863,71 @@ impl Baker {
     /// Forget the pipelines, after an edit of a shader.
     pub fn forget(&mut self) {
         (self.tools, self.stamp, self.going) = (None, None, None);
+        self.live_programs = None;
+        self.tracer = Default::default();
         self.change(None);
     }
     /// This picture has no probes.
-    pub fn rest(&mut self) {
+    pub fn rest(&mut self, cache: &mut Resources) {
         self.unused = self.unused.saturating_add(1);
         if self.unused == UNUSED {
+            if self.stop_trace() {
+                cache.rays.collect();
+            }
             (self.names, self.stamp, self.going) = (Names::default(), None, None);
             if let Some(bake) = &mut self.bake {
                 bake.set = None;
+                if self.live.take().is_some() {
+                    self.colors.clear();
+                }
             }
         }
     }
-    pub fn report(&self) -> Option<ProbeReport> {
+    #[cfg(test)]
+    pub fn words(&self) -> Option<(&Texture, &Texture)> {
+        let atlas = self.tracer.atlas()?;
+        atlas.revision()?;
+        Some((self.bake.as_ref()?.set.as_ref()?.words(), &atlas.seen))
+    }
+
+    pub fn report(&self, individual: bool) -> Option<ProbeReport> {
         let bake = self.bake.as_ref().filter(|_| self.unused == 0)?;
-        let seen = |((home, place), light): ((V3, &u32), &Light)| ProbeSeen {
-            at: Vec3::from(home.map(|v| v as f32)),
-            light: (*place != NOWHERE).then(|| Vec3::from(light.map(|color| color[3]))),
+        let live = self.live.as_deref();
+        let mut places = live.map_or(bake.places.as_slice(), live::State::known_places);
+        let atlas = self.tracer.atlas().filter(|_| live.is_some_and(live::State::submitted));
+        let mut traced = None;
+        let probes = if individual {
+            let light = match live {
+                Some(live) => {
+                    let (light, found, rays) = live.values()?;
+                    places = found;
+                    traced = atlas.map(|_| if self.tracer.queried { rays } else { &[] });
+                    light
+                }
+                None => &self.light,
+            };
+            let seen = |((home, place), light): ((V3, &u32), &Light)| ProbeSeen {
+                at: Vec3::from(home.map(|v| v as f32)),
+                light: (*place != NOWHERE).then(|| Vec3::from(light.map(|color| color[3]))),
+            };
+            bake.plan.homes(&bake.places).into_iter().zip(places).zip(light).map(seen).collect()
+        } else {
+            Vec::new()
         };
         Some(ProbeReport {
-            probes: bake.plan.homes(&bake.places).into_iter().zip(&bake.places).zip(&self.light).map(seen).collect(),
+            probes,
+            points: bake.plan.count,
+            inside: places.iter().filter(|&&place| place == NOWHERE).count(),
+            blockers: live.map_or(0, |live| live.boxes.len()),
+            rays: live.map_or(0, |_| live::rays(bake.plan.count)),
+            bounce_rays: live.map_or(0, |live| live.bounce_rays),
+            ray_revision: atlas.and_then(|a| a.revision()),
+            ray_queries: if self.tracer.queried { atlas.map_or(0, |a| a.queries()) } else { 0 },
+            ray_traced: traced.map(|rays| rays.iter().map(|&n| u64::from(n)).sum()),
+            ray_points: traced.map(|rays| rays.iter().filter(|&&n| n != 0).count()),
+            ray_fault: self.tracer.fault.clone(),
+            updates: self.live_updates + self.tracer.completed(),
+            changed: self.live_changed && (self.tracer.atlas().is_none() || atlas.is_some()),
             seconds: bake.seconds,
             lamps: self
                 .colors
@@ -827,6 +987,9 @@ impl Shown {
             return;
         }
         self.edition = baker.edition;
+        if baker.live.is_some() {
+            return;
+        }
         let size = plan.lights();
         let [width, height] = [size.width, size.height].map(|v| v as usize);
         let mut texels = vec![[0u16; 4]; width * height * size.depth_or_array_layers as usize];
@@ -912,8 +1075,23 @@ impl ScenePass {
             return;
         };
         let bake = baker.bake.as_ref();
-        if self.probes.as_ref().is_none_or(|shown| shown.depths != *bake.map_or(&self.white, |bake| &bake.view)) {
-            self.probes = Some(Shown::new(gpu, bake, &self.white));
+        let live = baker.live.as_deref();
+        let depths = live.map_or_else(|| bake.map_or(&self.white, |bake| &bake.view), |live| &live.depths);
+        if self.probes.as_ref().is_none_or(|shown| shown.depths != *depths) {
+            self.probes = Some(if let (Some(live), Some(bake)) = (live, bake) {
+                Shown {
+                    head: buffer(gpu, bytemuck::bytes_of(&bake.plan.head(Light::default())), BufferUsages::UNIFORM),
+                    homes: live.homes.clone(),
+                    parts: live.parts.clone(),
+                    depths: live.depths.clone(),
+                    lights: live.lights.clone(),
+                    edition: 0,
+                    local_only: false,
+                    sky: 0.,
+                }
+            } else {
+                Shown::new(gpu, bake, &self.white)
+            });
             self.relight();
         }
         if let Some(shown) = self.probes.as_mut() {

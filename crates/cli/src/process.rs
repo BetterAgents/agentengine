@@ -245,6 +245,11 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(5));
         };
+        // Its number is known before the shell has become `sleep`.
+        while line(second).trim() != "sleep 47" {
+            assert!(began.elapsed() < Duration::from_secs(20), "it never became `sleep 47`");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let pid = child.id();
         end_behind(pid, &["cargo"]);
         assert!(line(second).contains("sleep 47"), "it was called in another way");

@@ -96,6 +96,15 @@ impl NavMesh {
     pub fn path_for(&self, from: Vec3, to: Vec3, costs: &Costs) -> Result<Path, NoPath> {
         self.search(from, to, costs, &mut 0)
     }
+    /// The shortest way by its length alone, whatever the areas cost and also through those that nobody may enter: for
+    /// something that does not walk, such as a sound. `None` also if it is longer than `most` metres, or if the search
+    /// looks at more than `steps` places.
+    pub fn shortest(&self, from: Vec3, to: Vec3, most: f32, steps: u32) -> Option<Path> {
+        let (start, goal) = self.ends(from, to).ok()?;
+        let links = vec![1.; self.links.len()];
+        let least = self.least(1., &links);
+        self.exact(start, goal, &vec![1.; self.areas.len()], &links, least, (f64::from(most), steps), &mut 0)
+    }
 
     /// What a metre costs in each area.
     pub(super) fn costs(&self, own: &Costs) -> Vec<f32> {
@@ -173,22 +182,26 @@ impl NavMesh {
         let costs = self.costs(own);
         let cheap = costs.iter().copied().fold(1f32, f32::min);
         let link_costs: Vec<f32> = self.links.values().map(|link| self.cost_of(&link.area, own)).collect();
-        // The least that a metre towards the goal can cost. A teleporter can make it cheap.
-        let least = self.index.joints.iter().fold(f64::from(cheap), |least, joint| {
-            let far = joint.start.distance_to(joint.end);
-            let cost = f64::from(joint.cost * link_costs[joint.link as usize]);
-            if far > 0. { least.min(cost / far) } else { least }
-        });
+        let least = self.least(cheap, &link_costs);
         // Where all ground costs the same, or is forbidden, the shortest way can be found exactly.
         let mut used = costs[1..].iter().copied().filter(|cost| cost.is_finite());
         if used.next().is_none_or(|first| used.all(|other| other == first)) {
-            if let Some(found) = self.exact(start, goal, &costs, &link_costs, least, work) {
+            if let Some(found) = self.exact(start, goal, &costs, &link_costs, least, (f64::INFINITY, u32::MAX), work) {
                 return Ok(found);
             }
         }
         SEARCH.with_borrow_mut(|search| {
             let steps = self.explore(search, start, goal, &costs, &link_costs, least, work)?;
             Ok(self.pull(start, goal, &steps, &costs))
+        })
+    }
+
+    /// The least that a metre towards the goal can cost. A teleporter can make it cheap.
+    fn least(&self, cheap: f32, link_costs: &[f32]) -> f64 {
+        self.index.joints.iter().fold(f64::from(cheap), |least, joint| {
+            let far = joint.start.distance_to(joint.end);
+            let cost = f64::from(joint.cost * link_costs[joint.link as usize]);
+            if far > 0. { least.min(cost / far) } else { least }
         })
     }
 

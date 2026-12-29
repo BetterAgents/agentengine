@@ -20,6 +20,8 @@ struct AirNumbers {
     behind: vec3f,
     // Of the camera above the ground of the air.
     height: f32,
+    // `frame.ambient`, but grey below drawn clouds.
+    ambient: vec3f,
 }
 
 struct Frame {
@@ -93,7 +95,7 @@ struct Frame {
     before_clip: mat4x4f,
     // Offset of both layers in tiles at the floating origin.
     cover_offset: vec4f,
-    // Tiles per metre, amount, softness, shade.
+    // Tiles per metre (negative for a soft sun), noise threshold, edge width (positive to draw), shade.
     cover: vec4f,
     cover_height: f32,
     time_before: f32,
@@ -226,9 +228,12 @@ fn scene_color(uv: vec2f) -> vec4f {
 fn scene_light(uv: vec2f) -> vec3f {
     return scene_to_light(textureSampleLevel(scene_color_texture, nearest_clamp, uv, 0.0).rgb);
 }
-fn scene_depth(uv: vec2f) -> vec4f {
+fn depth_in(depths: texture_2d<f32>, uv: vec2f) -> f32 {
     let at = clamp(vec2i(floor(uv * frame.viewport)), vec2i(0), vec2i(frame.viewport) - 1);
-    return vec4f(textureLoad(scene_depth_texture, at, 0).r, 0.0, 0.0, 1.0);
+    return textureLoad(depths, at, 0).r;
+}
+fn scene_depth(uv: vec2f) -> vec4f {
+    return vec4f(depth_in(scene_depth_texture, uv), 0.0, 0.0, 1.0);
 }
 
 // Fog and ambient light differ between the sides of the sky, as in the picture of one.

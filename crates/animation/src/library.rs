@@ -9,7 +9,7 @@ use crate::rig::{Facts, Rig, Shown};
 use crate::skeleton::{Pose, plain};
 use crate::space;
 use crate::space::By;
-use crate::{DollPlan, Motions, Mouth, retarget};
+use crate::{DollPlan, Motions, Mouth, Wish, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3};
@@ -452,10 +452,21 @@ pub fn animate(world: &mut World, library: &Library, seconds: f64) {
 
 /// As [`animate`], with the simulation tick for decisions staggered between figures.
 pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64) {
-    advance(world, library, seconds, tick);
+    animate_with(world, library, seconds, tick, &BTreeMap::new());
 }
 
-pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: u64) -> Vec<Entity> {
+/// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
+pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
+    advance(world, library, seconds, tick, wishes);
+}
+
+pub(crate) fn advance(
+    world: &mut World,
+    library: &Library,
+    seconds: f64,
+    tick: u64,
+    wishes: &BTreeMap<Entity, Wish>,
+) -> Vec<Entity> {
     let mut ready = Vec::new();
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
@@ -478,7 +489,7 @@ pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: 
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick);
+        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity));
         if limp {
             ready.push(entity);
         }

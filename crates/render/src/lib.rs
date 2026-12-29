@@ -23,6 +23,7 @@ pub use shaders::*;
 pub use skin::{Bends, Figure, Skin};
 pub use view::*;
 mod renderer;
+pub use renderer::CoverReport;
 pub use renderer::RayReport;
 /// How vertices are stored, for tests against other engines.
 #[doc(hidden)]
@@ -30,6 +31,7 @@ pub use renderer::reference;
 pub use renderer::{Area, CloudReport, Guest, GuestLayouts, LightView, Offer, Offers, Sight};
 pub use renderer::{Asked, Passes, Values, look};
 pub use renderer::{MirrorReport, Opening, RoomBox};
-pub use renderer::{PieceDetail, Preload, Quality, Renderer, Smoothing, Stats, Warmup};
+pub use renderer::{MotionFrame, MotionPixel, MotionReport};
+pub use renderer::{PieceDetail, PolishReport, Preload, Quality, Renderer, Smoothing, Stats, Warmup};
 pub use renderer::{ProbeReport, ProbeSeen, ProbeStore};
 pub use renderer::{StreamBudget, StreamBytes, StreamKind, StreamReport};

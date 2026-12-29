@@ -178,7 +178,7 @@ pub fn make(path: &str, text: &str, mut resolve: impl FnMut(&str) -> Result<Vec<
     }
     cook.set.feel = rules.feel.unwrap_or(0.5);
     features::index(&cook.rows, &mut cook.set);
-    let report = cook.report.text(cook.rows.len(), cook.writer.clips);
+    let report = cook.report.text(&cook.set, cook.writer.clips);
     Ok((cook.writer.finish(&cook.set, hash.finalize().as_bytes()), report))
 }
 

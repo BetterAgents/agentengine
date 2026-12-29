@@ -12,7 +12,7 @@ impl Scenes {
     /// Apply edits to a running map. The old files, world, promises and worker results survive a bad edit.
     /// Removing a cell intentionally requires changing the map in the same edit.
     pub fn reload_map(&mut self, map: &mut Map, edits: &Edits) -> Result<Vec<Change>, Vec<Fault>> {
-        let new = self.with(edits.0.clone());
+        let new = self.edited(edits)?;
         let types = map.world.types();
         let mut faults: Vec<_> = new.check_files(types, false).into_iter().filter(|fault| !is_warning(fault)).collect();
         for name in new.maps().filter(|&name| name != map.name()) {
@@ -171,7 +171,9 @@ impl Map {
             };
             let current = self.index.original(id)?;
             if let Some(mut patch) = self.away.remove(&id) {
-                Arc::make_mut(&mut patch).rebase(&old.original(id)?, &current);
+                let before = old.original(id)?;
+                let changes = Arc::make_mut(&mut patch);
+                changes.rebase(&before, &current);
                 if !patch.edits.is_empty() {
                     current.changed(self.world.types(), &patch)?;
                     self.away.insert(id, patch);

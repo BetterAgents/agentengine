@@ -114,6 +114,15 @@ impl Rig {
         shown
     }
 
+    /// For each bone whether one of the clips moves it.
+    pub(crate) fn moved(&self) -> Vec<bool> {
+        let mut moved = vec![false; self.skeleton.len()];
+        for clip in &self.clips {
+            moved.iter_mut().zip(clip.moved(self.skeleton.len())).for_each(|(all, own)| *all |= own);
+        }
+        moved
+    }
+
     pub(crate) fn learn(&self, clip: &Clip) -> Facts {
         let travel = clip.travel(&self.skeleton);
         let gait = is_gait(&clip.name);

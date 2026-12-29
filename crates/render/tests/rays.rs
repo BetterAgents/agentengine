@@ -1,4 +1,6 @@
 //! The ordinary path always runs. Only the tests asking a real ray query need hardware.
+#[path = "rays/order.rs"]
+mod order;
 #[path = "rays/query.rs"]
 mod query;
 
@@ -27,6 +29,15 @@ fn device() -> Result<Option<Gpu>> {
     if let Err(reason) = gpu.can_trace() {
         eprintln!("Skipping hardware ray queries: {reason}");
         assert!(!reason.fix.is_empty());
+        return Ok(None);
+    }
+    Ok(Some(gpu))
+}
+
+fn assembly_device() -> Result<Option<Gpu>> {
+    let Some(gpu) = device()? else { return Ok(None) };
+    if !gpu.features.contains(agentengine_gpu::wgpu::Features::INDIRECT_FIRST_INSTANCE) {
+        eprintln!("Skipping assemblies without INDIRECT_FIRST_INSTANCE");
         return Ok(None);
     }
     Ok(Some(gpu))
@@ -255,7 +266,7 @@ fn a_fence_cuts_both_kinds_of_ray_and_a_departed_cell_leaves_no_hit() -> Result<
 
 #[test]
 fn copies_behind_the_eye_surface_overrides_and_shadow_masks_remain_independent() -> Result<()> {
-    let Some(gpu) = device()? else { return Ok(()) };
+    let Some(gpu) = assembly_device()? else { return Ok(()) };
     let mut scene = Scene::new();
     let mut other = panel();
     for p in &mut other.positions {
@@ -545,5 +556,120 @@ fn the_nearest_limit_follows_the_eye_even_if_all_copies_are_behind_it() -> Resul
     hits[0].check(3., false);
     hits[1].check(2., true);
     assert_eq!((stage.report().meshes, stage.report().built), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn rays_follow_the_visible_assembly_until_its_replacement_arrives() -> Result<()> {
+    let Some(gpu) = assembly_device()? else { return Ok(()) };
+    let view = View { projection: Projection::Orthographic { height: 3.2 }, ..view() };
+    let mesh = library::cuboid(Vec3::new(0.9, 1., 0.2))?;
+    let part = |x, color| Part {
+        mesh: mesh.clone(),
+        instance: Instance { transform: at(x, -3.), color, ..Default::default() },
+    };
+    let red = Color::rgb(1., 0., 0.);
+    let blue = Color::rgb(0., 0., 1.);
+    let rays = [-1.5, -0.25, 0.67, 1.5].map(|x| forward(x, 6.));
+    for samples in [1, 4] {
+        let mut scene = Scene::new();
+        let parts = Assembly::new(vec![part(-1.5, blue), part(0.1, red), part(1.5, red)])?;
+        let paint = Material::new(Standard { vertex_color: true, ..Default::default() });
+        let cell = Some(DrawCell { name: "panels".into(), door: false });
+        let id = scene.add(Node::from(parts).material(paint.clone()));
+        scene.set_cell(id, cell.clone());
+        let mut r = renderer(&gpu, samples)?;
+        r.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+        assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+        r.load(&gpu, &scene, &view)?;
+        let queries = Queries::new(&gpu, &r)?;
+        r.finish_loading();
+        let pipelines = gpu.pipelines_made();
+        let mut graph = Graph::new(&gpu, 0)?;
+        let draw = |r: &mut Renderer, graph: &mut Graph, scene: &Scene| -> Result<_> {
+            r.record(&gpu, graph, scene, &view)?;
+            assert_eq!(r.recorded_samples()?, samples);
+            let read = queries.record(&gpu, graph, r, &rays)?;
+            let hits = query::read(&gpu, &read, graph.submit(&gpu)?.index)?;
+            let report = r.ray_report().unwrap();
+            Ok((r.read_back(&gpu)?, hits, report.revision))
+        };
+        let (before, old, revision) = draw(&mut r, &mut graph, &scene)?;
+        // One slot leaves, another moves five pixels and a third changes only its tint.
+        let Content::Assembly(parts) = &mut scene[id].content else { unreachable!() };
+        parts.set(0, None)?;
+        parts.set(1, Some(part(0.35, red)))?;
+        parts.set(2, Some(part(1.5, blue)))?;
+        assert!(!r.stream_cells(&gpu, &scene, &[&view], false)?);
+        assert!(r.streamed().unwrap().all.uploaded <= 16);
+        let (pending, held, waiting) = draw(&mut r, &mut graph, &scene)?;
+        assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+        let (after, new, adopted) = draw(&mut r, &mut graph, &scene)?;
+        assert!(before == pending && pending != after);
+        old[0].check(2.9, true);
+        old[1].check(2.9, true);
+        old[2].check(6., false);
+        assert_eq!(old[3].color_metal[..3], [1., 0., 0.]);
+        new[0].check(6., false);
+        new[1].check(6., false);
+        new[2].check(2.9, true);
+        assert_eq!(new[3].color_metal[..3], [0., 0., 1.]);
+        assert_eq!(held, old);
+        assert_eq!(waiting, revision);
+        assert_ne!(adopted, waiting);
+
+        // A skipped ray build drops the previous ray scene. The retained
+        // raster bank must still work even if its node no longer exists.
+        r.skip = Some("rays".into());
+        picture(&mut r, &gpu, &mut graph, &scene, &view)?;
+        assert!(r.ray_report().is_none());
+        r.skip = None;
+        assert!(scene.remove(id));
+        let mut next = part(-1.5, red);
+        next.mesh = library::cuboid(Vec3::new(0.75, 1., 0.4))?;
+        let entering = scene.add(Node::from(Assembly::new(vec![next])?).material(paint));
+        scene.set_cell(entering, cell);
+        assert!(!r.stream_cells(&gpu, &scene, &[&view], false)?);
+        let (pending, held, _) = draw(&mut r, &mut graph, &scene)?;
+        assert!(pending == after);
+        assert_eq!(held, new);
+        assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+        let (arrived, hits, _) = draw(&mut r, &mut graph, &scene)?;
+        assert!(arrived != pending);
+        hits[0].check(2.8, true);
+        hits[2].check(6., false);
+        hits[3].check(6., false);
+        assert_eq!(gpu.pipelines_made(), pipelines);
+    }
+    Ok(())
+}
+
+#[test]
+fn editable_assembly_rays_follow_paint_pose_and_replacement() -> Result<()> {
+    let Some(gpu) = assembly_device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let view = view();
+    let paint = Material::new(Standard { vertex_color: true, ..Default::default() });
+    let mut part =
+        Part { mesh: Mesh::single(panel())?, instance: Instance { transform: at(0., -2.), ..Default::default() } };
+    let id = scene.add(Node::from(Assembly::new(vec![part.clone()])?).material(paint));
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    let rays = [forward(0., 8.)];
+    let initial = stage.ask(&scene, &view, &rays)?[0];
+    initial.check(2., true);
+    assert_eq!(initial.color_metal[..3], [1.; 3]);
+    part.instance.color = Color::rgb(0., 1., 0.);
+    let Content::Assembly(parts) = &mut scene[id].content else { unreachable!() };
+    parts.set(0, Some(part.clone()))?;
+    let green = stage.ask(&scene, &view, &rays)?[0];
+    green.check(2., true);
+    assert_eq!(green.color_metal[..3], [0., 1., 0.]);
+    part.instance.transform = at(0., -4.);
+    let Content::Assembly(parts) = &mut scene[id].content else { unreachable!() };
+    parts.set(0, Some(part.clone()))?;
+    stage.ask(&scene, &view, &rays)?[0].check(4., true);
+    part.instance.transform = at(0., -6.);
+    scene[id].content = Content::Assembly(Assembly::new(vec![part])?);
+    stage.ask(&scene, &view, &rays)?[0].check(6., true);
     Ok(())
 }

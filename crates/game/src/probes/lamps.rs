@@ -184,10 +184,11 @@ pub(crate) fn lamps(stage: &mut Stage, world: &World, sky: &Sky, library: &Libra
         }
         // When a second lamp takes this lamp's map, the probes must keep seeing the very same
         // light. A copy on their layer holds the housing distance regardless of the eye.
-        let separate = *stands && !light.shadow && near > 0.;
+        let moving = stage.scene.probe_mover(*id);
+        let separate = (*stands || moving) && !light.shadow && near > 0.;
         light.shadow |= picked;
         let casts = light.shadow.then_some(shadow);
-        let layers = if *stands && !separate { 1 | LAYER } else { 1 };
+        let layers = if (*stands || moving) && !separate { 1 | LAYER } else { 1 };
         let node = &stage.scene[*id];
         let Content::Light(mut source) = node.content else { continue };
         if source.energy != light.energy || node.casts != casts || node.layers != layers {
@@ -208,6 +209,10 @@ pub(crate) fn lamps(stage: &mut Stage, world: &World, sky: &Sky, library: &Libra
             } else {
                 stage.still.bulbs.push((stage.scene.add(node()), baked));
             }
+            let copy = stage.still.bulbs[held].0;
+            stage.scene.set_probe_mover(copy, moving);
+            let linked = sky.rays.is_some_and(|r| r.probes) && stage.scene.has_cells();
+            stage.scene.set_probe_owner(copy, linked.then_some(*id));
             held += 1;
         }
     }

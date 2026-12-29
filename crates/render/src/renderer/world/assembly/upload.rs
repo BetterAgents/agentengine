@@ -24,13 +24,13 @@ struct Transfer {
 }
 
 impl Upload {
-    pub(in crate::renderer) fn start(a: &Assembly) -> Self {
+    pub(in crate::renderer) fn start(a: &Assembly, features: Features) -> Self {
         let parts = a.slots().to_vec();
         // This version never grows. Keep holes, but reserve no spare slots.
         let capacity = parts.len().max(1);
         let mut bank = Bank::new(a, capacity);
         let job = jobs::Pending::spawn(move || {
-            let packed = bank.fill(&parts);
+            let packed = bank.fill(&parts, features);
             Box::new(Transfer { bank, packed, next: 0 })
         });
         Self { stage: Stage::Preparing(Some(job)), bytes: capacity * (size_of::<Instance>() + size_of::<[f32; 8]>()) }
@@ -106,7 +106,7 @@ impl Upload {
         gpu.check()?;
         transfer.next = range.end;
         if range.end == self.bytes {
-            // Drop the CPU arrays now. All views share the bank and its slot metadata.
+            // Drop the packed arrays now. All views share the bank and its slot metadata.
             self.stage = Stage::Resident(Arc::new(std::mem::take(&mut transfer.bank)));
         }
         Ok(())

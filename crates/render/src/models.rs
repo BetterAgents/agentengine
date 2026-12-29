@@ -22,8 +22,9 @@
 //! # Ok(())
 //! # }
 //! ```
+use crate::skin::Blend;
 use crate::{Bends, Declaration, Light, Lod, Material, Mesh, Pixels, Shaders, Skin, Spot, Surface, Texture, params};
-use agentengine_assets::{Alpha, Finish, LightKind, Model};
+use agentengine_assets::{Alpha, Finish, Joint, LightKind, Model};
 use agentengine_core::{Color, Fault, Result, Transform3D, Vec3, Vec4};
 use std::collections::HashMap;
 use std::path::Path;
@@ -195,11 +196,7 @@ pub fn mesh(model: &Model, materials: &[Material]) -> Result<Mesh> {
     let places = places(model);
     let joints = model.joints();
     let still: Vec<_> = joints.iter().map(|joint| places[joint.node as usize] * joint.inverse_bind).collect();
-    let weights: Vec<f32> = (0..model.nodes.len())
-        .filter_map(|node| model.nodes[node].mesh)
-        .filter_map(|mesh| Some(model.morph(mesh)?.weights.clone()))
-        .flatten()
-        .collect();
+    let weights: Vec<f32> = model.morphs.iter().flat_map(|m| m.weights.iter().copied()).collect();
     let skin = skin(model, materials)?;
     let figure = skin.figure();
     figure.pose(&still, &weights)?;
@@ -229,13 +226,38 @@ pub fn mesh(model: &Model, materials: &[Material]) -> Result<Mesh> {
 /// The model with its bones. A pose has the matrices and weights that `Rig::show` of `agentengine-animation`
 /// gives. Meshes that hang on a node without a skin move with that node. The materials are as for [`mesh`].
 pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
+    skin_with(model, materials, Skinning::Linear, 4)
+}
+
+/// How to combine the joints of the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Skinning {
+    #[default]
+    Linear,
+    Dual,
+    /// Use dual quaternions along a bone and between neighbours, linear blending where bones branch.
+    /// A twist keeps its width, but a bent elbow gets rounder and stands out further.
+    Mixed,
+}
+
+/// As [`skin`] with another blend, and with at most four or eight joints for a vertex. A model that has only four
+/// keeps its smaller layout.
+pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit: u8) -> Result<Skin> {
+    if !matches!(limit, 4 | 8) {
+        return Err(Fault::new(format!("{limit} joints per vertex")).fix("Choose 4 or 8 joints"));
+    }
     let (places, joints) = (places(model), model.joints());
     let mut surfaces: Vec<Surface> = Vec::new();
     let mut bends: Vec<Bends> = Vec::new();
     // Small parts with one material become one surface.
     let mut open: HashMap<Option<u32>, usize> = HashMap::new();
-    let targets: usize = (0..model.nodes.len()).map(|node| model.targets_of(node as u32)).sum();
-    let mut first_target = 0;
+    // Rig and clip weights follow model.morphs, once per mesh even if several nodes show it.
+    let mut targets = 0;
+    let mut morphs = HashMap::new();
+    for morph in &model.morphs {
+        morphs.insert(morph.mesh, (targets, morph));
+        targets += morph.names.len();
+    }
     for (i, node) in model.nodes.iter().enumerate() {
         let Some(mesh) = node.mesh else { continue };
         let (skin, whole) = model.joints_of(i as u32);
@@ -244,10 +266,11 @@ pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
         let basis = (places[first.node as usize] * first.inverse_bind).basis;
         let mirrored = basis.determinant() < 0.;
         let scale = basis.get_scale().to_array().into_iter().fold(0., |a: f32, b| a.max(b.abs()));
-        let morph = model.morph(mesh);
+        let morph = morphs.get(&mesh).copied();
         if node.visible {
             for (k, source) in model.meshes[mesh as usize].surfaces.iter().enumerate() {
-                let (mut surface, mut own) = part(model, source, materials, (skin, whole, scale))?;
+                let (mut surface, mut own) =
+                    part(model, source, materials, (skin, whole, scale), (method, limit), &joints)?;
                 if mirrored {
                     mirror(&mut surface);
                 }
@@ -256,14 +279,16 @@ pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
                     join(&mut surfaces[*known], surface);
                     bends[*known].joints.extend(own.joints);
                     bends[*known].weights.extend(own.weights);
+                    bends[*known].more.extend(own.more);
                     continue;
                 }
                 if joined {
                     open.insert(source.material, surfaces.len());
                 }
-                if let Some(morph) = morph {
-                    own.morphs = vec![Vec::new(); targets];
-                    for target in 0..morph.names.len().max(morph.weights.len()) {
+                // Even an unreferenced or hidden mesh has weights in the model's pose.
+                own.morphs.resize_with(targets, Vec::new);
+                if let Some((first_target, morph)) = morph {
+                    for target in 0..morph.names.len() {
                         own.morphs[first_target + target] = model.morph_offsets(morph, k, target);
                     }
                 }
@@ -271,12 +296,75 @@ pub fn skin(model: &Model, materials: &[Material]) -> Result<Skin> {
                 bends.push(own);
             }
         }
-        first_target += model.targets_of(i as u32);
     }
     if surfaces.is_empty() {
         return Err(Fault::new("The model shows no mesh").fix("Export at least one visible mesh with it"));
     }
-    Skin::new(Mesh::new(surfaces)?, bends, joints.len())
+    if method == Skinning::Mixed {
+        mix(model, &joints, &surfaces, &mut bends);
+    }
+    let blend = if method == Skinning::Linear { Blend::Linear } else { Blend::Dual };
+    Skin::blended(Mesh::new(surfaces)?, bends, joints.len(), blend)
+}
+
+/// One order for joints of equal weight: by node. The first slot of a cooked row holds its rounding error, so
+/// weights that were painted equal can differ by up to four units. The weights stay in their slots. So copies of a
+/// vertex at a seam get the same row and the same first joint, whatever order the file had.
+fn settle(joints: &mut [u16], weights: &[f32], bones: &[Joint]) {
+    let used = weights.iter().take_while(|w| **w > 0.).count();
+    let mut start = 0;
+    while start < used {
+        let most = weights[start..used].iter().fold(0_f32, |a, b| a.max(*b));
+        let equal = weights[start..used].iter().rposition(|w| most - w < 4.5 / 65535.).unwrap_or(0);
+        joints[start..=start + equal].sort_by_key(|j| bones[usize::from(*j)].node);
+        start += equal + 1;
+    }
+}
+
+/// The share of dual blending for each vertex of a mixed skin. It is all where the bones of a vertex are neighbours,
+/// and nothing where they branch. Three means with the vertices around fade it in between.
+fn mix(model: &Model, joints: &[Joint], surfaces: &[Surface], bends: &mut [Bends]) {
+    let adjacent = |a: u32, b: u32| {
+        a == b || model.nodes[a as usize].parent == Some(b) || model.nodes[b as usize].parent == Some(a)
+    };
+    // Copies of a vertex count as one, or a seam would open.
+    let mut known = HashMap::new();
+    let (mut share, mut vertices, mut edges) = (Vec::new(), Vec::new(), Vec::new());
+    for (surface, own) in surfaces.iter().zip(&*bends) {
+        let first = vertices.len();
+        for (i, point) in surface.positions.iter().enumerate() {
+            let row: Vec<_> = own.parts(i).map(|(j, w)| (joints[usize::from(j)].node, w.to_bits())).collect();
+            // Zero has two signs.
+            let point = point.to_array().map(|v| (v + 0.).to_bits());
+            let together = row.iter().all(|a| row.iter().all(|b| adjacent(a.0, b.0)));
+            vertices.push(*known.entry((point, row)).or_insert_with(|| {
+                share.push(f32::from(together));
+                share.len() - 1
+            }));
+        }
+        for face in surface.indices.as_chunks::<3>().0 {
+            let [a, b, c] = face.map(|v| vertices[first + v as usize]);
+            edges.extend([(a, b), (b, c), (c, a)].map(|(a, b)| (a.min(b), a.max(b))));
+        }
+    }
+    edges.retain(|(a, b)| a != b);
+    edges.sort_unstable();
+    edges.dedup();
+    for _ in 0..3 {
+        let mut means: Vec<(f32, f32)> = share.iter().map(|s| (*s, 1.)).collect();
+        for &(a, b) in &edges {
+            for (to, from) in [(a, b), (b, a)] {
+                means[to] = (means[to].0 + share[from], means[to].1 + 1.);
+            }
+        }
+        for (share, (sum, count)) in share.iter_mut().zip(means) {
+            *share = share.min(sum / count);
+        }
+    }
+    let mut bytes = vertices.into_iter().map(|id| (share[id] * 255.).round() as u8);
+    for own in bends {
+        own.dual = bytes.by_ref().take(own.joints.len()).collect();
+    }
 }
 
 fn part(
@@ -284,18 +372,39 @@ fn part(
     source: &agentengine_assets::Surface,
     materials: &[Material],
     (skin, whole, scale): (Option<u32>, u32, f32),
+    (method, limit): (Skinning, u8),
+    bones: &[Joint],
 ) -> Result<(Surface, Bends)> {
     let count = source.vertices as usize;
     let wide = |joint: u32| u16::try_from(joint).map_err(|_| Fault::new("A model can have at most 65536 joints"));
     let whole = ([wide(whole)?, 0, 0, 0], [1., 0., 0., 0.]);
     let mut bends = Bends { joints: vec![whole.0; count], weights: vec![whole.1; count], ..Bends::default() };
+    let plain = (method, limit) == (Skinning::Linear, 4);
+    let eight = if plain { Vec::new() } else { model.influences8(source) };
+    if limit == 8 && !eight.is_empty() {
+        bends.more = vec![Default::default(); count];
+    }
     if let Some(skin) = skin {
         for (i, (joints, weights)) in model.influences(source).into_iter().enumerate() {
             if weights.iter().any(|weight| *weight > 0.) {
-                for (own, joint) in bends.joints[i].iter_mut().zip(joints) {
-                    *own = wide(skin + u32::from(joint))?;
+                let mut joints: [u16; 8] = bytemuck::cast([joints, [0; 4]]);
+                let mut weights: [f32; 8] = bytemuck::cast([weights, [0.; 4]]);
+                if let Some(row) = eight.get(i) {
+                    // Only this row knows which of equal joints all copies of a vertex keep.
+                    joints = row.0;
+                    weights = if limit == 8 { row.1 } else { weights };
                 }
-                bends.weights[i] = weights;
+                for joint in &mut joints {
+                    *joint = wide(skin + u32::from(*joint))?;
+                }
+                if !plain {
+                    settle(&mut joints, &weights, bones);
+                }
+                let ([joints, others], [weights, rest]) = (bytemuck::cast(joints), bytemuck::cast(weights));
+                (bends.joints[i], bends.weights[i]) = (joints, weights);
+                if let Some(more) = bends.more.get_mut(i) {
+                    *more = (others, rest);
+                }
             }
         }
     }
@@ -434,3 +543,65 @@ pub fn lights(model: &Model) -> Vec<(usize, Transform3D, Light)> {
 #[cfg(doctest)]
 #[doc = include_str!("../Figures.md")]
 struct Figures;
+
+#[test]
+fn skin_morphs_follow_the_mesh_order_even_for_repeated_nodes() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":1},{"mesh":0},{"mesh":1}],
+        "meshes":[
+            {"weights":[0.25],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]},
+            {"weights":[0.5],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]}],
+        "buffers":[{"uri":"points.bin","byteLength":72}],
+        "bufferViews":[{"buffer":0,"byteLength":72}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5126,"type":"VEC3","byteOffset":36,"count":3}]
+    }"#;
+    let points = [Vec3::ZERO, Vec3::UP, Vec3::BACK, Vec3::RIGHT, Vec3::RIGHT, Vec3::RIGHT];
+    let bytes: Vec<_> = points.into_iter().flat_map(Vec3::to_array).flat_map(f32::to_le_bytes).collect();
+    let model = agentengine_assets::read_gltf("pair.gltf", text, |_| Some(bytes.clone()))?.model;
+    let suit = skin(&model, &[])?;
+    assert_eq!(suit.targets(), 2);
+    let figure = suit.figure();
+    figure.pose(&[Transform3D::IDENTITY; 3], &[1., 2.])?;
+    let rest = mesh(&model, &[])?;
+    for (i, x) in [2., 1., 2.].into_iter().enumerate() {
+        assert!(figure.mesh().points(i).iter().all(|p| p.x == x));
+        assert!(rest.points(i).iter().all(|p| p.x == x / 4.));
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_keeps_the_morph_slots_of_an_unreferenced_mesh() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0}],
+        "meshes":[
+            {"primitives":[{"attributes":{"POSITION":0}}]},
+            {"weights":[0.5],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":0}]}]}],
+        "buffers":[{"uri":"points.bin","byteLength":36}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}]
+    }"#;
+    let points = [Vec3::ZERO, Vec3::UP, Vec3::BACK];
+    let bytes: Vec<_> = points.into_iter().flat_map(Vec3::to_array).flat_map(f32::to_le_bytes).collect();
+    let mut model = agentengine_assets::read_gltf("pair.gltf", text, |_| Some(bytes.clone()))?.model;
+    for hidden in [false, true] {
+        if hidden {
+            model.nodes.push(agentengine_assets::Node { mesh: Some(1), visible: false, ..model.nodes[0].clone() });
+        }
+        let rest = mesh(&model, &[])?;
+        let suit = skin(&model, &[])?;
+        assert_eq!(suit.targets(), 1);
+        let figure = suit.figure();
+        figure.pose(&vec![Transform3D::IDENTITY; suit.joints()], &[1.])?;
+        assert_eq!(rest.points(0), suit.mesh().points(0));
+        assert_eq!(figure.mesh().points(0), rest.points(0));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

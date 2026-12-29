@@ -12,6 +12,7 @@ mod blocks;
 mod cook;
 mod cube;
 mod dds;
+pub mod echo;
 mod far;
 mod figure;
 mod font;
@@ -40,6 +41,7 @@ pub use astc::TextureTarget;
 pub use blockers::blocker_boxes;
 pub use blocks::{block_alpha, decode, decode_checked};
 pub use cook::{Report, Root, Rules, cook, cook_for, cook_for_edit};
+pub use echo::Echo;
 pub use far::{FarModel, Stationary, far_model};
 pub use figure::{
     Alpha, Animation, Channel, Event, Finish, Interpolation, Joint, Light, LightKind, Morph, Path, Skin, UvTransform,
@@ -50,10 +52,18 @@ pub use levels::whole_levels;
 pub use manifest::{Entry, Kind, Manifest};
 pub use model::{Lod, Material, Mesh, Model, Node, Surface, octahedral_decode, octahedral_encode};
 pub use motion::Motion;
+pub use names::names_of;
 pub use numbers::{NumberType, Numbers};
 pub use pieces::{PageInfo, Piece, PiecePage, PieceParent, Pieces, cook_pieces};
 pub use sound::{Codec, Sound, Stream};
-pub use store::write_pack;
+pub use store::{hidden, shown, write_pack};
 pub use text::Text;
 pub use texture::{Format, Region, Texture, add_levels, picture};
 pub use watch::{Change, Touched, Watcher};
+
+/// The 32 hexadecimal digits used to identify source bytes before cooking.
+pub fn source_hash(source: impl std::io::Read) -> std::io::Result<String> {
+    let mut digest = blake3::Hasher::new();
+    digest.update_reader(source)?;
+    Ok(digest.finalize().to_hex()[..32].to_owned())
+}

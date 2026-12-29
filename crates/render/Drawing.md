@@ -47,6 +47,17 @@ for a larger one with more levels, which is made only when the material of the s
 `Environment::ambient_along` give haze and soft light that are not the same on all sides, with pipelines of their own:
 load such a view too. Textures can keep the blocks of `Format::Bc3`, `Bc5` and `Bc7`, with sides divisible by 4.
 
+### Reflections of the visible scene
+
+Set `Environment::mirrors` to `Mirrors { screen: true, .. }` and `polish = true` on a solid material whose shader ends in
+`lit()` or `soft_lit()`. After the solids the renderer draws these surfaces once more, at exactly the same depth, and looks
+for each reflected ray in a copy of the picture. A miss keeps the first drawing. `Renderer::polish()` reports the extra
+draws. The passes are `polish blur` and `polish`, and `renderer.skip = Some("polish".into())` leaves both out.
+
+Load a view with `screen` and a visible polished material before `finish_loading`. With cells, `anticipate` and
+`load_cell_targets` prepare those that come later. `fine` needs a load of its own. `Mirrors::rooms` are pictures of
+whole rooms, which fill in where the screen has no answer.
+
 ## Changing a live view
 
 Use `scene[id]` or `get_mut` to change a node. Motion uploads the rows
@@ -100,6 +111,20 @@ image. The resident limit covers complete cell resources and the full
 allocation of each upload in progress. It excludes render targets, per-view
 draw buffers and worker scratch space. Pending commands pin their resources.
 On pressure the oldest unused data leaves first, including its idle views.
+
+Each view keeps a draw list per visible cell and one for any objects
+outside cells. The lists share a buffer. When a cell leaves, another can
+take its place without moving the neighbours. Ties in a blend still follow
+scene order. Solids are sorted by shader, textures, material and mesh, each
+in the order of its first use in the scene. The names of cells change neither.
+A change to a parent can move a whole cell without a new list.
+
+After recording, `streamed().unwrap().lists` counts rebuilt lists out of
+`list_total` across views. `list_time` measures the CPU work to put the
+lists together. `reused` counts retained objects, including extra passes
+and groups in assemblies. `rows` counts direct instance rows written to
+view buffers, including copies placed from resident data. Assembly culling
+writes its own results each picture. The shared upload budget is unchanged.
 
 ### Enclosed spaces
 

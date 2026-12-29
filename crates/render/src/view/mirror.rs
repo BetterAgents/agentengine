@@ -27,8 +27,8 @@ impl View {
     /// A one-sample, solid-only view in the plane `y = level`. `size` is the original picture. The target
     /// can be smaller. A guard of 1.1 widens the field by 10% about its centre. Flip texture Y and divide
     /// centred UVs by the guard. Zero alpha leaves room for the sky. Sun, fill and fog follow the view,
-    /// without shadows, local lamps, transparent objects or post-processing. Only for solids that use
-    /// `frame.clip` and do not reconstruct scene depth.
+    /// including overhead clouds, without local shadow maps, lamps, transparent objects or post-processing.
+    /// Only for solids that use `frame.clip` and do not reconstruct scene depth.
     ///
     /// Call again when the view changes. `None` means the plane cannot be reflected from this side.
     /// Load the result like any other view before sealing the renderer. Record it before its consumer.
@@ -99,6 +99,7 @@ impl View {
             ambient_along: source.ambient_along,
             sun: source.sun,
             fill: source.fill,
+            cover: source.cover,
             fog: source.fog,
             anisotropy: source.anisotropy,
             cull_instances: source.cull_instances,

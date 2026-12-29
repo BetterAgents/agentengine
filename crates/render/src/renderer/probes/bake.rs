@@ -18,6 +18,10 @@ use agentengine_gpu::{Pipeline, Pipelines, wgpu::*};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 
+pub(super) mod current;
+pub(super) mod live;
+use crate::renderer::rays::{self, probes::Atlas};
+
 /// Four numbers of 24 bits, see `surface_packed` in `include/exit.wgsl`.
 const PACKED: TextureFormat = TextureFormat::Rgba32Float;
 /// The way to the nearest and to the furthest thing that a probe can see, in metres. A probe would look through a wall
@@ -230,7 +234,7 @@ impl Tools {
 
 /// Where the solid scene and its light come from.
 pub struct From<'a> {
-    pub scene: &'a Scene,
+    pub scene: super::Input<'a>,
     pub env: &'a Environment,
     pub wanted: &'a Probes,
     pub pass: &'a ScenePass,
@@ -250,8 +254,8 @@ pub struct Set {
     homes: Vec<V3>,
     /// What all probes see, and the part of it that is drawn at once with its depth.
     seen: Texture,
-    part: Texture,
-    solid: TextureView,
+    drawn: Option<(Texture, TextureView)>,
+    atlas: Option<Box<Atlas>>,
 }
 
 /// One picture of the solid scene: how it is seen, and where it goes.
@@ -314,10 +318,24 @@ impl Set {
     pub fn new(
         gpu: &Gpu,
         tools: &mut Tools,
+        from: &From,
+        names: &Names,
+        plan: Plan,
+        cache: &mut Resources,
+    ) -> Result<Self> {
+        let set = Self::build(gpu, from, names, plan, cache, None)?;
+        let used = set.world.items.iter().filter_map(|item| set.materials.kinds.get(item.look?.0));
+        tools.compile(gpu, &cache.layouts, used)?;
+        Ok(set)
+    }
+
+    fn build(
+        gpu: &Gpu,
         &From { scene, env, pass, .. }: &From,
         names: &Names,
         plan: Plan,
         cache: &mut Resources,
+        capture: Option<current::Capture<'_>>,
     ) -> Result<Self> {
         let middle = plan.grids.first().map_or([0.; 3], |grid| grid.first);
         let view = crate::View {
@@ -329,13 +347,21 @@ impl Set {
             ..Default::default()
         };
         let mut assemblies = Assemblies::default();
-        assemblies.sync(gpu, scene, view.layers, &mut 0)?;
-        let mut batch = Batch::new(scene, &view, &Stream::default(), assemblies, None);
+        assemblies.sync(gpu, scene.scene, view.layers, &mut 0)?;
+        let mut batch = Batch::collect(scene, &view, &Stream::default(), assemblies, None);
         batch.lamps.clear();
+        let mut excluded = false;
         batch.instances.retain(|one| {
+            if capture.is_none() && scene.probe_mover(one.id) {
+                excluded = true;
+                return false;
+            }
             let is_empty = one.multimesh.as_ref().is_some_and(|items| items.is_empty());
             !one.assembly && one.pass == 0 && !is_empty && scene.get(one.id).is_some_and(super::still::counts)
         });
+        if excluded {
+            current::keep_used(&mut batch);
+        }
         batch.instances.sort_by_key(|one| names.nodes.get(&one.id));
         // The near one of two versions of a thing counts everywhere.
         for one in &mut batch.instances {
@@ -350,9 +376,25 @@ impl Set {
             Materials::new(gpu, &batch, &cache.shaders, &cache.layouts, &quality, programs, textures, None)?;
         let mut world = World::new(gpu, &batch, &materials, &mut cache.pages, None, &cache.layouts)?;
         world.upload(gpu);
-        let mut graph = Graph::new(gpu, 0)?;
-        world.motion(&mut graph);
-        graph.submit(gpu)?;
+        let (homes, atlas) = if let Some(current::Capture { graph, programs, previous, keep, places }) = capture {
+            world.motion(graph);
+            let homes = plan.homes(places);
+            let source = rays::Source {
+                batch: &batch,
+                materials: &materials,
+                eye: sub(middle, batch.origin),
+                probes: true,
+                overlay: None,
+            };
+            let atlas =
+                Atlas::record(gpu, graph, &mut cache.rays, programs, source, (previous, keep), (&homes, plan.size()))?;
+            (homes, Some(Box::new(atlas)))
+        } else {
+            let mut graph = Graph::new(gpu, 0)?;
+            world.motion(&mut graph);
+            graph.submit(gpu)?;
+            (plan.homes(&vec![0; plan.count]), None)
+        };
         let step = stride(&gpu.device);
         let frames = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("faces"),
@@ -371,12 +413,24 @@ impl Set {
             agentengine_gpu::texture(&gpu.device, label, extent, format, 1, usage)
         };
         let part = [COLUMNS * 6 * SIDE, FACES as u32 / 6 / COLUMNS * SIDE];
-        let drawn = TextureUsages::RENDER_ATTACHMENT;
+        let drawn = atlas.is_none().then(|| {
+            let usage = TextureUsages::RENDER_ATTACHMENT;
+            let colors = make("some probes see", part, PACKED, usage | TextureUsages::COPY_SRC);
+            let solid = make("depth of probes", part, DEPTH, usage);
+            (colors, solid.create_view(&Default::default()))
+        });
+        let seen = if let Some(atlas) = &atlas {
+            atlas.seen.clone()
+        } else {
+            let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+            let usage = if cfg!(test) { usage | TextureUsages::COPY_SRC } else { usage };
+            make("probes see", plan.size(), PACKED, usage)
+        };
         let set = Self {
-            seen: make("probes see", plan.size(), PACKED, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST),
-            part: make("some probes see", part, PACKED, drawn | TextureUsages::COPY_SRC),
-            solid: make("depth of probes", part, DEPTH, drawn).create_view(&Default::default()),
-            homes: plan.homes(&vec![0; plan.count]),
+            seen,
+            drawn,
+            atlas,
+            homes,
             light: pass.light_group.clone(),
             origin: batch.origin,
             _meshes: batch.meshes,
@@ -387,21 +441,25 @@ impl Set {
             plan,
         };
         gpu.check()?;
-        let used = set.world.items.iter().filter_map(|item| set.materials.kinds.get(item.look?.0));
-        tools.compile(gpu, &cache.layouts, used)?;
         Ok(set)
     }
-    fn write(&self, gpu: &Gpu, faces: &[Face]) {
+    #[cfg(test)]
+    pub(super) fn words(&self) -> &Texture {
+        &self.seen
+    }
+
+    fn frame_bytes(&self, gpu: &Gpu, faces: &[Face]) -> Vec<u8> {
         let step = stride(&gpu.device);
         let mut bytes = vec![0; step * faces.len()];
         for (to, face) in bytes.chunks_mut(step).zip(faces) {
             to[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&face.frame));
         }
-        gpu.queue.write_buffer(&self.frames, 0, &bytes);
+        bytes
     }
 
     /// Draw what these probes see, no more than `FACES` of them.
     pub fn look(&self, gpu: &Gpu, tools: &Tools, probes: &[usize]) -> Result<()> {
+        let (colors, solid) = self.drawn.as_ref().expect("only a drawn bake needs cube faces");
         // The outer texels of a face lie on its edges.
         let wide = f64::from(SIDE) / f64::from(SIDE - 1);
         let place = |i: usize| [i as u32 % COLUMNS * 6 * SIDE, i as u32 / COLUMNS * SIDE];
@@ -410,18 +468,18 @@ impl Set {
             (0..6).map(move |face| Face::of_cube(eye, face, wide, [NEAR, FAR], [x + face as u32 * SIDE, y], SIDE))
         };
         let faces: Vec<Face> = probes.iter().enumerate().flat_map(of_probe).collect();
-        self.write(gpu, &faces);
+        gpu.queue.write_buffer(&self.frames, 0, &self.frame_bytes(gpu, &faces));
         // The simpler versions of a mesh are chosen for a finer picture, as somebody asks it where the walls are.
         let calls = jobs::map(&faces, |face| {
             self.world.plan(&self.materials, &face.view, &[vec![], vec![], vec![]], 16 * SIDE).opaque
         });
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let part = self.part.create_view(&Default::default());
+            let part = colors.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("probes see"),
                 color_attachments: &[Some(target(&part, LoadOp::Clear(Color::TRANSPARENT)))],
-                depth_stencil_attachment: Some(depth(&self.solid, LoadOp::Clear(0.), StoreOp::Discard)),
+                depth_stencil_attachment: Some(depth(solid, LoadOp::Clear(0.), StoreOp::Discard)),
                 ..Default::default()
             });
             pass.set_bind_group(2, &self.light, &[]);
@@ -442,7 +500,7 @@ impl Set {
                 aspect: TextureAspect::All,
             };
             let size = Extent3d { width: 6 * SIDE, height: SIDE, depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(at(&self.part, place(slot)), at(&self.seen, place(i)), size);
+            encoder.copy_texture_to_texture(at(colors, place(slot)), at(&self.seen, place(i)), size);
         }
         gpu.submit(encoder).map(|_| ())
     }
@@ -465,16 +523,20 @@ impl Set {
 
     /// Draw the depth of the solid scene as a lamp or a sun sees it. `start` is the first of `groups` for that.
     fn shade(&self, encoder: &mut CommandEncoder, map: &TextureView, faces: &[Face], start: usize) {
+        let pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("light of probes"),
+            depth_stencil_attachment: Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)),
+            ..Default::default()
+        });
+        self.shade_in(pass, faces, start);
+    }
+
+    fn shade_in(&self, mut pass: RenderPass<'_>, faces: &[Face], start: usize) {
         let calls = jobs::map(faces, |face| {
             let planes = face.view.frustum(face.view.near, face.view.far).planes.to_vec();
             let [_, _, calls] =
                 self.world.plan(&self.materials, &face.view, &[vec![], vec![], planes], face.side).shadow;
             calls
-        });
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("light of probes"),
-            depth_stencil_attachment: Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)),
-            ..Default::default()
         });
         for ((face, group), calls) in faces.iter().zip(&self.groups[start..]).zip(&calls) {
             face.place(&mut pass);
@@ -555,6 +617,18 @@ struct Run<'a> {
     lamps: TextureView,
     suns: Vec<TextureView>,
 }
+/// The shape of the shadows depends on where each lamp is. Its color can change without moving it.
+struct Lighting {
+    jobs: Vec<Job>,
+    faces: Vec<Face>,
+    suns: Vec<Face>,
+    lamps: [u32; 2],
+}
+
+fn lamp_side(source: &Source) -> u32 {
+    let range = 1. / f64::from(f32::from_bits(source[4]));
+    if range > FAR_LAMP { FAR_LAMP_SIDE } else { LAMP_SIDE }
+}
 /// How much a run needs.
 #[derive(Default)]
 struct Room {
@@ -566,6 +640,13 @@ struct Room {
     lamps: [u32; 2],
     suns: u32,
 }
+fn shadow_map(device: &Device, label: &str, width: u32, height: u32) -> TextureView {
+    let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    let extent = Extent3d { width, height, depth_or_array_layers: 1 };
+    let texture = agentengine_gpu::texture(device, label, extent, SHADOW, 1, usage);
+    texture.create_view(&Default::default())
+}
+
 impl<'a> Run<'a> {
     fn new(gpu: &'a Gpu, tools: &'a Tools, set: &'a Set, places: &[u32], room: Room) -> Self {
         let device = &gpu.device;
@@ -576,12 +657,6 @@ impl<'a> Run<'a> {
                 usage: usage | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
-        };
-        let map = |label, width, height| {
-            let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
-            let extent = Extent3d { width, height, depth_or_array_layers: 1 };
-            let texture = agentengine_gpu::texture(device, label, extent, SHADOW, 1, usage);
-            texture.create_view(&Default::default())
         };
         let storage = BufferUsages::STORAGE;
         let sun = SUN_SIDE.pow(room.suns.min(1));
@@ -595,8 +670,8 @@ impl<'a> Run<'a> {
                 let format = TextureFormat::Rgba16Float;
                 solid(gpu, "light of probes", set.plan.lights(), format, TextureUsages::STORAGE_BINDING)
             }),
-            lamps: map("lamps of probes", room.lamps[0].max(1), room.lamps[1].max(1)),
-            suns: (0..room.suns.max(1)).map(|_| map("sun of probes", sun, sun)).collect(),
+            lamps: shadow_map(device, "lamps of probes", room.lamps[0].max(1), room.lamps[1].max(1)),
+            suns: (0..room.suns.max(1)).map(|_| shadow_map(device, "sun of probes", sun, sun)).collect(),
             gpu,
             tools,
             set,
@@ -718,8 +793,7 @@ impl Set {
         Ok(words.as_chunks::<4>().0.iter().take(self.plan.parts).map(|b| u32::from_le_bytes(*b)).collect())
     }
 
-    /// Where the light of these sources goes, no more than `AT_ONCE` of them.
-    pub fn light(&self, gpu: &Gpu, tools: &Tools, bake: &Bake, sources: &[Source]) -> Result<Vec<Vec<Light>>> {
+    fn lighting(&self, sources: &[Source]) -> Lighting {
         let count = self.plan.count;
         let (mut jobs, mut faces, mut suns) = (Vec::new(), Vec::new(), Vec::new());
         // How large the picture with the maps of all lamps is.
@@ -745,7 +819,7 @@ impl Set {
                     let far = 1. / f64::from(job.inv_radius);
                     // With a fixed one 16 bits would be too few to tell far walls apart.
                     let near = f64::from(number(10));
-                    let side = if far > FAR_LAMP { FAR_LAMP_SIDE } else { LAMP_SIDE };
+                    let side = lamp_side(source);
                     let k = near / (far - near);
                     job.depth = [-k as f32, (k * far) as f32];
                     (job.row, job.texels) = (lamps[1], side as f32);
@@ -760,13 +834,20 @@ impl Set {
             }
             jobs.push(job);
         }
+        Lighting { jobs, faces, suns, lamps }
+    }
+
+    /// Where the light of these sources goes, no more than `AT_ONCE` of them.
+    pub fn light(&self, gpu: &Gpu, tools: &Tools, bake: &Bake, sources: &[Source]) -> Result<Vec<Vec<Light>>> {
+        let count = self.plan.count;
+        let Lighting { jobs, mut faces, mut suns, lamps } = self.lighting(sources);
         let room = Room { sums: 3 * count * sources.len(), lamps, suns: suns.len() as u32, found: 0 };
         let run = Run::new(gpu, tools, self, &bake.places, room);
         run.write(&jobs);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let start = faces.len();
         faces.append(&mut suns);
-        self.write(gpu, &faces);
+        gpu.queue.write_buffer(&self.frames, 0, &self.frame_bytes(gpu, &faces));
         self.shade(&mut encoder, &run.lamps, &faces[..start], 0);
         for (i, sun) in faces[start..].iter().enumerate() {
             self.shade(&mut encoder, &run.suns[i], std::slice::from_ref(sun), start + i);

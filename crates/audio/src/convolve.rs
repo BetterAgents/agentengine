@@ -1,6 +1,6 @@
 //! Overlap-save in two sizes. The first 8192 samples leave two whole long blocks
 //! before the rest is heard. Gather for one, do the work during the next.
-use crate::{Bounce, Frame, Listener, Response};
+use crate::{Bounce, Frame, Listener, Response, respond::SECONDS};
 use agentengine_core::{Vec3, math::real};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::{
@@ -169,14 +169,15 @@ impl Parts {
     }
 }
 
-/// A ring of input spectra. One forward transform feeds both ears.
+/// A ring of input spectra. One forward transform feeds both ears of every filter.
 struct Level<const N: usize> {
     transform: Transform<N>,
     previous: Vec<f32>,
     history: Box<[Bins<N>]>,
     newest: usize,
-    sum: Box<[Bins<N>; 2]>,
 }
+
+type Sum<const N: usize> = Box<[Bins<N>; 2]>;
 
 impl<const N: usize> Level<N> {
     fn new(count: usize) -> Self {
@@ -185,7 +186,6 @@ impl<const N: usize> Level<N> {
             previous: vec![0.; N - 1],
             history: vec![Bins::ZERO; count].into(),
             newest: 0,
-            sum: Box::new([Bins::ZERO, Bins::ZERO]),
         }
     }
 
@@ -196,35 +196,61 @@ impl<const N: usize> Level<N> {
         self.previous.copy_from_slice(input);
         self.newest = self.newest.checked_sub(1).unwrap_or(self.history.len() - 1);
         self.transform.analyze(&mut self.history[self.newest]);
-        for ear in &mut *self.sum {
-            ear.re.fill(0.);
-            ear.im.fill(0.);
-        }
     }
 
-    fn add(&mut self, parts: &[[Bins<N>; 2]], range: Range<usize>, cut: Option<&[Bins<N>; 2]>) {
-        let count = self.history.len();
-        for k in range {
-            let x = &self.history[(self.newest + k) % count];
-            let h = if k + 1 == count { cut.unwrap_or(&parts[k]) } else { &parts[k] };
-            self.sum[0].add_product(x, &h[0]);
-            self.sum[1].add_product(x, &h[1]);
-        }
+    /// The input spectrum of `k` blocks ago.
+    fn ago(&self, k: usize) -> &Bins<N> {
+        &self.history[(self.newest + k) % self.history.len()]
+    }
+}
+
+fn clear<const N: usize>(sum: &mut [Bins<N>; 2]) {
+    for ear in sum {
+        ear.re.fill(0.);
+        ear.im.fill(0.);
+    }
+}
+
+/// The wet level of a response. A change spreads over one short block.
+#[derive(Clone, Copy)]
+struct Gain {
+    value: f32,
+    target: f32,
+    step: f32,
+    left: usize,
+}
+
+impl Gain {
+    fn new(value: f32) -> Self {
+        Self { value, target: value, step: 0., left: 0 }
     }
 
-    fn read(&mut self, ear: usize, out: &mut [f32]) {
-        self.transform.synthesize(&self.sum[ear], out);
+    fn to(&mut self, target: f32) {
+        self.target = target;
+        self.step = (target - self.value) / BLOCK as f32;
+        self.left = BLOCK;
     }
 
-    fn mono(&mut self, parts: &[Bins<N>], out: &mut [f32]) {
-        let sum = &mut self.sum[0];
-        sum.re.fill(0.);
-        sum.im.fill(0.);
-        for (k, h) in parts.iter().enumerate() {
-            sum.add_product(&self.history[(self.newest + k) % self.history.len()], h);
+    #[inline]
+    fn next(&mut self) -> f32 {
+        let value = self.value;
+        if self.left > 0 {
+            self.left -= 1;
+            self.value = if self.left == 0 { self.target } else { value + self.step };
         }
-        self.transform.synthesize(sum, out);
+        value
     }
+}
+
+/// How far the late part is on its way from one response to the next.
+#[derive(Clone, Copy, PartialEq)]
+enum Handover {
+    Done,
+    /// The old response still answers. A sum begun halfway cannot be used.
+    Waiting,
+    /// Both answer to the same input. The next long block fades between them,
+    /// and with it begins the time of the new response.
+    Both,
 }
 
 struct Tail {
@@ -233,41 +259,124 @@ struct Tail {
     gather: Vec<f32>,
     ready: [Vec<f32>; 2],
     next: [Vec<f32>; 2],
+    sum: Sum<BIG>,
+    joining: Sum<BIG>,
+    /// The end of the old response, at its own level. It plays while `leaves`.
+    leaving: [Vec<f32>; 2],
+    leaves: bool,
+    /// The level of the response that made `ready`.
+    gain: Gain,
+    playing: [Vec<f32>; 2],
+    handover: Handover,
 }
 
 impl Tail {
-    fn new(frames: usize) -> Self {
+    fn new(rate: u32, level: f32) -> Self {
         Self {
-            level: Level::new(frames.div_ceil(LONG)),
+            // Enough for the longest response, so that any other can take over.
+            level: Level::new((SECONDS * rate as usize - HEAD).div_ceil(LONG)),
             step: 0,
             gather: vec![0.; LONG],
             ready: std::array::from_fn(|_| vec![0.; LONG]),
             next: std::array::from_fn(|_| vec![0.; LONG]),
+            sum: Box::new([Bins::ZERO, Bins::ZERO]),
+            joining: Box::new([Bins::ZERO, Bins::ZERO]),
+            leaving: std::array::from_fn(|_| vec![0.; LONG]),
+            leaves: false,
+            gain: Gain::new(level),
+            playing: std::array::from_fn(|_| vec![0.; BLOCK]),
+            handover: Handover::Done,
         }
     }
 
-    fn advance(&mut self, parts: &Parts, limited: bool, input: &[f32], wet: &mut [Vec<f32>; 2]) {
+    /// `old` is there as long as a slot fades or the handover needs it.
+    fn advance(&mut self, answer: &Answer, old: Option<&Answer>, input: &[f32]) {
         let step = self.step;
+        if step == 0 {
+            std::mem::swap(&mut self.ready, &mut self.next);
+            self.level.push(&self.gather);
+            clear(&mut self.sum);
+            clear(&mut self.joining);
+            self.leaves = self.handover == Handover::Both;
+            if self.leaves {
+                self.gain = answer.gain;
+            }
+            self.handover = match self.handover {
+                Handover::Waiting => Handover::Both,
+                Handover::Both | Handover::Done => Handover::Done,
+            };
+        }
+        let (response, old) = (&answer.response, old.map(|old| &old.response));
+        let (sounding, joining) = match (self.handover, old) {
+            (Handover::Done, _) | (_, None) => (response, None),
+            (Handover::Waiting, Some(old)) => (old, None),
+            (Handover::Both, Some(old)) => (old, Some(response)),
+        };
         match step {
-            0 => {
-                std::mem::swap(&mut self.ready, &mut self.next);
-                self.level.push(&self.gather);
-            }
+            0 => {}
             1..=5 => {
-                let count = self.level.history.len();
-                let range = count * (step - 1) / 5..count * step / 5;
-                self.level.add(&parts.tail, range, if limited { parts.cut.as_deref() } else { None });
+                add_late(&self.level, sounding, step, &mut self.sum);
+                if let Some(joining) = joining {
+                    add_late(&self.level, joining, step, &mut self.joining);
+                }
             }
-            _ => self.level.read(step - 6, &mut self.next[step - 6]),
-        }
-        let here = step * BLOCK..(step + 1) * BLOCK;
-        self.gather[here.clone()].copy_from_slice(input);
-        for (ear, long) in wet.iter_mut().zip(&self.ready) {
-            for (y, x) in ear.iter_mut().zip(&long[here.clone()]) {
-                *y += x;
+            _ => {
+                let ear = step - 6;
+                let next = &mut self.next[ear];
+                read_late(&mut self.level, sounding, &self.sum[ear], next);
+                if let Some(joining) = joining {
+                    let leaving = &mut self.leaving[ear];
+                    std::mem::swap(leaving, next);
+                    read_late(&mut self.level, joining, &self.joining[ear], next);
+                    // A level takes one short block, so by then it is at its end.
+                    let level = self.gain.target;
+                    for (i, (new, old)) in next.iter_mut().zip(leaving).enumerate() {
+                        let part = i as f32 / LONG as f32;
+                        *new *= part;
+                        *old *= level * (1. - part);
+                    }
+                }
             }
         }
+        self.gather[step * BLOCK..][..BLOCK].copy_from_slice(input);
         self.step = (step + 1) % 8;
+    }
+
+    /// The late part for these samples of the short block, at the level of
+    /// whichever response made it. Every answer adds the same.
+    fn play(&mut self, block: Range<usize>) {
+        let start = (self.step + 7) % 8 * BLOCK;
+        for i in block {
+            let gain = self.gain.next();
+            for ear in 0..2 {
+                let leaving = if self.leaves { self.leaving[ear][start + i] } else { 0. };
+                self.playing[ear][i] = self.ready[ear][start + i] * gain + leaving;
+            }
+        }
+    }
+}
+
+/// How many long parts this response plays. A load limit can leave some out.
+fn late_parts(response: &Response) -> usize {
+    response.parts.tail.len().min(response.frames.saturating_sub(HEAD).div_ceil(LONG))
+}
+
+fn add_late(level: &Level<BIG>, response: &Response, step: usize, sum: &mut [Bins<BIG>; 2]) {
+    let count = late_parts(response);
+    let cut = if response.limited() { response.parts.cut.as_deref() } else { None };
+    for k in count * (step - 1) / 5..count * step / 5 {
+        let h = cut.filter(|_| k + 1 == count).unwrap_or(&response.parts.tail[k]);
+        for (sum, h) in sum.iter_mut().zip(h) {
+            sum.add_product(level.ago(k), h);
+        }
+    }
+}
+
+fn read_late(level: &mut Level<BIG>, response: &Response, sum: &Bins<BIG>, out: &mut [f32]) {
+    if late_parts(response) == 0 {
+        out.fill(0.);
+    } else {
+        level.transform.synthesize(sum, out);
     }
 }
 
@@ -339,63 +448,60 @@ impl Tap {
     }
 }
 
-struct Reflections {
-    taps: Vec<Tap>,
+impl Tap {
+    fn new(bounce: &Bounce, rate: u32) -> Self {
+        // The four bands are low, the differences of adjacent lows, and
+        // the remainder. Equal gains therefore give exactly the input.
+        let [a, b, c, d] = bounce.gain;
+        Self {
+            delay: (bounce.delay * rate as f32).round() as usize,
+            weight: [a - b, b - c, c - d, d].map(|v| v * std::f32::consts::FRAC_1_SQRT_2),
+            pan: Pan::new(bounce.from),
+        }
+    }
+}
+
+/// The input in the four bands of the early taps.
+struct Banded {
     ring: Vec<[f32; 4]>,
     at: usize,
     low: [f32; 3],
     poles: [f32; 3],
 }
 
-impl Reflections {
-    fn new(early: &[Bounce], rate: u32) -> Self {
-        let taps: Vec<_> = early
-            .iter()
-            .map(|bounce| {
-                // The four bands are low, the differences of adjacent lows, and
-                // the remainder. Equal gains therefore give exactly the input.
-                let [a, b, c, d] = bounce.gain;
-                Tap {
-                    delay: (bounce.delay * rate as f32).round() as usize,
-                    weight: [a - b, b - c, c - d, d].map(|v| v * std::f32::consts::FRAC_1_SQRT_2),
-                    pan: Pan::new(bounce.from),
-                }
-            })
-            .collect();
-        // Room for a whole new block without overwriting the oldest tap.
-        let size = taps.iter().map(|tap| tap.delay + BLOCK).max().unwrap_or(0);
+impl Banded {
+    fn new(rate: u32) -> Self {
+        // Room for a whole new block without overwriting the oldest tap of 0.2 s.
+        let size = (rate as usize).div_ceil(5) + BLOCK;
         let poles = [250., 1000., 4000.].map(|hz| 1. - real::expf(-std::f32::consts::TAU * hz / rate as f32));
-        Self { taps, ring: vec![[0.; 4]; size.next_power_of_two()], at: 0, low: [0.; 3], poles }
+        Self { ring: vec![[0.; 4]; size.next_power_of_two()], at: 0, low: [0.; 3], poles }
     }
 
-    #[inline]
-    fn apply(&mut self, input: &[f32], out: &mut [Frame]) {
-        if self.taps.is_empty() {
-            return;
-        }
+    fn write(&mut self, input: &[f32]) {
         let mask = self.ring.len() - 1;
-        for (input, out) in input.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
-            let at = self.at;
-            for &x in input {
-                let x = clean(x);
-                for (low, pole) in self.low.iter_mut().zip(self.poles) {
-                    *low += pole * (x - *low);
-                    if low.is_subnormal() {
-                        *low = 0.;
-                    }
+        for &x in input {
+            for (low, pole) in self.low.iter_mut().zip(self.poles) {
+                *low += pole * (x - *low);
+                if low.is_subnormal() {
+                    *low = 0.;
                 }
-                self.ring[self.at] = [self.low[0], self.low[1], self.low[2], x];
-                self.at = (self.at + 1) & mask;
             }
+            self.ring[self.at] = [self.low[0], self.low[1], self.low[2], x];
+            self.at = (self.at + 1) & mask;
+        }
+    }
+
+    /// Mix the taps for the samples written last, as many as `out` holds.
+    fn mix(&self, taps: &mut [Tap], out: &mut [Frame]) {
+        let mask = self.ring.len() - 1;
+        for tap in taps {
             // Mix a run of consecutive samples from each tap. Only a wrap
             // around the ring breaks that run in two.
-            for tap in &mut self.taps {
-                let start = at.wrapping_sub(tap.delay) & mask;
-                let n = out.len().min(self.ring.len() - start);
-                tap.mix(&self.ring[start..start + n], &mut out[..n]);
-                if n < out.len() {
-                    tap.mix(&self.ring[..out.len() - n], &mut out[n..]);
-                }
+            let start = self.at.wrapping_sub(out.len() + tap.delay) & mask;
+            let n = out.len().min(self.ring.len() - start);
+            tap.mix(&self.ring[start..start + n], &mut out[..n]);
+            if n < out.len() {
+                tap.mix(&self.ring[..out.len() - n], &mut out[n..]);
             }
         }
     }
@@ -407,36 +513,59 @@ fn clean(x: f32) -> f32 {
     if x.abs() < 1e20 { x } else { 0. }
 }
 
-struct Engine {
-    response: Response,
+/// Everything that a slot has heard, on its way through the converter and
+/// in the histories. It does not depend on the response, only on its rate.
+/// So another response can take it over and answer to the same past.
+struct Past {
     head: Level<SMALL>,
-    tail: Option<Tail>,
+    sum: Sum<SMALL>,
+    tail: Tail,
+    banded: Banded,
     input: Vec<f32>,
-    wet: [Vec<f32>; 2],
     used: usize,
-    early: Reflections,
+    begun: bool,
+    rate: u32,
+    device: u32,
+    phase: u32,
+    delay: f32,
+    bridge: usize,
+    partial: f32,
+    at: usize,
+    pending: [f32; HISTORY],
+}
+
+/// One response with its own direction, loudness and last output.
+struct Answer {
+    response: Response,
+    wet: [Vec<f32>; 2],
+    taps: Vec<Tap>,
     directions: Vec<(Pan, Vec<f32>)>,
     pan: Pan,
     right: Vec3,
     first: bool,
+    output: Box<[Frame; HISTORY]>,
+    gain: Gain,
 }
 
-impl Engine {
+/// An answer and where it goes. The first one stays, a second one leaves.
+struct Voice<'a> {
+    answer: &'a mut Answer,
+    out: &'a mut [Frame],
+}
+
+impl Answer {
     fn new(response: &Response) -> Self {
-        let parts = &response.parts;
-        let head = parts.directions.iter().map(|d| d.parts.len()).fold(parts.head.len(), usize::max);
+        let directions = &response.parts.directions;
         Self {
             response: response.clone(),
-            head: Level::new(head),
-            tail: (!parts.tail.is_empty()).then(|| Tail::new(response.frames - HEAD)),
-            input: vec![0.; BLOCK],
             wet: std::array::from_fn(|_| vec![0.; BLOCK]),
-            used: 0,
-            early: Reflections::new(&response.early, response.rate),
-            directions: parts.directions.iter().map(|d| (Pan::new(d.from), vec![0.; BLOCK])).collect(),
+            taps: response.early.iter().map(|bounce| Tap::new(bounce, response.rate)).collect(),
+            directions: directions.iter().map(|d| (Pan::new(d.from), vec![0.; BLOCK])).collect(),
             pan: Pan::new(response.from),
             right: Vec3::ZERO,
             first: true,
+            output: Box::new([[0.; 2]; HISTORY]),
+            gain: Gain::new(response.level),
         }
     }
 
@@ -446,7 +575,7 @@ impl Engine {
         }
         self.right = right;
         self.pan.turn(right, self.first);
-        for tap in &mut self.early.taps {
+        for tap in &mut self.taps {
             tap.pan.turn(right, self.first);
         }
         for (pan, _) in &mut self.directions {
@@ -454,47 +583,50 @@ impl Engine {
         }
     }
 
-    #[inline]
-    fn sample(&mut self, x: f32) -> Frame {
-        self.first = false;
-        // While collecting an input block, play the answer to the preceding
-        // one. Specular reflections do not have to wait for a transform.
-        let i = self.used;
-        let gain = self.pan.next();
-        let mut wet = [self.wet[0][i] * gain[0], self.wet[1][i] * gain[1]];
-        for (pan, signal) in &mut self.directions {
-            let [l, r] = pan.next();
-            wet[0] += signal[i] * l;
-            wet[1] += signal[i] * r;
-        }
-        self.input[i] = x;
-        self.used += 1;
-        if self.used == BLOCK {
-            self.advance();
-            self.used = 0;
-        }
-        wet
-    }
-
-    fn advance(&mut self) {
+    /// Answer to the last whole block. This plays while the next one is collected.
+    fn prepare(&mut self, past: &mut Past) {
         let parts = &self.response.parts;
-        if !self.head.history.is_empty() {
-            self.head.push(&self.input);
-        }
+        let Past { head, sum, .. } = past;
         if parts.head.is_empty() {
             self.wet[0].fill(0.);
             self.wet[1].fill(0.);
         } else {
-            self.head.add(&parts.head, 0..parts.head.len(), None);
-            for (ear, out) in self.wet.iter_mut().enumerate() {
-                self.head.read(ear, out);
+            clear(sum);
+            for (k, h) in parts.head.iter().enumerate() {
+                sum[0].add_product(head.ago(k), &h[0]);
+                sum[1].add_product(head.ago(k), &h[1]);
+            }
+            for (ear, out) in sum.iter().zip(&mut self.wet) {
+                head.transform.synthesize(ear, out);
             }
         }
-        for (d, (_, out)) in parts.directions.iter().zip(&mut self.directions) {
-            self.head.mono(&d.parts, out);
+        for (direction, (_, out)) in parts.directions.iter().zip(&mut self.directions) {
+            clear(sum);
+            for (k, h) in direction.parts.iter().enumerate() {
+                sum[0].add_product(head.ago(k), h);
+            }
+            head.transform.synthesize(&sum[0], out);
         }
-        if let Some(tail) = &mut self.tail {
-            tail.advance(parts, self.response.limited(), &self.input, &mut self.wet);
+    }
+
+    /// Play as many samples as `past` has just heard.
+    #[inline]
+    fn play(&mut self, past: &Past, out: &mut [Frame]) {
+        self.first = false;
+        out.fill([0.; 2]);
+        past.banded.mix(&mut self.taps, out);
+        let block = past.used - out.len()..past.used;
+        let late = &past.tail.playing;
+        for (y, i) in out.iter_mut().zip(block) {
+            for (pan, signal) in &mut self.directions {
+                let [l, r] = pan.next();
+                y[0] += signal[i] * l;
+                y[1] += signal[i] * r;
+            }
+            let (pan, gain) = (self.pan.next(), self.gain.next());
+            for ear in 0..2 {
+                y[ear] = (y[ear] + self.wet[ear][i] * pan[ear]) * gain + late[ear][i] * pan[ear];
+            }
         }
     }
 }
@@ -553,51 +685,55 @@ fn interpolate(window: Window, scale: f32, at: f32, source: impl Fn(i32) -> Fram
 pub(super) fn downsample(samples: &[Frame], rate: u32, peak: f32) -> Vec<Frame> {
     let window = window();
     let scale = 48000. / rate as f32;
-    let count = (samples.len() as u64 * 48000).div_ceil(u64::from(rate)) as usize;
-    (0..count)
+    let length = |n: usize| (n as u64 * 48000).div_ceil(u64::from(rate)) as usize;
+    let end = samples.iter().rposition(|[l, r]| l.abs().max(r.abs()) > peak * 1e-5).map_or(0, |i| i + 1);
+    // Keep both lobes, even for a pulse at sample zero. At six seconds
+    // shorten the padding first, preserving the final return in either ear.
+    let limit = 6 * 48000;
+    let delay = (RADIUS as usize).min(limit - length(end));
+    let count = (length(samples.len()) + delay + RADIUS as usize).min(limit);
+    let mut out: Vec<_> = (0..count)
         .map(|i| {
-            let pos = i as u64 * u64::from(rate);
-            let start = (pos / 48000) as i32;
-            interpolate(window, scale, (pos % 48000) as f32 / 48000., |j| {
+            let pos = (i as i64 - delay as i64) * i64::from(rate);
+            let start = pos.div_euclid(48000) as i32;
+            interpolate(window, scale, pos.rem_euclid(48000) as f32 / 48000., |j| {
                 samples.get((start + j) as usize).copied().unwrap_or_default().map(|x| x / peak)
             })
         })
-        .collect()
+        .collect();
+    // On an exact sample boundary some or all of the leading lobe can be zero.
+    // Trim that silence once for both ears, just as for an unconverted recording.
+    let peak = out.iter().flatten().map(|s| s.abs()).fold(0., f32::max);
+    let silent = out.iter().take(delay).take_while(|frame| frame[0].abs().max(frame[1].abs()) <= peak * 1e-5).count();
+    out.drain(..silent);
+    // Trimming padding alone must not shorten a six-second recording.
+    out.resize(out.len().max(length(samples.len())), [0.; 2]);
+    out
 }
 
-pub(crate) struct Convolver {
-    engine: Engine,
-    device: u32,
-    phase: u32,
-    delay: f32,
-    bridge: usize,
-    partial: f32,
-    at: usize,
-    pending: Box<[f32; HISTORY]>,
-    output: Box<[Frame; HISTORY]>,
-    window: Window,
-}
-
-impl Convolver {
-    pub fn new(response: &Response, rate: u32) -> Self {
-        let mut this = Self {
-            engine: Engine::new(response),
-            device: response.rate,
+impl Past {
+    fn new(rate: u32, level: f32) -> Self {
+        Self {
+            // The early directions of a scene last longer than its head.
+            head: Level::new((rate as usize).div_ceil(5).max(HEAD).div_ceil(BLOCK)),
+            sum: Box::new([Bins::ZERO, Bins::ZERO]),
+            tail: Tail::new(rate, level),
+            banded: Banded::new(rate),
+            input: vec![0.; BLOCK],
+            used: 0,
+            begun: false,
+            rate,
+            device: rate,
             phase: 0,
             delay: 0.,
             bridge: 0,
             partial: 0.,
             at: 0,
-            pending: Box::new([0.; HISTORY]),
-            output: Box::new([[0.; 2]; HISTORY]),
-            window: window(),
-        };
-        this.listen(Listener::default(), rate);
-        this
+            pending: [0.; HISTORY],
+        }
     }
 
-    pub fn listen(&mut self, listener: Listener, rate: u32) {
-        self.engine.turn(listener.basis.x());
+    fn set_device(&mut self, rate: u32) {
         let device = rate.clamp(8000, 192000);
         if self.device != device {
             // Only the denominator of the fractional response frame changes.
@@ -606,17 +742,40 @@ impl Convolver {
         }
     }
 
+    /// Take clean input at the rate of the response, at most to the end of the block.
+    fn hear(&mut self, input: &[f32]) {
+        self.begun = true;
+        self.banded.write(input);
+        self.input[self.used..][..input.len()].copy_from_slice(input);
+        self.tail.play(self.used..self.used + input.len());
+        self.used += input.len();
+    }
+
+    /// Once a block is full, let every answer prepare the next one.
+    fn advance(&mut self, voices: &mut [Voice]) {
+        if self.used < BLOCK {
+            return;
+        }
+        self.used = 0;
+        self.head.push(&self.input);
+        let old = voices.get(1).map(|voice| &*voice.answer);
+        self.tail.advance(voices[0].answer, old, &self.input);
+        for voice in voices {
+            voice.answer.prepare(self);
+        }
+    }
+
     fn direct_share(&self) -> f32 {
         self.bridge.min(BRIDGE) as f32 / BRIDGE as f32
     }
 
-    fn bridge_output(&self, first: usize, out: &mut Frame) {
+    fn bridge_output(&self, output: &[Frame; HISTORY], first: usize, out: &mut Frame) {
         // Average all the ticks in this device frame. With no tick,
         // hold the last completed frame instead.
         let count = (self.at.wrapping_sub(first) % HISTORY).max(1);
-        let mut direct = self.output[self.at];
+        let mut direct = output[self.at];
         for i in 1..count {
-            let earlier = self.output[self.at.wrapping_sub(i) % HISTORY];
+            let earlier = output[self.at.wrapping_sub(i) % HISTORY];
             direct[0] += earlier[0];
             direct[1] += earlier[1];
         }
@@ -626,36 +785,50 @@ impl Convolver {
         }
     }
 
-    pub fn process(&mut self, input: &[f32], out: &mut [Frame]) {
-        if input.is_empty() || out.is_empty() {
+    /// Each voice gets as many frames as there are samples.
+    fn process(&mut self, input: &[f32], voices: &mut [Voice]) {
+        if input.is_empty() {
             return;
         }
-        let rate = self.engine.response.rate;
+        let rate = self.rate;
         // Once conversion has started, even a switch back to the native rate
         // must play the samples still in flight on both sides of the FFT.
         if rate == self.device && self.delay == 0. {
-            for (&x, y) in input.iter().zip(out.iter_mut()) {
-                *y = self.engine.sample(clean(x));
+            let mut done = 0;
+            let mut heard = [0.; BLOCK];
+            while done < input.len() {
+                let n = (BLOCK - self.used).min(input.len() - done);
+                for (y, &x) in heard.iter_mut().zip(&input[done..done + n]) {
+                    *y = clean(x);
+                }
+                self.hear(&heard[..n]);
+                for voice in voices.iter_mut() {
+                    voice.answer.play(self, &mut voice.out[done..done + n]);
+                }
+                self.advance(voices);
+                done += n;
             }
-            self.engine.early.apply(input, out);
-            // A faster device may ask for output before the next tick.
-            self.output[self.at] = out[input.len().min(out.len()) - 1];
+            for voice in voices {
+                // A faster device may ask for output before the next tick.
+                voice.answer.output[self.at] = voice.out[done - 1];
+            }
             return;
         }
         // An integer remainder keeps the two clocks together across any split.
+        let window = window();
         let step = rate as f32 / self.device as f32;
         let bandwidth = (self.device as f32 / rate as f32).min(1.);
         let radius = RADIUS / bandwidth;
         if self.delay == 0. {
             self.delay = radius;
-            if !self.engine.first {
+            if self.begun {
                 // Keep the undelayed path until both filters are full, then
                 // fade to their answers. Replaying a whole filter of past
                 // samples here would repeat attacks and jump back in phase.
                 self.bridge = (2. * radius).ceil() as usize + BRIDGE;
             }
         }
-        for (&x, y) in input.iter().zip(out) {
+        for (frame, &x) in input.iter().enumerate() {
             // Move the centre gradually after a change of bandwidth. An
             // instant change could skip or replay a whole stretch of sound.
             self.delay += (radius - self.delay).clamp(-step / 64., step / 64.);
@@ -665,7 +838,7 @@ impl Convolver {
             let centre = self.delay + self.phase as f32 / self.device as f32;
             let x = clean(x);
             let value = x * step.min(1.);
-            weights(self.window, bandwidth, centre, |i, w| {
+            weights(window, bandwidth, centre, |i, w| {
                 if i > 0 {
                     self.pending[(self.at + i as usize) % HISTORY] += w * value;
                 }
@@ -686,19 +859,88 @@ impl Convolver {
                     sample = sample * (1. - share) + direct * share;
                     self.bridge -= 1;
                 }
-                let mut wet = self.engine.sample(sample);
-                self.engine.early.apply(&[sample], std::slice::from_mut(&mut wet));
-                self.output[self.at] = wet;
+                self.hear(&[clean(sample)]);
+                for voice in voices.iter_mut() {
+                    let mut wet = [[0.; 2]];
+                    voice.answer.play(self, &mut wet);
+                    voice.answer.output[self.at] = wet[0];
+                }
+                self.advance(voices);
             }
             let ago = self.delay - self.phase as f32 / self.device as f32;
-            *y = interpolate(self.window, bandwidth, ago, |i| {
-                if i < 0 { [0.; 2] } else { self.output[self.at.wrapping_sub(i as usize) % HISTORY] }
-            });
             if self.bridge > 0 {
                 self.partial += x * left;
-                self.bridge_output(first, y);
+            }
+            for voice in voices.iter_mut() {
+                let output = &voice.answer.output;
+                let y = &mut voice.out[frame];
+                *y = interpolate(window, bandwidth, ago, |i| {
+                    if i < 0 { [0.; 2] } else { output[self.at.wrapping_sub(i as usize) % HISTORY] }
+                });
+                if self.bridge > 0 {
+                    self.bridge_output(output, first, y);
+                }
             }
         }
+    }
+}
+
+pub(crate) struct Convolver {
+    past: Box<Past>,
+    answer: Answer,
+}
+
+impl Convolver {
+    pub fn new(response: &Response, rate: u32) -> Self {
+        // The callback never makes the table of the converter.
+        window();
+        let mut this = Self { past: Box::new(Past::new(response.rate, response.level)), answer: Answer::new(response) };
+        this.listen(Listener::default(), rate);
+        this
+    }
+
+    pub fn listen(&mut self, listener: Listener, rate: u32) {
+        self.answer.turn(listener.basis.x());
+        self.past.set_device(rate);
+    }
+
+    pub fn set_level(&mut self, level: f32) {
+        self.answer.gain.to(level);
+        // Until a handover ends, the late part belongs to the response before.
+        if !self.needs_old() {
+            self.past.tail.gain.to(level);
+        }
+    }
+
+    pub fn process(&mut self, input: &[f32], out: &mut [Frame]) {
+        self.past.process(input, &mut [Voice { answer: &mut self.answer, out }]);
+    }
+
+    /// Answer from now on to all that `old` has heard. It gets an empty past in return,
+    /// so play it only through [`Self::process_with`]. False when the two run at
+    /// different rates, and then nothing changes. Moves pointers and one short block of work.
+    pub fn follow(&mut self, old: &mut Self) -> bool {
+        if self.past.rate != old.past.rate {
+            return false;
+        }
+        std::mem::swap(&mut self.past, &mut old.past);
+        // The converter still reads a few frames from before.
+        self.answer.output.copy_from_slice(&*old.answer.output);
+        let late = [&self.answer, &old.answer].iter().any(|answer| late_parts(&answer.response) > 0);
+        self.past.tail.handover = if late { Handover::Waiting } else { Handover::Done };
+        self.answer.prepare(&mut self.past);
+        true
+    }
+
+    /// Play this response and the one it follows from one history.
+    pub fn process_with(&mut self, old: &mut Self, input: &[f32], out: &mut [Frame], old_out: &mut [Frame]) {
+        let new = Voice { answer: &mut self.answer, out };
+        self.past.process(input, &mut [new, Voice { answer: &mut old.answer, out: old_out }]);
+    }
+
+    /// Whether the late part still comes from the response before.
+    pub fn needs_old(&self) -> bool {
+        self.past.tail.handover != Handover::Done
     }
 }
 
@@ -751,33 +993,80 @@ mod tests {
 
     #[test]
     fn each_tail_phase_does_only_its_share_even_at_ring_wrap() {
-        for seconds in [2, 6] {
-            let frames = seconds * 48000 - HEAD;
-            let mut ir = vec![[0.; 2]; frames + HEAD];
+        let counted = |seconds| {
+            let mut ir = vec![[0.; 2]; seconds * 48000];
+            ir[0] = [1.; 2];
+            let mut response = Response::from_samples(&ir, 48000).unwrap();
             for part in ir[HEAD..].chunks_mut(LONG) {
                 part[0] = [1.; 2];
             }
-            let parts = Parts::new(&ir, 48000);
-            let mut tail = Tail::new(frames);
-            let count = tail.level.history.len();
+            response.parts = Arc::new(Parts::new(&ir, 48000));
+            response
+        };
+        // Alone, and while one response takes over from another.
+        for (seconds, from) in [(2, None), (6, None), (6, Some(2)), (2, Some(6)), (6, Some(6))] {
+            let (response, old) = (counted(seconds), from.map(counted));
+            let (answer, old) = (Answer::new(&response), old.as_ref().map(Answer::new));
+            let mut tail = Tail::new(48000, 1.);
             // Each unit of DC in the running total counts exactly one
             // partition. The first push wraps newest from zero to the end.
             for x in &mut tail.level.history {
                 x.re[0] = 1.;
             }
             tail.gather[0] = 1.;
-            let mut wet = [vec![0.; BLOCK], vec![0.; BLOCK]];
+            if old.is_some() {
+                tail.handover = Handover::Waiting;
+            }
             for phase in 0..8 {
-                tail.advance(&parts, false, &[0.; BLOCK], &mut wet);
-                assert_eq!(tail.level.newest, count - 1);
-                let expected = phase.min(5) * count / 5;
+                tail.advance(&answer, old.as_ref(), &[0.; BLOCK]);
+                assert_eq!(tail.level.newest, tail.level.history.len() - 1);
+                let share = |seconds: usize| (phase.min(5) * (seconds * 48000 - HEAD).div_ceil(LONG) / 5) as f32;
+                let summed = |sum: &Sum<BIG>, ear: usize| sum[ear].re[0] * (2 * LONG) as f32;
                 for ear in 0..2 {
-                    let summed = tail.level.sum[ear].re[0] * (2 * LONG) as f32;
-                    assert_eq!(summed, expected as f32, "{seconds} s, phase {phase}");
-                    assert_eq!(tail.next[ear][0] != 0., phase >= 6 + ear);
+                    assert_eq!(summed(&tail.sum, ear), share(from.unwrap_or(seconds)), "{seconds} s, phase {phase}");
+                    assert_eq!(summed(&tail.joining, ear), from.map_or(0., |_| share(seconds)), "{from:?}, {phase}");
+                    // A new response fades in from nothing at the first frame.
+                    assert_eq!(tail.next[ear][1] != 0., phase >= 6 + ear);
                 }
+                assert_eq!(tail.handover == Handover::Done, from.is_none());
+            }
+            tail.advance(&answer, old.as_ref(), &[0.; BLOCK]);
+            assert!(tail.handover == Handover::Done && tail.leaves == from.is_some());
+        }
+    }
+
+    #[test]
+    fn the_silence_floor_is_shared_by_the_two_ears_at_the_limit() {
+        let mut ir = vec![[0.; 2]; 576000];
+        ir[..2].fill([1., 0.]);
+        ir[480..482].fill([0., 1.]);
+        let silence = 1e-5_f32;
+        for tail in [1e-8, silence.next_down(), silence, silence.next_up()] {
+            ir[575999][0] = tail;
+            let out = downsample(&ir, 96000, 1.);
+            assert_eq!(out.len(), 288000);
+            if tail <= silence {
+                let peak = out.iter().position(|pair| pair[0] > 0.8).unwrap();
+                assert!(peak > 0 && out[peak - 1][0] < -0.09, "tail {tail}, peak {peak}");
+                assert!(out[..240].iter().all(|pair| pair[1].abs() < 1e-6));
+                for i in 0..24 {
+                    assert!((out[i][0] - out[240 + i][1]).abs() < 1e-6, "{tail} at {i}");
+                }
+            } else {
+                assert!(out[287999][0] > 0.);
             }
         }
+    }
+
+    #[test]
+    fn downsampling_keeps_both_ends_of_six_seconds() {
+        let mut ir = vec![[0.; 2]; 576000];
+        ir[0][0] = 1.;
+        ir[575998][1] = 1.;
+        let out = downsample(&ir, 96000, 1.);
+        assert_eq!(out.len(), 288000);
+        assert_eq!(out[0][0], 0.5);
+        assert_eq!(out[287999][1], 0.5);
     }
 
     #[test]
@@ -846,7 +1135,7 @@ mod tests {
         for (x, y) in input.chunks(BLOCK).zip(before.chunks_mut(BLOCK)) {
             unit.process(x, y);
         }
-        assert_eq!(unit.delay, 0.);
+        assert_eq!(unit.past.delay, 0.);
         assert!((before.last().unwrap()[0] - 0.5).abs() < 1e-5);
         unit.listen(Listener::default(), device);
         let input: Vec<_> = (1..=4 * (BLOCK + 64) as i32).map(send).collect();
@@ -1022,7 +1311,6 @@ mod tests {
         fn level<const N: usize>(level: &Level<N>) -> usize {
             let fft = &level.transform;
             size_of_val(&*level.history)
-                + size_of_val(&*level.sum)
                 + size_of_val(&*level.previous)
                 + size_of_val(&*fft.samples)
                 + size_of_val(&*fft.bins)
@@ -1033,9 +1321,9 @@ mod tests {
         for seconds in [2, 6] {
             let response = Response::from_energy(&table, &taps, 48000, seconds as f32).unwrap();
             let conv = Convolver::new(&response, 96000);
-            let e = &conv.engine;
-            let t = e.tail.as_ref().unwrap();
-            assert!(Arc::ptr_eq(&response.parts, &e.response.parts));
+            let (past, answer) = (&*conv.past, &conv.answer);
+            let tail = &past.tail;
+            assert!(Arc::ptr_eq(&response.parts, &answer.response.parts));
             let ir = &response.parts;
             let shared = size_of_val(&*ir.head)
                 + size_of_val(&*ir.tail)
@@ -1044,19 +1332,30 @@ mod tests {
                 + ir.directions.iter().map(|d| size_of_val(&*d.parts)).sum::<usize>()
                 + size_of_val(&*response.early);
             let local = size_of_val(&conv)
-                + size_of_val(&*conv.pending)
-                + size_of_val(&*conv.output)
-                + size_of_val(&*e.early.taps)
-                + size_of_val(&*e.early.ring)
-                + size_of_val(&*e.directions)
-                + e.directions.iter().map(|(_, v)| size_of_val(&**v)).sum::<usize>()
-                + level(&e.head)
-                + level(&t.level)
-                + size_of_val(&*e.input)
-                + size_of_val(&*t.gather)
-                + e.wet.iter().chain(&t.ready).chain(&t.next).map(|v| size_of_val(&**v)).sum::<usize>();
+                + size_of_val(past)
+                + size_of_val(&*past.banded.ring)
+                + size_of_val(&*past.sum)
+                + size_of_val(&*past.input)
+                + level(&past.head)
+                + level(&tail.level)
+                + 2 * size_of_val(&*tail.sum)
+                + size_of_val(&*tail.gather)
+                + size_of_val(&*answer.output)
+                + size_of_val(&*answer.taps)
+                + size_of_val(&*answer.directions)
+                + answer.directions.iter().map(|(_, v)| size_of_val(&**v)).sum::<usize>()
+                + answer
+                    .wet
+                    .iter()
+                    .chain(&tail.playing)
+                    .chain(&tail.ready)
+                    .chain(&tail.next)
+                    .chain(&tail.leaving)
+                    .map(|v| size_of_val(&**v))
+                    .sum::<usize>();
             eprintln!("{seconds} s with 24 taps: {shared} shared bytes, {local} per play, {} total", shared + local);
-            assert!(shared + local < (seconds + 2) * 1024 * 1024);
+            // The past always holds six seconds, for whatever response comes next.
+            assert!(local < 3 * 1024 * 1024 && shared < (seconds + 1) * 1024 * 1024);
         }
     }
 }

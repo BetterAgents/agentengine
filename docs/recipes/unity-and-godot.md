@@ -57,6 +57,11 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Lamps in two dimensions | `Light2D`, URP | `PointLight2D`, `CanvasModulate` | `light2` and `ambient2` | `dark-cave` |
 | Light and sky | Directional Light, Skybox | `DirectionalLight3D`, `WorldEnvironment` | `sky = { mood, sun, fog }`, or the pieces `light/..` | `day-and-night` |
 | Light from wall to wall, dark rooms | Light Probes, Adaptive Probe Volumes, lightmaps | `LightmapGI`, `VoxelGI`, `SDFGI` | `probes = { size, spacing }` around a house, worked out by itself | `light-in-rooms` |
+| That light while walls and doors move | Enlighten Realtime GI | `SDFGI`, `VoxelGI` | `blocks_light = {}` on the door, or `sky.rays = { probes = true }` for every mesh | `light-through-doors`, `ray-probes` |
+| Shiny and wet floors | `ScreenSpaceReflection` | `ssr_enabled` | `sky.reflections = { screen = true }`, and `polish = true` in the material | `wet-floor` |
+| Reflections of a room | `ReflectionProbe` | `ReflectionProbe` | `mirror_room = { size = [8, 4, 8] }` in the middle of it | `room-mirrors` |
+| Clouds and their shadows | `VolumetricClouds`, a light cookie | A sky shader | `sky.cover = { amount, size, height, shade, draw = true }` | `cloud-shadows` |
+| Draw fewer pixels and enlarge them | Render Scale, Upscaling Filter | `scaling_3d_scale` | `sky.render_height = 1080` | `slow-frame` |
 | Bloom, grading, grain | Post-processing Volume | `WorldEnvironment`: glow, adjustments | `sky = { tone, bloom, lut, grain }` | `film-look` |
 | Blur before and behind | Depth of Field | `CameraAttributes`: DOF | `camera = { lens = 85, focus = "player", aperture = 1.4 }` | `blurred-background` |
 | Mist and beams of light | Local Volumetric Fog | Volumetric fog, `FogVolume` | `sky.air = {}`, and `air = {}` for one place | `beams-of-light` |

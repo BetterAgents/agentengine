@@ -172,8 +172,9 @@ impl Particles {
             light: env.range != agentengine_render::Range::Display,
             air: env.air.is_some(),
             smoke: env.cloud_shadows,
-            cover: env.cover.is_some(),
+            cover: env.has_cover(),
             rooms: env.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
+            motion: env.vectors.is_some() || env.temporal.is_some(),
         };
         self.scenes(gpu, renderer, samples, holds)
     }
@@ -569,11 +570,11 @@ impl Particles {
         items
     }
 
-    fn draw_item(&self, drawn: &Option<Drawn>, target: Option<&str>, pass: &mut RenderPass<'_>, index: usize) {
+    fn draw_item(&self, drawn: &Option<Drawn>, target: Option<(&str, u32)>, pass: &mut RenderPass<'_>, index: usize) {
         let Some(Drawn { stage, target: usual, .. }) = drawn else { return };
         let Some(item) = stage.items.get(index) else { return };
         let look = Look { shape: item.shape, soft: item.soft, solid: item.solid };
-        let (name, samples) = target.map_or((usual.0.as_str(), usual.1), |name| (name, 1));
+        let (name, samples) = target.unwrap_or((usual.0.as_str(), usual.1));
         let Some(pipeline) = self.pipelines.get(look, name, samples) else { return };
         pass.set_pipeline(pipeline);
         if item.shape == Shape::Mesh {
@@ -647,7 +648,7 @@ impl Particles {
     /// surfaces, and what glows by itself, all of `Rgba8Unorm`. Particles glow. Call
     /// [`for_flat_lit`](Self::for_flat_lit) before.
     pub fn draw_flat_lit(&self, pass: &mut RenderPass<'_>, item: usize) {
-        self.draw_item(&self.flat, Some(FLAT_LIT), pass, item);
+        self.draw_item(&self.flat, Some((FLAT_LIT, 1)), pass, item);
     }
 
     /// What is wrong with the effects in use, for a log: names that do not exist, with the closest one that does.
@@ -951,6 +952,7 @@ impl Guest for Particles {
             smoke: sight.cloud_shadows || self.casts(),
             cover: sight.cover,
             rooms: sight.rooms,
+            motion: sight.motion,
         };
         let name = holds.name(sight.format);
         if !self.pipelines.has(&name, sight.samples) {
@@ -959,7 +961,7 @@ impl Guest for Particles {
                 let more = [(holds.light, " and a tone"), (holds.air, " and air")]
                     .map(|(is, name)| if is { name } else { "" });
                 let call = match holds {
-                    _ if sight.cloud_shadows || sight.cover || sight.rooms => "for_environment",
+                    _ if sight.cloud_shadows || sight.cover || sight.rooms || sight.motion => "for_environment",
                     Holds { air: true, .. } => "for_air",
                     Holds { light: true, .. } => "for_light",
                     _ => "for_scene",
@@ -1083,7 +1085,7 @@ impl Guest for Particles {
     }
     fn draw_half(&self, pass: &mut RenderPass<'_>, offer: usize) {
         let holds = self.scene.as_ref().map_or_else(Holds::default, |drawn| drawn.holds);
-        self.draw_item(&self.scene, Some(&holds.half_name()), pass, offer);
+        self.draw_item(&self.scene, Some((&holds.half_name(), 1)), pass, offer);
     }
     fn casters(&mut self, gpu: &Gpu) -> Result<Vec<Corners>> {
         // Where they are depends on the tick that they have reached.
@@ -1117,8 +1119,24 @@ impl Guest for Particles {
             stage.cast(pass, i);
         }
     }
+    fn draw_motion(&self, pass: &mut RenderPass<'_>, offer: Option<usize>) {
+        let Some(drawn) = &self.scene else { return };
+        let name = drawn.holds.motion_name();
+        let draw = |pass: &mut RenderPass, i| {
+            self.draw_item(&self.scene, Some((&name, drawn.target.1)), pass, i);
+        };
+        if let Some(i) = offer {
+            if drawn.stage.items.get(i).is_some_and(|item| !item.solid) {
+                draw(pass, i);
+            }
+        } else {
+            for (i, _) in drawn.stage.items.iter().enumerate().filter(|(_, item)| item.solid) {
+                draw(pass, i);
+            }
+        }
+    }
     fn draw_depth(&self, pass: &mut RenderPass<'_>, offer: usize) {
-        self.draw_item(&self.scene, Some(DEPTH), pass, offer);
+        self.draw_item(&self.scene, Some((DEPTH, 1)), pass, offer);
     }
 }
 

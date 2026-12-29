@@ -2,10 +2,9 @@
 //! occlusion, assembly and LOD selection. Mirrors need things behind the eye.
 use super::{Batch, Materials, RayReport, paint::Palette};
 use crate::{
-    Content, Instance, Pose, Scene, Shadow,
+    Instance, Pose, Shadow,
     pose::{Bounds, V3, cross, dot, length, sub},
 };
-use std::cmp::Ordering;
 
 pub(super) const MAX: usize = 20_000;
 
@@ -15,28 +14,23 @@ pub(super) struct Chosen {
     pub transform: [f32; 12],
     pub mask: u8,
     distance: f64,
-    order: usize,
+    ordinal: usize,
 }
 
-fn nearer(a: &Chosen, b: &Chosen) -> Ordering {
-    a.distance.total_cmp(&b.distance).then(a.order.cmp(&b.order))
-}
-
-fn trim(list: &mut Vec<Chosen>, limit: usize) {
+fn trim<K: Ord>(list: &mut Vec<Chosen>, limit: usize, order: impl Fn(&Chosen) -> K) {
     if list.len() > limit {
-        list.select_nth_unstable_by(limit, nearer);
+        list.select_nth_unstable_by(limit, |a, b| {
+            a.distance.total_cmp(&b.distance).then_with(|| order(a).cmp(&order(b)))
+        });
         list.truncate(limit);
     }
 }
 
-pub(super) fn near(
-    scene: &Scene,
-    batch: &Batch,
-    materials: &Materials,
-    eye: V3,
-    limit: usize,
-    report: &mut RayReport,
-) -> Vec<Chosen> {
+pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, report: &mut RayReport) -> Vec<Chosen> {
+    // Cell runs may visit nodes out of scene order. Recover the scene visit
+    // and mesh group, then break ties by copy without sorting the whole batch.
+    let grouped = batch.lists.as_ref().filter(|lists| !lists.links.is_sorted_by_key(|link| link.order));
+    let order = |c: &Chosen| (grouped.map(|lists| lists.links[c.object].order), c.ordinal);
     let mut list = Vec::new();
     let mut count = 0;
     for (object, source) in batch.instances.iter().enumerate() {
@@ -81,19 +75,18 @@ pub(super) fn near(
                 return;
             }
             let distance = Bounds::new(&pose, &local, 0.).distance(eye);
-            list.push(Chosen { object, copy, transform, mask, distance, order: count });
+            list.push(Chosen { object, copy, transform, mask, distance, ordinal: count });
             count += 1;
             if list.len() == 2 * limit {
-                trim(&mut list, limit);
+                trim(&mut list, limit, order);
             }
         };
         if let Some(slots) = &source.slots {
-            let Some(Content::Assembly(parts)) = scene.get(source.id).map(|n| &n.content) else { continue };
+            // The incoming scene may already have edited or removed this assembly.
+            let Some(copies) = batch.assemblies.ray_copies(source.id) else { continue };
             for &slot in slots.iter() {
-                if let Some(Some(part)) = parts.slots().get(slot as usize)
-                    && part.mesh.same(mesh)
-                {
-                    visit(part.instance, source.pose.mul(&part.instance.transform.into()));
+                if let Some(copy) = copies.get(slot as usize) {
+                    visit(copy, source.pose.mul(&copy.transform.into()));
                 }
             }
         } else if let Some(copies) = &source.multimesh {
@@ -104,11 +97,11 @@ pub(super) fn near(
             visit(Instance::default(), source.pose);
         }
     }
-    trim(&mut list, limit);
+    trim(&mut list, limit, order);
     // The nearest set matters, but changing camera distance within it must
     // not reorder coincident triangles or invalidate the probe light.
-    if count > limit {
-        list.sort_unstable_by_key(|entry| entry.order);
+    if count > limit || grouped.is_some() {
+        list.sort_unstable_by_key(order);
     }
     report.omitted = count - list.len();
     list
@@ -116,18 +109,78 @@ pub(super) fn near(
 
 #[test]
 fn nearest_survives_chunking_and_ties_keep_scene_order() {
-    let one = |order, distance| Chosen {
-        object: order,
+    let one = |ordinal, distance| Chosen {
+        object: ordinal,
         copy: Instance::default(),
         transform: [0.; 12],
         mask: 3,
-        order,
+        ordinal,
         distance,
     };
     let mut list = vec![one(0, 3.), one(1, 1.), one(2, 2.), one(3, 1.)];
-    trim(&mut list, 2);
+    let order = |c: &Chosen| c.ordinal;
+    trim(&mut list, 2, order);
     list.extend([one(4, 1.), one(5, 0.)]);
-    trim(&mut list, 2);
-    list.sort_by(nearer);
+    trim(&mut list, 2, order);
+    list.sort_by(|a, b| a.distance.total_cmp(&b.distance));
     assert_eq!([list[0].object, list[1].object], [5, 1]);
+}
+
+#[test]
+fn cells_keep_scene_order_for_tied_groups_and_copies() -> agentengine_core::Result<()> {
+    use crate::{
+        Assembly, DrawCell, Material, Mesh, MultiMesh, Part, Quality, Renderer, Scene, StreamBudget, Surface, View,
+        library::Unshaded,
+    };
+    use agentengine_core::Vec3;
+    use agentengine_gpu::{Gpu, Graph, wgpu::Features};
+
+    let gpu = Gpu::with_rays()?;
+    let assembly = gpu.can_trace().is_ok() && gpu.features.contains(Features::INDIRECT_FIRST_INSTANCE);
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let face = Surface {
+        positions: vec![Vec3::new(-1., -1., -2.), Vec3::new(0., 1., -2.), Vec3::new(1., -1., -2.)],
+        material: Some(Material::new(Unshaded::default())),
+        ..Default::default()
+    };
+    let a = Mesh::single(face.clone())?;
+    let copy = |tag| Instance { custom: [tag; 4], ..Default::default() };
+    // Only ray devices keep assembly copies. Test ties across cells on every device.
+    let first = if assembly {
+        // The two slots of mesh a belong to the first group.
+        scene.add(Assembly::new(vec![
+            Part { mesh: a.clone(), instance: copy(1.) },
+            Part { mesh: Mesh::single(face)?, instance: copy(3.) },
+            Part { mesh: a.clone(), instance: copy(2.) },
+        ])?)
+    } else {
+        scene.add(MultiMesh::new(a.clone(), vec![copy(1.), copy(2.), copy(3.)]))
+    };
+    let second = scene.add(MultiMesh::new(a, vec![copy(4.), copy(5.)]));
+    scene.set_cell(second, Some(DrawCell { name: "a".into(), door: false }));
+    let expected = [(first, 1.), (first, 2.), (first, 3.), (second, 4.), (second, 5.)];
+    // Compare an ordinary batch, cells in scene order and cells in reverse order.
+    for cell in [None, Some("0"), Some("z")] {
+        let mut r = Renderer::new(&gpu, "", Quality { size: [32; 2], shadow_size: 32, ..Default::default() })?;
+        if let Some(name) = cell {
+            scene.set_cell(first, Some(DrawCell { name: name.into(), door: false }));
+            r.load_cells(&gpu, StreamBudget::default())?;
+            r.stream_cells(&gpu, &scene, &[&view], true)?;
+        }
+        r.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        let pass = r.last()?;
+        let batch = &pass.batch;
+        assert_eq!(batch.instances.len(), if assembly { 3 } else { 2 });
+        assert_eq!(batch.instances[0].id, if cell == Some("z") { second } else { first });
+        for limit in [1, 2, 4, 6] {
+            let mut report = RayReport::default();
+            let chosen = near(batch, &pass.materials, [0.; 3], limit, &mut report);
+            let kept: Vec<_> = chosen.iter().map(|c| (batch.instances[c.object].id, c.copy.custom[0])).collect();
+            assert_eq!(kept, expected[..limit.min(expected.len())]);
+            assert_eq!(report.omitted, expected.len().saturating_sub(limit));
+        }
+    }
+    Ok(())
 }

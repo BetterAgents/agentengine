@@ -1,8 +1,9 @@
 use crate::{
     Air, Frame, Listener, LowPass, Place, Source, Spatial, Tap,
-    air::Shared,
+    air::{Falloff, Shared},
     db_to_linear,
     dsp::{Coeff, Filter},
+    live::Request,
     respond::Unit,
     source::{Cursor, OFFLINE_BLOCK},
     tap::Monitor,
@@ -138,10 +139,21 @@ impl Playback {
     /// What lies between this play and the ear from now on. It takes no command, so it can change
     /// for each sound in each picture. Pitch glides over 1024 frames.
     /// Gains and filters glide over 512 frames unless the player requests a longer volume glide.
+    /// Restores the player's own falloff after [`Self::set_air_with_falloff`].
     /// Out-of-range values leave the previous settings in place.
     pub fn set_air(&self, air: Air) {
         if air.good() {
-            self.air.store(air.for_mixer());
+            self.air.store(air.for_mixer(), None);
+        }
+    }
+
+    /// Like [`Self::set_air`], also overriding this play's spatial unit size,
+    /// maximum distance and maximum dB. Useful when a flat camera zooms.
+    /// Other spatial settings, including position, stay with the player.
+    pub fn set_air_with_falloff(&self, air: Air, spatial: Spatial) {
+        let Spatial { unit_size, max_distance, max_db, .. } = spatial;
+        if air.good() && unit_size.is_finite() && unit_size > 0. && max_distance.is_finite() && valid_volume(max_db) {
+            self.air.store(air.for_mixer(), Some(Falloff { unit_size, max_distance, max_db }));
         }
     }
 }
@@ -152,6 +164,7 @@ enum Command {
     Stop(u32, Option<When>, f32),
     Turn(usize, Vec3),
     Room(usize, Option<Box<Unit>>),
+    RoomLevel(usize, f32),
     Pause(u32, bool),
     Seek(u32, f64),
     Listen(Listener),
@@ -278,6 +291,7 @@ impl Controller {
                 shelf: Filter::default(),
                 muffle: Filter::default(),
                 air,
+                falloff: None,
                 version: 0,
                 filtered: false,
                 sent: Ramp::default(),
@@ -336,8 +350,10 @@ impl Controller {
         Ok(())
     }
     /// What answers in one of the [`ROOMS`] slots: each play says with [`Air::rooms`] how much it sends
-    /// there. Responses crossfade over 150 ms. Changes between networks fade
-    /// out first. Repeating an accepted request leaves the current echo alone.
+    /// there. Responses crossfade over 150 ms. At equal response rates the new one also answers to the
+    /// last six seconds, so tails go on, also with [`Response::for_room`]. `None` forgets them: send it
+    /// before the new place at a teleport, a cut or a load. Changes between networks fade out first.
+    /// Repeating an accepted request leaves the current echo alone.
     pub fn room(&mut self, slot: usize, room: Option<Place>) -> Result<()> {
         if slot >= ROOMS {
             return Err(Fault::new(format!("there is no room {slot}")).fix(format!("use a slot below {ROOMS}")));
@@ -349,6 +365,17 @@ impl Controller {
         let rate = self.monitor.rate();
         let wanted = room.map(|room| (room, rate));
         if self.rooms[slot] == wanted {
+            return Ok(());
+        }
+        if let (Some((Place::Response(old), before)), Some((Place::Response(new), after))) =
+            (&self.rooms[slot], &wanted)
+            && before == after
+            && old.level != new.level
+            && old.same_filters(new)
+        {
+            // The filters are the same. No need for a new unit and a crossfade.
+            self.send(Command::RoomLevel(slot, new.level))?;
+            self.rooms[slot] = wanted;
             return Ok(());
         }
         if queue_full || wanted.is_some() && self.outstanding >= COMMANDS {
@@ -516,6 +543,7 @@ struct Voice {
     muffle: Filter,
     /// Last complete value, retained while a writer is busy.
     air: Air,
+    falloff: Option<Falloff>,
     version: u64,
     filtered: bool,
     sent: Ramp,
@@ -607,6 +635,11 @@ impl Voice {
             let frames = (p.glide * rate as f32) as usize;
             let volume = db_to_linear(p.volume_db);
             let (mut gain, near) = if let Some(mut spatial) = p.spatial {
+                if let Some(falloff) = self.falloff {
+                    spatial.unit_size = falloff.unit_size;
+                    spatial.max_distance = falloff.max_distance;
+                    spatial.max_db = falloff.max_db;
+                }
                 if let Some(from) = air.from {
                     spatial.position = from;
                 }
@@ -677,7 +710,7 @@ impl Voice {
             return false;
         }
         if self.paused && self.gain.left == 0 {
-            self.begin_live(true);
+            self.begin_live(true, None);
             if self.source.live_drained() {
                 return false;
             }
@@ -804,6 +837,7 @@ pub struct Mixer {
     rooms: Box<[Slot; ROOMS]>,
     /// What the whole is turned down by, as long as it is louder than a loudspeaker can be.
     held: f32,
+    request: Request,
 }
 /// Seconds in which most of that comes back.
 const RECOVERS: f32 = 0.2;
@@ -834,6 +868,7 @@ impl Mixer {
                 buses: (0..BUSES).map(|_| Channel::default()).collect(),
                 rooms: Box::default(),
                 held: 1.,
+                request: Request::default(),
             },
         )
     }
@@ -863,8 +898,9 @@ impl Mixer {
                     }
                 }
                 if self.voices.len() == VOICES {
-                    let oldest = self.voices.iter().position(|v| v.stopping).unwrap_or(0);
-                    self.retire(oldest);
+                    // Nobody starts music, a hum or a live voice again, so a sound that ends anyway gives way first.
+                    let least = (0..VOICES).min_by_key(|&i| self.voices[i].left(self.rate));
+                    self.retire(least.unwrap_or(0));
                 }
                 self.voices.push(voice);
             }
@@ -886,7 +922,7 @@ impl Mixer {
                     if v.player.id == id && !v.stopping {
                         if v.paused && !paused {
                             // Include input queued after the last paused block.
-                            v.begin_live(true);
+                            v.begin_live(true, None);
                         }
                         v.paused = paused;
                         if paused {
@@ -917,6 +953,7 @@ impl Mixer {
                 let spent = self.rooms[slot].enter(unit);
                 self.give_back(spent);
             }
+            Command::RoomLevel(slot, level) => self.rooms[slot].set_level(level),
             Command::Seek(id, t) => {
                 for v in &mut self.voices {
                     if v.player.id == id && !v.stopping {
@@ -941,6 +978,7 @@ impl Mixer {
             return;
         }
         self.monitor.set_rate(self.rate);
+        self.request = Request::default();
         for voice in self.voices.iter_mut().filter(|v| v.arrival_fade) {
             for ramp in [&mut voice.gain, &mut voice.sent] {
                 if ramp.left != 0 {
@@ -954,7 +992,7 @@ impl Mixer {
         self.sync_rate();
         // 128 frames at the highest supported ratio fit the decode ring.
         for block in output.chunks_mut(OFFLINE_BLOCK) {
-            self.schedule(block.len());
+            self.schedule(block.len(), Request::default());
             for voice in &mut self.voices {
                 voice.prefetch(block.len(), self.rate);
             }
@@ -964,11 +1002,28 @@ impl Mixer {
     /// Bounded callback work. All queues, voices, filters and bus storage
     /// are provisioned off this thread, including places to return dead voices.
     pub fn mix(&mut self, output: &mut [Frame]) {
+        let n = output.len();
+        self.mix_part(output, n);
+    }
+
+    /// A device callback may be split into several scratch buffers. A
+    /// paced live input needs the remaining device request, including the
+    /// other buffers, even though scheduling still uses one block at a time.
+    pub(crate) fn mix_part(&mut self, output: &mut [Frame], remaining: usize) {
         self.sync_rate();
-        for block in output.chunks_mut(BLOCK) {
-            self.schedule(block.len());
-            self.render(block);
+        if self.request.remaining != remaining {
+            self.request.begin(remaining, self.rate);
         }
+        for block in output.chunks_mut(BLOCK) {
+            self.schedule(block.len(), self.request);
+            self.render(block);
+            self.request.remaining -= block.len();
+        }
+    }
+
+    /// The next device has callbacks of its own.
+    pub(crate) fn leave_device(&mut self) {
+        self.request = Request::default();
     }
 
     pub(crate) fn measured(&self, frames: usize, seconds: f32) {
@@ -976,10 +1031,10 @@ impl Mixer {
     }
 
     /// Capture one pitch per voice before either prefetch or moment prediction.
-    fn schedule(&mut self, n: usize) {
+    fn schedule(&mut self, n: usize, request: Request) {
         self.commands();
         for voice in &mut self.voices {
-            voice.listen();
+            voice.listen(request, self.rate);
         }
         for index in 0..self.voices.len() {
             let voice = &self.voices[index];
