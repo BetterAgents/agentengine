@@ -925,7 +925,8 @@ pub struct Sky {
     /// Reflections in polished surfaces.
     #[reflect(added)]
     pub reflections: Option<Reflections>,
-    /// Where to use rays on cards that can trace them.
+    /// Set `rays = {}` before opening the game to request experimental ray queries.
+    /// Use `shot --overlay rays` to see the scene. A card without them keeps the ordinary picture.
     #[reflect(added)]
     pub rays: Option<Rays>,
     /// Reconstruct the player's picture at display size with `render_height`.

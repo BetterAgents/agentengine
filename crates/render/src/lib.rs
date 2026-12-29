@@ -24,6 +24,7 @@ pub use skin::{Bends, Figure, Skin};
 pub use view::*;
 mod renderer;
 pub use renderer::CoverReport;
+pub use renderer::RayReport;
 /// How vertices are stored, for tests against other engines.
 #[doc(hidden)]
 pub use renderer::reference;

@@ -53,12 +53,15 @@ impl From<Reflections> for render::Mirrors {
     }
 }
 
-/// Where to use rays if the card can trace them.
+/// The scene for experimental ray queries. An empty table enables inspection alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Rays {
+    /// Ray reflections are not built yet. Leave this off.
     pub mirrors: bool,
+    /// Ray probes are not built yet. Leave this off.
     pub probes: bool,
+    /// Ray sun shadows are not built yet. Leave this off.
     pub sun: bool,
 }
 

@@ -7,7 +7,7 @@ pub(crate) mod cover;
 mod mirrors;
 mod motion;
 mod polish;
-mod rays;
+pub(crate) mod rays;
 mod soft_shadows;
 mod textures;
 
@@ -18,7 +18,6 @@ pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stag
         "polish" => polish::draw,
         "blockers" => blockers::draw,
         "motion" => motion::draw,
-        "rays" => rays::draw,
         "textures" => textures::draw,
         _ => return,
     };
