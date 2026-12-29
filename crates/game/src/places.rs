@@ -360,7 +360,10 @@ pub(crate) mod moving {
             Ok(Self { world })
         }
         fn step(&mut self, step: &mut Step<()>) {
-            if step.tick.0 == 3 {
+            if self.world.find("empty").is_some() {
+                self.world = World::new();
+                step.cut_all();
+            } else if step.tick.0 == 3 {
                 let body = self.world.find("body").unwrap();
                 step.cut(self.world.parent(body).unwrap_or(body));
             }
@@ -565,6 +568,37 @@ fn skin_motion_detects_a_camera_jump_even_after_another_stationary_tick() -> age
     let (_, presented) = host.show(&shot)?;
     host.session.places.displayed = presented;
     assert!(host.session.places.player_sample(away).unwrap().previous_pose(body).is_none());
+    Ok(())
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn cut_all_forgets_presented_skin_even_with_an_empty_world() -> agentengine_core::Result<()> {
+    use crate::host::Host;
+    use crate::picture::Shot;
+    use crate::session::Session;
+    use moving::Moving;
+
+    let root = tempfile::tempdir()?;
+    let mut host = Host::new(Session::<Moving>::new(1, None, root.path().into())?);
+    host.session.smooth = true;
+    host.session.step();
+    host.session.step();
+    let saved = host.session.state.game.world.clone();
+    let body = saved.find("body").unwrap();
+    let shot = Shot { weight: 0.25, exact: false, ..Shot::new([96, 64]) };
+    let picture = host.composer.compose_for(&host.session, &shot, &[], true)?;
+    let eye = picture.eye.unwrap().place;
+    host.session.places.displayed = picture.displayed;
+    assert!(host.session.places.player_sample(eye).unwrap().previous_pose(body).is_some());
+
+    host.session.state.game.world.spawn("empty");
+    host.session.step();
+    assert!(host.session.state.game.world.find("body").is_none());
+    // The camera and figure can reuse their numbers before the next picture.
+    host.session.state.game.world = saved;
+    host.session.step();
+    assert!(host.session.places.player_sample(eye).is_none());
     Ok(())
 }
 

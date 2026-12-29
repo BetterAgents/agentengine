@@ -734,6 +734,7 @@ impl Session<dyn AnyGame> {
         // The new level may have an emitter with exactly the same identity as the old one.
         if self.state.told.cut_all {
             self.motion_history = Default::default();
+            self.places.forget();
             self.trail.begin(self.state.game.world(), tick);
         } else {
             self.trail.keep(self.state.game.world(), tick);
