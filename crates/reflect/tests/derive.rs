@@ -629,3 +629,72 @@ fn a_field_can_be_written_in_another_way() {
     assert!(text.contains("Two are one metre a second.") && text.contains("instead of `speed`"), "{text}");
     assert_eq!(shapes.json_schema(&shape)["$defs"]["Ship"]["properties"]["knots"]["maximum"], 80.0);
 }
+
+/// Somebody else can write many mistakes, long names and long texts.
+#[test]
+fn a_reader_for_strangers_keeps_few_problems() {
+    let many: Map<String, Value> = (0..5000).map(|n| (format!("nam{n}"), json!(1))).collect();
+    let read = |value: &Value, mut reader: Reader| {
+        assert!(Creature::from_value(value, &mut reader).is_none() || !reader.problems().is_empty());
+        reader.take_problems()
+    };
+    assert_eq!(read(&json!(many), Reader::strict()).len(), 5000);
+    let few = read(&json!(many), Reader::strict().finite());
+    assert!(few.len() == 8 && few.iter().all(|problem| problem.fix.contains("name")), "{few:?}");
+    let long = "k".repeat(100_000);
+    let mut reader = Reader::strict().finite();
+    assert!(<BTreeMap<String, Vec<f32>>>::from_value(&json!({ &long: vec!["x"; 5000] }), &mut reader).is_none());
+    assert_eq!(reader.problems().len(), 8);
+    // What comes after the last one that is kept changes none of them.
+    let before = reader.problems().to_vec();
+    Creature::from_value(&json!(3), &mut reader);
+    reader.no_variant("Mood", "clam", &["calm"]);
+    assert_eq!(reader.problems(), before);
+    let long = read(&json!({ long: 1 }), Reader::strict().finite());
+    assert!(long[0].fix.is_empty(), "nobody has mistyped it");
+}
+
+#[test]
+fn a_stranger_has_no_transient_fields() {
+    let own = || HealthPoints { now: 5, most: 100, flash: 0., cache: None };
+    for (path, value) in [("flash", json!(1)), ("", json!({ "now": 3, "flash": 1 }))] {
+        let (mut mine, mut theirs) = (own(), own());
+        write_with(&mut mine, path, &value, Reader::strict()).unwrap();
+        assert_eq!(mine.flash, 1.);
+        let fault = write_with(&mut theirs, path, &value, Reader::strict().finite()).unwrap_err();
+        assert!(fault.cause.contains("has no `flash`") && theirs == own(), "{fault}");
+    }
+    let new = |value: Value| HealthPoints::from_value(&value, &mut Reader::strict().finite());
+    assert!(new(json!({ "now": 3 })).is_some());
+    let mut reader = Reader::strict().finite();
+    <Vec<HealthPoints>>::from_value(&json!([{ "now": 3, "flash": 1 }]), &mut reader);
+    assert_eq!(reader.problems().len(), 1);
+}
+
+#[test]
+fn a_long_text_weighs_more_than_one_part() {
+    #[derive(Reflect)]
+    struct Label(String);
+    #[derive(Reflect)]
+    enum Said {
+        Word(String),
+    }
+    let weight = |item: &dyn Reflect| {
+        let mut left = 100_000;
+        assert!(weigh(item, "", &mut left));
+        100_000 - left
+    };
+    let text = "x".repeat(6400);
+    assert_eq!((weight(&String::new()), weight(&text)), (1, 101));
+    assert_eq!(
+        (weight(&Some(text.clone())), weight(&Box::new(text.clone())), weight(&Label(text.clone()))),
+        (101, 101, 101)
+    );
+    assert_eq!(weight(&Said::Word(text.clone())), 102);
+    assert_eq!(weight(&BTreeMap::from([(text.clone(), 1_u32)])), 102);
+    assert!(weight(&BTreeSet::from([text.clone()])) > 100);
+    assert!(weight(&json!([{ "deep": text }])) > 100 && weight(&json!(vec![0; 6400])) > 100);
+    // A read takes the same before anything is copied.
+    assert!(find_within(&Label(text.clone()), "", &mut 100).is_none());
+    assert_eq!(find_within(&Label(text), "", &mut 102).unwrap().len(), 1);
+}

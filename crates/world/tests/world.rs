@@ -517,3 +517,35 @@ fn a_world_is_found_where_it_is_not_always_there() {
     assert!(is_world(&Some(World::default())) && is_world(&Box::new(World::default())));
     assert!(!is_world(&None::<World>) && !is_world(&Some(1)));
 }
+
+/// The rule in one line: the smallest number that is free now. So a save, a recording and a new run give the same names.
+#[test]
+fn a_new_name_is_the_same_as_that_of_a_plain_search() {
+    let mut world = World::new();
+    let mut random = Random::new(7);
+    let mut all: Vec<Entity> = Vec::new();
+    let wanted = ["a", "a", "a", "a-2", "a-3", "a-7", "a-02", "a-2-3", "b"];
+    for step in 0..20_000 {
+        let pick = |random: &mut Random, many: usize| random.whole(0, many as i64 - 1) as usize;
+        match pick(&mut random, 9) {
+            // It grows, and then nearly all of them go.
+            0..=3 if !all.is_empty() && (step / 2000) % 2 == 1 || all.len() > 300 => {
+                let at = pick(&mut random, all.len());
+                world.despawn(all.swap_remove(at));
+            }
+            kind => {
+                let base = wanted[pick(&mut random, wanted.len())];
+                let new =
+                    if kind == 8 && !all.is_empty() { all[pick(&mut random, all.len())] } else { world.spawn("") };
+                let own = world.name(new).map(str::to_owned);
+                let is_free = |name: &String| own.as_ref() == Some(name) || world.find(name).is_none();
+                let names = std::iter::once(base.to_owned()).chain((2..).map(|number| format!("{base}-{number}")));
+                let plain = names.into_iter().find(is_free).unwrap();
+                assert_eq!(world.rename(new, base), plain, "step {step}");
+                if !all.contains(&new) {
+                    all.push(new);
+                }
+            }
+        }
+    }
+}

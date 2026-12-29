@@ -15,6 +15,11 @@ fn insert(before: &str) -> String {
     MODULE.replacen("(module", &format!("(module {before}"), 1)
 }
 
+/// After the others, so that their numbers stay.
+fn last(more: &str) -> String {
+    format!("{} {more})", MODULE.strip_suffix(')').unwrap())
+}
+
 fn body(code: &str) -> String {
     MODULE.replace("i64.const 1", code)
 }
@@ -430,5 +435,26 @@ fn the_time_of_fuel() {
             }
             println!("{what}: {said}");
         }
+    }
+}
+
+/// A jump and a return take one unit of fuel, so they move one value at most.
+#[test]
+fn nothing_moves_many_values_at_once() {
+    let more = [
+        "(func (param i32) local.get 0 loop (param i32) drop end)",
+        "(func (result i32 i32) i32.const 1 i32.const 2)",
+        "(func block (result i32 i32) i32.const 1 i32.const 2 end drop drop)",
+        "(func i32.const 1 i32.const 1 if (param i32) drop else drop end)",
+    ];
+    for more in more {
+        for engine in engines() {
+            let fault = rejected(engine, &wasm(&last(more)));
+            assert!(fault.cause.contains("more than one value") && fault.fix.contains("-multivalue"), "{fault}");
+        }
+    }
+    let one = "(func (param i32) (result i32) loop (result i32) block (result i32) local.get 0 end end)";
+    for engine in engines() {
+        engine.open(&wasm(&last(one)), limits()).unwrap();
     }
 }

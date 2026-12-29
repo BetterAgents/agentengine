@@ -593,6 +593,42 @@ mod tests {
     use super::*;
     use agentengine_reflect::{parse, state_hash, write};
 
+    /// `1000000*12` is short, and one tile far away makes rows between the two that nobody can write.
+    #[test]
+    fn a_stranger_cannot_make_a_huge_map() {
+        let write = |cells: &mut Cells, path: &str, value: Value| {
+            agentengine_reflect::write_with(cells, path, &value, Reader::strict().finite())
+        };
+        let mut cells = Cells::default();
+        write(&mut cells, "", json!({ "at": [-3, 2], "rows": ["500*12 . grass", "3"] })).unwrap();
+        write(&mut cells, "400,-20", json!("cave")).unwrap();
+        write(&mut cells, "", json!({ "rows": ["..#"], "legend": { "#": 1 } })).unwrap();
+        let before = cells.clone();
+        for value in [
+            json!({ "rows": ["1000000*12"] }),
+            json!({ "rows": vec!["1000000*."; 4000] }),
+            json!({ "rows": vec!["1"; 20_000] }),
+            json!({ "rows": ["1000000*. ".repeat(3000)] }),
+            json!({ "at": [i32::MAX, 0], "rows": ["1 1"] }),
+        ] {
+            let fault = write(&mut cells, "", value).unwrap_err();
+            assert!(fault.cause.contains("can only grow to 512 by 512 cells"), "{fault}");
+        }
+        for path in ["2147483647,0", "0,-2147483648", "100000,100000", "600,600"] {
+            write(&mut cells, path, json!(1)).unwrap_err();
+        }
+        assert_eq!(cells, before);
+        // The game itself can, and then a stranger changes what is there.
+        cells.set([5000, 5000], 1);
+        write(&mut cells, "4000,4000", json!(2)).unwrap();
+        write(&mut cells, "9000,9000", json!(2)).unwrap_err();
+        for n in 0..TERRAINS + 5 {
+            let is_new = write(&mut cells, "4,4", json!(format!("ground{n}"))).is_ok();
+            assert_eq!(is_new, n < TERRAINS, "{n}");
+        }
+        assert!(cells.text_bytes() > 100 * 64);
+    }
+
     #[test]
     fn tiles_are_text_and_back() {
         for text in ["0", "12", "1:12xy", "7t", "grass", "2:cave_wall"] {

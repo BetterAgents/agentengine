@@ -518,3 +518,20 @@ impl World {
         place
     }
 }
+
+#[test]
+fn a_name_that_became_free_starts_no_new_search() {
+    let mut world = World::new();
+    (0..1000).for_each(|_| _ = world.spawn("box"));
+    for _ in 0..5 {
+        world.despawn(world.find("box-2").unwrap());
+        let numbers = &world.numbers["box"];
+        assert!(numbers.next >= 1001 && numbers.free.first() == Some(&2), "the search goes on from {}", numbers.next);
+        let new = [(); 2].map(|()| world.spawn("box"));
+        assert_eq!(new.map(|one| world.label(one))[0], "box-2");
+        world.despawn(new[1]);
+    }
+    let all: Vec<Entity> = world.entities().collect();
+    all.into_iter().for_each(|one| _ = world.despawn(one));
+    assert!(world.numbers.is_empty(), "nothing is left of a name that nobody has");
+}

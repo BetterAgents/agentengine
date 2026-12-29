@@ -553,3 +553,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "mods"))]
+mod coded_room;
