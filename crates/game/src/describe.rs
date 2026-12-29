@@ -173,7 +173,8 @@ After a change each of the 1536 directions per point that can meet it is traced 
 with moving walls. The probes see up to 20,000 copies, moving or not. A door with `blocks_light` keeps its box. The
 stored bake stays unchanged and supplies the light on cards without ray queries. See `recipes ray-probes`,
 `shot --overlay probes` and `call drawn` under `probe_stats.rays` for the query count and the latest GPU passes,
-excluding scene builds.
+excluding scene builds. While any mesh moves, even a small one far away, each picture works out the whole light again:
+about 2 ms on a fast card for 500 points and 8 lamps.
 
 Too dark: a room in which no point lies gets nothing, so make the `spacing` smaller, or move the box by half of it.
 `shot --overlay probes` shows every point in its light, and red those within something solid. `stats` tells how many

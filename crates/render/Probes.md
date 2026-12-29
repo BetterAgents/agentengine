@@ -199,6 +199,8 @@ without rays. A marked wall keeps its box, and should not be on these layers as 
   light is then within 0.1% of that of a fresh start: where two surfaces lie in the same place, either may be hit.
 - **The rest is done in full after each change**: the list of copies, the shadows of the lamps, and the light with its
   three bounces for all points, with the rays of the table above. A lamp that moves costs only its shadows and the light.
+  So a small mesh far away that no probe sees costs nearly as much as a door: 2.3 ms on an M5 Pro and 1.6 ms on the
+  processor with 500 points and 8 lamps. Leave off these layers what moves all the time and need not count.
 - `Renderer::probe_stats` gives `ray_queries`, the most rays the picture could need. `Renderer::probes` reads back
   how many it traced, `ray_traced`, and for how many points, `ray_points`.
 
