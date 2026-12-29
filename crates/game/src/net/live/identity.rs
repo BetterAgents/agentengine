@@ -41,6 +41,7 @@ pub(super) fn open<G: Multiplayer>(folder: &Path) -> Result<Setup> {
     #[cfg(not(feature = "mods"))]
     let without_mods = None;
     // The tables of the game that opens the room can be those of its mods.
+    #[cfg(feature = "mods")]
     let _plain = agentengine_core::table::Scope::enter(None);
     let assets = assets(folder)?;
     let (settings, content) = configure(folder, assets.as_ref(), Settings::of::<G>)?;
