@@ -203,6 +203,7 @@ pub struct Composed {
     pub overlay: sprite::Overlay,
     /// Whether the probes are drawn over it. Only the renderer knows their light.
     pub shows_probes: bool,
+    pub shows_rays: bool,
     pub weight: f64,
     /// How many commands of the canvas belong to a flat world, which particles are in front of.
     pub split: usize,
@@ -861,6 +862,7 @@ impl Composer {
             look,
             overlay: plane::overlay(&shot.overlays),
             shows_probes: shot.overlays.iter().any(|own| own == "probes"),
+            shows_rays: shot.overlays.iter().any(|own| own == "rays"),
             weight: shot.weight,
             split,
             images,
@@ -1189,6 +1191,10 @@ impl Painter {
                     Some(renderer) => renderer,
                     None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
                 };
+                renderer.set_ray_overlay(false);
+                if view.environment.rays.is_some() {
+                    renderer.prepare_rays(&self.gpu);
+                }
                 if picture.prepare_enlargement {
                     renderer.prepare_enlargement(&self.gpu)?;
                 }
@@ -1246,6 +1252,7 @@ impl Painter {
                     self.pass.image(&self.gpu, image.clone(), &renderer.texture(&self.gpu, target)?)?;
                 }
                 let particles = self.effects.scene(&self.gpu, renderer, quality.samples, &view.environment)?;
+                renderer.set_ray_overlay(picture.shows_rays);
                 self.drawn = Some(
                     if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))?
                         && let Target::Texture(image) = &capture.target
@@ -1590,6 +1597,9 @@ impl Painter {
                 }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.ray_report() {
+                    value["rays"] = crate::overlays::rays::report(report);
+                }
                 if let Some(report) = renderer.mirrors() {
                     value["mirrors"] = json!({
                         "rooms":report.rooms, "side":report.side, "bytes":report.bytes, "sources":report.sources,

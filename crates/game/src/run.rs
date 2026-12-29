@@ -641,7 +641,11 @@ impl<G: Game> App for Outer<G> {
 
 impl<G: Game> Screen<G> {
     fn open(&mut self, window: &Arc<Window>) -> Result<()> {
-        let (gpu, surface) = Gpu::for_window(window.clone())?;
+        let (gpu, surface) = if crate::overlays::rays::requested(self.host.session.state.game.world()) {
+            Gpu::for_window_with_rays(window.clone())?
+        } else {
+            Gpu::for_window(window.clone())?
+        };
         self.host.open(gpu)?;
         let gpu = self.host.painter()?.gpu.clone();
         let able = surface.get_capabilities(&gpu.adapter);
