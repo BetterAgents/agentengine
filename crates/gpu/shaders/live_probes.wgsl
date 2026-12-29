@@ -335,11 +335,16 @@ fn moving_mask(grid: ProbeGrid, part: vec3f) -> vec4f {
         let mass = weight.x * weight.y * weight.z;
         if mass > 0.0 {
             let probe = probe_number(grid, clamp(low + corner, least, most));
+            // A break after this texture read makes lavapipe 25.2.8 read
+            // null + 8 in the generated code. Version 26.3.3 is unaffected.
+            var seen_any = false;
             for (var k = 0u; k < 8u; k++) {
                 if probe_sees(probe, at + (probe_corner(k) - 0.5) * size) > 0.0 {
-                    visible += mass;
-                    break;
+                    seen_any = true;
                 }
+            }
+            if seen_any {
+                visible += mass;
             }
         }
     }
