@@ -31,6 +31,20 @@ pub(crate) struct Displayed {
     figures: Arc<Figures>,
 }
 
+pub(crate) fn cut(world: &World, cuts: &[Entity], entity: Entity) -> bool {
+    if cuts.is_empty() {
+        return false;
+    }
+    let mut at = Some(entity);
+    while let Some(id) = at {
+        if cuts.contains(&id) {
+            return true;
+        }
+        at = world.parent(id);
+    }
+    false
+}
+
 fn subject(world: &World, camera: Entity) -> Option<Entity> {
     world.get::<crate::Rig>(camera).and_then(|rig| rig.target).or_else(|| world.parent(camera))
 }
@@ -157,7 +171,7 @@ impl Places {
         if self.shutter != Some(camera) || self.shutter_subject != subject(world, camera) {
             return None;
         }
-        if self.shutter_subject.is_some_and(|s| cuts.contains(&s)) {
+        if cut(world, cuts, camera) || self.shutter_subject.is_some_and(|s| cut(world, cuts, s)) {
             return None;
         }
         Some(self)
@@ -207,23 +221,31 @@ impl Places {
         }
     }
     /// These did not move there but were put there.
-    pub fn cut(&mut self, entities: &[Entity]) {
+    pub fn cut(&mut self, world: Option<&World>, entities: &[Entity]) {
+        if entities.is_empty() {
+            return;
+        }
+        // Several ticks or guest updates can separate two presentations.
+        // A parent's cut reaches every figure and camera that travelled with it.
+        let moved = |id| world.map_or_else(|| entities.contains(&id), |w| cut(w, entities, id));
+        let keep = |figures: &mut Arc<Figures>| {
+            Arc::make_mut(figures).poses.retain(|&id, _| !moved(id));
+        };
+        if let Some(sample) = &mut self.displayed {
+            if moved(sample.camera) || sample.subject.is_some_and(moved) {
+                self.displayed = None;
+            } else {
+                keep(&mut sample.figures);
+            }
+        }
+        if self.shutter.is_some_and(moved) || self.shutter_subject.is_some_and(moved) {
+            self.shutter = None;
+            self.shutter_subject = None;
+            self.figures = None;
+        } else if let Some(figures) = &mut self.figures {
+            keep(figures);
+        }
         for entity in entities {
-            // There can be several steps or guest updates between two presented frames.
-            if let Some(sample) = &mut self.displayed {
-                if sample.camera == *entity || sample.subject == Some(*entity) {
-                    self.displayed = None;
-                } else {
-                    Arc::make_mut(&mut sample.figures).poses.remove(entity);
-                }
-            }
-            if self.shutter == Some(*entity) || self.shutter_subject == Some(*entity) {
-                self.shutter = None;
-                self.shutter_subject = None;
-                self.figures = None;
-            } else if let Some(figures) = &mut self.figures {
-                Arc::make_mut(figures).poses.remove(entity);
-            }
             #[cfg(feature = "multiplayer")]
             if let Some(display) = &mut self.display {
                 display.cut(*entity);
@@ -308,7 +330,7 @@ fn entities_are_drawn_between_two_ticks_unless_they_were_put_somewhere() {
     world.get_mut::<Transform>(arm).unwrap().position = Vec3::new(4., 0., 0.);
     assert_eq!(places.global(&world, hand, 0.5).origin, Vec3::new(2., 1., 0.));
     assert_eq!(places.global(&world, hand, 1.).origin, Vec3::new(4., 1., 0.));
-    places.cut(&[arm]);
+    places.cut(Some(&world), &[arm]);
     assert_eq!(places.global(&world, hand, 0.5).origin, Vec3::new(4., 1., 0.));
     // Another entity in the same place does not fly in from there.
     places.keep(Some(&world));
@@ -339,7 +361,13 @@ pub(crate) mod moving {
         }
         fn step(&mut self, step: &mut Step<()>) {
             if step.tick.0 == 3 {
-                step.cut(self.world.find("body").unwrap());
+                let body = self.world.find("body").unwrap();
+                step.cut(self.world.parent(body).unwrap_or(body));
+            }
+        }
+        fn draw(&self, frame: &mut Frame) {
+            if self.world.find("offset").is_some() {
+                frame.eye.as_mut().unwrap().place.origin.x += 0.1;
             }
         }
         fn world(&self) -> Option<&World> {
@@ -422,6 +450,69 @@ fn skin_motion_starts_still_when_a_figure_or_its_parent_was_hidden() -> agenteng
         game.places.for_picture(Some(world), smooth, &library, game.tick);
         assert!(game.places.previous_pose(body).is_some());
     }
+    Ok(())
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn skin_motion_forgets_a_cut_parents_children_until_the_next_presentation() -> agentengine_core::Result<()> {
+    use crate::host::Host;
+    use crate::picture::Shot;
+    use crate::session::Session;
+    use moving::Moving;
+
+    let root = tempfile::tempdir()?;
+    let mut host = Host::new(Session::<Moving>::new(1, None, root.path().into())?);
+    let world = &mut host.session.state.game.world;
+    let body = world.find("body").unwrap();
+    let parent = world.spawn("parent");
+    world.with(parent, Transform::default());
+    world.attach(body, Some(parent)).unwrap();
+    let other = world.spawn("other");
+    world.with(other, Animator::playing("mannequin", "run"));
+    host.session.smooth = true;
+    host.session.step();
+    host.session.step();
+    let shot = Shot::new([96, 64]);
+    let shown = host.composer.compose_for(&host.session, &shot, &[], true)?;
+    let eye = shown.eye.unwrap().place;
+    host.session.places.displayed = shown.displayed;
+    let before = host.session.places.player_sample(eye).unwrap();
+    assert!(before.previous_pose(body).is_some());
+    host.session.step();
+    assert!(host.session.places.previous_pose(body).is_none());
+    assert!(host.session.places.previous_pose(other).is_some());
+    host.session.step();
+    let previous = host.session.places.player_sample(eye).unwrap();
+    assert!(previous.previous_pose(body).is_none());
+    assert!(previous.previous_pose(other).is_some());
+    assert!(before.previous_pose(body).is_some());
+    Ok(())
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn skin_motion_does_not_carry_a_custom_eye_into_the_next_view() -> agentengine_core::Result<()> {
+    use crate::host::Host;
+    use crate::picture::Shot;
+    use crate::session::Session;
+    use moving::Moving;
+
+    let root = tempfile::tempdir()?;
+    let mut host = Host::new(Session::<Moving>::new(1, None, root.path().into())?);
+    host.session.smooth = true;
+    host.session.step();
+    host.session.step();
+    let shot = Shot::new([96, 64]);
+    let frame = |host: &mut Host<Moving>| host.composer.compose_for(&host.session, &shot, &[], true);
+    let offset = host.session.state.game.world.spawn("offset");
+    let custom = frame(&mut host)?;
+    assert_eq!(custom.eye.unwrap().place.origin.x, 0.1);
+    host.session.places.displayed = custom.displayed;
+    host.session.state.game.world.despawn(offset);
+    let ordinary = frame(&mut host)?;
+    assert!(host.session.places.player_sample(ordinary.eye.unwrap().place).is_none());
+    assert!(ordinary.displayed.is_some());
     Ok(())
 }
 

@@ -392,7 +392,7 @@ impl<G: Multiplayer> Client<G> {
         }
         self.history = History::new(self.grant);
         self.replica.cuts = self.replica.local.values().copied().collect();
-        session.places.cut(&self.replica.cuts);
+        session.places.cut(session.state.game.world(), &self.replica.cuts);
         for &e in &self.replica.cuts {
             session.past.forget(e);
             self.vis.forget(e);
@@ -531,7 +531,7 @@ mod tests {
         assert!(guest.places.previous_pose(body).is_some());
         // Replica forwards explicit cuts to Places without adding them to the game's cuts.
         guest.state.game.world.get_mut::<Transform>(subject).unwrap().position.x = 0.01;
-        guest.places.cut(&[subject]);
+        guest.places.cut(Some(&guest.state.game.world), &[subject]);
         assert!(guest.cuts.is_empty());
         assert!(guest.places.shutter_sample(guest.world().unwrap(), camera, &guest.cuts).is_none());
         assert!(guest.places.previous_pose(body).is_none());
@@ -567,7 +567,7 @@ mod tests {
             }
             before = Some(pose.clone());
         }
-        guest.places.cut(&[body]);
+        guest.places.cut(Some(&guest.state.game.world), &[body]);
         assert!(guest.places.previous_pose(body).is_none());
         Ok(())
     }

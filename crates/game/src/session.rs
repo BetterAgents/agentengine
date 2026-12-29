@@ -1037,7 +1037,7 @@ impl Session<dyn AnyGame> {
         }
         self.write_player();
         self.marks = told.marks;
-        self.places.cut(&told.cuts);
+        self.places.cut(self.state.game.world(), &told.cuts);
         self.motion_history.cut(&told.cuts);
         told.cuts.iter().for_each(|entity| self.past.forget(*entity));
         self.cuts = told.cuts;

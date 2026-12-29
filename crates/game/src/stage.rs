@@ -1017,7 +1017,7 @@ impl Stage {
         let mut matched = 0;
         for (&entity, dressed) in &self.figures {
             let before = previous
-                .filter(|p| !cuts.contains(&entity) && p.same_figure(world, self.library, entity))
+                .filter(|p| !crate::places::cut(world, cuts, entity) && p.same_figure(world, self.library, entity))
                 .and_then(|p| p.previous_pose(entity));
             matched += usize::from(before.is_some());
             dressed.figure.previous_pose(before.map(|pose| (pose.matrices.as_slice(), pose.morphs.as_slice())))?;

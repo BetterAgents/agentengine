@@ -3,7 +3,7 @@
 use crate::any::AnyGame;
 use crate::library::Library;
 use crate::picture::Shot;
-use crate::places::Places;
+use crate::places::{Places, cut};
 use crate::rig;
 use crate::session::Session;
 use crate::stage::Stage;
@@ -51,20 +51,6 @@ impl History {
         self.shown = true;
         self.cuts.clear();
     }
-}
-
-fn cut(world: &World, cuts: &[Entity], entity: Entity) -> bool {
-    if cuts.is_empty() {
-        return false;
-    }
-    let mut at = Some(entity);
-    while let Some(id) = at {
-        if cuts.contains(&id) {
-            return true;
-        }
-        at = world.parent(id);
-    }
-    false
 }
 
 // The rig moves the camera after interpolation. Its children travel with its

@@ -824,7 +824,10 @@ impl Composer {
                     let player;
                     let previous = if window {
                         player = previous.and_then(|places| places.player_sample(eye.place));
-                        displayed = self.stage.displayed(world, eye.place, shown);
+                        // A custom view must not seed the next ordinary window frame.
+                        if original_eye.is_some_and(|first| first.place == eye.place) {
+                            displayed = self.stage.displayed(world, eye.place, shown);
+                        }
                         player.as_ref()
                     } else {
                         previous
