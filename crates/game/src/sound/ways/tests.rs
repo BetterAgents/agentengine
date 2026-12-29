@@ -1115,6 +1115,102 @@ fn shared_doorways() -> (World, Physics) {
 }
 
 #[test]
+fn fair_turns_when_the_entrance_changes_between_primary_and_deferred() {
+    let (mut world, mut physics) = shared_doorways();
+    let second = world.find("second").unwrap();
+    world.get_mut::<Transform>(second).unwrap().position.x = -5.;
+    box_at(&mut world, Vec3::new(-2.5, 1.5, 2.), Vec3::new(2.4, 3., 0.3));
+    physics.sync(&mut world);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let bell = Sound::new("bell", Vec3::new(0., 1.5, -10.));
+    // Two expanded continuations and three possible incoming prefixes.
+    // Try all four starts and bound the whole wait, including across sweeps.
+    for phase in 0..4 {
+        let mut paths = Paths::default();
+        let mut wait = 0;
+        for picture in 0..48 {
+            let step = picture + phase;
+            let head = Vec3::new([-0.1, 0.1][step % 2], [1.55, 1.60, 1.65, 1.70][step % 4], 4.);
+            let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+            around.usual.as_mut().unwrap().rays = 33;
+            let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+            assert!(rays <= 33 && paths.doors.attempts <= 33 && paths.doors.retries <= 32);
+            if let Some(way) = route.filter(|way| way.via[0].is_some()) {
+                assert_eq!(way.via, [world.find("third"), world.find("last"), world.find("extra"), None]);
+                wait = 0;
+            } else {
+                wait += 1;
+                assert!(wait < 6, "phase {phase}, picture {picture}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fair_turns_for_two_voices_with_incomplete_moving_probes() {
+    // Two straight lines and two complete sets leave five checks. The
+    // third pair of measured openings need not give either voice a way.
+    moving_voices(2, 17, 0b111, 1, 0);
+}
+
+#[test]
+fn every_voice_gets_the_moving_entrance_at_each_sufficient_budget() {
+    for voices in 2..=4 {
+        for clear in 0..2 {
+            for moving in 0u32..8 {
+                // Once stationary sets are complete, allow all straight
+                // lines, each moving mark on the clear way and five checks.
+                let fits = voices as u32 + 5 * (moving & ((1 << clear) | 4)).count_ones() + 5;
+                for budget in fits..=voices as u32 + 20 {
+                    moving_voices(voices, budget, moving, clear, 32);
+                }
+            }
+        }
+    }
+}
+
+fn moving_voices(voices: usize, budget: u32, moving: u32, clear: usize, warm: usize) {
+    let [a, b] = if clear == 1 { [0., 5.] } else { [5., 0.] };
+    let (mut world, physics) = parallel_openings(a, b);
+    room(&mut world, "back", Vec3::new(0., 1.5, -10.), Vec3::new(20., 3., 4.));
+    let exit = opening(&mut world, "exit", Vec3::new(0., 0., -8.), &[]);
+    let marks = [world.find("first").unwrap(), world.find("second").unwrap(), exit];
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let sounds = [1.7, 1.9, 2.1, 2.3].map(|y| Sound::new("bell", Vec3::new(0., y, -10.)));
+    let sounds = &sounds[..voices];
+    let mut paths = Paths::default();
+    let mut waiting = vec![0; voices];
+    // Two sweeps of the two entrances and the ordinary probe turn.
+    let window = 6 * voices;
+    for picture in 0..warm + 4 * window {
+        let shift = if picture % 2 == 0 { 0.02 } else { -0.02 };
+        for (i, x) in [a, b, 0.].into_iter().enumerate() {
+            if moving & (1 << i) != 0 {
+                world.get_mut::<Transform>(marks[i]).unwrap().position.x = x + shift;
+            }
+        }
+        let head = ear(0.) + Vec3::UP * (0.005 * picture as f64);
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+        around.usual.as_mut().unwrap().rays = budget;
+        let spent = Cell::new(0);
+        paths.work(&Rays::limited(&around, &spent, budget), &around.rooms(), sounds.iter(), 1.);
+        assert!(spent.get() <= budget && paths.doors.attempts <= 33 * voices && paths.doors.retries <= 32 * voices);
+        for (voice, sound) in sounds.iter().enumerate() {
+            if let Some(way) = paths.get(sound).unwrap().route.filter(|way| way.via[0].is_some()) {
+                assert_eq!(way.via, [Some(marks[clear]), Some(exit), None, None]);
+                waiting[voice] = 0;
+            } else if picture >= warm {
+                waiting[voice] += 1;
+                assert!(
+                    waiting[voice] < window,
+                    "{budget} rays, moving {moving:03b}, clear {clear}, picture {picture}: {waiting:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn each_voice_gets_the_clear_entrance_with_27_rays() {
     // Two straight lines and four sets of probes leave just five checks.
     voice_turns(2, 27, 3, false, [1, 0, 2]);

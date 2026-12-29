@@ -28,6 +28,7 @@ pub struct Paths {
     picture: u64,
     next: usize,
     check: usize,
+    owner: usize,
     gap: usize,
     gap_turn: u8,
     pub(in crate::sound) head: Option<(Vec3, bool)>,
@@ -306,8 +307,16 @@ impl Paths {
                 unmarked |= track.gaps.needs_checks(ear, track.at);
             }
         }
+        let mut owner = None;
         if blocked || echo {
-            let probes = self.doors.allowance(ask.remaining(), self.picture);
+            // Pick the voice before its entrance. Otherwise two rotations
+            // of the same period can keep giving it the same blocked way.
+            let probes = self.doors.allowance(ask.remaining(), self.picture, || {
+                let index = (0..count).map(|i| (self.owner + i) % count).find(|&i| self.tracks[i].marked)?;
+                let track = &self.tracks[index];
+                owner = Some(index);
+                Some((track.at, track.choice.turn))
+            });
             self.doors.measure(&ask.share(probes), self.picture);
         }
         self.layout = self.doors.generation();
@@ -329,6 +338,16 @@ impl Paths {
             0
         };
         let legs = ask.share(left - reserve);
+        // A turn spent entirely on probes or gaps has not given the
+        // approach a chance. Even a blocked approach yields after one.
+        if let Some(index) = owner
+            && legs.remaining() > 0
+        {
+            let choice = &mut self.tracks[index].choice;
+            choice.turn = choice.turn.wrapping_add(1);
+            self.owner = index + 1;
+            self.check = index;
+        }
         let mut check = self.check;
         let mut limited = None;
         for n in 0..count {

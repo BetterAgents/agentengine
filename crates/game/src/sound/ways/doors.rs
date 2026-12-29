@@ -30,7 +30,6 @@ pub struct Doors {
     flat: bool,
     physics: bool,
     next: usize,
-    next_chain: usize,
     priority: Option<(usize, Chain)>,
     probe_turn: bool,
     approach: u32,
@@ -58,13 +57,19 @@ struct Room {
 #[derive(Clone, Default)]
 struct Ways {
     chains: Vec<Chain>,
-    /// This picture's complete probe turn also gets the first leg checks.
-    first: Option<usize>,
     /// The apertures for this destination, including deferred approaches.
     /// All voices in the room share the same list.
     probes: Vec<usize>,
     /// Set after the shared probe pass, on the first request for this room.
     measured: Option<bool>,
+}
+
+impl Ways {
+    /// Keep each continuation together even when Dijkstra expands different
+    /// entrances at the shared doorway. The last mark decides first.
+    fn order(&mut self) {
+        self.chains.sort_unstable_by(|a, b| a.steps().iter().rev().cmp(b.steps().iter().rev()));
+    }
 }
 
 struct Mark {
@@ -143,9 +148,8 @@ struct Chain {
 pub(super) struct Choice {
     next: usize,
     sweep: usize,
-    /// The last primary that used the whole turn before it could try
-    /// another entrance at a shared doorway.
-    deferred: Option<usize>,
+    /// How often this voice has had first use of the approach budget.
+    pub(super) turn: usize,
     previous: [Option<Chain>; 2],
 }
 
@@ -426,7 +430,6 @@ impl Doors {
         }
         for ways in &mut self.ways {
             ways.chains.clear();
-            ways.first = None;
             ways.probes.clear();
             ways.measured = None;
         }
@@ -486,11 +489,8 @@ impl Doors {
         if !ways.probes.is_empty() {
             return true;
         }
-        // Dijkstra chooses the prefixes to expand by distance. Keep the
-        // resulting turns in mark order, even when two approaches swap
-        // distance rank as they move. All voices share this order.
         if self.physics && ways.chains.len() > 1 {
-            ways.chains.sort_unstable();
+            ways.order();
         }
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
@@ -535,17 +535,14 @@ impl Doors {
     /// Give one way a complete turn. Between sweeps, and whenever the
     /// selected way cannot fit from cold, let the ordinary door cursor
     /// build up measurements that can survive until another picture.
-    fn probe_chain(&mut self, left: u32) -> Option<(usize, Chain, u32)> {
-        let rooms = self.ways.iter().enumerate().filter(|(_, ways)| !ways.probes.is_empty());
-        let count = rooms.clone().map(|(_, ways)| ways.chains.len()).sum::<usize>();
-        if count == 0 {
+    fn probe_chain(&mut self, sound: Vec3, turn: usize, left: u32, cold: bool) -> Option<(usize, Chain, u32)> {
+        let room = self.room(sound);
+        let choices = &self.ways[room].chains;
+        if choices.is_empty() {
             return None;
         }
-        let width = count + usize::from(count > 1 || !self.later.is_empty());
-        let turn = self.next_chain;
-        self.next_chain = turn.wrapping_add(1);
-        let mut choices = rooms.flat_map(|(room, ways)| ways.chains.iter().map(move |&way| (room, way)));
-        let (room, mut way) = choices.nth(turn % width)?;
+        let width = choices.len() + usize::from(cold && (choices.len() > 1 || !self.later.is_empty()));
+        let mut way = *choices.get(turn % width)?;
 
         // A deferred entrance may be the only clear one. Vary the prefix
         // at each join on successive sweeps, building just one complete
@@ -553,7 +550,7 @@ impl Doors {
         let mut sweep = turn / width;
         let mut end = room;
         let mut pos = way.count;
-        while sweep > 0 && pos > 0 {
+        while pos > 0 {
             pos -= 1;
             let index = way.doors[pos];
             if pos + 1 < way.count
@@ -564,7 +561,7 @@ impl Doors {
                 // them in mark order when their distance ranking changes.
                 let incoming = &mut self.ways[end];
                 if incoming.probes.is_empty() {
-                    incoming.chains.sort_unstable();
+                    incoming.order();
                 }
                 let mut prefixes = incoming
                     .chains
@@ -596,7 +593,7 @@ impl Doors {
 
     /// Leave room for the legs leading to and from openings, and for unmarked
     /// gaps. Under a very small allowance finish a first set one ray at a time.
-    pub(super) fn allowance(&mut self, left: u32, picture: u64) -> u32 {
+    pub(super) fn allowance(&mut self, left: u32, picture: u64, owner: impl FnOnce() -> Option<(Vec3, usize)>) -> u32 {
         let mut wanted = self.doors.iter().filter(|door| door.wanted);
         let need = wanted.clone().count() as u32 * 5;
         if need == 0 || left == 0 {
@@ -605,15 +602,20 @@ impl Doors {
         let legs = self.approach.max(2);
         let full = need + legs <= left;
         let missing = wanted.any(|door| door.open.is_none());
-        // Unknown bends may turn out to lie on measured points. Finish
-        // their probes before deciding how many crossings are needed.
-        if legs > 3
-            && !full
-            && missing
-            && let Some((room, way, probes)) = self.probe_chain(left)
+        // Select just one full way, before filtering out missing probes or
+        // separating the two expanded entrances from the deferred ones.
+        let cold = !full && missing;
+        if self.physics
+            && (cold || !self.later.is_empty())
+            && let Some((sound, turn)) = owner()
+            && let Some((room, way, probes)) = self.probe_chain(sound, turn, left, cold)
         {
             self.priority = Some((room, way));
-            return probes.max((left / 4).min(left.saturating_sub(legs)));
+            if cold {
+                // An unknown bend may turn out to be on a measured point.
+                // Finish its probes before counting unsampled crossings.
+                return probes.max((left / 4).min(left.saturating_sub(legs)));
+            }
         }
         if full {
             return need;
@@ -636,7 +638,9 @@ impl Doors {
                 return probes;
             }
         } else if left <= legs && picture.is_multiple_of(8) {
-            return probes;
+            // Spend the renewal turn together. A short approach on every
+            // eighth picture could always cut off the same voice's way.
+            return left;
         }
         probes.min(left.saturating_sub(legs))
     }
@@ -925,7 +929,7 @@ impl Doors {
         }
     }
 
-    fn retry(&self, room: usize, more: &mut Alternatives) -> Option<(Chain, usize)> {
+    fn retry(&self, more: &mut Alternatives) -> Option<(Chain, usize)> {
         while more.left > 0 {
             let mut list = more.pending.pop_front()?;
             more.left -= 1; // Even a rejected join costs one attempt.
@@ -940,7 +944,7 @@ impl Doors {
                 more.pending.push_back(list);
             }
             if let Some(chain) = joined
-                && self.ways[room].first.is_none_or(|first| chain != self.ways[room].chains[first])
+                && self.priority.is_none_or(|(_, first)| chain != first)
                 && other.steps().iter().all(|&i| self.doors[i].open.is_some())
             {
                 return Some((chain, other.count));
@@ -982,49 +986,34 @@ impl Doors {
         // A missing measurement is not a rejected approach. Filter once
         // per destination, not once per voice, after this picture's probes.
         let ways = self.ways.get_mut(room)?;
+        let mut start = choice.next;
         if ways.measured.is_none() {
             let known = |&i: &usize| self.doors[i].open.is_some();
             let measured = ways.probes.iter().all(known);
             if !measured {
                 ways.chains.retain(|chain| chain.steps().iter().all(known));
             }
-            // A room-wide starting index can give the same entrance to
-            // the same voice on every sweep. Only new deferred entrances
-            // and incomplete measurements need the shared probe turn.
+            // Only the owner goes first. Its selected prefix can have
+            // moved in or out of the two expanded by Dijkstra.
             if let Some((end, way)) = self.priority
                 && end == room
                 && way.steps().iter().all(known)
             {
-                if let Some(index) = ways.chains.iter().position(|&other| other == way) {
-                    ways.first = (!measured).then_some(index);
-                } else {
-                    ways.first = Some(ways.chains.len());
+                start = ways.chains.iter().position(|&other| other == way).unwrap_or_else(|| {
                     ways.chains.push(way);
-                }
+                    ways.chains.len() - 1
+                });
             }
             ways.measured = Some(measured);
         }
         let count = ways.chains.len();
-        let start = ways.first.unwrap_or(choice.next);
-        let measured = ways.measured == Some(true);
         let limit = self.extra.min(EXTRA_PER_VOICE);
         let mut more = Alternatives { left: limit, sweep: choice.sweep, ..Alternatives::default() };
         let mut best = [None; 2];
         let mut tried = 0;
         let allowance = ask.remaining();
-        // A blocked primary can consume every available ray. On this
-        // voice's next turn, try its deferred entrances first, with the
-        // current graph and the same retry limit as an immediate retry.
-        if measured
-            && allowance > 0
-            && let Some(index) = choice.deferred.take()
-            && let Some(&way) = ways.chains.get(index)
-        {
-            let first = self.first_possible_join(&way, ear, sound, range);
-            self.resume(room, &way, way.count, first, &mut more);
-        }
         loop {
-            let (chain, prefix, primary) = if let Some((chain, prefix)) = self.retry(room, &mut more) {
+            let (chain, prefix, primary) = if let Some((chain, prefix)) = self.retry(&mut more) {
                 #[cfg(test)]
                 {
                     self.retries += 1;
@@ -1058,19 +1047,6 @@ impl Doors {
                 choice.next = (index + 1) % count;
                 if choice.next == 0 {
                     choice.sweep = choice.sweep.wrapping_add(1);
-                }
-            }
-            if measured && allowance > 0 && !self.later.is_empty() && ask.remaining() == 0 {
-                if let Some(index) = primary
-                    && chain.count > 2
-                    && before == allowance
-                    && !matches!(result, Ok(Some(_)))
-                {
-                    choice.deferred = Some(index);
-                } else if primary.is_none() && tried > 0 && before < allowance && result.is_err() {
-                    // A deferred approach started on the tail of this
-                    // primary's turn. Give that list a full turn too.
-                    choice.deferred = Some((start + tried - 1) % count);
                 }
             }
             match result {
