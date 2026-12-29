@@ -163,6 +163,7 @@ impl Slot {
         }
         if stream.cells.is_some() {
             self.pass.batch.cells.clone_from(&stream.cells);
+            self.pass.batch.update_panels(scene, &view.environment);
         }
         true
     }

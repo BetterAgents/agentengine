@@ -15,9 +15,11 @@ use std::time::Instant;
 
 mod bake;
 mod file;
+mod panels;
 mod shade;
 mod still;
 use bake::{From, Going, Set, Tools, live};
+pub(super) use panels::Panels;
 use shade::Shade;
 pub(super) use still::{Name, Names, Still, counts, hash};
 
@@ -687,7 +689,8 @@ impl Baker {
         (pass, graph): (&ScenePass, &mut Graph),
         cache: &mut Resources,
     ) -> Result<()> {
-        let from = &From { scene, env: &view.environment, wanted, pass };
+        let env = pass.batch.panels.light(&view.environment, pass.batch.cells.is_some())?;
+        let from = &From { scene, env: &env, wanted, pass };
         let moving = from.env.blockers.as_ref().is_some_and(|boxes| !boxes.is_empty());
         if moving {
             self.prepare_live(gpu, cache, true)?;
