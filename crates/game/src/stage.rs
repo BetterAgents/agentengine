@@ -897,6 +897,11 @@ impl Stage {
             let Some(mut dressed) = known else { continue };
             if let Err(fault) = dressed.figure.pose(&shown.matrices, &shown.morphs) {
                 self.faults.push(fault);
+                // A rejected pose must neither leave the last mesh visible nor enter displayed history.
+                if let Some(node) = dressed.node {
+                    self.scene.remove(node);
+                }
+                continue;
             }
             (dressed.owner, dressed.place) = (self.items.len(), place);
             dressed.unseen = self.unseen.is_some_and(|ends| belongs(world, *entity, ends));
@@ -2516,6 +2521,75 @@ fn the_box_around_a_thing_follows_it() {
     world.with(next, Mesh::cube(1.));
     assert_eq!(next.index(), load.index());
     check(&world, Vec3::ZERO, 1.);
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn skin_motion_after_tuning_between_ticks_uses_only_accepted_poses() -> Result<(), Fault> {
+    use agentengine_animation::Poses;
+    use agentengine_core::Tick;
+    let root = tempfile::tempdir().unwrap();
+    let graphs = root.path().join("assets/animations");
+    std::fs::create_dir_all(&graphs)?;
+    let graph = "[figure]\ntwist = true\nscale = 1.25\n[states.run]\nclip = 'run'";
+    std::fs::write(graphs.join("bend.toml"), graph)?;
+    let library = Library::new(root.path().into());
+    let mut world = World::new();
+    let [eye, sky, body] = ["eye", "sky", "body"].map(|name| world.spawn(name));
+    world.with(eye, crate::Camera::lens(35.)).with(eye, agentengine_world::Transform::default());
+    world.with(sky, crate::Sky { motion_blur: Some(1.), ..crate::Sky::default() });
+    world.with(body, Animator::playing("mannequin", "run"));
+    let mut stage = Stage::default();
+    let mut player = Places::default();
+    player.keep(Some(&world));
+    let eye = Transform3D::IDENTITY;
+    let mut poses = Poses::new();
+    poses.update(&world, &library.figures_of(&world));
+    let sync = |stage: &mut Stage, world: &World, shown: &[(Entity, Shown)]| {
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 0.5, shown, &library, false);
+    };
+    let plain = figures::shown(&world, &library, &poses, 0.5, Tick(1));
+    sync(&mut stage, &world, &plain);
+    player.displayed = stage.displayed(&world, eye, plain.clone());
+    let before = player.player_sample(eye).unwrap();
+
+    // Same model, new graph, no intervening update. The previous picture used the plain palette.
+    world.get_mut::<Animator>(body).unwrap().graph = "bend".into();
+    library.prepare(&world);
+    let bent = figures::shown(&world, &library, &poses, 0.5, Tick(2));
+    assert_ne!(bent, plain);
+    assert_eq!(bent, Poses::current_at(&world, &library.figures(), 2));
+    sync(&mut stage, &world, &bent);
+    assert!(stage.faults.is_empty(), "{:?}", stage.faults);
+    assert_eq!(stage.previous_frame(&world, Some(&before), &[])?, 0);
+    player.displayed = stage.displayed(&world, eye, bent.clone());
+    let accepted = player.player_sample(eye).unwrap();
+    assert_eq!(accepted.previous_pose(body), Some(&bent[0].1));
+    poses.update(&world, &library.figures());
+    assert_eq!(poses.pose(body, 0.), poses.pose(body, 1.));
+    let next = figures::shown(&world, &library, &poses, 0.5, Tick(3));
+    sync(&mut stage, &world, &next);
+    assert_eq!(stage.previous_frame(&world, Some(&accepted), &[])?, 1);
+
+    // A reload can change the graph without changing either name.
+    library.draft("animations/bend.toml", Some(graph.replace("1.25", "1.5")));
+    library.refresh();
+    library.prepare(&world);
+    let mut reloaded = figures::shown(&world, &library, &poses, 0.5, Tick(3));
+    assert_ne!(reloaded, bent);
+    assert_eq!(reloaded, Poses::current_at(&world, &library.figures(), 3));
+    sync(&mut stage, &world, &reloaded);
+    assert!(stage.faults.is_empty(), "{:?}", stage.faults);
+    assert_eq!(stage.previous_frame(&world, Some(&accepted), &[])?, 0);
+
+    // A bad palette on a reused suit must not leave its node or poison the next sample.
+    let node = stage.figures[&body].node.unwrap();
+    reloaded[0].1.matrices.clear();
+    sync(&mut stage, &world, &reloaded);
+    assert!(!stage.faults.is_empty());
+    assert!(stage.scene.get(node).is_none());
+    assert!(stage.displayed(&world, eye, reloaded).is_none());
+    Ok(())
 }
 
 #[cfg(not(feature = "packaged"))]

@@ -794,7 +794,7 @@ impl<G: Game> Watch<G> {
                 };
             }
             // Who is hidden, such as somebody whose eyes the camera is, still jumps, but nobody sees the feet.
-            let pose = session.poses.pose(*entity, 1.).filter(|_| !world.has::<Hidden>(*entity));
+            let pose = session.poses.pose_for(world, &library, *entity, 1.).filter(|_| !world.has::<Hidden>(*entity));
             let legs = world.get::<crate::animation::Build>(*entity).map_or(1., |build| build.legs);
             let feet = library.rig(&animator.model).zip(pose);
             stand.feet = feet.map(|(rig, pose)| footing(rig, legs, &pose, &place)).unwrap_or_default();

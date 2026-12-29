@@ -228,11 +228,7 @@ pub fn shown(world: &World, library: &Library, poses: &Poses, weight: f64, tick:
     if world.first::<Animator>().is_none() {
         return Vec::new();
     }
-    let kept = if weight < 1. { poses.figures(weight) } else { Vec::new() };
-    if !kept.is_empty() {
-        return kept.into_iter().filter(|(entity, _)| world.has::<Animator>(*entity)).collect();
-    }
-    Poses::current_at(world, &library.figures(), tick.0)
+    poses.figures_at(world, &library.figures(), weight, tick.0)
 }
 
 #[test]
