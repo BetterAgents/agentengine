@@ -77,6 +77,7 @@ Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Eac
   returns when there is room.
 - Up to 512 short sounds can be on their way. Of more, those that would arrive last are left out.
   A short sound that begins while there is no camera is not heard later either.
+- A guest of a network game hears neither effect. Each sound there keeps its pitch and begins at once.
 
 Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
 speed of that one. A sound already on its way still arrives, also after a cut to another camera. Only

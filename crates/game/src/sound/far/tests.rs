@@ -367,7 +367,7 @@ fn a_walk_without_any_way_asks_the_mesh_only_every_four_metres() {
     let mut trail = Trail::default();
     let mut searches = 0;
     for step in 0..=48 {
-        let ear = EAR + Vec3::LEFT * (0.25 * step as f32);
+        let ear = EAR + Vec3::LEFT * (0.25 * f64::from(step));
         searches += alone(&hall, &world, &mut trail, ear, SOURCE).1;
     }
     assert_eq!(searches, 4);
@@ -411,7 +411,7 @@ fn between_two_equal_doors_the_old_way_stays_until_the_new_one_is_proven() {
     let mut trail = Trail::default();
     let mut sides = Vec::new();
     for step in 0..=60 {
-        let ear = EAR + Vec3::RIGHT * (0.1 * step as f32 - 3.);
+        let ear = EAR + Vec3::RIGHT * (0.1 * f64::from(step) - 3.);
         // One ray looks after the old way, and only two are left for the new one.
         let rays = if step == 0 { 160 } else { 3 };
         let mut mesh = Mesh::default();

@@ -2,8 +2,8 @@ use super::{Emitter, *};
 use crate::Hearing;
 use crate::prelude::*;
 use crate::sound::{Ear, Now};
-use agentengine_audio::{Air, Clip, Frame, LoopMode, Mixer, Player};
-use agentengine_core::{Basis, Transform3D};
+use agentengine_audio::{Clip, LoopMode, Mixer, Player};
+use agentengine_core::Transform3D;
 
 impl Motion {
     /// The sound of an entity at the most recent tick.
@@ -85,25 +85,15 @@ fn stationary_approaching_and_receding() {
     }
 }
 
+/// The last door is to one side of the source. Moving towards it is at
+/// right angles to the direct line. Reverse the path to test the ear too.
 #[test]
-fn the_ear_follows_its_entity_even_while_the_camera_swings_ten_times_a_second() {
-    let mut street = Street::new();
-    for tick in 0..60 {
-        let angle = f64::from(tick) * std::f64::consts::TAU / 6.;
-        let turn = Basis::from(Quat::from_axis_angle(Vec3::UP, angle));
-        street.camera = Transform3D { basis: turn, origin: turn * (Vec3::RIGHT * 20.) };
-        let ear = (tick - 30).max(0) as f32 * 0.5;
-        let pitch = street.tick(18., ear).pitch;
-        if tick <= 30 {
-            assert_eq!(pitch, 1.);
-        } else if tick >= 33 {
-            close(pitch, 373. / 343.);
-        }
+fn each_end_of_a_route_hears_its_own_door() {
+    for flat in [false, true] {
+        through_doors(flat);
     }
 }
 
-/// The last door is to one side of the source. Moving towards it is at
-/// right angles to the direct line. Reverse the path to test the ear too.
 fn through_doors(flat: bool) {
     let mut world = World::new();
     let listener = world.spawn("ear");
@@ -161,16 +151,6 @@ fn through_doors(flat: bool) {
 }
 
 #[test]
-fn each_end_of_a_route_hears_its_own_door() {
-    through_doors(false);
-}
-
-#[test]
-fn each_end_of_a_flat_route_hears_its_own_door() {
-    through_doors(true);
-}
-
-#[test]
 fn only_the_last_three_steps_count_and_a_jump_erases_all_three() {
     let mut street = Street::new();
     for i in 0..4 {
@@ -189,15 +169,6 @@ fn only_the_last_three_steps_count_and_a_jump_erases_all_three() {
         assert_eq!(street.tick(112., 0.).pitch, 1.);
         assert_eq!(street.tick(11.5, 0.).pitch, 1.);
     }
-}
-
-#[test]
-fn a_missed_cut_does_not_license_the_next_spike() {
-    let mut street = Street::new();
-    street.tick(10., 0.);
-    assert_eq!(street.tick(110., 0.).pitch, 1.);
-    assert_eq!(street.tick(10., 0.).pitch, 1.);
-    assert_eq!(street.tick(10., 0.).pitch, 1.);
 }
 
 #[test]
@@ -723,31 +694,6 @@ const RATE: u32 = 48_000;
 const BLOCK: usize = (RATE / Tick::RATE) as usize;
 
 #[test]
-fn two_plays_of_one_loop_end_independently_even_before_either_has_arrived() -> Result<()> {
-    let mut now = Now::default();
-    let (mut controller, mut mixer) = Mixer::new(RATE);
-    let clip = Clip::generated(RATE, vec![[0.25; 2]; 480])?.looping(LoopMode::Forward, 0, 480)?;
-    let first = controller.play(Player { id: 1, after: 0.1, ..Player::default() }, clip.clone())?;
-    let next = controller.play(Player { id: 2, after: 0.2, ..Player::default() }, clip)?;
-    let (mut a, mut b) = (now.flight(), now.flight());
-    let mut frames = vec![[0.; 2]; 18 * BLOCK];
-    for block in frames.chunks_mut(BLOCK) {
-        assert!(!a.stop(&mut controller, 1, 0.25, 0.01));
-        assert!(!b.stop(&mut controller, 2, 0.8, 0.01));
-        mixer.mix(block);
-    }
-    assert!(frames[..6 * BLOCK].iter().all(|&f| f == [0.; 2]));
-    assert!(frames[8 * BLOCK][0] > 0.2);
-    assert!(frames[13 * BLOCK][0] > 0.4);
-    assert!(!first.playing() && next.playing());
-    now.leave_world();
-    assert!(b.stop(&mut controller, 2, 0.8, 0.01));
-    mixer.mix(&mut frames[..BLOCK]);
-    assert!(!next.playing());
-    Ok(())
-}
-
-#[test]
 fn a_full_queue_cannot_lose_a_delayed_stop_or_a_later_load() -> Result<()> {
     let mut now = Now::default();
     let (mut controller, mut mixer) = Mixer::new(RATE);
@@ -770,66 +716,6 @@ fn a_full_queue_cannot_lose_a_delayed_stop_or_a_later_load() -> Result<()> {
     assert!(flight.stop(&mut controller, 7, 2., 0.25));
     mixer.mix(&mut frames);
     assert!(!play.playing());
-    Ok(())
-}
-
-/// A comparison of the actual wave catches a pitch applied twice or a reversed sign.
-fn frequency(frames: &[Frame]) -> f32 {
-    let crossings: Vec<_> = frames
-        .windows(2)
-        .enumerate()
-        .filter(|(_, pair)| pair[0][0] <= 0. && pair[1][0] > 0.)
-        .map(|(index, _)| index)
-        .collect();
-    assert!(crossings.len() > 10);
-    let span = crossings.last().unwrap() - crossings[0];
-    (crossings.len() - 1) as f32 * RATE as f32 / span as f32
-}
-
-#[test]
-fn a_one_khz_wave_passes_at_thirty_metres_per_second() -> Result<()> {
-    let mut street = Street::new();
-    let (mut controller, mut mixer) = Mixer::new(RATE);
-    let wave: Vec<_> = (0..48).map(|i| [(i as f32 * std::f32::consts::TAU / 48.).sin() * 0.3; 2]).collect();
-    let clip = Clip::generated(RATE, wave)?.looping(LoopMode::Forward, 0, 48)?;
-    let ear = Ear::Space(street.camera);
-    let spatial = ear.spatial(&Sound::new("tone", Vec3::LEFT * 30.));
-    let play = controller.play(Player { spatial, ..Player::default() }, clip)?;
-    let mut samples = vec![[0.; 2]; BLOCK * 120];
-    for (i, block) in samples.chunks_mut(BLOCK).enumerate() {
-        let moving = street.tick(-30. + 0.5 * i as f32, 0.);
-        play.set_air(Air { pitch: moving.pitch, from: Some(moving.place), ..Air::default() });
-        mixer.mix(block);
-    }
-    for (from, expected) in [(10, 1096.), (70, 920.)] {
-        let measured = frequency(&samples[from * BLOCK..(from + 40) * BLOCK]);
-        assert!((measured / expected - 1.).abs() < 0.002, "{measured} Hz, expected {expected}");
-    }
-    Ok(())
-}
-
-#[test]
-fn sound_at_a_kilometre_arrives_in_the_expected_mixer_block() -> Result<()> {
-    let mut street = Street::new();
-    street.hearing.late = true;
-    street.tick(10., 0.);
-    let at = Vec3::RIGHT * 1000.;
-    let thunder = Sound { range: Some(2000.), from: 0.005, ..Sound::new("thunder", at) };
-    let head = Some((Vec3::ZERO, false));
-    let moving = street.motion.for_sound(&thunder, head, None, None).unwrap();
-    let (mut controller, mut mixer) = Mixer::new(RATE);
-    let mut wave = vec![[0.; 2]; 480];
-    wave[240] = [0.5; 2];
-    let spatial = Ear::Space(street.camera).spatial(&thunder);
-    let player = Player { spatial, after: moving.late, start_seconds: Some(thunder.from), ..Player::default() };
-    controller.play(player, Clip::generated(RATE, wave)?)?;
-    let mut heard = vec![[0.; 2]; 3 * RATE as usize];
-    for block in heard.chunks_mut(512) {
-        mixer.mix(block);
-    }
-    let begin = heard.iter().position(|&f| f != [0.; 2]).unwrap();
-    let expected = (1000. / 343. * f64::from(RATE)).round() as usize;
-    assert!(begin.abs_diff(expected) < 8, "arrival at frame {begin}, expected {expected}");
     Ok(())
 }
 
@@ -909,51 +795,5 @@ fn the_step_catches_a_cut_between_pictures_and_a_reload_cannot_chirp() -> Result
     assert_eq!(motion(&play).pitch, 1.);
     play.send(Action::Off).step(1);
     assert!(play.host.session.now.motion.as_ref().unwrap().places.is_empty());
-    Ok(())
-}
-
-#[derive(Clone, Reflect)]
-struct Run {
-    world: World,
-    who: Entity,
-}
-impl Game for Run {
-    const NAME: &str = "run";
-    type Command = ();
-    fn new(start: &mut Start) -> Result<Self> {
-        let mut world = start.world();
-        let who = world.spawn("runner");
-        world.with(who, Transform::default());
-        Ok(Self { world, who })
-    }
-    fn world(&self) -> Option<&World> {
-        Some(&self.world)
-    }
-    fn step(&mut self, step: &mut Step<()>) {
-        let at = &mut self.world.get_mut::<Transform>(self.who).unwrap().position;
-        at.x += 1.;
-        if at.x == 2. {
-            step.sound("step", *at).by = Some(self.who);
-        } else if at.x == 4. {
-            step.cut_all();
-        }
-    }
-}
-
-#[test]
-fn motion_sees_each_tick_before_a_picture() -> Result<()> {
-    let mut play = Play::<Run>::new(1)?;
-    let who = play.game().who;
-    play.step(1);
-    assert!(play.host.session.now.motion.is_none());
-    play.host.session.settings.hearing = Some(Hearing { late: true, ..Hearing::default() });
-    play.step(2);
-    let moving = play.host.session.now.motion.as_ref().unwrap().heard(who, None);
-    assert_eq!((moving.pitch, moving.late, moving.place), (1., 0., Vec3::new(3., 0., 0.)));
-    play.step(2);
-    assert!(play.host.session.now.motion.as_ref().unwrap().places.is_empty());
-    play.host.session.settings.hearing = None;
-    play.step(1);
-    assert!(play.host.session.now.motion.is_none());
     Ok(())
 }

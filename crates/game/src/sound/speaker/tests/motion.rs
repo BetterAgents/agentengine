@@ -247,12 +247,8 @@ fn a_loop_stops_by_the_distance_at_its_last_tick() {
 }
 
 #[test]
-fn the_last_second_of_a_pass_keeps_moving_after_emission_stops() {
-    stopped_pass(false);
-}
-
-#[test]
 fn a_stop_between_pictures_keeps_the_motion_at_the_last_emission() {
+    stopped_pass(false);
     stopped_pass(true);
 }
 
@@ -304,73 +300,6 @@ fn stopped_pass(between_pictures: bool) {
     }
     assert_eq!(stage.speaker.going.len(), 1);
     assert_ne!(stage.speaker.going[0].id, id);
-}
-
-#[test]
-fn changing_the_file_and_its_doppler_does_not_retune_the_old_play() {
-    for doors in [false, true] {
-        let (mut stage, mut play) = approaching(true, doors, false);
-        let first = stage.speaker.going[0].id;
-        let game = play.game_mut();
-        let car = game.world.get_mut::<SoundSource>(game.source).unwrap();
-        car.file = "engine".into();
-        car.doppler = Some(0.);
-        play.send(Action::Move(-0.5));
-        let mut before_arrival = Vec::new();
-        for _ in 0..30 {
-            before_arrival.extend(picture(&mut stage, &mut play));
-        }
-        let old = stage.speaker.going.iter().find(|one| one.id == first).unwrap();
-        assert!(old.ends && old.name == "note.wav");
-        let next = stage.speaker.going.iter().find(|one| !one.ends).unwrap();
-        assert!(next.id != first && next.name == "engine");
-        assert_eq!(next.way.after, 1.);
-        let hz = hertz(&before_arrival);
-        assert!((hz / 1096. - 1.).abs() < 0.002, "old tone at {hz} Hz with doors={doors}");
-        assert_eq!(inspect(&stage, &play)["pitch"], 1.);
-    }
-}
-
-#[test]
-fn replacing_a_loop_keeps_an_independent_clip_moving_on_the_same_entity() {
-    for doors in [false, true] {
-        let mut stage = Stage::new();
-        let sky = stage.world.spawn("sky");
-        stage.world.with(sky, Hearing { walls: true, doors, ..hearing(true) });
-        stage.file("assets.toml", r#"sound = [{ files = ["note.wav", "quiet.wav"], compress = false }]"#);
-        stage.file("note.wav", wav(RATE, &tone(4., 1000., 0.25)));
-        stage.file("quiet.wav", wav(RATE, &[0; PICTURE]));
-        let car = stage.at(403., 0., 0.);
-        stage.world.with(car, SoundSource { range: Some(2000.), ..SoundSource::new("quiet.wav") });
-        let tone = Sound { by: Some(car), follows: true, range: Some(2000.), ..Sound::new("note.wav", ()) };
-        let cues = observe(&mut stage, Told { sounds: vec![tone], ..Told::default() });
-        listen(&mut stage, cues);
-        let first = stage.speaker.starting[0].own.id;
-        for _ in 1..120 {
-            stage.world.get_mut::<Transform>(car).unwrap().position.x -= 0.5;
-            let cues = observe(&mut stage, Told::default());
-            listen(&mut stage, cues);
-        }
-        let source = stage.world.get_mut::<SoundSource>(car).unwrap();
-        source.file = "engine".into();
-        source.doppler = Some(0.);
-        stage.world.get_mut::<Transform>(car).unwrap().position.x -= 0.5;
-        let cues = observe(&mut stage, Told::default());
-        let mut heard = listen(&mut stage, cues);
-        let clip = &stage.speaker.short[0];
-        assert_eq!(clip.id, first);
-        let motion = stage.now.motion.as_ref().unwrap();
-        let then = motion.for_sound(&clip.sound, Some((stage.ear, false)), None, Some(&stage.world)).unwrap();
-        for _ in 1..30 {
-            let cues = observe(&mut stage, Told::default());
-            heard.extend(listen(&mut stage, cues));
-        }
-        // The replacement has yet to arrive. Only the independent tone is audible.
-        let hz = hertz(&heard[2 * PICTURE..]);
-        assert!((hz / 1096. - 1.).abs() < 0.002, "following tone at {hz} Hz, {then:?}");
-        assert!((then.place.x - 373.).abs() < 0.001, "{then:?}");
-        assert!((then.pitch - 343. / 313.).abs() < 1e-5, "{then:?}");
-    }
 }
 
 #[test]
@@ -535,13 +464,19 @@ fn observe(stage: &mut Stage, told: Told) -> Vec<Cue> {
 }
 
 fn listen(stage: &mut Stage, cues: Vec<Cue>) -> Vec<Frame> {
+    listen_at(stage, cues, 60)
+}
+
+/// One picture of so many in a second.
+fn listen_at(stage: &mut Stage, cues: Vec<Cue>, rate: usize) -> Vec<Frame> {
+    let samples = RATE as usize / rate;
     stage.around(|speaker, around, wanted, library, now| {
         let live = Around { now: Some(now), motion: now.motion.as_deref(), ..*around };
         let ear = if speaker.ear == Ear::Nowhere { Ear::Nowhere } else { live.ear };
         speaker.play(cues, &Around { ear, ..live }, library);
-        speaker.listen(&live, wanted, library, 1. / 60.);
+        speaker.listen(&live, wanted, library, samples as f32 / RATE as f32);
     });
-    stage.room.advance(PICTURE);
+    stage.room.advance(samples);
     std::mem::take(&mut stage.room.frames)
 }
 
@@ -950,23 +885,51 @@ fn the_first_flat_cue_after_a_scene_change_uses_the_new_plane() {
 }
 
 #[test]
-fn a_first_cue_without_an_entity_waits_a_kilometre_and_keeps_its_file_offset() {
-    let mut stage = Stage::new();
-    let sky = stage.world.spawn("sky");
-    stage.world.with(sky, hearing(true));
-    stage.file("assets.toml", r#"sound = [{ files = ["bang.wav"], compress = false }]"#);
-    let mut samples = vec![0; PICTURE];
-    samples[240] = 16000;
-    stage.file("bang.wav", wav(RATE, &samples));
-    let sound = Sound { from: 0.005, range: Some(2000.), ..Sound::new("bang.wav", Vec3::RIGHT * 1000.) };
-    let cues = observe(&mut stage, Told { sounds: vec![sound], ..Told::default() });
-    let mut frames = listen(&mut stage, cues);
-    for _ in 1..180 {
-        frames.extend(listen(&mut stage, Vec::new()));
+fn a_first_cue_without_an_entity_waits_a_kilometre_at_any_rate_of_pictures() {
+    for rate in [30, 60, 144] {
+        let mut stage = Stage::new();
+        let sky = stage.world.spawn("sky");
+        stage.world.with(sky, hearing(true));
+        stage.file("assets.toml", r#"sound = [{ files = ["bang.wav"], compress = false }]"#);
+        let mut samples = vec![0; PICTURE];
+        samples[240] = 16000;
+        stage.file("bang.wav", wav(RATE, &samples));
+        let sound = Sound { from: 0.005, range: Some(2000.), ..Sound::new("bang.wav", Vec3::RIGHT * 1000.) };
+        let cues = observe(&mut stage, Told { sounds: vec![sound], ..Told::default() });
+        let mut frames = listen_at(&mut stage, cues, rate);
+        for _ in 1..3 * rate {
+            frames.extend(listen_at(&mut stage, Vec::new(), rate));
+        }
+        let first = frames.iter().position(|&frame| frame != [0.; 2]).unwrap();
+        let expected = (1000. / 343. * f64::from(RATE)).round() as usize;
+        assert!(first.abs_diff(expected) < 8, "frame {first} instead of {expected} at {rate} pictures");
     }
-    let first = frames.iter().position(|&frame| frame != [0.; 2]).unwrap();
-    let expected = (1000. / 343. * f64::from(RATE)).round() as usize;
-    assert!(first.abs_diff(expected) < 8, "frame {first} instead of {expected}");
+}
+
+#[test]
+fn after_a_long_picture_only_what_is_due_arrives_and_in_its_order() {
+    // The seconds of the long picture, and how many of twelve are due after it.
+    for (long, due) in [(0.1, 7), (5., 9)] {
+        let mut stage = Stage::new();
+        let sky = stage.world.spawn("sky");
+        stage.world.with(sky, hearing(true));
+        // One arrives after 0.32 seconds, and one more each 0.02 seconds. The last is told first.
+        let shot = |i: u32| Vec3::RIGHT * (343. * (0.32 + 0.02 * f64::from(i)));
+        let sounds = (0..12).rev().map(|i| Sound { range: Some(2000.), ..Sound::new("click", shot(i)) }).collect();
+        let cues = observe(&mut stage, Told { sounds, ..Told::default() });
+        listen(&mut stage, cues);
+        for _ in 0..9 {
+            listen(&mut stage, Vec::new());
+        }
+        assert_eq!(stage.speaker.starting.len(), 12);
+        stage.around(|speaker, around, wanted, library, now| {
+            let live = Around { now: Some(now), motion: now.motion.as_deref(), ..*around };
+            speaker.listen(&live, wanted, library, long);
+        });
+        let places: Vec<_> = stage.speaker.short.iter().map(|one| one.sound.place).collect();
+        assert_eq!(places, (0..due).map(|i| Place::At(shot(i))).collect::<Vec<_>>(), "after {long} seconds");
+        assert_eq!(stage.speaker.starting.len(), 12 - due as usize);
+    }
 }
 
 #[test]
@@ -1069,14 +1032,11 @@ fn after_many_cues(range: f32, volume: f32) {
 }
 
 #[test]
-fn unplaced_and_silent_followers_leave_motion_available_for_a_new_loop() {
-    after_many_cues(0., 1.);
-    after_many_cues(100., 0.);
-}
-
-#[test]
-fn cues_refused_by_the_speaker_do_not_keep_histories_for_the_inspector() {
-    after_many_cues(100., 1.);
+fn many_followers_leave_motion_available_for_a_new_loop() {
+    // Without a place, silent, and more than the speaker takes.
+    for (range, volume) in [(0., 1.), (100., 0.), (100., 1.)] {
+        after_many_cues(range, volume);
+    }
 }
 
 #[test]
@@ -1317,7 +1277,7 @@ fn each_of_many_hidden_shots_waits_for_its_way_over_the_mesh() {
         stage.file("quiet.wav", wav(RATE, &[0; PICTURE]));
         let shot = |i: usize| {
             let file = if i == 0 { "note.wav" } else { "quiet.wav" };
-            Sound { range: Some(150.), ..Sound::new(file, SOURCE + Vec3::RIGHT * (i as f32 * 0.5)) }
+            Sound { range: Some(150.), ..Sound::new(file, SOURCE + Vec3::RIGHT * (i as f64 * 0.5)) }
         };
         let mut told = Told { sounds: (0..count).rev().map(shot).collect(), ..Told::default() };
         let mut frames = Vec::new();

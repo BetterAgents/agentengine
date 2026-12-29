@@ -19,7 +19,7 @@ use agentengine_audio::{
     Air, Bus, Clip, Controller, Cpal, Duck, LoopMode, Mixer, Moment, Output, Playback, Player, ROOMS, Source,
     linear_to_db,
 };
-use agentengine_core::{Result, Vec3};
+use agentengine_core::{Result, Tick, Vec3};
 use agentengine_world::Entity;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -70,6 +70,9 @@ const COMING: usize = 512;
 const AHEAD: f32 = 0.2;
 /// So many seconds after that it is heard through the wall, if nobody has found another way.
 const PATIENCE: f32 = 0.1;
+/// One picture catches up as many seconds as the clock of the game does. After a longer stop the sounds go on as if
+/// there had been none, and do not come all at once.
+const CATCHES_UP: f32 = 8. / Tick::RATE as f32;
 /// Seconds in which a sound comes out from behind a wall, and in which one room follows another.
 const OPENS: f32 = 0.09;
 const ENTERS: f32 = 0.2;
@@ -155,7 +158,7 @@ impl Start {
         let from = self.coming.as_ref().map_or(self.sound.place, |coming| coming.from);
         let late = around.motion.and_then(|motion| motion.delay(from, head, None));
         if let Some(coming) = &mut self.coming {
-            coming.age += seconds;
+            coming.age += seconds.min(CATCHES_UP);
             coming.late = late.unwrap_or(coming.late);
             return true;
         }
@@ -238,10 +241,6 @@ impl Way {
         // Ordinary walls are asked for at once when the doors are switched off.
         self.asked = 0;
         self.follows_zoom = matches!(ear, Ear::Flat { .. });
-    }
-
-    fn cancelled(&self) -> bool {
-        self.flight.as_ref().is_some_and(Flight::cancelled)
     }
 
     /// Keep updating the last stretch of a moving loop until the mixer
@@ -383,7 +382,6 @@ impl Speaker {
                 self.buses[bus] = level;
             }
         }
-        self.cancel();
         if !self.starting.is_empty() {
             let head = around.motion.and_then(|_| around.head());
             self.starting.retain_mut(|start| start.passes(around, head, seconds));
@@ -415,12 +413,6 @@ impl Speaker {
         }
     }
 
-    /// Nothing of another world arrives any more. This comes before the first sounds of a new one, which can have the
-    /// same file and so the same number.
-    fn cancel(&mut self) {
-        self.short.retain(|one| !one.way.cancelled() || self.controller.stop(one.id).is_err());
-    }
-
     /// Files that have changed are read again.
     fn refresh(&mut self, library: &Library) {
         if self.library != library.version() {
@@ -446,7 +438,6 @@ impl Speaker {
 
     pub fn play(&mut self, sounds: Vec<Cue>, around: &Around, library: &Library) {
         self.refresh(library);
-        self.cancel();
         // A tick can ask for a fixed sound before the first picture has a
         // camera. Resolve its position with all the other starts in listen().
         let routed = around.hearing().is_some_and(Hearing::routes);
@@ -746,6 +737,9 @@ impl Speaker {
         let soon = (2. * seconds).clamp(0.03, AHEAD);
         let paths = around.now.map_or(&self.paths, |now| &now.paths).borrow();
         let paths = paths.as_ref().filter(|_| routed);
+        // In the order of arrival, because the mixer keeps the last ones of a file.
+        let left = |start: &Start| start.coming.as_ref().map_or(0., Coming::left);
+        self.starting.sort_by(|a, b| left(a).total_cmp(&left(b)));
         for mut start in std::mem::take(&mut self.starting) {
             let track = paths.filter(|_| start.is_near()).and_then(|paths| {
                 let (sound, play, _) = start.asks();
@@ -792,11 +786,7 @@ impl Speaker {
                 self.short.push(Short { play, id, bus, sound, following, way });
             }
         }
-        if self.starting.len() > COMING {
-            let left = |start: &Start| start.coming.as_ref().map_or(0., Coming::left);
-            self.starting.sort_by(|a, b| left(a).total_cmp(&left(b)));
-            self.starting.truncate(COMING);
-        }
+        self.starting.truncate(COMING);
     }
 
     /// The sounds that go on: begin the new ones, let the others follow their entities, and end those that are gone.
@@ -823,7 +813,7 @@ impl Speaker {
             if !one.play.playing() {
                 return false;
             }
-            if one.way.cancelled() {
+            if one.way.flight.as_ref().is_some_and(Flight::cancelled) {
                 one.ends = true;
                 return true;
             }
