@@ -48,18 +48,7 @@ pub struct Motions {
     pub feel: f32,
 }
 
-/// One sample at 30 Hz. Forward is -Z.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Frame {
-    pub clip: u16,
-    pub index: u32,
-    pub planted: [bool; 2],
-    pub last: bool,
-    /// Smoothed place along the clip's path in world space, in metres.
-    pub root: Vec3,
-    /// Heading along that path in radians, positive to the left.
-    pub yaw: f32,
-}
+pub use agentengine_assets::motion::Frame;
 
 /// Where a figure wants to go, relative to where it is and faces now. Forward is -Z.
 /// Speeds are in metres per second and headings in radians, positive to the left.

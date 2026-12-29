@@ -158,7 +158,7 @@ impl Batch {
         };
         let mut materials = HashMap::new();
         let mut material = |m: &Material| {
-            *materials.entry((m.key(), m.priority)).or_insert_with(|| {
+            *materials.entry((m.key(), m.priority, m.polish)).or_insert_with(|| {
                 result.materials.push(m.clone());
                 result.materials.len() - 1
             })
@@ -472,6 +472,7 @@ impl Batch {
                         (Some(index), Some(m))
                             if m.same(&self.materials[*index])
                                 && m.priority == self.materials[*index].priority
+                                && m.polish == self.materials[*index].polish
                                 && (!last || m.next_pass.is_none()) => {}
                         _ => {
                             valid = false;

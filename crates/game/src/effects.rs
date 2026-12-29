@@ -5,7 +5,7 @@ use agentengine_core::{Fault, Result, Tick, Vec3};
 use agentengine_gpu::{Gpu, Graph, wgpu};
 use agentengine_particles::{self as particles, Emitter, Emitters, FlatEye, FlatTarget, Particles};
 use agentengine_reflect::closest;
-use agentengine_render::{Environment, Range, Renderer};
+use agentengine_render::{Environment, Renderer};
 use agentengine_sprite::{PixelPerfect, View2, is_lit};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::{BTreeSet, VecDeque};
@@ -278,11 +278,7 @@ impl Effects {
         environment: &Environment,
     ) -> Result<Option<&mut Particles>> {
         let Some(particles) = &mut self.particles else { return Ok(None) };
-        match (environment.air.is_some(), environment.range) {
-            (true, range) => particles.for_air(gpu, renderer, samples, range != Range::Display)?,
-            (false, Range::Display) => particles.for_scene(gpu, renderer, samples)?,
-            (false, Range::Scene { .. }) => particles.for_light(gpu, renderer, samples)?,
-        }
+        particles.for_environment(gpu, renderer, samples, environment)?;
         if environment.focus.is_some() {
             particles.for_focus(gpu)?;
         }
@@ -301,7 +297,7 @@ mod tests {
     use crate::session::Session;
     use agentengine_core::{Color, Rect2, Vec2};
     use agentengine_reflect::Reflect;
-    use agentengine_render::{Air, Quality, Scene, View};
+    use agentengine_render::{Air, Quality, Range, Scene, View};
 
     #[test]
     fn whoever_plays_an_effect_without_an_end_is_told() {

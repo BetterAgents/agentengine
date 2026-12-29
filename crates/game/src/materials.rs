@@ -282,13 +282,14 @@ impl Material {
             finish: Finish, texture: Texture, normal: Normal, tile: Tile, shadow: Shadow,
             normal_strength: NormalStrength, orm: Orm, emission_texture: EmissionTexture, height: Height,
             mapping: Mapping, vary: Vary, flow: Flow, over: Over, wet: Wet, bend: Bend, cut: Cut, through: Through,
-            waterline: Waterline, weather: Weather,
+            waterline: Waterline, weather: Weather, polish: Polish,
         }
         whole
     }
     /// See [`hollow`].
     pub(crate) fn told(&self, value: &Value, reader: &mut Reader) {
         hollow(self.like.as_ref(), value, self, &Self::default(), &[], reader);
+        crate::look::lighting::read(self, value, reader);
     }
 }
 

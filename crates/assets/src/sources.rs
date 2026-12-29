@@ -17,7 +17,28 @@ pub(crate) struct Source {
 
 impl Source {
     pub fn read(&self) -> Result<Vec<u8>> {
-        std::fs::read(&self.path).map_err(|e| Fault::from(e).at(self.path.display().to_string(), 0))
+        let failed = |e: std::io::Error| Fault::from(e).at(self.path.display().to_string(), 0);
+        if !self.name.ends_with(".motion") {
+            return std::fs::read(&self.path).map_err(failed);
+        }
+        // Both stamping and cooking read the source. Catch a file that grows between the scan and either read.
+        use std::io::Read;
+        let limit = zstd::compress_bound(crate::Motion::MAX_BYTES);
+        let large = || {
+            Fault::new("motion source exceeds the size limit")
+                .at(self.path.display().to_string(), 0)
+                .fix("split the clips into sets of at most 256 MiB before compression")
+        };
+        if self.size > limit as u64 {
+            return Err(large());
+        }
+        let mut bytes = Vec::with_capacity(self.size as usize);
+        let file = std::fs::File::open(&self.path).map_err(failed)?;
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(failed)?;
+        if bytes.len() > limit {
+            return Err(large());
+        }
+        Ok(bytes)
     }
 }
 

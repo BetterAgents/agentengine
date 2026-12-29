@@ -74,10 +74,24 @@ override it. See [Player](../../docs/Player.md).
 A game with a positive ceiling or an explicit render height preference prepares the enlargement
 pipeline with its first 3D view. If a game offers the choice but starts at native size, return
 `render_height: Some(0)` in `Game::preferences` from the start. Games that leave both settings
-unset avoid the extra pipeline. A smaller main scene keeps the original projection. After tone mapping and smoothing, a cubic filter reads a four
-by four neighbourhood. Clamping to the four central colours prevents an overshoot at dark branches
-against a bright sky. Text, menus and sprites then draw at display size. An offscreen crop or
-`shot --fine 16` bypasses this path. A normal full shot shows what players see.
+unset avoid the extra pipeline. A smaller main scene keeps the original projection.
+
+After tone mapping and smoothing, [the filter](../gpu/shaders/enlarge.wgsl) looks along the row
+and column through each display pixel. As in the spatial pass of
+[FSR 1](https://gpuopen.com/fidelityfx-superresolution/), it separates nearby edges where brightness
+stops rising and starts falling, or the reverse. It estimates how much of the pixel lies on each
+side of an edge and mixes the four nearest colours in those proportions. The mix cannot overshoot
+at a dark branch against a bright sky. There is no sharpening. Text, menus and sprites then draw
+at display size. An offscreen crop or `shot --fine 16` bypasses this path. A normal full shot shows
+what players see.
+
+On one Apple M5 Pro we enlarged the [slow pan](../game/src/motion/pan.rs) from 128 by 64 and
+170 by 85 to 256 by 128 with `Samples` and `Best`. Against a 1024 by 512 reference, mean colour
+error fell from 16.11 of 255 with the cubic filter to 14.04. Most of the gain came from the
+chequered pattern. Nearby cutouts and thin rails had less error but crawled slightly more.
+Distant cutouts had slightly more error and crawling.
+Run `cargo test -p agentengine-render --lib renderer::enlarge:: -- --nocapture` for a small pan
+of a slanted edge with known coverage.
 
 A renderer used on its own calls `prepare_enlargement` before `finish_loading`. Record the scene
 and call `enlarge` on a different, single-sample Rgba8Unorm attachment. No earlier frame is read.

@@ -5,6 +5,7 @@ Attached: bone position rotation
 Bank: level damp shore center size vertex_paint
 Blade: through root_shade shine stiffness
 Blend: rest speed past all through
+BlocksLight: size color
 Body2: kind velocity spin mass density gravity_scale damping spin_damping lock continuous can_sleep
 Body: kind velocity spin mass density gravity_scale damping spin_damping lock continuous can_sleep
 Build: height width head arms legs
@@ -16,6 +17,7 @@ Character: walk jump drop velocity on_ground ground wall max_slope step_height s
 Clearing: radius size soft of
 Collider2: shape friction restitution sensor one_way offset degrees layers hits
 Collider: shape friction restitution sensor one_way offset rotation layers hits
+Cover: amount size height wind shade seed draw
 Cut: clip time since
 Decal: shape picture normal color size depth soft roughness glow angle life fade priority on since
 Doll: phase since quiet grips kept hips clip problem
@@ -50,6 +52,7 @@ Look: colors texture tint
 Material: color metallic roughness emission energy finish texture normal tile shadow
 Memory: stops next goal planned version queued ticks pace nearest stalled slim squeezes cramped door hold seen velocity cross flat
 MeshTint: texture center size
+MirrorRoom: size
 Motion: active kind target flat aim seen was feet zone place speed lead lead_speed arm arm_speed side side_speed pivot glide glide_speed turns turns_speed blocked past reach zoom zoom_speed kick kick_speed punch punch_speed steps pace pace_speed turn_speed alone fly shaken blend
 Motor: speed target strength
 Movable:
@@ -72,6 +75,8 @@ Played:
 Playing: state seconds fade time phase once then at weight
 Pose: pivot yaw pitch arm side lens shift tilt
 Probes: size spacing
+Rays: mirrors probes sun
+Reflections: screen fine
 Rig: kind target also distance height side yaw pitch pitch_limits damping rise dead_zone ahead limits align spin speed bob mouse stick invert wheel solid layers radius out hide change zoom trauma shake_size shake_degrees shake_seconds shake_range now
 RigFrame: size thirds
 Road: points widths soft depth paint

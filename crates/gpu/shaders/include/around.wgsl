@@ -1,6 +1,8 @@
 // The light from everywhere around a surface: `frame.ambient`, or with `PROBES` what the probes near it know.
 #include "frame.wgsl"
 #include "probes.wgsl"
+#include "rooms.wgsl"
+#include "polish.wgsl"
 
 // Set in the pipelines of a view with `Environment::probes`: 1 for one grid, and 2 for several.
 override PROBES: u32 = 0u;

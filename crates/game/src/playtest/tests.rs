@@ -8,6 +8,7 @@ use crate::base::Base;
 use crate::host::Host;
 use crate::prelude::*;
 use agentengine_reflect::Value;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// `S` is the start, `G` the end, `^` kills, `*` is a gem.
@@ -314,16 +315,32 @@ impl Game for Hop {
     }
 }
 
-/// What the bots say about one level.
-fn told(level: &str, seconds: f64) -> Value {
-    let folder = tempfile::tempdir().unwrap();
-    let options = Options { seconds, jobs: 3, scene: Some(level.into()), pictures: false, ..Options::default() };
-    let told = playtest::<Hop>(folder.path(), &options).unwrap();
-    println!(
-        "{}",
-        told["text"].as_array().unwrap().iter().map(|line| line.as_str().unwrap()).collect::<Vec<_>>().join("\n")
-    );
+/// Give each skill the same seeds, even on a busy computer. Time is only a safeguard.
+fn sample(folder: &Path, level: &str, games: usize, keep: Option<PathBuf>) -> Value {
+    const TRIES: u32 = 900;
+    let options = Options {
+        seconds: 120.,
+        jobs: 3,
+        tries: Some(TRIES),
+        games: Some(games),
+        scene: Some(level.into()),
+        pictures: false,
+        keep,
+        ..Options::default()
+    };
+    let told = playtest::<Hop>(folder, &options).unwrap();
+    println!("{}", text(&told));
+    assert_eq!(told["speed"]["tries"], TRIES, "{level}: {told}");
+    let skills = told["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), super::SKILLS.len(), "{level}: {told}");
+    for skill in skills {
+        assert_eq!(skill["games"], games, "{level}: {skill}");
+        assert_eq!(skill["cut"], 0, "{level}: {skill}");
+    }
     told
+}
+fn told(level: &str, games: usize) -> Value {
+    sample(tempfile::tempdir().unwrap().path(), level, games, None)
 }
 fn kinds(told: &Value) -> Vec<String> {
     told["findings"].as_array().unwrap().iter().map(|one| one["kind"].as_str().unwrap().to_owned()).collect()
@@ -331,7 +348,7 @@ fn kinds(told: &Value) -> Vec<String> {
 
 #[test]
 fn a_good_level_is_won_and_has_no_findings() {
-    let told = told("good", 3.);
+    let told = told("good", 12);
     assert_eq!(kinds(&told), [""; 0], "{told}");
     let skills = told["skills"].as_array().unwrap();
     assert!(skills.iter().all(|one| one["won"].as_u64() > Some(0)), "{skills:?}");
@@ -343,15 +360,7 @@ fn the_best_game_becomes_a_test() {
     let folder = tempfile::tempdir().unwrap();
     for file in ["win.replay", "win.play"] {
         let keep = folder.path().join("tests").join(file);
-        let options = Options {
-            seconds: 2.,
-            jobs: 3,
-            scene: Some("good".into()),
-            pictures: false,
-            keep: Some(keep.clone()),
-            ..Options::default()
-        };
-        let told = playtest::<Hop>(folder.path(), &options).unwrap();
+        let told = sample(folder.path(), "good", 3, Some(keep.clone()));
         let text = told["text"].to_string();
         assert!(text.contains("won in 0:0") && text.contains(&format!("kept in tests/{file}")), "{text}");
         let best = std::fs::read_to_string(folder.path().join(".x/playtest/best.play")).unwrap();
@@ -394,7 +403,7 @@ fn a_file_of_a_folder_can_be_compared_and_a_mistake_is_told_at_once() {
 
 #[test]
 fn a_beginner_with_a_plan_thinks_of_where_it_will_be() {
-    let told = told("plan", 2.);
+    let told = told("plan", 20);
     let beginner = &told["skills"][0];
     // Without that half of its jumps begin behind the edge, and 4 of 10 games come to their end.
     let [won, games] = ["won", "games"].map(|key| beginner[key].as_f64().unwrap());
@@ -414,11 +423,7 @@ fn each_mistake_is_found() {
         ("dead", "no effect"),
     ];
     for (level, kind) in expected {
-        let mut told = self::told(level, 2.);
-        // Each check has a part of that time, and a busy computer does not get through all of them.
-        if told["findings"][0]["kind"] != kind {
-            told = self::told(level, 20.);
-        }
+        let told = told(level, 1);
         let first = &told["findings"][0];
         assert_eq!(first["kind"], kind, "{level}: {told}");
         // Each can be repeated, and a crash in a few steps.

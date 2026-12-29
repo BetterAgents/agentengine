@@ -11,6 +11,7 @@ pub enum Kind {
     Font,
     Numbers,
     Text,
+    Motion,
     Pieces,
     PiecePage,
 }
