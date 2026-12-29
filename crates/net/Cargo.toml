@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 world = ["dep:agentengine-world"]
+voice = []
 p2p = ["dep:blake3", "dep:concurrent-queue", "dep:getrandom", "dep:iroh", "dep:netdev", "dep:tokio"]
 # Only for tests that run a private relay on this machine.
 relay-tests = ["p2p", "dep:iroh-relay"]

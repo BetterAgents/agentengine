@@ -72,6 +72,7 @@ fn gate() -> Result<i32> {
             }
         }
     }
+    let _active = agentengine_turns::using(&std::env::current_dir()?)?;
     let line = Line::here();
     let turn = if let Some(line) = line.as_ref().filter(|_| !inside()) {
         let mut told = false;

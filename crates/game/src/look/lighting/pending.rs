@@ -1,5 +1,5 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
-use super::{Air, BlocksLight, MirrorRoom, Sky, SkyAir, Upscale};
+use super::{Air, BlocksLight, MirrorRoom, Sky, Upscale};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
 use agentengine_world::World;
@@ -18,25 +18,6 @@ impl Pending for Sky {
         }
         if self.upscale != Upscale::Off {
             tell("sky.upscale");
-        }
-    }
-}
-
-impl Pending for SkyAir {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        if self.shadows {
-            tell("sky.air.shadows");
-        }
-        if self.sun != 0. {
-            tell("sky.air.sun");
-        }
-    }
-}
-
-impl Pending for Air {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        if self.shadow != 0. {
-            tell("air.shadow");
         }
     }
 }
@@ -70,17 +51,19 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
 
 pub(crate) fn check(world: &World, sky: &Sky, faults: &mut Vec<Fault>) {
     sky.pending(|field| faults.push(fault(field)));
-    if let Some(air) = sky.air {
-        air.pending(|field| faults.push(fault(field)));
+    if !sky.air.is_some_and(|air| air.shadows) {
+        for (entity, _) in world.all::<Air>().filter(|(_, air)| air.shadow > 0.) {
+            faults.push(
+                Fault::new(format!("`{}` has `air.shadow` without `sky.air.shadows`", world.label(entity)))
+                    .fix("Set `shadows = true` in `sky.air` or set the entity's `air.shadow` to 0"),
+            );
+        }
     }
     let mut at = |entity, field| {
         let mut problem = fault(field);
         problem.cause = format!("`{}` has a setting that cannot be used. {}", world.label(entity), problem.cause);
         faults.push(problem);
     };
-    for (entity, air) in world.all::<Air>() {
-        air.pending(|field| at(entity, field));
-    }
     for (entity, room) in world.all::<MirrorRoom>() {
         room.pending(|field| at(entity, field));
     }

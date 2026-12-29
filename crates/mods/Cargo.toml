@@ -1,0 +1,25 @@
+[package]
+name = "agentengine-mods"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sandbox and recorded actions of game mods"
+
+[lints]
+workspace = true
+
+[features]
+mods-fast = ["dep:wasmtime"]
+
+[dependencies]
+agentengine-core.workspace = true
+agentengine-mod.workspace = true
+wasmi.workspace = true
+wasmparser = { version = "0.228", default-features = false, features = ["std", "validate", "features"] }
+wasmtime = { workspace = true, optional = true }
+
+[dev-dependencies]
+wat = { version = "=1.264.0", default-features = false }

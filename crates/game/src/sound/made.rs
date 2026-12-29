@@ -40,6 +40,8 @@ pub const LOOPS: [(&str, &str); 6] = [
 ];
 
 pub const RATE: u32 = 48_000;
+const LONG: f64 = 6.;
+type Sample = fn(&mut Voice, f64) -> f64;
 
 /// Noise and filters with a memory, for one sound.
 struct Voice {
@@ -88,18 +90,14 @@ fn fade(t: f64, seconds: f64) -> f64 {
     (-t / seconds).exp()
 }
 
-pub fn make(name: &str) -> Option<Vec<f32>> {
-    if let Some(samples) = go_on(name) {
-        return Some(samples);
-    }
-    // How long, how loud, and one sample after the other.
-    type Sample = fn(&mut Voice, f64) -> f64;
+/// How long, how loud, and one sample after the other.
+fn short(name: &str) -> Option<(f64, f64, Sample)> {
     /// Which note of a melody it is, and for how long.
     fn note(t: f64, notes: &[f64], each: f64) -> (f64, f64) {
         let i = ((t / each) as usize).min(notes.len() - 1);
         (notes[i], t - i as f64 * each)
     }
-    let (seconds, loud, sample): (f64, f64, Sample) = match name {
+    Some(match name {
         "click" => (0.06, 0.5, |v, t| v.tone(1900. - 9000. * t, 0.) * fade(t, 0.008)),
         "blip" => (0.09, 0.32, |v, t| v.tone(880., 0.4) * fade(t, 0.025)),
         "step" => (0.12, 0.55, |v, t| {
@@ -209,11 +207,26 @@ pub fn make(name: &str) -> Option<Vec<f32>> {
             v.tone(hz * (1. - 0.03 * since), 0.4) * fade(since, if t < 0.6 { 0.2 } else { 0.25 })
         }),
         _ => return None,
-    };
+    })
+}
+
+fn frames(seconds: f64) -> usize {
+    (seconds * f64::from(RATE)) as usize
+}
+
+pub(super) fn duration(name: &str) -> Option<f64> {
+    let seconds = if LOOPS.iter().any(|(own, _)| *own == name) { LONG } else { short(name)?.0 };
+    Some(frames(seconds) as f64 / f64::from(RATE))
+}
+
+pub fn make(name: &str) -> Option<Vec<f32>> {
+    if let Some(samples) = go_on(name) {
+        return Some(samples);
+    }
+    let (seconds, loud, sample) = short(name)?;
     let mut voice = Voice::new();
-    let count = (seconds * f64::from(RATE)) as usize;
     Some(
-        (0..count)
+        (0..frames(seconds))
             .map(|i| {
                 let t = i as f64 / f64::from(RATE);
                 // Neither end may click.
@@ -230,8 +243,6 @@ fn go_on(name: &str) -> Option<Vec<f32>> {
     fn swell(t: f64, times: f64, shift: f64) -> f64 {
         0.5 - 0.5 * ((t / LONG * times + shift) * TAU).cos()
     }
-    const LONG: f64 = 6.;
-    type Sample = fn(&mut Voice, f64) -> f64;
     let sample: Sample = match name {
         "fire" => |v, t| {
             let noise = v.noise();
@@ -273,7 +284,7 @@ fn go_on(name: &str) -> Option<Vec<f32>> {
         _ => return None,
     };
     let rate = f64::from(RATE);
-    let (count, over) = ((LONG * rate) as usize, (0.4 * rate) as usize);
+    let (count, over) = (frames(LONG), frames(0.4));
     let mut voice = Voice::new();
     let all: Vec<f64> = (0..count + over).map(|i| sample(&mut voice, i as f64 / rate)).collect();
     let mixed = (0..count).map(|i| {
@@ -290,12 +301,14 @@ fn go_on(name: &str) -> Option<Vec<f32>> {
 fn every_sound_is_heard_and_does_not_click() {
     for (name, _) in SOUNDS {
         let samples = make(name).unwrap();
+        assert_eq!(duration(name), Some(samples.len() as f64 / f64::from(RATE)));
         let peak = samples.iter().fold(0f32, |a, b| a.max(b.abs()));
         let end = samples.last().unwrap().abs();
         assert!((0.15..1.).contains(&peak) && samples[0].abs() < 0.05 && end < 0.02, "{name}: {peak} {end}");
     }
     for (name, _) in LOOPS {
         let samples = make(name).unwrap();
+        assert_eq!(duration(name), Some(samples.len() as f64 / f64::from(RATE)));
         let mean = |part: &[f32]| (part.iter().map(|v| v * v).sum::<f32>() / part.len() as f32).sqrt();
         let peak = samples.iter().fold(0f32, |a, b| a.max(b.abs()));
         let level = mean(&samples);

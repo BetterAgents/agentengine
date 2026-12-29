@@ -121,6 +121,7 @@ library![
     "bloom.wgsl",
     "blur.wgsl",
     "canopy.wgsl",
+    "cloud_shadow.wgsl",
     "contact.wgsl",
     "copy_depth.wgsl",
     "decal.wgsl",

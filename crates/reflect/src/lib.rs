@@ -130,6 +130,12 @@ pub trait Reflect: Send + Sync {
         None
     }
 
+    /// First surface that takes sound along a direction, up to `most` world units away.
+    /// The direction need not have unit length. In a flat world the ray is in the XY plane.
+    fn first_hit(&self, _from: Vec3, _way: Vec3, _most: f32, _flat: bool) -> Option<Hit> {
+        None
+    }
+
     /// Change what is at `path`, or this value itself when the path is empty. An object
     /// changes only the fields that it names. Problems go to the reader.
     fn set_at(&mut self, path: &[&str], value: &Value, reader: &mut Reader);
@@ -165,6 +171,17 @@ pub trait Reflect: Send + Sync {
     fn describe(shapes: &mut Shapes) -> Shape
     where
         Self: Sized;
+}
+
+/// Where a ray sent by [`Reflect::first_hit`] meets a surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    /// Bits of the entity that carries the surface.
+    pub entity: u64,
+    /// World units from the origin of the ray.
+    pub distance: f32,
+    /// Outward normal, or zero if the ray begins inside.
+    pub normal: Vec3,
 }
 
 /// What [`Reflect::wall_between`] has found on a line. Something that an end of the line is in counts only if nothing
