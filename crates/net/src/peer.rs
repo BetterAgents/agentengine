@@ -2,9 +2,13 @@
 //! authenticated pipes at tick boundaries. Neither a clock nor an endpoint enters game state.
 mod invite;
 mod pipe;
+#[cfg(feature = "voice")]
+mod voice;
 mod worker;
 pub use invite::Invitation;
 pub use pipe::{Path, Pipe, RouteStats};
+#[cfg(feature = "voice")]
+pub use voice::{Switch, VoiceEnd};
 
 use crate::{Wire, stream::malformed};
 use agentengine_core::{Fault, Result};

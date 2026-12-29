@@ -16,6 +16,8 @@ pub use agentengine_game as game;
 pub use agentengine_gpu as gpu;
 #[cfg(feature = "land")]
 pub use agentengine_land as land;
+#[cfg(feature = "mods")]
+pub use agentengine_mods as mods;
 #[cfg(feature = "nav")]
 pub use agentengine_nav as nav;
 #[cfg(feature = "net")]
@@ -42,5 +44,7 @@ pub use agentengine_sprite as sprite;
 pub use agentengine_testkit as testkit;
 #[cfg(feature = "ui")]
 pub use agentengine_ui as ui;
+#[cfg(feature = "voice")]
+pub use agentengine_voice as voice;
 #[cfg(feature = "world")]
 pub use agentengine_world as world;
