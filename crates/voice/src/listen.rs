@@ -365,11 +365,13 @@ impl Slot {
             if now < deadline && deficit == 0 {
                 return Ok(());
             }
-            // Playout may have held back the end of an already decoded
-            // wave. Use it before declaring the next packet lost.
+            // A wider read can reach a packet before even its fastest
+            // arrival. Let the previous wave bridge that gap, counting
+            // the full repeated period against the delay budget.
+            let room = if now < earliest { deadline + FRAME as i64 - now - latest as i64 } else { 0 };
             if now < deadline
                 && let Some(stream) = &mut self.stream
-                && let Some(tail) = stream.stretch.take(deficit)
+                && let Some(tail) = stream.stretch.take(deficit, room)
             {
                 let mut extra = [0.; FRAME];
                 report.level = 0.;
@@ -400,9 +402,18 @@ impl Slot {
         let delay = (start - earliest).max(0);
         report.delay_ms = ((delay + stream.stretch.pending() as i64 + MS / 2) / MS) as u32;
         let mut out = [0.; 2 * FRAME];
+        // If the next packet cannot arrive by the next step, the ear
+        // will have one step of this packet left, plus available audio.
+        // When already stretching, keep enough tail for a full read.
+        let tail = if self.buffered && now + STEP < earliest + FRAME as i64 {
+            let remaining = queued.saturating_add(FRAME).saturating_sub(bound);
+            RESERVE.saturating_sub(remaining.max(available.saturating_add(STEP as usize)))
+        } else {
+            0
+        };
         // A later callback can reveal that less of the queue was already
         // due. Avoid stretching into that uncertain part of the budget.
-        let timing = Timing { delay, target, reserve, uncertainty: (latest - available) as i64 };
+        let timing = Timing { delay, target, reserve, tail, uncertainty: (latest - available) as i64 };
         let (len, last) = stream.render(speaker, packet.as_ref(), following, timing, volume, report, &mut out)?;
         self.due = start + len as i64;
         ear.push(speaker, &out[..len]);

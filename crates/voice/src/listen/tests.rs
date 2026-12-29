@@ -455,12 +455,16 @@ struct Clock {
     queued: usize,
     sent: usize,
     bound: Option<usize>,
+    end: f32,
+    jump: f32,
 }
 
 impl Ear for Clock {
     fn push(&mut self, _: u8, mono: &[f32]) {
         self.queued += mono.len();
         self.sent += mono.len();
+        self.jump = self.jump.max((mono[0] - self.end).abs());
+        self.end = *mono.last().unwrap();
     }
     fn waiting(&self, _: u8) -> usize {
         self.queued
@@ -594,6 +598,7 @@ fn scheduled_callbacks(
     let report = listener.state()[0];
     assert_eq!(report.dropped, 0);
     assert_eq!(report.lost, report.repaired + report.filled);
+    assert!(ear.jump < 0.16, "callback join {}", ear.jump);
     (report, peak, shortfall)
 }
 
@@ -644,6 +649,34 @@ fn alternating_exact_and_default_bounds_do_not_lose_on_time_packets() {
                 assert_eq!(report.decoded as usize, sent, "{report:?}, first read {}, phase {phase}", blocks[0]);
                 assert_eq!(report.filled as usize, input.len() - sent);
                 assert!(peak <= 40, "{peak} ms");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wider_read_bound_cannot_skip_a_packet_before_its_earliest_arrival() {
+    let input = packets(32, false);
+    let batches = arrivals(&input, false, 0, false);
+    let mut blocks = [480; 104];
+    blocks[..2].fill(512);
+    // With three exact bounds then the default, tick 3 has 1440 samples
+    // for a possible 1504-sample read. Packet 2 cannot arrive until tick 4.
+    // The larger callbacks also need the previous wave's unplayed tail.
+    for sizes in [&blocks[..], &[704], &[768]] {
+        for period in 1..=6 {
+            for mask in 0..1usize << period {
+                let (report, peak, shortfall) =
+                    scheduled_callbacks(sizes, batches.clone(), 1, RESERVE - FRAME, |tick| {
+                        mask & (1 << (tick % period)) != 0
+                    });
+                assert_eq!(
+                    (report.lost, report.late, report.decoded, shortfall),
+                    (0, 0, 32, 0),
+                    "first read {}, period {period}, mask {mask:b}",
+                    sizes[0]
+                );
+                assert!(peak <= 40, "{peak} ms with period {period}, mask {mask:b}");
             }
         }
     }
