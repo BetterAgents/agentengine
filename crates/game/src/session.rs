@@ -2194,9 +2194,13 @@ impl Session<dyn AnyGame> {
     /// Whoever starts without a player has chosen no mod, and may wonder why the installed ones do nothing.
     #[cfg(feature = "mods")]
     pub(crate) fn tell_unused_mods(&mut self) {
-        if self.settings.mods.any() && self.player.file().is_none() && crate::mods::any_installed(&self.base().folder) {
+        let is_off = self.player.file().is_none() && self.base().layers.is_none();
+        if self.settings.mods.any() && is_off && crate::mods::any_installed(&self.base().folder) {
             let cause = "warning: the installed mods are off, because nobody has chosen them without a player";
-            self.fault(&Fault::new(cause).fix("give the player who has: `--player .x/saves/player.profile.json`"));
+            self.fault(&Fault::new(cause).fix(format!(
+                "{}give the player who has: `--player .x/saves/player.profile.json`",
+                if cfg!(feature = "packaged") { "" } else { "name them for this run with `--with-mods A,B`, or " }
+            )));
         }
     }
 

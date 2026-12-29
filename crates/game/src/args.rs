@@ -19,6 +19,8 @@ pub struct Args {
     /// `.x/saves/player.profile.json`, and a game without one a new player who is forgotten.
     pub player: Option<PathBuf>,
     pub scene: Option<String>,
+    /// Run with these mods and their code, whatever the player has chosen. Nobody keeps that. Not in a program for players.
+    pub with_mods: Vec<String>,
     /// Play a recording and check that it gives the same states. With `window` it is shown, with `hold` looked into.
     pub replay: Option<PathBuf>,
     /// With `replay`: play its commands in the game as it is now, and write a new recording into this file.
@@ -65,6 +67,7 @@ impl Default for Args {
             state: None,
             player: None,
             scene: None,
+            with_mods: Vec::new(),
             replay: None,
             again: None,
             window: false,
@@ -87,7 +90,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 23] = [
+const NAMES: [&str; 24] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -96,6 +99,7 @@ const NAMES: [&str; 23] = [
     "--state",
     "--player",
     "--scene",
+    "--with-mods",
     "--replay",
     "--again",
     "--ticks",
@@ -123,6 +127,7 @@ pub const HELP: &str = "\
 --state FILE      go on from a saved state
 --player FILE     the settings, keys and progress of the player are in this file. A window has one by itself, and
                   without a window it is a new player each time
+--with-mods A,B   run with these mods and their code, in this order. Only this once, and the player is not asked
 --replay FILE     play a recording, check it, and print the result as JSON; the exit code is 0 or 1.
                   With --window it is shown instead, and with --hold an agent can look into it tick by tick
 --again FILE      with --replay: play the same commands in the game as it is now, whatever comes out, write that as
@@ -181,6 +186,19 @@ impl Args {
                 "--frame-log" => out.frame_log = Some(value("a new CSV file")?.into()),
                 "--state" => out.state = Some(value("a file")?.into()),
                 "--player" => out.player = Some(value("a file")?.into()),
+                "--with-mods" => {
+                    let text = value("the names of mods, such as lights,fog")?;
+                    if cfg!(feature = "packaged") {
+                        return Err(Fault::new("a program for players lets only the player choose the mods")
+                            .fix("choose them in the game"));
+                    }
+                    if !cfg!(feature = "mods") {
+                        return Err(Fault::new("this game was built without mods")
+                            .fix("add the feature `mods` to `agentengine-game` in its Cargo.toml"));
+                    }
+                    let names = text.split(',').map(|name| name.trim().to_owned());
+                    out.with_mods.extend(names.filter(|name| !name.is_empty()));
+                }
                 "--scene" => out.scene = Some(value("the name of a scene")?),
                 "--replay" => out.replay = Some(value("a file")?.into()),
                 "--again" => out.again = Some(value("a file")?.into()),
@@ -252,6 +270,12 @@ impl Args {
         {
             return Err(Fault::new(format!("`--echo-at` does not go together with `{other}`"))
                 .fix("add only --bake, --scene, --seed or --ticks to --echo-at X,Y,Z"));
+        }
+        let alone = [(out.playtest.is_some(), "--playtest"), (out.export.is_some(), "--export")];
+        let alone =
+            alone.into_iter().chain([(out.cook_far, "--cook-far"), (out.cook_motions.is_some(), "--cook-motions")]);
+        if let Some((_, other)) = alone.into_iter().find(|(is_given, _)| *is_given && !out.with_mods.is_empty()) {
+            return Err(Fault::new(format!("`--with-mods` does not go together with `{other}`")).fix("leave one out"));
         }
         if out.bake.is_some() && out.echo_at.is_none() {
             return Err(Fault::new("`--bake` needs the point to measure").fix("add --echo-at X,Y,Z"));
@@ -386,4 +410,20 @@ fn an_echo_has_a_point_and_a_plain_name() {
         let fault = parse(&format!("--echo-at 1,2,3 {other}")).unwrap_err();
         assert!(fault.cause.contains(other.split(' ').next().unwrap()) && fault.fix.contains("--echo-at"), "{fault}");
     }
+}
+
+#[test]
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+fn mods_for_one_run_are_named() {
+    let parse = |args: &str| Args::parse(args.split_whitespace().map(str::to_owned));
+    assert_eq!(parse("--with-mods lights,fog --ticks 5").unwrap().with_mods, ["lights", "fog"]);
+    assert!(parse("--with-mods").unwrap_err().cause.contains("needs the names of mods"));
+    assert!(parse("--with-mods fog --export dist").unwrap_err().cause.contains("`--export`"));
+}
+
+#[test]
+#[cfg(feature = "packaged")]
+fn a_program_for_players_takes_no_mods_from_its_command_line() {
+    let fault = Args::parse(["--with-mods".to_owned(), "fog".to_owned()]).unwrap_err();
+    assert!(fault.cause.contains("only the player") && !fault.fix.is_empty(), "{fault}");
 }

@@ -234,7 +234,10 @@ pub(crate) fn recorded_reason(replay: &Replay, base: &Base) -> Option<Fault> {
     let missing = missing_mods(replay, base);
     if !missing.is_empty() {
         let cause = format!("the recording was made with the mods `{}`, which are not on here", missing.join("`, `"));
-        return Some(Fault::new(cause).fix("switch them on, and give a replay their player with `--player FILE`"));
+        let once = if cfg!(feature = "packaged") { "" } else { ", or name them with `--with-mods A,B`" };
+        return Some(
+            Fault::new(cause).fix(format!("switch them on, and give a replay their player with `--player FILE`{once}")),
+        );
     }
     let more = more(replay);
     let names: Vec<_> = more["own_models"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();

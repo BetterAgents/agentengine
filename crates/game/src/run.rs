@@ -172,8 +172,15 @@ fn start<G: Game>(
         (None, None) if args.headless => Player::default(),
         (None, None) => Player::open(root.clone().unwrap_or_else(|| args.folder()).join(".x/saves").join(player::FILE)),
     };
-    let mut session = guard(|| Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player))
-        .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
+    let begin = || {
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if let Some(choices) = one_run(args) {
+            return Session::<G>::selected(args.seed, args.scene.as_deref(), args.folder(), player, &choices);
+        }
+        Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player)
+    };
+    let mut session =
+        guard(begin).map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
     (session.files.prepare, session.files.made) = (prepare, made);
     #[cfg(not(feature = "packaged"))]
     if let Some(at) = args.echo_at {
@@ -223,9 +230,24 @@ const SINCE: &str = "two runs are the same here, so the game, its files or the e
                      it was made on another computer. Only what is different at each start of the program would not show, \
                      such as the environment";
 
-/// Only an explicit profile can opt a recording into installed layers.
+/// The mods of `--with-mods`.
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+fn one_run(args: &Args) -> Option<crate::mods::Selection> {
+    let active: Vec<_> = args.with_mods.iter().map(crate::mods::Choice::with_code).collect();
+    (!active.is_empty()).then_some(crate::mods::Selection { active })
+}
+
+/// Only an explicit profile or `--with-mods` can opt a recording into installed layers.
 fn replay_base<G: Game>(args: &Args) -> Result<Base> {
     let folder = args.folder();
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    if let Some(choices) = one_run(args) {
+        let _stock = agentengine_core::table::Scope::enter(None);
+        let home = args.player.as_ref().map(std::path::absolute).transpose()?;
+        let home = home.as_deref().and_then(Path::parent);
+        let files = Session::<G>::selected_files(&folder, home, &choices, &Settings::of::<G>());
+        return files.map(|(base, _, _)| base);
+    }
     #[cfg(feature = "mods")]
     if let Some(profile) = &args.player {
         let _stock = agentengine_core::table::Scope::enter(None);
