@@ -115,7 +115,8 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let grid = world.spawn("grid");
     world.with(grid, crate::Probes::default());
     env.probes = crate::probes::wanted(&world, &places, 1., &mut faults);
-    crate::probes::blockers::add(&mut env, &world, &places, 1., &library, &mut faults);
+    let stage = crate::stage::Stage::default();
+    crate::probes::blockers::add(&mut env, &world, &places, 1., &library, &stage, &mut faults);
     crate::sky::add_air(&mut env, &world, &places, 1., true);
     assert!(env.cloud_shadows);
     let air = env.air.as_ref().unwrap();
@@ -135,7 +136,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
 
     world.with(panel, Hidden);
     let mut empty = render::Environment::default();
-    crate::probes::blockers::add(&mut empty, &world, &places, 1., &library, &mut faults);
+    crate::probes::blockers::add(&mut empty, &world, &places, 1., &library, &stage, &mut faults);
     assert!(empty.blockers.unwrap().is_empty());
 }
 

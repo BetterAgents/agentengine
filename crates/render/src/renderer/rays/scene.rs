@@ -51,11 +51,11 @@ impl Cache {
                     .fix("Load a view with rays or call Renderer::prepare_rays before finish_loading")
             })?
             .clone()?;
-        let Source { scene, batch, materials, eye, overlay } = source;
+        let Source { batch, materials, eye, overlay } = source;
         let limits = gpu.device.limits();
         let limit = select::MAX.min(limits.max_tlas_instance_count as usize);
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
-        let chosen = select::near(scene, batch, materials, eye, limit, report);
+        let chosen = select::near(batch, materials, eye, limit, report);
         let count = chosen.len();
         report.instances = count;
         let palette = Palette::prepare(gpu, batch, materials, &chosen, old.as_ref().map(|o| &o.palette))?;

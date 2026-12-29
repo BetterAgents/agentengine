@@ -452,3 +452,111 @@ fn a_lamp_segment_parallel_to_a_box_face_stays_inside_its_slab() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_blocker_stays_with_a_door_during_replacement() -> Result<()> {
+    for samples in [1, 4] {
+        let mut stage = Stage::with(samples)?;
+        let Rooms { mut scene, lamp, .. } = two_rooms()?;
+        let mut v = floor();
+        v.layers = 1 | 4;
+        Arc::make_mut(v.environment.probes.as_mut().unwrap()).layers = 1 | 2;
+        v.camera = at(2., 1., 0.).looking_at(Vec3::new(0., 1., 0.), Vec3::UP).into();
+        let mut face = library::cuboid(Vec3::from(door(0.).half) * 2.)?.surfaces()[0].clone();
+        face.material = Some(Material::new(library::Unshaded { albedo: Color::rgb(1., 0., 0.) }));
+        let mesh = Mesh::single(face)?;
+        let part = |open: f32| Part {
+            mesh: mesh.clone(),
+            instance: Instance { transform: at(0., 1., open * 1.04), ..Default::default() },
+        };
+        let add = |scene: &mut Scene, open| -> Result<_> {
+            let id = scene.add(Assembly::new(vec![part(open)])?);
+            scene[id].layers = 4;
+            scene.set_cell(id, Some(DrawCell { name: "panel".into(), door: true }));
+            Ok(id)
+        };
+        let panel = add(&mut scene, 0.)?;
+        v.environment.blocker_panels = Some(Arc::new(HashMap::from([(door(0.).key, panel)])));
+        let closed = with(&v, &[door(0.)]);
+        let open = with(&v, &[door(1.)]);
+        stage.renderer.load_cells(&stage.gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+        assert!(stage.renderer.stream_cells(&stage.gpu, &scene, &[&closed], true)?);
+        stage.renderer.load(&stage.gpu, &scene, &closed)?;
+        stage.renderer.finish_loading();
+        let made = stage.gpu.pipelines_made();
+        let center = (SIZE[0] * (SIZE[1] / 2) + SIZE[0] / 2) as usize;
+        let mut draw = |scene: &Scene, view: &View, exact: bool| -> Result<_> {
+            assert_eq!(stage.renderer.stream_cells(&stage.gpu, scene, &[view], exact)?, exact);
+            let image = stage.draw(scene, view)?;
+            let report = stage.report();
+            assert_eq!(stage.gpu.pipelines_made(), made);
+            Ok((image[center], receiving(&report), report.updates, report.blockers))
+        };
+        let shut = draw(&scene, &closed, true)?;
+        assert_eq!(shut.0, [255, 0, 0]);
+        assert_eq!(shut.3, 1);
+        assert!(shut.1.iter().all(|x| *x == 0.));
+        let Content::Assembly(parts) = &mut scene[panel].content else { unreachable!() };
+        parts.set(0, Some(part(1.)))?;
+        for _ in 0..3 {
+            assert_eq!(draw(&scene, &open, false)?, shut);
+        }
+        let bright = draw(&scene, &open, true)?;
+        assert_ne!(bright.0, shut.0);
+        assert!(bright.1.iter().sum::<f32>() > 1.);
+        assert_eq!(bright.2, shut.2 + 1);
+
+        // Close again. Only the panel is waiting. A separate box and a lamp
+        // still affect the very picture in which they change.
+        let Content::Assembly(parts) = &mut scene[panel].content else { unreachable!() };
+        parts.set(0, Some(part(0.)))?;
+        let other = |turn| Blocker { key: 18, ..door(turn) };
+        let dark = draw(&scene, &with(&v, &[door(0.), other(0.)]), false)?;
+        assert_eq!((dark.0, dark.1, dark.3), (bright.0, shut.1.clone(), 2));
+        let clear = draw(&scene, &with(&v, &[door(0.), other(1.)]), false)?;
+        assert!(clear.1.iter().sum::<f32>() > 1.);
+        let energy = light_of(&mut scene, lamp).energy;
+        light_of(&mut scene, lamp).energy = 0.;
+        assert_eq!(draw(&scene, &closed, false)?.1, shut.1);
+        light_of(&mut scene, lamp).energy = energy;
+        assert_eq!(draw(&scene, &closed, false)?.1, bright.1);
+        assert_eq!(draw(&scene, &closed, true)?.1, shut.1);
+
+        // Remove the panel and its box together. A new panel in the same
+        // cell must not darken the room before that cell is drawn.
+        assert!(scene.remove(panel));
+        let mut empty = with(&v, &[]);
+        empty.environment.blocker_panels = None;
+        let gone = draw(&scene, &empty, true)?;
+        assert_eq!(gone.3, 0);
+        assert_ne!(gone.0, shut.0);
+        assert!(gone.1.iter().sum::<f32>() > 1.);
+        let next = add(&mut scene, 0.)?;
+        let mut arrive = closed.clone();
+        arrive.environment.blocker_panels = Some(Arc::new(HashMap::from([(door(0.).key, next)])));
+        let waiting = draw(&scene, &arrive, false)?;
+        assert_eq!((waiting.0, waiting.1, waiting.3), (gone.0, gone.1.clone(), 0));
+        let back = draw(&scene, &arrive, true)?;
+        assert_eq!((back.0, &back.1, back.3), (shut.0, &shut.1, 1));
+
+        // Replace the panel with an unmarked one. Its old box leaves only
+        // when the new list takes over, even though the key has gone.
+        assert!(scene.remove(next));
+        let blank = add(&mut scene, 1.)?;
+        empty.environment.blockers = None;
+        assert_eq!(draw(&scene, &empty, false)?, back);
+        let mut unbound = open.clone();
+        unbound.environment.blocker_panels = None;
+        let freed = draw(&scene, &unbound, false)?;
+        assert_eq!((freed.0, freed.1, freed.3), (shut.0, bright.1, 1));
+        assert_eq!(draw(&scene, &empty, false)?.1, shut.1);
+        let replaced = draw(&scene, &empty, true)?;
+        assert_eq!((replaced.0, &replaced.1, replaced.3), (bright.0, &gone.1, 0));
+        assert!(scene.remove(blank));
+        let again = add(&mut scene, 0.)?;
+        arrive.environment.blocker_panels = Some(Arc::new(HashMap::from([(door(0.).key, again)])));
+        assert_eq!(draw(&scene, &arrive, false)?, replaced);
+        assert_eq!(draw(&scene, &arrive, true)?.1, shut.1);
+    }
+    Ok(())
+}
