@@ -70,6 +70,42 @@ async fn two_workers_use_the_loopback_interface_and_notice_leaving() -> Result {
     Ok(())
 }
 
+/// The game of the guest stands still for longer than its queue lasts.
+#[tokio::test]
+async fn a_guest_with_a_full_queue_holds_the_host_back_and_still_gets_datagrams() -> Result {
+    let mut host = Node::listen(Route::local(), identity())?;
+    let pass = invite(&mut host).await?;
+    let mut guest = Node::join(Route::local(), identity(), &pass)?;
+    let mut server = until(|| host.poll()).await?;
+    let mut client = until(|| guest.poll()).await?;
+    // Too many bytes, and then too many frames.
+    for (count, size) in [(6, FRAME), (300, 1)] {
+        for n in 0..count {
+            until(|| {
+                let (bytes, frames) = server.queue();
+                Ok((bytes + size <= FRAME && frames < 16).then_some(()))
+            })
+            .await?;
+            server.control(vec![n as u8; size])?;
+        }
+        server.datagram(vec![9; 32])?;
+        assert_eq!(until(|| Ok(client.read_datagram())).await?, [9; 32]);
+        client.poll()?;
+        for n in 0..count {
+            assert_eq!(until(|| Ok(client.read_control())).await?, vec![n as u8; size]);
+        }
+    }
+    // The host does not wait for a guest.
+    for _ in 0..crate::stream::BACKLOG / FRAME + 1 {
+        until(|| Ok((client.queue().0 == 0).then_some(()))).await?;
+        client.control(vec![1; FRAME])?;
+    }
+    until(|| Ok(server.poll().err())).await?;
+    guest.shutdown();
+    host.shutdown();
+    Ok(())
+}
+
 #[tokio::test]
 async fn plain_rooms_keep_speech_out_of_the_game_even_in_a_voice_build() -> Result {
     let mut host = Node::listen(Route::local(), identity())?;

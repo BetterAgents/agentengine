@@ -2,7 +2,7 @@
 //! creates replicas, samples input, admits members and advances the simulation.
 use super::{
     HOST, InputStats, Multiplayer, NetId, PLAYERS, PeerId, Plan, PredictionStats, Receipt, Timing, Wire, messages,
-    room::{Authority, Client, Outgoing, absent},
+    room::{Authority, Client, Line, Outgoing, absent},
 };
 use crate::{args::Args, files::Files, host::Host, session::Session};
 use agentengine_core::{Fault, Result, Tick};
@@ -106,6 +106,10 @@ pub struct LiveStats {
     pub resets: u64,
     pub max_correction_milli: u64,
     pub unsupported: bool,
+    /// Roots that wait to change or to appear for this guest. Known to the host.
+    pub waiting_roots: usize,
+    /// Roots that this guest does not see, because others are nearer. Known to the host.
+    pub left_out: usize,
 }
 
 enum Role<G: Multiplayer> {
@@ -204,7 +208,10 @@ impl<G: Multiplayer> Connection<G> {
         match &self.role {
             Role::Host(s) => {
                 let player = s.room.players.get(&peer).ok_or_else(|| absent(peer))?;
+                let (waiting_roots, left_out) = player.missing();
                 Ok(LiveStats {
+                    waiting_roots,
+                    left_out,
                     route: s.route(peer).unwrap_or_default(),
                     input: player.inputs.stats(),
                     confirmed: s.room.tick,
@@ -274,7 +281,7 @@ fn host_only() -> Fault {
 
 /// A live player or an unattended authority. For a deterministic test use NetPlay.
 pub struct Room<G: Multiplayer> {
-    host: Host<G>,
+    pub(super) host: Host<G>,
     pub connection: Connection<G>,
 }
 impl<G: Multiplayer> Room<G> {

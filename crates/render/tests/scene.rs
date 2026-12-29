@@ -121,10 +121,25 @@ fn render_modes() -> Result<()> {
         "opaque depth=rea",
         "opaque depth=read depth=write",
         "sky early=small",
+        "sky levels=glow",
+        "post levels=glow,",
     ] {
         assert!(ShaderState::parse(&format!("//! pass={line}")).is_err());
     }
     assert!(ShaderState::parse("\n//! pass=sky").is_err());
+    params! { struct Shine("shine") { glow: f32 = 0., tint: Color = Color::WHITE } }
+    let shine = |levels: &str| {
+        let source = format!(
+            "//! pass=post levels={levels}\nstruct Material {{ glow: f32, tint: vec4f }}\n@group(1) @binding(0) \
+             var<storage, read> materials: array<Material>;"
+        );
+        Shaders::default().register::<Shine>(&source).map(|shader| shader.state.levels.clone())
+    };
+    assert_eq!(shine("glow")?, ["glow"]);
+    for wrong in ["glwo", "glow,tint"] {
+        let error = shine(wrong).unwrap_err().to_string();
+        assert!(error.contains("for levels") && error.contains("shine.wgsl"), "{error}");
+    }
     Ok(())
 }
 #[test]
