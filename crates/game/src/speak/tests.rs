@@ -762,9 +762,13 @@ fn a_resumed_line_is_heard_from_where_its_speaker_is() -> Result {
     loaded.host.session.settings.hearing = Some(crate::Hearing { late: true, ..Default::default() });
     loaded.load_bytes(&play.save_bytes())?;
     loaded.host.step();
-    let who = loaded.game().actor();
-    let place = loaded.host.session.now.motion.as_ref().unwrap().heard(who, None).place;
-    assert_eq!(place, agentengine_core::Vec3::new(4., 0., 0.));
+    let session = &loaded.host.session;
+    let ear = sound::Ear::Space(agentengine_core::Transform3D::IDENTITY);
+    let heard =
+        session.heard_from(ear, |around| session.now.list(around, session.tick, &session.base().library, [1.; 4], 2));
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert_eq!(heard[0]["from"], agentengine_reflect::json!([4., 0., 0.]), "{heard:?}");
+    assert_eq!(heard[0]["late"], 0.012);
     Ok(())
 }
 

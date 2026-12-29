@@ -5,7 +5,7 @@ mod shadows;
 use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
-    library::{Glass, Standard, Unshaded, cuboid, plane},
+    library::{Glass, GradientSky, Standard, Unshaded, cuboid, plane},
     *,
 };
 

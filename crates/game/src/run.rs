@@ -920,6 +920,12 @@ impl<G: Game> Screen<G> {
             }
         }
         let session = &mut self.host.session;
+        if let Some(motion) = session.now.motion.as_deref() {
+            // A hold can present many pictures without a tick. Only the
+            // ordinary clock pauses for a hold or loss of focus.
+            let paused = self.live.is_none() && self.proof.is_none() && (held || waits);
+            motion.hold(session.broken.is_some() || paused);
+        }
         let library = &self.host.composer.library;
         let (mut sounds, stingers) = (std::mem::take(&mut session.sounds), std::mem::take(&mut session.stingers));
         sounds.extend(self.host.menu.sounds.drain(..).map(|sound| Cue::plain(sound, library)));

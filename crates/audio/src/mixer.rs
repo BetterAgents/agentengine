@@ -899,8 +899,7 @@ impl Mixer {
                 }
                 if self.voices.len() == VOICES {
                     // Nobody starts music, a hum or a live voice again, so a sound that ends anyway gives way first.
-                    let oldest = |gives: fn(&Voice) -> bool| self.voices.iter().position(|v| gives(v));
-                    let least = oldest(|v| v.stopping).or_else(|| oldest(|v| !v.source.endless()));
+                    let least = (0..VOICES).min_by_key(|&i| self.voices[i].left(self.rate));
                     self.retire(least.unwrap_or(0));
                 }
                 self.voices.push(voice);
