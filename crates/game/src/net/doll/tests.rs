@@ -328,6 +328,8 @@ fn a_body_that_sleeps_costs_as_much_as_one_that_stands() -> Result {
             after.reliable_to_guest - before.reliable_to_guest,
         ))
     };
+    // The guests hear once what the figure does at the start.
+    room.step(6)?;
     let standing = second(&mut room)?;
     room.press(1, "f")?.step(30)?;
     let falling = second(&mut room)?;
@@ -1045,7 +1047,7 @@ fn the_picture_reaches_the_rest_in_its_own_time_and_a_cut_at_once() -> Result {
     Ok(())
 }
 
-/// A guest advances no clips. So the host sends the pose until the figure has got up.
+/// The host sends the pose until the figure has got up. Below it the clips go on, here one that the game has begun.
 #[test]
 fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() -> Result {
     let mut pair = Pair::new()?;
@@ -1078,6 +1080,7 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
         }
     }
     pair.host.stand();
+    pair.world().get_mut::<Animator>(copy).unwrap().play("rest", 0.);
     let mut before = limbs(pair.world(), copy);
     pair.world().remove::<Doll>(copy);
     pair.world().insert(copy, stands);
@@ -1094,7 +1097,8 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
     }
     assert!(pair.hips().is_none() && pair.replica.down.is_empty());
     assert_eq!(pair.world().get::<Transform>(copy).unwrap().position, stands.position);
-    assert_eq!(before, last);
+    let rest = before.iter().zip(&last).map(|(a, b)| a.rotation.angle_to(b.rotation)).fold(0., f64::max);
+    assert!(rest < whole / 20., "{rest} of {whole}");
     Ok(())
 }
 
