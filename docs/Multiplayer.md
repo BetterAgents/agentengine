@@ -229,6 +229,21 @@ net::message! { struct Used { times: u16 } }
   The host steps the join next. `room.leave(peer)?` clears that connection. A leave before the first step
   produces no membership commands. Run `room.check()?` after exercising either case.
 
+### Figures that go limp
+
+Call `step.limp(...)` on the host and do nothing else. Every guest sees the same body fall, and somebody who
+joins later sees it lie in the same place. This works for the animator on a replicated root and on any part of
+its prefab, one figure for each root.
+
+- Give the guest the same prefab, with the same model, clips and `[doll]` graph. Without them it logs what is
+  missing, shows no fall and stays in the room.
+- A guest creates no limbs and needs no physics for this. The host sends 20 poses a second with the samples of the
+  root while the body moves, then the last one reliably. A body that sleeps adds nothing to the traffic.
+- The fall is not predicted, not even for the player who owns the figure. Prediction pauses until the figure stands
+  again, and the player sees the fall as late as every other guest does.
+- Only the limbs of the doll follow the host. Other bones, such as fingers, keep the clip of the guest. When the
+  figure gets up, a guest shows its own clip again from that tick on. Replicate which state plays, as for walking.
+
 ## Open a live room
 
 For a standard window, add `ui/room` and call
