@@ -579,3 +579,75 @@ fn a_wall_is_what_takes_sound_and_nothing_else() {
     assert!(lamp.parts() && lamp.entity == other.to_bits());
     assert!(scene.physics.wall_between(left, right, true).is_none(), "this is no flat world");
 }
+
+#[test]
+fn a_floor_of_many_parts_is_touched_like_one_of_a_box() {
+    let corners = [(-2., -2.), (2., -2.), (2., 2.), (-2., 2.)].map(|(x, z)| Vec3::new(x, 0., z)).to_vec();
+    let slab = |x: f32| Piece {
+        shape: Shape::Box { size: Vec3::new(2., 1., 4.) },
+        offset: Vec3::new(x, -0.5, 0.),
+        rotation: Quat::IDENTITY,
+    };
+    let floors = [
+        ("box", Collider { offset: Vec3::new(0., -0.5, 0.), ..Collider::cuboid(Vec3::new(4., 1., 4.)) }),
+        ("mesh", Shape::Mesh { points: corners, triangles: vec![[0, 2, 1], [0, 3, 2]] }.into()),
+        ("compound", Shape::Compound { parts: vec![slab(-1.), slab(1.)] }.into()),
+        (
+            "heights",
+            Shape::Heights { size: agentengine_core::Vec2::new(4., 4.), columns: 3, heights: vec![0.; 9] }.into(),
+        ),
+    ];
+    let bodies = [
+        ("ball", Collider::ball(0.5)),
+        ("capsule", Collider::capsule(0.3, 1.)),
+        ("crate", Collider::cuboid(Vec3::ONE)),
+    ];
+    let mut wrong = Vec::new();
+    for (floor, ground) in floors {
+        for (name, body) in &bodies {
+            // On the seam of the parts, and well inside one of them.
+            for x in [0., 0.9] {
+                let mut scene = Scene::new();
+                let ground = scene.add("floor", at(0., 0., 0.), None, ground.clone());
+                let body = scene.add(name, at(x, 2., -0.3), Some(Body::dynamic()), body.clone());
+                scene.body(body).lock = [Axis::TurnX, Axis::TurnY, Axis::TurnZ].into();
+                let mut hits = Vec::new();
+                for _ in 0..120 {
+                    scene.run(1);
+                    hits.extend(scene.physics.entered(body));
+                }
+                let good = |touch: &agentengine_physics::Touch| {
+                    touch.b == ground && touch.point.y.abs() < 0.1 && touch.normal.y > 0.99
+                };
+                let heard = matches!(&hits[..], [hit] if good(hit) && hit.impulse > 1.);
+                let now = scene.physics.touching(body);
+                let felt = matches!(&now[..], [touch] if good(touch) && touch.impulse > 0.);
+                let all = scene.physics.contacts();
+                if !heard || !felt || all.len() != 1 || all[0].impulse <= 0. {
+                    wrong.push(format!("{name} at {x} on {floor}: heard {hits:?}, touching {now:?}, all {all:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_sleeper_and_its_collider_stay_together_beside_an_active_body() {
+    let mut scene = Scene::new();
+    let resting = scene.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    let other = scene.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    scene.body(other).can_sleep = false;
+    scene.run(1);
+    scene.physics.sleep(&mut scene.world, resting);
+    for _ in 0..8 {
+        scene.run(1);
+        let centre = scene.place(resting);
+        let hit = scene.physics.ray(centre + Vec3::UP, Vec3::DOWN, 2., &Filter::all().without(other)).unwrap();
+        assert_eq!(hit.entity, resting);
+        near(hit.distance, 0.5, 1e-6);
+        if scene.physics.is_asleep(resting) {
+            assert_eq!(scene.body(resting).velocity, Vec3::ZERO);
+        }
+    }
+}

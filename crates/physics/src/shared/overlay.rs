@@ -108,7 +108,8 @@ impl Physics {
         }
         for pair in state.narrow.contact_pairs().filter(|pair| show.contacts && state.touches(pair)) {
             let Some(one) = state.colliders.get(pair.collider1) else { continue };
-            for manifold in pair.manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
+            for manifold in pair.solver_manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty())
+            {
                 for point in &manifold.points {
                     let place = place_of(one, manifold, point.local_p1);
                     if near(place, 0.) {

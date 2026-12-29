@@ -8,14 +8,17 @@ enum Change {
     Steady,
     /// Keep the original twelve-block fade between delay networks.
     Leave,
-    /// A response and its replacement share the same input for 150 ms.
-    Cross { at: usize, length: usize },
+    /// A response and its replacement share the same input for 150 ms. When
+    /// `follows`, the new one also answers to all that the old one has heard.
+    Cross { at: usize, length: usize, follows: bool },
 }
 
 pub(super) struct Slot {
     unit: Option<Box<Unit>>,
     next: Option<Box<Unit>>,
     pending: Option<Option<Box<Unit>>>,
+    /// The slot was to be empty since the last fade began. The next response starts anew.
+    forget: bool,
     change: Change,
     gain: Ramp,
     fed: Ramp,
@@ -30,17 +33,15 @@ fn unity() -> Ramp {
 }
 
 /// The first reflection arrives a block later, when a crossfade is already
-/// audible. Ramp each new unit's input without changing the other one's send.
-fn feed(unit: &mut Unit, ramp: &mut Ramp, input: &[f32], output: &mut [Frame]) {
+/// audible. Ramp the input of each unit that begins with an empty past.
+fn rise<'a>(ramp: &mut Ramp, input: &'a [f32], rising: &'a mut [f32; BLOCK]) -> &'a [f32] {
     if ramp.left == 0 {
-        unit.process(input, output);
-        return;
+        return input;
     }
-    let mut rising = [0.; BLOCK];
     for (out, sample) in rising.iter_mut().zip(input) {
         *out = sample * ramp.next()[0];
     }
-    unit.process(&rising[..input.len()], output);
+    &rising[..input.len()]
 }
 
 impl Default for Slot {
@@ -49,6 +50,7 @@ impl Default for Slot {
             unit: None,
             next: None,
             pending: None,
+            forget: false,
             change: Change::Steady,
             gain: unity(),
             fed: Ramp::default(),
@@ -75,8 +77,10 @@ impl Slot {
             self.unit = unit;
             self.fed = Ramp::default();
             self.fed.to([1.; 2]);
+            self.forget = false;
             return None;
         }
+        self.forget |= unit.is_none();
         if matches!(self.change, Change::Cross { at: 1.., .. }) {
             return self.pending.replace(unit).flatten();
         }
@@ -88,7 +92,7 @@ impl Slot {
             self.gain.target = self.gain.value;
             self.next_fed = Ramp::default();
             self.next_fed.to([1.; 2]);
-            self.change = Change::Cross { at: 0, length: 0 };
+            self.change = Change::Cross { at: 0, length: 0, follows: false };
         } else {
             self.change = Change::Leave;
             self.gain.within([0.; 2], LEAVE * BLOCK);
@@ -110,7 +114,15 @@ impl Slot {
         while offset < output.len() {
             let Some(unit) = self.unit.as_mut() else { break };
             let mut n = output.len() - offset;
-            if let Change::Cross { at, length } = &mut self.change {
+            if let Change::Cross { at, length, follows } = &mut self.change {
+                if *length == 0
+                    && !std::mem::take(&mut self.forget)
+                    && let (Unit::Response(old), Some(Unit::Response(new))) = (&mut **unit, self.next.as_deref_mut())
+                    && new.follow(old)
+                {
+                    *follows = true;
+                    self.next_fed = std::mem::take(&mut self.fed);
+                }
                 let frames = (f64::from(rate) * 0.15).round().max(1.) as usize;
                 if frames != *length {
                     // The device can change in the middle of a fade.
@@ -118,18 +130,29 @@ impl Slot {
                     *at = (*at).min(frames - 1);
                     *length = frames;
                 }
-                n = n.min(*length - *at);
+                // Past the end only the late part of the old response still counts.
+                if at != length {
+                    n = n.min(*length - *at);
+                }
             }
             let input = &self.input[offset..offset + n];
             let mut wet = [[0.; 2]; BLOCK];
             unit.listen(listener, rate);
-            feed(unit, &mut self.fed, input, &mut wet[..n]);
             let dest = &mut output[offset..offset + n];
-            if let Change::Cross { at, length } = &mut self.change {
+            let mut rising = [0.; BLOCK];
+            if let Change::Cross { at, length, follows } = &mut self.change {
                 let mut new = [[0.; 2]; BLOCK];
                 if let Some(next) = &mut self.next {
                     next.listen(listener, rate);
-                    feed(next, &mut self.next_fed, input, &mut new[..n]);
+                    let input = rise(&mut self.next_fed, input, &mut rising);
+                    if let (true, Unit::Response(old), Unit::Response(next)) = (*follows, &mut **unit, &mut **next) {
+                        next.process_with(old, input, &mut new[..n], &mut wet[..n]);
+                    } else {
+                        next.process(input, &mut new[..n]);
+                    }
+                }
+                if !*follows {
+                    unit.process(rise(&mut self.fed, input, &mut rising), &mut wet[..n]);
                 }
                 for ((out, old), new) in dest.iter_mut().zip(&wet).zip(&new) {
                     let part = *at as f32 / *length as f32;
@@ -138,12 +161,14 @@ impl Slot {
                     for i in 0..2 {
                         out[i] += (old[i] * before + new[i] * part) * gain[i];
                     }
-                    *at += 1;
+                    *at = (*at + 1).min(*length);
                 }
-                if *at == *length {
+                let late = matches!(self.next.as_deref(), Some(Unit::Response(next)) if next.needs_old());
+                if at == length && !late {
                     self.finish(returned, true);
                 }
             } else {
+                unit.process(rise(&mut self.fed, input, &mut rising), &mut wet[..n]);
                 if self.pan.left == 0 && self.pan.value == [1.; 2] {
                     // Keep the original loop when the room has no direction.
                     for (out, wet) in dest.iter_mut().zip(&wet) {
@@ -179,6 +204,7 @@ impl Slot {
         } else {
             self.fed = Ramp::default();
             self.fed.to([1.; 2]);
+            self.forget = false;
         }
         if let Some(unit) = self.pending.take() {
             let spent = self.enter(unit);
@@ -190,7 +216,7 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Air, Clip, Controller, Mixer, Place, Player, Response, Reverb};
+    use crate::{Air, Bounce, Clip, Controller, Energy, Mixer, Place, Player, Response, Reverb, reverb::tests::energy};
     use agentengine_core::Basis;
 
     const RATE: u32 = 48000;
@@ -284,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn both_responses_start_with_independent_input_ramps() {
+    fn a_new_response_takes_over_the_input_ramp() {
         for elapsed in [0, 83, 257] {
             let (mut c, mut m) = steady();
             c.room(0, Some(response([1., 0.]))).unwrap();
@@ -294,15 +320,14 @@ mod tests {
             for block in out.chunks_mut(73) {
                 m.mix(block);
             }
-            // One block of latency, then each channel has its own ramp and
-            // its own share of the 150 ms crossfade. Both get the dry send.
+            // One block of latency, then both answer to the one ramp that
+            // began with the first. Each has its share of the 150 ms crossfade.
             for i in 2..BLOCK {
                 let part = (i + BLOCK) as f32 / 7200.;
-                let old = (elapsed + i).min(BLOCK) as f32 / BLOCK as f32;
-                let new = i as f32 / BLOCK as f32;
+                let fed = (elapsed + i).min(BLOCK) as f32 / BLOCK as f32;
                 let [left, right] = out[BLOCK + i];
-                assert!((left - (0.125 + 0.0625 * old * (1. - part))).abs() < 1e-6);
-                assert!((right - (0.125 + 0.0625 * new * part)).abs() < 1e-6);
+                assert!((left - (0.125 + 0.0625 * fed * (1. - part))).abs() < 1e-6);
+                assert!((right - (0.125 + 0.0625 * fed * part)).abs() < 1e-6);
             }
         }
     }
@@ -451,5 +476,246 @@ mod tests {
         assert_eq!(c.response_stats(0), Some((3., false)));
         c.room(0, Some(Place::Network(Reverb::HALL))).unwrap();
         assert_eq!(c.response_stats(0), None);
+    }
+
+    /// A knock and what a room answers while its response is replaced.
+    fn answers(first: &Response, changes: &[(usize, &Response)], device: u32, frames: usize) -> Vec<Frame> {
+        let (mut c, mut m) = Mixer::new(device);
+        let mut knock = vec![[0.; 2]; 700];
+        for (i, frame) in knock.iter_mut().enumerate() {
+            *frame = [((i * 7919 % 997) as f32 / 498.5 - 1.) * 0.125; 2];
+        }
+        let air = Air { rooms: [1., 0.], ..Default::default() };
+        let mut out = vec![[0.; 2]; frames];
+        c.room(0, Some(Place::Response(first.clone()))).unwrap();
+        m.mix(&mut out[..600]);
+        c.play(Player { air, ..Default::default() }, Clip::generated(device, knock).unwrap()).unwrap();
+        let mut done = 600;
+        for &(at, response) in changes {
+            crate::allocation::no_heap(|| out[done..at].chunks_mut(441).for_each(|part| m.mix(part)));
+            c.room(0, Some(Place::Response(response.clone()))).unwrap();
+            done = at;
+        }
+        crate::allocation::no_heap(|| out[done..].chunks_mut(441).for_each(|part| m.mix(part)));
+        out
+    }
+
+    fn decibels(out: &[Frame], reference: &[Frame]) -> f64 {
+        let difference: Vec<_> = out.iter().zip(reference).map(|(a, b)| [a[0] - b[0], a[1] - b[1]]).collect();
+        assert!(energy(reference) > 1e-6);
+        10. * (energy(&difference) / energy(reference)).max(1e-30).log10()
+    }
+
+    fn scene(seconds: f32) -> Response {
+        let table = Energy { early: [[[200; 4]; 20]; 4], late: [[190; 92]; 4], from: [40, 0, -70] };
+        let taps: [Bounce; 5] = std::array::from_fn(|i| Bounce {
+            delay: 0.01 + i as f32 * 0.047,
+            gain: [0.3, 0.2, 0.15, 0.1],
+            from: if i % 2 == 0 { Vec3::RIGHT } else { Vec3::LEFT },
+        });
+        Response::from_energy(&table, &taps, RATE, seconds).unwrap()
+    }
+
+    /// A few returns, some of them in the late part.
+    fn recording(times: &[(usize, Frame)]) -> Response {
+        let mut samples = vec![[0.; 2]; times.last().unwrap().0 + 1];
+        for &(time, frame) in times {
+            samples[time] = frame;
+        }
+        Response::from_samples(&samples, RATE).unwrap()
+    }
+
+    #[test]
+    fn an_equal_response_in_the_middle_of_a_tail_changes_nothing() {
+        let response = scene(3.);
+        for device in [48000, 44100, 96000, 8000] {
+            let frames = device as usize * 2;
+            let kept = answers(&response, &[], device, frames);
+            // Every phase of the late part and places inside a block.
+            for at in (0..9).map(|i| 1500 + i * 557) {
+                let out = answers(&response, &[(at, &response.for_room())], device, frames);
+                let db = decibels(&out[at..], &kept[at..]);
+                assert!(db < -90., "replaced at {at}, {device} Hz: {db:.1} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn a_knock_just_before_a_replacement_rings_in_the_new_room() {
+        let old = recording(&[(0, [1., 0.]), (15000, [0.5, 0.3])]);
+        let new = recording(&[(0, [0.2, 0.6]), (9000, [0.3, 0.3]), (30000, [0.8, -0.4]), (100000, [0.5, 1.])]);
+        let wanted = answers(&new, &[], RATE, 110000);
+        for at in [1301, 1536, 2100, 3333, 4096, 5000] {
+            let out = answers(&old, &[(at, &new)], RATE, 110000);
+            // 150 ms for the beginning. At most two long blocks until the late
+            // part is there and one in which it fades.
+            let settled = at + 3 * 4096;
+            let db = decibels(&out[settled..], &wanted[settled..]);
+            assert!(db < -90., "replaced at {at}: {db:.1} dB");
+        }
+    }
+
+    #[test]
+    fn two_replacements_within_a_fade_keep_the_tail_for_the_last() {
+        let first = recording(&[(0, [1., 0.]), (40000, [0.5, 0.3])]);
+        let last = scene(2.5);
+        let wanted = answers(&last, &[], RATE, 100000);
+        for between in [0, 200, 3000, 7000] {
+            let changes = [(1700, &scene(1.2)), (1700 + between, &first), (1900 + between, &last)];
+            let out = answers(&first, &changes, RATE, 100000);
+            let settled = 1900 + between + 6 * 4096;
+            let db = decibels(&out[settled..], &wanted[settled..]);
+            assert!(db < -90., "{between} frames between: {db:.1} dB");
+        }
+    }
+
+    /// Moments in every phase of the late part. The last one needs the old response for longer than the fade.
+    const MOMENTS: [usize; 5] = [30000, 30700, 32100, 33500, 33800];
+
+    /// Replace one response by another on a steady send.
+    fn replaced(old: &Response, new: &Response, at: usize) -> Vec<Frame> {
+        let (mut c, mut m) = steady();
+        c.room(0, Some(Place::Response(old.clone()))).unwrap();
+        let mut out = vec![[0.; 2]; 60000];
+        m.mix(&mut out[..at]);
+        c.room(0, Some(Place::Response(new.clone()))).unwrap();
+        // The old response goes back as soon as the late part has moved over.
+        let (soon, rest) = out[at..].split_at_mut(16 * BLOCK);
+        m.mix(soon);
+        c.collect();
+        assert_eq!(c.responses, 1);
+        m.mix(rest);
+        out
+    }
+
+    fn largest_step(out: &[Frame]) -> f32 {
+        out.windows(2).flat_map(|p| [0, 1].map(|ear| (p[1][ear] - p[0][ear]).abs())).fold(0., f32::max)
+    }
+
+    #[test]
+    fn a_long_tail_changes_without_a_hole_or_a_step() {
+        // Left and right share a steady send. What one loses the other gains.
+        let old = recording(&[(0, [1., 0.]), (20000, [1., 0.])]);
+        let new = recording(&[(0, [0., 1.]), (20000, [0., 1.])]);
+        for at in MOMENTS {
+            let out = replaced(&old, &new, at);
+            let full = out[at - 1][0] - 0.125;
+            assert!(full > 0.08);
+            for (i, frame) in out[at..].iter().enumerate() {
+                let sum = frame[0] + frame[1] - 0.25;
+                assert!((sum - full).abs() < 1e-5, "{sum} instead of {full}, {i} frames after {at}");
+            }
+            assert!(largest_step(&out[at - 1..]) < 4e-5, "replaced at {at}");
+            assert!(out[59999][0] == 0.125);
+        }
+    }
+
+    #[test]
+    fn a_late_part_comes_and_goes_without_a_step() {
+        let long = |frame| recording(&[(0, frame), (20000, frame)]);
+        let short = |frame| recording(&[(0, frame)]);
+        for (old, new, level) in
+            [(long([1., 0.]), short([0., 1.]), 0.0625), (short([1., 0.]), long([0., 1.]), 0.125 * 0.5f32.sqrt())]
+        {
+            for at in MOMENTS {
+                let out = replaced(&old, &new, at);
+                let step = largest_step(&out[at - 1..]);
+                assert!(step < 4e-5, "replaced at {at}, step {step}");
+                let [left, right] = out[59999];
+                assert!(left == 0.125 && (right - 0.125 - level).abs() < 1e-6, "{left} {right}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_part_keeps_the_level_of_the_response_that_made_it() {
+        let dry = recording(&[(0, [0., 1.])]);
+        // Nothing sounded in the old room, so nothing may come from it.
+        for at in MOMENTS.map(|at| at - 25000) {
+            let out = answers(&scene(3.).with_level(0.).unwrap(), &[(at, &dry)], RATE, 40000);
+            let peak = out[at..].iter().flatten().fold(0f32, |peak, x| peak.max(x.abs()));
+            assert!(peak < 1e-6, "{peak} from a silent room replaced at {at}");
+        }
+        let long = recording(&[(0, [1., 0.]), (20000, [1., 0.])]);
+        let place = |response: &Response, level| Some(Place::Response(response.with_level(level).unwrap()));
+        for at in MOMENTS {
+            // A level that still glides reaches its end in the late part too.
+            let (mut c, mut m) = steady();
+            c.room(0, place(&long, 1.)).unwrap();
+            let mut out = vec![[0.; 2]; 60000];
+            m.mix(&mut out[..at]);
+            c.room(0, place(&long, 0.)).unwrap();
+            c.room(0, place(&dry, 1.)).unwrap();
+            m.mix(&mut out[at..]);
+            assert!(largest_step(&out[at - 1..]) < 2.5e-4);
+            let left = out[at + 512..].iter().fold(0f32, |peak, x| peak.max((x[0] - 0.125).abs()));
+            assert!(left < 1e-6, "{left} after the level went to zero at {at}");
+
+            // The new level holds for what the new response makes, at any time.
+            for after in [100, 3000, 9000, 13000] {
+                let (mut c, mut m) = steady();
+                c.room(0, place(&long, 0.5)).unwrap();
+                let mut out = vec![[0.; 2]; 60000];
+                m.mix(&mut out[..at]);
+                assert!((out[at - 1][0] - 0.125 - 0.0625 * 0.5f32.sqrt()).abs() < 1e-6);
+                let next = long.for_room();
+                c.room(0, place(&next, 1.)).unwrap();
+                m.mix(&mut out[at..at + after]);
+                c.room(0, place(&next, 0.)).unwrap();
+                m.mix(&mut out[at + after..]);
+                let step = largest_step(&out[at - 1..]);
+                assert!(step < 2.5e-4, "level {after} frames after {at}, step {step}");
+                assert_eq!(out[at + 13000 + 600], [0.125; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slot_forgets_what_it_heard_only_after_none() {
+        // The knock comes back after 1.5 s, long after each change.
+        let old = recording(&[(0, [1., 0.]), (70000, [1., 0.])]);
+        let new = recording(&[(0, [0., 1.]), (72000, [0., 1.])]);
+        let other = recording(&[(0, [1., 1.])]);
+        let (old, new, other) = (Some(&old), Some(&new), Some(&other));
+        // Requests with the frames to mix before each of them.
+        type Request<'a> = (usize, Option<&'a Response>);
+        let cases: [(&[Request], bool); 9] = [
+            (&[(0, new)], true),
+            (&[(0, other), (0, new)], true),
+            (&[(0, other), (1000, new)], true),
+            (&[(0, None), (0, new)], false),
+            (&[(0, None), (0, other), (0, new)], false),
+            (&[(0, None), (1000, new)], false),
+            (&[(0, None), (9000, new)], false),
+            (&[(0, other), (1000, None), (0, new)], false),
+            (&[(0, other), (1000, None), (0, other), (500, new)], false),
+        ];
+        for (which, (requests, kept)) in cases.into_iter().enumerate() {
+            let (mut c, mut m) = Mixer::new(RATE);
+            let air = Air { rooms: [1., 0.], ..Default::default() };
+            let clip = Clip::generated(RATE, vec![[0.125; 2]; 700]).unwrap();
+            let mut out = vec![[0.; 2]; 100000];
+            let place = |response: Option<&Response>| response.map(|r| Place::Response(r.for_room()));
+            c.room(0, place(old)).unwrap();
+            c.play(Player { air, ..Default::default() }, clip.clone()).unwrap();
+            m.mix(&mut out[..5000]);
+            for &(frames, response) in requests {
+                crate::allocation::no_heap(|| m.mix(&mut out[..frames]));
+                c.room(0, place(response)).unwrap();
+            }
+            crate::allocation::no_heap(|| m.mix(&mut out[..30000]));
+            crate::allocation::no_heap(|| m.mix(&mut out));
+            let peak = out.iter().flatten().fold(0f32, |peak, x| peak.max(x.abs()));
+            assert_eq!(peak > 0.01, kept, "case {which}, peak {peak}");
+            assert!(kept || peak < 1e-7, "case {which}, peak {peak}");
+
+            // It is forgotten once. The next direct change keeps the tail again.
+            c.play(Player { air, ..Default::default() }, clip).unwrap();
+            m.mix(&mut out[..5000]);
+            c.room(0, place(new)).unwrap();
+            m.mix(&mut out[..30000]);
+            m.mix(&mut out);
+            assert!(out.iter().any(|frame| frame[1] > 0.01), "case {which}");
+        }
     }
 }

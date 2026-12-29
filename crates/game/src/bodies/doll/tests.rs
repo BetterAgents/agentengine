@@ -1550,3 +1550,145 @@ fn a_private_clip_sample_does_not_publish_motion_or_events() {
     assert_eq!(paused.moved, Vec3::ZERO);
     assert_eq!(paused.current(), expected.current());
 }
+
+/// A figure that begins to fall with all its limbs at one speed.
+fn thrown(figures: &animation::Library, at: Vec3, speed: Vec3, spin: Vec3) -> (Scene, Doll) {
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    scene.world.get_mut::<Transform>(figure).unwrap().position = at;
+    scene.animate(figures);
+    begin(&mut scene.world, figures, figure, Blow::default()).unwrap();
+    scene.tick(figures);
+    let doll = scene.world.get::<Doll>(figure).unwrap().clone();
+    for &limb in &doll.limbs {
+        let body = scene.world.get_mut::<Body>(limb).unwrap();
+        (body.velocity, body.spin) = (speed, spin);
+    }
+    (scene, doll)
+}
+
+/// The largest distance between the two ends of a joint, in metres.
+fn gap(scene: &Scene, doll: &Doll) -> f64 {
+    let end = |limb, at: Vec3| {
+        let place = scene.world.get::<Transform>(limb).unwrap();
+        place.position + place.rotation * at
+    };
+    let gaps = doll.limbs.iter().filter_map(|&limb| {
+        let (here, there) = scene.solver.joint_anchors(limb)?;
+        Some(end(limb, here).distance_to(end(scene.world.get::<Joint>(limb)?.to?, there)))
+    });
+    gaps.fold(0., f64::max)
+}
+
+#[test]
+fn a_fast_and_spinning_figure_stays_whole_at_a_thin_wall() {
+    let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    for spin in [Vec3::ZERO, Vec3::UP * 3000., Vec3::FORWARD * 3000., Vec3::RIGHT * 3000.] {
+        for phase in 0..4 {
+            let (mut scene, doll) = thrown(&figures, Vec3::UP, Vec3::RIGHT * 10., spin);
+            let wall = scene.world.spawn("wall");
+            let x = 1.2 + phase as f32 * 0.04;
+            scene.world.with(wall, Transform::at(Vec3::new(x, 3., 0.)));
+            scene.world.with(wall, Collider::cuboid(Vec3::new(0.02, 12., 20.)));
+            for tick in 0..60 {
+                scene.tick(&figures);
+                let gap = gap(&scene, &doll) * 1e3;
+                assert!(gap < 80., "{spin:?} {phase}: {gap} mm on tick {tick}");
+                let behind = |&&limb: &&Entity| scene.world.get::<Transform>(limb).unwrap().position.x > x;
+                assert_eq!(doll.limbs.iter().find(behind), None, "{spin:?} {phase}: through on tick {tick}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_figure_has_no_support_before_it_lands() {
+    let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let (mut scene, doll) = thrown(&figures, Vec3::UP * 2.5, Vec3::DOWN * 12., Vec3::ZERO);
+    let mut landed = None;
+    for tick in 0..30 {
+        scene.tick(&figures);
+        let low = |&limb: &Entity| {
+            let (a, b, radius) = scene.world.get::<Collider>(limb)?.capsule_at(scene.world.get(limb)?)?;
+            Some(a.y.min(b.y) - radius)
+        };
+        let lowest = doll.limbs.iter().filter_map(low).fold(f32::MAX, f32::min);
+        if supported(&scene.solver, &doll) {
+            landed.get_or_insert((tick, lowest));
+        } else {
+            assert!(landed.is_some() || lowest > 0., "{lowest} m in the floor on tick {tick}");
+        }
+    }
+    let (tick, lowest) = landed.expect("it falls on the floor");
+    assert!(lowest < 0.05, "supported {lowest} m above the floor on tick {tick}");
+}
+
+#[test]
+fn a_figure_comes_to_rest_on_a_mesh_and_on_heights() {
+    use crate::physics::Shape;
+    let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let points = [(-9., -9.), (9., -9.), (9., 9.), (-9., 9.), (0., 0.)].map(|(x, z)| Vec3::new(x, 0., z)).to_vec();
+    let triangles = vec![[4, 1, 0], [4, 2, 1], [4, 3, 2], [4, 0, 3]];
+    let heights = Shape::Heights { size: agentengine_core::Vec2::splat(18.), columns: 19, heights: vec![0.; 19 * 19] };
+    for ground in [Shape::Mesh { points, triangles }, heights] {
+        let mut scene = Scene::new();
+        let floor = scene.world.find("floor").unwrap();
+        scene.world.with(floor, Transform::default()).with(floor, Collider::from(ground));
+        let figure = scene.figure("move");
+        scene.animate(&figures);
+        begin(&mut scene.world, &figures, figure, Blow { at: Vec3::UP, way: Vec3::RIGHT * 12. }).unwrap();
+        // After six seconds it is put to sleep even without support.
+        let rest = (0..350).find(|_| {
+            scene.tick(&figures);
+            scene.world.get::<Doll>(figure).unwrap().phase == DollPhase::Lying
+        });
+        assert!(rest.is_some(), "it never felt the ground below it");
+        assert!(scene.world.get::<Transform>(figure).unwrap().position.y.abs() < 0.05);
+    }
+}
+
+#[test]
+fn a_figure_thrown_up_through_a_one_way_board_lands_on_it() {
+    let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let (mut scene, doll) = thrown(&figures, Vec3::UP * 0.05, Vec3::UP * 11., Vec3::ZERO);
+    let board = scene.world.spawn("board");
+    scene.world.with(board, Transform::at(Vec3::UP * 2.5));
+    scene.world.with(board, Collider::cuboid(Vec3::new(12., 0.05, 12.)).one_way());
+    let hips = |scene: &Scene| scene.world.get::<Transform>(doll.limbs[0]).unwrap().position.y;
+    let mut top = 0f32;
+    for tick in 0..240 {
+        scene.tick(&figures);
+        top = top.max(hips(&scene));
+        let gap = gap(&scene, &doll) * 1e3;
+        assert!(tick >= 60 || gap < 5., "the board pulled a joint {gap} mm open on tick {tick}");
+    }
+    assert!(top > 5., "the board stopped it at {top} m");
+    assert!(hips(&scene) > 2.5, "it fell back through the board to {} m", hips(&scene));
+}
+
+#[test]
+fn a_heavy_chest_does_not_fold_a_light_spine() {
+    let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    let spine = &plan.limbs[1];
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    scene.animate(&figures);
+    begin(&mut scene.world, &figures, figure, Blow { at: Vec3::UP * 0.4, way: Vec3::DOWN * 30. }).unwrap();
+    for tick in 0..200 {
+        scene.tick(&figures);
+        let doll = scene.world.get::<Doll>(figure).unwrap();
+        let turn = |i: usize| scene.world.get::<Transform>(doll.limbs[i]).unwrap().rotation;
+        let over = spine.excess(turn(0).inverse() * turn(1)).into_iter().fold(0., f32::max);
+        assert!(over < 25., "{over}° past its limit on tick {tick}");
+    }
+}
+
+#[test]
+fn live_capsules_include_the_scale_applied_to_the_limb() {
+    let place = Transform::default().scaled(Vec3::new(2., 3., 1.));
+    let shape = Collider::capsule(0.1, 0.6).at(Vec3::UP);
+    let (a, b, r) = shape.capsule_at(&place).unwrap();
+    assert!((r - 0.2).abs() < 1e-6);
+    assert!((a.y - 2.3).abs() < 1e-6 && (b.y - 3.7).abs() < 1e-6);
+}

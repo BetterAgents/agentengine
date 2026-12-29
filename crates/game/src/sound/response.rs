@@ -172,6 +172,12 @@ impl Responses {
         })
     }
 
+    /// Whether `next` belongs to another room than what plays in the slot, or to the same one after a cut.
+    pub(super) fn another(&self, slot: usize, next: Option<&Rc<Active>>) -> bool {
+        let same = |old: &Active, new: &Active| old.whose == new.whose && old.world.ptr_eq(&new.world);
+        next.is_some_and(|new| self.playing[slot].as_deref().is_none_or(|old| !same(old, new)))
+    }
+
     pub(super) fn accepted(&mut self, slot: usize, keep: Option<Rc<Active>>) {
         self.playing[slot] = keep;
     }

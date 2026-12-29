@@ -11,7 +11,11 @@ impl Library {
     /// As [`crate::animate_at`], returning the figures that crossed a handover time this step.
     #[doc(hidden)]
     pub fn animate_collect(&self, world: &mut World, seconds: f64, tick: u64) -> Vec<Entity> {
-        self.with_handovers(world, |_| true, |world| crate::library::advance(world, self, seconds, tick))
+        self.with_handovers(
+            world,
+            |_| true,
+            |world| crate::library::advance(world, self, seconds, tick, &Default::default()),
+        )
     }
 
     /// Keep adjacent samples only for the figures this animation pass advances.
@@ -140,7 +144,7 @@ impl DollStart {
         // its target before step decides whether the weight and time advance.
         crate::attach::hold_for(world, library, figure, &mut next);
         let size = own.build.map_or(1., crate::Build::stride);
-        let (travel, _) = next.step(&machine, Tick::DT, size, figure, tick);
+        let (travel, _) = next.step(&machine, Tick::DT, size, figure, tick, None);
         if let Some(mut transform) = world.get::<Transform>(figure).copied() {
             travel.apply(Some(&mut transform), size);
             // Keep the same order of multiplication as World::global.
