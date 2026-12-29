@@ -47,7 +47,7 @@ pub(crate) fn changed(all: &[(u64, u64, usize)], end: usize) -> Option<String> {
 fn pressed<'a, G: Game>(hands: impl Iterator<Item = &'a Hands<G>>) -> String {
     // From and to of each time.
     let mut all: BTreeMap<String, Vec<[usize; 2]>> = BTreeMap::new();
-    for (i, (controls, commands)) in hands.enumerate() {
+    for (i, Hands { controls, commands, .. }) in hands.enumerate() {
         let sent = commands.iter().filter_map(|command| variant(command)).map(|name| format!("sent {name}"));
         for name in names(controls).into_iter().chain(sent) {
             let times = all.entry(name).or_default();

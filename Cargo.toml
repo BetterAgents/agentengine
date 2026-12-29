@@ -39,6 +39,9 @@ agentengine-gpu = { path = "crates/gpu" }
 agentengine-render = { path = "crates/render" }
 agentengine-canvas = { path = "crates/canvas" }
 agentengine-audio = { path = "crates/audio" }
+agentengine-voice = { path = "crates/voice" }
+agentengine-mods = { path = "crates/mods" }
+agentengine-mod = { path = "crates/mod-guest" }
 agentengine-platform = { path = "crates/platform" }
 agentengine-assets = { path = "crates/assets" }
 agentengine-remote = { path = "crates/remote" }
@@ -82,19 +85,24 @@ notify = "9"
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false }
 objc2-foundation = { version = "=0.3.2", default-features = false }
+opus-pure = "=0.2.7"
 png = "0.18"
 pollster = "1"
 rayon = "1.12"
+realfft = "3.5"
 resvg = { version = "=0.51.0", default-features = false }
 rtrb = "=0.4.1"
 same-file = "=1.0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11"
+sonora = "=0.3.0"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 toml = { version = "1", features = ["preserve_order"] }
 unicode-linebreak = "=0.1.5"
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch", "deterministic"] }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime"] }
 wgpu = { version = "31", default-features = false, features = ["std", "metal", "dx12", "wgsl", "naga-ir"] }
 winit = "0.30"
 # Only the plain coder is used, not old formats and dictionaries.

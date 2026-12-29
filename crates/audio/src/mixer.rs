@@ -1,10 +1,12 @@
 use crate::{
-    Air, Frame, Listener, LowPass, Reverb, Source, Spatial, db_to_linear,
+    Air, Frame, Listener, LowPass, Place, Source, Spatial, Tap,
+    air::Shared,
+    db_to_linear,
     dsp::{Coeff, Filter},
-    reverb::Unit,
+    respond::Unit,
     source::Cursor,
 };
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, Vec3};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc,
@@ -36,6 +38,8 @@ pub struct Player {
     pub polyphony: usize,
     /// Per-play offset in seconds. Updates leave running voices in place.
     pub start_seconds: Option<f64>,
+    /// Delay before the first sample, in seconds from 0 to 10.
+    pub after: f32,
     pub volume_db: f32,
     pub pitch: f32,
     pub bus: usize,
@@ -53,6 +57,7 @@ impl Default for Player {
             id: 0,
             polyphony: 1,
             start_seconds: None,
+            after: 0.,
             volume_db: 0.,
             pitch: 1.,
             bus: 0,
@@ -106,7 +111,7 @@ pub struct Bus {
 #[derive(Clone)]
 pub struct Playback {
     position: Arc<AtomicU64>,
-    air: Arc<AtomicU64>,
+    air: Arc<Shared>,
     duration: f64,
 }
 impl Playback {
@@ -123,8 +128,11 @@ impl Playback {
     }
     /// What lies between this play and the ear from now on. It takes no command, so it can change
     /// for each sound in each picture. The change is smooth over 512 frames.
+    /// Out-of-range values leave the previous settings in place.
     pub fn set_air(&self, air: Air) {
-        self.air.store(air.pack(), Ordering::Relaxed);
+        if air.good() {
+            self.air.store(air.for_mixer());
+        }
     }
 }
 
@@ -151,7 +159,7 @@ pub struct Controller {
     returned: Consumer<Spent>,
     outstanding: usize,
     rate: Arc<AtomicU32>,
-    rooms: [Option<(Reverb, u32)>; ROOMS],
+    rooms: [Option<(Place, u32)>; ROOMS],
 }
 
 fn full() -> Fault {
@@ -161,6 +169,7 @@ fn validate(p: Player) -> Result<()> {
     if p.bus >= BUSES
         || p.polyphony == 0
         || p.start_seconds.is_some_and(|t| !t.is_finite() || t < 0.)
+        || !(0. ..=10.).contains(&p.after)
         || !p.pitch.is_finite()
         || p.pitch <= 0.
         || !valid_volume(p.volume_db)
@@ -179,7 +188,8 @@ fn validate(p: Player) -> Result<()> {
                 || !valid_volume(s.max_db)
         })
     {
-        return Err(Fault::new("Invalid audio player settings"));
+        return Err(Fault::new("Invalid audio player settings")
+            .fix("check the bus, pitch, volume, position, air and start times of the player"));
     }
     Ok(())
 }
@@ -218,9 +228,10 @@ impl Controller {
                 return Err(full());
             }
             let cursor = source.start(player.start_seconds);
+            let air = player.air.for_mixer();
             let handle = Playback {
                 position: Arc::new(AtomicU64::new(cursor.position(source.rate).to_bits())),
-                air: Arc::new(AtomicU64::new(player.air.pack())),
+                air: Arc::new(Shared::new(air)),
                 duration: source.duration(),
             };
             commands.push(Command::Play(Box::new(Voice {
@@ -231,7 +242,9 @@ impl Controller {
                 gain: Ramp::default(),
                 shelf: Filter::default(),
                 muffle: Filter::default(),
-                air: 0,
+                air,
+                version: 0,
+                filtered: false,
                 sent: Ramp::default(),
                 begin: 0,
                 end: None,
@@ -272,11 +285,11 @@ impl Controller {
     /// What answers in one of the [`ROOMS`] slots: each play says with [`Air::rooms`] how much it sends
     /// there. A slot that sounds falls silent before it becomes another place, so use the two in turns to
     /// go from one place to the next. Call it as often as you like: the same place again costs nothing.
-    pub fn room(&mut self, slot: usize, room: Option<Reverb>) -> Result<()> {
+    pub fn room(&mut self, slot: usize, room: Option<Place>) -> Result<()> {
         if slot >= ROOMS {
             return Err(Fault::new(format!("there is no room {slot}")).fix(format!("use a slot below {ROOMS}")));
         }
-        room.iter().try_for_each(Reverb::check)?;
+        room.iter().try_for_each(Place::check)?;
         // The device can have changed. Then the delays have to be made for its rate.
         let rate = self.rate.load(Ordering::Relaxed);
         let wanted = room.map(|room| (room, rate));
@@ -287,12 +300,30 @@ impl Controller {
         if self.outstanding >= COMMANDS || self.queue.is_full() {
             return Err(full());
         }
-        let unit = room.map(|room| Box::new(Unit::new(&room, rate)));
+        let unit = wanted.as_ref().map(|(room, rate)| Box::new(Unit::new(room, *rate)));
         let more = usize::from(unit.is_some());
         self.queue.push(Command::Room(slot, unit)).map_err(|_| full())?;
         self.outstanding += more;
         self.rooms[slot] = wanted;
         Ok(())
+    }
+    /// Direction of a room's answer. Zero is all around, unit length is entirely from that direction.
+    pub fn turn_room(&mut self, slot: usize, from: Vec3) -> Result<()> {
+        if slot >= ROOMS {
+            return Err(Fault::new(format!("there is no room {slot}")).fix(format!("use a slot below {ROOMS}")));
+        }
+        if !from.is_finite() || from.length() > 1.000001 {
+            return Err(Fault::new("invalid direction of the room").fix("use a finite vector of length at most 1"));
+        }
+        Err(Fault::new("turning a room is not built yet").fix("leave the echo all around"))
+    }
+    /// A mono copy of the output. Reads are empty in this build.
+    pub fn tap(&mut self) -> Tap {
+        Tap { rate: self.rate.load(Ordering::Relaxed) }
+    }
+    /// Share of a block's time used for mixing. Zero until measured.
+    pub fn load(&self) -> f32 {
+        0.
     }
     pub fn seek(&mut self, id: u32, seconds: f64) -> Result<()> {
         self.seek_together(&[id], seconds)
@@ -389,8 +420,10 @@ struct Voice {
     shelf: Filter,
     /// What a wall leaves. It is only in the way of voices that ever had one.
     muffle: Filter,
-    /// What `air` was last, packed.
-    air: u64,
+    /// Last complete value, retained while a writer is busy.
+    air: Air,
+    version: u64,
+    filtered: bool,
     sent: Ramp,
     /// Where in the block it begins, while it waits for its moment.
     begin: usize,
@@ -443,8 +476,10 @@ impl Voice {
             return !self.stopping;
         }
         let p = self.player;
-        let bits = self.handle.air.load(Ordering::Relaxed);
-        let air = Air::unpack(bits);
+        if let Some(air) = self.handle.air.changed(&mut self.version) {
+            self.air = air;
+        }
+        let air = self.air;
         if !self.stopping && !self.paused {
             let frames = (p.glide * rate as f32) as usize;
             let volume = db_to_linear(p.volume_db);
@@ -456,10 +491,9 @@ impl Voice {
             } else {
                 ([volume; 2], volume)
             };
-            if bits != 0 {
-                let wall = air.gain();
-                gain = [gain[0] * wall, gain[1] * wall];
-                self.sent.within(air.rooms.map(|room| room * near * wall * bus), frames);
+            if air.gain != 1. || air.rooms != [0.; ROOMS] {
+                gain = [gain[0] * air.gain, gain[1] * air.gain];
+                self.sent.within(air.rooms.map(|room| room * near * air.gain * bus), frames);
             } else {
                 self.sent.within([0.; 2], frames);
             }
@@ -472,18 +506,16 @@ impl Voice {
             self.gain.jump();
             self.sent.jump();
             self.muffle.configure(air.filter(rate), 0);
-            self.air = bits;
             if p.spatial.is_some() {
                 for _ in 0..64 {
                     self.shelf.process([0.; 2]);
                 }
             }
         }
-        // From here on each frame goes through the wall, also when it has none any more: a filter that
-        // stops in the middle would click.
-        let walled = bits != 0 || self.air != 0;
-        if walled {
-            self.air = bits | 1 << 63;
+        // A room send also kept the old filter running at unity. The next wall
+        // needs those last samples, even if the send has since stopped.
+        self.filtered |= air.cutoff_hz != f32::INFINITY || air.rooms != [0.; ROOMS];
+        if self.filtered {
             self.muffle.configure(air.filter(rate), BLOCK as u32);
         }
         let heard = !self.sent.silent() || self.sent.target != [0.; 2];
@@ -496,7 +528,7 @@ impl Voice {
             let Some(mut frame) = self.cursor.sample(&mut self.source, step) else {
                 return false;
             };
-            if walled {
+            if self.filtered {
                 frame = self.muffle.process(frame);
             }
             if heard {
@@ -519,7 +551,7 @@ impl Voice {
 }
 
 /// A slot for a place that answers.
-struct Place {
+struct Slot {
     unit: Option<Box<Unit>>,
     /// Who takes over once the present one is silent, which can be nobody.
     next: Option<Box<Unit>>,
@@ -528,12 +560,12 @@ struct Place {
     fed: Ramp,
     input: [f32; BLOCK],
 }
-impl Default for Place {
+impl Default for Slot {
     fn default() -> Self {
         Self { unit: None, next: None, leaving: false, gain: Ramp::default(), fed: Ramp::default(), input: [0.; BLOCK] }
     }
 }
-impl Place {
+impl Slot {
     /// Lets another one in, and returns the one that is out of use.
     fn enter(&mut self, unit: Option<Box<Unit>>) -> Option<Box<Unit>> {
         if self.unit.is_some() {
@@ -641,7 +673,7 @@ pub struct Mixer {
     #[allow(clippy::vec_box)]
     voices: Vec<Box<Voice>>,
     buses: Vec<Channel>,
-    rooms: Box<[Place; ROOMS]>,
+    rooms: Box<[Slot; ROOMS]>,
     /// What the whole is turned down by, as long as it is louder than a loudspeaker can be.
     held: f32,
 }
@@ -655,7 +687,7 @@ impl Mixer {
         let rate = rate.max(1);
         let told = Arc::new(AtomicU32::new(rate));
         (
-            Controller { queue: tx, returned: rx, outstanding: 0, rate: told.clone(), rooms: [None; ROOMS] },
+            Controller { queue: tx, returned: rx, outstanding: 0, rate: told.clone(), rooms: Default::default() },
             Self {
                 rate,
                 told,
