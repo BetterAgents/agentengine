@@ -49,6 +49,17 @@ pub(super) struct Cache {
     pub show: bool,
 }
 
+/// Instance and material indices always come from one batch. A probe bake
+/// supplies its own layer selection and never borrows the player's TLAS.
+pub(super) struct Source<'a> {
+    pub scene: &'a crate::Scene,
+    pub batch: &'a Batch,
+    pub materials: &'a Materials,
+    /// Distance selection in scene axes relative to batch.origin.
+    pub eye: [f64; 3],
+    pub overlay: Option<(&'a View, [u32; 2])>,
+}
+
 impl Cache {
     pub fn prepare(&mut self, gpu: &Gpu, shaders: &Path, sealed: bool) {
         if !sealed && self.tools.is_none() {
@@ -58,6 +69,26 @@ impl Cache {
 
     pub fn layout(&self) -> Option<&BindGroupLayout> {
         Some(&self.tools.as_ref()?.as_ref().ok()?.layout)
+    }
+
+    /// Build in the caller's graph. Use the returned group in the same
+    /// recording. Keep separate history for each view or probe batch.
+    pub fn trace(
+        &mut self,
+        gpu: &Gpu,
+        graph: &mut Graph,
+        source: Source<'_>,
+        previous: Option<Traced>,
+        report: &mut RayReport,
+    ) -> Result<Traced> {
+        // Never rewrite the inputs of an earlier query in the recording.
+        let old = previous.filter(|t| t.recording.strong_count() == 0);
+        *report = RayReport::default();
+        let result = self.build(gpu, graph, source, old, report);
+        // An aborted build has not entered the graph. Drop its new meshes
+        // before another batch in this recording can find them.
+        self.collect();
+        result
     }
 
     pub fn collect(&mut self) {
@@ -75,6 +106,7 @@ struct Placement {
 pub(super) struct Traced {
     pub group: BindGroup,
     pub revision: u64,
+    recording: std::sync::Weak<()>,
     tools: Arc<Tools>,
     overlay: Option<Overlay>,
     tlas: Tlas,
@@ -151,30 +183,27 @@ impl ScenePass {
         gpu.check()?;
         let mut report = RayReport::default();
         let previous = self.ray.take().and_then(|state| state.traced);
-        let build = || {
-            if view.environment.rays.is_none() {
-                return Err(Fault::new("The rays overlay needs a ray scene")
-                    .fix("Set rays = {} on the sky before opening the game"));
-            }
-            gpu.can_trace()?;
-            let tools = cache
-                .tools
-                .as_ref()
-                .ok_or_else(|| {
-                    Fault::new("Ray queries were not prepared before drawing")
-                        .fix("Load a view with rays or call Renderer::prepare_rays before finish_loading")
-                })?
-                .clone()?;
-            let mut camera = View::new(view, [self.width, self.height]);
+        let result = if view.environment.rays.is_some() {
+            let size = [self.width, self.height];
+            let mut camera = View::new(view, size);
             camera.pose = camera.pose.relative(self.batch.origin);
-            let picture = scene::Picture { scene, pass: self, camera, tools };
-            cache.build(gpu, graph, picture, previous, &mut report)
+            let source = Source {
+                scene,
+                batch: &self.batch,
+                materials: &self.materials,
+                eye: camera.pose.origin,
+                overlay: cache.show.then_some((&camera, size)),
+            };
+            cache.trace(gpu, graph, source, previous, &mut report)
+        } else {
+            drop(previous);
+            cache.collect();
+            Err(Fault::new("The rays overlay needs a ray scene")
+                .fix("Set rays = {} on the sky before opening the game"))
         };
-        let traced = match build() {
+        let traced = match result {
             Ok(scene) => Some(scene),
             Err(error) => {
-                // No failed build is inserted into the picture. In particular
-                // its mesh builds must not be reused later in this recording.
                 let mut reason = gpu.check().err().unwrap_or(error);
                 if reason.fix.is_empty() {
                     reason = reason.fix("Reduce the nearby scene or leave out rays on the sky");
@@ -184,7 +213,6 @@ impl ScenePass {
             }
         };
         self.ray = Some(Box::new(State { report, traced }));
-        cache.collect();
         Ok(())
     }
 }

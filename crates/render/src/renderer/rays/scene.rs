@@ -1,16 +1,8 @@
 //! Build into a separate command buffer. Only a complete, validated scene
 //! enters the graph. No queue wait or submission in the middle of a picture.
 use super::*;
-use crate::Scene;
 use agentengine_gpu::initialized;
 use mesh::{Face, Input};
-
-pub(super) struct Picture<'a> {
-    pub scene: &'a Scene,
-    pub pass: &'a ScenePass,
-    pub camera: View,
-    pub tools: Arc<Tools>,
-}
 
 fn too_large() -> Fault {
     Fault::new("The ray scene exceeds the device limit for a storage table")
@@ -46,17 +38,24 @@ impl Cache {
         &mut self,
         gpu: &Gpu,
         graph: &mut Graph,
-        picture: Picture<'_>,
+        source: Source<'_>,
         mut old: Option<Traced>,
         report: &mut RayReport,
     ) -> Result<Traced> {
-        let Picture { scene, pass, camera, tools } = picture;
-        let batch = &pass.batch;
-        let materials = &pass.materials;
+        gpu.can_trace()?;
+        let tools = self
+            .tools
+            .as_ref()
+            .ok_or_else(|| {
+                Fault::new("Ray queries were not prepared before drawing")
+                    .fix("Load a view with rays or call Renderer::prepare_rays before finish_loading")
+            })?
+            .clone()?;
+        let Source { scene, batch, materials, eye, overlay } = source;
         let limits = gpu.device.limits();
         let limit = select::MAX.min(limits.max_tlas_instance_count as usize);
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
-        let chosen = select::near(scene, batch, materials, camera.pose.origin, limit, report);
+        let chosen = select::near(scene, batch, materials, eye, limit, report);
         let count = chosen.len();
         report.instances = count;
         let palette = Palette::prepare(gpu, batch, materials, &chosen, old.as_ref().map(|o| &o.palette))?;
@@ -130,13 +129,13 @@ impl Cache {
         };
         report.bytes = faces.size() + table.size() + palette.bytes as u64;
 
-        let overlay = if self.show {
+        let overlay = if let Some((camera, [width, height])) = overlay {
             let overlay = match old.as_mut().and_then(|o| o.overlay.take()) {
                 Some(overlay) => overlay,
-                None => Overlay::new(gpu, &tools, [pass.width, pass.height])?,
+                None => Overlay::new(gpu, &tools, [width, height])?,
             };
-            overlay.update(gpu, &camera);
-            report.queries = u64::from(pass.width) * u64::from(pass.height);
+            overlay.update(gpu, camera);
+            report.queries = u64::from(width) * u64::from(height);
             Some(overlay)
         } else {
             None
@@ -187,6 +186,20 @@ impl Cache {
         gpu.check()?;
         graph.insert(gpu, buffer);
         report.revision = revision;
-        Ok(Traced { group, revision, tools, overlay, tlas, shapes, faces, palette, table, rows, origin, placements })
+        Ok(Traced {
+            group,
+            revision,
+            recording: graph.recording(),
+            tools,
+            overlay,
+            tlas,
+            shapes,
+            faces,
+            palette,
+            table,
+            rows,
+            origin,
+            placements,
+        })
     }
 }

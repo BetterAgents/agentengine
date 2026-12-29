@@ -105,6 +105,10 @@ impl Queries {
 
     pub fn record(&self, gpu: &Gpu, graph: &mut Graph, renderer: &Renderer, rays: &[Ray]) -> Result<Buffer> {
         let scene = renderer.ray_group().ok_or_else(|| unavailable(renderer))?;
+        self.group(gpu, graph, scene, rays)
+    }
+
+    pub fn group(&self, gpu: &Gpu, graph: &mut Graph, scene: &BindGroup, rays: &[Ray]) -> Result<Buffer> {
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
         let buffer = initialized(gpu, "test rays", bytemuck::cast_slice(rays), usage)?;
         let read = gpu.device.create_buffer(&BufferDescriptor {

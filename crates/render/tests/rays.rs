@@ -309,6 +309,42 @@ fn two_views_can_share_a_build_and_abandoning_one_never_publishes_it() -> Result
 }
 
 #[test]
+fn a_probe_layer_and_the_eye_keep_distinct_groups_until_submission() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let mesh = Mesh::single(panel())?;
+    scene.add(Node::from(mesh.clone()).material(paint()).at(at(0., -2.)));
+    let blue = Material::new(Standard { albedo: Color::rgb(0., 0., 1.), ..Default::default() });
+    let mut proxy = Node::from(mesh).material(blue).at(at(0., -5.));
+    proxy.layers = 2;
+    scene.add(proxy);
+    let player = View { layers: 1, ..view() };
+    let probes = View { layers: 2, ..view() };
+    let Stage { mut graph, mut r, queries, pipelines, .. } = Stage::new(&gpu, 1, &scene, &player)?;
+    r.set_ray_overlay(true);
+    r.record(&gpu, &mut graph, &scene, &player)?;
+    let eye = r.ray_group().unwrap().clone();
+    assert_eq!(r.ray_report().unwrap().queries, 96 * 64);
+    r.set_ray_overlay(false);
+    r.record(&gpu, &mut graph, &scene, &probes)?;
+    let report = r.ray_report().unwrap();
+    assert_eq!((report.instances, report.built, report.queries), (1, 0, 0));
+    // Query both groups after recording the second. Neither build has been submitted.
+    let rays = [forward(0., 10.)];
+    let a = queries.group(&gpu, &mut graph, &eye, &rays)?;
+    let b = queries.record(&gpu, &mut graph, &r, &rays)?;
+    let frame = graph.submit(&gpu)?;
+    let first = query::read(&gpu, &a, frame.index.clone())?[0];
+    let second = query::read(&gpu, &b, frame.index)?[0];
+    first.check(2., true);
+    second.check(5., true);
+    assert_eq!(first.glow_rough[1], 2.);
+    assert_eq!(second.color_metal[..3], [0., 0., 1.]);
+    assert_eq!(gpu.pipelines_made(), pipelines);
+    Ok(())
+}
+
+#[test]
 fn a_new_mesh_is_visible_to_the_first_query_in_its_recording() -> Result<()> {
     let Some(gpu) = device()? else { return Ok(()) };
     let mut scene = Scene::new();

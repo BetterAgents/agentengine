@@ -23,7 +23,7 @@ pub(super) struct Resources {
     pub samples: [u32; 4],
     pub layouts: Layouts,
     pub pages: super::world::Pages,
-    rays: super::rays::Cache,
+    pub rays: super::rays::Cache,
     pub programs: materials::Programs,
     pub textures: materials::Textures,
     pub copy: Arc<TextureBlitter>,
