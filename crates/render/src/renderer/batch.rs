@@ -109,6 +109,7 @@ impl Lists {
 pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
     pub blockers: Option<Arc<crate::Blockers>>,
+    pub panels: super::probes::Panels,
     pub lists: Option<Box<Lists>>,
     pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
@@ -302,7 +303,17 @@ impl Batch {
         result.assemblies = assemblies;
         result.sky = view.environment.behind().map(&mut material);
         result.post = view.environment.post().map(material);
+        result.update_panels(scene, &view.environment);
         result
+    }
+
+    /// Only when adopting a draw list, never while following a pending view.
+    pub fn update_panels(&mut self, scene: &Scene, env: &Environment) {
+        let Some(lists) = &self.lists else { return };
+        self.panels = super::probes::Panels::visible(env, |id| {
+            let Some(cell) = scene.cell(id) else { return scene.get(id).is_some() };
+            lists.cells.get(cell).and_then(|nodes| nodes.get(&id)).is_some_and(|range| !range.is_empty())
+        });
     }
 
     /// A visible cell still needs its old mesh and rows while the replacement

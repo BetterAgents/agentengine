@@ -18,6 +18,8 @@ use agentengine_gpu::{Pipeline, Pipelines, wgpu::*};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 
+pub(super) mod live;
+
 /// Four numbers of 24 bits, see `surface_packed` in `include/exit.wgsl`.
 const PACKED: TextureFormat = TextureFormat::Rgba32Float;
 /// The way to the nearest and to the furthest thing that a probe can see, in metres. A probe would look through a wall
@@ -391,13 +393,13 @@ impl Set {
         tools.compile(gpu, &cache.layouts, used)?;
         Ok(set)
     }
-    fn write(&self, gpu: &Gpu, faces: &[Face]) {
+    fn frame_bytes(&self, gpu: &Gpu, faces: &[Face]) -> Vec<u8> {
         let step = stride(&gpu.device);
         let mut bytes = vec![0; step * faces.len()];
         for (to, face) in bytes.chunks_mut(step).zip(faces) {
             to[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&face.frame));
         }
-        gpu.queue.write_buffer(&self.frames, 0, &bytes);
+        bytes
     }
 
     /// Draw what these probes see, no more than `FACES` of them.
@@ -410,7 +412,7 @@ impl Set {
             (0..6).map(move |face| Face::of_cube(eye, face, wide, [NEAR, FAR], [x + face as u32 * SIDE, y], SIDE))
         };
         let faces: Vec<Face> = probes.iter().enumerate().flat_map(of_probe).collect();
-        self.write(gpu, &faces);
+        gpu.queue.write_buffer(&self.frames, 0, &self.frame_bytes(gpu, &faces));
         // The simpler versions of a mesh are chosen for a finer picture, as somebody asks it where the walls are.
         let calls = jobs::map(&faces, |face| {
             self.world.plan(&self.materials, &face.view, &[vec![], vec![], vec![]], 16 * SIDE).opaque
@@ -555,6 +557,18 @@ struct Run<'a> {
     lamps: TextureView,
     suns: Vec<TextureView>,
 }
+/// The shape of the shadows depends on where each lamp is. Its color can change without moving it.
+struct Lighting {
+    jobs: Vec<Job>,
+    faces: Vec<Face>,
+    suns: Vec<Face>,
+    lamps: [u32; 2],
+}
+
+fn lamp_side(source: &Source) -> u32 {
+    let range = 1. / f64::from(f32::from_bits(source[4]));
+    if range > FAR_LAMP { FAR_LAMP_SIDE } else { LAMP_SIDE }
+}
 /// How much a run needs.
 #[derive(Default)]
 struct Room {
@@ -566,6 +580,13 @@ struct Room {
     lamps: [u32; 2],
     suns: u32,
 }
+fn shadow_map(device: &Device, label: &str, width: u32, height: u32) -> TextureView {
+    let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    let extent = Extent3d { width, height, depth_or_array_layers: 1 };
+    let texture = agentengine_gpu::texture(device, label, extent, SHADOW, 1, usage);
+    texture.create_view(&Default::default())
+}
+
 impl<'a> Run<'a> {
     fn new(gpu: &'a Gpu, tools: &'a Tools, set: &'a Set, places: &[u32], room: Room) -> Self {
         let device = &gpu.device;
@@ -576,12 +597,6 @@ impl<'a> Run<'a> {
                 usage: usage | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
-        };
-        let map = |label, width, height| {
-            let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
-            let extent = Extent3d { width, height, depth_or_array_layers: 1 };
-            let texture = agentengine_gpu::texture(device, label, extent, SHADOW, 1, usage);
-            texture.create_view(&Default::default())
         };
         let storage = BufferUsages::STORAGE;
         let sun = SUN_SIDE.pow(room.suns.min(1));
@@ -595,8 +610,8 @@ impl<'a> Run<'a> {
                 let format = TextureFormat::Rgba16Float;
                 solid(gpu, "light of probes", set.plan.lights(), format, TextureUsages::STORAGE_BINDING)
             }),
-            lamps: map("lamps of probes", room.lamps[0].max(1), room.lamps[1].max(1)),
-            suns: (0..room.suns.max(1)).map(|_| map("sun of probes", sun, sun)).collect(),
+            lamps: shadow_map(device, "lamps of probes", room.lamps[0].max(1), room.lamps[1].max(1)),
+            suns: (0..room.suns.max(1)).map(|_| shadow_map(device, "sun of probes", sun, sun)).collect(),
             gpu,
             tools,
             set,
@@ -718,8 +733,7 @@ impl Set {
         Ok(words.as_chunks::<4>().0.iter().take(self.plan.parts).map(|b| u32::from_le_bytes(*b)).collect())
     }
 
-    /// Where the light of these sources goes, no more than `AT_ONCE` of them.
-    pub fn light(&self, gpu: &Gpu, tools: &Tools, bake: &Bake, sources: &[Source]) -> Result<Vec<Vec<Light>>> {
+    fn lighting(&self, sources: &[Source]) -> Lighting {
         let count = self.plan.count;
         let (mut jobs, mut faces, mut suns) = (Vec::new(), Vec::new(), Vec::new());
         // How large the picture with the maps of all lamps is.
@@ -745,7 +759,7 @@ impl Set {
                     let far = 1. / f64::from(job.inv_radius);
                     // With a fixed one 16 bits would be too few to tell far walls apart.
                     let near = f64::from(number(10));
-                    let side = if far > FAR_LAMP { FAR_LAMP_SIDE } else { LAMP_SIDE };
+                    let side = lamp_side(source);
                     let k = near / (far - near);
                     job.depth = [-k as f32, (k * far) as f32];
                     (job.row, job.texels) = (lamps[1], side as f32);
@@ -760,13 +774,20 @@ impl Set {
             }
             jobs.push(job);
         }
+        Lighting { jobs, faces, suns, lamps }
+    }
+
+    /// Where the light of these sources goes, no more than `AT_ONCE` of them.
+    pub fn light(&self, gpu: &Gpu, tools: &Tools, bake: &Bake, sources: &[Source]) -> Result<Vec<Vec<Light>>> {
+        let count = self.plan.count;
+        let Lighting { jobs, mut faces, mut suns, lamps } = self.lighting(sources);
         let room = Room { sums: 3 * count * sources.len(), lamps, suns: suns.len() as u32, found: 0 };
         let run = Run::new(gpu, tools, self, &bake.places, room);
         run.write(&jobs);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let start = faces.len();
         faces.append(&mut suns);
-        self.write(gpu, &faces);
+        gpu.queue.write_buffer(&self.frames, 0, &self.frame_bytes(gpu, &faces));
         self.shade(&mut encoder, &run.lamps, &faces[..start], 0);
         for (i, sun) in faces[start..].iter().enumerate() {
             self.shade(&mut encoder, &run.suns[i], std::slice::from_ref(sun), start + i);

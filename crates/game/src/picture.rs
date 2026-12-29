@@ -203,6 +203,7 @@ pub struct Composed {
     pub overlay: sprite::Overlay,
     /// Whether the probes are drawn over it. Only the renderer knows their light.
     pub shows_probes: bool,
+    pub shows_rays: bool,
     pub weight: f64,
     /// How many commands of the canvas belong to a flat world, which particles are in front of.
     pub split: usize,
@@ -342,6 +343,16 @@ impl Composer {
         shot: &Shot,
         menus: &[(&Menu, [u32; 2])],
     ) -> Result<Composed> {
+        self.compose_for(session, shot, menus, false)
+    }
+
+    pub(crate) fn compose_for(
+        &mut self,
+        session: &Session<dyn AnyGame>,
+        shot: &Shot,
+        menus: &[(&Menu, [u32; 2])],
+        window: bool,
+    ) -> Result<Composed> {
         let size = shot.part.map_or(shot.size, |part| part.whole(shot.size));
         let enlarge = |look: View2| shot.part.map_or(look, |part| look.enlarge(part.zoom, size));
         let (game, wanted) = (&session.state.game, session.preferences());
@@ -449,6 +460,7 @@ impl Composer {
             split: 0,
             fonts: std::cell::RefCell::new(fonts),
         };
+        let original_eye = frame.eye;
         crate::crash::guard(|| session.state.game.draw(&mut frame))
             .map_err(|fault| Fault { cause: format!("{} while it drew", fault.cause), ..fault })?;
         let Frame {
@@ -671,6 +683,16 @@ impl Composer {
                 caption(&mut canvas, fonts, text, at, 13. * unit, *color, Align::Center);
             }
         }
+        let motion_overlay = shot.overlays.iter().any(|name| name == "motion");
+        if motion_overlay && eye.is_none() {
+            return Err(Fault::new("The motion overlay needs a 3D picture")
+                .fix("Use the game view with a camera and a visible mesh, or omit `--overlay motion`"));
+        }
+        if motion_overlay && !shot.bare {
+            crate::overlays::motion::legend(corner, seen.x, unit, |text, at, size, ink| {
+                caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
+            });
+        }
         if !shot.caption.is_empty() {
             let at = corner + Vec2::new(10. * unit, seen.y - 10. * unit);
             // The cells of a sheet are small, and their names have to be read all the same.
@@ -740,6 +762,15 @@ impl Composer {
             }
             self.stage.set_apart(world, &figures);
             probes::outdoors(&mut self.stage, world, &sky, &self.library, &mut lit.environment, &mut faults);
+            probes::blockers::add(
+                &mut lit.environment,
+                world,
+                &session.places,
+                shot.weight,
+                &self.library,
+                &self.stage,
+                &mut faults,
+            );
             if let Some(eye) = &eye {
                 probes::lamps(&mut self.stage, world, &sky, &self.library, eye.place.origin, &lit.environment);
             }
@@ -759,6 +790,12 @@ impl Composer {
                 }
             }
         }
+        let preferences = session.preferences();
+        let render_height = if shot.fine == 1 && shot.part.is_none() {
+            preferences.render_height.unwrap_or(sky.render_height)
+        } else {
+            0
+        };
         if let (Some(lit), Some(eye)) = (&mut lit, &eye) {
             if lit.environment.probes.is_none() && shot.overlays.iter().any(|own| own == "probes") {
                 let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
@@ -770,6 +807,20 @@ impl Composer {
             env.focus = auto.or_else(|| focus(eye, &self.stage.items, &mut faults));
             env.auto_exposure = !far && sky.auto_exposure == Some(true);
             env.motion = focus::motion(session, shot, eye, &self.stage, &self.library, motion, sky.motion_blur);
+            if motion_overlay
+                || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
+            {
+                env.vectors = Some(crate::stage::lighting::vectors::request(
+                    session,
+                    shot,
+                    &self.stage,
+                    &self.library,
+                    motion,
+                    window,
+                    original_eye,
+                    eye,
+                ));
+            }
         }
         let moving = lit.as_ref().and_then(|lit| lit.environment.motion.as_ref()).is_some_and(|m| m.moving());
         let spreads = lit.as_ref().is_some_and(|Lit { environment, .. }| {
@@ -797,7 +848,6 @@ impl Composer {
                 Arc::make_mut(motion).part = h;
             }
         }
-        let preferences = session.preferences();
         let mut composed = Composed {
             size,
             keep,
@@ -810,11 +860,7 @@ impl Composer {
             upscale: sky.upscale,
             piece_detail: session.settings.piece_detail,
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
-            render_height: if shot.fine == 1 && shot.part.is_none() {
-                preferences.render_height.unwrap_or(sky.render_height)
-            } else {
-                0
-            },
+            render_height,
             lamps: sky.lamps,
             background,
             time: tick,
@@ -825,6 +871,7 @@ impl Composer {
             look,
             overlay: plane::overlay(&shot.overlays),
             shows_probes: shot.overlays.iter().any(|own| own == "probes"),
+            shows_rays: shot.overlays.iter().any(|own| own == "rays"),
             weight: shot.weight,
             split,
             images,
@@ -995,7 +1042,7 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<(Arc<[String]>, bool)>,
+    map_shaders: Option<(Arc<[String]>, bool, bool)>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1137,9 +1184,11 @@ impl Painter {
                 let quality = self.quality(scene_size, picture.smoothing);
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
-                if let Some((loaded, pieces)) = &self.map_shaders
+                let motion = view.environment.vectors.is_some() || view.environment.temporal.is_some();
+                if let Some((loaded, pieces, prepared_motion)) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
                         (map.pieces && !pieces)
+                            || (motion && !prepared_motion)
                             || (!Arc::ptr_eq(loaded, &map.names)
                                 && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
                     })
@@ -1151,6 +1200,10 @@ impl Painter {
                     Some(renderer) => renderer,
                     None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
                 };
+                renderer.set_ray_overlay(false);
+                if view.environment.rays.is_some() {
+                    renderer.prepare_rays(&self.gpu);
+                }
                 if picture.prepare_enlargement {
                     renderer.prepare_enlargement(&self.gpu)?;
                 }
@@ -1167,6 +1220,7 @@ impl Painter {
                 let redraws = if window { LampQuality::default().redraws } else { u32::MAX };
                 renderer.set_lamp_quality(LampQuality { lamps: picture.lamps, redraws, ..LampQuality::default() });
                 renderer.wait_for_probes(!window);
+                renderer.inspect_probes(picture.shows_probes);
                 if window {
                     renderer.resize(scene_size[0], scene_size[1]);
                 }
@@ -1186,7 +1240,8 @@ impl Painter {
                     }
                     let capture = waters.reflection(scene, Some((&view, scene_size)))?;
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
-                    renderer.stream_cells(&self.gpu, scene, &views, !window || loading)?;
+                    let exact = !window || loading || !renderer.can_keep_cells(scene, &views);
+                    renderer.stream_cells(&self.gpu, scene, &views, exact)?;
                     if loading {
                         let mirrors = map.names.iter().any(|s| s == "water");
                         for camera in &views {
@@ -1196,7 +1251,7 @@ impl Painter {
                             }
                         }
                         renderer.finish_loading();
-                        self.map_shaders = Some((map.names.clone(), map.pieces));
+                        self.map_shaders = Some((map.names.clone(), map.pieces, motion));
                     }
                 }
                 if !inside.is_empty() {
@@ -1207,6 +1262,7 @@ impl Painter {
                     self.pass.image(&self.gpu, image.clone(), &renderer.texture(&self.gpu, target)?)?;
                 }
                 let particles = self.effects.scene(&self.gpu, renderer, quality.samples, &view.environment)?;
+                renderer.set_ray_overlay(picture.shows_rays);
                 self.drawn = Some(
                     if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))?
                         && let Target::Texture(image) = &capture.target
@@ -1222,7 +1278,9 @@ impl Painter {
                         renderer.record(&self.gpu, &mut self.graph, scene, &view)?
                     },
                 );
-                if let Some(report) = renderer.probes().filter(|_| picture.shows_probes) {
+                if picture.shows_probes
+                    && let Some(report) = renderer.probes()
+                {
                     let whole = picture.whole.map_or(size, |(whole, _)| whole);
                     probes::show(&report, eye, whole, &mut picture.canvas);
                 }
@@ -1491,6 +1549,7 @@ impl Painter {
     }
 
     /// How the light of the probes was made, if the last scene has any.
+    #[cfg(test)]
     pub fn probes(&self) -> Option<agentengine_render::ProbeReport> {
         self.renderer.as_ref()?.probes()
     }
@@ -1526,6 +1585,10 @@ impl Painter {
         self.drawn.as_ref()?;
         self.renderer.as_ref().map(|r| [r.width, r.height])
     }
+    pub(crate) fn recorded_motion(&self) -> Option<agentengine_render::MotionFrame> {
+        self.drawn.as_ref()?;
+        self.renderer.as_ref()?.recorded_motion()
+    }
     /// The name of the graphics card, how many pipelines were made on it so far, and how much it had to draw for the last
     /// picture. A flat one is not counted.
     pub fn drawn(&self) -> Value {
@@ -1547,6 +1610,18 @@ impl Painter {
                 }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.ray_report() {
+                    value["rays"] = crate::overlays::rays::report(report);
+                }
+                if let Some(report) = renderer.mirrors() {
+                    value["mirrors"] = json!({
+                        "rooms":report.rooms, "side":report.side, "bytes":report.bytes, "sources":report.sources,
+                        "captured":report.captured, "loaded":report.loaded, "masked":report.masked, "lit":report.lit,
+                    });
+                    if let Some((_, cost)) = self.latest().iter().find(|(name, _)| name == "room mirrors") {
+                        value["mirrors"]["latest_gpu_ms"] = (cost.as_secs_f64() * 1000.).into();
+                    }
+                }
                 if let Some(report) = renderer.streamed() {
                     value["stream"] = streamed(report);
                 }
@@ -1556,20 +1631,41 @@ impl Painter {
                         "upload_bytes": report.uploaded, "shared_map_bytes": report.maps, "mist_sun": report.mist,
                     });
                 }
+                if let Some(report) = renderer.motion_report() {
+                    value["motion"] = crate::overlays::motion::report(report, self.latest());
+                }
             }
             value["draws"] = stats.draws.into();
             if let Some((reflected, size)) = &self.mirror {
                 value["mirror"] = json!({"size": size, "triangles": reflected.visible, "draws": reflected.draws});
             }
-            if let Some(report) = self.probes() {
+            if let Some(report) = self.renderer.as_ref().and_then(Renderer::probe_stats) {
                 value["probes"] = probes::told(&report).into();
                 value["probe_stats"] = json!({
-                    "ready":report.is_ready, "points":report.probes.len(), "nodes":report.nodes,
+                    "ready":report.is_ready, "points":report.points, "nodes":report.nodes,
                     "bakes":report.bakes, "lit":report.lit, "seconds":report.seconds,
                 });
+                if report.blockers != 0 {
+                    value["blockers"] = json!({
+                        "boxes":report.blockers, "per_grid":report.blockers.min(32), "updates":report.updates,
+                        "changed":report.changed, "rays_per_probe":report.rays,
+                        "bounce_rays_per_probe":report.bounce_rays,
+                        "rays":if report.changed { report.points * report.rays as usize } else { 0 },
+                    });
+                    if let Some(ms) = probes::blockers::cost(self.latest()) {
+                        value["blockers"]["latest_gpu_ms"] = ms.into();
+                    }
+                }
             }
         }
         value
+    }
+    pub(crate) fn counted_at(&self, at: Option<&Value>) -> Result<Value> {
+        let mut value = self.counted()?;
+        if let Some(at) = at {
+            crate::overlays::motion::read(&mut value, at, &self.gpu, self.renderer.as_ref())?;
+        }
+        Ok(value)
     }
     /// For a capture or an explicit request only. Wait until the copies in assemblies
     /// have been culled and the card has picked a level of detail for each of them.
