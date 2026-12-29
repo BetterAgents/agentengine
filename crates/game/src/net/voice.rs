@@ -22,6 +22,13 @@ pub(crate) struct Voices {
     pub gain: f32,
     pub duck_db: f32,
     pub peak: f32,
+    /// The change of the music for the own microphone. 0 while this player is silent.
+    pub talk_db: f32,
+}
+
+/// A change of the music from the settings.
+pub(crate) fn duck(db: f32) -> f32 {
+    if db.is_finite() { db.clamp(-90., 0.) } else { 0. }
 }
 
 /// Local microphone permission in the current room. Joining never asks.

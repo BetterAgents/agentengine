@@ -244,6 +244,13 @@ pub struct Voice {
     pub gain: f32,
     /// Reduce music while a player is audible. From -90 to 0 dB.
     pub duck_db: f32,
+    /// Reduce music while this player holds the talk key, from -90 to 0 dB. If both apply, the lower one counts. The
+    /// echo of loud music costs words, and without an echo the canceller takes a part of the voice for one. Not with
+    /// `open`, see "Loudspeakers and headsets" in docs/Multiplayer.md.
+    pub talk_duck_db: f32,
+    /// The player wears a headset. No echo is removed then, and `talk_duck_db` does not apply. This is only the value
+    /// each room begins with. Offer the choice in a menu, with `Connection::headset`, as nothing here can tell.
+    pub headset: bool,
     /// Expose the quantized local microphone level as the axis `mic`.
     /// The game can send it as ordinary input. No samples enter the recording.
     pub mic_axis: bool,
@@ -281,6 +288,8 @@ impl Voice {
             range: 20.,
             gain: 1.,
             duck_db: 0.,
+            talk_duck_db: -12.,
+            headset: false,
             mic_axis: false,
             #[cfg(feature = "voice")]
             permission: None,

@@ -63,6 +63,8 @@ fn ordinary_admission_needs_no_voice_profile_connection_or_packets() -> Result {
         assert_eq!(room.connection.speaking(other), 0.);
         assert!(room.connection.mute(other, true).is_err());
         assert!(room.connection.block(other, true).is_err());
+        // The choice of a player cannot fail. A fault in `Multiplayer::local` would end the room.
+        room.connection.headset(true);
         assert!(room.connection.volume(other, 0.).is_err());
         assert!(room.connection.microphone(None).is_err());
         let stats = room.connection.stats(other)?.route;
@@ -315,6 +317,8 @@ fn a_damaged_profile_turns_off_only_the_voice_of_that_player() -> Result {
         let fault = room.connection.voice().unwrap().state().fault.unwrap();
         assert!(fault.cause.contains("voice profile"), "{fault}");
         assert!(room.connection.block(other, true).is_err());
+        room.connection.headset(true);
+        assert!(room.connection.chat().unwrap().capture.headset);
         let chat = room.connection.chat().unwrap();
         chat.event(&Input::Key { code: KEY_V, down: true, label: KEY_V, repeat: false }, false);
         assert_eq!(chat.consent(), Consent::Idle);
@@ -685,4 +689,44 @@ fn speech_goes_on_through_a_300_ms_hitch_of_both_games() -> Result {
         assert!(heard[first..].iter().all(|&heard| heard), "{heard:?}");
     }
     Ok(())
+}
+
+#[test]
+fn the_music_is_lowered_while_the_own_microphone_is_open_but_not_for_a_headset() -> Result {
+    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 19, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, away.path())?;
+    connected(&mut host, &mut guest)?;
+    let mut reaches = |guest: &mut Endpoint, db: f32| {
+        wait(|| {
+            host.step()?;
+            guest.step()?;
+            Ok((guest.connection.voice().unwrap().voices().talk_db == db).then_some(()))
+        })
+    };
+    assert_eq!(guest.connection.voice().unwrap().voices().talk_db, 0.);
+    start(&mut guest);
+    reaches(&mut guest, -12.)?;
+    // The player changes it in a menu, and the microphone stays open.
+    guest.connection.headset(true);
+    assert_eq!(guest.connection.voice().unwrap().voices().talk_db, 0.);
+    guest.connection.headset(false);
+    reaches(&mut guest, -12.)?;
+    assert_eq!(guest.connection.voice().unwrap().consent(), Consent::Allowed);
+    let chat = guest.connection.chat().unwrap();
+    let was = std::mem::replace(&mut chat.talk_duck_db, 0.);
+    assert_eq!(chat.voices().talk_db, 0.);
+    chat.talk_duck_db = was;
+    chat.event(&Input::Key { code: KEY_V, down: false, label: KEY_V, repeat: false }, false);
+    reaches(&mut guest, 0.)?;
+    start_again(&mut guest);
+    reaches(&mut guest, -12.)?;
+    // Another device begins with a closed microphone.
+    guest.connection.microphone(None)?;
+    reaches(&mut guest, 0.)
+}
+
+fn start_again(room: &mut Endpoint) {
+    let press = Input::Key { code: KEY_V, down: true, label: KEY_V, repeat: false };
+    room.connection.chat().unwrap().event(&press, false);
 }

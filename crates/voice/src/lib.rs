@@ -130,6 +130,9 @@ pub trait Ear: Send {
 pub struct How {
     /// Detect speech automatically instead of requiring a held key.
     pub open: bool,
+    /// The loudspeakers cannot reach the microphone. Leaves echo cancellation
+    /// out, which would take a voice over loud music for an echo.
+    pub headset: bool,
 }
 
 /// What the worker can report without exposing recorded samples.
@@ -156,6 +159,7 @@ struct Controls {
     input: Option<Input>,
     held: bool,
     open: bool,
+    headset: bool,
     until: Option<Instant>,
     /// The last sign of life from the game.
     seen: Instant,
@@ -170,6 +174,7 @@ impl Controls {
     fn new(input: Input, ear: Box<dyn Ear>) -> Self {
         Self {
             open: input.how.open,
+            headset: input.how.headset,
             input: Some(input),
             held: false,
             until: None,
@@ -290,6 +295,12 @@ impl Voice {
         self.controls.lock().unwrap().alive(now);
     }
 
+    /// Change [`How::headset`] while the microphone stays as it is. Speech
+    /// that is being sent can click once.
+    pub fn headset(&self, on: bool) {
+        self.controls.lock().unwrap().headset = on;
+    }
+
     /// Replace or disable capture, discarding its gate and pending speech
     /// without interrupting listening. A new source needs a fresh talk press.
     pub fn input(&self, mic: Option<Box<dyn Mic>>, tap: Option<Tap>, how: How) {
@@ -297,6 +308,7 @@ impl Voice {
         controls.held = false;
         controls.seen = Instant::now();
         controls.open = how.open;
+        controls.headset = how.headset;
         controls.until = None;
         controls.discard = false;
         controls.state.level = 0.;

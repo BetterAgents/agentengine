@@ -157,6 +157,8 @@ pub struct Now {
     responses: RefCell<Option<[Option<Playing>; ROOMS]>>,
     /// How much is heard of each slot that has the echo of the scene. `None` without a speaker.
     pub(super) echoes: RefCell<Option<[Option<(f32, Info)>; ROOMS]>>,
+    /// By how many dB voice chat lowers the music now, and the setting that says so. `None` without a speaker.
+    pub(crate) lowered: Cell<Option<(f32, &'static str)>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// Every sound on its way holds this weakly. Another world drops it.
@@ -570,7 +572,9 @@ impl Now {
         let (world, all_of_it) = (around.world, f64::from(all_of_it));
         let mut all: Vec<(f64, Value)> = Vec::new();
         if let Some(tune) = &self.tune {
-            let whole = f64::from(VOLUME * music * tune.volume) * all_of_it;
+            let lowered = self.lowered.get();
+            let chat = lowered.map_or(1., |(db, _)| 10f64.powf(f64::from(db) / 20.));
+            let whole = f64::from(VOLUME * music * tune.volume) * all_of_it * chat;
             match Score::read(&tune.name, library) {
                 Ok(Score::Piece(piece)) => {
                     let layers: Vec<_> = piece.levels(tune.heat).map(|(name, own)| (name, f64::from(own))).collect();
@@ -584,6 +588,9 @@ impl Now {
                     ));
                 }
                 _ => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
+            }
+            if let (Some((db, by)), Some((_, music))) = (lowered, all.last_mut()) {
+                music["lowered"] = json!({"db": round(db.into(), 1), "by": by});
             }
         }
         // Flow, width and terrain can move a landing or change its range
@@ -1001,4 +1008,29 @@ fn invalid_short_sounds_are_reported_without_a_device() -> agentengine_core::Res
     }
     assert!(play.heard().is_empty());
     Ok(())
+}
+
+#[test]
+fn inspect_tells_why_voice_chat_lowers_the_music() {
+    let folder = tempfile::tempdir().unwrap();
+    let library = Library::new(folder.path().to_owned());
+    let around = Around {
+        world: None,
+        ear: Ear::Nowhere,
+        walls: &|_, _, _| None,
+        hits: &|_, _, _, _| None,
+        motion: None,
+        game: None,
+        now: None,
+        usual: None,
+    };
+    let now = Now { tune: Tune::of(&Music { name: "battle".into(), ..Music::default() }), ..Now::default() };
+    let music = || now.list(&around, Tick(1), &library, [1.; 4], 1).remove(0);
+    let before = music();
+    assert!(before.get("lowered").is_none());
+    now.lowered.set(Some((-12.04, "settings.voice.talk_duck_db")));
+    let after = music();
+    assert_eq!(after["lowered"], json!({"db": -12.0, "by": "settings.voice.talk_duck_db"}));
+    let ratio = after["loud"].as_f64().unwrap() / before["loud"].as_f64().unwrap();
+    assert!((0.2..0.3).contains(&ratio), "{ratio}");
 }

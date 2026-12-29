@@ -2,7 +2,7 @@
 //! second. No wall clock, socket, operating system prompt or device factory.
 //! Only explicitly injected sources are stepped. No audio enters a trace.
 use super::{Conditions, Fault, Link, Multiplayer, NetPlay, PLAYERS, PeerId, Result, Tick, absent};
-use crate::net::voice::{Hearing, Mix, Output, Voices, pack, unpack};
+use crate::net::voice::{Hearing, Mix, Output, Voices, duck, pack, unpack};
 use crate::sound::{Ear, Speaker};
 use agentengine_audio::Mixer;
 use agentengine_voice::{Ear as VoiceEar, FRAME, How, Line, Listener, Mic, Packet, Talker};
@@ -255,6 +255,9 @@ impl Room {
             let local = &game.peer(id)?.host.session;
             let settings = &local.settings.voice;
             player.held = !settings.talk.is_empty() && local.controls.held(settings.talk);
+            if let Some(mic) = &mut player.mic {
+                mic.headset(settings.headset);
+            }
             let hearing = Hearing::for_player(&local.state.game, &self.peers, id, settings.range, player.near[0]);
             let host_mask =
                 Hearing::for_player(&host.state.game, &self.peers, id, host.settings.voice.range, player.near[1])
@@ -278,7 +281,12 @@ impl Room {
                 active,
                 hearing,
                 gain,
-                duck_db: if settings.duck_db.is_finite() { settings.duck_db.clamp(-90., 0.) } else { 0. },
+                duck_db: duck(settings.duck_db),
+                talk_db: if !settings.headset && player.mic.as_ref().is_some_and(|mic| mic.state().talking) {
+                    duck(settings.talk_duck_db)
+                } else {
+                    0.
+                },
                 peak: (0..PLAYERS).map(|slot| player.output.audible(slot)).fold(0., f32::max),
             }));
             local.heard_from(Ear::Nowhere, |around| player.speaker.hear_players(around, &wanted));
@@ -409,7 +417,7 @@ impl<G: Multiplayer> NetPlay<G> {
                 Fault::new(format!("player {peer} is listen-only")).fix("set voice.talk to the key the test will hold")
             );
         }
-        let talker = Talker::new(source, None, How { open: settings.open })?;
+        let talker = Talker::new(source, None, How { open: settings.open, headset: settings.headset })?;
         let room = self.chat()?;
         let slot = room.slot(peer)?;
         room.levels[slot] = [None; 16];
