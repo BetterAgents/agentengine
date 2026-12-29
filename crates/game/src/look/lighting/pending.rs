@@ -1,5 +1,5 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
-use super::{Air, BlocksLight, MirrorRoom, Sky, Upscale};
+use super::{Air, MirrorRoom, Sky, Upscale};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
 use agentengine_world::World;
@@ -30,12 +30,6 @@ impl Pending for Sky {
     }
 }
 
-impl Pending for BlocksLight {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        tell("blocks_light");
-    }
-}
-
 fn fault(field: &str) -> Fault {
     Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
@@ -61,14 +55,6 @@ pub(crate) fn check(world: &World, sky: &Sky, faults: &mut Vec<Fault>) {
                     .fix("Set `shadows = true` in `sky.air` or set the entity's `air.shadow` to 0"),
             );
         }
-    }
-    let mut at = |entity, field| {
-        let mut problem = fault(field);
-        problem.cause = format!("`{}` has a setting that cannot be used. {}", world.label(entity), problem.cause);
-        faults.push(problem);
-    };
-    for (entity, item) in world.all::<BlocksLight>() {
-        item.pending(|field| at(entity, field));
     }
     let mut count = 0;
     let mut smallest = None;

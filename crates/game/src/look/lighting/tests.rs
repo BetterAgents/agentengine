@@ -67,8 +67,7 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    let pending =
-        [(3, "sky.cover"), (5, "sky.rays.mirrors"), (5, "sky.rays.probes"), (6, "sky.upscale"), (13, "blocks_light")];
+    let pending = [(3, "sky.cover"), (5, "sky.rays.mirrors"), (5, "sky.rays.probes"), (6, "sky.upscale")];
     for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -113,6 +112,10 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mut env = Weather::default().light(&sky, &eye, None, true, None, &library).environment;
     let places = Places::default();
     crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
+    let grid = world.spawn("grid");
+    world.with(grid, crate::Probes::default());
+    env.probes = crate::probes::wanted(&world, &places, 1., &mut faults);
+    crate::probes::blockers::add(&mut env, &world, &places, 1., &library, &mut faults);
     crate::sky::add_air(&mut env, &world, &places, 1., true);
     assert!(env.cloud_shadows);
     let air = env.air.as_ref().unwrap();
@@ -132,7 +135,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
 
     world.with(panel, Hidden);
     let mut empty = render::Environment::default();
-    crate::stage::lighting::boxes(&mut empty, &world, &places, 1.);
+    crate::probes::blockers::add(&mut empty, &world, &places, 1., &library, &mut faults);
     assert!(empty.blockers.unwrap().is_empty());
 }
 
