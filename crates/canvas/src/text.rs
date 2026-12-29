@@ -110,13 +110,22 @@ pub struct Atlas {
     pub side: usize,
     pub pixels: Vec<u8>,
     pub dirty: Vec<Rect2>,
+    /// An untrusted font has pages of its own, so that it cannot use up those of the game.
+    owner: Option<Font>,
     x: usize,
     y: usize,
     row: usize,
 }
 pub const ATLAS_SIDE: usize = 1024;
+/// Pages of one untrusted font, and of all of them together. A texture has at least 256 layers for all pages.
+const PAGES: usize = 16;
+const ALL_PAGES: usize = 64;
+/// The longest text that is kept after shaping, in bytes. Rules of untrusted fonts may do more work, and 4,000
+/// characters of any script fit into their limit.
+const KEPT: usize = 4096;
+const KEPT_UNTRUSTED: usize = 16_384;
 impl Atlas {
-    fn new(level: u32) -> Self {
+    fn new(level: u32, owner: Option<Font>) -> Self {
         let side = ATLAS_SIDE;
         Self {
             side,
@@ -127,6 +136,7 @@ impl Atlas {
                 p
             },
             dirty: Vec::new(),
+            owner,
             x: 3,
             y: 1,
             row: 0,
@@ -167,7 +177,7 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 enum Source {
     Trusted(Arc<[u8]>, u32),
-    Untrusted(skrifa::Font),
+    Untrusted(Arc<safe::Opened>),
 }
 /// Assign IDs once, then clone the book into each worker.
 #[derive(Clone, Default)]
@@ -190,7 +200,7 @@ impl FontBook {
     }
     /// Add a font that did not come with the game, such as one of a mod. See [`Fonts::add_untrusted`].
     pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
-        self.push(Source::Untrusted(safe::open(bytes, index)?))
+        self.push(Source::Untrusted(Arc::new(safe::open(bytes, index)?)))
     }
     fn push(&mut self, source: Source) -> Result<Font> {
         let id = u16::try_from(self.faces.len() + 1).map_err(|_| Fault::new("too many fonts"))?;
@@ -232,6 +242,8 @@ pub struct Fonts {
     lines: Vec<Line>,
     rtl_runs: Vec<Range<usize>>,
     slots: HashMap<Key, Option<Slot>>,
+    /// Glyphs of untrusted fonts that cannot be drawn.
+    refused: HashMap<Key, Fault>,
     pub atlases: Vec<Atlas>,
 }
 // SAFETY: FreeType's handles are raw pointers, but a library may be used by any thread as long as
@@ -248,7 +260,7 @@ const _: () = {
     moves::<cache::Shapes>();
     moves::<(safe::Face, Vec<Shaped>)>();
     moves::<(Vec<Glyph>, Vec<Line>, Vec<Range<usize>>)>();
-    moves::<(HashMap<Key, Option<Slot>>, Vec<Atlas>)>();
+    moves::<(HashMap<Key, Option<Slot>>, HashMap<Key, Fault>, Vec<Atlas>)>();
 };
 impl Fonts {
     pub fn new() -> Result<Self> {
@@ -267,6 +279,7 @@ impl Fonts {
             lines: Vec::new(),
             rtl_runs: Vec::new(),
             slots: HashMap::new(),
+            refused: HashMap::new(),
             atlases: Vec::new(),
         };
         fonts.add(Arc::from(include_bytes!("../assets/symbols.ttf").as_slice()), 0)?;
@@ -287,9 +300,10 @@ impl Fonts {
         self.push(Face::Trusted(Native { ft, hb, adjustments: HashMap::new() }))
     }
     /// Add a font that did not come with the game, such as one of a mod. Only safe Rust reads its bytes, within limits
-    /// for size, points and work. Everything else works as with [`add`](Self::add).
+    /// for size, points, pages and work. Behind them it gets boxes or plain letters, and other fonts stay as they are.
+    /// Everything else works as with [`add`](Self::add).
     pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
-        self.push(Face::Untrusted(Box::new(safe::Face::new(safe::open(bytes, index)?))))
+        self.push(Face::Untrusted(Box::new(safe::Face::new(Arc::new(safe::open(bytes, index)?)))))
     }
     fn push(&mut self, face: Face) -> Result<Font> {
         let font = Font(u16::try_from(self.faces.len()).map_err(|_| Fault::new("too many fonts"))?);
@@ -315,6 +329,7 @@ impl Fonts {
                     })
                 })
         };
+        self.refused.retain(|key, _| active(key.level));
         if self.atlases.iter().any(|p| !active(p.level)) {
             let mut remap = Vec::with_capacity(self.atlases.len());
             let mut next = 0;
@@ -333,13 +348,21 @@ impl Fonts {
                 }
                 true
             });
+            self.untrusted().for_each(safe::Face::refill);
             self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         } else if self.scale != level {
             self.slots.retain(|key, _| active(key.level));
         }
         self.scale = level;
     }
+    fn untrusted(&mut self) -> impl Iterator<Item = &mut safe::Face> {
+        self.faces.iter_mut().filter_map(|face| match face {
+            Face::Untrusted(face) => Some(&mut **face),
+            Face::Trusted(_) => None,
+        })
+    }
     pub(super) fn prepare(&mut self, scale: f32, canvases: &[&Canvas]) {
+        self.untrusted().for_each(safe::Face::next_picture);
         if self.scale != quantize(scale) {
             self.begin_frame(scale, canvases)
         }
@@ -459,7 +482,7 @@ impl Fonts {
                             *v.insert(own - nominal)
                         }
                     },
-                    Face::Untrusted(face) => face.advance(id, size) - nominal,
+                    Face::Untrusted(face) => face.advance(id, size).saturating_sub(nominal),
                 };
                 advance += correction as f32 / 64.;
             }
@@ -519,7 +542,10 @@ impl Fonts {
         if start < s.len() {
             self.run(font, &s[start..], start, size, if font == f { remainder } else { 0. })?;
         }
-        self.cache.insert(hash, f, size, s, &self.glyphs);
+        let kept = if matches!(self.face(f)?, Face::Untrusted(_)) { KEPT_UNTRUSTED } else { KEPT };
+        if s.len() <= kept {
+            self.cache.insert(hash, f, size, s, &self.glyphs);
+        }
         Ok(&self.glyphs)
     }
     pub fn get_string_size(&mut self, f: Font, s: &str, _align: Align, width: f32, size: u16) -> Result<Vec2> {
@@ -724,6 +750,9 @@ impl Fonts {
         if let Some(slot) = self.slots.get(&key) {
             return Ok(*slot);
         }
+        if let Some(fault) = self.refused.get(&key) {
+            return Err(fault.clone());
+        }
         if key.size64 > 4096 * 64 {
             return Err(Fault::new("glyph exceeds 4096 pixels"));
         }
@@ -749,32 +778,49 @@ impl Fonts {
                 place(
                     &mut self.atlases,
                     key.level,
+                    None,
                     (b.buffer(), b.width() as usize, b.rows() as usize, b.pitch()),
                     corner,
                     scale,
                 )?
             }
-            Face::Untrusted(face) => match face.draw(key.id, key.size64, key.shift, key.outline)? {
-                Some(b) => {
+            Face::Untrusted(face) => {
+                let drawn = face.draw(key.id, key.size64, key.shift, key.outline).and_then(|bitmap| {
+                    let Some(b) = bitmap else { return Ok(None) };
                     let corner = Vec2::new(b.left as f32, b.top as f32);
-                    place(&mut self.atlases, key.level, (&b.pixels, b.width, b.height, b.width as i32), corner, 1.)?
+                    let pixels = (&b.pixels[..], b.width, b.height, b.width as i32);
+                    // Without a page for this one, no other gets drawn in vain.
+                    place(&mut self.atlases, key.level, Some(key.font), pixels, corner, 1.).inspect_err(|_| face.stop())
+                });
+                match drawn {
+                    Ok(slot) => slot,
+                    Err(fault) => {
+                        // A font that has stopped refuses all glyphs, so there is no need to remember them.
+                        if face.can_draw() {
+                            self.refused.insert(key, fault.clone());
+                        }
+                        return Err(fault);
+                    }
                 }
-                None => None,
-            },
+            }
         };
         self.slots.insert(key, slot);
         Ok(slot)
     }
     /// A glyph of an untrusted font that cannot be drawn becomes a box, so that it does not take the picture with it.
     fn lookup_or_box(&mut self, key: Key) -> Result<Option<Slot>> {
-        let slot = self.lookup(key);
-        if slot.is_ok() || !matches!(self.face(key.font), Ok(Face::Untrusted(_))) {
-            return slot;
+        if let Some(slot) = self.slots.get(&key) {
+            return Ok(*slot);
+        }
+        let Face::Untrusted(face) = self.face(key.font)? else { return self.lookup(key) };
+        if face.can_draw()
+            && !self.refused.contains_key(&key)
+            && let Ok(slot) = self.lookup(key)
+        {
+            return Ok(slot);
         }
         let (font, id) = self.scalar(SYMBOLS, '□')?;
-        let slot = self.lookup(Key { font, id, ..key })?;
-        self.slots.insert(key, slot);
-        Ok(slot)
+        self.lookup(Key { font, id, ..key })
     }
     /// Return the number of new entries (including whitespace). Repeat
     /// with the same input until this returns less than the budget.
@@ -898,10 +944,11 @@ impl Fonts {
     }
 }
 
-/// Put a glyph on a page of its level. `corner` leads from the baseline to its first pixel, and `scale` stretches it.
+/// Put a glyph on a page of its level and owner. `corner` leads from the baseline to its first pixel, and `scale` stretches it.
 fn place(
     atlases: &mut Vec<Atlas>,
     level: u32,
+    owner: Option<Font>,
     (pixels, width, height, pitch): (&[u8], usize, usize, i32),
     corner: Vec2,
     scale: f64,
@@ -909,11 +956,17 @@ fn place(
     if width == 0 || height == 0 {
         return Ok(None);
     }
-    let last = atlases.iter_mut().enumerate().rev().find(|(_, a)| a.level == level);
+    let last = atlases.iter_mut().enumerate().rev().find(|(_, a)| a.level == level && a.owner == owner);
     let (page, uv) = match last.and_then(|(i, a)| a.put(pixels, width, height, pitch).map(|uv| (i, uv))) {
         Some(slot) => slot,
         None => {
-            let mut atlas = Atlas::new(level);
+            let own = atlases.iter().filter(|a| a.owner == owner).count();
+            let all = atlases.iter().filter(|a| a.owner.is_some()).count();
+            if owner.is_some() && (own >= PAGES || all >= ALL_PAGES) {
+                return Err(Fault::new(format!("the glyphs of this font fill more than {PAGES} pages"))
+                    .fix("Draw it smaller, or in fewer sizes and with fewer characters"));
+            }
+            let mut atlas = Atlas::new(level, owner);
             let uv = atlas.put(pixels, width, height, pitch).ok_or_else(|| Fault::new("glyph too large"))?;
             atlases.push(atlas);
             (atlases.len() - 1, uv)

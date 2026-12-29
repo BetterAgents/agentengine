@@ -38,7 +38,15 @@ a tilde can touch its letter, because only FreeType keeps them a pixel apart.
 It takes TTF, TTC and OTF with CFF outlines, up to 32 MiB, and draws a variable
 font at its default. It ignores bytecode, colors and tables that only Apple uses.
 A file it cannot use gives a `Fault`. A single bad glyph, or one of more than
-20,000 points, is a box in a picture and a `Fault` from `glyph_bitmap` and `warm`.
+20,000 points or further than 8 em from its place, is a box in a picture and a
+`Fault` from `glyph_bitmap` and `warm`.
+
+A font of a mod also has budgets, so that it cannot stop the game. They count
+work and no time, so every computer draws the same. A font whose layout rules
+compare too much gets plain letters without kerning and ligatures from then on.
+One with too much to draw at once gets boxes until later pictures have refilled
+its budget. It fills at most 16 pages of the atlas, and all such fonts 64.
+State machines in a `kern` table are ignored.
 
 Inter lacks │. Space Grotesk Light lacks │ ∶ ⇧ □ ◇. Missing scalars use a
 cached CoreText or DirectWrite lookup, then the bundled DejaVu Sans subset
@@ -50,7 +58,8 @@ HarfBuzz preserves kerning and ligatures. Nominal advances use FreeType's
 16.16 to 26.6 rounding. The vendored FreeType 2.14.3 builds the HarfBuzz
 auto-hinter bridge. Gray outlines use light hinting and no embedded bitmaps.
 Use `glyph_bitmap` for coverage, offset and advance. Shaping, measuring and
-breaking share a 2,048-entry LRU. Strings over 4,096 bytes bypass it.
+breaking share a 2,048-entry LRU. Strings over 4,096 bytes bypass it, or over
+16,384 in a font of a mod.
 The layout targets horizontal Latin and Greek. It preserves RTL cluster
 ranges but lacks full bidi layout, vertical writing and justification.
 
