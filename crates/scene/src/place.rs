@@ -1,5 +1,5 @@
 //! `at`: one place, a list of places, or a pattern of them.
-use crate::file::Node;
+use crate::file::{Data, Node};
 use agentengine_core::math::real;
 use agentengine_reflect::{Reader, Reflect, Shapes, Value};
 use agentengine_world::Random;
@@ -26,7 +26,7 @@ pub(crate) struct At {
 }
 
 /// Something wrong: where, what and what to do.
-pub(crate) type Wrong = (u32, String, String);
+pub(crate) type Wrong<'a> = ((&'a Node, u32), String, String);
 
 const MOST: u32 = 20_000;
 
@@ -111,6 +111,12 @@ struct Letter {
 
 pub(crate) const PATTERNS: [&str; 5] = ["grid", "ring", "line", "scatter", "letter"];
 
+// The allocation check and the reader must agree even on malformed tables
+// containing more than one pattern.
+fn pattern(node: &Node) -> Option<(&'static str, &Node)> {
+    PATTERNS.into_iter().find_map(|kind| node.get(kind).map(|value| (kind, value)))
+}
+
 /// The patterns, for documentation.
 pub(crate) fn describe(shapes: &mut Shapes) {
     Grid::describe(shapes);
@@ -122,21 +128,22 @@ pub(crate) fn describe(shapes: &mut Shapes) {
 
 /// `flat` is known when the entity has a transform already. If not, the count of numbers tells, or for a pattern what is
 /// `likely`.
-pub(crate) fn read(node: &Node, flat: Option<bool>, likely: bool) -> Result<At, Vec<Wrong>> {
+pub(crate) fn read(node: &Node, flat: Option<bool>, likely: bool) -> Result<At, Vec<Wrong<'_>>> {
     let read = read_any(node, flat, likely)?;
     let places = match &read.places {
         Places::One(place) => std::slice::from_ref(place),
         Places::Many(places) => places,
     };
+    crate::add::step(places.len());
     // A file can say `1e999`, and then everything that is near such an entity is lost.
     let is_fine = |n: &f64| (*n as f32).is_finite();
     if places.iter().all(|place| place.position.iter().chain(&place.scale).chain([&place.turn]).all(is_fine)) {
         return Ok(read);
     }
-    Err(vec![(node.at, "a place is infinitely far away".into(), "use smaller numbers".into())])
+    Err(vec![((node, node.at), "a place is infinitely far away".into(), "use smaller numbers".into())])
 }
 
-fn read_any(node: &Node, flat: Option<bool>, likely: bool) -> Result<At, Vec<Wrong>> {
+fn read_any<'a>(node: &'a Node, flat: Option<bool>, likely: bool) -> Result<At, Vec<Wrong<'a>>> {
     let numbers = |node: &Node| {
         let list: Option<Vec<f64>> = match (node.list(), node.table()) {
             (Some(list), _) => list.iter().map(|item| item.value().as_f64()).collect(),
@@ -148,15 +155,19 @@ fn read_any(node: &Node, flat: Option<bool>, likely: bool) -> Result<At, Vec<Wro
         };
         list.filter(|list| !list.is_empty())
     };
-    let wrong = |node: &Node, cause: String, fix: &str| Err(vec![(node.at, cause, fix.to_owned())]);
-    let point = |node: &Node, flat: bool| match numbers(node) {
+    let wrong = |node: &'a Node, cause: String, fix: &str| Err(vec![((node, node.at), cause, fix.to_owned())]);
+    let point = |node: &'a Node, flat: bool| match numbers(node) {
         Some(list) if list.len() == if flat { 2 } else { 3 } => {
             let position = [list[0], list[1], list.get(2).copied().unwrap_or(0.)];
             Ok(Place { position, ..Place::default() })
         }
         _ => {
             let (count, shape) = if flat { (2, "[x, y]") } else { (3, "[x, y, z]") };
-            Err((node.at, format!("expected {count} numbers for a place, found {}", node.shown()), shape.to_owned()))
+            Err((
+                (node, node.at),
+                format!("expected {count} numbers for a place, found {}", node.shown()),
+                shape.to_owned(),
+            ))
         }
     };
     if let Some(list) = numbers(node) {
@@ -182,38 +193,38 @@ fn read_any(node: &Node, flat: Option<bool>, likely: bool) -> Result<At, Vec<Wro
     const FORMS: &str = "use [x, y, z], a list of such places, or one of { grid = [3, 2], step = 2 }, \
         { ring = 8, radius = 5 }, { line = 5, from = [0, 0, 0], to = [9, 0, 0] }, { scatter = 20, size = [10, 10] } and \
         { letter = \"o\", rows = [\"..o\", \"o..\"] }";
-    let Some(table) = node.table() else {
+    if node.table().is_none() {
         return wrong(node, format!("expected a place, found {}", node.shown()), FORMS);
-    };
-    let Some(kind) = PATTERNS.iter().find(|kind| table.contains_key(**kind)) else {
+    }
+    let Some((kind, _)) = pattern(node) else {
         return wrong(node, format!("expected places, found {}", node.shown()), FORMS);
     };
     let flat = flat.unwrap_or(likely);
     let value = node.value();
     let mut reader = Reader::strict();
-    let places = match *kind {
+    let places = match kind {
         "grid" => Grid::from_value(&value, &mut reader).map(|grid| grid.places(flat)),
         "ring" => Ring::from_value(&value, &mut reader).map(|ring| ring.places(flat)),
         "line" => Line::from_value(&value, &mut reader).map(|line| line.places(flat)),
         "letter" => Letter::from_value(&value, &mut reader).map(|letter| letter.places(flat)),
         _ => Scatter::from_value(&value, &mut reader).map(|scatter| scatter.places(flat)),
     };
-    let mut problems: Vec<Wrong> = Vec::new();
+    let mut problems = Vec::new();
     for problem in reader.take_problems() {
-        let at = node.locate(&problem.path, problem.key.as_deref());
+        let at = node.problem(&problem.path, problem.key.as_deref());
         let name = if problem.path.is_empty() { String::new() } else { format!("{}: ", problem.path) };
         problems.push((at, format!("{name}{}", problem.cause), problem.fix));
     }
     match places {
         Some(Ok(places)) if problems.is_empty() => {
             let places = match places[..] {
-                [place] if *kind == "letter" => Places::One(place),
+                [place] if kind == "letter" => Places::One(place),
                 _ => Places::Many(places),
             };
             Ok(At { places, flat })
         }
         Some(Err((path, cause, fix))) => {
-            problems.push((node.locate(path, None), cause, fix));
+            problems.push((node.problem(path, None), cause, fix));
             Err(problems)
         }
         _ => Err(problems),
@@ -222,23 +233,32 @@ fn read_any(node: &Node, flat: Option<bool>, likely: bool) -> Result<At, Vec<Wro
 
 /// How many copies `at` makes, without working out where they are.
 pub(crate) fn copies(at: &Node) -> usize {
-    let whole = |node: &Node| node.value().as_f64().map_or(0, |n| n as usize);
+    let whole = |node: &Node| match &node.data {
+        Data::Value(value) => value.as_f64().map_or(0, |n| n as usize),
+        _ => 0,
+    };
     if let Some(list) = at.list() {
+        // A single coordinate pair or triple is one position.
+        if matches!(list.len(), 2 | 3) && list.iter().all(|row| row.table().is_none() && row.list().is_none()) {
+            return 1;
+        }
         return list.len();
     }
-    if let Some(letter) = at.get("letter") {
-        let rows = at.get("rows").map(|rows| lines(&rows.value())).unwrap_or_default();
-        return rows
-            .iter()
-            .flat_map(|row| row.chars())
-            .filter(|c| letter.text().is_some_and(|l| l.chars().eq([*c])))
-            .count();
+    let Some((kind, count)) = pattern(at) else { return 0 };
+    if kind == "letter" {
+        let (Some(letter), Some(rows)) = (count.text(), at.get("rows")) else { return 0 };
+        let mut chars = letter.chars();
+        let (Some(letter), None) = (chars.next(), chars.next()) else { return 0 };
+        let matches = |row: &str| row.chars().filter(|&c| c == letter).count();
+        if let Some(text) = rows.text() {
+            return drawn(text).map(matches).sum();
+        }
+        return rows.list().unwrap_or_default().iter().filter_map(Node::text).map(matches).sum();
     }
-    let count = PATTERNS.iter().find_map(|kind| at.get(kind));
-    count.map_or(0, |count| match count.list() {
+    match count.list() {
         Some(list) => list.iter().map(whole).fold(1, usize::saturating_mul),
         None => whole(count),
-    })
+    }
 }
 
 /// The field, what is wrong and what to do.
@@ -271,12 +291,15 @@ fn steps(step: &Value, flat: bool) -> Result<[f64; 3], Bad> {
     }
 }
 
-/// Drawn rows: a list of them, or text with several lines.
-fn lines(rows: &Value) -> Vec<String> {
-    match rows {
-        Value::String(text) => text.trim_matches('\n').trim_end().lines().map(str::to_owned).collect(),
-        other => other.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
-    }
+/// Borrow even a very long drawing. Its characters can be counted before
+/// allocating either individual rows or one position per matching letter.
+fn drawn(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.trim_matches('\n').trim_end().lines()
+}
+
+fn lines(rows: &Value) -> impl Iterator<Item = &str> + Clone {
+    let text = rows.as_str().into_iter().flat_map(drawn);
+    text.chain(rows.as_array().into_iter().flatten().filter_map(Value::as_str))
 }
 
 fn center(list: Option<&Vec<f32>>, flat: bool) -> Result<[f64; 3], Bad> {
@@ -314,6 +337,9 @@ impl Grid {
             }
         };
         let [columns, layers, rows] = counts.map(|n| n as u32);
+        if columns == 0 || layers == 0 || rows == 0 {
+            return Ok(Vec::new());
+        }
         let mut places = Vec::new();
         for z in 0..rows {
             for y in 0..layers {
@@ -422,6 +448,9 @@ impl Letter {
         }
         let rows = lines(&self.rows);
         let step = steps(&self.step, flat)?;
+        let height = rows.clone().count();
+        let matches = rows.clone().flat_map(str::chars).filter(|&c| c == letter).count();
+        count("letter", matches as u64)?;
         // Up in the picture, or away from the one who looks at the ground.
         let (axis, away) = if flat { (1, 1.) } else { (2, -1.) };
         let corner = match (&self.corner, &self.center) {
@@ -432,29 +461,36 @@ impl Letter {
             (None, None) => [0.; 3],
             (None, middle) => {
                 let mut corner = center(middle.as_ref(), flat)?;
-                let wide = rows.iter().map(|row| row.chars().count()).max().unwrap_or(0);
+                let wide = rows.clone().map(|row| row.chars().count()).max().unwrap_or(0);
                 corner[0] -= wide as f64 * step[0] / 2.;
-                corner[axis] -= away * rows.len() as f64 * step[axis] / 2.;
+                corner[axis] -= away * height as f64 * step[axis] / 2.;
                 corner
             }
         };
-        let mut places = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
+        if matches == 0 {
+            // Bound the suggestions too. A missing letter should not allocate
+            // another copy of the entire drawing for a diagnostic.
+            let mut known = std::collections::BTreeSet::new();
+            for c in rows.flat_map(str::chars).filter(|c| !". ".contains(*c)) {
+                if known.len() < 40 || known.last().is_some_and(|last| c < *last) {
+                    known.insert(c);
+                    if known.len() > 40 {
+                        known.pop_last();
+                    }
+                }
+            }
+            let known = known.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
+            let fix = format!("draw it where the entity belongs, or remove the entity; the rows have {known}");
+            return Err(("letter", format!("there is no `{letter}` in the rows"), fix));
+        }
+        let mut places = Vec::with_capacity(matches);
+        for (i, row) in rows.enumerate() {
             for column in row.chars().enumerate().filter(|(_, c)| *c == letter).map(|(column, _)| column) {
                 let mut position = corner;
                 position[0] += (column as f64 + 0.5) * step[0];
-                position[axis] += away * ((rows.len() - 1 - i) as f64 + 0.5) * step[axis];
+                position[axis] += away * ((height - 1 - i) as f64 + 0.5) * step[axis];
                 places.push(Place { position: tidy(position), ..Place::default() });
             }
-        }
-        count("letter", places.len() as u64)?;
-        if places.is_empty() {
-            let mut known: Vec<char> = rows.iter().flat_map(|row| row.chars()).filter(|c| !". ".contains(*c)).collect();
-            known.sort_unstable();
-            known.dedup();
-            let known = known.iter().take(40).map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
-            let fix = format!("draw it where the entity belongs, or remove the entity; the rows have {known}");
-            return Err(("letter", format!("there is no `{letter}` in the rows"), fix));
         }
         Ok(places)
     }
@@ -475,8 +511,34 @@ mod tests {
         many(value, flat).iter().map(|place| place.position).collect()
     }
 
+    fn mistake(value: Value, flat: bool) -> (u32, String, String) {
+        let node = Node::from_value(&value);
+        let ((_, at), cause, fix) = read(&node, Some(flat), false).err().unwrap().remove(0);
+        (at, cause, fix)
+    }
+
+    #[test]
+    fn letter_counts_bound_positions_and_missing_letter_suggestions() {
+        let cells = "m".repeat(1_000_000);
+        for rows in [json!(cells), json!([cells])] {
+            let at = Node::from_value(&json!({"letter": "m", "rows": rows}));
+            assert_eq!(copies(&at), 1_000_000);
+            let problems = read(&at, None, false).err().unwrap();
+            assert!(problems.iter().any(|(_, cause, _)| cause.contains("1000000 copies")), "{problems:?}");
+            let absent = Node::from_value(&json!({"letter": "z", "rows": rows}));
+            let problems = read(&absent, None, false).err().unwrap();
+            assert!(problems.iter().any(|(_, _, fix)| fix.len() < 128 && fix.ends_with("`m`")));
+        }
+        let rows = json!(["a...a", "...a."]);
+        let at = json!({"letter": "a", "rows": rows, "center": [0, 0]});
+        assert_eq!(positions(at, true), [[-2., 0.5, 0.], [2., 0.5, 0.], [1., -0.5, 0.]]);
+    }
+
     #[test]
     fn patterns_give_places() {
+        assert_eq!(copies(&Node::from_value(&json!([1, 2, 3]))), 1);
+        assert_eq!(copies(&Node::from_value(&json!([[1, 2], [3, 4]]))), 2);
+        assert!(positions(json!({"grid": [0, 100000, 100000]}), false).is_empty());
         let grid = positions(json!({"grid": [2, 2], "step": 3, "center": [0, 5, 0]}), false);
         assert_eq!(grid, [[-1.5, 5., -1.5], [1.5, 5., -1.5], [-1.5, 5., 1.5], [1.5, 5., 1.5]]);
         assert_eq!(positions(json!({"grid": [2, 2], "step": [3, 1]}), true)[3], [3., 1., 0.]);
@@ -502,7 +564,7 @@ mod tests {
         let one = Node::from_value(&json!({"letter": "x", "rows": rows}));
         let Ok(At { places: Places::One(place), .. }) = read(&one, Some(true), false) else { panic!() };
         assert_eq!((place.position, copies(&one)), ([2.5, 0.5, 0.], 1));
-        let wrong = |value: Value| read(&Node::from_value(&value), Some(true), false).err().unwrap().remove(0);
+        let wrong = |value| mistake(value, true);
         let gone = wrong(json!({"letter": "q", "rows": rows}));
         assert!(gone.1.contains("no `q`") && gone.2.ends_with("the rows have `o`, `x`"), "{gone:?}");
         assert!(wrong(json!({"letter": "ox", "rows": rows})).1.contains("one letter"));
@@ -524,7 +586,7 @@ mod tests {
 
     #[test]
     fn a_wrong_pattern_says_what_is_right() {
-        let say = |value: Value| read(&Node::from_value(&value), Some(false), false).err().unwrap().remove(0);
+        let say = |value| mistake(value, false);
         assert_eq!(say(json!({"ring": 4, "radus": 2})).2, "did you mean `radius`?");
         assert_eq!(say(json!([1, 2])).1, "expected 3 numbers for a place, found [1,2]");
         assert!(say(json!({"circle": 4})).2.contains("ring = 8"));

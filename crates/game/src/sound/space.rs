@@ -4,10 +4,12 @@
 //! smooth, and `inspect` tells the moment itself.
 use super::ear::Ear;
 use super::motion::Motion;
-use super::parts::{Echo, Hearing, Room, Surface};
+use super::parts::{Echo, EchoMode, Hearing, Room, Surface};
 use super::rays::Rays;
-use crate::game::Place;
-use agentengine_audio::Reverb;
+use super::trace::Target;
+use super::ways::Paths;
+use crate::game::{Place, Sound};
+use agentengine_audio::{ROOMS, Reverb};
 use agentengine_core::{Transform3D, Vec3};
 use agentengine_reflect::{Hit, Reflect, Wall};
 use agentengine_world::{Entity, Transform, Transform2, World};
@@ -161,6 +163,10 @@ impl<'a> Around<'a> {
     pub fn hearing(&self) -> Option<Hearing> {
         Hearing::of(self.world, self.usual)
     }
+    /// Whether a sound takes time to get here.
+    pub(super) fn delays(&self, sound: &Sound) -> bool {
+        self.motion.is_some_and(|motion| motion.delayed(sound))
+    }
     /// Whether the place matters at all.
     pub fn matters(&self) -> bool {
         self.ear != Ear::Nowhere
@@ -185,11 +191,16 @@ impl<'a> Around<'a> {
     /// All rooms, the smallest first.
     pub fn rooms(&self) -> Vec<Box3> {
         let (Some(world), Some((_, flat))) = (self.world, self.head()) else { return Vec::new() };
-        let metre = if self.hearing().is_some_and(Hearing::routes) {
+        let metre = if self.hearing().is_some_and(|h| h.routes() || h.echo == EchoMode::Scene) {
             self.unit().unwrap_or_else(|| self.metre())
         } else {
             self.metre()
         };
+        Self::rooms_for(world, flat, metre)
+    }
+
+    /// The listener domain and world scale can be known without a camera.
+    pub(super) fn rooms_for(world: &World, flat: bool, metre: f32) -> Vec<Box3> {
         let mut all: Vec<Box3> = Vec::new();
         for (entity, room) in world.all::<Room>() {
             // One with a place belongs to that kind of world, and one without to both.
@@ -255,6 +266,67 @@ impl<'a> Around<'a> {
         self.answers_at(head, rooms, measured)
     }
 
+    /// Whether the echo of a room is a file that it names.
+    pub(super) fn names_response(&self, whose: Whose) -> bool {
+        let Whose::Room(id) = whose else { return false };
+        self.world.and_then(|world| world.get::<Room>(id)).is_some_and(|room| room.response.is_some())
+    }
+
+    /// What has the echo of the scene, and from where it is measured. That at the ear is one for all rooms there and
+    /// for what no room covers, so its tail goes on across their edges. Only a room that names a response has its
+    /// own. A free slot is for the largest room behind an open door, also while nothing sounds there.
+    pub(super) fn scene_targets(
+        &self,
+        rooms: &[Box3],
+        wanted: &mut Vec<Answer>,
+        paths: Option<&Paths>,
+        ear: Vec3,
+        metre: f32,
+    ) -> Vec<Target> {
+        let next = paths.filter(|paths| paths.current).and_then(|paths| {
+            let (last, _) = paths.head.filter(|(last, _)| last.distance_to(ear) < f64::from(metre))?;
+            let next = paths.doors.neighbor(last)?;
+            let room = rooms.iter().find(|room| room.entity == next.room)?;
+            wanted.iter().all(|answer| answer.whose != Whose::Room(next.room)).then_some((next, room))
+        });
+        let left = (1. - wanted.iter().map(|answer| answer.part).sum::<f32>()).max(0.);
+        let whose = Whose::Measured(0);
+        let mut here = Answer { whose, part: left, reverb: Reverb::SMALL_ROOM, level: left, dull: 0. };
+        let (mut most, mut room) = (left, whose);
+        wanted.retain(|own| {
+            let named = self.names_response(own.whose);
+            if !named {
+                here.part += own.part;
+                here.level += own.part * own.level;
+                here.dull += own.part * own.dull;
+                if own.part >= most {
+                    (most, room, here.reverb) = (own.part, own.whose, own.reverb);
+                }
+            }
+            named
+        });
+        let mut targets = Vec::new();
+        if here.part > 0.01 {
+            (here.level, here.dull) = (here.level / here.part, here.dull / here.part);
+            wanted.push(here);
+        }
+        wanted.sort_by(|a, b| b.part.total_cmp(&a.part));
+        wanted.truncate(ROOMS);
+        if wanted.iter().any(|answer| answer.whose == whose) {
+            targets.push(Target { answer: here, room, at: ear, via: None, turn: Vec3::ZERO });
+        }
+        if let Some((next, room)) = next.filter(|_| wanted.len() < ROOMS) {
+            let distance = ear.distance_to(next.center) as f32 / metre;
+            let answer = room.answer(0.25 * next.open.sqrt() / (1. + distance * 0.25));
+            wanted.push(answer);
+            if !self.names_response(answer.whose) {
+                let (at, turn) = (room.inverse.affine_inverse().origin, ear.direction_to(next.center));
+                targets.push(Target { answer, room: answer.whose, at, via: Some(next.opening), turn });
+            }
+        }
+        targets
+    }
+
     /// Inspection of a live picture uses the same head as its wall and door queries.
     pub(super) fn answers_at(&self, head: Vec3, rooms: &[Box3], measured: Option<(u32, Measured)>) -> Vec<Answer> {
         let parts = self.parts(rooms, head);
@@ -275,6 +347,42 @@ impl<'a> Around<'a> {
         }
         let rays = Rays::new(self, spent);
         between(&|from, to| rays.wall_between(from, to), head, at, flat)
+    }
+
+    /// Player speech follows the player's own anchor even when the camera
+    /// and the ear for ordinary sounds are elsewhere. An exhausted budget
+    /// cannot turn a wall into an opening.
+    #[cfg(feature = "voice")]
+    pub(super) fn voice_wall(&self, ear: Place, place: Place, spent: &Cell<u32>, limit: u32) -> f32 {
+        self.bounded_wall(point(ear), place, spent, limit)
+    }
+
+    #[cfg(feature = "voice")]
+    pub(super) fn bounded_wall(&self, head: Option<(Vec3, bool)>, place: Place, spent: &Cell<u32>, limit: u32) -> f32 {
+        let (Some((head, flat)), Some((at, is_flat))) = (head, point(place)) else { return 0. };
+        if flat != is_flat {
+            return 0.;
+        }
+        if spent.get() >= limit {
+            return 1.;
+        }
+        let rays = Rays::new(self, spent);
+        let first = Cell::new(None);
+        between(
+            &|from, to| {
+                if spent.get() >= limit {
+                    return first.get();
+                }
+                let wall = rays.wall_between(from, to);
+                if first.get().is_none() {
+                    first.set(wall);
+                }
+                wall
+            },
+            head,
+            at,
+            flat,
+        )
     }
 
     /// The size of the place from the distances to its walls. `None` outside.

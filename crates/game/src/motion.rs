@@ -4,6 +4,8 @@
 //! camera is, the figures and their feet. From that comes what a person would notice, whose fault it is, and what
 //! to do about it. Nothing of it changes the game.
 mod answer;
+#[cfg(feature = "physics")]
+mod dolls;
 mod feet;
 mod judge;
 mod jump;
@@ -27,6 +29,8 @@ use agentengine_reflect::{Value, json};
 use record::{Id, Log};
 
 pub use answer::Answer;
+#[cfg(feature = "physics")]
+pub(crate) use dolls::{DollObservation, doll_overlay};
 pub(crate) use record::Watch;
 pub(crate) use why::Asked;
 
@@ -72,6 +76,8 @@ pub struct Motion {
     /// For each figure and each state in which it has walked.
     pub feet: Vec<Steps>,
     pub jumps: Vec<Jump>,
+    /// One entry per fall, including those still in progress.
+    pub dolls: Vec<Fall>,
     /// How soon the picture has answered to each key.
     pub answers: Vec<Answer>,
     /// Real times of this computer, which differ from run to run. [`check`](Self::check) does not look at them.
@@ -92,17 +98,20 @@ pub enum About {
     Figures,
     Feet,
     Jump,
+    Dolls,
     Answer,
     Pictures,
 }
 impl About {
-    pub const ALL: [Self; 6] = [Self::Camera, Self::Figures, Self::Feet, Self::Jump, Self::Answer, Self::Pictures];
+    pub const ALL: [Self; 7] =
+        [Self::Camera, Self::Figures, Self::Feet, Self::Jump, Self::Dolls, Self::Answer, Self::Pictures];
     pub fn name(self) -> &'static str {
         match self {
             Self::Camera => "camera",
             Self::Figures => "figures",
             Self::Feet => "feet",
             Self::Jump => "jump",
+            Self::Dolls => "dolls",
             Self::Answer => "answer",
             Self::Pictures => "pictures",
         }
@@ -116,7 +125,7 @@ pub struct Finding {
     /// `false` for a note: it can be meant like that.
     pub bad: bool,
     /// In a word: `trembles`, `leaps`, `springs`, `snaps`, `quivers`, `slides`, `sinks`, `floats`, `late`, `silent`,
-    /// `unfinished` or `depends on pictures`.
+    /// `unfinished`, `depends on pictures`, `gap`, `angle`, `start`, `sank`, `flew`, `broken` or `awake`.
     pub fault: &'static str,
     /// Whose fault it is.
     pub entity: String,
@@ -196,6 +205,56 @@ pub struct Jump {
     pub curve: Vec<f64>,
 }
 
+/// A peak over the course of a fall. The first tick wins a tie.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LimbPeak {
+    pub bone: String,
+    pub tick: u64,
+    pub size: f64,
+}
+
+/// Swing or signed twist, in degrees, at the worst excursion beyond a joint limit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointAngle {
+    pub bone: String,
+    pub tick: u64,
+    pub axis: &'static str,
+    pub degrees: f32,
+    pub limit: f32,
+    /// Degrees outside the limit.
+    pub over: f32,
+    /// Degrees already over this same limit at handover, if observed.
+    pub initial: Option<f32>,
+    /// Degrees introduced by the fall here, which is what the check judges. After twelve steps it is all of `over`.
+    pub added: f32,
+}
+
+/// One physical fall. Distances are in millimetres and times are simulation ticks or seconds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fall {
+    pub name: String,
+    pub ticks: [u64; 2],
+    /// Steps of the fall up to rest or the last observation. Zero if first seen lying.
+    pub steps: u32,
+    /// Largest distance between the two anchors of a joint.
+    pub gap: Option<LimbPeak>,
+    /// Raw peak, including the first tick.
+    pub angle: Option<JointAngle>,
+    /// What was already outside a limit on the first tick, before the solver ran.
+    pub initial: Option<JointAngle>,
+    /// Where the fall added the most, which can be a different joint from the raw peak.
+    pub added: Option<JointAngle>,
+    /// First tick seen lying, and seconds to get there if the transition was seen.
+    pub rest_tick: Option<u64>,
+    pub rest_s: Option<f64>,
+    pub rest_gap: Option<LimbPeak>,
+    pub rest_angle: Option<JointAngle>,
+    /// Deepest reach into the ground, when the physics can be queried.
+    pub sank: Option<LimbPeak>,
+    /// Fastest limb in metres per second.
+    pub speed: Option<LimbPeak>,
+}
+
 /// Milliseconds for the step, for describing the scene, and for the graphics card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Late {
@@ -221,8 +280,14 @@ impl Motion {
             return Err(Fault::new("no time has passed, so nothing has moved").fix("let the script `step`"));
         };
         let ticks = [first, last];
-        let scene = judge::Scene::new(&log);
         let mut findings = Vec::new();
+        #[cfg(feature = "physics")]
+        let mut log = log;
+        #[cfg(feature = "physics")]
+        let dolls = std::mem::take(&mut log.dolls).judge(&mut findings);
+        #[cfg(not(feature = "physics"))]
+        let dolls = Vec::new();
+        let scene = judge::Scene::new(&log);
         let (camera, figures) = judge::judge(&scene, &mut findings);
         let tracks = log.tracks.iter().filter(|(_, track)| track.figure);
         let bodies: Vec<_> = tracks
@@ -246,7 +311,7 @@ impl Motion {
         findings.sort_by_key(|one| (!one.bad, one.about));
         let (size, rate, answers) = (log.size, log.rate, log.answers.clone());
         let log = std::sync::Arc::new(log);
-        Ok(Self { findings, camera, figures, feet, jumps, answers, late, ticks, size, rate, log })
+        Ok(Self { findings, camera, figures, feet, jumps, dolls, answers, late, ticks, size, rate, log })
     }
 
     /// Whether nothing is bad, late pictures left out: how long they take is up to the computer and to how the

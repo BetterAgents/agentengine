@@ -45,6 +45,9 @@ pub(crate) struct Order {
     pub sight: Option<crate::blame::Sight>,
     /// Somebody wants to know why a figure plays what it plays.
     pub why: Option<Box<crate::motion::Asked>>,
+    /// Only a motion recording asks for what the solver saw before the end of a tick.
+    #[cfg(feature = "physics")]
+    pub dolls: Option<Box<crate::motion::DollObservation>>,
 }
 
 impl Order {

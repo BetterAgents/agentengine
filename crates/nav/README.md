@@ -45,8 +45,8 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 ```
 
 - For grids see also `open`, `set_costs`, `line_of_sight`, `smooth` and `flow` for many with one goal.
-- On a mesh `put` and `remove` pieces, including `Piece::zone` for areas such as mud. See also `path_near`,
-  `path_for`, `reachable`, `nearest`, `ray`, `random_point` and `problems` for links without ground.
+- On a mesh `put` and `remove` pieces, also `Piece::zone` for mud. See also `path_near`, `path_for`, `shortest`
+  (by length alone), `reachable`, `nearest`, `ray`, `random_point` and `problems` for links without ground.
 - `Walker` is somebody who walks to a point or an entity, `Obstacle` something else to go around. With
   `moves: false` the game moves the walker with the velocity `wanted`, for example with a physics engine. With
   `approach: true` it goes as near as it can before it is `Stuck`. It goes on when a way opens.

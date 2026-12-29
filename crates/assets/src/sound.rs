@@ -268,6 +268,35 @@ impl<'a> Wave<'a> {
     }
 }
 
+/// Read the length before the mod authoring cook decodes any samples.
+pub(crate) fn mod_size(ext: &str, bytes: &[u8]) -> Result<usize> {
+    let (channels, rate, frames) = match ext {
+        "wav" => {
+            let wave = Wave::parse(bytes)?;
+            (wave.channels, wave.rate, wave.data.len() as u64 / (2 * u64::from(wave.channels)))
+        }
+        "qoa" => {
+            let info = qoa::info(bytes)?;
+            (info.channels as u32, info.rate, info.frames as u64)
+        }
+        _ => {
+            let frames = ogg::length(bytes)?;
+            let packet = bytes
+                .get(26)
+                .and_then(|n| bytes.get(27 + usize::from(*n)..))
+                .and_then(|data| data.first_chunk::<16>())
+                .filter(|head| head.starts_with(b"\x01vorbis"))
+                .ok_or_else(|| Fault::new("missing Vorbis identification packet").fix("export the sound again"))?;
+            (u32::from(packet[11]), u32::from_le_bytes([packet[12], packet[13], packet[14], packet[15]]), frames)
+        }
+    };
+    if !(1..=2).contains(&channels) || !(1..=192_000).contains(&rate) || frames == 0 || frames > 600 * u64::from(rate) {
+        return Err(Fault::new("mod sound exceeds 10 minutes or has an invalid rate or channel count")
+            .fix("use one or two channels, at most 192000 Hz and at most 10 minutes"));
+    }
+    Ok(frames as usize * channels as usize * 2)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

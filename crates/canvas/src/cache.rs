@@ -67,9 +67,6 @@ impl Shapes {
         Some(&self.entries[i].glyphs)
     }
     pub fn insert(&mut self, hash: u64, font: Font, size: u16, s: &str, glyphs: &[Glyph]) {
-        if s.len() > 4096 {
-            return;
-        }
         let i = if let Some(&i) = self.index.get(&hash) {
             i
         } else if self.entries.len() < CAPACITY {

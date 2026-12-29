@@ -26,6 +26,9 @@ pub(crate) const PEER_ASSETS: &str = ".x/peer-assets";
 #[derive(Clone)]
 pub struct Library(Rc<Shelf>, #[cfg(feature = "physics")] Given);
 
+/// Its name, its path below the assets, and what it says.
+type TextFile = (String, String, String);
+
 /// The models that the physics of a game has, and the version of the files at that time.
 #[cfg(feature = "physics")]
 type Given = Rc<RefCell<BTreeMap<String, u32>>>;
@@ -45,6 +48,8 @@ struct Shelf {
     /// What a name of a sound stands for, as long as no file changes.
     takes: RefCell<HashMap<String, Rc<[String]>>>,
     figures: RefCell<Option<Figures>>,
+    /// The graphs that the skins were prepared for, also when a cell brings a figure after an edit.
+    graphs: RefCell<Option<Rc<[TextFile]>>>,
     looked: Cell<Instant>,
     /// How many states were begun with it.
     began: Cell<u32>,
@@ -272,6 +277,7 @@ impl Library {
             saved: RefCell::default(),
             takes: RefCell::default(),
             figures: RefCell::default(),
+            graphs: RefCell::default(),
             looked: Cell::new(Instant::now()),
             began: Cell::new(0),
             land: RefCell::new(land),
@@ -365,6 +371,7 @@ impl Library {
         self.0.fonts.borrow_mut().clear();
         self.0.takes.borrow_mut().clear();
         *self.0.figures.borrow_mut() = None;
+        *self.0.graphs.borrow_mut() = None;
         self.0.heights.borrow_mut().clear();
         self.0.luts.borrow_mut().clear();
         self.0.version.set(self.version() + 1);
@@ -544,6 +551,12 @@ impl Library {
         self.figures()
     }
 
+    /// A recording and its keys share the visible edition of the models and graphs.
+    pub(crate) fn prepare_mouth(&self, line: &str) -> Option<u64> {
+        let mut figures = self.0.figures.borrow_mut();
+        crate::speak::load(self, figures.get_or_insert_with(Figures::default), line)
+    }
+
     /// Load the models, graphs and fonts that the world names.
     pub fn prepare(&self, world: &World) {
         if world.first::<animation::Animator>().is_some() {
@@ -573,6 +586,25 @@ impl Library {
     pub(crate) fn list(&self, kind: Kind, prefix: &str) -> Vec<String> {
         self.0.stock.assets().map(|assets| assets.list(kind, prefix)).unwrap_or_default()
     }
+    /// Read a text from the same edition and drafts that supply the pictures.
+    pub(crate) fn text(&self, path: &str) -> Result<Option<String>> {
+        Sheets(self.0.stock.clone()).text(path)
+    }
+    /// Only the author has the original bytes. Never compare a recording with its cooked or packed form.
+    pub(crate) fn source_hash(&self, kind: Kind, path: &str) -> Result<Option<String>> {
+        if !matches!(self.origin()?, Origin::Folder)
+            || self.path(kind, path).as_deref() != Some(path)
+            || Path::new(path).components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        std::fs::File::open(self.0.stock.root.join("assets").join(path))
+            .and_then(agentengine_assets::source_hash)
+            .map(Some)
+            .map_err(|e| {
+                Fault::from(e).at(format!("assets/{path}"), 0).fix("restore the file or check its permissions")
+            })
+    }
     pub(crate) fn origin(&self) -> Result<Origin> {
         self.0.stock.origin()
     }
@@ -580,6 +612,15 @@ impl Library {
     /// are read directly during development, except in a live room where the cooked contents must agree.
     pub fn texts(&self, folder: &str) -> Result<Vec<(String, String, String)>> {
         self.texts_with(folder, "toml")
+    }
+    /// The graphs of the game. They stay as they were read until the library takes over changes.
+    pub(crate) fn graphs(&self) -> Result<Rc<[TextFile]>> {
+        if let Some(graphs) = &*self.0.graphs.borrow() {
+            return Ok(graphs.clone());
+        }
+        let graphs: Rc<[TextFile]> = self.texts(crate::figures::FOLDER)?.into();
+        *self.0.graphs.borrow_mut() = Some(graphs.clone());
+        Ok(graphs)
     }
     /// The same for files with another ending.
     pub fn texts_with(&self, folder: &str, ending: &str) -> Result<Vec<(String, String, String)>> {

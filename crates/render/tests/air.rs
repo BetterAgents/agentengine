@@ -5,7 +5,7 @@ mod shadows;
 use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
-    library::{Glass, Standard, Unshaded, cuboid, plane},
+    library::{Glass, GradientSky, Standard, Unshaded, cuboid, plane},
     *,
 };
 
@@ -435,3 +435,6 @@ fn nothing_is_made_without_it() -> Result<()> {
 fn view_with(view: &View, air: Air) -> View {
     View { environment: Environment { air: Some(air), ..view.environment.clone() }, ..view.clone() }
 }
+
+#[path = "air/cover.rs"]
+mod cover;

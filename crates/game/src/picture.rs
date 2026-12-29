@@ -17,7 +17,7 @@ use crate::saves;
 use crate::session::{Live, Session};
 use crate::sky::{Lit, Weather};
 use crate::sound::Ear;
-use crate::stage::{Item, Stage, around, has_scene};
+use crate::stage::{Item, Stage, around, has_scene, lighting::vectors};
 use crate::veil::Line;
 use crate::view::{self, Eye, Sight};
 mod cells;
@@ -164,6 +164,8 @@ fn widened(part: Part, whole: [u32; 2], moving: bool) -> Part {
 
 /// Everything that makes a picture, before the graphics card.
 pub struct Composed {
+    /// The poses of a picture for the window, if it has vectors.
+    pub(crate) figures: vectors::Figures,
     /// What is drawn.
     pub size: [u32; 2],
     /// Where that begins which somebody wants to have of it, and how large it is, if it is not all.
@@ -269,11 +271,14 @@ fn entity(world: &World, name: &str) -> Result<Entity> {
     world.find(name).ok_or_else(|| Fault::new(format!("there is no entity `{name}`")))
 }
 
+type Skins = std::collections::BTreeSet<(agentengine_render::skin::Blend, bool)>;
+
 struct MapShaders {
     name: String,
     files: u64,
     version: u32,
     names: Arc<[String]>,
+    skins: Skins,
     pieces: bool,
     budget: agentengine_render::StreamBudget,
 }
@@ -383,6 +388,7 @@ impl Composer {
                     files: map.files_hash(),
                     version,
                     names: crate::map_shaders::names(session.base(), map)?.into(),
+                    skins: figures::skins(&self.library),
                     pieces: !session.base().library.list(agentengine_assets::Kind::Pieces, "").is_empty(),
                     budget: session.settings.streaming,
                 });
@@ -621,6 +627,20 @@ impl Composer {
         if let Some(world) = world {
             self.overlay(world, session, shot, eye.is_some(), look.is_none() && flat.is_some(), &mut marks);
         }
+        // The fog is made for the player, who is not as far away as somebody who sees all.
+        let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
+        if far {
+            (sky.fog, sky.air) = (None, None);
+        }
+        let fine = session.settings.fine;
+        let mut lit = eye
+            .as_ref()
+            .map(|eye| self.weather.light(&sky, eye, bounds, fine, session.tick, shot.grain, &self.library));
+        if shot.overlays.iter().any(|name| name == "soft-shadows")
+            && let (Some(lit), Some(eye)) = (&lit, &eye)
+        {
+            crate::overlays::cover::draw(&lit.environment, bounds, eye, &mut marks);
+        }
         let back = place.affine_inverse();
         for (at, (menu, laid_out)) in menus.iter().enumerate() {
             let pixels = menu.scale * (f64::from(size[1]) / f64::from(laid_out[1].max(1))) as f32;
@@ -701,13 +721,6 @@ impl Composer {
         if !shot.notice.is_empty() {
             notice(&mut canvas, &shot.notice, pixels, unit);
         }
-        // The fog is made for the player, who is not as far away as somebody who sees all.
-        let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
-        if far {
-            (sky.fog, sky.air) = (None, None);
-        }
-        let (fine, grain) = (session.settings.fine, shot.grain.then_some(session.tick));
-        let mut lit = eye.as_ref().map(|eye| self.weather.light(&sky, eye, bounds, fine, grain, &self.library));
         if let (Some(lit), Some(world)) = (&mut lit, scene) {
             if let Some(eye) = &eye {
                 self.stage.backdrop.haze(&sky, &mut lit.environment, far || eye.lens.ortho.is_some(), eye.lens.far);
@@ -790,6 +803,7 @@ impl Composer {
                 }
             }
         }
+        let mut moved = vectors::Figures::new();
         let preferences = session.preferences();
         let render_height = if shot.fine == 1 && shot.part.is_none() {
             preferences.render_height.unwrap_or(sky.render_height)
@@ -810,7 +824,13 @@ impl Composer {
             if motion_overlay
                 || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
             {
-                env.vectors = Some(crate::stage::lighting::vectors::request(
+                let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
+                let earlier = own.then_some(window);
+                faults.extend(vectors::bend(session, &self.stage, earlier).err());
+                if earlier == Some(true) {
+                    moved = self.stage.poses(shown);
+                }
+                env.vectors = Some(vectors::request(
                     session,
                     shot,
                     &self.stage,
@@ -849,6 +869,7 @@ impl Composer {
             }
         }
         let mut composed = Composed {
+            figures: moved,
             size,
             keep,
             shift: [0.; 2],
@@ -975,9 +996,16 @@ impl Composer {
             }
         }
         for name in agentengine_animation::OVERLAYS.into_iter().filter(|name| has(name)) {
-            let figures = self.library.figures();
-            let wishes = crate::matching::wishes(world, &figures);
-            if let Some(overlay) = agentengine_animation::overlay_named(world, &figures, &wishes, name) {
+            let library = self.library.figures();
+            let overlay = match name {
+                #[cfg(feature = "physics")]
+                "dolls" => Some(crate::motion::doll_overlay(world, &library)),
+                _ => {
+                    let wishes = crate::matching::wishes(world, &library);
+                    agentengine_animation::overlay_named(world, &library, &wishes, name)
+                }
+            };
+            if let Some(overlay) = overlay {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
                 overlay.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
             }
@@ -1044,7 +1072,7 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<(Arc<[String]>, bool, bool)>,
+    map_shaders: Option<(Arc<[String]>, Skins, bool, bool)>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1187,10 +1215,11 @@ impl Painter {
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
                 let motion = view.environment.vectors.is_some() || view.environment.temporal.is_some();
-                if let Some((loaded, pieces, prepared_motion)) = &self.map_shaders
+                if let Some((loaded, skins, pieces, prepared_motion)) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
                         (map.pieces && !pieces)
                             || (motion && !prepared_motion)
+                            || !map.skins.is_subset(skins)
                             || (!Arc::ptr_eq(loaded, &map.names)
                                 && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
                     })
@@ -1200,7 +1229,16 @@ impl Painter {
                 }
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
-                    None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
+                    None => {
+                        let mut new = renderer(&self.gpu, &self.shaders, quality)?;
+                        // A figure can come later also without a map, which prepares its own below.
+                        if composer.map.is_none() {
+                            for (blend, eight) in figures::skins(&composer.library) {
+                                new.anticipate_skin(&self.gpu, blend, eight)?;
+                            }
+                        }
+                        self.renderer.insert(new)
+                    }
                 };
                 renderer.set_ray_overlay(false);
                 if view.environment.rays.is_some() {
@@ -1239,6 +1277,9 @@ impl Painter {
                         for name in &*map.names {
                             renderer.anticipate(&self.gpu, name)?;
                         }
+                        for &(blend, eight) in &map.skins {
+                            renderer.anticipate_skin(&self.gpu, blend, eight)?;
+                        }
                     }
                     let capture = waters.reflection(scene, Some((&view, scene_size)))?;
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
@@ -1246,14 +1287,23 @@ impl Painter {
                     renderer.stream_cells(&self.gpu, scene, &views, exact)?;
                     if loading {
                         let mirrors = map.names.iter().any(|s| s == "water");
-                        for camera in &views {
-                            renderer.load(&self.gpu, scene, camera)?;
-                            if camera.environment.mirror.is_none() {
-                                renderer.load_cell_targets(&self.gpu, camera, mirrors)?;
+                        for &camera in &views {
+                            let other = cloud_variant(camera);
+                            for request in other.iter().chain([camera]) {
+                                renderer.load(&self.gpu, scene, request)?;
+                                if request.environment.mirror.is_none() {
+                                    renderer.load_cell_targets(&self.gpu, request, mirrors)?;
+                                }
                             }
                         }
+                        if let Some(other) = cloud_variant(&view)
+                            && let Some(particles) = &mut self.effects.particles
+                        {
+                            particles.for_environment(&self.gpu, renderer, quality.samples, &other.environment)?;
+                            particles.for_environment(&self.gpu, renderer, quality.samples, &view.environment)?;
+                        }
                         renderer.finish_loading();
-                        self.map_shaders = Some((map.names.clone(), map.pieces, motion));
+                        self.map_shaders = Some((map.names.clone(), map.skins.clone(), map.pieces, motion));
                     }
                 }
                 if !inside.is_empty() {
@@ -1612,6 +1662,14 @@ impl Painter {
                 }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.cover() {
+                    let layer = report.cover;
+                    value["cover"] = json!({
+                        "amount": layer.amount, "height": layer.height, "size": layer.size, "shade": layer.shade,
+                        "draw": layer.draw, "seed": layer.seed, "offset": layer.offset,
+                        "tile_bytes": report.tile_bytes, "upload_bytes": report.uploaded,
+                    });
+                }
                 if let Some(report) = renderer.polish() {
                     value["polish"] = json!({
                         "draws": report.draws, "direct_triangles": report.triangles,
@@ -1657,6 +1715,17 @@ impl Painter {
                     "ready":report.is_ready, "points":report.points, "nodes":report.nodes,
                     "bakes":report.bakes, "lit":report.lit, "seconds":report.seconds,
                 });
+                if let Some(revision) = report.ray_revision {
+                    value["probe_stats"]["rays"] = json!({
+                        "revision": revision, "queries": report.ray_queries, "updated": report.changed,
+                        "updates": report.updates, "rays_per_probe": report.rays, "bounce_rays": report.bounce_rays,
+                    });
+                    if let Some(ms) = probes::ray_cost(self.latest()) {
+                        value["probe_stats"]["rays"]["latest_gpu_ms"] = ms.into();
+                    }
+                } else if let Some(fault) = &report.ray_fault {
+                    value["probe_stats"]["rays"] = json!({"fault":{"cause":fault.cause, "fix":fault.fix}});
+                }
                 if report.blockers != 0 {
                     value["blockers"] = json!({
                         "boxes":report.blockers, "per_grid":report.blockers.min(32), "updates":report.updates,
@@ -1740,7 +1809,8 @@ fn streamed(report: &agentengine_render::StreamReport) -> Value {
     };
     let mut value = json!({
         "total":bytes(&report.all), "cached":bytes(&report.cached), "pending":report.pending,
-        "lists":report.lists, "reused":report.reused, "cells": {}, "kinds": {},
+        "lists":report.lists, "list_total":report.list_total, "reused":report.reused,
+        "rows":report.rows, "list_ms":report.list_time.as_secs_f64() * 1000., "cells": {}, "kinds": {},
     });
     for (kind, count) in &report.by_kind {
         let name = match kind {
@@ -1772,6 +1842,18 @@ fn renderer(gpu: &Gpu, shaders: &std::path::Path, quality: Quality) -> Result<Re
         made.keep_probes(Some(Box::new(probes::Kept::new(root))));
     }
     Ok(made)
+}
+
+// A configured layer can clear completely on a walk. Prepare both layouts while the map loads.
+fn cloud_variant(view: &View) -> Option<View> {
+    let mut cover = view.environment.cover?;
+    if !(cover.size > 0. && cover.height > 0. && (cover.shade > 0. || cover.draw)) {
+        return None;
+    }
+    let mut other = view.clone();
+    cover.amount = if view.environment.has_cover() { 0. } else { 1. };
+    other.environment.cover = Some(cover);
+    Some(other)
 }
 
 fn seen(eye: &Eye, lit: &Lit, time: f64, target: Target) -> View {
@@ -2079,6 +2161,66 @@ mod tests {
     fn host(scene: &str) -> Host<Boxes> {
         let root = std::env::temp_dir().join("agentengine no such folder");
         Host::new(Session::new(1, Some(scene), root).unwrap())
+    }
+
+    #[test]
+    fn only_a_configured_cloud_layer_prepares_the_other_layout() {
+        let mut view = View::default();
+        assert!(cloud_variant(&view).is_none());
+        view.environment.cover = Some(crate::Cover::default().into());
+        assert!(cloud_variant(&view).is_none());
+        let layer = crate::Cover { size: 500., height: 800., draw: true, ..Default::default() };
+        view.environment.cover = Some(layer.into());
+        let overcast = cloud_variant(&view).unwrap();
+        assert!(overcast.environment.has_cover());
+        assert!(!view.environment.has_cover());
+        assert_eq!(cloud_variant(&overcast).unwrap().environment.cover, view.environment.cover);
+    }
+
+    #[test]
+    fn cloud_motion_keeps_the_tick_when_grain_is_off() -> Result<()> {
+        use crate::Cover;
+        use agentengine_core::Tick;
+        let mut host = host("boxes");
+        let sky = host.session.state.game.world.spawn("sky");
+        let layer =
+            Cover { amount: 0.5, height: 40., size: 24., shade: 0.9, seed: 13, wind: Vec2::new(6., -2.), draw: true };
+        let shot = Shot { grain: false, ..Shot::new([240, 136]) };
+        let set = |host: &mut Host<Boxes>, cover| {
+            let day = Sky {
+                cover,
+                grain: 0.5,
+                tone: Some(crate::Tone::Neutral),
+                sun: Some([65., 25.]),
+                ..Sky::new(Mood::Day)
+            };
+            host.session.state.game.world.with(sky, day);
+        };
+        set(&mut host, None);
+        let clear = host.take(&shot)?;
+        set(&mut host, Some(Cover { amount: 0., ..layer }));
+        assert!(clear == host.take(&shot)?);
+        assert!(host.painter()?.drawn().get("cover").is_none());
+        set(&mut host, Some(layer));
+        let grain = Shot { grain: true, ..shot.clone() };
+        let mut seen = Vec::new();
+        for tick in [0, 1, 2_160_001, 0] {
+            host.session.tick = Tick(tick);
+            let plain = host.take(&shot)?;
+            let offsets = json!(layer.at_tick(Tick(tick)).offset);
+            assert_eq!(host.painter()?.drawn()["cover"]["offset"], offsets);
+            assert!(plain.mismatches(&host.take(&grain)?)? > 100);
+            let report = host.painter()?.drawn();
+            assert_eq!(report["cover"]["offset"], offsets);
+            assert_eq!(report["cover"]["tile_bytes"], 699_050);
+            assert_eq!(report["cover"]["upload_bytes"], 0);
+            seen.push(plain);
+        }
+        assert!(seen[0] != clear && seen[0] != seen[1]);
+        assert!(seen[0] == seen[3] && seen[1] == seen[2]);
+        let overlay = Shot { overlays: vec!["soft-shadows".into()], ..shot };
+        assert!(host.take(&overlay)? != seen[0]);
+        Ok(())
     }
 
     #[test]

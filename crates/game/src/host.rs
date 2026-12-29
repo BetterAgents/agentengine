@@ -458,7 +458,8 @@ impl Host<dyn AnyGame> {
 
     /// Draw for a window, whose size this is, and leave the picture on the graphics card.
     pub fn show(&mut self, shot: &Shot) -> Result<wgpu::TextureView> {
-        let picture = self.prepare_for(shot, true)?;
+        let mut picture = self.prepare_for(shot, true)?;
+        self.session.motion_history.drawn = std::mem::take(&mut picture.figures);
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), true)?;
@@ -581,6 +582,7 @@ impl Host<dyn AnyGame> {
         faults.extend(self.session.problems(true));
         faults.extend(crate::effects::mistakes(&self.composer.library));
         faults.extend(crate::sound::mistakes(&self.composer.library));
+        faults.extend(crate::speak::mistakes(&self.composer.library));
         faults.extend(crate::ground::mistakes(&self.composer.library));
         faults.extend(crate::materials::mistakes(&self.composer.library));
         faults.extend(self.session.base().read_files());

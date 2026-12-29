@@ -69,7 +69,7 @@ fn wave(tag: u16, bits: u16, channels: u16, rate: u32, data: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn mono(rate: u32, samples: &[i16]) -> Vec<u8> {
+pub(crate) fn mono(rate: u32, samples: &[i16]) -> Vec<u8> {
     wave(1, 16, 1, rate, &samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>())
 }
 

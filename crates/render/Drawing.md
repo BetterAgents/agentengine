@@ -112,6 +112,20 @@ allocation of each upload in progress. It excludes render targets, per-view
 draw buffers and worker scratch space. Pending commands pin their resources.
 On pressure the oldest unused data leaves first, including its idle views.
 
+Each view keeps a draw list per visible cell and one for any objects
+outside cells. The lists share a buffer. When a cell leaves, another can
+take its place without moving the neighbours. Ties in a blend still follow
+scene order. Solids are sorted by shader, textures, material and mesh, each
+in the order of its first use in the scene. The names of cells change neither.
+A change to a parent can move a whole cell without a new list.
+
+After recording, `streamed().unwrap().lists` counts rebuilt lists out of
+`list_total` across views. `list_time` measures the CPU work to put the
+lists together. `reused` counts retained objects, including extra passes
+and groups in assemblies. `rows` counts direct instance rows written to
+view buffers, including copies placed from resident data. Assembly culling
+writes its own results each picture. The shared upload budget is unchanged.
+
 ### Enclosed spaces
 
 `Scene::set_rooms` takes axis-aligned room boxes, an opening between two

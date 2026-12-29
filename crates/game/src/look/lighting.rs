@@ -1,6 +1,6 @@
 //! Optional lighting and reconstruction settings. Absent settings leave the picture alone.
 use super::{Air, Sky};
-use agentengine_core::{Color, Tick, Vec2, Vec3};
+use agentengine_core::{Color, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_render as render;
 
@@ -9,31 +9,29 @@ pub(crate) use pending::{check, read};
 
 /// A repeating layer of clouds overhead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
-#[reflect(default)]
+#[reflect(default, check = Self::read)]
 pub struct Cover {
-    /// Fraction of the sky covered by clouds.
+    /// Share of the sky covered, from 0 for a clear one to 1 for overcast. Every seed covers it to within 0.05 on average
+    /// while the clouds move, and to within about 0.1 at any moment.
     #[reflect(min = 0, max = 1)]
     pub amount: f32,
-    /// Width of the tile in metres.
+    /// Width of the repeating tile in metres. Give a positive size and height when amount is above zero. With `draw`,
+    /// take at least twice the height, or the eye sees the same clouds side by side.
     #[reflect(min = 0)]
     pub size: f32,
     /// Height in metres above the origin of the world.
     pub height: f32,
-    /// Speed along X and Z in metres per second.
+    /// Speed along X and Z in metres per second. The second layer moves at half speed. Keep it the same for a whole game.
+    /// It counts from the first tick, so another wind makes the clouds jump. For other weather change `amount` and `shade`.
     pub wind: Vec2,
-    /// How much of the sun the clouds hide.
+    /// How much sunlight a full cloud hides. The default of 0 leaves the sun alone. Below two degrees above the horizon
+    /// the shadows fade.
     #[reflect(min = 0, max = 1)]
     pub shade: f32,
+    /// Changes the shapes without changing the wind or the amount.
     pub seed: u32,
-    /// Show the clouds in the sky too.
+    /// Show clouds in the sky. Leave off for shadows alone.
     pub draw: bool,
-}
-
-impl Sky {
-    /// Amount of cloud above this place. Until cloud cover is available the sky is clear everywhere.
-    pub fn cover_at(&self, _tick: Tick, _place: Vec3) -> f32 {
-        0.
-    }
 }
 
 impl From<Cover> for render::Cover {
@@ -66,7 +64,9 @@ impl From<Reflections> for render::Mirrors {
 pub struct Rays {
     /// Ray reflections are not built yet. Leave this off.
     pub mirrors: bool,
-    /// Ray probes are not built yet. Leave this off.
+    /// Refresh indirect light from current meshes at each probe. Enable before opening the game.
+    /// Without ray queries the drawn bake and moving light blockers still work.
+    /// Inspect the light with `shot --overlay probes` and the query count in `drawn` under `probe_stats.rays`.
     pub probes: bool,
     /// Ray sun shadows are not built yet. Leave this off.
     pub sun: bool,

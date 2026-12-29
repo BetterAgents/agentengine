@@ -1,6 +1,6 @@
 //! Shaders with their fixed pipeline state, and the parameters of all materials
 //! packed into storage buffers by shader.
-mod rows;
+pub(super) mod rows;
 
 use super::batch::Batch;
 use crate::{Blend, Cull, Depth, Format, Pixels, Range, ShaderState, Texture as Image, TextureKind, Uniform};
@@ -90,7 +90,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         air: env.air.is_some(),
         smoke: env.smoke(),
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
-        cover: env.cover.is_some(),
+        cover: env.has_cover(),
         polish: false,
         polish_fine: false,
         motion,
@@ -469,7 +469,8 @@ pub(super) enum Previous<'a> {
 
 #[derive(Clone)]
 pub struct Materials {
-    pub kinds: Vec<Kind>,
+    /// Every list has the same ones, and they are large.
+    pub kinds: Arc<Vec<Kind>>,
     /// Per material of the dump.
     pub bound: Vec<Option<Bound>>,
     pub groups: Vec<BindGroup>,
@@ -1555,7 +1556,7 @@ impl Draft {
                 Some(s) => s.soften.clone(),
                 None => compute("reflection blur")?,
             },
-            kinds,
+            kinds: Arc::new(kinds),
             bound: vec![],
             groups: vec![],
         })
@@ -1859,6 +1860,7 @@ impl Programs {
         gpu: &Gpu,
         shaders: &Path,
         layouts: &Layouts,
+        skins: &mut super::skin::Skins,
         sets: &[(super::Quality, &crate::Preload)],
     ) -> Result<Recipes> {
         let mut targets: Vec<(TargetKey, Vec<ShaderRecipe>)> = vec![];
@@ -1888,6 +1890,7 @@ impl Programs {
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
                 let scene = Batch::new(scene, view, &Default::default(), assemblies, None);
+                skins.prepare(gpu, &scene.meshes)?;
                 let names: Vec<_> = scene.materials.iter().map(|m| m.shader()).collect();
                 self.sources(gpu, shaders, &names, Some(set.shaders))?;
                 let constants =
@@ -2005,7 +2008,7 @@ impl Programs {
                 .loaded
                 .get(&(main.0, format, second))
                 .into_iter()
-                .flat_map(|m| &m.kinds)
+                .flat_map(|m| &*m.kinds)
                 .filter(|k| k.base)
                 .map(|k| (k.name.clone(), k.constants.clone()));
             let later = self
@@ -2038,7 +2041,7 @@ impl Programs {
             }
         }
         if mirror {
-            let key = (1, OUTPUT, Extra { sides: extra.sides, ..Default::default() });
+            let key = (1, OUTPUT, Extra { sides: extra.sides, cover: extra.cover, ..Default::default() });
             self.ensure(gpu, shaders, layouts, key, &requested)?;
         }
         Ok(())
@@ -2153,7 +2156,7 @@ impl Programs {
     }
     fn add(&mut self, key: TargetKey, next: Materials) {
         if let Some(old) = self.loaded.get_mut(&key) {
-            old.kinds.extend(next.kinds);
+            Arc::make_mut(&mut old.kinds).extend(next.kinds.iter().cloned());
             old.color.extend(next.color);
             old.motion.extend(next.motion);
             old.plain.extend(next.plain);
@@ -2260,7 +2263,16 @@ mod tests {
     fn check_standard(programs: &Programs, made: &Draft) {
         let whole = &programs.sources["standard"].module;
         let left = &made.part("standard").expect("it draws with that").functions;
-        for off in ["air_and_fog", "scene_alpha", "sun_through", "water_trace", "screen_crossing", "polished_hit"] {
+        let off = [
+            "air_and_fog",
+            "scene_alpha",
+            "smoke_through",
+            "cover_through",
+            "water_trace",
+            "screen_crossing",
+            "polished_hit",
+        ];
+        for off in off {
             assert!(whole.functions.iter().any(|(_, f)| f.name.as_deref() == Some(off)), "{off}");
             assert!(left.iter().all(|name| name != off), "{off}");
         }
