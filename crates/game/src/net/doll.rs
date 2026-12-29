@@ -83,6 +83,8 @@ pub(super) struct Sent {
     limbs: (Entity, Entity),
     safe: u64,
     latest: u64,
+    /// The last sample that had its pose.
+    pub sampled: Tick,
 }
 
 /// Read once after each step. One root shows one body.
@@ -159,11 +161,12 @@ impl Body {
         for &turn in &self.pose.turns {
             pack(turn, RESTING).write(&mut out)?;
         }
-        Ok(Some((out, Sent { limbs: self.limbs, safe: self.moves, latest: self.moves }, sent.is_none())))
+        let now = Sent { limbs: self.limbs, safe: self.moves, latest: self.moves, sampled: Tick(0) };
+        Ok(Some((out, now, sent.is_none())))
     }
 
     /// The pose of this tick for a guest that has an older one.
-    pub fn sample(&self, sent: Sent) -> Result<Option<(Vec<u8>, Sent)>> {
+    pub fn sample(&self, sent: Sent, tick: Tick) -> Result<Option<(Vec<u8>, Sent)>> {
         if sent.latest == self.moves {
             return Ok(None);
         }
@@ -182,7 +185,7 @@ impl Body {
         if used > 0 {
             out.push(word as u8);
         }
-        Ok(Some((out, Sent { latest: self.moves, ..sent })))
+        Ok(Some((out, Sent { latest: self.moves, sampled: tick, ..sent })))
     }
 }
 
@@ -372,7 +375,7 @@ impl Track {
                 if let Some((t, stands)) = world.get_mut::<Transform>(figure).zip(stands) {
                     *t = stands;
                 }
-                let left = (tick.0 + FADE).saturating_sub(now.0);
+                let left = tick.0.saturating_add(FADE).saturating_sub(now.0);
                 if down.is_none() && left > 0 && fade(world, library, figure, 1. / (left + 1) as f64) {
                     return None;
                 }
@@ -487,7 +490,8 @@ fn find(world: &World, library: &Library, root: Entity, fall: &Fall) -> Result<E
 }
 
 /// Pose the figures as they were at this tick of the host, and put what they carry at their bones.
-/// A guest without the figure tells why and goes on. The root that its own player moves is ahead of that tick.
+/// A guest without the figure tells why and goes on. The root that its own player moves is ahead of the others, so
+/// its figure shows the last that is known.
 pub(super) fn show(
     tracks: &mut BTreeMap<NetId, Track>,
     local: &Local,
@@ -500,8 +504,8 @@ pub(super) fn show(
     let mut posed = Vec::new();
     for (id, track) in tracks.iter_mut() {
         let Some(&root) = local.get(id) else { continue };
-        let latest = track.frames.back().filter(|_| owner == Some(root)).map_or(now, |last| last.tick.max(now));
-        faults.extend(track.show(world, library, root, latest, &mut posed));
+        let now = if owner == Some(root) { Tick(u64::MAX) } else { now };
+        faults.extend(track.show(world, library, root, now, &mut posed));
     }
     tracks.retain(|_, track| !track.is_over());
     if !posed.is_empty() {

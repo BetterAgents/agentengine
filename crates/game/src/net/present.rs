@@ -218,15 +218,14 @@ impl Presentation {
                 track.add(replica.last[&id], pose);
                 let (shown, held) = track.at(self.shown);
                 missed |= held;
+                if let Pose::Space(place) = shown
+                    && replica.down.contains_key(&id)
+                {
+                    limp.push((e, place));
+                }
                 shown
             };
             let previous = track.shown.replace(current).unwrap_or(current);
-            if let Pose::Space(place) = current
-                && !local
-                && replica.down.contains_key(&id)
-            {
-                limp.push((e, place));
-            }
             match (previous, current) {
                 (Pose::Space(a), Pose::Space(b)) => {
                     display.space.insert(e, [a, b]);

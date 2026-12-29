@@ -12,7 +12,7 @@ use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode, stream::malformed};
 use std::collections::BTreeMap;
 
-const SAMPLE: u8 = 3;
+pub(super) const SAMPLE: u8 = 3;
 use agentengine_net::Arrival;
 
 mod scenery;

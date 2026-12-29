@@ -216,6 +216,9 @@ impl Projection {
     ) -> Result<Vec<Vec<u8>>> {
         const BYTES: usize = agentengine_net::DATAGRAM - 18; // version, kind, tick, revision
         const PACKETS: usize = 8;
+        // What the poses of all figures that are down can take of one sample, for which there is a packet more.
+        // If they need more, each gets its pose less often, and no root waits for them.
+        const POSES: usize = BYTES;
         let mut result = Vec::new();
         let Some(world) = game.world() else { return Ok(result) };
         let mut order: Vec<_> = self
@@ -227,6 +230,20 @@ impl Projection {
             })
             .collect();
         order.sort_unstable();
+        let mut down: Vec<_> = self
+            .names
+            .iter()
+            .filter_map(|(entity, id)| Some((*id, objects.down.get(entity)?, *self.down.get(id)?)))
+            .collect();
+        down.sort_by_key(|(id, _, sent)| (sent.sampled, *id));
+        let (mut poses, mut left) = (BTreeMap::new(), POSES);
+        for (id, body, sent) in down {
+            let Some(pose) = body.sample(sent, tick)? else { continue };
+            let Some(rest) = left.checked_sub(3 + pose.0.len()) else { break };
+            left = rest;
+            poses.insert(id, pose);
+        }
+        let packets = PACKETS + usize::from(!poses.is_empty());
         let mut packet = Vec::new();
         for (_, _, id, entity) in order {
             let kind = &plan.kinds[objects.roots[&entity].kind as usize];
@@ -238,12 +255,8 @@ impl Projection {
                 (index as u8).write(&mut bytes)?;
                 put(&mut bytes, &(field.encode)(world, entity, &self.names)?)?;
             }
-            let body = objects.down.get(&entity).zip(self.down.get(&id));
             // A root whose fields fill a packet has to wait for the pose in which its figure comes to rest.
-            let pose = match body {
-                Some((body, &sent)) => body.sample(sent)?.filter(|(pose, _)| 13 + bytes.len() + pose.len() <= BYTES),
-                None => None,
-            };
+            let pose = poses.remove(&id).filter(|(pose, _)| 13 + bytes.len() + pose.len() <= BYTES);
             if let Some((pose, _)) = &pose {
                 doll::FIELD.write(&mut bytes)?;
                 put(&mut bytes, pose)?;
@@ -258,7 +271,7 @@ impl Projection {
             }
             if packet.len() + size > BYTES {
                 result.push(std::mem::take(&mut packet));
-                if result.len() >= PACKETS {
+                if result.len() >= packets {
                     return Ok(result);
                 }
             }

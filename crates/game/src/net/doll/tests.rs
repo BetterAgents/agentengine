@@ -39,7 +39,9 @@ impl Stage {
         world.with(root, Pawn).with(root, Owner(2)).with(root, Motor { x: 0 });
     }
     fn fall(&mut self, plan: u64, count: usize) {
-        let figure = self.figure();
+        self.drop(self.figure(), plan, count);
+    }
+    fn drop(&mut self, figure: Entity, plan: u64, count: usize) {
         let mut doll = Doll { phase: DollPhase::Falling, plan, ..Doll::default() };
         for part in 0..count {
             let limb = self.world.spawn_unnamed();
@@ -53,10 +55,12 @@ impl Stage {
             doll.limbs.push(limb);
         }
         self.world.insert(figure, doll);
-        self.set(0.);
+        self.push(figure, 0.);
     }
     fn set(&mut self, x: f32) {
-        let figure = self.figure();
+        self.push(self.figure(), x);
+    }
+    fn push(&mut self, figure: Entity, x: f32) {
         for (i, limb) in self.world.get::<Doll>(figure).unwrap().limbs.clone().into_iter().enumerate() {
             let turn = Quat::from_axis_angle(Vec3::BACK, f64::from(x) * 0.1 + i as f64);
             self.world.insert(limb, Transform { rotation: turn, ..Transform::at(Vec3::new(x, 0.25, 0.)) });
@@ -175,6 +179,10 @@ fn apart<G: Game>(host: &World, guest: &Play<G>) -> (f64, f64) {
     let (figure, shown) = world.first::<Doll>().expect("the guest shows the fall");
     assert!(shown.sampled() && world.first::<Limb>().is_none());
     let limbs = &host.first::<Doll>().unwrap().1.limbs;
+    assert_eq!(shown.anchors.len(), limbs.len() - 1);
+    for (&limb, here) in limbs[1..].iter().zip(&shown.anchors) {
+        assert!(here.distance_to(anchor(host, limb)) < 0.001, "the guest hangs a limb at {here:?}");
+    }
     let figures = guest.host.session.base().library.figures_of(world);
     let plan = figures.doll_plan("mannequin", "move").unwrap();
     assert_eq!(plan.limbs.len(), limbs.len());
@@ -239,7 +247,12 @@ fn guests_see_the_fall_and_its_last_pose_through_an_outage_and_the_owner_walks_a
         let (angle, _) = apart(&room.peer(1)?.game().world, room.peer(peer)?);
         assert!(angle < 1., "player {peer} is {angle} degrees off");
     }
-    room.release(2, "right")?.press(1, "r")?.step(40)?;
+    room.release(2, "right")?.press(1, "r")?;
+    for _ in 0..40 {
+        // From the first tick that its player predicts, the figure is where they move it.
+        let world = &room.step(1)?.peer(2)?.game().world;
+        assert!(world.first::<Motor>().is_none() || world.first::<Doll>().is_none());
+    }
     for peer in [2, 3, late] {
         assert!(room.peer(peer)?.game().world.first::<Doll>().is_none());
     }
@@ -315,6 +328,62 @@ fn the_largest_figure_stays_below_two_kilobytes_in_every_second_of_a_fall() -> R
         );
         assert!(sample > 0 && worst < 2_000);
         assert!(added[63..].iter().all(|&bytes| bytes == 0));
+    }
+    Ok(())
+}
+
+/// The poses of all figures share one packet a sample. More of them come later, and every root as often as before.
+#[test]
+fn many_falls_get_coarser_and_no_root_waits_for_them() -> Result {
+    const ROOTS: usize = 100;
+    const TICKS: u64 = 120;
+    let dir = folder(GRAPH)?;
+    for falls in [0, 1, 5, 10, 30] {
+        let mut host = Play::<Stage>::in_folder(dir.path(), 7, None)?.still();
+        let stage = host.game_mut();
+        let mut figures = Vec::new();
+        for _ in 1..ROOTS {
+            let (root, figure) = (stage.world.spawn_unnamed(), stage.world.spawn_unnamed());
+            stage.world.with(root, Pawn).with(root, Transform::default()).with(figure, Transform::default());
+            stage.world.attach(figure, Some(root))?;
+            figures.push(figure);
+        }
+        figures.truncate(falls);
+        let mut room = Authority::new(&host.host.session)?;
+        room.admit(2, Tick(1))?;
+        room.outgoing(&host.host.session, 2, true)?;
+        let (mut reliable, mut moving, mut longest) = (0, 0, 0);
+        let mut last = BTreeMap::new();
+        for tick in 1..=TICKS {
+            for &figure in &figures {
+                match tick {
+                    1 => host.game_mut().drop(figure, 9, LIMBS),
+                    _ => host.game_mut().push(figure, tick as f32 * 0.02),
+                }
+            }
+            host.host.session.tick = Tick(tick);
+            room.objects.sync(host.game(), &room.plan, &host.host.session.base().library)?;
+            let out = room.outgoing(&host.host.session, 2, false)?;
+            reliable += out.reliable.iter().map(|frame| 4 + frame.len()).sum::<usize>();
+            let mut roots = 0;
+            for packet in out.datagrams.iter().filter(|packet| packet[1] == crate::net::room::SAMPLE) {
+                let mut bytes = &packet[18..];
+                while !bytes.is_empty() {
+                    let id = u64::read(&mut bytes)?;
+                    let sample = get(&mut bytes)?;
+                    roots += 1;
+                    // The place of a root needs 44 bytes.
+                    if sample.len() > 44 {
+                        moving += sample.len() - 44;
+                        longest = longest.max(tick - last.insert(id, tick).unwrap_or(1));
+                    }
+                }
+            }
+            assert_eq!(roots, if tick % 3 == 0 { ROOTS } else { 0 }, "tick {tick}");
+        }
+        eprintln!("{falls} falls: {reliable} B to begin, {} B/s, a pose at least every {longest} ticks", moving / 2);
+        assert_eq!(last.len(), falls);
+        assert!(moving / 2 <= 20 * agentengine_net::DATAGRAM && longest <= 3 * falls.div_ceil(11) as u64);
     }
     Ok(())
 }
@@ -506,6 +575,22 @@ fn a_fallen_part_moves_neither_its_root_nor_what_stands_beside_it() -> Result {
     pair.send(6, &[])?;
     pair.show(6);
     assert_eq!(pair.world().get::<Transform>(root), Some(&turned));
+    Ok(())
+}
+
+/// The limbs have places in the world, so the pose must begin at the root that the picture shows and not at the last
+/// one that has arrived.
+#[test]
+fn the_pose_begins_at_the_root_of_the_same_tick() -> Result {
+    let mut pair = Pair::new()?;
+    let root = pair.host.root();
+    for tick in 1..=9 {
+        pair.host.world.insert(root, Transform::at(Vec3::BACK * tick as f64));
+        pair.send(tick, &[])?;
+        pair.show(tick.saturating_sub(3));
+    }
+    let copy = pair.guest.game().root();
+    assert!((pair.world().global(copy).origin.z - 6.).abs() < 1e-5);
     Ok(())
 }
 

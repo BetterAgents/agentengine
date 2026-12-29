@@ -239,7 +239,8 @@ its prefab, one figure for each root.
   missing, shows no fall and stays in the room.
 - A guest creates no limbs and needs no physics for this. The host sends 20 poses a second with the samples of the
   root while the body moves, then the last one reliably. For a figure of 24 limbs that adds less than 2 kB a second
-  to what its root costs anyway. A body that sleeps adds nothing.
+  to what its root costs anyway. A body that sleeps adds nothing. The poses of all figures share one packet a
+  sample. When more than about ten move at once, each gets its pose less often, and no root waits for them.
 - The fall is not predicted, not even for the player who owns the figure. Prediction pauses until the figure stands
   again, and the player sees the fall as late as every other guest does.
 - Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to
