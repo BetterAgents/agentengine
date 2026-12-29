@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Animator, Event, Playing, animate_at, animate_with};
+use crate::{Animator, Event, Feet, Playing, animate_at, animate_with, plant_feet};
 use agentengine_assets::{Interpolation, Path};
 use agentengine_core::Quat;
 use agentengine_core::math::real;
@@ -1238,4 +1238,63 @@ fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn
     }
     // The first one belongs to the new wish.
     assert!((10..=11).contains(&insists.get()), "{}", insists.get());
+}
+
+/// Walk ahead at 1 m/s with the legs of the rest pose, so that only the contacts of the recording tell the feet apart.
+/// After each tick `see` gets whether each foot is down, and where its toes are.
+fn walk_on(down: impl Fn(u32) -> [bool; 2], mut see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = walks();
+    set.clips = set.clips.iter().map(|clip| Arc::new(Clip::empty(&clip.name, clip.length))).collect();
+    set.frames.iter_mut().for_each(|frame| frame.planted = down(frame.index));
+    lib.add_motions("walks", set);
+    world.with(who, Feet { stay: true, ..Feet::default() });
+    for tick in 0..120 {
+        world.get_mut::<Transform>(who).unwrap().position += Vec3::FORWARD * DT;
+        go(&mut world, &lib, who, tick, DT, 1.);
+        plant_feet(&mut world, &lib, DT, |_, from, _| Some((Vec3::new(from.x, 0., from.z), Vec3::UP)));
+        let rig = lib.rig("mannequin").unwrap();
+        let places = lib.pose(&world, who).unwrap().places(&rig.skeleton);
+        let toes: Vec<_> = rig.all_feet().map(|foot| world.global(who) * places[foot.toe].origin).collect();
+        let row = (current(&world, who).time * 30. + 1e-9) as u32;
+        see(world.get::<Feet>(who).unwrap(), down(row), [toes[0], toes[1]]);
+    }
+}
+
+#[test]
+fn a_foot_stays_while_the_recording_has_it_down_and_only_then() {
+    let mut last: Option<([bool; 2], [Vec3; 2])> = None;
+    let (mut held, mut free, mut count) = (0., 0., 0.);
+    let down = |row: u32| [(row / 9).is_multiple_of(2), !(row / 9).is_multiple_of(2)];
+    walk_on(down, |_, down, toes| {
+        for foot in 0..2 {
+            let Some((before, was)) = last else { continue };
+            let way = toes[foot].distance_to(was[foot]);
+            if before[foot] && down[foot] {
+                held += way;
+                count += DT;
+            } else {
+                free += way;
+            }
+        }
+        last = Some((down, toes));
+    });
+    assert!(count > 1.5 && held < 0.1 * count, "slid {held} m while the body went {count} m");
+    // Both are at the height of a foot that stands, and still the other one is never held back.
+    assert!(free > 3.5 - count, "{free}");
+}
+
+#[test]
+fn a_foot_that_a_recording_holds_for_too_long_takes_a_step() {
+    let (mut steps, mut most) = ([false; 2], 0f64);
+    walk_on(
+        |_| [true; 2],
+        |feet, ..| {
+            for (sole, stepped) in [feet.left, feet.right].iter().zip(&mut steps) {
+                *stepped |= sole.step > 0.;
+                most = most.max(sole.away.length());
+            }
+        },
+    );
+    assert!(steps == [true; 2] && most < 1., "{steps:?} {most}");
 }
