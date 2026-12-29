@@ -79,6 +79,16 @@ impl Places {
     }
 }
 
+impl Drop for Places {
+    fn drop(&mut self) {
+        // Between fork and exec a child can still have copies of these files.
+        // Closing ours alone would leave the places locked until it closes its copies.
+        for &place in &self.held {
+            let _ = self.files[place].unlock();
+        }
+    }
+}
+
 /// So many are free for a short build, however much long work there is.
 pub fn kept(all: usize) -> usize {
     all / 6
@@ -87,4 +97,23 @@ pub fn kept(all: usize) -> usize {
 /// Windows locks only a file that is open for reading as well.
 pub fn open(path: &Path) -> std::io::Result<File> {
     File::options().read(true).append(true).create(true).open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Line;
+
+    #[test]
+    fn dropping_places_releases_the_locks_even_while_copies_are_open() {
+        let folder = std::env::temp_dir().join(format!("agentengine-turns-copies-{}", std::process::id()));
+        let line = Line::at(&folder, 4).unwrap();
+        let (mut owner, mut next) = (line.places(), line.places());
+        assert_eq!(owner.take(4, true, 0), 4);
+        let copies: Vec<_> = owner.held.iter().map(|&place| owner.files[place].try_clone().unwrap()).collect();
+        assert_eq!(next.take(4, true, 0), 0);
+        drop(owner);
+        assert_eq!(next.take(4, true, 0), 4);
+        drop((copies, next));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }
