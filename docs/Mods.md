@@ -176,6 +176,10 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 - A spoken line lasts as long as the recording of the mod. Put its `.mouth.toml` beside it, made with
   `agentengine mouths mods/NAME/hello.wav --text "..."`. Without it the mouth follows the recording of the game, and
   `Play::mistakes` leaves it out, because that is only a warning.
+- A `.ttf` or `.otf` takes the place of the font of the game with the same path and ending, if a `text2` names it:
+  `title.otf` does not replace `title.ttf`. It can also be one for the texts of the mod. A letter that it lacks is a
+  box, so in place of a font of the game it needs the letters of all languages of the game.
+  The pages of the game and its own words over the picture keep the fonts of the engine.
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 
@@ -185,9 +189,18 @@ that they change together at most 512 MiB. A picture can be at most
 8,192 pixels on either side, a sound ten minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene
 100,000 entities and a model two million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show
 at most 65,536 surfaces together, and if it moves it has at most 1,024 nodes. Its animations last 20 minutes together,
-and a clip has one channel for each node and path. A `.mouth.toml` has at most 1 MiB and 65,536 keys. Leave shaders, fonts and SVG files out of file mods. The folders
+and a clip has one channel for each node and path. A `.mouth.toml` has at most 1 MiB and 65,536 keys. A font
+has at most 32 MiB, and a mod has room for about a hundred small ones or seven of that size. Shaders, SVG, `.motion` and `.echo` files
+are refused: bring a room as a `.wav` in `echo`. Files with an ending that the engine does not know, such as notes, stay
+out of the pack. For sounds, models and pictures, such as `.mp3` or `.fbx`, a warning says what to use instead. The folders
 `src`, `target`, `build` and `keys` stay out of the pack beside `mod.toml`, and deeper down they are folders like any
 other. File names have no control characters and none that a reader cannot see.
+
+Only safe Rust reads the font of a mod, within budgets, and the letters are hinted as those of the game. Decorative
+letters with thousands of points show boxes for some pictures until all are drawn, also in a single `shot` and at the
+start of a film. A letter that cannot be drawn stays a
+box, and a font whose rules for pairs and ligatures compare too much gets plain letters. A font that is made to
+be slow can still make a picture take 5 ms longer, if it shows more than 2,048 different texts or one over 16 KiB.
 
 The engine checks a whole pack before the game gets any of it. A library in C, zstd, unpacks its data: one frame
 for each file, with a limited window and never more than the 512 MiB of the mod.
