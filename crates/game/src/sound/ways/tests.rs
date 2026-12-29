@@ -381,6 +381,104 @@ fn eight_rays_leave_room_for_a_new_bend_as_the_ear_moves() {
 }
 
 #[test]
+fn renewing_two_openings_leaves_room_for_both_moving_bends() {
+    let (mut world, physics) = door(true);
+    let at = Vec3::new(0., 1.5, -10.);
+    room(&mut world, "back", at, Vec3::new(20., 3., 4.));
+    let back = opening(&mut world, "back door", Vec3::new(0., 0., -8.), &[]);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let mut paths = Paths::default();
+    for picture in 0..24 {
+        let head = ear(3.) + Vec3::UP * (0.01 * f64::from(picture));
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+        around.usual.as_mut().unwrap().rays = 14;
+        let (route, _, rays) = hear(&mut paths, &around, &Sound::new("bell", at), 1.);
+        assert!(rays <= 14);
+        if picture > 0 {
+            let way = route.unwrap_or_else(|| panic!("both bends need a turn in picture {picture}"));
+            assert_eq!(way.via, [world.find("door"), Some(back), None, None]);
+        }
+    }
+}
+
+fn parallel_openings(first: f32, second: f32) -> (World, Physics) {
+    let mut world = World::new();
+    room(&mut world, "hall", SOURCE, Vec3::new(30., 3., 8.));
+    opening(&mut world, "first", Vec3::new(first, 0., 0.), &[]);
+    opening(&mut world, "second", Vec3::new(second, 0., 0.), &[]);
+    box_at(&mut world, Vec3::new(0., 1.5, 2.), Vec3::new(2.4, 3., 0.3));
+    let mut physics = Physics::new();
+    physics.sync(&mut world);
+    (world, physics)
+}
+
+#[test]
+fn a_moving_blocked_approach_cannot_starve_the_other_opening() {
+    let (world, physics) = parallel_openings(0., 5.);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let mut paths = Paths::default();
+    let mut reached = false;
+    for picture in 0..48 {
+        let head = ear(0.) + Vec3::UP * (0.01 * f64::from(picture));
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+        around.usual.as_mut().unwrap().rays = 8;
+        let (route, _, rays) = hear(&mut paths, &around, &Sound::new("bell", SOURCE), 1.);
+        assert!(rays <= 8);
+        if let Some(way) = route {
+            assert_eq!(way.via[0], world.find("second"));
+            reached = true;
+        }
+        if picture % 8 == 7 {
+            assert!(reached, "the second approach never finished by picture {picture}");
+            reached = false;
+        }
+    }
+}
+
+#[test]
+fn a_single_ray_keeps_both_known_ways_but_never_an_invalidated_one() {
+    for first in [0., -5.] {
+        let (mut world, mut physics) = parallel_openings(first, 5.);
+        if first == 0. {
+            box_at(&mut world, Vec3::new(0., 1.5, 0.), Vec3::new(1.5, 3., 0.6));
+            physics.sync(&mut world);
+        }
+        let mut paths = Paths::default();
+        let sample = |paths: &mut Paths, world: &World, physics: &Physics, budget| {
+            let walls = |a, b, flat| physics.wall_between(a, b, flat);
+            let mut around = Around { game: Some(physics), walls: &walls, ..scene(world, space(ear(0.))) };
+            around.usual.as_mut().unwrap().rays = budget;
+            let (route, _, rays) = hear(paths, &around, &Sound::new("bell", SOURCE), 1.);
+            assert!(rays <= budget);
+            route
+        };
+        let both = sample(&mut paths, &world, &physics, 160).unwrap();
+        if first == 0. {
+            assert_eq!(both.via[0], world.find("second"));
+        } else {
+            assert!(both.first.x.abs() < 1e-5, "equal ways mix");
+        }
+        for picture in 1..=24 {
+            assert_eq!(sample(&mut paths, &world, &physics, 1), Some(both), "picture {picture}, first {first}");
+        }
+        // Closing just the second aperture invalidates only that proof.
+        box_at(&mut world, Vec3::new(5., 1.5, 0.), Vec3::new(1.5, 3., 0.6));
+        physics.sync(&mut world);
+        let after = sample(&mut paths, &world, &physics, 0);
+        if first == 0. {
+            assert!(after.is_none());
+        } else {
+            let one = after.unwrap();
+            assert_eq!(one.via[0], world.find("first"));
+            assert!(one.first.x < -0.2 && one.loss[0] > both.loss[0]);
+            let mark = world.find("first").unwrap();
+            world.despawn(mark);
+            assert!(sample(&mut paths, &world, &physics, 0).is_none());
+        }
+    }
+}
+
+#[test]
 fn two_moving_bends_take_turns_when_only_one_fits() {
     let (mut world, physics) = door(true);
     let low = world.spawn("low");
@@ -484,13 +582,14 @@ fn a_shutter_and_an_unmarked_gap_both_make_progress_with_nine_rays() {
     let mut paths = Paths::default();
     let mut marked = 0;
     let mut gaps = 0;
-    for picture in 0..96 {
+    for picture in 0..144 {
         let x = if picture % 2 == 0 { 0.3 } else { 0.5 };
         world.get_mut::<Transform>(panel).unwrap().position.x = x;
         physics.sync(&mut world);
         let shift = Vec3::UP * (0.002 * f64::from(picture));
         let bell = Sound { by: Some(outside), follows: true, ..Sound::new("bell", SOURCE + shift) };
-        let key = Sound { by: Some(inside), follows: true, ..Sound::new("key", ear(-4.) + shift) };
+        let still = Vec3::UP * (0.002 * f64::from(picture.min(95)));
+        let key = Sound { by: Some(inside), follows: true, ..Sound::new("key", ear(-4.) + still) };
         let calls = Cell::new(0);
         let walls = |a, b, flat| {
             calls.set(calls.get() + 1);
@@ -510,6 +609,10 @@ fn a_shutter_and_an_unmarked_gap_both_make_progress_with_nine_rays() {
         if let Some(route) = paths.get(&key).unwrap().route {
             assert!(route.via[0].is_none());
             gaps += 1;
+        }
+        if picture >= 96 {
+            assert!(paths.get(&key).unwrap().route.is_some(), "the gap is now stationary");
+            assert!(paths.get(&bell).unwrap().route.is_some(), "picture {picture} left {} rays", ask.remaining());
         }
         if picture % 12 == 11 {
             assert!(marked > 0, "no complete approach in the stretch ending at picture {picture}");
@@ -920,6 +1023,103 @@ fn an_unmeasured_or_exhausted_approach_does_not_expand_its_alternatives() {
     }
 }
 
+fn partitions(zigzag: bool) -> World {
+    let mut world = World::new();
+    for (i, count) in [4, 4, 4, 4, 4, 4, 3, 3].into_iter().enumerate() {
+        let z = -4. * i as f32;
+        room(&mut world, "room", Vec3::new(0., 1.5, z - 2.), Vec3::new(40., 3., 4.));
+        for index in 0..count {
+            let x = if zigzag {
+                (3. + 0.4 * index as f32) * if i % 2 == 0 { 1. } else { -1. }
+            } else {
+                8. + 2. * index as f32
+            };
+            opening(&mut world, "door", Vec3::new(x, 0., z), &[]);
+        }
+    }
+    world
+}
+
+#[test]
+fn range_rejections_cannot_multiply_every_prefix_by_every_exit() {
+    // The first layout misses the range even through its nearest exit.
+    // In the second one, each opening alone is in reach, but the detours
+    // through eight alternating groups add up to more than the range.
+    for (zigzag, range) in [(false, 35.), (true, 39.)] {
+        let world = partitions(zigzag);
+        let physics = Physics::new();
+        let around = Around { game: Some(&physics), ..scene(&world, space(ear(0.))) };
+        let mut doors = Doors::default();
+        let spent = Cell::new(0);
+        let rays = Rays::limited(&around, &spent, 160);
+        doors.refresh(&rays, &around.rooms());
+        doors.start(ear(0.), range, false);
+        let sources = (0..64).map(|i| Vec3::new(0.01 * i as f32, 1.5, -30.));
+        for source in sources.clone() {
+            assert!(doors.want(source));
+        }
+        doors.measure(&rays, 1);
+        assert_eq!(spent.get(), 150);
+        for source in sources {
+            assert!(doors.routes(&rays, ear(0.), source, range).is_none());
+        }
+        assert_eq!(spent.get(), 150, "an overlong route needs no approach rays");
+        assert!(doors.attempts <= 64 + 256, "{} attempted paths", doors.attempts);
+        assert!(doors.retries <= 256, "{} queued paths", doors.retries);
+        if !zigzag {
+            assert_eq!(doors.retries, 0, "no prefix can help an unreachable exit");
+        }
+    }
+}
+
+/// Time the whole path pass, including the shared graph and the gap
+/// fallback. A real wall forces all 64 voices to ask for the distant room.
+#[test]
+#[ignore = "for a quiet turn"]
+fn time_partitions() {
+    use std::time::Instant;
+    for (zigzag, range, label) in [(false, 35., "distant exits"), (true, 39., "alternating openings")] {
+        let mut world = partitions(zigzag);
+        box_at(&mut world, Vec3::new(0., 1.5, 2.), Vec3::new(80., 80., 0.3));
+        let mut physics = Physics::new();
+        physics.sync(&mut world);
+        let walls = |a, b, flat| physics.wall_between(a, b, flat);
+        let around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+        let sounds: Vec<_> = (0..64)
+            .map(|i| Sound { range: Some(range), ..Sound::new("bell", Vec3::new(0.01 * i as f32, 1.5, -30.)) })
+            .collect();
+        let mut paths = Paths::default();
+        let mut samples = Vec::with_capacity(600);
+        let (mut rays, mut attempts, mut retries) = (0, 0, 0);
+        for picture in 0..660 {
+            let spent = Cell::new(0);
+            let ask = Rays::limited(&around, &spent, 160);
+            let start = Instant::now();
+            paths.work(&ask, &around.rooms(), sounds.iter(), 1.);
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            assert!(spent.get() <= 160);
+            if picture >= 60 {
+                assert!((64..=320).contains(&paths.doors.attempts));
+                samples.push(ms);
+                rays = rays.max(spent.get());
+                attempts = attempts.max(paths.doors.attempts);
+                retries = retries.max(paths.doors.retries);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        let pct = |p: usize| samples[(samples.len() - 1) * p / 100];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        eprintln!(
+            "{label} ({} pictures), mean {mean:.4} ms, p50 {:.4}, p95 {:.4}, p99 {:.4}, max {:.4}, at most {rays} rays, {attempts} attempts, {retries} retries",
+            samples.len(),
+            pct(50),
+            pct(95),
+            pct(99),
+            pct(100)
+        );
+    }
+}
+
 #[test]
 fn faults_name_the_mark_the_closest_room_and_the_orientation() {
     let mut world = World::new();
@@ -943,6 +1143,47 @@ fn faults_name_the_mark_the_closest_room_and_the_orientation() {
     assert!(faults(&world)[0].fix.contains("local X"));
     world.get_mut::<Opening>(mark).unwrap().size.x = f32::NAN;
     assert!(faults(&world)[0].cause.contains("size"));
+}
+
+#[test]
+fn headless_inspect_follows_a_waterfall_when_only_its_flow_or_width_changes() {
+    use crate::Water;
+    let mut world = World::new();
+    let upper = world.spawn("upper");
+    let lower = world.spawn("lower");
+    let water = Water { size: Vec2::splat(2.), contact: Some(true), flow: [1., 90.], ..Water::default() };
+    world.with(upper, water).with(upper, Transform::at(Vec3::UP));
+    world.with(lower, water).with(lower, Transform::at(Vec3::RIGHT * 2.));
+    let folder = tempfile::tempdir().unwrap();
+    let library = crate::library::Library::new(folder.path().into());
+    let physics = Physics::new();
+    let now = Now::default();
+    let calls = Cell::new(0);
+    let walls = |a, b, flat| {
+        calls.set(calls.get() + 1);
+        physics.wall_between(a, b, flat)
+    };
+    let inspect = |world: &World| {
+        let around = Around { game: Some(&physics), walls: &walls, ..scene(world, space(Vec3::ZERO)) };
+        now.list(&around, Tick(1), &library, [1.; 4], 1)
+    };
+    let versions = (world.version::<Transform>(), world.version::<SoundSource>());
+    for (speed, width, distance) in [(1., 2., 1.45), (2., 2., 1.9), (2., 1., 1.9), (1., 2., 1.45)] {
+        let water = world.get_mut::<Water>(upper).unwrap();
+        water.flow[0] = speed;
+        water.size.y = width;
+        assert_eq!(versions, (world.version::<Transform>(), world.version::<SoundSource>()));
+        let rows = inspect(&world);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sound"], "water");
+        assert_eq!(rows[0]["distance"], distance);
+        assert!(rows[0].get("pending").is_none(), "{rows:?}");
+        let spent = calls.get();
+        assert_eq!(rows, inspect(&world));
+        assert_eq!(calls.get(), spent, "reading the same fall again spent rays");
+    }
+    world.get_mut::<Water>(upper).unwrap().flow[0] = 0.;
+    assert!(inspect(&world).is_empty());
 }
 
 #[test]

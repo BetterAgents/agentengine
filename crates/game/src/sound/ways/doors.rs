@@ -10,6 +10,11 @@ use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
+// A range rejection or a cached check may cost no rays. Give every voice a
+// first candidate, then limit the extra work even in a highly connected graph.
+const EXTRA_PER_PICTURE: usize = 256;
+const EXTRA_PER_VOICE: usize = 32;
+
 /// The room graph and the most recent complete probes of its openings.
 #[derive(Default)]
 pub struct Doors {
@@ -26,6 +31,9 @@ pub struct Doors {
     physics: bool,
     next: usize,
     probe_turn: bool,
+    approach: u32,
+    extra: usize,
+    single: Choice,
     generation: u64,
     faults: Vec<Fault>,
     /// A part of a way can be shared by several voices and can take several
@@ -125,9 +133,39 @@ struct Chain {
     doors: [usize; BENDS],
 }
 
+/// Keep the cursor with the voice. Another voice reaching this room may
+/// have an entirely different set of clear approaches.
+#[derive(Default)]
+pub(super) struct Choice {
+    next: usize,
+    previous: [Option<Chain>; 2],
+}
+
+#[derive(Default)]
+struct Alternatives {
+    left: usize,
+    seen: HashSet<Chain>,
+    pending: VecDeque<(Chain, usize)>,
+}
+
 impl Chain {
     fn steps(&self) -> &[usize] {
         &self.doors[..self.count]
+    }
+
+    /// An edit can remove or reorder marks, and either endpoint can change
+    /// rooms. Reuse a sequence only if it is still a simple path between them.
+    fn connects(&self, doors: &[Door], mut room: usize, end: usize) -> bool {
+        let mut visited = [room; BENDS + 1];
+        for (pos, &i) in self.steps().iter().enumerate() {
+            let Some(door) = doors.get(i).filter(|door| door.rooms.contains(&room)) else { return false };
+            room = door.other(room);
+            if visited[..=pos].contains(&room) {
+                return false;
+            }
+            visited[pos + 1] = room;
+        }
+        room == end
     }
 
     /// Join to a known continuation only if it still fits and visits no
@@ -359,6 +397,8 @@ impl Doors {
     /// now, and resume the others if a complete way fails its checks.
     pub(super) fn start(&mut self, ear: Vec3, range: f32, echo: bool) {
         self.later.clear();
+        self.approach = 0;
+        self.extra = EXTRA_PER_PICTURE;
         #[cfg(test)]
         {
             self.attempts = 0;
@@ -429,8 +469,12 @@ impl Doors {
         let mut seen = HashSet::new();
         let mut first = ways.chains.iter().map(|way| (room, way));
         while let Some((mut end, way)) = first.next().or_else(|| pending.pop()) {
+            // One leg between each pair of bends and one at either end.
+            // An unsampled point in a fully open door also needs a crossing.
+            let mut checks = way.count as u32 + 1;
             for &index in way.steps().iter().rev() {
                 let door = &mut self.doors[index];
+                checks += u32::from(door.open == Some(1.));
                 door.wanted = true;
                 ways.probes.push(index);
                 // A deferred prefix needs its probes before the approach
@@ -442,8 +486,18 @@ impl Doors {
                 }
                 end = door.other(end);
             }
+            self.approach = self.approach.max(checks);
         }
         !ways.probes.is_empty()
+    }
+
+    /// Enough for one complete approach to a marked sound in this picture.
+    pub(super) fn approach(&self) -> u32 {
+        self.approach
+    }
+
+    pub(super) fn limited(&self) -> bool {
+        self.extra == 0
     }
 
     pub(super) fn measured(&self, sound: Vec3) -> bool {
@@ -458,9 +512,7 @@ impl Doors {
         if need == 0 || left == 0 {
             return 0;
         }
-        // A fully open aperture can bend away from all five samples. Leave
-        // room to check the crossing as well as the two moving approaches.
-        let legs = if wanted.clone().any(|door| door.open == Some(1.)) { 3 } else { 2 };
+        let legs = self.approach.max(2);
         if need + legs <= left {
             return need;
         }
@@ -677,45 +729,80 @@ impl Doors {
         Ok(route.map(|route| Route { via: ideal.via, ..route }))
     }
 
-    /// Try the deferred approaches with this continuation. Two ways may
-    /// share several doors before they split, so compare the whole suffix.
-    /// On a retry only the newly attached prefix needs expanding. This
-    /// still includes the previous continuation in the key.
+    /// Try other prefixes only when the shared continuation is possible.
+    /// The key includes all later exits, even on a nested retry.
     fn resume(
         &self,
         mut room: usize,
         way: &Chain,
         prefix: usize,
-        seen: &mut HashSet<Chain>,
-        pending: &mut VecDeque<(Chain, usize)>,
+        ends: [Vec3; 2],
+        reach: f32,
+        more: &mut Alternatives,
     ) {
         let mut suffix = Chain::default();
         for (pos, &index) in way.steps().iter().enumerate().rev() {
-            if self.doors[index].open == Some(0.) {
-                break; // No other approach can open a door in the shared suffix.
+            let door = &self.doors[index];
+            if more.left == 0 || door.open == Some(0.) || !door.shape.reachable(ends, reach) {
+                break;
             }
             suffix.doors[suffix.count] = index;
             suffix.count += 1;
+            // Only expand the newly attached part, excluding the join itself.
             if pos + 1 < prefix
-                && let Some(more) = self.later.get(&(index, room))
-                && seen.insert(suffix)
+                && let Some(others) = self.later.get(&(index, room))
+                && more.seen.insert(suffix)
             {
                 let rest = &way.steps()[pos + 1..];
-                pending.extend(more.iter().filter_map(|other| {
-                    if other.steps().iter().any(|&i| self.doors[i].open.is_none()) {
-                        return None;
+                // Charge when scheduling, including rejected joins. A single
+                // failed chain cannot build an unbounded queue of alternatives.
+                let count = others.len().min(more.left);
+                more.left -= count;
+                for other in &others[..count] {
+                    if other.steps().iter().all(|&i| self.doors[i].open.is_some())
+                        && let Some(chain) = other.then(&self.doors, room, rest)
+                    {
+                        more.pending.push_back((chain, other.count));
                     }
-                    Some((other.then(&self.doors, room, rest)?, other.count))
-                }));
+                }
             }
-            room = self.doors[index].other(room);
+            room = door.other(room);
         }
     }
-}
 
-impl Finder for Doors {
-    fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
-        let mut best: [Option<Route>; 2] = [None, None];
+    fn try_chain(
+        &mut self,
+        ask: &Rays,
+        chain: Chain,
+        ear: Vec3,
+        sound: Vec3,
+        range: f32,
+    ) -> Result<Option<Route>, Exhausted> {
+        #[cfg(test)]
+        {
+            self.attempts += 1;
+        }
+        let Some(ideal) = self.tighten(&chain, ear, sound).filter(|way| way.length <= range) else {
+            return Ok(None);
+        };
+        if !self.physics {
+            return Ok(Some(ideal));
+        }
+        let checked = Self::checked(&self.doors, &mut self.legs, &chain, ask, ideal)?.filter(|way| way.length <= range);
+        if checked.is_some() {
+            self.doors[chain.doors[0]].audible = Some(ear);
+        }
+        Ok(checked)
+    }
+
+    pub(super) fn for_voice(
+        &mut self,
+        ask: &Rays,
+        ear: Vec3,
+        sound: Vec3,
+        range: f32,
+        choice: &mut Choice,
+    ) -> Option<Route> {
         let room = self.room(sound);
         // A missing measurement is not a rejected approach. Filter once
         // per destination, not once per voice, after this picture's probes.
@@ -728,57 +815,84 @@ impl Finder for Doors {
             }
             ways.measured = Some(measured);
         }
-        let mut first = self.ways[room].chains.iter().map(|way| (*way, way.count));
-        let mut pending = VecDeque::new();
-        let mut seen = HashSet::new();
-        while let Some((chain, prefix)) = first.next().or_else(|| pending.pop_front()) {
-            #[cfg(test)]
-            {
-                self.attempts += 1;
-            }
-            let ideal = self.tighten(&chain, ear, sound).filter(|way| way.length <= range);
-            let checked = if self.physics
-                && let Some(way) = ideal
-            {
-                // A missing ray is not evidence against this approach.
-                // Keep the exact legs already checked for the next turn.
-                match Self::checked(&self.doors, &mut self.legs, &chain, ask, way) {
-                    Ok(route) => route,
-                    Err(Exhausted) => break,
-                }
+        let count = ways.chains.len();
+        let limit = self.extra.min(EXTRA_PER_VOICE);
+        let mut more = Alternatives { left: limit, ..Alternatives::default() };
+        let mut best = [None; 2];
+        let mut tried = 0;
+        loop {
+            let (chain, prefix) = if let Some(retry) = more.pending.pop_front() {
+                retry
             } else {
-                ideal
-            };
-            let Some(mut route) = checked.filter(|way| way.length <= range) else {
-                if self.physics && ask.remaining() == 0 {
+                if tried == count || tried > 0 && more.left == 0 {
                     break;
                 }
-                if !self.later.is_empty() {
+                if tried > 0 {
+                    more.left -= 1;
+                }
+                tried += 1;
+                let index = choice.next % count;
+                let chain = self.ways[room].chains[index];
+                // A voice with no rays may still share another's proof. It
+                // keeps its place until it gets an actual turn at the rays.
+                if !self.physics || ask.remaining() > 0 {
+                    choice.next = (index + 1) % count;
+                }
+                (chain, chain.count)
+            };
+            match self.try_chain(ask, chain, ear, sound, range) {
+                Ok(Some(route)) => keep(&mut best, chain, route),
+                Ok(None) if !self.later.is_empty() && (!self.physics || ask.remaining() > 0) => {
                     #[cfg(test)]
-                    let before = pending.len();
-                    self.resume(room, &chain, prefix, &mut seen, &mut pending);
+                    let before = more.pending.len();
+                    self.resume(room, &chain, prefix, [ear, sound], range * self.metre, &mut more);
                     #[cfg(test)]
                     {
-                        self.retries += pending.len() - before;
+                        self.retries += more.pending.len() - before;
                     }
                 }
-                continue;
-            };
-            if self.physics {
-                self.doors[chain.doors[0]].audible = Some(ear);
-            }
-            for slot in &mut best {
-                if slot.is_none_or(|old| (route.loss[0], route.length) < (old.loss[0], old.length)) {
-                    let Some(old) = slot.replace(route) else { break };
-                    route = old;
-                }
+                Ok(None) => {}
+                Err(Exhausted) => break,
             }
             if self.physics && ask.remaining() == 0 {
                 break;
             }
         }
-        let first = best[0]?;
-        Some(best[1].map_or(first, |other| first.together(other, self.metre)))
+        self.extra -= limit - more.left;
+
+        // Never trust last picture's geometry. Try both previous winners
+        // against the current apertures and the exact leg cache, spending
+        // no rays and counting neither way twice.
+        for chain in choice.previous.into_iter().flatten() {
+            if !best.iter().flatten().any(|(old, _)| *old == chain)
+                && chain.connects(&self.doors, self.room(ear), room)
+                && let Ok(Some(route)) = self.try_chain(&ask.share(0), chain, ear, sound, range)
+            {
+                keep(&mut best, chain, route);
+            }
+        }
+        choice.previous = best.map(|entry| entry.map(|(chain, _)| chain));
+        let (_, first) = best[0]?;
+        Some(best[1].map_or(first, |(_, other)| first.together(other, self.metre)))
+    }
+}
+
+impl Finder for Doors {
+    fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
+        let mut choice = std::mem::take(&mut self.single);
+        let route = self.for_voice(ask, ear, sound, range, &mut choice);
+        self.single = choice;
+        route
+    }
+}
+
+/// Keep equal ways in a stable order even when their turns rotate.
+fn keep(best: &mut [Option<(Chain, Route)>; 2], mut chain: Chain, mut route: Route) {
+    for slot in best {
+        if slot.is_none_or(|(other, old)| (route.loss[0], route.length, chain) < (old.loss[0], old.length, other)) {
+            let Some(old) = slot.replace((chain, route)) else { break };
+            (chain, route) = old;
+        }
     }
 }
 
@@ -807,6 +921,14 @@ impl Door {
 }
 
 impl Rectangle {
+    /// Any route through the aperture must at least reach its enclosing
+    /// box from both ends. The closest points need not be the same.
+    fn reachable(&self, [ear, sound]: [Vec3; 2], reach: f32) -> bool {
+        let half = self.x.abs() + self.y.abs();
+        let nearest = |at: Vec3| ((at - self.center).abs() - half).max(Vec3::ZERO).length();
+        (nearest(ear) + nearest(sound)) as f32 <= reach
+    }
+
     fn in_range(&self, ear: Vec3, reach: f32) -> bool {
         ear.distance_to(self.center) - (self.x.length() + self.y.length()) <= f64::from(reach)
     }

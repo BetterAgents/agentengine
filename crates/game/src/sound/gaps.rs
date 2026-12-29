@@ -78,6 +78,15 @@ impl Gaps {
     pub fn failed(&self) -> bool {
         self.search.as_ref().is_some_and(|search| search.status == Status::Failed)
     }
+
+    /// After `behind`, an unchanged result needs no share of this picture.
+    pub fn needs_checks(&self, ear: Vec3, sound: Vec3) -> bool {
+        self.search.as_ref().is_some_and(|search| match search.status {
+            Status::Looking => true,
+            Status::Found => search.checked != [ear, sound],
+            Status::Failed => false,
+        })
+    }
 }
 
 impl Search {

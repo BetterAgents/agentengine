@@ -380,6 +380,11 @@ impl Now {
                 _ => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
             }
         }
+        // Flow, width and terrain can move a landing or change its range
+        // without writing a transform or SoundSource. Use the same falls
+        // for the preview key, the search and the report.
+        let falls = world.map(|world| crate::water::Falls::default().sounds(world, library)).unwrap_or_default();
+        let landings = || falls.iter().map(|(entity, sound)| (*entity, sound.place, sound.range));
         let visit = |add: &mut dyn FnMut(&Sound, &str, (&str, Value))| {
             for (entity, own) in world.into_iter().flat_map(World::all::<SoundSource>) {
                 if let Some(world) = world.filter(|_| own.repeat && own.plays()) {
@@ -387,8 +392,8 @@ impl Now {
                 }
             }
             if let Some(world) = world {
-                for (entity, sound) in crate::water::Falls::default().sounds(world, library) {
-                    add(&sound, &world.label(entity), ("goes_on", true.into()));
+                for (entity, sound) in &falls {
+                    add(sound, &world.label(*entity), ("goes_on", true.into()));
                 }
             }
             for (at, by, cue) in &self.recent {
@@ -410,11 +415,13 @@ impl Now {
             let spent = Cell::new(0);
             let ask = Rays::limited(around, &spent, hearing.rays);
             let rooms = around.rooms();
-            if !paths.fresh(around, self.preview_places(world)) {
+            if !paths.fresh(around, self.preview_places(world)) || !landings().eq(paths.landings.iter().copied()) {
                 let mut batch = Vec::new();
                 visit(&mut |sound, _, _| batch.push(sound.clone()));
                 paths.work(&ask, &rooms, batch.iter(), 1.);
                 paths.remember_places(self.preview_places(world));
+                paths.landings.clear();
+                paths.landings.extend(landings());
                 paths.measured = if hearing.measure && ask.remaining() >= if ask.flat { 8 } else { 13 } {
                     around.measure_with(&ask)
                 } else {

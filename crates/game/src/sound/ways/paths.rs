@@ -1,5 +1,6 @@
 //! One batch per picture. Starts and running voices enter the same three passes.
 //! Only the game thread touches this cache. Nothing belongs to the simulation.
+use super::doors::Choice;
 use super::obstacles::Obstacles;
 use super::{Doors, Finder, Route};
 use crate::game::{Place, Sound};
@@ -35,6 +36,7 @@ pub struct Paths {
     sources: u64,
     poses: u64,
     preview: Vec<(Entity, Place)>,
+    pub(in crate::sound) landings: Vec<(Entity, Place, Option<f32>)>,
     obstacles: Obstacles,
     layout: u64,
     pub current: bool,
@@ -57,6 +59,7 @@ pub struct Track {
     reach: f32,
     direct: Option<Direct>,
     marked: bool,
+    choice: Choice,
     gaps: Gaps,
     pub wall: f32,
     pub route: Option<Route>,
@@ -123,6 +126,7 @@ impl Paths {
     fn invalidate(&mut self) {
         for track in &mut self.tracks {
             track.direct = None;
+            track.choice = Choice::default();
             track.gaps = Gaps::default();
             track.route = None;
         }
@@ -285,6 +289,7 @@ impl Paths {
         if blocked || echo {
             self.doors.start(ear, range, echo);
         }
+        let mut unmarked = false;
         for track in &mut self.tracks {
             let wall = track.direct.and_then(|d| d.wall);
             track.marked = (wall.is_some() || !ask.physics) && self.doors.want(track.at);
@@ -294,6 +299,11 @@ impl Paths {
             );
             if track.wall == 0. {
                 track.gaps = Gaps::default();
+            } else if !track.marked
+                && let Some(wall) = wall
+            {
+                track.gaps.behind(wall, ear, track.at, flat);
+                unmarked |= track.gaps.needs_checks(ear, track.at);
             }
         }
         if blocked || echo {
@@ -305,13 +315,12 @@ impl Paths {
         // Prove the approach to each door before spending anything on gaps.
         // A failed or deferred proof leaves the wall in place. Exact shared
         // legs stay available even when the allowance runs out.
-        let unmarked = self.tracks.iter().any(|track| !track.marked && track.direct.is_some() && track.wall > 0.);
         let left = ask.remaining();
-        // With only two or three rays, a fraction of a turn can keep a
+        // With few rays, a fraction of a turn can keep a
         // changing approach from ever finishing. Share entire turns instead.
         // Count contention, since straight lines and probes have their own
         // refresh periods and can use all the rays on intervening pictures.
-        let reserve = if unmarked && (1..=3).contains(&left) && self.tracks.iter().any(|track| track.marked) {
+        let reserve = if unmarked && left > 0 && left - left.div_ceil(4) < self.doors.approach() {
             self.gap_turn = (self.gap_turn + 1) % 4;
             if self.gap_turn == 0 { left } else { 0 }
         } else if unmarked {
@@ -321,11 +330,20 @@ impl Paths {
         };
         let legs = ask.share(left - reserve);
         let mut check = self.check;
+        let mut limited = None;
         for n in 0..count {
             let index = (self.check + n) % count;
             let track = &mut self.tracks[index];
             let before = legs.remaining();
-            track.route = if track.marked { self.doors.routes(&legs, ear, track.at, track.reach) } else { None };
+            track.route = if track.marked {
+                let route = self.doors.for_voice(&legs, ear, track.at, track.reach, &mut track.choice);
+                if self.doors.limited() {
+                    limited.get_or_insert(index + 1);
+                }
+                route
+            } else {
+                None
+            };
             if legs.remaining() < before {
                 // A voice that got only the tail of another's turn gets
                 // first use of the next one. Never hold a whole turn twice.
@@ -336,7 +354,8 @@ impl Paths {
                 };
             }
         }
-        self.check = check;
+        // Alternatives can use up the work allowance without spending rays.
+        self.check = limited.unwrap_or(check);
         if echo {
             self.doors.listen(&legs, ear);
         }
@@ -353,7 +372,9 @@ impl Paths {
                 && (!track.marked || self.doors.measured(track.at) && legs.remaining() > 0)
                 && let Some(wall) = track.direct.and_then(|d| d.wall)
             {
-                track.gaps.behind(wall, ear, track.at, flat);
+                if track.marked {
+                    track.gaps.behind(wall, ear, track.at, flat);
+                }
                 let before = ask.remaining();
                 path = track.gaps.routes(&ask.share(96), ear, track.at, track.reach);
                 if path.is_none() && track.gaps.failed() && ask.remaining() > 0 && far < 2 {
