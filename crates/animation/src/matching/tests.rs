@@ -4,7 +4,7 @@ use agentengine_assets::{Interpolation, Path};
 use agentengine_core::Quat;
 use agentengine_core::math::real;
 use agentengine_reflect::{Reader, load_with, save, state_hash};
-use agentengine_world::{Entity, Transform, Types};
+use agentengine_world::{Entity, Transform, Types, World};
 use std::collections::BTreeMap;
 
 fn index(set: &mut Motions) {
@@ -1289,7 +1289,7 @@ fn a_foot_that_a_recording_holds_for_too_long_takes_a_step() {
     let (mut steps, mut most) = ([false; 2], 0f64);
     walk_on(
         |_| [true; 2],
-        |feet, ..| {
+        |feet, _, _| {
             for (sole, stepped) in [feet.left, feet.right].iter().zip(&mut steps) {
                 *stepped |= sole.step > 0.;
                 most = most.max(sole.away.length());
