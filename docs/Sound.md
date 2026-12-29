@@ -52,7 +52,8 @@ Without physics, set `open = false` in `opening` when the door shuts.
 
 In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
 listener, a single name for one opening, `"gap"` for an unmarked path around the nearest wall or `"mesh"`
-for a longer one, as below. `way` is the distance travelled, `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+for a longer one, as below. `way` is the distance travelled,
+`detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
 
 A game with a `Navigation` needs no marks for its doorways. Where no gap is near, the sound takes the walking
 path from the ear, if the physics leaves it free at the height of a head. A way with more than eight turns counts
@@ -92,8 +93,8 @@ cannot be stopped because the mixer has too much to do is stopped with the next 
 Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
 speed of that one. A cut of the listener or its camera also ends the echo of what was heard before. A sound
 already on its way still arrives, also after a cut to another camera. Only `step.cut_all()`, a load or
-another world ends it. In a flat scene, give the physics a scale so the game knows how long a metre is. In
-`inspect`, `pitch` is the multiplier,
+another world ends it. In a flat scene, give the
+physics a scale so the game knows how long a metre is. In `inspect`, `pitch` is the multiplier,
 `speed` is the closing speed in metres per second and `late` is the delay in seconds. Try the
 [passing car](recipes/passing-car.md) to compare the note on either side of the listener.
 
@@ -219,11 +220,10 @@ memory. The tests of `agentengine-game` do the same with a level of real collide
 
 On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.6 ms.
 `hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one. `echo = "scene"` costs
-up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With 288
-rays it takes 0.04 ms in a room or a hall, 0.05 ms from inside a car and 0.07 ms among 2,000 large colliders. With 768
-it takes 0.1, 0.14 and 0.17 ms.
-Up to four new filters a second for the ear and as many for the next room are made on another thread. Without it nothing
-of this runs.
+up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With 288 rays
+it takes 0.04 ms in a room or a hall, 0.05 ms from inside a car and 0.07 ms among 2,000 large colliders. With 768 it
+takes 0.1, 0.14 and 0.17 ms. Up to four new filters a second for the ear and as many for the next room are made on
+another thread. Without it nothing of this runs.
 
 Many loud sounds at once do not crackle: what would be louder than a loudspeaker can be is turned down for a moment, all of
 it together. Whatever stays below that comes out as it is.
