@@ -3,8 +3,8 @@
 <!-- world: space -->
 <!-- words: screen space reflections, SSR, mirror, gloss, specular, shiny, puddle, rain, wet pavement, polish, roughness, ScreenSpaceReflection -->
 
-Turn on screen reflections in the sky and mark the floor with `polish`. The red posts and their reflections
-meet at the ground. Try changing `wet` to 0. The same stone is then too rough to reflect them.
+Turn on screen reflections in the sky and set `polish = true` on the floor's lit material. The red posts
+meet their reflections at the ground. Set `wet = 0` to see the same stone dry and too rough to reflect them.
 
 ```toml
 # In place of the old one:
@@ -26,7 +26,10 @@ material = { color = "#cd3720", emission = "#ff3015", energy = 2.5 }
 agentengine run "step 2; expect world/paving/material/polish == true; shot --eye -15.6,1.3,5 --target -16,0.5,0"
 ```
 
-The reflection fades between roughness 0.25 and 0.4, after wetting. For dry polished metal, try `metallic = 1`
-and `roughness = 0.12`. Add `fine = true` beside `screen` to search more closely near a narrow post.
-Only the solid part of this picture can appear in it. At a miss the room or sky remains.
+The reflection starts to fade at a roughness of 0.25 and disappears at 0.4. Both values apply after wetting.
+For dry polished metal, try `metallic = 1` and `roughness = 0.12`. Add `fine = true` beside `screen` to
+search more closely near a narrow post.
+
+The search sees only opaque surfaces visible to the camera. Where it misses, the floor keeps its room or sky
+reflection and any light from probes.
 `shot --overlay polish` marks the surfaces. `drawn` reports the extra draws.
