@@ -833,7 +833,7 @@ fn bent_poses(model: &Model, mesh: u32, surface: &Surface) -> Vec<Vec<P>> {
         };
         keep(points.iter().zip(&four).map(|(&p, (j, w))| place(p, j, w)).collect());
         if !model.eight_joints {
-            break;
+            continue;
         }
         let palette: Vec<_> = skin
             .joints
@@ -843,7 +843,7 @@ fn bent_poses(model: &Model, mesh: u32, surface: &Surface) -> Vec<Vec<P>> {
             .collect();
         let eight = model.influences8_for(surface, &palette);
         if !eight.iter().any(|(_, w)| w[4..].iter().any(|&w| w > 0.)) {
-            break;
+            continue;
         }
         if four.iter().zip(&eight).any(|((j, _), (k, _))| j[..] != k[..4]) {
             keep(points.iter().zip(&four).zip(&eight).map(|((&p, (_, w)), (j, _))| place(p, &j[..4], w)).collect());
@@ -1218,12 +1218,18 @@ mod tests {
         uvs: Vec<[f32; 2]>,
         /// How much of each vertex follows the second of two bones.
         follows: Vec<f32>,
+        /// Give this part a second quartet of influences.
+        five: bool,
         /// Where a morph target moves each vertex.
         moves: Vec<[f32; 3]>,
         faces: Vec<[u32; 3]>,
     }
 
     fn file(parts: &[Part]) -> Model {
+        file_with(parts, |_| {})
+    }
+
+    fn file_with(parts: &[Part], setup: impl FnOnce(&mut serde_json::Value)) -> Model {
         let (mut data, mut views, mut lists) = (Vec::<u8>::new(), Vec::new(), Vec::new());
         let mut list = |numbers: Vec<u8>, each: usize, component: u32, kind: &str| {
             views.push(json!({"buffer": 0, "byteOffset": data.len(), "byteLength": numbers.len()}));
@@ -1242,7 +1248,13 @@ mod tests {
             if !part.uvs.is_empty() {
                 of["TEXCOORD_0"] = json!(list(bytes(part.uvs.as_flattened()), 8, 5126, "VEC2"));
             }
-            if !part.follows.is_empty() {
+            if part.five {
+                let count = part.at.len();
+                of["JOINTS_0"] = json!(list([0, 1, 2, 3].repeat(count), 4, 5121, "VEC4"));
+                of["WEIGHTS_0"] = json!(list(bytes(&[0.4, 0.3, 0.15, 0.1].repeat(count)), 16, 5126, "VEC4"));
+                of["JOINTS_1"] = json!(list([4, 0, 0, 0].repeat(count), 4, 5121, "VEC4"));
+                of["WEIGHTS_1"] = json!(list(bytes(&[0.05, 0., 0., 0.].repeat(count)), 16, 5126, "VEC4"));
+            } else if !part.follows.is_empty() {
                 let weights: Vec<f32> = part.follows.iter().flat_map(|w| [1. - w, *w, 0., 0.]).collect();
                 of["WEIGHTS_0"] = json!(list(bytes(&weights), 16, 5126, "VEC4"));
                 of["JOINTS_0"] = json!(list([0, 1, 0, 0].repeat(part.follows.len()), 4, 5121, "VEC4"));
@@ -1262,6 +1274,7 @@ mod tests {
             text["skins"] = json!([{"joints": [1, 2]}]);
             text["nodes"][0]["skin"] = json!(0);
         }
+        setup(&mut text);
         gltf::read("a.gltf", text.to_string().as_bytes(), &|_| Some(data.clone())).unwrap().0
     }
 
@@ -1453,8 +1466,7 @@ mod tests {
         assert!(left.first() > Some(&0) && left.last() == Some(&0), "{left:?}");
     }
 
-    #[test]
-    fn skin_guard_a_collapsed_triangle_leaves_a_finite_bent_error() {
+    fn plate_with_triangle(follows: f32) -> Part {
         let mut part = hills(8, 0.);
         part.uvs.clear();
         part.at.iter_mut().for_each(|p| p[2] = 0.);
@@ -1464,11 +1476,16 @@ mod tests {
         part.faces.push([first, first + 1, first + 2]);
         part.normals.resize(part.at.len(), [0., 0., 1.]);
         part.follows.resize(part.at.len(), 0.);
+        part.follows[first as usize..].fill(follows);
+        part
+    }
+
+    #[test]
+    fn skin_guard_a_collapsed_triangle_leaves_a_finite_bent_error() {
         // First move with the plate, then follow a different joint that
         // carries the triangle half a metre away from the surviving faces.
         for follows in [0., 1.] {
-            part.follows[first as usize..].fill(follows);
-            let mut model = file(std::slice::from_ref(&part));
+            let mut model = file(&[plate_with_triangle(follows)]);
             make(&mut model, Some(true));
             let surface = &surfaces(&model)[0];
             let poses = bent_poses(&model, 0, surface);
@@ -1491,6 +1508,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn skin_poses_include_every_binding_of_a_shared_mesh() {
+        let parts = [plate_with_triangle(1.), Part { five: true, ..hills(1, 3.) }];
+        let covered = [false, true].map(|extra| {
+            // The first instance has sibling joints. Only the second bends
+            // the triangle away from the plate. Neither needs a fifth weight.
+            let mut model = file_with(&parts[..1 + usize::from(extra)], |source| {
+                source["nodes"] = json!([
+                    {"mesh":0,"skin":0},{"mesh":0,"skin":1},
+                    {"children":[3,4,5,7,8,9]},{},{},{"children":[6]},{},{},{},{}
+                ]);
+                source["skins"] = json!([{"joints":[3,4,7,8,9]},{"joints":[5,6,7,8,9]}]);
+            });
+            assert_eq!(model.eight_joints, extra);
+            make(&mut model, Some(true));
+            let model = model.checked().unwrap();
+            let surface = &surfaces(&model)[0];
+            let whole = faces(&model, surface.first_index, surface.indices);
+            let lod = &surface.lods[0];
+            let level = faces(&model, lod.first_index, lod.indices);
+            let points = model.points(surface);
+            let rows = model.influences(surface);
+            let gaps = [0, 1].map(|i| {
+                let skin = &model.skins[i];
+                assert_eq!(model.nodes[skin.nodes[0] as usize].mesh, Some(0));
+                let (joints, _) = turns(&model, skin).unwrap();
+                let pose: Vec<_> = points
+                    .iter()
+                    .zip(&rows)
+                    .map(|(&p, (j, w))| {
+                        assert_eq!(w[0], 1.);
+                        let p = joints[j[0] as usize] * p;
+                        [p.x, p.y, p.z].map(f64::from)
+                    })
+                    .collect();
+                gap(&pose, &whole, &level)
+            });
+            let poses = bent_poses(&model, 0, surface).len();
+            eprintln!("extra quartet elsewhere {extra}, {poses} poses, gaps {gaps:?} m, budget {} m", lod.edge);
+            assert!(gaps[0] < 0.001 && gaps[1] >= 0.5);
+            poses == 2 && gaps[1] <= f64::from(lod.edge) * 1.0001
+        });
+        assert_eq!(covered, [true; 2]);
     }
 
     #[test]
