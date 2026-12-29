@@ -596,7 +596,6 @@ fn afresh(gpu: &Gpu, scene: &Scene, view: &View) -> Result<ProbeReport> {
     Ok(report)
 }
 
-/// The same light, but for the few rays that end where two surfaces meet.
 #[test]
 fn a_window_traces_only_what_can_see_a_moving_mesh_and_all_else_starts_afresh() -> Result<()> {
     let Some(gpu) = hardware()? else { return Ok(()) };
