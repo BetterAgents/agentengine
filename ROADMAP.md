@@ -15,8 +15,9 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   [dark speckles](docs/Linux.md#dark-speckles-in-sunlight).
 - **Builds.** A release build of `kits` uses too much memory. It puts every piece and start in one program.
 - [Map and startup timings](docs/benchmarks/2026-12-28-streamed-walks.md) on the M5 Pro
-  - **Plain pictures.** A picture that rebuilds its draw lists takes 7 ms of the processor, the median one 2 ms.
-    Preparing pages and uploading buffers cost the most, see [the walk](docs/benchmarks/2026-12-28-walk-frame-times.md).
+  - **Plain pictures.** A picture in which a map cell comes or goes takes 5 ms of the processor and at most 7.4, the
+    median one 2 ms. The goal is 4.5 and 6. Uploading, handing over and preparing pages cost the most, see
+    [the walk](docs/benchmarks/2026-12-28-walk-frame-times.md#one-list-for-each-cell).
   - **Town steps.** The slowest ticks with an arriving or leaving cell take 4 ms, 2.4 of them for navigation.
   - **First response without a map.** Separate process startup from connection time. The 2.4% rise exceeded 1.4% noise.
 - **Pictures.** Clouds in what mirrors the distant sky, such as lakes and metal, and clouds to fly through.
