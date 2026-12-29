@@ -51,7 +51,8 @@ fn cloudy_sky(at: vec2f) -> vec3f {
     let up = max(way.y, 1e-5);
     let distance = rise / up;
     let footprint = 2.0 * frame.pixel.y * select(distance, 1.0, parallel) / (abs(c[1].y) * up);
-    let level = log2(max(1.0, footprint * abs(frame.cover.x) * 512.0));
+    let tiles = footprint * abs(frame.cover.x);
+    let level = log2(max(1.0, tiles * 512.0));
     let noise = cloud_noise(eye.xz + way.xz * distance, level);
     let amount = cloud_amount(noise);
     let source = frame.sun_color + select(vec3f(0.0), frame.fill_color, fill_is_sun());
@@ -60,7 +61,10 @@ fn cloudy_sky(at: vec2f) -> vec3f {
     let thick = smoothstep(0.36, 0.75, noise);
     let glow = 0.85 - 0.12 * amount - 0.52 * thick + 0.55 * pow(toward, 12.0);
     let cloud = linear_to_srgb(frame.ambient * 0.9 + source * (glow / PI));
-    return mix(COLOR, cloud, amount);
+    // At a grazing angle the long path through the atmosphere hides the cloud in the horizon
+    // colour. Start losing contrast sooner where one pixel already spans most of a cloud.
+    let haze = mix(0.10, 0.16, smoothstep(0.0, 0.125, tiles));
+    return mix(COLOR, cloud, amount * smoothstep(0.0, haze, way.y));
 }
 
 @fragment

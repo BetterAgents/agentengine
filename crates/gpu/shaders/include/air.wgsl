@@ -68,17 +68,36 @@ fn covered_air_sun(through: f32) -> vec3f {
 fn air_cover(start: vec3f, way: vec3f, more: f32) -> f32 {
     let a = air_height(start);
     let b = air_height(start + way);
-    let thickness = frame.air.density * length(way) * air_between(a, b);
-    var t = vec2f(0.25, 0.75);
+    let plane = frame.air.height + (frame.cover_height - frame.camera.y);
+    if min(a, b) >= plane || more >= 1.0 || frame.cover.w == 0.0 {
+        return 1.0;
+    }
+    let depth = frame.air.density * length(way);
+    let thickness = depth * air_between(a, b);
+    // Only air below the cloud can lie in its shadow. Split in scattered light, so that
+    // crossing the plane cannot switch the shadow of half the column in a single pixel.
+    var below = vec2f(0.0, 1.0);
+    if max(a, b) > plane {
+        let part = depth * ((plane - a) / (b - a)) * air_between(a, plane);
+        var split = part / max(thickness, 1e-12);
+        if thickness > 0.001 {
+            split = (1.0 - exp(-part)) / (1.0 - more);
+        }
+        split = saturate(split);
+        below = select(vec2f(split, 1.0), vec2f(0.0, split), a < plane);
+    }
+    let weight = below.y - below.x;
+    var t = vec2f(below.x) + weight * vec2f(0.25, 0.75);
     if thickness > 0.001 {
-        t = -log(vec2f(1.0) - t * (1.0 - more)) / thickness;
+        t = -log(max(vec2f(1e-7), vec2f(1.0) - t * (1.0 - more))) / thickness;
     }
     if abs(b - a) * frame.air.thinner >= 0.02 {
         let column = mix(vec2f(air_column(a)), vec2f(air_column(b)), t);
         let height = -log(max(vec2f(1e-7), vec2f(1.0) - column * frame.air.thinner)) / frame.air.thinner;
         t = saturate((select(column, height, column > vec2f(0.0)) - vec2f(a)) / (b - a));
     }
-    return 0.5 * (cover_through(start + way * t.x) + cover_through(start + way * t.y));
+    let through = 0.5 * (cover_through(start + way * t.x) + cover_through(start + way * t.y));
+    return mix(1.0, through, weight);
 }
 
 // The light of the air between the eye and a point in view space, and the part of the light behind that gets through.

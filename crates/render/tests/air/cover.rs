@@ -228,11 +228,51 @@ fn above_the_layer_or_without_a_sun_only_the_visible_sky_can_change() -> Result<
     picture.camera = Pose::default();
     picture.projection = Projection::Perspective { fov_y: 60. };
     let empty = Scene::new();
-    let horizon = stage.draw(&empty, &picture)?;
-    assert!(horizon[..SIDE * (SIDE / 2 - 1)].iter().all(|v| *v > 180));
-    assert!(horizon[SIDE * (SIDE / 2 + 1)..].iter().all(|v| *v == 0));
+    let seam = SIDE * (SIDE / 2);
+    for amount in [0.2, 0.8, 1.] {
+        picture.environment.cover = Some(Cover { amount, ..full });
+        let sky = stage.draw(&empty, &picture)?;
+        assert!(sky[seam..].iter().all(|v| *v == 0));
+        assert!(sky[seam - SIDE..seam].iter().all(|v| *v <= 2), "amount {amount}");
+        if amount == 1. {
+            assert!(sky[..SIDE * (SIDE * 3 / 8)].iter().all(|v| *v > 180));
+            let column: Vec<_> = sky.chunks_exact(SIDE).map(|row| row[SIDE / 2]).collect();
+            assert!(column.windows(2).all(|p| p[0].abs_diff(p[1]) < 36), "{column:?}");
+        }
+    }
     picture.camera.origin[1] = f64::from(full.height);
     assert!(stage.draw(&empty, &picture)?.iter().all(|v| *v == 0));
+    Ok(())
+}
+
+#[test]
+fn distant_air_loses_the_shadow_gradually_as_the_ray_rises_above_the_layer() -> Result<()> {
+    // Only the air above 38 m gets any sun. Near 3.6 degrees the farther of two samples
+    // crosses that plane. The light in the whole column must still vary smoothly.
+    let mut stage = Stage::large([32, 160], 1)?;
+    let mut picture = view(Some(Air { density: 0.006, height: 24., ..air() }));
+    picture.camera.origin = [0., 5., 0.];
+    picture.projection = Projection::Perspective { fov_y: 10. };
+    picture.environment.sun = sun_from(Vec3::UP);
+    picture.environment.cover = Some(Cover { amount: 1., shade: 1., height: 38., ..layer() });
+    let sky = stage.draw(&Scene::new(), &picture)?;
+    let mean = |row: &[u8]| row.iter().map(|v| u32::from(*v)).sum::<u32>() / 32;
+    let rows: Vec<_> = sky.chunks_exact(32).take(45).map(mean).collect();
+    assert!(rows[0] > rows[44] + 10 && rows[44] > 20, "{rows:?}");
+    assert!(rows.windows(2).all(|pair| pair[0].abs_diff(pair[1]) <= 3), "{rows:?}");
+
+    // In uniform air the first 693 m scatter half of the light. A layer at that distance
+    // leaves the same quarter of white looking up and looking down, even at a new origin.
+    picture.projection = Projection::Orthographic { height: 8. };
+    picture.environment.air = Some(Air { density: 0.001, ..air() });
+    picture.environment.sun.as_mut().unwrap().energy = 2.;
+    for (axes, height) in [(UP, 100_693.), (DOWN, 99_307.)] {
+        picture.camera = Pose { axes, origin: [0., 100_000., 0.] };
+        picture.environment.cover.as_mut().unwrap().height = height;
+        let sky = stage.draw(&Scene::new(), &picture)?;
+        // 0.25 in linear light is 137 in sRGB.
+        assert!(sky.iter().all(|v| v.abs_diff(137) <= 3), "{height} m, centre {}", sky[80 * 32 + 16]);
+    }
     Ok(())
 }
 
