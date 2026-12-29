@@ -118,6 +118,16 @@ pub(super) struct Set {
 }
 
 impl Set {
+    pub fn batch(scene: &Scene, view: &crate::View, eye: V3) -> Batch {
+        let shot = crate::View {
+            camera: Pose { origin: eye, ..Default::default() },
+            layers: super::layers(view),
+            environment: view.environment.clone(),
+            ..Default::default()
+        };
+        Batch::new(scene, &shot, &Default::default(), Default::default(), None)
+    }
+
     pub fn new(
         gpu: &Gpu,
         scene: &Scene,
@@ -127,14 +137,7 @@ impl Set {
         names: &Names,
         eye: V3,
     ) -> Result<Self> {
-        let camera = Pose { origin: eye, ..Default::default() };
-        let shot = crate::View {
-            camera,
-            layers: super::layers(view),
-            environment: view.environment.clone(),
-            ..Default::default()
-        };
-        let mut batch = Batch::new(scene, &shot, &Default::default(), Default::default(), None);
+        let mut batch = Self::batch(scene, view, eye);
         batch.lamps.clear();
         batch.instances.retain(|one| one.pass == 0 && scene.get(one.id).is_some_and(probes::counts));
         batch.instances.sort_by_key(|one| names.nodes.get(&one.id));

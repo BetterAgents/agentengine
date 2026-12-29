@@ -831,6 +831,7 @@ impl Renderer {
             &mut self.resources,
             &mut self.rooms,
             self.baker.store.as_deref(),
+            self.cells.as_deref(),
         )?;
         let light = materials::holds_light(materials::screen(&view.environment));
         let merge = self.merge(gpu, self.slots[index].pass.quality.samples, light)?;

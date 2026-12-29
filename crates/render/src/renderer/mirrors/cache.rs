@@ -145,11 +145,28 @@ pub(super) struct From<'a> {
 impl Cache {
     /// The cheap stamp changes with a relevant edit, the long name only with
     /// the actual geometry, textures or shader text. Lights are separate.
-    pub(super) fn follow(&mut self, from: &From, cache: &mut Resources) -> Result<Still> {
+    pub(super) fn follow(
+        &mut self,
+        from: &From,
+        cache: &mut Resources,
+        cells: Option<&super::Cells>,
+        room: &RoomMirror,
+    ) -> Result<Option<Still>> {
         let wanted = Probes { layers: layers(from.view), ..Default::default() };
         let mut still = Still::new(from.scene, &wanted);
         still.stamp.add(u64::from(wanted.layers));
-        if self.stamp.is_none_or(|(old, _)| old != still.stamp) {
+        let changed = self.stamp.is_none_or(|(old, _)| old != still.stamp);
+        // A replacement can keep an older, complete camera batch. Only the
+        // current request knows which of the incoming walls are ready.
+        if (changed || self.set.is_none())
+            && let Some(cells) = cells
+            && cells.frame.pending != 0
+            && cells.frame.stamp == from.scene.stamp()
+            && cells.waiting_for(from.gpu, &Set::batch(from.scene, from.view, room.eye))?
+        {
+            return Ok(None);
+        }
+        if changed {
             let text = tools(cache)?.text;
             let mut name = self
                 .names
@@ -162,7 +179,7 @@ impl Cache {
             }
             self.stamp = Some((still.stamp, name));
         }
-        Ok(still)
+        Ok(Some(still))
     }
 
     fn set(&mut self, from: &From, cache: &mut Resources, room: &RoomMirror) -> Result<&Set> {

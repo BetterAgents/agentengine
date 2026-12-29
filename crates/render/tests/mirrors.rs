@@ -486,6 +486,122 @@ fn preloading_includes_the_materials_only_the_room_can_see() -> Result<()> {
 }
 
 #[test]
+fn room_waits_for_the_image_shared_with_an_incoming_cell() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Saves(Arc<AtomicUsize>);
+    impl ProbeStore for Saves {
+        fn load(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn save(&self, _: &str, _: &[u8]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let cell = |name: &str| Some(DrawCell { name: name.into(), door: false });
+    // A little blue makes the unrelated floor distinguishable from a missing draw.
+    let metal = Material::new(Standard {
+        metallic: 1.,
+        roughness: 0.,
+        emission: Color::BLUE,
+        emission_energy: 0.25,
+        ..Default::default()
+    });
+    let floor = scene.add(block([0., -0.1, 0.], [8., 0.2, 8.], &metal)?);
+    scene[floor].layers = 2;
+    scene.set_cell(floor, cell("floor"));
+    let room = RoomMirror { key: 1, bounds: [[-4., -1., -4.], [4., 3., 4.]], eye: [0., 1., 0.], soft: 0.2 };
+    let view = View {
+        layers: 2,
+        camera: at([0., 2., 0.]).looking_at(Vec3::ZERO, Vec3::BACK).into(),
+        environment: Environment {
+            ambient: Color::WHITE,
+            ambient_energy: 1.,
+            mirror_layers: Some(1),
+            mirrors: Some(Mirrors { rooms: vec![room], ..Default::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut r = renderer(&gpu, 1)?;
+    let saved = Arc::new(AtomicUsize::new(0));
+    r.keep_probes(Some(Box::new(Saves(saved.clone()))));
+    r.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+    assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+    r.load(&gpu, &scene, &view)?;
+    r.finish_loading();
+    let made = gpu.pipelines_made();
+
+    // The camera looks down. Only the reflection can show the coloured ceiling.
+    // The copy for the baker has no cell tag, but shares both mesh and material.
+    let green = Texture::rgba8(16, 16, [0, 255, 0, 255].repeat(256))?;
+    let paint = Material::new(Standard { albedo_texture: green, ..Default::default() });
+    let mesh = cuboid(Vec3::new(8., 0.2, 8.))?;
+    let ceiling = || Node::from(mesh.clone()).at(at([0., 3.1, 0.])).material(paint.clone());
+    let live = scene.add(ceiling());
+    scene[live].layers = 2;
+    scene.set_cell(live, cell("ceiling"));
+    scene.add(ceiling());
+    // The far cell shares the mesh but none of the ceiling's textures.
+    let far = Material::new(Standard::default());
+    let other = scene.add(Node::from(mesh.clone()).at(at([80., 0., 0.])).material(far.clone()));
+    scene[other].layers = 2;
+    scene.set_cell(other, cell("far"));
+
+    let mut draw = |scene: &Scene, exact: bool| -> Result<(Vec<u8>, MirrorReport)> {
+        assert_eq!(r.stream_cells(&gpu, scene, &[&view], exact)?, exact);
+        if !exact {
+            let report = r.streamed().unwrap();
+            assert!(report.all.uploaded <= 16);
+            assert!(report.by_kind[&StreamKind::Texture].queued > 0);
+        }
+        r.draw(&gpu, &mut graph, scene, &view)?.0.wait(&gpu)?;
+        assert_eq!(gpu.pipelines_made(), made);
+        Ok((r.read_back(&gpu)?, r.mirrors().unwrap()))
+    };
+    let (cold, report) = draw(&scene, false)?;
+    assert_eq!((report.rooms, report.captured, report.loaded, report.masked, report.lit), (0, 0, 0, 0, 0));
+    assert_eq!(saved.load(Ordering::Relaxed), 0);
+    let center = (SIDE * SIDE / 2 + SIDE / 2) * 4;
+    assert!(cold[center + 2] > 20 && cold[center + 1] < 10 && cold[center] < 10);
+    let (first, report) = draw(&scene, true)?;
+    assert_eq!((report.rooms, report.captured, report.lit), (1, 1, 1));
+    assert_eq!(saved.load(Ordering::Relaxed), 1);
+    assert!(first[center + 1] > 150 && first[center] < 10);
+
+    // The replacement keeps the complete old draw list while the new image uploads.
+    let red = Texture::rgba8(4, 2, [255, 0, 0, 255].repeat(8))?;
+    paint.edit(|m: &mut Standard| m.albedo_texture = red)?;
+    let (waiting, report) = draw(&scene, false)?;
+    assert!(waiting == first);
+    assert_eq!((report.rooms, report.captured, report.loaded, report.masked, report.lit), (1, 0, 0, 0, 0));
+    assert_eq!(saved.load(Ordering::Relaxed), 1);
+    // The next 16 bytes finish the ceiling. A replacement in the farther cell
+    // keeps the old camera batch alive but must not keep the ceiling green.
+    let blue = Texture::rgba8(16, 16, [0, 0, 255, 255].repeat(256))?;
+    far.edit(|m: &mut Standard| m.albedo_texture = blue)?;
+    let (last, report) = draw(&scene, false)?;
+    assert_eq!((report.rooms, report.captured, report.lit), (1, 1, 1));
+    assert_eq!(saved.load(Ordering::Relaxed), 2);
+    assert!(last[center] > 150 && last[center + 1] < 10);
+    let (still, report) = draw(&scene, false)?;
+    assert!(still == last);
+    assert_eq!((report.captured, report.masked, report.lit), (0, 0, 0));
+    let (again, report) = draw(&scene, true)?;
+    assert!(again == last);
+    assert_eq!((report.captured, report.masked, report.lit), (0, 0, 0));
+    assert_eq!(saved.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
 fn the_last_bit_of_the_mask_reaches_the_mark() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;

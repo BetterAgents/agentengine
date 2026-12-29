@@ -5,7 +5,10 @@ mod capture;
 mod light;
 mod tools;
 
-use super::{Batch, Gpu, Graph, Materials, ProbeStore, Quality, Renderer, Result, ScenePass, at, device::Resources};
+use super::{
+    Batch, Gpu, Graph, Materials, ProbeStore, Quality, Renderer, Result, ScenePass, at, device::Resources,
+    world::cells::Cells,
+};
 use crate::{
     Mirrors, RoomMirror, Scene, View,
     pose::{Bounds, sub},
@@ -135,6 +138,8 @@ struct Draw {
 
 pub(super) struct Picture {
     rooms: Rooms,
+    selected: Vec<RoomMirror>,
+    wall_layers: u32,
     layers: Vec<Option<Stamp>>,
     pending: Vec<Draw>,
     submission: OnceLock<Submission>,
@@ -195,6 +200,8 @@ impl Picture {
         pass.relight();
         Self {
             rooms: Rooms::default(),
+            selected: vec![],
+            wall_layers: 0,
             layers: (0..count).map(|_| None).collect(),
             pending: vec![],
             submission: OnceLock::new(),
@@ -283,10 +290,30 @@ impl ScenePass {
         cache: &mut Resources,
         rooms: &mut Option<Box<Cache>>,
         store: Option<&dyn ProbeStore>,
+        cells: Option<&Cells>,
     ) -> Result<()> {
         let env = &view.environment;
         let Some(mirrors) = env.mirrors.as_ref().filter(|m| !m.rooms.is_empty()) else { return Ok(()) };
-        let selected = visible(view, self.quality.size, mirrors)?;
+        let mut selected = visible(view, self.quality.size, mirrors)?;
+        let ready = if let Some(room) = selected.first() {
+            let saved = rooms.get_or_insert_with(Default::default);
+            let from = From { gpu, scene, view, pass: self, store };
+            saved.follow(&from, cache, cells, room)?.map(|still| (saved, still))
+        } else {
+            None
+        };
+        if let Some(old) = &mut self.mirrors {
+            old.begin();
+        }
+        // Only submitted cubes for these same eyes and walls can stand in
+        // while a new capture waits for its inputs.
+        if ready.is_none()
+            && !self.mirrors.as_ref().is_some_and(|old| {
+                old.wall_layers == layers(view) && old.selected == selected && old.layers.iter().all(Option::is_some)
+            })
+        {
+            selected.clear();
+        }
         let count = selected.len();
         let mut report = MirrorReport { rooms: count, side: SIDE, bytes: BYTES * count, ..Default::default() };
         let mut numbers = Rooms { count: count as u32, strength: env.background_energy, ..Default::default() };
@@ -294,11 +321,8 @@ impl ScenePass {
             Some(old) if old.layers.len() == count => old,
             _ => Box::new(Picture::new(gpu, self, tools(cache)?, count)),
         };
-        picture.begin();
-        if !selected.is_empty() {
+        if let Some((saved, still)) = ready {
             let from = From { gpu, scene, view, pass: self, store };
-            let saved = rooms.get_or_insert_with(Default::default);
-            let still = saved.follow(&from, cache)?;
             let lamps = if layers(view) == view.layers {
                 still.lamps
             } else {
@@ -313,10 +337,6 @@ impl ScenePass {
                     .collect()
             };
             for (layer, room) in selected.iter().enumerate() {
-                let here = |point| sub(point, self.batch.origin).map(|v| v as f32);
-                let [low, high] = room.bounds.map(here);
-                numbers.boxes[layer] =
-                    BoxInView { low, high, soft: room.soft, eye: here(room.eye), layer: layer as u32, pad: 0 };
                 let job = Job::new(room, env, &lamps);
                 let (mask_key, lights) = job.keys();
                 let bake = saved.get(&from, cache, room, &job, mask_key, &mut report)?;
@@ -330,7 +350,18 @@ impl ScenePass {
                 picture.prepare(&from, bake, &job, layer, stamp)?;
                 report.sources += job.count as usize;
             }
+        } else {
+            report.sources = picture.report.sources;
         }
+        // Rebase retained boxes too. Strength belongs to this view, even while the walls wait.
+        let here = |point| sub(point, self.batch.origin).map(|v| v as f32);
+        for (layer, room) in selected.iter().enumerate() {
+            let [low, high] = room.bounds.map(here);
+            numbers.boxes[layer] =
+                BoxInView { low, high, soft: room.soft, eye: here(room.eye), layer: layer as u32, pad: 0 };
+        }
+        picture.selected = selected;
+        picture.wall_layers = layers(view);
         if numbers != picture.rooms {
             gpu.queue.write_buffer(&self.light_maps.rooms, 0, bytemuck::bytes_of(&numbers));
             picture.rooms = numbers;
