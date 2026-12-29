@@ -24,6 +24,7 @@ pub struct Library(Rc<Shelf>, #[cfg(feature = "physics")] Given);
 
 /// A read error belongs to one file. Its siblings can still supply a figure.
 type TextFile = (String, String, Result<String>);
+type ModelFile = Result<(String, Arc<Model>)>;
 
 /// The models that the physics of a game has, and the version of the files at that time.
 #[cfg(feature = "physics")]
@@ -46,6 +47,8 @@ struct Shelf {
     figures: RefCell<Option<Figures>>,
     /// Shader discovery and a later arrival must see the same graph, even during a recording.
     graphs: RefCell<Option<Rc<[TextFile]>>>,
+    /// Only models inspected to prepare a skin or a declared spawn need to stay resident.
+    skin_models: RefCell<BTreeMap<String, ModelFile>>,
     looked: Cell<Instant>,
     /// How many states were begun with it.
     began: Cell<u32>,
@@ -183,7 +186,8 @@ impl Stock {
     /// `edition` is that of the assets before anybody looked at them, for they can change meanwhile.
     fn note(&self, edition: u64, kind: Kind, name: &str, content: Option<String>) {
         let mut used = lock(&self.used);
-        used.names.insert((kind, name.to_owned()), content);
+        // A second lookup after a background cook must not hide the change from the next poll.
+        used.names.entry((kind, name.to_owned())).or_insert(content);
         used.checked = used.checked.filter(|checked| *checked == edition);
     }
     /// Whether something that was asked for is another file now, or is there at last.
@@ -274,6 +278,7 @@ impl Library {
             takes: RefCell::default(),
             figures: RefCell::default(),
             graphs: RefCell::default(),
+            skin_models: RefCell::default(),
             looked: Cell::new(Instant::now()),
             began: Cell::new(0),
             land: RefCell::new(land),
@@ -371,6 +376,7 @@ impl Library {
         self.0.takes.borrow_mut().clear();
         *self.0.figures.borrow_mut() = None;
         self.0.graphs.take();
+        self.0.skin_models.borrow_mut().clear();
         self.0.heights.borrow_mut().clear();
         self.0.luts.borrow_mut().clear();
         self.0.version.set(self.version() + 1);
@@ -381,7 +387,14 @@ impl Library {
             static OWN: OnceLock<Arc<Model>> = OnceLock::new();
             return Some(OWN.get_or_init(|| Arc::new(animation::mannequin().clone())).clone());
         }
-        self.0.stock.find::<Model>(file).map_err(|fault| self.fault(fault)).ok().map(|(_, model)| model)
+        self.figure_model(file).map_err(|fault| self.fault(fault)).ok().map(|(_, model)| model)
+    }
+    pub(crate) fn figure_model(&self, name: &str) -> ModelFile {
+        self.0.skin_models.borrow().get(name).cloned().unwrap_or_else(|| self.find(name))
+    }
+    /// Freeze the joint layout until the library accepts a new version, even if the watcher runs meanwhile.
+    pub(crate) fn pin_model(&self, name: &str) -> ModelFile {
+        self.0.skin_models.borrow_mut().entry(name.into()).or_insert_with(|| self.find(name)).clone()
     }
     pub fn sound(&self, file: &str) -> Result<Arc<Sound>> {
         self.0.stock.find::<Sound>(file).map(|(_, sound)| sound)
@@ -541,6 +554,9 @@ impl Library {
                         .fix("give both a model and a graph in Settings::map_figures"),
                 );
             } else {
+                if model != "mannequin" {
+                    files.0.skin_models.borrow_mut().insert(model.clone(), self.pin_model(model));
+                }
                 figures.load(model, graph, &files);
             }
         }

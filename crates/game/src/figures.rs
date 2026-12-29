@@ -68,7 +68,7 @@ impl Figures {
 
     pub(crate) fn load(&mut self, model: &str, graph: &str, library: &Library) {
         if !model.is_empty() && self.models.insert(model.into()) {
-            match library.find::<Model>(model) {
+            match library.figure_model(model) {
                 Ok((path, file)) => {
                     self.library.add(model, &file);
                     self.clips(model, &path, library);
@@ -121,7 +121,7 @@ impl Figures {
                 self.library.share_clips(file, animation::mannequin());
                 continue;
             }
-            match library.find::<Model>(file) {
+            match library.figure_model(file) {
                 Ok((_, model)) => drop(self.library.share_clips(file, &model)),
                 Err(fault) => problems.at("clips_from", format!("`{file}`: {}", fault.cause), fault.fix),
             }
@@ -148,7 +148,7 @@ impl Figures {
         let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
         for file in library.list(Kind::Model, &format!("{stem}@")) {
             let name = file[stem.len() + 1..].to_owned();
-            let added = library.find::<Model>(&file).and_then(|(_, from)| self.library.add_clips(model, &name, &from));
+            let added = library.figure_model(&file).and_then(|(_, from)| self.library.add_clips(model, &name, &from));
             if let Err(fault) = added {
                 library.fault(if fault.file.is_empty() { fault.at(format!("assets/{file}"), 0) } else { fault });
             }
@@ -273,5 +273,5 @@ pub fn with_model<T>(name: &str, library: &Library, act: impl FnOnce(&Model) -> 
     if name == "mannequin" {
         return Some(act(animation::mannequin()));
     }
-    library.find::<Model>(name).ok().map(|(_, model)| act(&model))
+    library.figure_model(name).ok().map(|(_, model)| act(&model))
 }

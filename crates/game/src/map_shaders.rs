@@ -129,7 +129,7 @@ fn skins(
             } else if let Some(&wide) = widths.get(&model) {
                 wide
             } else {
-                let (path, file) = match base.library.find::<agentengine_assets::Model>(&model) {
+                let (path, file) = match base.library.pin_model(&model) {
                     Ok(found) => found,
                     Err(fault) => {
                         report(fault)?;

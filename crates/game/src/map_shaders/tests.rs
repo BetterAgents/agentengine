@@ -123,7 +123,12 @@ fn a_map_requests_eight_joints_only_for_a_model_and_graph_that_use_them() -> Res
         bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
         bytes.extend([0, 1, 2, 3, 40, 40, 40, 40, 4, 5, 6, 7, 25, 25, 25, 20]);
     }
-    fs::write(assets.join("points.bin"), bytes)?;
+    let mut narrow = bytes.clone();
+    for point in narrow.chunks_exact_mut(28) {
+        point[16..20].copy_from_slice(&[64, 64, 64, 63]);
+        point[24..].fill(0);
+    }
+    fs::write(assets.join("points.bin"), narrow)?;
     fs::write(
         assets.join("points.gltf"),
         r#"{
@@ -145,6 +150,19 @@ fn a_map_requests_eight_joints_only_for_a_model_and_graph_that_use_them() -> Res
     let far = "animator = { model = 'points.gltf', graph = 'wide' }";
     let planted = "animator = { model = 'points.gltf', graph = 'turn' }";
     let (base, map) = files(folder.path(), far, planted)?;
+    let original = names(&base, &map)?;
+    assert_eq!(original.layouts().collect::<Vec<_>>(), [(Blend::Dual, false)]);
+    // The watcher can recook a distant model while a recording defers library.poll().
+    fs::write(assets.join("points.bin"), bytes)?;
+    base.library.cook_now();
+    assert!(base.library.assets().unwrap().get::<agentengine_assets::Model>("points.gltf")?.eight_joints);
+    assert_eq!(crate::figures::with_model("points.gltf", &base.library, |file| file.eight_joints), Some(false));
+    assert!(!base.library.model("points.gltf").unwrap().eight_joints);
+    // An independent diagnostic can already see the replacement without accepting it for play.
+    assert!(base.library.find::<agentengine_assets::Model>("points.gltf")?.1.eight_joints);
+    assert_eq!(names(&base, &map)?, original);
+    base.library.poll();
+    assert!(base.library.model("points.gltf").unwrap().eight_joints);
     let found = names(&base, &map)?;
     assert_eq!(found.layouts().collect::<Vec<_>>(), [(Blend::Linear, true), (Blend::Dual, true)]);
     write(&base, folder.path())?;
