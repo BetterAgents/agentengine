@@ -16,8 +16,16 @@ impl Pending for Sky {
         if self.reflections.is_some() {
             tell("sky.reflections");
         }
-        if self.rays.is_some() {
-            tell("sky.rays");
+        if let Some(rays) = self.rays {
+            if rays.mirrors {
+                tell("sky.rays.mirrors");
+            }
+            if rays.probes {
+                tell("sky.rays.probes");
+            }
+            if rays.sun {
+                tell("sky.rays.sun");
+            }
         }
         if self.upscale != Upscale::Off {
             tell("sky.upscale");
@@ -73,6 +81,7 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
         let problem = fault(field);
         let tell = |reader: &mut Reader| reader.problem(problem.cause, problem.fix);
         match field.rsplit_once('.') {
+            Some(("sky.rays", key)) => reader.within("rays", |r| r.within(key, tell)),
             Some((_, key)) => reader.within(key, tell),
             None => tell(reader),
         }

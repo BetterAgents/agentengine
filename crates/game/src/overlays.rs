@@ -6,7 +6,7 @@ mod blockers;
 mod mirrors;
 mod motion;
 mod polish;
-mod rays;
+pub(crate) mod rays;
 mod soft_shadows;
 
 pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stage: &Stage, marks: &mut Marks) {
@@ -16,7 +16,6 @@ pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stag
         "polish" => polish::draw,
         "blockers" => blockers::draw,
         "motion" => motion::draw,
-        "rays" => rays::draw,
         _ => return,
     };
     draw(world, places, weight, stage, marks);

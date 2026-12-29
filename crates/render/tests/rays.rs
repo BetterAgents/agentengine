@@ -1,0 +1,418 @@
+//! The ordinary path always runs. Only the tests asking a real ray query need hardware.
+#[path = "rays/query.rs"]
+mod query;
+
+use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3};
+use agentengine_gpu::{Gpu, Graph};
+use agentengine_render::{library::Standard, *};
+use query::{Queries, Ray};
+
+fn device() -> Result<Option<Gpu>> {
+    let gpu = Gpu::with_rays()?;
+    if let Err(reason) = gpu.can_trace() {
+        eprintln!("Skipping hardware ray queries: {reason}");
+        assert!(!reason.fix.is_empty());
+        return Ok(None);
+    }
+    Ok(Some(gpu))
+}
+
+fn renderer(gpu: &Gpu, samples: u32) -> Result<Renderer> {
+    let quality = Quality { size: [96, 64], samples, shadow_size: 32, ..Default::default() };
+    Renderer::new(gpu, "no folder", quality)
+}
+
+fn view() -> View {
+    let mut view = View::default();
+    view.environment.rays = Some(Rays::default());
+    view
+}
+
+fn at(x: f32, z: f32) -> Transform3D {
+    Transform3D { origin: Vec3::new(x, 0., z), ..Transform3D::IDENTITY }
+}
+
+fn forward(x: f32, far: f32) -> Ray {
+    Ray::new([x, 0.12, 0.], [0., 0., -1.], far)
+}
+
+fn panel() -> Surface {
+    Surface {
+        positions: vec![Vec3::new(-1., -1., 0.), Vec3::new(1., -1., 0.), Vec3::new(1., 1., 0.), Vec3::new(-1., 1., 0.)],
+        normals: vec![Vec3::new(0., 0., 1.); 4],
+        uv: vec![Vec2::ZERO, Vec2::new(1., 0.), Vec2::new(1., 1.), Vec2::new(0., 1.)],
+        indices: vec![0, 2, 1, 0, 3, 2],
+        ..Default::default()
+    }
+}
+
+fn paint() -> Material {
+    Material::new(Standard {
+        albedo: Color::rgb(1., 0., 0.5),
+        metallic: 0.25,
+        roughness: 0.75,
+        emission: Color::rgb(0., 1., 0.),
+        emission_energy: 2.,
+        ..Default::default()
+    })
+}
+
+fn picture(renderer: &mut Renderer, gpu: &Gpu, graph: &mut Graph, scene: &Scene, view: &View) -> Result<Vec<u8>> {
+    renderer.draw(gpu, graph, scene, view)?.0.wait(gpu)?;
+    renderer.read_back(gpu)
+}
+
+#[test]
+fn an_ordinary_device_keeps_its_picture_and_explains_a_late_request() -> Result<()> {
+    agentengine_gpu::compose("ray_scene.wgsl")?;
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    scene.add(Node::from(Mesh::single(panel())?).material(paint()).at(at(0., -2.)));
+    for samples in [1, 4] {
+        let mut r = renderer(&gpu, samples)?;
+        r.load(&gpu, &scene, &View::default())?;
+        let pipelines = gpu.pipelines_made();
+        let count = r.pipeline_count();
+        r.prepare_rays(&gpu);
+        assert!(r.ray_layout().is_none());
+        r.finish_loading();
+        let plain = picture(&mut r, &gpu, &mut graph, &scene, &View::default())?;
+        assert!(r.ray_report().is_none());
+        r.set_ray_overlay(true);
+        let fallback = picture(&mut r, &gpu, &mut graph, &scene, &view())?;
+        let report = r.ray_report().unwrap();
+        assert_eq!(report.fault.as_ref(), Some(&gpu.can_trace().unwrap_err()));
+        assert_eq!((report.built, report.queries), (0, 0));
+        assert!(r.ray_group().is_none());
+        assert_eq!(plain, fallback);
+        let absent = picture(&mut r, &gpu, &mut graph, &scene, &View::default())?;
+        assert!(r.ray_report().unwrap().fault.as_ref().unwrap().fix.contains("sky"));
+        assert_eq!(plain, absent);
+        assert_eq!((gpu.pipelines_made(), r.pipeline_count()), (pipelines, count));
+    }
+    Ok(())
+}
+
+#[test]
+fn even_a_capable_device_needs_to_load_the_shader_before_play() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut r = renderer(&gpu, 1)?;
+    let scene = Scene::new();
+    r.load(&gpu, &scene, &View::default())?;
+    r.finish_loading();
+    let pipelines = gpu.pipelines_made();
+    r.prepare_rays(&gpu);
+    let plain = picture(&mut r, &gpu, &mut graph, &scene, &View::default())?;
+    r.set_ray_overlay(true);
+    assert_eq!(plain, picture(&mut r, &gpu, &mut graph, &scene, &view())?);
+    let fault = r.ray_report().unwrap().fault.as_ref().unwrap();
+    assert!(fault.fix.contains("finish_loading"));
+    assert!(r.ray_group().is_none());
+    assert_eq!(gpu.pipelines_made(), pipelines);
+    Ok(())
+}
+
+struct Stage<'a> {
+    gpu: &'a Gpu,
+    graph: Graph,
+    r: Renderer,
+    queries: Queries,
+    pipelines: usize,
+}
+
+impl<'a> Stage<'a> {
+    fn new(gpu: &'a Gpu, samples: u32, scene: &Scene, view: &View) -> Result<Self> {
+        let mut r = renderer(gpu, samples)?;
+        if scene.has_cells() {
+            r.load_cells(gpu, StreamBudget::default())?;
+            r.stream_cells(gpu, scene, &[view], true)?;
+        }
+        r.load(gpu, scene, view)?;
+        let queries = Queries::new(gpu, &r)?;
+        r.finish_loading();
+        Ok(Self { gpu, graph: Graph::new(gpu, 0)?, r, queries, pipelines: gpu.pipelines_made() })
+    }
+
+    fn ask(&mut self, scene: &Scene, view: &View, rays: &[Ray]) -> Result<Vec<Ray>> {
+        if scene.has_cells() {
+            self.r.stream_cells(self.gpu, scene, &[view], true)?;
+        }
+        self.r.record(self.gpu, &mut self.graph, scene, view)?;
+        let read = self.queries.record(self.gpu, &mut self.graph, &self.r, rays)?;
+        let frame = self.graph.submit(self.gpu)?;
+        let result = query::read(self.gpu, &read, frame.index)?;
+        assert_eq!(self.gpu.pipelines_made(), self.pipelines);
+        Ok(result)
+    }
+
+    fn report(&self) -> &RayReport {
+        self.r.ray_report().unwrap()
+    }
+}
+
+#[cfg(feature = "models")]
+#[test]
+fn a_fence_cuts_both_kinds_of_ray_and_a_departed_cell_leaves_no_hit() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let view = view();
+    for samples in [1, 4] {
+        let mut scene = Scene::new();
+        let mesh = Mesh::single(panel())?;
+        let wall = scene.add(Node::from(mesh.clone()).material(paint()).at(at(0., -5.)));
+        scene.set_cell(wall, Some(DrawCell { name: "hall".into(), door: true }));
+        let cut = Material::new(models::CutLook {
+            alpha_cut: 0.5,
+            albedo_texture: Texture::rgba8(2, 1, vec![0, 255, 0, 0, 0, 255, 0, 255])?,
+            ..Default::default()
+        });
+        let fence = scene.add(Node::from(mesh).material(cut.clone()).at(at(0., -2.)));
+        scene.set_cell(fence, Some(DrawCell { name: "fence".into(), door: false }));
+        let mut stage = Stage::new(&gpu, samples, &scene, &view)?;
+        stage.r.set_ray_overlay(true);
+        let rays = [forward(-0.5, 10.), forward(0.5, 10.), forward(-0.5, 3.), forward(0.5, 3.)];
+        let first = stage.ask(&scene, &view, &rays)?;
+        first[0].check(5., true);
+        first[1].check(2., true);
+        first[2].check(3., false);
+        first[3].check(2., true);
+        assert_eq!(first[1].color_metal[..3], [0., 1., 0.]);
+        assert_eq!(first[0].glow_rough, [0., 2., 0., 0.75]);
+        assert_eq!(first[0].color_metal[3], 0.25);
+        assert!((first[0].color_metal[2] - 0.21404).abs() < 0.0001);
+        let report = stage.report().clone();
+        assert_eq!((report.instances, report.meshes, report.built, report.triangles), (2, 1, 0, 2));
+        assert_eq!(report.queries, 96 * 64);
+        let image = stage.r.read_back(&gpu)?;
+        let repeat = stage.ask(&scene, &view, &rays)?;
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&first), bytemuck::cast_slice::<_, u8>(&repeat));
+        assert_eq!(image, stage.r.read_back(&gpu)?);
+        assert_eq!(report.revision, stage.report().revision);
+        scene[wall].transform = at(0., -7.);
+        stage.ask(&scene, &view, &rays)?[0].check(7., true);
+        assert_ne!(report.revision, stage.report().revision);
+        assert_eq!(stage.report().compacted, 1);
+        cut.edit::<models::CutLook>(|m| m.uv_x.z = 0.5)?;
+        let reversed = stage.ask(&scene, &view, &rays)?;
+        reversed[0].check(2., true);
+        reversed[1].check(7., true);
+        assert!(scene.remove(wall));
+        let remaining = stage.ask(&scene, &view, &rays)?;
+        remaining[0].check(2., true);
+        remaining[1].check(10., false);
+        assert_eq!(stage.report().instances, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn copies_behind_the_eye_surface_overrides_and_shadow_masks_remain_independent() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let mut other = panel();
+    for p in &mut other.positions {
+        p.x += 3.;
+    }
+    let mut front = panel();
+    front.material = Some(paint());
+    let mesh = Mesh::new(vec![front, other])?;
+    let copy = |x, z| Instance { transform: at(x, z), ..Default::default() };
+    let mut copies = Node::from(MultiMesh::new(mesh.clone(), vec![copy(0., -2.), copy(0., 4.)]));
+    let blue = Material::new(Standard { albedo: Color::rgb(0., 0., 1.), ..Default::default() });
+    copies.surface_overrides = vec![None, Some(blue)];
+    copies.shadow = Shadow::Off;
+    scene.add(copies);
+    let item = |x| Part { mesh: mesh.clone(), instance: copy(x, 0.) };
+    let mut parts = Node::from(Assembly::new(vec![item(-4.), item(-8.)])?).at(at(1., -3.)).material(paint());
+    parts.shadow = Shadow::Only;
+    let id = scene.add(parts);
+    let mut view = view();
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    let rays = [
+        forward(0., 10.),
+        forward(3., 10.),
+        Ray::new([0., 0., 0.], [0., 0., 1.], 10.),
+        forward(-3., 10.),
+        forward(-7., 10.),
+    ];
+    let hits = stage.ask(&scene, &view, &rays)?;
+    hits[0].check(2., true); // second surface of the shadow-only copy behind the panel
+    hits[1].check(2., false);
+    hits[2].check(4., false);
+    hits[3].check(10., true);
+    hits[4].check(10., true);
+    assert_eq!(hits[1].color_metal[..3], [0., 0., 1.]);
+    assert!(hits[2].normal_distance[2] < -0.999);
+    assert!(!hits[0].back() && hits[2].back());
+    assert_eq!((stage.report().instances, stage.report().meshes), (4, 1));
+    let revision = stage.report().revision;
+    view.camera = at(0., 1.).into();
+    assert_eq!(hits, stage.ask(&scene, &view, &rays)?);
+    assert_eq!(revision, stage.report().revision);
+    let Content::Assembly(parts) = &mut scene[id].content else { unreachable!() };
+    parts.set(0, None)?;
+    let hits = stage.ask(&scene, &view, &rays)?;
+    hits[0].check(2., false);
+    hits[3].check(10., false);
+    hits[4].check(10., true);
+    assert_eq!(stage.report().instances, 3);
+    Ok(())
+}
+
+#[test]
+fn two_views_can_share_a_build_and_abandoning_one_never_publishes_it() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let view = view();
+    let id = scene.add(Node::from(Mesh::single(panel())?).material(paint()).at(at(0., -2.)));
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    let rays = [forward(0., 10.)];
+    // A second scene has a fresh allocation but the same loaded pipelines.
+    let mut another = Scene::new();
+    let next = another.add(Node::from(Mesh::single(panel())?).material(paint()).at(at(0., -3.)));
+    let Stage { graph, r, queries, .. } = &mut stage;
+    r.record(&gpu, graph, &another, &view)?;
+    assert_eq!(r.ray_report().unwrap().built, 1);
+    graph.begin(&gpu);
+    r.record(&gpu, graph, &another, &view)?;
+    assert_eq!(r.ray_report().unwrap().built, 1);
+    let a = queries.record(&gpu, graph, r, &rays)?;
+    another[next].transform = at(0., -6.);
+    r.record(&gpu, graph, &another, &view)?;
+    assert_eq!(r.ray_report().unwrap().built, 0);
+    let b = queries.record(&gpu, graph, r, &rays)?;
+    let frame = graph.submit(&gpu)?;
+    query::read(&gpu, &a, frame.index.clone())?[0].check(3., true);
+    query::read(&gpu, &b, frame.index)?[0].check(6., true);
+    stage.ask(&scene, &view, &rays)?[0].check(2., true);
+    scene.remove(id);
+    stage.ask(&scene, &view, &rays)?[0].check(10., false);
+    assert_eq!((stage.report().meshes, stage.report().instances), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn inverse_transpose_normals_and_floating_origin_agree_with_the_hit() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let mut face = panel();
+    face.normals.fill(Vec3::new(1., 0., 1.).normalized());
+    let mut place = at(65_536., -4.);
+    place.basis = agentengine_core::Basis::from_scale(Vec3::new(-2., 1., 0.5));
+    scene.add(Node::from(Mesh::single(face)?).material(paint()).at(place));
+    let mut view = view();
+    view.camera.origin[0] = 65_536.;
+    view.projection = Projection::Orthographic { height: 4. };
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    stage.r.set_ray_overlay(true);
+    let hits = stage.ask(&scene, &view, &[forward(0., 8.)])?;
+    hits[0].check(4., true);
+    let [x, _, z, _] = hits[0].normal_distance;
+    assert!((x + 0.24254).abs() < 0.001 && (z - 0.97014).abs() < 0.001, "{hits:?}");
+    let image = stage.r.read_back(&gpu)?;
+    view.shift = [256., 0., 0.];
+    stage.ask(&scene, &view, &[forward(-256., 8.)])?[0].check(4., true);
+    assert_eq!(image, stage.r.read_back(&gpu)?);
+    Ok(())
+}
+
+#[test]
+fn every_probe_direction_sees_the_back_of_the_box_and_the_right_face_depth() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let size = Vec3::new(4.6, 5.4, 6.2);
+    scene.add(Node::from(library::cuboid(size)?).material(paint()));
+    let view = view();
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    // The same six 16 x 16 faces, including their repeated edge texels, as probes.wgsl.
+    // Keep the eye off the diagonals so every direction has one closest wall.
+    let eye = [0.025, -0.163, 0.406];
+    let mut rays = Vec::new();
+    let mut expected = Vec::new();
+    for face in 0..6 {
+        for j in 0..16 {
+            for i in 0..16 {
+                let [x, y] = [i, j].map(|k| k as f32 / 15. * 2. - 1.);
+                let to = match face {
+                    0 => [1., -y, x],
+                    1 => [-1., -y, -x],
+                    2 => [x, 1., -y],
+                    3 => [x, -1., y],
+                    4 => [-x, -y, 1.],
+                    _ => [x, -y, -1.],
+                };
+                let length = to.iter().map(|v| v * v).sum::<f32>().sqrt();
+                rays.push(Ray::new(eye, to.map(|v| v / length), 30.));
+                let (axis, distance) = size
+                    .to_array()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, side)| (k, (side.copysign(to[k]) * 0.5 - eye[k]) / to[k]))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap();
+                expected.push((axis, to[axis].signum(), distance, length));
+            }
+        }
+    }
+    let results = stage.ask(&scene, &view, &rays)?;
+    for (hit, (axis, sign, distance, length)) in results.iter().zip(expected) {
+        hit.check(distance * length, true);
+        assert!(hit.back() && hit.normal_distance[axis] * sign < -0.999, "{hit:?}");
+        let depth = -hit.normal_distance[3] / length;
+        assert!((depth + distance).abs() < 0.0001);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "models")]
+#[test]
+fn a_live_cutout_falls_back_in_the_same_picture_and_the_scene_can_recover() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let image = Texture::rgba8(1, 1, vec![255; 4])?;
+    let cut = Material::new(models::CutLook { albedo_texture: image.clone(), alpha_cut: 0.5, ..Default::default() });
+    scene.add(Node::from(Mesh::single(panel())?).at(at(0., -2.)).material(cut.clone()));
+    let view = view();
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    let rays = [forward(0., 5.)];
+    stage.ask(&scene, &view, &rays)?[0].check(2., true);
+    let target = Texture::target(2, 2)?;
+    cut.edit::<models::CutLook>(|m| m.albedo_texture = target)?;
+    stage.r.set_ray_overlay(true);
+    let fallback = picture(&mut stage.r, &gpu, &mut stage.graph, &scene, &view)?;
+    let reason = stage.report().fault.as_ref().unwrap();
+    assert!(reason.cause.contains("render target") && !reason.fix.is_empty(), "{reason}");
+    assert!(stage.r.ray_group().is_none());
+    stage.r.set_ray_overlay(false);
+    let plain = picture(&mut stage.r, &gpu, &mut stage.graph, &scene, &View::default())?;
+    assert_eq!(plain, fallback);
+    cut.edit::<models::CutLook>(|m| m.albedo_texture = image)?;
+    stage.ask(&scene, &view, &rays)?[0].check(2., true);
+    Ok(())
+}
+
+#[test]
+fn the_nearest_limit_follows_the_eye_even_if_all_copies_are_behind_it() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let limit = (gpu.device.limits().max_tlas_instance_count as usize).min(20_000);
+    let item = |x, z| Instance { transform: at(x, z), ..Default::default() };
+    let mut copies = vec![item(4000., 2.)];
+    copies.extend((1..limit).map(|i| item(100. + (i % 200) as f32 * 3., 4. + (i / 200) as f32 * 2.)));
+    copies.push(item(0., 2.));
+    let mut scene = Scene::new();
+    scene.add(Node::from(MultiMesh::new(Mesh::single(panel())?, copies)).material(paint()));
+    let mut view = view();
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    let rays = [0., 4000.].map(|x| Ray::new([x, 0.3, 0.], [0., 0., 1.], 3.));
+    let hits = stage.ask(&scene, &view, &rays)?;
+    assert_eq!((stage.report().instances, stage.report().omitted), (limit, 1));
+    hits[0].check(2., true);
+    hits[1].check(3., false);
+    view.camera.origin[0] = 4000.;
+    let hits = stage.ask(&scene, &view, &rays)?;
+    hits[0].check(3., false);
+    hits[1].check(2., true);
+    assert_eq!((stage.report().meshes, stage.report().built), (1, 0));
+    Ok(())
+}
