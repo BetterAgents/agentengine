@@ -101,6 +101,8 @@ struct Door {
     clear: u8,
     /// A solid may cover an edge even when all five probes passed.
     panel: bool,
+    /// A moving mark or solid discarded a complete or partial measurement.
+    interrupted: bool,
     /// Ear for which the approach to a clear point on this mark was proved.
     audible: Option<Vec3>,
     partial: u8,
@@ -328,10 +330,12 @@ impl Doors {
             match self.door(mark) {
                 Err(fault) => self.faults.push(fault),
                 Ok(mut door) => {
-                    if let Some(old) = saved.remove(&door.entity)
-                        && door.shape == old.shape
-                    {
-                        door = Door { rooms: door.rooms, wanted: false, ..old };
+                    if let Some(old) = saved.remove(&door.entity) {
+                        if door.shape == old.shape {
+                            door = Door { rooms: door.rooms, wanted: false, ..old };
+                        } else {
+                            door.interrupted = old.interrupted || old.open.is_some() || old.partial > 0;
+                        }
                     }
                     if let Some((entity, partial)) = next
                         && entity == door.entity
@@ -399,6 +403,7 @@ impl Doors {
             open: (!self.physics).then_some(if opening.open { 1. } else { 0. }),
             clear: 0,
             panel: false,
+            interrupted: false,
             audible: None,
             partial: 0,
             free: 0,
@@ -655,8 +660,17 @@ impl Doors {
             && self.later.is_empty()
             && self.ways.iter().all(|w| w.probes.is_empty() || w.chains.len() == 1)
         {
-            self.keep_proven = true;
-            return pending.min((left / 4).max(5)).min(left - self.ready);
+            let probes = pending.min((left / 4).max(5));
+            if !self.doors.iter().any(|door| door.wanted && door.interrupted) {
+                self.keep_proven = true;
+                return probes.min(left - self.ready);
+            }
+            // A changing opening could lose a partial set every picture.
+            // Finish a set and let the ordinary approach cursor rotate the
+            // shortfall. Smaller budgets take turns below.
+            if left >= 5 + self.approach {
+                return probes.min(left - self.approach);
+            }
         }
         // Changed apertures were invalidated before this pass. Renewing
         // unchanged ones must leave room to prove the moving approaches
@@ -784,6 +798,7 @@ impl Doors {
             ask.walls_in(Aabb::new(shape.center - half, half * 2.), |_, _, _| door.panel = true);
         }
         door.open = Some(open);
+        door.interrupted = false;
         door.asked = picture;
         door.free = 0;
         door.partial = 0;
@@ -812,6 +827,7 @@ impl Doors {
             if i == current && door.partial > 0 {
                 self.next = (i + 1) % count;
             }
+            door.interrupted |= door.open.is_some() || door.partial > 0;
             door.partial = 0;
             door.free = 0;
             door.clear = 0;

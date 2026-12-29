@@ -669,6 +669,73 @@ fn distinct_source_heights_keep_their_own_house_bends() {
     }
 }
 
+#[test]
+fn a_changing_opening_with_31_moving_bends_gives_every_voice_a_turn() {
+    changing_house(1);
+}
+
+#[test]
+fn a_changing_opening_with_32_moving_bends_gives_every_voice_a_turn() {
+    changing_house(2);
+}
+
+fn changing_house(extra: usize) {
+    // The 64 straight rays and five new probes leave 91 checks. Thirty
+    // complete bends fit. Count successive misses, even across a repeat.
+    for (index, panel) in [(0, false), (16, false), (29, true)] {
+        let mut stage = house();
+        let sources: Vec<_> = stage.world.all::<SoundSource>().map(|(entity, _)| entity).collect();
+        for &entity in &sources[46..46 + extra] {
+            stage.world.get_mut::<Transform>(entity).unwrap().position.y = 1.7;
+        }
+        let door = stage.world.all::<crate::Opening>().nth(index).unwrap().0;
+        let moving = if panel {
+            // The low edge of a sliding panel touches the probe volume,
+            // below the crossing and all five clear samples.
+            let x = stage.world.global(door).origin.x;
+            let solid = stage.at(x, 0., 0.);
+            stage.world.with(solid, Collider::cuboid(Vec3::new(0.2, 0.1, 0.04)));
+            stage.physics.sync(&mut stage.world);
+            solid
+        } else {
+            door
+        };
+        stage.listen(60);
+        let mut wait = [0; 64];
+        for picture in 1..=108 {
+            stage.ear.y += 0.005;
+            // Once the opening stops moving all the bends fit again.
+            if picture <= 96 {
+                stage.world.get_mut::<Transform>(moving).unwrap().position.y = (picture % 2) as f32 * 0.02;
+                if panel {
+                    stage.physics.sync(&mut stage.world);
+                }
+            }
+            let (rays, straight) = house_picture(&mut stage, vec![]);
+            assert_eq!(straight, 64);
+            assert_eq!(rays, stage.speaker.space.rays);
+            assert!(rays <= 160);
+            assert_eq!(stage.speaker.going.len(), 64);
+            let paths = stage.speaker.paths.borrow();
+            for (i, voice) in stage.speaker.going.iter().enumerate() {
+                let route = paths.as_ref().unwrap().get(&voice.sound).unwrap().route;
+                if let Some(mark) = route.and_then(|way| way.via[0]) {
+                    assert_eq!(stage.world.global(mark).origin.x, at(voice.sound.place).x);
+                    wait[i] = 0;
+                } else {
+                    wait[i] += 1;
+                    assert!(
+                        picture <= 96 && wait[i] < 3,
+                        "voice {i}, picture {picture}, opening {index}, {extra} extra bends"
+                    );
+                }
+            }
+            stage.room.advance(PICTURE);
+            stage.room.frames.clear();
+        }
+    }
+}
+
 fn house_routes(warm: usize, extra: usize) {
     let mut stage = house();
     stage.listen(warm);
