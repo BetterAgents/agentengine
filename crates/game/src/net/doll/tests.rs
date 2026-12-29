@@ -728,6 +728,14 @@ impl Pair {
         Ok(())
     }
 
+    /// A tick in which nothing has space.
+    fn starve(&mut self) -> Result<crate::net::crowd::Load> {
+        self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
+        let space = Space { all: 0, late: 0 };
+        assert!(self.view.changes(&self.objects, &self.host, &self.plan, 2, &[], space)?.is_none());
+        Ok(self.view.load)
+    }
+
     fn send(&mut self, tick: u64, cuts: &[Entity]) -> Result {
         self.control(tick, cuts)?;
         if tick.is_multiple_of(3) {
@@ -751,6 +759,54 @@ impl Pair {
     fn hips(&self) -> Option<f32> {
         Some(self.guest.game().world.first::<Doll>()?.1.hips.x)
     }
+}
+
+#[test]
+fn a_fall_that_finds_no_space_waits_and_is_forgotten_when_it_is_over() -> Result {
+    let mut pair = Pair::new()?;
+    pair.host.stand();
+    pair.send(1, &[])?;
+    pair.fall();
+    pair.starve()?;
+    assert_eq!((pair.starve()?.late, pair.view.load.since), (1, 2));
+    pair.host.stand();
+    assert_eq!(pair.starve()?.late, 0);
+    // The next one has not waited yet.
+    pair.fall();
+    assert_eq!((pair.starve()?.late, pair.view.load.since), (1, 1));
+    // The guest knows this one. The poses of another body say nothing about it.
+    pair.control(3, &[])?;
+    let id = pair.objects.id(pair.host.root()).unwrap();
+    assert!(!pair.view.is_behind_a_cut(id));
+    pair.host.stand();
+    pair.starve()?;
+    pair.fall();
+    assert_eq!(pair.starve()?.late, 1);
+    assert!(pair.view.is_behind_a_cut(id));
+    assert!(pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(6), 0)?.is_empty());
+    pair.control(7, &[])?;
+    assert!(!pair.view.is_behind_a_cut(id) && pair.replica.down.len() == 1);
+    Ok(())
+}
+
+/// Without its fall this root would just fit into a frame.
+#[test]
+fn a_root_that_is_too_large_only_with_its_fall_is_named() -> Result {
+    use agentengine_net::stream::FRAME;
+    let mut pair = Pair::new()?;
+    pair.plan.kinds[0].fields.push(Field {
+        name: "load",
+        format: "load".into(),
+        when: When::Change,
+        private: false,
+        encode: Box::new(|_, _, _| Ok(vec![0; FRAME - 200])),
+        decode: Box::new(|_| Ok(Box::new(|_, _, _| Ok(())))),
+        target: None,
+    });
+    assert_eq!(pair.starve()?.large, Some(0));
+    pair.host.stand();
+    assert_eq!(pair.starve()?.large, None);
+    Ok(())
 }
 
 #[test]

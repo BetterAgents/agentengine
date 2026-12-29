@@ -281,15 +281,17 @@ fn what_waits_arrives_although_the_link_always_has_datagrams_to_send() -> Result
     assert!(waiting > 0);
     assert_eq!(room.peer(2)?.game().labels().len(), 200 - waiting);
     // A second without a share for them would be too long, and more than one share a second would delay the datagrams.
-    let (mut shares, mut before) = (0, waiting);
+    let (mut shares, mut before) = (Vec::new(), waiting);
     for _ in 0..240 {
         room.step(1)?;
         let now = room.stats(2)?.waiting_roots;
         assert!(before - now <= PART / 400);
-        shares += usize::from(now < before);
+        if now < before {
+            shares.push(room.tick().0);
+        }
         before = now;
     }
-    assert!((2..=4).contains(&shares), "{shares}");
+    assert!(shares.len() > 1 && shares.windows(2).all(|two| two[1] - two[0] == 60), "{shares:?}");
     assert_eq!(room.peer(2)?.game().labels(), labels);
     assert_eq!(room.stats(2)?.waiting_roots, 0);
     walks(&mut room, 2)
