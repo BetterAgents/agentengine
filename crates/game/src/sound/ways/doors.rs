@@ -31,6 +31,8 @@ pub struct Doors {
     physics: bool,
     next: usize,
     priority: Option<(usize, Chain)>,
+    /// Give the ordinary aperture cursor a pass between complete sweeps.
+    warmup: bool,
     probe_turn: bool,
     approach: u32,
     extra: usize,
@@ -541,8 +543,11 @@ impl Doors {
         if choices.is_empty() {
             return None;
         }
-        let width = choices.len() + usize::from(cold && (choices.len() > 1 || !self.later.is_empty()));
-        let mut way = *choices.get(turn % width)?;
+        // Count only real continuations. Inserting a slot for unfinished
+        // probes would change both the index and the sweep whenever an
+        // unrelated mark moved, possibly skipping the same entrance forever.
+        let width = choices.len();
+        let mut way = choices[turn % width];
 
         // A deferred entrance may be the only clear one. Vary the prefix
         // at each join on successive sweeps, building just one complete
@@ -588,6 +593,7 @@ impl Doors {
         if probes + way.count as u32 + 1 > left {
             return None;
         }
+        self.warmup = cold && (width > 1 || !self.later.is_empty()) && turn % width == width - 1;
         Some((room, way, probes))
     }
 
@@ -605,7 +611,11 @@ impl Doors {
         // Select just one full way, before filtering out missing probes or
         // separating the two expanded entrances from the deferred ones.
         let cold = !full && missing;
+        // The ordinary pass neither takes a voice's turn nor changes the
+        // enumeration of its approaches.
+        let ordinary = std::mem::take(&mut self.warmup) && cold;
         if self.physics
+            && !ordinary
             && (cold || !self.later.is_empty())
             && let Some((sound, turn)) = owner()
             && let Some((room, way, probes)) = self.probe_chain(sound, turn, left, cold)
@@ -1012,8 +1022,22 @@ impl Doors {
         let mut best = [None; 2];
         let mut tried = 0;
         let allowance = ask.remaining();
+        let mut previous = choice.previous.into_iter().flatten();
         loop {
-            let (chain, prefix, primary) = if let Some((chain, prefix)) = self.retry(&mut more) {
+            // Give the selected approach first use of the rays. Then prove
+            // the previous winners against the current geometry before a
+            // long list of new prefixes can consume every retry.
+            let (chain, prefix, primary) = if tried > 0
+                && more.left > 0
+                && !self.later.is_empty()
+                && let Some(way) = previous.find(|way| {
+                    *way != self.ways[room].chains[start % count]
+                        && way.connects(&self.doors, self.room(ear), room)
+                        && way.steps().iter().all(|&i| self.doors[i].open.is_some())
+                }) {
+                more.left -= 1;
+                (way, way.count, None)
+            } else if let Some((chain, prefix)) = self.retry(&mut more) {
                 #[cfg(test)]
                 {
                     self.retries += 1;
@@ -1035,6 +1059,9 @@ impl Doors {
             {
                 self.attempts += 1;
             }
+            if best.iter().flatten().any(|(other, _)| *other == chain) {
+                continue;
+            }
             let before = ask.remaining();
             let first = self.first_possible_join(&chain, ear, sound, range);
             let result = if first == 0 { self.try_chain(ask, chain, ear, sound, range) } else { Ok(None) };
@@ -1049,24 +1076,23 @@ impl Doors {
                     choice.sweep = choice.sweep.wrapping_add(1);
                 }
             }
-            match result {
-                Ok(Some(route)) => keep(&mut best, chain, route),
-                Ok(None) if !self.later.is_empty() && (!self.physics || ask.remaining() > 0) => {
-                    self.resume(room, &chain, prefix, first, &mut more);
-                }
-                Ok(None) => {}
-                Err(Exhausted) => break,
+            let Ok(route) = result else { break };
+            if let Some(route) = route {
+                keep(&mut best, chain, route);
             }
             if self.physics && ask.remaining() == 0 {
                 break;
             }
+            // Centre distance orders the graph, but a wide opening can
+            // yield a better tightened way even if both primaries pass.
+            if !self.later.is_empty() {
+                self.resume(room, &chain, prefix, first, &mut more);
+            }
         }
         self.extra -= limit - more.left;
 
-        // Never trust last picture's geometry. Try both previous winners
-        // against the current apertures and the exact leg cache, spending
-        // no rays and counting neither way twice.
-        for chain in choice.previous.into_iter().flatten() {
+        // With no turn left, only exact cached checks can prove an old way.
+        for chain in previous {
             if !best.iter().flatten().any(|(old, _)| *old == chain)
                 && chain.connects(&self.doors, self.room(ear), room)
                 && let Ok(Some(route)) = self.try_chain(&ask.share(0), chain, ear, sound, range)

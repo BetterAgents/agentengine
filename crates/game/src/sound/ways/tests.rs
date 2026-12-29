@@ -1090,6 +1090,11 @@ fn a_closed_middle_door_keeps_its_turn_at_the_probes() {
 }
 
 fn shared_doorways() -> (World, Physics) {
+    // Block just the approaches to the first two entrances.
+    shared_with_partition(-0.5, 3.5)
+}
+
+fn shared_with_partition(x: f32, width: f32) -> (World, Physics) {
     let mut world = World::new();
     let sound = Vec3::new(0., 1.5, -6.);
     let farther = Vec3::new(0., 1.5, -10.);
@@ -1105,13 +1110,153 @@ fn shared_doorways() -> (World, Physics) {
     opening(&mut world, "extra", Vec3::new(0., 0., -8.), &[]);
     opening(&mut world, "blind", Vec3::new(0., 0., -12.), &[]);
     opening(&mut world, "exit", Vec3::new(5., 0., -12.), &[]);
-    // This partition blocks just the approaches to the first two entrances.
-    box_at(&mut world, Vec3::new(-0.5, 1.5, 2.), Vec3::new(3.5, 3., 0.3));
+    box_at(&mut world, Vec3::new(x, 1.5, 2.), Vec3::new(width, 3., 0.3));
     // Beyond the two shared doors only the second exit can reach the source.
     box_at(&mut world, Vec3::new(0., 1.5, -13.), Vec3::new(2.4, 3., 0.3));
     let mut physics = Physics::new();
     physics.sync(&mut world);
     (world, physics)
+}
+
+#[test]
+fn stable_entrances_when_another_mark_needs_fresh_probes() {
+    let bell = Sound::new("bell", Vec3::new(0., 1.5, -10.));
+    for clear in [2, 0, 1] {
+        let (mut world, physics) = shared_doorways();
+        let marks = ["first", "second", "third"].map(|name| world.find(name).unwrap());
+        let mut positions = [0., -2., 5.];
+        positions.swap(clear, 2);
+        for (mark, x) in marks.into_iter().zip(positions) {
+            world.get_mut::<Transform>(mark).unwrap().position.x = x;
+        }
+        let fourth = opening(&mut world, "fourth", Vec3::new(-3.5, 0., 0.), &[]);
+        let walls = |a, b, flat| physics.wall_between(a, b, flat);
+        // At 21 rays a single moving mark leaves a full turn for one
+        // blocked approach. Its two changes in four pictures used to
+        // keep skipping the third prefix at the shared door.
+        for budget in [21, 13, 20, 22, 37] {
+            for period in [4, 3, 5, 6, 8] {
+                for phase in 0..period {
+                    let mut paths = Paths::default();
+                    let mut wait = 0;
+                    for picture in 0..64 {
+                        let shift = if (picture + phase) % period == 0 { 0.02 } else { -0.02 };
+                        world.get_mut::<Transform>(fourth).unwrap().position.x = -3.5 + shift;
+                        let head = ear(0.) + Vec3::UP * (0.005 * f64::from(picture));
+                        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+                        around.usual.as_mut().unwrap().rays = budget;
+                        let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+                        assert!(rays <= budget && paths.doors.attempts <= 33 && paths.doors.retries <= 32);
+                        if let Some(way) = route.filter(|way| way.via[0].is_some()) {
+                            assert_eq!(way.via, [Some(marks[clear]), world.find("last"), world.find("extra"), None]);
+                            wait = 0;
+                        } else if picture >= 16 {
+                            wait += 1;
+                            assert!(
+                                wait < 12,
+                                "{budget} rays, clear {clear}, period {period}, phase {phase}, picture {picture}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stable_entrances_keep_the_best_pair_while_the_listener_moves() {
+    let bell = Sound::new("bell", Vec3::new(0., 1.5, -10.));
+    let glide = 1. - (-1f32 / (60. * 0.09)).exp();
+    for side in [1., -1.] {
+        for width in [6., 5., 7.] {
+            for budget in [160, 64] {
+                let (mut world, mut physics) = shared_with_partition(0., 1.);
+                let marks = ["first", "second", "third"].map(|name| world.find(name).unwrap());
+                for (mark, x) in marks.into_iter().zip([-3., -5., 6.]) {
+                    world.get_mut::<Transform>(mark).unwrap().position.x = side * x;
+                }
+                // The wide mark comes third by centre distance but its near
+                // edge gives a shorter path than the second mark.
+                world.get_mut::<Opening>(marks[2]).unwrap().size.x = width;
+                physics.sync(&mut world);
+                let mut pair = world.clone();
+                pair.remove::<Opening>(marks[1]);
+                let mut paths = Paths::default();
+                let mut reference = Paths::default();
+                let mut before = None::<(Vec3, Vec3)>;
+                let (mut raw, mut smoothed) = (0f64, 0f64);
+                let mut same_pair = true;
+                for picture in 0..36 {
+                    let head = ear(0.) + Vec3::UP * (0.005 * f64::from(picture));
+                    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+                    let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+                    around.usual.as_mut().unwrap().rays = budget;
+                    let (route, air, rays) = hear(&mut paths, &around, &bell, glide);
+                    assert!(rays <= budget && paths.doors.attempts <= 33 && paths.doors.retries <= 32);
+                    let (expected, mix, _) =
+                        hear(&mut reference, &Around { world: Some(&pair), ..around }, &bell, glide);
+                    same_pair &= route == expected && air == mix;
+                    let direction = route.unwrap().first;
+                    let heard = head.direction_to(air.from.unwrap());
+                    if let Some((old, last)) = before {
+                        raw = raw.max(old.angle_to(direction).to_degrees());
+                        smoothed = smoothed.max(last.angle_to(heard).to_degrees());
+                    }
+                    before = Some((direction, heard));
+                }
+                assert!(
+                    raw < 1. && smoothed < 1. && same_pair,
+                    "{budget} rays, side {side}, width {width}, direction {raw:.2}°, glide {smoothed:.2}°, same pair {same_pair}"
+                );
+
+                // A new partition on the approach must replace the wide
+                // entrance immediately, even though its aperture is clear.
+                box_at(&mut world, Vec3::new(3.5 * side, 1.5, 2.), Vec3::new(5., 3., 0.3));
+                physics.sync(&mut world);
+                let mut left = world.clone();
+                left.remove::<Opening>(marks[2]);
+                let walls = |a, b, flat| physics.wall_between(a, b, flat);
+                let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+                around.usual.as_mut().unwrap().rays = budget;
+                let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+                let (expected, _, _) = hear(&mut Paths::default(), &Around { world: Some(&left), ..around }, &bell, 1.);
+                assert!(rays <= budget && expected.is_some());
+                assert_eq!(route, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn stable_entrances_recheck_a_winner_outside_the_retry_window() {
+    let (mut world, physics) = shared_with_partition(0., 1.);
+    let [first, wide, third] = ["first", "second", "third"].map(|name| world.find(name).unwrap());
+    world.get_mut::<Transform>(first).unwrap().position.x = -3.;
+    world.get_mut::<Transform>(wide).unwrap().position.x = 6.;
+    world.get_mut::<Opening>(wide).unwrap().size.x = 6.;
+    world.remove::<Opening>(third);
+    let pair = world.clone();
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let bell = Sound::new("bell", Vec3::new(0., 1.5, -10.));
+    let mut paths = Paths::default();
+    let mut reference = Paths::default();
+    for picture in 0..48 {
+        if picture == 1 {
+            // All these centres rank ahead of the wide entrance. Its
+            // nearer edge still beats them, even beyond the 32 retries.
+            for _ in 0..35 {
+                opening(&mut world, "narrow", Vec3::new(-5., 0., 0.), &[]);
+            }
+        }
+        let head = ear(0.) + Vec3::UP * (0.005 * f64::from((picture - 16).max(0)));
+        let around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+        let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+        let (expected, _, _) = hear(&mut reference, &Around { world: Some(&pair), ..around }, &bell, 1.);
+        assert!(rays <= 160 && paths.doors.attempts <= 33 && paths.doors.retries <= 32);
+        assert!(expected.is_some());
+        assert_eq!(route, expected, "picture {picture}");
+    }
 }
 
 #[test]
