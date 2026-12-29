@@ -1693,3 +1693,32 @@ fn a_resumed_line_has_the_motion_of_its_speaker() {
     let entry = live_entry(&mut stage);
     assert_eq!((&entry["pitch"], &entry["speed"]), (&1.096.into(), &30.0.into()), "{entry}");
 }
+
+/// A car at 30 metres a second, six metres away: first without `hearing`, then with `doppler` and `late`.
+#[test]
+#[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
+fn capture_car() -> Result<()> {
+    for (name, moving) in [("car-before", false), ("car-after", true)] {
+        let (mut stage, mut play) = pass(moving, -150.);
+        play.host.session.settings.hearing = moving.then(|| hearing(true));
+        let game = play.game_mut();
+        game.world.get_mut::<Transform>(game.source).unwrap().position.z = -6.;
+        let car = game.world.get_mut::<SoundSource>(game.source).unwrap();
+        *car = SoundSource { pitch: 2.5, range: Some(170.), ..SoundSource::new("engine") };
+        let mut frames = Vec::with_capacity(10 * RATE as usize);
+        for tick in 0..600 {
+            if tick != 0 {
+                play.send(Action::Move(0.5));
+            }
+            frames.extend(picture(&mut stage, &mut play));
+            if moving && (tick == 240 || tick == 360) {
+                let pitch = inspect(&stage, &play)["pitch"].as_f64().unwrap();
+                assert!(if tick < 300 { pitch > 1.08 } else { pitch < 0.93 }, "{pitch} at tick {tick}");
+            }
+        }
+        let (coming, going) = frames.split_at(5 * RATE as usize);
+        assert!(side(coming, 0) > side(coming, 1) && side(going, 1) > side(going, 0));
+        capture(name, &frames)?;
+    }
+    Ok(())
+}
