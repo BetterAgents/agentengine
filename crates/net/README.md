@@ -52,9 +52,13 @@ Keep speech out of logs, state, recordings and reports.
    of send space. The host accepts 60 packets per guest per second. Ten seconds of continuous
    excess mute that guest for a minute. `RouteStats` counts voice sends, receives, local drops,
    queue evictions and routing restrictions separately from game traffic.
-6. For a temporary mute, use `VoiceEnd::take_queued(slot)` before revoking permission.
-   It detaches just that speaker's queue in arrival order. Read the discarded packet numbers
-   after the call to advance the playout cutoff. Use `clear(slot)` to discard without inspection.
+6. For a temporary mute or block, first call `end.set_muted(slot, peer, true)` with the current
+   `PeerId`. This stops local reception and detaches the queue under one lock. In `Line::clear`,
+   validate the returned packets and pass them to the discard callback to advance the playout
+   cutoff. Then update routing and send any control masks. On unmute call
+   `end.set_muted(slot, peer, false)` to reopen only local reception. Unrelated joins preserve
+   this mute. A replacement starts fresh and ignores commands for the previous occupant.
+   `take_queued(slot)` drains without muting. `clear(slot)` discards without inspection.
 
 A frame has bytes `[1, 40, slot, level | last << 7, number_lo, number_hi]` followed by 1 to 250
 bytes of speech. Level is 0 to 15. The host overwrites the slot from the connection. When

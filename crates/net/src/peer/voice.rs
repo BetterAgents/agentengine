@@ -144,6 +144,8 @@ fn valid(packet: &[u8], header: usize) -> bool {
 struct Inbox {
     speakers: [VecDeque<Vec<u8>>; PLAYERS],
     cursor: usize,
+    // Local playout is independent of the game's ceiling and the wire masks.
+    muted: u8,
 }
 impl Inbox {
     fn push(&mut self, packet: Vec<u8>) -> bool {
@@ -169,6 +171,19 @@ impl Inbox {
         if let Some(queue) = self.speakers.get_mut(usize::from(slot)) {
             queue.clear();
         }
+    }
+    fn detach(&mut self, slot: usize, occupant: PeerId, change: Option<(PeerId, bool)>) -> VecDeque<Vec<u8>> {
+        if let Some((expected, muted)) = change {
+            if occupant == 0 || expected != occupant {
+                return VecDeque::new();
+            }
+            if !muted {
+                self.muted &= !(1 << slot);
+                return VecDeque::new();
+            }
+            self.muted |= 1 << slot;
+        }
+        std::mem::take(&mut self.speakers[slot])
     }
 }
 
@@ -317,7 +332,7 @@ impl Table {
         self.listen[0] = u8::MAX;
         self.block = [0; PLAYERS];
         self.levels.fill([None; 16]);
-        self.inbox = Inbox::default();
+        self.inbox = Inbox { muted: self.inbox.muted, ..Inbox::default() };
     }
 
     fn join(&mut self, id: PeerId, key: Key) -> Result<usize> {
@@ -333,6 +348,7 @@ impl Table {
 
     fn leave(&mut self, slot: usize) {
         self.ports[slot] = None;
+        self.inbox.muted &= !(1 << slot);
         self.roster.peers[slot] = 0;
         self.roster.keys[slot] = [0; 32];
         self.roster.reused |= 1 << slot;
@@ -383,6 +399,9 @@ impl Table {
             return false;
         }
         let mut allowed = self.ready & game & self.listen[listener] & !self.block[listener] & !bit;
+        if listener == 0 {
+            allowed &= !self.inbox.muted;
+        }
         for (i, block) in self.block.iter().enumerate() {
             if block & bit != 0 {
                 allowed &= !(1 << i);
@@ -521,7 +540,11 @@ impl Listening {
             return Err(membership());
         }
         for i in 0..PLAYERS {
-            if self.roster.peers[i] != next.peers[i] || listen & (1 << i) == 0 {
+            let changed = self.roster.peers[i] != next.peers[i];
+            if changed {
+                self.inbox.muted &= !(1 << i);
+            }
+            if changed || listen & (1 << i) == 0 {
                 self.inbox.clear(i as u8);
             }
         }
@@ -533,7 +556,8 @@ impl Listening {
 
     fn speaker(&self, speaker: u8) -> Option<PeerId> {
         let peer = *self.roster.peers.get(usize::from(speaker))?;
-        (peer != 0 && speaker != self.local && self.listen & (1 << speaker) != 0).then_some(peer)
+        let allowed = self.listen & !self.inbox.muted;
+        (peer != 0 && speaker != self.local && allowed & (1 << speaker) != 0).then_some(peer)
     }
 
     fn unpack(&self, bytes: &[u8]) -> Option<Vec<u8>> {
@@ -718,9 +742,21 @@ impl VoiceEnd {
     }
 
     /// Detach up to 32 packets in arrival order for the current speaker. Inactive,
-    /// closed or disallowed speakers return an empty queue. Call before muting to
-    /// inspect the discarded packet numbers after the transport lock is released.
+    /// closed or disallowed speakers return an empty queue. This leaves reception
+    /// unchanged. For a temporary mute use [Self::set_muted].
     pub fn take_queued(&self, slot: u8) -> VecDeque<Vec<u8>> {
+        self.detach(slot, None)
+    }
+
+    /// Mute a current occupant locally and take the last queued packets in one
+    /// operation. Feed them to the playout cutoff before changing routing masks.
+    /// Unmuting returns no packets and leaves permissions and blocks in force.
+    /// A stale membership number cannot mute or unmute a replacement.
+    pub fn set_muted(&self, slot: u8, peer: PeerId, muted: bool) -> VecDeque<Vec<u8>> {
+        self.detach(slot, Some((peer, muted)))
+    }
+
+    fn detach(&self, slot: u8, change: Option<(PeerId, bool)>) -> VecDeque<Vec<u8>> {
         let i = usize::from(slot);
         if i >= PLAYERS {
             return VecDeque::new();
@@ -730,14 +766,18 @@ impl VoiceEnd {
         let (packets, live) = match &self.0 {
             Some(Side::Host(switch)) => {
                 let mut table = switch.state();
-                let live = table.hears(0, switch.0.game[0].load(Ordering::Acquire), i, 0)
+                let connected = table.roster.peers[0] == HOST
                     && table.ports[i].as_ref().is_some_and(|port| port.conn.close_reason().is_none());
-                (std::mem::take(&mut table.inbox.speakers[i]), live)
+                let live = connected && table.hears(0, switch.0.game[0].load(Ordering::Acquire), i, 0);
+                let occupant = if connected { table.roster.peers[i] } else { 0 };
+                (table.inbox.detach(i, occupant, change), live)
             }
             Some(Side::Guest(client)) => {
                 let mut state = client.state.lock().unwrap_or_else(|e| e.into_inner());
-                let live = state.speaker(slot).is_some() && client.port.conn.close_reason().is_none();
-                (std::mem::take(&mut state.inbox.speakers[i]), live)
+                let connected = slot != state.local && client.port.conn.close_reason().is_none();
+                let live = connected && state.speaker(slot).is_some();
+                let occupant = if connected { state.roster.peers[i] } else { 0 };
+                (state.inbox.detach(i, occupant, change), live)
             }
             None => return VecDeque::new(),
         };
@@ -838,6 +878,30 @@ mod tests {
         bad.keys[2] = [4; 32];
         assert!(!roster.accepts(&bad));
         assert!(guest.roster == roster);
+        Ok(())
+    }
+
+    #[test]
+    fn local_mute_survives_an_unrelated_join_and_expires_with_the_occupant() -> Result {
+        let mut host = room();
+        host.join(2, [2; 32])?;
+        host.join(3, [3; 32])?;
+        let mut guest = Listening::default();
+        guest.install(&host.roster, 3, [3; 32], [1; 32], 255)?;
+        for inbox in [&mut host.inbox, &mut guest.inbox] {
+            assert!(inbox.detach(1, 2, Some((2, true))).is_empty());
+        }
+        host.join(4, [4; 32])?;
+        host.confirm(1, host.roster.revision, 255, 0)?;
+        guest.install(&host.roster, 3, [3; 32], [1; 32], 255)?;
+        assert!(!host.hears(0, 255, 1, 0));
+        assert_eq!(guest.speaker(1), None);
+        host.leave(1);
+        assert_eq!(host.join(258, [2; 32])?, 1);
+        host.confirm(1, host.roster.revision, 255, 0)?;
+        guest.install(&host.roster, 3, [3; 32], [1; 32], 255)?;
+        assert!(host.hears(0, 255, 1, 0));
+        assert_eq!(guest.speaker(1), Some(258));
         Ok(())
     }
 

@@ -480,6 +480,92 @@ mod chat {
     }
 
     #[tokio::test]
+    async fn local_mute_captures_the_last_arrival_and_cannot_reopen_a_blocked_route() -> Result {
+        let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
+        let switch = host.switch().unwrap();
+        let mut a = Guest::connect(&mut host, None).await?;
+        let mut b = Guest::connect(&mut host, None).await?;
+        a.ready(&switch, 2).await?;
+        b.ready(&switch, 3).await?;
+        let roster = switch.roster();
+        a.acknowledge(&roster, 2, 255, 0).await?;
+        b.acknowledge(&roster, 3, 255, 0).await?;
+        switch.allow(0, 2);
+        switch.allow(1, 0b101);
+        switch.allow(2, 2);
+        let local = switch.voice();
+        let talk = a.client.voice();
+        let ear = b.client.voice();
+
+        // Packet 10 arrives after the previous drain and before revocation.
+        assert!(talk.send(&packet(1, 9)));
+        enqueued(&b.client, 1).await?;
+        for end in [&local, &ear] {
+            assert_eq!(end.take_queued(1), [packet(1, 9)]);
+        }
+        assert!(talk.send(&packet(1, 10)));
+        enqueued(&b.client, 2).await?;
+        let cutoffs = [&local, &ear].map(|end| end.set_muted(1, 2, true));
+        for packets in &cutoffs {
+            assert_eq!(packets, &[packet(1, 10)]);
+        }
+        // A round trip through remote block and permission changes leaves
+        // both local mutes in force, even when the host resumes forwarding.
+        a.server.confirm_voice(roster.revision, 255, 0b101)?;
+        switch.allow(0, 0);
+        b.client.set_voice(&roster, 3, 0)?;
+        a.server.confirm_voice(roster.revision, 255, 0)?;
+        switch.allow(0, 2);
+        b.client.set_voice(&roster, 3, 255)?;
+        assert!(talk.send(&packet(1, 10)));
+        counts(&mut b.client, |s| s.voice_dropped == 1).await?;
+        assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
+        // Local mutes only affect reception.
+        assert!(local.send(&packet(0, 21)));
+        assert_eq!(until(|| Ok(talk.next())).await?, packet(0, 21));
+        assert!(ear.send(&packet(2, 22)));
+        assert_eq!(until(|| Ok(talk.next())).await?, packet(2, 22));
+
+        // Unmuting cannot override the speaker's block in either direction.
+        a.server.confirm_voice(roster.revision, 255, 0b101)?;
+        for end in [&local, &ear] {
+            assert!(end.set_muted(1, 2, false).is_empty());
+        }
+        assert!(!local.send(&packet(0, 23)));
+        assert!(ear.send(&packet(2, 24)));
+        counts(&mut a.server, |s| s.voice_filtered == 2).await?;
+        assert_eq!(local.queued(2), 0);
+        assert_eq!((talk.queued(0), talk.queued(2)), (0, 0));
+        let filtered = b.server.poll()?.voice_filtered;
+        assert!(talk.send(&packet(1, 11)));
+        counts(&mut b.server, |s| s.voice_filtered == filtered + 1).await?;
+        assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
+
+        // The host's game ceiling and the guest's listen mask still apply.
+        a.server.confirm_voice(roster.revision, 255, 0)?;
+        switch.allow(0, 0);
+        b.client.set_voice(&roster, 3, 0)?;
+        for end in [&local, &ear] {
+            assert!(end.set_muted(1, 2, false).is_empty());
+        }
+        assert!(talk.send(&packet(1, 12)));
+        counts(&mut b.client, |s| s.voice_dropped == 2).await?;
+        assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
+        switch.allow(0, 2);
+        b.client.set_voice(&roster, 3, 255)?;
+        // A delayed duplicate now matches the cutoff supplied to playout.
+        assert!(talk.send(&packet(1, 10)));
+        enqueued(&b.client, 3).await?;
+        for (end, cutoff) in [&local, &ear].into_iter().zip(cutoffs) {
+            assert_eq!(end.take_queued(1), cutoff);
+        }
+        a.leave();
+        b.leave();
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn detach_only_the_current_speaker_and_keep_the_other_queues_intact() -> Result {
         let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
         let switch = host.switch().unwrap();
@@ -529,8 +615,15 @@ mod chat {
         switch.allow(2, 2);
         assert!(c.client.voice().send(&packet(0, 4)));
         enqueued(&b.client, 5).await?;
-        assert_eq!(local.take_queued(1), [packet(1, 4)]);
-        assert_eq!(ear.take_queued(1), [packet(1, 4)]);
+        for end in [&local, &ear] {
+            // A late command for player 2 cannot drain or mute player 258.
+            assert!(end.set_muted(1, 2, true).is_empty());
+            assert_eq!(end.set_muted(1, 258, true), [packet(1, 4)]);
+            assert!(end.set_muted(1, 2, false).is_empty());
+        }
+        assert!(c.client.voice().send(&packet(1, 5)));
+        counts(&mut b.client, |s| s.voice_dropped == 1).await?;
+        assert_eq!((local.queued(1), ear.queued(1)), (0, 0));
         b.leave();
         c.leave();
         host.shutdown();
