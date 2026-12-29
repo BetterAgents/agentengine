@@ -34,5 +34,6 @@ The orange box moves 3.6 pixels right per tick. Add `call drawn at=[160,90]`
 after the shot in the same script to read `motion.pixel.pixels` at its centre.
 Use `motion.size` if the scene renders smaller than the window. A white tint
 means the earlier colour is unreliable. `agentengine describe motion` explains
-the directions, cuts and other readings. See `move/third-person` for a camera
+the directions, cuts and other readings. This only measures. To blur what moves, set
+`sky.motion_blur = 0.35`, the part of a tick for which the shutter is open. See `move/third-person` for a camera
 that travels with the player.

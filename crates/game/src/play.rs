@@ -433,7 +433,12 @@ impl<G: Game> Play<G> {
     /// From a side, `iso`, `top` and so on, or near an entity.
     pub fn shot_of(&mut self, file: impl AsRef<Path>, view: &str) -> Result<()> {
         let sight = Sight::parse(&view.into(), self.host.session.world())?;
-        let shot = Shot { sight, ..Shot::new(self.host.size) };
+        self.shot_from(file, sight, &[])
+    }
+    /// Write a PNG from a chosen camera, with the given overlays. A free camera can show
+    /// a detail outside the player's view without moving anything in the scene.
+    pub fn shot_from(&mut self, file: impl AsRef<Path>, sight: Sight, overlays: &[String]) -> Result<()> {
+        let shot = Shot { sight, overlays: overlays.to_vec(), ..Shot::new(self.host.size) };
         with_folder(&file)?;
         self.host.take(&shot)?.write_png(file)
     }

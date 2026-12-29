@@ -1,7 +1,7 @@
 # How do I make moving clouds cast shadows across the ground?
 
 <!-- world: space -->
-<!-- words: cloud cover, sky, cloud shadows, moving shade, wind, sunlight, weather -->
+<!-- words: clouds, cloud cover, cloudy sky, overcast, volumetric clouds, sky, cloud shadows, moving shade, wind, sunlight, weather -->
 
 Give the sky a repeating patch of clouds. Here the slab catches the shadows and the red post makes it
 easy to see them move. The sun is overhead. Lower its first angle to shift the shadows sideways.
