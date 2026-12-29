@@ -168,6 +168,14 @@ What stands still throws light and stops it: meshes, terrain, lamps, the sun and
 - What is rough also takes its sheen from there, and not from the sky above the roof. What is polished mirrors the sky.
 - The mesh of an entity with a `light` of its own is left out. Its lamp stands for it.
 
+For live light from moving meshes and lamps, set `sky.rays = { probes = true }` before opening the game.
+After a change each of the 1536 directions per point that can meet it is traced again. The light uses as many rays as
+with moving walls. The probes see up to 20,000 copies, moving or not. A door with `blocks_light` keeps its box. The
+stored bake stays unchanged and supplies the light on cards without ray queries. See `recipes ray-probes`,
+`shot --overlay probes` and `call drawn` under `probe_stats.rays` for the query count and the latest GPU passes,
+excluding scene builds. While any mesh moves, even a small one far away, each picture works out the whole light again:
+about 2 ms on a fast card for 500 points and 8 lamps.
+
 Too dark: a room in which no point lies gets nothing, so make the `spacing` smaller, or move the box by half of it.
 `shot --overlay probes` shows every point in its light, and red those within something solid. `stats` tells how many
 there are and what they cost. The brightness of the lamps is what counts: with bounces a room needs less of `sky.ambient`,

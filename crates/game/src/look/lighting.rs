@@ -64,7 +64,9 @@ impl From<Reflections> for render::Mirrors {
 pub struct Rays {
     /// Ray reflections are not built yet. Leave this off.
     pub mirrors: bool,
-    /// Ray probes are not built yet. Leave this off.
+    /// Refresh indirect light from current meshes at each probe. Enable before opening the game.
+    /// Without ray queries the drawn bake and moving light blockers still work.
+    /// Inspect the light with `shot --overlay probes` and the query count in `drawn` under `probe_stats.rays`.
     pub probes: bool,
     /// Ray sun shadows are not built yet. Leave this off.
     pub sun: bool,
