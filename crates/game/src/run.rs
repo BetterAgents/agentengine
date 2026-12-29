@@ -170,6 +170,11 @@ fn start<G: Game>(
     let mut session = guard(|| Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player))
         .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
     (session.files.prepare, session.files.made) = (prepare, made);
+    #[cfg(not(feature = "packaged"))]
+    if let Some(at) = args.echo_at {
+        println!("{}", crate::sound::echo::measure(&mut session, at, args.bake.as_deref())?);
+        return Ok(true);
+    }
     session.talk();
     if let Some(root) = root {
         session.write_to(root);

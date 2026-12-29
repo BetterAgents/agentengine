@@ -24,7 +24,7 @@ use walk::Round;
 /// So many directions has a pass, and so many passes in a row have directions of their own.
 const FIRST: u32 = 64;
 const PARTS: usize = 4;
-const SPEED: f32 = 343.;
+pub(super) const SPEED: f32 = 343.;
 const FAR: f32 = 120.;
 const TAPS: usize = 24;
 // Approximate indoor air attenuation in dB per metre, in order of BANDS.
@@ -39,6 +39,7 @@ pub(crate) struct Survey {
     pub(crate) decay: [f32; 4],
     pub(crate) open: f32,
     pub(crate) seconds: f32,
+    pub(crate) rays: u32,
 }
 
 /// One whole pass at once, for whoever asks without a loudspeaker. A bake has a hundred times the directions.
@@ -75,7 +76,7 @@ impl Survey {
         early.truncate(TAPS);
         let (energy, decay, seconds) = encode(&fields);
         let landed: u32 = passes.clone().map(|pass| pass.landed).sum();
-        let count: u32 = passes.map(|pass| pass.count).sum();
+        let count: u32 = passes.clone().map(|pass| pass.count).sum();
         Self {
             energy,
             early,
@@ -83,6 +84,7 @@ impl Survey {
             decay,
             open: 1. - landed as f32 / count as f32,
             seconds,
+            rays: passes.map(|pass| pass.rays).sum(),
         }
     }
 }

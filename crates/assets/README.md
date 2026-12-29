@@ -11,7 +11,7 @@ Cooks, loads and reloads files while the game runs. It knows nothing about the g
 | --- | --- |
 | `.png` `.webp` `.jpg` `.svg` `.dds` | `Texture` |
 | `.wav` `.qoa` `.ogg` | `Sound` |
-| `echo/NAME.wav` | [`Echo`](src/echo.rs), the answer of a place at 48 kHz, without what comes before it and the impulse. No `Sound` |
+| `echo/NAME.wav` | [`Echo`](src/echo.rs), the answer of a place at 48 kHz, without what comes before it and the impulse. No `Sound`. `agentengine echo --bake NAME` computes `NAME.echo` from a scene |
 | `.glb`, or `.gltf` with its `.bin` | `Model` |
 | `.ttf` `.otf` | `Font` |
 | `.npy`, and `.png` in the folder `heights` | `Numbers` |

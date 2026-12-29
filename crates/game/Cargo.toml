@@ -86,6 +86,10 @@ test = true
 name = "yard"
 test = true
 
+[[example]]
+name = "echo"
+required-features = ["physics"]
+
 # How fast the engine is.
 [[example]]
 name = "pace"

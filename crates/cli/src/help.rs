@@ -16,13 +16,13 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   sweep KEY=VALUES SCRIPT      try each value in a copy. --measure PATH,.. for a table, --find for a threshold
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   cook --far                   build the game's cache of distant map geometry without opening a window
+  echo --at X,Y,Z [--bake N]   how that place sounds and why, or as a file for a room. voice, mod: not built yet
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
   critic [SCRIPT | FILE]       before you call it finished: play it and tell what players would criticise, with
                                places and fixes. Then `motion` for what moves, playtest, and `tune` with a person
   net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
-  echo, voice, mod             not built yet
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
@@ -190,6 +190,14 @@ check [--types | --model FILE]
 cook --far [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
   Builds the game and runs it once without a window to cache distant geometry in the project.
   Reports maps, cells, groups and bytes. Use --json for the counts as one object."),
+    ("echo", "\
+echo --at X,Y,Z [--bake NAME] [--scene NAME] [--seed N] [-p PACKAGE] [--bin NAME | --example NAME] [--release]
+  Builds the game, takes one step without a window, and sends rays from that point of the world. Tells its size, the
+  seconds in which each band falls by 60 dB, how open it is, where the tail and the first echoes come from, and what a
+  player there hears now and why: the scene, a room, the response that a room names, or nothing.
+  --bake NAME   25 times as many rays, and the echo as assets/echo/NAME.echo. An old bake of that name is replaced,
+                a recording NAME.wav never. After --bake hall a room plays it: room = { response = \"hall\" }
+  A decay of 0 s means that nothing comes back in that band after the first echoes. describe hearing, room"),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]
   Judges the game as somebody would who plays it for the first time. Without a script the game plays itself for
@@ -623,7 +631,7 @@ wait                      as a command: blocks until the call that was not done 
                           takes, and prints its whole answer, with its exit code. Let it run in the background, and
                           do something else. Nobody needs a loop. --timeout S says how far it is after that time
 wait 0.5s                 as a step: lets real time pass, for a game that runs in a window
-  run, restart, sweep, check, cook, test, critic, playtest, replay, worktree and `record --again` can return code 6
+  run, restart, sweep, check, cook, echo, test, critic, playtest, replay, worktree and `record --again` can return code 6
   during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("turn", "\
 turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
