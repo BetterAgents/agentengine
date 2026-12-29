@@ -435,3 +435,6 @@ fn nothing_is_made_without_it() -> Result<()> {
 fn view_with(view: &View, air: Air) -> View {
     View { environment: Environment { air: Some(air), ..view.environment.clone() }, ..view.clone() }
 }
+
+#[path = "air/cover.rs"]
+mod cover;
