@@ -18,6 +18,7 @@ mod halo;
 mod lamps;
 mod materials;
 mod mirrors;
+pub use mirrors::MirrorReport;
 mod motion;
 mod occlusion;
 mod packing;
@@ -360,6 +361,7 @@ struct ScenePass {
     /// For `Room::seen` without a room.
     no_air: TextureView,
     probes: Option<probes::Shown>,
+    mirrors: Option<Box<mirrors::Picture>>,
     /// In place of them.
     nothing: probes::Shown,
     smooth: Option<smooth::Smooth>,
@@ -819,6 +821,7 @@ impl ScenePass {
             air: None,
             no_air,
             probes: None,
+            mirrors: None,
             nothing,
             smooth,
             output,

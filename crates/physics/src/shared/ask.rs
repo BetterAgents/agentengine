@@ -135,8 +135,28 @@ impl Physics {
     /// The first thing on a line. The direction needs no length of 1. Something that the line
     /// starts in is hit at once, so leave out who asks: `Filter::all().without(player)`.
     pub fn ray(&self, from: Point, direction: Point, length: f32, filter: &Filter) -> Option<Hit> {
+        self.ray_with_groups(from, direction, length, filter, None)
+    }
+
+    /// Like [Self::ray], additionally requiring both colliders' layers to admit the other.
+    /// Uses the collider at the last step or sync. Use [Filter::without] to exclude the source.
+    pub fn ray_for(&self, entity: Entity, from: Point, direction: Point, length: f32, filter: &Filter) -> Option<Hit> {
+        let handle = self.link(entity)?.collider.as_ref()?.handle?;
+        let groups = self.state.colliders.get(handle)?.collision_groups();
+        self.ray_with_groups(from, direction, length, filter, Some(groups))
+    }
+
+    fn ray_with_groups(
+        &self,
+        from: Point,
+        direction: Point,
+        length: f32,
+        filter: &Filter,
+        groups: Option<InteractionGroups>,
+    ) -> Option<Hit> {
         let ray = Ray::new(inward(from), inward(direction).try_normalize()?);
-        self.asking(filter, |ask| {
+        self.asking(filter, |mut ask| {
+            ask.filter.groups = groups;
             let (index, hit) = ask.bvh.find_best(
                 length,
                 |node, best| node.cast_ray(&ray, best),

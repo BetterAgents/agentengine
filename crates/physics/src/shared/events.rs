@@ -4,7 +4,7 @@ use super::physics::Physics;
 use agentengine_reflect::Reflect;
 use agentengine_world::Entity;
 use rapier::geometry::{Collider as Solid, ContactPair};
-use rapier::pipeline::{ContactModificationContext, EventHandler, PhysicsHooks};
+use rapier::pipeline::{ContactModificationContext, EventHandler, PairFilterContext, PhysicsHooks};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, PoisonError};
 
@@ -105,15 +105,23 @@ impl EventHandler for Listener {
     fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
 }
 
-/// Platforms that only stop what comes from above. It knows how many units a metre has.
-pub(super) struct Rules(pub f32);
+/// One-way platforms and pairs that pass through each other.
+pub(super) struct Rules<'a>(pub f32, pub &'a Groups);
 
 /// Whether a collider is a one-way platform, and where it is solid.
 pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
     (solid.user_data >> 64 & 1 == 1).then(|| solid.position().rotation * Vector::Y)
 }
 
-impl PhysicsHooks for Rules {
+impl PhysicsHooks for Rules<'_> {
+    fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
+        (!passes(self.1, context)).then(SolverFlags::default)
+    }
+
+    fn filter_intersection_pair(&self, context: &PairFilterContext) -> bool {
+        !passes(self.1, context)
+    }
+
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
         /// The contact is one from above. Without a mark it is new.
         const SOLID: u32 = 1;

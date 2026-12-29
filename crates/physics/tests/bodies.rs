@@ -394,6 +394,30 @@ fn events_tell_what_began_and_ended() {
 }
 
 #[test]
+fn a_ray_for_a_collider_requires_both_layer_masks() {
+    let mut scene = Scene::new();
+    let actor = scene.add("actor", at(0., 2., 0.), None, Collider::ball(0.1).on("actor").hitting(["floor", "base"]));
+    let slab = Collider::cuboid(Vec3::new(4., 0.1, 4.));
+    let top = scene.add("top", at(0., 1., 0.), None, slab.clone());
+    let base = scene.add("base", at(0., 0., 0.), None, slab.clone().on("base").hitting("actor"));
+    let from = Vec3::UP * 2.;
+    let filter = Filter::all().without(actor);
+    for on in ["floor", "trim"] {
+        for hits in ["actor", "!actor"] {
+            scene.world.insert(top, slab.clone().on(on).hitting(hits));
+            scene.physics.sync(&mut scene.world);
+            let ray = |filter: &Filter| scene.physics.ray_for(actor, from, Vec3::DOWN, 3., filter).unwrap().entity;
+            assert_eq!(ray(&filter), if on == "floor" && hits == "actor" { top } else { base });
+            assert_eq!(ray(&Filter::on("base")), base);
+            assert_eq!(scene.physics.ray(from, Vec3::DOWN, 3., &filter).unwrap().entity, top);
+        }
+    }
+    scene.world.despawn(actor);
+    scene.physics.sync(&mut scene.world);
+    assert!(scene.physics.ray_for(actor, from, Vec3::DOWN, 3., &filter).is_none());
+}
+
+#[test]
 fn questions() {
     let mut scene = Scene::with_floor();
     let [near_by, far] = [3., 6.].map(|x| scene.crate_at(x, 1., 0.));

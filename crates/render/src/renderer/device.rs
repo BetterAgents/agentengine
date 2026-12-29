@@ -193,6 +193,7 @@ pub struct Renderer {
     drawn: u64,
     rebuilds: u64,
     baker: super::probes::Baker,
+    rooms: Option<Box<super::mirrors::Cache>>,
     pub width: u32,
     pub height: u32,
     /// Omit one pass or shader when profiling.
@@ -235,6 +236,7 @@ impl Renderer {
             drawn: 0,
             rebuilds: 0,
             baker: Default::default(),
+            rooms: None,
             width: quality.size[0],
             height: quality.size[1],
             skip: None,
@@ -728,6 +730,7 @@ impl Renderer {
         if view.environment.temporal.is_some() && view.environment.spread().is_some() {
             r.programs.bloom(gpu, &r.shaders, &r.layouts.blur)?;
         }
+        self.slots[i].pass.load_mirrors(gpu, scene, view, r)?;
         self.slots[i].loaded = true;
         self.baker.load(gpu, &self.resources).map_err(|e| gpu.failure(e))
     }
@@ -782,6 +785,7 @@ impl Renderer {
             s.reload = true;
         }
         self.baker.forget();
+        self.rooms = None;
         if let Err(error) = self.load(gpu, scene, view) {
             self.resources.programs = old;
             return Err(error);
@@ -889,6 +893,15 @@ impl Renderer {
             self.baker.rest();
         }
         self.slots[index].pass.surround(gpu, probes.map(|_| &self.baker));
+        self.slots[index].pass.prepare_mirrors(
+            gpu,
+            scene,
+            view,
+            &mut self.resources,
+            &mut self.rooms,
+            self.baker.store.as_deref(),
+            self.cells.as_deref(),
+        )?;
         let light = materials::holds_light(materials::screen(&view.environment));
         let merge = self.merge(gpu, self.slots[index].pass.quality.samples, light)?;
         let r = &mut self.resources;
@@ -950,7 +963,7 @@ impl Renderer {
     pub fn probes(&self) -> Option<super::ProbeReport> {
         self.baker.report()
     }
-    /// Where the light of probes is kept between two starts.
+    /// Where the light of probes and the surfaces and masks of rooms are kept between two starts.
     pub fn keep_probes(&mut self, store: Option<Box<dyn super::ProbeStore>>) {
         self.baker.store = store;
     }

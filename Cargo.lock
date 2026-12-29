@@ -525,7 +525,10 @@ dependencies = [
  "agentengine-core",
  "cpal",
  "opus-pure",
+ "rtrb",
  "sonora",
+ "sonora-agc2",
+ "sonora-simd",
 ]
 
 [[package]]
