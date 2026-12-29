@@ -50,21 +50,46 @@ impl Mask {
         let texel = |v: f32, n: u32| ((v.rem_euclid(1.) * n as f32) as usize).min(n as usize - 1);
         let (x, y) = (texel(uv.x, wide), texel(uv.y, high));
         let bytes = &picture.bytes;
-        let sample = match picture.format {
-            Format::Rgba8 | Format::Srgb8 => bytes[(y * wide as usize + x) * 4 + 3],
-            Format::Bc3 | Format::Bc7 => {
-                let index = (y / 4 * (wide as usize / 4) + x / 4) * 16;
-                let kind = if picture.format == Format::Bc3 {
-                    agentengine_assets::Format::Bc3
-                } else {
-                    agentengine_assets::Format::Bc7
-                };
-                let rgba = agentengine_assets::decode(kind, 4, 4, &bytes[index..index + 16]);
-                rgba[((y % 4) * 4 + x % 4) * 4 + 3]
+        let sample = match (picture.format, picture.format.compressed()) {
+            (Format::Rgba8 | Format::Srgb8, _) => bytes[(y * wide as usize + x) * 4 + 3],
+            (Format::Bc5, _) => 255,
+            (_, Some(kind)) => {
+                let side = kind.block() as usize;
+                let index = (y / side * (wide as usize).div_ceil(side) + x / side) * 16;
+                bytes
+                    .get(index..)
+                    .and_then(|slice| slice.first_chunk())
+                    .and_then(|block| agentengine_assets::block_alpha(kind, block, y % side * side + x % side))
+                    .unwrap_or(255)
             }
             _ => 255,
         };
         alpha * f32::from(sample) >= self.threshold
+    }
+}
+
+#[test]
+fn probes_read_the_right_alpha_on_both_sides_of_an_astc_block() {
+    for format in [Format::Astc4, Format::Astc6] {
+        let side = format.block();
+        let block = |a| [0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, a, a];
+        let picture = Texture::new(Pixels {
+            kind: agentengine_render::TextureKind::D2,
+            size: [side * 2, side * 2, 1],
+            format,
+            bytes: [block(0), block(128), block(255), block(127)].concat(),
+        })
+        .unwrap();
+        let material = Material::new(agentengine_render::models::SoftCutLook {
+            albedo_texture: picture,
+            alpha_cut: 0.5,
+            ..Default::default()
+        });
+        let mask = Mask::new(&material).unwrap();
+        assert!(!mask.covers(Vec2::new(0.49, 0.49), 1., None));
+        assert!(mask.covers(Vec2::new(0.5, 0.49), 1., None));
+        assert!(mask.covers(Vec2::new(0.49, 0.5), 1., None));
+        assert!(!mask.covers(Vec2::new(0.5, 0.5), 1., None));
     }
 }
 

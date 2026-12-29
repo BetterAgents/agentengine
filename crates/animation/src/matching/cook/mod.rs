@@ -5,6 +5,8 @@ mod features;
 mod inputs;
 mod path;
 mod report;
+mod support;
+mod transitions;
 
 use super::{Frame, Motions};
 use agentengine_assets::Model;
@@ -48,6 +50,8 @@ struct Rules {
 struct Loops {
     turns: Vec<f32>,
     speeds: Vec<f32>,
+    #[reflect(added)]
+    transitions: Option<transitions::Roles>,
 }
 
 fn rules(path: &str, text: &str) -> Result<Rules> {
@@ -70,12 +74,20 @@ fn rules(path: &str, text: &str) -> Result<Rules> {
             }
             key.push_str(&field);
         }
-        problems.at(key, p.cause, p.fix);
+        let fix = if p.fix.is_empty() && key.starts_with("loops.transitions") {
+            "name one idle clip and four clips per gait in forward, left, back, right order".to_owned()
+        } else {
+            p.fix
+        };
+        problems.at(key, p.cause, fix);
     }
     for key in ["feel", "loops"] {
         if value.get(key).is_some_and(Value::is_null) {
             problems.at(key, format!("invalid `{key}`"), "give feel from 0 to 1 and put turns or speeds under [loops]");
         }
+    }
+    if value.get("loops").and_then(|v| v.get("transitions")).is_some_and(Value::is_null) {
+        problems.at("loops.transitions", "missing movement roles", "name idle, walk and run under [loops.transitions]");
     }
     if let Some(rules) = &mut rules {
         if rules.from.is_empty() || rules.from.iter().any(|name| name.trim().is_empty()) {
@@ -119,9 +131,15 @@ pub fn make(path: &str, text: &str, mut resolve: impl FnMut(&str) -> Result<Vec<
         hash.update(bytes);
     };
     source(text.as_bytes());
+    let mut group = if let Some(roles) = rules.loops.as_ref().and_then(|loops| loops.transitions.as_ref()) {
+        source(b"transitions-v1");
+        Some(roles.select(path, text, &inputs)?)
+    } else {
+        None
+    };
     let mut cook = Cook::new()?;
     let mut previous = None;
-    for input in inputs {
+    for (index, input) in inputs.into_iter().enumerate() {
         let (file, label, take) = match input {
             inputs::Source::Bvh { name, text } => {
                 previous = None;
@@ -141,12 +159,22 @@ pub fn make(path: &str, text: &str, mut resolve: impl FnMut(&str) -> Result<Vec<
                 source(if choice.blob.is_empty() { crate::MANNEQUIN } else { choice.blob.as_bytes() });
                 let loaded = choice.open(&mut previous, &mut resolve)?;
                 let loops = rules.loops.as_ref().map(|rules| (rules, loaded.model.as_ref()));
-                let take = cook.body.model(&loaded.rig, &choice.clip, loops).map_err(|f| f.at(&choice.name, 0))?;
+                let take = match (&mut group, loops) {
+                    (Some(group), Some((options, _))) => group.model(index, &cook.body, loaded, &choice.clip, options),
+                    _ => cook.body.model(&loaded.rig, &choice.clip, loops),
+                }
+                .map_err(|f| f.at(&choice.name, 0))?;
                 let label = format!("{}#{}", choice.name, choice.clip);
                 (choice.name, label, take)
             }
         };
         cook.add(&file, &label, &take, rules.mirror).map_err(|f| f.at(file, 0))?;
+        if let Some(group) = &mut group {
+            group.keep(index, take);
+        }
+    }
+    if let Some(group) = group {
+        group.append(&mut cook, rules.mirror).map_err(|f| f.at(path, 0))?;
     }
     cook.set.feel = rules.feel.unwrap_or(0.5);
     features::index(&cook.rows, &mut cook.set);
@@ -178,23 +206,36 @@ impl Cook {
         for &variant in &take.variants {
             let remaining = (LIMIT - self.rows.len()) / copies;
             let mut samples = self.body.sample(take, variant, remaining)?;
-            for side in 0..copies {
-                if side == 1 {
-                    self.body.mirror(&mut samples);
-                }
-                let begin = self.rows.len();
-                features::add(&samples, self.writer.clips, &mut self.set.frames, &mut self.rows);
-                let frames = &self.set.frames[begin..];
-                self.report.add(file, frames, &self.rows[begin..]);
-                self.writer.clip(
-                    &variant.name(name, side == 1),
-                    &self.body.rig.skeleton,
-                    &samples,
-                    take,
-                    variant,
-                    frames,
-                )?;
+            self.store(file, name, take, variant, &mut samples, mirror)?;
+        }
+        Ok(())
+    }
+
+    fn store(
+        &mut self,
+        file: &str,
+        name: &str,
+        take: &Take,
+        variant: path::Variant,
+        samples: &mut [Sample],
+        mirror: bool,
+    ) -> Result<()> {
+        for side in 0..=usize::from(mirror) {
+            if side == 1 {
+                self.body.mirror(samples);
             }
+            let begin = self.rows.len();
+            features::add(samples, self.writer.clips, &mut self.set.frames, &mut self.rows);
+            let frames = &self.set.frames[begin..];
+            self.report.add(file, frames, &self.rows[begin..]);
+            self.writer.clip(
+                &variant.name(name, side == 1),
+                &self.body.rig.skeleton,
+                samples,
+                take,
+                variant,
+                frames,
+            )?;
         }
         Ok(())
     }

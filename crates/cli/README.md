@@ -28,7 +28,8 @@ Clients may need approval. `help mcp` and `help hook` name the files. `doctor` c
 ## Exit codes
 
 0 good. 1 the answer is no: refused, failed or different. 2 wrong usage. 3 no game runs, or it is not clear which.
-4 the game crashed, ended or is stuck. 5 it does not compile. 6 not done yet, and nothing is wrong: `agentengine wait`.
+4 the game crashed, ended or is stuck. 5 it does not compile. 6 still working, use `agentengine wait`.
+`turn` passes on the command's exit code. Excess load in `--quiet --strict` gives 75. See [turns](../turns).
 
 ## What a game has to do
 
@@ -52,8 +53,8 @@ Other optional verbs include `ui`, `act`, `scenes`, `scene`, `reload_scenes`, `i
 - `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` leave it alone.
   They use `.x/aside`. On macOS, `.x/bin` keeps the newest three builds and those in use for faster launches.
 - `restart` compares the last 5 s. `--effect` waits longer, `--no-effect` skips it. Only `record --again` accepts changes.
-- Nothing is written outside of `.x`, the build folder and files that somebody names, except what cargo and calls
-  say, in the folder for temporary files, the line of `turns` and the kept builds below. Git ignores `.x`.
+- Writes stay in `.x` (ignored by Git), the build, named files, temporary files, the line of `turns` and the caches
+  below, apart from what Cargo and calls write. `worktree --clean` briefly holds the linked worktree's `index.lock`.
 - `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs,
   `try`, `restart` and `call effect` ask for `record stop` first to keep the recording intact.
 - `mcp` writes nothing but messages to stdout, and refuses an argument that a tool does not know. The protocol, with
@@ -87,13 +88,12 @@ to `~/Library/Caches/agentengine` (`%LOCALAPPDATA%`, `~/.cache`). `doctor` shows
 the folder. All starts use both kinds of physics so the same build fits. After a new game's first `run`, `ahead.rs`
 prepares `check` and `test`. While a game runs, `eager.rs` builds 200 ms after a source edit with spare processors.
 Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGER=off` disables building on save.
-`worktree` copies all of `target` that cargo can still use, 16 GB in 3 s for this repository. See `src/worktree.rs`.
 
 ## Limits and tests
 
 - As a submodule the engine has to say the same in both games, to the last letter.
-- `worktree` copies on APFS, and on Linux with `cp --reflink`, which nobody has tried. It does not see a macro that asks
-  for the place without `env!`, and small changes begin without their cache: that holds the place too.
+- `worktree NAME` reuses builds on APFS and [Linux](../../docs/Linux.md#reuse-a-build-in-another-worktree).
+  It misses paths read by macros without `env!` and skips the incremental cache. `--clean NAME` removes only `target`.
 - A cargo without `agentengine turn --` waits for the build that runs ahead. In a script, it sees what `caller.rs` removes.
 - See [Linux](../../docs/Linux.md) for Vulkan and `doctor`. [Windows](../../docs/Windows.md) is only type checked.
 - Where a stuck game is busy is only told on macOS with the developer mode (`DevToolsSecurity -status`).

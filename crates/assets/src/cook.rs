@@ -8,7 +8,7 @@ use crate::model::Model;
 use crate::recipe::{self, Compress, ModelSettings, RecipeFile, SoundSettings, TextureSettings};
 use crate::sources::{self, Source, Stamps, hash, stamp};
 use crate::texture::Texture;
-use crate::{Pieces, cook_pieces, cube, font, gltf, levels, numbers, sound, store, text, texture};
+use crate::{Pieces, TextureTarget, cook_pieces, cube, font, gltf, levels, numbers, sound, store, text, texture};
 use agentengine_core::{Fault, Result, jobs};
 use pnblock::Effort;
 use serde::{Deserialize, Serialize};
@@ -110,15 +110,21 @@ struct Made {
 /// nothing could be done at all. Not to be called from a job, since it waits for
 /// jobs of its own while it holds the lock.
 pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
-    cook_with(roots, out, Effort::Default)
+    cook_for(roots, out, TextureTarget::DESKTOP)
+}
+
+/// Like [`cook()`], choosing the blocks requested by `compress = "small"` for the destination.
+/// The `astc-encoder` feature enables ASTC. Otherwise try BC7 where supported, then keep RGBA.
+pub fn cook_for(roots: &[Root], out: &Path, target: TextureTarget) -> Result<Report> {
+    cook_with(roots, out, Effort::Default, target)
 }
 
 /// Like [`cook()`], with faster BC7 compression while editing. Run [`cook()`] before packing for players.
 pub fn cook_for_edit(roots: &[Root], out: &Path) -> Result<Report> {
-    cook_with(roots, out, Effort::Fast)
+    cook_with(roots, out, Effort::Fast, TextureTarget::NATIVE)
 }
 
-fn cook_with(roots: &[Root], out: &Path, effort: Effort) -> Result<Report> {
+fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) -> Result<Report> {
     let blobs = out.join("blobs");
     std::fs::create_dir_all(&blobs).map_err(|e| Fault::from(e).at(blobs.display().to_string(), 0))?;
     let _lock = store::lock(out)?;
@@ -132,7 +138,7 @@ fn cook_with(roots: &[Root], out: &Path, effort: Effort) -> Result<Report> {
     let mut report = Report::default();
 
     let (files, recipes) = gather(roots, &mut report.faults)?;
-    let jobs = plan(&files, &recipes, effort, &mut report.faults);
+    let jobs = plan(&files, &recipes, effort, target.available(), &mut report.faults);
     let hashes = refresh_stamps(&files, &mut state.files);
     let made = jobs::map(&jobs, |job| {
         if !job.faults.is_empty() {
@@ -290,11 +296,14 @@ fn gather(roots: &[Root], faults: &mut Vec<Fault>) -> Result<(Vec<Source>, Vec<R
     Ok((files, recipes))
 }
 
-fn model_settings(recipes: &[RecipeFile], name: &str, effort: Effort) -> ModelSettings {
+fn model_settings(recipes: &[RecipeFile], name: &str, effort: Effort, target: TextureTarget) -> ModelSettings {
     let mut settings = ModelSettings::default();
     recipes.iter().for_each(|r| r.adjust_model(name, &mut settings));
-    if settings.compress {
+    if settings.compress != Compress::None {
         settings.effort = effort;
+    }
+    if settings.compress == Compress::Small {
+        settings.target = target;
     }
     settings
 }
@@ -320,12 +329,18 @@ impl Rules {
 
     /// Whether the pictures inside a model are kept in blocks, if that does them no harm.
     pub fn compresses(&self, model: &str) -> bool {
-        model_settings(&self.0, model, Effort::Default).compress
+        model_settings(&self.0, model, Effort::Default, TextureTarget::DESKTOP).compress != Compress::None
     }
 }
 
 /// Which assets there are and which files each one needs.
-fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], effort: Effort, faults: &mut Vec<Fault>) -> Vec<Job<'a>> {
+fn plan<'a>(
+    files: &'a [Source],
+    recipes: &[RecipeFile],
+    effort: Effort,
+    target: TextureTarget,
+    faults: &mut Vec<Fault>,
+) -> Vec<Job<'a>> {
     let by_name: BTreeMap<&str, &Source> = files.iter().map(|f| (f.name.as_str(), f)).collect();
     let names: Vec<&str> = by_name.keys().copied().collect();
     let texture_settings = |name: &str| {
@@ -335,8 +350,11 @@ fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], effort: Effort, faults:
             settings.compress = Compress::Sky;
         }
         recipes.iter().for_each(|r| r.adjust_texture(name, &mut settings));
-        if matches!(settings.compress, Compress::Color | Compress::Sky) && !name.ends_with(".dds") {
+        if matches!(settings.compress, Compress::Color | Compress::Sky | Compress::Small) && !name.ends_with(".dds") {
             settings.effort = effort;
+            if settings.compress == Compress::Small {
+                settings.target = target;
+            }
         }
         settings
     };
@@ -388,9 +406,9 @@ fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], effort: Effort, faults:
             }
             "gltf" => {
                 inputs.extend(data_of.remove(&*file.name).unwrap_or_default());
-                Recipe::Model(model_settings(recipes, &file.name, effort))
+                Recipe::Model(model_settings(recipes, &file.name, effort, target))
             }
-            "glb" => Recipe::Model(model_settings(recipes, &file.name, effort)),
+            "glb" => Recipe::Model(model_settings(recipes, &file.name, effort, target)),
             "bin" if data.contains(&*file.name) => continue,
             "motion" => Recipe::Motion,
             "ttf" | "otf" => Recipe::Font,
@@ -500,13 +518,33 @@ impl Job<'_> {
     ) -> Result<Vec<u8>> {
         let name = &self.path;
         if let Recipe::Sheet { atlas, settings } = &self.recipe {
-            let load = |((file, settings), bytes): ((&&Source, _), Vec<u8>)| -> Result<(String, Texture)> {
-                let image = texture::cook(&file.name, &bytes, settings);
-                Ok((file.name.clone(), image.map_err(|fault| fault.at(file.path.display().to_string(), 0))?))
-            };
+            // Choose one format for the entire array. A difficult layer can disqualify a candidate.
+            let small = settings.iter().find(|s| s.compress == Compress::Small);
+            if small.is_some()
+                && (*atlas
+                    || settings.iter().any(|s| s.compress != Compress::Small)
+                    || self.files.iter().any(|f| f.name.ends_with(".dds")))
+            {
+                return Err(Fault::new("small compression needs an array of uncompressed source images")
+                    .at(name, 0)
+                    .fix("select all layers together, or leave out `compress` for an atlas or a DDS file"));
+            }
+            let load =
+                |((file, settings), bytes): ((&&Source, &TextureSettings), Vec<u8>)| -> Result<(String, Texture)> {
+                    let mut settings = *settings;
+                    if small.is_some() {
+                        settings.compress = Compress::None;
+                    }
+                    let image = texture::cook(&file.name, &bytes, &settings);
+                    Ok((file.name.clone(), image.map_err(|fault| fault.at(file.path.display().to_string(), 0))?))
+                };
             let images = self.files.iter().zip(settings).zip(contents).map(load).collect::<Result<Vec<_>>>()?;
             let sheet = if *atlas { texture::atlas(images) } else { texture::stack(images) };
-            return sheet.map_err(|fault| fault.at(name, 0))?.encode();
+            let mut sheet = sheet.map_err(|fault| fault.at(name, 0))?;
+            if let Some(settings) = small {
+                sheet = sheet.compressed(Compress::Small, false, settings.effort, settings.target)?;
+            }
+            return sheet.encode();
         }
         let mut contents = contents.into_iter();
         let first = contents.next().unwrap_or_default();
@@ -535,18 +573,30 @@ impl Job<'_> {
                     model.blockers = crate::blocker_boxes(&model)?;
                 }
                 let made = jobs::map(&images, |(path, bytes)| {
-                    let compress = if settings.compress { blocks_for(&model, path) } else { Compress::None };
-                    let image = texture::embedded(bytes, compress, settings.effort)
+                    let compress = match settings.compress {
+                        Compress::None => Compress::None,
+                        choice if blocks_for(&model, path) == Compress::Normal => {
+                            if choice == Compress::Small && !settings.target.bc {
+                                Compress::None
+                            } else {
+                                Compress::Normal
+                            }
+                        }
+                        color => color,
+                    };
+                    let image = texture::embedded(bytes, compress, settings.effort, settings.target)
                         .map_err(|fault| Fault { cause: format!("the image {path}: {}", fault.cause), ..fault })?;
                     Ok((path.clone(), Kind::Texture, image.encode()?))
                 });
+                // Even a texture that contributes no light can be loaded by its own name.
+                // Keep every published image when this model is reused on a later cook.
+                inside.extend(made.into_iter().collect::<Result<Vec<_>>>()?);
                 entry.uses = model.images().into_iter().map(str::to_owned).collect();
                 if !inside.is_empty() {
                     entry.uses.extend(inside.iter().map(|(path, _, _)| path.clone()));
                     entry.uses.sort();
                     entry.uses.dedup();
                 }
-                inside.extend(made.into_iter().collect::<Result<Vec<_>>>()?);
                 let shaders = model.materials.iter().filter_map(|m| m.shader.clone());
                 entry.shaders = shaders.collect::<BTreeSet<_>>().into_iter().collect();
                 model.encode()
@@ -580,6 +630,8 @@ fn blocks_for(model: &Model, path: &str) -> Compress {
 static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let code = [
         include_str!("../Cargo.toml"),
+        include_str!("astc.rs"),
+        include_str!("astc/encoder.rs"),
         include_str!("blob.rs"),
         include_str!("blocks.rs"),
         include_str!("cook.rs"),

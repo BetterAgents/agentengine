@@ -4,7 +4,7 @@
 use super::*;
 use std::ops::Range;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::renderer) struct CellDraws {
     name: Option<Arc<str>>,
     /// Object and world node indices in this view.
@@ -23,7 +23,7 @@ pub(in crate::renderer) struct Link {
     pub order: (usize, usize),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::renderer) struct Lists {
     pub cells: Vec<CellDraws>,
     pub links: Vec<Link>,

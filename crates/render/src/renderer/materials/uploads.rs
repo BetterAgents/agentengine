@@ -10,6 +10,22 @@ pub(in crate::renderer) struct Textures {
     pub views: Vec<TextureView>,
     images: Vec<(Image, TextureViewDimension)>,
     warming: VecDeque<Chain>,
+    /// Stored ASTC bytes and the corresponding payload on the card, including decoded copies.
+    pub astc_bytes: (usize, usize),
+}
+
+fn astc_bytes(image: &Image, view: &TextureView) -> (usize, usize) {
+    let (Image::Image(p) | Image::Mipmapped(p, _)) = image else { return (0, 0) };
+    if !matches!(p.format, Format::Astc4 | Format::Astc6) {
+        return (0, 0);
+    }
+    let texture = view.texture();
+    let resident = if texture.format() == format_of(p.format) {
+        p.bytes.len()
+    } else {
+        payload(p, texture.mip_level_count(), Format::Rgba8) * p.size[2] as usize
+    };
+    (p.bytes.len(), resident)
 }
 
 fn pixels(image: &Image) -> Option<(&Arc<Pixels>, u32)> {
@@ -245,8 +261,7 @@ impl Textures {
             Ok(None) => Ok((written, false)),
             Ok(Some(view)) => {
                 let chain = self.warming.remove(i).expect("the chain just written");
-                self.views.push(view);
-                self.images.push((chain.image, TextureViewDimension::D2));
+                self.insert(chain.image, TextureViewDimension::D2, view);
                 Ok((written, true))
             }
             Err(fault) => {
@@ -261,9 +276,20 @@ impl Textures {
         self.pending(image).and_then(|i| self.warming.remove(i)).is_some()
     }
 
+    fn insert(&mut self, image: Image, dimension: TextureViewDimension, view: TextureView) {
+        let (stored, resident) = astc_bytes(&image, &view);
+        self.astc_bytes.0 += stored;
+        self.astc_bytes.1 += resident;
+        self.images.push((image, dimension));
+        self.views.push(view);
+    }
+
     fn remove(&mut self, i: usize) {
-        self.images.swap_remove(i);
-        self.views.swap_remove(i);
+        let (image, _) = self.images.swap_remove(i);
+        let view = self.views.swap_remove(i);
+        let (stored, resident) = astc_bytes(&image, &view);
+        self.astc_bytes.0 -= stored;
+        self.astc_bytes.1 -= resident;
     }
 
     /// The caller has checked that no draw or other owner still pins this image.
@@ -308,8 +334,7 @@ impl Textures {
             self.write(gpu, i, usize::MAX)?;
         } else {
             let v = upload(gpu, image, view)?;
-            self.views.push(v);
-            self.images.push((image.clone(), view));
+            self.insert(image.clone(), view, v);
         }
         Ok(index)
     }

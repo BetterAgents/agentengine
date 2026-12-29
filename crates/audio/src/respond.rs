@@ -1,6 +1,21 @@
 //! What answers in a room, prepared before it reaches the audio callback.
-use crate::{Frame, Reverb, convolve, reverb};
-use agentengine_core::{Fault, Result, Vec3};
+use crate::{Frame, Listener, Reverb, convolve, reverb};
+use agentengine_core::{Fault, Result, Vec3, math::real};
+use std::{
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+    },
+};
+
+const RATE: u32 = 48000;
+// Give the top octave room above and below its 8 kHz centre, even if the
+// first device cannot reproduce it. A later device may have a higher rate.
+const SCENE_MIN_RATE: u32 = 32000;
+const SECONDS: usize = 6;
+const TAPS: usize = 24;
 
 /// What a slot of [`Controller::room`](crate::Controller::room) plays.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,6 +32,20 @@ impl Place {
             Self::Network(reverb) => reverb.check(),
             Self::Response(_) => Ok(()),
         }
+    }
+
+    /// Decide once when accepting a new room, never while it is sounding.
+    #[allow(dead_code, reason = "used by the controller when installing a response")]
+    pub(crate) fn limited(&self, load: f32) -> Self {
+        let mut room = self.clone();
+        if let Self::Response(response) = &mut room
+            && load > 0.5
+            && response.frames > 2 * response.rate as usize
+        {
+            response.frames = 2 * response.rate as usize;
+            response.limited = true;
+        }
+        room
     }
 }
 
@@ -35,6 +64,13 @@ impl Unit {
         }
     }
 
+    #[allow(dead_code, reason = "used by the mixer for each sounding and fading response")]
+    pub fn listen(&mut self, listener: Listener, rate: u32) {
+        if let Self::Response(unit) = self {
+            unit.listen(listener, rate);
+        }
+    }
+
     pub fn process(&mut self, input: &[f32], out: &mut [Frame]) {
         match self {
             Self::Network(unit) => unit.process(input, out),
@@ -47,11 +83,13 @@ impl Unit {
 pub const BANDS: [f32; 4] = [125., 500., 2000., 8000.];
 
 /// How loudly a place answers over time. Zero is silence, otherwise -96 dB plus 0.376 dB per step.
+/// Each byte is a level, independent of the length of its bin. Exclude the separate [`Bounce`]s.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Energy {
     /// Band, 10 ms step, then direction in the world (+X, +Z, -X, -Z).
+    /// Powers add, so divide an all-around amplitude by two for each direction.
     pub early: [[[u8; 4]; 20]; 4],
-    /// Band, then steps from 0.2 to 10 s, each 4.35% longer than the preceding one.
+    /// Band, then steps beginning at `0.2 * 1.0435^step` seconds.
     pub late: [[u8; 92]; 4],
     /// Direction of the tail. A length of 127 puts all of it there.
     pub from: [i8; 3],
@@ -60,32 +98,743 @@ pub struct Energy {
 /// One early reflection. A response takes at most 24.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounce {
-    /// Seconds after the direct sound.
+    /// Seconds after the direct sound, from 0 to 0.2.
     pub delay: f32,
-    /// Linear gain in each of the four [`BANDS`].
+    /// Linear gain in each of the four [`BANDS`], from 0 to 4.
     pub gain: [f32; 4],
-    /// Direction from the listener.
+    /// Direction from the listener in world space, of length at most one.
     pub from: Vec3,
 }
 
-/// A stereo response prepared outside the callback.
-#[derive(Clone, Debug, PartialEq)]
+/// An immutable stereo response. Clones share its spectra. Convolution adds
+/// one block of delay (512 response frames). Early taps keep their own delays.
+/// When the device rate differs, conversion adds 16 frames at the lower rate.
+/// Once active, the converter stays on for this play so a device change
+/// preserves sound already on its way through the filters.
+#[derive(Clone)]
 pub struct Response {
-    _private: (),
+    pub(super) parts: Arc<convolve::Parts>,
+    pub(super) rate: u32,
+    pub(super) frames: usize,
+    pub(super) early: Arc<[Bounce]>,
+    pub(super) from: Vec3,
+    limited: bool,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("rate", &self.rate)
+            .field("frames", &self.frames)
+            .field("early", &self.early)
+            .field("from", &self.from)
+            .field("limited", &self.limited)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Response {
+    fn eq(&self, other: &Self) -> bool {
+        self.rate == other.rate
+            && self.frames == other.frames
+            && self.limited == other.limited
+            && self.from == other.from
+            && self.early == other.early
+            && (Arc::ptr_eq(&self.parts, &other.parts) || self.parts == other.parts)
+    }
+}
+
+fn checked_rate(rate: u32) -> Result<u32> {
+    if !(8000..=192000).contains(&rate) {
+        return Err(Fault::new(format!("invalid response rate {rate} Hz")).fix("use 8000 to 192000 Hz"));
+    }
+    Ok(rate.min(RATE))
+}
+
+fn check_scene(energy: &Energy, early: &[Bounce], rate: u32, seconds: f32) -> Result<u32> {
+    let rate = checked_rate(rate)?;
+    if !seconds.is_finite() || seconds <= 0. {
+        return Err(Fault::new(format!("invalid response length {seconds} s")).fix("use a positive number of seconds"));
+    }
+    if early.len() > TAPS {
+        return Err(Fault::new(format!("{} early echoes", early.len())).fix(format!("keep the loudest {TAPS}")));
+    }
+    for (i, echo) in early.iter().enumerate() {
+        if !(0. ..=0.2).contains(&echo.delay)
+            || !echo.gain.iter().all(|g| (0. ..=4.).contains(g))
+            || !echo.from.is_finite()
+            || echo.from.length() > 1.000001
+        {
+            return Err(Fault::new(format!("invalid early echo {i}: {echo:?}"))
+                .fix("use 0 to 0.2 s, four gains from 0 to 4 and a direction of length at most 1"));
+        }
+    }
+    // Allow rounding of a unit vector to the three nearest bytes.
+    if energy.from.map(|v| i32::from(v).pow(2)).iter().sum::<i32>() > 128 * 128 {
+        return Err(Fault::new(format!("invalid echo direction {:?}", energy.from)).fix("use a length of at most 127"));
+    }
+    Ok(rate.max(SCENE_MIN_RATE))
 }
 
 impl Response {
-    /// Prepare a response from an energy table and early reflections.
-    pub fn from_energy(_energy: &Energy, _early: &[Bounce], _rate: u32, _seconds: f32) -> Result<Self> {
-        Err(unavailable())
+    /// Prepare a response from an energy table and early reflections, up to six seconds.
+    /// Supply a rate from 8 to 192 kHz. Synthesis uses 32 to 48 kHz so all
+    /// four bands survive. The mixer converts to the current device rate.
+    /// Use [`Self::prepare`] when preparing a room during play.
+    pub fn from_energy(energy: &Energy, early: &[Bounce], rate: u32, seconds: f32) -> Result<Self> {
+        let rate = check_scene(energy, early, rate, seconds)?;
+        Ok(Self::scene(energy, early, rate, seconds, false))
     }
 
-    /// Prepare a response from a stereo impulse recording at the given rate in Hz.
-    pub fn from_samples(_stereo: &[Frame], _rate: u32) -> Result<Self> {
-        Err(unavailable())
+    fn scene(energy: &Energy, early: &[Bounce], rate: u32, seconds: f32, overloaded: bool) -> Self {
+        let limited = overloaded && seconds > 2.;
+        let seconds = seconds.min(if limited { 2. } else { SECONDS as f32 });
+        let frames = ((seconds * rate as f32).round() as usize).max(1);
+        let parts = noise(rate).shape(energy, frames);
+        let [x, y, z] = energy.from.map(|v| f32::from(v) / 127.);
+        let from = Vec3::new(x, y, z);
+        Self {
+            parts: Arc::new(parts),
+            rate,
+            frames,
+            early: Arc::from(early),
+            from: if from.length() > 1. { from.normalized() } else { from },
+            limited,
+        }
+    }
+
+    /// Start making a scene response away from the game and mixer. Poll the
+    /// receiver with `try_recv` and give the result to [`crate::Controller::room`].
+    /// At most two jobs run at once. Pass [`crate::Controller::load`] as
+    /// `load`. A value above 0.5 limits the response to its first two seconds.
+    pub fn prepare(
+        energy: Energy,
+        early: Vec<Bounce>,
+        rate: u32,
+        seconds: f32,
+        load: f32,
+    ) -> Result<Receiver<Result<Self>>> {
+        let rate = check_scene(&energy, &early, rate, seconds)?;
+        if !load.is_finite() || load < 0. {
+            return Err(Fault::new(format!("invalid mixer load {load}")).fix("pass Controller::load()"));
+        }
+        let job = Job::take()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("room response".into())
+            .spawn(move || {
+                let response = Self::scene(&energy, &early, rate, seconds, load > 0.5);
+                drop(job);
+                let _ = tx.send(Ok(response));
+            })
+            .map_err(|error| Fault::new(format!("cannot start the echo worker: {error}")).fix("use Place::Network"))?;
+        Ok(rx)
+    }
+
+    /// Prepare a stereo recording at 8 to 192 kHz. Trim leading silence (100 dB
+    /// below the peak) and keep up to six seconds at up to 48 kHz. Scale both
+    /// ears together to a combined impulse energy of 0.25, close to [`Reverb::HALL`].
+    pub fn from_samples(stereo: &[Frame], rate: u32) -> Result<Self> {
+        let internal = checked_rate(rate)?;
+        let mut peak = 0f32;
+        for (i, frame) in stereo.iter().enumerate() {
+            if !frame.iter().all(|v| v.is_finite()) {
+                return Err(Fault::new(format!("non-finite response at frame {i}")).fix("use finite PCM samples"));
+            }
+            peak = peak.max(frame[0].abs()).max(frame[1].abs());
+        }
+        let silence = peak * 0.00001;
+        let start = stereo.iter().position(|s| s[0].abs().max(s[1].abs()) > silence).ok_or_else(|| {
+            Fault::new("the room recording is silent").fix("give it an impulse and its answer in the room")
+        })?;
+        let end = stereo.len().min(start + SECONDS * rate as usize);
+        let mut samples = if rate > RATE {
+            convolve::downsample(&stereo[start..end], rate, peak)
+        } else {
+            stereo[start..end].to_vec()
+        };
+        // Total energy for the two ears together, like Reverb::early and late.
+        // A hall's 0.25 early and 0.42 late combine to just under 0.5.
+        let power: f64 = samples.iter().flatten().map(|&x| f64::from(x).powi(2)).sum();
+        if power == 0. {
+            return Err(Fault::new("no response below 24 kHz").fix("use a recording in the audible range"));
+        }
+        let gain = 0.5 / power.sqrt();
+        for sample in samples.iter_mut().flatten() {
+            *sample = (f64::from(*sample) * gain) as f32;
+        }
+        Ok(Self {
+            parts: Arc::new(convolve::Parts::new(&samples, internal)),
+            frames: samples.len(),
+            rate: internal,
+            early: Arc::default(),
+            from: Vec3::ZERO,
+            limited: false,
+        })
+    }
+
+    /// The duration in use, after trimming and applying any load limit.
+    pub fn seconds(&self) -> f32 {
+        self.frames as f32 / self.rate as f32
+    }
+
+    /// Whether high mixer load shortened the response to two seconds.
+    pub fn limited(&self) -> bool {
+        self.limited
     }
 }
 
-fn unavailable() -> Fault {
-    Fault::new("echo by convolution is not built yet").fix("use Place::Network with a Reverb")
+// A permit travels in the closure, so it also comes back if creation of the thread fails.
+struct Job;
+static JOBS: AtomicUsize = AtomicUsize::new(0);
+
+impl Job {
+    fn take() -> Result<Self> {
+        JOBS.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < crate::ROOMS).then_some(n + 1))
+            .map(|_| Self)
+            .map_err(|_| Fault::new("both echo workers are busy").fix("keep the current room and try again later"))
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        JOBS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One set of carriers is enough for successive rooms. This cache is only touched
+/// by the constructors, never by a playing unit. Changing rates replaces its entry.
+struct Noise {
+    rate: u32,
+    bands: [Band; 4],
+}
+
+struct Band {
+    early: Vec<[f32; 4]>,
+    late: Vec<Frame>,
+}
+
+fn noise(rate: u32) -> Arc<Noise> {
+    static KEPT: Mutex<Option<Arc<Noise>>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(noise) = kept.as_ref()
+        && noise.rate == rate
+    {
+        return noise.clone();
+    }
+    let noise = Arc::new(Noise::new(rate));
+    *kept = Some(noise.clone());
+    noise
+}
+
+/// Make directions orthogonal in each 10 ms bin, since the next bin can
+/// have a different set of gains. For the stereo tail use a longer window
+/// of five cycles of the lowest tone. Keep filter state across all windows.
+fn carriers<const C: usize>(
+    white: &mut impl FnMut() -> f32,
+    [a, b, g]: [f32; 3],
+    rate: usize,
+    count: usize,
+) -> Vec<[f32; C]> {
+    let mut noise = vec![[0.; C]; count];
+    let (mut x1, mut x2, mut y1, mut y2) = ([0.; C], [0.; C], [0.; C], [0.; C]);
+    let per_second = if C == 4 { 100 } else { 25 };
+    let mut start = 0;
+    for i in 1..=(count * per_second).div_ceil(rate) {
+        let end = count.min(i * rate / per_second);
+        let window = &mut noise[start..end];
+        start = end;
+        for sample in &mut *window {
+            let x = std::array::from_fn(|_| white());
+            let y = std::array::from_fn(|i| g * (x[i] - x2[i]) + a * y1[i] + b * y2[i]);
+            (x2, x1, y2, y1) = (x1, x, y1, y);
+            *sample = y;
+        }
+        let target = g * window.len() as f32 / (0.02 * rate as f32);
+        for i in 0..C {
+            if C == 4 {
+                for j in 0..i {
+                    let common = window.iter().map(|s| s[i] * s[j]).sum::<f32>() / target;
+                    for sample in &mut *window {
+                        sample[i] -= common * sample[j];
+                    }
+                }
+            }
+            let power = window.iter().map(|s| s[i] * s[i]).sum::<f32>();
+            let scale = (target / power.max(1e-12)).sqrt();
+            for sample in &mut *window {
+                sample[i] *= scale;
+            }
+        }
+    }
+    noise
+}
+
+impl Noise {
+    fn new(rate: u32) -> Self {
+        let mut seed = 1u32;
+        let mut white = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 8388608. - 1.
+        };
+        let bands = BANDS.map(|hz| {
+            // A band pass around the specified centre. The two ears get
+            // independent samples. Amplitudes refer to 10 ms of reflected sound.
+            let turn = std::f32::consts::TAU * (hz / rate as f32);
+            let (s, c) = real::sincosf(turn);
+            let alpha = s * 0.5;
+            let coeff = [2. * c, alpha - 1., alpha].map(|x| x / (1. + alpha));
+            let rate = rate as usize;
+            Band {
+                early: carriers(&mut white, coeff, rate, rate / 5),
+                late: carriers(&mut white, coeff, rate, rate * SECONDS - rate / 5),
+            }
+        });
+        Self { rate, bands }
+    }
+
+    fn shape(&self, energy: &Energy, frames: usize) -> convolve::Parts {
+        let mut samples = vec![[0.; 2]; frames];
+        let levels: [f32; 256] =
+            std::array::from_fn(|i| if i == 0 { 0. } else { real::powf(10., (-96. + i as f32 * 0.376) / 20.) });
+        let level = |v: u8| levels[usize::from(v)];
+        let first = frames.min(self.rate as usize / 5);
+        for (band, noise) in self.bands.iter().enumerate() {
+            let mut start = first;
+            let mut time = 0.2 * f64::from(self.rate);
+            for &v in &energy.late[band] {
+                time *= 1.0435;
+                let end = frames.min(time.round() as usize);
+                let gain = level(v);
+                if gain != 0. {
+                    for (y, x) in samples[start..end].iter_mut().zip(&noise.late[start - first..end - first]) {
+                        y[0] += gain * x[0];
+                        y[1] += gain * x[1];
+                    }
+                }
+                start = end;
+            }
+        }
+        let mut parts = convolve::Parts::new(&samples, self.rate);
+        let mut early = vec![0.; first];
+        for (i, from) in [Vec3::RIGHT, Vec3::BACK, Vec3::LEFT, Vec3::FORWARD].into_iter().enumerate() {
+            early.fill(0.);
+            for (band, noise) in self.bands.iter().enumerate() {
+                let mut start = 0;
+                for (k, directions) in energy.early[band].iter().enumerate() {
+                    let end = early.len().min((k + 1) * self.rate as usize / 100);
+                    let gain = level(directions[i]);
+                    if gain != 0. {
+                        for (y, x) in early[start..end].iter_mut().zip(&noise.early[start..end]) {
+                            *y += gain * x[i];
+                        }
+                    }
+                    start = end;
+                }
+            }
+            parts.direction(from, &early);
+        }
+        parts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reverb::tests::{band, energy, falls_in};
+    use agentengine_core::Basis;
+
+    const SILENT: Energy = Energy { early: [[[0; 4]; 20]; 4], late: [[0; 92]; 4], from: [0; 3] };
+    const TAP: Bounce = Bounce { delay: 0.005, gain: [1.; 4], from: Vec3::RIGHT };
+
+    fn decay(times: [f32; 4]) -> Energy {
+        let mut table = SILENT;
+        for (i, seconds) in times.into_iter().enumerate() {
+            let byte = |t: f32, db: f32| ((96. - 6. - 60. * t / seconds + db) / 0.376).round() as u8;
+            for (k, directions) in table.early[i].iter_mut().enumerate() {
+                directions.fill(byte((k as f32 + 0.5) * 0.01, -6.0206));
+            }
+            let mut t = 0.2;
+            for bin in &mut table.late[i] {
+                *bin = byte(t * 1.02175, 0.);
+                t *= 1.0435;
+            }
+        }
+        table
+    }
+
+    fn click(response: &Response, device: u32, frames: usize, split: usize) -> Vec<Frame> {
+        let mut unit = Unit::new(&Place::Response(response.clone()), device);
+        let mut input = vec![0.; frames];
+        input[0] = 1.;
+        let mut out = vec![[f32::NAN; 2]; frames];
+        for (x, y) in input.chunks(split).zip(out.chunks_mut(split)) {
+            unit.process(x, y);
+        }
+        out
+    }
+
+    #[test]
+    fn a_click_gives_back_six_seconds_of_the_recording() {
+        let mut seed = 19u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(48271).wrapping_add(1);
+            (seed >> 8) as f32 / 8388608. - 1.
+        };
+        let n = RATE as usize * 6;
+        let mut recording = vec![[0.; 2]; 73];
+        recording.extend((0..n + 1000).map(|_| [sample(), sample() * 0.3]));
+        let response = Response::from_samples(&recording, RATE).unwrap();
+        assert_eq!(response.seconds(), 6.);
+        let raw = &recording[73..73 + n];
+        let gain = 0.5 / energy(raw).sqrt();
+        let out = click(&response, RATE, n + 1600, 512);
+        assert_eq!(&out[..512], &[[0.; 2]; 512]);
+        let error: f64 = out[512..]
+            .iter()
+            .flatten()
+            .zip(raw.iter().flatten().copied().chain(std::iter::repeat(0.)))
+            .map(|(&y, x)| (f64::from(y) - gain * f64::from(x)).powi(2))
+            .sum();
+        let db = 10. * (error / energy(&out)).log10();
+        eprintln!("six-second stereo click error {db:.1} dB, returned level {:.5}", energy(&out).sqrt());
+        assert!(db < -80.);
+        assert!((energy(&out).sqrt() - 0.5).abs() < 1e-5);
+        assert_eq!(click(&response, RATE, out.len(), 477), out);
+    }
+
+    #[test]
+    fn the_same_table_has_the_same_bits_and_each_band_falls_in_two_seconds() {
+        let table = decay([2.; 4]);
+        for source in [48000, 44100, 96000, 32000, 16000, 8000] {
+            let response = Response::from_energy(&table, &[], source, 3.).unwrap();
+            // A low-rate device cannot play all four bands. Listen to the
+            // same prepared response on a device that can, too.
+            let rate = if source < SCENE_MIN_RATE { RATE } else { source };
+            let out = click(&response, rate, 3 * rate as usize + 2048, 512);
+            if source == RATE {
+                let again = Response::from_energy(&table, &[], rate, 3.).unwrap();
+                assert_eq!(response, again);
+                assert_eq!(out, click(&again, rate, out.len(), 1));
+            }
+            let found = BANDS.map(|hz| falls_in(&band(&out, rate, hz), rate));
+            eprintln!("prepared for {source} Hz, played at {rate} Hz, seconds for 60 dB at {BANDS:?} Hz: {found:.4?}");
+            assert!(found.iter().all(|&t| (t - 2.).abs() <= 0.1));
+            let late = &out[rate as usize / 5 + 2048..];
+            let both: f64 = late.iter().map(|f| f64::from(f[0]) * f64::from(f[1])).sum();
+            assert!(2. * both.abs() / energy(late) < 0.1);
+            if source < SCENE_MIN_RATE {
+                let out = click(&response, source, 3 * source as usize + 1024, 121);
+                let audible = [BANDS[0], BANDS[1], BANDS[2]];
+                let found = audible.map(|hz| falls_in(&band(&out, source, hz), source));
+                eprintln!("played at {source} Hz, seconds for 60 dB at {audible:?} Hz: {found:.4?}");
+                assert!(found.iter().all(|&t| (t - 2.).abs() <= 0.1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_device_rate_does_not_move_the_top_band_down() {
+        let mut table = SILENT;
+        table.late[3].fill(200);
+        let reference = Response::from_energy(&table, &[], 32000, 1.).unwrap();
+        for rate in [8000, 16000] {
+            let response = Response::from_energy(&table, &[], rate, 1.).unwrap();
+            assert_eq!(response, reference);
+            let out = click(&response, 48000, 48000, 479);
+            let high = energy(&band(&out, 48000, 8000.));
+            let middle = energy(&band(&out, 48000, 3600.));
+            assert!(high > 2. * middle, "at {rate} Hz, high {high} middle {middle}");
+        }
+    }
+
+    #[test]
+    fn the_last_early_bin_turns_independently_of_the_tail() {
+        for (i, right) in [Vec3::RIGHT, Vec3::BACK, Vec3::LEFT, Vec3::FORWARD].into_iter().enumerate() {
+            let mut table = SILENT;
+            table.early[1][19][i] = 230;
+            table.late[1][0] = 230;
+            table.from = [right.x, right.y, right.z].map(|v| (-127. * v) as i8);
+            let response = Response::from_energy(&table, &[], RATE, 0.25).unwrap();
+            let mut unit = Unit::new(&Place::Response(response), RATE);
+            let mut input = [0.; 12000];
+            input[0] = 1.;
+            let mut out = [[0.; 2]; 12000];
+            for side in [right, -right] {
+                let basis = Basis::from_columns(side, Vec3::UP, side.cross(Vec3::UP));
+                unit.listen(Listener { basis, ..Listener::default() }, RATE);
+                unit.process(&input, &mut out);
+                let ear = usize::from(side == right);
+                let first = &out[9120 + 512..9600 + 512];
+                let last = &out[9600 + 512..10017 + 512];
+                assert!(energy(first) > 1e-4 && energy(last) > 1e-4);
+                assert!(first.iter().all(|s| s[1 - ear].abs() < 1e-6));
+                assert!(last.iter().all(|s| s[ear].abs() < 1e-6));
+            }
+        }
+    }
+
+    #[test]
+    fn turning_does_not_change_the_power_of_a_diffuse_band() {
+        fn check(table: &Energy, rate: u32) {
+            let place = Place::Response(Response::from_energy(table, &[], rate, 0.2).unwrap());
+            let mut input = [0.; 10240];
+            input[0] = 1.;
+            let powers = [0., 0.4, 1.1, 2.2, 3.7].map(|angle| {
+                let mut unit = Unit::new(&place, rate);
+                let basis = Basis::from_axis_angle(Vec3::UP, angle);
+                unit.listen(Listener { basis, ..Default::default() }, rate);
+                let mut out = [[0.; 2]; 10240];
+                unit.process(&input, &mut out);
+                energy(&out)
+            });
+            assert!(powers[0] > 0. && powers.iter().all(|p| (p / powers[0] - 1.).abs() < 1e-4), "{powers:?}");
+        }
+        let mut diffuse = SILENT;
+        diffuse.early[0] = [[216; 4]; 20];
+        check(&diffuse, RATE);
+        // A single 125 Hz bin with equal opposing directions. Include a
+        // rate where 10 ms is a fractional number of frames.
+        let mut single = SILENT;
+        single.early[0][17] = [216, 0, 216, 0];
+        for rate in [48000, 44117] {
+            check(&single, rate);
+        }
+    }
+
+    #[test]
+    fn reflected_sound_arrives_before_the_first_transform_and_turns_without_a_step() {
+        let response = Response::from_energy(&SILENT, &[TAP], RATE, 0.05).unwrap();
+        let mut unit = Unit::new(&Place::Response(response), RATE);
+        let mut out = [[0.; 2]; 1536];
+        unit.process(&[1.; 512], &mut out[..512]);
+        assert_eq!(out[..240], [[0.; 2]; 240]);
+        assert!(out[240][1] > 0.9999 && out[240][0] == 0.);
+        let other_way = Listener { basis: Basis::FLIP_X, ..Default::default() };
+        for part in out[512..].chunks_mut(31) {
+            unit.listen(other_way, RATE);
+            unit.process(&[1.; 31][..part.len()], part);
+        }
+        assert!(out[1024][0] > 0.9999 && out[1024][1] == 0.);
+        let step = out[511..].windows(2).flat_map(|p| [0, 1].map(|i| (p[1][i] - p[0][i]).abs())).fold(0., f32::max);
+        assert!(step <= 1.01 / 512., "step while turning {step}");
+    }
+
+    #[test]
+    fn switching_recordings_has_no_step_on_a_steady_send() {
+        use crate::{Air, Clip, Mixer, Player};
+        let (mut c, mut mixer) = Mixer::new(RATE);
+        let room = |frame| Some(Place::Response(Response::from_samples(&[frame], RATE).unwrap()));
+        c.room(0, room([1., 0.])).unwrap();
+        let clip = Clip::generated(RATE, vec![[0.125; 2]; 32000]).unwrap();
+        let air = Air { rooms: [1., 0.], ..Default::default() };
+        c.play(Player { air, ..Default::default() }, clip).unwrap();
+        let mut out = vec![[0.; 2]; 25000];
+        mixer.mix(&mut out[..12000]);
+        c.room(0, room([0., 1.])).unwrap();
+        for part in out[12000..].chunks_mut(441) {
+            mixer.mix(part);
+        }
+        assert!(out[11999][0] > 0.18 && out[11999][1] == 0.125);
+        assert!(out[24999][1] > 0.18 && out[24999][0] == 0.125);
+        let step = out[11999..].windows(2).flat_map(|p| [0, 1].map(|i| (p[1][i] - p[0][i]).abs())).fold(0., f32::max);
+        eprintln!("largest step changing responses {step:.7}");
+        assert!(step < 0.0002);
+    }
+
+    #[test]
+    fn listening_and_load_leave_the_network_bit_exact() {
+        let mut network = reverb::Unit::new(&Reverb::CAVE, RATE);
+        let mut unit = Unit::new(&Place::Network(Reverb::CAVE).limited(0.9), RATE);
+        let mut input = [0.; 387];
+        input[21] = 1.;
+        for i in 0..128 {
+            let listener =
+                Listener { basis: if i < 64 { Basis::IDENTITY } else { Basis::FLIP_X }, ..Default::default() };
+            unit.listen(listener, RATE);
+            let (mut reference, mut out) = ([[0.; 2]; 387], [[0.; 2]; 387]);
+            network.process(&input, &mut reference);
+            unit.process(&input, &mut out);
+            assert_eq!(out.map(|f| f.map(f32::to_bits)), reference.map(|f| f.map(f32::to_bits)));
+            input.fill(0.);
+        }
+    }
+
+    #[test]
+    fn load_changes_only_the_next_room_and_cuts_inside_a_partition() {
+        for rate in [44100, 48000] {
+            let n = 2 * rate as usize;
+            let mut samples = vec![[0.; 2]; n + 4000];
+            samples[0] = [1., 0.];
+            samples[n - 1] = [0., 1.];
+            samples[n] = [-1., 0.];
+            samples[n + 1] = [0., -1.];
+            let full = Response::from_samples(&samples, rate).unwrap();
+            let place = Place::Response(full.clone());
+            assert_eq!(place.limited(0.5), place);
+            let Place::Response(short) = place.limited(0.501) else { unreachable!() };
+            assert!(short.limited() && !full.limited());
+            assert_eq!(short.seconds(), 2.);
+            assert!(Arc::ptr_eq(&short.parts, &full.parts));
+            let out = click(&short, rate, n + 5000, 123);
+            assert!((out[n + 511][1] - 0.25).abs() < 1e-5);
+            assert!(energy(&out[n + 512..]) < 1e-12);
+            let all = click(&full, rate, out.len(), 509);
+            assert!(all[n + 512][0] < -0.2499 && all[n + 513][1] < -0.2499);
+        }
+    }
+
+    #[test]
+    fn bounded_worker_returns_prepared_parts_and_applies_load_before_building_them() {
+        let table = decay([1., 1.5, 2., 2.5]);
+        let a = Job::take().unwrap();
+        let b = Job::take().unwrap();
+        assert!(Response::prepare(table.clone(), vec![], RATE, 6., 0.).is_err());
+        drop((a, b));
+        let rx = Response::prepare(table.clone(), vec![TAP], RATE, 6., 0.51).unwrap();
+        let other = Response::prepare(table.clone(), vec![], RATE, 2.3, 0.5).unwrap();
+        let limited = rx.recv().unwrap().unwrap();
+        let full = other.recv().unwrap().unwrap();
+        assert_eq!(limited.seconds(), 2.);
+        assert!(limited.limited());
+        assert!(!full.limited());
+        assert_eq!(full.seconds(), 2.3);
+        let two = Response::from_energy(&table, &[TAP], RATE, 2.).unwrap();
+        assert!(limited.parts == two.parts);
+        assert_eq!(click(&limited, RATE, 98000, 19), click(&two, RATE, 98000, 512));
+    }
+
+    #[test]
+    fn bad_recordings_tables_and_reflections_give_a_fix() {
+        for rate in [0, 7999, 192001, u32::MAX] {
+            assert!(Response::from_samples(&[[1.; 2]], rate).is_err());
+            assert!(Response::from_energy(&SILENT, &[], rate, 1.).is_err());
+        }
+        for samples in [&[][..], &[[0.; 2]], &[[f32::NAN, 0.]], &[[0., f32::INFINITY]]] {
+            assert!(!Response::from_samples(samples, RATE).unwrap_err().fix.is_empty());
+        }
+        for seconds in [f32::NAN, f32::INFINITY, -1., 0.] {
+            assert!(Response::from_energy(&SILENT, &[], RATE, seconds).is_err());
+        }
+        let bad = [
+            Bounce { delay: -1., ..TAP },
+            Bounce { delay: f32::INFINITY, ..TAP },
+            Bounce { gain: [f32::NAN; 4], ..TAP },
+            Bounce { gain: [5.; 4], ..TAP },
+            Bounce { from: Vec3::new(1., 1., 1.), ..TAP },
+            Bounce { from: Vec3::new(f32::NAN, 0., 0.), ..TAP },
+        ];
+        for bounce in bad {
+            assert!(!Response::from_energy(&SILENT, &[bounce], RATE, 1.).unwrap_err().fix.is_empty());
+        }
+        assert!(Response::from_energy(&SILENT, &[TAP; 25], RATE, 1.).is_err());
+        let invalid = Energy { from: [127; 3], ..SILENT };
+        assert!(Response::from_energy(&invalid, &[], RATE, 1.).is_err());
+        assert!(Response::prepare(SILENT, vec![], RATE, 1., f32::NAN).is_err());
+    }
+
+    #[test]
+    #[ignore = "release build, in a quiet turn"]
+    fn response_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        fn report(what: &str, mut us: Vec<f64>) -> f64 {
+            us.sort_by(f64::total_cmp);
+            let n = us.len();
+            let median = us[n / 2];
+            let max = us[n - 1];
+            eprintln!(
+                "{what} ({n}) in us: mean {:.2}, median {median:.2}, p99 {:.2}, max {max:.2} ({:.2}x median)",
+                us.iter().sum::<f64>() / n as f64,
+                us[n * 99 / 100],
+                max / median
+            );
+            median
+        }
+
+        fn report_blocks(what: &str, costs: Vec<f64>) {
+            // Warm-up ended on a whole eight-block cycle. Keep the raw peak
+            // and its position as well as the distribution at each phase.
+            let worst = costs.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0;
+            let phases: [[f64; 3]; 8] = std::array::from_fn(|i| {
+                let mut us: Vec<_> = costs.iter().skip(i).step_by(8).copied().collect();
+                us.sort_by(f64::total_cmp);
+                let n = us.len();
+                [us[n / 2], us[n * 99 / 100], us[n - 1]]
+            });
+            let median = report(what, costs);
+            let typical = phases.map(|p| p[0]);
+            let highest = typical.into_iter().fold(0., f64::max);
+            eprintln!("phase costs in us (0 forward, 1–5 sums, 6 left, 7 right)");
+            eprintln!("medians {typical:.2?}, highest {:.2}x block median", highest / median);
+            eprintln!("p99     {:.2?}", phases.map(|p| p[1]));
+            eprintln!("maxima  {:.2?}, raw peak at block {worst}, phase {}", phases.map(|p| p[2]), worst % 8);
+        }
+
+        let input: [f32; 512] = std::array::from_fn(|i| ((i * 71 % 257) as f32 - 128.) / 512.);
+        let mut output = [[0.; 2]; 512];
+        let mut table = decay([5.7, 5.2, 4.9, 4.3]);
+        let taps: Vec<_> = (0..24)
+            .map(|i| Bounce {
+                delay: 0.003 + i as f32 * 0.008,
+                gain: [0.08, 0.06, 0.04, 0.03],
+                from: if i % 2 == 0 { Vec3::RIGHT } else { Vec3::LEFT },
+            })
+            .collect();
+        for seconds in [2, 6] {
+            let mut workers = Vec::new();
+            let mut last = None;
+            for i in 0..=12 {
+                table.early[1][3][2] = 190 + i;
+                let start = Instant::now();
+                let rx = Response::prepare(table.clone(), taps.clone(), RATE, seconds as f32, 0.).unwrap();
+                let response = rx.recv().unwrap().unwrap();
+                let us = start.elapsed().as_secs_f64() * 1e6;
+                if i == 0 {
+                    eprintln!("{seconds} s first worker including spawn and delivery {us:.2} us");
+                } else {
+                    workers.push(us);
+                }
+                last = Some(response);
+            }
+            report(&format!("{seconds} s worker including spawn and delivery"), workers);
+            let scene = last.unwrap();
+            let mut diffuse = scene.clone();
+            diffuse.early = Arc::default();
+            let frames: Arc<[Frame]> =
+                (0..seconds * RATE as usize).map(|i| [input[i % 512], input[(i * 13 + 17) % 512]]).collect();
+            let mut workers = Vec::new();
+            let mut last = None;
+            for _ in 0..12 {
+                let recording = frames.clone();
+                let start = Instant::now();
+                let response =
+                    std::thread::spawn(move || Response::from_samples(&recording, RATE)).join().unwrap().unwrap();
+                workers.push(start.elapsed().as_secs_f64() * 1e6);
+                last = Some(response);
+            }
+            report(&format!("{seconds} s recording including spawn and join"), workers);
+            let cases = [
+                ("four directions + 24 taps", scene),
+                ("four directions", diffuse),
+                ("stereo recording", last.unwrap()),
+            ];
+            for (name, response) in cases {
+                let mut unit = Unit::new(&Place::Response(response), RATE);
+                let mut costs = Vec::with_capacity(1200);
+                // Fill both rings before taking any samples.
+                for _ in 0..640 {
+                    unit.process(black_box(&input), black_box(&mut output));
+                }
+                for _ in 0..1200 {
+                    let start = Instant::now();
+                    unit.listen(black_box(Listener::default()), RATE);
+                    unit.process(black_box(&input), &mut output);
+                    black_box(&output);
+                    costs.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+                report_blocks(&format!("{seconds} s, {name}, 512 frames"), costs);
+            }
+        }
+    }
 }
