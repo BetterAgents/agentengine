@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Camera, Eye, Hidden, library::Library, places::Places, sky::Weather};
+use crate::{Camera, Eye, Hidden, Material, library::Library, places::Places, sky::Weather};
 use agentengine_core::Result;
 use agentengine_reflect::{json, parse};
 use agentengine_world::{Transform, Types, World};
@@ -49,13 +49,11 @@ material = { roughness = 0.12, polish = true }
         (2, "sky.air.shadows"),
         (2, "sky.air.sun"),
         (3, "sky.cover"),
-        (4, "sky.reflections"),
         (5, "sky.rays"),
         (6, "sky.upscale"),
         (8, "air.shadow"),
         (10, "mirror_room"),
         (13, "blocks_light"),
-        (15, "material.polish"),
     ] {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -63,7 +61,7 @@ material = { roughness = 0.12, polish = true }
             "{field}: {faults:?}"
         );
     }
-    assert_eq!(faults.len(), 10, "{faults:?}");
+    assert_eq!(faults.len(), 8, "{faults:?}");
     for name in ["auto", "fsr", "metalfx", "dlss"] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
@@ -89,9 +87,9 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mist = world.spawn("mist");
     world.with(mist, Air { shadow: 0.5, ..Air::default() });
     let mut faults = Vec::new();
-    check(&world, &sky, true, &mut faults);
+    check(&world, &sky, &mut faults);
     assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
-    assert!(faults.iter().any(|f| f.cause.contains("panel") && f.cause.contains("material.polish")));
+    assert!(faults.iter().all(|f| !f.cause.contains("polish") && !f.cause.contains("reflections")));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
     let library = Library::from_origin(Default::default(), crate::library::Origin::Cooked(None));
@@ -131,3 +129,20 @@ fn the_new_overlays_leave_a_picture_alone() {
     }
     assert_eq!(marks, crate::Marks::default());
 }
+
+#[test]
+fn screen_reflections_and_polish_can_be_set_independently() -> Result<()> {
+    let sky: Sky = parse(&json!({"reflections": {"screen": true}}))?;
+    assert_eq!(sky.reflections, Some(Reflections { screen: true, fine: false }));
+    let sky: Sky = parse(&json!({"reflections": {"screen": true, "fine": true}}))?;
+    let look: Material = parse(&json!({"polish": true, "wet": 0.8}))?;
+    assert!(look.polish);
+    assert_eq!(look.wet, 0.8);
+    let mirrors = render::Mirrors::from(sky.reflections.unwrap());
+    assert!(mirrors.screen && mirrors.fine);
+    let fault = parse::<Sky>(&json!({"reflections": {"scren": true}})).unwrap_err();
+    assert!(fault.cause.contains("scren") && fault.fix.contains("screen"), "{fault}");
+    Ok(())
+}
+
+mod polish;

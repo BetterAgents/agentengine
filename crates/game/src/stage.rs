@@ -132,7 +132,7 @@ impl Skin {
         let lit = look.finish == Finish::Lit && rich.is_none();
         Self {
             finish: look.finish,
-            polish: look.polish,
+            polish: look.polish && look.finish == Finish::Lit,
             texture: look.texture.clone().filter(|_| !look.finish.transparent() && rich.is_none()),
             normal: look.normal.clone().filter(|_| lit).map(|file| (file, 1f32.to_bits())),
             file: None,
@@ -499,7 +499,7 @@ impl Stage {
         ];
         // The versions of another world could be the same.
         let compare = exact || self.versions != versions;
-        crate::look::lighting::check(world, sky, exact || versions[1] != self.versions[1], &mut self.faults);
+        crate::look::lighting::check(world, sky, &mut self.faults);
         if map.is_some() && compare {
             self.departed(world);
         }
@@ -1971,7 +1971,7 @@ fn leaves(file: &agentengine_assets::Model, i: usize) -> Option<Material> {
 /// The material that somebody has given to a figure, for all of its parts.
 fn whole(own: &Material, library: &Library) -> render::Material {
     let mut material = figure_material(own, library);
-    material.polish = own.polish;
+    material.polish = own.polish && own.finish == Finish::Lit;
     material
 }
 

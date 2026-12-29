@@ -289,7 +289,6 @@ impl Material {
     /// See [`hollow`].
     pub(crate) fn told(&self, value: &Value, reader: &mut Reader) {
         hollow(self.like.as_ref(), value, self, &Self::default(), &[], reader);
-        crate::look::lighting::read(self, value, reader);
     }
 }
 
