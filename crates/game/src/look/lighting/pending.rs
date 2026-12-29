@@ -11,8 +11,13 @@ pub(crate) trait Pending {
 
 impl Pending for Sky {
     fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        if self.rays.is_some_and(|rays| rays.mirrors) {
-            tell("sky.rays.mirrors");
+        if let Some(rays) = self.rays {
+            if rays.mirrors {
+                tell("sky.rays.mirrors");
+            }
+            if rays.sun {
+                tell("sky.rays.sun");
+            }
         }
         if self.upscale != Upscale::Off {
             tell("sky.upscale");
@@ -21,6 +26,10 @@ impl Pending for Sky {
 }
 
 fn fault(field: &str) -> Fault {
+    if field == "sky.rays.sun" {
+        return Fault::new(format!("`{field}` was tried and put aside, because shadow maps are faster and cleaner"))
+            .fix(format!("leave out `{field}`, `shadows = true` in the sky is enough"));
+    }
     Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
 

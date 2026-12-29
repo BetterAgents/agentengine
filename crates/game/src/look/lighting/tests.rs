@@ -66,7 +66,7 @@ fn settings_that_are_not_ready_name_the_field_and_the_line() {
 air = { density = 0.02, shadows = true, sun = 1 }
 cover = { amount = 0.45, size = 600, height = 1500, wind = [6, 2], shade = 0.7, seed = 3, draw = true }
 reflections = { screen = true, fine = false }
-rays = { mirrors = true, probes = true }
+rays = { mirrors = true, probes = true, sun = false }
 upscale = "auto"
 [entities.mist]
 air = { size = [8, 2, 8], density = 0.4, shadow = 1 }
@@ -189,20 +189,24 @@ fn screen_reflections_and_polish_can_be_set_independently() -> Result<()> {
 mod polish;
 
 #[test]
-fn a_ray_scene_is_explicit_and_an_unavailable_use_has_its_own_fault() -> Result<()> {
+fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Result<()> {
     let mut world = World::new();
     let id = world.spawn("outside");
     world.with(id, Sky::default());
     assert!(!crate::overlays::rays::requested(Some(&world)));
     let sky = parse::<Sky>(&json!({"rays":{}}))?;
     assert_eq!(sky.rays, Some(Rays::default()));
-    assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false}}))?);
+    assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false,"sun":false}}))?);
     world.with(id, sky);
     assert!(crate::overlays::rays::requested(Some(&world)));
     let active = parse::<Sky>(&json!({"rays":{"probes":true}}))?;
     assert_eq!(active.rays, Some(Rays { probes: true, ..Default::default() }));
-    let fault = parse::<Sky>(&json!({"rays":{"mirrors":true}})).unwrap_err();
-    assert!(fault.cause.contains("sky.rays.mirrors") && !fault.fix.is_empty(), "{fault}");
+    for key in ["mirrors", "sun"] {
+        let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
+        assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
+        assert!(!fault.fix.is_empty());
+        assert_eq!(fault.cause.contains("not built yet"), key == "mirrors", "{fault}");
+    }
     Ok(())
 }
 
