@@ -23,10 +23,9 @@ listener transforms. The simulation has no audio dependency.
   Vorbis seeks use a page and preroll for exact overlap. Live underruns
   advance the transport and discard stale samples on recovery. Offline
   rendering waits for the decoder outside the callback.
-- `Spatial` uses a 0.5 global panning strength. Supply an orthonormal
-  listener basis. `Bus` zero is master. Each other bus sends to an earlier
-  bus. There are 16 buses, 256 voices and 1024 command slots. Full queues
-  return a Fault. Overlapping plays of one ID fade the oldest voices first.
+- `Spatial` uses a 0.5 global panning strength. Supply an orthonormal listener basis. `Bus` zero is master. Each other
+  bus sends to an earlier bus. There are 16 buses, 256 voices and 1024 command slots. Full queues return a Fault.
+  Overlapping plays of one ID fade the oldest voices first.
   A 257th voice replaces one that fades out, else the oldest that ends by itself, else the oldest loop.
 - `Controller::room(slot, Some(Place::Network(Reverb::CAVE)))` puts a place into one
   of two slots. Each has early reflections and a tail of sixteen delays with a decay
