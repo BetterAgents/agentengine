@@ -22,8 +22,9 @@ use agentengine_audio::{
 };
 use agentengine_core::{Result, Tick, Vec3};
 use agentengine_world::Entity;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -52,81 +53,93 @@ fn load(name: &str, library: &Library) -> Result<Clip> {
 /// edit. A voice that plays has the samples itself.
 #[derive(Default)]
 struct Clips {
-    /// The content of each name until a file changes, and `None` for what cannot be played.
-    names: HashMap<String, Option<String>>,
-    sounds: HashMap<String, Recording>,
+    /// What each name stands for until a file changes, and `None` for what cannot be played.
+    names: HashMap<String, Option<Rc<Recording>>>,
+    /// The same by content.
+    sounds: HashMap<Rc<str>, Rc<Recording>>,
 }
 
 struct Recording {
+    content: Rc<str>,
     /// It is compressed: if it goes on, it is decoded while it plays.
     streams: bool,
     /// Made for the first who needs all samples at once.
-    clip: Option<Clip>,
+    clip: OnceCell<Clip>,
 }
 
 impl Clips {
     /// Files have changed. Only what still sounds is worth keeping, for it can be asked for again.
     fn forget(&mut self) {
         self.names.clear();
-        self.sounds.retain(|_, sound| sound.clip.as_ref().is_some_and(Clip::shared));
+        self.sounds.retain(|_, sound| sound.clip.get().is_some_and(Clip::shared));
     }
 
     /// What a name stands for now.
-    fn content(&mut self, name: &str, library: &Library) -> Option<String> {
+    fn recording(&mut self, name: &str, library: &Library) -> Option<Rc<Recording>> {
         if let Some(known) = self.names.get(name) {
             return known.clone();
         }
-        let content = self.read(name, library);
-        self.names.insert(name.to_owned(), content.clone());
-        content
+        let sound = self.read(name, library);
+        self.names.insert(name.to_owned(), sound.clone());
+        sound
     }
-    fn read(&mut self, name: &str, library: &Library) -> Option<String> {
+    fn read(&mut self, name: &str, library: &Library) -> Option<Rc<Recording>> {
         let own = is_own(name, library);
         let content = if own { format!("own:{name}") } else { library.sound_blob(name)? };
-        if !self.sounds.contains_key(&content) {
-            // The file decides, and not its ending: a mod is read as samples.
-            let streams = !own && library.sound(name).ok()?.codec == Codec::Vorbis;
-            let clip = if streams { None } else { Some(load(name, library).ok()?) };
-            self.sounds.insert(content.clone(), Recording { streams, clip });
+        if let Some(known) = self.sounds.get(&*content) {
+            return Some(known.clone());
         }
-        Some(content)
+        // The file decides, and not its ending: a mod is read as samples.
+        let streams = !own && library.sound(name).ok()?.codec == Codec::Vorbis;
+        let clip = if streams { OnceCell::new() } else { load(name, library).ok()?.into() };
+        let sound = Rc::new(Recording { content: content.into(), streams, clip });
+        self.sounds.insert(sound.content.clone(), sound.clone());
+        Some(sound)
     }
 
     /// All samples at once, for a short sound.
     fn clip(&mut self, name: &str, library: &Library) -> Option<Clip> {
-        let content = self.content(name, library)?;
-        let sound = self.sounds.get_mut(&content)?;
-        if sound.clip.is_none() {
-            sound.clip = load(name, library).ok();
-            if sound.clip.is_none() {
-                self.names.insert(name.to_owned(), None);
-            }
+        let sound = self.recording(name, library)?;
+        self.samples(name, &sound, library)
+    }
+    fn samples(&mut self, name: &str, sound: &Recording, library: &Library) -> Option<Clip> {
+        if let Some(clip) = sound.clip.get() {
+            return Some(clip.clone());
         }
-        self.sounds.get(&content)?.clip.clone()
+        let Ok(clip) = load(name, library) else {
+            self.names.insert(name.to_owned(), None);
+            return None;
+        };
+        Some(sound.clip.get_or_init(|| clip).clone())
     }
 
     /// The compressed bytes of what is decoded while it plays.
     fn stream(&mut self, name: &str, library: &Library) -> Option<Music> {
-        let content = self.content(name, library)?;
-        if !self.sounds.get(&content)?.streams {
-            return None;
-        }
-        Some(library.sound(name).ok()?.into())
+        self.recording(name, library)?.music(name, library)
     }
 
-    /// Something without an end.
-    fn going(&mut self, name: &str, library: &Library) -> Option<Source> {
-        if let Some(music) = self.stream(name, library) {
-            return Source::ogg(music, true, 0.).ok();
-        }
-        let clip = self.clip(name, library)?;
-        let count = clip.frames().len();
-        clip.looping(LoopMode::Forward, 0, count).ok().map(Source::from)
+    /// Something without an end, and its content.
+    fn going(&mut self, name: &str, library: &Library) -> Option<(Source, Rc<str>)> {
+        let sound = self.recording(name, library)?;
+        let source = if let Some(music) = sound.music(name, library) {
+            Source::ogg(music, true, 0.).ok()?
+        } else {
+            let clip = self.samples(name, &sound, library)?;
+            let count = clip.frames().len();
+            clip.looping(LoopMode::Forward, 0, count).ok()?.into()
+        };
+        Some((source, sound.content.clone()))
     }
 
-    /// The same as [`content`](Self::content) for each layer of a piece, if none is missing.
-    fn contents(&mut self, piece: &Piece, library: &Library) -> Option<Vec<String>> {
-        piece.layers.values().map(|layer| self.content(&layer.file, library)).collect()
+    /// The content of each layer of a piece, if none is missing.
+    fn contents(&mut self, piece: &Piece, library: &Library) -> Option<Vec<Rc<str>>> {
+        piece.layers.values().map(|layer| Some(self.recording(&layer.file, library)?.content.clone())).collect()
+    }
+}
+
+impl Recording {
+    fn music(&self, name: &str, library: &Library) -> Option<Music> {
+        if self.streams { Some(library.sound(name).ok()?.into()) } else { None }
     }
 }
 
@@ -204,7 +217,7 @@ struct Start {
     own: Player,
     source: Source,
     /// The entity of a sound that goes on, and the content of its file.
-    looping: Option<(Entity, String)>,
+    looping: Option<(Entity, Rc<str>)>,
     following: Option<Following>,
     flight: Option<Flight>,
     /// Whether its beginning takes time to get here. A loop that has sounded before is heard at once.
@@ -292,7 +305,7 @@ struct Going {
     id: u32,
     name: String,
     /// What it has begun with, and whether files have changed since that was compared.
-    content: String,
+    content: Rc<str>,
     check: bool,
     /// From 0 to 1, and then back to 0 before it ends.
     level: f32,
@@ -1061,7 +1074,7 @@ impl Speaker {
             // Another recording is heard at once below, so this one fades without the way to the ear.
             let replaced = std::mem::take(&mut one.check) && !one.ends && {
                 let file = lasting(&one.name, Some(one.entity), library);
-                self.clips.content(&file, library).as_ref() != Some(&one.content)
+                self.clips.recording(&file, library).is_none_or(|now| now.content != one.content)
             };
             if !one.ends
                 && !cancelled
@@ -1142,8 +1155,7 @@ impl Speaker {
                 continue;
             }
             let file = lasting(&sound.name, Some(entity), library);
-            let Some(source) = self.clips.going(&file, library) else { continue };
-            let Some(content) = self.clips.content(&file, library) else { continue };
+            let Some((source, content)) = self.clips.going(&file, library) else { continue };
             let id = self.next_id();
             // Quiet at first, so that the beginning of a level is no bang.
             // A single picture of emission can end before the very first
@@ -1354,7 +1366,7 @@ struct Band {
 struct Opening {
     tune: Tune,
     piece: Piece,
-    contents: Vec<String>,
+    contents: Vec<Rc<str>>,
     /// The compressed layers, each with its first samples ready.
     streams: Receiver<Result<Vec<Source>>>,
     /// The others and their places. They wait, so that all begin together.
@@ -1365,7 +1377,7 @@ struct Playing {
     tune: Tune,
     piece: Piece,
     /// What its layers have begun with.
-    contents: Vec<String>,
+    contents: Vec<Rc<str>>,
     ids: Vec<u32>,
     plays: Vec<Playback>,
     levels: Vec<f32>,
@@ -1489,7 +1501,7 @@ impl Band {
         for (place, layer) in piece.layers.values().enumerate() {
             if !alone && let Some(music) = clips.stream(&layer.file, library) {
                 streams.push(music);
-            } else if let Some(source) = clips.going(&layer.file, library) {
+            } else if let Some((source, _)) = clips.going(&layer.file, library) {
                 samples.push((place, source));
             } else {
                 self.failed = Some(tune.name);
@@ -1538,7 +1550,7 @@ impl Band {
         &mut self,
         tune: Tune,
         piece: Piece,
-        contents: Vec<String>,
+        contents: Vec<Rc<str>>,
         sources: Vec<Source>,
         at: Option<Moment>,
         controller: &mut Controller,

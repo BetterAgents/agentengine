@@ -1135,14 +1135,14 @@ fn time_house() {
     }
     let mut stage = house();
     let clip = load("house.wav", &stage.library).unwrap();
-    let content = stage.library.sound_blob("house.wav").unwrap();
+    let content: Rc<str> = stage.library.sound_blob("house.wav").unwrap().into();
     let mut cold = Vec::new();
     for _ in 0..40 {
         let (controller, mixer) = Mixer::new(RATE);
         stage.room = Offline::new(mixer);
         stage.speaker = Speaker::with(controller, Device::Opening(None));
         stage.speaker.refresh(&stage.library);
-        let ready = Recording { streams: false, clip: Some(clip.clone()) };
+        let ready = Rc::new(Recording { content: content.clone(), streams: false, clip: clip.clone().into() });
         stage.speaker.clips.sounds.insert(content.clone(), ready);
         cold.push(sample(&mut stage));
         assert_eq!(stage.speaker.going.len(), 64);
@@ -1315,7 +1315,7 @@ fn a_loop_through_a_door_restarts_only_when_its_recording_changes() -> Result<()
     assert!(voices[0].ends && !voices[1].ends);
     assert_ne!(voices[1].id, id);
     assert_ne!(voices[1].content, recording);
-    assert_eq!(Some(&voices[1].content), stage.library.sound_blob("notes.wav").as_ref());
+    assert_eq!(Some(&*voices[1].content), stage.library.sound_blob("notes.wav").as_deref());
     let stock = voices[1].id;
     assert!(loud(&stage.listen(24)) > 0.001);
     assert_eq!(stage.speaker.going.len(), 1);
@@ -1558,8 +1558,8 @@ fn a_compressed_layer_and_samples_begin_together() -> Result<()> {
     let (mut control, mut reference) = Mixer::new(RATE);
     let compressed = stage.library.sound("high")?;
     let mut ready = Source::ogg_group(vec![compressed.into()], true, 0.)?.recv().unwrap()?;
-    let low = stage.speaker.clips.going("low", &stage.library).unwrap();
-    let again = stage.speaker.clips.going("low", &stage.library).unwrap();
+    let low = stage.speaker.clips.going("low", &stage.library).unwrap().0;
+    let again = stage.speaker.clips.going("low", &stage.library).unwrap().0;
     let players = [0.2, 1., 0.7].into_iter().enumerate().map(|(index, volume)| Player {
         id: index as u32,
         volume_db: level(volume),
