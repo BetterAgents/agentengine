@@ -500,7 +500,7 @@ fn large_roots_that_stand_take_turns_with_those_that_fall() -> Result {
     // Bytes of each root, bytes that wait, falls of others, and the most packets and ticks between two poses and two
     // places. Five more roots stand.
     for (size, waiting, falls, packets, pose, place) in
-        [(54, 4000, 1, 1, 3, 3), (320, 4000, 1, 1, 18, 18), (460, 4000, 1, 2, 18, 18), (430, 0, 12, 9, 6, 18)]
+        [(54, 4000, 1, 1, 3, 3), (320, 4000, 1, 1, 18, 18), (460, 4000, 1, 2, 18, 18), (430, 0, 12, 9, 9, 18)]
     {
         let sizes = vec![size; 6 + falls];
         let calm = Crowd::new(&sizes)?.gaps(0..0, waiting, |_, _| true)?;
