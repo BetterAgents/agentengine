@@ -174,3 +174,29 @@ fn a_thin_wire_keeps_its_shadow() -> Result<()> {
     }
     Ok(())
 }
+
+/// Nearly full shadow is not full shadow: the narrow gaps in a roof of boards light the floor below, blurred together.
+#[test]
+fn light_through_narrow_gaps_reaches_the_floor() -> Result<()> {
+    let mut stage = Stage::new(true, 2048)?;
+    let (apart, gap) = (0.4, 0.03);
+    for (high, tests) in [40., 60.].into_iter().flat_map(|high| [None, Some(4), Some(6)].map(|tests| (high, tests))) {
+        let turn = 0.3;
+        // The boards run the way the light falls, so that it meets the gaps in their full width.
+        let basis = Basis::from_axis_angle(Vec3::UP, turn);
+        let mut scene = stage.ground(0.)?;
+        let board = cuboid(Vec3::new(apart - gap, 0.02, 24.))?;
+        for i in -30..=30 {
+            let origin = basis * Vec3::new(apart * i as f32, 3., 0.);
+            scene.add(Node::from(board.clone()).material(stage.grey()).at(Transform3D { basis, origin }));
+        }
+        let left = stage.left(&scene, stage.view(high, turn, 2.5), Shadows { tests, ..shadows() })?;
+        let mean = left.iter().sum::<f32>() / left.len() as f32;
+        let open = gap / apart;
+        assert!(
+            (mean - open).abs() < 0.2 * open,
+            "sun {high}, tests {tests:?}: {mean} of the light reaches the floor through gaps of {open}"
+        );
+    }
+    Ok(())
+}
