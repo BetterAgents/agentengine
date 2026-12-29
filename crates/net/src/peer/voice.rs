@@ -252,11 +252,22 @@ impl Cutoff {
     // A previous turn of the counter cannot supersede a new boundary. For
     // the same number use the earlier deadline, even if a copy arrived late.
     fn advances((last, time): (u16, Instant), n: u16, end: Instant, now: Instant) -> bool {
-        // The lifetime carried by a grant may be a fraction of a turn.
-        // Compare any old deadline with the time of installation itself.
-        time <= now
-            || (time.duration_since(end) < Self::HALF_TURN
-                && (newer(n, last) || (n == last && end <= time) || (n.wrapping_sub(last) == 1 << 15 && end > time)))
+        if time <= now {
+            return true;
+        }
+        if time.saturating_duration_since(end) >= Self::HALF_TURN {
+            return false;
+        }
+        if n == last {
+            return end <= time;
+        }
+        // The two deadlines are a half turn after their respective frames.
+        // A grant arriving after a long gap can be just over a half turn
+        // ahead of a delayed receipt that is still live. Centre the wrap
+        // comparison on the elapsed frames, preserving newer local speech
+        // when the grant itself is late.
+        let distance = Duration::from_millis(u64::from(n.wrapping_sub(last)) * 20);
+        distance < Self::HALF_TURN + end.saturating_duration_since(time)
     }
 
     fn include_until(&mut self, n: u16, end: Instant, now: Instant) {
@@ -1468,11 +1479,19 @@ mod tests {
         // Try old receipts that expire before, at and just after the grant.
         // The boundary must bar frame 99 and admit the next talk spurt.
         let arrived = at(655_520);
-        for old in [at(100), at(160), at(170)] {
+        for (old, prior) in [
+            (at(100), 32_868),
+            (at(160), 32_868),
+            (at(170), 32_868),
+            (at(170), 32_867),
+            (at(200), 32_866),
+            (at(200), 32_869),
+            (at(200), 32_870),
+        ] {
             let mut window = Received::default();
             let mut guest = Cutoff::default();
-            assert!(window.fresh(2, 32_868, old));
-            assert!(guest.admit(32_868, old, false));
+            assert!(window.fresh(2, prior, old));
+            assert!(guest.admit(prior, old, false));
             guest.revoke();
             let (n, end) = grant.boundary(1, arrived)?.unwrap();
             window.exclude(n, end, arrived);
