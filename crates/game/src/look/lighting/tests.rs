@@ -1,7 +1,7 @@
 use super::super::SkyAir;
 use super::*;
 use crate::{Camera, Eye, Hidden, Material, library::Library, places::Places, sky::Weather};
-use agentengine_core::Result;
+use agentengine_core::{Result, Tick};
 use agentengine_reflect::{json, parse};
 use agentengine_world::{Transform, Types, World};
 
@@ -67,7 +67,7 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    let pending = [(3, "sky.cover"), (5, "sky.rays.mirrors"), (6, "sky.upscale")];
+    let pending = [(5, "sky.rays.mirrors"), (6, "sky.upscale")];
     for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -102,13 +102,13 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     world.with(mist, Air { shadow: 0.5, ..Air::default() });
     let mut faults = Vec::new();
     check(&world, &sky, None, &mut faults);
-    assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
-    assert!(faults.iter().all(|f| !["polish", "reflections", "sky.rays.probes"].iter().any(|n| f.cause.contains(n))));
+    let built = ["sky.cover", "polish", "reflections", "sky.rays.probes"];
+    assert!(faults.iter().all(|f| built.iter().all(|name| !f.cause.contains(name))));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
     let library = Library::from_origin(Default::default(), crate::library::Origin::Cooked(None));
     let eye = Eye::looking(Vec3::BACK, Vec3::ZERO, Camera::default());
-    let mut env = Weather::default().light(&sky, &eye, None, true, None, &library).environment;
+    let mut env = Weather::default().light(&sky, &eye, None, true, Tick(0), false, &library).environment;
     let places = Places::default();
     crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
     let grid = world.spawn("grid");

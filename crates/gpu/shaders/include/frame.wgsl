@@ -20,6 +20,8 @@ struct AirNumbers {
     behind: vec3f,
     // Of the camera above the ground of the air.
     height: f32,
+    // `frame.ambient`, but grey below drawn clouds.
+    ambient: vec3f,
 }
 
 struct Frame {
@@ -93,7 +95,7 @@ struct Frame {
     before_clip: mat4x4f,
     // Offset of both layers in tiles at the floating origin.
     cover_offset: vec4f,
-    // Tiles per metre, amount, softness, shade.
+    // Tiles per metre (negative for a soft sun), noise threshold, edge width (positive to draw), shade.
     cover: vec4f,
     cover_height: f32,
     time_before: f32,

@@ -186,6 +186,8 @@ pub struct Bindings {
     axes: BTreeMap<String, Vec<String>>,
     dead: f64,
     list: List,
+    #[cfg(feature = "voice")]
+    mic: bool,
 }
 
 /// How a page shows the bindings.
@@ -210,11 +212,25 @@ pub(crate) enum Line {
 
 impl Default for Bindings {
     fn default() -> Self {
-        Self { actions: BTreeMap::new(), axes: BTreeMap::new(), dead: 0.2, list: List::default() }
+        Self {
+            actions: BTreeMap::new(),
+            axes: BTreeMap::new(),
+            dead: 0.2,
+            list: List::default(),
+            #[cfg(feature = "voice")]
+            mic: false,
+        }
     }
 }
 
 impl Bindings {
+    /// A value supplied by the room, with no keys on the player's binding page.
+    #[cfg(feature = "voice")]
+    pub(crate) fn microphone(&mut self) {
+        self.mic = true;
+        self.axes.insert("mic".into(), Vec::new());
+    }
+
     /// Keys are called as on an American keyboard: `space`, `a`, `left`, `f1`. Others are `mouse left`,
     /// `pad south`, `pad left trigger`.
     pub fn action<const N: usize>(&mut self, name: &str, sources: [&str; N]) -> &mut Self {
@@ -894,6 +910,9 @@ impl Controls {
         if !self.parsed.axes.contains_key(name) && Range::parse(name).is_err() {
             return Err(self.missing("axis", name, self.parsed.axes.keys()));
         }
+        #[cfg(feature = "voice")]
+        let value =
+            if name == "mic" && self.bindings.mic { value.map(|v| f64::from(mic_byte(v)) / 255.) } else { value };
         self.notice_name(name);
         self.stick(name, value.unwrap_or(0.).clamp(-1., 1.));
         match value {
@@ -901,6 +920,16 @@ impl Controls {
             None => self.axes.remove(name),
         };
         Ok(())
+    }
+    /// Called immediately before sampling input, and only by an opted-in room.
+    #[cfg(feature = "voice")]
+    pub(crate) fn microphone(&mut self, level: f32) {
+        let value = f64::from(mic_byte(f64::from(level))) / 255.;
+        if let Some(old) = self.axes.get_mut("mic") {
+            *old = value;
+        } else {
+            self.axes.insert("mic".into(), value);
+        }
     }
     /// On the canvas.
     pub(crate) fn point(&mut self, at: Vec2) {
@@ -1001,6 +1030,11 @@ impl Controls {
     }
 }
 
+#[cfg(feature = "voice")]
+fn mic_byte(level: f64) -> u8 {
+    if level.is_finite() { (level.clamp(0., 1.) * 255.).round() as u8 } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1047,25 @@ mod tests {
     fn key(name: &str, down: bool) -> Input {
         let Source::Key(code) = Source::parse(name).unwrap() else { panic!("{name}") };
         Input::Key { code, label: code, down, repeat: false }
+    }
+
+    #[test]
+    #[cfg(feature = "voice")]
+    fn an_existing_axis_named_mic_is_unchanged_until_opt_in() -> Result {
+        let mut bindings = Bindings::default();
+        bindings.axis("mic", []);
+        let mut original = Controls::new(bindings.clone())?;
+        original.push("mic", Some(-0.75))?;
+        assert_eq!(original.axis("mic"), -0.75);
+        bindings.microphone();
+        let mut chat = Controls::new(bindings)?;
+        chat.push("mic", Some(-0.75))?;
+        assert_eq!(chat.axis("mic"), 0.);
+        chat.microphone(0.5);
+        assert_eq!(chat.axis("mic"), 128. / 255.);
+        chat.microphone(f32::NAN);
+        assert_eq!(chat.axis("mic"), 0.);
+        Ok(())
     }
 
     #[test]

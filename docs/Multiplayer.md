@@ -337,6 +337,108 @@ room. `cargo test -p agentengine-net --features relay-tests` starts a temporary 
 The latter test checks relay-only privacy and a direct path after relay-assisted connection.
 After the relay restarts, the same room admits a guest without UDP while its first guest stays direct.
 
+## Voice chat
+
+Add `"voice"` and `"p2p"` to the features of `agentengine-game` for a live room.
+Voice is off by default. In the game's existing `Game::settings`, turn on push to talk.
+Here music drops by up to 6 dB while someone is audible.
+
+```rust
+# use agentengine_game::prelude::*;
+fn settings(settings: &mut Settings) {
+    settings.voice.on = true;
+    settings.voice.duck_db = -6.;
+}
+```
+
+**Choose a host you trust.** The host receives the speech and chooses who gets it.
+The host can hear even a whisper meant for one player. A relay does not change this.
+A recipient can make a separate recording.
+
+### Choose the listeners
+
+By default everyone in the room can hear everyone else, at a steady level
+(`net::Hears::Plain`). For nearby team chat, implement `Multiplayer::hears`. In this
+example the game keeps two maps keyed by `net::PeerId`. One holds team numbers
+and the other holds the current entity for each player.
+
+```rust
+# use agentengine_game::prelude::*;
+# use std::collections::BTreeMap;
+# struct Round { teams: BTreeMap<net::PeerId, u8>, players: BTreeMap<net::PeerId, Entity> }
+# impl Round {
+fn hears(&self, speaker: net::PeerId, listener: net::PeerId) -> net::Hears {
+    let Some(team) = self.teams.get(&listener) else { return net::Hears::No };
+    if self.teams.get(&speaker) != Some(team) {
+        return net::Hears::No;
+    }
+    self.players.get(&speaker).copied().map_or(net::Hears::No, net::Hears::At)
+}
+# }
+```
+
+The host checks the rule ten times a second of game time and when membership or
+permissions change. A closed route stops forwarding packets. A player joining or
+leaving can briefly interrupt speech while the new listeners are confirmed.
+The listening game uses its own world to place
+the speaker. Return `At` for `(listener, listener)` to place the ear too. Otherwise
+it follows the map anchor or the listener's single owned root. A missing place,
+incompatible dimensions or a distance at or beyond `settings.voice.range` (20 metres
+by default) closes a placed route. It opens again at 95 % of that distance. Packets that
+the network already has can still arrive after a route closes, and the listener drops them. Walls and doors shape the sound. Use `No` for
+privacy, since a sound behind a wall can still be heard.
+
+### Let the player decide
+
+Joining a room opens no microphone. Press **V** to request it. After the notice
+appears, **Enter** or **Y** allows capture, **Esc** or **N** keeps the player listening
+only. Hold the talk key through the notice, or press it again after accepting. The system
+can ask as well, when the microphone opens for the first time. A game that asks the system
+itself does so in `settings.voice.permission`, and a release cancels the request while that
+returns `false`. Speech can continue for 200 ms after a talk release. If the game stands
+still for 1 s, the microphone closes, and push to talk needs a fresh press. With `settings.voice.open = true`, the same deliberate start
+enables automatic speech detection until the player leaves or switches windows.
+Localize the notice with `settings.voice.notice`. Keep the host warning, the mode
+and the answer keys visible.
+
+Use the live `Connection` in `Multiplayer::local` for player controls. Identify a player
+with a `PeerId`. A vacant voice slot can be given to somebody else.
+
+| Player action | Call on the connection |
+| --- | --- |
+| Show a speaking indicator | `room.speaking(peer)` measures audible speech from 0 to 1. |
+| Silence one player | `room.mute(peer, true)?` stops reception. Pass `false` to undo it. |
+| Set a slider | `room.volume(peer, gain)?` accepts 0 to 2. Zero closes reception. |
+| Stop both directions | `room.block(peer, true)?` also remembers the identity in the local profile. Guests rely on the host for other guests' identities. |
+| Select a microphone | `room.microphone(Some(name))?` asks again on the next press. `None` selects the source in `settings.voice.from`, or the system default without one. |
+
+When `room.voice()` returns `Some(chat)`, use `chat.consent()` for the prompt state,
+`chat.devices()?` on opening the input menu and `chat.state()` for levels and faults.
+A dedicated host has no local chat. If the input fails, incoming speech can continue.
+Check microphone access, the selected device and its mute switch. For a custom source,
+supply a `settings.voice.from` factory. To carry audio through a game's own service, install a
+`voice::RoomLine` with `Voice::with_line` on the host and every guest.
+Enforce the host's latest `Routes` before
+forwarding and clear queued packets on revocation, replacement or departure.
+
+Speech takes 40 ms on top of the network, plus a waiting buffer that follows the jitter and
+the buffer of the device. In simulated rooms with 80 ms of delay and 80 ms of jitter for each
+leg, a word usually starts after 210 ms between host and guest, and after 270 ms between two
+guests. There, with 5 % loss, up to 9 of 40 words took longer than 310 ms, at most 360 ms.
+
+The identity and the blocked players are in the saves folder. During development two copies
+of a game that run from one folder can meet: the second one says so and gets a new identity
+until it ends, so nobody can block it for longer. If the file is damaged, only the voice of that
+player is off, and `chat.state().fault` says how to repair it.
+
+An exported Mac app with `voice` and `p2p` tells the system why it asks for the microphone.
+If you sign it with the hardened runtime, add the entitlement
+`com.apple.security.device.audio-input`.
+
+With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
+The game can include it in ordinary input, so other players and replays can see the
+level. The engine keeps speech samples out of game state, saves, recordings and film.
+
 ## Design
 
 See [movement prediction](Prediction.md) for the working motor API, tick algorithm and physics tests.

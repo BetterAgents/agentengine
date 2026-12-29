@@ -393,6 +393,7 @@ impl<G: Multiplayer> Client<G> {
         self.history = History::new(self.grant);
         self.replica.cuts = self.replica.local.values().copied().collect();
         session.places.cut(&self.replica.cuts);
+        session.motion_history.cut(&self.replica.cuts);
         for &e in &self.replica.cuts {
             session.past.forget(e);
             self.vis.forget(e);
