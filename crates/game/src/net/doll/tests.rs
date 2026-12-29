@@ -497,16 +497,20 @@ fn many_falls_get_coarser_and_neither_a_root_nor_the_own_fall_waits_for_them() -
 /// A few large roots fill a packet, so those with a pose could take everything that the link has room for.
 #[test]
 fn large_roots_that_stand_take_turns_with_those_that_fall() -> Result {
-    // Bytes of each root, bytes that wait, falls of others, and the most packets and ticks between two poses and two
-    // places. Five more roots stand.
-    for (size, waiting, falls, packets, pose, place) in
-        [(54, 4000, 1, 1, 3, 3), (320, 4000, 1, 1, 18, 18), (460, 4000, 1, 2, 18, 18), (430, 0, 12, 9, 9, 18)]
-    {
-        let sizes = vec![size; 6 + falls];
+    // Bytes of each root, bytes that wait, others that fall and that stand, and the most packets and ticks between two
+    // poses and two places.
+    for (size, waiting, falls, stand, packets, pose, place) in [
+        (54, 4000, 1, 5, 1, 3, 3),
+        (320, 4000, 1, 5, 1, 18, 18),
+        (320, 4000, 1, 20, 1, 63, 63),
+        (460, 4000, 1, 5, 2, 18, 18),
+        (430, 0, 12, 5, 9, 9, 18),
+    ] {
+        let sizes = vec![size; 1 + falls + stand];
         let calm = Crowd::new(&sizes)?.gaps(0..0, waiting, |_, _| true)?;
         let gaps = Crowd::new(&sizes)?.gaps(1..1 + falls, waiting, |_, _| true)?;
         eprintln!(
-            "{size} B a root, {waiting} B wait, {falls} falls: poses {:?}, places {:?}, {} packets, {} B/s; without a fall places {:?}, {} packets, {} B/s",
+            "{size} B a root, {waiting} B wait, {falls} fall and {stand} stand: poses {:?}, places {:?}, {} packets, {} B/s; without a fall places {:?}, {} packets, {} B/s",
             gaps.poses,
             gaps.places,
             gaps.packets,
@@ -1034,7 +1038,7 @@ fn a_picture_between_two_ticks_shows_the_same_limbs_on_a_root_that_moves_turns_a
         let place = |limb: &agentengine_animation::LimbPlan| whole * bones[limb.bone];
         plan.limbs.iter().map(place).map(|t| (t.origin, t.basis.get_rotation_quaternion())).collect()
     };
-    let (root, figure, copy) = (pair.host.root(), pair.host.figure(), pair.guest.game().figure());
+    let (root, figure) = (pair.host.root(), pair.host.figure());
     let falling = pair.host.world.get::<Doll>(figure).unwrap().limbs.clone();
     let (mut places, mut poses, mut there) = (Places::default(), Poses::new(), BTreeMap::new());
     let mut worst = [(0.0_f64, 0.0_f64); 2];
@@ -1066,7 +1070,8 @@ fn a_picture_between_two_ticks_shows_the_same_limbs_on_a_root_that_moves_turns_a
         // The first one has nothing before it.
         for ((worst, weight), there) in worst.iter_mut().zip([0.5, 1.]).zip(&there[&shown]).filter(|_| shown > 1) {
             let session = &pair.guest.host.session;
-            let here = limbs(&pair.guest.game().world, &session.places, &session.poses, copy, weight);
+            let here =
+                limbs(&pair.guest.game().world, &session.places, &session.poses, pair.guest.game().figure(), weight);
             for (here, there) in here.iter().zip(there) {
                 worst.0 = worst.0.max(here.1.angle_to(there.1).to_degrees());
                 worst.1 = worst.1.max(here.0.distance_to(there.0));
