@@ -1,7 +1,7 @@
 //! The mannequin is the common skeleton for a set. It walks in place, with a separate path in metres.
 use super::features::turn;
 use super::support::{self, Cycle};
-use super::transitions::{Gait, Part};
+use super::transitions::{Blends, Gait, Part};
 use super::{HZ, LIMIT, Loops, Model, inputs, too_long};
 use crate::space::{self, By};
 use crate::{Clip, Pose, Rig, mannequin, retarget};
@@ -122,20 +122,38 @@ impl Body {
 
     pub fn in_place(&self, source: &Rig, key: &str) -> Result<Clip> {
         let (clip, _) = self.fit(source, key)?;
-        // A rotation-only clip has no translation track for Clip::travel to follow.
-        // Compare the hip headings in the ground plane with the same tolerance for a
-        // closed loop, including when they lie on opposite sides of ±π.
+        // A carrier can move independently of its children. Check the actual pelvis,
+        // including every parent, even if no translation channel supplies travel.
         let skeleton = &self.rig.skeleton;
-        let facing = |time| {
-            let pose = self.rig.sample(&clip, time);
-            space::turn(pose.heading(skeleton, Some(self.hips)), Vec3::FORWARD)
-        };
-        let (a, b) = (facing(0.0), facing(clip.length));
-        let yaw = real::atan2f(a.z * b.x - a.x * b.z, a.x * b.x + a.z * b.z);
-        if !yaw.is_finite() || yaw.abs() >= 0.09 {
+        let first = self.rig.sample(&clip, 0.0);
+        let last = self.rig.sample(&clip, clip.length);
+        let hip = |p: &Pose| p.position(skeleton, self.hips);
+        if space::length(hip(&last) - hip(&first)) > 0.02 {
+            return Err(Fault::new(format!("transition clip `{key}` ends with its hips displaced"))
+                .fix("match the hip position at both ends in model space, including the motion of the root"));
+        }
+        let rotation = |p: &Pose| p.heading(skeleton, Some(self.hips));
+        let (a, b) = (rotation(&first), rotation(&last));
+        let forward = |q| space::turn(q, Vec3::FORWARD);
+        let (u, v) = (forward(a), forward(b));
+        let yaw = real::atan2f(u.z * v.x - u.x * v.z, u.x * v.x + u.z * v.z);
+        let closed = |a: Quat, b: Quat| a.dot(b).abs() > real::cos(0.09 / 2.0);
+        if !yaw.is_finite() || yaw.abs() >= 0.09 || !closed(a, b) {
             return Err(Fault::new(format!("transition clip `{key}` ends facing another direction")).fix(
-                "make the hip heading match at both ends of the loop or list the turn outside [loops.transitions]",
+                "make the hip heading and tilt match at both ends of the loop or list the turn outside [loops.transitions]",
             ));
+        }
+        // Blends operate on local poses, so a cancelling pair of parent and child
+        // transforms can still leave a seam. Allow small differences from export.
+        for (i, (a, b)) in first.bones.iter().zip(&last.bones).enumerate() {
+            if !closed(a.rotation, b.rotation)
+                || space::length(a.position - b.position) > 0.02
+                || space::length(a.scale - b.scale) > 0.02
+            {
+                let bone = &skeleton.bones[i].name;
+                return Err(Fault::new(format!("bone `{bone}` does not loop in transition clip `{key}`"))
+                    .fix("match the local position, rotation and scale of the first and last poses"));
+            }
         }
         if !clip.travel(skeleton).is_still() || self.excursion(&clip) {
             return Err(Fault::new(format!("transition clip `{key}` travels"))
@@ -162,14 +180,7 @@ impl Body {
                 return Err(Fault::new(format!("transition clip `{key}` moves in another direction"))
                     .fix("list each gait in forward, left, back, right order in [loops.transitions]"));
             }
-            // The phase, support and ramps all use one clip as a single stride.
-            let [left, right] = self.rig.steps(&clip).map(|steps| steps.len());
-            if [left, right] != [1, 1] {
-                return Err(Fault::new(format!(
-                    "transition clip `{key}` has {left} left and {right} right foot landings"
-                ))
-                .fix("export one stride with one landing per foot or list the clip outside [loops.transitions]"));
-            }
+            self.check_cycle(&clip, idle, Some(way))?;
             let original = source.clip(key).and_then(|c| source.measure(c)).unwrap_or(pace);
             Self::looped(clip, Some(options), Some(idle.clone()), pace, way, original / pace)?
         };
@@ -257,6 +268,10 @@ impl Body {
             return Err(Fault::new(format!("only {} frames of `{}` at 30 Hz", count + 1, clip.name))
                 .fix("supply at least 33 samples, or use [loops] for a short clip in place"));
         }
+        let blends = match (take.gait, idle) {
+            (Some(_), Some(rest)) => Some(Blends::new(self, rest, &clip.name)),
+            _ => None,
+        };
         let mut samples = Vec::with_capacity(count + 1);
         let (mut root, mut yaw) = (Vec3::ZERO, 0.0);
         let angle = degrees.to_radians() / HZ;
@@ -273,6 +288,9 @@ impl Body {
             let mut pose = self.rig.sample(clip, time);
             if let Some(idle) = idle.filter(|_| variant.stride < 1.0 || i < step || i > end - step) {
                 let rest = self.rig.sample(idle, (i as f32 / HZ) % idle.length);
+                if let Some(blends) = &blends {
+                    blends.check(&pose, &rest)?;
+                }
                 pose.blend(&rest, 1.0 - variant.stride * ramp(i as f32));
             }
             let (at, rotation) = self.fold_root(&mut pose);

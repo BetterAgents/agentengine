@@ -108,7 +108,11 @@ impl Group {
         // An export can list the rest clip last. Retarget it just once either way.
         let idle = match &mut self.idle {
             Some(idle) => idle,
-            None => self.idle.insert(body.in_place(&source.rig, &self.idle_name)?),
+            None => {
+                let idle = body.in_place(&source.rig, &self.idle_name)?;
+                body.check_cycle(&idle, &idle, None)?;
+                self.idle.insert(idle)
+            }
         };
         body.transition(&source.rig, key, options, part, idle)
     }
@@ -142,6 +146,142 @@ impl Group {
     }
 }
 
+/// Keep each joint on a consistent arc through the whole sequence. The
+/// first idle pose supplies a common reference, even for a moving idle.
+pub(super) struct Blends<'a> {
+    body: &'a Body,
+    reference: Pose,
+    name: &'a str,
+}
+
+impl<'a> Blends<'a> {
+    pub fn new(body: &'a Body, idle: &Clip, name: &'a str) -> Self {
+        Self { body, reference: body.rig.sample(idle, 0.0), name }
+    }
+
+    pub fn check(&self, a: &Pose, b: &Pose) -> Result<()> {
+        // Orient both quaternions towards the reference, without changing the
+        // authored signs. A negative dot then means the shortest path would
+        // go the other way. A common sign flip of either input cancels out.
+        for (i, base) in self.reference.bones.iter().enumerate() {
+            let (a, b) = (a.bones[i].rotation, b.bones[i].rotation);
+            let dot = a.dot(base.rotation) * b.dot(base.rotation) * a.dot(b);
+            if !dot.is_finite() || dot <= 0.0 {
+                let joint = &self.body.rig.skeleton.bones[i].name;
+                return Err(Fault::new(format!("bone `{joint}` reverses its rotation arc in `{}`", self.name))
+                    .fix("align this joint across the idle and gait loops so the blend never crosses a half turn"));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&self, a: &mut Pose, b: &Pose, weight: f32) -> Result<()> {
+        self.check(a, b)?;
+        a.blend(b, weight);
+        Ok(())
+    }
+}
+
+impl Body {
+    /// Use a common orientation for every phase that can be blended. Two
+    /// rotations within a quarter turn of it cannot be a half turn apart.
+    pub fn check_cycle(&self, clip: &Clip, idle: &Clip, way: Option<Vec3>) -> Result<()> {
+        let sk = &self.rig.skeleton;
+        let blends = Blends::new(self, idle, &clip.name);
+        let base = &blends.reference;
+        let heading = base.heading(sk, Some(self.hips));
+        // Also inspect authored keys between the evenly spaced samples.
+        let n = ((clip.length * HZ).ceil() as usize).max(96);
+        let mut times = clip.times();
+        times.extend((0..n).map(|i| i as f32 * clip.length / n as f32));
+        times.sort_by(f32::total_cmp);
+        times.dedup();
+        let Some(feet) = self.rig.feet else {
+            return Err(Fault::new("the mannequin has no feet").fix("restore the built-in mannequin"));
+        };
+        let way = way.map(|v| space::direction(v, Vec3::ZERO));
+        let mut separation = Vec::new();
+        let mut pose = sk.rest.clone();
+        let mut previous = self.rig.sample(clip, clip.length);
+        for time in times {
+            clip.sample(time, &mut pose);
+            // A root and the pelvis can turn in opposite directions. The pose
+            // interpolates both locally before folding the root into the hips.
+            let mut chain = std::iter::successors(Some(self.hips), |&i| sk.bones[i].parent);
+            let aligned = |dot: f64| dot.abs() > std::f64::consts::FRAC_1_SQRT_2;
+            if !aligned(heading.dot(pose.heading(sk, Some(self.hips))))
+                || !chain.all(|i| aligned(base.bones[i].rotation.dot(pose.bones[i].rotation)))
+            {
+                return Err(Fault::new(format!(
+                    "transition clip `{}` turns too far from the start of idle `{}`",
+                    clip.name, idle.name
+                ))
+                .fix(
+                    "keep the root and hips facing within a quarter turn of the initial idle pose throughout each loop",
+                ));
+            }
+            if let Some(direction) = way {
+                let [left, right] = feet.map(|foot| pose.position(sk, foot.ankle));
+                separation.push(space::dot(left - right, direction));
+            }
+            blends.check(&previous, &pose)?;
+            std::mem::swap(&mut previous, &mut pose);
+        }
+        if way.is_some() {
+            // A smaller second lift can be invisible to a height threshold.
+            // Ankle separation removes common pelvis motion and checks alternation.
+            let pushes = cycles(&separation);
+            let [left, right] = self.rig.steps(clip);
+            let name = &clip.name;
+            if left.len() != 1 || right.len() != 1 || pushes != 1 {
+                return Err(Fault::new(format!(
+                    "transition clip `{name}` has {} left and {} right landings over {pushes} leg cycles",
+                    left.len(),
+                    right.len()
+                ))
+                .fix(
+                    "export one stride with one push and landing per foot or list the clip outside [loops.transitions]",
+                ));
+            }
+            // Support alternates half a stride apart. Each landing must be
+            // nearer that opposite phase than the other foot's own landing.
+            let gap = (left[0] - right[0]).abs() / clip.length;
+            if !(0.25..=0.75).contains(&gap) {
+                return Err(Fault::new(format!("the feet land together in transition clip `{name}`"))
+                    .fix("choose a gait with alternating left and right landings about half a stride apart"));
+            }
+        }
+        Ok(())
+    }
+}
+
+// Count full forward and back movements on a circle. Begin at a minimum so a
+// stride spanning the seam counts once. Ignore small reversals in proportion
+// to the stride, so a long side step and a short shuffle have the same test.
+fn cycles(values: &[f32]) -> usize {
+    let Some((start, &low)) = values.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)) else { return 0 };
+    let high = values.iter().copied().fold(low, f32::max);
+    let margin = (high - low) / 8.0;
+    let (mut rising, mut extreme, mut count) = (true, low, 0);
+    for &x in values[start..].iter().chain(&values[..=start]) {
+        if rising {
+            extreme = extreme.max(x);
+            if extreme - x > margin {
+                count += 1;
+                rising = false;
+                extreme = x;
+            }
+        } else {
+            extreme = extreme.min(x);
+            if x - extreme > margin {
+                rising = true;
+                extreme = x;
+            }
+        }
+    }
+    count
+}
+
 /// Source timing after scaling to the common skeleton. Phase zero is left support.
 #[derive(Clone, Copy)]
 pub(super) struct Gait {
@@ -158,13 +298,13 @@ struct Loop {
 }
 
 impl Loop {
-    fn pose(&self, body: &Body, phase: f32, idle: &Pose) -> Pose {
+    fn pose(&self, blends: &Blends, phase: f32, idle: &Pose) -> Result<Pose> {
         let time = (phase + self.gait.left).rem_euclid(1.0) * self.clip.length;
-        let mut pose = body.rig.sample(&self.clip, time);
+        let mut pose = blends.body.rig.sample(&self.clip, time);
         if self.gait.stride < 1.0 {
-            pose.blend(idle, 1.0 - self.gait.stride);
+            blends.apply(&mut pose, idle, 1.0 - self.gait.stride)?;
         }
-        pose
+        Ok(pose)
     }
 }
 
@@ -205,25 +345,25 @@ impl Bank {
         (period, stride / period)
     }
 
-    fn pose(&self, body: &Body, motion: Motion, phase: f32, time: f32, weight: f32) -> Pose {
-        let idle = body.rig.sample(&self.idle, time.rem_euclid(self.idle.length));
+    fn pose(&self, blends: &Blends, motion: Motion, phase: f32, time: f32, weight: f32) -> Result<Pose> {
+        let idle = blends.body.rig.sample(&self.idle, time.rem_euclid(self.idle.length));
         let (a, b, w) = motion.pair();
-        let blend = |g: &[Loop; 4]| {
-            let mut pose = g[a].pose(body, phase, &idle);
+        let blend = |g: &[Loop; 4]| -> Result<Pose> {
+            let mut pose = g[a].pose(blends, phase, &idle)?;
             if w > 0.0 {
-                pose.blend(&g[b].pose(body, phase, &idle), w);
+                blends.apply(&mut pose, &g[b].pose(blends, phase, &idle)?, w)?;
             }
-            pose
+            Ok(pose)
         };
-        let mut pose = blend(&self.walk);
+        let mut pose = blend(&self.walk)?;
         if motion.run > 0.0 {
-            pose.blend(&blend(&self.run), motion.run);
+            blends.apply(&mut pose, &blend(&self.run)?, motion.run)?;
         }
         if weight < 1.0 {
-            pose.blend(&idle, 1.0 - weight);
+            blends.apply(&mut pose, &idle, 1.0 - weight)?;
         }
-        body.fold_root(&mut pose);
-        pose
+        blends.body.fold_root(&mut pose);
+        Ok(pose)
     }
 }
 
@@ -314,6 +454,7 @@ impl Change {
         let mut cycles = Vec::with_capacity(frames + 1);
         let mut root = Vec3::ZERO;
         let mut phase = self.phase - begin / first;
+        let blends = Blends::new(body, &bank.idle, &self.name);
         for i in 0..=frames {
             let time = i as f32 / HZ;
             if i > 0 {
@@ -332,7 +473,7 @@ impl Change {
                 phase += cadence / HZ;
             }
             let (motion, yaw, weight) = path(progress(time));
-            let pose = bank.pose(body, motion, phase, time, weight);
+            let pose = bank.pose(&blends, motion, phase, time, weight)?;
             let (period, pace) = bank.pace(motion);
             cycles.push(Cycle {
                 phase,

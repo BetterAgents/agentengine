@@ -4,7 +4,7 @@ use crate::matching::{
     cook::{Input, make},
 };
 use crate::{Rig, mannequin};
-use agentengine_assets::{Event, Model, read_gltf};
+use agentengine_assets::{Event, Interpolation, Model, Path, read_gltf};
 use agentengine_core::Quat;
 use serde_json::json;
 use std::sync::Arc;
@@ -21,10 +21,10 @@ run = ["rig#e", "rig#f", "rig#g", "rig#h"]
 // Make nine tiny clips on the engine skeleton. Each foot pushes back on the
 // floor for half a cycle and passes through the air for the other half.
 fn loops() -> Model {
-    loops_with(1, None)
+    loops_with(&[0.1], None)
 }
 
-fn loops_with(forward_strides: usize, idle_yaw: Option<[f64; 5]>) -> Model {
+fn loops_with(forward_lifts: &[f32], idle_yaw: Option<[f64; 5]>) -> Model {
     let rig = Rig::of(mannequin());
     let sk = &rig.skeleton;
     let nodes: Vec<_> = sk
@@ -43,7 +43,8 @@ fn loops_with(forward_strides: usize, idle_yaw: Option<[f64; 5]>) -> Model {
     let mut accessors = Vec::new();
     let mut animations = Vec::new();
     for (index, name) in ["rest", "a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
-        let strides = if index == 1 { forward_strides } else { 1 };
+        let lifts = if index == 1 { forward_lifts } else { &[0.1][..] };
+        let strides = lifts.len();
         let count = 4 * strides + 1;
         let input = accessors.len();
         accessors.push(json!({"bufferView":0,"byteOffset":bytes.len(),"componentType":5126,
@@ -78,7 +79,7 @@ fn loops_with(forward_strides: usize, idle_yaw: Option<[f64; 5]>) -> Model {
                 // Run begins on the opposite leg. A blend needs the measured phase.
                 let step = (i + side * 2 + if index > 4 { 2 } else { 0 }) % 4;
                 let travel = way.by([reach, 0., -reach, 0.][step]);
-                let lift = if step == 3 { Vec3::UP.by(0.1) } else { Vec3::ZERO };
+                let lift = if step == 3 { Vec3::UP.by(lifts[i / 4]) } else { Vec3::ZERO };
                 let at = if index == 0 { pos } else { pos + travel + lift };
                 bytes.extend(at.to_array().into_iter().flat_map(f32::to_le_bytes));
             }
@@ -301,7 +302,7 @@ fn a_single_entry_can_name_a_role_and_unrelated_clips_keep_their_turns() {
 
 #[test]
 fn a_transition_gait_needs_one_stride_per_loop() {
-    let model = Arc::new(loops_with(2, None));
+    let model = Arc::new(loops_with(&[0.1, 0.1], None));
     let rig = Rig::of(&model);
     let clip = rig.clip("a").unwrap();
     assert_eq!(clip.length, 2.0);
@@ -314,7 +315,7 @@ fn a_transition_gait_needs_one_stride_per_loop() {
 
 #[test]
 fn a_transition_checks_hip_heading_even_without_translation_keys() {
-    let model = Arc::new(loops_with(1, Some([0., 15., 30., 45., 60.])));
+    let model = Arc::new(loops_with(&[0.1], Some([0., 15., 30., 45., 60.])));
     let rig = Rig::of(&model);
     assert!(rig.clip("rest").unwrap().carrier(&rig.skeleton).is_none());
     let fault = cook(RECIPE, &model).map(|_| ()).unwrap_err();
@@ -323,17 +324,166 @@ fn a_transition_checks_hip_heading_even_without_translation_keys() {
 }
 
 #[test]
-fn a_transition_accepts_a_closed_hip_swing_across_the_yaw_seam() {
-    let model = Arc::new(loops_with(1, Some([179., 188., 205., 188., -179.])));
-    cook(RECIPE, &model).unwrap();
+fn the_idle_cannot_face_away_from_the_gaits() {
+    let model = Arc::new(loops_with(&[0.1], Some([179., 188., 205., 188., -179.])));
+    let fault = cook(RECIPE, &model).map(|_| ()).unwrap_err();
+    assert!(fault.cause.contains("`rest`") && fault.fix.contains("facing"), "{fault:?}");
 }
 
 #[test]
 fn ordinary_sources_can_still_turn_or_span_several_strides() {
-    let model = Arc::new(loops_with(2, Some([0., 15., 30., 45., 60.])));
+    let model = Arc::new(loops_with(&[0.1, 0.1], Some([0., 15., 30., 45., 60.])));
     let bytes = cook("from = [\"all\"]\n[loops]", &model).unwrap();
     let set = Motions::read("test", &bytes).unwrap();
     assert_eq!(set.clips.len(), 9);
     assert_eq!(set.clips[7].name, "rig#a");
     assert_eq!(set.clips[8].name, "rig#rest");
+}
+
+#[test]
+fn a_low_second_step_still_counts_as_another_stride() {
+    let model = Arc::new(loops_with(&[0.1, 0.03], None));
+    let rig = Rig::of(&model);
+    // The second lift is too small to trigger the height detector alone.
+    assert_eq!(rig.steps(rig.clip("a").unwrap()).map(|s| s.len()), [1, 1]);
+    let fault = cook(RECIPE, &model).map(|_| ()).unwrap_err();
+    assert!(fault.cause.contains("`a`") && fault.fix.contains("one stride"), "{fault:?}");
+}
+
+#[test]
+fn a_single_low_step_keeps_its_cadence() {
+    let model = Arc::new(loops_with(&[0.003], None));
+    let set = Motions::read("test", &cook(RECIPE, &model).unwrap()).unwrap();
+    let forward = set.clips.iter().find(|clip| clip.name == "rig#a").unwrap();
+    assert_eq!(forward.length, 4.0 + 32.0 / HZ);
+}
+
+#[test]
+fn a_closed_parent_cannot_hide_hip_displacement() {
+    let body = Body::new().unwrap();
+    let mut source = Rig::of(mannequin());
+    let root = source.skeleton.bones[body.hips].parent.unwrap();
+    let y = source.skeleton.rest.bones[body.hips].position.y;
+    let mut clip = Clip::empty("shift", 1.);
+    clip.push(
+        vec![0., 0.5, 1.],
+        root,
+        Path::Translation,
+        Interpolation::Linear,
+        &[0., 0., 0., 0., 0.01, 0., 0., 0., 0.],
+        3,
+    );
+    clip.push(vec![0., 1.], body.hips, Path::Translation, Interpolation::Linear, &[0., y, 0., 0.2, y, 0.], 3);
+    assert_eq!(clip.carrier(&source.skeleton), Some(root));
+    assert!(clip.travel(&source.skeleton).is_still());
+    source.add_clip(clip);
+    let fault = body.in_place(&source, "shift").unwrap_err();
+    assert!(fault.cause.contains("`shift`") && fault.fix.contains("hip"), "{fault:?}");
+}
+
+#[test]
+fn compatible_headings_stay_continuous_across_the_yaw_seam() {
+    let mut model = loops_with(&[0.1], Some([179., 181., 180., 181., -179.]));
+    let turn = model.animations[0].channels[0];
+    for clip in &mut model.animations[1..] {
+        clip.channels.push(turn);
+    }
+    // All roles now face the opposite way, including the feet pushing on the floor.
+    let recipe = RECIPE
+        .replace("\"rig#a\", \"rig#b\", \"rig#c\", \"rig#d\"", "\"rig#c\", \"rig#d\", \"rig#a\", \"rig#b\"")
+        .replace("\"rig#e\", \"rig#f\", \"rig#g\", \"rig#h\"", "\"rig#g\", \"rig#h\", \"rig#e\", \"rig#f\"");
+    let set = Motions::read("test", &cook(&recipe, &Arc::new(model)).unwrap()).unwrap();
+    let rig = Rig::of(mannequin());
+    let hips = rig.skeleton.find("hips");
+    for frame in &set.frames {
+        let clip = &set.clips[frame.clip as usize];
+        let pose = rig.sample(clip, frame.index as f32 / HZ);
+        let facing = space::turn(pose.heading(&rig.skeleton, hips), Vec3::FORWARD);
+        assert!(facing.z > 0.999, "{} frame {} {facing:?}", clip.name, frame.index);
+    }
+}
+
+#[test]
+fn opposing_parent_and_child_rotations_are_checked_between_the_ends() {
+    let body = Body::new().unwrap();
+    let mut source = Rig::of(mannequin());
+    let root = source.skeleton.bones[body.hips].parent.unwrap();
+    let mut clip = Clip::empty("twist", 1.);
+    for (bone, sign) in [(root, 1.), (body.hips, -1.)] {
+        let rotations: Vec<_> =
+            [0., 2.0 * sign, 0.].into_iter().flat_map(|a| Quat::from_axis_angle(Vec3::UP, a).to_array()).collect();
+        clip.push(vec![0., 0.5, 1.], bone, Path::Rotation, Interpolation::Linear, &rotations, 4);
+    }
+    source.add_clip(clip);
+    let clip = body.in_place(&source, "twist").unwrap();
+    let fault = body.check_cycle(&clip, &clip, None).unwrap_err();
+    assert!(fault.cause.contains("`twist`") && fault.fix.contains("facing"), "{fault:?}");
+}
+
+#[test]
+fn another_bone_cannot_reverse_its_blend_halfway_through_a_loop() {
+    let mut model = loops_with(&[0.1], Some([179., 188., 205., 188., -179.]));
+    let spine = Rig::of(&model).skeleton.find("spine").unwrap();
+    model.animations[0].channels[0].node = spine as u32;
+    let fault = cook(RECIPE, &Arc::new(model)).map(|_| ()).unwrap_err();
+    assert!(fault.cause.contains("spine") && !fault.fix.is_empty(), "{fault:?}");
+}
+
+#[test]
+fn two_feet_landing_together_are_not_an_alternating_gait() {
+    let mut model = loops();
+    // Start the right foot on the same phase as the left, with a longer reach.
+    model.animations[1].channels[1] = model.animations[5].channels[1];
+    let rig = Rig::of(&model);
+    let [left, right] = rig.steps(rig.clip("a").unwrap());
+    assert_eq!(left.len(), 1);
+    assert_eq!(left, right);
+    let fault = cook(RECIPE, &Arc::new(model)).map(|_| ()).unwrap_err();
+    assert!(fault.cause.contains("`a`") && fault.fix.contains("alternat"), "{fault:?}");
+}
+
+#[test]
+fn a_returning_pelvis_cannot_hide_a_joint_seam() {
+    let body = Body::new().unwrap();
+    let mut source = Rig::of(mannequin());
+    let spine = source.skeleton.find("spine").unwrap();
+    let mut clip = Clip::empty("lean", 1.);
+    let keys: Vec<_> =
+        [Quat::IDENTITY, Quat::from_axis_angle(Vec3::RIGHT, 0.4)].into_iter().flat_map(Quat::to_array).collect();
+    clip.push(vec![0., 1.], spine, Path::Rotation, Interpolation::Linear, &keys, 4);
+    source.add_clip(clip);
+    let fault = body.in_place(&source, "lean").unwrap_err();
+    assert!(fault.cause.contains("spine") && fault.cause.contains("lean") && !fault.fix.is_empty());
+}
+
+#[test]
+fn a_blend_between_two_gaits_checks_both_joint_arcs() {
+    let body = Body::new().unwrap();
+    let spine = body.rig.skeleton.find("spine").unwrap();
+    let family = |angle| {
+        std::array::from_fn(|_| {
+            let mut clip = Clip::empty("step", 1.0);
+            let key = Quat::from_axis_angle(Vec3::UP, angle).to_array();
+            clip.push(vec![0.], spine, Path::Rotation, Interpolation::Linear, &key, 4);
+            Loop { clip, gait: Gait { left: 0., run: 0., seconds: 1., distance: 1., stride: 1. } }
+        })
+    };
+    let bank = Bank { idle: Clip::empty("rest", 1.), walk: family(1.8), run: family(-1.8) };
+    let blends = Blends::new(&body, &bank.idle, "mix");
+    bank.pose(&blends, Motion::default(), 0., 0., 1.).unwrap();
+    let fault = bank.pose(&blends, Motion { direction: 0., run: 0.5 }, 0., 0., 1.).unwrap_err();
+    assert!(fault.cause.contains("spine") && !fault.fix.is_empty());
+}
+
+#[test]
+fn stroke_count_ignores_small_reversals_regardless_of_scale_and_start_phase() {
+    for scale in [0.1, 1.0, 2.0] {
+        for (path, expected) in [([0., 0.5, 0.47, 0.56, 0., -0.4, 0.], 1), ([0., 0.5, 0., -0.4, 0., 0.15, -0.15], 2)] {
+            let mut samples = path.map(|v| v * scale);
+            for _ in 0..samples.len() {
+                assert_eq!(cycles(&samples), expected, "{samples:?}");
+                samples.rotate_left(1);
+            }
+        }
+    }
 }
