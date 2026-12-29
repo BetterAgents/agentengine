@@ -142,6 +142,40 @@ mod tests {
     }
 
     #[test]
+    fn automatic_talk_keeps_the_speaker_until_the_recording_ends() -> Result<()> {
+        let folder = speaker_scene("wait")?;
+        let assets = folder.join("assets");
+        let scene = assets.join("scenes/system/dialogue.toml");
+        let original = std::fs::read_to_string(&scene)?;
+        std::fs::write(&scene, format!("{original}\n[entities.next]\nat = [2, 0, 0]\nspeaker = {{}}"))?;
+        // Three seconds of silence, mono, 16 kHz. The mouth comes to rest before the voice does.
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80>\0\0\0}\0\0\x02\0\x10\0data\0\0\0\0".to_vec();
+        let bytes = 3u32 * 16_000 * 2;
+        wav[4..8].copy_from_slice(&(36 + bytes).to_le_bytes());
+        wav[40..44].copy_from_slice(&bytes.to_le_bytes());
+        wav.resize(44 + bytes as usize, 0);
+        std::fs::write(assets.join("wait.wav"), wav)?;
+        std::fs::write(assets.join("wait.mouth.toml"), "keys = '0 aa, .5 sil'")?;
+        for who in ["reader", "next"] {
+            std::fs::write(
+                assets.join("dialogues/line.txt"),
+                format!("reader: [sound wait] A\n{who}: [sound wait] B\n"),
+            )?;
+            let mut play = Play::<Demo>::in_folder(&folder, 1, None)?;
+            play.send(Command::Talk(Wish::Habits(Habits { auto: true, ..Default::default() })));
+            play.send(Command::Talk(Wish::Begin("line".into()))).step(150);
+            assert_eq!(play.game().dialogue.said.len(), 1, "{who}: {:?}", play.log());
+            play.step(65);
+            assert_eq!(play.game().dialogue.said.len(), 2);
+            let ticks: Vec<_> = play.heard().iter().filter(|(_, sound)| sound.speech).map(|(tick, _)| *tick).collect();
+            assert_eq!(ticks.len(), 2);
+            assert!(ticks[1].0 >= ticks[0].0 + 180, "{who}: {ticks:?}");
+        }
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+
+    #[test]
     fn a_plain_sound_beside_two_spoken_takes_still_needs_a_take_number() -> Result<()> {
         let folder = speaker_scene("takes")?;
         let assets = folder.join("assets");

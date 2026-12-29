@@ -560,8 +560,12 @@ impl Dialogue {
             Doing::Rests => {
                 now.done += seconds;
                 let reads = 1.1 + count(&now.line.text) * 0.03;
-                if self.story.asks(world, &now.at) || self.habits.auto && now.done > reads || now.fast && now.done > 1.
-                {
+                // The last mouth key may come long before the end of the recording.
+                // A reader can still ask to skip ahead.
+                let advance = self.habits.auto
+                    && now.done > reads
+                    && !(now.quiet < 0. && now.by.is_some_and(|who| step.speaking(world, who)));
+                if self.story.asks(world, &now.at) || advance || now.fast && now.done > 1. {
                     (now.doing, now.hold) = (Doing::Goes, 0.);
                 }
             }
