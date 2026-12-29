@@ -213,7 +213,7 @@ fn identify(built: &[u8], recorded: &[u8]) -> Result<Vec<Test>> {
 }
 
 /// Count unknown packages as drawing too. In particular, CLI tests start games that take pictures.
-fn draws(package: &str) -> bool {
+pub fn draws(package: &str) -> bool {
     const WITHOUT_CARD: &[&str] = &[
         "animation",
         "assets",
