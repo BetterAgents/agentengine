@@ -1918,12 +1918,21 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         let (_, format, extra) = main;
-        for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
-            let key = (samples, format, Extra { holes, ..extra });
-            self.ensure(gpu, shaders, layouts, key, &requested)?;
-            self.shutter(gpu, shaders, key, env)?;
-            if env.focus.is_some() {
-                self.focus(gpu, shaders, layouts, key, None)?;
+        // A motion diagnostic can be followed immediately by an ordinary
+        // picture of the same map. Prepare both keys before sealing it.
+        let ordinary = extra.motion.then(|| Extra {
+            motion: false,
+            invariant: env.mirrors.as_ref().is_some_and(|m| m.screen),
+            ..extra
+        });
+        for target in std::iter::once(extra).chain(ordinary) {
+            for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
+                let key = (samples, format, Extra { holes, ..target });
+                self.ensure(gpu, shaders, layouts, key, &requested)?;
+                self.shutter(gpu, shaders, key, env)?;
+                if env.focus.is_some() {
+                    self.focus(gpu, shaders, layouts, key, None)?;
+                }
             }
         }
         if mirror {
