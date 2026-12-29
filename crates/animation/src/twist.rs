@@ -341,6 +341,9 @@ mod tests {
         pose.bones[1].rotation = Quat::from_axis_angle(Vec3::RIGHT, 170f64.to_radians());
         let shown = rig.show(&pose);
         assert_eq!(shown.matrices.len(), palette.joints());
+        // A turn has two quaternions.
+        pose.bones[1].rotation = -pose.bones[1].rotation;
+        assert_eq!(rig.show(&pose).matrices[2..], shown.matrices[2..]);
         let mut least = [1.0f64; 2];
         for i in 0..=80 {
             let point = Vec3::new(i as f32 / 40.0 - 1.0, 0.1, 0.0);
@@ -409,6 +412,15 @@ mod tests {
         assert!(rig.twist.is_none());
         assert!(check(&figure, &rig)[0].fix.contains("forearm"));
         assert!(check(&Figure::default(), &rig).is_empty());
+        // The turn of a forearm that hangs on another bone is not one against the upper arm.
+        let mut model = arm();
+        model.nodes.push(agentengine_assets::Node { parent: Some(1), ..model.nodes[1].clone() });
+        model.nodes[1].name = "roll".into();
+        model.skins[0].joints[1] = 2;
+        assert!(twisting(&model).twist.is_none());
+        let mut plain = Arc::new(Rig::of(&arm()));
+        prepare(&mut plain, &Figure::default());
+        assert!(plain.twist.is_none());
     }
 
     #[test]
@@ -420,10 +432,13 @@ mod tests {
         let hand = rig.skeleton.find("hand.l").unwrap();
         let along = space::direction(rig.skeleton.rest.bones[hand].position, Vec3::ZERO);
         let knee = rig.skeleton.find("shin.r").unwrap();
+        let thigh = space::direction(rig.skeleton.rest.bones[knee].position, Vec3::ZERO);
         let mut clip = Clip::empty("wring", 1.0);
-        for (bone, axis, degrees) in [(hand, along, 175f64), (knee, Vec3::RIGHT, -130.0)] {
+        // The knee turns around the thigh as well, and that is told on a line of its own.
+        let turn = |axis, degrees: f64| Quat::from_axis_angle(axis, degrees.to_radians());
+        for (bone, turn) in [(hand, turn(along, 175.0)), (knee, turn(Vec3::RIGHT, -130.0) * turn(thigh, 60.0))] {
             let rest = rig.skeleton.rest.bones[bone].rotation;
-            let end = Quat::from_axis_angle(axis, degrees.to_radians()) * rest;
+            let end = turn * rest;
             let keys = [rest.to_array(), end.to_array()].concat();
             clip.push(vec![0.0, 1.0], bone, Path::Rotation, Interpolation::Linear, &keys, 4);
         }
@@ -431,7 +446,7 @@ mod tests {
         let text = tell(mannequin(), &rig, None).join("\n");
         let line = |start: &str| text.lines().find(|line| line.trim_start().starts_with(start)).unwrap_or(&text);
         assert!(line("forearm.l twists by 175° in `wring` at 1.00 s").contains("Past 180°"), "{text}");
-        assert!(line("shin.r bends by 130° in `wring`").contains(" % of the width"), "{text}");
+        assert!(line("shin.r bends by 130° in `wring`").contains(" 42 % of the width"), "{text}");
     }
 
     #[test]
