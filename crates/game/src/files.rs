@@ -17,6 +17,11 @@ struct Watched {
 /// With [`Made`] it can come a few seconds later, and `reload` does not wait for it.
 pub struct Files {
     watched: Vec<Watched>,
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) mods: Option<crate::mods::Watch>,
+    /// A rejected addition may need a stock file that has not been created yet.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) retry: Option<crate::mods::Watch>,
     looked: Instant,
     /// The end of the last look or tick.
     seen: Instant,
@@ -91,10 +96,16 @@ fn scenes(assets: &Path) -> Vec<Stamp> {
     }
     found
 }
+pub(crate) const GAMEPLAY: [&str; 5] = [
+    crate::effects::FOLDER,
+    crate::figures::FOLDER,
+    crate::sound::MUSIC,
+    crate::ground::FOLDER,
+    crate::materials::FOLDER,
+];
+
 fn texts(assets: &Path, own: &Folders) -> Vec<Stamp> {
-    use crate::{effects, figures, ground, materials, sound};
-    let all = [effects::FOLDER, figures::FOLDER, sound::MUSIC, ground::FOLDER, materials::FOLDER];
-    stamps(assets, &[&all.map(|folder| (folder, "toml")), own].concat())
+    stamps(assets, &[&GAMEPLAY.map(|folder| (folder, "toml")), own].concat())
 }
 
 /// Take over the tables alone, and say whether there was one. [`Files::read`] tells of their mistakes.
@@ -117,6 +128,10 @@ impl Files {
         let assets = watch.then(|| root.join("assets"));
         Self {
             watched,
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            mods: None,
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            retry: None,
             looked: now.checked_sub(OFTEN).unwrap_or(now),
             seen: now,
             sure: now,
@@ -132,11 +147,25 @@ impl Files {
             made: None,
         }
     }
+    /// Prime the table watcher before those inputs are read. Only the complete candidate
+    /// may publish their values. Do not poll the freshly cooked layers until the first tick.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) fn mount(&mut self, watch: crate::mods::Watch) {
+        for one in &mut self.watched {
+            one.changed = changed(&one.file);
+        }
+        self.mods = Some(watch);
+    }
+
     /// For somebody who must not see changes.
     pub fn none() -> Self {
         let now = Instant::now();
         Self {
             watched: Vec::new(),
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            mods: None,
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            retry: None,
             looked: now,
             seen: now,
             sure: now,
@@ -201,8 +230,22 @@ impl Files {
                 (self.texts, self.texts_changed) = (now, true);
             }
         }
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if let Some(watch) = self.mods.as_mut() {
+            // All sources go through the same transaction, including changes below an addition.
+            let retry = self.retry.as_mut().is_some_and(crate::mods::Watch::changed);
+            self.scenes_changed |= watch.changed() || retry || self.texts_changed;
+            self.texts_changed = false;
+        }
         for one in &mut self.watched {
             let now = changed(&one.file);
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            if self.mods.is_some() && one.table.is_some() {
+                // Never publish a stock table over its patches between two ticks.
+                self.scenes_changed |= now != one.changed;
+                one.changed = now;
+                continue;
+            }
             if now.is_none() || !all && now == one.changed {
                 continue;
             }

@@ -175,6 +175,71 @@ fn the_exported_tiles_load_from_the_pack_without_a_source_folder() -> Result {
     Ok(())
 }
 
+#[cfg(feature = "mods")]
+#[test]
+fn layered_models_and_scene_edits_replace_exported_tiles_only_in_memory() -> Result {
+    use crate::{
+        glb,
+        mods::{Choice, Selection},
+    };
+    let root = coast();
+    let out = tempfile::tempdir()?;
+    let model = |folder: &Path, height| -> Result {
+        let grid = glb::Grid::new(2, 2, [20, 30, 40], move |u, v| Vec3::new(2. * u, height * v, 0.));
+        glb::write(&[grid], fs::File::create(folder.join("wall.glb"))?)?;
+        Ok(())
+    };
+    let here = root.path();
+    model(&here.join("assets"), 2.)?;
+    write(here, WEST, "[entities.post]\nat = [-2, 3, 2]\nprefab = 'marker'");
+    write(here, "prefabs/marker.toml", "mesh.model.file = 'wall.glb'");
+    let (stock, map) = files(here)?;
+    cook(&stock, Some(out.path()))?;
+    let inputs = Inputs::new(&stock, &map, false)?;
+    let west = |inputs: &Inputs| inputs.requests.iter().position(|r| r.tile.x == -1 && !r.tile.block).unwrap();
+    let request = &inputs.requests[west(&inputs)];
+    let path = folder(out.path(), "coast").join(request.tile.name());
+    let before = fs::read(&path)?;
+
+    let layer = here.join("mods/paint");
+    fs::create_dir_all(&layer)?;
+    fs::write(layer.join("mod.toml"), "name = 'paint'\nversion = '1.0.0'\ngame = 'stand'")?;
+    fs::create_dir_all(layer.join("assets"))?;
+    model(&layer.join("assets"), 12.)?;
+    let open = |names: &[&str]| -> Result<(Base, Map, Inputs)> {
+        let choices = Selection { active: names.iter().map(|name| Choice::files(*name)).collect() };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        let mut layers = choices.resolve(here, None, "stand", settings)?;
+        let library = Library::new(here.to_owned());
+        layers.resolve_texts(here, &library, &[])?;
+        library.mount(Arc::new(layers));
+        let base = Base::from_library::<Stand>(here, library)?;
+        let map = base.scenes.map(&base.types, "coast")?;
+        let mut packed = Inputs::new(&base, &map, true)?;
+        packed.root = folder(out.path(), "coast");
+        Ok((base, map, packed))
+    };
+    let (base, same, packed) = open(&["paint"])?;
+    assert_eq!(same.files_hash(), map.files_hash());
+    assert!(crate::map_shaders::names(&base, &same)?.iter().any(|s| s == "soft_model_double"));
+    let changed = &packed.requests[west(&packed)];
+    assert_ne!(request.key, changed.key);
+    let (cached, bytes) = packed.tile(changed)?;
+    assert_ne!(bytes, before);
+    assert!(cached.picture.walls.unwrap().model.meshes[0].bounds.end().y > 10.);
+    assert_eq!(fs::read(&path)?, before);
+
+    write(&layer, "scenes/row/-1_0.add.toml", "entities.post.at = [-2, 18, 2]");
+    let (_, edited, again) = open(&["paint"])?;
+    assert_ne!(edited.files_hash(), map.files_hash());
+    let moved = &again.requests[west(&again)];
+    assert_ne!(moved.key, changed.key);
+    let (cached, _) = again.tile(moved)?;
+    assert!(cached.picture.walls.unwrap().model.meshes[0].bounds.end().y > 25.);
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
 #[test]
 fn export_has_the_same_data_and_never_repairs_damage_in_place() -> Result {
     let root = coast();

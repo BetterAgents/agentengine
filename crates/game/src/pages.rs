@@ -80,6 +80,10 @@ pub trait Pages {
     /// # }
     /// ```
     fn saved(&mut self) -> Vec<Saved>;
+    /// The file mods for a page on which the player chooses: those that are on for the next start in their order, then the
+    /// others. One that is broken or gone is there too, so that the player can switch it off. `docs/Mods.md` has a page.
+    #[cfg(feature = "mods")]
+    fn mods(&mut self) -> Vec<crate::mods::Listed>;
     /// What [`Step::keep`](crate::Step::keep) has kept, for a page that shows which levels are open.
     fn kept<T: Reflect>(&mut self, name: &str) -> Option<T>;
     /// What the player holds and which keys they have, for a hint that shows the right ones. See [`Grip`].
@@ -146,6 +150,8 @@ pub(crate) struct Lent {
     pub kept: Kept,
     /// Looking into the folder takes a moment, so only a page that asks for them does it.
     pub saves: Rc<RefCell<Saves>>,
+    #[cfg(feature = "mods")]
+    pub mods: Rc<RefCell<crate::mods::Choosing>>,
     /// A page has asked.
     pub listed: bool,
     /// The keys are others now.
@@ -258,6 +264,10 @@ impl Pages for Ui {
         lent.listed = true;
         self.lend(lent);
         all
+    }
+    #[cfg(feature = "mods")]
+    fn mods(&mut self) -> Vec<crate::mods::Listed> {
+        self.lent::<Lent>().map(|lent| lent.mods.borrow_mut().list()).unwrap_or_default()
     }
     fn kept<T: Reflect>(&mut self, name: &str) -> Option<T> {
         let mut lent = self.take_lent::<Lent>()?;

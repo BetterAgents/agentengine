@@ -3,6 +3,8 @@
 //! A tick only tells which sounds there are. So a game without a loudspeaker, or that nobody listens to, is the same
 //! game, and an agent can read what it would hear.
 mod ear;
+#[cfg(not(feature = "packaged"))]
+pub(crate) mod echo;
 mod events;
 mod far;
 mod gaps;
@@ -33,6 +35,8 @@ pub use parts::{Change, Echo, EchoMode, Hearing, Music, Room, SoundSource, Sound
 pub use score::{FOLDER as MUSIC, Piece, has_music, has_stinger, mistakes, read};
 pub use space::{Around, hit_in, wall_in};
 pub use speaker::Speaker;
+#[cfg(feature = "mods")]
+pub(crate) use trace::check_layers;
 
 /// A file for a test, with one channel.
 #[cfg(test)]

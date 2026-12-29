@@ -207,7 +207,7 @@ mod tests {
         {
             let moment = host.session.moment();
             host.step();
-            host.session.back_to(&moment);
+            host.session.back_to(&moment)?;
             assert!(host.take(&shot)?.rgba == saved[5].rgba, "a saved moment at tick 6");
         }
         host.session.play(replay)?;

@@ -7,7 +7,8 @@ use agentengine_assets::Model;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3, math::real};
 use agentengine_world::Transform;
 
-const MAX_LIMBS: usize = 24;
+/// A figure with more parts lets the largest of them carry the others.
+pub const MAX_LIMBS: usize = 24;
 
 fn clouds(model: &Model, rig: &Rig, rules: &Rules) -> Vec<Vec<Vec3>> {
     let skeleton = &rig.skeleton;

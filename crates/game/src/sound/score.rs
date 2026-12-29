@@ -2,6 +2,7 @@
 use super::names::find;
 use super::parts::{Change, Music};
 use crate::library::Library;
+use agentengine_audio::VOICES;
 use agentengine_core::table::{self, Problems};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Reader, Reflect, Value, closest};
@@ -174,6 +175,11 @@ pub fn has_stinger(name: &str, library: &Library) -> Result<(), Fault> {
 pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Fault>> {
     let name = format!("assets/{path}");
     let value: Value = table::parse(&name, text)?;
+    let count = value.get("layers").and_then(Value::as_object).map_or(0, |layers| layers.len());
+    if count > VOICES {
+        let fix = format!("use at most {VOICES} layers in one piece");
+        return Err(vec![Fault::new(format!("the piece has {count} layers")).at(&name, 0).fix(fix)]);
+    }
     let mut reader = Reader::strict();
     let piece = Piece::from_value(&value, &mut reader);
     let mut problems = Problems::default();
@@ -288,6 +294,20 @@ mod tests {
         assert_eq!(at(&[0.5, 0.5], [0., 0.4, 0.5, 1.]), [0., 0., 1., 1.]);
         assert_eq!(at(&[0., 0., 0.5, 0.8], [0., 0.5, 0.65, 0.9]), [1., 1., 0.5, 0.]);
         assert_eq!(at(&[0., 0., 1., 1.], [0., 0.5, 0.9, 1.]), [1.; 4]);
+    }
+
+    #[test]
+    fn a_score_over_the_voice_limit_fails_before_resolving_any_recordings() {
+        let folder = tempfile::tempdir().unwrap();
+        let library = Library::new(folder.path().into());
+        let limit = VOICES;
+        let mut text = (0..limit).map(|n| format!("layers.part{n}.file='absent.wav'\n")).collect::<String>();
+        text.push_str("layers.extra.file='absent.wav'");
+        let faults = read("music/many.toml", &text, &library).unwrap_err();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].file, "assets/music/many.toml");
+        assert!(faults[0].cause.contains(&(limit + 1).to_string()));
+        assert!(faults[0].fix.contains(&limit.to_string()));
     }
 
     #[test]

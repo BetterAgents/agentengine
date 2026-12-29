@@ -11,7 +11,7 @@ use crate::host::Host;
 use crate::picture::{Pixels, Shot};
 use crate::player::{self, Player};
 use crate::proof::Proof;
-use crate::recording::{again, play, same_scenes, was_won};
+use crate::recording::{again, missing_mods, play, recorded_reason, same_scenes, was_won};
 use crate::rumble::Shaker;
 use crate::saves::{Saves, shared};
 use crate::session::Session;
@@ -145,16 +145,10 @@ fn start<G: Game>(
         return Ok(answer["fault"].is_null());
     }
     let replay = args.replay.as_deref().map(read_replay).transpose()?;
-    if let (Some(replay), Some(out)) = (&replay, &args.again) {
-        let answer = again::<G>(replay, &args.folder(), out);
-        println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
-        return Ok(answer.is_ok());
-    }
     if let Some(replay) = &replay
-        && !args.hold
-        && !args.window
+        && (args.again.is_some() || !args.hold && !args.window)
     {
-        return verify::<G>(replay, &args.folder());
+        return fast_replay::<G>(replay, args);
     }
     let root = args.root.as_ref().map(std::path::absolute).transpose()?;
     // Players have their own folder, and nobody else may write into it.
@@ -170,6 +164,13 @@ fn start<G: Game>(
     let mut session = guard(|| Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player))
         .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
     (session.files.prepare, session.files.made) = (prepare, made);
+    #[cfg(not(feature = "packaged"))]
+    if let Some(at) = args.echo_at {
+        println!("{}", crate::sound::echo::measure(&mut session, at, args.bake.as_deref(), args.ticks)?);
+        return Ok(true);
+    }
+    #[cfg(feature = "mods")]
+    session.tell_unused_mods();
     session.talk();
     if let Some(root) = root {
         session.write_to(root);
@@ -211,16 +212,55 @@ const SINCE: &str = "two runs are the same here, so the game, its files or the e
                      it was made on another computer. Only what is different at each start of the program would not show, \
                      such as the environment";
 
+/// Only an explicit profile can opt a recording into installed layers.
+fn replay_base<G: Game>(args: &Args) -> Result<Base> {
+    let folder = args.folder();
+    #[cfg(feature = "mods")]
+    if let Some(profile) = &args.player {
+        let _stock = agentengine_core::table::Scope::enter(None);
+        let settings = Settings::of::<G>();
+        if settings.mods.files
+            && let Some(home) = std::path::absolute(profile)?.parent()
+        {
+            let choices = crate::mods::Selection::load(home, G::NAME)?;
+            if !choices.active.is_empty() {
+                return Session::<G>::selected_files(&folder, Some(home), &choices, &settings).map(|(base, _, _)| base);
+            }
+        }
+    }
+    let base = Base::open::<G>(&folder)?;
+    Files::new(&folder, &Settings::of::<G>().tables).read(true);
+    Ok(base)
+}
+
 /// Play a recording as fast as possible and compare. One line of JSON tells the result.
-fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
-    let base = Base::open::<G>(folder)?;
-    // As at any other start.
-    Files::new(folder, &Settings::of::<G>().tables).read(true);
+pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool> {
+    let loaded = replay_base::<G>(args);
+    #[cfg(feature = "mods")]
+    let _selected =
+        loaded.as_ref().ok().filter(|base| base.layers.is_some()).map(|base| (base.for_replay(), base.tables()));
+    if let Some(out) = &args.again {
+        let answer = loaded.and_then(|base| {
+            let missing = missing_mods(replay, &base);
+            let mut answer = again::<G>(replay, base, out)?;
+            if !missing.is_empty() {
+                answer["without_mods"] = json!(missing);
+            }
+            Ok(answer)
+        });
+        println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
+        return Ok(answer.is_ok());
+    }
+    let base = loaded?;
     let began = Instant::now();
     let (played, course) = play::<G>(replay);
     let seconds = began.elapsed().as_secs_f64();
     let ticks = replay.until.0 - replay.from.0;
     let mut out = json!({"game": G::NAME, "ticks": ticks, "from": replay.from.0, "until": replay.until.0});
+    let missing = missing_mods(replay, &base);
+    if !missing.is_empty() {
+        out["without_mods"] = json!(missing);
+    }
     let mut ok = match played {
         Err(fault) => {
             out["fault"] = fault.to_string().into();
@@ -263,6 +303,9 @@ fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
             }
         },
     };
+    if !ok && let Some(own) = recorded_reason(replay, &base) {
+        out["fix"] = format!("{}: {}", own.cause, own.fix).into();
+    }
     course.tell(&mut out);
     if was_won(replay) {
         out["was_won"] = true.into();
@@ -358,7 +401,7 @@ mod socket {
                 continue;
             }
             let now = Instant::now();
-            let speed = speed * pace(&host.session.state.game);
+            let speed = speed * pace(&host.session);
             for _ in 0..clock.advance((now - last).mul_f64(speed)).steps {
                 host.step();
             }
@@ -486,8 +529,10 @@ mod no_socket {
 use no_socket::{Socket, headless};
 
 /// How fast the game lets its time go. It never stands still, or no step could start it again.
-fn pace(game: &impl Game) -> f64 {
-    let speed = game.speed();
+fn pace<G: Game>(session: &Session<G>) -> f64 {
+    #[cfg(feature = "mods")]
+    let _tables = session.base().tables();
+    let speed = session.state.game.speed();
     if speed.is_finite() { speed.clamp(0.01, 10.) } else { 1. }
 }
 
@@ -801,10 +846,18 @@ impl<G: Game> Screen<G> {
             let size = self.host.size;
             if let Err(fault) = self.host.describe_ui(size, false) {
                 self.host.session.fault(&fault);
-                self.host.session.broken = Some(fault);
+                self.host.session.break_off(fault);
             }
         }
+        #[cfg(feature = "mods")]
+        let tick = self.host.session.tick;
         self.advance(held, elapsed)?;
+        #[cfg(feature = "mods")]
+        {
+            let session = &mut self.host.session;
+            let stepped = session.tick != tick;
+            session.pictured(elapsed.as_secs_f64(), stepped);
+        }
         if std::mem::take(&mut self.host.session.played)
             && let Some(socket) = &mut self.socket
         {
@@ -822,7 +875,13 @@ impl<G: Game> Screen<G> {
         if ends {
             return Ok(false);
         }
-        let mouse = if held || session.broken.is_some() { Mouse::Visible } else { session.state.game.mouse() };
+        let mouse = if held || session.broken.is_some() {
+            Mouse::Visible
+        } else {
+            #[cfg(feature = "mods")]
+            let _tables = session.base().tables();
+            session.state.game.mouse()
+        };
         let mouse = self.host.panel.mouse(mouse);
         self.host.session.controls.capture(mouse == Mouse::Captured);
         let menu = if self.host.panel.is_used() { &mut self.host.panel.menu } else { &mut self.host.menu };
@@ -910,7 +969,7 @@ impl<G: Game> Screen<G> {
                 host.step();
             }
         } else {
-            let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session.state.game);
+            let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session);
             lines = speed as f32;
             for _ in 0..self.clock.advance(elapsed.mul_f64(speed)).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
@@ -953,15 +1012,12 @@ impl<G: Game> Screen<G> {
             shot.overlays.extend(session.settings.overlays.iter().cloned());
         }
         let speed = self.speed * if self.slow { 0.25 } else { 1. };
-        match &session.broken {
-            Some(fault) if cfg!(feature = "packaged") => {
-                shot.notice = format!("Something went wrong, and the game cannot go on.\n\n{}", fault.cause);
-            }
-            Some(fault) => shot.notice = fault.to_string(),
-            None if held => shot.caption = format!("held at tick {} (F9 goes on, F10 one tick)", session.tick.0),
-            None if speed != 1. => shot.caption = format!("speed {speed}"),
-            None => {}
+        if held && session.broken.is_none() {
+            shot.caption = format!("held at tick {} (F9 goes on, F10 one tick)", session.tick.0);
+        } else if speed != 1. && session.broken.is_none() {
+            shot.caption = format!("speed {speed}");
         }
+        shot.notice = session.notice().unwrap_or_default();
         shot
     }
 
@@ -1000,10 +1056,7 @@ impl<G: Game> Screen<G> {
         let shown = match shown {
             Ok(shown) => shown,
             Err(fault) => {
-                // The state can still be looked at with overlays, or be repaired.
-                self.host.session.motion_history.missed();
-                self.host.session.once(&fault);
-                self.host.session.broken.get_or_insert(fault);
+                self.host.session.has_no_picture(fault);
                 return Ok(());
             }
         };

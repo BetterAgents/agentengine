@@ -413,7 +413,7 @@ fn a_load_a_rewind_and_a_new_level_keep_no_pose() -> Result<()> {
         present(&mut host, 0.5)?;
         assert!(kept(&host, "body").is_some());
         match way {
-            0 => host.session.back_to(&moment),
+            0 => host.session.back_to(&moment)?,
             1 => {
                 host.session.send("all".into());
                 host.session.step();

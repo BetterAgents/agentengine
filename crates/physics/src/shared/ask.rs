@@ -3,11 +3,12 @@ use super::dim::*;
 use super::physics::Physics;
 use super::shape::build;
 use super::{Place, Shape};
-use crate::common::Layers;
+use crate::common::{LARGEST, Layers};
 use agentengine_reflect::Wall;
 use agentengine_world::Entity;
 use rapier::geometry::Collider as Solid;
 use rapier::parry::query::{PointProjection, PointQuery, Ray, ShapeCastOptions, ShapeCastStatus};
+use rapier::parry::shape::FeatureId;
 
 /// Which colliders a question is about: `Filter::on("enemy").without(player)`.
 #[derive(Clone, Debug)]
@@ -248,6 +249,43 @@ impl Physics {
             around[turn] = Some(handle);
         }
         inside
+    }
+
+    /// The scenery that a place is in or under: a solid shape around it, ground above it, or a closed mesh with all of
+    /// its faces turned away. What can move does not count, nor what [`wall`](Self::wall) leaves out, and ground that
+    /// is turned upside down is a ceiling. It does not find a place under terrain that is one open mesh, in rock made
+    /// of several meshes, or within a closed `Line` of the plane.
+    pub fn buried(&self, at: Point) -> Option<Entity> {
+        let state = &self.state;
+        let still = |_: ColliderHandle, solid: &Solid| {
+            let body = solid.parent().and_then(|body| state.bodies.get(body));
+            body.is_none_or(|body| body.is_fixed()) && self.obstructs(solid)
+        };
+        let query = QueryFilter::new().exclude_sensors().predicate(&still);
+        let ask =
+            state.broad.as_query_pipeline(state.narrow.query_dispatcher(), &state.bodies, &state.colliders, query);
+        let first = |way: Vector| {
+            let ray = Ray::new(inward(at), way);
+            let (index, hit) = ask.bvh.find_best(
+                LARGEST,
+                |node, best| node.cast_ray(&ray, best),
+                |index, best| ray_at_leaf(&ask, index, &ray, best).map(|(_, hit)| hit),
+            )?;
+            Some((ask.colliders.get_unknown_gen(index)?.0, hit))
+        };
+        let (above, hit) = first(inward(UP))?;
+        let own = above.user_data;
+        let behind = |way| {
+            first(way).is_some_and(|(solid, hit)| {
+                let is_back = solid.shape().as_trimesh().is_some() && hit.feature == FeatureId::Face(1);
+                is_back && solid.user_data == own
+            })
+        };
+        let is_below = (above.position().rotation.inverse() * inward(UP)).y > 0.;
+        let is_in = hit.time_of_impact <= 0.
+            || above.shape().as_heightfield().is_some() && is_below
+            || sides(Vector::ONE).into_iter().all(|axis| behind(axis) && behind(-axis));
+        is_in.then(|| Entity::from_bits(own as u64))
     }
 
     /// The first thing that a shape hits on its way, for thick shots, swords and cameras. The
