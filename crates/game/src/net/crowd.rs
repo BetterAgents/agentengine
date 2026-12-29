@@ -8,7 +8,6 @@ use crate::library::Library;
 use agentengine_animation::Animator;
 use agentengine_core::{Aabb, Fault, Transform3D, Vec3};
 use agentengine_net::stream::FRAME;
-
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::BTreeSet;
 
