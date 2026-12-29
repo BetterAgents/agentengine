@@ -144,6 +144,13 @@ impl Types {
                     name == other && one.id == two.id && one.make.is_some() == two.make.is_some()
                 })
     }
+    /// Whether it knows every component of the other, and the same of them bring parts.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.registration == other.registration
+            || other.parts.iter().all(|(name, kind)| {
+                self.parts.get(name).is_some_and(|own| own.id == kind.id && own.make.is_some() == kind.make.is_some())
+            })
+    }
     /// Whether both know the same type by this name.
     pub fn agree(&self, other: &Self, name: &str) -> bool {
         self.get(name).zip(other.get(name)).is_some_and(|(one, other)| one.id == other.id)

@@ -2,7 +2,7 @@
 //! the game from what the layer once made.
 use crate::file::{Kind, VALUES};
 use crate::{Change, Origin, Scenes};
-use agentengine_reflect::{StateHash, Value};
+use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, Types, World};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -18,32 +18,16 @@ fn stamp(entity: Entity, origin: &Origin) -> u64 {
     hash.finish()
 }
 
-/// An unstamped instance of a layer declaration may be a replacement or an old save.
-/// Once that declaration leaves the layer, its name alone would look like ordinary
-/// stock on the next reload. Remember the exception on the instance across saves.
-pub(crate) fn protected(world: &mut World, old: &Scenes, new: &Scenes, changes: &mut Vec<Change>) -> BTreeSet<Entity> {
-    let mut protected: BTreeSet<_> = world.protected_sources().collect();
+/// Instances under the name of a layer's declaration that the program has made in its place. A reload leaves them alone.
+pub(crate) fn protected(world: &World, old: &Scenes) -> BTreeSet<Entity> {
     if old.sources.is_none() {
-        return protected;
+        return BTreeSet::new();
     }
-    let mut remember = Vec::new();
-    for (entity, origin) in world.all::<Origin>() {
-        if !old.has_added(world.types(), origin) || world.source_stamp(entity) == Some(stamp(entity, origin)) {
-            continue;
-        }
-        if protected.insert(entity) && !new.has_added(world.types(), origin) {
-            remember.push(entity);
-        }
-    }
-    for entity in remember {
-        let name = world.label(entity);
-        if let Some(stale) = world.source_stamp(entity) {
-            changes.push(Change { path: format!("{name}/source_stamp"), before: stale.into(), after: Value::Null });
-        }
-        world.protect_source(entity);
-        changes.push(Change { path: format!("{name}/source_protected"), before: Value::Null, after: true.into() });
-    }
-    protected
+    let is_own = |entity, origin| world.source_stamp(entity) == Some(stamp(entity, origin));
+    let replaced = world
+        .all::<Origin>()
+        .filter(|(entity, origin)| old.has_added(world.types(), origin) && !is_own(*entity, origin));
+    replaced.map(|(entity, _)| entity).collect()
 }
 
 /// A surviving definition can move between the game and a layer without

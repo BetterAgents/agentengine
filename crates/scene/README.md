@@ -75,7 +75,7 @@ that it is written), `to_prefab`, `diff`, `extends`, `needs` and `remove`.
   included scene first and an entity before its parts.
 - A table changes only the fields that it names. Lists and maps are replaced as a whole. Removing and setting a component
   starts it afresh.
-- `Scenes::layered` puts additions over the files, all in one call. The last one wins, and only what they add counts
+- `Scenes::layered_bounded` puts additions over the files, all in one call. The last one wins, and only what they add counts
   toward the limits. A field under both of its names or a part of a `$value` is a mistake. Edit them with `towards`.
 - A name is looked for inside the entity that says it, then around it. `"."` is itself, `".."` the one
   around it, `"/gun"` begins at the top. It can stand further down in the file.

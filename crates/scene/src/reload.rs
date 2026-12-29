@@ -77,7 +77,7 @@ impl Scenes {
         // A child can have been attached to a parent from a different load.
         // Determine ownership across all groups before removing the first one.
         let has_layers = self.sources.is_some() || new.sources.is_some();
-        let protected = crate::add::protected(world, self, &new, &mut changes);
+        let protected = crate::add::protected(world, self);
         for group in groups(world) {
             let scenes = &new;
             let templates =
