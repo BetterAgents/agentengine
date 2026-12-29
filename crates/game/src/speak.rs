@@ -11,7 +11,7 @@ use agentengine_reflect::{Component, Reflect, json};
 use agentengine_world::{Entity, World};
 use std::collections::BTreeMap;
 
-const ENDING: &str = ".mouth.toml";
+pub(crate) const ENDING: &str = ".mouth.toml";
 
 fn stem(file: &str) -> &str {
     file.rsplit_once('.').map_or(file, |(stem, _)| stem)
@@ -47,7 +47,26 @@ fn recording(library: &Library, name: &str) -> Result<String> {
     Ok(name.into()) // A sound made by the engine.
 }
 
-fn read(file: &str, text: &str) -> Result<(Mouth, MouthHead)> {
+/// How a fault names the mouth file.
+fn named(library: &Library, path: &str) -> String {
+    #[cfg(feature = "mods")]
+    if let Some(file) = library.mods().and_then(|layers| layers.file_of(path)) {
+        return file;
+    }
+    #[cfg(not(feature = "mods"))]
+    let _ = library;
+    format!("assets/{path}")
+}
+
+/// The mouth files of mods that nobody can read. Such a mod is refused as a whole.
+#[cfg(feature = "mods")]
+pub(crate) fn check_layers(library: &Library) -> Vec<Fault> {
+    let Some(layers) = library.mods() else { return Vec::new() };
+    let files = layers.texts.iter().filter(|(path, _)| path.ends_with(ENDING));
+    files.filter_map(|(path, text)| read(&named(library, path), text).err()).collect()
+}
+
+pub(crate) fn read(file: &str, text: &str) -> Result<(Mouth, MouthHead)> {
     let (mouth, head) = Mouth::read_with_head(file, text)?;
     if mouth.keys.is_empty() {
         let mut issues = Problems::default();
@@ -71,15 +90,19 @@ pub(crate) fn mistakes(library: &Library) -> Vec<Fault> {
     }
     let check = |path: String| -> Result {
         let name = path.strip_suffix(ENDING).unwrap_or(&path);
-        let file = format!("assets/{path}");
+        let file = named(library, &path);
         let short = name.strip_prefix("sounds/").unwrap_or(name);
         let line = match recordings.get(name).map(Vec::as_slice) {
-            Some([one]) => one.as_str(),
-            None if made().any(|sound| sound == short) && !library.is_sound(short) => short,
+            Some([one]) => one.clone(),
+            None if made().any(|sound| sound == short) && !library.is_sound(short) => short.to_owned(),
             Some(several) => {
-                return Err(Fault::new(format!("several recordings have the same mouth file: {}", several.join(", ")))
-                    .at(&file, 0)
-                    .fix("give each recording and its mouth file a distinct name"));
+                // That of a mod hides the others, also with another ending.
+                let first = library.path(Kind::Sound, name).filter(|one| several.contains(one));
+                first.ok_or_else(|| {
+                    Fault::new(format!("several recordings have the same mouth file: {}", several.join(", ")))
+                        .at(&file, 0)
+                        .fix("give each recording and its mouth file a distinct name")
+                })?
             }
             None => {
                 let near = closest(name, recordings.keys().map(String::as_str));
@@ -90,6 +113,15 @@ pub(crate) fn mistakes(library: &Library) -> Vec<Fault> {
         };
         let Some(text) = library.text(&path)? else { return Ok(()) };
         let (_, head) = read(&file, &text)?;
+        #[cfg(feature = "mods")]
+        if let Some(layers) = library.mods()
+            && let Some(owner) = layers.without_text(Kind::Sound, &line, &path)
+        {
+            let cause =
+                format!("warning: the mod `{owner}` replaces `{line}` and not the mouth, which follows another voice");
+            let fix = format!("run `agentengine mouths` for the recording in the mod, which writes its own `{path}`");
+            return Err(Fault::new(cause).at(&file, 0).fix(fix));
+        }
         let mut issues = Problems::default();
         if let Some(expected) = head.sound {
             if !recordings.contains_key(name) {
@@ -98,18 +130,18 @@ pub(crate) fn mistakes(library: &Library) -> Vec<Fault> {
                     format!("`{line}` is made by the engine and has no source file"),
                     "remove `sound` to keep the keys written by hand",
                 );
-            } else if let Some(actual) = library.source_hash(Kind::Sound, line)? {
+            } else if let Some((source, actual)) = library.source_hash(Kind::Sound, &line)? {
                 if expected != actual {
                     issues.at(
                         "sound",
                         format!("the mouth is out of date for `{line}`"),
-                        format!("run `agentengine mouths assets/{line}` again, or remove `sound` to keep hand edits"),
+                        format!("run `agentengine mouths {source}` again, or remove `sound` to keep hand edits"),
                     );
                 } else if head.text.is_none() {
                     issues.at(
                         "sound",
                         format!("the mouth for `{line}` does not say which words it was made for"),
-                        format!("run `agentengine mouths assets/{line} --text \"...\"` with the words of the line"),
+                        format!("run `agentengine mouths {source} --text \"...\"` with the words of the line"),
                     );
                 }
             }
@@ -137,7 +169,7 @@ pub(crate) fn load(library: &Library, figures: &mut Figures, line: &str) -> Opti
             text = library.text(&path)?;
         }
         if let Some(text) = text {
-            let (mouth, _) = read(&format!("assets/{path}"), &text)?;
+            let (mouth, _) = read(&named(library, &path), &text)?;
             figures.library.add_mouth(line, mouth);
         }
         Ok(())

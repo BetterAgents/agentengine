@@ -42,6 +42,13 @@ pub(crate) struct Survey {
     pub(crate) rays: u32,
 }
 
+/// What is wrong with the surfaces of a mod.
+#[cfg(feature = "mods")]
+pub(crate) fn check_layers(library: &Library) -> Option<Fault> {
+    let file = library.mods()?.file_of("acoustics/absorption.toml")?;
+    Materials::read(library).err().map(|fault| Fault { file, ..fault })
+}
+
 /// One whole pass at once, for whoever asks without a loudspeaker. A bake has 25 times as many directions, a hundred
 /// times those of one pass of the live echo.
 pub(crate) fn survey(around: &Around, library: &Library, at: Vec3, bake: bool) -> Result<Survey> {

@@ -20,7 +20,8 @@ mod transport;
 use room::Slot;
 use transport::{Delay, Pitch, When};
 
-const VOICES: usize = 256;
+/// How many voices can sound or wait together.
+pub const VOICES: usize = 256;
 const COMMANDS: usize = 1024;
 const BLOCK: usize = 512;
 /// Include both sides of each fade, their successors and units awaiting collection.

@@ -121,6 +121,12 @@ pub fn one(base: &Base, name: &str, graph: Option<&str>) -> Result<String> {
     }
     let inside = inside.to_string_lossy().replace('\\', "/");
     let inside = inside.trim_start_matches("./").trim_start_matches("assets/");
+    #[cfg(feature = "mods")]
+    if let Some(own) = base.layers.as_ref().and_then(|layers| layers.owner(Kind::Model, inside)) {
+        return Err(
+            Fault::new(format!("`{inside}` is a file of the mod `{own}`")).fix("give the whole path of the file")
+        );
+    }
     let (path, model) = base.library.find::<Model>(inside)?;
     let assets = base.library.assets().ok_or_else(|| Fault::new("the game has no assets"))?;
     let images = pictures(&assets, &rules(&folder), &path, &model);

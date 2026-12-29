@@ -169,15 +169,36 @@ pub struct Effects {
     version: Option<u32>,
     /// A map can bring an emitter later, also with an effect of the engine.
     pub expected: bool,
+    #[cfg(feature = "mods")]
+    selection: Option<std::sync::Weak<crate::mods::Layers>>,
     /// Can a mark appear, or smoke throw a shadow, even when there are none in this picture?
     pub decals: bool,
     pub shadows: bool,
 }
 
 impl Effects {
+    /// Re-read the definitions and seek the recorded emitters on the next
+    /// picture. Keep the allocated particle pipelines and buffers.
+    #[cfg(feature = "mods")]
+    fn change_selection(&mut self) -> Result<()> {
+        if let Some(particles) = &mut self.particles {
+            particles.reset_effects()?;
+        }
+        // The next follow applies the game's files and any active overrides
+        // before seeking the emitters, even for equal library versions.
+        self.version = None;
+        self.epoch = 0;
+        Ok(())
+    }
+
     /// Bring the particles to the moment of a picture. How they are depends on what is kept and not on what was drawn
     /// before.
     pub fn follow(&mut self, gpu: &Gpu, trail: &Trail, library: &Library, weight: f64) -> Result<()> {
+        // A preview asks for the bounds before drawing its first picture.
+        #[cfg(feature = "mods")]
+        if library.selection_changed(&mut self.selection) {
+            self.change_selection()?;
+        }
         let version = library.version();
         let files = if self.version != Some(version) {
             self.decals = !library.texts(crate::ground::FOLDER)?.is_empty();

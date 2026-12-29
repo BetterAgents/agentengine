@@ -39,8 +39,8 @@ pub(crate) fn changed(all: &[(u64, u64, usize)], end: usize) -> Option<String> {
     if lost > 0 {
         told = format!("{told}, too often to keep all of it: {} are missing", seconds(lost));
     }
-    // Nobody can compare these with how they went.
-    Some(format!("{told}; what was before that is played with the files and tables of now"))
+    // Recorded file layers and their registered tables can be replayed.
+    Some(format!("{told}. Earlier ticks use current files and tables only where no prior version was retained"))
 }
 
 /// What the hands did in some ticks, in one line, with the seconds since the first of them.
