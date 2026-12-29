@@ -579,7 +579,7 @@ fn check_model(model: &Model, charge: &mut dyn FnMut(usize) -> Result<()>) -> Re
         ways.push(1 + node.parent.map_or(0, |parent| ways[parent as usize]));
     }
     let ways: f64 = ways.into_iter().map(f64::from).sum();
-    let (mut seconds, mut steps) = (0., 0.);
+    let (mut seconds, mut steps, mut frames) = (0., 0., 0.);
     for animation in &model.animations {
         let (mut from, mut to) = (f64::INFINITY, f64::from(animation.length));
         let mut moved = BTreeSet::new();
@@ -603,6 +603,7 @@ fn check_model(model: &Model, charge: &mut dyn FnMut(usize) -> Result<()>) -> Re
         }
         let length = if from < to { to - from } else { 0. };
         seconds += length;
+        frames += length * RATE + 2.;
         steps += (length * RATE + 2.) * (ways + animation.channels.len() as f64);
     }
     if seconds > SECONDS || steps > STEPS {
@@ -613,6 +614,8 @@ fn check_model(model: &Model, charge: &mut dyn FnMut(usize) -> Result<()>) -> Re
         ))
         .fix("split the animations over several models, or shorten the chains of nodes"));
     }
+    // A clip that is fitted to another figure has a turn for each bone and frame. This also bounds what many models take.
+    charge(frames as usize * model.nodes.len() * size_of::<[f32; 4]>())?;
     Ok(())
 }
 
@@ -916,6 +919,12 @@ mod tests {
             let fault = problem(pack);
             assert!(fault.cause.contains("20 minutes together") && fault.fix.contains("split"), "{fault}");
         }
+        let cost = |end: f32| -> Result<usize> {
+            let mut left = LIMIT;
+            Assets::from_mod_pack(with(50, 1, end, false)?, &mut left)?;
+            Ok(LIMIT - left)
+        };
+        assert!(cost(1000.)? - cost(1.)? > 990 * 30 * 50 * 16, "the turns of a fitted clip");
         Ok(())
     }
 
