@@ -1,8 +1,8 @@
 use super::*;
 use crate::net::plan::{Field, When};
 use crate::net::present::Presentation;
-use crate::net::replicate::{Objects, Projection, Replica};
-use crate::net::room::{Authority, Outgoing};
+use crate::net::replicate::{Objects, Projection, Replica, Space};
+use crate::net::room::{Authority, Client, Line, Outgoing};
 use crate::net::{Conditions, Multiplayer, NetPlay, Network, Owner, PeerId, Plan, message};
 use crate::{Controls, Game, Play, Start, Step};
 use agentengine_animation::Limb;
@@ -375,6 +375,7 @@ impl Crowd {
                 private: false,
                 encode: Box::new(|world, entity, _| Ok(vec![0; world.get::<Load>(entity).map_or(0, |l| l.0 as usize)])),
                 decode: Box::new(|_| Ok(Box::new(|_, _, _| Ok(())))),
+                target: None,
             });
         }
         let stage = host.game_mut();
@@ -402,7 +403,7 @@ impl Crowd {
         let session = &mut self.host.host.session;
         session.tick = Tick(tick);
         self.room.objects.sync(&session.state.game, &self.room.plan, &session.state.base.library)?;
-        self.room.outgoing_behind(session, 2, false, waiting)
+        self.room.outgoing_on(session, 2, false, Line::new(waiting, (0, 0)))
     }
 
     fn drop(&mut self, which: usize) {
@@ -639,6 +640,37 @@ fn delayed_samples_cannot_move_a_replacement_with_the_same_index() -> Result {
     room.check()
 }
 
+/// Together they fill more than one frame, and somebody comes in after all of them have fallen.
+#[test]
+fn a_guest_who_joins_sees_every_one_of_250_lying_bodies() -> Result {
+    const BODIES: usize = 250;
+    let mut crowd = Crowd::new(&[54; 1 + BODIES])?;
+    let dir = crowd._dir.path();
+    let mut guest = Play::<Stage>::in_folder(dir, 7, None)?.still();
+    let local = guest.game().root();
+    guest.game_mut().world.despawn(local);
+    let mut client = Client::new(3);
+    for which in 1..=BODIES {
+        crowd.drop(which);
+        let world = &mut crowd.host.game_mut().world;
+        world.get_mut::<Doll>(crowd.figures[which]).unwrap().phase = DollPhase::Lying;
+    }
+    crowd.send(1, 0)?;
+    crowd.room.admit(3, Tick(2))?;
+    for tick in 1..=30 {
+        let session = &mut crowd.host.host.session;
+        session.tick = Tick(tick);
+        crowd.room.objects.sync(&session.state.game, &crowd.room.plan, &session.state.base.library)?;
+        for bytes in crowd.room.outgoing(session, 3, tick == 1)?.reliable {
+            client.control(&mut guest.host.session, &crowd.room.plan, &bytes)?;
+        }
+    }
+    assert_eq!(client.replica.down.len(), BODIES);
+    // And the roots of the player who was here before and of the thing without a place.
+    assert_eq!(client.replica.local.len(), BODIES + 2);
+    Ok(())
+}
+
 /// One guest whose stream, samples and clock a test moves apart.
 struct Pair {
     _dir: tempfile::TempDir,
@@ -686,7 +718,7 @@ impl Pair {
         self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
         self.guest.host.session.places.keep(Some(&self.guest.host.session.state.game.world));
         self.replica.cuts.clear();
-        if let Some(bytes) = self.view.changes(&self.objects, &self.host, &self.plan, 2, cuts)? {
+        if let Some(bytes) = self.view.changes(&self.objects, &self.host, &self.plan, 2, cuts, Space::WHOLE)? {
             let session = &mut self.guest.host.session;
             self.replica.changes(session, &self.plan, 2, self.view.revision, Tick(tick), &bytes)?;
             for &e in &self.replica.cuts {
@@ -694,6 +726,14 @@ impl Pair {
             }
         }
         Ok(())
+    }
+
+    /// A tick in which nothing has space.
+    fn starve(&mut self) -> Result<crate::net::crowd::Load> {
+        self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
+        let space = Space { all: 0, alone: 0, late: 0 };
+        assert!(self.view.changes(&self.objects, &self.host, &self.plan, 2, &[], space)?.is_none());
+        Ok(self.view.load)
     }
 
     fn send(&mut self, tick: u64, cuts: &[Entity]) -> Result {
@@ -719,6 +759,54 @@ impl Pair {
     fn hips(&self) -> Option<f32> {
         Some(self.guest.game().world.first::<Doll>()?.1.hips.x)
     }
+}
+
+#[test]
+fn a_fall_that_finds_no_space_waits_and_is_forgotten_when_it_is_over() -> Result {
+    let mut pair = Pair::new()?;
+    pair.host.stand();
+    pair.send(1, &[])?;
+    pair.fall();
+    pair.starve()?;
+    assert_eq!((pair.starve()?.late, pair.view.load.since), (1, 2));
+    pair.host.stand();
+    assert_eq!(pair.starve()?.late, 0);
+    // The next one has not waited yet.
+    pair.fall();
+    assert_eq!((pair.starve()?.late, pair.view.load.since), (1, 1));
+    // The guest knows this one. The poses of another body say nothing about it.
+    pair.control(3, &[])?;
+    let id = pair.objects.id(pair.host.root()).unwrap();
+    assert!(!pair.view.is_behind_a_cut(id));
+    pair.host.stand();
+    pair.starve()?;
+    pair.fall();
+    assert_eq!(pair.starve()?.late, 1);
+    assert!(pair.view.is_behind_a_cut(id));
+    assert!(pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(6), 0)?.is_empty());
+    pair.control(7, &[])?;
+    assert!(!pair.view.is_behind_a_cut(id) && pair.replica.down.len() == 1);
+    Ok(())
+}
+
+/// Without its fall this root would just fit into a frame.
+#[test]
+fn a_root_that_is_too_large_only_with_its_fall_is_named() -> Result {
+    use agentengine_net::stream::FRAME;
+    let mut pair = Pair::new()?;
+    pair.plan.kinds[0].fields.push(Field {
+        name: "load",
+        format: "load".into(),
+        when: When::Change,
+        private: false,
+        encode: Box::new(|_, _, _| Ok(vec![0; FRAME - 200])),
+        decode: Box::new(|_| Ok(Box::new(|_, _, _| Ok(())))),
+        target: None,
+    });
+    assert_eq!(pair.starve()?.large, Some(0));
+    pair.host.stand();
+    assert_eq!(pair.starve()?.large, None);
+    Ok(())
 }
 
 #[test]
@@ -933,7 +1021,7 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
     pair.host.world.get_mut::<Animator>(figure).unwrap().stand_up("rise", 0.);
     let limbs = |world: &World, figure| library.figures_of(world).limbs_shown(world, figure).unwrap();
     for tick in 3..=33 {
-        library.figures_of(&pair.host.world).animate_collect(&mut pair.host.world, Tick::DT, tick);
+        library.figures_of(&pair.host.world).animate_collect(&mut pair.host.world, Tick::DT, tick, &Default::default());
         pair.send(tick, &[])?;
         pair.show(tick);
         if tick % 3 == 0 {
@@ -992,7 +1080,7 @@ fn a_broken_packet_changes_nothing() -> Result {
     pair.host.world.insert(root, Transform::at(Vec3::UP));
     pair.host.set(2.);
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
-    assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[])?.is_none());
+    assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[], Space::WHOLE)?.is_none());
     let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), 0)?.remove(0);
     let before = state(&pair);
     let read = |pair: &mut Pair, bytes: &[u8]| {
@@ -1013,7 +1101,7 @@ fn a_broken_packet_changes_nothing() -> Result {
     // The same for a reliable message that first puts the root somewhere and then begins a fall.
     pair.host.world.insert(root, Transform::at(Vec3::BACK));
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
-    let whole = pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[root])?.unwrap();
+    let whole = pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[root], Space::WHOLE)?.unwrap();
     let before = state(&pair);
     let read = |pair: &mut Pair, bytes: &[u8]| {
         pair.replica.changes(&mut pair.guest.host.session, &pair.plan, 2, pair.view.revision, Tick(4), bytes)

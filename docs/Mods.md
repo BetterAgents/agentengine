@@ -185,7 +185,8 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 
 Each mod has at most 512 MiB. Pictures count as they are cooked, and sounds as they are played: a song of four minutes
 takes 92 MB, stereo or mono. All mods that are on have at most 2 GiB together, counted in the same way, and the texts
-that they change together at most 512 MiB. A picture can be at most
+that they change together at most 512 MiB. A short text such as `1000*7` in a tilemap counts as the map that it makes,
+4 bytes for each cell between the first and the last. A picture can be at most
 8,192 pixels on either side, a sound ten minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene
 100,000 entities and a model two million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show
 at most 65,536 surfaces together, and if it moves it has at most 1,024 nodes. Its animations last 20 minutes together,

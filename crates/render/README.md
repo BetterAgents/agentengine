@@ -23,7 +23,7 @@ fn tile(scene: &mut Scene, parent: NodeId, mesh: Mesh) -> Result<NodeId> {
 | Node3D | `let id = scene.add(Node::default())`, `scene.child(id, node)?` |
 | MeshInstance3D | `scene.add(mesh)`, with `Mesh::single(surface)?` or `Mesh::new(surfaces)?` |
 | MultiMeshInstance3D | `scene.add(MultiMesh::new(mesh, instances))`, visible count is `Option<usize>` |
-| ShaderMaterial | `params!`, `Material::new(p)`, `set(p)?` or `edit(closure)?` |
+| ShaderMaterial | `params!`, `Material::new(p)`, `set(p)?` or `edit(closure)?`. With a surface `Function`: `set_functions`, `Material::with_function` |
 | material_override | `scene[id].material_override = Some(m)`, then surface overrides, then mesh materials |
 | next_pass | `m.next_pass = Some(next.into())` |
 | render_priority | `m.priority` and `scene[id].priority` |
@@ -70,7 +70,7 @@ sky, shadow, screen, post, compute and canvas. Optional space-separated
 directives are listed below. Unknown or repeated keys fail loading.
 
 - `blend=none|mix|add`, `cull=none|back|front`, `depth=write|read|none|prepass`
-- `shadow=own|shared`, `reads=scene`, `size=half`, `early=half`, `black=name,name`
+- `shadow=own|shared`, `reads=scene`, `size=half`, `early=half`, `black=name,name`, [`levels=name,name`](Bloom.md#glow)
 - `vertex=skip`, `lighting=unshaded`, `fog=off`, `shadows=off`,
   `diffuse=burley|lambert|lambert_wrap`, `specular=schlick_ggx|off`
 

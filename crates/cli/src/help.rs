@@ -291,7 +291,10 @@ inspect [--view NAME | --frame NAME ..] [--at X,Y]
   What a picture of `shot` would show, without looking at it. `rect` is x, y, width and height in pixels from the
   upper left corner, `share` the part of the picture that is this, `seen` the part of the thing that nothing
   covers (all of it if there is no number), and `distance` is from the camera. Then the texts, and the names of
-  what is behind something or outside. --at tells only what is at this pixel, the nearest first."),
+  what is behind something or outside. --at tells only what is at this pixel, the nearest first.
+  Then `sounds`, the loudest first and those that are not heard last: `silent` says why. `db` is what the volume,
+  the distance, the way with its walls and the settings do to each, `via` the door it comes through, `muffled` how
+  much wall is between, `late` the seconds it takes. `echo` is what answers here. docs/Sound.md explains all."),
     ("replay", "\
 replay FILE
   Builds the game, plays the recording in it and compares the hashes: exit code 0 when all agree, or 1 and
@@ -391,7 +394,9 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   is a place to look from: `front`, `iso`, `top`, `all`, the name of an entity, `plan` for the rooms around the
   player from above without their ceilings (`plan:door` around another), or in a flat game a part of it,
   --view '{\"center\": [40, 8], \"height\": 20}', which shows a level well with `--size 1600x400`. An overlay
-  draws on top what is else invisible, such as `physics` or `names`.
+  draws on top what is else invisible, such as `physics` or `names`. `--view top --overlay sound` has the way of
+  each sound to the ear (`--view map` in a game with a map). In the player's own view only its labels help, because
+  each way ends in the eye.
   `--view map` shows the grid from above with anchors, doors and cell states. Use `--overlay cells3`
   for the same marks over another view. See `describe map`.
   A part of the picture is drawn anew as large as it is useful, or N times, and not blown up: `--around hero` is

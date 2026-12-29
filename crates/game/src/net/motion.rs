@@ -136,6 +136,7 @@ impl<G: Multiplayer> Plan<G> {
         tick: Tick,
         revision: u64,
         grant: u32,
+        is_behind_a_cut: impl Fn(NetId) -> bool,
     ) -> Result<Option<Vec<u8>>> {
         if self.rules.is_empty() {
             return Ok(None);
@@ -152,6 +153,10 @@ impl<G: Multiplayer> Plan<G> {
                 if packet.is_some() {
                     return Err(Fault::new(format!("player {peer} has two predicted roots"))
                         .fix("give a player one motor and interpolate their other roots"));
+                }
+                // The guest still knows another owner or another place for it, so it has no use for the motor.
+                if is_behind_a_cut(id) {
+                    return Ok(None);
                 }
                 let down = objects.is_down(entity);
                 let bytes = if down { None } else { (rule.capture)(game, entity)? }.unwrap_or_default();

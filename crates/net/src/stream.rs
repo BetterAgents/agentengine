@@ -49,6 +49,9 @@ impl Stream {
     pub fn queued(&self) -> usize {
         self.queued
     }
+    pub fn frames(&self) -> usize {
+        self.queue.len()
+    }
     /// Application bytes enqueued, counting each reliable message once.
     pub fn bytes(&self) -> u64 {
         self.bytes

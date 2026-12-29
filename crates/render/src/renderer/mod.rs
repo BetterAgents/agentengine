@@ -1366,8 +1366,7 @@ impl ScenePass {
         self.take_picture(graph);
         self.blur_by_distance(graph, plan, visit);
         for (view, group) in self.screen[1..].iter().zip(&self.blur_groups) {
-            // Bloom takes the place of the glow, which this is for.
-            if self.bloom.is_some() || self.skips("blur") {
+            if !self.reads_levels() || self.skips("blur") {
                 break;
             }
             let mut pass = graph.render("blur", &[Some(target(view, LoadOp::Clear(Color::BLACK)))], None);
@@ -1385,6 +1384,13 @@ impl ScenePass {
         }
         self.show_motion(graph, &finished);
         self.show_rays(graph);
+    }
+
+    /// Whether the last step reads the smaller levels of the picture. Nothing else does after this. Bloom takes the place
+    /// of the glow, which they are for.
+    fn reads_levels(&self) -> bool {
+        let lens = self.batch.post.and_then(|m| self.materials.bound.get(m)?.as_ref());
+        self.bloom.is_none() && lens.is_some_and(|lens| lens.levels)
     }
 
     /// The last step of the picture itself.
@@ -1406,7 +1412,7 @@ impl ScenePass {
             pass.set_bind_group(3, picture, &[]);
             pass.draw(0..3, 0..1);
         };
-        if let (Some((_, group)), Some([small, _])) = (lens, early) {
+        if let (Some((_, group)), Some([small, _]), true) = (lens, early, self.reads_levels()) {
             let targets = [Some(target(&self.half, LoadOp::Clear(Color::BLACK)))];
             let mut pass = graph.render("lens light", &targets, None);
             draw(&mut pass, small, group, screen);

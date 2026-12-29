@@ -5,6 +5,13 @@ message! {
     #[derive(Clone,Reflect,Component)]
     struct Motor{x:i32,jumps:u32}
 }
+/// A second root of the player.
+#[derive(Clone, Default, Reflect, Component)]
+struct Cargo;
+message! {
+    #[derive(Clone,Reflect,Component)]
+    struct Freight{words:[u32;20000]}
+}
 message! {
     #[derive(Clone,Default,Reflect,PartialEq)]
     struct Move{dx:i8,jump:bool,warp:bool,pass:bool}
@@ -31,7 +38,7 @@ impl Game for Track {
     const NAME: &str = "track";
     type Command = Order;
     fn types(t: &mut Types) {
-        t.add::<Pawn>().add::<Motor>().add::<Owner>();
+        t.add::<Pawn>().add::<Motor>().add::<Owner>().add::<Cargo>().add::<Freight>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
@@ -72,6 +79,7 @@ impl Multiplayer for Track {
     type View = ();
     fn network(p: &mut Plan<Self>) {
         p.entity::<Pawn>().sample::<Transform>();
+        p.entity::<Cargo>().on_change::<Freight>();
         p.predict::<Pawn, Motor>(walk, pose);
         p.cue::<u8>(|m| m.jump.then_some(1), |g, n| g.cues += u32::from(n));
     }
@@ -164,7 +172,9 @@ fn over_a_link(rate: usize, tells: bool) -> Result<(Vec<Vec<u8>>, Heard)> {
     for now in 1..=300 {
         authority.step(&mut host.host)?;
         let waiting: usize = if tells { queue.iter().map(Vec::len).sum() } else { 0 };
-        for packet in authority.outgoing_behind(&host.host.session, 2, false, waiting)?.datagrams {
+        for packet in
+            authority.outgoing_on(&host.host.session, 2, false, crate::net::room::Line::new(waiting, (0, 0)))?.datagrams
+        {
             sent.push(packet.clone());
             while queue.iter().map(|p| p.len() + 32).sum::<usize>() + packet.len() > 16_000 {
                 queue.pop_front();
@@ -607,5 +617,31 @@ fn a_trace_finds_the_first_visible_field_that_changed() -> Result {
     let e = replay().unwrap_err();
     assert!(e.cause.contains("peer 2 first differs at tick 7, object 1 field transform"), "{e}");
     assert!(e.fix.contains("net replay"));
+    Ok(())
+}
+
+/// The guest would slide its figure to where the host has put it.
+#[test]
+fn the_motor_waits_for_a_cut_that_has_no_space() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    room.step(5)?.narrow(2, Some((0, 0)))?.press(2, "t")?.step(9)?;
+    assert_eq!((motor(&room, HOST).x, motor(&room, 2).x), (500, 0));
+    room.narrow(2, None)?.step(3)?;
+    assert_eq!((motor(&room, 2).x, x(&room, 2)), (500, 50.));
+    Ok(())
+}
+
+/// It gets its owner in the same tick in which it becomes too large for a frame, so the guest never hears of either.
+#[test]
+fn another_root_that_waits_for_ever_does_not_stop_the_motor() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    let world = &mut room.player(HOST)?.game_mut().world;
+    let cargo = world.spawn_unnamed();
+    world.insert(cargo, Cargo);
+    room.step(5)?;
+    let world = &mut room.player(HOST)?.game_mut().world;
+    world.with(cargo, Owner(2)).with(cargo, Freight { words: [1; 20000] });
+    room.step(5)?.press(2, "t")?.step(9)?;
+    assert_eq!((motor(&room, HOST).x, motor(&room, 2).x), (500, 500));
     Ok(())
 }

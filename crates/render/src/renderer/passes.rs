@@ -601,7 +601,7 @@ fn every_surface_of_the_engine_tells_what_it_is() -> Result<()> {
     for file in std::fs::read_dir(folder)?.flatten().map(|entry| entry.path()) {
         let source = std::fs::read_to_string(&file).unwrap_or_default();
         if ["opaque", "transparent"].iter().any(|pass| source.starts_with(&format!("//! pass={pass}"))) {
-            let kind = Kind::new(&gpu, folder, &file.file_stem().unwrap_or_default().to_string_lossy(), None)?;
+            let kind = Kind::new(&gpu, folder, &file.file_stem().unwrap_or_default().to_string_lossy(), None, &[])?;
             all += 1;
             // An alpha of its own is right for what is mixed.
             if kind.state.blend != Blend::Add && !exits(&kind, kind.state.blend == Blend::None) {

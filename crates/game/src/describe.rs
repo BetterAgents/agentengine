@@ -217,6 +217,7 @@ A surface with a name: `assets/materials/oak.toml` is what `material = \"oak\"` 
     material = { like = \"oak\", reset = [\"tile\"] }       # Restore one metre per tile, even if oak tiles differently.
     material = { like = \"oak\", over = \"moss\" }          # `over` lies on what faces up, or see `by`.
     material = { like = \"oak\", weather = \"wear\" }       # Also `moss`, `dust` or `damp` on a static mesh.
+    material = { shader = \"lava\", numbers = { heat = 2 } } # A function of the game, see `recipes own-surface`.
     terrain_look = { ground = \"meadow\", path = \"dirt\" } # Color, pictures, tile and roughness of a terrain.
 
 `sky.weathering = true` lets the scene choose which surfaces to weather. Set `weather = \"off\"` to keep one clean.

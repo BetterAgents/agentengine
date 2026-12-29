@@ -1,5 +1,6 @@
 //! Project shaders override the library from the same relative paths in a player build.
 //! Check the include tree before touching the last export. Never traverse a link into other files.
+use crate::functions::Functions;
 use agentengine_core::{Fault, Result};
 use agentengine_sim::StateHash;
 use std::collections::BTreeSet;
@@ -138,6 +139,10 @@ pub(super) fn copy(folder: &Path, out: &Path) -> Result<usize> {
         return Err(occupied(&to));
     }
     let files = collect(&from)?;
+    // A player would see the plain color, and nobody would tell.
+    if let Some(fault) = Functions::read(folder, None).mistakes().next() {
+        return Err(fault.clone());
+    }
     let replace = to.try_exists()?;
     if replace {
         let mark = to.join(MARK);
@@ -260,6 +265,45 @@ mod tests {
         fs::write(game.join(name), "//! pass=opaque\ninvalid wgsl")?;
         assert!(copy(game, &out).is_err());
         assert_eq!(fs::read_to_string(out.join(name))?, "const COLOR = 1.;");
+        Ok(())
+    }
+
+    #[test]
+    fn a_surface_function_reaches_the_player_and_a_broken_one_stops_the_export() -> Result<()> {
+        const GOOD: &str = "fn surface(at: Point) -> Look { return plain(at); }";
+        let folder = tempfile::tempdir()?;
+        let game = folder.path();
+        let out = game.join("dist");
+        fs::create_dir(game.join("shaders"))?;
+        fs::create_dir(&out)?;
+        let write = |name: &str, text: &str| fs::write(game.join(format!("shaders/{name}.wgsl")), text);
+        let kept = || fs::read_to_string(out.join("shaders/lava.wgsl"));
+        write("lava", GOOD)?;
+        // What a whole shader includes is no function, whatever it is called there.
+        write("whole", "#include \"tone.wgsl\"\n")?;
+        write("tone", "fn surface(x: f32) -> f32 { return x; }")?;
+        write("mix", "fn surface_mix(x: f32) -> f32 { return x; }")?;
+        assert_eq!(copy(game, &out)?, 4);
+        // A program for players has its files in this folder, and looks for functions as any game does.
+        let origin = crate::library::Origin::Cooked(None);
+        let player = crate::library::Library::from_origin(out.clone(), origin);
+        assert!(player.functions().get("lava").is_some());
+
+        write("lava", "fn surface(at: Point) -> Look {\n    return plane(at);\n}")?;
+        let fault = copy(game, &out).unwrap_err();
+        assert_eq!((fault.file.as_str(), fault.line), ("shaders/lava.wgsl", 2), "{fault}");
+        assert!(fault.fix.contains("did you mean `plain`?"), "{fault}");
+        assert_eq!(kept()?, GOOD);
+
+        write("lava", &format!("// New.\n{GOOD}"))?;
+        for i in 1..=16 {
+            write(&format!("own{i:02}"), GOOD)?;
+        }
+        let fault = copy(game, &out).unwrap_err();
+        assert!(fault.file == "shaders/own16.wgsl" && fault.cause.contains("at most 16"), "{fault}");
+        assert_eq!(kept()?, GOOD);
+        fs::remove_file(game.join("shaders/own16.wgsl"))?;
+        assert_eq!(copy(game, &out)?, 19);
         Ok(())
     }
 

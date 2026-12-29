@@ -186,8 +186,16 @@ impl Pipe {
             let receiving = async {
                 let space = Arc::new(Semaphore::new(BACKLOG));
                 loop {
-                    let frame = Frame::new(read(&mut recv, FRAME).await?, &space)?;
-                    input.try_send(frame).map_err(|_| full())?;
+                    let data = read(&mut recv, FRAME).await?;
+                    if host {
+                        // No guest may fill the memory of the host.
+                        input.try_send(Frame::new(data, &space)?).map_err(|_| full())?;
+                        continue;
+                    }
+                    // A game that stands still for a moment lets QUIC hold back the host, which then sends less.
+                    // Datagrams go on. After five seconds without space the write of the host ends the connection.
+                    let permit = space.clone().acquire_many_owned(data.len() as u32).await.map_err(|_| gone())?;
+                    input.send(Frame { data, _space: permit }).await.map_err(|_| gone())?;
                 }
             };
             // A separate one-way stream keeps admission traffic out of the control queue.
@@ -302,6 +310,10 @@ impl Pipe {
         self.send_packet(data)?;
         self.stats.sent += size as u64;
         Ok(())
+    }
+    /// The bytes and the frames of the control stream that QUIC has yet to take.
+    pub fn queue(&self) -> (usize, usize) {
+        (BACKLOG - self.space.available_permits(), MESSAGES - self.send.capacity())
     }
     /// Bytes of datagrams, speech too, that QUIC has yet to send. When its buffer is full, a new
     /// datagram pushes out the oldest, so send less while many wait. It differs between runs:

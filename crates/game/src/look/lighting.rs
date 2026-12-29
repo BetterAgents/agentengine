@@ -68,7 +68,8 @@ pub struct Rays {
     /// Without ray queries the drawn bake and moving light blockers still work.
     /// Inspect the light with `shot --overlay probes` and the query count in `drawn` under `probe_stats.rays`.
     pub probes: bool,
-    /// Ray sun shadows are not built yet. Leave this off.
+    /// Leave this off, the sun keeps its shadow maps. Rays were tried for them: slower, with stairs and specks at the
+    /// edges. The field stays for the recordings that have it in their state.
     pub sun: bool,
 }
 

@@ -1,4 +1,4 @@
-//! pass=post early=half
+//! pass=post early=half levels=glow,halo
 // The last step of a picture. This is the order of its parts, and the place for a new one:
 //
 // 1. Light, only in the range of the scene (`range.wgsl`). What spreads or hides light belongs here: fog in the air,
@@ -9,6 +9,9 @@
 // 3. Glow and halo, laid over what is not bright by itself. With bloom they rest: light spreads only once.
 // 4. Contrast around the middle, saturation, the colors of the dark and the bright, and the vignette.
 // 5. What belongs to the picture and not to the scene: a table of colors, then grain. Also only in the range of the scene.
+//
+// `levels` above: the smaller levels of the picture and what `fs_half` draws are there only while `glow` or `halo` is
+// above 0. Whoever reads them for something else adds its number there, or takes the word out.
 #include "include/canvas.wgsl"
 #include "include/early.wgsl"
 #include "include/bloom.wgsl"

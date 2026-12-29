@@ -191,6 +191,12 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
   times on still and swaying leaves. Use solid leaves, clear gaps and mipmaps.
 - `finish = "tinted"` is colored glass with bumps that bends what is behind it: `color = "#46b8ff66"`, `bend = 0.6`.
 
+### A function of your own
+
+`material = { shader = "lava", numbers = { heat = 2 } }` calls `fn surface(at: Point) -> Look` in `shaders/lava.wgsl` for
+each pixel of a solid surface. The [recipe](../../docs/recipes/own-surface.md) has one to copy, and tells what cannot go
+together with it. With `like` the numbers join by name, as long as the shader stays the same.
+
 ### Screen reflections
 
 Set `sky.reflections = { screen = true }` and give a lit, opaque material `polish = true`. A post on it can now

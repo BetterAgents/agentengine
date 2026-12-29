@@ -8,6 +8,7 @@ camera2 = { height = 12, follow = "player", offset = [0, 1.5], dead_zone = [0, 3
 
 [entities.wind]
 sound = { file = "wind", volume = 0.15 }    # Without a place it is as loud everywhere. Music is written the same way.
+hearing = { doors = true }                  # Dull behind a wall, or from its gap: `agentengine recipes hear door`.
 
 # The level as it is drawn: `$plan` below. The lower left letter is the cell from (0, 0) to (1, 1).
 [values]

@@ -6,6 +6,16 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 static NULL: Value = Value::Null;
+/// Bytes that one input can become beyond its own length. A short text such as `1000000*12` stands for many values, and a
+/// typing error should not fill the memory.
+const ROOM: usize = 512 << 20;
+
+fn size(bytes: usize) -> String {
+    match bytes {
+        0..=0xf_ffff => format!("{} KB", bytes.div_ceil(1 << 10)),
+        _ => format!("{} MB", bytes.div_ceil(1 << 20)),
+    }
+}
 
 /// Something that does not fit, and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,11 +36,23 @@ pub struct Reader {
     problems: Vec<Problem>,
     notes: Vec<String>,
     context: Vec<Arc<dyn Any + Send + Sync>>,
+    room: usize,
+    made: usize,
 }
 
 impl Reader {
     fn new(strict: bool, quiet: bool) -> Self {
-        Self { strict, quiet, path: Vec::new(), problems: Vec::new(), notes: Vec::new(), context: Vec::new() }
+        Self {
+            strict,
+            quiet,
+            path: Vec::new(),
+            problems: Vec::new(),
+            notes: Vec::new(),
+            context: Vec::new(),
+            // What the program has saved fits again.
+            room: if strict { ROOM } else { usize::MAX },
+            made: 0,
+        }
     }
     /// For what somebody has written: unknown and missing fields are problems.
     pub fn strict() -> Self {
@@ -46,6 +68,29 @@ impl Reader {
     }
     pub fn is_strict(&self) -> bool {
         self.strict
+    }
+    /// Allow less than usual for what a short text stands for, see [`make`](Self::make).
+    pub fn room(mut self, bytes: usize) -> Self {
+        self.room = self.room.min(bytes);
+        self
+    }
+    /// A type whose text can stand for more than it says asks before it makes so many bytes. Without room this is a
+    /// problem, and it must make nothing.
+    pub fn make(&mut self, bytes: usize) -> bool {
+        let Some(left) = self.room.checked_sub(bytes) else {
+            self.problem(
+                format!("this takes {}, and there is room for {}", size(bytes), size(self.room)),
+                "write less, or divide it into several",
+            );
+            return false;
+        };
+        self.room = left;
+        self.made += bytes;
+        true
+    }
+    /// What all has asked for.
+    pub fn made(&self) -> usize {
+        self.made
     }
 
     /// Something that a type needs to read its values, such as the components that exist.

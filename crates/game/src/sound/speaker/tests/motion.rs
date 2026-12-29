@@ -1160,7 +1160,7 @@ fn the_speaker_and_inspect_use_the_same_way_around_a_wall() {
         let entry = now.list(&live, tick, library, [1.; 4], 1).remove(0);
         assert_eq!(entry["via"], "hall-door");
         assert_eq!(entry["late"], crate::inspect::round(f64::from(route.length / 343.), 3));
-        assert_eq!(entry["rays"], rays);
+        assert_eq!(now.cost(&live).unwrap()["rays"], rays);
     });
     // Updating the wall controls on a routed play must not drop its pending stop.
     let cues = observe(&mut stage, Told::default());
@@ -1692,4 +1692,168 @@ fn a_resumed_line_has_the_motion_of_its_speaker() {
     walk(&mut stage, who, 5, -0.5);
     let entry = live_entry(&mut stage);
     assert_eq!((&entry["pitch"], &entry["speed"]), (&1.096.into(), &30.0.into()), "{entry}");
+}
+
+/// A car at 30 metres a second, six metres away: first without `hearing`, then with `doppler` and `late`.
+#[test]
+#[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
+fn capture_car() -> Result<()> {
+    for (name, moving) in [("car-before", false), ("car-after", true)] {
+        let (mut stage, mut play) = pass(moving, -150.);
+        play.host.session.settings.hearing = moving.then(|| hearing(true));
+        let game = play.game_mut();
+        game.world.get_mut::<Transform>(game.source).unwrap().position.z = -6.;
+        let car = game.world.get_mut::<SoundSource>(game.source).unwrap();
+        *car = SoundSource { pitch: 2.5, range: Some(170.), ..SoundSource::new("engine") };
+        let mut frames = Vec::with_capacity(10 * RATE as usize);
+        for tick in 0..600 {
+            if tick != 0 {
+                play.send(Action::Move(0.5));
+            }
+            frames.extend(picture(&mut stage, &mut play));
+            if moving && (tick == 240 || tick == 360) {
+                let pitch = inspect(&stage, &play)["pitch"].as_f64().unwrap();
+                assert!(if tick < 300 { pitch > 1.08 } else { pitch < 0.93 }, "{pitch} at tick {tick}");
+            }
+        }
+        let (coming, going) = frames.split_at(5 * RATE as usize);
+        assert!(side(coming, 0) > side(coming, 1) && side(going, 1) > side(going, 0));
+        capture(name, &frames)?;
+    }
+    Ok(())
+}
+
+/// What everything at once costs: 64 loops behind 30 doors, `late`, `doppler`, the echo of the scene and two live
+/// voices. The thread of the game and the callback are timed apart. The workers of the echo are in neither.
+#[cfg(all(feature = "p2p", feature = "voice"))]
+#[test]
+#[ignore = "measures: a release build in a quiet turn, see docs/benchmarks/2026-12-29-sound.md"]
+fn sound_full_scene() {
+    use crate::net::voice::{Hearing as Placed, Output, Voices};
+    use crate::sound::EchoMode;
+    use agentengine_voice::Ear as _;
+    let _workers = super::responses::WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pictures = std::env::var("AE_PICTURES").unwrap_or_default().parse::<usize>().unwrap_or(1800);
+    let warm = 300;
+    // `budget` in microseconds is how long the callback may take at most.
+    let show = |what: &str, mut ns: Vec<u128>, budget: Option<f64>| {
+        ns.sort_unstable();
+        let count = ns.len();
+        let us = |ns: u128| ns as f64 / 1000.;
+        let mean = us(ns.iter().sum::<u128>()) / count as f64;
+        let [middle, p95, p99] = [50, 95, 99].map(|percent| us(ns[(count - 1) * percent / 100]));
+        let most = us(ns[count - 1]);
+        let part = |us: f64| budget.map_or(String::new(), |budget| format!(" ({:.2} %)", us / budget * 100.));
+        println!(
+            "{what}, {count} times: mean {mean:.2}{}, middle {middle:.2}, p95 {p95:.2}, p99 {p99:.2}{}, max {most:.2} us",
+            part(mean),
+            part(p99)
+        );
+    };
+    // Something like speech: a voice with overtones, four syllables a second and never quite silent.
+    let speech = |hertz: f32, from: usize| -> Vec<f32> {
+        let wave = |i: usize| {
+            let t = i as f32 / RATE as f32 * std::f32::consts::TAU;
+            let voice: f32 = (1..8).map(|n| (t * hertz * n as f32).sin() / n as f32).sum();
+            voice * 0.15 * (0.55 + 0.45 * (t * 4.).sin())
+        };
+        (from..from + PICTURE).map(wave).collect()
+    };
+
+    for block in [64, 441, 512, 1024] {
+        let mut stage = house();
+        // The house closes, so that the scene has an echo: floor, ceiling, outer walls, and walls between the rooms.
+        for (at, size) in [
+            ([0., -0.1, 1.], [96.4, 0.2, 18.4]),
+            ([0., 3.1, 1.], [96.4, 0.2, 18.4]),
+            ([0., 1.5, -8.1], [96.4, 3., 0.2]),
+            ([0., 1.5, 10.1], [96.4, 3., 0.2]),
+            ([-48.1, 1.5, 1.], [0.2, 3., 18.]),
+            ([48.1, 1.5, 1.], [0.2, 3., 18.]),
+        ] {
+            stage.wall(at, size);
+        }
+        for i in 1..30 {
+            stage.wall([(i as f32 - 15.) * 3.2, 1.5, -4.], [0.1, 3., 7.9]);
+        }
+        stage.physics.sync(&mut stage.world);
+        let sky = stage.world.find("courtyard").unwrap();
+        let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+        (hearing.echo, hearing.doppler, hearing.late) = (EchoMode::Scene, 1., true);
+        let sources: Vec<_> = stage.world.all::<SoundSource>().map(|(who, _)| who).collect();
+        let places: Vec<_> = sources.iter().map(|&who| stage.world.global(who).origin.x).collect();
+        let (controller, mut mixer) = Mixer::new(RATE);
+        stage.speaker = Speaker::with(controller, Device::Opening(None));
+        let out = Output::device();
+        out.rate(RATE);
+
+        let (mut game, mut callback) = (Vec::new(), Vec::new());
+        let (mut buffer, mut due, mut fewest, mut rays) = (vec![[0.; 2]; block], 0, usize::MAX, 0);
+        for i in 0..pictures + warm {
+            // The listener walks, and eight of the sources go to and fro in their rooms.
+            stage.ear.x = ((i % 160) as f32 - 80.).abs() * 0.05 - 2.;
+            for (n, &who) in sources.iter().take(8).enumerate() {
+                let swing = ((i + n * 40) as f32 / 30.).sin();
+                stage.world.get_mut::<Transform>(who).unwrap().position.x = places[n] + swing * 1.2;
+            }
+            for (slot, hertz) in [(1, 120.), (2, 205.)] {
+                out.clone().push(slot, &speech(hertz, i * PICTURE));
+            }
+            let mut heard = Placed { ear: Some(Place::At(stage.ear)), metre: 1., range: 30., ..Placed::default() };
+            // One beside the listener, and one in a room.
+            heard.sources[1] = Some(Place::At(stage.ear + Vec3::RIGHT * 1.5));
+            heard.sources[2] = Some(Place::At(Vec3::new(1.6, 1.5, -4.)));
+            let mut peers = [0; crate::net::PLAYERS];
+            (peers[0], peers[1], peers[2]) = (1, 2, 3);
+            let output = out.clone();
+            let voices =
+                Voices { peers, output, active: 0b110, gain: 1., duck_db: -12., peak: 0., talk_db: 0., hearing: heard };
+
+            let start = std::time::Instant::now();
+            let cues = observe(&mut stage, Told::default());
+            stage.around(|speaker, around, wanted, library, now| {
+                let live = Around { now: Some(now), motion: now.motion.as_deref(), ..*around };
+                speaker.voices(Some(voices));
+                speaker.play(cues, &live, library);
+                speaker.listen(&live, wanted, library, 1. / 60.);
+                speaker.controller.collect();
+            });
+            let took = start.elapsed();
+            stage.speaker.space.scene.iter_mut().for_each(|scene| scene.wait_for_workers());
+
+            due += PICTURE;
+            let mut sounds = 0f32;
+            while due >= block {
+                due -= block;
+                let start = std::time::Instant::now();
+                mixer.mix(&mut buffer);
+                let took = start.elapsed();
+                sounds = sounds.max(loud(&buffer));
+                if i >= warm {
+                    callback.push(took.as_nanos());
+                }
+            }
+            if i < warm {
+                continue;
+            }
+            game.push(took.as_nanos());
+            rays = rays.max(stage.speaker.space.rays + stage.speaker.space.traced);
+            // It only counts if everything is really there.
+            let going = &stage.speaker.going;
+            assert_eq!(going.len(), 64, "picture {i}");
+            let paths = stage.now.paths.borrow();
+            let ways = going.iter().filter(|one| {
+                paths.as_ref().and_then(|paths| paths.get(&one.sound)).is_some_and(|track| track.route.is_some())
+            });
+            fewest = fewest.min(ways.count());
+            let slots = stage.speaker.space.slots.iter().flatten();
+            let echo = slots.filter_map(|slot| slot.scene).any(|info| info.plays == "scene");
+            assert!(echo, "no echo of the scene in picture {i}");
+            assert!(out.gain(1) > 0. && out.gain(2) > 0., "a voice is silent in picture {i}");
+            assert!(sounds > 0. || block > PICTURE, "nothing is heard in picture {i}");
+        }
+        println!("blocks of {block}: 64 loops, at least {fewest} on a way around, two voices, at most {rays} rays");
+        show("  game thread", game, None);
+        show("  callback", callback, Some(block as f64 / f64::from(RATE) * 1e6));
+    }
 }
