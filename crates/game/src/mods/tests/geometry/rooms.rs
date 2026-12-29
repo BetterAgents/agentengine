@@ -163,7 +163,8 @@ fn own_triangles_with_the_name_of_a_model_file_are_told_once_and_are_the_reason_
         let (mut points, faces) = crate::bodies::triangles("platform.glb", &play.host.session.base().library).unwrap();
         points.iter_mut().for_each(|point| point.y += 2.);
         play.game_mut().physics.add_model("platform.glb", points, faces);
-        assert!((distance(play.step(3)) - 7.).abs() < 0.001, "{mods:?}");
+        // The session looks for problems every 30 ticks.
+        assert!((distance(play.step(60)) - 7.).abs() < 0.001, "{mods:?}");
         let told = play.log().iter().filter(|line| line.contains("own:platform")).count();
         assert_eq!(told, mods.len(), "{:?}", play.log());
         // Without mods it is as ever: nothing knows of the triangles.

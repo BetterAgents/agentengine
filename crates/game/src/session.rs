@@ -1504,7 +1504,7 @@ impl Session<dyn AnyGame> {
         let names = |layers: Option<&crate::mods::Layers>| {
             let Some(layers) = layers else { return "without file mods".to_owned() };
             let names: Vec<_> = layers.active().map(|layer| layer.manifest.name.as_str()).collect();
-            format!("with `{}`", names.join("`, `"))
+            format!("with the mods `{}`", names.join("`, `"))
         };
         let cause = format!(
             "this state is from a game {}, and this one runs {} or from another folder",

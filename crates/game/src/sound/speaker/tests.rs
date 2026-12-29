@@ -1520,12 +1520,15 @@ fn all_names_and_uses_of_a_recording_share_its_samples() {
 fn a_compressed_layer_and_samples_begin_together() -> Result<()> {
     let mut stage = Stage::new();
     stage.file("assets.toml", "sound=[{files=['music/low.wav'],compress=false}]");
-    stage.file("music/low.wav", wav(RATE, &tone(0.5, 440., 0.3)));
     stage.file("music/high.ogg", include_bytes!("../../../../audio/fixtures/high.ogg"));
+    // The layers of a piece have the same length.
+    let long = Source::ogg(stage.folder.path().join("assets/music/high.ogg"), false, 0.)?.duration() as f32;
+    stage.file("music/low.wav", wav(RATE / 2, &tone(long / 2., 440., 0.3)));
     stage.file(
         "music/trio.toml",
         "fade=0.02\n[layers.a]\nfile='low'\nvolume=0.2\n[layers.b]\nfile='high'\n[layers.c]\nfile='low'\nvolume=0.7",
     );
+    assert_eq!(Score::read("trio", &stage.library).err(), None);
     stage.arrive(&Tune::new("trio".into()));
     let own = stage.speaker.band.playing.as_ref().unwrap();
     assert_eq!(own.plays.len(), 3);
