@@ -12,7 +12,14 @@ use agentengine_gpu::wgpu::*;
 use mesh::{Geometry, Shape};
 use paint::{Palette, Row};
 use show::{Overlay, Tools};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// The last picture's ray scene. A fault leaves the ordinary picture intact.
 /// No report is made for a view that did not request rays.
@@ -52,7 +59,6 @@ pub(super) struct Cache {
 /// Instance and material indices always come from one batch. A probe bake
 /// supplies its own layer selection and never borrows the player's TLAS.
 pub(super) struct Source<'a> {
-    pub scene: &'a crate::Scene,
     pub batch: &'a Batch,
     pub materials: &'a Materials,
     /// Distance selection in scene axes relative to batch.origin.
@@ -84,7 +90,12 @@ impl Cache {
         // Never rewrite the inputs of an earlier query in the recording.
         let old = previous.filter(|t| t.recording.strong_count() == 0);
         *report = RayReport::default();
-        let result = self.build(gpu, graph, source, old, report);
+        let copied = Arc::new(AtomicBool::new(false));
+        let result = self.build(gpu, graph, source, old, report, &copied);
+        // One callback for all the meshes whose compact copy began here.
+        if Arc::strong_count(&copied) > 1 {
+            gpu.queue.on_submitted_work_done(move || copied.store(true, Ordering::Release));
+        }
         // An aborted build has not entered the graph. Drop its new meshes
         // before another batch in this recording can find them.
         self.collect();
@@ -132,7 +143,8 @@ impl Renderer {
 
     /// Group zero for a compute shader including `include/trace_scene.wgsl`.
     /// Use it after recording the view, in that same graph. A missing group
-    /// means the caller should use its ordinary path.
+    /// means the caller should use its ordinary path. While a cell uploads,
+    /// rays see the same complete assembly as the raster passes.
     pub fn ray_group(&self) -> Option<&BindGroup> {
         Some(&self.last().ok()?.rays()?.group)
     }
@@ -143,18 +155,12 @@ impl ScenePass {
         self.ray.as_ref()?.traced.as_ref()
     }
 
-    pub(super) fn load_rays(
-        &mut self,
-        gpu: &Gpu,
-        cache: &mut Cache,
-        scene: &crate::Scene,
-        view: &crate::View,
-    ) -> Result<()> {
+    pub(super) fn load_rays(&mut self, gpu: &Gpu, cache: &mut Cache, view: &crate::View) -> Result<()> {
         if cache.layout().is_none() || view.environment.mirror.is_some() {
             return Ok(());
         }
         let mut graph = Graph::new(gpu, 0)?;
-        self.step_rays(gpu, &mut graph, cache, scene, view, None)?;
+        self.step_rays(gpu, &mut graph, cache, view, None)?;
         if self.rays().is_some() {
             graph.submit(gpu)?;
         }
@@ -166,7 +172,6 @@ impl ScenePass {
         gpu: &Gpu,
         graph: &mut Graph,
         cache: &mut Cache,
-        scene: &crate::Scene,
         view: &crate::View,
         skip: Option<&str>,
     ) -> Result<()> {
@@ -188,7 +193,6 @@ impl ScenePass {
             let mut camera = View::new(view, size);
             camera.pose = camera.pose.relative(self.batch.origin);
             let source = Source {
-                scene,
                 batch: &self.batch,
                 materials: &self.materials,
                 eye: camera.pose.origin,

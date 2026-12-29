@@ -6,6 +6,7 @@ use super::names::{find, is_own, lasting};
 use super::now::{Cue, Following, source};
 use super::parts::{Change, EchoMode, Hearing};
 use super::rays::Rays;
+use super::response::{Model, Responses};
 use super::score::{Piece, Score, Tune, VOLUME};
 use super::space::{Answer, Around, Box3, Measured, Whose};
 use super::trace::{Info, Scene};
@@ -14,7 +15,7 @@ use crate::game::{Place, Sound};
 use crate::library::Library;
 use crate::player::Preferences;
 use agentengine_audio::{
-    Air, Bus, Clip, Controller, Cpal, Duck, LoopMode, Mixer, Moment, Output, Playback, Player, ROOMS, Reverb, Source,
+    Air, Bus, Clip, Controller, Cpal, Duck, LoopMode, Mixer, Moment, Output, Playback, Player, ROOMS, Source,
     linear_to_db,
 };
 use agentengine_core::{Result, Vec3};
@@ -84,6 +85,8 @@ pub struct Speaker {
     /// Only for a standalone speaker. A session shares its paths with inspection.
     paths: Shared,
     space: Space,
+    /// Last named response accepted by the mixer in each slot.
+    pub(super) responses: [Option<(Whose, Model)>; ROOMS],
     next: u32,
     last: Instant,
     /// What the buses were set to.
@@ -183,6 +186,7 @@ struct Space {
     traced: u32,
     scene: Option<Box<Scene>>,
     turned: [Vec3; ROOMS],
+    responses: Responses,
 }
 
 /// One of the two rooms of the mixer.
@@ -191,7 +195,9 @@ struct Slot {
     answer: Answer,
     /// How much of it is heard. It follows `answer.part`.
     part: f32,
+    /// This owner has requested a response. Only an accepted change clears it.
     response: bool,
+    /// The mixer has accepted this owner at least once.
     admitted: bool,
     scene: Option<Info>,
 }
@@ -223,6 +229,7 @@ impl Speaker {
             starting: Vec::new(),
             paths: Shared::default(),
             space: Space::default(),
+            responses: [None; ROOMS],
             next: FIRST,
             last: Instant::now(),
             buses: [Level { volume: 1., under: [0.; 2] }; 4],
@@ -423,47 +430,87 @@ impl Speaker {
         rooms
     }
 
-    fn install(&mut self, _around: &Around, _library: &Library, _load: f32, proposed: [Option<Slot>; ROOMS]) {
-        for (slot, candidate) in proposed.into_iter().enumerate() {
-            let scene = candidate.and_then(|own| self.space.scene.as_ref()?.choice(slot, own.answer.whose));
-            let mut info = scene.as_ref().map(|choice| choice.info);
-            let unchanged = scene.as_ref().is_some_and(|choice| choice.unchanged);
-            let place = match scene {
-                Some(choice) => choice.place,
-                None => candidate.map(|own| {
-                    agentengine_audio::Place::Network(Reverb {
-                        early: (own.answer.reverb.early * own.answer.level).min(4.),
-                        late: (own.answer.reverb.late * own.answer.level).min(4.),
-                        ..own.answer.reverb
-                    })
-                }),
-            };
-            // Do not advance the filters or ownership on a rejected replacement.
-            let removing = place.is_none();
-            if unchanged || self.controller.room(slot, place).is_ok() {
+    fn install(&mut self, around: &Around, library: &Library, load: f32, mut proposed: [Option<Slot>; ROOMS]) {
+        for candidate in &mut proposed {
+            let Some(slot) = candidate else { continue };
+            let Whose::Room(who) = slot.answer.whose else { continue };
+            match around.world.and_then(|world| world.get::<super::Room>(who)) {
+                Some(room) if room.response.is_some() => {
+                    slot.response = true;
+                    // A retained room may have gained a name while the ear was outside.
+                    slot.answer.level = room.level.clamp(0., 4.);
+                }
+                None if slot.response => *candidate = None,
+                _ => {}
+            }
+        }
+        let answers = proposed.map(|slot| slot.map(|own| own.answer));
+        let places = self.space.responses.places(answers, around.world, library, load, around.now);
+        for (slot, (mut place, model, keep)) in places.into_iter().enumerate() {
+            // A response that the room names wins over the scene, and the scene over the network.
+            let scene = answers[slot].filter(|_| model.is_none());
+            let scene = scene.and_then(|own| self.space.scene.as_ref()?.choice(slot, own.whose));
+            let info = scene.map(|choice| {
+                place = choice.place;
+                choice.info
+            });
+            // Another room does not answer to what this one has heard, so empty the slot first.
+            let another = self.space.responses.another(slot, keep.as_ref());
+            let ready = !another || self.controller.room(slot, None).is_ok();
+            if another && ready {
+                self.space.slots[slot] = None;
+                self.space.responses.accepted(slot, None);
+                self.responses[slot] = None;
+                if let Some(now) = around.now {
+                    now.accepted(slot, None);
+                }
+            }
+            // The same again costs nothing, and a full queue takes it with the next picture.
+            if ready && self.controller.room(slot, place).is_ok() {
+                self.space.slots[slot] = proposed[slot].map(|next| Slot {
+                    response: model.is_some() || info.is_some(),
+                    admitted: true,
+                    scene: info,
+                    ..next
+                });
+                self.space.responses.accepted(slot, keep);
                 if let Some(scene) = &mut self.space.scene {
                     scene.accepted(slot, info);
                 }
-                if let (Some(model), Some((seconds, limited))) = (&mut info, self.controller.response_stats(slot)) {
-                    model.seconds = seconds;
-                    model.limited = limited;
-                }
-                let turn = info.map_or(Vec3::ZERO, |model| model.turn);
+                let turn = info.map_or(Vec3::ZERO, |info| info.turn);
                 if self.space.turned[slot] != turn && self.controller.turn_room(slot, turn).is_ok() {
                     self.space.turned[slot] = turn;
                 }
-                self.space.slots[slot] =
-                    candidate.map(|next| Slot { response: info.is_some(), admitted: true, scene: info, ..next });
+                // The mixer may shorten the first tail it accepts. A wet level change
+                // keeps that tail even when the load has changed since then.
+                let model = match (model, self.controller.response_stats(slot)) {
+                    (Some(Model::Exact { source, .. }), Some((seconds, limited))) => {
+                        Some(Model::Exact { source, seconds, limited })
+                    }
+                    _ => model,
+                };
+                self.responses[slot] = answers[slot].zip(model).map(|(answer, model)| (answer.whose, model));
+                if let Some(now) = around.now {
+                    let named = |(whose, model)| {
+                        let Whose::Room(who) = whose else { return None };
+                        Some((whose, around.world?.get::<super::Room>(who)?.response.as_deref()?, model))
+                    };
+                    now.accepted(slot, self.responses[slot].and_then(named));
+                }
             } else if let Some(owner) = &mut self.space.slots[slot]
                 && owner.admitted
-                && (owner.response || info.is_some())
-                && (removing || candidate.is_none_or(|next| next.answer.whose != owner.answer.whose))
+                && (owner.response || model.is_some() || info.is_some())
+                && answers[slot].is_none_or(|next| next.whose != owner.answer.whose)
             {
+                // A rejected replacement cannot claim a share of a sounding slot.
+                // Keep its owner available for a return or a retry on the next picture.
                 owner.answer.part = 0.;
                 owner.part = 0.;
             } else {
-                self.space.slots[slot] =
-                    candidate.map(|next| Slot { response: next.response || info.is_some(), ..next });
+                // The same owner keeps following the listener. A first request
+                // in an empty slot can still be cancelled before admission.
+                self.space.slots[slot] = proposed[slot]
+                    .map(|next| Slot { response: next.response || model.is_some() || info.is_some(), ..next });
             }
         }
     }

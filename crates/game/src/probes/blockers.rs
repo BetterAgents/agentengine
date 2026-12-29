@@ -1,5 +1,10 @@
 //! The same oriented solid boxes for the probes and the overlay.
-use crate::{BlocksLight, Material, library::Library, places::Places, stage::hidden};
+use crate::{
+    BlocksLight, Material,
+    library::Library,
+    places::Places,
+    stage::{Stage, hidden},
+};
 use agentengine_core::{Color, Fault, Result, Transform3D, Vec3};
 use agentengine_render::{Blocker, Environment};
 use agentengine_world::{Entity, World};
@@ -67,12 +72,14 @@ pub(crate) fn add(
     places: &Places,
     weight: f64,
     library: &Library,
+    stage: &Stage,
     faults: &mut Vec<Fault>,
 ) {
     if world.first::<BlocksLight>().is_none() {
         return;
     }
     let mut all = Vec::new();
+    let mut panels = std::collections::HashMap::new();
     for (entity, mark) in world.all::<BlocksLight>() {
         if hidden(world, entity) {
             continue;
@@ -93,6 +100,7 @@ pub(crate) fn add(
         }
         let material = || world.get::<Material>(entity).map(|own| library.materials().whole(own).color);
         let [r, g, b, _] = mark.color.or_else(material).unwrap_or(Color::WHITE).srgb_to_linear().to_array();
+        let panel = stage.light_panel(world, entity);
         for (part, (place, half)) in parts.into_iter().enumerate() {
             let key = entity.to_bits() ^ ((part as u64) << 61);
             let one = Blocker { key, place: place.into(), half: half.to_array(), color: [r, g, b] };
@@ -100,12 +108,16 @@ pub(crate) fn add(
                 fault.cause = format!("{}.blocks_light, {}", world.label(entity), fault.cause);
                 faults.push(fault);
             } else {
+                if let Some(node) = panel {
+                    panels.insert(key, node);
+                }
                 all.push(one);
             }
         }
     }
     // Keep the pipelines ready when every marked box is hidden.
     env.blockers = Some(Arc::new(all));
+    env.blocker_panels = (!panels.is_empty()).then(|| Arc::new(panels));
 }
 
 /// Only the work on moving boxes in the last finished picture. It may contain several views.
@@ -143,8 +155,47 @@ mod tests {
         let mut faults = Vec::new();
         let mut env =
             Environment { probes: crate::probes::wanted(world, places, weight, &mut faults), ..Default::default() };
-        add(&mut env, world, places, weight, &library, &mut faults);
+        add(&mut env, world, places, weight, &library, &Stage::default(), &mut faults);
         (env.blockers.unwrap().as_ref().clone(), faults)
+    }
+
+    #[test]
+    fn only_boxes_with_panels_wait_for_the_draw_list() -> Result<()> {
+        let library = Library::from_origin(Default::default(), crate::library::Origin::Cooked(None));
+        let mut world = World::new();
+        let grid = world.spawn("grid");
+        world.with(grid, crate::Probes::default());
+        let hinge = world.spawn("hinge");
+        let panel = world.spawn("panel");
+        let bare = world.spawn("box");
+        let mark = BlocksLight { size: Some(Vec3::new(1., 2., 0.1)), color: None };
+        world.with(hinge, mark).with(bare, mark).with(panel, crate::Mesh::cuboid(1., 2., 0.1));
+        world.attach(panel, Some(hinge))?;
+        let mut stage = crate::geometry::stage(&world, &library)?;
+        let mut ids = Vec::new();
+        stage.scene.visit(u32::MAX, |id, _, _| ids.push(id));
+        assert_eq!(ids.len(), 1);
+        let id = ids[0];
+        stage.scene.set_cell(id, Some(agentengine_render::DrawCell { name: "door".into(), door: true }));
+        let places = Places::default();
+        let mut faults = Vec::new();
+        let mut env =
+            Environment { probes: crate::probes::wanted(&world, &places, 1., &mut faults), ..Default::default() };
+        add(&mut env, &world, &places, 1., &library, &stage, &mut faults);
+        assert!(faults.is_empty(), "{faults:?}");
+        assert_eq!(env.blockers.unwrap().len(), 2);
+        let linked = env.blocker_panels.unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[&hinge.to_bits()], id);
+
+        // A nested mark owns its panel. A hidden child supplies none.
+        world.with(panel, crate::Hidden);
+        assert_eq!(stage.light_panel(&world, hinge), None);
+        world.remove::<crate::Hidden>(panel);
+        world.with(panel, mark);
+        assert_eq!(stage.light_panel(&world, hinge), None);
+        assert_eq!(stage.light_panel(&world, panel), Some(id));
+        Ok(())
     }
 
     #[test]

@@ -175,6 +175,21 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
   times on still and swaying leaves. Use solid leaves, clear gaps and mipmaps.
 - `finish = "tinted"` is colored glass with bumps that bends what is behind it: `color = "#46b8ff66"`, `bend = 0.6`.
 
+### Screen reflections
+
+Set `sky.reflections = { screen = true }` and give a lit, opaque material `polish = true`. A post on it can now
+touch its own reflection. Only solids visible in this picture can appear. At the edges, behind an obstruction or
+on a miss the first drawing remains, including any room reflection. Glass and water see the finished floor.
+
+A roughness of 0.12 gives a sharp reflection. At 0.25 it starts fading and at 0.4 it is gone. The material maps,
+layers and `wet` count first, so even rough stone can show a sharp reflection in a puddle. Add `fine = true` inside
+`reflections` for a finer search near thin objects. Both settings are off by default. Choose them before a map is
+loaded: each choice has pipelines of its own, and a map in play makes none. `polish` alone changes nothing, so a
+material can keep it for every scene. On glass, tinted, film or unshaded material it is a fault in the log.
+
+`shot --overlay polish` outlines marked surfaces. `drawn` reports the extra draws, direct triangles, blur levels
+and the latest measured GPU cost. The passes are `polish blur` and `polish`. See [wet floors](../../docs/recipes/wet-floor.md).
+
 ### Weathering a static mesh
 
 ```toml

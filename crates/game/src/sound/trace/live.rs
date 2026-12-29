@@ -60,6 +60,7 @@ pub(in crate::sound) struct Scene {
     doors: Option<Box<Paths>>,
     // A slot may change owners repeatedly, so keep the rate limit above it.
     launches: [f32; 4],
+    pub passes: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -185,7 +186,9 @@ impl Scene {
         let budget = if self.lanes.iter().any(|lane| lane.urgent) { 288 } else { 144 };
         let share = budget / targets.len().max(1) as u32;
         for lane in &mut self.lanes {
+            let before = lane.tracer.sequence;
             lane.advance(&ask.share(share), seconds, library);
+            self.passes += lane.tracer.sequence - before;
             if !self.busy
                 && let Some(permit) = self.launches.iter_mut().find(|time| **time <= 1e-6)
                 && lane.submit(rate, load, library, Response::prepare)

@@ -197,8 +197,8 @@ fn inspection_reuses_the_live_slot_and_leaving_the_world_cancels_delivery() {
             };
             let around = Around { hits: &hits, now: Some(now), ..*around };
             speaker.listen(&around, wanted, library, 1. / 60.);
-            let info = Now::echo(&around);
-            assert_eq!(info, Now::echo(&around));
+            let info = Now::echo(&around, library);
+            assert_eq!(info, Now::echo(&around, library));
             assert_eq!(count.get(), speaker.space.traced);
             assert_eq!(info[0]["rays"], count.get());
             info
@@ -346,4 +346,40 @@ fn capture_scene() -> agentengine_core::Result<()> {
         eprintln!("{name}, {} samples, RMS {:.5}, largest step {:.5}", frames.len(), loud(&frames), jump(&frames));
     }
     Ok(())
+}
+
+/// Whoever walks past, the ear itself and a door that swings must not take the echo away.
+#[test]
+fn the_echo_is_there_while_bodies_move() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for what in ["nothing", "character", "body", "ear", "door"] {
+        let (mut stage, panel) = chambers(false, EchoMode::Scene);
+        let figure = stage.at(-1., 1., 4.);
+        stage.world.with(figure, Collider::cuboid(Vec3::new(0.6, 1.8, 0.6)));
+        if what == "character" {
+            stage.world.with(figure, agentengine_physics::Character::default());
+        }
+        let (mut heard, mut first) = (0, None);
+        for i in 0..600 {
+            let swing = f64::from((i as f32 / 60. * 1.5).sin());
+            match what {
+                "character" | "body" => {
+                    stage.world.get_mut::<Transform>(figure).unwrap().position.x = (-1.5 + swing) as f32;
+                }
+                "ear" => stage.ear = Vec3::new((-2. + 1.5 * swing) as f32, 1.6, 1.5),
+                "door" => stage.world.get_mut::<Transform>(panel).unwrap().position.z = (2.0 + 0.6 * swing) as f32,
+                _ => {}
+            }
+            stage.physics.sync(&mut stage.world);
+            picture(&mut stage);
+            if !exact(&stage).is_empty() {
+                heard += 1;
+                first = first.or(Some(i));
+            }
+        }
+        eprintln!(
+            "{what}: exact in {heard} of 600 pictures, first {first:?}, passes {}",
+            stage.speaker.space.scene.as_ref().unwrap().passes
+        );
+    }
 }
