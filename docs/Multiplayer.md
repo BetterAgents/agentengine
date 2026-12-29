@@ -344,6 +344,7 @@ Voice is off by default. In the game's existing `Game::settings`, turn on push t
 Here music drops by up to 6 dB while someone is audible.
 
 ```rust
+# use agentengine_game::prelude::*;
 fn settings(settings: &mut Settings) {
     settings.voice.on = true;
     settings.voice.duck_db = -6.;
@@ -362,6 +363,10 @@ example the game keeps two maps keyed by `net::PeerId`. One holds team numbers
 and the other holds the current entity for each player.
 
 ```rust
+# use agentengine_game::prelude::*;
+# use std::collections::BTreeMap;
+# struct Round { teams: BTreeMap<net::PeerId, u8>, players: BTreeMap<net::PeerId, Entity> }
+# impl Round {
 fn hears(&self, speaker: net::PeerId, listener: net::PeerId) -> net::Hears {
     let Some(team) = self.teams.get(&listener) else { return net::Hears::No };
     if self.teams.get(&speaker) != Some(team) {
@@ -369,6 +374,7 @@ fn hears(&self, speaker: net::PeerId, listener: net::PeerId) -> net::Hears {
     }
     self.players.get(&speaker).copied().map_or(net::Hears::No, net::Hears::At)
 }
+# }
 ```
 
 The host checks the rule ten times a second of game time and when membership or
