@@ -1,5 +1,5 @@
 //! Pictures of files for the renderer and for sprites, and the patterns that need no file.
-use agentengine_assets::{Format, Numbers, Texture as Stored};
+use agentengine_assets::{Numbers, Texture as Stored};
 use agentengine_core::{Color, Fault, Result};
 use agentengine_render::{Format as Pixel, Pixels, Texture, TextureKind};
 use agentengine_sprite::Image;
@@ -30,13 +30,7 @@ pub fn convert(file: &str, stored: &Stored, dyes: &[crate::dye::Dye]) -> Result<
         crate::dye::dye(&mut texels, dyes);
         texels
     };
-    let format = match stored.format {
-        _ if !dyes.is_empty() => Pixel::Rgba8,
-        Format::Rgba8 => Pixel::Rgba8,
-        Format::Bc3 => Pixel::Bc3,
-        Format::Bc5 => Pixel::Bc5,
-        Format::Bc7 => Pixel::Bc7,
-    };
+    let format = if dyes.is_empty() { stored.format.into() } else { Pixel::Rgba8 };
     let pixels = Pixels { size: [stored.width, stored.height, 1], kind: TextureKind::D2, format, bytes };
     Texture::mipmapped(pixels, stored.levels)
 }

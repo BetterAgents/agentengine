@@ -90,8 +90,10 @@ For each later picture, pass all views together to `stream_cells` after the
 last scene edit and before recording them. Use `true` for exact pictures and
 when opening a new view. With `false` the queue shares one copy allowance
 among meshes, model pages, assemblies, MultiMeshes and 2D material images. Doors go first,
-then the closest requests. An incomplete replacement keeps its last complete
-draw. Other cells can finish while a new one is still uploading.
+then the closest requests. While a replacement uploads, the camera draws
+the last complete mesh and its bound textures under the current sky and
+lens. Load each combination of effects the camera can switch to before
+`finish_loading()`. Other cells can finish while a new one is still uploading.
 
 `streamed()` reports bytes once per resource, including a shared material
 image. The resident limit covers complete cell resources and the full

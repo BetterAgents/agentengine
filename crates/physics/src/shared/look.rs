@@ -6,7 +6,7 @@ use super::physics::{Link, Physics, State};
 use crate::codec;
 use crate::common::{BodyKind, Problem};
 use agentengine_core::{Color, Fault, Vec3};
-use agentengine_reflect::{Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value, Wall, json, whole};
+use agentengine_reflect::{Hit, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value, Wall, json, whole};
 use agentengine_world::Entity;
 use std::collections::BTreeMap;
 
@@ -255,6 +255,28 @@ impl Reflect for Physics {
     fn wall_between(&self, from: Vec3, to: Vec3, flat: bool) -> Option<Wall> {
         if flat == FLAT { self.wall(from_space(from), from_space(to)) } else { None }
     }
+    fn first_hit(&self, from: Vec3, way: Vec3, most: f32, flat: bool) -> Option<Hit> {
+        if flat != FLAT || !from.is_finite() || !way.is_finite() || !most.is_finite() || most <= 0. {
+            return None;
+        }
+        let ray = Ray::new(inward(from_space(from)), inward(from_space(way)).try_normalize()?);
+        // The same surfaces as wall(), but only the outgoing ray, with its normal for a reflection.
+        let state = &self.state;
+        let stands = |_: ColliderHandle, solid: &rapier::geometry::Collider| {
+            let body = solid.parent().and_then(|handle| state.bodies.get(handle));
+            let carrier = body.and_then(|body| self.link(Entity::from_bits(body.user_data as u64)));
+            !carrier.is_some_and(|link| link.walks)
+                && solid.shape().compute_local_bounding_sphere().radius >= 0.5 * self.unit
+        };
+        let filter = QueryFilter::new().exclude_sensors().predicate(&stands);
+        let ask =
+            state.broad.as_query_pipeline(state.narrow.query_dispatcher(), &state.bodies, &state.colliders, filter);
+        let (handle, hit) = ask.cast_ray_and_get_normal(&ray, most, true)?;
+        let entity = state.colliders.get(handle)?.user_data as u64;
+        let distance = hit.time_of_impact;
+        let normal = if distance == 0. { Vec3::ZERO } else { in_space(outward(hit.normal)) };
+        Some(Hit { entity, distance, normal })
+    }
     fn set_at(&mut self, path: &[&str], value: &Value, reader: &mut Reader) {
         reader.fields(NAME, &FIELDS, false, path, value, &mut |key, rest, value, reader| {
             reader.within(key, |reader| match key {
@@ -315,4 +337,44 @@ fn settings(shapes: &mut Shapes) -> Shape {
         iterations: u32,
     }
     <Physics as Reflect>::describe(shapes)
+}
+
+#[test]
+fn first_hit_finds_the_same_wall_and_its_normal() {
+    use super::Collider;
+    use agentengine_world::World;
+
+    for unit in [1., 100.] {
+        let mut world = World::new();
+        let mut physics = Physics::with_unit(unit);
+        let mut put = |name: &str, x: f32, collider: Collider| {
+            let entity = world.spawn(name);
+            world.with(entity, Place::at(from_space(Vec3::new(x * unit, 0., 0.)))).with(entity, collider);
+            entity
+        };
+        put("small", -3., Collider::ball(0.25 * unit));
+        put("sensor", -2., Collider::ball(unit).sensor());
+        let wall = put("wall", 0., Collider::ball(unit));
+        let walker = put("walker", 2., Collider::ball(unit));
+        world.with(walker, super::Character::default());
+        physics.sync(&mut world);
+        let at = Vec3::new(5. * unit, 0., 0.);
+        for from in [at, -at] {
+            let found = physics.wall_between(from, -from, FLAT).unwrap();
+            let hit = physics.first_hit(from, -from, 10. * unit, FLAT).unwrap();
+            assert_eq!(hit.entity, wall.to_bits());
+            assert_eq!((hit.entity, hit.distance), (found.entity, found.near));
+            assert_eq!(hit.normal, Vec3::new(from.x.signum(), 0., 0.));
+            assert!(physics.first_hit(from, -from, 3. * unit, FLAT).is_none());
+            assert!(physics.first_hit(from, -from, 10. * unit, !FLAT).is_none());
+        }
+        let above = Vec3::new(0., 5. * unit, 0.);
+        let top = physics.first_hit(above, Vec3::DOWN, 10. * unit, FLAT).unwrap();
+        assert_eq!(top.normal, Vec3::UP);
+        assert_eq!(top.distance, physics.wall_between(above, -above, FLAT).unwrap().near);
+        let inside = physics.first_hit(Vec3::ZERO, at, unit, FLAT).unwrap();
+        assert_eq!((inside.distance, inside.normal), (0., Vec3::ZERO));
+        assert!(physics.first_hit(at, Vec3::ZERO, unit, FLAT).is_none());
+        assert!(physics.first_hit(at, -at, f32::NAN, FLAT).is_none());
+    }
 }

@@ -1,0 +1,101 @@
+#![doc = include_str!("../README.md")]
+
+mod module;
+mod running;
+mod runtime;
+
+use agentengine_core::{Fault, Result};
+pub use agentengine_mod::{ABI, Act, Call, Map, Value, pack};
+pub use running::Running;
+
+/// A runtime that opens a guest module with explicit limits.
+pub trait Sandbox {
+    /// Validate the module and allocate a fresh instance.
+    fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>>;
+}
+
+/// Raw ABI 1 calls. Use [`Running`] for checked requests, saves and recovery.
+pub trait Instance: Send {
+    /// A tick starts a new budget. Its answers share all remaining fuel and log space.
+    fn call(&mut self, what: Call, bytes: &[u8]) -> Result<Vec<u8>, Trap>;
+    /// Work since startup or the last tick, including any questions.
+    fn spent(&self) -> Spent;
+    /// The current tick's diagnostics, if any.
+    fn log(&self) -> &str {
+        ""
+    }
+    /// Start accounting before the host checks a scheduled tick's inputs.
+    /// The subsequent [`Call::Tick`] uses this same budget.
+    fn prepare_tick(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Start an answer-only tick when a mod's tick interval skips this one.
+    fn skip_tick(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Discard the store and rerun startup from the same compiled module.
+    /// The next begin and tick share this new budget.
+    fn restart(&mut self) -> Result<()> {
+        Err(Fault::new("this sandbox cannot restart a mod").fix("open a new instance"))
+    }
+    /// Function names supplied by the module for diagnostics.
+    fn functions(&self) -> &str {
+        "mod_abi, mod_space, mod_call"
+    }
+}
+
+/// A failed guest call. Discard any actions from that call.
+pub type Trap = Fault;
+
+/// Cost of startup or of the current tick, including all its answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spent {
+    /// Bytes of guest memory.
+    pub memory: usize,
+    /// Units of execution used.
+    pub fuel: u64,
+}
+
+/// Upper bounds for one guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Memory in bytes.
+    pub memory: usize,
+    /// Units of execution per tick.
+    pub fuel: u64,
+    /// Largest answer in bytes.
+    pub answer: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { memory: 16 * 1024 * 1024, fuel: 2_000_000, answer: pack::DEFAULT_REPLY }
+    }
+}
+
+/// An answer recorded in the order in which the game asked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    /// Hash of the question and its position in the tick.
+    pub asked: u64,
+    /// Final value after all mods have answered.
+    pub value: Value,
+}
+
+/// Everything a tick needs to play again without the mods.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Did {
+    /// The mod number and each action in execution order.
+    pub acts: Vec<(u8, Act)>,
+    /// Answers in the order the game asked.
+    pub answers: Vec<Answer>,
+    /// State handed back by each mod to keep across saves.
+    pub keeps: Vec<(u8, Vec<u8>)>,
+}
+
+/// Interpreter for guest modules.
+pub struct Wasmi;
+
+/// Compiling runtime for guest modules.
+#[cfg(feature = "mods-fast")]
+pub struct Wasmtime;

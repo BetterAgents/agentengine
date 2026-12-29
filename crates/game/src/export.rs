@@ -6,7 +6,7 @@ use crate::host::Host;
 use crate::library::{Library, Origin};
 use crate::picture::{Pixels, Shot};
 use crate::session::Session;
-use agentengine_assets::{Assets, Root, cook, write_pack};
+use agentengine_assets::{Assets, Root, TextureTarget, cook_for, write_pack};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Value, serde_json};
 use std::path::{Path, PathBuf};
@@ -85,13 +85,19 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     let files = out.to_owned();
 
     let shaders = shaders::copy(folder, &files)?;
-    let pack = pack::<G>(&base, &files)?;
-    let undrawn = light::<G>(folder, crate::probes::scenes(&base));
+    let notices::Player { notices, packages, peers } = notices::of(folder, &PACKAGED)?;
+    let pack = pack::<G>(&base, &files, peers)?;
+    // The bake key includes each texture's format and bytes. An editor may use another
+    // format, a faster encoder or even a newer revision of a wall.
+    let base = match &pack {
+        Some(file) => cooked::<G>(folder, file)?,
+        None => base,
+    };
+    let undrawn = light::<G>(&base, crate::probes::scenes(&base));
     let bakes = probes(folder, &files)?;
     beside(folder, &files, "input.toml")?;
     let credits = beside(folder, &files, CREDITS)?;
     let program = build(folder, &plan)?;
-    let (notices, packages) = notices::of(folder, &PACKAGED)?;
     std::fs::write(files.join("NOTICES.txt"), notices)?;
     let size = |file: &Path| std::fs::metadata(file).map_or(0., |data| data.len() as f64 / 1e6);
     #[cfg(target_os = "macos")]
@@ -165,7 +171,7 @@ fn fresh(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Everything below `assets`, as the program for players reads it.
-fn pack<G: Game>(base: &Base, out: &Path) -> Result<Option<PathBuf>> {
+pub(super) fn pack<G: Game>(base: &Base, out: &Path, peers: bool) -> Result<Option<PathBuf>> {
     let folder = &base.folder;
     let assets = folder.join("assets");
     let file = out.join("assets.pack");
@@ -175,17 +181,23 @@ fn pack<G: Game>(base: &Base, out: &Path) -> Result<Option<PathBuf>> {
         crate::map_shaders::write(base, out)?;
         return Ok(None);
     }
-    let cooked = folder.join(".x/assets");
+    // An editor can cook again while we prepare the maps, before write_pack takes the lock.
+    // Peers compare every blob, so use the same target as admission, including in a local room.
+    let (cache, target) = if peers {
+        (crate::library::PEER_ASSETS, TextureTarget::DESKTOP)
+    } else {
+        (".x/export-assets", TextureTarget::NATIVE)
+    };
+    let cooked = folder.join(cache);
     std::fs::create_dir_all(&cooked)?;
-    let report = cook(&[Root::new("", assets)], &cooked)?;
+    let report = cook_for(&[Root::new("", assets)], &cooked, target)?;
     if let Some(fault) = report.faults.into_iter().next() {
         return Err(fault);
     }
     // An assets.toml can leave files out, including cells matched by a map's grid.
     let packed;
     let source = if base.scenes.maps().next().is_some() {
-        let library = Library::from_origin(folder.clone(), Origin::Cooked(Some(Assets::open(&cooked)?)));
-        packed = Base::from_library::<G>(folder, library)?;
+        packed = self::cooked::<G>(folder, &cooked)?;
         &packed
     } else {
         base
@@ -196,9 +208,14 @@ fn pack<G: Game>(base: &Base, out: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(file))
 }
 
+pub(super) fn cooked<G: Game>(folder: &Path, path: &Path) -> Result<Base> {
+    let library = Library::from_origin(folder.to_owned(), Origin::Cooked(Some(Assets::open(path)?)));
+    Base::from_library::<G>(folder, library)
+}
+
 /// Draw these scenes as they begin, so that the light of their probes is in files. With a change in the code the walls can be
 /// others than when somebody last took a picture. Gives those that cannot be drawn.
-pub fn light<G: Game>(folder: &Path, scenes: Vec<(String, String)>) -> Vec<(String, String, Fault)> {
+pub fn light<G: Game>(base: &Base, scenes: Vec<(String, String)>) -> Vec<(String, String, Fault)> {
     let mut host: Option<Host<G>> = None;
     let mut draw = |scene: &str| {
         let host = match &mut host {
@@ -206,7 +223,23 @@ pub fn light<G: Game>(folder: &Path, scenes: Vec<(String, String)>) -> Vec<(Stri
                 host.session.restart(Some(scene))?;
                 host
             }
-            None => host.insert(Host::new(Session::new(1, Some(scene), folder.to_owned())?)),
+            None => {
+                let mut settings = Settings::of::<G>();
+                if crate::files::read_tables(&base.folder, &settings.tables) {
+                    settings = Settings::of::<G>();
+                }
+                let mut files = crate::files::Files::new(&base.folder, &settings.tables);
+                let faults = files.read(true);
+                host.insert(Host::new(Session::from_base(
+                    1,
+                    Some(scene),
+                    Default::default(),
+                    settings,
+                    base.clone(),
+                    crate::files::Files::none(),
+                    faults,
+                )?))
+            }
         };
         // What the code puts there can come with the first step.
         for _ in 0..2 {
@@ -286,6 +319,41 @@ fn programs(messages: &str) -> Vec<PathBuf> {
 }
 
 #[test]
+fn small_pictures_for_peers_have_the_same_hash_as_the_common_cook() -> Result<()> {
+    use crate::alone::Stand;
+    use agentengine_assets::{Format, Texture, cook, cook_for_edit};
+    let root = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    std::fs::create_dir_all(&assets)?;
+    std::fs::write(assets.join("assets.toml"), "[[texture]]\nfiles = ['tile.svg']\ncompress = 'small'")?;
+    std::fs::write(
+        assets.join("tile.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>"#,
+    )?;
+    let roots = [Root::new("", &assets)];
+    let base = Base::open::<Stand>(root.path())?;
+    let native = root.path().join("native");
+    assert!(cook_for(&roots, &native, TextureTarget::NATIVE)?.faults.is_empty());
+    let local = Assets::open(pack::<Stand>(&base, out.path(), false)?.unwrap())?;
+    assert_eq!(local.blob("tile.svg"), Assets::open(&native)?.blob("tile.svg"));
+    drop(local);
+    let portable = Assets::open(pack::<Stand>(&base, out.path(), true)?.unwrap())?;
+    assert_eq!(portable.get::<Texture>("tile.svg")?.format, Format::Bc7);
+    let cooked = root.path().join(crate::library::PEER_ASSETS);
+    let editing = root.path().join(".x/assets");
+    assert!(cook_for_edit(&roots, &editing)?.faults.is_empty());
+    assert_eq!(Assets::open(&cooked)?.blob("tile.svg"), portable.blob("tile.svg"));
+    assert!(cook(&roots, &cooked)?.cooked.is_empty());
+    assert!(cook_for_edit(&roots, &editing)?.cooked.is_empty());
+    let independent = root.path().join("admission");
+    assert!(cook(&roots, &independent)?.faults.is_empty());
+    let admitted = Assets::open(independent)?.blob("tile.svg").unwrap();
+    assert_eq!(portable.blob("tile.svg").unwrap(), admitted);
+    Ok(())
+}
+
+#[test]
 fn map_shaders_follow_the_pack_without_the_source_folder() -> Result<()> {
     use crate::alone::Stand;
     let root = tempfile::tempdir()?;
@@ -304,11 +372,10 @@ fn map_shaders_follow_the_pack_without_the_source_folder() -> Result<()> {
         std::fs::write(path, text)?;
     }
     let base = Base::open::<Stand>(root.path())?;
-    let file = pack::<Stand>(&base, out.path())?.unwrap();
+    let file = pack::<Stand>(&base, out.path(), false)?.unwrap();
     let index = out.path().join("map-shaders.json");
     std::fs::remove_dir_all(&assets)?;
-    let library = Library::from_origin(out.path().to_owned(), Origin::Cooked(Some(Assets::open(file)?)));
-    let cooked = Base::from_library::<Stand>(out.path(), library)?;
+    let cooked = cooked::<Stand>(out.path(), &file)?;
     let map = cooked.scenes.map(&cooked.types, "field")?;
     assert_ne!(map.files_hash(), base.scenes.map(&base.types, "field")?.files_hash());
     let shaders = crate::map_shaders::read(&cooked, &map)?;
@@ -316,7 +383,7 @@ fn map_shaders_follow_the_pack_without_the_source_folder() -> Result<()> {
     assert!(shaders.iter().any(|name| name == "water"));
     assert!(shaders.iter().any(|name| name == "soft"));
     assert!(!shaders.iter().any(|name| name == "grass"));
-    assert!(pack::<Stand>(&Base::open::<Stand>(root.path())?, out.path())?.is_none());
+    assert!(pack::<Stand>(&Base::open::<Stand>(root.path())?, out.path(), false)?.is_none());
     assert!(!index.exists());
     Ok(())
 }
@@ -331,14 +398,14 @@ fn a_pack_has_the_files_and_a_mistake_ends_it() {
     std::fs::write(root.join("assets/scenes/main.toml"), "[entities.a]\n").unwrap();
     std::fs::write(root.join("assets/look.cube"), format!("LUT_3D_SIZE 2\n{}", "1 0.5 0\n".repeat(8))).unwrap();
     let base = Base::open::<Stand>(root).unwrap();
-    let file = pack::<Stand>(&base, &out).unwrap().unwrap();
+    let file = pack::<Stand>(&base, &out, false).unwrap().unwrap();
     assert!(!out.join("map-shaders.json").exists());
     let packed = agentengine_assets::Assets::open(file).unwrap();
     assert_eq!(packed.list(agentengine_assets::Kind::Text, ""), ["scenes/main.toml"]);
     let (_, side) = crate::textures::lut("look.cube", &packed.get("look.cube").unwrap()).unwrap();
     assert_eq!(side, 2.);
     std::fs::write(root.join("assets/broken.png"), "no picture").unwrap();
-    assert!(pack::<Stand>(&base, &out).unwrap_err().file.contains("broken.png"));
+    assert!(pack::<Stand>(&base, &out, false).unwrap_err().file.contains("broken.png"));
 
     let bakes = crate::probes::below(root);
     std::fs::create_dir_all(&bakes).unwrap();

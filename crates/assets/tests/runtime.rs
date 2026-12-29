@@ -526,6 +526,91 @@ fn a_cook_for_players_replaces_fast_blocks_including_those_inside_models() {
 }
 
 #[test]
+fn small_images_follow_the_destination_and_only_recook_the_jobs_that_use_it() {
+    use agentengine_assets::{TextureTarget, cook_for};
+    let studio = Studio::new();
+    let paint = |file: &str, w, h, color| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(w, h, image::Rgba(color)).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        studio.write(file, png.into_inner());
+    };
+    paint("skies/sky.png", 24, 12, [32, 64, 96, 255]);
+    paint("red.png", 12, 12, [255, 0, 0, 255]);
+    paint("blue.png", 12, 12, [0, 0, 255, 255]);
+    paint("odd.png", 13, 11, [1, 2, 3, 255]);
+    // The material has no emissive factor, so the model no longer samples the third image.
+    let material = r#""normalTexture": {"index": 1}, "emissiveTexture": {"index": 2},
+"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}"#;
+    let color = image::RgbaImage::from_pixel(516, 516, image::Rgba([50, 100, 150, 255]));
+    let normal = image::RgbaImage::from_pixel(516, 516, image::Rgba([128, 128, 255, 255]));
+    let dark = image::RgbaImage::from_pixel(12, 12, image::Rgba([0, 0, 0, 255]));
+    studio.write("wall.glb", wearing(&[("paint", color), ("bumps", normal), ("dark", dark)], material));
+    studio.write(
+        "assets.toml",
+        r#"
+        texture = [{ files = ["*.png", "skies/*.png"], compress = "small" }]
+        array = [{ path = "panels", layers = ["red.png", "blue.png"] }]
+        model = [{ files = ["wall.glb"], compress = "small" }]
+    "#,
+    );
+    let cook_to = |target| {
+        let report = cook_for(&studio.roots(), &studio.out(), target).unwrap();
+        assert!(report.faults.is_empty(), "{:?}", texts(&report));
+        report.cooked
+    };
+    let get = |name| Assets::open(studio.out()).unwrap().get::<Texture>(name).unwrap();
+    let astc = TextureTarget { astc: true, bc: false };
+    cook_to(astc);
+    assert!(cook_to(astc).is_empty());
+    let native = |kind| if cfg!(feature = "astc-encoder") { kind } else { Format::Rgba8 };
+    assert_eq!(get("hull.png").format, native(Format::Astc4));
+    assert_eq!(get("odd.png").format, Format::Rgba8);
+    assert_eq!(get("wall.glb#bumps").format, Format::Rgba8);
+    for name in ["skies/sky.png", "panels", "wall.glb#paint"] {
+        assert_eq!(get(name).format, native(Format::Astc6), "{name}");
+    }
+    let array = get("panels");
+    assert_eq!((array.layers, array.levels), (2, 4));
+    for level in 0..array.levels {
+        assert_eq!(array.rgba(0, level)[..4], [255, 0, 0, 255]);
+        assert_eq!(array.rgba(1, level)[..4], [0, 0, 255, 255]);
+    }
+    let both = TextureTarget { astc: true, bc: true };
+    let affected = cook_to(both);
+    assert_eq!(affected, ["hull.png", "odd.png", "panels", "skies/sky.png", "wall.glb"]);
+    let hashes = || {
+        let assets = Assets::open(studio.out()).unwrap();
+        ["panels", "wall.glb#paint", "wall.glb#bumps", "wall.glb#dark"].map(|name| assets.blob(name).unwrap())
+    };
+    let first = hashes();
+    assert_eq!(get("wall.glb#bumps").format, Format::Bc5);
+    let recooked = cook_to(TextureTarget::DESKTOP);
+    if cfg!(feature = "astc-encoder") {
+        assert_eq!(recooked, affected);
+        assert_ne!(first[0], hashes()[0]);
+        assert_ne!(first[1], hashes()[1]);
+    } else {
+        assert!(recooked.is_empty());
+    }
+    assert_eq!(first[2], hashes()[2]);
+    let desktop = hashes();
+    assert!(studio.cook().cooked.is_empty());
+    assert_eq!(hashes(), desktop);
+    let pack = studio.folder.path().join("players.pack");
+    write_pack(&studio.out(), &pack).unwrap();
+    let players = Assets::open(&pack).unwrap();
+    for name in ["hull.png", "skies/sky.png", "panels", "wall.glb#paint"] {
+        assert_eq!(players.get::<Texture>(name).unwrap().format, Format::Bc7, "{name}");
+    }
+    assert_eq!(players.get::<Texture>("odd.png").unwrap().format, Format::Rgba8);
+    assert_eq!(players.get::<Texture>("wall.glb#bumps").unwrap().format, Format::Bc5);
+    assert_eq!(players.get::<Texture>("panels").unwrap().data().len(), 480);
+    assert_eq!(cook_to(both), recooked);
+    assert_eq!(hashes(), first);
+    assert_eq!(get("panels").data().len(), if cfg!(feature = "astc-encoder") { 224 } else { 480 });
+}
+
+#[test]
 fn large_images_inside_a_model_can_be_kept_in_blocks() {
     let studio = Studio::new();
     let soft = |x: u32, y: u32| image::Rgba([(x / 4) as u8, (y / 4) as u8, 200, 255]);

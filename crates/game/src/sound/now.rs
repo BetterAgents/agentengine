@@ -1,5 +1,6 @@
 //! What can be heard at the moment, for the loudspeaker and for somebody who has none.
-use super::names::{Turns, find, lasting};
+use super::motion::Motion;
+use super::names::{Turns, find, is_own, lasting};
 use super::score::{Score, Tune, VOLUME};
 use super::space::{Around, Whose};
 use super::{Music, SoundSource};
@@ -11,6 +12,7 @@ use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::{Rc, Weak};
 
 /// So many ticks after its beginning a short sound still counts as one of the moment.
 const RECENT: u64 = 60;
@@ -52,18 +54,29 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
     }
 }
 
+/// Shared by inspection, queued sounds and the loudspeaker. The mixer only gets the value.
+pub(super) type Following = Rc<Cell<Place>>;
+
+fn follow(world: Option<&World>, entity: Entity, place: &Weak<Cell<Place>>) -> bool {
+    let Some(place) = place.upgrade() else { return false };
+    let Some(world) = world.filter(|world| world.contains(entity)) else { return false };
+    place.set(place_of(world, entity));
+    true
+}
+
 /// A short sound that begins, for the loudspeaker.
 #[derive(Clone, Debug)]
 pub struct Cue {
     pub sound: Sound,
     /// Which of its files it is this time, or its name.
     pub file: String,
+    pub(super) following: Option<Following>,
 }
 impl Cue {
     /// One of the interface.
     pub fn plain(sound: Sound, library: &Library) -> Self {
         let file = lasting(&sound.name, None, library);
-        Self { sound, file }
+        Self { sound, file, following: None }
     }
 }
 
@@ -78,9 +91,13 @@ pub struct Asked<'a> {
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
+    /// Only while the scene asks for motion or the time sound takes.
+    pub motion: Option<Box<Motion>>,
     /// The entities whose [`SoundSource`] plays, with its file.
     playing: BTreeMap<Entity, String>,
     recent: VecDeque<(Tick, String, Cue)>,
+    /// One place per moving entity, only while somebody can still hear it.
+    followers: BTreeMap<Entity, Weak<Cell<Place>>>,
     turns: Turns,
     /// What the scene wants to be played, or else the code.
     pub tune: Option<Tune>,
@@ -92,9 +109,23 @@ pub struct Now {
 }
 
 impl Now {
+    /// Edits can move entities even while the game is paused.
+    pub fn refresh_followers(&self, world: Option<&World>) {
+        for (entity, place) in &self.followers {
+            follow(world, *entity, place);
+        }
+    }
+
+    /// The next world can reuse every entity number. Leave old sounds at their last place.
+    pub fn leave_world(&mut self) {
+        self.followers.clear();
+    }
+
     /// After a jump to another moment: what plays there is not new.
     pub fn jump(&mut self, world: Option<&World>) {
+        self.motion = None;
         self.recent.clear();
+        self.leave_world();
         self.turns = Turns::default();
         self.playing = world.map(playing).unwrap_or_default();
     }
@@ -148,11 +179,32 @@ impl Now {
         while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
             self.recent.pop_front();
         }
+        // Several ticks can pass before the next picture, and a voice can outlast `recent`.
+        if !self.followers.is_empty() {
+            self.followers.retain(|entity, place| follow(world, *entity, place));
+        }
         let mut cues = Vec::with_capacity(sounds.len());
-        for sound in sounds {
+        for mut sound in sounds {
+            let file = self.turns.next(&sound.name, library);
+            if sound.from > 0. && duration(&file, library).is_some_and(|end| sound.from >= end) {
+                continue;
+            }
             let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
+            let following = if sound.follows
+                && let Some((entity, world)) = by
+            {
+                let place = self.followers.get(&entity).and_then(Weak::upgrade).unwrap_or_else(|| {
+                    let place = Rc::new(Cell::new(place_of(world, entity)));
+                    self.followers.insert(entity, Rc::downgrade(&place));
+                    place
+                });
+                sound.place = place.get();
+                Some(place)
+            } else {
+                None
+            };
             let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
-            let cue = Cue { file: self.turns.next(&sound.name, library), sound };
+            let cue = Cue { file, sound, following };
             let mut event = event(&cue.sound, &by);
             if cue.file != cue.sound.name {
                 event["file"] = cue.file.as_str().into();
@@ -292,7 +344,12 @@ impl Now {
             }
         }
         for (at, by, cue) in &self.recent {
-            add(&cue.sound, by, ("ticks_ago", tick.0.saturating_sub(at.0).into()));
+            let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
+            if let Some(place) = &cue.following {
+                add(&Sound { place: place.get(), ..cue.sound.clone() }, by, when);
+            } else {
+                add(&cue.sound, by, when);
+            }
         }
         // Equal ones stay in their order.
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -320,6 +377,15 @@ impl Now {
     }
 }
 
+/// Read the length of the selected take without making or decoding its samples.
+fn duration(file: &str, library: &Library) -> Option<f64> {
+    if is_own(file, library) {
+        super::made::duration(file)
+    } else {
+        library.sound(file).ok().map(|sound| sound.seconds())
+    }
+}
+
 fn playing(world: &World) -> BTreeMap<Entity, String> {
     let all = world.all::<SoundSource>().filter(|(_, source)| source.plays());
     all.map(|(entity, source)| (entity, source.file.clone())).collect()
@@ -339,4 +405,91 @@ fn event(sound: &Sound, by: &str) -> Value {
         event["volume"] = json!(round(sound.volume.into(), 2));
     }
     event
+}
+
+#[test]
+fn inspect_follows_a_flat_parent_and_keeps_the_last_place() -> agentengine_core::Result<()> {
+    use super::Ear;
+
+    let folder = tempfile::tempdir()?;
+    let library = Library::new(folder.path().to_owned());
+    let mut world = World::new();
+    let parent = world.spawn("parent");
+    world.with(parent, Transform2::at(Vec2::new(-5., 0.)));
+    let child = world.spawn("child");
+    world.attach(child, Some(parent))?;
+    let mut now = Now::default();
+    let mut heard = |world: &World, tick, sounds| {
+        now.hear(Some(world), Tick(tick), sounds, Asked::default(), &library);
+        let around = Around {
+            world: Some(world),
+            ear: Ear::Flat { center: Vec2::ZERO, height: 10. },
+            walls: &|_, _, _| None,
+            hits: &|_, _, _, _| None,
+            motion: None,
+            usual: None,
+        };
+        now.list(&around, Tick(tick), &library, [1.; 4], 1)
+    };
+    let sound = Sound { by: Some(child), follows: true, ..Sound::new("step", ()) };
+    assert_eq!(heard(&world, 1, vec![sound])[0]["side"], "left");
+    world.get_mut::<Transform2>(parent).unwrap().position.x = 5.;
+    assert_eq!(heard(&world, 2, vec![])[0]["side"], "right");
+    world.despawn(child);
+    assert_eq!(heard(&world, 3, vec![])[0]["side"], "right");
+    assert!(heard(&world, 1 + RECENT, vec![]).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_follower_can_outlast_inspection_and_is_forgotten_when_nobody_listens() -> agentengine_core::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let library = Library::new(folder.path().to_owned());
+    let mut world = World::new();
+    let who = world.spawn("runner");
+    world.with(who, Transform::default());
+    let sound = Sound { by: Some(who), follows: true, ..Sound::new("win", ()) };
+    let mut now = Now::default();
+    let (cues, _) = now.hear(Some(&world), Tick(1), vec![sound; 2], Asked::default(), &library);
+    assert_eq!(now.followers.len(), 1);
+    world.get_mut::<Transform>(who).unwrap().position.x = 6.;
+    now.hear(Some(&world), Tick(1 + RECENT), vec![], Asked::default(), &library);
+    assert!(now.recent.is_empty());
+    for cue in &cues {
+        assert_eq!(cue.following.as_ref().unwrap().get(), Place::At(agentengine_core::Vec3::new(6., 0., 0.)));
+    }
+    drop(cues);
+    now.hear(Some(&world), Tick(2 + RECENT), vec![], Asked::default(), &library);
+    assert!(now.followers.is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalid_short_sounds_are_reported_without_a_device() -> agentengine_core::Result<()> {
+    use crate::prelude::*;
+    #[derive(Clone, Reflect)]
+    struct Bells {
+        count: u32,
+    }
+    impl Game for Bells {
+        const NAME: &str = "bells";
+        type Command = ();
+        fn new(_: &mut Start) -> Result<Self> {
+            Ok(Self { count: 0 })
+        }
+        fn step(&mut self, step: &mut Step<()>) {
+            step.sound("click", ()).follows = true;
+            step.sound("coin", ()).from = -0.1;
+            step.sound("jump", ()).from = f64::NAN;
+        }
+    }
+    let mut play = Play::<Bells>::new(1)?;
+    play.step(1);
+    let log = play.log();
+    assert!(log.iter().any(|s| s.contains("click") && s.contains("`follows`") && s.contains("`by`")), "{log:?}");
+    for file in ["coin", "jump"] {
+        assert!(log.iter().any(|s| s.contains(file) && s.contains("`from`")), "{log:?}");
+    }
+    assert!(play.heard().is_empty());
+    Ok(())
 }
