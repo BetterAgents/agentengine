@@ -69,15 +69,26 @@ Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Eac
   `doppler = 0` on an individual `sound` to keep its original pitch. Music and sounds without a
   position keep their pitch.
 - With `late = true`, sound travels at 343 metres a second, with a delay of at most ten seconds.
-  Thunder a kilometre away arrives about 2.92 seconds after the flash. The end of a loop travels
-  too. Between 50 and 100 metres, a moving sound begins to come from an earlier position, with up to
-  three seconds of history.
+  Thunder a kilometre away arrives about 2.92 seconds after the flash, if its `range` reaches that far,
+  as in the example below. The end of a loop travels too. Between 50 and 100 metres, a moving sound
+  begins to come from an earlier position, with up to three seconds of history.
 - Only a loop that begins while the game runs is late. One that already sounds is heard at once, for
-  example after a load or when the listener comes into range. A loop that lost its voice to others
-  returns when there is room.
+  example after a load or when the listener comes into range.
 - Up to 512 short sounds can be on their way. Of more, those that would arrive last are left out.
   A short sound that begins while there is no camera is not heard later either.
+- The way takes real time, also while the game is held or in slow motion.
 - A guest of a network game hears neither effect. Each sound there keeps its pitch and begins at once.
+
+```rust,no_run
+# use agentengine_game::prelude::*;
+# fn strike(step: &mut Step<()>, at: Vec3) {
+let thunder = step.sound("thunder.ogg", at);
+thunder.range = Some(3000.); // In metres. Without it nobody hears a sound from more than 40 metres.
+# }
+```
+
+With or without these effects, a loop that lost its voice to others returns when there is room. A sound that
+cannot be stopped because the mixer has too much to do is stopped with the next picture.
 
 Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
 speed of that one. A sound already on its way still arrives, also after a cut to another camera. Only

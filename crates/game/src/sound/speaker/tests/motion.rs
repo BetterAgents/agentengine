@@ -908,8 +908,9 @@ fn a_first_cue_without_an_entity_waits_a_kilometre_at_any_rate_of_pictures() {
 
 #[test]
 fn after_a_long_picture_only_what_is_due_arrives_and_in_its_order() {
-    // The seconds of the long picture, and how many of twelve are due after it.
-    for (long, due) in [(0.1, 7), (5., 9)] {
+    // The seconds of the long picture, and how many of twelve are handed over after it. Nine are due after the
+    // second one, but a file has eight voices.
+    for (long, due) in [(0.1, 7), (5., 8)] {
         let mut stage = Stage::new();
         let sky = stage.world.spawn("sky");
         stage.world.with(sky, hearing(true));
@@ -1339,6 +1340,71 @@ fn steady_fire_a_kilometre_away_is_heard_and_takes_no_voice_from_a_near_line() {
         assert!(loud(&heard[picture * PICTURE..][..PICTURE]) > 0., "no fire in picture {picture}");
     }
     assert!(stage.speaker.short.iter().any(|one| one.sound.speech && one.play.playing()));
+}
+
+#[test]
+fn more_shots_than_a_file_has_voices_do_not_silence_each_other() {
+    let mut stage = Stage::new();
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, hearing(true));
+    let shot = Sound { range: Some(200.), ..Sound::new("click", Vec3::RIGHT * 34.3) };
+    for picture in 0..40 {
+        let cues = observe(&mut stage, Told { sounds: vec![shot.clone(); 12], ..Told::default() });
+        let heard = listen_at(&mut stage, cues, 30);
+        assert_eq!(loud(&heard) > 0., picture >= 3, "in picture {picture}");
+        // Those that find no voice when they arrive do not come later either.
+        assert!(stage.speaker.starting.len() <= 5 * 12);
+    }
+}
+
+#[test]
+fn a_sound_on_its_way_arrives_as_loud_as_the_player_wants_it_by_then() {
+    for sounds in [1., 0.] {
+        let mut stage = Stage::new();
+        let sky = stage.world.spawn("sky");
+        stage.world.with(sky, hearing(true));
+        let shot = Sound { range: Some(200.), ..Sound::new("click", Vec3::RIGHT * 34.3) };
+        let cues = observe(&mut stage, Told { sounds: vec![shot], ..Told::default() });
+        listen(&mut stage, cues);
+        stage.wanted.sounds = sounds;
+        let heard: Vec<_> = (0..12).flat_map(|_| listen(&mut stage, Vec::new())).collect();
+        assert_eq!(loud(&heard) > 0., sounds > 0.);
+    }
+}
+
+#[test]
+fn a_late_sound_stays_in_the_list_until_it_was_heard() {
+    let mut stage = Stage::new();
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, hearing(true));
+    let far = Sound { range: Some(2000.), ..Sound::new("bell", Vec3::RIGHT * 1000.) };
+    let near = Sound::new("click", Vec3::RIGHT);
+    let mut sounds = vec![far, near];
+    for tick in 0..240 {
+        observe(&mut stage, Told { sounds: std::mem::take(&mut sounds), ..Told::default() });
+        let names: Vec<_> = stage.inspect().iter().map(|one| one["sound"].clone()).collect();
+        // It arrives in tick 175.
+        assert_eq!(names.iter().any(|name| *name == "bell"), tick < 235, "in tick {tick}");
+        assert_eq!(names.iter().any(|name| *name == "click"), tick < 61, "in tick {tick}");
+    }
+}
+
+#[test]
+fn a_short_sound_behind_a_marked_door_waits_for_its_way_too() {
+    let (mut stage, sky, _) = passage(true);
+    let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+    (hearing.late, hearing.rays) = (true, 12);
+    let sounds = (0..8).map(|i| Sound::new("click", Vec3::new(0.25 * i as f32, 1.5, -4.))).collect();
+    let mut cues = observe(&mut stage, Told { sounds, ..Told::default() });
+    let mut heard = 0;
+    for _ in 0..12 {
+        listen(&mut stage, std::mem::take(&mut cues));
+        for one in &stage.speaker.short {
+            assert!(one.way.detour > 0., "{:?} came through the wall", one.sound.place);
+        }
+        heard = heard.max(stage.speaker.short.len());
+    }
+    assert_eq!((heard, stage.speaker.starting.len()), (8, 0));
 }
 
 #[test]

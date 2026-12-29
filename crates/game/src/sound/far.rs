@@ -10,6 +10,8 @@ use agentengine_reflect::{Kind, Reflect, state_hash};
 const SEARCHES: u8 = 2;
 /// How many places one search looks at. Afterwards the wall has to do.
 const STEPS: u32 = 1000;
+/// How often one search looks for the ground along its path.
+const LOOKS: f64 = 200.;
 
 /// Look for the mesh in the fields of the game, down to `level.navigation.mesh`.
 /// Lists can be long, and a world or the physics holds none.
@@ -110,12 +112,13 @@ fn turns(mesh: &NavMesh, ear: Vec3, sound: Vec3, range: f32, metre: f32) -> Opti
     let path = mesh.shortest(from, below(sound)?, range * metre, STEPS)?;
     let body = mesh.settings();
     let lift = (ear.y - from.y).clamp(body.height * 0.5, body.height * 0.9);
+    let stride = (path.length() / LOOKS).max(unit);
     let mut line: Vec<Vec3> = Vec::new();
     for at in path.points() {
         // A path has no corner at the foot or the top of a ramp.
         if let Some(&start) = line.last() {
             let mut hill = vec![start];
-            let steps = (start.distance_to(at) / unit) as usize;
+            let steps = (start.distance_to(at) / stride) as usize;
             for step in 1..steps {
                 let y = hill[step - 1].y;
                 let on = Vec3 { y, ..start.lerp(at, step as f64 / steps as f64) };

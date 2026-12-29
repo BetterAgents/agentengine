@@ -317,8 +317,16 @@ impl Now {
             self.playing = now;
         }
         self.runs = true;
-        while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
-            self.recent.pop_front();
+        if let Some(motion) = self.motion.as_deref() {
+            // One that is late is still to come when its time in the list would be over.
+            self.recent.retain(|(at, _, cue)| {
+                let late = if cue.flight.is_some() { motion.ticks(cue.sound.place) } else { 0 };
+                at.0 + RECENT + late > tick.0
+            });
+        } else {
+            while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
+                self.recent.pop_front();
+            }
         }
         // Several ticks can pass before the next picture, and a voice can outlast `recent`.
         if !self.followers.is_empty() {

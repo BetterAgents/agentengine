@@ -70,8 +70,8 @@ const COMING: usize = 512;
 const AHEAD: f32 = 0.2;
 /// So many seconds after that it is heard through the wall, if nobody has found another way.
 const PATIENCE: f32 = 0.1;
-/// One picture catches up as many seconds as the clock of the game does. After a longer stop the sounds go on as if
-/// there had been none, and do not come all at once.
+/// The way takes real time, also while the game is held or in slow motion, as the voices in the mixer go on too. One
+/// picture counts at most so many seconds, so that not all of them come at once after a long one.
 const CATCHES_UP: f32 = 8. / Tick::RATE as f32;
 /// Seconds in which a sound comes out from behind a wall, and in which one room follows another.
 const OPENS: f32 = 0.09;
@@ -87,13 +87,13 @@ pub struct Speaker {
     library: u32,
     ear: Ear,
     going: Vec<Going>,
+    /// Which of them are asked in this picture whether they still have a voice.
+    turn: usize,
     falls: crate::water::Falls,
     /// The short ones that move or for which walls and rooms matter.
     short: Vec<Short>,
     /// Routed starts join the current picture's queries before the first sample. Short sounds on their way stay here.
     starting: Vec<Start>,
-    /// Whether a loop can have a tail on its way.
-    tails: bool,
     /// Only for a standalone speaker. A session shares its paths with inspection.
     paths: Shared,
     space: Space,
@@ -191,6 +191,8 @@ fn own_play(id: u32, flight: &Option<Flight>) -> Option<u32> {
 /// A short sound that still needs its way to the ear.
 struct Short {
     play: Playback,
+    /// Where it stands until its first sample is heard.
+    begins: Option<f64>,
     id: u32,
     bus: usize,
     sound: Sound,
@@ -246,6 +248,10 @@ impl Way {
     /// Keep updating the last stretch of a moving loop until the mixer
     /// reaches its stop. Its frozen ring is independent of the next play.
     fn arrival(&mut self, around: &Around, path: Option<&Track>, (mut air, after): (Air, f32)) -> Air {
+        // One that is heard at once has no end on its way.
+        if self.flight.is_none() {
+            return air;
+        }
         let route = path.and_then(|path| path.route.as_ref());
         self.detour = route.map_or(0., |route| route.detour);
         self.after = after;
@@ -327,10 +333,10 @@ impl Speaker {
             library: 0,
             ear: Ear::Nowhere,
             going: Vec::new(),
+            turn: 0,
             falls: crate::water::Falls::default(),
             short: Vec::new(),
             starting: Vec::new(),
-            tails: false,
             paths: Shared::default(),
             space: Space::default(),
             responses: [None; ROOMS],
@@ -365,8 +371,7 @@ impl Speaker {
             let _ = self.controller.listener(self.ear.listener());
         }
         let duck = self.band.duck(self.speaks);
-        let levels = wanted.loudness();
-        for (bus, volume) in levels.into_iter().enumerate() {
+        for (bus, volume) in wanted.loudness().into_iter().enumerate() {
             let level = Level { volume, under: if bus == MUSIC_BUS { duck } else { [0.; 2] } };
             let own = Bus {
                 volume_db: linear_to_db(volume),
@@ -389,19 +394,6 @@ impl Speaker {
         let rooms = self.enter(around, library, seconds);
         self.go_on(around, &rooms, library, seconds);
         self.walls(around, &rooms, seconds);
-        self.tails |= around.motion.is_some();
-        if self.tails {
-            // The end of a loop is on its way as long as its last sample.
-            self.going.retain_mut(|one| {
-                if one.ends
-                    && let Some(flight) = &mut one.way.flight
-                {
-                    return !flight.stop(&mut self.controller, one.id, one.way.after, FADE);
-                }
-                true
-            });
-            self.tails = self.going.iter().any(|one| one.way.flight.is_some());
-        }
         if let Some((motion, world)) = around.motion.zip(around.world) {
             // Water sounds without a `SoundSource`, so nobody could tell when that ends.
             let own = |one: &&Going| world.get::<SoundSource>(one.entity).is_some_and(|own| own.file == one.name);
@@ -511,7 +503,7 @@ impl Speaker {
             if let Ok(play) = self.controller.play(own, clip)
                 && (following.is_some() || matters && self.short.len() < 128)
             {
-                self.short.push(Short { play, id, bus, sound, following, way });
+                self.short.push(Short { begins: None, play, id, bus, sound, following, way });
             }
         }
     }
@@ -665,7 +657,11 @@ impl Speaker {
         let (picture, ear) = (self.space.picture, self.ear);
         let short = self.short.iter_mut().map(|one| (&one.play, &one.sound, &mut one.way, true));
         let going = self.going.iter_mut().map(|one| {
-            let near = ear.hears(&Motion::sounding(around, &one.sound, head)).loud > QUIET;
+            let near = match head {
+                Some(_) => ear.hears(&Motion::sounding(around, &one.sound, head)),
+                None => ear.hears(&one.sound),
+            };
+            let near = near.loud > QUIET;
             (&one.play, &one.sound, &mut one.way, near)
         });
         let mut all: Vec<_> = short.chain(going).collect();
@@ -754,9 +750,19 @@ impl Speaker {
                     self.starting.push(start);
                     continue;
                 }
+                // Another one would stop the first of them, which nobody has heard yet.
+                let waiting = |one: &&Short| one.id == start.own.id && one.play.position() == one.begins;
+                if self.short.iter().filter(waiting).count() >= start.own.polyphony {
+                    if left > 0. {
+                        self.starting.push(start);
+                    }
+                    continue;
+                }
                 start.own.after = left.max(0.);
             }
             let Start { sound, mut own, source, looping, following, flight, late, coming } = start;
+            // The player may have changed the volume while it was on its way.
+            own.bus = self.bus(&sound);
             let (id, bus) = (own.id, own.bus);
             // The camera or the scene may have changed between the tick and the picture.
             own.spatial = around.ear.spatial(&sound);
@@ -783,7 +789,7 @@ impl Speaker {
                 let name = sound.name.clone();
                 self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus });
             } else if following.is_some() || self.short.len() < 128 {
-                self.short.push(Short { play, id, bus, sound, following, way });
+                self.short.push(Short { begins: play.position(), play, id, bus, sound, following, way });
             }
         }
         self.starting.truncate(COMING);
@@ -807,17 +813,21 @@ impl Speaker {
             wanted.extend(falls);
         }
         let apart = self.bus(&Sound::new("", ()));
+        self.turn = self.turn.wrapping_add(1);
+        let mut turn = self.turn;
         self.going.retain_mut(|one| {
             // The mixer can give the voice of a loop to a newer one. It then
-            // begins again below, as soon as it can be heard.
-            if !one.play.playing() {
+            // begins again below, as soon as it can be heard. Each picture
+            // asks a sixteenth of them, because the mixer writes the answer
+            // on another processor. One that can be late is always asked, as
+            // its end is over when the mixer says so.
+            turn = turn.wrapping_add(1);
+            if (one.way.flight.is_some() || turn.is_multiple_of(16)) && !one.play.playing() {
                 return false;
             }
-            if one.way.flight.as_ref().is_some_and(Flight::cancelled) {
-                one.ends = true;
-                return true;
-            }
+            let cancelled = one.way.flight.as_ref().is_some_and(Flight::cancelled);
             if !one.ends
+                && !cancelled
                 && !around.motion.is_some_and(|motion| motion.ended(one.id))
                 && let std::collections::btree_map::Entry::Occupied(wanted) = wanted.entry(one.entity)
                 && wanted.get().name == one.name
@@ -837,10 +847,10 @@ impl Speaker {
                 }
                 return true;
             }
-            if one.way.flight.is_some() {
+            if let Some(flight) = &mut one.way.flight {
                 // The source can move and stop on the very same tick. A
                 // removed entity leaves the last known position behind.
-                if !one.ends {
+                if !one.ends && !cancelled {
                     if let Some(world) = around.world.filter(|w| w.contains(one.entity)) {
                         let at = super::place_of(world, one.entity);
                         if at != Place::Everywhere {
@@ -858,7 +868,9 @@ impl Speaker {
                     end.advance(if one.ends { seconds } else { 0. }, &mut one.sound);
                 }
                 one.ends = true;
-                return true;
+                // The end of a loop is on its way as long as its last sample.
+                let after = one.way.departure.as_ref().map_or(one.way.after, |end| end.remaining());
+                return !flight.stop(&mut self.controller, one.id, after, FADE);
             }
             one.ends = true;
             let level = one.level - seconds / FADE;
@@ -872,6 +884,9 @@ impl Speaker {
             }
             true
         });
+        if wanted.is_empty() {
+            return;
+        }
         let playing = self.going.iter().filter(|one| !one.ends || one.way.flight.is_none()).count();
         let mut queued = 0;
         for (entity, sound) in wanted {

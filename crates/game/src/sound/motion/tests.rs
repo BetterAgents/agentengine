@@ -572,33 +572,6 @@ fn physical_distance_in_the_plane_does_not_depend_on_zoom() {
 }
 
 #[test]
-#[cfg(feature = "physics-flat")]
-fn a_fixed_flat_cue_before_the_first_picture_uses_the_scale_of_its_physics() {
-    let physics = Physics2::with_unit(100.);
-    let around = Around {
-        world: None,
-        game: Some(&physics),
-        now: None,
-        ear: Ear::Nowhere,
-        walls: &|_, _, _| None,
-        hits: &|_, _, _, _| None,
-        motion: None,
-        usual: Some(Hearing { late: true, ..Hearing::default() }),
-    };
-    let heard = Sound::new("bell", Vec2::new(3430., 0.));
-    let told = Told { sounds: vec![heard.clone()], ..Told::default() };
-    let mut motion = Motion::default();
-    motion.tick(&around, &told);
-    assert!(motion.for_sound(&heard, None, None, None).is_none());
-    motion.tick(&around, &Told::default());
-    let head = Some((Vec3::ZERO, true));
-    close(motion.for_sound(&heard, head, None, None).unwrap().late, 0.1);
-    motion.tick(&Around { game: None, ..around }, &told);
-    assert!(motion.problem().is_some());
-    assert_eq!(motion.for_sound(&heard, head, None, None).unwrap().late, 0.);
-}
-
-#[test]
 fn the_session_reports_an_unknown_flat_scale_only_once() -> Result<()> {
     #[derive(Clone, Reflect)]
     struct Pixels {

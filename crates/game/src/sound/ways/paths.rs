@@ -461,6 +461,7 @@ impl Paths {
             let track = &mut self.tracks[index];
             let mut path = track.route.take();
             track.via_mesh = false;
+            let mut asked = false;
             // Spend only spare approach rays on the precise edge of a
             // shutter. All voices have had their ordinary turn by now.
             if track.marked && ask.physics {
@@ -478,6 +479,7 @@ impl Paths {
                 let closed = |way: &Route| track.marked && self.doors.crosses_closed(track.at, way);
                 let shut = path.as_ref().is_some_and(closed);
                 if shut || path.is_none() && (track.gaps.failed() || track.trail.is_open()) {
+                    asked = true;
                     path = self.mesh.route(ask, &mut track.trail, ear, track.at, track.reach);
                     path = path.filter(|way| !closed(way));
                     track.via_mesh = path.is_some();
@@ -491,13 +493,11 @@ impl Paths {
                 (route.loss, route.treble) = super::loss(route.detour, route.open, factor);
             }
             track.waits = path.is_none()
-                && if track.direct.is_none() {
-                    ask.physics
-                } else {
-                    !track.marked
-                        && (track.gaps.needs_checks(ear, track.at)
-                            || track.gaps.failed() && self.mesh.waits(&track.trail))
-                };
+                && ask.physics
+                && (track.direct.is_none()
+                    || track.marked && (!self.doors.measured(track.at) || legs.remaining() == 0)
+                    || track.gaps.needs_checks(ear, track.at)
+                    || asked && self.mesh.waits(&track.trail));
             track.route = path.map(|way| way.and_wall(track.wall, ask.metre));
             track.follow(glide);
         }

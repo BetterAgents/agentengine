@@ -8,7 +8,7 @@ use crate::{Rig, RigKind, rig};
 use agentengine_audio::Controller;
 use agentengine_core::{Fault, Tick, Vec2, Vec3};
 use agentengine_sprite::Camera2;
-use agentengine_world::{Entity, Transform, Transform2, World};
+use agentengine_world::{Entity, World};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -167,6 +167,11 @@ fn cut(world: &World, mut who: Entity, told: &Told) -> bool {
     }
 }
 
+/// The seconds that sound takes for so many metres.
+fn takes(metres: f32) -> f32 {
+    (metres / SOUND_SPEED).min(10.)
+}
+
 /// How much of its delay a moving sound lags behind its source: nothing up to
 /// 50 metres and all of it from 100 metres on, without a step in between.
 fn lag(metres: f32) -> f32 {
@@ -238,7 +243,7 @@ impl Departure {
         sound.place = located(sound.place, self.sample().at);
     }
 
-    fn remaining(&self) -> f32 {
+    pub(super) fn remaining(&self) -> f32 {
         (self.delay - self.elapsed).max(0.)
     }
 
@@ -267,7 +272,6 @@ pub struct Motion {
     /// A stop can be several ticks old when a picture takes it up. Keep what
     /// the play needs, by its number, instead of a dead entity in the world.
     ended: RefCell<BTreeMap<u32, Ended>>,
-    has_world: bool,
 }
 
 /// The pitch multiplier, closing speed in m/s, travel time in seconds and
@@ -299,7 +303,13 @@ impl Motion {
         let ((from, flat), (head, plane)) = point(from).zip(head)?;
         let metre = self.metre.filter(|_| self.hearing.late && flat == plane)?;
         let length = route.map_or(head.distance_to(from) as f32 / metre, |way| way.length);
-        length.is_finite().then(|| (length / SOUND_SPEED).min(10.))
+        length.is_finite().then(|| takes(length))
+    }
+
+    /// The same in ticks, to where the ear was at the last one.
+    pub(super) fn ticks(&self, from: Place) -> u64 {
+        let head = self.head.map(|head| (head, self.listener.flat));
+        self.delay(from, head, None).map_or(0, |late| (late * Tick::RATE as f32).ceil() as u64)
     }
 
     pub(super) fn playing<'a>(&self, loops: impl Iterator<Item = (Entity, u32, &'a str)>) {
@@ -332,9 +342,9 @@ impl Motion {
         })
     }
 
-    /// Camera controls can still belong to the previous scene. Prefer the
-    /// new scene's camera, then a placed cue, before its first picture.
-    fn flat_at_tick(&self, around: &Around, told: &Told) -> bool {
+    /// The last picture can still belong to the previous scene. Prefer the
+    /// camera of the new one.
+    fn flat_at_tick(&self, around: &Around) -> bool {
         let previous = match around.ear {
             Ear::Flat { .. } => true,
             Ear::Space(_) => false,
@@ -346,17 +356,6 @@ impl Motion {
                 return flat;
             }
         }
-        if around.ear == Ear::Nowhere || told.cut_all || !self.has_world {
-            if let Some((_, flat)) = told.sounds.iter().find_map(|sound| point(sound.place)) {
-                return flat;
-            }
-            if let Some(world) = around.world {
-                let flat = world.first::<Transform2>().is_some();
-                if flat != world.first::<Transform>().is_some() {
-                    return flat;
-                }
-            }
-        }
         previous
     }
 
@@ -364,7 +363,7 @@ impl Motion {
     pub fn tick(&mut self, around: &Around, told: &Told) {
         // A tick can precede the first picture. Choose which physics supplies
         // the scale now, but leave placement to the eventual listener.
-        let flat = self.flat_at_tick(around, told);
+        let flat = self.flat_at_tick(around);
         if flat != matches!(around.ear, Ear::Flat { .. }) {
             let ear = if flat { Ear::Flat { center: Vec2::ZERO, height: 1. } } else { Ear::Nowhere };
             let plane = Around { ear, ..*around };
@@ -384,7 +383,6 @@ impl Motion {
             self.places.clear();
             self.ear = None;
         }
-        self.has_world = around.world.is_some();
         self.metre = metre;
         let previous_strength = self.hearing.doppler;
         self.hearing = around.hearing().unwrap_or_default();
@@ -484,7 +482,7 @@ impl Motion {
         let end = self.ended.borrow_mut().remove(&id)?;
         let distance = head.distance_to(end.travel.now.at) as f32 / metre;
         sound.place = located(sound.place, end.travel.now.at);
-        Some(Box::new(Departure { end, delay: ((distance + detour) / SOUND_SPEED).min(10.), elapsed: 0. }))
+        Some(Box::new(Departure { end, delay: takes(distance + detour), elapsed: 0. }))
     }
 
     /// A label alone does not attach a cue to a moving entity. A fixed sound
@@ -553,7 +551,7 @@ impl Motion {
             return heard;
         }
         if self.hearing.late {
-            heard.late = (length / SOUND_SPEED).min(10.);
+            heard.late = takes(length);
         }
         let then = source.map_or(Sample { at, velocity: Vec3::ZERO }, |source| {
             // A route already aimed at the historical position may be
