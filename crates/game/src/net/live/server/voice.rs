@@ -173,6 +173,11 @@ impl Hosting {
 }
 
 impl<G: Multiplayer> Server<G> {
+    #[cfg(all(test, not(feature = "packaged")))]
+    pub(in crate::net::live) fn bind_occupied_pipe(&mut self, member: PeerId, pending: PeerId) -> Result {
+        self.voice.as_mut().unwrap().bind(&self.members[&member].pipe, pending)
+    }
+
     pub(in crate::net::live) fn preferences(&mut self) -> Result {
         let chat = self.voice.as_mut().ok_or_else(malformed)?;
         chat.route(&mut self.members);

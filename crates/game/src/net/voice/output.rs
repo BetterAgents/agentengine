@@ -302,6 +302,89 @@ mod tests {
         }
 
         #[test]
+        fn a_late_first_read_keeps_five_distinct_packets_in_order() -> agentengine_core::Result {
+            let (mut controller, mut mixer) = Mixer::new(8_000);
+            let mut ear = Output::device();
+            ear.rate(8_000);
+            let _playing = controller.play(Player::default(), ear.source(1))?;
+            let mut empty = [[0.; 2]; 1024];
+            mixer.mix(&mut empty);
+            assert!(empty.iter().all(|frame| *frame == [0.; 2]));
+            // The first packet just missed the 128 ms callback. Each
+            // subsequent packet arrives on its own 20 ms deadline.
+            let markers = [0.25, -0.5, 0.75, -0.25, 0.5];
+            for tick in 0..13 {
+                ear.advance();
+                if tick % 2 == 0 && tick / 2 < markers.len() {
+                    ear.push(1, &[markers[tick / 2]; FRAME]);
+                }
+            }
+            let mut frames = [[0.; 2]; 2048];
+            for block in frames.chunks_mut(1024) {
+                mixer.mix(block);
+            }
+            let start = frames.iter().position(|s| s[0].abs() > 0.001).unwrap();
+            for (packet, expected) in markers.into_iter().enumerate() {
+                let sample = frames[start + packet * 160 + 80][0];
+                assert!((sample - expected).abs() < 0.01, "packet {packet}: {sample} instead of {expected}");
+            }
+            assert!(start < 8, "extra delay after the device waited 128 ms: {start} frames");
+            Ok(())
+        }
+
+        #[test]
+        fn a_final_packet_starts_in_the_first_available_callback_at_every_phase() -> agentengine_core::Result {
+            let mut packet = generated()?;
+            packet.last = true;
+            for rate in [8_000, 16_000, 44_100, 48_000] {
+                let step = rate as usize / 100;
+                for size in [step, 1024] {
+                    for phase in [0, size / 2, size - 1] {
+                        let (mut controller, mut mixer) = Mixer::new(rate);
+                        let mut ear = Output::device();
+                        ear.rate(rate);
+                        let _playing = controller.play(Player::default(), ear.source(1))?;
+                        let wire = Queue::default();
+                        wire.send(&packet);
+                        let mut listener = Listener::new();
+                        let mut callback = phase;
+                        let mut handed = None;
+                        let mut onset = None;
+                        let mut frames = vec![[0.; 2]; size];
+                        for tick in 0..40 {
+                            let now = tick * step;
+                            listener.step(&wire, &mut ear);
+                            if listener.state()[1].decoded != 0 {
+                                handed.get_or_insert(now);
+                            }
+                            while callback < now + step {
+                                mixer.mix(&mut frames);
+                                if let Some(i) = frames.iter().position(|f| f[0].abs() > 0.0001) {
+                                    onset.get_or_insert(callback + i);
+                                }
+                                callback += size;
+                            }
+                        }
+                        let handed = handed.unwrap();
+                        let read = phase + handed.saturating_sub(phase).div_ceil(size) * size;
+                        let onset = onset.unwrap();
+                        let ms = |n: usize| 1000. * n as f64 / f64::from(rate);
+                        eprintln!(
+                            "{rate} Hz, {size} frames, phase {phase}: handoff {:.2} ms, device wait {:.2} ms, first audible {:.2} ms",
+                            ms(handed),
+                            ms(read - handed),
+                            ms(onset)
+                        );
+                        assert_eq!(handed, 2 * step);
+                        assert!((read..read + step).contains(&onset));
+                        assert!(onset <= size + 4 * step);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
         fn an_immediate_large_read_cannot_conceal_a_future_on_time_packet() -> agentengine_core::Result {
             const COUNT: u16 = 40;
             let mut packet = generated()?;

@@ -85,6 +85,69 @@ fn a_silent_peer_shares_a_single_ray_with_an_audible_loop() {
 }
 
 #[test]
+fn seven_moving_guests_share_one_ray_without_pulsing_or_guessing_a_direct_path() {
+    use agentengine_reflect::Wall;
+    let (mut speaker, mut mixer) = Speaker::offline();
+    let mut out = Output::new(480);
+    let calls = Cell::new(0);
+    let solid = Cell::new(false);
+    let walls = |_, _, _| {
+        calls.set(calls.get() + 1);
+        solid.get().then_some(Wall { near: 0.1, far: 0.1, unit: 1., entity: 0 })
+    };
+    let around = Around {
+        walls: &walls,
+        usual: Some(crate::Hearing { rays: 1, measure: false, ..Default::default() }),
+        ..environment(None)
+    };
+    let crowd = |x| {
+        let head = Vec3::new(x, 0., 0.);
+        let source = Place::At(head + Vec3::RIGHT);
+        let mut mix = voices(&out, Place::At(head), source, 20.);
+        mix.peers = [1, 2, 3, 4, 5, 6, 7, 8];
+        mix.active = 0xfe;
+        mix.hearing.sources[1..].fill(Some(source));
+        mix
+    };
+    let mut last = [0f32; PLAYERS];
+    for picture in 0..160 {
+        solid.set((60..110).contains(&picture));
+        speaker.voices(Some(crowd(picture as f32 * 0.055)));
+        speaker.hear_players(&around, &Default::default());
+        mixer.mix(&mut [[0.; 2]; 480]);
+        assert_eq!(calls.replace(0), 1);
+        // Only the pair checked in this picture has a current clear ray.
+        let direct = (1..PLAYERS).filter(|&i| out.route(i).0).count();
+        assert_eq!(direct, usize::from(!solid.get()), "picture {picture}");
+        for (i, previous) in last.iter_mut().enumerate().skip(1) {
+            let db = linear_to_db(out.gain(i));
+            if picture > 40 {
+                assert!((db - *previous).abs() < 2.6, "picture {picture} slot {i}: {previous} -> {db}");
+            }
+            if (45..60).contains(&picture) || picture >= 155 {
+                assert!(db > -1., "picture {picture} slot {i}: {db} dB");
+            } else if (105..110).contains(&picture) {
+                assert!(db < -13., "picture {picture} slot {i}: {db} dB");
+            }
+            *previous = db;
+        }
+    }
+    // An untested jump invalidates the previous clear answer. Removing
+    // a listener's permission closes the stream even during the glide.
+    speaker.voices(Some(crowd(30.)));
+    let mut moved = crowd(30.);
+    speaker.hear_players(&around, &Default::default());
+    let slot = (1..PLAYERS).find(|&i| !out.route(i).0).unwrap();
+    assert!(linear_to_db(out.gain(slot)) < last[slot] - 1.);
+    out.push(slot as u8, &[0.5; 960]);
+    assert!(out.queued(slot as u8) > 0);
+    moved.active &= !(1 << slot);
+    speaker.voices(Some(moved));
+    speaker.hear_players(&around, &Default::default());
+    assert_eq!((out.queued(slot as u8), out.gain(slot)), (0, 0.));
+}
+
+#[test]
 fn a_short_flat_range_keeps_the_nearest_player_at_full_gain() {
     for unit in [1., 100.] {
         let (mut speaker, mut mixer) = Speaker::offline();
@@ -184,6 +247,43 @@ fn room_measurement_uses_only_whole_sets_of_spare_rays_from_the_player() {
     out.clear(1);
     mixer.mix(&mut tail);
     assert!(tail.iter().all(|frame| *frame == [0.; 2]));
+}
+
+#[test]
+fn an_indoor_measurement_expires_outdoors_without_a_full_set_of_spare_rays() {
+    use agentengine_reflect::Wall;
+    let (mut speaker, mut mixer) = Speaker::offline();
+    let mut out = Output::new(480);
+    let rays = Cell::new(0);
+    let walls = |from: Vec3, to: Vec3, _: bool| {
+        rays.set(rays.get() + 1);
+        (from == Vec3::ZERO && to != Vec3::RIGHT).then_some(Wall { near: 2., far: 57., unit: 1., entity: 0 })
+    };
+    let mut around =
+        Around { walls: &walls, usual: Some(crate::Hearing { rays: 14, ..Default::default() }), ..environment(None) };
+    speaker.voices(Some(voices(&out, Place::At(Vec3::ZERO), Place::At(Vec3::RIGHT), 20.)));
+    speaker.hear_players(&around, &Default::default());
+    assert_eq!(rays.replace(0), 14);
+    assert!(speaker.chat.as_ref().unwrap().measured.as_ref().unwrap().room.is_some());
+    speaker.hear_players(&around, &Default::default());
+    mixer.mix(&mut [[0.; 2]; 480]);
+    assert_eq!(rays.replace(0), 1);
+    let outside = Vec3::RIGHT * 10.;
+    speaker.voices(Some(voices(&out, Place::At(outside), Place::At(outside + Vec3::RIGHT), 20.)));
+    around.usual.as_mut().unwrap().rays = 13;
+    for _ in 0..72 {
+        speaker.hear_players(&around, &Default::default());
+        mixer.mix(&mut [[0.; 2]; 480]);
+        assert_eq!(rays.replace(0), 1);
+    }
+    assert!(speaker.chat.as_ref().unwrap().measured.is_none());
+    out.push(1, &[0.5; 960]);
+    let mut dry = [[0.; 2]; 1440];
+    mixer.mix(&mut dry);
+    assert!(dry.iter().flatten().any(|s| s.abs() > 0.1));
+    let mut tail = [[0.; 2]; 4096];
+    mixer.mix(&mut tail);
+    assert!(tail.iter().flatten().all(|s| s.abs() < 1e-6));
 }
 
 #[test]

@@ -257,6 +257,41 @@ fn a_block_follows_a_rejoining_identity_but_not_the_next_occupant_of_its_slot() 
 }
 
 #[test]
+fn a_rejected_voice_bind_keeps_the_same_revision_and_other_speech() -> Result {
+    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 23, None, Route::local(), true)?;
+    let mut talker = pair(&mut host, away.path())?;
+    connected(&mut host, &mut talker)?;
+    let (output, slot, _controller, mut mixer) = hear(&host, 2)?;
+    start(&mut talker);
+    wait(|| {
+        host.step()?;
+        talker.step()?;
+        Ok((output.queued(slot) >= 2400).then_some(()))
+    })?;
+    let before = output.queued(slot);
+    let revision = host.connection.voice().unwrap().roster.revision;
+    let Role::Host(server) = &mut host.connection.role else { unreachable!() };
+    // READY has activated the game player. Use an already bound pipe to
+    // make the switch reject the bind without racing a socket close.
+    let id = server.room.next();
+    server.room.admit(id, server.room.tick.next())?;
+    let fault = server.bind_occupied_pipe(2, id).unwrap_err();
+    let after_bind = output.queued(slot);
+    server.disconnect(id, &mut host.connection.events, Some(fault))?;
+    let chat = host.connection.voice().unwrap();
+    assert_eq!(chat.roster.revision, revision);
+    assert_eq!(chat.slot(id), None);
+    assert!(after_bind >= before, "the failed bind discarded speech");
+    assert!(output.queued(slot) >= before, "disconnect discarded speech");
+    assert!(granted(&host, 2));
+    let mut frames = [[0.; 2]; 1440];
+    mixer.mix(&mut frames);
+    assert!(frames.iter().any(|s| s[0].abs() > 0.001));
+    Ok(())
+}
+
+#[test]
 fn an_unrelated_mute_preserves_playout_but_a_new_roster_requires_a_fresh_grant() -> Result {
     let (home, a, b) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
     let mut host = Endpoint::host_in(home.path(), 17, None, Route::local(), true)?;
