@@ -237,7 +237,9 @@ fn resuming_a_room_uses_the_live_box_after_deleting_the_model() -> Result<()> {
         let third = play.host.session.copy()?;
         fs::remove_file(folder.join("platform.glb"))?;
         write(&folder, "scenes/main.toml", "[entities.platform]\nat=[8,0,9]\nmesh.box.size=[4,4,4]\nsolid={}");
-        play.host.session.base().library.cook_now();
+        if stock {
+            play.host.session.base().library.cook_now();
+        }
         play.host.session.reload_scenes().unwrap();
         let accepted = play.file_mods();
         let check = |play: &mut Play<Room>| {
