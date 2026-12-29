@@ -32,7 +32,7 @@ air = { density = 0.02, shadows = true, sun = 1 }
 cover = { amount = 0.45, size = 600, height = 1500, wind = [6, 2], shade = 0.7, seed = 3, draw = true }
 reflections = { screen = true, fine = false }
 rays = { mirrors = true, probes = true, sun = false }
-upscale = "auto"
+upscale = "metalfx"
 [entities.mist]
 air = { size = [8, 2, 8], density = 0.4, shadow = 1 }
 [entities.hall]
@@ -64,9 +64,13 @@ material = { roughness = 0.12, polish = true }
         );
     }
     assert_eq!(faults.len(), 10, "{faults:?}");
-    for name in ["auto", "fsr", "metalfx", "dlss"] {
+    for name in ["auto", "fsr"] {
+        let sky = parse::<Sky>(&json!({"upscale": name})).unwrap();
+        assert_eq!(sky.upscale.temporal([800, 600]).unwrap().method, render::Method::Fsr);
+    }
+    for name in ["metalfx", "dlss"] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
-        assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
+        assert!(fault.cause.contains("`sky.upscale` is not built yet") && fault.fix.contains("fsr"), "{name}: {fault}");
     }
 }
 

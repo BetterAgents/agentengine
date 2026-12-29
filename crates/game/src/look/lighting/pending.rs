@@ -19,7 +19,7 @@ impl Pending for Sky {
         if self.rays.is_some() {
             tell("sky.rays");
         }
-        if self.upscale != Upscale::Off {
+        if matches!(self.upscale, Upscale::Metalfx | Upscale::Dlss) {
             tell("sky.upscale");
         }
     }
@@ -65,6 +65,10 @@ impl Pending for BlocksLight {
 }
 
 fn fault(field: &str) -> Fault {
+    if field == "sky.upscale" {
+        return Fault::new("`sky.upscale` is not built yet for that native method")
+            .fix("Choose fsr or auto with render_height below the window height, or choose off");
+    }
     Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
 

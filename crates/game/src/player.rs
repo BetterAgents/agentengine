@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// How the player wants the game. A page with [`ui.preferences`](crate::Pages::preferences) changes it, and it is kept
 /// in the folder of the player, apart from the state. Where [`Game::preferences`](crate::Game::preferences) says
-/// something too, both are multiplied, and the player chooses smoothing and render height.
+/// something too, both are multiplied, and the player chooses smoothing, render height and upscaling.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
 #[reflect(default)]
 pub struct Preferences {
@@ -39,6 +39,9 @@ pub struct Preferences {
     /// Limit only the main 3D picture. None follows the game, zero draws at full resolution.
     #[reflect(added, max = 16384)]
     pub render_height: Option<u32>,
+    /// How to reconstruct a smaller 3D view. None follows the game and its sky.
+    #[reflect(added)]
+    pub upscale: Option<crate::Upscale>,
     /// Fill the whole screen. F11 changes it too. `null` leaves it to the game, which begins in a window if it says
     /// nothing.
     pub full: Option<bool>,
@@ -55,6 +58,7 @@ impl Default for Preferences {
             shake: 1.,
             smoothing: None,
             render_height: None,
+            upscale: None,
             full: None,
         }
     }
@@ -77,6 +81,7 @@ impl Preferences {
             shake: self.shake * other.shake,
             smoothing: other.smoothing.or(self.smoothing),
             render_height: other.render_height.or(self.render_height),
+            upscale: other.upscale.or(self.upscale),
             full: other.full.or(self.full),
         }
     }

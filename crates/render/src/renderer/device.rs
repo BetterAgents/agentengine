@@ -24,6 +24,7 @@ pub(super) struct Resources {
     pub layouts: Layouts,
     pub pages: super::world::Pages,
     pub programs: materials::Programs,
+    pub temporal: super::temporal::Pool,
     pub textures: materials::Textures,
     pub copy: Arc<TextureBlitter>,
 }
@@ -187,6 +188,7 @@ impl Renderer {
             pages: Default::default(),
             layouts: Layouts::new(&gpu.device),
             programs: Default::default(),
+            temporal: Default::default(),
             textures: Default::default(),
             copy: Arc::new(gpu.blitter(OUTPUT)),
         };
@@ -487,12 +489,24 @@ impl Renderer {
             quality.smoothing = super::Smoothing::Samples;
         }
         if let Target::Texture(t) = &view.target {
-            quality.size = t.size();
+            if let Some(temporal) = view.environment.temporal {
+                if t.size() != temporal.output {
+                    return Err(Fault::new("The temporal display and its target differ in size").fix(
+                        "Use a texture target at the full display size and resize the renderer to the scene size",
+                    ));
+                }
+            } else {
+                quality.size = t.size();
+            }
             // The directional shadow binding is still required by the shaders.
             // Spotlights have their own map.
             if view.environment.shadows.is_none() {
                 quality.shadow_size = 2;
             }
+        }
+        if let Some(request) = view.environment.temporal {
+            request.check(gpu, &quality, &view.environment)?;
+            self.prepare_temporal(gpu, &view.environment)?;
         }
         // The two views of the window share buffers, and writes come before all draws of a
         // submission. So of each family only one can wait to be submitted.
@@ -517,7 +531,13 @@ impl Renderer {
                     .fix("Include every camera in the same call to stream_cells"));
             }
             if cells.frame.pending != 0 {
-                let Some(i) = slot.filter(|&i| !self.slots[i].reload && self.slots[i].pass.quality == quality) else {
+                let Some(i) = slot.filter(|&i| {
+                    let slot = &self.slots[i];
+                    !slot.reload
+                        && slot.pass.quality == quality
+                        && super::targets(&quality, &slot.pass.batch.environment)
+                            == super::targets(&quality, &view.environment)
+                }) else {
                     return Err(Fault::new("The new camera has no complete cell list")
                         .fix("Wait for an exact stream_cells request when opening a view"));
                 };
@@ -667,6 +687,9 @@ impl Renderer {
         if view.environment.focus.is_some() {
             r.programs.focus(gpu, &r.shaders, &r.layouts, key, Some(&self.slots[i].pass.materials))?;
         }
+        if view.environment.temporal.is_some() && view.environment.spread().is_some() {
+            r.programs.bloom(gpu, &r.shaders, &r.layouts.blur)?;
+        }
         self.slots[i].loaded = true;
         self.baker.load(gpu, &self.resources).map_err(|e| gpu.failure(e))
     }
@@ -681,6 +704,13 @@ impl Renderer {
         let quality = |own: Quality| Quality { samples: self.supported(own.samples), ..own };
         let sets: Vec<_> = sets.iter().map(|set| (quality(set.quality), set)).collect();
         let r = &mut self.resources;
+        for (_, set) in &sets {
+            for (_, view) in &set.scenes {
+                if view.environment.temporal.is_some() {
+                    r.temporal.prepare(gpu, materials::screen(&view.environment), r.programs.sealed)?;
+                }
+            }
+        }
         let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &sets)?;
         self.first = (sets.len() > 1).then_some(first);
         // Warm common compute pipelines even if the registry has no nodes yet.
@@ -695,6 +725,7 @@ impl Renderer {
         #[cfg(not(feature = "models"))]
         let selection = 0usize;
         self.resources.programs.count()
+            + self.resources.temporal.count()
             + selection
             + 5 * usize::from(pages.compute.is_some())
             + pages.skins.pipelines()
@@ -905,6 +936,23 @@ impl Renderer {
     pub fn output(&self) -> Result<wgpu::TextureView> {
         Ok(self.last()?.output())
     }
+    /// Prepare the temporal resolver for this colour format and FSR 2 for every requested method.
+    /// Loading a temporal view also does this. Call before `finish_loading`.
+    pub fn prepare_temporal(&mut self, gpu: &Gpu, environment: &crate::Environment) -> Result<()> {
+        let r = &mut self.resources;
+        r.temporal.prepare(gpu, materials::screen(environment), r.programs.sealed)
+    }
+
+    /// The reconstruction actually recorded, including any fallback.
+    pub fn upscale(&self) -> Option<super::UpscaleReport> {
+        self.last().ok()?.temporal.as_ref()?.report
+    }
+
+    /// A recoverable backend failure, once. The last view was reconstructed by FSR 2.
+    pub fn take_upscale_warning(&mut self) -> Option<Fault> {
+        self.slots.get_mut(self.last?)?.pass.temporal.as_mut()?.warning()
+    }
+
     /// Before `finish_loading`, for views whose 3D picture may be smaller than the window.
     pub fn prepare_enlargement(&mut self, gpu: &Gpu) -> Result<()> {
         self.resources.programs.enlargement(gpu, &self.resources.shaders)

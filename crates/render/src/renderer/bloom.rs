@@ -137,7 +137,7 @@ impl Levels {
         // Every level is half of the one before to the pixel, or light would move to a side from level to level. So the
         // first has more pixels than the picture needs.
         let even = 1 << (count - 1);
-        let [width, height] = [pass.width, pass.height].map(|size| size.div_ceil(2).next_multiple_of(even));
+        let [width, height] = pass.display_size().map(|size| size.div_ceil(2).next_multiple_of(even));
         let texture = gpu.device.create_texture(&TextureDescriptor {
             label: Some("bloom"),
             size: Extent3d { width, height, depth_or_array_layers: 1 },
@@ -163,9 +163,9 @@ impl Levels {
         };
         let [blur, early] = &pass.blur_layouts;
         let read = |view| bind(blur, BindingResource::Sampler(&pass.samplers[2]))(view);
-        let down = [&pass.screen[0]].into_iter().chain(&views[..views.len() - 1]).map(read).collect();
+        let down = [&pass.display()[0]].into_iter().chain(&views[..views.len() - 1]).map(read).collect();
         let up = views[1..].iter().map(read).collect();
-        let picture = pass.screen[0].texture().create_view(&Default::default());
+        let picture = pass.display()[0].texture().create_view(&Default::default());
         let lens = bind(early, BindingResource::TextureView(&views[0]))(&picture);
         Self { views, down, up, lens, parts: Vec::new(), tools }
     }
@@ -178,7 +178,7 @@ impl ScenePass {
             self.bloom = None;
             return [0.; 3];
         };
-        let shares = shares(bloom, self.height);
+        let shares = shares(bloom, self.display_size()[1]);
         let known = |old: &Levels| old.views.len() == shares.len() && Arc::ptr_eq(&old.tools, tools);
         if !self.bloom.as_ref().is_some_and(known) {
             self.bloom = Some(Levels::new(gpu, self, tools.clone(), shares.len() as u32));

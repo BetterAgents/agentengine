@@ -38,7 +38,7 @@ Steps, alone as commands or in a SCRIPT:
   expect PATH [OP VALUE] [--within X]     fail unless every match is so. let NAME PATH; ... $NAME keeps a value
   repeat N { STEPS }, if PATH [OP VALUE] { STEPS } [else { STEPS }], while PATH [OP VALUE] [--max N] { STEPS }
   shot [FILE] [--view NAME | --eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..] [--full]
-       [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N]  a part, large. --frame NAME finds a good place
+       [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N | --settled N]  a part, large. --frame NAME finds a good place
   passes [FILE] ..                   what a picture is made of, normals, light, overdraw, and what is wrong with it
   sheet VIEW,VIEW | A.png B.png ..   views, orbit: four sides, pictures that exist; effect:, prefab:NAME alone
   film { STEPS } [FILE] [--around PATH | --whole] [--frames N | --every K | --at TICK,..]     play them: one strip
@@ -356,7 +356,7 @@ if PATH [OP VALUE] { STEPS } [else { STEPS }] | while PATH [OP VALUE] [--max N] 
   A rule of the game belongs in its code, and a plan to play it in `Game::playtest`."),
     ("shot", "\
 shot [FILE] [--view V] [--eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..]
-     [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N] [--pass NAME,..] [--full]
+     [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N | --settled N] [--pass NAME,..] [--full]
 shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 35]
   Draws the present state and prints the path of the PNG, .x/shots/t<TICK>.png without a FILE. `shot before` is
   .x/shots/before.png, and a FILE with an ending or a folder is what it says, also for `film` and `sheet`. A view
@@ -377,6 +377,8 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   --fine 16 is for one picture to show, not to work with: the mean of 16 pictures of the same moment, up to 64,
   each a part of a pixel beside the others, so that no edge has steps. It takes 16 times as long, and goes well
   with `--size 3840x2160`. Only for games in space, and not with `--pass` or in a `sheet`.
+  --settled 16 reconstructs one 3D instant with a fresh history. Choose 1 to 64 samples. Set render_height
+  below the display height and use a single shot without --fine or --pass. The interface stays at display size.
   --frame finds a place from which a camera sees an entity well, with all that hangs on it, as it stands now: the
   front of it first, where nothing hides it and no wall is in the way. It prints the `camera` and `transform` of
   that place, for an entity of a scene; they give the same picture. A person is shown `close` with head and

@@ -82,8 +82,8 @@ and column through each display pixel. As in the spatial pass of
 stops rising and starts falling, or the reverse. It estimates how much of the pixel lies on each
 side of an edge and mixes the four nearest colours in those proportions. The mix cannot overshoot
 at a dark branch against a bright sky. There is no sharpening. Text, menus and sprites then draw
-at display size. An offscreen crop or `shot --fine 16` bypasses this path. A normal full shot shows
-what players see.
+at display size. An offscreen crop or `shot --fine 16` bypasses this path. A normal full shot uses
+this spatial filter when enlarged, even with temporal upscaling enabled for play.
 
 On one Apple M5 Pro we enlarged the [slow pan](../game/src/motion/pan.rs) from 128 by 64 and
 170 by 85 to 256 by 128 with `Samples` and `Best`. Against a 1024 by 512 reference, mean colour
@@ -97,6 +97,27 @@ A renderer used on its own calls `prepare_enlargement` before `finish_loading`. 
 and call `enlarge` on a different, single-sample Rgba8Unorm attachment. No earlier frame is read.
 The lower resolution can lose thin features. Measure the whole pass and inspect a slow pan before
 choosing a ceiling.
+
+## Temporal upscaling
+
+With `sky.upscale = "auto"` or `"fsr"`, a smaller player view uses FSR 2. Set
+`Preferences::upscale` to override the sky. The default is off. An ordinary picture, film
+or replay has no previous view. [A settled shot](../../docs/recipes/temporal-upscaling.md)
+starts a separate sequence at one instant. A crop takes its pixels after reconstruction.
+
+Use one sample and `Quality::size` for the scene, `Temporal::output` for the display. Load
+that view before `finish_loading`. Keep the token from `Renderer::recorded_motion` before
+recording another view and call `presented` only after successful submission and presentation.
+A missed frame, resize, camera change, cut or load restarts the sequence. Set `Temporal::cut`
+on a discontinuity and `seconds` to the elapsed time. Inspect `Renderer::upscale` for the
+actual method and sample count, and `take_upscale_warning` for a backend failure.
+
+The camera shifts by a fraction of a scene pixel. Motion excludes that shift. Built-in surface
+maps sample one mip level finer, including cutouts. The resolver reads linear colour, reversed
+depth, motion and a mask for blending after transparency. The lens, focus, motion blur and bloom
+use the display dimensions. There is no sharpening pass. Four writable textures per compute
+stage suffice. Cards without texture atomics use a storage buffer for previous depth and copy
+its padded rows to a texture before depth clipping.
 
 ## Earlier smoothing experiments
 

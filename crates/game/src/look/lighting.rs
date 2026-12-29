@@ -93,7 +93,6 @@ impl Upscale {
             Self::Metalfx => render::Method::MetalFx,
             Self::Dlss => render::Method::Dlss,
         };
-        // Until a window keeps its previous picture every picture starts anew.
         Some(render::Temporal { method, output, cut: true, seconds: 0. })
     }
 }

@@ -68,6 +68,8 @@ pub struct Extra {
     pub polish: bool,
     /// Both drawings need to agree on depth when motion or reflections redraw a surface.
     pub invariant: bool,
+    /// The built-in world maps sample one step finer in the jittered view.
+    pub temporal: bool,
     /// `PROBES` in `include/around.wgsl`.
     pub probes: u8,
 }
@@ -88,6 +90,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
         cover: env.cover.is_some(),
         polish: false,
+        temporal: env.temporal.is_some(),
         invariant: env.temporal.is_some() || mirrors.is_some_and(|m| m.screen),
         probes,
     };
@@ -107,6 +110,7 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.rooms != other.2.rooms, "room mirrors"),
         (extra.cover != other.2.cover, "cloud cover"),
         (extra.polish != other.2.polish, "polish"),
+        (extra.temporal != other.2.temporal, "temporal texture bias"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
         (extra.probes != other.2.probes, "count of probe grids (none, one or several)"),
@@ -1298,7 +1302,7 @@ impl Materials {
         let files: HashMap<_, _> = kinds.iter().map(|kind| (kind.name.as_str(), kind)).collect();
         let parts = jobs::map(&Vec::from_iter(files), |(file, kind)| {
             let own = recipes.iter().filter(|(_, of, _)| of == file).map(|(.., recipe)| recipe.constants.as_slice());
-            Part::new(gpu, shaders, kind, &Vec::from_iter(own))
+            Part::new(gpu, shaders, kind, &Vec::from_iter(own), extra.temporal)
         });
         let parts = parts.into_iter().collect::<Result<_>>()?;
         Ok(Draft { prefix, kinds, parts, recipes })
@@ -1314,9 +1318,14 @@ struct Part {
     functions: Vec<String>,
 }
 impl Part {
-    fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]]) -> Result<Self> {
+    fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]], temporal: bool) -> Result<Self> {
         let path = || shaders.join(&kind.name).with_extension("wgsl").display().to_string();
-        let module = agentengine_gpu::settled(&kind.module, pipelines);
+        let maps = if temporal && matches!(kind.state.pass, crate::Pass::Opaque | crate::Pass::Transparent) {
+            super::temporal::maps(&kind.name, &kind.text)?
+        } else {
+            None
+        };
+        let module = agentengine_gpu::settled(maps.as_ref().unwrap_or(&kind.module), pipelines);
         #[cfg(test)]
         let functions = module.functions.iter().filter_map(|(_, f)| f.name.clone()).collect();
         let (shader, bundle) = if kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS) {
@@ -1845,7 +1854,14 @@ impl Programs {
         if env.spread().is_some() {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
-        let (_, format, extra) = main;
+        let (_, format, mut extra) = main;
+        if env.temporal.is_some() {
+            // The main view has already loaded the one-sample temporal key.
+            // Ordinary captures and the native window still need the original keys.
+            let mut ordinary = env.clone();
+            ordinary.temporal = None;
+            extra = target(&super::Quality::default(), &ordinary).2;
+        }
         for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
             let key = (samples, format, Extra { holes, ..extra });
             self.ensure(gpu, shaders, layouts, key, &requested)?;

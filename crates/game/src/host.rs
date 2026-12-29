@@ -331,6 +331,7 @@ impl Host<dyn AnyGame> {
 
     /// Take a picture and bring it into main memory.
     pub fn take(&mut self, shot: &Shot) -> Result<Pixels> {
+        shot.check_settled()?;
         self.can_draw()?;
         if let Sight::Alone(what) = &shot.sight {
             if shot.fine != 1 {
@@ -365,6 +366,9 @@ impl Host<dyn AnyGame> {
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), false)?;
+        if let Some(warning) = painter.take_upscale_warning() {
+            self.session.once(&warning);
+        }
         let recorded = began.elapsed() - composed;
         let pixels = painter.read(&painted, size)?;
         self.spent = vec![("compose (processor)".into(), composed), ("record (processor)".into(), recorded)];
@@ -450,6 +454,9 @@ impl Host<dyn AnyGame> {
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), true)?;
+        if let Some(warning) = painter.take_upscale_warning() {
+            self.session.once(&warning);
+        }
         self.spent = painter.latest().to_vec();
         painter.output(&painted)
     }

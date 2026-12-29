@@ -29,6 +29,7 @@ mod measured;
 mod passes;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 pub mod reference;
+mod temporal;
 use agentengine_canvas::{Align, Canvas, Draw, Fonts, Image, StyleBox, Tessellator};
 use agentengine_core::{Aabb, Color, Fault, Rect2, Result, Transform2D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Coming, Gpu, Graph};
@@ -77,6 +78,8 @@ pub struct Shot {
     /// The mean of so many pictures of a scene, each a part of a pixel beside the others. 1 is a picture as in a window.
     /// Only [`Host::take`](crate::host::Host::take) knows it.
     pub fine: u32,
+    /// Only for a deliberate capture. Reconstruct this same instant 1 to 64 times with fresh history.
+    pub settled: Option<u32>,
     pub sight: Sight,
     pub overlays: Vec<String>,
     /// Between the tick before, 0, and the last one, 1.
@@ -102,6 +105,7 @@ impl Shot {
             size,
             part: None,
             fine: 1,
+            settled: None,
             sight: Sight::Game,
             overlays: Vec::new(),
             weight: 1.,
@@ -116,7 +120,7 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 16] = [
+pub const OVERLAYS: [&str; 17] = [
     "names",
     "bounds",
     "axes",
@@ -132,6 +136,7 @@ pub const OVERLAYS: [&str; 16] = [
     "polish",
     "blockers",
     "motion",
+    "upscale",
     "rays",
 ];
 /// What a person sees with F3, one after the other.
@@ -180,8 +185,10 @@ pub struct Composed {
     pub piece_detail: crate::PieceDetail,
     /// Upper bound on the 3D view alone, or zero for native.
     pub render_height: u32,
-    /// Reconstruction applies only to the player's window.
+    /// Reconstruction applies only to the player's window and explicit settled captures.
     upscale: crate::Upscale,
+    settled: Option<u32>,
+    shows_upscale: bool,
     /// Prepare on first load, even if this display is smaller or the player chose Native.
     prepare_enlargement: bool,
     /// See [`Sky::lamps`].
@@ -340,7 +347,12 @@ impl Composer {
         shot: &Shot,
         menus: &[(&Menu, [u32; 2])],
     ) -> Result<Composed> {
+        shot.check_settled()?;
         let size = shot.part.map_or(shot.size, |part| part.whole(shot.size));
+        if shot.settled.is_some() && shot.part.is_some() && size.into_iter().any(|n| n > WIDEST) {
+            return Err(Fault::new(format!("The full settled view exceeds {WIDEST} pixels on a side"))
+                .fix("Reduce --zoom or --size so the whole view fits before cropping"));
+        }
         let enlarge = |look: View2| shot.part.map_or(look, |part| look.enlarge(part.zoom, size));
         let (game, wanted) = (&session.state.game, session.preferences());
         let map = game.map();
@@ -777,7 +789,7 @@ impl Composer {
         // A highly enlarged part may stand for more pixels than fit on the card.
         let meters = lit.as_ref().is_some_and(|lit| lit.environment.auto_exposure || lit.environment.autofocus);
         let drawn = shot.part.map(|part| {
-            if meters && size.iter().all(|side| *side <= WIDEST) {
+            if (meters || shot.settled.is_some()) && size.iter().all(|side| *side <= WIDEST) {
                 Part { corner: [0; 2], size, ..part }
             } else if spreads {
                 widened(part, size, moving)
@@ -787,7 +799,7 @@ impl Composer {
         });
         let keep = shot.part.zip(drawn).filter(|(part, drawn)| part != drawn);
         let keep = keep.map(|(part, drawn)| ([0, 1].map(|i| part.corner[i] - drawn.corner[i]), part.size));
-        if let (Some(lit), Some(part)) = (&mut lit, drawn) {
+        if let (Some(lit), Some(part)) = (&mut lit, drawn.filter(|part| part.size != size || shot.settled.is_none())) {
             let share = |v: [u32; 2], i: usize| v[i] as f32 / size[i].max(1) as f32;
             let [x, y, w, h] = [share(part.corner, 0), share(part.corner, 1), share(part.size, 0), share(part.size, 1)];
             self.weather.cut(lit, Vec4::new(x, y, w, h));
@@ -805,10 +817,16 @@ impl Composer {
             framed,
             lit,
             smoothing: preferences.smoothing.or(sky.smoothing),
-            upscale: sky.upscale,
+            upscale: if session.is_played() && shot.settled.is_none() {
+                crate::Upscale::Off
+            } else {
+                preferences.upscale.unwrap_or(sky.upscale)
+            },
+            settled: shot.settled,
+            shows_upscale: shot.overlays.iter().any(|name| name == "upscale"),
             piece_detail: session.settings.piece_detail,
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
-            render_height: if shot.fine == 1 && shot.part.is_none() {
+            render_height: if shot.fine == 1 && (shot.part.is_none() || shot.settled.is_some()) {
                 preferences.render_height.unwrap_or(sky.render_height)
             } else {
                 0
@@ -829,7 +847,7 @@ impl Composer {
             seconds,
             faults,
         };
-        if let Some(part) = drawn {
+        if let Some(part) = drawn.filter(|part| part.size != size || shot.settled.is_none()) {
             composed.cut(part);
         }
         Ok(composed)
@@ -993,7 +1011,8 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<(Arc<[String]>, bool)>,
+    map_shaders: Option<(Arc<[String]>, bool, bool)>,
+    upscaling: temporal::Upscaling,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1013,7 +1032,7 @@ pub struct Painter {
     /// What the last picture of a scene was made of.
     drawn: Option<agentengine_render::Stats>,
     mirror: Option<(agentengine_render::Stats, [u32; 2])>,
-    pending: Vec<agentengine_gpu::Frame>,
+    pending: Vec<(agentengine_gpu::Frame, Option<agentengine_render::UpscaleReport>)>,
     /// Work beside which the time of a picture is measured, while somebody does.
     #[cfg(all(feature = "remote", not(feature = "packaged")))]
     pub reference: Option<reference::Reference>,
@@ -1043,6 +1062,7 @@ impl Painter {
             graph: Graph::new(&gpu, 64)?,
             renderer: None,
             map_shaders: None,
+            upscaling: Default::default(),
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
@@ -1099,15 +1119,14 @@ impl Painter {
         live: Live,
         window: bool,
     ) -> Result<Painted> {
+        let request = self.upscaling.choose(&picture, window)?;
         self.register(&mut picture, &composer.library)?;
         self.effects.follow(&self.gpu, live.trail, &composer.library, picture.weight)?;
         if let Some(particles) = &mut self.effects.particles {
             particles.hide(composer.stage.gone.clone());
         }
         if let Some(lit) = &mut picture.lit {
-            if window && scene_size(picture.size, picture.render_height) != picture.size {
-                lit.environment.temporal = picture.upscale.temporal(picture.size);
-            }
+            lit.environment.temporal = request;
             // Also inside of it, where no particles are: otherwise its materials would be compiled once more in play.
             let casts = self.effects.shadows;
             let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([lit]);
@@ -1117,20 +1136,32 @@ impl Painter {
         self.drawn = None;
         self.mirror = None;
         self.refer();
+        let mut settled_frame = None;
+        let mut report = None;
         let (painted, view, mut load) = match (&picture.eye, &picture.lit) {
             (Some(eye), Some(lit)) => {
                 let scene_size = scene_size(size, picture.render_height);
-                let overlay =
-                    if scene_size != size { Some(self.flat(size)?.create_view(&Default::default())) } else { None };
-                let target = self.target(scene_size, window)?;
-                let view = View { projection: picture.projection(eye), ..seen(eye, lit, picture.time, target) };
+                let temporal = request.is_some();
+                let overlay = if scene_size != size && !temporal {
+                    Some(self.flat(size)?.create_view(&Default::default()))
+                } else {
+                    None
+                };
+                let target = if picture.settled.is_some() {
+                    self.upscaling.target(size)?
+                } else {
+                    self.target(scene_size, window)?
+                };
+                let mut view = View { projection: picture.projection(eye), ..seen(eye, lit, picture.time, target) };
                 let inside = self.inside(&picture)?;
-                let quality = self.quality(scene_size, picture.smoothing);
+                let quality =
+                    self.quality(scene_size, if temporal { Some(Smoothing::None) } else { picture.smoothing });
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
-                if let Some((loaded, pieces)) = &self.map_shaders
+                if let Some((loaded, pieces, prepared)) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
-                        (map.pieces && !pieces)
+                        (temporal && !prepared)
+                            || (map.pieces && !pieces)
                             || (!Arc::ptr_eq(loaded, &map.names)
                                 && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
                     })
@@ -1158,7 +1189,7 @@ impl Painter {
                 let redraws = if window { LampQuality::default().redraws } else { u32::MAX };
                 renderer.set_lamp_quality(LampQuality { lamps: picture.lamps, redraws, ..LampQuality::default() });
                 renderer.wait_for_probes(!window);
-                if window {
+                if window || temporal {
                     renderer.resize(scene_size[0], scene_size[1]);
                 }
                 let scene = &composer.stage.scene;
@@ -1186,8 +1217,15 @@ impl Painter {
                                 renderer.load_cell_targets(&self.gpu, camera, mirrors)?;
                             }
                         }
+                        if temporal {
+                            // Particle pipelines depend on sample count too. A later spatial capture
+                            // must be able to use the original quality without a new compilation.
+                            for samples in [1, Quality::sample_counts(&self.gpu)[2]] {
+                                self.effects.scene(&self.gpu, renderer, samples, &view.environment)?;
+                            }
+                        }
                         renderer.finish_loading();
-                        self.map_shaders = Some((map.names.clone(), map.pieces));
+                        self.map_shaders = Some((map.names.clone(), map.pieces, temporal));
                     }
                 }
                 if !inside.is_empty() {
@@ -1197,22 +1235,46 @@ impl Painter {
                     renderer.record(&self.gpu, &mut self.graph, scene, view)?;
                     self.pass.image(&self.gpu, image.clone(), &renderer.texture(&self.gpu, target)?)?;
                 }
-                let particles = self.effects.scene(&self.gpu, renderer, quality.samples, &view.environment)?;
-                self.drawn = Some(
-                    if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))?
-                        && let Target::Texture(image) = &capture.target
-                    {
-                        let guest = particles.map(|p| p as &mut dyn agentengine_render::Guest);
-                        let (main, reflected) =
-                            renderer.record_reflected(&self.gpu, &mut self.graph, scene, &view, &capture, guest)?;
-                        self.mirror = Some((reflected, image.size()));
-                        main
-                    } else if let Some(particles) = particles {
-                        renderer.record_with(&self.gpu, &mut self.graph, scene, &view, particles)?
-                    } else {
-                        renderer.record(&self.gpu, &mut self.graph, scene, &view)?
-                    },
-                );
+                let samples = picture.settled.unwrap_or(1);
+                for index in 0..samples {
+                    if picture.settled.is_some() {
+                        temporal::sample(&mut view, index);
+                    }
+                    let particles = self.effects.scene(&self.gpu, renderer, quality.samples, &view.environment)?;
+                    self.drawn = Some(
+                        if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))?
+                            && let Target::Texture(image) = &capture.target
+                        {
+                            let guest = particles.map(|p| p as &mut dyn agentengine_render::Guest);
+                            let (main, reflected) =
+                                renderer.record_reflected(&self.gpu, &mut self.graph, scene, &view, &capture, guest)?;
+                            self.mirror = Some((reflected, image.size()));
+                            main
+                        } else if let Some(particles) = particles {
+                            renderer.record_with(&self.gpu, &mut self.graph, scene, &view, particles)?
+                        } else {
+                            renderer.record(&self.gpu, &mut self.graph, scene, &view)?
+                        },
+                    );
+                    if temporal {
+                        report = renderer.upscale();
+                        if let Some(warning) = renderer.take_upscale_warning() {
+                            self.upscaling.warning = Some(warning);
+                        }
+                    }
+                    if picture.settled.is_some() {
+                        let frame = renderer.recorded_motion().ok_or_else(|| {
+                            Fault::new("Cannot settle without motion inputs")
+                                .fix("Use a single-sampled 3D scene with render_height below display height")
+                        })?;
+                        if index + 1 == samples {
+                            settled_frame = Some(frame);
+                        } else {
+                            Renderer::submit(&self.gpu, &mut self.graph)?;
+                            frame.presented();
+                        }
+                    }
+                }
                 if let Some(report) = renderer.probes().filter(|_| picture.shows_probes) {
                     let whole = picture.whole.map_or(size, |(whole, _)| whole);
                     probes::show(&report, eye, whole, &mut picture.canvas);
@@ -1257,6 +1319,17 @@ impl Painter {
         let front = &spray.items[spray.layers.len()..];
         let above = (!front.is_empty()).then(|| cut(&mut picture.canvas, picture.split));
         let fonts = composer.fonts()?;
+        if picture.shows_upscale {
+            caption(
+                &mut picture.canvas,
+                fonts,
+                &temporal::label(report),
+                Vec2::new(6., 25.),
+                14.,
+                Color::WHITE,
+                Align::Left,
+            );
+        }
         let mut shown = self.tessellator.tessellate(&picture.canvas, picture.place, Some(fonts))?;
         let empty = Canvas::default();
         let over = self.above.tessellate(above.as_ref().unwrap_or(&empty), picture.place, Some(fonts))?;
@@ -1279,7 +1352,10 @@ impl Painter {
             self.pass.draw_layer(&mut pass, 1);
         }
         self.refer();
-        self.pending.push(Renderer::submit(&self.gpu, &mut self.graph)?);
+        self.pending.push((Renderer::submit(&self.gpu, &mut self.graph)?, report));
+        if let Some(frame) = settled_frame {
+            frame.presented();
+        }
         self.look_at_times()?;
         let Some(([x, y], size)) = picture.keep else { return Ok(painted) };
         let whole = view.texture().clone();
@@ -1473,22 +1549,23 @@ impl Painter {
             self.pending.remove(0);
         }
         let mut found = None;
-        for (i, frame) in self.pending.iter_mut().enumerate() {
+        for (i, (frame, report)) in self.pending.iter_mut().enumerate() {
             if let Some(timings) = frame.try_timings(&self.gpu)? {
-                found = Some((i, timings));
+                found = Some((i, timings, *report));
             }
         }
-        if let Some((i, timings)) = found {
+        if let Some((i, timings, report)) = found {
             self.pending.drain(..=i);
-            self.keep(timings);
+            self.keep(timings, report);
         }
         Ok(())
     }
-    fn keep(&mut self, timings: agentengine_gpu::Timings) {
+    fn keep(&mut self, timings: agentengine_gpu::Timings, report: Option<agentengine_render::UpscaleReport>) {
         let time = |ms: f64| Duration::from_secs_f64(ms.max(0.) / 1000.);
         let passes = timings.passes.iter().zip(&timings.own_ms);
         self.timings = passes.map(|((name, _), ms)| ((*name).to_owned(), time(*ms))).collect();
         self.timings.push(("whole".into(), time(timings.span_ms)));
+        self.upscaling.cost = temporal::cost(report, &self.timings);
     }
     /// Of the last picture that is known to be finished. It waits for nothing.
     pub fn latest(&self) -> &[(String, Duration)] {
@@ -1511,6 +1588,9 @@ impl Painter {
             value["sun_draws"] = stats.sun_draws.into();
             if let Some(renderer) = &self.renderer {
                 value["scene_size"] = json!([renderer.width, renderer.height]);
+                if let Some(report) = renderer.upscale() {
+                    value["upscale"] = self.upscaling.report(report);
+                }
                 value["mesh_bytes"] = renderer.mesh_bytes().into();
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
@@ -1553,12 +1633,15 @@ impl Painter {
     }
     /// How long the passes of the last picture took on the graphics card.
     pub fn times(&mut self) -> Vec<(String, Duration)> {
-        if let Some(frame) = self.pending.pop() {
+        if let Some((frame, report)) = self.pending.pop() {
             self.pending.clear();
             match frame.wait(&self.gpu) {
-                Ok(Some(timings)) => self.keep(timings),
+                Ok(Some(timings)) => self.keep(timings, report),
                 // Those of a picture before say nothing about this one.
-                _ => self.timings.clear(),
+                _ => {
+                    self.timings.clear();
+                    self.upscaling.cost = None;
+                }
             }
         }
         self.timings.clone()
@@ -1876,6 +1959,113 @@ mod tests {
         assert_eq!(host.painter()?.drawn()["scene_size"], json!([320, 180]));
         let crop = Shot { part: Some(Part { corner: [32, 24], size: [120, 108], zoom: 1. }), ..shot };
         assert_eq!(host.prepare(&crop)?.render_height, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn settled_requires_one_valid_count_and_a_smaller_3d_picture() -> Result<()> {
+        let mut game = host("boxes");
+        let mut shot = Shot { settled: Some(16), ..Shot::new([320, 180]) };
+        for n in [0, 65, u32::MAX] {
+            shot.settled = Some(n);
+            assert!(game.take(&shot).unwrap_err().fix.contains("64"));
+        }
+        shot.settled = Some(1);
+        shot.fine = 4;
+        assert!(game.take(&shot).unwrap_err().cause.contains("--fine"));
+        shot.fine = 1;
+        let mut mode = temporal::Upscaling::default();
+        let mut picture = game.prepare(&shot)?;
+        assert!(mode.choose(&picture, false).unwrap_err().fix.contains("render_height"));
+        picture.render_height = 120;
+        assert_eq!(mode.choose(&picture, false)?.unwrap().method, agentengine_render::Method::Fsr);
+        picture.eye = None;
+        assert!(mode.choose(&picture, false).unwrap_err().fix.contains("3D"));
+        Ok(())
+    }
+
+    #[test]
+    fn settled_and_live_views_are_separate_and_keep_native_text() -> Result<()> {
+        use crate::Upscale;
+        let mut game = host("boxes");
+        game.session.state.game.page = "ruler".into();
+        let sky = game.session.state.game.world.spawn("sky");
+        let mut day = Sky::new(Mood::Day);
+        day.render_height = 120;
+        day.upscale = Upscale::Auto;
+        game.session.state.game.world.with(sky, day);
+        let size = [320, 180];
+        let plain = Shot { grain: false, ..Shot::new(size) };
+        let settled = Shot { settled: Some(16), ..plain.clone() };
+        let before = game.session.hash();
+        let spatial = game.take(&plain)?;
+        assert!(game.painter()?.drawn().get("upscale").is_none());
+        let image = game.take(&settled)?;
+        let info = game.painter()?.drawn();
+        assert_eq!(info["upscale"]["used"], "fsr");
+        assert_eq!(info["upscale"]["samples"], 16);
+        assert_eq!(info["upscale"]["render"], json!([213, 120]));
+        assert_eq!(info["upscale"]["display"], json!(size));
+        let ruler = 320 * 4 * 18;
+        assert!(image.rgba[..ruler] == spatial.rgba[..ruler]);
+        assert!(image.mismatches(&spatial)? > 100);
+        let display = game.show(&plain)?;
+        assert_eq!([display.texture().width(), display.texture().height()], size);
+        assert_eq!(game.painter()?.drawn()["upscale"]["samples"], 1);
+        // This frame was submitted without presenting a surface.
+        game.show(&plain)?;
+        assert_eq!(game.painter()?.drawn()["upscale"]["samples"], 1);
+        assert!(game.take(&settled)? == image);
+        assert!(game.take(&plain)? == spatial);
+        assert!(game.painter()?.drawn().get("upscale").is_none());
+        let part = Part { corner: [55, 29], size: [98, 73], zoom: 1. };
+        let cut = game.take(&Shot { part: Some(part), ..settled.clone() })?;
+        assert_eq!((cut.width, cut.height), (98, 73));
+        for (row, y) in cut.rgba.chunks_exact(98 * 4).zip(29..102) {
+            let left = (y * 320 + 55) * 4;
+            assert!(row == &image.rgba[left..left + 98 * 4]);
+        }
+        let fine = game.take(&Shot { fine: 16, ..plain.clone() })?;
+        assert!(game.painter()?.drawn().get("upscale").is_none());
+        let sum: u64 = image
+            .rgba
+            .chunks_exact(4)
+            .zip(fine.rgba.chunks_exact(4))
+            .map(|(a, b)| (0..3).map(|i| u64::from(a[i].abs_diff(b[i]))).sum::<u64>())
+            .sum();
+        let error = sum as f64 / (320. * 180. * 3.);
+        eprintln!("settled 16 vs fine 16, mean error {error} of 255");
+        assert!(error <= 2.);
+        game.session.player.profile.preferences.upscale = Some(Upscale::Off);
+        game.show(&plain)?;
+        assert!(game.painter()?.drawn().get("upscale").is_none());
+        assert!(game.take(&settled)? == image);
+        assert_eq!(before, game.session.hash());
+        Ok(())
+    }
+
+    #[test]
+    fn settled_preferences_do_not_change_film_or_replay_pictures() -> Result<()> {
+        let mut game = host("boxes");
+        game.session.player.profile.preferences.render_height = Some(64);
+        game.session.player.profile.preferences.upscale = Some(crate::Upscale::Fsr);
+        game.session.record()?;
+        let shot = Shot::new([180, 108]);
+        game.step();
+        let ordinary = game.take(&shot)?;
+        let copy = game.session.copy()?;
+        let session = std::mem::replace(&mut game.session, copy);
+        assert!(game.take(&shot)? == ordinary);
+        assert!(game.painter()?.drawn().get("upscale").is_none());
+        game.session = session;
+        game.step();
+        let replay = game.session.finish()?;
+        game.session.play(replay)?;
+        game.step();
+        assert!(game.session.is_played());
+        game.show(&shot)?;
+        assert!(game.painter()?.drawn().get("upscale").is_none());
+        assert!(game.take(&shot)? == ordinary);
         Ok(())
     }
 

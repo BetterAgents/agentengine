@@ -141,7 +141,7 @@ pub enum Action {
         size: Value,
         view: Value,
         overlays: Vec<String>,
-        /// Which part of it, how large and how finely: `around`, `crop`, `zoom` and `fine`.
+        /// Which part of it, how large and how finely: `around`, `crop`, `zoom`, `fine` and `settled`.
         part: Map<String, Value>,
         /// What it is made of, instead of the picture itself.
         passes: Vec<String>,
@@ -460,7 +460,8 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
             let passes = if name == "passes" { vec!["all".to_owned()] } else { passes(args)? };
             // `--size` of a camera that has to find its place is a word, and that of the picture two numbers.
             let (overlays, view, size) = (overlays(args)?, view(args)?, args.text("--size")?);
-            let part = crate::wish::part(args)?;
+            let mut part = crate::wish::part(args)?;
+            crate::wish::settled(args, &mut part, &passes)?;
             Action::Shot {
                 full: name == "shot" && args.flag("--full"),
                 file: args.maybe()?.map(|word| word.text),
@@ -1160,6 +1161,18 @@ mod tests {
         assert_eq!(part("shot --around player/head --zoom 3"), json!({"around": "player/head", "zoom": 3.0}));
         assert_eq!(part("shot --crop 40,8,320,180 a.png"), json!({"crop": [40.0, 8.0, 320.0, 180.0]}));
         assert_eq!(part("shot --fine 16"), json!({"fine": 16}));
+        assert_eq!(part("shot --settled 16"), json!({"settled":16}));
+        assert_eq!(part("shot --settled 64 --crop 1,2,3,4")["settled"], 64);
+        for bad in [
+            "shot --settled 0",
+            "shot --settled 65",
+            "shot --settled 3.5",
+            "shot --settled 1 --fine 1",
+            "shot --settled 16 --pass normal",
+            "passes --settled 1",
+        ] {
+            assert!(one(bad).is_err(), "{bad}");
+        }
         for line in ["sheet front,top a.png", "sheet front,top --out a.png", "sheet --out a.png front,top"] {
             assert!(matches!(one(line).unwrap(), Action::Sheet { file: Some(file), .. } if file == "a.png"), "{line}");
         }

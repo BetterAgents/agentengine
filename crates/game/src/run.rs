@@ -951,9 +951,11 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
+        let presented = Instant::now();
+        self.host.painter()?.presented_at(presented);
         if let (Some(log), Some(cpu)) = (&mut self.frame_log, timing) {
             log.presented(
-                Instant::now(),
+                presented,
                 Picture {
                     tick: self.host.session.tick.0,
                     weight: shot.weight,
