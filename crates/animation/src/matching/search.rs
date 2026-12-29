@@ -131,14 +131,14 @@ impl Motions {
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
-        self.pauses_for(i, ROWS)
+        self.quiet(i, i, ROWS)
     }
 
-    pub(super) fn pauses_for(&self, i: usize, rows: usize) -> bool {
-        let start = &self.frames[i];
-        self.frames[i + 1..]
+    pub(super) fn quiet(&self, origin: usize, i: usize, rows: usize) -> bool {
+        let start = &self.frames[origin];
+        self.frames[i..]
             .iter()
-            .take(rows)
+            .take(rows.saturating_add(1))
             .take_while(|row| row.clip == start.clip)
             .all(|row| displacement(start, row) <= SWAY_SQUARED)
     }

@@ -45,6 +45,10 @@ fn figure(table: &str) -> Result<(Vec<u8>, String)> {
 }
 
 fn travel(set: Motions, wish: impl Fn(u64) -> crate::Wish, ticks: u64) -> Vec3 {
+    travel_at(set, wish, ticks, 1.)
+}
+
+fn travel_at(set: Motions, wish: impl Fn(u64) -> crate::Wish, ticks: u64, speed: f64) -> Vec3 {
     use crate::{Animator, Library, animate_with};
     use agentengine_world::{Transform, World};
     use std::collections::BTreeMap;
@@ -54,7 +58,9 @@ fn travel(set: Motions, wish: impl Fn(u64) -> crate::Wish, ticks: u64) -> Vec3 {
     lib.add_graph("person", "person.toml", "[states.move]\nmatch = 'steps'\nlead = 'clip'").unwrap();
     let mut world = World::new();
     let who = world.spawn("walker");
-    world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
+    let mut animator = Animator::with_graph("mannequin", "person");
+    animator.speed = speed;
+    world.with(who, Transform::default()).with(who, animator);
     let mut wishes = BTreeMap::new();
     for tick in 0..ticks {
         wishes.insert(who, wish(tick));
@@ -137,19 +143,23 @@ fn stopping_during_a_stride_finds_the_quiet_part_of_the_recording() {
 
 #[test]
 fn a_tiny_sway_at_rest_does_not_start_a_step() {
-    let text = recording(36, |i| {
-        let sway = match i {
-            6 => 0.1,
-            7 => -0.1,
-            _ => 0.,
-        };
+    for count in [36, 33, 38] {
+        for x in [[0.1, -0.1, 0.], [0.56, -1.20, 0.64]] {
+            wait_at_rest(count, x);
+        }
+    }
+}
+
+fn wait_at_rest(count: usize, x: [f32; 3]) {
+    let text = recording(count, |i| {
+        let sway = if (6..9).contains(&i) { x[i - 6] } else { 0. };
         (sway, -4. * i.saturating_sub(10).min(7) as f32, 0.)
     });
     let (bytes, _) = bvh(&text, "").unwrap();
     let set = Motions::read("steps", &bytes).unwrap();
-    for ticks in [60, 240] {
-        let at = travel(set.clone(), |_| crate::Wish::default(), ticks);
-        assert!(at.length() < 0.001, "{ticks}: {at:?}");
+    for speed in [0.5, 1., 1.25, 2.] {
+        let at = travel_at(set.clone(), |_| crate::Wish::default(), 240, speed);
+        assert!(at.length() < 0.001, "{count} rows, {x:?}, {speed}: {at:?}");
     }
 }
 

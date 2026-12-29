@@ -108,10 +108,10 @@ impl Sequence {
 
     // Include the far side of the last interpolation, even when only half
     // of that row is played. The final sample stays put at the end of a clip.
-    fn quiet(&self, set: &Motions, from: f64, to: f64) -> bool {
+    fn quiet(&self, set: &Motions, origin: f64, from: f64, to: f64) -> bool {
         let i = self.row(from);
         let rows = (to * HZ - f64::from(set.frames[i].index) - 1e-9).ceil() as usize;
-        set.pauses_for(i, rows)
+        set.quiet(self.row(origin), i, rows)
     }
 
     fn ground(&self, set: &Motions, second: f64) -> (Vec3, f32) {
@@ -394,11 +394,15 @@ pub(crate) fn step(
             if stop && set.pauses(next) {
                 let sequence = &matched.clips[usize::from(row.clip)];
                 return playing.time < f64::from(sequence.clip.length)
-                    && sequence.quiet(set, playing.time, playing.time + elapsed * EVERY as f64);
+                    && playing.cuts.last().is_some_and(|cut| {
+                        sequence.quiet(set, cut.time, playing.time, playing.time + elapsed * EVERY as f64)
+                    });
             }
             prediction.is_some_and(|cut| !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
         };
-        if let Some(next) = next.filter(|&next| Some(next) != seed && !replay(next)) {
+        // The anchor only discounts the search. Repeating it can still rewind
+        // the playhead, including when it is the only searchable row.
+        if let Some(next) = next.filter(|&next| Some(next as usize) != current && !replay(next)) {
             push(&mut playing.cuts, playing.time, &set.frames[next as usize], |cut| {
                 let mut pose = machine.rig.skeleton.rest.clone();
                 matched.clips[usize::from(cut.clip)].clip.sample(cut.time as f32, &mut pose);
@@ -412,8 +416,16 @@ pub(crate) fn step(
     let length = f64::from(sequence.clip.length);
     // The playhead is independent of how much of this pose was already visible.
     let from = if switched { cut.time } else { playing.time }.min(length);
-    let to = (from + elapsed).min(length);
-    let paused = matched.lead == Lead::Clip && wish.stops() && !once && sequence.quiet(set, from, to);
+    let mut to = (from + elapsed).min(length);
+    // Measure the whole pause from one point. Comparing consecutive frames
+    // can admit one side of a sway and discard the return journey.
+    let paused =
+        !once && wish.stops() && set.pauses(sequence.row(cut.time)) && sequence.quiet(set, cut.time, from, from);
+    if paused && !sequence.quiet(set, cut.time, from, to) {
+        // At higher playback rates even the shortest pause may run out
+        // before the next search. Hold its last quiet sample.
+        to = from;
+    }
     for cut in &mut playing.cuts {
         cut.since += elapsed;
     }

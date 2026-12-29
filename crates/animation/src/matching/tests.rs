@@ -1027,7 +1027,7 @@ fn a_stop_keeps_its_discount_while_finishing_the_gesture() {
 
 #[test]
 fn a_stationary_gesture_finishes_its_beats_without_a_stay_discount() {
-    for sway in [0., 0.0001] {
+    for sway in [0., 0.0001, 0.00075] {
         gesture_beats(sway);
     }
 }
@@ -1049,9 +1049,11 @@ fn gesture_beats(sway: f32) {
     for row in &mut set.frames {
         row.last = row.index >= 4;
         row.planted = [true; 2];
-        if matches!(row.index, 1 | 4) {
-            row.root.x = sway;
-        }
+        row.root.x = match row.index {
+            1 | 3 | 4 => sway,
+            5 => -sway,
+            _ => 0.,
+        };
     }
     index(&mut set);
     lib.add_motions("walks", set);
