@@ -299,7 +299,6 @@ impl State {
     }
 
     /// They were together before the step, or came together in it.
-    /// Contacts with the parts of a compound or a mesh are merged for the solver.
     fn meets(&self, pair: &ContactPair, near: f32) -> bool {
         let solid = pair.solver_manifolds().iter().filter(|part| !part.data.solver_contacts.is_empty());
         solid.flat_map(|part| &part.points).any(|point| point.dist <= near || point.data.impulse > 0.)
@@ -336,8 +335,8 @@ impl State {
         let ahead = self.looks_ahead(pair);
         let mut touch = Touch::of(owner(one), owner(other), false);
         let mut deepest = f32::INFINITY;
-        let parts = if ahead { pair.solver_manifolds() } else { pair.manifolds() };
-        for manifold in parts.iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
+        // Rapier merges the parts of a mesh, of heights or of a compound. Then only the merged ones have contacts.
+        for manifold in pair.solver_manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
             for point in &manifold.points {
                 // From before the step a limb can have come a long way.
                 let gap = if ahead { gap_now(one, other, manifold, point) } else { point.dist };
