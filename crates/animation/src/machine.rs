@@ -6,7 +6,7 @@ use crate::graph::{ClipRules, Figure, Graph, NONE, Root, State};
 use crate::rig::Rig;
 use crate::skeleton::Mask;
 use crate::value::{Amount, Beginning, Parameter};
-use crate::{Library, matching};
+use crate::{Library, face, matching};
 use agentengine_core::table::Problems;
 use agentengine_core::{Quat, Vec3};
 use agentengine_reflect::closest;
@@ -19,13 +19,14 @@ pub(crate) struct Machine {
     pub graph: Arc<Graph>,
     /// Those of the graph, then one for each clip.
     pub states: Vec<Ready>,
-    pub ways: Vec<Way>,
+    pub ways: Box<[Way]>,
     pub layers: BTreeMap<String, ReadyLayer>,
     /// The first state of the whole body, or nothing without a graph.
     pub start: String,
     /// By clip.
     pub clips: Vec<ClipFacts>,
     pub parts: Parts,
+    pub face: Option<Box<face::Controls>>,
     names: BTreeMap<String, usize>,
 }
 
@@ -174,6 +175,7 @@ impl Machine {
             ways,
             layers,
             parts: Parts::of(&rig.skeleton),
+            face: graph.face.as_ref().map(|rules| Box::new(face::Controls::new(rules, &rig, &mut Vec::new()))),
             start: if graph.start.is_empty() { first.unwrap_or_default() } else { graph.start.clone() },
             graph,
             states,
