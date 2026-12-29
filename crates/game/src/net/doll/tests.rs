@@ -154,7 +154,7 @@ impl Multiplayer for Stage {
     }
 }
 
-const GRAPH: &str = "[doll]\n[states.rest]\nclip = 'idle'";
+const GRAPH: &str = "[doll]\n[states.rest]\nclip = 'idle'\n[states.rise]\nclip = 'walk'";
 
 fn folder(graph: &str) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
@@ -295,7 +295,7 @@ fn the_largest_figure_stays_below_two_kilobytes_in_every_second_of_a_fall() -> R
                     _ => {}
                 }
                 host.host.session.tick = Tick(tick);
-                room.objects.sync(host.game(), &room.plan)?;
+                room.objects.sync(host.game(), &room.plan, &host.host.session.base().library)?;
                 let out = room.outgoing(&host.host.session, 2, false)?;
                 let reliable: usize = out.reliable.iter().map(|frame| 4 + frame.len()).sum();
                 // The player's own checkpoint gets smaller during a fall. Leave that gain out.
@@ -380,7 +380,7 @@ impl Pair {
     }
 
     fn control(&mut self, tick: u64, cuts: &[Entity]) -> Result {
-        self.objects.sync(&self.host, &self.plan)?;
+        self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
         self.guest.host.session.places.keep(Some(&self.guest.host.session.state.game.world));
         self.replica.cuts.clear();
         if let Some(bytes) = self.view.changes(&self.objects, &self.host, &self.plan, 2, cuts)? {
@@ -433,7 +433,7 @@ fn losing_the_figure_on_the_host_ends_the_fall_for_everybody() -> Result {
             pair.host.world.remove::<Doll>(actor);
         }
         pair.send(2, &[])?;
-        pair.show(2);
+        pair.show(2 + FADE);
         assert!(pair.hips().is_none() && pair.replica.down.is_empty());
         // Somebody who joins then gets an ordinary baseline.
         (pair.view, pair.replica) = Default::default();
@@ -521,7 +521,7 @@ fn what_a_figure_carries_returns_to_the_clip_when_it_stands_again() -> Result {
     assert!(pair.world().global(item).origin.distance_to(Vec3::new(3., 0.25, 0.)) < 1e-3);
     pair.host.stand();
     pair.send(2, &[])?;
-    pair.show(2);
+    pair.show(2 + FADE);
     let library = pair.guest.host.session.base().library.clone();
     let hand = library.figures().bone(pair.world(), copy, "hips").unwrap().origin;
     assert!(hand.y > 0.5);
@@ -562,12 +562,65 @@ fn the_picture_reaches_the_rest_in_its_own_time_and_a_cut_at_once() -> Result {
     Ok(())
 }
 
+/// A guest advances no clips. So the host sends the pose until the figure has got up.
+#[test]
+fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() -> Result {
+    let mut pair = Pair::new()?;
+    pair.host.lie();
+    pair.send(1, &[])?;
+    pair.send(2, &[])?;
+    pair.show(2);
+    let library = pair.guest.host.session.base().library.clone();
+    let (figure, copy) = (pair.host.figure(), pair.guest.game().figure());
+    let stands = Transform::at(Vec3::BACK).turned(Vec3::UP, 150.);
+    let doll = pair.host.world.get_mut::<Doll>(figure).unwrap();
+    doll.phase = DollPhase::Rising;
+    for limb in std::mem::take(&mut doll.limbs) {
+        pair.host.world.despawn(limb);
+    }
+    pair.host.world.insert(figure, stands);
+    pair.host.world.get_mut::<Animator>(figure).unwrap().stand_up("rise", 0.);
+    let limbs = |world: &World, figure| library.figures_of(world).limbs_shown(world, figure).unwrap();
+    for tick in 3..=33 {
+        library.figures_of(&pair.host.world).animate_collect(&mut pair.host.world, Tick::DT, tick);
+        pair.send(tick, &[])?;
+        pair.show(tick);
+        if tick % 3 == 0 {
+            let (there, here) = (limbs(&pair.host.world, figure), limbs(pair.world(), copy));
+            assert!(there[0].position.distance_to(here[0].position) < 1e-4);
+            for (there, here) in there.iter().zip(here) {
+                let angle = there.rotation.angle_to(here.rotation).to_degrees();
+                assert!(angle < 1.6, "tick {tick}: {angle} degrees off");
+            }
+        }
+    }
+    pair.host.stand();
+    let mut before = limbs(pair.world(), copy);
+    pair.world().remove::<Doll>(copy);
+    pair.world().insert(copy, stands);
+    let last = limbs(pair.world(), copy);
+    let whole = before.iter().zip(&last).map(|(a, b)| a.rotation.angle_to(b.rotation)).fold(0., f64::max);
+    pair.show(33);
+    pair.send(34, &[])?;
+    for tick in 34..=34 + FADE {
+        pair.show(tick);
+        let now = limbs(pair.world(), copy);
+        let step = before.iter().zip(&now).map(|(a, b)| a.rotation.angle_to(b.rotation)).fold(0., f64::max);
+        assert!(step < whole / 5., "tick {tick}: {step} of {whole}");
+        before = now;
+    }
+    assert!(pair.hips().is_none() && pair.replica.down.is_empty());
+    assert_eq!(pair.world().get::<Transform>(copy).unwrap().position, stands.position);
+    assert_eq!(before, last);
+    Ok(())
+}
+
 #[test]
 fn a_broken_packet_changes_nothing() -> Result {
     let mut pair = Pair::new()?;
     pair.send(1, &[])?;
     pair.host.set(2.);
-    pair.objects.sync(&pair.host, &pair.plan)?;
+    pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
     assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[])?.is_none());
     let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3))?.remove(0);
     let world = &mut pair.guest.host.session.state.game.world;
@@ -577,7 +630,8 @@ fn a_broken_packet_changes_nothing() -> Result {
     assert!(pair.replica.sample(world, &pair.plan, Tick(3), &sample)?);
 
     let body = |pair: &Pair, sent| -> Result<_> {
-        let bodies = bodies(&pair.host.world, BTreeMap::new(), |e| e == pair.host.root());
+        let library = &pair.guest.host.session.base().library;
+        let bodies = bodies(&pair.host.world, library, BTreeMap::new(), |e| e == pair.host.root());
         Ok(bodies[&pair.host.root()].reliable(sent, false, &[])?.unwrap().0)
     };
     let start = body(&pair, None)?;
@@ -586,14 +640,14 @@ fn a_broken_packet_changes_nothing() -> Result {
     }
     assert!(Track::default().reliable(Tick(1), &[start.as_slice(), &[0]].concat(), false).is_err());
     assert!(Track::default().reliable(Tick(1), &[REST], false).is_err());
-    assert!(Track::default().reliable(Tick(1), &end(), false).is_err());
+    assert!(Track::default().reliable(Tick(1), &[END, 0], false).is_err());
     let hips = start.len() - pair.host.world.first::<Doll>().unwrap().1.limbs.len() * 4 - 25;
     let mut bad = start.clone();
     bad[hips..hips + 4].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(Track::default().reliable(Tick(1), &bad, false).is_err());
     let mut track = Track::default();
     assert!(track.reliable(Tick(1), &start, false)?);
-    assert!(track.reliable(Tick(4), &end(), false)?);
+    assert!(track.reliable(Tick(4), &[END, 0], false)?);
     Ok(())
 }
 

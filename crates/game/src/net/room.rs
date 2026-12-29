@@ -64,7 +64,7 @@ impl<G: Multiplayer> Authority<G> {
         let plan = Plan::of()?;
         plan.check(session)?;
         let mut objects = Objects::default();
-        objects.sync(&session.state.game, &plan)?;
+        objects.sync(&session.state.game, &plan, &session.state.base.library)?;
         let mut room = Self {
             plan,
             objects,
@@ -214,7 +214,7 @@ impl<G: Multiplayer> Authority<G> {
         for reply in self.players.get_mut(&HOST).expect("host stays").inbox.replies.drain(..) {
             self.requests.receive(&reply[1..])?;
         }
-        for peer in self.objects.sync(&host.session.state.game, &self.plan)? {
+        for peer in self.objects.sync(&host.session.state.game, &self.plan, &host.session.state.base.library)? {
             if let Some(player) = self.players.get_mut(&peer).filter(|p| p.active) {
                 player.grant = player.grant.checked_add(1).ok_or_else(malformed)?;
                 player.inputs = Inputs::new(player.grant, tick.next());

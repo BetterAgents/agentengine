@@ -2,6 +2,7 @@
 use super::doll::{self, Body, Track};
 use super::plan::{Change, Local, Names, NetId, Owner, Plan, When};
 use super::{Multiplayer, PeerId, Wire};
+use crate::library::Library;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::stream::{FRAME, get, malformed, put};
@@ -33,7 +34,7 @@ pub(super) struct Objects {
     down: BTreeMap<Entity, Body>,
 }
 impl Objects {
-    pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>) -> Result<BTreeSet<PeerId>> {
+    pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>, library: &Library) -> Result<BTreeSet<PeerId>> {
         let mut changed = BTreeSet::new();
         let mut now = BTreeMap::new();
         if let Some(world) = game.world() {
@@ -80,7 +81,7 @@ impl Objects {
         self.roots = now;
         let before = std::mem::take(&mut self.down);
         if let Some(world) = game.world() {
-            self.down = doll::bodies(world, before, |e| self.roots.contains_key(&e));
+            self.down = doll::bodies(world, library, before, |e| self.roots.contains_key(&e));
         }
         Ok(changed)
     }
@@ -177,10 +178,11 @@ impl Projection {
                     self.down.insert(id, now);
                     (bytes, begins)
                 }),
-                (None, known) => known.map(|_| {
+                (None, Some(known)) => {
                     self.down.remove(&id);
-                    (doll::end(), true)
-                }),
+                    Some((doll::end(world, entity, known)?, true))
+                }
+                (None, None) => None,
             };
             if let Some((bytes, turned)) = fall {
                 structural |= turned;

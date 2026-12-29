@@ -2,15 +2,23 @@
 use super::{Doll, DollPhase, DollPlan};
 use crate::library::Own;
 use crate::space::{join, unit};
-use crate::{Library, Pose, Skeleton};
+use crate::{Animator, Library, Pose, Skeleton};
 use agentengine_core::{Basis, Quat, Transform3D, Vec3};
-use agentengine_world::{Entity, World};
+use agentengine_world::{Entity, Transform, World};
 
 impl Library {
     /// Put what these figures carry at their bones, without advancing a clip.
     pub fn follow_sampled(&self, world: &mut World, figures: &[Entity]) {
         crate::attach::follow_for(world, self, |_, e| figures.contains(&e));
         crate::attach::span_for(world, self, |_, owner| owner.is_some_and(|e| figures.contains(&e)));
+    }
+
+    /// Where the limbs are in the world in the pose that a picture shows, whether or not bodies move them.
+    pub fn limbs_shown(&self, world: &World, figure: Entity) -> Option<Vec<Transform>> {
+        let animator = world.get::<Animator>(figure)?;
+        let plan = self.doll_plan(&animator.model, &animator.graph)?;
+        let skeleton = &self.rig(&animator.model)?.skeleton;
+        plan.places(&self.pose(world, figure)?, skeleton, world.global(figure))
     }
 }
 
@@ -57,9 +65,8 @@ pub(super) fn apply(skeleton: &Skeleton, own: &Own, pose: &mut Pose, doll: &Doll
 mod tests {
     use super::*;
     use crate::doll::DollStart;
-    use crate::{Animator, Limb, mannequin};
+    use crate::{Limb, mannequin};
     use agentengine_reflect::{Reflect, state_hash};
-    use agentengine_world::Transform;
 
     #[test]
     fn siblings_follow_their_physical_parent_instead_of_the_unselected_bone() {

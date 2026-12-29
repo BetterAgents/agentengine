@@ -238,11 +238,15 @@ its prefab, one figure for each root.
 - Give the guest the same prefab, with the same model, clips and `[doll]` graph. Without them it logs what is
   missing, shows no fall and stays in the room.
 - A guest creates no limbs and needs no physics for this. The host sends 20 poses a second with the samples of the
-  root while the body moves, then the last one reliably. A body that sleeps adds nothing to the traffic.
+  root while the body moves, then the last one reliably. For a figure of 24 limbs that adds less than 2 kB a second
+  to what its root costs anyway. A body that sleeps adds nothing.
 - The fall is not predicted, not even for the player who owns the figure. Prediction pauses until the figure stands
   again, and the player sees the fall as late as every other guest does.
-- Only the limbs of the doll follow the host. Other bones, such as fingers, keep the clip of the guest. When the
-  figure gets up, a guest shows its own clip again from that tick on. Replicate which state plays, as for walking.
+- Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to
+  what its own animator shows, within 0.15 seconds. The engine advances no clips on a guest.
+- Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
+- Without a character on the root, a part stands up where it fell. Somebody who joins after that sees it where the
+  prefab has it, because only the root has a place on the network.
 
 ## Open a live room
 

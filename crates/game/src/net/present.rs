@@ -222,6 +222,7 @@ impl Presentation {
             };
             let previous = track.shown.replace(current).unwrap_or(current);
             if let Pose::Space(place) = current
+                && !local
                 && replica.down.contains_key(&id)
             {
                 limp.push((e, place));
@@ -245,7 +246,7 @@ impl Presentation {
                 world.insert(e, place);
             }
             let library = &session.state.base.library;
-            let faults = super::doll::show(&mut replica.down, &replica.local, world, library, Tick(self.shown));
+            let faults = super::doll::show(&mut replica.down, &replica.local, world, library, owner, Tick(self.shown));
             faults.iter().for_each(|fault| session.once(fault));
         }
         display.follow(session, &replica.cuts);

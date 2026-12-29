@@ -2,7 +2,8 @@
 //! itself or in one of its parts, gets these bytes beside its fields, and every other root gets none.
 //!
 //! The start, the pose in which the body comes to rest and the end are reliable. While it moves, each sample
-//! of the root carries a complete pose, so that no packet depends on another one that can be lost.
+//! of the root carries a complete pose, so that no packet depends on another one that can be lost. This goes on
+//! until the figure has got up, because a guest advances no clips.
 use super::plan::{Local, NetId};
 use crate::library::Library;
 use agentengine_animation::{Animator, Doll, DollPhase};
@@ -29,6 +30,9 @@ const REST: u8 = 2;
 const MOVING: u32 = 7;
 const RESTING: u32 = 10;
 
+/// Ticks in which a guest goes over to its own clip when the figure stands again.
+const FADE: u64 = 9;
+
 /// What stays the same until the figure gets up.
 struct Fall {
     /// The name of the figure among the parts of the root. Empty for the root itself.
@@ -48,8 +52,12 @@ struct Pose {
 }
 
 impl Pose {
-    fn of(world: &World, root: Entity, figure: Entity, doll: &Doll) -> Option<Self> {
-        let limbs = doll.limbs.iter().map(|&limb| world.get::<Transform>(limb)).collect::<Option<Vec<_>>>()?;
+    fn of(world: &World, library: &Library, root: Entity, figure: Entity, doll: &Doll) -> Option<Self> {
+        let limbs = if doll.phase == DollPhase::Rising {
+            library.figures_of(world).limbs_shown(world, figure)?
+        } else {
+            doll.limbs.iter().map(|&limb| world.get::<Transform>(limb).copied()).collect::<Option<Vec<_>>>()?
+        };
         let hips = limbs.first().filter(|_| limbs.len() <= LIMBS)?.position;
         let place = world.get::<Transform>(figure).filter(|_| figure != root).map(|t| t.position);
         let known = hips.is_finite() && place.is_none_or(Vec3::is_finite);
@@ -80,22 +88,27 @@ pub(super) struct Sent {
 /// Read once after each step. One root shows one body.
 pub(super) fn bodies(
     world: &World,
+    library: &Library,
     mut before: BTreeMap<Entity, Body>,
     is_root: impl Fn(Entity) -> bool,
 ) -> BTreeMap<Entity, Body> {
     let mut now = BTreeMap::new();
-    for (figure, doll) in world.all::<Doll>().filter(|(_, doll)| doll.physical()) {
+    let rises = |doll: &Doll| doll.phase == DollPhase::Rising;
+    for (figure, doll) in world.all::<Doll>().filter(|(_, doll)| doll.physical() || rises(doll)) {
         let mut above = std::iter::successors(Some(figure), |&e| world.parent(e));
         let Some(root) = above.find(|&e| is_root(e)).filter(|root| !now.contains_key(root)) else { continue };
-        let Some(pose) = Pose::of(world, root, figure, doll) else { continue };
-        let limbs = (figure, doll.limbs[0]);
-        let body = match before.remove(&root).filter(|body| body.limbs == limbs) {
+        let Some(pose) = Pose::of(world, library, root, figure, doll) else { continue };
+        let known = before.remove(&root).filter(|body| body.limbs.0 == figure);
+        let body = match known.filter(|body| rises(doll) || body.limbs.1 == doll.limbs[0]) {
             Some(mut body) => {
                 body.still = body.pose == pose;
                 body.moves += u64::from(!body.still);
                 Body { pose, ..body }
             }
+            // Its limbs are gone, and nobody has seen it fall.
+            None if rises(doll) => continue,
             None => {
+                let limbs = (figure, doll.limbs[0]);
                 let anchors = doll.limbs[1..].iter().map(|&limb| anchor(world, limb)).collect();
                 let fall = Fall { part: part(world, root, figure).to_owned(), plan: doll.plan, anchors };
                 Body { limbs, fall, pose, moves: 0, still: false }
@@ -173,8 +186,14 @@ impl Body {
     }
 }
 
-pub(super) fn end() -> Vec<u8> {
-    vec![END]
+/// The message that this root has nothing down any more. A part then stays where it stands on its root.
+pub(super) fn end(world: &World, root: Entity, sent: Sent) -> Result<Vec<u8>> {
+    let figure = sent.limbs.0;
+    let mut out = vec![END];
+    let stands =
+        world.get::<Transform>(figure).filter(|t| figure != root && t.position.is_finite() && t.scale.is_finite());
+    stands.map(|t| Transform { rotation: t.rotation.normalized(), ..*t }).write(&mut out)?;
+    Ok(out)
 }
 
 // Three numbers from -1 to 1, after two bits for something else.
@@ -225,6 +244,8 @@ fn reach(size: u32) -> f32 {
 struct Frame {
     tick: Tick,
     down: Option<Arc<(Arc<Fall>, Pose)>>,
+    /// Where a part stands from now on.
+    stands: Option<Transform>,
 }
 
 /// What a guest knows about the figure of one root.
@@ -256,6 +277,7 @@ impl Track {
             }
             _ => return Err(malformed()),
         };
+        let mut stands = None;
         let down = match fall {
             Some(fall) => {
                 let (lying, hips, place) = (bool::read(bytes)?, Wire::read(bytes)?, Wire::read(bytes)?);
@@ -263,7 +285,10 @@ impl Track {
                     (0..=fall.anchors.len()).map(|_| Ok(unpack(u32::read(bytes)?, RESTING))).collect::<Result<_>>()?;
                 Some(Arc::new((fall, Pose { lying, hips, turns, place })))
             }
-            None => None,
+            None => {
+                stands = Wire::read(bytes)?;
+                None
+            }
         };
         if !bytes.is_empty() {
             return Err(malformed());
@@ -272,9 +297,11 @@ impl Track {
             self.frames.clear();
         } else if self.frames.is_empty() {
             // It stands until the picture of this guest, which is behind, comes to the fall.
-            self.frames.push_back(Frame { tick: Tick(0), down: None });
+            self.frames.push_back(Frame { tick: Tick(0), down: None, stands: None });
         }
-        self.push(Frame { tick, down });
+        // After a cut nothing fades.
+        let tick = if cut && down.is_none() { Tick(0) } else { tick };
+        self.push(Frame { tick, down, stands });
         Ok(what != REST)
     }
 
@@ -304,7 +331,7 @@ impl Track {
             used -= wide;
         }
         let pose = Pose { lying: false, hips, turns, place: before.place };
-        Ok(Sample(Frame { tick, down: Some(Arc::new((fall.clone(), pose))) }))
+        Ok(Sample(Frame { tick, down: Some(Arc::new((fall.clone(), pose))), stands: None }))
     }
 
     pub fn sample(&mut self, sample: Sample) {
@@ -337,13 +364,21 @@ impl Track {
     ) -> Option<Fault> {
         let past = self.frames.partition_point(|frame| frame.tick <= now).saturating_sub(1);
         self.frames.drain(..past);
-        let Frame { tick, down } = self.frames.front()?.clone();
+        let Frame { tick, down, stands } = self.frames.front()?.clone();
         let same = |fall: &Arc<Fall>| down.as_ref().is_some_and(|down| Arc::ptr_eq(&down.0, fall));
         if self.shown.as_ref().is_some_and(|(fall, _)| !same(fall)) {
-            if let Some((_, Some(figure))) = self.shown.take() {
-                world.remove::<Doll>(figure);
+            if let Some((_, Some(figure))) = self.shown {
                 posed.push(figure);
+                if let Some((t, stands)) = world.get_mut::<Transform>(figure).zip(stands) {
+                    *t = stands;
+                }
+                let left = (tick.0 + FADE).saturating_sub(now.0);
+                if down.is_none() && left > 0 && fade(world, library, figure, 1. / (left + 1) as f64) {
+                    return None;
+                }
+                world.remove::<Doll>(figure);
             }
+            self.shown = None;
         }
         let (fall, pose) = &*down?;
         let mut fault = None;
@@ -384,6 +419,19 @@ impl Track {
 }
 
 pub(super) struct Sample(Frame);
+
+/// Go this much of the way from the shown pose to the clip of this guest.
+fn fade(world: &mut World, library: &Library, figure: Entity, weight: f64) -> bool {
+    let Some(mut doll) = world.remove::<Doll>(figure) else { return false };
+    let Some(own) = library.figures_of(world).limbs_shown(world, figure) else { return false };
+    let Some(hips) = own.first().filter(|_| own.len() == doll.kept.len()) else { return false };
+    doll.hips = doll.hips.lerp(hips.position, weight);
+    for (turn, to) in doll.kept.iter_mut().zip(&own) {
+        *turn = Quat::from(*turn).slerp(to.rotation, weight).normalized().to_array();
+    }
+    world.insert(figure, doll);
+    true
+}
 
 // While it moves, a part stays below the hips on the level where it was last known to stand.
 fn stand(world: &World, figure: Entity, pose: &Pose) -> Option<Vec3> {
@@ -439,19 +487,21 @@ fn find(world: &World, library: &Library, root: Entity, fall: &Fall) -> Result<E
 }
 
 /// Pose the figures as they were at this tick of the host, and put what they carry at their bones.
-/// A guest without the figure tells why and goes on.
+/// A guest without the figure tells why and goes on. The root that its own player moves is ahead of that tick.
 pub(super) fn show(
     tracks: &mut BTreeMap<NetId, Track>,
     local: &Local,
     world: &mut World,
     library: &Library,
+    owner: Option<Entity>,
     now: Tick,
 ) -> Vec<Fault> {
     let mut faults = Vec::new();
     let mut posed = Vec::new();
     for (id, track) in tracks.iter_mut() {
         let Some(&root) = local.get(id) else { continue };
-        faults.extend(track.show(world, library, root, now, &mut posed));
+        let latest = track.frames.back().filter(|_| owner == Some(root)).map_or(now, |last| last.tick.max(now));
+        faults.extend(track.show(world, library, root, latest, &mut posed));
     }
     tracks.retain(|_, track| !track.is_over());
     if !posed.is_empty() {
