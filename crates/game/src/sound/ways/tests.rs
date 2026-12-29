@@ -2508,7 +2508,7 @@ fn faults_name_the_mark_the_closest_room_and_the_orientation() {
     let hall = room(&mut world, "kitchen", SOURCE, Vec3::new(12., 3., 8.));
     let mark = opening(&mut world, "hatch", Vec3::ZERO, &["kichen"]);
     let now = Now::default();
-    let faults = |world: &World| now.openings(&scene(world, space(ear(0.))));
+    let faults = |world: &World| now.openings(&scene(world, space(ear(0.))), None);
     let first = faults(&world);
     assert_eq!(first.len(), 1);
     assert!(first[0].cause.contains("hatch") && first[0].cause.contains("kichen") && first[0].fix.contains("kitchen"));
@@ -2525,6 +2525,143 @@ fn faults_name_the_mark_the_closest_room_and_the_orientation() {
     assert!(faults(&world)[0].fix.contains("local X"));
     world.get_mut::<Opening>(mark).unwrap().size.x = f32::NAN;
     assert!(faults(&world)[0].cause.contains("size"));
+}
+
+/// The house is there before its kitchen, which comes one entity at a tick.
+#[test]
+fn a_door_waits_for_the_rooms_of_a_streamed_map() -> agentengine_core::Result {
+    use crate::host::Host;
+    use crate::picture::Shot;
+    use crate::session::Session;
+    use crate::{Game, Map, Start, Step};
+    use agentengine_core::Result;
+    use agentengine_reflect::Value;
+
+    #[derive(Clone, Reflect)]
+    struct Street {
+        map: Map,
+        physics: Physics,
+    }
+    impl Game for Street {
+        const NAME: &str = "street";
+        type Command = f32;
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { map: start.map("street")?, physics: Physics::new() })
+        }
+        fn step(&mut self, step: &mut Step<f32>) {
+            if let Some(&z) = step.commands.last() {
+                let runner = self.map.world.find("runner").unwrap();
+                self.map.world.get_mut::<Transform>(runner).unwrap().position.z = z;
+            }
+            step.physics(&mut self.map.world, &mut self.physics);
+        }
+        fn map(&self) -> Option<&Map> {
+            Some(&self.map)
+        }
+        fn map_mut(&mut self) -> Option<&mut Map> {
+            Some(&mut self.map)
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let write = |file: &str, text: &str| {
+        let path = root.path().join("assets").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "maps/street.toml",
+        r#"
+cell = 100
+near = 4
+ahead = 1
+always = ["house"]
+cells = "row/*"
+budget.entities = 1
+[places.kitchen]
+scene = "kitchen"
+doors = ["door", "hatch"]
+"#,
+    );
+    write("scenes/row/9_9.toml", "");
+    // The hatch is turned wrongly.
+    write(
+        "scenes/house.toml",
+        r#"
+[entities.runner]
+at = [0, 0, 30]
+anchor = {}
+[entities.eye]
+at = [2.4, 1.5, 4]
+camera = {}
+hearing = { doors = true, measure = false }
+[entities.left]
+at = [-10.3, 1.5, 0]
+collider.shape.box.size = [19.4, 3, 0.6]
+[entities.right]
+at = [10.3, 1.5, 0]
+collider.shape.box.size = [19.4, 3, 0.6]
+[entities.above]
+at = [0, 6, 0]
+collider.shape.box.size = [40, 6, 0.6]
+[entities.door]
+at = [0, 0, 0]
+opening.size = [1.2, 3]
+[entities.hatch]
+at = [10, 1, 0]
+transform.rotation = [0, 90, 0]
+opening.size = [1, 1]
+[entities.fire]
+at = [0, 1.5, -4]
+sound.file = "fire"
+"#,
+    );
+    write(
+        "scenes/kitchen.toml",
+        r#"
+[entities.kitchen]
+at = [0, 1.5, -4]
+room.size = [40, 3, 8]
+[entities.table]
+at = [5, 0, -4]
+[entities.chair]
+at = [6, 0, -4]
+"#,
+    );
+    let mut host = Host::<Street>::new(Session::new(1, None, root.path().into())?);
+    let mut go = |z: f32| {
+        host.session.send(z);
+        let mut came = Vec::new();
+        for _ in 0..30 {
+            host.session.step();
+            came.push(host.session.world().unwrap().len());
+        }
+        let log = host.session.log(Tick(0)).into_iter();
+        let told = log.filter(|(_, event)| event["text"].is_string() && event["level"] != "info");
+        let faults: Vec<_> = told.map(|(tick, event)| (tick.0 as usize, event["text"].to_string())).collect();
+        let seen = host.inspect(&Shot::new([64, 36]), 10).unwrap();
+        let mut fire = seen["sounds"].as_array().unwrap().iter().find(|one| one["by"] == "fire").unwrap().clone();
+        // What it cost to ask depends on what was asked before.
+        fire.as_object_mut().unwrap().remove("rays");
+        (fire, faults, came)
+    };
+    let via = |fire: &Value| fire.get("via").cloned().unwrap_or_default();
+
+    let (before, faults, _) = go(30.);
+    assert!(faults.is_empty() && via(&before) != "door", "{faults:?} {before}");
+
+    let (inside, faults, came) = go(3.);
+    assert_eq!(via(&inside), "door", "{inside}");
+    // Told once, and not before the last chair is there.
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    let whole = 31 + came.iter().position(|count| count == came.last().unwrap()).unwrap();
+    assert!(faults[0].0 >= whole && faults[0].1.contains("hatch") && came[0] + 1 < came[29], "{faults:?} {came:?}");
+
+    let (after, faults, came) = go(100.);
+    assert!(came[29] < came[0], "the kitchen has gone: {came:?}");
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(after, before);
+    Ok(())
 }
 
 #[test]

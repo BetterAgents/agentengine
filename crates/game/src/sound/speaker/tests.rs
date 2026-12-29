@@ -1062,7 +1062,7 @@ fn inspection_between_ticks_and_pictures_cannot_change_the_mix_or_spend_another_
                     (around.walls)(a, b, flat)
                 };
                 let around = Around { walls: &walls, now: Some(now), ..*around };
-                assert!(now.openings(&around).is_empty());
+                assert!(now.openings(&around, None).is_empty());
                 speaker.play(cues, &around, library);
                 if inspect {
                     let _ = now.list(&around, tick, library, [1.; 4], 20);

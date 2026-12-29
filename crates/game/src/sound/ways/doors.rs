@@ -6,6 +6,7 @@ use crate::sound::rays::Exhausted;
 use crate::sound::space::{Box3, in_space};
 use agentengine_core::{Aabb, Fault, Transform3D, Vec3};
 use agentengine_reflect::closest;
+use agentengine_scene::{Cell, Map};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -44,7 +45,9 @@ pub struct Doors {
     extra: usize,
     single: Choice,
     generation: u64,
-    faults: Vec<Fault>,
+    faults: Vec<(Entity, Fault)>,
+    /// For which cell of the map the fault of a mark waits.
+    waits: HashMap<Entity, Cell>,
     /// A part of a way can be shared by several voices and can take several
     /// pictures to finish. Only exact endpoints in unchanged geometry match.
     legs: Legs,
@@ -265,9 +268,32 @@ fn boxes(rooms: &[Box3], flat: bool) -> impl Iterator<Item = (&Box3, Vec3)> {
 }
 
 impl Doors {
-    /// Report invalid marks once per change of geometry.
-    pub fn take_faults(&mut self) -> Vec<Fault> {
-        std::mem::take(&mut self.faults)
+    /// Report invalid marks once per change of geometry. In a streamed map a mark can be there before the room behind
+    /// it. What is wrong with it is told when its place and its own cell have come as a whole.
+    pub fn take_faults(&mut self, map: Option<&Map>) -> Vec<Fault> {
+        if self.faults.is_empty() {
+            return Vec::new();
+        }
+        if let Some(map) = map {
+            let away = |cell: &Cell| !map.fully_present(cell);
+            // Every tick comes here, and a house far from its rooms waits for long. So it asks for its one cell, and
+            // the map is only searched for a fault that is new or whose cell has come.
+            self.waits.retain(|_, cell| away(cell));
+            if self.faults.iter().all(|(mark, _)| self.waits.contains_key(mark)) {
+                return Vec::new();
+            }
+            let faults = &self.faults;
+            for cell in map.cells().filter(|cell| matches!(cell, Cell::Place(_)) && away(cell)) {
+                let marks = map.entrances(cell).filter(|mark| faults.iter().any(|(bad, _)| bad == mark));
+                self.waits.extend(marks.map(|mark| (mark, cell.clone())));
+            }
+            let own = faults.iter().filter_map(|(mark, _)| Some((*mark, map.owner(*mark)?)));
+            self.waits.extend(own.filter(|(_, cell)| away(cell)).map(|(mark, cell)| (mark, cell.clone())));
+        }
+        let waits = |mark| map.is_some() && self.waits.contains_key(mark);
+        let (later, now): (Vec<_>, _) = std::mem::take(&mut self.faults).into_iter().partition(|(mark, _)| waits(mark));
+        self.faults = later;
+        now.into_iter().map(|(_, fault)| fault).collect()
     }
 
     pub(super) fn same_space(&self, ask: &Rays) -> bool {
@@ -334,7 +360,7 @@ impl Doors {
         self.faults.clear();
         for mark in &self.marks {
             match self.door(mark) {
-                Err(fault) => self.faults.push(fault),
+                Err(fault) => self.faults.push((mark.entity, fault)),
                 Ok(mut door) => {
                     if let Some(old) = saved.remove(&door.entity) {
                         if door.shape == old.shape {
