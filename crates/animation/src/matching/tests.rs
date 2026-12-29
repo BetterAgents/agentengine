@@ -1,3 +1,4 @@
+use super::search::Aim;
 use super::*;
 use crate::{Animator, Event, Feet, Playing, animate_at, animate_with, feet::Sole, plant_feet};
 use agentengine_assets::{Interpolation, Path};
@@ -114,6 +115,30 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
                 assert_eq!(set.choose(&q, current, true), expected);
             }
         }
+    }
+}
+
+#[test]
+fn boxes_agree_with_plain_search_where_steps_play_as_fast_as_the_wish() {
+    let mut set = walker(173 * 23 + 77);
+    let rows = set.frames.len();
+    for i in 0..120 {
+        let current = (i % 4 != 0).then_some((i * 7919) % rows);
+        set.feel = (i % 11) as f32 / 10.;
+        let (s, c) = real::sincosf(i as f32 * 0.13);
+        // From hardly a step to more than twice as fast as any recording.
+        let pace = 0.06 + 0.043 * i as f32;
+        let wish = Wish { speed: Vec3::new(0.3 * pace * s, 0., -pace), heading: f64::from(c), path: None };
+        let aim = Aim { wish: &wish, lead: Lead::Game };
+        let query = set.query_at(current.map(|i| i as u32), aim, 1.);
+        let cost = |i: usize| {
+            let seen = set.seen(i, set.haste(i, aim));
+            let miss: i64 = (0..27).map(|k| (seen[k] - i64::from(query[k])).pow(2)).sum();
+            let discount = if current == Some(i) { (set.feel * 16_777_216.).round() as i64 } else { 0 };
+            miss + set.price(i, aim) - discount
+        };
+        let expected = (0..rows).filter(|&i| !set.frames[i].last).min_by_key(|&i| (cost(i), i));
+        assert_eq!(set.best(&query, current.map(|i| i as u32), aim), expected.map(|i| i as u32), "query {i}");
     }
 }
 
@@ -1333,7 +1358,7 @@ fn why_tells_what_the_next_tick_does_and_which_group_decides() {
     };
     for (feel, speed, verdict, clip) in [
         (0.5, 1.3, Verdict::Playing, "step"),
-        (0.5, 1.6, Verdict::Feel, "hurry"),
+        (0.5, 1.45, Verdict::Feel, "hurry"),
         (0., 1.55, Verdict::Second, "hurry"),
         (0., 2., Verdict::Taken, "hurry"),
     ] {
@@ -1375,7 +1400,8 @@ fn the_overlay_draws_the_wish_and_the_way_of_the_frame_with_its_name() {
     let drawn = crate::overlay_named(&world, &lib, &wishes, "matching").unwrap();
     let ends = [2, drawn.lines.len() - 1].map(|i| drawn.lines[i].1);
     assert!(ends[0].distance_to(Vec3::new(1., 0.03, -1.)) < 1e-4, "{ends:?}");
-    assert!(ends[1].distance_to(Vec3::new(0., 0.03, -1.)) < 1e-4, "{ends:?}");
+    // The step goes 1 m in a second, and is played as fast as the wish.
+    assert!(ends[1].distance_to(Vec3::new(0., 0.03, -std::f32::consts::SQRT_2)) < 1e-4, "{ends:?}");
     assert!(drawn.labels[0].1.starts_with("step 0.0"), "{:?}", drawn.labels);
 }
 

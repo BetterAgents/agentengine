@@ -406,6 +406,90 @@ fn a_slow_wish_starts_a_figure_that_stands() {
     assert!(travel(set, stands, 300).length() < 0.001);
 }
 
+/// Recordings of somebody who goes straight ahead with these speeds in metres per second, row by row.
+fn straight(recordings: &[(usize, &dyn Fn(usize) -> f32)]) -> Motions {
+    let names: Vec<_> = (0..recordings.len()).map(|i| format!("'{i}.bvh'")).collect();
+    let (bytes, _) = make("motions/steps.toml", &format!("from = [{}]", names.join(", ")), |file| {
+        let (frames, speed) = recordings[file.trim_end_matches(".bvh").parse::<usize>().unwrap()];
+        let mut places = vec![0.];
+        (1..frames).for_each(|i| places.push(places[i - 1] - 100. * speed(i - 1) / HZ));
+        Ok(vec![Input::Bvh { name: file.into(), text: recording(frames, |i| (0., places[i], 0.)) }])
+    })
+    .unwrap();
+    Motions::read("steps", &bytes).unwrap()
+}
+
+#[test]
+fn a_slow_wish_slows_a_walk_down_instead_of_stopping_and_starting_in_turns() {
+    use crate::{Animator, Library, animate_with};
+    use agentengine_world::{Transform, World};
+    let ramp = |i: usize| 0.95 * ((i as f32 - 45.) / 20.).clamp(0., 1.);
+    let set = straight(&[(300, &|_| 0.95), (150, &|i| 0.95 - ramp(i)), (150, &ramp)]);
+    for speed in [0.5, 0.7, 0.95] {
+        let mut lib = Library::with_mannequin();
+        lib.add_motions("steps", set.clone());
+        lib.add_graph("person", "person.toml", "[states.move]\nmatch = 'steps'\nlead = 'game'").unwrap();
+        let mut world = World::new();
+        let who = world.spawn("walker");
+        world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
+        let mut stands = 0;
+        for tick in 0..390 {
+            let ahead = if tick < 30 { 0. } else { speed };
+            let wish = crate::Wish { speed: Vec3::new(0., 0., -ahead), ..Default::default() };
+            animate_with(&mut world, &lib, 1. / 60., tick, &[(who, wish)].into());
+            // One second to set off.
+            if tick >= 90 {
+                let playing = world.get::<Animator>(who).unwrap().current().unwrap();
+                let clip = playing.cuts.last().unwrap().clip;
+                let rows: Vec<_> = set.frames.iter().filter(|row| row.clip == clip).collect();
+                let i = ((playing.time * f64::from(HZ)) as usize).min(rows.len() - 2);
+                stands += usize::from((rows[i + 1].root - rows[i].root).length() * f64::from(HZ) < 0.1);
+            }
+        }
+        assert_eq!(stands, 0, "of 300 ticks at {speed} m/s the recording stands in so many");
+    }
+}
+
+#[test]
+fn a_recording_that_goes_as_fast_as_the_wish_comes_before_one_that_is_hurried_or_slowed() {
+    use crate::matching::{Lead, search::Aim};
+    let set = straight(&[(90, &|_| 1.), (90, &|_| 2.)]);
+    for (speed, clip) in [(1., 0), (1.2, 0), (1.6, 1), (2., 1)] {
+        let wish = crate::Wish { speed: Vec3::new(0., 0., -speed), ..Default::default() };
+        let best = set.best(&set.query(None, &wish), None, Aim { wish: &wish, lead: Lead::Game }).unwrap();
+        assert_eq!(set.frames[best as usize].clip, clip, "{speed} m/s");
+    }
+}
+
+#[test]
+fn the_report_tells_from_which_speed_a_figure_sets_off_with_each_lead() {
+    let (_, report) = bvh(&recording(90, |i| (0., -100. * i as f32 / HZ, 0.)), "").unwrap();
+    assert!(report.contains("answers wishes from 0.8 forward -- back"), "{report}");
+    assert!(report.contains("at half their speed, from 0.4 forward -- back"), "{report}");
+}
+
+#[test]
+fn a_slower_step_keeps_to_the_bend_of_its_recording() {
+    // Three metres around, at 1.5 m/s.
+    let text = recording(121, |i| {
+        let angle = 0.5 * i as f32 / HZ;
+        let (sin, cos) = real::sincosf(angle);
+        (300. * (cos - 1.), -300. * sin, angle.to_degrees())
+    });
+    let set = Motions::read("steps", &bvh(&text, "").unwrap().0).unwrap();
+    let metres = |lane: usize, x: i64| set.scale[lane][0] + x as f32 * set.scale[lane][1] / 4096.;
+    let row = set.features[40].map(i64::from);
+    let slow = set.seen(40, 0.5);
+    // After 20 rows at half the speed it is where the recording is after 10.
+    for (at, recorded) in [(17, 15), (18, 16), (23, 21), (24, 22)] {
+        let (a, b) = (metres(at, slow[at]), metres(recorded, row[recorded]));
+        assert!((a - b).abs() < 2e-3, "lane {at} is {a} and not {b}");
+    }
+    assert_eq!(set.seen(40, 1.), std::array::from_fn(|k| row[k]));
+    let (whole, half) = (set.leads(40, 30.), set.leads(40, 15.));
+    assert!((whole.1 - 0.5).abs() < 1e-3 && (half.1 - 0.25).abs() < 1e-3, "{whole:?} {half:?}");
+}
+
 #[test]
 fn an_about_turn_does_not_trade_left_for_right() {
     let (bytes, _) = make("motions/steps.toml", "from = ['left.bvh', 'right.bvh', 'idle.bvh']", |file| {
