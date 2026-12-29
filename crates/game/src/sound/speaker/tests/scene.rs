@@ -1,5 +1,5 @@
 //! The echo of the scene through the speaker, with real colliders and an offline mixer.
-use super::responses::WORKERS;
+use super::responses::{WORKERS, files};
 use super::*;
 use crate::sound::Surface;
 use crate::sound::trace::tests::{BOXES, enclosure, hall};
@@ -262,6 +262,37 @@ fn a_tail_goes_on_when_the_scene_is_measured_again_but_not_after_a_cut() {
         let rest = heard(change);
         assert!(rest < walk * 1e-3, "{change}: {rest} against {walk}");
     }
+}
+
+/// Two named rooms hold both slots, so the filter of the scene is ready before one of them is free.
+#[test]
+fn the_scene_does_not_answer_to_what_a_named_room_has_heard() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut stage, _) = chambers(false, EchoMode::Scene);
+    files(&mut stage);
+    stage.ear = Vec3::new(10., 1.6, 5.);
+    for x in [8., 12.] {
+        let room = stage.at(x, 1.6, 5.);
+        let named = Room { response: Some("stone".into()), size: Some(Vec3::splat(4.)), ..Room::default() };
+        stage.world.with(room, named);
+    }
+    pictures(&mut stage, 1);
+    stage.speaker.space.responses.finish();
+    pictures(&mut stage, 20);
+    stage.play(Sound::new("click.wav", Vec3::new(9., 1.6, 5.)));
+    pictures(&mut stage, 6);
+    assert!(stage.speaker.responses.iter().all(|held| matches!(held, Some((_, Model::Exact { .. })))));
+    stage.ear.z = 9.;
+    let mut waited = false;
+    for _ in 0..90 {
+        picture(&mut stage);
+        let ready = stage.speaker.space.scene.as_ref().unwrap().choice(Whose::Measured(0));
+        let ready = ready.is_some_and(|(_, info)| info.plays == "scene");
+        waited |= ready && exact(&stage).is_empty();
+    }
+    assert!(waited && exact(&stage).len() == 1);
+    let rest = loud(&pictures(&mut stage, 12));
+    assert!(rest < 1e-9, "{rest}");
 }
 
 #[test]

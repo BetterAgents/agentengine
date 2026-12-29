@@ -21,7 +21,7 @@ fn click(stage: &mut Stage) -> Vec<Frame> {
     std::mem::take(&mut stage.room.frames)
 }
 
-fn files(stage: &mut Stage) {
+pub(super) fn files(stage: &mut Stage) {
     stage.file("assets.toml", r#"sound = [{ files = ["click.wav"], compress = false }]"#);
     let mut click = [0; 240];
     click[10] = 1800;
