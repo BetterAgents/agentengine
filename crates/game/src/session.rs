@@ -1224,6 +1224,13 @@ impl Session<dyn AnyGame> {
         self.edited();
         self.trail.begin(self.state.game.world(), self.tick);
         self.now.jump(self.state.game.world());
+        crate::speak::resume(
+            self.state.game.world(),
+            &self.state.base.library,
+            self.tick,
+            &mut self.now,
+            &mut self.sounds,
+        );
     }
 }
 

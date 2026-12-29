@@ -1,7 +1,7 @@
 //! The recording and the movements of a speaking figure.
 use crate::animation::{self, Animator, Face, Mouth, Saying};
 use crate::library::Library;
-use crate::{Step, sound};
+use crate::{Sound, Step, sound};
 use agentengine_assets::Kind;
 use agentengine_core::{Fault, Result, Tick, closest, table::Problems};
 use agentengine_reflect::json;
@@ -124,12 +124,17 @@ pub(crate) fn load(library: &Library, figures: &mut animation::Library, graph: &
     }
 }
 
-pub(crate) fn assign(world: &mut World, figure: Entity, saying: Option<Saying>) {
+/// The game may already own the name `face`. Leave that component alone, also on a guest.
+pub(crate) fn assign(world: &mut World, figure: Entity, saying: Option<Saying>) -> bool {
     if let Some(face) = world.get_mut::<Face>(figure) {
         face.says = saying;
     } else if saying.is_some() {
+        if world.types().contains("face") && !crate::brief::is_known(world.types(), "face") {
+            return false;
+        }
         world.insert(figure, Face { says: saying, ..Face::default() });
     }
+    true
 }
 
 fn active(figures: &animation::Library, saying: &Saying, tick: Tick) -> bool {
@@ -164,23 +169,24 @@ impl<C> Step<'_, C> {
         };
         let voice = self.speech(&file, sound::place_of(world, figure));
         voice.by = Some(figure);
+        voice.follows = true;
         let figures = self.base.library.figures_of(world);
         let speaker = world.get::<Animator>(figure).is_some_and(|a| figures.can_speak(&a.model, &a.graph));
         let has_keys = figures.mouth(&file).is_some();
         drop(figures);
-        if speaker && has_keys {
-            assign(world, figure, Some(Saying { line: file, began: self.tick.0 }));
+        let why = if !speaker {
+            "the figure has no face with a movable mouth".into()
+        } else if !has_keys {
+            format!("there is no `{}{ENDING}`", stem(&file))
+        } else if assign(world, figure, Some(Saying { line: file, began: self.tick.0 })) {
+            return;
         } else {
-            assign(world, figure, None);
-            let why = if speaker {
-                format!("there is no `{}{ENDING}`", stem(&file))
-            } else {
-                "the figure has no face with a movable mouth".into()
-            };
-            let who = world.label(figure);
-            let text = format!("{who} speaks `{line}` without moving the mouth because {why}");
-            self.log(json!({"level": "info", "text": text}));
-        }
+            "the game has its own `face` component".into()
+        };
+        assign(world, figure, None);
+        let who = world.label(figure);
+        let text = format!("{who} speaks `{line}` without moving the mouth because {why}");
+        self.log(json!({"level": "info", "text": text}));
     }
 
     pub(crate) fn animate_speech(&mut self, world: &mut World) {
@@ -188,11 +194,46 @@ impl<C> Step<'_, C> {
             return;
         }
         let figures = self.base.library.figures();
-        world.each::<&mut Face>(|_, face| {
+        let mut ended = Vec::new();
+        world.each::<&Face>(|figure, face| {
             if face.says.as_ref().is_some_and(|saying| !active(&figures, saying, self.tick)) {
-                face.says = None;
+                ended.push(figure);
             }
         });
+        for figure in ended {
+            assign(world, figure, None);
+        }
+    }
+}
+
+/// A restored voice must enter the ordinary follower list, just like one begun by Step::say.
+pub(crate) fn resume(
+    world: Option<&World>,
+    library: &Library,
+    tick: Tick,
+    now: &mut sound::Now,
+    sounds: &mut Vec<sound::Cue>,
+) {
+    sounds.retain(|cue| !cue.sound.speech || !cue.sound.follows);
+    let Some(world) = world.filter(|w| w.all::<Face>().any(|(_, face)| face.says.is_some())) else { return };
+    let figures = library.figures_of(world);
+    let voices: Vec<_> = world
+        .all::<Face>()
+        .filter_map(|(figure, face)| {
+            let saying = face.says.as_ref().filter(|s| active(&figures, s, tick))?;
+            let age = tick.0.checked_sub(saying.began)?;
+            Some(Sound {
+                by: Some(figure),
+                speech: true,
+                follows: true,
+                from: Tick(age).seconds(),
+                ..Sound::new(&saying.line, sound::place_of(world, figure))
+            })
+        })
+        .collect();
+    if !voices.is_empty() {
+        let (cues, _) = now.hear(Some(world), tick, voices, sound::Asked::default(), library);
+        sounds.extend(cues);
     }
 }
 
@@ -306,12 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn a_save_in_a_word_poses_the_same_speaker() -> Result {
+    fn a_save_in_a_word_poses_and_resumes_the_same_speaker() -> Result {
         let folder = folder()?;
         let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
         play.step(1);
         let closed = head(&play);
+        let version = play.game().world.version::<Face>();
         play.step(6);
+        assert_eq!(play.game().world.version::<Face>(), version);
         let open = head(&play);
         assert_ne!(open, closed);
         let actor = play.game().actor();
@@ -322,7 +365,8 @@ mod tests {
         assert_ne!(still, open);
         drop(figures);
         let voice = &play.heard()[0].1;
-        assert!(voice.speech && voice.by == Some(actor));
+        assert!(voice.speech && voice.follows && voice.by == Some(actor));
+        assert_eq!(voice.from, 0.);
         let save = play.save_bytes();
         let hash = state_hash(play.game());
         play.step(20);
@@ -333,9 +377,44 @@ mod tests {
         assert_eq!(restored.game().saying(), Some(&Saying { began: 1, line: "hurt".into() }));
         assert_eq!(state_hash(restored.game()), hash);
         assert_eq!(head(&restored), open);
-        restored.step(20);
+        restored.step(1);
+        assert_eq!(restored.sounds(), ["hurt"]);
+        let voice = &restored.heard()[0].1;
+        assert!(voice.speech && voice.follows && voice.by == Some(actor));
+        assert_eq!(voice.from, Tick(6).seconds());
+        restored.step(19);
         assert_eq!(head(&restored), head(&play));
         assert_eq!(state_hash(restored.game()), state_hash(play.game()));
+        Ok(())
+    }
+
+    #[test]
+    fn new_and_restored_voices_follow_the_first_change_of_place() -> Result {
+        let folder = folder()?;
+        let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        // Move before the first picture, while the cue is still queued. Do not advance a tick to refresh its place.
+        let first_picture = |play: &mut Play<Talk>, tick, x, side: &str| {
+            let actor = play.game().actor();
+            play.game_mut().world.get_mut::<agentengine_world::Transform>(actor).unwrap().position.x = x;
+            let session = &play.host.session;
+            assert_eq!(session.tick, Tick(tick));
+            assert_eq!(session.sounds.len(), 1);
+            let voice = &session.sounds[0].sound;
+            assert!(voice.speech && voice.follows && voice.by == Some(actor));
+            assert_eq!(voice.from, Tick(tick - 1).seconds());
+            let ear = sound::Ear::Space(agentengine_core::Transform3D::IDENTITY);
+            let heard = session
+                .heard_from(ear, |around| session.now.list(around, session.tick, &session.base().library, [1.; 4], 2));
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert_eq!(heard[0]["side"], side);
+        };
+        play.host.step();
+        first_picture(&mut play, 1, 4., "right");
+        play.step(6);
+        let saved = play.save_bytes();
+        play.load_bytes(&saved)?;
+        play.load_bytes(&saved)?; // A second load before the picture must replace the first cue.
+        first_picture(&mut play, 7, -4., "left");
         Ok(())
     }
 
@@ -353,6 +432,23 @@ mod tests {
         assert!(log.iter().any(|s| s.starts_with("info:") && s.contains("no face") && s.contains("hurt")), "{log:?}");
         assert!(!log.iter().any(|s| s.contains("error") || s.contains("fault")), "{log:?}");
         Ok(())
+    }
+
+    #[test]
+    fn a_game_can_keep_its_own_face_component() {
+        #[derive(Clone, Reflect, Component)]
+        #[component(name = "face")]
+        struct Mask(String);
+
+        let mut types = Types::new();
+        animation::types(&mut types);
+        types.add::<Mask>();
+        let mut world = World::with_types(types);
+        let actor = world.spawn("speaker");
+        world.insert(actor, Mask("glad".into()));
+        assert!(!assign(&mut world, actor, Some(Saying { line: "hurt".into(), began: 1 })));
+        assert_eq!(world.get::<Mask>(actor).unwrap().0, "glad");
+        assert!(world.get::<Face>(actor).is_none());
     }
 
     #[test]
