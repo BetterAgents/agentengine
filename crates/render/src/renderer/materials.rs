@@ -557,6 +557,7 @@ pub struct Materials {
     /// The first level and the others.
     pub halo: [RenderPipeline; 2],
     pub copy_depth: RenderPipeline,
+    pub nearest: RenderPipeline,
     pub unpack: ComputePipeline,
     pub halve: ComputePipeline,
     pub soften: ComputePipeline,
@@ -574,6 +575,7 @@ pub struct Layouts {
     pub polish: BindGroupLayout,
     pub early: BindGroupLayout,
     pub blur: BindGroupLayout,
+    pub nearest: BindGroupLayout,
     pub depth: [BindGroupLayout; 2],
     pub unpack: BindGroupLayout,
     pub halve: BindGroupLayout,
@@ -694,6 +696,10 @@ impl Layouts {
         let mut all = Self {
             entries: vec![],
             blur: make("blur", &[texture_entry(0, smooth, TextureViewDimension::D2), sampler(1)]),
+            nearest: make(
+                "nearest depth",
+                &[texture_entry(0, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2)],
+            ),
             depth: [0, 1].map(|binding| {
                 make(
                     "copy depth",
@@ -755,6 +761,7 @@ impl Layouts {
                     texture_entry(2, smooth, TextureViewDimension::D2),
                     texture_entry(3, smooth, TextureViewDimension::D2),
                     texture_entry(4, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
+                    texture_entry(5, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
                 ],
             ),
         };
@@ -1400,6 +1407,7 @@ impl Materials {
                 ("halo", HALF, &layouts.blur),
                 ("halo next", HALF, &layouts.blur),
                 ("copy_depth", TextureFormat::R32Float, &layouts.depth[usize::from(samples == 1)]),
+                ("nearest", TextureFormat::R32Float, &layouts.nearest),
             ] {
                 let fixed = layout(&[Some(group)]).raw;
                 let path = shaders.join(name.split(' ').next().unwrap_or(name)).with_extension("wgsl");
@@ -1623,6 +1631,10 @@ impl Draft {
             copy_depth: match shared {
                 Some(s) => s.copy_depth.clone(),
                 None => render("copy_depth")?,
+            },
+            nearest: match shared {
+                Some(s) => s.nearest.clone(),
+                None => render("nearest")?,
             },
             unpack: match shared {
                 Some(s) => s.unpack.clone(),
