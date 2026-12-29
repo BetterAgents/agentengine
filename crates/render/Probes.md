@@ -134,6 +134,11 @@ inside `Some`. Each box has a stable key, a world pose with unit axes, half leng
 Pass an empty list to `load` or `preload_with` if the first picture has the boxes hidden. This prepares the
 three compute pipelines. A view with no boxes uses the ordinary baked light.
 
+When a streamed cell waits for a replacement, the box stays with the panel that is still drawn. In a game
+the panel can sit on the marked entity or one of its children. In a renderer set `blocker_panels` to
+`Some(Arc::new(HashMap::from([(key, node)])))`, where `key` identifies the box and `node` draws the panel.
+A box without a panel moves at once. A change to a lamp lights the visible boxes in that same picture.
+
 Up to 64 boxes fit. Each must reach a grid. Each grid uses the 32 boxes nearest its center, measured to the
 closest point on the box, with ties broken by key. On a change of boxes, lamp, sky or color the card works
 out the light in that picture. A probe covered by a moving box takes no part until the box clears it.
