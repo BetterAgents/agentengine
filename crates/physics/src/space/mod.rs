@@ -5,9 +5,11 @@ mod crouch;
 mod dim;
 #[path = "../shared/events.rs"]
 mod events;
+mod groups;
 mod heights;
 #[path = "../shared/joints.rs"]
 mod joints;
+mod limb;
 #[path = "../shared/look.rs"]
 mod look;
 #[path = "../shared/overlay.rs"]
