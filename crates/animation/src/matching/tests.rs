@@ -1360,21 +1360,24 @@ fn a_step_in_a_hurry_is_left_before_the_recording_stops() {
 
 #[test]
 fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn() {
-    let (mut world, mut lib, who) = stage(GRAPH);
-    let mut set = walks();
-    set.clips.truncate(1);
-    set.frames.truncate(121);
-    set.features.truncate(121);
-    index(&mut set);
-    lib.add_motions("walks", set);
-    let insists = &super::search::INSISTS;
-    insists.set(0);
-    for tick in 0..60 {
-        // Nobody's aim is quite the same twice.
-        go(&mut world, &lib, who, tick, DT, 1. + 0.01 * (tick % 2) as f32);
+    // Where the recording leads it may not miss a tick, or it would set off later.
+    for (lead, times) in [("game", 10..=11), ("clip", 60..=60)] {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
+        let mut set = walks();
+        set.clips.truncate(1);
+        set.frames.truncate(121);
+        set.features.truncate(121);
+        index(&mut set);
+        lib.add_motions("walks", set);
+        let insists = &super::search::INSISTS;
+        insists.set(0);
+        for tick in 0..60 {
+            // Nobody's aim is quite the same twice.
+            go(&mut world, &lib, who, tick, DT, 1. + 0.01 * (tick % 2) as f32);
+        }
+        // The first one belongs to the new wish.
+        assert!(times.contains(&insists.get()), "{lead}: {}", insists.get());
     }
-    // The first one belongs to the new wish.
-    assert!((10..=11).contains(&insists.get()), "{}", insists.get());
 }
 
 /// Walk ahead at 1 m/s with the legs of the rest pose, so that only the contacts of the recording tell the feet apart.

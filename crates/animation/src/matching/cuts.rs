@@ -385,7 +385,8 @@ pub(crate) fn step(
                         .is_some_and(|cut| set.quiet(matched.clips[usize::from(cut.clip)].row(cut.time), i, 32))
             });
         let seed = if !stop && new_wish { current } else { anchor.or(current) }.map(|i| i as u32);
-        let next = set.answer(&query, seed, aim, turn || was_stopped);
+        // Where the recording leads the figure sets off as soon as it can.
+        let next = set.answer(&query, seed, aim, matched.lead == Lead::Clip || turn || was_stopped);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
         // a brake at full speed or play only the first beat of a stationary gesture.
         let replay = |next: u32| {
