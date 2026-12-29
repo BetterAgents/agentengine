@@ -1,6 +1,6 @@
 //! What the physics knows, and one step of it.
 use super::dim::*;
-use super::events::{Event, Listener, Rules};
+use super::events::{Event, Listener, Rules, is_limb};
 use super::push::Push;
 use super::{Body, Character, Collider, Joint, ModelTable, PreparedColliders};
 use crate::common::{BodyKind, LayerTable, Layers, Model, Problem};
@@ -219,13 +219,15 @@ impl Physics {
         // Rapier decides sleep for a whole contact island. A manual sleep
         // marks one body immediately, but an awake neighbour can keep it in
         // the solve. A flagged body there feels gravity without the contact
-        // response of a dynamic body. Ask for immediate eligibility instead,
-        // so the solver either parks the island or moves the body normally.
+        // response of a dynamic body, so a limb sinks. Ask for immediate
+        // eligibility instead: the solver either parks the island or moves
+        // the limb normally.
         let mut pending = Vec::new();
         if !state.sleep_checked {
             state.sleep_checked = true;
             for handle in state.islands.active_bodies() {
                 if let Some(body) = state.bodies.get(handle)
+                    && is_limb(body)
                     && body.is_sleeping()
                     && body.is_dynamic()
                 {

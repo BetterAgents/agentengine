@@ -135,11 +135,20 @@ impl Game {
 }
 
 #[test]
-fn a_manual_sleep_and_a_blow_from_a_neighbour_survive_a_save() {
+fn a_limb_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
     for both in [false, true] {
         let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
         let ball = game.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
         let other = game.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+        let kind = JointKind::Limb {
+            middle: Quat::IDENTITY,
+            axis: Vec3::UP,
+            swing: 75.,
+            twist: [-10., 10.],
+            aim: Quat::IDENTITY,
+            tone: [0., 0.],
+        };
+        game.world.insert(ball, Joint::new(kind, other).at(Vec3::new(0.5, 0., 0.)));
         game.world.get_mut::<Body>(other).unwrap().can_sleep = false;
         game.physics.step(&mut game.world);
         let mut replaced = game.clone();

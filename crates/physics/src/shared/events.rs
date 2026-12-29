@@ -158,12 +158,17 @@ impl PhysicsHooks for Rules<'_> {
     }
 }
 
+/// Only limbs look ahead, see `configure_limb`.
+pub(super) fn is_limb(body: &RigidBody) -> bool {
+    body.soft_ccd_prediction() > 0.
+}
+
 /// Whether contacts of a limb lie ahead of it, but not on its way. Rapier makes one with anything that the box
 /// around the limb sweeps over, which would stop it in the air as it passes an edge.
 fn passes_by(context: &ContactModificationContext, step: &IntegrationParameters) -> bool {
     let body = |handle: Option<RigidBodyHandle>| handle.and_then(|handle| context.bodies.get(handle));
     let (one, other) = (body(context.rigid_body1), body(context.rigid_body2));
-    if ![one, other].iter().flatten().any(|body| body.soft_ccd_prediction() > 0.) {
+    if ![one, other].iter().flatten().any(|body| is_limb(body)) {
         return false;
     }
     let ModifiableContacts::Rigid(part) = &context.contacts else { return false };
@@ -187,7 +192,7 @@ fn rises_through(context: &PairFilterContext, step: f32) -> bool {
     let rises = |platform: ColliderHandle, limb: ColliderHandle| {
         let (platform, limb) = (context.colliders.get(platform)?, context.colliders.get(limb)?);
         let up = one_way(platform)?;
-        let body = context.bodies.get(limb.parent()?).filter(|body| body.soft_ccd_prediction() > 0.)?;
+        let body = context.bodies.get(limb.parent()?).filter(|body| is_limb(body))?;
         let ground =
             platform.parent().and_then(|body| context.bodies.get(body)).map_or(Vector::ZERO, RigidBody::linvel);
         // Rapier sweeps what moves more than half its thickness in a step.
@@ -304,7 +309,7 @@ impl State {
     fn looks_ahead(&self, pair: &ContactPair) -> bool {
         let ahead = |handle| {
             let body = self.colliders.get(handle).and_then(|solid| self.bodies.get(solid.parent()?));
-            body.is_some_and(|body| body.soft_ccd_prediction() > 0.)
+            body.is_some_and(is_limb)
         };
         ahead(pair.collider1) || ahead(pair.collider2)
     }
@@ -322,7 +327,7 @@ impl State {
 
     fn limb_events(&mut self, near: f32, events: &mut Vec<Event>) {
         let limbs = self.islands.active_bodies().filter_map(|handle| self.bodies.get(handle));
-        let limbs = limbs.filter(|body| body.soft_ccd_prediction() > 0.).flat_map(|body| body.colliders());
+        let limbs = limbs.filter(|body| is_limb(body)).flat_map(|body| body.colliders());
         let mut changed = BTreeMap::new();
         for pair in limbs.flat_map(|&solid| self.narrow.contact_pairs_with(solid)) {
             let key = key(pair.collider1, pair.collider2);
