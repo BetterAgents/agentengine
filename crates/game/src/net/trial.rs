@@ -12,6 +12,7 @@ mod report;
 mod tape;
 #[cfg(test)]
 mod tests;
+mod voice;
 
 pub(super) fn program<G: Multiplayer>() -> bool {
     let mut args = std::env::args().skip(1);
@@ -102,6 +103,7 @@ enum Control {
     Press { peer: PeerId, key: String },
     Axis { peer: PeerId, key: String, value: f64 },
     Predict { peer: PeerId, enabled: bool },
+    Speak { peer: PeerId, enabled: bool },
     Link { peer: PeerId, link: Link },
     Join { link: Option<Link> },
     Leave { peer: PeerId },
@@ -115,6 +117,7 @@ impl Control {
             Self::Press { peer, key } => room.press(*peer, key)?,
             Self::Axis { peer, key, value } => room.axis(*peer, key, *value)?,
             Self::Predict { peer, enabled } => room.predict(*peer, *enabled)?,
+            Self::Speak { peer, enabled } => return voice::speak(room, *peer, *enabled).map(|()| None),
             Self::Link { peer, link } => {
                 let n = link.network();
                 room.link(*peer, n.to_host, n.to_guest)?
@@ -136,6 +139,7 @@ enum Inspect {
     Shot { peer: PeerId, file: PathBuf },
     Record { file: PathBuf },
     Stats { peer: Option<PeerId> },
+    Hears { peer: PeerId, speaker: PeerId, not: bool, max: u64 },
     Expect { peer: PeerId, path: String, compare: String, value: String, max: u64 },
 }
 
@@ -288,6 +292,21 @@ impl<'a, G: Multiplayer> Run<'a, G> {
                 out.add(format!("wrote host recording {}", file.display()), json!({"record":file}))?;
             }
             Inspect::Stats { peer } => out.stats(&self.room, peer)?,
+            Inspect::Hears { peer, speaker, not, max } => {
+                // A player who is not there does not come by waiting.
+                self.room.peer(peer)?;
+                self.room.peer(speaker)?;
+                for n in 0..=max {
+                    match voice::hears(&self.room, peer, speaker, not) {
+                        Ok((line, data)) => {
+                            out.add(line, data)?;
+                            break;
+                        }
+                        Err(fault) if n == max => return Err(fault),
+                        Err(_) => self.advance(1)?,
+                    }
+                }
+            }
             Inspect::Expect { peer, path, compare, value, max } => {
                 let condition =
                     Until::read(&json!({"path":path,"compare":compare,"value":value}), &self.room.peer(peer)?.host)?;

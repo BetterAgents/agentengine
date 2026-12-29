@@ -122,6 +122,8 @@ stands still until `step` or `until`. Use `--json` for structured output.
 | `peer 2 until x/1 >= 10 --max 120`, `peer 1 expect x/1 == 10` | Wait for a condition, or check it immediately. Use paths from your own game. |
 | `peer 2 predict off`, `peer 2 predict on` | Compare the same controller with and without local prediction. |
 | `peer 2 link --up-ms 30 --down-ms 70 --loss 0.01` | Replace conditions on this link. Unspecified values return to zero and queued packets keep their times. |
+| `peer 2 speak`, `peer 2 speak off` | Hold the talk key of the game, with a generated voice as the microphone. Needs the feature `voice` and `settings.voice.on`. |
+| `peer 1 hears 2 --max 30`, `peer 3 hears 2 --not` | Whether speech of player 2 was audible here in the last 200 ms, and how many packets the host sent on. `--max` waits for it so many ticks. |
 | `peer 2 leave`, `join`, `join --rtt-ms 50` | Remove a peer or add one with a fresh id. A plain join takes the initial settings. |
 | `net stats`, `peer 2 stats` | Read the configured delay and jitter, traffic in both directions, queue sizes, substitutions, prediction, corrections and presentation. |
 | `net check`, `record .x/host.replay` | Verify the host against every recorded hash, or save the recording for `agentengine replay`. |
@@ -440,6 +442,13 @@ agentengine voice --from a.wav --game b.wav    # b.wav plays in the room of the 
 
 It prints the delay from mouth to ear, what became of the packets and how far the sound is from the
 original, beside the same line without faults. `agentengine help voice` has the options.
+
+To test who hears whom in your game, let its players speak in a simulated room. Here player 3 walks away first:
+
+```sh
+agentengine net test --players 3 --rtt-ms 100 --jitter-ms 15 --loss 0.05 \
+  "peer 3 hold right; step 240; peer 2 speak; peer 1 hears 2 --max 60; step 30; peer 3 hears 2 --not"
+```
 
 To check your own devices, `agentengine voice --test` records three seconds after a tone, plays them and prints the
 device, the level and the noise. It is the only command that opens a microphone, and it keeps nothing. It ends when

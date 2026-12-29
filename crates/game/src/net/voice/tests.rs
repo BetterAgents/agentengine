@@ -157,6 +157,37 @@ fn words_reach_every_ear_in_time_over_links_with_loss_and_jitter() -> Result {
     Ok(())
 }
 
+/// Two speak over a bad line, and one of them loses everything for a moment.
+#[test]
+fn speech_returns_after_a_burst_and_never_goes_to_who_muted_or_blocked_it() -> Result {
+    let line = |loss| Conditions { delay_ms: 20, jitter_ms: 80, loss, duplicate: 0. };
+    for loss in [0.05, 0.12] {
+        let mut room =
+            NetPlay::<Meter>::with(73, 5, Network { to_host: line(loss), to_guest: line(loss), lead: None })?;
+        room.speak(2, Box::new(Tone::new(241., 0.6)?))?.speak(3, Box::new(Tone::new(357., 0.6)?))?;
+        room.hold(2, "v")?.hold(3, "v")?.mute(4, 2, true)?.block(5, 3, true)?.step(60)?;
+        for tick in 0..240 {
+            // For 120 ms nothing arrives.
+            let loss = if tick % 120 < 7 { 1. } else { loss };
+            room.link(2, line(loss), line(loss))?;
+            room.step(1)?;
+            for (listener, speaker) in [(4, 2), (5, 3), (3, 5)] {
+                silent(&room, listener, speaker)?;
+            }
+            // 200 ms after the burst. Over both legs the line still loses up to 23 %, and what is filled fades.
+            if tick % 120 > 30 {
+                for (listener, speaker) in [(1, 2), (3, 2), (5, 2), (1, 3), (4, 3)] {
+                    let blocks = room.blocks(listener, speaker)?;
+                    let heard = blocks.iter().filter(|&&level| level > 0.1).count();
+                    assert!(heard >= 10, "loss {loss}, tick {tick}, {speaker} to {listener}: {blocks:?}");
+                }
+            }
+        }
+        room.check()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn a_nearly_silent_speaker_does_not_inherit_another_speakers_level() -> Result {
     let mut room = NetPlay::<Meter>::new(26, 3)?;
@@ -462,16 +493,20 @@ pub(in crate::net) mod placement {
 
 #[test]
 fn the_host_withholds_missing_distant_and_forbidden_speech_even_if_the_guest_wants_it() -> Result {
-    let mut room = NetPlay::<placement::Places>::new(9, 3)?;
-    room.speak(2, wav(356.)?)?.hold(2, "v")?.step(20)?;
-    for key in ["left", "right", "space"] {
+    for (jitter_ms, loss) in [(0, 0.), (80, 0.12)] {
+        let line = Conditions { delay_ms: 0, jitter_ms, loss, duplicate: 0. };
+        let mut room = NetPlay::<placement::Places>::with(9, 3, Network { to_host: line, to_guest: line, lead: None })?;
+        room.speak(2, Box::new(Tone::new(356., 0.6)?))?.hold(2, "v")?.step(30)?;
+        for key in ["left", "right", "space"] {
+            assert!(room.hears(3, 2)?);
+            room.hold(1, key)?.step(18)?;
+            let heard = room.heard(3, 2)?;
+            assert_eq!((heard.ms, heard.forwarded, heard.packets, heard.level), (200, 0, 0, 0.), "{key}, loss {loss}");
+            assert!(room.hears(1, 2)?);
+            room.release(1, key)?.step(30)?;
+        }
         assert!(room.hears(3, 2)?);
-        room.hold(1, key)?.step(18)?;
-        let heard = room.heard(3, 2)?;
-        assert_eq!((heard.ms, heard.forwarded, heard.packets, heard.level), (200, 0, 0, 0.), "{key}");
-        assert!(room.hears(1, 2)?);
-        room.release(1, key)?.step(18)?;
+        room.check()?;
     }
-    assert!(room.hears(3, 2)?);
-    room.check()
+    Ok(())
 }

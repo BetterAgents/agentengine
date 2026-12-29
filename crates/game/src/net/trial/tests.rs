@@ -68,3 +68,46 @@ fn guest_replay_is_bounded_and_has_no_file_commands() -> Result {
     assert!(trial::<Line>(folder.path(), &request(json!([{"do":"step","count":u64::MAX}])).to_string()).is_err());
     Ok(())
 }
+
+#[cfg(feature = "voice")]
+#[test]
+fn a_script_lets_players_speak_and_says_who_hears_them() -> Result {
+    use crate::net::voice::tests::Meter;
+    let folder = tempfile::tempdir()?;
+    let run = |steps| trial::<Meter>(folder.path(), &request(steps).to_string());
+    let speak = |peer: u32, enabled: bool| json!({"do":"speak","peer":peer,"enabled":enabled});
+    let step = |count: u64| json!({"do":"step","count":count});
+    let hears =
+        |peer: u32, speaker: u32, max: u64| json!({"do":"hears","peer":peer,"speaker":speaker,"not":false,"max":max});
+    let deaf =
+        |peer: u32, speaker: u32, max: u64| json!({"do":"hears","peer":peer,"speaker":speaker,"not":true,"max":max});
+    let answer = run(json!([
+        speak(2, true),
+        hears(1, 2, 30),
+        step(1200),
+        hears(1, 2, 0),
+        deaf(2, 1, 0),
+        speak(2, false),
+        deaf(1, 2, 60),
+        {"do":"back","count":100},
+        hears(1, 2, 0),
+        {"do":"check"}
+    ]))?;
+    let results = &answer["results"];
+    assert!(results[0]["tick"].as_u64() < Some(12) && results[0]["level"].as_f64() > Some(0.), "{results}");
+    assert!(results[1]["hears"] == true && results[1]["packets"].as_u64() >= Some(9), "{results}");
+    assert!(results[2]["hears"] == false && results[2]["forwarded"] == 0, "{results}");
+    assert!(results[3]["hears"] == false && results[4]["hears"] == true, "{results}");
+    for (steps, part) in [
+        (json!([step(20), hears(1, 2, 5)]), "no voice source"),
+        (json!([speak(2, true), step(30), hears(2, 1, 5)]), "sent nothing on"),
+        (json!([speak(2, true), step(30), deaf(1, 2, 5)]), "Multiplayer::hears"),
+        (json!([speak(2, true), step(3), deaf(2, 1, 0)]), "step 12"),
+        (json!([speak(2, true), step(3), hears(1, 1, 0)]), "never hears itself"),
+        (json!([speak(2, true), hears(1, 3, 90)]), "at tick 0"),
+    ] {
+        let fault = run(steps).unwrap_err().to_string();
+        assert!(fault.contains(part), "{part}: {fault}");
+    }
+    Ok(())
+}

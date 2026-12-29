@@ -527,6 +527,7 @@ describe net
   peer N hold KEY | release KEY | press KEY | axis NAME VALUE
   peer N state [PATH] | shot FILE.png | expect PATH == VALUE | until PATH >= VALUE [--max N]
   peer N predict on|off | link --rtt-ms 50 --loss 0.01 | leave
+  peer N speak [off] | hears M [--not] [--max N]    a generated voice, and who heard it in the last 200 ms
   join [link options]                    add a fresh guest with the original settings or the ones given
   net stats | peer N stats               input, traffic, queues, corrections and presentation
   net check | record FILE.replay         verify the host recording, or save it
