@@ -85,6 +85,19 @@ impl<G: Game> Play<G> {
         let own = copies.join(G::NAME);
         Ok(Self::at(if own.join("assets").is_dir() { own } else { here }, seed, scene)?.still())
     }
+    /// The same game once more from its beginning, with the same folder and file mods. A search tries its ways there, and
+    /// each of the two can go [`back`](Self::back) to a copy of the other.
+    pub fn another(&self, seed: u64) -> Result<Self> {
+        let base = self.host.session.base();
+        #[cfg(feature = "mods")]
+        let new = match &base.layers {
+            Some(layers) => Self::with_mods(&base.folder, seed, None, layers.selection())?,
+            None => Self::at(base.folder.clone(), seed, None)?,
+        };
+        #[cfg(not(feature = "mods"))]
+        let new = Self::at(base.folder.clone(), seed, None)?;
+        Ok(if self.host.session.files.is_watching() { new } else { new.still() })
+    }
     pub(crate) fn at(root: std::path::PathBuf, seed: u64, scene: Option<&str>) -> Result<Self> {
         crate::tuning::keep_apart();
         let session = Session::new(seed, scene, root)?;
@@ -146,9 +159,15 @@ impl<G: Game> Play<G> {
         self.host.session.moment()
     }
     /// Go on from there, with its tick and its keys. What was heard until now is forgotten.
+    ///
+    /// Panics if the copy is from a game with another set of file mods. An edited file of a mod does not count as one: a
+    /// room goes on with the files as they are now, and a map with those of the copy.
     #[cfg(not(feature = "packaged"))]
+    #[track_caller]
     pub fn back(&mut self, copy: &Moment<G>) -> &mut Self {
-        self.host.session.back_to(copy);
+        if let Err(fault) = self.host.session.back_to(copy) {
+            panic!("{fault}");
+        }
         self.host.menu = crate::menu::Menu::default();
         self.sounds.clear();
         self.rumbles.clear();

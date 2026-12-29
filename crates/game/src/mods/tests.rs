@@ -698,20 +698,51 @@ fn empty_and_active_selections_replay_every_world_with_the_accepted_registration
 }
 
 #[test]
-fn a_plain_stock_world_never_follows_a_layered_donors_future_edits() -> Result<()> {
+fn a_state_goes_back_only_into_the_set_of_mods_it_came_from() -> Result<()> {
     let root = tempdir()?;
     stock(root.path());
-    let write_rate = |rate| write(root.path(), "assets/items/tool.toml", format!("rate = {rate}\nextra = 1"));
-    write_rate(3);
-    let mut layered = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&[]))?;
-    let mut plain = Play::<Sample>::in_folder(root.path(), 1, None)?;
-    let mut jumped = Play::<Sample>::in_folder(root.path(), 1, None)?;
-    plain.back(&layered.copy());
-    jumped.host.session.go_to(layered.host.session.copy()?)?;
-    write_rate(17);
-    layered.host.session.reload_scenes().unwrap();
-    let rate = |play: &Play<Sample>| play.game().world.files::<Rule>()["tool"].rate;
-    assert_eq!((rate(&plain), rate(&jumped), rate(&layered)), (3, 3, 17));
+    let blue = install(root.path(), "blue", "");
+    write(&blue, "tune.add.toml", "rate = 3");
+    write(&install(root.path(), "red", ""), "notes.txt", "unrelated");
+    let open = |names| Play::<Sample>::with_mods(root.path(), 1, None, &selected(names));
+    let mut runs =
+        [Play::<Sample>::in_folder(root.path(), 1, None)?, open(&[])?, open(&["blue"])?, open(&["blue", "red"])?];
+    for run in &mut runs {
+        run.step(2);
+    }
+    for from in 0..runs.len() {
+        for to in 0..runs.len() {
+            let (copy, session) = (runs[from].copy(), runs[from].host.session.copy()?);
+            let run = &mut runs[to];
+            let before = run.save_bytes();
+            if from == to {
+                run.step(1).back(&copy);
+                run.host.session.go_to(session)?;
+            } else {
+                for fault in [run.host.session.back_to(&copy), run.host.session.go_to(session)] {
+                    let fault = fault.unwrap_err();
+                    assert!(fault.cause.contains("mods") && fault.fix.contains("Play::another"), "{fault}");
+                }
+                let back = std::panic::AssertUnwindSafe(|| {
+                    run.back(&copy);
+                });
+                assert!(std::panic::catch_unwind(back).is_err(), "{from} into {to}");
+            }
+            assert_eq!(run.save_bytes(), before, "{from} into {to}");
+        }
+    }
+
+    // An edited file is not another set, and a second game with the same choices has the same one.
+    let run = &mut runs[2];
+    let old = run.copy();
+    write(&blue, "tune.add.toml", "rate = 5");
+    run.host.session.reload_scenes().unwrap();
+    assert_eq!(run.step(1).game().points, 11);
+    assert_eq!(run.back(&old).step(1).game().points, 11);
+    let mut twin = run.another(9)?;
+    assert_eq!(twin.file_mods(), run.file_mods());
+    assert_eq!(twin.back(&run.copy()).hash(), run.hash());
+    assert_eq!(run.back(&twin.step(1).copy()).game().points, 16);
     Ok(())
 }
 
@@ -1350,7 +1381,7 @@ fn one_and_all_models_can_be_inspected_without_a_stock_store() -> Result<()> {
 
 #[cfg(feature = "physics-flat")]
 #[test]
-fn a_recovered_flat_room_loses_only_the_missing_platform_before_its_first_step() -> Result<()> {
+fn a_recovered_flat_room_loses_only_the_missing_platform() -> Result<()> {
     use crate::physics::{Filter2, Physics2};
     use agentengine_core::Vec2;
 
@@ -1391,9 +1422,9 @@ fn a_recovered_flat_room_loses_only_the_missing_platform_before_its_first_step()
     let mut room = Play::<Flat>::in_folder(root.path(), 1, None)?;
     let omissions = room.load_without_missing_mods(&donor.save_bytes())?;
     assert!(room.game().world.find("platform").is_none(), "{omissions:?}");
-    assert_eq!(ray(&room, 8.), Some(9.));
     assert_eq!(ray(&room, 0.), None);
     assert_eq!(ray(room.step(1), 0.), None);
+    assert_eq!(ray(&room, 8.), Some(9.));
     Ok(())
 }
 
@@ -1865,22 +1896,6 @@ mod geometry {
         Ok(())
     }
 
-    #[test]
-    fn a_stock_map_copy_never_lends_its_mutable_registration_to_a_layered_run() -> Result<()> {
-        let root = field()?;
-        let set = |rate| write(root.path(), "assets/items/tool.toml", format!("rate = {rate}\nextra = 1"));
-        set(3);
-        let mut stock = Play::<Field>::in_folder(root.path(), 1, None)?;
-        stock.step(3);
-        let mut layered = Play::<Field>::with_mods(root.path(), 1, None, &selected(&[]))?;
-        layered.back(&stock.copy());
-        set(17);
-        layered.host.session.reload_scenes().unwrap();
-        assert_eq!(layered.game().map.world.files::<Rule>()["tool"].rate, 17);
-        assert_eq!(stock.game().map.world.files::<Rule>()["tool"].rate, 3);
-        Ok(())
-    }
-
     fn stock_platform() -> Result<tempfile::TempDir> {
         let root = field()?;
         write(root.path(), "assets/items/tool.toml", "rate = 3\nextra = 1");
@@ -1908,8 +1923,12 @@ mod geometry {
         assert!(text_failure(other.load_bytes(&saved)).contains("bell"));
         let missing = other.load_without_missing_mods(&saved)?;
         assert!(missing.iter().any(|note| note.contains("bell")), "{missing:?}");
-        assert_eq!(other.hash(), play.hash());
-        assert_eq!(other.step(2).hash(), play.step(2).hash());
+        // Physics begins anew from the components, also on the ground of a cell that was prepared before.
+        assert!((platform_distance(other.step(1)) - 9.).abs() < 0.001);
+        assert!(other.game().navigation.mesh.installed([0, 0]) > 0);
+        let world = |play: &Play<Field>| agentengine_reflect::state_hash(&play.game().map.world);
+        assert_eq!(world(other.step(2)), world(play.step(3)));
+        other.check()?;
         platform(&root.path().join("assets"), 3.)?;
         let mut changed = open(&[])?;
         let before = changed.hash();
@@ -2262,7 +2281,6 @@ mod geometry {
                 assert!(game.world.has::<agentengine_world::Transform>(id));
                 assert!(!game.world.has::<Mesh>(id) && !game.world.has::<Solid>(id) && !game.world.has::<Collider>(id));
                 assert!(game.physics.has_model("runtime"));
-                assert!(!game.physics.has_model("platform.glb"));
                 assert!(game.physics.ray(Vec3::new(8.5, 10., 8.25), -Vec3::UP, 20., &Filter::all()).is_none());
                 stock.load_bytes(&stock.save_bytes())?;
             }
@@ -2282,7 +2300,7 @@ mod geometry {
     }
 
     #[test]
-    fn a_warm_stock_room_redelivers_its_model_after_a_mixed_restore_or_recovery() -> Result<()> {
+    fn a_warm_stock_room_redelivers_its_model_after_a_recovery_or_a_recording() -> Result<()> {
         let root = tempdir()?;
         let layer = install(root.path(), "bridge", "");
         write(
@@ -2294,18 +2312,10 @@ mod geometry {
         platform(&layer, 3.)?;
         let mut donor = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
         assert!((distance(donor.step(1)) - 7.).abs() < 0.001);
-        for way in 0..3 {
-            let mut stock = Play::<Room>::in_folder(root.path(), 1, None)?;
-            assert!((distance(stock.step(1)) - 9.).abs() < 0.001);
-            match way {
-                0 => {
-                    stock.back(&donor.copy());
-                }
-                1 => stock.host.session.go_to(donor.host.session.copy()?)?,
-                _ => assert!(!stock.load_without_missing_mods(&donor.save_bytes())?.is_empty()),
-            }
-            assert!((distance(stock.step(1)) - 9.).abs() < 0.001, "restore {way}");
-        }
+        let mut stock = Play::<Room>::in_folder(root.path(), 1, None)?;
+        assert!((distance(stock.step(1)) - 9.).abs() < 0.001);
+        assert!(!stock.load_without_missing_mods(&donor.save_bytes())?.is_empty());
+        assert!((distance(stock.step(1)) - 9.).abs() < 0.001);
         for pending in [false, true] {
             if pending {
                 platform(&layer, 5.)?;
@@ -2361,25 +2371,18 @@ mod geometry {
     }
 
     #[test]
-    fn restoring_an_ordinary_scene_keeps_the_receivers_stock_geometry() -> Result<()> {
+    fn loading_a_save_of_another_installation_keeps_the_stock_geometry_here() -> Result<()> {
         let (_first, _, donor) = room_with_model(true)?;
         let (second, assets, _initial) = room_with_model(true)?;
         platform(&assets, 3.)?;
-        for way in 0..3 {
-            let mut receiver = Play::<Room>::with_mods(second.path(), 1, None, &selected(&["bridge"]))?;
-            assert!((distance(receiver.step(1)) - 7.).abs() < 0.001);
-            assert_eq!(donor.file_mods(), receiver.file_mods());
-            match way {
-                0 => receiver.host.session.go_to(donor.host.session.copy()?)?,
-                1 => {
-                    receiver.back(&donor.copy());
-                }
-                _ => receiver.load_bytes(&donor.save_bytes())?,
-            }
-            assert!(!receiver.host.session.base().library.gave("platform.glb"));
-            assert!((distance(receiver.step(1)) - 7.).abs() < 0.001, "restore {way}");
-            assert!((distance(&donor) - 9.).abs() < 0.001);
-        }
+        let mut receiver = Play::<Room>::with_mods(second.path(), 1, None, &selected(&["bridge"]))?;
+        assert!((distance(receiver.step(1)) - 7.).abs() < 0.001);
+        assert_eq!(donor.file_mods(), receiver.file_mods());
+        // The same mods in another folder can lie on other files.
+        assert!(receiver.host.session.go_to(donor.host.session.copy()?).is_err());
+        receiver.load_bytes(&donor.save_bytes())?;
+        assert!(!receiver.host.session.base().library.gave("platform.glb"));
+        assert!((distance(receiver.step(1)) - 7.).abs() < 0.001);
         Ok(())
     }
 
@@ -2401,123 +2404,50 @@ mod geometry {
     }
 
     #[test]
-    fn a_same_named_map_in_another_installation_keeps_its_own_reload_path() -> Result<()> {
-        let (first, second) = (field()?, field()?);
-        bridge(first.path())?;
-        let layer = bridge(second.path())?;
-        platform(&layer, 3.)?;
-        let open = |root: &Path| Play::<Field>::with_mods(root, 1, None, &selected(&["bridge"]));
-        let mut donor = open(first.path())?;
-        donor.step(5);
-        for session in [false, true] {
-            let mut receiver = open(second.path())?;
-            let ids = receiver.file_mods();
-            if session {
-                receiver.host.session.go_to(donor.host.session.copy()?)?;
-            } else {
-                receiver.back(&donor.copy());
-            }
-            assert_eq!(receiver.file_mods(), ids);
-            let rate = if session { 19 } else { 11 };
-            write(&layer, "items/tool.toml", format!("rate = {rate}\nextra = 1"));
-            receiver.host.session.reload_scenes().unwrap();
-            assert_eq!(receiver.step(1).game().rate, rate);
-            assert_eq!(donor.game().rate, 3);
-        }
-        Ok(())
-    }
+    fn a_map_rewind_after_a_reload_keeps_the_value_that_is_being_tuned() -> Result<()> {
+        use crate::tune::Spot;
 
-    #[test]
-    fn a_mixed_map_copy_rebuilds_saved_sources_from_the_receivers_files() -> Result<()> {
-        let root = field()?;
-        write(root.path(), "assets/items/tool.toml", "rate = 3\nextra = 1");
-        write(
-            root.path(),
-            "assets/scenes/row/0_0.toml",
-            "[entities.platform]\nat = [8, 0, 9]\nmesh.model.file = 'platform.glb'\nsolid = {}",
-        );
-        platform(&root.path().join("assets"), 1.)?;
-        let layer = install(root.path(), "bridge", "");
-        platform(&layer, 3.)?;
-        for empty in [false, true] {
-            let open = |layered| {
-                if layered {
-                    Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]))
-                } else if empty {
-                    Play::<Field>::with_mods(root.path(), 1, None, &selected(&[]))
-                } else {
-                    Play::<Field>::in_folder(root.path(), 1, None)
-                }
-            };
-            let height = |play: &Play<Field>| {
-                10. - play
-                    .game()
-                    .physics
-                    .ray(Vec3::new(8.5, 10., 8.25), -Vec3::UP, 20., &Filter::all())
-                    .unwrap()
-                    .distance
-            };
-            for layered in [false, true] {
-                let mut donor = open(!layered)?;
-                donor.step(5);
-                let before = donor.hash();
-                let expected = if layered { 3. } else { 1. };
-                for session in [false, true] {
-                    let mut receiver = open(layered)?;
-                    let ids = receiver.file_mods();
-                    if session {
-                        receiver.host.session.go_to(donor.host.session.copy()?)?;
-                    } else {
-                        receiver.back(&donor.copy());
-                    }
-                    assert_eq!(receiver.file_mods(), ids);
-                    assert!((height(&receiver) - expected).abs() < 0.001);
-                    let mut restored = open(layered)?;
-                    restored.load_bytes(&receiver.save_bytes())?;
-                    assert_eq!(restored.hash(), receiver.hash());
-                    assert_eq!(restored.step(1).hash(), receiver.step(1).hash());
-                    assert!((height(&restored) - expected).abs() < 0.001);
-                    assert_eq!(donor.hash(), before);
-                }
+        #[derive(Clone, Reflect)]
+        struct Tuned {
+            map: Map,
+            points: u32,
+        }
+        impl Game for Tuned {
+            const NAME: &str = "sample";
+            type Command = ();
+            fn settings(settings: &mut Settings) {
+                settings.mods = allow();
+                settings.tables.push(&RULES);
+            }
+            fn new(start: &mut Start) -> Result<Self> {
+                Ok(Self { map: start.map("field")?, points: 0 })
+            }
+            fn map(&self) -> Option<&Map> {
+                Some(&self.map)
+            }
+            fn map_mut(&mut self) -> Option<&mut Map> {
+                Some(&mut self.map)
+            }
+            fn step(&mut self, _: &mut Step<()>) {
+                self.points = RULES.rate;
             }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn a_solid_supplied_only_by_the_donor_leaves_no_invisible_collider() -> Result<()> {
         let root = field()?;
-        write(root.path(), "assets/items/tool.toml", "rate = 3\nextra = 1");
-        write(
-            root.path(),
-            "assets/scenes/row/0_0.toml",
-            "[entities.platform]\nat = [8, 0, 9]\nmesh.box.size = [4, 2, 4]\n\
-             [entities.original]\nat = [15, 0, 9]\nmesh.box.size = [4, 2, 4]\ncollider = {}\n\
-             [entities.played]\nat = [22, 0, 9]\nmesh.box.size = [4, 2, 4]",
-        );
+        write(root.path(), "tune.toml", "rate = 2\nextra = 5");
         let layer = install(root.path(), "bridge", "");
-        write(
-            &layer,
-            "scenes/row/0_0.add.toml",
-            "[entities.platform]\nsolid = {}\n[entities.original]\nsolid = {}\n[entities.played]\nsolid = {}",
-        );
-        let mut donor = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
-        let open = || Play::<Field>::in_folder(root.path(), 1, None);
-        let hits = |play: &Play<Field>| {
-            [8., 15., 22.]
-                .map(|x| play.game().physics.ray(Vec3::new(x, 10., 9.), -Vec3::UP, 20., &Filter::all()).is_some())
-        };
-        assert_eq!(hits(donor.step(5)), [true; 3]);
-        let world = &mut donor.game_mut().map.world;
-        let id = world.find("played").unwrap();
-        world.get_mut::<crate::physics::Collider>(id).unwrap().friction = 0.1;
-        let mut receiver = open()?;
-        receiver.back(&donor.copy());
-        assert_eq!(hits(&receiver), [false, true, true]);
-        assert_eq!(hits(receiver.step(1)), [false, true, true]);
-        let mut restored = open()?;
-        restored.load_bytes(&receiver.save_bytes())?;
-        assert_eq!(hits(restored.step(1)), [false, true, true]);
+        write(&layer, "notes.txt", "unrelated");
+        let mut play = Play::<Tuned>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        assert_eq!(play.step(1).game().points, 2);
+        let (moment, branch) = (play.copy(), play.host.session.copy()?);
+        let host = &mut play.host;
+        host.tune.set(&mut host.session, &Spot::File("tune.toml".into(), "rate".into()), &json!(11))?;
+        write(&layer, "scenes/row/0_0.add.toml", "entities.platform.at = [9, 0, 9]");
+        host.session.reload_scenes().unwrap();
+        assert_eq!(play.step(1).game().points, 11);
+        assert_eq!(play.back(&moment).step(1).game().points, 11);
+        play.host.session.go_to(branch)?;
+        assert_eq!(play.step(1).game().points, 11);
         Ok(())
     }
 

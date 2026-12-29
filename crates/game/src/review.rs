@@ -146,7 +146,12 @@ fn rules(sources: &Path) -> Rules {
     Rules::read(sources).unwrap_or_default()
 }
 
-fn pictures(rules: &Rules, path: &str, model: &Model, texture: impl Fn(&str) -> Option<std::sync::Arc<Texture>>) -> BTreeMap<String, Picture> {
+fn pictures(
+    rules: &Rules,
+    path: &str,
+    model: &Model,
+    texture: impl Fn(&str) -> Option<std::sync::Arc<Texture>>,
+) -> BTreeMap<String, Picture> {
     let asked = rules.compresses(path);
     let picture = |image: &&str| {
         let picture = Picture::from(&*texture(image)?);

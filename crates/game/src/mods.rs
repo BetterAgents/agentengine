@@ -64,7 +64,7 @@ pub use manifest::{Choice, Code, Grants, Identity, Manifest, Selection};
 pub use package::pack;
 pub use package::{Installed, discover};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
-pub(crate) use saves::PreviousColliders;
+pub(crate) use saves::start_physics_over;
 #[cfg(feature = "physics")]
 pub(crate) use saves::{FileModels, omit_models};
 pub(crate) use saves::{omit_unknown, requirements};
@@ -398,16 +398,28 @@ impl Layers {
         self.layers.iter().map(|layer| &layer.active)
     }
 
-    /// An older revision may be restored only for the choices that made it.
+    pub(crate) fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// Whether both have the same choices and the same mods of the same installation. An edited
+    /// file, setting or order in a manifest does not make another set.
     pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        let has = |set: &Self, layer: &Layer| {
+            let name = &layer.active.manifest.name;
+            set.layers.iter().any(|own| own.active.manifest.name == *name && own.path == layer.path)
+        };
         std::ptr::eq(self, other)
             || (self.root == other.root
                 && self.selection == other.selection
-                && self.layers.iter().all(|layer| {
-                    other.layers.iter().any(|candidate| {
-                        layer.active.manifest.name == candidate.active.manifest.name && layer.path == candidate.path
-                    })
-                }))
+                && self.layers.len() == other.layers.len()
+                && self.layers.iter().all(|layer| has(other, layer)))
+    }
+
+    /// Whether a file of this name was here when these layers were accepted.
+    pub(crate) fn has_model(&self, file: &str) -> bool {
+        let stock = self.geometry.get().and_then(|geometry| geometry.stock.as_ref());
+        self.assets().chain(stock).any(|assets| !assets.named(Kind::Model, file).is_empty())
     }
 
     /// The digest of the ordered file requirements. No active layers have no digest.
@@ -523,6 +535,7 @@ impl Layers {
 impl<G: Game> Play<G> {
     /// Start with isolated choices and no access to the local player's settings.
     /// In a packaged build only installed packs can be selected.
+    /// [`another`](Self::another) opens a second run with the same choices.
     pub fn with_mods(root: impl AsRef<Path>, seed: u64, scene: Option<&str>, choices: &Selection) -> Result<Self> {
         crate::tuning::keep_apart();
         let session =

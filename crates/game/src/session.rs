@@ -313,24 +313,6 @@ pub struct Moment<G: Game> {
     profile: Profile,
 }
 
-#[cfg(all(feature = "mods", not(feature = "packaged")))]
-impl<G: Game> Moment<G> {
-    fn supplied_model(&self, _name: &str, file: &str) -> bool {
-        if let Some(layers) = &self.layers {
-            let stock = layers.geometry.get().and_then(|geometry| geometry.stock.as_ref());
-            return layers
-                .assets()
-                .chain(stock)
-                .any(|assets| !assets.named(agentengine_assets::Kind::Model, file).is_empty());
-        }
-        #[cfg(feature = "physics")]
-        if let Some(models) = &self.models {
-            return models.supplied(_name);
-        }
-        false
-    }
-}
-
 /// What the graphics card needs beside a composed picture.
 #[derive(Clone, Copy)]
 pub(crate) struct Live<'a> {
@@ -1510,23 +1492,22 @@ impl<G: Game> Session<G> {
     /// Go on from where a copy of this session is.
     pub fn go_to(&mut self, copy: Self) -> Result<()> {
         self.can_jump()?;
+        #[cfg(feature = "mods")]
+        self.same_mods(copy.base().layers.as_deref())?;
         let files = copy.state.game.map().map(|_| MapFiles::of(&copy.state.base));
         #[cfg(feature = "mods")]
         let mut copy = copy;
         #[cfg(feature = "mods")]
-        let mixed = self.mixed_files(copy.base().layers.as_deref());
-        #[cfg(feature = "mods")]
-        if mixed || self.edited_room(files.as_ref(), &copy.state.base.scenes) {
-            let donor = &copy.state.base;
-            self.base().rebind(&mut copy.state.game, &donor.scenes, &|_, file| {
-                donor.library.path(agentengine_assets::Kind::Model, file).is_some()
-            })?;
+        if let Some(then) = &copy.state.base.layers
+            && self.edited_room(files.as_ref(), &copy.state.base.scenes)
+        {
+            self.base().resume_room(&mut copy.state.game, &copy.state.base.scenes, then)?;
         }
         if let Some(files) = &files {
             self.restore_map_files(files);
         }
         #[cfg(all(feature = "mods", feature = "physics"))]
-        let models = if mixed { None } else { copy.base().library.model_snapshot(copy.state.game.world()) };
+        let models = copy.base().library.model_snapshot(copy.state.game.world());
         self.state.ran = copy.state.ran;
         self.script = copy.script;
         self.jump(
@@ -1547,38 +1528,51 @@ impl<G: Game> Session<G> {
 }
 
 impl Session<dyn AnyGame> {
+    /// A state goes back only into the set of mods that it came from. With other files it would be a mixture that nobody
+    /// has made. An edited file is not another set.
     #[cfg(feature = "mods")]
-    fn mixed_files(&self, donor: Option<&crate::mods::Layers>) -> bool {
-        // Ordinary scenes can also use stock models. Two installations
-        // with identical mods can have different files under those mods.
-        match (self.base().layers.as_deref(), donor) {
-            (Some(current), Some(donor)) => !current.same_selection(donor),
-            (None, None) => false,
-            _ => true,
+    fn same_mods(&self, other: Option<&crate::mods::Layers>) -> Result<()> {
+        let own = self.base().layers.as_deref();
+        let same = match (own, other) {
+            (Some(own), Some(other)) => own.same_selection(other),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(());
         }
+        let names = |layers: Option<&crate::mods::Layers>| {
+            let Some(layers) = layers else { return "without file mods".to_owned() };
+            let names: Vec<_> = layers.active().map(|layer| layer.manifest.name.as_str()).collect();
+            if names.is_empty() {
+                "with an empty selection of mods".into()
+            } else {
+                format!("with `{}`", names.join("`, `"))
+            }
+        };
+        let cause = format!(
+            "this state is from a game {}, and this one runs {} or from another folder",
+            names(other),
+            names(own)
+        );
+        Err(Fault::new(cause)
+            .fix("go back in a game with the same mods, such as one from `Play::another`, or load a save"))
     }
 
+    /// Maps carry their own worker and files. A room goes on with the files that are accepted now.
     #[cfg(feature = "mods")]
-    fn edited_room(&self, files: Option<&MapFiles>, donor: &Arc<agentengine_scene::Scenes>) -> bool {
-        // Maps carry their own worker and files. Rooms resume against
-        // the receiving session's accepted scenes, even after stock edits.
-        files.is_none() && self.base().layers.is_some() && !Arc::ptr_eq(&self.base().scenes, donor)
+    fn edited_room(&self, files: Option<&MapFiles>, then: &Arc<agentengine_scene::Scenes>) -> bool {
+        files.is_none() && self.base().layers.is_some() && !Arc::ptr_eq(&self.base().scenes, then)
     }
 
+    /// Both have the same set of mods.
     fn restore_map_files(&mut self, files: &MapFiles) {
         let base = &mut self.state.base;
         #[cfg(feature = "mods")]
         if let (Some((layers, cells)), Some(current)) = (&files.selected, &base.layers) {
-            if current.same_selection(layers)
-                && (!Arc::ptr_eq(current, layers) || !Arc::ptr_eq(&base.scenes, &files.scenes))
-            {
-                base.restore_layers(files.scenes.clone(), layers.clone(), cells.clone());
+            if !Arc::ptr_eq(current, layers) || !Arc::ptr_eq(&base.scenes, &files.scenes) {
+                base.restore_layers(files.scenes.clone(), layers.clone(), cells.clone(), &self.settings.tables);
             }
-            return;
-        }
-        // A mixed copy has already been staged against the receiver's files.
-        #[cfg(feature = "mods")]
-        if base.layers.is_some() || files.selected.is_some() {
             return;
         }
         if !Arc::ptr_eq(&base.scenes, &files.scenes) {
@@ -1648,13 +1642,11 @@ impl Session<dyn AnyGame> {
         let (state, mut omissions) = {
             let mut state = state;
             if !recovery.omissions.is_empty() {
-                #[cfg(any(feature = "physics", feature = "physics-flat"))]
-                let before = crate::mods::PreviousColliders::of(state.world());
                 crate::mods::omit_unknown(self.base(), &mut *state, &mut recovery)?;
                 #[cfg(feature = "physics")]
                 crate::mods::omit_models(self.base(), &mut *state, models.as_ref(), &mut recovery)?;
                 #[cfg(any(feature = "physics", feature = "physics-flat"))]
-                before.retire(&mut *state);
+                crate::mods::start_physics_over(&mut *state);
                 #[cfg(feature = "physics")]
                 self.base().library.forget_models();
             }
@@ -1706,36 +1698,34 @@ impl<G: Game> Session<G> {
             profile: self.player.profile.clone(),
         }
     }
-    /// Go on from there. For somebody who only plays: nothing is recorded, and saved games stay in memory.
+    /// Go on from there. For somebody who only plays: nothing is recorded, and saved games stay in memory. After a fault
+    /// everything is as before.
     #[cfg(not(feature = "packaged"))]
-    pub fn back_to(&mut self, moment: &Moment<G>) {
+    pub fn back_to(&mut self, moment: &Moment<G>) -> Result<()> {
+        #[cfg(feature = "mods")]
+        self.same_mods(moment.layers.as_deref())?;
+        #[cfg(feature = "mods")]
+        let resumed = match &moment.layers {
+            Some(then) if self.edited_room(moment.map_files.as_ref(), &moment.scenes) => {
+                let mut game = moment.game.clone();
+                self.base().resume_room(&mut game, &moment.scenes, then)?;
+                Some(game)
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "mods"))]
+        let resumed: Option<G> = None;
         if let Some(files) = &moment.map_files {
             self.restore_map_files(files);
         }
-        #[cfg(not(feature = "mods"))]
-        self.state.game.clone_from(&moment.game);
-        #[cfg(feature = "mods")]
-        let mixed = self.mixed_files(moment.layers.as_deref());
-        #[cfg(feature = "mods")]
-        if mixed || self.edited_room(moment.map_files.as_ref(), &moment.scenes) {
-            let mut game = moment.game.clone();
-            if let Err(fault) =
-                self.base().rebind(&mut game, &moment.scenes, &|name, file| moment.supplied_model(name, file))
-            {
-                self.fault(&fault);
-                return;
-            }
-            self.state.game = game;
-            #[cfg(feature = "physics")]
-            self.base().library.forget_models();
-        } else {
-            self.state.game.clone_from(&moment.game);
-            self.state.base.connect_files(&mut self.state.game);
+        match resumed {
+            Some(game) => self.state.game = game,
+            None => self.state.game.clone_from(&moment.game),
         }
+        #[cfg(feature = "mods")]
+        self.state.base.connect_files(&mut self.state.game);
         #[cfg(all(feature = "mods", feature = "physics"))]
-        if !mixed {
-            self.state.base.library.restore_snapshot(&mut self.state.game, moment.models.as_ref());
-        }
+        self.state.base.library.restore_snapshot(&mut self.state.game, moment.models.as_ref());
         self.state.map_fault = None;
         self.state.kept.clone_from(&moment.kept);
         self.state.told = Told::default();
@@ -1758,6 +1748,7 @@ impl<G: Game> Session<G> {
         self.queue.clear();
         self.log.clear();
         self.forget_told();
+        Ok(())
     }
 }
 

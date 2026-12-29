@@ -98,3 +98,6 @@ If a mod is missing, offer the player a choice. They can restore it, or try to c
 it. Only after they choose to continue, use `Step::load_without_missing_mods` for a slot or
 `Play::load_without_missing_mods` for bytes. Show the omissions to the player. This option
 still rejects changed versions, changed contents and changes in the order of the remaining mods.
+
+A state from `Play::copy` goes back only into a game with the same set of mods, such as one from
+`Play::another`; an edited file does not make another set. Use a save to change the set.

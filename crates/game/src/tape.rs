@@ -299,7 +299,7 @@ impl<G: Game> Tape<G> {
             #[cfg(feature = "mods")]
             let _tables = base.tables();
             let mut copy = Session::around(start.game.clone(), base, crate::game::Settings::of::<G>())?;
-            copy.back_to(&start);
+            copy.back_to(&start)?;
             copy.files = crate::files::Files::none();
             // Catch a panic here, without leaving a crash recording for the live game.
             copy.loud = true;

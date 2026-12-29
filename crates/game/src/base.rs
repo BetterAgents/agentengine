@@ -81,7 +81,7 @@ impl Drop for ReplayBase {
 /// Check the files a sleeping cell or a plain room will need on the
 /// next step. Only a live room can supply models from game code.
 #[cfg(feature = "mods")]
-fn check_geometry(world: &World, next: &Library, _from_file: &dyn Fn(&str, &str) -> bool) {
+fn check_geometry(world: &World, next: &Library, _from_file: &dyn Fn(&str) -> bool) {
     for (_, ground) in world.all::<agentengine_land::Terrain>() {
         if let Some(file) = &ground.picture {
             let _ = agentengine_land::Around::picture(next, file);
@@ -92,7 +92,7 @@ fn check_geometry(world: &World, next: &Library, _from_file: &dyn Fn(&str, &str)
 }
 
 #[cfg(all(feature = "mods", feature = "physics"))]
-fn check_models(world: &World, next: &Library, from_file: &dyn Fn(&str, &str) -> bool) {
+fn check_models(world: &World, next: &Library, from_file: &dyn Fn(&str) -> bool) {
     use crate::physics::{Collider, Shape};
     use crate::{Mesh, Solid};
 
@@ -109,7 +109,7 @@ fn check_models(world: &World, next: &Library, from_file: &dyn Fn(&str, &str) ->
         let Shape::Model { name, .. } = &collider.shape else { continue };
         let file = name.split_once('#').map_or(name.as_str(), |pair| pair.0);
         // A game can also build a named shape with Physics::add_model.
-        if !crate::ground::is_land(name) && from_file(name, file) {
+        if !crate::ground::is_land(name) && from_file(file) {
             required.insert(name.clone());
         }
     }
@@ -266,88 +266,52 @@ impl Base {
         });
     }
 
-    /// Stock and explicitly selected games keep their own file policy. When
-    /// crossing between them, stage the donor's state against the receiver's
-    /// scenes, workers and files before changing the running game.
+    /// A room goes on with the files as they are now. Bring what has changed in them since into
+    /// this copy of an older state, and check it before it replaces the running game.
     #[cfg(feature = "mods")]
-    pub(crate) fn rebind(
+    pub(crate) fn resume_room(
         &self,
         game: &mut dyn AnyGame,
-        donor: &Scenes,
-        from_donor: &dyn Fn(&str, &str) -> bool,
+        then: &Scenes,
+        layers: &crate::mods::Layers,
     ) -> Result<()> {
         let _tables = self.tables();
         self.follow_files(game);
-        let (mut scenes, edits) = donor.towards(&self.scenes);
-        let Some(map) = game.map() else {
-            // The caller owns a private copy. Validate it before replacing
-            // the receiver, even when only assets differ between the runs.
-            let Some(world) = game.world() else { return Ok(()) };
-            #[cfg(any(feature = "physics", feature = "physics-flat"))]
-            let before = crate::mods::PreviousColliders::of(Some(world));
-            let world = if edits.is_empty() {
-                world
-            } else {
-                let world = game.world_mut().ok_or_else(|| {
-                    Fault::new("the copied room cannot apply the receiving scene files")
-                        .fix("use the same files or implement Game::world_mut")
-                })?;
-                reload_room(&mut scenes, world, &edits).map_err(|faults| {
-                    faults.into_iter().next().unwrap_or_else(|| {
-                        Fault::new("the copied room cannot use these files").fix("restore the original file selection")
-                    })
-                })?;
-                &*world
-            };
-            let scratch = Library::with(self.library.common());
-            // A scene can disappear while its instances survive. Remember
-            // which shapes depended on the donor's files in that case.
-            check_geometry(world, &scratch, &|name, file| {
-                from_donor(name, file) || self.library.path(Kind::Model, file).is_some()
-            });
-            if world.first::<agentengine_animation::Animator>().is_some() {
-                crate::figures::Figures::default().prepare(world, &scratch);
-            }
-            if let Some(fault) = scratch.take_faults().into_iter().next() {
-                return Err(fault);
-            }
-            #[cfg(any(feature = "physics", feature = "physics-flat"))]
-            before.retire(game);
-            return Ok(());
-        };
-        let mut staged = map.clone();
-        if !edits.is_empty() {
-            scenes.reload_map_with_derived(&mut staged, &edits, removed_solid).map_err(|faults| {
+        let (mut scenes, edits) = then.towards(&self.scenes);
+        if !edits.is_empty()
+            && let Some(world) = game.world_mut()
+        {
+            reload_room(&mut scenes, world, &edits).map_err(|faults| {
                 faults.into_iter().next().unwrap_or_else(|| {
-                    Fault::new("the copied map cannot use these files").fix("restore the original file selection")
+                    Fault::new("the older room cannot use the files as they are now").fix("undo the last edit")
                 })
             })?;
         }
-        // The cloned map may still have the donor's worker even when both
-        // maps have identical scene text and different assets.
-        self.cells.prepare(self, &mut staged)?;
-        #[cfg(feature = "physics")]
-        {
-            let old = crate::cell_jobs::Active::new(map, &[], false);
-            crate::cell_jobs::Active::replace(game, old, staged, self)?;
+        let Some(world) = game.world() else { return Ok(()) };
+        let scratch = Library::with(self.library.common());
+        // A scene can disappear while its instances survive. Their models must not be missed then.
+        check_geometry(world, &scratch, &|file| {
+            layers.has_model(file) || self.library.path(Kind::Model, file).is_some()
+        });
+        if world.first::<agentengine_animation::Animator>().is_some() {
+            crate::figures::Figures::default().prepare(world, &scratch);
         }
-        #[cfg(not(feature = "physics"))]
-        if let Some(map) = game.map_mut() {
-            *map = staged;
-        }
-        Ok(())
+        scratch.take_faults().into_iter().next().map_or(Ok(()), Err)
     }
 
-    /// A moment can belong to another run. Its registrations may still be in
-    /// use there, so give the receiver a private live registration.
+    /// A map goes back to its files of then. Another run may still use their registrations, so
+    /// this one gets its own. A value that is being tuned stays unless its table was another one.
     #[cfg(feature = "mods")]
     pub(crate) fn restore_layers(
         &mut self,
         scenes: Arc<Scenes>,
         layers: Arc<crate::mods::Layers>,
         cells: crate::cell_jobs::Jobs,
+        tables: &[&'static dyn Reload],
     ) {
-        let _tables = agentengine_core::table::Scope::enter(Some(&layers.tables));
+        // Every text in it was accepted before, so the set can be built again.
+        self.drafts = self.draft_tables(tables, &layers.tables, None).unwrap_or_default();
+        let _tables = Scope::enter(Some(self.drafts.as_ref().unwrap_or(&layers.tables)));
         self.types = types(self.kind, &scenes);
         if let Some(fixed) = layers.registered.get() {
             self.types.publish_files(fixed);
@@ -358,7 +322,6 @@ impl Base {
         #[cfg(not(feature = "packaged"))]
         self.library.resume_watching();
         self.layers = Some(layers);
-        self.drafts = None;
         self.keep();
     }
 
@@ -676,7 +639,7 @@ impl Base {
             if refresh {
                 next.cells.prepare(&next, &mut staged).map_err(|f| vec![shown(f)])?;
                 if let Some(sleeping) = crate::cell_jobs::sleeping_geometry(&staged).map_err(|f| vec![shown(f)])? {
-                    check_geometry(&sleeping, &next.library, &|_, _| true);
+                    check_geometry(&sleeping, &next.library, &|_| true);
                 }
             }
             check_live(&staged.world)?;
@@ -703,7 +666,7 @@ impl Base {
                     || world.first::<agentengine_animation::Animator>().is_some())
             {
                 let check_room = |world: &World| {
-                    check_geometry(world, &next.library, &|_, file| self.library.path(Kind::Model, file).is_some());
+                    check_geometry(world, &next.library, &|file| self.library.path(Kind::Model, file).is_some());
                     check_live(world)
                 };
                 if edits.is_empty() {

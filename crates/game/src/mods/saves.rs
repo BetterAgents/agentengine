@@ -4,8 +4,6 @@ use crate::any::AnyGame;
 use crate::base::Base;
 use agentengine_core::{Fault, Result};
 use agentengine_scene::Origin;
-#[cfg(any(feature = "physics", feature = "physics-flat"))]
-use agentengine_world::Entity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -401,107 +399,18 @@ pub(crate) fn omit_models(
     Ok(())
 }
 
-/// A scene edit can precede the save by less than a tick. Keep the
-/// instance IDs even if their colliders are already gone from the world
-/// and can only be found in a saved simulation.
+/// Whatever stood on something that is gone has to notice. The next step builds all of it anew from
+/// the components that are left.
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
-#[derive(Default)]
-pub(crate) struct PreviousColliders {
-    instances: Vec<Entity>,
-    #[cfg(feature = "physics")]
-    space: Vec<(Entity, Option<String>)>,
-    #[cfg(feature = "physics-flat")]
-    flat: Vec<Entity>,
-}
-
-#[cfg(any(feature = "physics", feature = "physics-flat"))]
-impl PreviousColliders {
-    pub(crate) fn of(world: Option<&agentengine_world::World>) -> Self {
+pub(crate) fn start_physics_over(state: &mut dyn AnyGame) {
+    state.visit_mut(&mut |item| {
         #[cfg(feature = "physics")]
-        use crate::physics::{Collider, Shape};
-        let Some(world) = world else { return Self::default() };
-        Self {
-            instances: world.all::<Origin>().map(|(id, _)| id).collect(),
-            #[cfg(feature = "physics")]
-            space: world
-                .all::<Collider>()
-                .map(|(id, collider)| {
-                    let model = match &collider.shape {
-                        Shape::Model { name, .. } => Some(name.clone()),
-                        _ => None,
-                    };
-                    (id, model)
-                })
-                .collect(),
-            #[cfg(feature = "physics-flat")]
-            flat: world.all::<crate::physics::Collider2>().map(|(id, _)| id).collect(),
+        if let Some(physics) = item.downcast_mut::<crate::physics::Physics>() {
+            physics.start_over();
         }
-    }
-
-    pub(crate) fn retire(mut self, state: &mut dyn AnyGame) {
-        #[cfg(feature = "physics")]
-        use crate::physics::{Collider, Physics, Shape};
-        let Some(world) = state.world() else { return };
-        self.instances.retain(|id| !world.contains(*id));
-        let mut removed = !self.instances.is_empty();
         #[cfg(feature = "physics-flat")]
-        {
-            self.flat.retain(|id| !world.has::<crate::physics::Collider2>(*id));
-            removed |= !self.flat.is_empty();
+        if let Some(physics) = item.downcast_mut::<crate::physics::Physics2>() {
+            physics.start_over();
         }
-        #[cfg(feature = "physics")]
-        {
-            self.space.retain(|(id, _)| !world.has::<Collider>(*id));
-            removed |= !self.space.is_empty();
-        }
-        if !removed {
-            return;
-        }
-        #[cfg(feature = "physics")]
-        if !self.space.is_empty() {
-            // Another collider can still use the same runtime model.
-            let kept: BTreeSet<_> = world
-                .all::<Collider>()
-                .filter_map(|(_, c)| match &c.shape {
-                    Shape::Model { name, .. } => Some(name.as_str()),
-                    _ => None,
-                })
-                .collect();
-            for (_, model) in &mut self.space {
-                if model.as_deref().is_some_and(|name| kept.contains(name)) {
-                    *model = None;
-                }
-            }
-        }
-        // Leave spare simulations alone. Only sync a solver that still
-        // has a collider for this exact generation of a removed entity.
-        let mut projected = world.clone();
-        state.visit_mut(&mut |item| {
-            #[cfg(feature = "physics-flat")]
-            if let Some(physics) = item.downcast_mut::<crate::physics::Physics2>()
-                && self.flat.iter().chain(&self.instances).any(|id| physics.has_collider(*id))
-            {
-                physics.sync(&mut projected);
-            }
-            #[cfg(feature = "physics")]
-            if let Some(physics) = item.downcast_mut::<Physics>() {
-                let mut changed = self.instances.iter().any(|id| physics.has_collider(*id));
-                let mut lost = BTreeSet::new();
-                for (id, model) in &self.space {
-                    if physics.has_collider(*id) {
-                        changed = true;
-                        if let Some(name) = model {
-                            lost.insert(name.as_str());
-                        }
-                    }
-                }
-                if changed {
-                    if !lost.is_empty() {
-                        physics.keep_models(|name| !lost.contains(name));
-                    }
-                    physics.sync(&mut projected);
-                }
-            }
-        });
-    }
+    });
 }
