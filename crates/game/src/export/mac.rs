@@ -1,8 +1,10 @@
 //! An application for the Mac: a folder that looks like one file, and opens by a double click.
 use super::{Plan, fresh, icon};
 use agentengine_core::{Fault, Result};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Whether this game can open a microphone.
 const VOICE: bool = cfg!(all(feature = "voice", feature = "p2p"));
@@ -45,22 +47,51 @@ impl Bundle {
         codesign.args(["--force", "--sign", "-"]);
         // With the hardened runtime the system ends a program that asks for the microphone without this right. Whoever
         // signs the application again keeps it with `--preserve-metadata=entitlements`.
-        let rights = self.folder.with_extension("entitlements");
-        if VOICE {
-            std::fs::write(&rights, format!("{HEAD}\t<key>{MICROPHONE}</key>\n\t<true/>\n{TAIL}"))?;
-            codesign.arg("--entitlements").arg(&rights);
+        let rights = if VOICE { Some(Rights::new()?) } else { None };
+        if let Some(Rights(file)) = &rights {
+            codesign.arg("--entitlements").arg(file);
         }
-        let seal = codesign.arg(&self.folder).stdin(Stdio::null()).output();
-        let removed = if VOICE { std::fs::remove_file(&rights) } else { Ok(()) };
-        let seal = seal.map_err(|e| {
+        let seal = codesign.arg(&self.folder).stdin(Stdio::null()).output().map_err(|e| {
             Fault::new(format!("codesign does not start: {e}")).fix("it is a part of macOS: look at PATH")
         })?;
         if !seal.status.success() {
             let cause = String::from_utf8_lossy(&seal.stderr).trim().to_owned();
             return Err(Fault::new(format!("codesign: {cause}")).fix(format!("remove {}", self.folder.display())));
         }
-        // What codesign says comes first.
-        Ok(removed?)
+        Ok(())
+    }
+}
+
+/// What the seal shall allow, for codesign to read. The file has a name of its own, away from those of the user, and
+/// goes away with this.
+struct Rights(PathBuf);
+
+impl Rights {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let name = format!("agentengine-{}-{}.entitlements", std::process::id(), NEXT.fetch_add(1, Relaxed));
+            let path = std::env::temp_dir().join(name);
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    let rights = Self(path);
+                    file.write_all(format!("{HEAD}\t<key>{MICROPHONE}</key>\n\t<true/>\n{TAIL}").as_bytes())?;
+                    return Ok(rights);
+                }
+                // One that an earlier program with this number left behind.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(Fault::new(format!("cannot write {}: {e}", path.display()))
+                        .fix("make room in the folder for temporary files, or name another in TMPDIR"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Rights {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -126,7 +157,14 @@ fn the_right_to_the_microphone_is_in_the_seal_and_stays_in_the_next_one() -> Res
         version: "1.0.0".into(),
         icon: crate::picture::Pixels { width: 1, height: 1, rgba: vec![0; 4] },
     };
-    bundle.finish(&plan, Path::new("/usr/bin/true"))?;
+    // Somebody may keep rights of their own beside it, and export twice at once.
+    let own = folder.path().join("Talk.entitlements");
+    std::fs::write(&own, "mine")?;
+    let twin = Bundle::new(folder.path(), "Twin")?;
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| twin.finish(&plan, Path::new("/usr/bin/true")));
+        bundle.finish(&plan, Path::new("/usr/bin/true")).and(other.join().unwrap())
+    })?;
     let codesign = |args: &[&str]| Command::new("codesign").args(args).arg(&bundle.folder).output();
     let has = || -> Result<bool> {
         let shown = codesign(&["-d", "--entitlements", "-", "--xml"])?;
@@ -137,7 +175,12 @@ fn the_right_to_the_microphone_is_in_the_seal_and_stays_in_the_next_one() -> Res
     let again = ["--force", "--sign", "-", "--options", "runtime", "--preserve-metadata=entitlements"];
     assert!(codesign(&again)?.status.success() && codesign(&["--verify", "--strict"])?.status.success());
     assert_eq!(has()?, VOICE);
-    // Nothing but the application is left for players.
-    assert_eq!(std::fs::read_dir(folder.path())?.count(), 1);
+    // Nothing but the two applications has come.
+    assert_eq!((std::fs::read_to_string(own)?.as_str(), std::fs::read_dir(folder.path())?.count()), ("mine", 3));
+    let rights = Rights::new()?;
+    let file = rights.0.clone();
+    assert!(std::fs::read_to_string(&file)?.contains(MICROPHONE));
+    drop(rights);
+    assert!(!file.exists());
     Ok(())
 }
