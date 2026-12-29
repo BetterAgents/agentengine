@@ -118,8 +118,6 @@ impl Rig {
     }
 
     pub(crate) fn learn(&self, clip: &Clip) -> Facts {
-        // The way along the ground is that of the keys.
-        let clip = &clip.clone().lifted(None);
         let travel = clip.travel(&self.skeleton);
         let gait = is_gait(&clip.name);
         let speed = space::length(travel.distance) / clip.length.max(1e-3);
@@ -180,9 +178,10 @@ impl Rig {
         (real::atan2(y, x) / std::f64::consts::TAU).rem_euclid(1.0)
     }
 
-    /// The ways of both toes, in even steps.
+    /// The ways of both toes over the ground of the keys, in even steps.
     fn toes(&self, clip: &Clip) -> Option<[Vec<Vec3>; 2]> {
         let feet = self.feet.filter(|_| clip.length > 0.0)?;
+        let clip = clip.clone().lifted(None);
         let step = clip.length / STEPS as f32;
         let mut pose = self.skeleton.rest.clone();
         let mut path = [const { Vec::new() }; 2];
