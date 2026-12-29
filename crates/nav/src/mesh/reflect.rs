@@ -115,6 +115,12 @@ impl NavMesh {
 }
 
 impl Reflect for NavMesh {
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        visit(self);
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     fn part_kind(&self) -> Kind {
         Kind::Object
     }
@@ -214,4 +220,18 @@ impl Reflect for NavMesh {
     fn describe(shapes: &mut Shapes) -> Shape {
         file::NavMesh::describe(shapes)
     }
+}
+
+#[test]
+fn a_reflected_mesh_can_be_asked_for_a_path_in_place() {
+    use agentengine_core::Aabb;
+    use agentengine_reflect::state_hash;
+
+    let floor = Piece::block(Aabb::new(Vec3::new(0., -1., 0.), Vec3::new(10., 1., 10.)));
+    let mesh = NavMesh::build(NavSettings::default(), [("floor", floor)]).unwrap();
+    let before = (mesh.version(), state_hash(&mesh));
+    let state: &dyn Reflect = &mesh;
+    let borrowed = state.as_any().unwrap().downcast_ref::<NavMesh>().unwrap();
+    assert!(borrowed.path(Vec3::new(2., 0., 2.), Vec3::new(8., 0., 8.)).is_ok());
+    assert_eq!(before, (mesh.version(), state_hash(&mesh)));
 }

@@ -1,9 +1,10 @@
 //! Snapshot of the visible resources and their slots for a draw list.
 mod lists;
-use super::world::Stream;
+use super::{probes::Input, world::Stream};
 use crate::{Content, Environment, Instance, LampShadow, Light, Material, Mesh, NodeId, Pose, Scene, Shadow, View};
 pub(super) use lists::{Lists, NEVER, Use};
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
@@ -93,11 +94,11 @@ impl Lamp {
         self.casts.or_else(|| self.light.spot.is_some_and(|s| s.shadow).then(LampShadow::default))
     }
 }
-fn visit(scene: &Scene, layers: u32, stream: &Stream, mut see: impl FnMut(NodeId, &crate::Node, Pose, usize)) {
+fn visit(input: Input<'_>, layers: u32, stream: &Stream, mut see: impl FnMut(NodeId, &crate::Node, Pose, usize)) {
     if let Some(frame) = &stream.cells {
-        frame.visit(scene, layers, see);
+        frame.visit(input.scene, layers, see);
     } else {
-        scene.visit(layers, |id, node, pose| see(id, node, pose, 0));
+        input.visit(layers, |id, node, pose| see(id, node, pose, 0));
     }
 }
 
@@ -106,6 +107,7 @@ pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
     pub blockers: Option<Arc<crate::Blockers>>,
     pub panels: super::probes::Panels,
+    pub probe_input: Option<Arc<super::probes::Visible>>,
     pub lists: Option<Box<Lists>>,
     pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
@@ -126,6 +128,17 @@ impl Batch {
         assemblies: super::world::assembly::Assemblies,
         previous: Option<&Self>,
     ) -> Self {
+        Self::collect(Input::plain(scene), view, stream, assemblies, previous)
+    }
+
+    pub(super) fn collect(
+        input: Input<'_>,
+        view: &View,
+        stream: &Stream,
+        assemblies: super::world::assembly::Assemblies,
+        previous: Option<&Self>,
+    ) -> Self {
+        let scene = input.scene;
         // Copies are most of a list, and nearly all of them are the same as before.
         let mut known: HashMap<NodeId, &Object> = HashMap::new();
         for o in previous
@@ -166,7 +179,7 @@ impl Batch {
                 result.materials.len() - 1
             })
         };
-        visit(scene, view.layers, stream, |id, node, pose, order| {
+        visit(input, view.layers, stream, |id, node, pose, order| {
             if view.environment.mirror.is_some() && !scene.reflected(id) {
                 return;
             }
@@ -306,17 +319,32 @@ impl Batch {
         result.assemblies = assemblies;
         result.sky = view.environment.behind().map(&mut material);
         result.post = view.environment.post().map(material);
-        result.update_panels(scene, &view.environment);
+        if stream.cells.is_some() {
+            result.probe_input = previous.and_then(|old| old.probe_input.clone());
+            result.update_panels(scene, view);
+        }
         result
     }
 
     /// Only when adopting a draw list, never while following a pending view.
-    pub fn update_panels(&mut self, scene: &Scene, env: &Environment) {
+    pub fn update_panels(&mut self, scene: &Scene, view: &View) {
+        let env = &view.environment;
         let Some(lists) = &self.lists else { return };
-        self.panels = super::probes::Panels::visible(env, |id| {
+        let old = self.probe_input.take();
+        let objects = &self.instances;
+        // Nothing waits outside cells.
+        let shown = |id, listed: &dyn Fn(std::ops::Range<usize>) -> bool| {
             let Some(cell) = scene.cell(id) else { return scene.get(id).is_some() };
-            let Some(i) = lists.cell(Some(&cell.name)) else { return false };
-            self.instances[lists.cells[i].nodes.clone()].iter().any(|object| object.id == id)
+            lists.cell(Some(&cell.name)).is_some_and(|i| listed(lists.cells[i].nodes.clone()))
+        };
+        self.panels = super::probes::Panels::visible(env, |id| {
+            shown(id, &|nodes| objects[nodes].iter().any(|object| object.id == id))
+        });
+        // A picture has a few panels, but rays ask for each mesh.
+        let places: OnceCell<crate::NodeMap<usize>> = OnceCell::new();
+        self.probe_input = super::probes::Visible::adopt(scene, view, old, |id| {
+            let places = || places.get_or_init(|| objects.iter().enumerate().map(|(i, o)| (o.id, i)).collect());
+            shown(id, &|nodes| places().get(&id).is_some_and(|i| nodes.contains(i)))
         });
     }
 
@@ -368,7 +396,7 @@ impl Batch {
         let mut i = 0;
         let mut lamps = 0;
         let mut valid = true;
-        visit(scene, layers, stream, |id, node, pose, _| {
+        visit(Input::plain(scene), layers, stream, |id, node, pose, _| {
             if !valid || self.environment.mirror.is_some() && !scene.reflected(id) {
                 return;
             }

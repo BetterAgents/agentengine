@@ -38,7 +38,9 @@ mod tests;
 /// in each picture. `describe probes` has an example, and what to do when something is too dark.
 ///
 /// All that stands still throws light: meshes, terrain, lamps, the sun and the sky. Figures, moving bodies and whatever
-/// has [`Movable`] only take it. Give a moving wall [`BlocksLight`](crate::BlocksLight) to stop and reflect it too.
+/// has [`Movable`] only take it by default. Give a moving wall [`BlocksLight`](crate::BlocksLight) to stop and
+/// reflect it too. With `sky.rays.probes`, a card with ray queries also sees unmarked moving meshes and lamps.
+/// The marked walls keep their boxes on either path.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Component)]
 #[reflect(default)]
 pub struct Probes {
@@ -55,13 +57,13 @@ impl Default for Probes {
     }
 }
 
-/// The code moves it, changes its look or takes it away and brings it back. Then the light of [`Probes`] goes through it
-/// and through all that is attached to it, and a [`Decal`](crate::land::Decal) on the ground is not drawn on it. A body
+/// The code moves it, changes its look or takes it away and brings it back. The stored light of [`Probes`] goes through
+/// it and its children. Live ray probes can still see them. A [`Decal`](crate::land::Decal) on the ground skips it. A body
 /// that moves, a `character` and whoever has an `animator` or [`BlocksLight`](crate::BlocksLight) need no such mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
 pub struct Movable;
 
-/// The layer of the nodes that no picture shows: what stands still, once more, only for the probes. There nothing fades
+/// The layer of the nodes that no picture shows, only for the probes. There nothing fades
 /// before the camera or flashes after a hit, and land is as fine far away as it is near. So their light depends on the
 /// state alone.
 pub const LAYER: u32 = 1 << 31;
@@ -102,6 +104,8 @@ struct Group {
     mesh: render::Mesh,
     material: render::Material,
     shadow: bool,
+    moving: bool,
+    camera: Option<usize>,
     node: Option<NodeId>,
     now: Vec<Instance>,
     owners: Vec<Entity>,
@@ -130,12 +134,32 @@ impl Still {
         owner: Entity,
         (of, mesh, material, shadow): (usize, &render::Mesh, &render::Material, bool),
         copy: Instance,
+        moving: bool,
+        linked: bool,
     ) {
-        let is_same = |one: &Group| one.shadow == shadow && one.mesh.same(mesh) && one.material.same(material);
+        let camera = linked.then_some(of);
+        // Stage group indices fit in isize. Their complements are free.
+        let of = if moving { !of } else { of };
+        let is_same = |one: &Group| {
+            one.camera == camera
+                && one.moving == moving
+                && one.shadow == shadow
+                && one.mesh.same(mesh)
+                && one.material.same(material)
+        };
         let known = self.known.get(&of).copied().filter(|at| self.groups.get(*at).is_some_and(is_same));
         let at = known.or_else(|| self.groups.iter().position(is_same)).unwrap_or_else(|| {
             let (mesh, material) = (mesh.clone(), material.clone());
-            self.groups.push(Group { mesh, material, shadow, node: None, now: Vec::new(), owners: Vec::new() });
+            self.groups.push(Group {
+                mesh,
+                material,
+                shadow,
+                moving,
+                camera,
+                node: None,
+                now: Vec::new(),
+                owners: Vec::new(),
+            });
             self.groups.len() - 1
         });
         self.known.insert(of, at);
@@ -143,7 +167,7 @@ impl Still {
         self.groups[at].owners.push(owner);
     }
     /// Take over what was added since the last time. That is somebody who has changed in its place.
-    pub fn commit(&mut self, scene: &mut Scene) -> Option<Entity> {
+    pub fn commit(&mut self, scene: &mut Scene, camera: impl Fn(usize) -> Option<NodeId>) -> Option<Entity> {
         let mut changed = None;
         self.groups.retain_mut(|group| {
             let (now, owners) = (std::mem::take(&mut group.now), std::mem::take(&mut group.owners));
@@ -151,17 +175,24 @@ impl Still {
                 group.node.take().map(|node| scene.remove(node));
                 return false;
             }
+            let owner = group.camera.and_then(&camera);
             let Some(node) = group.node else {
                 let shadow = if group.shadow { Shadow::On } else { Shadow::Off };
                 let content = Node::from(MultiMesh::new(group.mesh.clone(), now)).material(group.material.clone());
-                group.node = Some(scene.add(Node { layers: LAYER, shadow, upright_normals: true, ..content }));
+                let id = scene.add(Node { layers: LAYER, shadow, upright_normals: true, ..content });
+                if group.moving {
+                    scene.set_probe_mover(id, true);
+                }
+                scene.set_probe_owner(id, owner);
+                group.node = Some(id);
                 return true;
             };
+            scene.set_probe_owner(node, owner);
             if let Content::MultiMesh(old) = &scene[node].content
                 && old.instances != now
             {
                 // One that came or went moves all others up. Only a change in place tells who it was.
-                if old.instances.len() == now.len() {
+                if !group.moving && old.instances.len() == now.len() {
                     let other = old.instances.iter().zip(&now).position(|(old, now)| old != now);
                     changed = changed.or(other.map(|i| owners[i]));
                 }
@@ -217,6 +248,17 @@ impl Still {
     }
 }
 
+/// GPU passes of the last finished picture. The shared work on lighting and
+/// bounces also appears in the box report when both are enabled.
+pub(crate) fn ray_cost(passes: &[(String, std::time::Duration)]) -> Option<f64> {
+    passes
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "trace probes" | "exclude probes" | "probe shadows"))
+        .map(|(_, duration)| duration.as_secs_f64() * 1000.)
+        .chain(blockers::cost(passes))
+        .reduce(|a, b| a + b)
+}
+
 /// How they were made, in a line.
 pub fn told(report: &ProbeReport) -> String {
     let within = report.inside;
@@ -224,6 +266,9 @@ pub fn told(report: &ProbeReport) -> String {
     match report.seconds {
         Some(seconds) => line += &format!(", worked out in {seconds:.2} s"),
         None => line += ", from a file of `.x/probes`",
+    }
+    if let Some(revision) = report.ray_revision {
+        line += &format!(", ray scene {revision}, {} primary queries", report.ray_queries);
     }
     if report.blockers > 0 {
         let state = if report.changed { "updated" } else { "unchanged" };

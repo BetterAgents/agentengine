@@ -18,13 +18,14 @@ A game can ask `sky.cover_at(tick, place)` even without drawing a picture.
   rise below 0.001 per metre uses 0.001. The shadow fades out while the sun sinks through the last two
   degrees, and a point on or above the plane gets none. Local shadow maps and their fade do not limit how
   far this reaches. Lamps and ambient light stay as they were.
-- Set `draw` for the visible sky to follow the same plane. Towards the horizon the clouds become an even
-  haze of their mean color, which ends three degrees below it. Further down is the original sky. The ambient
-  light in the air of `Environment::air` turns from the blue of the sky to the grey of the clouds by their
-  amount, equally bright. Surfaces keep theirs. Lakes, metal and all else that reflects the distant sky still
-  show it clear, because its prepared cube has no clouds. A planar reflection keeps the light on the land. Each probe
-  box and room uses the mean sunlight at 64 places in it, in steps of 1/256, without another bake. The
-  recipe [cloud-shadows](../../docs/recipes/cloud-shadows.md) has an example.
+- Set `draw` for the visible sky to follow the same plane. Towards the horizon the clouds become an even haze of
+  their mean color, which ends three degrees below it. Further down is the original sky. The ambient light in
+  the air of `Environment::air` turns from that of the sky to that of the clouds by their amount, in color and
+  brightness, while the eye is below them. So mist and clouds meet at the horizon. Surfaces keep theirs. Lakes,
+  metal and all else that reflects the distant sky still show it clear, because its prepared cube has no clouds.
+  A planar reflection keeps the light on the land. Each probe box and room uses the mean sunlight at 64 places
+  in it, in steps of 1/256, without another bake. The recipe
+  [cloud-shadows](../../docs/recipes/cloud-shadows.md) has an example.
 
 The layer is one 512 by 512 texture of two bytes per texel with ten levels, 699,050 bytes in all.
 The renderer reuses the last two seeds. Panning or changing the offsets, shade, size, height and

@@ -288,6 +288,7 @@ struct Entry {
     id: NodeId,
     node: Node,
     reflected: bool,
+    probe_mover: bool,
     lamp_mask: Option<u32>,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
@@ -300,6 +301,7 @@ pub struct Scene {
     roots: Vec<NodeId>,
     pub(crate) standby: Option<NodeId>,
     cells: Option<NodeMap<DrawCell>>,
+    probe_owners: Option<NodeMap<NodeId>>,
     pub(crate) distant: Option<std::sync::Arc<[crate::DistantBlock]>>,
     pub(crate) rooms: Option<std::sync::Arc<Rooms>>,
     pub(crate) blockers: Option<std::sync::Arc<Blockers>>,
@@ -328,6 +330,7 @@ impl Scene {
         self.roots.clear();
         self.standby = None;
         self.cells = None;
+        self.probe_owners = None;
         self.distant = None;
         self.rooms = None;
         self.blockers = None;
@@ -359,6 +362,39 @@ impl Scene {
             self.revision += 1;
             e.revision = self.revision;
         }
+    }
+    /// Include this node on its probe layers only for live ray lighting.
+    /// It never enters a stored bake. Children keep their own choice.
+    pub fn set_probe_mover(&mut self, id: NodeId, moving: bool) {
+        if let Some(e) = self.nodes.get_mut(id.index).and_then(Option::as_mut)
+            && e.id == id
+            && e.probe_mover != moving
+        {
+            e.probe_mover = moving;
+            self.revision += 1;
+            e.revision = self.revision;
+        }
+    }
+    /// Whether this node is left out of the stored bake.
+    pub fn probe_mover(&self, id: NodeId) -> bool {
+        self.entry(id).is_some_and(|e| e.probe_mover)
+    }
+    /// Keep a probe-only copy with the camera node it represents during cell uploads.
+    /// A removed owner stays absent until its copy is removed or explicitly rebound.
+    pub fn set_probe_owner(&mut self, id: NodeId, owner: Option<NodeId>) {
+        if self.entry(id).is_none() || self.probe_owner(id) == owner {
+            return;
+        }
+        if let Some(owner) = owner {
+            self.probe_owners.get_or_insert_with(Default::default).insert(id, owner);
+        } else if let Some(owners) = &mut self.probe_owners {
+            owners.remove(&id);
+        }
+        self.revision += 1;
+    }
+    /// The camera node this probe-only copy follows, if any.
+    pub fn probe_owner(&self, id: NodeId) -> Option<NodeId> {
+        self.probe_owners.as_ref()?.get(&id).copied()
     }
     /// Which local lamps can light this surface, or which surfaces a lamp can light.
     /// The two masks must share a bit. None uses the node's visibility layers as before.
@@ -538,6 +574,7 @@ impl Scene {
             parent,
             node,
             reflected: true,
+            probe_mover: false,
             lamp_mask: None,
             children: Vec::new(),
         });
@@ -577,6 +614,9 @@ impl Scene {
         let mut todo = vec![id];
         while let Some(n) = todo.pop() {
             self.drop_cell(n);
+            if let Some(owners) = &mut self.probe_owners {
+                owners.remove(&n);
+            }
             if self.standby == Some(n) {
                 self.standby = None;
             }
