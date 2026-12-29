@@ -539,11 +539,6 @@ fn what_no_file_tells_says_where_to_write_it() -> Result<()> {
     Ok(())
 }
 
-fn shader(root: &Path, name: &str, text: &str) {
-    std::fs::create_dir_all(root.join("shaders")).unwrap();
-    std::fs::write(root.join("shaders").join(format!("{name}.wgsl")), text).unwrap();
-}
-
 #[test]
 fn shaders_are_read_again_while_a_map_streams() -> Result<()> {
     let _alone = software_world();
@@ -555,5 +550,58 @@ fn shaders_are_read_again_while_a_map_streams() -> Result<()> {
     shader(root.path(), "studio", "//! pass=sky\nthis is no shader");
     let faults = host.reload();
     assert!(faults.iter().any(|fault| fault.file.ends_with("studio.wgsl")), "{faults:?}");
+    Ok(())
+}
+
+/// Green, and as bright as the number says.
+const GREEN: &str = "//! numbers bright=1
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.color = vec3f(0.0, at.my.bright, 0.0);
+    return look;
+}";
+
+fn shader(root: &Path, name: &str, text: &str) {
+    std::fs::create_dir_all(root.join("shaders")).unwrap();
+    std::fs::write(root.join("shaders").join(format!("{name}.wgsl")), text).unwrap();
+}
+
+#[test]
+fn a_surface_function() -> Result<()> {
+    let root = files("", "mesh.ball.radius = 0.4\nmaterial.shader = 'green'");
+    shader(root.path(), "green", GREEN);
+    travel("function", root.path())
+}
+
+#[test]
+fn a_surface_function_that_code_gives_and_an_edit_brings() -> Result<()> {
+    let _alone = software_world();
+    let root = files("", "mesh.ball.radius = 0.4");
+    shader(root.path(), "green", GREEN);
+    let mut host = open(root.path())?;
+    host.take(&shot())?;
+    let ready = made(&mut host)?;
+    let wear = |host: &mut Host<Field>, name: &str, bright| -> Result<Pixels> {
+        let world = &mut host.session.state.game.map.world;
+        let one = world.find("box").unwrap();
+        let own = world.get_mut::<crate::Material>(one).unwrap();
+        (own.shader, own.numbers) = (Some(name.into()), [("bright".to_owned(), bright)].into());
+        host.take(&shot())
+    };
+    assert!(wear(&mut host, "green", 0.2)? != wear(&mut host, "green", 0.9)?);
+    assert_eq!(made(&mut host)?, ready);
+    // A function that is new needs its pipelines, and one that has changed gets them again.
+    shader(root.path(), "red", &GREEN.replace("0.0, at.my.bright", "at.my.bright, 0.0"));
+    assert_eq!(host.reload(), []);
+    let red = wear(&mut host, "red", 0.9)?;
+    assert_eq!(host.composer.stage.shaders_of(host.session.state.game.map.world.find("box").unwrap()), ["surface/red"]);
+    let ready = made(&mut host)?;
+    assert!(red != wear(&mut host, "green", 0.9)?);
+    arrive(&mut host)?;
+    host.take(&shot())?;
+    assert_eq!(made(&mut host)?, ready);
+    shader(root.path(), "red", GREEN);
+    assert_eq!(host.reload(), []);
+    assert!(wear(&mut host, "red", 0.9)? == wear(&mut host, "green", 0.9)?);
     Ok(())
 }

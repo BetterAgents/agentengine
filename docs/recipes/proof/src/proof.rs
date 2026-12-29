@@ -1,7 +1,7 @@
 //! Plays a recipe.
 use crate::kit_files as kit;
 use crate::problem::Problem;
-use crate::recipes::{ENGINE, Parts, new_game, recipe, template};
+use crate::recipes::{ENGINE, OWN, Parts, new_game, recipe, template};
 use crate::step::{self, Action, Step};
 use agentengine_game::{Game, Play, Sight};
 use agentengine_reflect::{Reader, Reflect, find};
@@ -95,7 +95,7 @@ fn lay(recipe: &Recipe, parts: &Parts) -> Result<PathBuf> {
     }
     let wanted: BTreeSet<&str> = files.keys().chain(copies.keys()).map(String::as_str).collect();
     for (path, file) in kit::files_in(&folder) {
-        if path.starts_with("assets/") && !wanted.contains(path.as_str()) {
+        if OWN.iter().any(|own| path.starts_with(own)) && !wanted.contains(path.as_str()) {
             let _ = fs::remove_file(file);
         }
     }

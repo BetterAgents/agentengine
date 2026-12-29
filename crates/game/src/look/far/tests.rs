@@ -326,3 +326,14 @@ fn a_named_coat_replaces_model_materials_and_keeps_its_texture_mean() {
         assert_eq!(part.edge, 0.);
     }
 }
+
+#[test]
+fn a_surface_function_leaves_its_plain_color_to_the_distance() {
+    let mut world = World::new();
+    let one = world.spawn("one");
+    let color = Color::rgb(0.8, 0.3, 0.1);
+    let own = Material { shader: Some("lava".into()), ..Material::color(color) };
+    world.with(one, Mesh::cube(1.)).with(one, own);
+    let parts = collect(&world, &empty(), Vec3::ZERO, &[], 0.).unwrap();
+    assert_eq!(parts[0].surface().color, color);
+}

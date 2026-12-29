@@ -1138,6 +1138,8 @@ pub struct Painter {
     /// Of what is in front of particles in a flat world.
     above: Tessellator,
     shaders: std::path::PathBuf,
+    /// The surface functions that the renderer has got.
+    functions: Option<Arc<crate::functions::Functions>>,
     fine: bool,
     timings: Vec<(String, Duration)>,
     /// What the last picture of a scene was made of.
@@ -1192,7 +1194,8 @@ impl Painter {
             sprites: None,
             effects: Effects::default(),
             above: Tessellator::default(),
-            shaders: root.join("shaders"),
+            shaders: root.join(crate::functions::FOLDER),
+            functions: None,
             fine,
             timings: Vec::new(),
             drawn: None,
@@ -1314,6 +1317,7 @@ impl Painter {
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
                     None => {
+                        self.functions = None;
                         let mut new = renderer(&self.gpu, &self.shaders, quality)?;
                         // A figure can come later also without a map, which prepares its own below.
                         if composer.map.is_none() {
@@ -1324,6 +1328,12 @@ impl Painter {
                         self.renderer.insert(new)
                     }
                 };
+                // Before anything loads, and after an edit in `reload`.
+                let functions = composer.library.functions();
+                if self.functions.as_ref().is_none_or(|known| !Arc::ptr_eq(known, &functions)) {
+                    renderer.set_functions(functions.all().to_vec())?;
+                    self.functions = Some(functions);
+                }
                 renderer.set_ray_overlay(false);
                 if view.environment.rays.is_some() {
                     renderer.prepare_rays(&self.gpu);
@@ -1881,9 +1891,21 @@ impl Painter {
     }
 
     /// Read the shaders again. After a fault the old ones stay.
-    pub fn reload(&mut self, stage: &Scene) -> Result<()> {
+    pub fn reload(&mut self, stage: &Scene, library: &Library) -> Result<()> {
         let size = [64, 64];
         let Some(renderer) = &mut self.renderer else { return Ok(()) };
+        let functions = library.functions();
+        let known = self.functions.replace(functions.clone());
+        // The scene is as it was, and can still show one whose file is gone.
+        let gone = known.iter().flat_map(|known| known.all()).filter(|one| functions.get(one.name()).is_none());
+        let all = functions.all().iter().chain(gone).take(agentengine_render::FUNCTIONS).cloned();
+        renderer.set_functions(all.collect())?;
+        let is_new = |name: &str| known.as_ref().is_none_or(|known| known.get(name).is_none());
+        if self.map_shaders.is_some() && functions.all().iter().any(|one| is_new(one.name())) {
+            // A map has every pipeline before it begins to play, so it loads again.
+            (self.renderer, self.map_shaders) = (None, None);
+            return Ok(());
+        }
         // A map uploads nothing for the layer of the probes, and refuses a camera that asks for it.
         let view = View { layers: !probes::LAYER, ..View::to(&Texture::target(size[0], size[1])?)? };
         #[cfg(not(feature = "packaged"))]

@@ -30,6 +30,8 @@ pub struct Parts {
 
 /// The files where lines without a name of their own belong.
 const SCENE: &str = "assets/scenes/main.toml";
+/// The folders of a game with files that a recipe can bring.
+pub const OWN: [&str; 2] = ["assets/", "shaders/"];
 
 impl Parts {
     pub fn of(recipe: &Recipe) -> Result<Self, String> {
@@ -124,10 +126,10 @@ impl Parts {
                     add(|parts| &mut parts.scripts, scene.to_owned(), at, &[script]);
                 }
             }
-            // A file that is no TOML: a talk, a table.
+            // A file that is no TOML: a talk, a table, a shader.
             "text" => {
                 let place = lines.first().and_then(|line| line.strip_prefix("# In `")?.strip_suffix("`:"));
-                if let Some(place) = place.filter(|place| place.starts_with("assets/")) {
+                if let Some(place) = place.filter(|place| OWN.iter().any(|own| place.starts_with(own))) {
                     add(|parts| &mut parts.files, place.to_owned(), at + 1, &lines[1..]);
                 }
             }

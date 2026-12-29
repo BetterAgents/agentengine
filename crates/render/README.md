@@ -23,7 +23,7 @@ fn tile(scene: &mut Scene, parent: NodeId, mesh: Mesh) -> Result<NodeId> {
 | Node3D | `let id = scene.add(Node::default())`, `scene.child(id, node)?` |
 | MeshInstance3D | `scene.add(mesh)`, with `Mesh::single(surface)?` or `Mesh::new(surfaces)?` |
 | MultiMeshInstance3D | `scene.add(MultiMesh::new(mesh, instances))`, visible count is `Option<usize>` |
-| ShaderMaterial | `params!`, `Material::new(p)`, `set(p)?` or `edit(closure)?` |
+| ShaderMaterial | `params!`, `Material::new(p)`, `set(p)?` or `edit(closure)?`. With a surface `Function`: `set_functions`, `Material::with_function` |
 | material_override | `scene[id].material_override = Some(m)`, then surface overrides, then mesh materials |
 | next_pass | `m.next_pass = Some(next.into())` |
 | render_priority | `m.priority` and `scene[id].priority` |

@@ -15,7 +15,7 @@ impl Mask {
     /// Read the resolved surface. A cutout can come from a model file, a named material or the entity.
     pub(crate) fn new(material: &Material) -> Option<Arc<Self>> {
         let canopy = material.shader() == "canopy";
-        if !canopy && !material.shader().contains("_cut") {
+        if !canopy && !crate::functions::is_cutout(material) {
             return None;
         }
         let mut picture = None;

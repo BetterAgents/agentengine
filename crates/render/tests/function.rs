@@ -120,7 +120,7 @@ fn a_function_that_changes_nothing_keeps_every_byte() -> Result<()> {
                 stage.wear(thing, Material::new(soft));
                 let before = stage.draw()?;
                 stage.wear(thing, Material::with_function("plain", ours));
-                assert_eq!(before == stage.draw()?, true, "{samples} {alone} {unshaded} {normal_scale} {range:?}");
+                assert!(before == stage.draw()?, "{samples} {alone} {unshaded} {normal_scale} {range:?}");
                 assert!(!alone || count(&before, |[r, _, b]| r > b + 30) > 100);
                 made += 1;
             }
@@ -265,7 +265,7 @@ fn functions_cost_nothing_where_there_are_none() -> Result<()> {
     let pipelines = |functions: &[(&str, &str)]| -> Result<usize> {
         let mut stage = Stage::new(1, functions)?;
         stage.load()?;
-        Ok(stage.gpu.pipelines_made() as usize)
+        Ok(stage.gpu.pipelines_made())
     };
     let without = pipelines(&[])?;
     // One with all lamps and one with the sun alone.

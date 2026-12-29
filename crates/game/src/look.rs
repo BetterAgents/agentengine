@@ -271,6 +271,8 @@ pub enum MaterialField {
     Waterline,
     Weather,
     Polish,
+    Shader,
+    Numbers,
 }
 
 /// The effect of time and exposure on a static surface.
@@ -374,6 +376,13 @@ pub struct Material {
     /// and changes nothing without, so a surface can have it in every scene.
     #[reflect(added)]
     pub polish: bool,
+    /// A surface function of the game: `lava` is `fn surface(at: Point) -> Look` in `shaders/lava.wgsl`. It changes the
+    /// color, metal, light and normal of a solid surface. See `recipes own-surface`.
+    #[reflect(added)]
+    pub shader: Option<String>,
+    /// Its numbers by name, for example `{ heat = 2 }`. The others are as in the first line of the file.
+    #[reflect(added)]
+    pub numbers: BTreeMap<String, f32>,
 }
 
 impl Default for Material {
@@ -406,6 +415,8 @@ impl Default for Material {
             cut: 0.,
             through: 0.,
             polish: false,
+            shader: None,
+            numbers: BTreeMap::new(),
         }
     }
 }

@@ -11,6 +11,7 @@ mod bank;
 mod fight;
 #[cfg(not(feature = "packaged"))]
 mod footing;
+mod functions;
 mod land;
 mod layers;
 mod leaves;
