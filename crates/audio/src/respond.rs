@@ -309,7 +309,9 @@ impl Response {
 
     /// Start a different room with the same prepared filters. The mixer
     /// fades to it and checks its load again, even at the same level. Sounds
-    /// from before keep their tail. A bake shortened during preparation still has that length.
+    /// from before keep their tail if both responses have the same rate and
+    /// the slot was not emptied with `None` in between. A bake shortened
+    /// during preparation still has that length.
     /// Keep the result for that room and adjust it with [`Self::with_level`].
     pub fn for_room(&self) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -317,7 +319,7 @@ impl Response {
     }
 
     /// The same response at a new wet level from 0 to 4. Shares all filters with the original.
-    /// A level change in a playing slot takes 512 frames and preserves echoes still on their way.
+    /// A level change in a playing slot takes 512 response frames and preserves echoes still on their way.
     pub fn with_level(&self, level: f32) -> Result<Self> {
         if !(0. ..=4.).contains(&level) {
             return Err(Fault::new(format!("invalid response level {level}")).fix("use a level from 0 to 4"));
@@ -999,8 +1001,8 @@ mod tests {
                 ("four directions", diffuse),
                 ("stereo recording", last.unwrap()),
             ];
-            for (name, response) in cases {
-                let mut unit = Unit::new(&Place::Response(response), RATE);
+            for (name, response) in &cases {
+                let mut unit = Unit::new(&Place::Response(response.clone()), RATE);
                 let mut costs = Vec::with_capacity(1200);
                 // Fill both rings before taking any samples.
                 for _ in 0..640 {
@@ -1017,24 +1019,36 @@ mod tests {
             }
 
             // Replace the response at each phase of the late part, with a
-            // whole fade in between. Count the call of the game as well.
-            let (mut c, mut mixer) = crate::Mixer::new(RATE);
-            let (mut calls, mut fades) = (Vec::new(), Vec::new());
-            for i in 0..80 {
-                let place = Some(Place::Response(replaced.for_room()));
-                let start = Instant::now();
-                c.room(0, place).unwrap();
-                calls.push(start.elapsed().as_secs_f64() * 1e6);
-                for block in 0..25 + i % 8 {
+            // whole fade in between. Small device blocks do the same work in
+            // one of several callbacks, so compare their peaks with their time.
+            for size in [64, 128, 512] {
+                let mut unit = Unit::new(&Place::Response(replaced.clone()), RATE);
+                let mut steady = Vec::new();
+                for _ in 0..4 * RATE as usize / size {
                     let start = Instant::now();
-                    mixer.mix(black_box(&mut output));
-                    if i > 0 && block < 16 {
-                        fades.push(start.elapsed().as_secs_f64() * 1e6);
+                    unit.process(black_box(&input[..size]), black_box(&mut output[..size]));
+                    steady.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+                let (mut c, mut mixer) = crate::Mixer::new(RATE);
+                let (mut calls, mut fades) = (Vec::new(), Vec::new());
+                for i in 0..80 {
+                    let place = Some(Place::Response(replaced.for_room()));
+                    let start = Instant::now();
+                    c.room(0, place).unwrap();
+                    calls.push(start.elapsed().as_secs_f64() * 1e6);
+                    for block in 0..(25 + i % 8) * 512 / size {
+                        let start = Instant::now();
+                        mixer.mix(black_box(&mut output[..size]));
+                        if i > 0 && block < 16 * 512 / size {
+                            fades.push(start.elapsed().as_secs_f64() * 1e6);
+                        }
                     }
                 }
+                eprintln!("{size} frames last {:.0} us", size as f64 * 1e6 / f64::from(RATE));
+                report(&format!("{seconds} s, steady, {size} frames"), steady);
+                report(&format!("{seconds} s, mixer during a replacement, {size} frames"), fades);
+                report(&format!("{seconds} s, Controller::room before {size} frames"), calls);
             }
-            report(&format!("{seconds} s, Controller::room"), calls);
-            report(&format!("{seconds} s, mixer during a replacement, 512 frames"), fades);
         }
     }
 }

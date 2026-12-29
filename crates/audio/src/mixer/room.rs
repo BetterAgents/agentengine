@@ -17,6 +17,8 @@ pub(super) struct Slot {
     unit: Option<Box<Unit>>,
     next: Option<Box<Unit>>,
     pending: Option<Option<Box<Unit>>>,
+    /// The slot was to be empty since the last fade began. The next response starts anew.
+    forget: bool,
     change: Change,
     gain: Ramp,
     fed: Ramp,
@@ -48,6 +50,7 @@ impl Default for Slot {
             unit: None,
             next: None,
             pending: None,
+            forget: false,
             change: Change::Steady,
             gain: unity(),
             fed: Ramp::default(),
@@ -74,8 +77,10 @@ impl Slot {
             self.unit = unit;
             self.fed = Ramp::default();
             self.fed.to([1.; 2]);
+            self.forget = false;
             return None;
         }
+        self.forget |= unit.is_none();
         if matches!(self.change, Change::Cross { at: 1.., .. }) {
             return self.pending.replace(unit).flatten();
         }
@@ -111,6 +116,7 @@ impl Slot {
             let mut n = output.len() - offset;
             if let Change::Cross { at, length, follows } = &mut self.change {
                 if *length == 0
+                    && !std::mem::take(&mut self.forget)
                     && let (Unit::Response(old), Some(Unit::Response(new))) = (&mut **unit, self.next.as_deref_mut())
                     && new.follow(old)
                 {
@@ -198,6 +204,7 @@ impl Slot {
         } else {
             self.fed = Ramp::default();
             self.fed.to([1.; 2]);
+            self.forget = false;
         }
         if let Some(unit) = self.pending.take() {
             let spent = self.enter(unit);
@@ -562,31 +569,153 @@ mod tests {
         }
     }
 
+    /// Moments in every phase of the late part. The last one needs the old response for longer than the fade.
+    const MOMENTS: [usize; 5] = [30000, 30700, 32100, 33500, 33800];
+
+    /// Replace one response by another on a steady send.
+    fn replaced(old: &Response, new: &Response, at: usize) -> Vec<Frame> {
+        let (mut c, mut m) = steady();
+        c.room(0, Some(Place::Response(old.clone()))).unwrap();
+        let mut out = vec![[0.; 2]; 60000];
+        m.mix(&mut out[..at]);
+        c.room(0, Some(Place::Response(new.clone()))).unwrap();
+        // The old response goes back as soon as the late part has moved over.
+        let (soon, rest) = out[at..].split_at_mut(16 * BLOCK);
+        m.mix(soon);
+        c.collect();
+        assert_eq!(c.responses, 1);
+        m.mix(rest);
+        out
+    }
+
+    fn largest_step(out: &[Frame]) -> f32 {
+        out.windows(2).flat_map(|p| [0, 1].map(|ear| (p[1][ear] - p[0][ear]).abs())).fold(0., f32::max)
+    }
+
     #[test]
     fn a_long_tail_changes_without_a_hole_or_a_step() {
         // Left and right share a steady send. What one loses the other gains.
         let old = recording(&[(0, [1., 0.]), (20000, [1., 0.])]);
         let new = recording(&[(0, [0., 1.]), (20000, [0., 1.])]);
-        for at in [30000, 30700, 32100, 33800] {
-            let (mut c, mut m) = steady();
-            c.room(0, Some(Place::Response(old.clone()))).unwrap();
-            let mut out = vec![[0.; 2]; 60000];
-            m.mix(&mut out[..at]);
-            c.room(0, Some(Place::Response(new.clone()))).unwrap();
-            // The old response goes back as soon as the late part has moved over.
-            let (soon, rest) = out[at..].split_at_mut(16 * BLOCK);
-            m.mix(soon);
-            c.collect();
-            assert_eq!(c.responses, 1);
-            m.mix(rest);
+        for at in MOMENTS {
+            let out = replaced(&old, &new, at);
             let full = out[at - 1][0] - 0.125;
             assert!(full > 0.08);
-            for (i, pair) in out[at - 1..].windows(2).enumerate() {
-                let sum = pair[1][0] + pair[1][1] - 0.25;
+            for (i, frame) in out[at..].iter().enumerate() {
+                let sum = frame[0] + frame[1] - 0.25;
                 assert!((sum - full).abs() < 1e-5, "{sum} instead of {full}, {i} frames after {at}");
-                assert!((0..2).all(|ear| (pair[1][ear] - pair[0][ear]).abs() < 4e-5), "step {i} frames after {at}");
             }
+            assert!(largest_step(&out[at - 1..]) < 4e-5, "replaced at {at}");
             assert!(out[59999][0] == 0.125);
+        }
+    }
+
+    #[test]
+    fn a_late_part_comes_and_goes_without_a_step() {
+        let long = |frame| recording(&[(0, frame), (20000, frame)]);
+        let short = |frame| recording(&[(0, frame)]);
+        for (old, new, level) in
+            [(long([1., 0.]), short([0., 1.]), 0.0625), (short([1., 0.]), long([0., 1.]), 0.125 * 0.5f32.sqrt())]
+        {
+            for at in MOMENTS {
+                let out = replaced(&old, &new, at);
+                let step = largest_step(&out[at - 1..]);
+                assert!(step < 4e-5, "replaced at {at}, step {step}");
+                let [left, right] = out[59999];
+                assert!(left == 0.125 && (right - 0.125 - level).abs() < 1e-6, "{left} {right}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_part_keeps_the_level_of_the_response_that_made_it() {
+        let dry = recording(&[(0, [0., 1.])]);
+        // Nothing sounded in the old room, so nothing may come from it.
+        for at in MOMENTS.map(|at| at - 25000) {
+            let out = answers(&scene(3.).with_level(0.).unwrap(), &[(at, &dry)], RATE, 40000);
+            let peak = out[at..].iter().flatten().fold(0f32, |peak, x| peak.max(x.abs()));
+            assert!(peak < 1e-6, "{peak} from a silent room replaced at {at}");
+        }
+        let long = recording(&[(0, [1., 0.]), (20000, [1., 0.])]);
+        let place = |response: &Response, level| Some(Place::Response(response.with_level(level).unwrap()));
+        for at in MOMENTS {
+            // A level that still glides reaches its end in the late part too.
+            let (mut c, mut m) = steady();
+            c.room(0, place(&long, 1.)).unwrap();
+            let mut out = vec![[0.; 2]; 60000];
+            m.mix(&mut out[..at]);
+            c.room(0, place(&long, 0.)).unwrap();
+            c.room(0, place(&dry, 1.)).unwrap();
+            m.mix(&mut out[at..]);
+            assert!(largest_step(&out[at - 1..]) < 2.5e-4);
+            let left = out[at + 512..].iter().fold(0f32, |peak, x| peak.max((x[0] - 0.125).abs()));
+            assert!(left < 1e-6, "{left} after the level went to zero at {at}");
+
+            // The new level holds for what the new response makes, at any time.
+            for after in [100, 3000, 9000, 13000] {
+                let (mut c, mut m) = steady();
+                c.room(0, place(&long, 0.5)).unwrap();
+                let mut out = vec![[0.; 2]; 60000];
+                m.mix(&mut out[..at]);
+                assert!((out[at - 1][0] - 0.125 - 0.0625 * 0.5f32.sqrt()).abs() < 1e-6);
+                let next = long.for_room();
+                c.room(0, place(&next, 1.)).unwrap();
+                m.mix(&mut out[at..at + after]);
+                c.room(0, place(&next, 0.)).unwrap();
+                m.mix(&mut out[at + after..]);
+                let step = largest_step(&out[at - 1..]);
+                assert!(step < 2.5e-4, "level {after} frames after {at}, step {step}");
+                assert_eq!(out[at + 13000 + 600], [0.125; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slot_forgets_what_it_heard_only_after_none() {
+        // The knock comes back after 1.5 s, long after each change.
+        let old = recording(&[(0, [1., 0.]), (70000, [1., 0.])]);
+        let new = recording(&[(0, [0., 1.]), (72000, [0., 1.])]);
+        let other = recording(&[(0, [1., 1.])]);
+        let (old, new, other) = (Some(&old), Some(&new), Some(&other));
+        // Requests with the frames to mix before each of them.
+        type Request<'a> = (usize, Option<&'a Response>);
+        let cases: [(&[Request], bool); 9] = [
+            (&[(0, new)], true),
+            (&[(0, other), (0, new)], true),
+            (&[(0, other), (1000, new)], true),
+            (&[(0, None), (0, new)], false),
+            (&[(0, None), (0, other), (0, new)], false),
+            (&[(0, None), (1000, new)], false),
+            (&[(0, None), (9000, new)], false),
+            (&[(0, other), (1000, None), (0, new)], false),
+            (&[(0, other), (1000, None), (0, other), (500, new)], false),
+        ];
+        for (which, (requests, kept)) in cases.into_iter().enumerate() {
+            let (mut c, mut m) = Mixer::new(RATE);
+            let air = Air { rooms: [1., 0.], ..Default::default() };
+            let clip = Clip::generated(RATE, vec![[0.125; 2]; 700]).unwrap();
+            let mut out = vec![[0.; 2]; 100000];
+            let place = |response: Option<&Response>| response.map(|r| Place::Response(r.for_room()));
+            c.room(0, place(old)).unwrap();
+            c.play(Player { air, ..Default::default() }, clip.clone()).unwrap();
+            m.mix(&mut out[..5000]);
+            for &(frames, response) in requests {
+                crate::allocation::no_heap(|| m.mix(&mut out[..frames]));
+                c.room(0, place(response)).unwrap();
+            }
+            crate::allocation::no_heap(|| m.mix(&mut out[..30000]));
+            crate::allocation::no_heap(|| m.mix(&mut out));
+            let peak = out.iter().flatten().fold(0f32, |peak, x| peak.max(x.abs()));
+            assert_eq!(peak > 0.01, kept, "case {which}, peak {peak}");
+            assert!(kept || peak < 1e-7, "case {which}, peak {peak}");
+
+            // It is forgotten once. The next direct change keeps the tail again.
+            c.play(Player { air, ..Default::default() }, clip).unwrap();
+            m.mix(&mut out[..5000]);
+            c.room(0, place(new)).unwrap();
+            m.mix(&mut out[..30000]);
+            m.mix(&mut out);
+            assert!(out.iter().any(|frame| frame[1] > 0.01), "case {which}");
         }
     }
 }

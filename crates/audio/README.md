@@ -40,14 +40,14 @@ listener transforms. The simulation has no audio dependency.
   `controller.response_stats(slot)` gives the accepted seconds and limit flag.
   Up to eight responses may be active, waiting or being returned. A full queue
   leaves the last request in place. Retry next frame.
-- Responses crossfade over 150 ms. The new one also answers to what the slot heard before, so tails stay. Its part
-  after 8192 frames follows within 24 blocks of 512. Both need the same rate, and `None` or a network ends the tail.
-  Early taps turn with the listener. `turn_room(slot, direction)` steers the whole return in world space. A zero
-  vector spreads it around the listener and a unit vector puts it on one side.
-- `Player.air` sets the initial sound. Call `Playback::set_air` each picture
-  without a command. `Air.rooms` sends a share to each room. `Air::behind(wall)`
-  sets gain and cutoff together. `Air.from` replaces a spatial player's position.
-  `Air.pitch` multiplies its pitch by 0.5 to 2 and glides over 1024 frames.
+- Responses crossfade over 150 ms. At equal response rates the new one also answers to the last six seconds, so tails
+  stay, also with `for_room()`. `None` forgets them: send it first for a teleport, a cut or a load. The part after
+  8192 frames follows within 24 blocks of 512 response frames, 0.26 s at 48 kHz and 1.5 s at 8 kHz. A further change
+  waits for up to 16 of them. Early taps turn with the listener. `turn_room(slot, direction)` steers the whole return
+  in world space. A zero vector spreads it around the listener and a unit vector puts it on one side.
+- `Player.air` sets the initial sound. Call `Playback::set_air` each picture without a command. `Air.rooms` sends a
+  share to each room. `Air::behind(wall)` sets gain and cutoff together. `Air.from` replaces a spatial player's
+  position. `Air.pitch` multiplies its pitch by 0.5 to 2 and glides over 1024 frames.
 - `Player.at` begins a play at a `Moment`, when another player reaches a point in
   its source. `stop_at` ends several there, to the sample. `Player.after` adds up
   to ten seconds after the moment. Pause freezes that delay. The countdown for

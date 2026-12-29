@@ -349,9 +349,10 @@ impl Controller {
         Ok(())
     }
     /// What answers in one of the [`ROOMS`] slots: each play says with [`Air::rooms`] how much it sends
-    /// there. Responses of one rate crossfade over 150 ms, and the new one also answers to the last
-    /// six seconds, so tails go on. Changes between networks fade out first. Repeating an accepted
-    /// request leaves the current echo alone.
+    /// there. Responses crossfade over 150 ms. At equal response rates the new one also answers to the
+    /// last six seconds, so tails go on, also with [`Response::for_room`]. `None` forgets them: send it
+    /// before the new place at a teleport, a cut or a load. Changes between networks fade out first.
+    /// Repeating an accepted request leaves the current echo alone.
     pub fn room(&mut self, slot: usize, room: Option<Place>) -> Result<()> {
         if slot >= ROOMS {
             return Err(Fault::new(format!("there is no room {slot}")).fix(format!("use a slot below {ROOMS}")));
@@ -371,7 +372,7 @@ impl Controller {
             && old.level != new.level
             && old.same_filters(new)
         {
-            // A new unit would forget echoes that have not arrived yet.
+            // The filters are the same. No need for a new unit and a crossfade.
             self.send(Command::RoomLevel(slot, new.level))?;
             self.rooms[slot] = wanted;
             return Ok(());
