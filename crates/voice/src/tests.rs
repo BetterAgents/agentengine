@@ -216,6 +216,56 @@ fn mute_and_leave_stay_silent_as_packets_keep_arriving() -> Result {
 }
 
 #[test]
+fn worker_forwards_the_final_audio_only_while_the_slot_stays_open() {
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Advance,
+        More(u8),
+        Last(u8, usize),
+    }
+    struct Watch(Sender<Event>);
+    impl Ear for Watch {
+        fn advance(&mut self) {
+            self.0.send(Event::Advance).unwrap();
+        }
+        fn push(&mut self, speaker: u8, _: &[f32]) {
+            self.0.send(Event::More(speaker)).unwrap();
+        }
+        fn push_last(&mut self, speaker: u8, mono: &[f32]) {
+            self.0.send(Event::Last(speaker, mono.len())).unwrap();
+        }
+        fn waiting(&self, _: u8) -> usize {
+            0
+        }
+    }
+    let (sender, events) = mpsc::channel();
+    let voice = manual(Box::new(Watch(sender)));
+    let wire = Wire::default();
+    let mut ports = Ports { controls: &voice.controls, line: &wire };
+    let mut listener = Listener::new();
+    wire.offer(packets(1, false).pop().unwrap());
+    for _ in 0..3 {
+        listener.step(&wire, &mut ports);
+    }
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [Event::Advance, Event::Advance, Event::Advance, Event::Last(0, FRAME)]
+    );
+
+    // The worker may have decoded a final packet before the control
+    // change. Its handoff must observe the same gate as ordinary audio.
+    voice.set(0, 0.);
+    voice.set(0, 1.);
+    voice.reset(2);
+    ports.push_last(0, &[0.5]);
+    ports.push_last(2, &[0.5]);
+    ports.push_last(3, &[0.5]);
+    voice.controls.lock().unwrap().stop = true;
+    ports.push_last(3, &[0.5]);
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), [Event::Last(3, 1)]);
+}
+
+#[test]
 fn a_control_change_during_codec_work_discards_the_old_output_in_both_directions() {
     let (wire, _, ear, samples) = devices();
     // Hold the worker between taking the commands and handing off its results.

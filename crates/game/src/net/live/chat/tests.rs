@@ -257,6 +257,39 @@ fn a_block_follows_a_rejoining_identity_but_not_the_next_occupant_of_its_slot() 
 }
 
 #[test]
+fn a_stalled_device_reports_local_overrun_without_replacing_another_fault() -> Result {
+    use agentengine_net::peer::Switch;
+    use agentengine_voice::{Ear, FRAME};
+    let folder = tempfile::tempdir()?;
+    let (profile, _) = Profile::open("test", folder.path(), None)?;
+    let settings = crate::Voice { on: true, ..crate::Voice::off() };
+    let mut chat = Chat::new(HOST, &settings, profile, Switch::default().voice());
+    // Feed the device directly so the loss counter is independent of
+    // arrival jitter and the operating system's loopback scheduling.
+    chat.roster = VoiceRoster { peers: [HOST, 2, 0, 0, 0, 0, 0, 0], revision: 1, ..Default::default() };
+    chat.hearing.sources[1] = Some(crate::Place::Everywhere);
+    chat.grant(2, 0);
+    let _idle = chat.output.source(1);
+    for _ in 0..10 {
+        chat.output.push(1, &[0.5; FRAME]);
+    }
+    assert_eq!(chat.output.queued(1), 10 * FRAME);
+    assert!(chat.state().fault.is_none());
+    chat.output.push(1, &[-0.5; FRAME]);
+    assert_eq!(chat.output.queued(1), FRAME);
+    let state = chat.state();
+    assert!(state.fault.unwrap().cause.contains("voice output for player 2 overflowed"));
+    assert_eq!(state.speakers[1].lost, 0);
+    chat.fault = Some(Fault::new("earlier problem").fix("retry"));
+    assert_eq!(chat.state().fault.unwrap().cause, "earlier problem");
+    chat.fault = None;
+    chat.edit(2, Change::Mute(true))?;
+    assert_eq!(chat.output.reading(1), (0., false));
+    assert!(chat.state().fault.is_none());
+    Ok(())
+}
+
+#[test]
 fn a_rejected_voice_bind_keeps_the_same_revision_and_other_speech() -> Result {
     let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let mut host = Endpoint::host_in(home.path(), 23, None, Route::local(), true)?;

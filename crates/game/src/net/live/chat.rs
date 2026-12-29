@@ -84,14 +84,26 @@ impl Chat {
 
     /// Input diagnostics and per-slot playout. Levels follow samples drained
     /// by the device after local gain. The decoder's delay excludes any
-    /// extra hardware buffering, including the cold-start silence.
+    /// extra hardware buffering. A cold stream can wait for the next
+    /// callback and start partway into it. Reads up to 1,024 frames
+    /// are covered at 8 kHz and above. Beyond the 200 ms PCM capacity
+    /// a stalled output loses old speech and reports a playback fault
+    /// until the slot clears. Packet loss counts are unaffected.
     pub fn state(&self) -> State {
         let mut state = self.worker.as_ref().map(Voice::state).unwrap_or_default();
         for (i, report) in state.speakers.iter_mut().enumerate() {
             if self.current.listen & (1 << i) == 0 {
                 *report = Default::default();
             } else {
-                report.level = self.output.audible(i);
+                let (level, overrun) = self.output.reading(i);
+                report.level = level;
+                if overrun && state.fault.is_none() {
+                    let peer = self.roster.peers[i];
+                    state.fault = Some(
+                        Fault::new(format!("the voice output for player {peer} overflowed"))
+                            .fix("choose a smaller output buffer or a faster audio device"),
+                    );
+                }
             }
         }
         if let Some(problem) = self.fault.as_ref().or(self.capture.fault.as_ref()) {

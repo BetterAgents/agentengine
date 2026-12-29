@@ -115,9 +115,15 @@ impl Source {
         matches!(&self.data, Data::Live(reader) if reader.drained())
     }
 
-    pub(crate) fn begin_live(&mut self, paused: bool) -> bool {
+    pub(crate) fn begin_live(&mut self, paused: bool, request: Option<(usize, u32)>) -> bool {
         match &mut self.data {
-            Data::Live(reader) => reader.begin(paused),
+            Data::Live(reader) => {
+                let reset = reader.begin(paused);
+                if !paused && let Some((remaining, device)) = request {
+                    reader.prepare(remaining, self.rate, device);
+                }
+                reset
+            }
             _ => false,
         }
     }

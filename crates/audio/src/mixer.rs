@@ -695,7 +695,7 @@ impl Voice {
             return false;
         }
         if self.paused && self.gain.left == 0 {
-            self.begin_live(true);
+            self.begin_live(true, None);
             if self.source.live_drained() {
                 return false;
             }
@@ -904,7 +904,7 @@ impl Mixer {
                     if v.player.id == id && !v.stopping {
                         if v.paused && !paused {
                             // Include input queued after the last paused block.
-                            v.begin_live(true);
+                            v.begin_live(true, None);
                         }
                         v.paused = paused;
                         if paused {
@@ -972,7 +972,7 @@ impl Mixer {
         self.sync_rate();
         // 128 frames at the highest supported ratio fit the decode ring.
         for block in output.chunks_mut(OFFLINE_BLOCK) {
-            self.schedule(block.len());
+            self.schedule(block.len(), 0);
             for voice in &mut self.voices {
                 voice.prefetch(block.len(), self.rate);
             }
@@ -982,10 +982,19 @@ impl Mixer {
     /// Bounded callback work. All queues, voices, filters and bus storage
     /// are provisioned off this thread, including places to return dead voices.
     pub fn mix(&mut self, output: &mut [Frame]) {
+        let n = output.len();
+        self.mix_part(output, n);
+    }
+
+    /// A device callback may be split into several scratch buffers. A
+    /// paced live input needs the remaining device request, including the
+    /// other buffers, even though scheduling still uses one block at a time.
+    pub(crate) fn mix_part(&mut self, output: &mut [Frame], mut remaining: usize) {
         self.sync_rate();
         for block in output.chunks_mut(BLOCK) {
-            self.schedule(block.len());
+            self.schedule(block.len(), remaining);
             self.render(block);
+            remaining -= block.len();
         }
     }
 
@@ -994,10 +1003,10 @@ impl Mixer {
     }
 
     /// Capture one pitch per voice before either prefetch or moment prediction.
-    fn schedule(&mut self, n: usize) {
+    fn schedule(&mut self, n: usize, remaining: usize) {
         self.commands();
         for voice in &mut self.voices {
-            voice.listen();
+            voice.listen(remaining, self.rate);
         }
         for index in 0..self.voices.len() {
             let voice = &self.voices[index];

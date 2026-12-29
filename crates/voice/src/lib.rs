@@ -102,6 +102,11 @@ pub trait Ear: Send {
     fn advance(&mut self) {}
     /// Append samples at [`RATE`].
     fn push(&mut self, speaker: u8, mono: &[f32]);
+    /// Append the end of a talkspurt. A device that reserves audio for
+    /// the next read can play these samples without waiting for more.
+    fn push_last(&mut self, speaker: u8, mono: &[f32]) {
+        self.push(speaker, mono);
+    }
     /// Samples queued for this speaker on the clock described by
     /// [`Self::read_bound`]. If that clock feeds a separate device buffer,
     /// count its extra delay separately when measuring end to end.
@@ -132,7 +137,7 @@ pub struct State {
     pub capture: Capture,
     /// Playout for each of the eight voice slots.
     pub speakers: [Speaker; 8],
-    /// Last capture problem, or the listener's latest packet fault.
+    /// Last capture, packet or playout problem.
     pub fault: Option<Fault>,
 }
 
@@ -339,16 +344,25 @@ impl Line for Ports<'_> {
     }
 }
 
+impl Ports<'_> {
+    fn deliver(&self, speaker: u8, write: impl FnOnce(&mut dyn Ear)) {
+        let mut controls = self.controls.lock().unwrap();
+        if !controls.stop && controls.clear & (1 << speaker) == 0 {
+            write(&mut *controls.ear);
+        }
+    }
+}
+
 impl Ear for Ports<'_> {
     fn advance(&mut self) {
         self.controls.lock().unwrap().ear.advance();
     }
 
     fn push(&mut self, speaker: u8, mono: &[f32]) {
-        let mut controls = self.controls.lock().unwrap();
-        if !controls.stop && controls.clear & (1 << speaker) == 0 {
-            controls.ear.push(speaker, mono);
-        }
+        self.deliver(speaker, |ear| ear.push(speaker, mono));
+    }
+    fn push_last(&mut self, speaker: u8, mono: &[f32]) {
+        self.deliver(speaker, |ear| ear.push_last(speaker, mono));
     }
     fn waiting(&self, speaker: u8) -> usize {
         self.controls.lock().unwrap().ear.waiting(speaker)

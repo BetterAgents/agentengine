@@ -16,7 +16,6 @@ const RESERVE: usize = FRAME / 2 + 1024;
 // A device frame need not be a source frame. At 8 kHz the same 1,024
 // device frames draw six times as many 48 kHz samples.
 const MAX_BOUND: usize = FRAME / 2 + 1024 * 6;
-const PRIME: [f32; MAX_BOUND - FRAME] = [0.; MAX_BOUND - FRAME];
 
 struct Channel {
     input: LiveIn,
@@ -24,6 +23,7 @@ struct Channel {
     // A device read can consume 128 ms in one call. The decoder still
     // releases one 10 ms block per worker step into that physical FIFO.
     planned: usize,
+    overrun: bool,
     levels: Levels,
     #[cfg(not(feature = "packaged"))]
     direct: bool,
@@ -45,15 +45,12 @@ struct Levels {
 }
 
 impl Levels {
-    fn append(&mut self, silence: usize, samples: &[f32]) {
-        if silence > 0 {
-            self.bins.push_back((silence, 0.));
-        }
+    fn append(&mut self, samples: &[f32]) {
         for block in samples.chunks(RATE as usize / 1000) {
             let peak = block.iter().fold(0f32, |peak, x| peak.max(x.abs()));
             self.bins.push_back((block.len(), peak));
         }
-        self.waiting += silence + samples.len();
+        self.waiting += samples.len();
     }
 
     fn take(&mut self, mut drained: usize) -> f32 {
@@ -71,7 +68,18 @@ impl Levels {
         peak
     }
 
-    fn heard(&mut self, waiting: usize, bound: usize) -> f32 {
+    fn heard(&mut self, input: &mut LiveIn, bound: usize) -> f32 {
+        let waiting = input.waiting();
+        if waiting < self.waiting {
+            let silence = input.take_silence();
+            if silence != 0 {
+                // A cold start follows a gap. Discard any expired meter
+                // readings from before it and follow the actual prefix.
+                self.take(self.ready);
+                self.bins.push_front((silence, 0.));
+                self.ready = silence;
+            }
+        }
         self.ready += self.waiting.saturating_sub(waiting);
         self.waiting = waiting;
         // After a stall, discard expired readings rather than reporting a
@@ -91,6 +99,7 @@ impl Channel {
     fn clear(&mut self) {
         self.input.clear();
         self.planned = 0;
+        self.overrun = false;
         self.levels.bins.clear();
         self.levels.waiting = 0;
         self.levels.ready = 0;
@@ -143,6 +152,7 @@ impl Output {
             input,
             gain: 0.,
             planned: 0,
+            overrun: false,
             levels: Levels::default(),
             #[cfg(not(feature = "packaged"))]
             direct: false,
@@ -160,14 +170,19 @@ impl Output {
 
     /// Peak due in this playout step after the listener's gain. Neither
     /// oversized callbacks nor repeated queries can advance the clock.
+    #[cfg(any(test, not(feature = "packaged")))]
     pub fn audible(&self, slot: usize) -> f32 {
-        let mut channels = self.channels.lock().unwrap();
-        let Some(channel) = channels[slot].as_mut().filter(|c| c.input.connected()) else { return 0. };
-        let level = channel.levels.heard(channel.input.waiting(), self.bound.load(Ordering::Relaxed)) * channel.gain;
-        if level > 1e-6 { level.min(1.) } else { 0. }
+        self.reading(slot).0
     }
 
-    /// Physical FIFO depth, including the hardware reserve.
+    pub fn reading(&self, slot: usize) -> (f32, bool) {
+        let mut channels = self.channels.lock().unwrap();
+        let Some(channel) = channels[slot].as_mut().filter(|c| c.input.connected()) else { return (0., false) };
+        let level = channel.levels.heard(&mut channel.input, self.bound.load(Ordering::Relaxed)) * channel.gain;
+        (if level > 1e-6 { level.min(1.) } else { 0. }, channel.overrun)
+    }
+
+    /// Physical PCM depth. Device-side startup silence costs no FIFO space.
     #[cfg(test)]
     pub fn queued(&self, slot: u8) -> usize {
         self.channels.lock().unwrap()[usize::from(slot)].as_ref().map_or(0, |c| c.input.waiting())
@@ -207,15 +222,45 @@ impl Output {
             channel.input.clear();
         }
     }
+
+    fn write(&mut self, speaker: u8, mono: &[f32], last: bool) {
+        let mut channels = self.channels.lock().unwrap();
+        let Some(Some(channel)) = channels.get_mut(usize::from(speaker)) else { return };
+        let bound = self.bound.load(Ordering::Relaxed);
+        for _ in 0..2 {
+            channel.levels.heard(&mut channel.input, bound);
+            if bound > STEP && (last || channel.levels.waiting == 0) {
+                // Only the device knows its current callback size. Leave
+                // room for one worker step when more speech is expected.
+                // A later talkspurt cannot delay an earlier final packet.
+                channel.input.reserve(if last { 0 } else { STEP });
+            }
+            if channel.input.push(mono) == mono.len() {
+                if bound > STEP {
+                    channel.planned += mono.len();
+                }
+                channel.levels.append(mono);
+                return;
+            }
+            // After an overrun discard the stale audio and retry once.
+            channel.clear();
+            channel.overrun = true;
+        }
+    }
 }
 
 impl Ear for Output {
     fn advance(&mut self) {
-        for channel in self.channels.lock().unwrap().iter_mut().flatten() {
+        let mut channels = self.channels.lock().unwrap();
+        let bound = self.bound.load(Ordering::Relaxed);
+        for channel in channels.iter_mut().flatten() {
+            if bound > STEP && channel.planned == 0 && channel.levels.waiting != 0 {
+                channel.input.reserve(0);
+            }
             channel.planned = channel.planned.saturating_sub(STEP);
             channel.levels.reported = 0;
             channel.levels.peak = 0.;
-            channel.levels.heard(channel.input.waiting(), self.bound.load(Ordering::Relaxed));
+            channel.levels.heard(&mut channel.input, bound);
         }
     }
 
@@ -241,27 +286,11 @@ impl Ear for Output {
     }
 
     fn push(&mut self, speaker: u8, mono: &[f32]) {
-        let mut channels = self.channels.lock().unwrap();
-        let Some(Some(channel)) = channels.get_mut(usize::from(speaker)) else { return };
-        // Only the hardware FIFO needs the cold-start reserve. Including
-        // it in the decoder's bound would request future packets as soon
-        // as a large, infrequent callback drains it.
-        let bound = self.bound.load(Ordering::Relaxed);
-        let prime = &PRIME[..bound.saturating_sub(FRAME)];
-        for _ in 0..2 {
-            let queued = channel.input.waiting();
-            channel.levels.heard(queued, bound);
-            let silence = if queued == 0 { prime } else { &[] };
-            if channel.input.push(silence) == silence.len() && channel.input.push(mono) == mono.len() {
-                if bound > STEP {
-                    channel.planned += mono.len();
-                }
-                channel.levels.append(silence.len(), mono);
-                return;
-            }
-            // After an overrun discard the stale audio and retry once.
-            channel.clear();
-        }
+        self.write(speaker, mono, false);
+    }
+
+    fn push_last(&mut self, speaker: u8, mono: &[f32]) {
+        self.write(speaker, mono, true);
     }
 }
 
@@ -313,9 +342,9 @@ mod tests {
             // The first packet just missed the 128 ms callback. Each
             // subsequent packet arrives on its own 20 ms deadline.
             let markers = [0.25, -0.5, 0.75, -0.25, 0.5];
-            for tick in 0..13 {
+            for tick in 0usize..13 {
                 ear.advance();
-                if tick % 2 == 0 && tick / 2 < markers.len() {
+                if tick.is_multiple_of(2) && tick / 2 < markers.len() {
                     ear.push(1, &[markers[tick / 2]; FRAME]);
                 }
             }
@@ -333,9 +362,8 @@ mod tests {
         }
 
         #[test]
-        fn a_final_packet_starts_in_the_first_available_callback_at_every_phase() -> agentengine_core::Result {
-            let mut packet = generated()?;
-            packet.last = true;
+        fn variable_starts_preserve_signed_packets_and_a_silent_middle_packet() -> agentengine_core::Result {
+            let markers = [0.25, -0.5, 0., -0.25, 0.5];
             for rate in [8_000, 16_000, 44_100, 48_000] {
                 let step = rate as usize / 100;
                 for size in [step, 1024] {
@@ -344,40 +372,126 @@ mod tests {
                         let mut ear = Output::device();
                         ear.rate(rate);
                         let _playing = controller.play(Player::default(), ear.source(1))?;
+                        let mut frames = vec![[0.; 2]; size];
+                        let mut mixed = vec![0.; phase];
+                        for tick in 0usize..32 {
+                            ear.advance();
+                            if tick.is_multiple_of(2) && tick / 2 < markers.len() {
+                                let packet = [markers[tick / 2]; FRAME];
+                                if tick / 2 + 1 == markers.len() {
+                                    ear.push_last(1, &packet);
+                                } else {
+                                    ear.push(1, &packet);
+                                }
+                            }
+                            while mixed.len() < (tick + 1) * step {
+                                mixer.mix(&mut frames);
+                                mixed.extend(frames.iter().map(|s| s[0]));
+                            }
+                        }
+                        let start = mixed.iter().position(|s| s.abs() > 0.001).unwrap();
+                        assert!(start <= size + step, "{rate} Hz, {size} frames, phase {phase}: {start}");
+                        for (packet, expected) in markers.into_iter().enumerate() {
+                            let center = start + (packet * 2 + 1) * step;
+                            let middle = &mixed[center - step / 4..center + step / 4];
+                            assert!(
+                                middle.iter().all(|s| (s - expected).abs() < 0.01),
+                                "{rate} Hz, {size} frames, phase {phase}, packet {packet}, center {}",
+                                mixed[center]
+                            );
+                        }
+                        assert_eq!((ear.queued(1), ear.reading(1).1), (0, false));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_new_talkspurt_cannot_delay_an_unread_end_marker() -> agentengine_core::Result {
+            let (mut controller, mut mixer) = Mixer::new(8_000);
+            let mut ear = Output::device();
+            ear.rate(8_000);
+            let _playing = controller.play(Player::default(), ear.source(1))?;
+            ear.push_last(1, &[0.5; FRAME]);
+            ear.advance();
+            ear.advance();
+            ear.push(1, &[-0.5; FRAME]);
+            let mut frames = [[0.; 2]; 1024];
+            mixer.mix(&mut frames);
+            assert!(frames[80][0] > 0.4 && frames[240][0] < -0.4);
+            Ok(())
+        }
+
+        #[test]
+        fn a_final_packet_starts_in_the_first_available_callback_at_every_phase() -> agentengine_core::Result {
+            let mut packet = generated()?;
+            for rate in [8_000, 16_000, 44_100, 48_000] {
+                let step = rate as usize / 100;
+                for (size, count) in [(step, 1), (step, 5), (1024, 1), (1024, 5), (2048, 1)] {
+                    let mut phases = vec![0, size / 2, (2 * step) % size, (2 * step - 1) % size];
+                    phases.sort_unstable();
+                    phases.dedup();
+                    for phase in phases {
+                        let (mut controller, mut mixer) = Mixer::new(rate);
+                        let mut ear = Output::device();
+                        ear.rate(rate);
+                        let _playing = controller.play(Player::default(), ear.source(1))?;
                         let wire = Queue::default();
-                        wire.send(&packet);
                         let mut listener = Listener::new();
                         let mut callback = phase;
                         let mut handed = None;
-                        let mut onset = None;
+                        let mut mixed = vec![0.; phase];
                         let mut frames = vec![[0.; 2]; size];
-                        for tick in 0..40 {
+                        for tick in 0usize..40 {
                             let now = tick * step;
+                            if tick.is_multiple_of(2) && tick / 2 < count {
+                                packet.number = (tick / 2) as u16;
+                                packet.last = tick / 2 + 1 == count;
+                                wire.send(&packet);
+                            }
                             listener.step(&wire, &mut ear);
                             if listener.state()[1].decoded != 0 {
                                 handed.get_or_insert(now);
                             }
                             while callback < now + step {
                                 mixer.mix(&mut frames);
-                                if let Some(i) = frames.iter().position(|f| f[0].abs() > 0.0001) {
-                                    onset.get_or_insert(callback + i);
-                                }
+                                mixed.extend(frames.iter().map(|s| s[0]));
                                 callback += size;
                             }
                         }
                         let handed = handed.unwrap();
                         let read = phase + handed.saturating_sub(phase).div_ceil(size) * size;
-                        let onset = onset.unwrap();
+                        let onset = mixed.iter().position(|s| s.abs() > 0.0001).unwrap();
                         let ms = |n: usize| 1000. * n as f64 / f64::from(rate);
                         eprintln!(
-                            "{rate} Hz, {size} frames, phase {phase}: handoff {:.2} ms, device wait {:.2} ms, first audible {:.2} ms",
+                            "{rate} Hz, {size} frames, phase {phase}, {count} packets: handoff {:.2} ms, device wait {:.2} ms, in block {:.2} ms, first audible {:.2} ms",
                             ms(handed),
                             ms(read - handed),
+                            ms(onset - read),
                             ms(onset)
                         );
                         assert_eq!(handed, 2 * step);
-                        assert!((read..read + step).contains(&onset));
+                        let state = listener.state()[1];
+                        assert_eq!((state.decoded, state.lost, state.late, state.filled), (count as u64, 0, 0, 0));
+                        assert!(!ear.reading(1).1);
+                        if count == 1 {
+                            assert!((read..read + step).contains(&onset));
+                        }
+                        // At 10 ms per callback the full onset fits inside
+                        // 40 ms. A wider read can itself exceed that bound.
+                        if size == step {
+                            assert!(onset <= 4 * step);
+                        }
                         assert!(onset <= size + 4 * step);
+                        for packet in 0..count {
+                            let begin = onset + packet * 2 * step;
+                            assert!(
+                                mixed[begin..begin + step].iter().any(|s| s.abs() > 0.001),
+                                "missing packet {packet}"
+                            );
+                        }
+                        assert!(mixed[onset + (count * 2 + 2) * step..].iter().all(|s| s.abs() < 1e-6));
                     }
                 }
             }
@@ -464,7 +578,7 @@ mod tests {
         }
 
         #[test]
-        fn a_final_packet_lights_the_meter_only_after_device_silence() -> agentengine_core::Result {
+        fn a_final_packet_lights_the_meter_on_its_first_read_and_clears_on_reuse() -> agentengine_core::Result {
             let (mut controller, mut mixer) = Mixer::new(16_000);
             let mut ear = Output::device();
             ear.rate(16_000);
@@ -481,19 +595,18 @@ mod tests {
                 let mut frames = [[0.; 2]; 160];
                 mixer.mix(&mut frames);
                 let peak = ear.audible(1);
-                if frames.iter().any(|frame| frame[0].abs() > 0.001) {
-                    assert!(peak > 0. && peak <= 0.5);
-                    assert_eq!(listener.state()[1].level, 0.);
+                if peak > 0. {
+                    assert!(peak <= 0.5 && frames.iter().any(|frame| frame[0].abs() > 0.001));
                     audible += 1;
                 } else if audible == 0 {
-                    assert_eq!(peak, 0.);
+                    assert!(frames.iter().all(|frame| frame[0].abs() <= 0.001));
                 }
             }
             assert!(audible >= 2);
             assert_eq!(ear.audible(1), 0.);
             for reset in [false, true] {
                 ear.push(1, &[0.5; FRAME]);
-                assert!(ear.queued(1) > ear.waiting(1));
+                assert_eq!((ear.queued(1), ear.waiting(1)), (FRAME, FRAME));
                 if reset {
                     listener.reset(1);
                 } else {
@@ -517,7 +630,7 @@ mod tests {
         let mut out = Output::new(RESERVE);
         let _playing = controller.play(Player::default(), out.source(1))?;
         out.push(1, &[0.5; FRAME]);
-        assert_eq!(out.queued(1), RESERVE);
+        assert_eq!(out.queued(1), FRAME);
         let mut first = [[0.; 2]; 1024];
         mixer.mix(&mut first);
         assert!(first[..RESERVE - FRAME].iter().all(|s| *s == [0.; 2]));
@@ -544,7 +657,7 @@ mod tests {
             let read = 1024 * (RATE / rate) as usize;
             assert_eq!(out.bound.load(Ordering::Relaxed), read + FRAME / 2);
             out.push(1, &[0.5; FRAME]);
-            assert_eq!(out.queued(1), read + FRAME / 2);
+            assert_eq!(out.queued(1), FRAME);
             let mut first = [[0.; 2]; 1024];
             mixer.mix(&mut first);
             assert!(first[1023][0] > 0.1);
@@ -566,9 +679,12 @@ mod tests {
         }
         out.push(2, &[-0.5; FRAME]);
         assert_eq!(out.waiting(2), FRAME);
+        assert!(out.reading(2).1);
         let mut read = [[0.; 2]; FRAME];
         mixer.mix(&mut read);
         assert!(read.iter().all(|s| s[0] <= 0.) && read[FRAME - 1][0] < -0.25);
+        out.clear(2);
+        assert_eq!(out.reading(2), (0., false));
         Ok(())
     }
 }

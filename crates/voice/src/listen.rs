@@ -417,7 +417,11 @@ impl Slot {
         let timing = Timing { delay, target, reserve, tail, uncertainty: (latest - available) as i64 };
         let (len, last) = stream.render(speaker, packet.as_ref(), following, timing, volume, report, &mut out)?;
         self.due = start + len as i64;
-        ear.push(speaker, &out[..len]);
+        if last {
+            ear.push_last(speaker, &out[..len]);
+        } else {
+            ear.push(speaker, &out[..len]);
+        }
         self.queued += len;
         // A large callback may drain this entire packet before the next step.
         // Distinguish that case from a file sink with no playback clock.

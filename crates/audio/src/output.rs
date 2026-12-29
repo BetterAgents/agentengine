@@ -74,9 +74,11 @@ impl Loan {
         let Some(mixer) = &mut self.mixer else { return };
         let start = Instant::now();
         let mut scratch = [[0.; 2]; 512];
+        let mut remaining = samples.len() / channels;
         for block in samples.chunks_mut(channels * 512) {
             let n = block.len() / channels;
-            mixer.mix(&mut scratch[..n]);
+            mixer.mix_part(&mut scratch[..n], remaining);
+            remaining -= n;
             for (out, &[l, r]) in block.chunks_exact_mut(channels).zip(scratch.iter()) {
                 if channels == 1 {
                     out[0] = T::from_sample(((l + r) * 0.5).clamp(-1., 1.));
@@ -226,6 +228,41 @@ impl Output for Cpal {
     fn advance(&mut self, frames: usize) {
         self.advance_with(frames, || {});
     }
+}
+
+#[test]
+fn a_live_start_spans_callback_chunks_without_allocating_or_carrying_over_a_clear() {
+    let (mut control, mixer) = Mixer::new(8_000);
+    let (back, _rx) = RingBuffer::new(1);
+    let mut loan = Loan { mixer: Some(mixer), back };
+    let (mut input, source) = crate::live_room(48_000, 0.2);
+    control.play(Default::default(), source).unwrap();
+    input.reserve(480);
+    assert_eq!(input.push(&[0.5; 960]), 960);
+    let mut frames = [0f32; 1024];
+    crate::allocation::no_heap(|| loan.write(&mut frames, 1));
+    assert!(frames[..944].iter().all(|&s| s == 0.));
+    assert!(frames[1023] > 0.1);
+    assert_eq!(input.take_silence(), 5664);
+    assert_eq!(input.take_silence(), 0);
+    assert!(input.waiting().abs_diff(480) <= 6);
+
+    // A clear between scratch blocks cancels even a partially played
+    // prefix. The new occupant has just one packet and starts at once.
+    let mixer = loan.mixer.as_mut().unwrap();
+    input.clear();
+    input.reserve(480);
+    input.push(&[0.5; 960]);
+    let mut block = [[0.; 2]; 512];
+    crate::allocation::no_heap(|| mixer.mix_part(&mut block, 1024));
+    assert!(block.iter().all(|&s| s == [0.; 2]));
+    assert_eq!(input.waiting(), 960);
+    input.clear();
+    input.push(&[-0.5; 960]);
+    crate::allocation::no_heap(|| mixer.mix_part(&mut block, 512));
+    assert!(block.iter().all(|s| s[0] <= 0.) && block[80][0] < -0.2);
+    assert_eq!(input.take_silence(), 0);
+    assert_eq!(input.waiting(), 0);
 }
 
 #[test]
