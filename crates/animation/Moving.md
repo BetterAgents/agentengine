@@ -131,7 +131,8 @@ nothing. A twist of nearly half a turn between two bones folds with each `skin`:
 
 A map prepares what all graphs in `assets/animations` ask for, so a figure of a later cell compiles nothing. To bend
 200 knights on the card of an Apple M5 Pro takes 0.22 ms linear, 0.28 ms mixed or dual, and with eight joints 0.25 ms
-linear and 0.56 ms dual.
+linear and 0.56 ms dual. `dual` also takes time of the processor for its bounds, more than `mixed`, in models with many
+joints.
 
 ## Other proportions
 

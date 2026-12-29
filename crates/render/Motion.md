@@ -5,8 +5,6 @@ Orange moves right, blue left, green down and violet up. Longer moves have stron
 colour. White mixed into a pixel means that less of the earlier picture can be
 trusted. For example, a grey strip behind a moving box is newly visible wall.
 A first picture with no earlier tick is still and rejects all history.
-A shot without a window and with the shutter closed has no earlier poses, so the
-bones of its figures start still.
 
 For a renderer, set `view.environment.vectors = Some(Default::default())` before
 loading. Set `MotionVectors::overlay` to see the field. Prepare any particles with
