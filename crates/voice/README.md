@@ -7,7 +7,7 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
 ## In a room
 
 - [`Voice::start`] takes an optional microphone, the shared line, the ear, an
-  optional [audio](../audio) output tap for echo cancellation, and [`How`].
+  optional [audio](../audio) output tap for echo cancellation, and [`How`]. [`Voice::headset`] leaves that out.
   With no microphone the worker still receives speech. Dropping its handle joins it.
 - Obtain local consent before the first `talk(true)`. That press arms capture,
   including with `How { open: true }`. Push to talk keeps a 200 ms tail on release.
@@ -33,8 +33,8 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
   slot's bounded packet queue and release any locks before passing the removed
   packets to `discarded`. Clear queued audio even on a quick mute and unmute.
 - [`Voice::state`] returns local input diagnostics, a fault if one occurred and
-  [`Speaker`] measurements per slot. The speaking level comes from decoded samples
-  after gain. Keep speech out of simulation, saves, recordings, logs and film.
+  [`Speaker`] measurements per slot. Lower the music while [`Capture::talking`].
+  The speaking level comes from decoded samples after gain. Keep speech out of simulation, saves, recordings, logs and film.
 
 ## Capture
 

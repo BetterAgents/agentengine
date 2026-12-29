@@ -1,6 +1,6 @@
 //! Local-only controls for one playing endpoint. Nothing here is replicated,
 //! visited by reflection or owned by a session snapshot.
-use super::super::voice::{Hearing, Mix, Output, Routes, Voices};
+use super::super::voice::{Hearing, Mix, Output, Routes, Voices, duck};
 use super::{
     Connection, Fault, Multiplayer, PLAYERS, PeerId, Result, Role, Session, absent, capture::Capture, media::Media,
     profile::Profile,
@@ -25,6 +25,7 @@ pub struct Chat {
     output: Output,
     gain: f32,
     duck_db: f32,
+    talk_duck_db: f32,
     // None if its files could not be read. Voice is off then.
     profile: Option<Profile>,
     media: Arc<Media>,
@@ -65,7 +66,8 @@ impl Chat {
             hearing: Hearing::default(),
             output,
             gain: if settings.gain.is_finite() { settings.gain.clamp(0., 2.) } else { 0. },
-            duck_db: if settings.duck_db.is_finite() { settings.duck_db.clamp(-90., 0.) } else { 0. },
+            duck_db: duck(settings.duck_db),
+            talk_duck_db: duck(settings.talk_duck_db),
             profile,
             media,
             worker,
@@ -188,8 +190,9 @@ impl Chat {
     }
 
     pub(crate) fn voices(&self) -> Voices {
-        let peak =
-            if self.duck_db < 0. { self.state().speakers.iter().map(|s| s.level).fold(0., f32::max) } else { 0. };
+        let own = !self.capture.headset && self.talk_duck_db < 0.;
+        let state = if own || self.duck_db < 0. { self.state() } else { State::default() };
+        let peak = if self.duck_db < 0. { state.speakers.iter().map(|s| s.level).fold(0., f32::max) } else { 0. };
         Voices {
             output: self.output.clone(),
             peers: self.roster.peers,
@@ -198,6 +201,7 @@ impl Chat {
             gain: self.gain,
             duck_db: self.duck_db,
             peak,
+            talk_db: if own && state.capture.talking { self.talk_duck_db } else { 0. },
         }
     }
 
@@ -387,6 +391,18 @@ impl<G: Multiplayer> Connection<G> {
         let worker = chat.worker.as_ref().ok_or_else(disabled)?;
         chat.capture.device(worker, name);
         Ok(())
+    }
+
+    /// Whether the player wears a headset. True removes no echo and leaves the music alone while this player talks.
+    /// Each room begins with `settings.voice.headset`, so tell it in every tick of `Multiplayer::local`. It can change
+    /// while the microphone is open, and speech that is being sent can click once then. Without voice it does nothing.
+    pub fn headset(&mut self, on: bool) {
+        let Some(chat) = self.chat() else { return };
+        if std::mem::replace(&mut chat.capture.headset, on) != on
+            && let Some(worker) = &chat.worker
+        {
+            worker.headset(on);
+        }
     }
 
     /// Immediately silence one player. The host also stops forwarding them to us.

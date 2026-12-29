@@ -4,7 +4,9 @@
 <!-- words: twist, wrist, forearm, candy wrapper, skinning, linear blend skinning, LBS, dual quaternion, DQS, volume loss, thin arm, thin elbow, thin knee, collapsing joint, corrective shape, corrective blend shape, twist bone, roll bone, skin weights, deformation -->
 
 A linear skin loses width where a bone twists against the next one. `twist = true` in the graph of the figure spreads
-the twist along the arms and legs, with a skin that stays linear.
+the twist along the arms and legs, with a skin that stays linear. The graphs of `animation/person` have it. A graph that
+a game has changed or written itself does not get it from `agentengine add`: write `twist = true` under `[figure]`
+there.
 
 First `agentengine add character/knight`. Here two knights aim, which turns the left hand far around, and the right one
 has it.
