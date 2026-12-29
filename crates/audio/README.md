@@ -27,11 +27,11 @@ listener transforms. The simulation has no audio dependency.
   listener basis. `Bus` zero is master. Each other bus sends to an earlier
   bus. There are 16 buses, 256 voices and 1024 command slots. Full queues
   return a Fault. Overlapping plays of one ID fade the oldest voices first.
-- `Controller::room(slot, Some(Reverb::CAVE))` puts a place into one of two slots:
+- `Controller::room(slot, Some(Place::Network(Reverb::CAVE)))` puts a place into one of two slots:
   early reflections and a tail of sixteen delays with a decay time for low, middle and
   high tones. `sized` and `lasting` fit one of the eight places to a size or a time.
   What a play sends there is `Air.rooms`, in `Player.air` at the start and with
-  `Playback::set_air` later. `Air.wall` muffles it. Neither takes a command, so call
+  `Playback::set_air` later. `Air::behind(wall)` sets gain and cutoff together. Neither takes a command, so call
   it for each play and picture. A slot that sounds fades out before it changes: use
   the two in turns to go from place to place. Without `air` no output bit changes.
 - `Player.at` begins a play at a `Moment`, when another player gets to a place in its

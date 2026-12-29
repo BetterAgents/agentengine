@@ -116,7 +116,7 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 17] = [
+pub const OVERLAYS: [&str; 18] = [
     "names",
     "bounds",
     "axes",
@@ -133,6 +133,7 @@ pub const OVERLAYS: [&str; 17] = [
     "blockers",
     "motion",
     "rays",
+    "sound",
     "textures",
 ];
 /// What a person sees with F3, one after the other.

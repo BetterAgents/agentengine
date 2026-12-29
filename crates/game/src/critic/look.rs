@@ -6,7 +6,7 @@ use super::ground::Grounds;
 use super::hands::Page;
 use super::solid::Solids;
 use super::sources::Sources;
-use super::tape::{Moment, Tape};
+use super::tape::{Hands, Moment, Tape};
 use super::text::Texts;
 use super::{Facts, Flaw, Flaws, Topic};
 use crate::any::AnyGame;
@@ -129,7 +129,7 @@ fn follows(place: &str, cause: &str) -> bool {
 /// The input of a tape, each once: actions, axes and commands.
 fn inputs<G: Game>(tape: &Tape<G>) -> Vec<String> {
     let mut all = BTreeSet::new();
-    for (controls, commands) in tape.hands() {
+    for Hands { controls, commands, .. } in tape.hands() {
         all.extend(controls.fingers().into_iter().filter(|(_, value)| value.abs() > 0.05).map(|(name, _)| name));
         for command in commands {
             let value = command.to_value();
