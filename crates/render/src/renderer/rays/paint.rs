@@ -253,7 +253,7 @@ impl Paint {
         };
         let name = material.shader();
         let model = name.starts_with("model") || name.starts_with("soft_model");
-        let soft = name == "soft" || name.starts_with("rich");
+        let soft = name == "soft" || name.starts_with("rich") || crate::Function::named(name).is_some();
         let copy = soft && number("alone", 0.) == 0.;
         let pictures = number("pictures", 0.) as u32;
         let orm = (name.starts_with("rich") && pictures & 2 != 0)

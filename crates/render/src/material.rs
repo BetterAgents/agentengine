@@ -137,6 +137,11 @@ impl Material {
             next_pass: None,
         }
     }
+    /// The same for the surface [`Function`](crate::Function) of this name. `params` are the fields of `Material` in
+    /// `include/function.wgsl`.
+    pub fn with_function<P: Params>(name: &str, params: P) -> Self {
+        Self { shader: crate::Function::shader(name).into(), ..Self::new(params) }
+    }
     pub fn shader(&self) -> &str {
         &self.shader
     }

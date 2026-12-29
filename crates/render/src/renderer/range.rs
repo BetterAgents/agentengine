@@ -147,7 +147,7 @@ mod tests {
             let source = std::fs::read_to_string(&file).unwrap_or_default();
             if ["opaque", "transparent", "sky", "post"].iter().any(|p| source.starts_with(&format!("//! pass={p}"))) {
                 let name = file.file_stem().unwrap_or_default().to_string_lossy();
-                check(&Kind::new(&gpu, folder, &name, None)?)?;
+                check(&Kind::new(&gpu, folder, &name, None, &[])?)?;
                 checked += 1;
             }
         }

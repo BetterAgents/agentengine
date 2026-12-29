@@ -796,6 +796,11 @@ impl Renderer {
         let r = &mut self.resources;
         r.programs.anticipate(gpu, &r.shaders, shader)
     }
+    /// The surface functions of the game, all that there are: each is prepared for every way that a picture is drawn. Call
+    /// before loading, or before [`Self::reload`] after an edit.
+    pub fn set_functions(&mut self, all: Vec<crate::Function>) -> Result<()> {
+        self.resources.programs.set_functions(all)
+    }
     #[cfg(test)]
     pub(in crate::renderer) fn probe_words(&self) -> Option<(&wgpu::Texture, &wgpu::Texture)> {
         self.baker.words()

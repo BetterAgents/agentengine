@@ -109,6 +109,15 @@ impl Function {
         let text = format!("{}\n{}", self.text, made(&self.numbers));
         agentengine_gpu::reflect_with(shell(folder), &self.file, &text)
     }
+    /// What [`Material::shader`](crate::Material::shader) says of a material with the function of this name. No shader of
+    /// the engine or of a project is called like that.
+    pub fn shader(name: &str) -> String {
+        format!("surface/{name}")
+    }
+    /// The function behind such a name.
+    pub fn named(shader: &str) -> Option<&str> {
+        shader.strip_prefix("surface/")
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
