@@ -28,8 +28,14 @@ const ENGINE: [(&str, &str); 10] = [
     ),
 ];
 
-/// The text for the game in this folder, and how many packages it names.
-pub fn of(folder: &Path, features: &[&str]) -> Result<(String, usize)> {
+/// A game can enable peers only for players, even when the exporter itself has no network.
+pub(super) struct Player {
+    pub notices: String,
+    pub packages: usize,
+    pub peers: bool,
+}
+
+pub(super) fn of(folder: &Path, features: &[&str]) -> Result<Player> {
     let mut command = super::cargo();
     command.args(["metadata", "--format-version", "1"]).args(features).current_dir(folder);
     if let Some(host) = host(folder) {
@@ -38,12 +44,13 @@ pub fn of(folder: &Path, features: &[&str]) -> Result<(String, usize)> {
     let done = command.output().map_err(|e| Fault::new(format!("cargo does not start: {e}")))?;
     if !done.status.success() {
         let cause = String::from_utf8_lossy(&done.stderr);
-        return Err(Fault::new(format!("cargo does not tell what the game is made of: {}", cause.trim())));
+        return Err(Fault::new(format!("cargo does not tell what the game is made of: {}", cause.trim()))
+            .fix(format!("if it does not know the feature: {}", super::FEATURES)));
     }
     let told: Value =
         serde_json::from_slice(&done.stdout).map_err(|e| Fault::new(format!("cargo tells what is no JSON: {e}")))?;
-    let used = used(&told);
-    Ok((text(&used), used.len()))
+    let (used, peers) = used(&told);
+    Ok(Player { notices: text(&used), packages: used.len(), peers })
 }
 
 /// The system that cargo builds for.
@@ -54,7 +61,7 @@ fn host(folder: &Path) -> Option<String> {
 }
 
 /// The packages of others in the program. What only builds or tests it is not in there.
-fn used(told: &Value) -> Vec<&Value> {
+fn used(told: &Value) -> (Vec<&Value>, bool) {
     let list = |value: &'_ Value| value.as_array().cloned().unwrap_or_default();
     let nodes: BTreeMap<String, Value> = list(&told["resolve"]["nodes"])
         .into_iter()
@@ -70,13 +77,24 @@ fn used(told: &Value) -> Vec<&Value> {
             }
         }
     }
-    let packages = told["packages"].as_array().into_iter().flatten();
+    let packages = told["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|package| package["id"].as_str().is_some_and(|id| found.contains(id)));
+    let peers = packages
+        .clone()
+        .filter(|package| package["name"] == "agentengine-game")
+        .filter_map(|package| nodes.get(package["id"].as_str()?))
+        .any(|node| {
+            node["features"].as_array().is_some_and(|features| features.iter().any(|feature| feature == "p2p"))
+        });
     let foreign = |package: &&Value| {
         let engine = package["name"].as_str().is_some_and(|name| name.starts_with("agentengine"));
         // Without a source it is a folder of the game itself.
-        !engine && !package["source"].is_null() && package["id"].as_str().is_some_and(|id| found.contains(id))
+        !engine && !package["source"].is_null()
     };
-    packages.filter(foreign).collect()
+    (packages.filter(foreign).collect(), peers)
 }
 
 fn text(used: &[&Value]) -> String {
@@ -140,7 +158,7 @@ fn packages_of_others_are_named_with_their_terms() {
         serde_json::json!({"id": id, "deps": deps.collect::<Vec<_>>()})
     };
     let web = || Value::from("registry");
-    let told = serde_json::json!({
+    let mut told = serde_json::json!({
         "packages": [package("game", Value::Null), package("agentengine-game", web()), package("bytes", web()),
             package("deep", web()), package("tester", web()), package("builder", web())],
         "resolve": {"root": "game", "nodes": [
@@ -148,7 +166,12 @@ fn packages_of_others_are_named_with_their_terms() {
             node("agentengine-game", &[("deep", Value::Null), ("builder", "build".into())]),
             node("bytes", &[]), node("deep", &[("bytes", Value::Null)]), node("tester", &[]), node("builder", &[])]}
     });
-    let used = used(&told);
+    let engine = &mut told["resolve"]["nodes"][1];
+    engine["features"] = serde_json::json!(["packaged"]);
+    assert!(!used(&told).1);
+    told["resolve"]["nodes"][1]["features"] = serde_json::json!(["packaged", "p2p"]);
+    let (used, peers) = used(&told);
+    assert!(peers);
     let names: Vec<&str> = used.iter().filter_map(|package| package["name"].as_str()).collect();
     assert_eq!(names, ["bytes", "deep"]);
     let text = text(&used);
