@@ -405,10 +405,9 @@ impl Shared {
         let mut fitted = self.fitted.lock().unwrap_or_else(PoisonError::into_inner);
         // The same skeleton can wear meshes whose morph targets come in a different order.
         let fits = |f: &Fitted| f.physical == physical && (self.rig.morphs.is_empty() || f.rig.morphs == to.morphs);
-        if let Some(known) = fitted
-            .iter()
-            .find(|f| fits(f) && (Arc::ptr_eq(&f.rig.skeleton, &to.skeleton) || f.rig.skeleton == to.skeleton))
-        {
+        let same = |f: &Fitted| Arc::ptr_eq(&f.rig.skeleton, &to.skeleton) || f.rig.skeleton == to.skeleton;
+        // Bodies of the same bones share keys, but each lies as high as it is thick.
+        if let Some(known) = fitted.iter().find(|f| fits(f) && f.rig.hull == to.hull && same(f)) {
             return Ok(known.rig.clone());
         }
         // A rebake contains only the bones of the model that asked for it. A
@@ -418,17 +417,19 @@ impl Shared {
         // after loading the models in a different order.
         let remade = fitted
             .iter()
-            .filter(|f| !physical && f.remade && fits(f) && f.rig.skeleton.bones == to.skeleton.bones)
+            .filter(|f| f.remade && fits(f) && (same(f) || !physical && f.rig.skeleton.bones == to.skeleton.bones))
             .map(|f| &*f.rig);
         let mut sources = std::iter::once(&self.rig).chain(remade);
         let seated = sources.find_map(|source| Some((source, retarget::seat(source, to)?)));
         let mut rig = Rig { clips: Vec::new(), facts: Vec::new(), ..to.clone() };
         let mut remade = false;
         if let Some((source, seat)) = seated {
+            let ground = retarget::Ground::new(&self.rig, to);
             let same = seat.rests.is_empty() && seat.bones.iter().all(Option::is_some);
             let seat = Arc::new(seat);
-            for (clip, facts) in source.clips.iter().zip(&source.facts) {
+            for (own, (clip, facts)) in self.rig.clips.iter().zip(source.clips.iter().zip(&source.facts)) {
                 let clip = retarget::seated(clip, &seat, source, to);
+                let clip = retarget::Ground::seek(ground.as_ref(), own, clip);
                 // A discarded track may have carried the entire figure along the ground.
                 let facts = if same {
                     Facts { carrier: facts.carrier.and_then(|bone| seat.bones[bone]), ..*facts }
