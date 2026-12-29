@@ -15,7 +15,7 @@ use agentengine_core::{Fault, Result};
 use invite::{Book, bad, local_address};
 use iroh::{
     Endpoint, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl,
-    endpoint::{Builder, presets},
+    endpoint::{Builder, QuicTransportConfig, presets},
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -24,6 +24,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 const PROTOCOL: &[u8] = b"agentengine/play/1";
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const VOICE_CHAT: &[u8] = &[crate::VOICE, 1];
+/// What QUIC takes of a stream before the other side has read it. It stands before every later event, and
+/// `RouteStats::queued` does not count it. So it is as small as a good line allows.
+const WINDOW: u32 = 32 * 1024;
 const GAME_SEND: usize = 16 * crate::DATAGRAM;
 
 // A plain room keeps the original hello and reply, including in a build with voice.
@@ -43,6 +46,21 @@ impl Chat {
     fn send_capacity(&self) -> usize {
         if matches!(self, Self::Off) { GAME_SEND } else { GAME_SEND + 8 * crate::DATAGRAM }
     }
+}
+
+/// Only the guest opens the control stream. Only the host may start a baseline stream.
+/// Bound QUIC buffering as well as the channels feeding the game.
+fn transport(host: bool, chat: &Chat) -> QuicTransportConfig {
+    let budget = crate::stream::BACKLOG as u32;
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(u32::from(host).into())
+        .max_concurrent_uni_streams(u32::from(!host).into())
+        .stream_receive_window(WINDOW.into())
+        .receive_window((2 * budget).into())
+        .send_window(2 * u64::from(budget))
+        .datagram_receive_buffer_size(Some(64 * crate::DATAGRAM))
+        .datagram_send_buffer_size(chat.send_capacity())
+        .build()
 }
 
 /// One initial admission snapshot and at most two replacements for a slow join.
@@ -205,20 +223,7 @@ impl Node {
         configure: impl FnOnce(Builder) -> Builder,
     ) -> Result<Self> {
         let target = invite.map(|i| i.connect(&route)).transpose()?;
-        // Only the guest opens the control stream. Only the host may start a baseline stream.
-        // Bound QUIC buffering as well as the channels feeding the game.
-        let host = target.is_none();
-        let budget = crate::stream::BACKLOG as u32;
-        let transport = iroh::endpoint::QuicTransportConfig::builder()
-            .max_concurrent_bidi_streams(u32::from(host).into())
-            .max_concurrent_uni_streams(u32::from(!host).into())
-            .stream_receive_window(budget.into())
-            .receive_window((2 * budget).into())
-            .send_window(2 * u64::from(budget))
-            .datagram_receive_buffer_size(Some(64 * crate::DATAGRAM))
-            .datagram_send_buffer_size(chat.send_capacity())
-            .build();
-        let builder = configure(route.builder()?.transport_config(transport));
+        let builder = configure(route.builder()?.transport_config(transport(target.is_none(), &chat)));
         let (role, book) = if let Some((address, proof)) = target {
             (worker::Role::Guest(address, proof), None)
         } else {

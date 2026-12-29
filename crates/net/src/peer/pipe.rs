@@ -20,7 +20,11 @@ use tokio::time::timeout;
 
 const FAST: usize = 64;
 const BASELINE: usize = 2 * FRAME;
+/// For a whole frame before admission. A stranger cannot hold a place with a byte now and then.
 const DEADLINE: Duration = Duration::from_secs(5);
+/// After admission a stream may be slow, but not stand still for longer. A guest that loads a map may take
+/// nothing for some seconds, and the game waits as long for a sign of life.
+const STILL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Path {
@@ -102,26 +106,51 @@ impl Frame {
 }
 
 pub(super) async fn write(stream: &mut SendStream, bytes: &[u8]) -> Result {
+    timeout(DEADLINE, write_slowly(stream, bytes, DEADLINE)).await.map_err(|_| full())?
+}
+pub(super) async fn read(stream: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
+    let mut word = [0; 4];
+    stream.read_exact(&mut word).await.map_err(|_| gone())?;
+    let mut bytes = vec![0; length(word, limit)?];
+    timeout(DEADLINE, stream.read_exact(&mut bytes)).await.map_err(|_| full())?.map_err(|_| gone())?;
+    Ok(bytes)
+}
+/// Fails only if QUIC takes nothing for as long as `still`.
+async fn write_slowly(stream: &mut SendStream, bytes: &[u8], still: Duration) -> Result {
     if bytes.is_empty() || bytes.len() > BASELINE {
         return Err(malformed());
     }
-    let len = (bytes.len() as u32).to_le_bytes();
-    let send = async {
-        stream.write_all(&len).await?;
-        stream.write_all(bytes).await
-    };
-    timeout(DEADLINE, send).await.map_err(|_| full())?.map_err(|_| gone())
+    for mut rest in [&(bytes.len() as u32).to_le_bytes(), bytes] {
+        while !rest.is_empty() {
+            let taken = timeout(still, stream.write(rest)).await.map_err(|_| full())?.map_err(|_| gone())?;
+            rest = &rest[taken..];
+        }
+    }
+    Ok(())
 }
-pub(super) async fn read(stream: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
-    let mut word = [0u8; 4];
-    stream.read_exact(&mut word).await.map_err(|_| gone())?;
+/// Waits for a frame as long as it takes. From its first byte on, it fails only if nothing comes for as long as `still`.
+async fn read_slowly(stream: &mut RecvStream, limit: usize, still: Duration) -> Result<Vec<u8>> {
+    let mut word = [0; 4];
+    stream.read_exact(&mut word[..1]).await.map_err(|_| gone())?;
+    fill(stream, &mut word[1..], still).await?;
+    let mut bytes = vec![0; length(word, limit)?];
+    fill(stream, &mut bytes, still).await?;
+    Ok(bytes)
+}
+async fn fill(stream: &mut RecvStream, mut bytes: &mut [u8], still: Duration) -> Result {
+    while !bytes.is_empty() {
+        let next = timeout(still, stream.read(bytes)).await.map_err(|_| full())?;
+        let come = next.ok().flatten().ok_or_else(gone)?;
+        bytes = &mut bytes[come..];
+    }
+    Ok(())
+}
+fn length(word: [u8; 4], limit: usize) -> Result<usize> {
     let length = u32::from_le_bytes(word) as usize;
     if length == 0 || length > limit {
         return Err(malformed());
     }
-    let mut bytes = vec![0; length];
-    timeout(DEADLINE, stream.read_exact(&mut bytes)).await.map_err(|_| full())?.map_err(|_| gone())?;
-    Ok(bytes)
+    Ok(length)
 }
 pub(super) fn gone() -> Fault {
     problem("the multiplayer connection closed")
@@ -160,7 +189,17 @@ impl Pipe {
     pub(super) fn has_direct_path(&self) -> bool {
         self.conn.paths().iter().any(|p| p.is_ip())
     }
-    pub(super) fn open(conn: Connection, mut send: SendStream, mut recv: RecvStream, host: bool, _chat: Chat) -> Self {
+    pub(super) fn open(conn: Connection, send: SendStream, recv: RecvStream, host: bool, chat: Chat) -> Self {
+        Self::with(conn, send, recv, host, chat, STILL)
+    }
+    pub(super) fn with(
+        conn: Connection,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        host: bool,
+        _chat: Chat,
+        still: Duration,
+    ) -> Self {
         #[cfg(feature = "voice")]
         let voice = voice::Channel::open(_chat, &conn);
         #[cfg(feature = "voice")]
@@ -179,21 +218,21 @@ impl Pipe {
         tokio::spawn(async move {
             let sending = async {
                 while let Some(frame) = output.recv().await {
-                    write(&mut send, &frame.data).await?;
+                    write_slowly(&mut send, &frame.data, still).await?;
                 }
                 Err::<(), Fault>(gone())
             };
             let receiving = async {
                 let space = Arc::new(Semaphore::new(BACKLOG));
                 loop {
-                    let data = read(&mut recv, FRAME).await?;
+                    let data = read_slowly(&mut recv, FRAME, still).await?;
                     if host {
                         // No guest may fill the memory of the host.
                         input.try_send(Frame::new(data, &space)?).map_err(|_| full())?;
                         continue;
                     }
                     // A game that stands still for a moment lets QUIC hold back the host, which then sends less.
-                    // Datagrams go on. After five seconds without space the write of the host ends the connection.
+                    // Datagrams go on. After ten seconds without space the write of the host ends the connection.
                     let permit = space.clone().acquire_many_owned(data.len() as u32).await.map_err(|_| gone())?;
                     input.send(Frame { data, _space: permit }).await.map_err(|_| gone())?;
                 }
@@ -205,8 +244,8 @@ impl Pipe {
                     if host {
                         let bytes = bulk_out.recv().await.ok_or_else(gone)?;
                         let mut stream =
-                            timeout(DEADLINE, worker.open_uni()).await.map_err(|_| full())?.map_err(|_| gone())?;
-                        write(&mut stream, &bytes).await?;
+                            timeout(still, worker.open_uni()).await.map_err(|_| full())?.map_err(|_| gone())?;
+                        write_slowly(&mut stream, &bytes, still).await?;
                         stream.finish().map_err(|_| gone())?;
                     } else {
                         let mut stream = worker.accept_uni().await.map_err(|_| gone())?;
@@ -214,7 +253,7 @@ impl Pipe {
                         if received > super::BASELINES {
                             return Err(malformed());
                         }
-                        let bytes = timeout(DEADLINE, read(&mut stream, BASELINE)).await.map_err(|_| full())??;
+                        let bytes = read_slowly(&mut stream, BASELINE, still).await?;
                         bulk_in.send(bytes).await.map_err(|_| gone())?;
                     }
                 }

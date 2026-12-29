@@ -239,8 +239,10 @@ net::message! { struct Used { times: u16 } }
 ### When there is much to see
 
 No size of the world sends a guest away. What does not fit comes later or is left out, and the log of the host says so.
-A guest whose game stands still for a moment holds the host back. A guest that takes nothing for five seconds is gone.
-None of this is measured with a game on a thin link. Below about 600 kbit/s a guest can still lose the connection.
+A guest whose game stands still for a moment holds the host back. A guest that takes nothing for ten seconds is gone.
+A thin link alone sends nobody away: [this was measured](#voice-chat) down to 300 kbit/s. But when a root appears and
+another one goes in every tick, as with many shots or drops, a guest at 600 kbit/s never has the state that a view
+belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
 
 - A guest sees up to 1,024 roots. Of more it sees its own, those they name with a `reference`, are joined or attached to
   or stand on, the roots of other players, kinds with `always()`, those without a place, and then the nearest. Of too
@@ -256,9 +258,10 @@ None of this is measured with a game on a thin link. Below about 600 kbit/s a gu
 - `visible` still decides what a guest may see. Use it for secrets and for what nobody needs from afar.
 - One tick sends up to 64 KiB of changes. The rest waits, and the nearest go first. What has waited gets 8 KiB a tick.
   While the link is busy, with a datagram or more that waits, a tick sends up to 8 KiB, and what has waited gets 2 KiB
-  of it four times a second. The own roots go first, then what has waited longest. There a root of another player counts
-  as a minute older, so it goes before nearly everything and yet keeps nobody waiting for ever. A larger root goes
-  alone. A guest gets the newest state, not each step to it.
+  of it four times a second. Then at most 16 KiB of changes stand before the next event, and while any stand there,
+  the samples take about half of what the link has taken lately. The own roots go first, then what has waited longest.
+  There a root of another player counts as a minute older, so it goes before nearly everything and yet keeps nobody
+  waiting for ever. A larger root goes alone. A guest gets the newest state, not each step to it.
 - Each root arrives whole. But two that change in the same tick can arrive in different ticks when that tick is too
   large. If a thing goes from one chest into another, a guest can see it in both or in neither for a while, and then in
   exactly one. Keep what must agree in one root.
@@ -273,8 +276,7 @@ None of this is measured with a game on a thin link. Below about 600 kbit/s a gu
   `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.
 - One root with more than 64 KiB of fields never arrives. The host names its kind.
 
-QUIC sends datagrams before the reliable stream, so what waits should not delay voice. That is not measured on a thin
-link.
+QUIC sends datagrams before the reliable stream, so what waits hardly delays [voice](#voice-chat).
 
 ### Figures that go limp
 
@@ -508,6 +510,20 @@ the buffer of the device. In simulated rooms with 80 ms of delay and 80 ms of ji
 leg, a word usually starts after 200 ms between host and guest, and after 270 to 280 ms between
 two guests. There, with 5 % loss, 20 of 240 words took longer than 310 ms, at most 380 ms. The first word on such
 a line is nearly whole: 94 to 97 % of it is heard.
+
+On a link that is too thin the packets wait before they are sent, and speech waits with them. This was measured for
+60 seconds with a relay on one computer that delays by 30 ms, holds 100 ms of packets and drops the rest. The host
+spoke, moved 200 roots and sent an event each second. In the last column it also wrote 84 kB of changes in every tick,
+which is more than any of these links takes. The age of a view stands for that of speech, which goes the same way:
+
+| Link to the guest | Speech lost | A view arrives after, middle and 99 % | An event, middle and most | An event beside the changes |
+| --- | --- | --- | --- | --- |
+| 300 kbit/s | 5 to 8 % | 250 and 320 ms | 0.2 and 0.3 s | 3.5 and 4.0 s |
+| 600 kbit/s | 2 to 3 % | 170 and 220 ms | 0.15 and 0.3 s | 0.9 and 1.3 s |
+| 1,300 kbit/s | 1 to 2 % | 150 and 170 ms | 0.13 and 0.2 s | 0.4 and 0.7 s |
+| Free | below 1 % | 50 and 70 ms | 0.07 and 0.07 s | 0.3 and 0.35 s |
+
+Nobody lost the connection.
 
 To hear what a line makes of speech, send a WAV over a simulated one. It needs no device
 and no second player, and goes the way of a live room from the cleaning to the mixer:
