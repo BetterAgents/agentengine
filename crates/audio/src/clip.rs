@@ -51,8 +51,8 @@ impl Clip {
     pub fn frames(&self) -> &[Frame] {
         &self.frames
     }
-    /// Whether another handle currently retains the sample buffer. This is
-    /// a snapshot for cache eviction only. It can change immediately.
+    /// Whether another handle, such as a voice that plays it, still holds the samples. A cache
+    /// can ask before it lets go of a clip.
     pub fn shared(&self) -> bool {
         Arc::strong_count(&self.frames) > 1
     }

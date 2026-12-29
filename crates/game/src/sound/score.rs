@@ -2,6 +2,7 @@
 use super::names::find;
 use super::parts::{Change, Music};
 use crate::library::Library;
+use agentengine_audio::VOICES;
 use agentengine_core::table::{self, Problems};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Reader, Reflect, Value, closest};
@@ -119,35 +120,13 @@ pub enum Score {
     Piece(Box<Piece>),
 }
 
-/// A stock score uses its own name even if the folder also has takes.
-/// The engine can supply that name itself when there is no direct file.
-fn direct(name: &str, library: &Library) -> bool {
-    library.is_sound(name) || super::names::is_own(name, library)
-}
-
-/// A higher layer supplying a take still wins.
-#[cfg(feature = "mods")]
-fn recording(name: &str, library: &Library) -> String {
-    let take = super::names::lasting(name, None, library);
-    if take != name && direct(name, library) && !library.sound_source(&take).is_some_and(|(_, supplied)| supplied) {
-        return name.to_owned();
-    }
-    take
-}
-
 impl Score {
     /// `forest` is `music/forest.toml`, and everything else a sound.
     pub fn read(name: &str, library: &Library) -> Result<Self, Vec<Fault>> {
         let texts = library.texts(FOLDER).map_err(|fault| vec![fault])?;
         let Some((_, path, text)) = texts.iter().find(|(own, ..)| own == name) else {
             return match find(name, library) {
-                Ok(()) => {
-                    #[cfg(feature = "mods")]
-                    if library.has_file_mods() {
-                        return Ok(Self::File(recording(name, library)));
-                    }
-                    Ok(Self::File(name.to_owned()))
-                }
+                Ok(()) => Ok(Self::File(name.to_owned())),
                 Err(_) if !name.contains('.') => {
                     let known = texts.iter().map(|(name, ..)| name.as_str());
                     let advice = closest(name, known);
@@ -196,14 +175,10 @@ pub fn has_stinger(name: &str, library: &Library) -> Result<(), Fault> {
 pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Fault>> {
     let name = format!("assets/{path}");
     let value: Value = table::parse(&name, text)?;
-    if let Some(layers) = value.get("layers").and_then(Value::as_object)
-        && layers.len() > agentengine_audio::VOICES
-    {
-        return Err(vec![
-            Fault::new(format!("the piece has {} layers", layers.len()))
-                .at(&name, 0)
-                .fix(format!("use at most {} layers in one piece", agentengine_audio::VOICES)),
-        ]);
+    let count = value.get("layers").and_then(Value::as_object).map_or(0, |layers| layers.len());
+    if count > VOICES {
+        let fix = format!("use at most {VOICES} layers in one piece");
+        return Err(vec![Fault::new(format!("the piece has {count} layers")).at(&name, 0).fix(fix)]);
     }
     let mut reader = Reader::strict();
     let piece = Piece::from_value(&value, &mut reader);
@@ -227,7 +202,7 @@ pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Faul
             );
         }
         let beside = format!("{folder}/{file}");
-        if library.sound_beside(&beside, file, || direct(file, library)) {
+        if library.is_sound(&beside) {
             *file = beside;
         } else if let Err(fault) = find(file, library) {
             problems.at(key, format!("`{file}`: {}", fault.cause), fault.fix);
@@ -235,12 +210,6 @@ pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Faul
     };
     for (own, layer) in &mut piece.layers {
         place(format!("layers.{own}.file"), &mut layer.file);
-        // Resolve once, so length validation, revision comparison and the
-        // decoder all use the same numbered recording.
-        #[cfg(feature = "mods")]
-        if library.has_file_mods() {
-            layer.file = recording(&layer.file, library);
-        }
     }
     for (own, file) in &mut piece.stingers {
         place(format!("stingers.{own}"), file);
@@ -331,7 +300,7 @@ mod tests {
     fn a_score_over_the_voice_limit_fails_before_resolving_any_recordings() {
         let folder = tempfile::tempdir().unwrap();
         let library = Library::new(folder.path().into());
-        let limit = agentengine_audio::VOICES;
+        let limit = VOICES;
         let mut text = (0..limit).map(|n| format!("layers.part{n}.file='absent.wav'\n")).collect::<String>();
         text.push_str("layers.extra.file='absent.wav'");
         let faults = read("music/many.toml", &text, &library).unwrap_err();

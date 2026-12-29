@@ -52,8 +52,6 @@ struct Shelf {
     saved: RefCell<BTreeMap<String, crate::saves::Shown>>,
     /// What a name of a sound stands for, as long as no file changes.
     takes: RefCell<HashMap<String, Rc<[String]>>>,
-    #[cfg(test)]
-    sound_reads: Cell<usize>,
     // A renderer can draw other selections between two pictures of this
     // library. Keep fallback definitions here across broken stock edits.
     #[cfg(feature = "mods")]
@@ -108,6 +106,13 @@ struct Stock {
 pub(crate) struct PictureSource {
     layers: Option<std::sync::Weak<crate::mods::Layers>>,
     stock: std::sync::Weak<Stock>,
+}
+
+/// The files that somebody knows, for [`Library::changed_since`]. Two libraries can have the same version.
+#[derive(Default)]
+pub(crate) struct SeenFiles {
+    stock: std::sync::Weak<Stock>,
+    version: u32,
 }
 
 /// An ordinary game can see file edits. A live room keeps the same index it compared with the other peers.
@@ -469,8 +474,6 @@ impl Library {
             fonts: RefCell::default(),
             saved: RefCell::default(),
             takes: RefCell::default(),
-            #[cfg(test)]
-            sound_reads: Cell::default(),
             #[cfg(feature = "mods")]
             effects: RefCell::default(),
             figures: RefCell::default(),
@@ -503,6 +506,15 @@ impl Library {
     }
     pub(crate) fn began(&self) -> u32 {
         self.0.began.get()
+    }
+    /// Whether other files count than when this was last asked with the same memory.
+    pub(crate) fn changed_since(&self, seen: &mut SeenFiles) -> bool {
+        let version = self.version();
+        if seen.version == version && seen.stock.as_ptr() == Arc::as_ptr(&self.0.stock) {
+            return false;
+        }
+        *seen = SeenFiles { stock: Arc::downgrade(&self.0.stock), version };
+        true
     }
     pub fn version(&self) -> u32 {
         self.sync_layers();
@@ -839,14 +851,7 @@ impl Library {
         self.0.stock.find::<Model>(file).map_err(|fault| self.fault(fault)).ok().map(|(_, model)| model)
     }
     pub fn sound(&self, file: &str) -> Result<Arc<Sound>> {
-        #[cfg(test)]
-        self.0.sound_reads.set(self.0.sound_reads.get() + 1);
         self.0.stock.find::<Sound>(file).map(|(_, sound)| sound)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sound_reads(&self) -> usize {
-        self.0.sound_reads.get()
     }
 
     #[cfg(feature = "mods")]
@@ -854,60 +859,16 @@ impl Library {
         self.mods().is_some_and(|layers| layers.active().next().is_some())
     }
 
-    /// Manifest identity and whether a layer supplied the recording. An
-    /// alias can reuse live samples without opening the stock file. Keep
-    /// watching that name so a later stock edit still invalidates the hit.
-    #[cfg(feature = "mods")]
-    pub(crate) fn sound_source(&self, name: &str) -> Option<(String, bool)> {
-        let Found { assets, paths, stock } = self.0.stock.lookup(Kind::Sound, name, true)?;
-        Some((content(&assets, &paths)?, !stock))
-    }
-
-    #[cfg(feature = "mods")]
+    /// What tells the content of a sound from that of any other. It is watched like the file itself.
     pub(crate) fn sound_blob(&self, name: &str) -> Option<String> {
-        self.sound_source(name).map(|(blob, _)| blob)
+        let found = self.0.stock.lookup(Kind::Sound, name, true)?;
+        content(&found.assets, &found.paths)
     }
 
     /// Whether a name stands for a file with a sound, or for several.
     pub fn is_sound(&self, name: &str) -> bool {
         self.0.stock.lookup(Kind::Sound, name, true).is_some_and(|found| !found.paths.is_empty())
     }
-    fn take_number(name: &str, path: &str) -> Option<u32> {
-        let (stem, _) = path.rsplit_once('.')?;
-        let (own, number) = stem.rsplit_once('-')?;
-        let fits = own.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
-        number.parse::<u32>().ok().filter(|_| fits)
-    }
-
-    /// Within a score, prefer its own folder on the first layer supplying
-    /// either name. A neighbour in a lower layer cannot qualify a higher hit.
-    pub(crate) fn sound_beside(&self, beside: &str, _name: &str, _direct: impl FnOnce() -> bool) -> bool {
-        #[cfg(feature = "mods")]
-        if let Some(layers) = self.mods() {
-            for assets in layers.assets() {
-                if !assets.named(Kind::Sound, beside).is_empty() {
-                    return true;
-                }
-                let mut found = !assets.named(Kind::Sound, _name).is_empty();
-                if !_name.contains('.') {
-                    for path in assets.list(Kind::Sound, "") {
-                        if Self::take_number(beside, &path).is_some() {
-                            return true;
-                        }
-                        found |= Self::take_number(_name, &path).is_some();
-                    }
-                }
-                if found {
-                    return false;
-                }
-            }
-            if layers.active().next().is_some() && !_direct() && !self.takes(beside).is_empty() {
-                return true;
-            }
-        }
-        self.is_sound(beside)
-    }
-
     /// The files `hit-1.ogg`, `hit-2.ogg` and so on for `hit`, by their numbers. A folder in the name has to fit.
     pub fn takes(&self, name: &str) -> Rc<[String]> {
         self.sync_layers();
@@ -916,12 +877,15 @@ impl Library {
         }
         let mut found = Vec::new();
         if !name.is_empty() && !name.contains('.') {
+            let number = |path: &str| {
+                let (stem, _) = path.rsplit_once('.')?;
+                let (own, number) = stem.rsplit_once('-')?;
+                let fits = own.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
+                number.parse::<u32>().ok().filter(|_| fits)
+            };
             let variants = |assets: &Assets| {
-                let mut list: Vec<_> = assets
-                    .list(Kind::Sound, "")
-                    .into_iter()
-                    .filter_map(|path| Some((Self::take_number(name, &path)?, path)))
-                    .collect();
+                let all = assets.list(Kind::Sound, "").into_iter();
+                let mut list: Vec<_> = all.filter_map(|path| Some((number(&path)?, path))).collect();
                 list.sort();
                 list
             };
