@@ -1,6 +1,6 @@
 //! What the physics knows, and one step of it.
 use super::dim::*;
-use super::events::{Event, Listener, Rules, is_limb};
+use super::events::{Event, Listener, Rules};
 use super::push::Push;
 use super::{Body, Character, Collider, Joint, ModelTable, PreparedColliders};
 use crate::common::{BodyKind, LayerTable, Layers, Model, Problem};
@@ -220,23 +220,18 @@ impl Physics {
         let parameters = self.parameters();
         let state = &mut *self.state;
         let listener = Listener::default();
-        // Rapier decides sleep for a whole contact island. A manual sleep
-        // marks one body immediately, but an awake neighbour can keep it in
-        // the solve. A flagged body there feels gravity without the contact
-        // response of a dynamic body, so a limb sinks. Ask for immediate
-        // eligibility instead: the solver either parks the island or moves
-        // the limb normally.
+        // Rapier decides sleep for a whole island of contacts and joints. `sleep`
+        // marks one body at once, but an awake neighbour keeps it in the solve.
+        // A marked body there feels its gravity without its contacts and joints,
+        // so it sinks. Let it be ready to sleep at once instead: the solver parks
+        // the whole island, or moves the body like any other.
         let mut pending = Vec::new();
         if !state.sleep_checked {
             state.sleep_checked = true;
             for handle in state.islands.active_bodies() {
-                if let Some(body) = state.bodies.get(handle)
-                    && is_limb(body)
-                    && body.is_sleeping()
-                    && body.is_dynamic()
-                {
-                    pending.push((handle, *body.activation()));
+                if state.bodies.get(handle).is_some_and(RigidBody::is_sleeping) {
                     let active = state.bodies[handle].activation_mut();
+                    pending.push((handle, *active));
                     active.wake_up(false);
                     active.time_until_sleep = 0.;
                 }
@@ -385,8 +380,9 @@ impl Physics {
     pub fn is_asleep(&self, entity: Entity) -> bool {
         self.rigid(entity).is_some_and(RigidBody::is_sleeping)
     }
-    /// Stop a dynamic body after a step. A push or a moving neighbour can wake
-    /// it again. Put all bodies of a chain to sleep together.
+    /// Stop a dynamic body after a step, and let it rest if all that it touches and is joined to rests.
+    /// Beside an awake body it is awake again after the next step, and its contacts hold it as before.
+    /// So put all bodies of a pile or a chain to sleep together. A push wakes it too.
     pub fn sleep(&mut self, world: &mut World, entity: Entity) {
         self.work.unchanged = None;
         let state = &mut *self.state;

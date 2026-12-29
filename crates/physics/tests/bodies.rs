@@ -662,3 +662,91 @@ fn a_sleeping_limb_and_its_collider_stay_together_beside_an_active_one() {
         }
     }
 }
+
+/// Floors with their top at 0.
+fn floors() -> [(&'static str, f32, Collider); 4] {
+    let corner = |x, z| Vec3::new(x, 0., z);
+    let half = |x| Piece {
+        shape: Shape::Box { size: Vec3::new(9., 1., 18.) },
+        offset: Vec3::new(x, -0.5, 0.),
+        rotation: Quat::IDENTITY,
+    };
+    let mesh = Shape::Mesh {
+        points: vec![corner(-9., -9.), corner(9., -9.), corner(9., 9.), corner(-9., 9.)],
+        triangles: vec![[0, 2, 1], [0, 3, 2]],
+    };
+    let heights = Shape::Heights { size: agentengine_core::Vec2::splat(18.), columns: 3, heights: vec![0.; 9] };
+    [
+        ("box", -0.5, Collider::cuboid(Vec3::new(18., 1., 18.))),
+        ("mesh", 0., mesh.into()),
+        ("heights", 0., heights.into()),
+        ("compound", 0., Shape::Compound { parts: vec![half(-4.5), half(4.5)] }.into()),
+    ]
+}
+
+#[test]
+fn a_body_put_to_sleep_beside_an_awake_one_does_not_sink() {
+    let limb = JointKind::Limb {
+        middle: Quat::IDENTITY,
+        axis: Vec3::UP,
+        swing: 30.,
+        twist: [-10., 10.],
+        aim: Quat::IDENTITY,
+        tone: [0., 0.],
+    };
+    let hinge = JointKind::Hinge { axis: Vec3::UP, limits: None, motor: None };
+    // One that only touches, the parts of a joint, and a figure with one limb, which has a group and no joint.
+    let ways = [None, Some(JointKind::Fixed), Some(JointKind::Ball), Some(hinge), Some(limb)];
+    let mut wrong = Vec::new();
+    for (floor, y, ground) in floors() {
+        for (way, group) in ways.iter().map(|way| (way, false)).chain([(&None, true)]) {
+            let mut scene = Scene::new();
+            scene.add("floor", at(0., y, 0.), None, ground.clone());
+            let awake = scene.crate_at(1., 0.5, 0.);
+            scene.body(awake).can_sleep = false;
+            let shape = if group { Collider::capsule(0.5, 1.) } else { Collider::cuboid(Vec3::ONE) };
+            let body = scene.add("sleeper", at(0., 0.5, 0.), Some(Body::dynamic()), shape);
+            scene.body(body).group = group.then_some(awake);
+            if let Some(kind) = way {
+                scene.world.insert(body, Joint::new(kind.clone(), awake).at(Vec3::RIGHT * 0.5));
+            }
+            scene.run(30);
+            scene.physics.sleep(&mut scene.world, body);
+            let mut sunk = 0f32;
+            for _ in 0..60 {
+                scene.run(1);
+                // The transform of a sleeper stays, so ask where its collider is.
+                let hits = scene.physics.ray_all(Vec3::UP * 9., Vec3::DOWN, 30., &Filter::all().without(awake));
+                let top = hits.iter().find(|hit| hit.entity == body).map_or(-9., |hit| hit.point.y);
+                sunk = sunk.max(1. - top as f32).max((0.5 - scene.place(body).y).abs());
+            }
+            if sunk > 0.001 {
+                wrong.push(format!("{way:?}, group {group}, on {floor}: {:.1} mm", sunk * 1000.));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "sunk:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_body_put_to_sleep_beside_an_awake_one_flies_and_rests_like_any_other() {
+    for alone in [false, true] {
+        let mut scene = Scene::with_floor();
+        let awake = scene.crate_at(1., 0.5, 0.);
+        scene.body(awake).can_sleep = false;
+        let body = scene.crate_at(if alone { -3. } else { 0. }, 0.5, 0.);
+        scene.run(5);
+        scene.physics.sleep(&mut scene.world, body);
+        scene.run(1);
+        assert_eq!(scene.physics.is_asleep(body), alone);
+        // It is not at rest where it turns in the air, only after a while on the ground.
+        scene.physics.hit(body, Vec3::new(-2., 5., 0.));
+        for step in 0..60 {
+            scene.run(1);
+            assert!(!scene.physics.is_asleep(body), "alone {alone}: rests in the air in step {step}");
+        }
+        scene.run(180);
+        assert!(scene.physics.is_asleep(body) && scene.place(body).x < -1.);
+        near(scene.place(body).y, 0.5, 0.01);
+    }
+}

@@ -166,7 +166,7 @@ impl Physics {
                     self.unit,
                 )?;
                 if new {
-                    (state.limbs, state.sleep_checked) = (None, false);
+                    state.limbs = None;
                 }
                 state.joints.get_mut(handle, true).expect("it was just there").data = data;
             }
@@ -198,7 +198,7 @@ impl Physics {
             self.unit,
         )?;
         if new {
-            (state.limbs, state.sleep_checked) = (None, false);
+            state.limbs = None;
         }
         let previous = link.fastened.take();
         if let Some(old) = previous {

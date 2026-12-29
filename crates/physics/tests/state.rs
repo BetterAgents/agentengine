@@ -135,8 +135,8 @@ impl Game {
 }
 
 #[test]
-fn a_limb_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
-    for both in [false, true] {
+fn a_body_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
+    for (both, joined) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
         let ball = game.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
         let other = game.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
@@ -149,7 +149,9 @@ fn a_limb_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
             tone: [0., 0.],
         };
         let upper = game.add("upper", at(0., 2.2, 0.), Some(Body::dynamic()), Collider::ball(0.5));
-        game.world.insert(ball, Joint::new(kind, upper).at(Vec3::UP * 0.6));
+        if joined {
+            game.world.insert(ball, Joint::new(kind, upper).at(Vec3::UP * 0.6));
+        }
         game.world.get_mut::<Body>(other).unwrap().can_sleep = false;
         game.physics.step(&mut game.world);
         let mut replaced = game.clone();
