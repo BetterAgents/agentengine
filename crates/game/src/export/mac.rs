@@ -4,6 +4,13 @@ use agentengine_core::{Fault, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Whether this game can open a microphone.
+const VOICE: bool = cfg!(all(feature = "voice", feature = "p2p"));
+const MICROPHONE: &str = "com.apple.security.device.audio-input";
+const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                    \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n";
+const TAIL: &str = "</dict>\n</plist>\n";
+
 /// Where the parts of it are.
 pub struct Bundle {
     pub folder: PathBuf,
@@ -34,19 +41,26 @@ impl Bundle {
         std::fs::write(self.contents.join("Info.plist"), list(plan, &name.to_string_lossy()))?;
         // The linker has signed the program for this Mac, but not what lies around it. Without a seal around all of it
         // a copy on another Mac counts as damaged.
-        let seal = Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&self.folder)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| {
-                Fault::new(format!("codesign does not start: {e}")).fix("it is a part of macOS: look at PATH")
-            })?;
+        let mut codesign = Command::new("codesign");
+        codesign.args(["--force", "--sign", "-"]);
+        // With the hardened runtime the system ends a program that asks for the microphone without this right. Whoever
+        // signs the application again keeps it with `--preserve-metadata=entitlements`.
+        let rights = self.folder.with_extension("entitlements");
+        if VOICE {
+            std::fs::write(&rights, format!("{HEAD}\t<key>{MICROPHONE}</key>\n\t<true/>\n{TAIL}"))?;
+            codesign.arg("--entitlements").arg(&rights);
+        }
+        let seal = codesign.arg(&self.folder).stdin(Stdio::null()).output();
+        let removed = if VOICE { std::fs::remove_file(&rights) } else { Ok(()) };
+        let seal = seal.map_err(|e| {
+            Fault::new(format!("codesign does not start: {e}")).fix("it is a part of macOS: look at PATH")
+        })?;
         if !seal.status.success() {
             let cause = String::from_utf8_lossy(&seal.stderr).trim().to_owned();
             return Err(Fault::new(format!("codesign: {cause}")).fix(format!("remove {}", self.folder.display())));
         }
-        Ok(())
+        // What codesign says comes first.
+        Ok(removed?)
     }
 }
 
@@ -65,23 +79,20 @@ fn list(plan: &Plan, program: &str) -> String {
         ("LSApplicationCategoryType", "public.app-category.games"),
         ("LSMinimumSystemVersion", "11.0"),
     ];
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
-         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n",
-    );
+    let mut out = HEAD.to_owned();
     for (key, text) in texts {
         let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         out += &format!("\t<key>{key}</key>\n\t<string>{text}</string>\n");
     }
     // A program that opens the microphone without a reason is ended. The player reads it when the system asks.
-    if cfg!(all(feature = "voice", feature = "p2p")) {
+    if VOICE {
         out +=
             "\t<key>NSMicrophoneUsageDescription</key>\n\t<string>Talk to the other players in your room.</string>\n";
     }
     // Without this it is drawn with half of the pixels and enlarged.
     out += "\t<key>NSHighResolutionCapable</key>\n\t<true/>\n";
-    out += "\t<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>\n</dict>\n</plist>\n";
-    out
+    out += "\t<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>\n";
+    out + TAIL
 }
 
 #[test]
@@ -102,4 +113,31 @@ fn a_bundle_has_a_name_that_a_file_can_have() {
     assert!(list.contains(
         "<key>NSMicrophoneUsageDescription</key>\n\t<string>Talk to the other players in your room.</string>"
     ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_right_to_the_microphone_is_in_the_seal_and_stays_in_the_next_one() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let bundle = Bundle::new(folder.path(), "Talk")?;
+    let plan = Plan {
+        title: "Talk".into(),
+        id: "local.talk".into(),
+        version: "1.0.0".into(),
+        icon: crate::picture::Pixels { width: 1, height: 1, rgba: vec![0; 4] },
+    };
+    bundle.finish(&plan, Path::new("/usr/bin/true"))?;
+    let codesign = |args: &[&str]| Command::new("codesign").args(args).arg(&bundle.folder).output();
+    let has = || -> Result<bool> {
+        let shown = codesign(&["-d", "--entitlements", "-", "--xml"])?;
+        Ok(String::from_utf8_lossy(&shown.stdout).contains(MICROPHONE))
+    };
+    assert_eq!(has()?, VOICE);
+    // As somebody with an identity signs it for others.
+    let again = ["--force", "--sign", "-", "--options", "runtime", "--preserve-metadata=entitlements"];
+    assert!(codesign(&again)?.status.success() && codesign(&["--verify", "--strict"])?.status.success());
+    assert_eq!(has()?, VOICE);
+    // Nothing but the application is left for players.
+    assert_eq!(std::fs::read_dir(folder.path())?.count(), 1);
+    Ok(())
 }

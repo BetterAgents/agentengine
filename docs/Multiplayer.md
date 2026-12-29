@@ -452,8 +452,12 @@ until it ends, so nobody can block it for longer. If the file is damaged, only t
 player is off, and `chat.state().fault` says how to repair it.
 
 An exported Mac app with `voice` and `p2p` tells the system why it asks for the microphone.
-If you sign it with the hardened runtime, add the entitlement
-`com.apple.security.device.audio-input`.
+Its signature has the entitlement `com.apple.security.device.audio-input`, which the hardened runtime
+needs. If you sign it with your own identity, keep that:
+
+```sh
+codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$IDENTITY" Game.app
+```
 
 With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
 The game can include it in ordinary input, so other players and replays can see the
