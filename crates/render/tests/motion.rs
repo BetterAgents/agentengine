@@ -601,3 +601,48 @@ fn a_loaded_empty_view_needs_no_new_pipeline_and_a_missing_variant_has_a_fix() -
     assert!(error.contains("pixel motion") && error.contains("preload_with"), "{error}");
     Ok(())
 }
+
+#[test]
+fn mist_without_a_surface_keeps_its_shadow_and_motion_after_a_shader_reload() -> Result<()> {
+    for samples in [1, 4] {
+        let mut s = Stage::new(samples)?;
+        s.view.camera.origin[2] = 10.;
+        let env = &mut s.view.environment;
+        let sun = agentengine_core::Transform3D::IDENTITY.looking_at(-Vec3::RIGHT, Vec3::UP);
+        env.sun = Some(Directional { pose: sun.into(), energy: 4., ..Default::default() });
+        env.shadows = Some(Shadows { split: 1., distance: 18., ..Default::default() });
+        env.cloud_shadows = true;
+        let cloud = Cloud { size: Vec3::splat(4.), shadow: 1., ..Default::default() };
+        env.air = Some(Air { density: 0., scatter: 0., clouds: vec![cloud], ..Default::default() });
+        let mut ordinary = s.view.clone();
+        ordinary.environment.vectors = None;
+        let set = Preload {
+            shaders: &Shaders::default(),
+            quality: Quality { size: SIZE, samples, shadow_size: 64, ..Default::default() },
+            scenes: vec![(&s.scene, &ordinary), (&s.scene, &s.view)],
+        };
+        s.renderer.preload_with(&s.gpu, &[set])?;
+        s.renderer.finish_loading();
+        for reload in [false, true] {
+            if reload {
+                // Reload a different view so that loading it cannot warm either of these targets.
+                s.renderer.reload(&s.gpu, &s.scene, &View::default())?;
+            }
+            let made = s.gpu.pipelines_made();
+            s.renderer.draw(&s.gpu, &mut s.graph, &s.scene, &ordinary)?.0.wait(&s.gpu)?;
+            assert!(s.renderer.motion_report().is_none());
+            let shaded = s.renderer.read_back(&s.gpu)?;
+            assert!(s.present()?.reset);
+            let report = s.renderer.cloud_shadows().unwrap();
+            assert_eq!((report.clouds, report.sun, report.draws), (1, 1, 1));
+            assert!(shaded == s.renderer.read_back(&s.gpu)?);
+            s.view.environment.air.as_mut().unwrap().clouds[0].shadow = 0.;
+            assert_eq!(s.present()?.index, 1);
+            assert_eq!(s.renderer.cloud_shadows().unwrap().draws, 0);
+            assert!(shaded != s.renderer.read_back(&s.gpu)?);
+            s.view.environment.air.as_mut().unwrap().clouds[0].shadow = 1.;
+            assert_eq!(s.gpu.pipelines_made(), made);
+        }
+    }
+    Ok(())
+}
