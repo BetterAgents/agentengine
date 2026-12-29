@@ -1,7 +1,6 @@
 //! Looks at every picture that a fast screen would show, without drawing it, and keeps where everything is.
 use super::answer::Answers;
 use super::{Answer, Watching};
-use crate::controls::Controls;
 use crate::game::Game;
 use crate::host::Host;
 use crate::look::{Camera, Hidden};
@@ -10,6 +9,7 @@ use crate::picture::{Composed, Composer, Shot};
 use crate::session::Session;
 use crate::stage::{Stage, around};
 use crate::surface::Sway;
+use crate::tape::Hands;
 use crate::view::Eye;
 use agentengine_animation::{Animator, Attached, Footing, footing};
 use agentengine_canvas::Draw;
@@ -238,7 +238,7 @@ pub struct Watch<G: Game> {
 struct Again<G: Game> {
     session: Session<G>,
     first: usize,
-    hands: Vec<(Controls, Vec<G::Command>)>,
+    hands: Vec<Hands<G>>,
 }
 
 fn milliseconds(time: Duration) -> f64 {
@@ -461,13 +461,13 @@ impl<G: Game> Watch<G> {
         if look(&mut session).is_err() {
             return;
         }
-        for (beat, (controls, commands)) in self.log.beats[first..=last].iter_mut().zip(hands) {
+        for (beat, hands) in self.log.beats[first..=last].iter_mut().zip(hands) {
             if started.elapsed() > PATIENCE {
                 break;
             }
             let was_slow = slow(beat);
             let before = beat.step + beat.scene;
-            session.take_over(controls, commands);
+            hands.give(&mut session);
             let began = Instant::now();
             session.step();
             beat.step = beat.step.min(milliseconds(began.elapsed()));
@@ -523,7 +523,7 @@ impl<G: Game> Watch<G> {
             self.again = session.copy().ok().map(|session| Again { session, first, hands: Vec::new() });
         }
         if let Some(again) = &mut self.again {
-            again.hands.push((session.controls.clone(), session.waiting().to_vec()));
+            again.hands.push(Hands::before(session));
         }
     }
 
