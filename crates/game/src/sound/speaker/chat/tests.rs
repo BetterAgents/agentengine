@@ -215,19 +215,8 @@ fn zooming_over_a_flat_room_leaves_its_private_reflections_unchanged() {
 }
 
 #[cfg(feature = "physics")]
-#[test]
-fn opposite_listeners_share_one_door_budget_without_publishing_a_conversation() {
-    use crate::sound::{Cue, Now};
-    use agentengine_core::Tick;
-    use agentengine_physics::{Collider, Physics};
-    use agentengine_reflect::Reflect;
-
-    let folder = tempfile::tempdir().unwrap();
-    let assets = folder.path().join("assets");
-    std::fs::create_dir_all(&assets).unwrap();
-    std::fs::write(assets.join("loop.wav"), crate::sound::wav(48_000, &[3200; 1440])).unwrap();
-    let library = Library::new(folder.path().to_owned());
-    let mut world = World::new();
+fn doorway(world: &mut World) -> (agentengine_world::Entity, Vec3, Vec3) {
+    use agentengine_physics::Collider;
     let hall = Vec3::new(0., 1.5, -4.);
     let court = Vec3::new(3., 1.5, 4.);
     for (name, at) in [("hall", hall), ("court", Vec3::new(0., 1.5, 4.))] {
@@ -244,6 +233,112 @@ fn opposite_listeners_share_one_door_budget_without_publishing_a_conversation() 
         let id = world.spawn("wall");
         world.with(id, Transform::at(Vec3::new(x, y, 0.))).with(id, Collider::cuboid(Vec3::new(width, height, 0.6)));
     }
+    (door, hall, court)
+}
+
+#[cfg(feature = "physics")]
+#[test]
+fn generated_speech_follows_the_listeners_door_in_a_headless_room() -> agentengine_core::Result {
+    use crate::net::{Hears, Multiplayer, NetPlay};
+    use crate::{Controls, Game, Settings, Start, Step};
+    use agentengine_core::Result;
+    use agentengine_physics::Physics;
+    use agentengine_reflect::Reflect;
+    use agentengine_world::Entity;
+
+    #[derive(Clone, Reflect)]
+    struct Hall {
+        world: World,
+        physics: Physics,
+        ear: Entity,
+        guest: Entity,
+    }
+    impl Game for Hall {
+        const NAME: &str = "hall";
+        type Command = bool;
+        fn settings(settings: &mut Settings) {
+            settings.voice.on = true;
+            settings.voice.range = 20.;
+            settings.hearing = Some(crate::Hearing { doors: true, measure: false, rays: 9, ..Default::default() });
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            let mut world = start.world();
+            let (_, hall, court) = doorway(&mut world);
+            let guest = world.spawn("guest");
+            let ear = world.spawn("ear");
+            world.with(guest, Transform::at(hall));
+            world.with(ear, Transform::at(court));
+            let mut physics = Physics::new();
+            physics.sync(&mut world);
+            Ok(Self { world, physics, ear, guest })
+        }
+        fn step(&mut self, step: &mut Step<bool>) {
+            if step.commands.contains(&true) {
+                let beside = self.world.global(self.guest).origin + Vec3::RIGHT;
+                self.world.with(self.ear, Transform::at(beside));
+            }
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.world)
+        }
+    }
+    impl Multiplayer for Hall {
+        type Input = bool;
+        type View = ();
+        fn input(&self, _: PeerId, controls: &Controls) -> bool {
+            controls.held("right")
+        }
+        fn command(_: PeerId, crossing: bool) -> bool {
+            crossing
+        }
+        fn view_for(&self, _: PeerId) {}
+        fn apply(&mut self, _: PeerId, _: ()) -> Result {
+            Ok(())
+        }
+        fn hears(&self, speaker: PeerId, listener: PeerId) -> Hears {
+            match (speaker, listener) {
+                (1, 1) => Hears::At(self.ear),
+                (2, 1) => Hears::At(self.guest),
+                _ => Hears::No,
+            }
+        }
+    }
+
+    let mut room = NetPlay::<Hall>::new(11, 2)?;
+    let mark = room.peer(1)?.game().world.find("door").unwrap();
+    room.speak(2, Box::new(agentengine_voice::Tone::new(308., 0.6)?))?.hold(2, "v")?.step(40)?;
+    let through = room.heard(1, 2)?;
+    assert!(through.level > 0. && !through.direct, "{through:?}");
+    assert_eq!(through.via, [Some(mark), None, None, None]);
+    room.hold(1, "right")?.step(40)?;
+    let beside = room.heard(1, 2)?;
+    assert!(beside.level > through.level && beside.direct, "{beside:?}");
+    assert_eq!(beside.via, [None; 4]);
+    room.mute(1, 2, true)?.step(12)?;
+    let closed = room.heard(1, 2)?;
+    assert_eq!((closed.level, closed.packets, closed.forwarded), (0., 0, 0));
+    assert_eq!(closed.via, [None; 4]);
+    room.check()
+}
+
+#[cfg(feature = "physics")]
+#[test]
+fn opposite_listeners_share_one_door_budget_without_publishing_a_conversation() {
+    use crate::sound::{Cue, Now};
+    use agentengine_core::Tick;
+    use agentengine_physics::{Collider, Physics};
+    use agentengine_reflect::Reflect;
+
+    let folder = tempfile::tempdir().unwrap();
+    let assets = folder.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("loop.wav"), crate::sound::wav(48_000, &[3200; 1440])).unwrap();
+    let library = Library::new(folder.path().to_owned());
+    let mut world = World::new();
+    let (door, hall, court) = doorway(&mut world);
     let camera = world.spawn("listener");
     let player = world.spawn("player");
     let guest = world.spawn("guest");
