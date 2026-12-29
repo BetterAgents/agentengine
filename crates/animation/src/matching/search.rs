@@ -83,6 +83,15 @@ impl Wish {
     }
 }
 
+// How far apart two seconds end. Without a path the wish says where to face and not which way round.
+fn miss(row: Vec3, wanted: Vec3, path: bool) -> f64 {
+    let mut turn = f64::from(row.y - wanted.y);
+    if !path {
+        turn = (turn + PI).rem_euclid(TAU) - PI;
+    }
+    Vec3::new(row.x - wanted.x, turn as f32, row.z - wanted.z).length()
+}
+
 impl Motions {
     /// The smoothed ground velocity at a row, expressed in that frame's horizontal space.
     pub fn velocity(&self, row: u32) -> Vec3 {
@@ -153,10 +162,10 @@ impl Motions {
     pub(super) fn answer(&self, query: &[i16; 32], current: Option<u32>, wish: &Wish) -> Option<u32> {
         let stop = wish.stops();
         let best = self.choose(query, current, stop)?;
-        let asked = wish.second().length();
-        if !stop && self.second(best as usize).length() < 0.25 * asked && self.miss(best as usize, wish) > 0.75 * asked
-        {
-            return self.nearest(query, current, |i| self.miss(i, wish) < 0.5 * asked).or(Some(best));
+        let (wanted, path) = (wish.second(), wish.path.is_some());
+        let (asked, end) = (wanted.length(), self.second(best as usize));
+        if !stop && end.length() < 0.25 * asked && miss(end, wanted, path) > 0.75 * asked {
+            return self.nearest(query, current, |i| miss(self.second(i), wanted, path) < 0.5 * asked).or(Some(best));
         }
         Some(best)
     }
@@ -178,23 +187,26 @@ impl Motions {
         Vec3::new(step.x, end.yaw - start.yaw, step.z)
     }
 
-    // How far from the wish a row ends its second.
-    fn miss(&self, i: usize, wish: &Wish) -> f64 {
-        let (row, wanted) = (self.second(i), wish.second());
-        let mut turn = f64::from(row.y - wanted.y);
-        if wish.path.is_none() {
-            // Facing the other way is as near to the left as to the right.
-            turn = (turn + PI).rem_euclid(TAU) - PI;
-        }
-        Vec3::new(row.x - wanted.x, turn as f32, row.z - wanted.z).length()
+    /// The slowest wish in m/s that [`Self::answer`] has a row for, forward, back, left and right.
+    pub(super) fn slowest(&self) -> [Option<f32>; 4] {
+        let rows = (0..self.frames.len()).filter(|&i| !self.frames[i].last);
+        let ends: Vec<_> = rows.map(|i| self.second(i)).collect();
+        [Vec3::FORWARD, Vec3::BACK, Vec3::LEFT, Vec3::RIGHT].map(|way| {
+            (1..100).map(|tenths| tenths as f32 / 10.).find(|&speed| {
+                let wanted = Wish { speed: way.by(speed), ..Wish::default() }.second();
+                ends.iter().any(|&end| miss(end, wanted, false) < 0.5 * wanted.length())
+            })
+        })
     }
 
     /// Whether `next` ends its second clearly closer to the wish than the `running` step ends its own.
     /// Both count from the row they start at, and the wish counts from rest, so neither the playhead
     /// nor the present speed can change the answer.
     pub(super) fn gains(&self, running: usize, next: usize, wish: &Wish) -> bool {
-        let margin = 0.1 * self.second(running).length().max(self.second(next).length());
-        self.miss(running, wish) - self.miss(next, wish) > margin.max(0.01)
+        let (old, new) = (self.second(running), self.second(next));
+        let (wanted, path) = (wish.second(), wish.path.is_some());
+        let margin = 0.1 * old.length().max(new.length());
+        miss(old, wanted, path) - miss(new, wanted, path) > margin.max(0.01)
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
@@ -276,8 +288,10 @@ impl Motions {
                     continue;
                 }
                 for i in first..(first + SMALL).min(n) {
-                    if !self.frames[i].last && allow(i) {
-                        best = best.min((distance(query, &self.features[i]), i));
+                    // Ask last, and only for a row that would win. It costs more than the distance.
+                    let row = (distance(query, &self.features[i]), i);
+                    if row < best && !self.frames[i].last && allow(i) {
+                        best = row;
                     }
                 }
             }
